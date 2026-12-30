@@ -46,6 +46,7 @@ reference: look up the section you need.
 - [Install](#install)
 - [Configuration](#configuration)
   - [Configuration model](#configuration-model): scopes, profiles, attachments, precedence, the floor
+  - [Global settings](#global-settings): listeners, admin API, body limit, timeouts, upstream connections
   - [TLS](#tls): ACME, DNS challenges, on-demand certificates
   - [Sites](#sites): routes, proxying, gRPC, files, headers, CORS, load balancing, cache, mutual TLS, forward auth, upstream credentials, plugins
   - [TCP (layer 4)](#tcp-layer-4), [UDP](#udp)
@@ -88,6 +89,9 @@ reference: look up the section you need.
 | **Attachment** | Where the policy applies a profile and overrides: `[defaults]` (every request), `[sites.<name>]` (a site), `[sites.<name>.routes."<path>"]` (a route). |
 | **Floor** | `[floor]`: the minimum protection no attachment may go below; a policy that does is refused. |
 | **Preset** | One compiled variant of the WAF's rules. Each distinct effective WAF setting becomes one preset; requests pick theirs by their scope. |
+| **BOLA** | Broken object-level authorization: a client reading other users' objects by changing an ID in the request (also called IDOR). API protection detects it. |
+| **JA4** | A fingerprint of a client's TLS handshake, which tells apart client software (a browser, a script library) whatever User-Agent it claims. |
+| **XDP** | eXpress Data Path: a Linux hook that runs a small program in the network driver, before the kernel's TCP stack. The gateway's optional packet filter uses it. |
 
 ### The path of a request
 
@@ -445,6 +449,51 @@ their line, so a configuration written for an earlier release fails
 `check` instead of running unprotected. Move them into attachments as
 above.
 
+### Global settings
+
+The top level of gateway.toml, with the defaults:
+
+```toml
+listen = "0.0.0.0:443"                 # the public listener (default 127.0.0.1:8080); HTTPS with [tls]
+http_redirect_listen = "0.0.0.0:80"    # optional: plain HTTP redirected to HTTPS (and ACME http-01)
+admin_listen = "127.0.0.1:9101"        # admin API, console and /metrics (the default); keep it private
+admin_token_file = "/etc/wafi/secrets/gateway-admin.token"   # required: the admin API's bearer token
+request_log = "/var/log/wafi/requests.jsonl"   # one JSON line per request; none when absent
+max_body_bytes = 1048576               # request body limit (1 MiB); a site may set its own
+http3 = false                          # also HTTP/3 on UDP at `listen` (needs [tls])
+trust_loopback_forwarded_for = false   # take X-Forwarded-For from a proxy on the same host
+
+[timeouts]                             # to upstreams; a site or route may set its own
+connect_ms = 3000
+first_byte_ms = 60000                  # until the response headers (and a stream's first chunk)
+idle_ms = 60000                        # longest silence between response chunks; 0: none
+total_ms = 1800000                     # the whole exchange; 0: none
+write_ms = 0                           # writing the request body upstream; 0: none
+
+[circuit]                              # failing upstreams taken out of rotation
+open_ms = 10000                        # how long an upstream stays out
+consecutive_failures = 1               # connection failures or timeouts in a row that take it out
+consecutive_5xx = 0                    # 502-504 answers in a row that take it out (0: only when the request is retried)
+max_ejection_percent = 100             # share of a route's upstreams that may be out at once
+slow_start_ms = 0                      # a recovered upstream's traffic ramps up over this long
+
+[upstream_pool]                        # kept-alive connections to upstreams
+idle_timeout_ms = 90000
+max_idle_per_origin = 1024             # per upstream and worker thread
+max_lifetime_ms = 300000               # 0: unlimited
+tcp_keepalive_ms = 60000               # 0: the system's
+tcp_user_timeout_ms = 30000            # 0: the system's
+connect_patience_ms = 5000             # waiting for a restarting upstream (Sites, below)
+```
+
+The other top-level keys belong to their own sections: `[tls]`, `[edge]`,
+`[waf]`, `[security]`, `[[sites]]`, `[[tcp]]`, `[[udp]]`, `[xdp]`,
+`[volumetric]`, `[client_certs]` and `[tracing]` (core); `keys_file`,
+`[auth_lockout]`, `[entra]`, `[[oauth]]` and `[admin_auth]` (authentication);
+`[[plugins]]` (plugins); and in `wafi-gateway` the LLM API's
+`[[pools]]`, `[[providers]]`, `[[models]]` and the keys in
+[LLM routing](#llm-routing).
+
 ### TLS
 
 ```toml
@@ -665,7 +714,7 @@ Proxy behaviour:
 * Upstreams are used round-robin unless `lb` says otherwise (below). An
   upstream that refuses connections or times out, or answers 502–504 to a
   request that is then retried, is taken out of rotation for
-  `circuit.open_ms` (10 s).
+  `circuit.open_ms` (10 s; `[circuit]` in [Global settings](#global-settings)).
 * Retries follow `retries` (below). By default, requests whose body was
   buffered (no body, or inspected by the WAF) go to the next upstream when
   one cannot be reached; idempotent ones also on a timeout or a 502–504.
@@ -1251,6 +1300,57 @@ upstreams = ["10.0.0.9:443"]   # for names without a route
   `wafi_gateway_tcp_bytes_total{listener,direction}`.
 * **Plugins.** Plugins filter the data both ways (see Plugins above).
 
+More limits of a `[[tcp]]` listener, with their defaults:
+
+```toml
+accept_proxy_protocol = false     # read a PROXY v1/v2 header from edge.trusted_proxies (the real client address)
+max_upstream_connections = 0      # per upstream; past it, new connections go to another (0: none)
+connections_per_minute_per_ip = 0 # new connections a minute per client (0: none)
+connect_timeout_ms = 5000
+write_timeout_ms = 30000          # a write that does not complete (a client that stopped reading); 0: none
+max_session_secs = 0              # longest a connection may last (0: none)
+tcp_keepalive_secs = 60           # dead peers found by keepalive probes; 0: off
+tcp_user_timeout_ms = 30000       # unacknowledged data; 0: off
+relay_buffer_bytes = 32768        # per direction (4 KiB to 256 KiB)
+```
+
+**Database and SSH inspection.** With `protocol` set, the listener reads
+the protocol instead of passing bytes blindly, and enforces
+`protocol_policy` with the protocol's own error messages, so a refused
+command leaves the client's session usable:
+
+```toml
+[[tcp]]
+name = "postgres"
+listen = "0.0.0.0:5432"
+protocol = "postgres"                  # raw (default), postgres, mysql, redis or ssh
+upstreams = ["10.0.0.5:5432"]
+  [tcp.protocol_policy]
+  allowed_users = ["app", "reporting"]  # PostgreSQL and MySQL; empty: any
+  allowed_databases = ["shop"]          # PostgreSQL and MySQL; empty: any
+  blocked_commands = ["DROP", "TRUNCATE"]   # SQL verbs, or Redis commands such as FLUSHALL, CONFIG, KEYS
+  read_only = false                     # refuse statements or commands that write
+  slow_command_ms = 0                   # record statements slower than this (0: off)
+  # max_auth_failures = 5               # Redis: failed AUTHs before the connection is closed (0: no limit)
+  # ssh_require_v2 = true               # SSH: refuse clients that are not SSH-2.0
+  # ssh_allowed_clients = []            # SSH: client banners allowed (substrings; empty: any)
+  # ssh_blocked_clients = ["libssh"]    # SSH: client banners refused
+  # ssh_banner_timeout_ms = 5000
+  # ssh_tarpit_ms = 0                   # SSH: delay before closing a refused client
+```
+
+* **PostgreSQL** sees the startup message (user and database) only when
+  the client does not encrypt to the gateway, so with any policy, or with
+  `[tcp.routes]` keyed by database name, the gateway answers the client's
+  request for TLS with "no" (`postgres_reject_ssl` forces this otherwise).
+  The client's traffic to the gateway is then unencrypted: use it only
+  where that network is trusted.
+* **Large values** (a `COPY`, a BLOB, a large Redis value) stream through:
+  the inspector holds at most 1 MiB of a frame.
+* **SSH** is inspected before any upstream connection is made: the
+  client's version banner is checked and a refused client never reaches
+  the server.
+
 **HTTP/3.** Set `http3 = true` (with `[tls]`) and open UDP on the `listen`
 port. Responses then advertise HTTP/3 (`Alt-Svc`), and browsers switch to
 it. The router, edge guard, WAF and policy are the same as on TCP.
@@ -1596,6 +1696,22 @@ client: no capacity, connection failure, timeout, 5xx or 429. If every target
 is rate limited the client gets 429; otherwise 502/503 with `Retry-After`.
 Without `[[models]]`, every pool is published under its own name.
 
+Other top-level settings of the LLM API, with their defaults:
+
+```toml
+max_concurrent_requests = 2048  # across all callers
+max_attempts = 3                # backends tried per request
+stream_coalesce_ms = 0          # see below; at most 100
+# backend_api_key_file = "/etc/wafi/secrets/backend.key"   # sent to pool backends (vLLM --api-key)
+
+[request_limits]                # requests asking for more are refused (400)
+max_output_tokens = 16384
+max_n = 4
+max_messages = 2048
+max_logprobs = 20
+max_stop_sequences = 8
+```
+
 Streamed completions go out as they arrive: whatever events the backend has
 sent by the time the client's connection can take more go in one write. The
 top-level `stream_coalesce_ms` sets a window:
@@ -1835,8 +1951,19 @@ fail_open = false                      # uploads are refused (503) while clamd i
 ```
 
 Each key is a capability of profiles and attachments (above): a route
-inspected otherwise than its site has its own settings. A site's API
-protection (its contract, request bodies against their JSON Schemas, BOLA, sensitive data, GraphQL, gRPC) is in the same table,
+inspected otherwise than its site has its own settings. The keys and their
+defaults:
+
+| Key | Default | What |
+| --- | --- | --- |
+| `inspect_responses` | `false` | Run the CRS response rules (data leakage, SQL error pages, web shells) over upstream responses; upstreams are asked for uncompressed responses |
+| `response_limit_bytes` | 1 MiB | Responses are buffered and inspected up to this size; beyond it only the first part is |
+| `response_types` | `text/html`, `text/plain`, `application/json`, `application/xml`, `text/xml` | Response content types inspected |
+| `scan_uploads` | `false` | Multipart files and binary bodies go to ClamAV (`[antivirus]`) |
+| `websocket` | none (messages not inspected) | WebSocket message inspection; its keys: `waf` (`true`: the WAF judges messages), `max_message_bytes` (1 MiB), `max_messages_per_minute` (0: no limit), `allow_binary` (`true`), `binary` (`"waf"`, below), `compression` (`true`: permessage-deflate accepted) |
+
+A site's API protection (its contract, request bodies against their JSON
+Schemas, BOLA, sensitive data, GraphQL, gRPC) is in the same table,
 `[sites.<name>.api]` (below, under
 [APIs](#behaviour-client-checks-threat-intelligence-apis)). WebSocket violations
 close the connection with 1008 (policy), 1003 (binary), 1009 (size,
@@ -2202,6 +2329,11 @@ tls_session_tickets = true         # TLS 1.3 resumption by tickets (keys in memo
 tls_session_cache = 10000          # sessions kept for resumption by ID (TLS 1.2); 0: none
 tls_tickets_per_connection = 2     # TLS 1.3 tickets after each handshake (1-8)
 tls_prefer_aes128 = true           # AES-128-GCM over AES-256-GCM unless the client puts ChaCha20 first
+max_buffered_body_bytes = 268435456  # request bodies held in memory at once, all clients (0: no cap)
+max_open_fds = 0                   # connections admitted across HTTP and TCP listeners (0: from the file descriptor limit)
+rss_soft_limit_bytes = 0           # memory above which response caches are emptied (0: none)
+rss_hard_limit_bytes = 0           # memory above which new requests (503) and TCP connections are shed (0: none)
+# trusted_proxies, client_ip_header, require_header: behind a CDN (Several instances, SIEM, CDNs)
 ```
 
 * **TLS session resumption.** A returning client resumes its session
@@ -2479,7 +2611,8 @@ the challenge passes the challenge step, and its score keeps counting.
 
 ```toml
 [reputation]
-half_life_secs = 600
+half_life_secs = 600             # a score halves in this time
+# max_clients = 1000000         # clients tracked (the lowest scores go first)
 [reputation.signals]            # points per signal (defaults shown)
 waf_block = 5                   # a WAF block (waf_detect = 1 in detect mode)
 rule_block = 3                  # a rule's block or ban
@@ -2488,9 +2621,12 @@ auth_failure = 2                # failed authentication
 challenge_failed = 3            # a wrong proof of work
 ja4_refused = 5                 # a refused TLS fingerprint
 client_mismatch = 4             # client consistency checks
-api_violation = 3               # API positive validation
-antivirus = 10
-schema = 2
+api_violation = 3               # an API contract violation (APIs, below)
+bola_suspect = 8                # suspected BOLA (APIs, below)
+"api:excessive_data" = 6        # a response with far more records than usual
+antivirus = 10                  # an infected upload
+schema = 2                      # a request body against its JSON Schema
+# behavior:<name> signals: the behaviour detector's own points (below)
 
 [[reputation.ladder]]
 score = 10
@@ -3009,6 +3145,23 @@ accept_incoming = true                      # continue the client's traceparent
 | Reload policy and WAF only | automatic on file change; `kill -HUP $(systemctl show -p MainPID --value wafi-gateway)` |
 | Update the CRS | `sudo wafi-gateway waf update-crs` (verify, test, switch, reload); `waf rollback`; weekly: `systemctl enable --now wafi-crs-update.timer` |
 | Metrics | `curl -H "Authorization: Bearer $(cat /etc/wafi/secrets/gateway-admin.token)" 127.0.0.1:9101/metrics` |
+
+**Commands.** Every command takes `--config` (default
+`/etc/wafi/gateway.toml`) where it reads the configuration;
+`wafi-gateway <command> --help` lists the options.
+
+| Command | What it does |
+| --- | --- |
+| `serve` | Run the gateway (what the systemd unit runs) |
+| `check [--explain <host> <path>]` | Validate the configuration, the security policy and every file they name, load the WAF rules and plugins, report the WAF presets, and exit; with `--explain`, print a request's scope and protection, each setting with where it comes from |
+| `reload --pid <pid>` | Hand the running gateway's sockets over to a new process with the configuration (what `systemctl reload` runs); if the new process fails, the old one keeps serving and the errors are printed |
+| `version` | The version and the modules included |
+| `waf update-crs [--version 4.32.0] [--sha256 ...] [--file ...] [--no-reload]` | Download a CRS release (default the latest), verify and test it, switch to it and reload; rolled back if the reload fails |
+| `waf rollback`, `waf version` | Switch back to the CRS used before the last update; print the installed CRS version |
+| `xdp run`, `xdp status` | Run the kernel packet filter (the `wafi-xdp` service, as root); print its counters |
+| `origin verify --secret-file ... --value ... --host ... --path ...` | Check an `X-WaFi-Origin` header value as an origin would (exit status 1 when it does not prove the request came through the gateway) |
+| `keys create\|list\|revoke\|enable` | Manage API keys ([Authentication](#authentication)) |
+| `guard fetch-model`, `guard score` | Download the prompt-injection model; score text from standard input ([LLM protection](#llm-protection); `wafi-gateway` only) |
 
 Key metrics: `wafi_gateway_requests_total`, `wafi_gateway_time_to_first_byte_seconds`,
 `wafi_gateway_tokens_total`, `wafi_gateway_rejected_total{reason}`, `wafi_gateway_waf_matches_total`,
