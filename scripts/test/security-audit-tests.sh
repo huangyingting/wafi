@@ -50,7 +50,7 @@ cargo test --release -p wafi-semantic --test budget_and_exemption_invariants --t
 cargo test --release -p wafi-grammar --test engine
 
 echo "==> [12/12] wafi-gateway: end-to-end edge, auth, CRS updater, LLM guard & security integration"
-cargo test -p wafi-gateway --test security --test scopes --test edge_security --test admin_auth --test upstream_auth --test crs_update --test llm_guard --test api_response_inspection --test grpc_framing --test admin_contract
+cargo test -p wafi-gateway --test security --test scopes --test edge_security --test admin_auth --test upstream_auth --test crs_update --test llm_guard --test api_response_inspection --test grpc_framing --test admin_contract --test websocket_hostile
 
 if [[ "$WITH_EXT" == "1" ]]; then
     if [[ -z "${WAFI_TEST_DATA:-}" ]]; then
