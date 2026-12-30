@@ -15,6 +15,9 @@ use wafi_common::sharded::ShardedMap;
 const KEEP: usize = 20;
 const SAMPLES: usize = 5;
 
+/// Where a variable matched: site, route (empty for none), variable.
+type Place = (String, String, String);
+
 #[derive(Default)]
 struct Entry {
     hits: u64,
@@ -25,7 +28,7 @@ struct Entry {
     paths: BTreeMap<String, u64>,
     variables: BTreeMap<String, u64>,
     /// (site, route, variable) for suggestions, with the paths seen.
-    places: BTreeMap<(String, String, String), (u64, BTreeMap<String, u64>)>,
+    places: BTreeMap<Place, (u64, BTreeMap<String, u64>)>,
     samples: VecDeque<String>,
 }
 
