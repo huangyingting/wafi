@@ -3,7 +3,7 @@
 //! `<blocked 0|1>\t<Content-Type>\t<matched rule IDs>\t<file>`, and with
 //! `WHY=1` the intervention's log. For explaining a detection difference
 //! sample by sample against another engine's statuses
-//! (docs/engineering-lessons.md, §1 item 12):
+//! (docs/engineering-lessons.md, §3 item 12):
 //!
 //!   cargo run --release -p wafi-modsec --example replay_raw -- <conf> <file>...
 //!
