@@ -1,8 +1,18 @@
-# Every night: each fuzz target for a bounded time (fuzz/run.sh), those of
-# fuzz/ and of crates/wafi-http/fuzz (the HTTP/1.1 and HTTP/2 codecs), their
-# corpora kept between nights; the timing test of constant-time
-# comparison, which needs a quiet machine; and the differential tests
-# with twenty times the inputs.
+# The daily checks (docs/development/build-and-rigs.md, "The daily run"),
+# every night on GitHub's runners, as parallel jobs:
+# - fuzz: every target of fuzz/ and crates/wafi-http/fuzz (fuzz/run.sh)
+#   for a bounded time, in shards, each shard's corpora kept between
+#   nights; failing inputs are uploaded as artifacts;
+# - compare: tools/compare's differential tests with all their data, twenty
+#   times the inputs, the date as seed (rerun a failure with it);
+# - callgrind: instruction counts of key benchmarks against the committed
+#   baseline (scripts/perf/micro/callgrind-check.sh);
+# - waf: the WAF detection regression (scripts/waf/regression.sh) on
+#   wafi-datasets' validation slices;
+# - ct-eq-timing: the timing test of constant-time comparison, which needs
+#   a machine of its own.
+# scripts/dev/daily.sh runs the same checks on the build VM, by hand, with
+# longer fuzzing.
 name: nightly
 
 on:
@@ -12,10 +22,18 @@ on:
     inputs:
       seconds:
         description: Seconds per fuzz target
-        default: "300"
+        default: "600"
 
 permissions:
   contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+# bash -eo pipefail (a step's pipe fails when a command in it does).
+defaults:
+  run:
+    shell: bash
 
 jobs:
   fuzz:
@@ -24,8 +42,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The targets in four groups, fuzzed side by side.
-        shard: [0, 1, 2, 3]
+        # A target belongs to shard (cksum of its name) % shards, so it
+        # keeps its shard, and its corpus, when targets are added.
+        include:
+          - { dir: fuzz, name: fuzz, shard: 0, shards: 6 }
+          - { dir: fuzz, name: fuzz, shard: 1, shards: 6 }
+          - { dir: fuzz, name: fuzz, shard: 2, shards: 6 }
+          - { dir: fuzz, name: fuzz, shard: 3, shards: 6 }
+          - { dir: fuzz, name: fuzz, shard: 4, shards: 6 }
+          - { dir: fuzz, name: fuzz, shard: 5, shards: 6 }
+          # The HTTP/1.1 and HTTP/2 codecs and drivers: a cargo-fuzz
+          # workspace of their own, run by the same script.
+          - { dir: crates/wafi-http/fuzz, name: wafi-http, shard: 0, shards: 2 }
+          - { dir: crates/wafi-http/fuzz, name: wafi-http, shard: 1, shards: 2 }
+    name: fuzz (${{ matrix.name }} ${{ matrix.shard }}/${{ matrix.shards }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -33,62 +63,58 @@ jobs:
           toolchain: nightly
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: fuzz
+          workspaces: ${{ matrix.dir }}
+          key: ${{ matrix.name }}
           cache-all-crates: true
       - run: cargo install cargo-fuzz --locked --version 0.13.2
-      - name: The corpora of earlier nights
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: fuzz/corpus
-          key: fuzz-corpus-${{ matrix.shard }}-${{ github.run_id }}
-          restore-keys: fuzz-corpus-${{ matrix.shard }}-
-      - name: Fuzz
-        working-directory: fuzz
+      - name: The targets of this shard
+        id: targets
+        working-directory: ${{ matrix.dir }}
         run: |
-          targets=$(cargo +nightly fuzz list | awk -v s=${{ matrix.shard }} 'NR % 4 == s')
-          ./run.sh "${{ inputs.seconds || '300' }}" $targets
-      - name: The inputs that failed
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-artifacts-${{ matrix.shard }}
-          path: fuzz/artifacts
-          retention-days: 30
-
-  # The HTTP/1.1 and HTTP/2 codecs and drivers: a cargo-fuzz workspace of
-  # their own (crates/wafi-http/fuzz), run by the same script.
-  fuzz-http:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 300
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: nightly
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: crates/wafi-http/fuzz
-          cache-all-crates: true
-      - run: cargo install cargo-fuzz --locked --version 0.13.2
+          targets=$(cargo +nightly fuzz list | while read -r t; do
+            [ $(( $(printf %s "$t" | cksum | cut -d' ' -f1) % ${{ matrix.shards }} )) = ${{ matrix.shard }} ] && echo "$t"
+          done | paste -sd' ')
+          echo "targets: $targets"
+          echo "list=$targets" >>"$GITHUB_OUTPUT"
       - name: The corpora of earlier nights
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: crates/wafi-http/fuzz/corpus
-          key: fuzz-http-corpus-${{ github.run_id }}
-          restore-keys: fuzz-http-corpus-
+          path: ${{ matrix.dir }}/corpus
+          key: fuzz-corpus-${{ matrix.name }}-${{ matrix.shard }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.name }}-${{ matrix.shard }}-
       - name: Fuzz
-        run: FUZZ_DIR=crates/wafi-http/fuzz fuzz/run.sh "${{ inputs.seconds || '300' }}"
+        if: steps.targets.outputs.list != ''
+        env:
+          FUZZ_DIR: ${{ matrix.dir }}
+          SECONDS_EACH: ${{ inputs.seconds || '600' }}
+          TARGETS: ${{ steps.targets.outputs.list }}
+          # The runner's four cores: four targets at a time.
+          AT_ONCE: "4"
+        run: |
+          # shellcheck disable=SC2086 # the targets, one word each
+          fuzz/run.sh "$SECONDS_EACH" $TARGETS
+      # Also after a failure: the corpus grew until then.
+      - name: Keep the corpora
+        if: always() && steps.targets.outputs.list != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ matrix.dir }}/corpus
+          key: fuzz-corpus-${{ matrix.name }}-${{ matrix.shard }}-${{ github.run_id }}
       - name: The inputs that failed
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fuzz-http-artifacts
-          path: crates/wafi-http/fuzz/artifacts
+          name: fuzz-failures-${{ matrix.name }}-${{ matrix.shard }}
+          path: |
+            ${{ matrix.dir }}/artifacts
+            ${{ matrix.dir }}/logs
           retention-days: 30
 
-  long-tests:
+  # tools/compare: ours against the crates replaced. Strict: a test whose
+  # data is missing fails instead of skipping.
+  compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -96,26 +122,136 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: |
-            .
-            tools/compare
+          workspaces: tools/compare
+      # V8, the oracle for ECMA-262 pattern syntax (RegExp modifiers and
+      # duplicate group names need a recent one).
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
-      # Alone on the runner: timing.
-      - name: ct_eq takes the same time whatever its inputs (dudect)
-        run: cargo test --release -p wafi-common --test ct_eq_timing -- --ignored --nocapture
       - name: Cache the conformance suites
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/wafi-testdata
           key: compare-testdata-${{ hashFiles('scripts/test/testdata/fetch.sh') }}
-      - run: WAFI_TEST_DATA=$HOME/wafi-testdata scripts/test/testdata/fetch.sh jsts crs_tests
-      - name: Differential tests, twenty times the inputs, a new seed each night
+      - name: JSON-Schema-Test-Suite, the CRS tests (YAML), zstd's files
+        run: WAFI_TEST_DATA=$HOME/wafi-testdata scripts/test/testdata/fetch.sh jsts crs_tests zstd
+      # DB-IP's free country and ASN databases (CC BY 4.0), this month's.
+      - id: month
+        run: echo "month=$(date -u +%Y-%m)" >>"$GITHUB_OUTPUT"
+      - name: Cache the IP databases
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/wafi-mmdb
+          key: dbip-lite-${{ steps.month.outputs.month }}
+      - name: The IP databases
+        env:
+          MONTH: ${{ steps.month.outputs.month }}
+        run: |
+          mkdir -p ~/wafi-mmdb
+          for db in country asn; do
+            f=~/wafi-mmdb/dbip-$db.mmdb
+            [ -s "$f" ] || curl -sSfL --retry 3 "https://download.db-ip.com/free/dbip-$db-lite-$MONTH.mmdb.gz" | gunzip >"$f"
+          done
+      # The guard model's files at the revision the gateway pins, each
+      # checked against its digest in injection_model.rs.
+      - name: Cache the guard model
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/wafi-model
+          key: guard-model-${{ hashFiles('crates/wafi-llm/src/guard/injection_model.rs') }}
+      - name: The guard model
+        run: |
+          src=crates/wafi-llm/src/guard/injection_model.rs
+          repo=$(sed -n 's/^pub const DEFAULT_REPO: &str = "\(.*\)";/\1/p' "$src")
+          rev=$(sed -n 's/^pub const DEFAULT_REVISION: &str = "\(.*\)";/\1/p' "$src")
+          mkdir -p ~/wafi-model
+          sed -n '/^pub const DEFAULT_FILES/,/^];/p' "$src" | grep -o '"[^"]*"' | tr -d '"' | paste - - |
+            while read -r name sum; do
+              f=~/wafi-model/$name
+              echo "$sum  $f" | sha256sum -c --quiet - 2>/dev/null && continue
+              curl -sSfL --retry 3 -o "$f" "https://huggingface.co/$repo/resolve/$rev/$name"
+              echo "$sum  $f" | sha256sum -c -
+            done
+      - name: Differential tests, twenty times the inputs, the date as seed
         working-directory: tools/compare
         run: |
-          export WAFI_TEST_JSON_SCHEMA=$HOME/wafi-testdata/json-schema-test-suite/validation \
-            WAFI_TEST_YAML_CORPUS=$HOME/wafi-testdata/crs-tests \
-            COMPARE_SCALE=20 COMPARE_SEED=${{ github.run_id }}
-          echo "COMPARE_SEED=$COMPARE_SEED (rerun a failure with it)"
-          cargo test --profile compare
+          D=$HOME/wafi-testdata
+          SEED=$(date -u +%Y%m%d)
+          export WAFI_TEST_STRICT=1 WAFI_TEST_DATA=$D \
+            WAFI_TEST_JSON_SCHEMA=$D/json-schema-test-suite/validation \
+            WAFI_TEST_YAML_CORPUS=$D/crs-tests WAFI_TEST_MMDB=$HOME/wafi-mmdb \
+            WAFI_TEST_GUARD_MODEL=$HOME/wafi-model \
+            COMPARE_SCALE=20 COMPARE_SEED=$SEED
+          echo "COMPARE_SEED=$COMPARE_SEED COMPARE_SCALE=20 (rerun a failure with them)" | tee -a "$GITHUB_STEP_SUMMARY"
+          cargo test --profile compare --no-fail-fast
+
+  # Key benchmarks' instructions per iteration, ours and the replaced
+  # crate's, within 15% of tools/compare/benches/callgrind-baseline.tsv
+  # (portable code on both sides).
+  callgrind:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: tools/compare
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
+      # The YAML benchmark reads the CRS regression tests where
+      # scripts/test/crs-conformance.sh checks the CRS out.
+      - name: The CRS tests (YAML)
+        run: |
+          WAFI_TEST_DATA=$HOME/wafi-testdata scripts/test/testdata/fetch.sh crs_tests
+          mkdir -p crates/wafi-modsec/test-rules/crs
+          ln -s "$HOME/wafi-testdata/crs-tests/tests" crates/wafi-modsec/test-rules/crs/tests
+      - name: Instruction counts against the baseline
+        run: scripts/perf/micro/callgrind-check.sh | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # The WAF's detection and false-positive rates on wafi-datasets'
+  # validation slices (the public Hugging Face dataset, at the revision
+  # scripts/waf/baseline.json names) against that baseline.
+  waf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      # Verdicts are the same without LTO; the build is a third faster.
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - id: dataset
+        run: echo "revision=$(python3 -c 'import json; print(json.load(open("scripts/waf/baseline.json"))["dataset"]["hf_revision"])')" >>"$GITHUB_OUTPUT"
+      - name: Cache the dataset slices
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/wafi-datasets
+          key: wafi-datasets-${{ steps.dataset.outputs.revision }}
+      - name: Detection against the baseline
+        run: scripts/waf/regression.sh --fetch --out "$RUNNER_TEMP/waf-regression" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: The per-request verdicts and metrics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: waf-regression
+          path: ${{ runner.temp }}/waf-regression
+          retention-days: 30
+
+  # Alone on the runner: timing.
+  ct-eq-timing:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: ct_eq takes the same time whatever its inputs (dudect)
+        run: cargo test --release -p wafi-common --test ct_eq_timing -- --ignored --nocapture

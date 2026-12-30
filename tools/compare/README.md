@@ -69,10 +69,18 @@ phases).
 
 ```sh
 cd tools/compare
-cargo test --profile compare                    # everything, a few seconds per test (what CI runs)
+cargo test --profile compare                    # everything, a few seconds per test
 COMPARE_SCALE=100 cargo test --profile compare  # 100 times the inputs (millions)
 COMPARE_SEED=42 cargo test --profile compare    # other inputs (the default seed is fixed)
 ```
+
+The nightly run (`.github/workflows/nightly.yml`, and `scripts/dev/daily.sh`
+by hand on the build VM:
+[build-and-rigs.md](../../docs/development/build-and-rigs.md#the-daily-run))
+runs them with all the optional data below, strict (`WAFI_TEST_STRICT=1`:
+missing data fails), `COMPARE_SCALE=20` and the date as seed
+(`COMPARE_SEED=20261230`), so each night tries new inputs; rerun a failure
+with the seed it printed.
 
 The `compare` profile is optimized but builds quickly, and it keeps overflow
 checks and debug assertions on; `cargo test --release` runs the same tests
@@ -117,8 +125,8 @@ a shared development machine are noisy, so measure on a quiet VM
 Instruction counts, which don't depend on the machine's load:
 `scripts/perf/micro/callgrind-check.sh` runs key benchmarks under
 `valgrind --tool=callgrind` at `WAFI_SIMD=portable`. It compares instructions
-per iteration, ours and theirs, with `benches/callgrind-baseline.tsv`. CI runs
-it, and `--update` rewrites the baseline.
+per iteration, ours and theirs, with `benches/callgrind-baseline.tsv`. The
+nightly run runs it, and `--update` rewrites the baseline.
 
 ## Deliberate differences
 

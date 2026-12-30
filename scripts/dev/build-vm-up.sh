@@ -3,8 +3,10 @@
 # this machine's VNet at 10.0.0.5, evicted by DEALLOCATION (its disk, toolchain,
 # warm builds and test data survive an eviction; the first one, with the
 # Delete policy, lost all of it on 2026-12-28), then provisions it: build
-# packages, Rust (clippy, rustfmt, wasm32-wasip1) for azureuser, valgrind, and
-# the test data in ~/persist (vm-ensure.sh restores it to /mnt after a start).
+# packages, Rust (clippy, rustfmt, wasm32-wasip1) for azureuser, the daily
+# run's tools (vm-tools.sh: valgrind, nightly, cargo-fuzz), and the test data
+# in ~/persist (vm-ensure.sh restores it to /mnt after a start), with the
+# guard model in testdata/guard-model (the gate's and tools/compare's tests).
 #   build-vm-up.sh            create and provision
 set -euo pipefail
 RG=${BUILD_VM_RG:-wafi-build-sea} NAME=${BUILD_VM_NAME:-build-sea} LOC=southeastasia
@@ -33,7 +35,10 @@ ssh -n azureuser@$IP 'set -e
   rustup target add wasm32-wasip1 >/dev/null 2>&1
   sudo install -d -o azureuser -g azureuser /mnt/build
   cargo --version'
-ssh -n azureuser@$IP "mkdir -p ~/persist"
+ssh azureuser@$IP bash -s <"$(dirname "$0")/vm-tools.sh"
+ssh -n azureuser@$IP "mkdir -p ~/persist/testdata/guard-model"
 rsync -a ~/wafi-work/testdata/ azureuser@$IP:persist/testdata/
+MODEL=${GUARD_MODEL:-$HOME/models/deberta-v3-base-prompt-injection-v2}
+rsync -a "$MODEL"/{config.json,tokenizer.json,model.safetensors,LICENSE} azureuser@$IP:persist/testdata/guard-model/
 ssh -n azureuser@$IP 'rsync -a ~/persist/testdata/ /mnt/build/testdata/ && du -sh /mnt/build/testdata'
 echo "build VM ready"

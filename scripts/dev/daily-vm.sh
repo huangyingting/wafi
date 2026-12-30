@@ -9,13 +9,15 @@
 #              corpora kept in ~/persist/fuzz-corpus (the OS disk: /mnt is
 #              wiped on deallocation); each input that failed is run again
 #              alone and saved under <out>/fuzz/
-#   compare    tools/compare's differential tests (cargo test --release) with
-#              the test data, DAILY_COMPARE_SCALE (20) times the inputs and
+#   compare    tools/compare's differential tests (cargo test --profile
+#              compare: optimised, with overflow checks and debug assertions)
+#              with the test data, DAILY_COMPARE_SCALE (20) times the inputs and
 #              the date as seed (COMPARE_SEED=YYYYMMDD reruns a failure)
 #   callgrind  scripts/perf/micro/callgrind-check.sh: instructions per
 #              iteration against tools/compare/benches/callgrind-baseline.tsv
 #   waf        scripts/waf/regression.sh (detection rates against
-#              scripts/waf/baseline.json), when the tree has it
+#              scripts/waf/baseline.json, on wafi-datasets' slices kept in
+#              ~/persist/wafi-datasets-v2), when the tree has it
 # The fuzzers run in the background while the other parts run one after
 # another. Each part writes one line, "<part>: <verdict> - <detail>", to
 # <out>/status.txt; verdicts: ok, REGRESSION, ERROR (could not run),
@@ -75,7 +77,7 @@ fuzz() {
     local bin=$ROOT/target-daily-fuzz-$name/$(rustc +nightly -vV | sed -n 's/^host: //p')/release
     runs=$((runs + $(grep -c '^== ' "$OUT/logs/fuzz-$name.log")))
     execs=$((execs + $(cat "$ws"/logs/*/run.log 2>/dev/null |
-      awk -F': *' '/^stat::number_of_executed_units/ {s += $2} END {print s + 0}')))
+      awk '/^stat::number_of_executed_units:/ {s += $NF} END {print s + 0}')))
     mkdir -p "$OUT/logs/fuzz/$name"
     cp -a "$ws"/logs/. "$OUT/logs/fuzz/$name/" 2>/dev/null
     local found=0 f t kind
@@ -124,18 +126,21 @@ fuzz() {
 
 # --- compare ------------------------------------------------------------
 compare() {
-  local env=("CARGO_TARGET_DIR=$ROOT/target-daily-compare" "COMPARE_SCALE=$SCALE" "COMPARE_SEED=$SEED")
+  # Strict: data a test needs and does not find fails it instead of
+  # skipping it (the gate's WAFI_TEST_STRICT and paths).
+  local env=("CARGO_TARGET_DIR=$ROOT/target-daily-compare" "COMPARE_SCALE=$SCALE" "COMPARE_SEED=$SEED"
+    WAFI_TEST_STRICT=1)
   local missing=() var dir
-  # Data the tests read; without it they skip and pass, so say which.
   for v in "WAFI_TEST_DATA $TESTDATA" \
     "WAFI_TEST_JSON_SCHEMA $TESTDATA/json-schema-test-suite/validation" \
-    "WAFI_TEST_YAML_CORPUS $TESTDATA/yamlcorpus" \
+    "WAFI_TEST_YAML_CORPUS $TESTDATA/crs-tests" \
     "WAFI_TEST_MMDB $TESTDATA/mmdb" \
-    "WAFI_TEST_GUARD_MODEL $PERSIST/guard-model"; do
+    "WAFI_TEST_GUARD_MODEL $TESTDATA/guard-model"; do
     read -r var dir <<<"$v"
-    if [ -d "$dir" ]; then env+=("$var=$dir"); else missing+=("$var"); fi
+    env+=("$var=$dir")
+    [ -d "$dir" ] || missing+=("$var")
   done
-  (cd tools/compare && env "${env[@]}" nice -n 10 cargo test --release --no-fail-fast -- --nocapture) \
+  (cd tools/compare && env "${env[@]}" nice -n 10 cargo test --profile compare --no-fail-fast -- --nocapture) \
     >"$OUT/logs/compare.log" 2>&1
   local code=$? passed failed skipped
   passed=$(awk '/^test result:/ {s += $4} END {print s + 0}' "$OUT/logs/compare.log")
@@ -146,7 +151,7 @@ compare() {
   if [ $code = 0 ]; then
     status compare ok "$detail"
   elif [ "$failed" -gt 0 ]; then
-    status compare REGRESSION "$detail: $(grep -E '^    [a-z_:]+$' "$OUT/logs/compare.log" | sort -u | paste -sd' ')"
+    status compare REGRESSION "$detail: $(sed -n -E 's/^test ([a-z0-9_:]+) \.\.\. FAILED$/\1/p' "$OUT/logs/compare.log" | sort -u | paste -sd' ')"
   else
     status compare ERROR "exit $code, no test failed (build?): see logs/compare.log"
   fi
@@ -154,11 +159,19 @@ compare() {
 
 # --- callgrind ----------------------------------------------------------
 callgrind() {
+  # The YAML benchmark reads the CRS regression tests from the tree
+  # (crates/wafi-modsec/test-rules/crs, git-ignored); the test data has
+  # the same release's.
+  local crs=crates/wafi-modsec/test-rules/crs
+  if [ ! -e "$crs/tests" ] && [ -d "$TESTDATA/crs-tests/tests" ]; then
+    mkdir -p "$crs" && ln -s "$TESTDATA/crs-tests/tests" "$crs/tests"
+  fi
   CARGO_TARGET_DIR=$ROOT/target-daily-compare nice -n 10 scripts/perf/micro/callgrind-check.sh \
     >"$OUT/logs/callgrind.log" 2>&1
-  local code=$? total regressions faster missing
-  total=$(grep -cE ' (ok|REGRESSION|faster \(update the baseline\)) \(ours ' "$OUT/logs/callgrind.log")
+  local code=$? total regressions unmeasured faster missing
+  total=$(grep -cE ' (ok|REGRESSION|NOT MEASURED|faster \(update the baseline\)) \(ours ' "$OUT/logs/callgrind.log")
   regressions=$(sed -n -E 's/ +REGRESSION \(ours .*//p' "$OUT/logs/callgrind.log" | paste -sd',')
+  unmeasured=$(sed -n -E 's/ +NOT MEASURED \(ours .*//p' "$OUT/logs/callgrind.log" | paste -sd',')
   faster=$(grep -c ' faster (update the baseline)' "$OUT/logs/callgrind.log")
   missing=$(grep -c '^no baseline for' "$OUT/logs/callgrind.log")
   local detail="$total benchmarks, tolerance ${TOLERANCE:-0.15}"
@@ -166,8 +179,8 @@ callgrind() {
   [ "$missing" = 0 ] || detail+="; $missing without a baseline"
   if [ $code = 0 ]; then
     status callgrind ok "$detail"
-  elif [ -n "$regressions" ] || [ "$missing" != 0 ]; then
-    status callgrind REGRESSION "${regressions:+more instructions: $regressions; }$detail"
+  elif [ -n "$regressions" ] || [ -n "$unmeasured" ] || [ "$missing" != 0 ]; then
+    status callgrind REGRESSION "${regressions:+more instructions: $regressions; }${unmeasured:+not measured (data?): $unmeasured; }$detail"
   else
     status callgrind ERROR "exit $code (build?): see logs/callgrind.log"
   fi
@@ -179,7 +192,10 @@ waf() {
     status waf "not available" "scripts/waf/regression.sh is not in this tree"
     return
   fi
-  CARGO_TARGET_DIR=$ROOT/target-daily WAFI_TEST_DATA=$TESTDATA nice -n 10 scripts/waf/regression.sh \
+  # --fetch fills (or checks) the dataset slices the baseline names, kept
+  # on the OS disk. The tree has no .git: COMMIT names it.
+  CARGO_TARGET_DIR=$ROOT/target-daily WAFI_DATASETS_DIR=$PERSIST/wafi-datasets-v2 \
+    COMMIT=${DAILY_COMMIT:-unknown} nice -n 10 scripts/waf/regression.sh --fetch --out "$OUT/waf" \
     >"$OUT/logs/waf.log" 2>&1
   local code=$? last
   last=$(grep -v '^[[:space:]]*$' "$OUT/logs/waf.log" | tail -1)

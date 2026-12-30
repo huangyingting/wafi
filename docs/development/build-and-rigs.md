@@ -6,8 +6,9 @@ run the full test gate or a benchmark. Two kinds of Azure Spot VM do the
 work:
 
 - a large **build VM** that starts on demand and stops when idle; it runs
-  the builds, the test gate ([testing.md](testing.md#6-the-gate-ci-and-the-build-vm))
-  and instruction counts;
+  the builds, the test gate ([testing.md](testing.md#6-the-gate-ci-and-the-build-vm)),
+  instruction counts and, by hand, the slow checks of the
+  [daily run](#the-daily-run);
 - a pool of **rigs**, each three VMs (proxy, client, backend) that compare
   the gateway with other proxies; whoever measures leases one and releases
   it after.
@@ -54,12 +55,14 @@ flowchart LR
 | name, resource group | `build-sea`, `wafi-build-sea` (southeastasia) |
 | size | Spot `Standard_D48ds_v5`, eviction policy **Deallocate** |
 | address | 10.0.0.5 on `AgentOS-vnet`/`default`; a public IP for outbound only, no inbound rules |
-| disks | OS disk 256 GB: toolchain, `~/persist/testdata`; `/mnt`: fast temporary disk with the trees and target directories, wiped on deallocation |
+| disks | OS disk 256 GB: toolchain, `~/persist/testdata`, `~/persist/guard-model`, `~/persist/fuzz-corpus`; `/mnt`: fast temporary disk with the trees and target directories, wiped on deallocation |
 
 - `scripts/dev/build-vm-up.sh` creates and provisions it: build packages,
-  clang, valgrind, Rust with clippy, rustfmt and `wasm32-wasip1`, and the
-  test data copied to `~/persist`. (The first build VM used the Delete
-  eviction policy and lost everything to an eviction on 2026-12-28.)
+  clang, Rust with clippy, rustfmt and `wasm32-wasip1`, the tools of the
+  [daily run](#the-daily-run) (`scripts/dev/vm-tools.sh`: valgrind, the
+  nightly toolchain, cargo-fuzz, Node.js 24), and in `~/persist` the test
+  data and the guard model. (The first build VM used the Delete eviction
+  policy and lost everything to an eviction on 2026-12-28.)
 - `scripts/dev/vm-ensure.sh` starts it if deallocated (about a minute),
   waits for SSH and restores `/mnt/build/testdata` from `~/persist`. It is
   serialised by a lock, so several callers may run it at once. When Spot
@@ -78,6 +81,7 @@ What runs there:
 | `scripts/dev/vm-cargo.sh <worktree> [--fetch <path>]... -- <cargo args>` | any cargo command; `--fetch release/wafi-gateway` copies artifacts back to `~/wafi-work/verify/build-sea/bin/<name>/` |
 | `scripts/dev/build-bin.sh <label> <worktree> <out>` | a release `wafi-gateway` of a worktree |
 | `scripts/perf/micro/cg.sh <label> <worktree> <bench> "<group/fn>\|<iters>"...` | callgrind instructions per iteration of `tools/compare` benchmarks, portable path (as `scripts/perf/micro/callgrind-check.sh`) |
+| `scripts/dev/daily.sh [part]...` | the [daily run](#the-daily-run) by hand: fuzzing, differential tests, instruction counts and the WAF detection regression of the newest pushed commit; report in `~/wafi-work/reports/daily/<date>/` |
 | `scripts/dev/fetch-result.sh <vm> <stamp>` | collect a `scripts/dev/verify-vm.sh` result blob when run-command returned early (`WAFI_BENCH_STORAGE`) |
 
 The **label** names one gate run and its report directory. Each worktree keeps its own tree and target directory
@@ -122,10 +126,141 @@ HAProxy, Envoy, Caddy, the WAF variants), so any rig runs any scenario
 - `RIG=n scripts/perf/proxies/up.sh down` deletes a rig when the whole
   effort is over.
 
-Cron on the development machine:
+Cron on the development machine (`crontab -l`) runs copies of the two idle
+scripts kept in `$WAFI_CI_STATE` (`~/wafi-work/ci`), so a checkout, rebase
+or half-finished edit in a working tree never changes what cron runs; copy
+a script there again after changing it:
 
-    */5 * * * * PATH=/usr/local/bin:/usr/bin:/bin HOME=$HOME <repo>/scripts/dev/vm-idle.sh
-    */2 * * * * PATH=/usr/local/bin:/usr/bin:/bin HOME=$HOME <repo>/scripts/dev/rig-idle.sh
+    */5 * * * * PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/azadmin /home/azadmin/wafi-work/ci/vm-idle.sh
+    */2 * * * * PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/azadmin /home/azadmin/wafi-work/ci/rig-idle.sh
+
+## The daily run
+
+The gate (`scripts/dev/vm.sh`) checks a change before it is pushed and has
+to finish in minutes. Some checks need far longer, or only find something
+when they try new inputs every time, so they run once a day instead, on
+what was pushed:
+
+| Part | What it does | Fails when |
+| --- | --- | --- |
+| `fuzz` | every target of both cargo-fuzz workspaces (`fuzz/` and `crates/wafi-http/fuzz`, [fuzz/README.md](../../fuzz/README.md)) for a bounded time each, from the corpora of the days before | a target crashes, runs out of memory, leaks, or hangs (over 10 s on one input) |
+| `compare` | `tools/compare`'s differential tests (WaFi's code against the crates it replaced, [tools/compare/README.md](../../tools/compare/README.md)) with all their optional data, strict (`WAFI_TEST_STRICT=1`: missing data fails a test instead of skipping it), 20 times the usual number of inputs, and the date as the random seed, so every day tries other inputs | a test fails, or they do not build |
+| `callgrind` | `scripts/perf/micro/callgrind-check.sh`: instructions per iteration of key benchmarks, counted by valgrind, against the committed `tools/compare/benches/callgrind-baseline.tsv` | WaFi's side takes over 15% more instructions than the baseline (and more relative to the replaced crate too) |
+| `waf` | `scripts/waf/regression.sh`: the WAF's detection and false-positive rates on wafi-datasets' validation slices against `scripts/waf/baseline.json` ([evaluation.md](../benchmarks/evaluation.md)) | a rate moved beyond its tolerance |
+
+They run in two places:
+
+- **Every night on GitHub**: `.github/workflows/nightly.yml`, at 02:17
+  UTC and on demand (`workflow_dispatch`, with the seconds per fuzz target
+  as input). Each part is a job of its own on a 4-core runner, the fuzz
+  targets split into shards (6 of `fuzz/`, 2 of `crates/wafi-http/fuzz`;
+  a target's shard is a checksum of its name, so it keeps its shard and
+  its corpus when targets are added), 10 minutes per target. The corpora
+  and the downloaded data are kept in the Actions cache; a failing fuzz
+  input is uploaded as the run's artifact `fuzz-failures-<workspace>-<shard>`.
+  The workflow also runs the timing test of constant-time comparison
+  (`ct_eq_timing`, which needs a machine to itself).
+- **By hand on the build VM**: `scripts/dev/daily.sh`, the same parts with
+  48 cores, so it fuzzes every target for 30 minutes at once. Use it to
+  fuzz longer than the nightly run, to check a branch before it is pushed,
+  or when GitHub's results need a second look.
+
+```mermaid
+sequenceDiagram
+    participant you as development machine
+    participant daily as daily.sh
+    participant vm as build VM
+    you->>daily: scripts/dev/daily.sh [part...]
+    daily->>daily: fetch, check out origin/security/review in ~/wafi-work/wt-daily
+    daily->>vm: vm-ensure.sh (start), provisioning, guard model, datasets
+    daily->>vm: rsync the tree to /mnt/build/src-daily
+    daily->>vm: daily-vm.sh
+    par in the background, nice 19
+        vm->>vm: fuzz: every target at once, 30 min
+    and one after another, nice 10
+        vm->>vm: compare
+        vm->>vm: callgrind
+        vm->>vm: waf
+    end
+    vm-->>daily: status lines, logs, failing inputs
+    daily->>you: ~/wafi-work/reports/daily/<date>/summary.txt
+```
+
+How `daily.sh` runs:
+
+- **The code it tests.** It fetches `origin/security/review` and checks it
+  out (detached) in a worktree of its own, `~/wafi-work/wt-daily`, which no
+  one edits; `DAILY_REF` names another commit or branch (a local branch
+  needs no push). The scripts it runs on the VM come from that tree.
+- **The VM.** It starts the build VM with `vm-ensure.sh`, runs the shared
+  provisioning (`scripts/dev/build-vm-provision.sh`, when the tree has it)
+  and `scripts/dev/vm-tools.sh` (valgrind, the nightly toolchain,
+  cargo-fuzz), copies what is missing of the guard model (the
+  prompt-injection classifier's files, from
+  `~/models/deberta-v3-base-prompt-injection-v2` on the development
+  machine to the VM's `~/persist/testdata/guard-model`, where the gate
+  reads it too) and of wafi-datasets' splits (from
+  `~/wafi-work/datasets/wafi-datasets-artifacts` to
+  `~/persist/wafi-datasets-artifacts`), and copies the tree to
+  `/mnt/build/src-daily`. Its build directories are
+  `/mnt/build/target-daily-*`, so nothing it builds meets a gate's
+  artifacts.
+- **Next to the gates.** It does not take one of `vm.sh`'s gate slots: the
+  fuzzers run at the lowest priority (nice 19), the other parts at nice
+  10, so a gate started meanwhile gets the cores first. It holds `vm.sh`'s
+  lock of the tree `daily` (`$WAFI_CI_STATE/vm-tree-daily.lock`), so one
+  daily run runs at a time; a second one exits at once.
+- **Idle shutdown.** While it runs, `$WAFI_CI_STATE/active/daily.<pid>`
+  marks it active, and `vm-idle.sh` does not deallocate the VM.
+- **Corpora.** The fuzzers' corpora live on the VM's OS disk,
+  `~/persist/fuzz-corpus/fuzz/` and `~/persist/fuzz-corpus/wafi-http/`
+  (the tree's `corpus/` links there), because `/mnt` is wiped when the VM
+  is deallocated. Each run starts from what the runs before found.
+- **Hangs under load.** A fuzzer at nice 19 on a busy VM can take more
+  than 10 seconds on an input that takes milliseconds alone. Every failing
+  input is therefore run again alone; a hang that passes alone is listed
+  but does not fail the run. Crashes, out-of-memory and leaks always fail
+  it.
+- **Duration.** DURATION_TBD
+
+The report goes to `~/wafi-work/reports/daily/<date>/` (a second run on
+the same day adds the time to the name; `latest` links to the newest):
+
+| File | Contents |
+| --- | --- |
+| `summary.txt` | the commit, the VM's tool versions, one line per part (`<part>: ok \| REGRESSION \| ERROR \| not available - <detail>`), and the result |
+| `logs/` | each part's full output; `logs/fuzz/<workspace>/<target>/run.log` per fuzz target |
+| `fuzz/<workspace>/<target>/<input>` | each failing input, with the output of running it again (`<input>.txt`); `fuzz/inputs.txt` lists them with the command that reproduces each |
+
+SUMMARY_TBD
+
+`daily.sh` exits 0 when every part is ok, 1 when a part regressed or could
+not run (`ERROR`, for example a build failure), and 2 when the run itself
+failed (the VM did not start, a copy failed).
+
+```sh
+scripts/dev/daily.sh                                  # everything
+DAILY_FUZZ_SECONDS=60 scripts/dev/daily.sh            # a quick run of everything
+scripts/dev/daily.sh compare callgrind                # some parts
+DAILY_REF=my-branch scripts/dev/daily.sh fuzz         # another commit
+```
+
+`DAILY_COMPARE_SCALE` (20) changes the differential tests' scale.
+
+What to do with a finding, from either place:
+
+- **A fuzz input**: reproduce it with
+  `cd fuzz && cargo +nightly fuzz run <target> <input>`
+  (`crates/wafi-http/fuzz` for the HTTP workspace), fix the bug, and add
+  the input as a regression test or a seed.
+- **A differential test**: rerun it with the seed and scale it printed,
+  `cd tools/compare && COMPARE_SEED=<date> COMPARE_SCALE=20 cargo test --profile compare --test <file>`.
+- **The instruction counts**: a regression is a change that made the code
+  slower; a benchmark reported as faster than the baseline asks for
+  `scripts/perf/micro/callgrind-check.sh --update` in a commit of its own.
+- **The WAF regression**: see [evaluation.md](../benchmarks/evaluation.md)
+  for reading its report and updating the baseline after an intended
+  change.
 
 ## Profile-guided builds (PGO, BOLT)
 

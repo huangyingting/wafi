@@ -109,9 +109,10 @@ for r in "${results[@]}"; do
   verdict=$(awk -v o="$o" -v t="$t" -v bo="$bo" -v bt="$bt" -v tol="$TOLERANCE" 'BEGIN {
     worse = o > bo * (1 + tol)
     ratio = (t > 0 && bt > 0) && (o / t) > (bo / bt) * (1 + tol)
-    if (worse && ratio) print "REGRESSION"; else if (o < bo * (1 - tol)) print "faster (update the baseline)"; else print "ok"
+    # No instructions: the benchmark did not run (its data missing?).
+    if (o == 0 || t == 0) print "NOT MEASURED"; else if (worse && ratio) print "REGRESSION"; else if (o < bo * (1 - tol)) print "faster (update the baseline)"; else print "ok"
   }')
   printf '%-80s %s (ours %s, baseline %s; theirs %s, baseline %s)\n' "$group" "$verdict" "$o" "$bo" "$t" "$bt"
-  [ "$verdict" = REGRESSION ] && failed=1
+  case $verdict in REGRESSION | "NOT MEASURED") failed=1 ;; esac
 done
 exit $failed

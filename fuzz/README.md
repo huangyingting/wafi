@@ -14,6 +14,7 @@ fuzz/run.sh 60                       # every target, a minute each
 fuzz/run.sh 600 yaml json_schema     # some, longer
 JOBS=8 fuzz/run.sh 3600              # 8 processes per target, on a big machine
 JOBS=8 AT_ONCE=6 fuzz/vm.sh start fuzz1 Standard_D48s_v5 3600   # on a throwaway Azure Spot VM
+DAILY_FUZZ_SECONDS=600 scripts/dev/daily.sh fuzz                 # the daily run's fuzzing, on the build VM
 cargo +nightly fuzz run yaml fuzz/corpus/yaml fuzz/seeds/yaml   # one, by hand
 ```
 
@@ -24,8 +25,16 @@ cargo +nightly fuzz run yaml fuzz/corpus/yaml fuzz/seeds/yaml   # one, by hand
 - **Crashes, hangs** (over 10 s) and runs out of memory (4 GiB) land in
   `artifacts/<target>/`. To reproduce one:
   `cargo +nightly fuzz run <target> artifacts/<target>/<file>`.
-- **CI** runs every target nightly (`.github/workflows/nightly.yml`), and
-  the codec targets a second time at `WAFI_SIMD=portable`.
+- **Every night** `.github/workflows/nightly.yml` fuzzes every target of
+  both workspaces on GitHub's runners, 10 minutes each, in shards whose
+  corpora the Actions cache keeps between nights; a failing input is
+  uploaded as the run's artifact `fuzz-failures-<workspace>-<shard>`.
+  `scripts/dev/daily.sh fuzz` does the same on the build VM, by hand: every
+  target at once for 30 minutes, corpora kept in the VM's
+  `~/persist/fuzz-corpus/`, failing inputs run again alone and saved in
+  `~/wafi-work/reports/daily/<date>/fuzz/`. Both run the codec targets a
+  second time at `WAFI_SIMD=portable`, as `run.sh` always does
+  ([build-and-rigs.md](../docs/development/build-and-rigs.md#the-daily-run)).
 
 ## Targets
 
@@ -87,7 +96,7 @@ workspace, `crates/wafi-http/fuzz` (`fuzz_h1_request`, `fuzz_h1_response`,
 `fuzz_h1_chunked`, `fuzz_h1_server`, `fuzz_h2_frame`, `fuzz_hpack`,
 `fuzz_h2_server`, `fuzz_h2_client`, `fuzz_router_sse_simd`), run by the
 same script: `FUZZ_DIR=crates/wafi-http/fuzz fuzz/run.sh <seconds>
-[target...]`. CI fuzzes both workspaces nightly.
+[target...]`. The nightly run fuzzes both workspaces.
 
 The differential targets use the comparisons of `tools/compare`'s tests
 (`tools/compare/src/diff`). The deliberate differences are listed there and in
