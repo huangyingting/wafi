@@ -102,7 +102,10 @@ fn bodies_that_cannot_be_read_unambiguously_are_redacted_whole() {
     ] {
         let text = logged(&rules, &headers, body.as_bytes());
         assert!(!text.contains(SECRET), "{what}: logged\n{text}");
-        assert!(text.contains("[REDACTED]"), "{what}: not redacted whole\n{text}");
+        assert!(
+            text.contains("[REDACTED]"),
+            "{what}: not redacted whole\n{text}"
+        );
     }
 }
 
