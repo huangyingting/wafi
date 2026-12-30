@@ -1,12 +1,24 @@
 # Origin lockdown
 
+This runbook is for operators putting WaFi in front of an existing
+application (the *origin*). It shows how to make sure the origin can only
+be reached through WaFi.
+
 The WAF and the firewall only protect what goes through WaFi. An origin
-that answers anyone lets an attacker go around both. Two locks close that
-door; use both.
+that answers anyone lets an attacker go around both: they find the origin's
+address (from DNS history, certificates, or a scan) and send their requests
+straight to it. Two locks close that door; use both.
 
 1. **The network:** only the gateway may reach the origin's ports.
 2. **Each request:** proof that it came through WaFi, which the origin
    checks.
+
+```mermaid
+flowchart LR
+    C["Client"] --> W["WaFi gateway: WAF, firewall, adds X-WaFi-Origin"]
+    W -->|"allowed by the NSG, signed"| O["Origin: checks X-WaFi-Origin"]
+    A["Attacker going around WaFi"] -.->|"dropped by the NSG, or no valid signature"| O
+```
 
 ## 1. The network
 
@@ -49,9 +61,12 @@ sig = HMAC-SHA256(secret, "<t>|<METHOD>|<host>|<path and query>")
 
 over the request as the origin receives it. `METHOD` is upper case, `host`
 is the Host header in lower case, and the path keeps its query string. The
-origin accepts a value that is at most 300 seconds old (either way) and
-signed with its secret. A client's own value for the header never reaches
-the origin: WaFi replaces it.
+origin accepts a value whose time is at most `max_age` seconds from its own
+clock, either way (300 in the examples below and in `wafi-gateway origin
+verify --max-age`), and that is signed with its secret. The time window
+is the origin's choice; the gateway always signs with the current time. A
+client's own value for the header never reaches the origin: WaFi replaces
+it.
 
 **Test vector.** Secret `0123456789abcdef0123456789abcdef`, `t = 1700000000`,
 `GET`, host `shop.example.com`, path `/cart?id=7`:
@@ -60,8 +75,10 @@ the origin: WaFi replaces it.
 sig = 73bff22c02a15c438c01cf75559fec1c71794c957ec8c238e45eb3f378a72d00
 ```
 
-`wafi-gateway origin sign` and `wafi-gateway origin verify` produce and check
-values, for scripts and to test an origin's implementation.
+`wafi-gateway origin sign --secret-file F --host H --path P [--method M]
+[--time T]` and `wafi-gateway origin verify --secret-file F --value V
+--host H --path P [--method M] [--max-age S]` produce and check values,
+for scripts and to test an origin's implementation.
 
 **What the signature covers.** The method, host, path and query, and the
 time: not the body or other headers. Anyone who sees a signed request (on
@@ -163,5 +180,6 @@ accepts either during step 1.
 ## Upstream mTLS
 
 Where the origin can ask for a client certificate, `upstream_tls` on the
-route (a client certificate and private CAs) proves the gateway's identity
-at the TLS layer, with no application code. See *Sites* in `gateway.md`.
+site or on a route (a client certificate and private CAs) proves the
+gateway's identity at the TLS layer, with no application code. See
+**Sites** in [gateway.md](gateway.md).
