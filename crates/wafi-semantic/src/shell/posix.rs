@@ -23,8 +23,9 @@
 //!   run inside PHP, Ruby or Perl code, so each body is read on its own
 //!   (and so is the text of `${...}` and `$((...))`, which may hold one).
 //!
-//! A `(` after a word and a blank (`notes (rev 3)`) is such an error, but
-//! not one `sh` alone reads: PowerShell evaluates `(...)` in an argument as
+//! A `(` after a word, a closed group or a redirection operator, and a
+//! blank (`notes (rev 3)`, `f(x) (rev 3)`, `> (rev 3)`), is such an error,
+//! but not one `sh` alone reads: PowerShell evaluates `(...)` in an argument as
 //! an expression, so the command inside it runs there. The view records
 //! these groups ([`PosixView::in_word_group`]) for the analyser to judge
 //! their commands as PowerShell would.
@@ -534,6 +535,17 @@ fn scan_body(
         }};
     }
 
+    // A `(` at `i` that opens a group only PowerShell runs (a syntax error
+    // in `sh`): recorded to its `)`, unless inside the last one recorded.
+    macro_rules! word_group {
+        () => {{
+            if i >= word_group_end {
+                word_group_end = skip_dollar(src, i + 1, end).unwrap_or(end);
+                out.word_groups.push((i..word_group_end, body));
+            }
+        }};
+    }
+
     // A word (or the start of one) at `i`.
     macro_rules! word_start {
         () => {{
@@ -649,6 +661,7 @@ fn scan_body(
                 i += len;
             }
             b'(' => {
+                let blank_before = i > range.start && is_blank(src[i - 1]);
                 match state {
                     State::Initial
                         if {
@@ -674,6 +687,12 @@ fn scan_body(
                         frame = Frame::Paren;
                         state = State::CmdStart;
                     }
+                    // `> (x)`: a blank ends the operator, so this is no
+                    // process substitution but a group where a word must be.
+                    State::RedirTarget if blank_before => {
+                        word_group!();
+                        error!();
+                    }
                     State::RedirTarget => {
                         if stack.len() >= MAX_FRAMES {
                             return;
@@ -696,7 +715,6 @@ fn scan_body(
                             // reserved word a compound command follows
                             // (`if (id)`), the group is PowerShell's alone.
                             if !in_word
-                                && i >= word_group_end
                                 && !matches!(
                                     src.get(simple_start..i).map(<[u8]>::trim_ascii_end),
                                     Some(
@@ -712,13 +730,19 @@ fn scan_body(
                                     )
                                 )
                             {
-                                word_group_end = skip_dollar(src, i + 1, end).unwrap_or(end);
-                                out.word_groups.push((i..word_group_end, body));
+                                word_group!();
                             }
                             error!();
                         }
                     }
-                    State::AfterClose => error!(),
+                    // After a closed group and a blank (`f(x) (rev 3)`), as
+                    // after a word.
+                    State::AfterClose => {
+                        if blank_before {
+                            word_group!();
+                        }
+                        error!()
+                    }
                     // `(a|b) cmd;;`: a pattern list may open with `(`.
                     State::CasePattern => {}
                 }
