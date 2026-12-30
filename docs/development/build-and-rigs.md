@@ -6,7 +6,7 @@ run the full test gate or a benchmark. Two kinds of Azure Spot VM do the
 work:
 
 - a large **build VM** that starts on demand and stops when idle; it runs
-  the builds, the test gate ([testing.md](testing.md#6-the-gate-ci-and-the-build-vm)),
+  the builds, the test gate ([testing.md](testing.md#layer-1-the-gate-before-every-push)),
   instruction counts and, by hand, the slow checks of the
   [daily run](#the-daily-run);
 - a pool of **rigs**, each three VMs (proxy, client, backend) that compare

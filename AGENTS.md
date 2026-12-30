@@ -110,30 +110,34 @@ directory), `semantic` (on by default) and `rules` (extra files).
 
 ## 3. Verifying a change
 
-A change is verified when it builds, relevant tests/suites pass, clippy is
-clean, and `cargo fmt --all --check` passes. Base performance claims on
-instruction counts or a quiet machine.
+A change is verified when the gate (layer 1) passes: every test with its
+data and services in strict mode (`WAFI_TEST_STRICT=1`: a missing
+dependency fails), every conformance suite, the CRS corpus, the release
+binary end to end, clippy and fmt. Tests run in four layers
+(`docs/development/testing.md`). Base performance claims on instruction
+counts or a quiet machine.
 
 ```bash
-# Release builds use LTO; use --lib / --test <target> for fast inner loops.
+scripts/test/quick.sh [--vm]                     # layer 0: changed crates, before a commit
+scripts/dev/vm.sh <label> <worktree> [step]...   # layer 1 on the build VM, before a push
+                                                 # (steps of scripts/test/gate.sh: test suites crs e2e clippy fmt;
+                                                 #  GitHub CI runs the same gate on every push)
+scripts/dev/daily.sh                             # layer 2 by hand: fuzz, differential, callgrind, WAF detection
+SMOKE=1 RIG=<n> scripts/eval/all.sh              # layer 3 smoke: rig scripts still work
+
+# Inner loops (release builds use LTO; use --lib / --test <target>):
 cargo test --release -p <crate>
 WAFI_SIMD=portable cargo test --release -p <crate>
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all --check
-
-# External conformance suites (skip when WAFI_TEST_DATA is unset).
-# ext_* runners exist in wafi-modsec, wafi-common, wafi-core, wafi-classifier.
-scripts/test/testdata/fetch.sh
-WAFI_TEST_DATA=<dir> cargo test --release -p <crate> --test 'ext_*'
-
-scripts/test/security-audit-tests.sh                  # security invariants & audit
-scripts/test/crs-conformance.sh                       # OWASP CRS exact count gate
+scripts/test/testdata/fetch.sh && WAFI_TEST_DATA=<dir> cargo test --release -p <crate> --test 'ext_*'
+scripts/test/security-audit-tests.sh             # security invariants & audit
+scripts/waf/regression.sh --fetch                # WAF detection vs scripts/waf/baseline.json
 (cd tools/compare && cargo test --release)       # differential tests
 fuzz/run.sh 60                                   # workspace fuzz targets
 FUZZ_DIR=crates/wafi-http/fuzz fuzz/run.sh 60    # HTTP/1.1 & HTTP/2 codecs
 ```
 
-- Build-VM batch runner: `scripts/dev/gates.sh`.
+- A layer-2 finding (fuzz crash, differential mismatch) is fixed with a
+  regression test or recorded as a deliberate difference with its reason.
 - `crates/wafi-modsec/tests/data/*.known` are ratchets (known failures only
   go down).
 - Test recursion on a 2 MiB thread (tokio's stack) in `--release`.

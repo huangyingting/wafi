@@ -348,7 +348,7 @@ Otherwise the same entries, paths, links, sizes and data, and errors at the
 same entry.
 
 **Bugs these tests found** (all reported, most fixed the same day): see
-[testing.md](../../docs/development/testing.md#7-what-the-tests-found-2026-12-25-to-28).
+[testing.md](../../docs/development/testing.md#6-what-the-tests-found-2026-12-25-to-28).
 Fixed ones have regression tests in the crates' own `tests/`
 (`crates/wafi-common/tests/yaml_conformance.rs`, `limits.rs`;
 `crates/wafi-core/tests/json_limits.rs`).
