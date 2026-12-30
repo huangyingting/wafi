@@ -438,8 +438,10 @@ case: otherwise `/Admin/x` is the site's path, under the site's protection,
 while the upstream serves `/admin/x`. Routes differing only in case are
 refused there. The site's `rewrites` and `redirects` (`path`) and the
 security policy's `path` conditions (`[[rules]]`, virtual patches,
-`by = ["path"]` rate-limit counters, behaviour detectors) compare paths the
-same way for the site's requests; regular expressions (`regex`,
+`by = ["path"]` rate-limit counters, behaviour detectors, `distinct_paths`
+counted once per path) compare paths the same way for the site's requests,
+and so does its response cache (one entry for every spelling of a path;
+`DELETE /admin/v1/cache?prefix=` drops them all); regular expressions (`regex`,
 `path_regex`) are as written (start one with `(?i)`). Lists of paths
 exempt from authentication (`forward_auth.exclude_paths`, `auth`'s) stay
 as written: another case is authenticated.

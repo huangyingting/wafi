@@ -194,8 +194,9 @@ sites set `path_case = "insensitive"`, and every ASCII case of a route's
 prefix (`/Admin/x`, `/ADMIN/x`, `/%41dmin/x`) is that route, its scope and
 its upstream; routes differing only in case are refused. The site's
 rewrites and redirects and the policy's `path` conditions (rules, virtual
-patches, rate-limit counters by path, behaviour detectors) fold case for
-its requests too; regular expressions stay as written. Lists that exempt
+patches, rate-limit counters by path, behaviour detectors and their
+distinct-path counts) and its response cache (keys and purges) fold case
+for its requests too; regular expressions stay as written. Lists that exempt
 paths from authentication stay case-sensitive, which can only ask for
 more. `tests/scopes.rs` checks every spelling against a route's WAF
 profile, a route's exclusion, the site's API contract and a route's LLM

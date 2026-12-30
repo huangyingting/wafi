@@ -247,4 +247,32 @@ mod tests {
         seen.sweep(500);
         assert!(seen.seen.is_empty());
     }
+
+    /// On a site that ignores case, spellings of one path count once (the
+    /// detector is fed `PathCase::fold`): `/A` and `/a` are one path, as the
+    /// upstream serves them.
+    #[test]
+    fn case_variants_are_one_path_where_case_is_ignored() {
+        use crate::paths::PathCase;
+        let seen = DistinctPaths::default();
+        let ip: IpAddr = "198.51.100.1".parse().unwrap();
+        for (i, p) in ["/Login", "/LOGIN", "/login", "/lOgIn"].iter().enumerate() {
+            assert_eq!(
+                seen.add(
+                    "s",
+                    ip,
+                    &PathCase::Insensitive.fold(p),
+                    60,
+                    3,
+                    120 + i as u64
+                ),
+                1
+            );
+        }
+        let sensitive = DistinctPaths::default();
+        for p in ["/Login", "/LOGIN"] {
+            sensitive.add("s", ip, &PathCase::Sensitive.fold(p), 60, 3, 120);
+        }
+        assert_eq!(sensitive.add("s", ip, "/login", 60, 3, 121), 3);
+    }
 }

@@ -34,6 +34,19 @@ impl PathCase {
         self.strip_prefix(path, prefix).is_some()
     }
 
+    /// `path` as this site compares it: ASCII-lowercased when the site
+    /// ignores case, so two spellings of one path count, cache and purge as
+    /// one.
+    #[inline]
+    pub fn fold(self, path: &str) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Insensitive if path.bytes().any(|b| b.is_ascii_uppercase()) => {
+                std::borrow::Cow::Owned(path.to_ascii_lowercase())
+            }
+            _ => std::borrow::Cow::Borrowed(path),
+        }
+    }
+
     #[inline]
     pub fn same(self, a: &str, b: &str) -> bool {
         match self {

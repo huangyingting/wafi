@@ -925,7 +925,13 @@ impl Sites {
                         wafi_common::metrics::IntGauge::new("cache_bytes", "-").expect("metric"),
                     ),
                 };
-                Arc::new(crate::cache::Cache::new(c, &name, lookups, bytes))
+                Arc::new(crate::cache::Cache::new(
+                    c,
+                    &name,
+                    site.path_case,
+                    lookups,
+                    bytes,
+                ))
             });
             let origin_auth = site
                 .origin_auth

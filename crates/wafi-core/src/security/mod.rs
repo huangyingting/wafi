@@ -1760,10 +1760,12 @@ impl Security {
                         .then(|| format!("{} in {}s", hit.count, detector.window_secs))
                 }
                 (None, Some(limit)) => {
+                    // Case variants of one path are one path on a site
+                    // that ignores case.
                     let n = self.distinct.add(
                         &detector.name,
                         key,
-                        path,
+                        &case.fold(path),
                         detector.window_secs,
                         limit,
                         state::now(),
