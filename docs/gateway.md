@@ -1295,12 +1295,12 @@ policy_file`, reloaded when it changes), like the `[sites."…"]` and
 
 ```toml
 [llm]
-input = { pii = "redact", secrets = "block", injection = "log" }   # off | log | redact | block
+input = { pii = "redact", secrets = "block", injection = "detect" }   # off | detect | redact | block
 output = { pii = "redact", secrets = "redact" }
 
 [llm.injection_model]                   # local prompt-injection classifier
 model_dir = "/var/lib/wafi/models/prompt-injection"
-action = "block"                        # log | block
+mode = "block"                        # detect | block
 threads = 2                             # CPU threads, shared by the batches
 max_concurrency = 2                     # batches at once; other texts queue
 max_batch = 8                           # queued texts scored together

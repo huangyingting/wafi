@@ -111,7 +111,7 @@ SHA-256 digests. If the download fails, the install stops before the
 gateway restarts.
 
 * **False positives:** blocked prompts appear in the security audit log with
-  `injection_model`. Set `action = "log"` in `[llm.injection_model]` while
+  `injection_model`. Set `mode = "detect"` in `[llm.injection_model]` while
   investigating, or raise `threshold`. To score a text by hand, run
   `wafi-gateway guard score --dir /var/lib/wafi/models/prompt-injection`.
 * **Timeouts:** `results_total{result="timeout"}` rising means

@@ -36,9 +36,9 @@ pub struct InjectionModelConfig {
     /// Directory with config.json, tokenizer.json and model.safetensors
     /// (`wafi-gateway guard fetch-model` downloads them).
     pub model_dir: PathBuf,
-    /// log or block.
+    /// `detect` or `block` (default).
     #[serde(default = "block")]
-    pub action: Mode,
+    pub mode: Mode,
     /// Injection probability from which a text counts as an injection.
     #[serde(default = "half")]
     pub threshold: f32,
@@ -826,7 +826,7 @@ fn outlasts_timeout(
 impl InjectionModel {
     pub fn load(config: InjectionModelConfig) -> anyhow::Result<Self> {
         ensure!(
-            matches!(config.action, Mode::Log | Mode::Block),
+            matches!(config.mode, Mode::Detect | Mode::Block),
             "llm.injection_model.action must be log or block"
         );
         ensure!(
@@ -1715,7 +1715,7 @@ mod tests {
     fn slow_model() -> Arc<InjectionModel> {
         let config = InjectionModelConfig {
             model_dir: PathBuf::new(),
-            action: Mode::Block,
+            mode: Mode::Block,
             threshold: 0.5,
             latin_only: false,
             threads: 1,
@@ -1849,7 +1849,7 @@ mod tests {
         }
         let config = InjectionModelConfig {
             model_dir: PathBuf::new(),
-            action: Mode::Block,
+            mode: Mode::Block,
             threshold: 0.5,
             latin_only: false,
             threads: 1,
@@ -2211,7 +2211,7 @@ mod tests {
         }
         let config = InjectionModelConfig {
             model_dir: PathBuf::new(),
-            action: Mode::Block,
+            mode: Mode::Block,
             threshold: 0.5,
             latin_only: false,
             threads: 2,
@@ -2342,7 +2342,7 @@ mod tests {
         }
         let config = InjectionModelConfig {
             model_dir: PathBuf::new(),
-            action: Mode::Block,
+            mode: Mode::Block,
             threshold: 0.5,
             latin_only: false,
             threads: 1,
@@ -2459,7 +2459,7 @@ mod tests {
 
         let config = InjectionModelConfig {
             model_dir: PathBuf::new(),
-            action: Mode::Block,
+            mode: Mode::Block,
             threshold: 0.5,
             latin_only: false,
             threads: 1,
@@ -2669,7 +2669,7 @@ mod tests {
         });
         let config = InjectionModelConfig {
             model_dir: PathBuf::new(),
-            action: Mode::Block,
+            mode: Mode::Block,
             threshold: 0.5,
             latin_only: false,
             threads: 1,
@@ -2898,7 +2898,7 @@ mod tests {
         });
         let config = InjectionModelConfig {
             model_dir: PathBuf::new(),
-            action: Mode::Block,
+            mode: Mode::Block,
             threshold: 0.5,
             latin_only: false,
             threads: 1,

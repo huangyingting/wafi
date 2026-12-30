@@ -1769,7 +1769,6 @@ async fn api_issue_151_graphql_and_grpc_protocol_protection_live_gateway() {
                     block_introspection: true,
                     ..Default::default()
                 },
-                ..Default::default()
             }),
             grpc: Some(wafi_core::api::GrpcSiteConfig {
                 mode: wafi_core::api::Mode::Block,

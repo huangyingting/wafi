@@ -141,7 +141,7 @@ unless = { verified_bot = true }
 # ------------------------------------------------------------- LLM protection
 # Kinds of findings are logged, never the values.
 # [llm]
-# input = { pii = "redact", secrets = "block", injection = "log" }   # off | log | redact | block
+# input = { pii = "redact", secrets = "block", injection = "detect" }   # off | detect | redact | block
 # output = { pii = "redact", secrets = "redact" }
 # pii_types = ["email", "phone", "credit_card", "iban", "cn_resident_id", "hk_id", "tw_id",
 #              "jp_my_number", "kr_rrn", "sg_nric", "my_nric", "in_aadhaar", "in_pan",
@@ -150,12 +150,12 @@ unless = { verified_bot = true }
 # [[llm.patterns]]
 # name = "project-codename"
 # regex = "(?i)project\\s+falcon"
-# action = "block"
+# mode = "block"
 # scope = "input"                     # input | output | both
 #
 # [llm.injection_model]               # local prompt-injection classifier
 # model_dir = "/var/lib/wafi/models/prompt-injection"   # wafi-gateway guard fetch-model --dir ...
-# action = "block"                    # log | block
+# mode = "block"                    # detect | block
 # threshold = 0.5
 # latin_only = true                   # the model is English-trained
 # threads = 2                         # CPU threads per batch

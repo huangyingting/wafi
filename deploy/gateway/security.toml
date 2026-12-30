@@ -38,7 +38,7 @@ when = { path_regex = '(?i)^/(?:\.env|\.git/|\.aws/|wp-(?:admin|login|content|in
 # never the values); credentials in completions are redacted; likely prompt
 # injections are recorded.
 [llm]
-input = { secrets = "log", injection = "log" }
+input = { secrets = "detect", injection = "detect" }
 output = { secrets = "redact" }
 
 # Prompt injections in prompts and tool results are refused by a classifier
@@ -49,6 +49,6 @@ output = { secrets = "redact" }
 # (verdicts as f32, a third less memory).
 [llm.injection_model]
 model_dir = "/var/lib/wafi/models/prompt-injection"
-action = "block"
+mode = "block"
 threads = 2
 max_concurrency = 1

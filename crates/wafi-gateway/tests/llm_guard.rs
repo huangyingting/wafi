@@ -234,7 +234,7 @@ async fn prompts_are_protected_before_reaching_the_model() {
     let gw = start(
         r#"
         [llm]
-        input = { pii = "redact", secrets = "block", injection = "log" }
+        input = { pii = "redact", secrets = "block", injection = "detect" }
         "#,
     )
     .await;
@@ -588,7 +588,7 @@ async fn injection_model_without_a_verdict_fails_open_or_closed() {
 
     // In log mode an injection is reported and let through.
     let gw = start(&format!(
-        "[llm.injection_model]\nmodel_dir = \"{model}\"\naction = \"log\"\n"
+        "[llm.injection_model]\nmodel_dir = \"{model}\"\nmode = \"detect\"\n"
     ))
     .await;
     assert_eq!(

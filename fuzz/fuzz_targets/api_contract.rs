@@ -99,6 +99,7 @@ fuzz_target!(|data: &[u8]| {
         headers: &headers,
         principal_id: Some("u-1"),
         principal_scopes: &[],
+        principal_auth: None,
         claims: &claims,
         require_verified_principal: true,
     };
@@ -139,8 +140,7 @@ fuzz_target!(|data: &[u8]| {
     let sa = SiteApi::with_spec(
         ApiConfig {
             bola: Some(BolaConfig {
-                enabled: true,
-                provenance: true,
+                                provenance: true,
                 max_entries: 8,
                 max_sessions: 8,
                 ..Default::default()

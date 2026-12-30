@@ -1942,12 +1942,14 @@ impl Config {
             }
         }
         ensure!(default_sites <= 1, "only one site may omit hosts");
-        if self.waf.is_none() {
+        // The rules are loaded only with [waf] mode on: a site cannot turn
+        // on what is not loaded.
+        if self.waf.as_ref().is_none_or(|w| w.mode == Mode::Off) {
             ensure!(
                 self.sites
                     .iter()
                     .all(|s| matches!(s.waf, None | Some(Mode::Off))),
-                "a site enables the WAF but [waf] is not configured"
+                "a site enables the WAF but [waf] is absent or its mode is off"
             );
         }
 
@@ -2618,6 +2620,54 @@ fn with_input(mut e: toml::de::Error, text: &str) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The integrated settings parse as documented, and what cannot work is
+    /// refused at load: a site turning on a WAF that is off, a gRPC guard on
+    /// a site that forwards no gRPC.
+    #[test]
+    fn waf_and_api_switches() {
+        let parse = |text: &str| -> Result<Config, String> {
+            let text = format!("admin_token_file = \"/dev/null\"\n{text}");
+            let config = Config::parse(&text).map_err(|e| e.to_string())?;
+            config.validate().map_err(|e| e.to_string())?;
+            Ok(config)
+        };
+        let config = parse(
+            "[waf]\nmode = \"block\"\nsemantic = false\n\
+             [[sites]]\nhosts = [\"a.test\"]\nupstreams = [\"http://127.0.0.1:1\"]\n\
+             grpc = true\nmax_body_bytes = 4194304\n\
+             [sites.api]\nmode = \"block\"\n[sites.api.bola]\nmode = \"off\"\n\
+             [sites.api.grpc]\nmode = \"detect\"\n\
+             [sites.api.sensitive_data]\nmode = \"redact\"\n",
+        )
+        .unwrap();
+        let waf = config.waf.as_ref().unwrap();
+        assert_eq!(
+            (waf.mode, waf.semantic, waf.crs.is_none()),
+            (Mode::Block, false, true)
+        );
+        assert_eq!(config.largest_body_limit(), 4 << 20);
+        let err = parse(
+            "[waf]\nmode = \"off\"\n[[sites]]\nhosts = [\"a.test\"]\n\
+             upstreams = [\"http://127.0.0.1:1\"]\nwaf = \"block\"\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("mode is off"), "{err}");
+        let err = parse(
+            "[[sites]]\nhosts = [\"a.test\"]\nupstreams = [\"http://127.0.0.1:1\"]\n\
+             [sites.api.grpc]\nmode = \"block\"\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("needs grpc = true"), "{err}");
+        // No old names (no compatibility).
+        for old in [
+            "[waf]\nrules = []\nenforce = \"block\"\n",
+            "[[sites]]\nhosts = [\"a.test\"]\nupstreams = [\"http://127.0.0.1:1\"]\n[sites.api]\nenforce = \"block\"\n",
+            "[[sites]]\nhosts = [\"a.test\"]\nupstreams = [\"http://127.0.0.1:1\"]\n[sites.api]\nschema = \"/x.yaml\"\n",
+        ] {
+            assert!(parse(old).is_err(), "{old}");
+        }
+    }
 
     #[test]
     fn acme_settings_are_checked() {

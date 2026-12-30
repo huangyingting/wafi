@@ -25,7 +25,7 @@ pub enum Mode {
     #[default]
     Off,
     /// Record (audit log, request log) and pass.
-    Log,
+    Detect,
     /// Replace the text with `[REDACTED:<kind>]`.
     Redact,
     Block,
@@ -35,7 +35,7 @@ impl Mode {
     pub fn as_str(self) -> &'static str {
         match self {
             Mode::Off => "off",
-            Mode::Log => "log",
+            Mode::Detect => "detect",
             Mode::Redact => "redact",
             Mode::Block => "block",
         }
@@ -70,7 +70,7 @@ pub enum Scope {
 pub struct PatternConfig {
     pub name: String,
     pub regex: String,
-    pub action: Mode,
+    pub mode: Mode,
     #[serde(default)]
     pub scope: Scope,
 }
@@ -122,11 +122,8 @@ impl Stage {
             );
         }
         for p in &config.patterns {
-            if p.action != Mode::Off && (p.scope == Scope::Both || p.scope == scope) {
-                out.push((
-                    detectors::custom(&p.name, &p.regex, Class::Secret)?,
-                    p.action,
-                ));
+            if p.mode != Mode::Off && (p.scope == Scope::Both || p.scope == scope) {
+                out.push((detectors::custom(&p.name, &p.regex, Class::Secret)?, p.mode));
             }
         }
         Ok(Self { detectors: out })
@@ -146,7 +143,7 @@ impl Stage {
             match mode {
                 Mode::Block => 3,
                 Mode::Redact => 2,
-                Mode::Log => 1,
+                Mode::Detect => 1,
                 Mode::Off => 0,
             }
         }
@@ -371,7 +368,7 @@ impl Report {
         } else if self.findings.iter().any(|f| f.starts_with("redact:")) {
             "redact"
         } else {
-            "log"
+            "detect"
         }
     }
 }
@@ -1595,7 +1592,7 @@ impl LlmGuard {
                         *blocked = Some(f.kind);
                     }
                 }
-                Mode::Log => report.add(Mode::Log, &f.kind),
+                Mode::Detect => report.add(Mode::Detect, &f.kind),
                 Mode::Off => {}
             }
         }
@@ -2466,8 +2463,8 @@ impl LlmGuard {
 
         if let Some(model) = &self.injection_model {
             if model_texts.len() > injection_model::InjectionModel::MAX_TEXTS_PER_REQUEST {
-                report.add(model.config.action, "injection_model_limit_exceeded");
-                if model.config.action == Mode::Block {
+                report.add(model.config.mode, "injection_model_limit_exceeded");
+                if model.config.mode == Mode::Block {
                     return Err(Blocked {
                         status: 400,
                         reason: "prompt exceeds injection-model segment count limit".into(),
@@ -2478,8 +2475,8 @@ impl LlmGuard {
                 for verdict in model.check_all_for(&model_texts, client).await {
                     match verdict {
                         Verdict::Score(p) if model.is_injection(p) => {
-                            report.add(model.config.action, "injection_model");
-                            if model.config.action == Mode::Block {
+                            report.add(model.config.mode, "injection_model");
+                            if model.config.mode == Mode::Block {
                                 return Err(Blocked {
                                     status: 400,
                                     reason: "prompt injection".into(),
@@ -2488,8 +2485,8 @@ impl LlmGuard {
                             }
                         }
                         Verdict::Truncated(_) => {
-                            report.add(model.config.action, "injection_model_limit_exceeded");
-                            if model.config.action == Mode::Block {
+                            report.add(model.config.mode, "injection_model_limit_exceeded");
+                            if model.config.mode == Mode::Block {
                                 return Err(Blocked {
                                     status: 400,
                                     reason:
@@ -2503,7 +2500,7 @@ impl LlmGuard {
                         // The client's own excess: refused in block mode
                         // whatever fail_open says, so a flood cannot slip
                         // prompts through unchecked.
-                        Verdict::Throttled if model.config.action == Mode::Block => {
+                        Verdict::Throttled if model.config.mode == Mode::Block => {
                             report.add(Mode::Block, "injection_model_throttled");
                             return Err(Blocked {
                                 status: 429,
@@ -2514,11 +2511,11 @@ impl LlmGuard {
                             });
                         }
                         Verdict::Throttled => {
-                            report.add(Mode::Log, "injection_model_throttled");
+                            report.add(Mode::Detect, "injection_model_throttled");
                         }
                         Verdict::Unavailable(why) if model.config.fail_open => {
                             tracing::warn!(reason = %why, "prompt-injection model gave no verdict; allowing the request");
-                            report.add(Mode::Log, "injection_model_unavailable");
+                            report.add(Mode::Detect, "injection_model_unavailable");
                         }
                         Verdict::Unavailable(why) => {
                             tracing::warn!(reason = %why, "prompt-injection model gave no verdict; refusing the request");
@@ -2558,7 +2555,7 @@ impl LlmGuard {
             }
             if cs.config.fail_open {
                 tracing::warn!(error = %format!("{e:#}"), "Content Safety unavailable; allowing the request");
-                report.add(Mode::Log, "content_safety_unavailable");
+                report.add(Mode::Detect, "content_safety_unavailable");
                 Ok(())
             } else {
                 Err(Blocked {
@@ -3287,7 +3284,7 @@ impl LlmGuard {
                                         report.add(Mode::Block, &f.kind);
                                         block = true;
                                     }
-                                    Mode::Log => report.add(Mode::Log, &f.kind),
+                                    Mode::Detect => report.add(Mode::Detect, &f.kind),
                                     Mode::Off => {}
                                 }
                             }
@@ -3365,7 +3362,7 @@ impl LlmGuard {
                             report.add(Mode::Block, &f.kind);
                             block = true;
                         }
-                        Mode::Log => report.add(Mode::Log, &f.kind),
+                        Mode::Detect => report.add(Mode::Detect, &f.kind),
                         Mode::Off => {}
                     }
                 }
@@ -3481,7 +3478,7 @@ impl LlmGuard {
                         extra_blocked = true;
                         cross_response_blocked = true;
                     }
-                    Mode::Log => report.add(Mode::Log, &f.kind),
+                    Mode::Detect => report.add(Mode::Detect, &f.kind),
                     Mode::Off => {}
                 }
             }
@@ -3512,7 +3509,7 @@ impl LlmGuard {
                         extra_blocked = true;
                         cross_response_blocked = true;
                     }
-                    Mode::Log => report.add(Mode::Log, &f.kind),
+                    Mode::Detect => report.add(Mode::Detect, &f.kind),
                     Mode::Off => {}
                 }
             }
@@ -4488,7 +4485,7 @@ impl StreamFilter {
                         self.stopped = true;
                         safe = false;
                     }
-                    Mode::Log => self.report.add(Mode::Log, &f.kind),
+                    Mode::Detect => self.report.add(Mode::Detect, &f.kind),
                     Mode::Off => {}
                 }
             }
@@ -4513,7 +4510,7 @@ impl StreamFilter {
                     self.stopped = true;
                     return false;
                 }
-                Mode::Log => self.report.add(Mode::Log, &f.kind),
+                Mode::Detect => self.report.add(Mode::Detect, &f.kind),
                 Mode::Off => {}
             }
         }
@@ -4578,7 +4575,7 @@ impl StreamFilter {
                             self.cross_bucket_blocked = true;
                             return false;
                         }
-                        Mode::Log => self.report.add(Mode::Log, &f.kind),
+                        Mode::Detect => self.report.add(Mode::Detect, &f.kind),
                         Mode::Off => {}
                     }
                 }
@@ -4737,8 +4734,8 @@ impl StreamFilter {
                                 fail_closed_tool_escape = Some(mf.kind.clone());
                             }
                         }
-                    } else if *mode == Mode::Log {
-                        self.report.add(Mode::Log, &mf.kind);
+                    } else if *mode == Mode::Detect {
+                        self.report.add(Mode::Detect, &mf.kind);
                     }
                 }
             }
@@ -4762,7 +4759,7 @@ impl StreamFilter {
                         self.report.add(Mode::Block, &f.kind);
                         return String::new();
                     }
-                    Mode::Log => self.report.add(Mode::Log, &f.kind),
+                    Mode::Detect => self.report.add(Mode::Detect, &f.kind),
                     Mode::Off => {}
                 }
             }
@@ -4809,7 +4806,7 @@ impl StreamFilter {
                             self.report.add(Mode::Block, &f.kind);
                             return String::new();
                         }
-                        Mode::Log => self.report.add(Mode::Log, &f.kind),
+                        Mode::Detect => self.report.add(Mode::Detect, &f.kind),
                         Mode::Off => {}
                     }
                 }
@@ -5007,7 +5004,7 @@ impl StreamFilter {
                     self.report.add(Mode::Block, &f.kind);
                     return false;
                 }
-                Mode::Log => self.report.add(Mode::Log, &f.kind),
+                Mode::Detect => self.report.add(Mode::Detect, &f.kind),
                 Mode::Off => {}
             }
         }
@@ -5049,7 +5046,7 @@ impl StreamFilter {
                     self.report.add(Mode::Block, &f.kind);
                     return false;
                 }
-                Mode::Log => self.report.add(Mode::Log, &f.kind),
+                Mode::Detect => self.report.add(Mode::Detect, &f.kind),
                 Mode::Off => {}
             }
         }
@@ -5627,7 +5624,7 @@ impl StreamFilter {
                 } else {
                     tracing::warn!(error = %format!("{e:#}"), "Content Safety unavailable for a streamed completion");
                     if cs.config.fail_open {
-                        self.report.add(Mode::Log, "content_safety_unavailable");
+                        self.report.add(Mode::Detect, "content_safety_unavailable");
                         return Ok(());
                     }
                     "content_safety_unavailable".into()
@@ -5678,11 +5675,11 @@ mod tests {
     async fn prompts_are_redacted_blocked_or_logged() {
         let g = guard(
             r#"
-            input = { pii = "redact", secrets = "block", injection = "log" }
+            input = { pii = "redact", secrets = "block", injection = "detect" }
             [[patterns]]
             name = "codename"
             regex = "(?i)project falcon"
-            action = "log"
+            mode = "detect"
             "#,
         );
         let imds = wafi_http::client::Client::new();
@@ -5699,8 +5696,8 @@ mod tests {
             report.findings,
             [
                 "redact:email",
-                "log:codename",
-                "log:injection:override_instructions"
+                "detect:codename",
+                "detect:injection:override_instructions"
             ]
         );
 
@@ -5815,16 +5812,18 @@ mod tests {
     fn configuration_is_validated() {
         let bad = |t: &str| LlmGuard::compile(&toml::from_str(t).unwrap()).is_err();
         assert!(bad(r#"input = { injection = "redact" }"#));
-        assert!(bad(r#"output = { injection = "log" }"#));
-        assert!(bad("pii_types = [\"passport\"]\ninput = { pii = \"log\" }"));
+        assert!(bad(r#"output = { injection = "detect" }"#));
+        assert!(bad(
+            "pii_types = [\"passport\"]\ninput = { pii = \"detect\" }"
+        ));
     }
 
     #[tokio::test]
     async fn pass5_alert6_weaker_pii_overlap_never_suppresses_block_secret() {
         let imds = wafi_http::client::Client::new();
         // Email inside a PEM private key (or connection string password) must
-        // NOT allow `pii = "log"` or `pii = "redact"` to suppress `secrets = "block"`.
-        for pii_mode in ["log", "redact"] {
+        // NOT allow `pii = "detect"` or `pii = "redact"` to suppress `secrets = "block"`.
+        for pii_mode in ["detect", "redact"] {
             let g = guard(&format!(
                 r#"
                 input = {{ pii = "{pii_mode}", secrets = "block" }}
@@ -6375,7 +6374,7 @@ mod tests {
             [[patterns]]
             name = 'split_secret'
             regex = '(?s)SECRET_PART1.*SECRET_PART2'
-            action = 'redact'
+            mode = 'redact'
             "#,
         );
         let mut cross_turn = json!({

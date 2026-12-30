@@ -11,7 +11,7 @@ mod harness;
 use std::net::SocketAddr;
 
 use harness::{Criterion, black_box};
-use wafi_core::waf::{RequestHead, Waf, WafConfig, WafMode};
+use wafi_core::waf::{Mode, RequestHead, Waf, WafConfig};
 use wafi_http_types::header::{HeaderMap, HeaderName, HeaderValue};
 
 fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
@@ -30,19 +30,20 @@ fn waf() -> Waf {
     let conf = wafi_common::scratch::Scratch::file("wafi-bench-waf", "conf");
     std::fs::write(
         &conf,
-        format!(
-            "SecRuleEngine On\nSecRequestBodyAccess On\nSecResponseBodyAccess On\n\
-             SecResponseBodyMimeType text/plain text/html application/json\n\
-             SecRule REQUEST_HEADERS:Content-Type \"^application/json\" \
-             \"id:'200001',phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=JSON\"\n\
-             Include {crs}/crs-setup.conf.example\nInclude {crs}/rules/*.conf\n"
-        ),
+        "SecResponseBodyAccess On\n\
+         SecResponseBodyMimeType text/plain text/html application/json\n",
     )
     .unwrap();
-    let waf = Waf::load(&WafConfig {
-        mode: WafMode::Block,
-        rules: vec![conf.to_path_buf()],
-    })
+    let waf = Waf::load(
+        &WafConfig {
+            mode: Mode::Block,
+            crs: Some(crs.into()),
+            semantic: false,
+            rules: vec![conf.to_path_buf()],
+        },
+        1 << 20,
+        "",
+    )
     .unwrap()
     .unwrap();
     waf

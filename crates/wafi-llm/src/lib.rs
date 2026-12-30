@@ -90,7 +90,7 @@ impl Module for LlmModule {
             lines.push(format!(
                 "prompt-injection model: {} ({}, threshold {}, {}, {} thread(s), batches of up to {}{})",
                 model.model_dir.display(),
-                model.action.as_str(),
+                model.mode.as_str(),
                 model.threshold,
                 model.precision,
                 model.threads,
