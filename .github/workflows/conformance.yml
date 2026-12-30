@@ -132,6 +132,19 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
       - name: wafi-modsec's benchmarks compile
         run: cargo bench -p wafi-modsec --no-run
+      # The YAML benchmark reads the CRS regression tests where
+      # scripts/test/crs-conformance.sh checks the CRS out; without them
+      # it measures nothing and callgrind-check.sh fails (NOT MEASURED).
+      - name: Cache the CRS tests
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/wafi-testdata
+          key: bench-testdata-${{ hashFiles('scripts/test/testdata/fetch.sh') }}
+      - name: The CRS tests (YAML)
+        run: |
+          WAFI_TEST_DATA=$HOME/wafi-testdata scripts/test/testdata/fetch.sh crs_tests
+          mkdir -p crates/wafi-modsec/test-rules/crs
+          ln -sfn "$HOME/wafi-testdata/crs-tests/tests" crates/wafi-modsec/test-rules/crs/tests
       - name: Every comparison benchmark runs
         working-directory: tools/compare
         run: WAFI_BENCH_QUICK=1 cargo bench
