@@ -3,9 +3,10 @@
 # this machine's VNet at 10.0.0.5, evicted by DEALLOCATION (its disk, toolchain,
 # warm builds and test data survive an eviction; the first one, with the
 # Delete policy, lost all of it on 2026-12-28), then provisions it: build
-# packages, Rust (clippy, rustfmt, wasm32-wasip1) for azureuser, the daily
-# run's tools (vm-tools.sh: valgrind, nightly, cargo-fuzz), and the test data
-# in ~/persist (vm-ensure.sh restores it to /mnt after a start), with the
+# packages, Rust (clippy, rustfmt, wasm32-wasip1, llvm-tools, cargo-llvm-cov)
+# for azureuser, redis-server (for the tests), the daily run's tools
+# (vm-tools.sh: valgrind, nightly, cargo-fuzz), and the test data in
+# ~/persist (vm-ensure.sh restores it to /mnt after a start), with the
 # guard model in testdata/guard-model (the gate's and tools/compare's tests).
 #   build-vm-up.sh            create and provision
 set -euo pipefail
@@ -26,13 +27,18 @@ ssh-keygen -q -f ~/.ssh/known_hosts -R $IP >/dev/null 2>&1 || true
 for _ in $(seq 60); do ssh -n -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 azureuser@$IP true 2>/dev/null && break; sleep 5; done
 ssh -n azureuser@$IP 'set -e
   sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
-  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential clang cmake pkg-config git jq rsync valgrind curl >/dev/null
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential clang cmake pkg-config git jq rsync valgrind curl redis-server >/dev/null
+  # Redis only for the tests (scripts/test/redis-servers.sh starts its own).
+  sudo systemctl disable --now redis-server >/dev/null 2>&1 || true
   echo "* soft nofile 1048576" | sudo tee -a /etc/security/limits.conf >/dev/null
   echo "* hard nofile 1048576" | sudo tee -a /etc/security/limits.conf >/dev/null
   curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal >/dev/null 2>&1
   source ~/.cargo/env
   rustup component add clippy rustfmt >/dev/null 2>&1
   rustup target add wasm32-wasip1 >/dev/null 2>&1
+  # Coverage (scripts/test/coverage.sh): llvm-tools and cargo-llvm-cov.
+  rustup component add llvm-tools >/dev/null 2>&1
+  command -v cargo-llvm-cov >/dev/null || cargo install --locked -q cargo-llvm-cov
   sudo install -d -o azureuser -g azureuser /mnt/build
   cargo --version'
 ssh azureuser@$IP bash -s <"$(dirname "$0")/vm-tools.sh"
