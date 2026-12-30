@@ -422,6 +422,11 @@ fn check_php_serialized(slice: &[u8]) -> Option<Finding> {
     }
     let mut i = 0usize;
     while i + 10 < slice.len() {
+        // Only a `:` at `i + 1` starts a candidate: jump to the next one.
+        match find_byte(&slice[i + 1..slice.len() - 9], b':') {
+            Some(k) => i += k,
+            None => break,
+        }
         if matches!(slice[i], b'O' | b'C') && slice[i + 1] == b':' {
             // Optional `+` before length (PHP CVE-2016-7124 bypass `O:+4:"Test":1:{`).
             let mut p = i + 2;
@@ -789,10 +794,10 @@ fn check_fastjson_jackson(slice: &[u8], profile: &ByteProfile) -> Option<Finding
         && profile.has(ByteClass::DoubleQuote)
         && profile.has(ByteClass::Dot)
     {
-        for (i, &b) in slice.iter().enumerate() {
-            if b != b'[' {
-                continue;
-            }
+        let mut from = 0usize;
+        while let Some(k) = find_byte(&slice[from..], b'[') {
+            let i = from + k;
+            from = i + 1;
             let after = slice[i + 1..].trim_ascii_start();
             if let Some(inner) = after.strip_prefix(b"\"")
                 && let Some(qend) = inner.iter().position(|&c| c == b'"')
