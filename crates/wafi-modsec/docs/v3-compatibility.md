@@ -6,7 +6,7 @@ deliberate decision or a gap still to close. It is for developers changing
 the engine and for anyone judging whether a rule set written for
 ModSecurity behaves the same on WaFi. Feature coverage (which directives,
 operators and variables exist) is in
-[waf-feature-parity.md](../../../docs/waf-feature-parity.md); how the
+[waf/feature-parity.md](../../../docs/waf/feature-parity.md); how the
 engine works is in [architecture.md](architecture.md).
 
 ## The reference
@@ -66,7 +66,7 @@ closed). A new divergence gets a row in the change that introduces it.
 | Mixed macro operand (`@gt %{tx.a}%{env.b}`) | Treated as unresolvable as a whole. | Resolves both. | Deliberate |
 | Numeric operator width | 64-bit, saturating (`leading_integer` in `src/operators/comparison.rs`). | `atoll` for `@gt`/`@lt`/`@ge`/`@le`; `stoi` (32-bit, 0 on overflow) for `@eq`. | Deliberate |
 | `@strmatch` | Implemented as `@contains`. | Plain substring search after macro expansion (`operators/str_match.cc`), so the result is the same for a literal argument. | Matches for literal arguments |
-| `@rbl`, `@geoLookup` (GEO from a MaxMind DB), `@inspectFile`, `@fuzzyHash` (in-house ssdeep), `@validateDTD` (an in-house DTD reader; a DTD with parameter entities or conditional sections cannot be read, so every request matches), `@validateSchema` with a JSON Schema file (Coraza's form) | Implemented ([waf-feature-parity.md](../../../docs/waf-feature-parity.md)). | Implemented (some need build options or external data); `@validateDTD` through libxml2; `@validateSchema` takes an XSD. | Matches |
+| `@rbl`, `@geoLookup` (GEO from a MaxMind DB), `@inspectFile`, `@fuzzyHash` (in-house ssdeep), `@validateDTD` (an in-house DTD reader; a DTD with parameter entities or conditional sections cannot be read, so every request matches), `@validateSchema` with a JSON Schema file (Coraza's form) | Implemented ([waf/feature-parity.md](../../../docs/waf/feature-parity.md)). | Implemented (some need build options or external data); `@validateDTD` through libxml2; `@validateSchema` takes an XSD. | Matches |
 | `@validateSchema` with an XSD, `@gsbLookup`, `@rsub`, `@validateHash` | Parse, never match, with a warning at load (issue #104). | `@validateSchema` validates against the XSD with libxml2; `@gsbLookup` and `@rsub` are not implemented either; there is no `@validateHash`. | Gap (`@validateSchema` with an XSD) |
 | `@rx` matching | Compiled with `regex::bytes`, Unicode off, `.` matching a newline, `^` and `$` matching at each line feed, and run over the value's bytes, as PCRE without UTF and with DOTALL and MULTILINE; `\x{HH}` is rewritten to `\xHH` first, since `regex` reads the braced form as a code point (`src/operators/pattern.rs`). A pattern only Unicode mode can express (`\p{Greek}`, a class of non-ASCII characters) is compiled in Unicode mode instead, still over bytes. `^` does not match after a line feed that ends the value, as in PCRE, except where it follows a consumed byte and nothing after it has to match one (`\n^`, `a\n^$`, `.*^$`). Such a pattern can match where v3 does not, or match more: `.*^$` matches `a\n`, and on `a\n\n` sets `TX:0` to `a\n\n` where v3 sets `a\n`. No CRS pattern has that shape (`LineRegex`, `src/line_regex.rs`). | PCRE with `PCRE_DOTALL` and `PCRE_MULTILINE`, without `PCRE_UTF8` (`utils/regex.cc`, `operators/rx.cc`; a build with `MODSEC_REGEX_DOLLAR_ENDONLY` drops MULTILINE); such a pattern is matched byte by byte or rejected. PCRE's multi-line `^` does not match after a newline that ends the subject, so `^$` does not match `a\n`. | Deliberate (the Unicode-mode fallback); a `^` after a consumed final line feed is a `regex` limitation |
 | `@rx` pattern with a PCRE-only construct (look-around, back-references, atomic groups, possessive quantifiers, `\K`, `\G`) | Run by a backtracking matcher that follows PCRE2 (`src/pcre.rs`, checked against libpcre2), bounded by `SecPcreMatchLimit` (1,000,000 steps when unset) and 262,144 backtracking points; past them the rule neither matches nor fails and MSC_PCRE_LIMITS_EXCEEDED and MSC_PCRE_ERROR are set, with TX copies. | PCRE2 with its match limit (10,000,000 by default), `reportRegexSearchError`. | Matches, with a lower default limit |
@@ -98,7 +98,7 @@ closed). A new divergence gets a row in the change that introduces it.
 ## Matching v3 more closely
 
 Closing a gap is a normal change: cite the v3 file, add a test, record the CRS
-count (the crate's README), update [waf-feature-parity.md](../../../docs/waf-feature-parity.md), and delete the row here.
+count (the crate's README), update [waf/feature-parity.md](../../../docs/waf/feature-parity.md), and delete the row here.
 
 ### Body limits
 

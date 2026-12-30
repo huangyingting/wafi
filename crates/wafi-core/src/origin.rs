@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn test_vector() {
-        // Computed independently (Python's hmac); docs/origin-lockdown.md
+        // Computed independently (Python's hmac); docs/security/origin-lockdown.md
         // gives it for implementations in other languages. Method and host
         // are normalized (upper, lower case).
         const EXPECTED: &str = "73bff22c02a15c438c01cf75559fec1c71794c957ec8c238e45eb3f378a72d00";

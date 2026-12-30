@@ -1,4 +1,4 @@
-//! Inspection of a body as it arrives (docs/performance-architecture.md
+//! Inspection of a body as it arrives (docs/performance/architecture.md
 //! §4): the body is cut into chunks a stage understands (SSE events, NDJSON
 //! lines, multipart parts, or raw slices), each passed to the streaming
 //! stages with bounded per-stage state, while the non-streaming stages get

@@ -2,7 +2,7 @@
 //! (`wafi_common::yaml::to_json`), which reads the subset of YAML that
 //! JSON can hold and refuses the rest.
 //!
-//! Data: `scripts/testdata/fetch.sh yaml`, read from
+//! Data: `scripts/test/testdata/fetch.sh yaml`, read from
 //! `$WAFI_TEST_DATA/yaml-test-suite`; skipped when `WAFI_TEST_DATA` is
 //! unset.
 //!
@@ -137,13 +137,13 @@ fn cases(root: &Path) -> Vec<PathBuf> {
 #[test]
 fn yaml_test_suite() {
     let Some(root) = std::env::var_os("WAFI_TEST_DATA").map(PathBuf::from) else {
-        eprintln!("WAFI_TEST_DATA unset: skipping (see scripts/testdata/fetch.sh)");
+        eprintln!("WAFI_TEST_DATA unset: skipping (see scripts/test/testdata/fetch.sh)");
         return;
     };
     let root = root.join("yaml-test-suite");
     assert!(
         root.is_dir(),
-        "{} missing: run scripts/testdata/fetch.sh",
+        "{} missing: run scripts/test/testdata/fetch.sh",
         root.display()
     );
     let (mut passed, mut refused_ok, mut failed, mut known) = (0, 0, Vec::new(), Vec::new());

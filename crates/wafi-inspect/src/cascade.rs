@@ -1,5 +1,5 @@
 //! The orchestrator: runs stages in a cascade and combines their findings
-//! into one verdict (docs/performance-architecture.md §4).
+//! into one verdict (docs/performance/architecture.md §4).
 //!
 //! - Stages run by [`Precedence`](crate::stage::Precedence), then cheapest
 //!   first (their declared [`Cost`] on this request) within one precedence.

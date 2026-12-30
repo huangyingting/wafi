@@ -1,6 +1,6 @@
 //! The declarative pilot (`declarative::LDAP`, `declarative::XPATH`) against the
 //! hand-written analysers' tests and the #158/#159 invariants
-//! (docs/semantic-declarative-engine.md §7).
+//! (docs/waf/declarative-engine.md §7).
 
 use wafi_semantic::declarative::{LDAP, SpecAnalyser, XPATH};
 use wafi_semantic::{AnalysisOutcome, Tier};

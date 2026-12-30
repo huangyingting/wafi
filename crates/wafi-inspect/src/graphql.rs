@@ -220,7 +220,7 @@ const MAX_GQL_VAR_DEPTH: usize = 12;
 /// How many bytes of names and values a request of `input` bytes may
 /// project: names repeat their parents' keys (and an argument's name its
 /// field's), so a long key or field name over many children would
-/// otherwise amplify, as JSON argument names did (security-findings.md T4).
+/// otherwise amplify, as JSON argument names did (security/findings.md T4).
 /// Past it the request is refused (fail closed).
 pub fn value_budget(input: usize) -> usize {
     input.saturating_mul(8).max(64 * 1024)

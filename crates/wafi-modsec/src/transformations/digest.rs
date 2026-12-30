@@ -280,7 +280,7 @@ fn sha1_block(h: &mut [u32; 5], block: &[u8; 64]) {
 /// the sha1 crate's are as many), so the schedule's 256 operations moved to
 /// the vector pipes are what makes this faster: 0.77-0.92x the crate's time
 /// from 1 KiB on Neoverse N1 and N2, Ice Lake and Zen 4
-/// (docs/component-results.md). Four words at a time, each made four
+/// (docs/performance/component-results.md). Four words at a time, each made four
 /// rounds ahead of its use: the whole schedule first, then the rounds, was
 /// 1.2-1.7x slower (the rounds wait behind its dependence chain). The
 /// vectors also look for 0xEF, as the SHA-1 instructions' kernels do, so

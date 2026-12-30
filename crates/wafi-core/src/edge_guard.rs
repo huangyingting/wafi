@@ -833,7 +833,7 @@ fn record_post_response(
 ) {
     if let (Some(api), Some(meta)) = (track_api, seen) {
         let now = crate::security::state::now();
-        // Consistent single definition of "authenticated" (security-practices.md §1.2):
+        // Consistent single definition of "authenticated" (security/practices.md §1.2):
         // when `require_verified_principal` is enabled, never trust raw client headers.
         let authenticated = if api.config.require_verified_principal {
             meta.principal_id.is_some()

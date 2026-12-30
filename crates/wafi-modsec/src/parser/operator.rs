@@ -94,7 +94,7 @@ pub enum OperatorName {
     /// Detect XSS.
     DetectXss,
     /// WaFi: SQL injection by grammar (`@detectSQLi2 [low|medium|high]`,
-    /// docs/waf-semantic-engine.md).
+    /// docs/waf/semantic-engine.md).
     DetectSqli2,
     /// WaFi: semantic XSS (`@detectXSS2 [low|medium|high]`).
     DetectXss2,

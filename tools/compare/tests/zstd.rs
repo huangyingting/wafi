@@ -200,7 +200,7 @@ fn fuzz_seeds_agree() {
 
 /// The zstd project's golden decompression files (v1.5.7) and frames from
 /// its decodecorpus generator, which uses every block, literals and
-/// sequences mode: fetched by `scripts/testdata/fetch.sh zstd` into
+/// sequences mode: fetched by `scripts/test/testdata/fetch.sh zstd` into
 /// `$WAFI_TEST_DATA/zstd`. Generated frames must also decode to the
 /// original the generator wrote.
 #[test]

@@ -1,4 +1,4 @@
-//! Declarative injection grammars (docs/semantic-declarative-engine.md).
+//! Declarative injection grammars (docs/waf/declarative-engine.md).
 //!
 //! A language is a spec: lexer modes and tokens, the contexts a value can
 //! land in, and rules (patterns over the token stream and its bracket tree).
@@ -704,7 +704,7 @@ impl Spec {
 }
 
 /// Several specs judged together: one byte-class gate and one literal scan
-/// per value for all of them (docs/semantic-declarative-engine.md §1.5).
+/// per value for all of them (docs/waf/declarative-engine.md §1.5).
 pub struct SpecSet {
     specs: Vec<Spec>,
     lits: literal::Lits,

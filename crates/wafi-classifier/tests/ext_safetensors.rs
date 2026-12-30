@@ -1,6 +1,6 @@
 //! The safetensors reader against huggingface/safetensors' own validation
 //! cases (`safetensors/src/tensor.rs` tests at 8265111, fetched by
-//! `scripts/testdata/fetch.sh safetensors` for reference): files crafted
+//! `scripts/test/testdata/fetch.sh safetensors` for reference): files crafted
 //! here as those tests craft them, with the reference's verdict. Needs no
 //! external data, so it always runs.
 

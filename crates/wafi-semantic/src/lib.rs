@@ -1,5 +1,5 @@
 //! Semantic detection: does a value, placed where an application might put
-//! it, form a working attack in that language? (`docs/waf-semantic-engine.md`)
+//! it, form a working attack in that language? (`docs/waf/semantic-engine.md`)
 //!
 //! Pipeline per inspected value:
 //! `value -> 1 decode (bounded) -> 2 guess (byte profile) -> 3 analyse (per language) -> 4 judge -> finding`

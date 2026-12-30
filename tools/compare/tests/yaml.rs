@@ -2,9 +2,9 @@
 //! `serde_json::Value`, as the gateway read OpenAPI descriptions):
 //!
 //! - the YAML files in the repository (its workflows, and the CRS
-//!   regression tests where scripts/crs-conformance.sh checked them out),
+//!   regression tests where scripts/test/crs-conformance.sh checked them out),
 //!   and a directory of more where `WAFI_TEST_YAML_CORPUS` names one
-//!   (`scripts/testdata/fetch.sh crs_tests`, OpenAPI descriptions);
+//!   (`scripts/test/testdata/fetch.sh crs_tests`, OpenAPI descriptions);
 //! - random JSON values written as YAML in random styles (block and flow
 //!   collections, compact sequences, plain, quoted and block scalars,
 //!   anchors and aliases, comments), which both must read back as the
@@ -57,7 +57,7 @@ fn corpus() -> Vec<(String, String)> {
 fn corpus_agrees() {
     let corpus = corpus();
     // The CRS regression tests (crates/wafi-modsec/test-rules, or
-    // `scripts/testdata/fetch.sh crs_tests` and WAFI_TEST_YAML_CORPUS)
+    // `scripts/test/testdata/fetch.sh crs_tests` and WAFI_TEST_YAML_CORPUS)
     // are 337 files; the repository's own workflows a few.
     eprintln!("yaml corpus: {} files", corpus.len());
     assert!(!corpus.is_empty());

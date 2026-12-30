@@ -6,7 +6,7 @@
 //! v3 reports.
 //!
 //! These are wafi-modsec's parsers, moved here so there is one copy
-//! (docs/performance-architecture.md §4, issue #138): the WAF engine reads
+//! (docs/performance/architecture.md §4, issue #138): the WAF engine reads
 //! its arguments through this module, and the inspection IR
 //! ([`crate::ir`]) reads the same code. Moved from wafi-modsec
 //! (`src/variables/{budget,collection,json,multipart,request,uploads}.rs`,

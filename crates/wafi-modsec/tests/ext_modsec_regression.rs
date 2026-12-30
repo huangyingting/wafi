@@ -3,7 +3,7 @@
 //! runs it: load the rules, run a transaction through every phase with the
 //! case's connection, request and response, then compare.
 //!
-//! Data: `scripts/testdata/fetch.sh modsecurity`, read from
+//! Data: `scripts/test/testdata/fetch.sh modsecurity`, read from
 //! `$WAFI_TEST_DATA/modsecurity`; skipped when `WAFI_TEST_DATA` is unset.
 //!
 //! What is compared:
@@ -876,7 +876,7 @@ fn check(case: &Case, rules: &str, tests: &Path) -> Outcome {
 
 fn run_suite(suite: &str) {
     let Some(root) = std::env::var_os("WAFI_TEST_DATA").map(PathBuf::from) else {
-        eprintln!("WAFI_TEST_DATA unset: skipping (see scripts/testdata/fetch.sh)");
+        eprintln!("WAFI_TEST_DATA unset: skipping (see scripts/test/testdata/fetch.sh)");
         return;
     };
     // The uploads the cases keep, removed once the suite is over (or fails);
@@ -885,7 +885,7 @@ fn run_suite(suite: &str) {
     UPLOADS.set(uploads.to_path_buf());
     let dir = root.join(suite).join("test/test-cases/regression");
     let mut files: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("{}: {e}: run scripts/testdata/fetch.sh", dir.display()))
+        .unwrap_or_else(|e| panic!("{}: {e}: run scripts/test/testdata/fetch.sh", dir.display()))
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|e| e == "json"))
         .collect();

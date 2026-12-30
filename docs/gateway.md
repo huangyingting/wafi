@@ -82,7 +82,7 @@ reference: look up the section you need.
 | **CRS** | The OWASP Core Rule Set, the open rule set ModSecurity-compatible WAFs run (rule IDs 9xxxxx, grouped by attack class: SQL injection 942, XSS 941, ...). The release bundles CRS 4.32. |
 | **Anomaly score, threshold** | CRS rules add points to a request's anomaly score instead of blocking on their own; a request whose score reaches the inbound threshold (CRS's default 5) is blocked. |
 | **Paranoia level** | 1 to 4: how many CRS rules run. Higher levels catch more and refuse more legitimate traffic (false positives). |
-| **Semantic rules** | WaFi's own WAF rules (IDs 210001–210011): they parse values as SQL, HTML and JavaScript, shell, templates and other languages instead of matching patterns ([waf-semantic-engine.md](waf-semantic-engine.md)). |
+| **Semantic rules** | WaFi's own WAF rules (IDs 210001–210011): they parse values as SQL, HTML and JavaScript, shell, templates and other languages instead of matching patterns ([waf/semantic-engine.md](waf/semantic-engine.md)). |
 | **Mode** | How a protection acts: `off` (not evaluated), `detect` (findings are logged and audited, nothing is refused) or `block` (findings are refused). |
 | **Security policy** | security.toml: how requests are protected. It reloads without a restart. |
 | **Profile** | A named set of protection settings in the security policy (`[profiles.<name>]`). Built-in ones exist for each handler kind. |
@@ -218,7 +218,7 @@ ExecReload=
 ExecReload=/usr/local/bin/wafi-edge reload --config /etc/wafi/gateway.toml --pid $MAINPID
 ```
 
-[extensions.md](extensions.md) describes the extension API for writing modules.
+[extensions.md](architecture/extensions.md) describes the extension API for writing modules.
 
 ## Install
 
@@ -292,7 +292,7 @@ authentication, API protection, LLM protection and the handler all use it,
 and none matches the host or path again. So a protection cannot disagree
 with the handler about the route a request is on, however the path is
 spelled (`/admin/..;/`, `/%61dmin/`, `//admin`;
-[security-model.md, Scopes](security-model.md#3-scopes-one-route-resolution-for-every-protection)). Requests for a host
+[security/model.md, Scopes](security/model.md#3-scopes-one-route-resolution-for-every-protection)). Requests for a host
 no site serves get the built-in `web` profile and `[defaults]`, until they
 are refused with 421.
 
@@ -417,7 +417,7 @@ The floor classes' rules are protected like `rules`: with `crs_classes =
 921. A policy below the floor at any scope is refused at load, naming the
 scope and the layer, and the previous policy stays. A route that ends up
 with a weaker profile than meant still keeps the baseline
-([security-model.md, Scopes](security-model.md#3-scopes-one-route-resolution-for-every-protection)).
+([security/model.md, Scopes](security/model.md#3-scopes-one-route-resolution-for-every-protection)).
 
 **The two files checked against each other.** The policy names sites by
 their `name` and routes by their `path` in gateway.toml; one naming a
@@ -576,7 +576,7 @@ so the configuration is refused. Other limits:
 * HTTP/3 uses the certificates already issued; the first connection for a
   new name arrives over TCP anyway.
 
-`scripts/acme-pebble-check.sh` runs every challenge, wildcards, on-demand
+`scripts/test/acme-pebble-check.sh` runs every challenge, wildcards, on-demand
 issuance and the certificate cache against Pebble, Let's Encrypt's test CA.
 
 ### Sites
@@ -1461,7 +1461,7 @@ blocks alone matched. On the WaFi evaluation dataset's validation split,
 this refused 0.65% / 1.08% of benign requests (its `benign_hard` /
 `benign_full` sets) against 45% / 23% for the CRS and the semantic rules
 as an OR, and caught 93.6% of attacks against 97.1%
-([evaluation.md, Combining the CRS and the semantic rules](evaluation.md#combining-the-crs-and-the-semantic-rules-2026-12-30),
+([evaluation.md, Combining the CRS and the semantic rules](benchmarks/evaluation.md#combining-the-crs-and-the-semantic-rules-2026-12-30),
 2026-12-30). `anomaly_threshold = 5` or `disable_rules =
 ["210008-210010"]` restores blocking on any CRS rule, as does a scope whose
 semantic rules are not blocking (`waf.semantic.mode` `detect` or `off`:
@@ -1724,7 +1724,7 @@ the backend's. A window pays only when it spans two or more token gaps: at
 quarter at 1,000 streams (21 against 28 µs; the 99th percentile of the time
 to the first token no worse) and added about 10 ms to the 99th percentile
 of the gap between tokens; 10 ms gained nothing (2026-12-29;
-[evaluation.md](evaluation.md#l1-streamed-completions-and-stream-write-coalescing-2026-12-29)).
+[evaluation.md](benchmarks/evaluation.md#l1-streamed-completions-and-stream-write-coalescing-2026-12-29)).
 
 ## Security policy
 
@@ -2029,7 +2029,7 @@ refused at load).
   (permessage-deflate) first.
 
 **WebSocket conformance.** In the Autobahn test suite run of 2026-12-29
-([proxy-benchmark-results.md](proxy-benchmark-results.md), case C5), the
+([benchmarks/proxy-results.md](benchmarks/proxy-results.md), case C5), the
 cases that failed with the WAF blocking are text messages (cases 12.1,
 12.4, 13.* and 9.1 send JSON and HTML files and long text with the text
 opcode, which the CRS refuses as attacks) and are not changed by `binary`.
@@ -2191,7 +2191,7 @@ rate unchanged.
   layers stay f16, because in int8 they changed verdicts.
 * **Speed** depends on the CPU family. Measured times for each precision,
   1 and 4 threads, short and long texts, are in
-  [choosing Azure VM sizes](azure-vm-sizes.md#classifier-speed-per-cpu-family).
+  [choosing Azure VM sizes](fleet/azure-vm-sizes.md#classifier-speed-per-cpu-family).
   - When first measured (2026-12-23, Xeon 8370C, 4 threads, `f16`), a
     12-token prompt took 11 ms, 135 tokens 71 ms and 553 tokens 321 ms.
   - PyTorch on the same CPU took 62 ms at 15 tokens, about 115 ms at 135
@@ -2370,7 +2370,7 @@ rss_hard_limit_bytes = 0           # memory above which new requests (503) and T
   A client KeyUpdate ends a kernel TLS connection (browsers do not send one).
   It is off because on Azure, where the NIC does no TLS offload, it costs
   more CPU than rustls with aws-lc
-  ([performance-tuning.md §22](performance-tuning.md#22-measured-not-adopted-kernel-tls-and-io_uring-2026-12-27));
+  ([performance/tuning.md §22](performance/tuning.md#22-measured-not-adopted-kernel-tls-and-io_uring-2026-12-27));
   it is for hosts whose NIC encrypts.
 * **A runtime per core.** With `per_core_runtime` (the default), each core
   runs its own single-threaded runtime and accepts connections from the
@@ -2381,13 +2381,13 @@ rss_hard_limit_bytes = 0           # memory above which new requests (503) and T
   * Background work (health checks, exporters, HTTP/3, TCP proxies) runs on
     the main runtime.
   * How the gateway was tuned, step by step, and the measurements:
-    [performance-tuning.md](performance-tuning.md).
+    [performance/tuning.md](performance/tuning.md).
 
 * **The compute pool.** CPU work too long to run on a connection's core
   (large WAF inspections, decompressing bodies, JSON Schema checks) runs
   on a separate pool of threads, `compute_threads` (half the cores by
   default), so that one large body does not stall every other connection
-  of its core ([performance-architecture.md](performance-architecture.md)).
+  of its core ([performance/architecture.md](performance/architecture.md)).
   The pool holds at most `compute_max_jobs` jobs, and each client may
   always have `compute_key_floor_bytes` of work in it; past that, while
   others wait, a client gets at most an equal share. Work over either
@@ -2466,7 +2466,7 @@ rss_hard_limit_bytes = 0           # memory above which new requests (503) and T
   refused. Absolute-form targets set `Host`, so routing, the WAF and the
   upstream all see the same host.
 
-The HTTP/1.1, HTTP/2 and HTTP/3 parsers (WaFi's own, `wafi-http`, on one set of message rules: docs/http-architecture.md) close off request smuggling:
+The HTTP/1.1, HTTP/2 and HTTP/3 parsers (WaFi's own, `wafi-http`, on one set of message rules: docs/architecture/http.md) close off request smuggling:
 
 * conflicting `Content-Length` values, invalid lengths, a final encoding
   other than chunked, `Transfer-Encoding` on HTTP/1.0, obs-fold, bare CR and
@@ -2572,7 +2572,7 @@ sudo wafi-gateway xdp status      # passed, allowed, denied, syn_limited, syn,
   stay as they are; they are never emptied.
 * **Azure.** The netvsc driver runs XDP natively (propagated to the
   Accelerated Networking VF) once LRO is off, which the service does itself.
-* **Measured.** In a namespace test (`scripts/test-xdp.sh`, run in CI):
+* **Measured.** In a namespace test (`scripts/test/xdp.sh`, run in CI):
   * a 250 kpps SYN flood from one source was cut to its 20/s rate while
     other clients were served normally;
   * banned and listed sources were dropped within 2 s of the ban;
@@ -2589,8 +2589,8 @@ For that, traffic has to be absorbed before it reaches the VM:
 * Azure DDoS IP Protection adapts that protection to your traffic, about
   US$199 per IP a month. When the gateway is deployed with WaFi's Azure
   scripts, set `"ddos_ip_protection": true` in the environment file's
-  `gateway` section (`deploy/environments/example.json`) and run
-  `scripts/deploy.py <env>.json infra`. (`"http3": true` likewise opens
+  `gateway` section (`fleet/deploy/environments/example.json`) and run
+  `fleet/scripts/deploy.py <env>.json infra`. (`"http3": true` likewise opens
   UDP 443 and turns HTTP/3 on.)
 * a CDN or proxy in front (Azure Front Door, Cloudflare), with
   `trusted_proxies` and `require_header` so the origin cannot be reached
@@ -2708,7 +2708,7 @@ throttles, network bans, JA4 bans, flagged networks and the mode.
 | `GET /admin/v1/security/enforcement/stream` | the same as server-sent events: a `snapshot`, then each `change` |
 
 The XDP filter follows the stream: a ban, a throttle or the mode reaches the
-driver as it is made (about 50 ms in `scripts/test-xdp.sh`), with a full
+driver as it is made (about 50 ms in `scripts/test/xdp.sh`), with a full
 snapshot every 30 seconds, and every `sync_secs` while the stream is down.
 Throttled sources get their own SYN rate in the driver (counter
 `throttled`).
@@ -2792,7 +2792,7 @@ is matched in the edge guard against the request's path after the site's
 rewrites and before any route's `strip_prefix`, so its templates are
 written as clients send the paths. Below, `api.bola` and the like stand for
 `[sites.<name>.api.bola]`. The design, threat model and every key are in
-[api-security-contract.md](api-security-contract.md).
+[security/api-contract.md](security/api-contract.md).
 
 - **Switch (`mode`)**: `off | detect | block` for the whole site's API
   protection and its contract deviations (default `detect`); BOLA, sensitive
@@ -2953,7 +2953,7 @@ refreshed every five seconds), rule hits and exclusion suggestions, the
 policy (edit, validate, publish to all or canary, versions, rollback,
 instances), virtual patches, and discovered APIs. Sign in through
 `[admin_auth]`, or with the admin token (kept for the browser tab only).
-Buttons follow the operator's role. `scripts/console-smoke.sh` renders every
+Buttons follow the operator's role. `scripts/test/console-smoke.sh` renders every
 tab in headless Chrome.
 
 **Operators.** The admin token can do everything. With `[admin_auth]`,
@@ -3034,9 +3034,9 @@ curl -X DELETE ... 127.0.0.1:9101/admin/v1/security/patches/cmd
 Matches are audited with `source = "patch"`; a patch may expire.
 
 **Origins** should only answer the gateway, or attackers go around it:
-see [origin-lockdown.md](origin-lockdown.md). `origin_auth` on a site
+see [origin-lockdown.md](security/origin-lockdown.md). `origin_auth` on a site
 signs every upstream request (`X-WaFi-Origin`, checked by the origin or
-with `wafi-gateway origin verify`), and `scripts/deploy.py <env>.json
+with `wafi-gateway origin verify`), and `fleet/scripts/deploy.py <env>.json
 lock-origin` restricts the origin's network to the gateway.
 
 ### Floods that fill the link
@@ -3060,9 +3060,9 @@ Metrics `wafi_gateway_nic_rx_bits_per_second`,
 `wafi_gateway_nic_rx_dropped_per_second`,
 `wafi_gateway_nic_utilization_percent`; a `volumetric_suspected` audit
 event. What to do next (Azure DDoS IP Protection with
-`scripts/deploy.py <env>.json ddos enable --yes`, a scrubbing service in
-front) is in [ddos-runbook.md](ddos-runbook.md); running several gateways
-in [high-availability.md](high-availability.md).
+`fleet/scripts/deploy.py <env>.json ddos enable --yes`, a scrubbing service in
+front) is in [ddos-runbook.md](security/ddos-runbook.md); running several gateways
+in [high-availability.md](architecture/high-availability.md).
 
 ### Several instances, SIEM, CDNs
 

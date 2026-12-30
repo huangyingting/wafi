@@ -1,4 +1,4 @@
-//! Spec-driven analysers on `wafi-grammar` (docs/semantic-declarative-engine.md).
+//! Spec-driven analysers on `wafi-grammar` (docs/waf/declarative-engine.md).
 //!
 //! The pilot: LDAP and XPath described as data (`specs/*.wsg`), run beside
 //! the hand-written `ldap` and `xpath` analysers and compared with them. Each

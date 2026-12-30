@@ -4,7 +4,7 @@
 //! normalised copies, argument names. With the global allocator that is a
 //! call each, and freeing each at the end of the request is another
 //! (allocation is 6–10% of a WAF request on the flame graphs,
-//! docs/flamegraphs/README.md). Here a request's bytes go into one growing
+//! docs/performance/flamegraphs/README.md). Here a request's bytes go into one growing
 //! buffer ([`Arena`]), addressed by [`Span`]s (offsets, so growing never
 //! invalidates them), and are dropped together by [`Arena::reset`]. Typed
 //! values go into a [`TypedArena`], a vector reused the same way. Both count

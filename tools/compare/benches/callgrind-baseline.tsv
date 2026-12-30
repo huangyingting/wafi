@@ -1,4 +1,4 @@
-# group	ours (instructions/iteration)	theirs	(scripts/bench/callgrind-check.sh --update; WAFI_SIMD=portable, --features soft, x86-64)
+# group	ours (instructions/iteration)	theirs	(scripts/perf/micro/callgrind-check.sh --update; WAFI_SIMD=portable, --features soft, x86-64)
 hex::encode/1024/	4501	47817
 hex::decode/1024/	10936	41468
 base64::encode/1024/	5900	8865

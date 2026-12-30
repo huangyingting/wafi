@@ -13,8 +13,8 @@
 //! JSON body sent as `text/plain` or without a Content-Type as JSON). The
 //! raw-body check of a structured body runs the languages rule 210003 of
 //! `crates/wafi-core/waf/semantic.conf` runs (read from that file).
-//! `scripts/eval/semantic-eval.sh` runs it, and the rule file, over the
-//! val slices and prints the tables docs/evaluation.md quotes.
+//! `scripts/waf/semantic-eval.sh` runs it, and the rule file, over the
+//! val slices and prints the tables docs/benchmarks/evaluation.md quotes.
 //!
 //! Usage:
 //!   # Evaluate one JSONL / .jsonl.zst slice (multi-threaded):

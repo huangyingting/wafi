@@ -8,7 +8,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 // And musl's memcpy, memmove, memset, memcmp and bcmp are slow on the
 // small sizes the gateway copies and compares: static builds use wafi-mem's
-// (docs/performance-tuning.md §28). It defines the symbols only for musl
+// (docs/performance/tuning.md §28). It defines the symbols only for musl
 // targets.
 
 unsafe extern "C" {
@@ -27,7 +27,7 @@ fn release_memory() {
 
 fn main() -> anyhow::Result<()> {
     // `mem-check` (not listed): whether this binary's memcpy, memmove,
-    // memset, memcmp and bcmp are wafi-mem's (scripts/package-gateway.sh
+    // memset, memcmp and bcmp are wafi-mem's (scripts/release/package-gateway.sh
     // asks the stripped release binaries).
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("mem-check")) {
         let ours = wafi_mem::c_symbols_are_ours!();

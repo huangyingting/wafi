@@ -1,6 +1,6 @@
 //! Types and helpers shared by the gateway, controller, and node agent.
 //!
-//! The actuator protocol types mirror `actuator/wafi_actuator/models.py`;
+//! The actuator protocol types mirror `fleet/actuator/wafi_actuator/models.py`;
 //! keep field names in sync with that module. The other modules are small
 //! readers and helpers kept here rather than taken from third parties.
 

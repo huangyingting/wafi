@@ -1,6 +1,6 @@
 //! Token patterns: a byte regular-expression subset, Thompson NFA, and the
 //! per-mode DFA with its load-time linearity check
-//! (docs/semantic-declarative-engine.md §1.4).
+//! (docs/waf/declarative-engine.md §1.4).
 
 use std::collections::HashMap;
 

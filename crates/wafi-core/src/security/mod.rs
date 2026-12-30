@@ -967,7 +967,7 @@ impl Security {
                 rates.packets_per_second,
                 rates.dropped_per_second
             );
-            tracing::error!(%detail, "volumetric attack suspected: see docs/ddos-runbook.md");
+            tracing::error!(%detail, "volumetric attack suspected: see docs/security/ddos-runbook.md");
             self.audit.record(SecurityEvent {
                 ts: wafi_common::util::unix_now(),
                 action: "detect".into(),

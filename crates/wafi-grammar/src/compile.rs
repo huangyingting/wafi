@@ -1,5 +1,5 @@
 //! Spec AST to tables: lexer DFAs per mode, one token-pattern automaton per
-//! spec, contexts, and the derived prefilter (docs/semantic-declarative-engine.md §1.4).
+//! spec, contexts, and the derived prefilter (docs/waf/declarative-engine.md §1.4).
 
 use std::collections::HashMap;
 

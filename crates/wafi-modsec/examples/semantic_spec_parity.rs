@@ -1,6 +1,6 @@
 //! Parity of the declarative pilot (`wafi_semantic::declarative`, specs in
 //! `crates/wafi-semantic/specs/`) against the hand-written `ldap` and `xpath`
-//! analysers (docs/semantic-declarative-engine.md §7).
+//! analysers (docs/waf/declarative-engine.md §7).
 //!
 //! Both run on exactly the same inputs: every field `semantic_eval` extracts
 //! with the production `wafi_inspect::model::RequestData` parser, raw and

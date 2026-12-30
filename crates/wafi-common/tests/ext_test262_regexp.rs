@@ -1,7 +1,7 @@
 //! tc39/test262's RegExp syntax tests against `wafi_common::ecma_regex`
 //! (ECMA-262 patterns in Unicode mode, the `u` flag).
 //!
-//! Data: `scripts/testdata/fetch.sh test262`, read from
+//! Data: `scripts/test/testdata/fetch.sh test262`, read from
 //! `$WAFI_TEST_DATA/test262`; skipped when `WAFI_TEST_DATA` is unset.
 //!
 //! Patterns are taken from the tests' source: regular expression literals
@@ -270,13 +270,13 @@ fn js_files(dir: &Path, out: &mut Vec<PathBuf>) {
 #[test]
 fn test262_regexp_syntax() {
     let Some(root) = std::env::var_os("WAFI_TEST_DATA").map(PathBuf::from) else {
-        eprintln!("WAFI_TEST_DATA unset: skipping (see scripts/testdata/fetch.sh)");
+        eprintln!("WAFI_TEST_DATA unset: skipping (see scripts/test/testdata/fetch.sh)");
         return;
     };
     let root = root.join("test262");
     assert!(
         root.is_dir(),
-        "{} missing: run scripts/testdata/fetch.sh",
+        "{} missing: run scripts/test/testdata/fetch.sh",
         root.display()
     );
     let mut files = Vec::new();

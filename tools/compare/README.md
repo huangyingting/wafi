@@ -10,7 +10,7 @@ versions in the main workspace's `Cargo.lock` as of 2026-12-25, commit
   the same results and errors, apart from deliberate differences listed
   below;
 - a **benchmark** compares their speed, portable path against portable path
-  and best path against best path ([testing.md](../../docs/testing.md#5-performance)).
+  and best path against best path ([testing.md](../../docs/development/testing.md#5-performance)).
 
 This directory is a Cargo workspace of its own, with its own `Cargo.lock`,
 so the replaced crates never reach the main workspace's lock file (the root
@@ -54,8 +54,8 @@ of the replacements below, or adding one.
 | `wafi_common::find` (the WAF's byte and byte-string searches; AVX2/SSE2/NEON kernels) | memchr 2.8.4 | `find.rs` | `find` |
 | `wafi_modsec::Error` (Display, source) | thiserror 2 (a derive: no run-time code) | `crates/wafi-modsec/src/error.rs` | (none) |
 | `wafi_http_types` (Request, Response, Uri, headers, Method, StatusCode; `body`, `body::util`) | http 1.6.0, http-body 1.0, http-body-util 0.1 | `crates/wafi-http-types/tests/*_differential.rs`, `header_diff.rs` | `http_uri`, `http_header`, `http_misc` |
-| `wafi_http` servers and clients (HTTP/1.1, HTTP/2, HTTP/3) | hyper, h2, h3, h3-quinn | `crates/wafi-http/tests` (`cross_version.rs`, the security suites); h2spec, h3spec and the rig (docs/evaluation.md) | the rig (docs/proxy-benchmark-results.md) |
-| `wafi_common::zstd` (not used by the gateway: libzstd decodes and encodes; [component-results.md](../../docs/component-results.md)) | zstd 0.14.4 (libzstd 1.5.7) | `zstd.rs` (generated, edited, cut and random frames; the zstd project's corpus) | `zstd` |
+| `wafi_http` servers and clients (HTTP/1.1, HTTP/2, HTTP/3) | hyper, h2, h3, h3-quinn | `crates/wafi-http/tests` (`cross_version.rs`, the security suites); h2spec, h3spec and the rig (docs/benchmarks/evaluation.md) | the rig (docs/benchmarks/proxy-results.md) |
+| `wafi_common::zstd` (not used by the gateway: libzstd decodes and encodes; [component-results.md](../../docs/performance/component-results.md)) | zstd 0.14.4 (libzstd 1.5.7) | `zstd.rs` (generated, edited, cut and random frames; the zstd project's corpus) | `zstd` |
 
 Three benchmarks compare WaFi's code with an earlier version of itself
 rather than with a third-party crate: `inspect` (the request analysis model
@@ -91,9 +91,9 @@ Optional data. A test that needs data skips (and passes) without it:
 | --- | --- | --- |
 | `WAFI_TEST_MMDB` | directory with `dbip-country.mmdb`, `dbip-asn.mmdb` (DB-IP lite) | `geo.rs`, bench `io` |
 | `WAFI_TEST_GUARD_MODEL` | the guard model (`wafi-gateway guard fetch-model --dir ...`) | `tokenizer.rs`, `safetensors.rs`, benches `text`, `io` |
-| `WAFI_TEST_JSON_SCHEMA` | JSON-Schema-Test-Suite's `validation` directory (`scripts/testdata/fetch.sh jsts`) | `json_schema.rs` |
+| `WAFI_TEST_JSON_SCHEMA` | JSON-Schema-Test-Suite's `validation` directory (`scripts/test/testdata/fetch.sh jsts`) | `json_schema.rs` |
 | `WAFI_TEST_YAML_CORPUS` | more YAML files (OpenAPI descriptions) | `yaml.rs`, bench `text` |
-| `WAFI_TEST_DATA` | `zstd/`: zstd's golden files and decodecorpus frames (`scripts/testdata/fetch.sh zstd`) | `zstd.rs` |
+| `WAFI_TEST_DATA` | `zstd/`: zstd's golden files and decodecorpus frames (`scripts/test/testdata/fetch.sh zstd`) | `zstd.rs` |
 | `node` on the `PATH` | V8, the ECMA-262 oracle | `unicode.rs` |
 
 ## Running the benchmarks
@@ -112,10 +112,10 @@ WAFI_BENCH_QUICK=1 cargo bench               # every benchmark briefly (CI: do t
 crates have no vector paths of their own. Results are kept in
 `$CARGO_TARGET_DIR/wafi-bench.tsv` for the next run to compare with. Times on
 a shared development machine are noisy, so measure on a quiet VM
-([build-and-rigs.md](../../docs/build-and-rigs.md), `scripts/bench/verify-vm.sh`).
+([build-and-rigs.md](../../docs/development/build-and-rigs.md), `scripts/dev/verify-vm.sh`).
 
 Instruction counts, which don't depend on the machine's load:
-`scripts/bench/callgrind-check.sh` runs key benchmarks under
+`scripts/perf/micro/callgrind-check.sh` runs key benchmarks under
 `valgrind --tool=callgrind` at `WAFI_SIMD=portable`. It compares instructions
 per iteration, ours and theirs, with `benches/callgrind-baseline.tsv`. CI runs
 it, and `--update` rewrites the baseline.
@@ -320,7 +320,7 @@ Otherwise the same entries, paths, links, sizes and data, and errors at the
 same entry.
 
 **Bugs these tests found** (all reported, most fixed the same day): see
-[testing.md](../../docs/testing.md#7-what-the-tests-found-2026-12-25-to-28).
+[testing.md](../../docs/development/testing.md#7-what-the-tests-found-2026-12-25-to-28).
 Fixed ones have regression tests in the crates' own `tests/`
 (`crates/wafi-common/tests/yaml_conformance.rs`, `limits.rs`;
 `crates/wafi-core/tests/json_limits.rs`).

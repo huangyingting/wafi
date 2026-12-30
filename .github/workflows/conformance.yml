@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Every gated test, with its data: the suites scripts/testdata/fetch.sh
+  # Every gated test, with its data: the suites scripts/test/testdata/fetch.sh
   # fetches at pinned commits or URLs (SHA-256 checked; JSON-Schema-Test-
   # Suite, UCD 18 and IdnaTestV2, and the ext_* runners' suites), the guard
   # model (`guard fetch-model`: a pinned revision, every file's SHA-256
@@ -38,9 +38,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/wafi-testdata
-          key: testdata-${{ hashFiles('scripts/testdata/fetch.sh') }}
+          key: testdata-${{ hashFiles('scripts/test/testdata/fetch.sh') }}
       - name: Fetch the conformance suites
-        run: WAFI_TEST_DATA=$HOME/wafi-testdata scripts/testdata/fetch.sh
+        run: WAFI_TEST_DATA=$HOME/wafi-testdata scripts/test/testdata/fetch.sh
       - name: Cache the guard model
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -52,7 +52,7 @@ jobs:
       - name: Fetch the guard model
         run: cargo run --release -p wafi-gateway -- guard fetch-model --dir "$HOME/wafi-model"
       - name: Redis with AUTH, an ACL user and TLS
-        run: scripts/ci/redis-servers.sh "$RUNNER_TEMP/redis"
+        run: scripts/test/redis-servers.sh "$RUNNER_TEMP/redis"
       - name: Gated tests (release; RESP and DNS hooks on)
         run: |
           D=$HOME/wafi-testdata
@@ -102,9 +102,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/wafi-testdata
-          key: compare-testdata-${{ hashFiles('scripts/testdata/fetch.sh') }}
+          key: compare-testdata-${{ hashFiles('scripts/test/testdata/fetch.sh') }}
       - name: Fetch JSON-Schema-Test-Suite and the CRS tests (YAML)
-        run: WAFI_TEST_DATA=$HOME/wafi-testdata scripts/testdata/fetch.sh jsts crs_tests
+        run: WAFI_TEST_DATA=$HOME/wafi-testdata scripts/test/testdata/fetch.sh jsts crs_tests
       - name: Differential tests
         working-directory: tools/compare
         run: |
@@ -115,7 +115,7 @@ jobs:
   # The benchmarks: every one runs (briefly), and key ones' instructions
   # per iteration, ours and the replaced crate's, stay within 15% of
   # tools/compare/benches/callgrind-baseline.tsv
-  # (scripts/bench/callgrind-check.sh; portable code on both sides).
+  # (scripts/perf/micro/callgrind-check.sh; portable code on both sides).
   bench-smoke:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -136,4 +136,4 @@ jobs:
         working-directory: tools/compare
         run: WAFI_BENCH_QUICK=1 cargo bench
       - name: Instruction counts against the baseline
-        run: scripts/bench/callgrind-check.sh
+        run: scripts/perf/micro/callgrind-check.sh

@@ -1,4 +1,4 @@
-//! WaFi's inspection layer (docs/performance-architecture.md §4).
+//! WaFi's inspection layer (docs/performance/architecture.md §4).
 //!
 //! - [`ir`]: the request analysis IR. A request is parsed once, lazily, into
 //!   named values (query, form, JSON, XML and multipart fields, NDJSON

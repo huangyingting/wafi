@@ -1,5 +1,5 @@
 //! Bounded iterative decoder for Step 1 of the semantic pipeline
-//! (`docs/waf-semantic-engine.md`, issue #115).
+//! (`docs/waf/semantic-engine.md`, issue #115).
 //!
 //! Produces deduplicated decoded variants using breadth-first search (no
 //! recursion) under strict depth, variant-count, total-byte, and total-work

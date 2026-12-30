@@ -6,7 +6,7 @@ directory has one target per parser or decoder that sees untrusted input,
 and differential targets that compare WaFi's code with the crates it
 replaced. It is a cargo-fuzz workspace of its own (excluded from the main
 one), built with AddressSanitizer, debug assertions and overflow checks.
-How fuzzing fits with the other tests: [testing.md](../docs/testing.md#3-fuzzing-limits-and-hostile-input).
+How fuzzing fits with the other tests: [testing.md](../docs/development/testing.md#3-fuzzing-limits-and-hostile-input).
 
 ```sh
 cargo install cargo-fuzz             # once; targets need a nightly toolchain

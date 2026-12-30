@@ -912,7 +912,7 @@ const MAX_HOOK_OUTPUT: usize = 64 * 1024;
 /// holding stdout/stderr open cannot hang past `deadline` or leak threads. Not
 /// tokio's process support: its driver reaps exited children on every park of
 /// every runtime, a few atomic operations per request for a hook that runs at
-/// certificate renewals (docs/performance-tuning.md §26).
+/// certificate renewals (docs/performance/tuning.md §26).
 #[cfg(unix)]
 fn run_until(
     mut cmd: std::process::Command,
@@ -1627,7 +1627,7 @@ mod issuance_tests {
         let method = req.method().clone();
         let path = req.uri().path().to_string();
         // RFC 8555 §6.1: every request carries a User-Agent; Pebble and
-        // Boulder refuse one without (found by scripts/acme-pebble-check.sh).
+        // Boulder refuse one without (found by scripts/test/acme-pebble-check.sh).
         let agent = req
             .headers()
             .get(wafi_http_types::header::USER_AGENT)

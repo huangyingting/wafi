@@ -1746,7 +1746,7 @@ mod tests {
     /// URL-decoded), under every chain of the CRS's rules. Skipped as
     /// `tests/crs_conformance.rs` is: with `SKIP_CRS_CONFORMANCE=1`, or
     /// without `CRS_DIR` and a local checkout, so `cargo test --workspace`
-    /// works anywhere; scripts/crs-conformance.sh sets `CRS_DIR` and runs
+    /// works anywhere; scripts/test/crs-conformance.sh sets `CRS_DIR` and runs
     /// it, which makes the corpus mandatory there.
     #[test]
     fn chains_sharing_steps_transform_the_crs_corpus_as_each_alone() {
@@ -1759,7 +1759,7 @@ mod tests {
             std::path::PathBuf::from,
         );
         if !explicit && !dir.join("rules").is_dir() {
-            eprintln!("CRS corpus not present; run scripts/crs-conformance.sh for this test");
+            eprintln!("CRS corpus not present; run scripts/test/crs-conformance.sh for this test");
             return;
         }
         fn files(dir: &std::path::Path, ext: &str, out: &mut Vec<std::path::PathBuf>) {

@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 # memcpy, memmove, memset, memcmp and bcmp for the static (musl) release,
-# in place of musl's (docs/performance-tuning.md §28). Exported only when
+# in place of musl's (docs/performance/tuning.md §28). Exported only when
 # the target's C library is musl; glibc builds keep glibc's.
 
 [dev-dependencies]

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The evaluation on several rigs at once (docs/evaluation.md): the scenarios
+# The evaluation on several rigs at once (docs/benchmarks/evaluation.md): the scenarios
 # on one shared queue that every rig takes from, then one scorecard over all
 # of them.
 #
@@ -13,7 +13,7 @@
 # scorecard can show the rigs' spread.
 #
 # Rigs are a shared pool: NRIGS of them (6) are leased with LEASE
-# (scripts/ci/rig-lease.sh; owner LEASE_OWNER), renewed while the run
+# (scripts/dev/rig-lease.sh; owner LEASE_OWNER), renewed while the run
 # lasts and released at the end, however it ends. RIGS="n ..." uses those
 # rigs as they are instead (the caller holds them).
 #
@@ -44,7 +44,7 @@
 # the pool, which deallocates idle ones). PLAIN and WAF are passed to all.sh.
 set -uo pipefail
 EVAL=$(cd "$(dirname "$0")" && pwd)
-PROXIES_DIR=$(cd "$EVAL/../bench/proxies" && pwd)
+PROXIES_DIR=$(cd "$EVAL/../perf/proxies" && pwd)
 BIN=${1:?usage: parallel.sh <wafi-gateway binary> [scenario...]}; shift
 [ -n "${DRY:-}" ] || [ -x "$BIN" ] || { echo "not an executable: $BIN" >&2; exit 2; }
 SCENARIOS=("$@")
@@ -113,7 +113,7 @@ fi
 OUT=${OUT:-$HOME/wafi-work/reports/eval/parallel-$(date -u +%Y%m%d-%H%M)}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
-LEASE=${LEASE:-$(cd "$EVAL/../ci" && pwd)/rig-lease.sh} LEASE_OWNER=${LEASE_OWNER:-eval-parallel-$$}
+LEASE=${LEASE:-$(cd "$EVAL/../dev" && pwd)/rig-lease.sh} LEASE_OWNER=${LEASE_OWNER:-eval-parallel-$$}
 LEASED=() JOBS=() WORKERS=()
 # Waits for this step's jobs only (a bare wait would wait for the renewer).
 wait_jobs() { [ ${#JOBS[@]} -eq 0 ] || wait "${JOBS[@]}"; JOBS=(); }
@@ -271,7 +271,7 @@ rm -f "$QUEUE" "$QUEUE.lock"
 jq -s 'map({(.scenario): .rig}) | add // {}' "$OUT/durations.jsonl" > "$OUT/groups.json" 2> /dev/null || echo '{}' > "$OUT/groups.json"
 echo "minutes this run (DURATIONS_FROM=$OUT for the next run's order):"
 jq -rs 'map("[\(.scenario)]=\(.minutes | ceil)") | join(" ")' "$OUT/durations.jsonl" 2> /dev/null
-python3 -I "$EVAL/report.py" "$OUT" > "$OUT/scorecard.md"
+python3 -I "$EVAL/lib/report.py" "$OUT" > "$OUT/scorecard.md"
 echo "scorecard: $OUT/scorecard.md"
 if [ "${STOP:-}" = 1 ]; then
   for r in "${UP[@]}"; do RIG=$r "$PROXIES_DIR/up.sh" stop > /dev/null & JOBS+=($!); done

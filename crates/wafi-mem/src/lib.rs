@@ -1,5 +1,5 @@
 //! `memcpy`, `memmove`, `memset`, `memcmp` and `bcmp` for the static (musl)
-//! release, in place of musl's (docs/performance-tuning.md §28).
+//! release, in place of musl's (docs/performance/tuning.md §28).
 //!
 //! musl's x86-64 `memcpy` and `memset` are `rep movsq`/`rep stosq` with
 //! byte-wise `movsb`/`stosb` heads and tails, which take tens of cycles to
@@ -95,7 +95,7 @@ pub mod export {
 /// are this crate's: the addresses the C names resolve to, declared in the
 /// crate that expands the macro (the binary's own code, not this crate's),
 /// against these functions'. The gateway binaries answer it (`mem-check`),
-/// and scripts/package-gateway.sh asks the stripped release binaries.
+/// and scripts/release/package-gateway.sh asks the stripped release binaries.
 /// Always false where the crate defines no symbols (glibc builds).
 #[macro_export]
 macro_rules! c_symbols_are_ours {

@@ -1052,7 +1052,7 @@ impl Transaction {
     /// inspection IR can adopt it (`wafi_inspect::Ir::with_model`) instead
     /// of parsing the request again: the WAF's parse, with every
     /// `ctl:requestBodyProcessor`, limit and body-error decision it made, is
-    /// the one later stages read (docs/performance-architecture.md §10).
+    /// the one later stages read (docs/performance/architecture.md §10).
     pub fn into_request_model(self) -> crate::variables::RequestData {
         self.request
     }

@@ -770,7 +770,7 @@ impl RequestData {
     /// Under a declared type only code reading the raw body as a form itself
     /// (`parse_str(file_get_contents('php://input'))`) would; for it, the
     /// text of each fragment is in a JSON value, still `%`-encoded
-    /// (docs/waf-feature-parity.md).
+    /// (docs/waf/feature-parity.md).
     ///
     /// The sniff costs one byte check unless the body starts with `{` or `[`
     /// and ends with `}` or `]`; a document that then fails is read again

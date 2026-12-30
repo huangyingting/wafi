@@ -1,5 +1,5 @@
 //! High-performance, security-hardened HTTP/1.1, HTTP/2 and HTTP/3 engine for
-//! WaFi. Layers (docs/http-architecture.md): `proto` (wire codecs, no I/O),
+//! WaFi. Layers (docs/architecture/http.md): `proto` (wire codecs, no I/O),
 //! `semantics` (message rules shared by every version), `server` and
 //! `client` (connection drivers), `router`.
 //!

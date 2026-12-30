@@ -1,7 +1,7 @@
 //! maxmind/MaxMind-DB's test databases against the gateway's MaxMind DB
 //! reader (`security::geo::Geo`, over `wafi_common::mmdb`).
 //!
-//! Data: `scripts/testdata/fetch.sh maxmind`, read from
+//! Data: `scripts/test/testdata/fetch.sh maxmind`, read from
 //! `$WAFI_TEST_DATA/maxmind-db`; skipped when `WAFI_TEST_DATA` is unset.
 //!
 //! - The GeoIP2/GeoLite2 test databases: every network of their JSON source
@@ -25,13 +25,13 @@ use wafi_core::security::geo::Geo;
 
 fn data_dir() -> Option<PathBuf> {
     let Some(root) = std::env::var_os("WAFI_TEST_DATA") else {
-        eprintln!("WAFI_TEST_DATA unset: skipping (see scripts/testdata/fetch.sh)");
+        eprintln!("WAFI_TEST_DATA unset: skipping (see scripts/test/testdata/fetch.sh)");
         return None;
     };
     let dir = PathBuf::from(root).join("maxmind-db");
     assert!(
         dir.is_dir(),
-        "{} missing: run scripts/testdata/fetch.sh",
+        "{} missing: run scripts/test/testdata/fetch.sh",
         dir.display()
     );
     Some(dir)

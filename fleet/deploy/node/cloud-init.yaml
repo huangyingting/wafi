@@ -1,0 +1,173 @@
+#cloud-config
+# WaFi Spot node. Rendered per node by fleet/scripts/deploy.py; placeholder markers
+# are substituted. Contains the node's WireGuard private key: delivered only
+# through the VM's protected custom data.
+package_update: true
+packages:
+  - wireguard-tools
+  - nftables
+  - jq
+  - unattended-upgrades
+
+write_files:
+  - path: /etc/wireguard/wg0.conf
+    permissions: "0600"
+    content: |
+      [Interface]
+      PrivateKey = @@WG_PRIVATE_KEY@@
+      Address = @@TUNNEL_IP@@/32
+
+      [Peer]
+      # WaFi Gateway (hub). Only the hub address is routed into the tunnel.
+      PublicKey = @@HUB_PUBLIC_KEY@@
+      Endpoint = @@HUB_ENDPOINT@@
+      AllowedIPs = 10.77.0.1/32
+      PersistentKeepalive = 25
+  - path: /etc/nftables.conf
+    permissions: "0644"
+    content: |
+      #!/usr/sbin/nft -f
+      flush ruleset
+      table inet filter {
+        chain input {
+          type filter hook input priority 0; policy drop;
+          ct state established,related accept
+          ct state invalid drop
+          iif lo accept
+          ip protocol icmp icmp type { destination-unreachable, time-exceeded } accept
+          # Azure platform services (DHCP, DNS, VM agent).
+          ip saddr 168.63.129.16 accept
+          udp sport 67 udp dport 68 accept
+          # Only the gateway, through the tunnel, reaches the model backend
+          # and the node agent.
+          iifname "wg0" ip saddr 10.77.0.1 tcp dport { 8000, 9100 } accept
+        }
+        chain forward {
+          type filter hook forward priority 0; policy drop;
+        }
+        chain output {
+          type filter hook output priority 0; policy accept;
+        }
+      }
+  - path: /etc/wafi/node-agent.toml
+    permissions: "0644"
+    content: |
+      node_id = "@@NODE_ID@@"
+      controller_url = "http://10.77.0.1:7001"
+      listen = "@@TUNNEL_IP@@:9100"
+      backend_health_url = "http://@@TUNNEL_IP@@:8000/health"
+  - path: /etc/wafi/mock-llm.env
+    permissions: "0644"
+    content: |
+      MOCK_LISTEN=@@TUNNEL_IP@@:8000
+      MOCK_MODEL=@@MODEL@@
+      MOCK_NODE_ID=@@NODE_ID@@
+      MOCK_API_KEY_FILE=/etc/wafi/backend.key
+      MOCK_TOKENS_PER_SECOND=40
+      MOCK_DEFAULT_MAX_TOKENS=64
+      WAFI_LOG_FORMAT=json
+  - path: /etc/wafi/backend.key
+    permissions: "0640"
+    content: |
+      @@BACKEND_KEY@@
+  - path: /usr/local/sbin/wafi-bootstrap
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      # Install or update node binaries from the gateway's artifact store.
+      # Runs on every boot, so a reboot picks up new releases.
+      set -eu
+      hub=http://10.77.0.1:7001/v1/artifacts
+      dir=/var/lib/wafi/artifacts
+      mkdir -p "$dir"
+      # Nodes may boot before the gateway is configured: wait as long as it takes.
+      until curl -fsS --max-time 10 -o "$dir/manifest.json" "$hub/manifest.json"; do
+        sleep 10
+      done
+      for name in wafi-node-agent wafi-mock-llm; do
+        want=$(jq -r --arg n "$name" '.files[$n]' "$dir/manifest.json")
+        have=$(sha256sum "/usr/local/bin/$name" 2>/dev/null | cut -d' ' -f1 || true)
+        if [ "$want" != "$have" ]; then
+          curl -fsS --max-time 300 -o "$dir/$name.new" "$hub/$name"
+          echo "$want  $dir/$name.new" | sha256sum -c - >/dev/null
+          install -m 0755 "$dir/$name.new" "/usr/local/bin/$name"
+          rm -f "$dir/$name.new"
+          echo "installed $name $want"
+        fi
+      done
+  - path: /etc/systemd/system/wafi-bootstrap.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Fetch WaFi node binaries from the gateway
+      After=network-online.target wg-quick@wg0.service
+      Wants=network-online.target
+      Requires=wg-quick@wg0.service
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      TimeoutStartSec=infinity
+      ExecStart=/usr/local/sbin/wafi-bootstrap
+
+      [Install]
+      WantedBy=multi-user.target
+  - path: /etc/systemd/system/wafi-mock-llm.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=WaFi mock LLM backend (stands in for vLLM)
+      After=wafi-bootstrap.service wg-quick@wg0.service
+      Requires=wafi-bootstrap.service wg-quick@wg0.service
+
+      [Service]
+      User=wafi
+      Group=wafi
+      EnvironmentFile=/etc/wafi/mock-llm.env
+      ExecStart=/usr/local/bin/wafi-mock-llm
+      NoNewPrivileges=yes
+      ProtectSystem=strict
+      ProtectHome=yes
+      PrivateTmp=yes
+      PrivateDevices=yes
+      RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+      SystemCallFilter=@system-service
+      Restart=always
+      RestartSec=2
+
+      [Install]
+      WantedBy=multi-user.target
+  - path: /etc/systemd/system/wafi-node-agent.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=WaFi node agent
+      After=wafi-bootstrap.service wg-quick@wg0.service
+      Requires=wafi-bootstrap.service wg-quick@wg0.service
+
+      [Service]
+      User=wafi
+      Group=wafi
+      Environment=WAFI_LOG_FORMAT=json
+      ExecStart=/usr/local/bin/wafi-node-agent --config /etc/wafi/node-agent.toml
+      NoNewPrivileges=yes
+      ProtectSystem=strict
+      ProtectHome=yes
+      PrivateTmp=yes
+      PrivateDevices=yes
+      RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+      SystemCallFilter=@system-service
+      Restart=always
+      RestartSec=2
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - useradd --system --home-dir /var/lib/wafi --shell /usr/sbin/nologin wafi || true
+  - chown root:wafi /etc/wafi/backend.key
+  - install -d -m 0755 -o root -g root /run/wafi
+  - systemctl enable --now nftables
+  - systemctl enable --now wg-quick@wg0
+  - systemctl daemon-reload
+  - systemctl enable --now wafi-bootstrap wafi-mock-llm wafi-node-agent

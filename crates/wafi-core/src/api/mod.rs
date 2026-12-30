@@ -1,5 +1,5 @@
 //! Unified Contract-Driven API Security Engine (`[sites.<name>.api]`, Issues #57,
-//! #82, #141, #149, #169; see `docs/api-security-contract.md`).
+//! #82, #141, #149, #169; see `docs/security/api-contract.md`).
 //!
 //! Compiles an OpenAPI 3.x specification (or a traffic-learned draft from
 //! [`Inventory`]) into one immutable `ApiContract` (`Spec`):

@@ -40,7 +40,7 @@ directory), `semantic` (on by default) and `rules` (extra files).
 ## 2. Goals
 
 1. **Security first.** Hostile input must not crash the process, exhaust CPU
-   or memory, or subvert a security verdict. Read `docs/security-practices.md`
+   or memory, or subvert a security verdict. Read `docs/security/practices.md`
    before editing any parser, protocol driver, codec, redactor, or policy
    boundary.
    - **Fix the whole bug class within its trust boundary.** Sweep sibling
@@ -54,7 +54,7 @@ directory), `semantic` (on by default) and `rules` (extra files).
      backend-quirk emulation, or duplicate protocol parsers in redactors:
      flag ambiguous/malformed input (`REQBODY_ERROR` / `IncompleteInspection`)
      and enforce at the policy layer, or fail closed (whole-body redaction on
-     malformed bodies) (`docs/engineering-lessons.md` §4, #172).
+     malformed bodies) (`docs/development/engineering-lessons.md` §4, #172).
    - **Bound audit loops (max 2 rounds).** Separate *must-fix defects*
      (panics, verified `O(N^2)` CPU / unbounded memory DoS, smuggling,
      auth/BOLA/tenant bypasses, secret leaks) from *WAF detection edge cases*
@@ -66,13 +66,13 @@ directory), `semantic` (on by default) and `rules` (extra files).
    - **Complexity budget.** If a production file exceeds **2,000 lines**, or
      a single security fix adds **> +300 production lines** (excluding
      tests), stop and review the architecture before patching
-     (`docs/security-practices.md` §1.6).
+     (`docs/security/practices.md` §1.6).
 
 2. **Own the code on the request path.** Replace third-party crates on hot or
    untrusted-input paths only with in-house code that is conformant (official
    suites + differential tests), safe (fuzzed, limits tested), and faster in
    every measured case—single-threaded, on the portable baseline, and on
-   every CPU family (`docs/testing.md`). On untrusted request paths, security
+   every CPU family (`docs/development/testing.md`). On untrusted request paths, security
    wins over permissive reference quirks: refuse what the reference wrongly
    accepts and record the reason in `.known` or `tools/compare/README.md`.
 
@@ -84,8 +84,8 @@ directory), `semantic` (on by default) and `rules` (extra files).
    licence check and a `NOTICE`.
 
 4. **Gateway throughput vs nginx**, for both plain serving and full-CRS WAF
-   CPU cost (`docs/proxy-benchmark-results.md`,
-   `docs/performance-architecture.md`).
+   CPU cost (`docs/benchmarks/proxy-results.md`,
+   `docs/performance/architecture.md`).
 
 ### Optimisation policy & Generality
 
@@ -117,17 +117,17 @@ cargo fmt --all --check
 
 # External conformance suites (skip when WAFI_TEST_DATA is unset).
 # ext_* runners exist in wafi-modsec, wafi-common, wafi-core, wafi-classifier.
-scripts/testdata/fetch.sh
+scripts/test/testdata/fetch.sh
 WAFI_TEST_DATA=<dir> cargo test --release -p <crate> --test 'ext_*'
 
-scripts/security-audit-tests.sh                  # security invariants & audit
-scripts/crs-conformance.sh                       # OWASP CRS exact count gate
+scripts/test/security-audit-tests.sh                  # security invariants & audit
+scripts/test/crs-conformance.sh                       # OWASP CRS exact count gate
 (cd tools/compare && cargo test --release)       # differential tests
 fuzz/run.sh 60                                   # workspace fuzz targets
 FUZZ_DIR=crates/wafi-http/fuzz fuzz/run.sh 60    # HTTP/1.1 & HTTP/2 codecs
 ```
 
-- Build-VM batch runner: `scripts/ci/gates.sh`.
+- Build-VM batch runner: `scripts/dev/gates.sh`.
 - `crates/wafi-modsec/tests/data/*.known` are ratchets (known failures only
   go down).
 - Test recursion on a 2 MiB thread (tokio's stack) in `--release`.
@@ -136,25 +136,25 @@ FUZZ_DIR=crates/wafi-http/fuzz fuzz/run.sh 60    # HTTP/1.1 & HTTP/2 codecs
 
 ## 4. Profiling
 
-- `scripts/profile/profile.sh [scenario]`: gateway CPU profile per crate.
-- `scripts/bench/callgrind-check.sh`: instructions/iter vs baseline (`tools/compare`).
+- `scripts/perf/profile/profile.sh [scenario]`: gateway CPU profile per crate.
+- `scripts/perf/micro/callgrind-check.sh`: instructions/iter vs baseline (`tools/compare`).
 - For WAF changes, compare instructions per transaction before and after.
-- Read `docs/performance-practices.md` before optimising.
+- Read `docs/performance/practices.md` before optimising.
 
 ## 5. Documents
 
 | Topic | Document |
 | --- | --- |
 | gateway config & features | `docs/gateway.md` |
-| HTTP & performance architecture | `docs/http-architecture.md`, `docs/performance-architecture.md` |
-| security model, rules & findings | `docs/security-model.md`, `docs/security-practices.md`, `docs/security-findings.md` |
-| API security contract | `docs/api-security-contract.md` |
-| performance rules & tuning | `docs/performance-practices.md`, `docs/performance-tuning.md` |
-| WAF parity, semantic & grammar engines | `docs/waf-feature-parity.md`, `docs/waf-semantic-engine.md`, `docs/semantic-declarative-engine.md` |
-| testing, engineering lessons & decisions | `docs/testing.md`, `docs/engineering-lessons.md`, `docs/decisions.md` |
-| benchmarks & component results | `docs/component-results.md`, `docs/proxy-benchmark-results.md`, `docs/waf-engine-benchmark.md` |
+| HTTP & performance architecture | `docs/architecture/http.md`, `docs/performance/architecture.md` |
+| security model, rules & findings | `docs/security/model.md`, `docs/security/practices.md`, `docs/security/findings.md` |
+| API security contract | `docs/security/api-contract.md` |
+| performance rules & tuning | `docs/performance/practices.md`, `docs/performance/tuning.md` |
+| WAF parity, semantic & grammar engines | `docs/waf/feature-parity.md`, `docs/waf/semantic-engine.md`, `docs/waf/declarative-engine.md` |
+| testing, engineering lessons & decisions | `docs/development/testing.md`, `docs/development/engineering-lessons.md`, `docs/development/decisions.md` |
+| benchmarks & component results | `docs/performance/component-results.md`, `docs/benchmarks/proxy-results.md`, `docs/benchmarks/waf-engine.md` |
 
-Other area docs (operations, HA, DDoS, build rigs, eval sets) live in `docs/`.
+Other area docs (operations, HA, DDoS, build rigs, eval sets) live in `docs/` (index: `docs/README.md`; scripts: `scripts/README.md`).
 **Documents can lag the code** (especially benchmarks): verify claims against
 source, and update affected docs in the same commit when changing code,
 names, settings, or commands.

@@ -1,6 +1,6 @@
 //! Where the inspection layer (`wafi-inspect`) meets this gateway's compute
 //! scheduler (`wafi-runtime`): its placement by cost and its result cache
-//! (docs/performance-architecture.md §10). `wafi-inspect` defines the
+//! (docs/performance/architecture.md §10). `wafi-inspect` defines the
 //! traits and depends on neither; these adapters implement them here, the
 //! one crate that holds both.
 

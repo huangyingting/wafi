@@ -1,4 +1,4 @@
-//! Reserved lanes and batch gathering (docs/performance-architecture.md
+//! Reserved lanes and batch gathering (docs/performance/architecture.md
 //! §8.2).
 //!
 //! Some modules cannot share the pool's threads job by job:

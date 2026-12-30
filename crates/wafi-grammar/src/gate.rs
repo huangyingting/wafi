@@ -1,4 +1,4 @@
-//! The derived prefilter, flattened (docs/semantic-declarative-engine.md
+//! The derived prefilter, flattened (docs/waf/declarative-engine.md
 //! §1.4): every rule's byte-class and literal requirements, deduplicated
 //! across rules, contexts and specs, with the checks another check already
 //! implies dropped. Up to 64 checks are decided together by eight table

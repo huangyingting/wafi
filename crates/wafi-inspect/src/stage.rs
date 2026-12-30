@@ -1,6 +1,6 @@
 //! The interface every inspector implements: CRS rules, semantic analysers,
 //! an ML scorer, schema validation, the LLM guard, response checks
-//! (docs/performance-architecture.md §4).
+//! (docs/performance/architecture.md §4).
 
 use std::ops::Range;
 
@@ -37,12 +37,12 @@ pub struct Reads {
 /// answers, first. Cost orders stages only within one precedence, so the
 /// order operators see (which status, audit event and log outcome a request
 /// gets when two stages would refuse it) never depends on costs
-/// (docs/performance-architecture.md §10).
+/// (docs/performance/architecture.md §10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Precedence(pub u8);
 
 /// What a stage expects to spend on a request, in the units the compute
-/// scheduler places work by (docs/performance-architecture.md §3).
+/// scheduler places work by (docs/performance/architecture.md §3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct Cost(pub u64);
 

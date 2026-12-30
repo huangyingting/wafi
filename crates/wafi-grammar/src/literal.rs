@@ -1,5 +1,5 @@
 //! The literal prefilter, derived from the rules
-//! (docs/semantic-declarative-engine.md §1.4).
+//! (docs/waf/declarative-engine.md §1.4).
 //!
 //! Every match of a rule contains certain byte strings: a token kind whose
 //! tokens are all literals (`(`, `//`), a word of a set, a pattern text,

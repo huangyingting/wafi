@@ -1,7 +1,7 @@
 //! IDNA against web-platform-tests' `url/resources/toascii.json` and
 //! Punycode against RFC 3492's sample strings (section 7.1).
 //!
-//! Data: `scripts/testdata/fetch.sh wpt rfc`, read from `$WAFI_TEST_DATA`;
+//! Data: `scripts/test/testdata/fetch.sh wpt rfc`, read from `$WAFI_TEST_DATA`;
 //! skipped when `WAFI_TEST_DATA` is unset.
 //!
 //! toascii.json is the URL Standard's "domain to ASCII" (not strict): UTS #46
@@ -33,7 +33,7 @@ const URL_ASCII: &str = "URL Standard: ASCII domains are not checked (UTS #46 ch
 
 fn data_dir() -> Option<PathBuf> {
     let Some(root) = std::env::var_os("WAFI_TEST_DATA") else {
-        eprintln!("WAFI_TEST_DATA unset: skipping (see scripts/testdata/fetch.sh)");
+        eprintln!("WAFI_TEST_DATA unset: skipping (see scripts/test/testdata/fetch.sh)");
         return None;
     };
     Some(PathBuf::from(root))
@@ -68,7 +68,7 @@ fn wpt_toascii() {
     let path = root.join("wpt/toascii.json");
     let cases: Vec<wafi_common::json::Value> = wafi_common::json::from_slice(
         &std::fs::read(&path)
-            .unwrap_or_else(|e| panic!("{}: {e}: run scripts/testdata/fetch.sh", path.display())),
+            .unwrap_or_else(|e| panic!("{}: {e}: run scripts/test/testdata/fetch.sh", path.display())),
     )
     .unwrap();
     let options = Options {
@@ -169,7 +169,7 @@ fn rfc3492_samples(text: &str) -> Vec<(String, String, String)> {
 fn rfc3492_sample_strings() {
     let Some(root) = data_dir() else { return };
     let text = std::fs::read_to_string(root.join("rfc/rfc3492.txt"))
-        .expect("rfc3492.txt: run scripts/testdata/fetch.sh");
+        .expect("rfc3492.txt: run scripts/test/testdata/fetch.sh");
     let samples = rfc3492_samples(&text);
     assert!(samples.len() >= 19, "found {} samples", samples.len());
     let mut failed = Vec::new();

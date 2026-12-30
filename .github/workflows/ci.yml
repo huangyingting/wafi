@@ -39,7 +39,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: scripts/crs-conformance.sh
+      - run: scripts/test/crs-conformance.sh
 
   # The WAF engine against ModSecurity v3.0.19's own regression and unit
   # suites (v3.0.14's regression suite too), libinjection's and the digest
@@ -58,8 +58,8 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: /home/runner/wafi-testdata
-          key: wafi-testdata-${{ hashFiles('scripts/testdata/fetch.sh') }}
-      - run: scripts/testdata/fetch.sh modsecurity libinjection rfc cavp
+          key: wafi-testdata-${{ hashFiles('scripts/test/testdata/fetch.sh') }}
+      - run: scripts/test/testdata/fetch.sh modsecurity libinjection rfc cavp
       - run: >-
           cargo test --release -p wafi-modsec
           --test ext_modsec_regression --test ext_modsec_unit
@@ -74,13 +74,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p wafi-gateway
-      - run: scripts/test-xdp.sh
+      - run: scripts/test/xdp.sh
       # The proxy features with the release binary over real TLS: client
       # certificates, rules, CORS, balancing, the cache, tracing, a reload
       # under load.
-      - run: python3 scripts/proxy-e2e.py
+      - run: python3 scripts/test/proxy-e2e.py
       # The console in headless Chrome (preinstalled on the runner).
-      - run: GW=target/release/wafi-gateway scripts/console-smoke.sh
+      - run: GW=target/release/wafi-gateway scripts/test/console-smoke.sh
 
   # Certificates from Pebble (Let's Encrypt's test CA): every challenge,
   # wildcards, on-demand issuance, the cache.
@@ -91,13 +91,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p wafi-gateway
-      - run: scripts/acme-pebble-check.sh
+      - run: scripts/test/acme-pebble-check.sh
 
   actuator:
     runs-on: ubuntu-24.04
     defaults:
       run:
-        working-directory: actuator
+        working-directory: fleet/actuator
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -118,13 +118,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -r actuator/requirements.txt
+      - run: pip install -r fleet/actuator/requirements.txt
       - run: cargo build --workspace
-      - run: python scripts/local-e2e.py
+      - run: python fleet/scripts/local-e2e.py
 
   bicep:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - run: az bicep install
-      - run: for f in infra/*/main.bicep; do az bicep build --file "$f" --stdout > /dev/null; done
+      - run: for f in fleet/infra/*/main.bicep; do az bicep build --file "$f" --stdout > /dev/null; done

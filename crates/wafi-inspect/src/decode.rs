@@ -1,5 +1,5 @@
 //! Decoded variants of a value, each with the decodings that produced it
-//! (docs/waf-semantic-engine.md step 1), within depth, count, size and work
+//! (docs/waf/semantic-engine.md step 1), within depth, count, size and work
 //! budgets.
 //!
 //! Decodings tried on a value (and, to `max_depth`, on what they produce):
@@ -688,7 +688,7 @@ fn gzip(value: &[u8], max: usize) -> Option<Vec<u8>> {
 /// ZIP64 EOCD/extra fields, bit-3 Data Descriptors, and trailing bytes) with a
 /// contiguous Local File Header fallback for truncated/EOCD-less streams.
 /// Ambiguous/polyglot multi-parser ZIPs are intentionally not emulated here
-/// (see `docs/decisions.md` and `docs/engineering-lessons.md` §4).
+/// (see `docs/development/decisions.md` and `docs/development/engineering-lessons.md` §4).
 fn zip(value: &[u8], max: usize) -> Option<Vec<u8>> {
     const LOCAL: &[u8] = b"PK\x03\x04";
     const CD: &[u8] = b"PK\x01\x02";

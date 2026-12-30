@@ -3359,7 +3359,7 @@ fn body_checks_busy(app: &App, site: &Site, log: Logged) -> Response {
 
 /// One of the request-body checks, in the order they decide: the first
 /// that refuses answers, and the rest do not run
-/// (docs/performance-architecture.md §10).
+/// (docs/performance/architecture.md §10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BodyCheck {
     /// The WAF's body phase (CRS's argument rules).
@@ -3436,7 +3436,7 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
     }
 
     /// Which check's refusal answers when several would refuse: the order
-    /// the gateway has always used (docs/performance-architecture.md §10).
+    /// the gateway has always used (docs/performance/architecture.md §10).
     fn precedence(&self) -> wafi_inspect::Precedence {
         wafi_inspect::Precedence(match self {
             BodyCheck::Waf => 0,
@@ -6805,7 +6805,7 @@ mod ws_relay_tests {
         assert_eq!((seen, outcome), (vec![], "closed:policy_violation"));
     }
 
-    /// Finding E9 (docs/security-findings.md): binary messages skipped the
+    /// Finding E9 (docs/security/findings.md): binary messages skipped the
     /// WAF, so attack text sent with the binary opcode reached the upstream.
     /// Under the default it is refused, in one frame or fragmented.
     #[tokio::test]

@@ -1,6 +1,6 @@
 //! WaFi's HTTP message model and body traits, replacing the `http` (1.x),
 //! `http-body` (1.x) and `http-body-util` (0.1) crates on the request path
-//! (docs/decisions.md, 2026-12-28; issue #136; docs/http-architecture.md,
+//! (docs/development/decisions.md, 2026-12-28; issue #136; docs/architecture/http.md,
 //! layer L0).
 //!
 //! The API mirrors the parts of those crates WaFi uses, with the same

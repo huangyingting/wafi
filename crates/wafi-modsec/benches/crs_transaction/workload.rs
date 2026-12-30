@@ -1,16 +1,16 @@
 //! Full OWASP CRS, one transaction per request, as the gateway runs it: the
 //! rules the gateway loads (crates/wafi-core/waf with third_party/coreruleset),
-//! blocking mode, and the four requests of scripts/profile (a GET with a
+//! blocking mode, and the four requests of scripts/perf/profile (a GET with a
 //! query and browser headers, a 1.8 KB JSON POST, a form POST and a blocked
 //! SQL injection), then the WAF head-to-head fixtures
-//! (scripts/bench/waf-compare/fixtures.json, named `wc_<name>`, with the
+//! (scripts/perf/waf-engine/fixtures.json, named `wc_<name>`, with the
 //! tuned site's host and a Content-Length). Each transaction covers
 //! creation, the request line and headers, phase 1, the body and phase 2,
 //! and drop.
 //!
 //! Instructions per transaction: `CRS_TX_ITERS=<n>` under
 //! `valgrind --tool=callgrind --toggle-collect='*Engine*run*'`, the count
-//! over `n` (docs/component-results.md, "The WAF engine").
+//! over `n` (docs/performance/component-results.md, "The WAF engine").
 //!
 //! The engine is `super::engine`, so that an A/B comparison can include this
 //! file once per engine version; common.rs times it.
@@ -39,7 +39,7 @@ pub struct Scenario {
 
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
 
-/// scripts/profile/profile.sh's body.json, as Python's json.dumps writes it.
+/// scripts/perf/profile/profile.sh's body.json, as Python's json.dumps writes it.
 fn order_json() -> String {
     let items: Vec<String> = (0..18)
         .map(|i| {
@@ -56,10 +56,10 @@ fn order_json() -> String {
     )
 }
 
-/// scripts/bench/waf-compare/fixtures.json, as `wc_<name>`.
+/// scripts/perf/waf-engine/fixtures.json, as `wc_<name>`.
 fn waf_compare() -> Vec<Scenario> {
     use wafi_common::json::Value;
-    let path = repo().join("scripts/bench/waf-compare/fixtures.json");
+    let path = repo().join("scripts/perf/waf-engine/fixtures.json");
     let text = std::fs::read_to_string(&path).expect("the WAF fixtures");
     let list: Value = wafi_common::json::from_str(&text).expect("JSON");
     let s = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or_default().to_string();
@@ -183,13 +183,13 @@ fn repo() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")))
 }
 
-/// What the gateway generates for scripts/profile's proxy site
+/// What the gateway generates for scripts/perf/profile's proxy site
 /// (wafi-core's security/waf_tuning.rs): the CRS defaults for methods and
 /// content types, as the preset of its hosts (`PRESET`), which every
 /// scenario's Host is.
 const TUNING: &str = r#"SecAction "id:9000100,phase:1,pass,nolog,t:none,tag:'wafi-preset/1',setvar:'tx.allowed_methods=|GET| |HEAD| |POST| |OPTIONS|',setvar:'tx.allowed_request_content_type=|application/x-www-form-urlencoded| |multipart/form-data| |text/xml| |application/xml| |application/soap+xml| |application/json|'""#;
 
-/// The rules as the gateway loads them (scripts/profile/gateway.toml.in),
+/// The rules as the gateway loads them (scripts/perf/profile/gateway.toml.in),
 /// with the tuning it generates inserted before the CRS rules.
 pub fn load() -> ModSecurity {
     let repo = repo().canonicalize().expect("the repository");

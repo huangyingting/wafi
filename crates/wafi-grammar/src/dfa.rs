@@ -1,5 +1,5 @@
 //! A lazy token DFA that tells whether any rule of a context can match
-//! (docs/semantic-declarative-engine.md §1.5): one table lookup a token on
+//! (docs/waf/declarative-engine.md §1.5): one table lookup a token on
 //! the common path, so the Pike VM runs only on values some rule may match.
 //!
 //! The DFA reads a superset of the rules' language: `{kind}` and `{kind P}`

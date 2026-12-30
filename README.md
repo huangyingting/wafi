@@ -26,7 +26,7 @@ What it does:
 
 The HTTP stack, the WAF engine and the parsers that read untrusted input are
 WaFi's own code; the third-party crates they replaced are kept only for
-differential tests ([testing](docs/testing.md)).
+differential tests ([testing](docs/development/testing.md)).
 
 ## The two gateway binaries
 
@@ -36,13 +36,13 @@ differential tests ([testing](docs/testing.md)).
 | `wafi-edge` | `crates/wafi-edge` | The same gateway without the LLM API: reverse proxy, WAF, edge protection, authentication and plugins. |
 
 Both are the same core (`wafi-core`) with a different list of compiled-in
-modules; [extensions.md](docs/extensions.md) explains the module API. The
+modules; [extensions.md](docs/architecture/extensions.md) explains the module API. The
 gateway runs on any Linux host as a stand-alone service (a Caddy or nginx
 replacement): [gateway.md](docs/gateway.md) covers installing, configuring
 and operating it. Release packages are fully static (musl) binaries built by
-`scripts/package-gateway.sh`, with profile-guided optimisation by default
+`scripts/release/package-gateway.sh`, with profile-guided optimisation by default
 (8–26% less CPU per request in the 2026-12-29 measurement,
-[performance-tuning.md](docs/performance-tuning.md) §27).
+[performance/tuning.md](docs/performance/tuning.md) §27).
 
 ## Crates
 
@@ -50,9 +50,9 @@ and operating it. Release packages are fully static (musl) binaries built by
 | --- | --- |
 | `wafi-common` | In-house replacements of third-party crates: codecs (hex, Base64, percent-encoding, forms, zstd), JSON and JSON Schema, YAML, Unicode and IDNA, a bounded cache, metrics, per-request memory arenas, CPU instruction-set selection, and the types shared by the gateway, the controller and the node agent |
 | `wafi-http-types` | The HTTP message model (request, response, URI, headers, method, status, version) and the body traits |
-| `wafi-http` | HTTP/1.1, HTTP/2 and HTTP/3 codecs, servers and clients on one set of message rules and limits; the router, WHATWG URL parser, WebSocket and server-sent events ([http-architecture.md](docs/http-architecture.md)) |
-| `wafi-grammar` | Declarative injection grammars: language specifications compiled to lexers and token-pattern automata ([semantic-declarative-engine.md](docs/semantic-declarative-engine.md)) |
-| `wafi-semantic` | Semantic attack analysis in 13 languages (SQL, shell, XSS, path, SSRF, template, NoSQL, XML, LDAP, XPath, ...) behind the WAF operators `@detectSQLi2` … `@detectSemantic` ([waf-semantic-engine.md](docs/waf-semantic-engine.md)) |
+| `wafi-http` | HTTP/1.1, HTTP/2 and HTTP/3 codecs, servers and clients on one set of message rules and limits; the router, WHATWG URL parser, WebSocket and server-sent events ([architecture/http.md](docs/architecture/http.md)) |
+| `wafi-grammar` | Declarative injection grammars: language specifications compiled to lexers and token-pattern automata ([waf/declarative-engine.md](docs/waf/declarative-engine.md)) |
+| `wafi-semantic` | Semantic attack analysis in 13 languages (SQL, shell, XSS, path, SSRF, template, NoSQL, XML, LDAP, XPath, ...) behind the WAF operators `@detectSQLi2` … `@detectSemantic` ([waf/semantic-engine.md](docs/waf/semantic-engine.md)) |
 | `wafi-inspect` | The request analysis model (each request is parsed once and inspected in stages) and the body parsers (forms, multipart, JSON, XML) the WAF uses |
 | `wafi-modsec` | The WAF engine: the SecLang rule language, ModSecurity v3 semantics, operators, transformations, a libinjection port ([its README](crates/wafi-modsec/README.md)) |
 | `wafi-runtime` | The compute pool that runs CPU-heavy checks off the network threads (priorities, per-client fairness, deadlines, admission control) |
@@ -101,11 +101,10 @@ Other directories:
 | `tools/compare` | Differential tests and benchmarks of WaFi's code against the crates it replaced (a Cargo workspace of its own, [README](tools/compare/README.md)) |
 | `fuzz/` | cargo-fuzz targets for every parser and decoder that reads untrusted input ([README](fuzz/README.md)) |
 | `third_party/coreruleset` | OWASP CRS v4.32.0, the rules the gateway ships (Apache-2.0) |
-| `deploy/` | The security policy, systemd units and node cloud-init of the Fleet deployment; `deploy/standalone/` installs the gateway on any Linux host |
-| `infra/` | Bicep templates of the Fleet deployment (gateway VM, actuators, Spot node groups) |
-| `actuator/` | The Fleet deployment's per-tenant Azure Function (Python) |
-| `scripts/` | Test, benchmark, build and deployment scripts |
-| `docs/` | Design, security, performance, testing and operations documents |
+| `deploy/` | Installing and running the gateway: `deploy/standalone/` (any Linux host: install script and example configuration), `deploy/gateway/` (systemd units, log rotation, the default security policy) |
+| `scripts/` | Scripts by purpose: tests, performance, WAF detection quality, the rig evaluation, release builds and the development machines ([README](scripts/README.md)) |
+| `docs/` | Documents by area: architecture, security, WAF, performance, benchmarks, development, Fleet ([index](docs/README.md)) |
+| `fleet/` | Everything of the Fleet deployment that is not a crate: its Azure Function, Bicep templates, node cloud-init and deployment scripts ([README](fleet/README.md)) |
 
 ## Fleet: the deployment WaFi started as
 
@@ -116,7 +115,7 @@ deployment of the gateway, not part of the gateway product: a fixed gateway
 VM runs `wafi-gateway` and a controller (`wafi-controller`) that keeps each
 model at its replica count; each GPU node runs a node agent
 (`wafi-node-agent`) and the model server; a per-tenant Azure Function
-(`actuator/`) starts and stops the VMs. Today the nodes run
+(`fleet/actuator/`) starts and stops the VMs. Today the nodes run
 `wafi-mock-llm`, an OpenAI-compatible simulator, in place of vLLM.
 
 ```mermaid
@@ -138,22 +137,22 @@ flowchart LR
     act -- "managed identity: start, deallocate" --> node
 ```
 
-Fleet's design: [fleet-architecture.md](docs/fleet-architecture.md); how to
-deploy and run it: [fleet-operations.md](docs/fleet-operations.md); several
-gateways sharing state: [high-availability.md](docs/high-availability.md).
+Fleet's design: [fleet/architecture.md](docs/fleet/architecture.md); how to
+deploy and run it: [fleet/operations.md](docs/fleet/operations.md); several
+gateways sharing state: [high-availability.md](docs/architecture/high-availability.md).
 
 ## Where to read next
 
 | To ... | Read |
 | --- | --- |
 | install and configure the gateway | [gateway.md](docs/gateway.md) |
-| understand the threats and the controls against them | [security-model.md](docs/security-model.md), [security-practices.md](docs/security-practices.md) |
-| see how the HTTP stack is built | [http-architecture.md](docs/http-architecture.md) |
-| write a gateway module | [extensions.md](docs/extensions.md) |
-| understand the WAF engine | [crates/wafi-modsec/README.md](crates/wafi-modsec/README.md), [waf-feature-parity.md](docs/waf-feature-parity.md), [waf-engine-benchmark.md](docs/waf-engine-benchmark.md) |
-| see how performance is measured and tuned | [performance-architecture.md](docs/performance-architecture.md), [performance-tuning.md](docs/performance-tuning.md), [proxy-benchmark-results.md](docs/proxy-benchmark-results.md) |
-| test a change | [testing.md](docs/testing.md) |
-| pick an Azure VM size | [azure-vm-sizes.md](docs/azure-vm-sizes.md) |
+| understand the threats and the controls against them | [security/model.md](docs/security/model.md), [security/practices.md](docs/security/practices.md) |
+| see how the HTTP stack is built | [architecture/http.md](docs/architecture/http.md) |
+| write a gateway module | [extensions.md](docs/architecture/extensions.md) |
+| understand the WAF engine | [crates/wafi-modsec/README.md](crates/wafi-modsec/README.md), [waf/feature-parity.md](docs/waf/feature-parity.md), [benchmarks/waf-engine.md](docs/benchmarks/waf-engine.md) |
+| see how performance is measured and tuned | [performance/architecture.md](docs/performance/architecture.md), [performance/tuning.md](docs/performance/tuning.md), [benchmarks/proxy-results.md](docs/benchmarks/proxy-results.md) |
+| test a change | [testing.md](docs/development/testing.md) |
+| pick an Azure VM size | [azure-vm-sizes.md](docs/fleet/azure-vm-sizes.md) |
 | work on the code (goals, rules, the full document index) | [AGENTS.md](AGENTS.md) |
 
 ## Development
@@ -163,8 +162,8 @@ cargo test --workspace                                   # every crate's tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 (cd actuator && python -m unittest discover -s tests)    # the Fleet actuator
-python scripts/local-e2e.py   # Fleet end to end: gateway, controller, fake actuators, simulated nodes
+python fleet/scripts/local-e2e.py   # Fleet end to end: gateway, controller, fake actuators, simulated nodes
 ```
 
 The conformance suites, the CRS corpus, the differential tests and fuzzing
-are described in [testing.md](docs/testing.md).
+are described in [testing.md](docs/development/testing.md).

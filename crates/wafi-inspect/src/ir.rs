@@ -1,5 +1,5 @@
 //! The request analysis IR: one lazy parse of a request into named values,
-//! shared by every stage (docs/performance-architecture.md §4).
+//! shared by every stage (docs/performance/architecture.md §4).
 //!
 //! Building an [`Ir`] costs nothing; each part is computed the first time a
 //! stage asks for it and kept:

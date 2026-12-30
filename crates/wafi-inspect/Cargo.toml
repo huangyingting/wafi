@@ -1,6 +1,6 @@
 [package]
 name = "wafi-inspect"
-description = "WaFi's inspection layer: a request analysis IR parsed once and shared by stages, the stage interface, cascades and streaming (docs/performance-architecture.md §4)"
+description = "WaFi's inspection layer: a request analysis IR parsed once and shared by stages, the stage interface, cascades and streaming (docs/performance/architecture.md §4)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

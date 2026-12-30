@@ -189,6 +189,6 @@ Each kind of rule element is a name-to-implementation table:
 
 Adding one means: the name in the parser, the implementation, the registry
 entry, a test in `tests/`, and its row in
-[waf-feature-parity.md](../../../docs/waf-feature-parity.md). If it changes
+[waf/feature-parity.md](../../../docs/waf/feature-parity.md). If it changes
 the CRS count, set `MIN_PASSING` (see the crate's
 [README](../README.md#conformance)).

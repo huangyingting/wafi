@@ -1,10 +1,10 @@
 //! Per-request rule matches of a WAF configuration over a wafi-datasets
 //! slice, for studying how the CRS and the semantic rules combine
-//! (docs/evaluation.md, "Combining the CRS and the semantic rules"): every
+//! (docs/benchmarks/evaluation.md, "Combining the CRS and the semantic rules"): every
 //! request runs through the whole configuration, which should set
 //! `SecRuleEngine DetectionOnly` so that no rule stops the others, and one
 //! JSON line a request says what matched. Policies (thresholds, weights,
-//! agreement) are then computed from the lines (scripts/eval/combo.py)
+//! agreement) are then computed from the lines (scripts/waf/combo.py)
 //! without running the rules again.
 //!
 //!   cargo run --release -p wafi-modsec --example combo_dump -- \

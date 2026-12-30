@@ -1,4 +1,4 @@
-//! The spec text format: one statement a line (docs/semantic-declarative-engine.md §1.2).
+//! The spec text format: one statement a line (docs/waf/declarative-engine.md §1.2).
 //!
 //! Parsed into an AST here; `compile.rs` resolves names and builds the tables.
 

@@ -1,5 +1,5 @@
 # LDAP search filters (RFC 4515, RFC 4526 absolute filters), for
-# wafi-grammar (docs/semantic-declarative-engine.md).
+# wafi-grammar (docs/waf/declarative-engine.md).
 #
 # A value lands either inside an assertion value, `(attr=` VALUE `)`
 # (context `value`), or is a whole filter (context `bare`). In `value` the

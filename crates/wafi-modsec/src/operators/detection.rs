@@ -27,7 +27,7 @@ enum IncompletePolicy {
 /// Budgets that mean "this value has more structure than any normal input",
 /// not "this value is large": each was at most 0.001% of Dev `benign_full`
 /// requests (no Medium finding) and never seen in attacks without a finding
-/// (docs/waf-semantic-engine.md). Under the default policy they match like
+/// (docs/waf/semantic-engine.md). Under the default policy they match like
 /// a fail-closed over-budget finding (tier `medium`). A reason belongs here
 /// when its Dev benign rate is below 0.001%, measured through the shipped
 /// rule file and not only per field. The XML scan window was here and is

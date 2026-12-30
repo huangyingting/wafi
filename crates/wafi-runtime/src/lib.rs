@@ -1,4 +1,4 @@
-//! WaFi's compute scheduler (docs/performance-architecture.md §3; #138).
+//! WaFi's compute scheduler (docs/performance/architecture.md §3; #138).
 //!
 //! The gateway serves every core from one single-threaded runtime, so CPU
 //! work done there holds up every connection of that core. Modules that

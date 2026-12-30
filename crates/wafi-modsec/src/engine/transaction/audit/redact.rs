@@ -1,6 +1,6 @@
 //! Fail-closed audit log redaction (`sanitise*` actions).
 //!
-//! Design (`docs/security-practices.md` §4):
+//! Design (`docs/security/practices.md` §4):
 //! - Clean, unambiguous request/response bodies are redacted per targeted
 //!   argument/cookie/header/matched span (using `RequestData`'s already-parsed
 //!   `multipart_value_spans` for clean multipart, and strict bounded RFC 8259

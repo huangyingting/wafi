@@ -1,5 +1,5 @@
 # XPath 1.0 / 2.0 expressions, for wafi-grammar
-# (docs/semantic-declarative-engine.md).
+# (docs/waf/declarative-engine.md).
 #
 # A value lands inside a quoted string of a predicate (`[@name='` VALUE `']`,
 # contexts `squote`/`dquote`) or is a whole expression (context `bare`).

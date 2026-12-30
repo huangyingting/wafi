@@ -1,0 +1,4 @@
+# Every use of the wafi-datasets locked_holdout split (docs/benchmarks/evaluation.md,
+# "Holdout rule"), appended by scripts/waf/semantic-eval.sh and
+# semantic_ab.py: date (UTC), commit or tool and set, user, reason.
+# Commit the lines with the numbers they produced.

@@ -1248,7 +1248,7 @@ impl ComputePool {
     }
 
     /// Threads reserved for one module, gathering and running its batches
-    /// (docs/performance-architecture.md §8.2): no other module's job runs
+    /// (docs/performance/architecture.md §8.2): no other module's job runs
     /// on them, so its capacity cannot be taken by another module's flood.
     pub fn lane<W: crate::lane::LaneWork>(
         &self,

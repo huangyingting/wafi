@@ -31,7 +31,7 @@
 //! ```text
 //! mkdir -p test-rules
 //! git clone https://github.com/coreruleset/coreruleset.git test-rules/crs
-//! git -C test-rules/crs checkout v4.32.0   # the release CI pins (scripts/crs-conformance.sh)
+//! git -C test-rules/crs checkout v4.32.0   # the release CI pins (scripts/test/crs-conformance.sh)
 //! cp test-rules/crs/crs-setup.conf.example test-rules/crs/crs-setup.conf
 //! cargo test --test crs_conformance -- --nocapture
 //! ```
@@ -184,14 +184,14 @@ fn crs_dir() -> Option<PathBuf> {
     }
     // WaFi: without CRS_DIR and without a local checkout the corpus tests
     // are skipped, so `cargo test --workspace` works anywhere. CI's
-    // conformance job and scripts/crs-conformance.sh set CRS_DIR, which makes
+    // conformance job and scripts/test/crs-conformance.sh set CRS_DIR, which makes
     // the corpus mandatory there.
     let explicit = std::env::var_os("CRS_DIR").is_some();
     let dir = std::env::var("CRS_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("test-rules/crs"));
     if !explicit && !dir.join("crs-setup.conf").is_file() {
-        eprintln!("CRS corpus not present; run scripts/crs-conformance.sh for these tests");
+        eprintln!("CRS corpus not present; run scripts/test/crs-conformance.sh for these tests");
         return None;
     }
     assert!(
@@ -905,7 +905,7 @@ fn crs_regression_corpus() {
     top("rules that fired but must not", spurious);
 
     // WaFi: report-only, for corpora other than the pinned commit (the exact
-    // count below only holds there). Set by scripts/crs-conformance.sh.
+    // count below only holds there). Set by scripts/test/crs-conformance.sh.
     if std::env::var_os("CRS_CONFORMANCE_REPORT").is_some_and(|v| !v.is_empty()) {
         return;
     }

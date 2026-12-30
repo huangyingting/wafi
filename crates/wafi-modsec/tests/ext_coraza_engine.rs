@@ -6,7 +6,7 @@
 //! for a body) and a 200 response (its headers and body the stage's
 //! output ones, `Content-Type: text/html` by default), every phase run.
 //!
-//! Data: `scripts/testdata/fetch.sh coraza` (with Go) dumps the profiles
+//! Data: `scripts/test/testdata/fetch.sh coraza` (with Go) dumps the profiles
 //! of the pinned source to `$WAFI_TEST_DATA/coraza/profiles.json`, beside
 //! the files they read (`testing/testdata`), and checks the dump's SHA-256;
 //! the runner reads `$WAFI_TEST_CORAZA` (that directory) and is skipped
@@ -359,16 +359,16 @@ fn run_stage(dir: &Path, rules: &str, stage: &SubStage) -> Outcome {
 
 #[test]
 fn coraza_engine_profiles_v3_9_0() {
-    // Opt-in: the profiles are dumped with Go (scripts/testdata/fetch.sh
+    // Opt-in: the profiles are dumped with Go (scripts/test/testdata/fetch.sh
     // coraza); unset or empty, the suite is skipped.
     let Some(root) = std::env::var_os("WAFI_TEST_CORAZA").filter(|v| !v.is_empty()) else {
-        eprintln!("WAFI_TEST_CORAZA unset: skipping (see scripts/testdata/fetch.sh coraza)");
+        eprintln!("WAFI_TEST_CORAZA unset: skipping (see scripts/test/testdata/fetch.sh coraza)");
         return;
     };
     let root = Path::new(&root).to_path_buf();
     let text = std::fs::read_to_string(root.join("profiles.json")).unwrap_or_else(|e| {
         panic!(
-            "{}: {e}: run scripts/testdata/fetch.sh coraza",
+            "{}: {e}: run scripts/test/testdata/fetch.sh coraza",
             root.display()
         )
     });

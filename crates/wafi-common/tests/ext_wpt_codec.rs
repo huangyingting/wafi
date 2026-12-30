@@ -1,7 +1,7 @@
 //! web-platform-tests' Base64 and `application/x-www-form-urlencoded`
 //! cases against `wafi_common::base64` and `wafi_common::percent`.
 //!
-//! Data: `scripts/testdata/fetch.sh wpt`, read from `$WAFI_TEST_DATA/wpt`;
+//! Data: `scripts/test/testdata/fetch.sh wpt`, read from `$WAFI_TEST_DATA/wpt`;
 //! skipped when `WAFI_TEST_DATA` is unset.
 //!
 //! `base64.json` is the Infra Standard's forgiving-base64 decode; this
@@ -21,13 +21,13 @@ use wafi_common::{base64, percent};
 
 fn data_dir() -> Option<PathBuf> {
     let Some(root) = std::env::var_os("WAFI_TEST_DATA") else {
-        eprintln!("WAFI_TEST_DATA unset: skipping (see scripts/testdata/fetch.sh)");
+        eprintln!("WAFI_TEST_DATA unset: skipping (see scripts/test/testdata/fetch.sh)");
         return None;
     };
     let dir = PathBuf::from(root).join("wpt");
     assert!(
         dir.is_dir(),
-        "{} missing: run scripts/testdata/fetch.sh",
+        "{} missing: run scripts/test/testdata/fetch.sh",
         dir.display()
     );
     Some(dir)

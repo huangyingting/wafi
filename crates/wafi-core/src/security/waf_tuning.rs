@@ -68,7 +68,7 @@ const LLM_SEMANTIC: &[&str] = &[
 ];
 /// The defaults of reverse-proxy and file scopes: the CRS's, widened with
 /// what browsers and APIs send as a matter of course, which the CRS's lists
-/// refused as policy violations (docs/evaluation.md, "Combining the CRS and
+/// refused as policy violations (docs/benchmarks/evaluation.md, "Combining the CRS and
 /// the semantic rules"): the methods of REST APIs (TRACE stays refused);
 /// `text/plain` (`navigator.sendBeacon`), CSP and Reporting API reports;
 /// `utf8`, a common spelling of UTF-8. A body of a type no processor takes

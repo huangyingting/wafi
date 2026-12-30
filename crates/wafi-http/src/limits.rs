@@ -1,5 +1,5 @@
 //! The limits every HTTP version enforces, in one struct
-//! (docs/http-architecture.md, L2). The gateway fills it once from its
+//! (docs/architecture/http.md, L2). The gateway fills it once from its
 //! configuration (`wafi-core`'s `edge_limits`) and every server driver takes
 //! its numbers from it, so a limit means the same thing whichever version
 //! carries the request. What only one version has (HTTP/2 window sizes,

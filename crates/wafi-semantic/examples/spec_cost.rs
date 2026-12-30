@@ -1,5 +1,5 @@
 //! Instructions per value of the declarative pilot against the hand-written
-//! `ldap` and `xpath` analysers (docs/semantic-declarative-engine.md §7).
+//! `ldap` and `xpath` analysers (docs/waf/declarative-engine.md §7).
 //! Run under callgrind with 1 and 2 passes; the difference over the number of
 //! values is the cost per value without the loading:
 //!

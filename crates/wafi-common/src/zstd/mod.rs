@@ -1,6 +1,6 @@
 //! A zstd decoder (RFC 8878) in safe Rust. The gateway does not use it:
 //! libzstd, which is faster, decodes `Content-Encoding: zstd` request
-//! bodies (crates/wafi-core/src/coding.rs; docs/decisions.md, 2026-12-29).
+//! bodies (crates/wafi-core/src/coding.rs; docs/development/decisions.md, 2026-12-29).
 //! It stays, with its differential tests and fuzz target, for the day it is
 //! faster in every measured case.
 //!

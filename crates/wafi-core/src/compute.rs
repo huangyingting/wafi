@@ -1,5 +1,5 @@
 //! The gateway's compute pool: one place for the CPU work too long to run
-//! on a connection's core (docs/performance-architecture.md §3, #138).
+//! on a connection's core (docs/performance/architecture.md §3, #138).
 //!
 //! The gateway serves each core from one single-threaded runtime
 //! (`edge.per_core_runtime`), so work done inline holds up every other

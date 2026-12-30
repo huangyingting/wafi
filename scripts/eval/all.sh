@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The whole evaluation (docs/evaluation.md) on one rig, every engine, into
+# The whole evaluation (docs/benchmarks/evaluation.md) on one rig, every engine, into
 # one run directory, then the scorecard ($OUT/scorecard.md).
 #
 #   [RIG=7] [OUT=dir] [STOP=1] all.sh [scenario...]
@@ -27,7 +27,7 @@
 # only when every scenario was ok, and otherwise deallocates it.
 # A full run takes about three hours.
 set -uo pipefail
-source "$(dirname "$0")/env.sh"
+source "$(dirname "$0")/lib/env.sh"
 SCENARIOS=("$@")
 [ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(slo h2mix scale hol conns resume verdicts blazehttp gotestwaf tuned paranoia
   evasion datasets waffled wafbypass mutation h2spec tls smuggle exhaust backend ops ruleupdate llm websocket h3spec smuggler slowhttp)
@@ -67,42 +67,42 @@ for s in "${SCENARIOS[@]}"; do
   results="$OUT/$(results_of "$s")"
   before=$(lines "$results")
   case $s in
-    slo) "$EVAL/slo.sh" "${PLAIN[@]}" "${WAF[@]}" ;;
-    h2mix) "$EVAL/h2mix.sh" "${PLAIN[@]}" "${WAF[@]}" ;;
-    conns) "$EVAL/conns.sh" "${PLAIN[@]}" ;;
-    resume) "$EVAL/resume.sh" "${PLAIN[@]}" ;;
-    blazehttp) "$EVAL/blazehttp.sh" $(printf '%s\n' "${WAF[@]}" | sed 's/-waf$//' | sort -u) ;;
-    backend) "$EVAL/backend.sh" "${PLAIN[@]}" ;;
-    ruleupdate) "$EVAL/ruleupdate.sh" "${WAF[@]}" ;;
-    soak) "$EVAL/soak.sh" "${SOAK[@]}" ;;
-    scale) "$EVAL/scale.sh" "${PLAIN[@]}" ;;
-    hol) "$EVAL/hol.sh" "${WAF[@]}" ;;
-    verdicts) "$EVAL/verdicts.sh" "${WAF[@]}" ;;
-    gotestwaf) "$EVAL/gotestwaf.sh" "${WAF[@]}" ;;
-    tuned) "$EVAL/tuned.sh" $(printf '%s\n' "${WAF[@]}" | sed -n 's/^\(wafi\|nginx\)-waf$/\1/p' | sort -u) ;;
-    datasets) "$EVAL/datasets.sh" "${WAF[@]}" ;;
-    waffled) "$EVAL/waffled.sh" "${WAF[@]}" ;;
-    wafbypass) "$EVAL/wafbypass.sh" "${WAF[@]}" ;;
-    mutation) "$EVAL/mutation.sh" "${WAF[@]}" ;;
+    slo) "$EVAL/perf/slo.sh" "${PLAIN[@]}" "${WAF[@]}" ;;
+    h2mix) "$EVAL/perf/h2mix.sh" "${PLAIN[@]}" "${WAF[@]}" ;;
+    conns) "$EVAL/perf/conns.sh" "${PLAIN[@]}" ;;
+    resume) "$EVAL/perf/resume.sh" "${PLAIN[@]}" ;;
+    blazehttp) "$EVAL/waf/blazehttp.sh" $(printf '%s\n' "${WAF[@]}" | sed 's/-waf$//' | sort -u) ;;
+    backend) "$EVAL/resilience/backend.sh" "${PLAIN[@]}" ;;
+    ruleupdate) "$EVAL/ops/ruleupdate.sh" "${WAF[@]}" ;;
+    soak) "$EVAL/ops/soak.sh" "${SOAK[@]}" ;;
+    scale) "$EVAL/perf/scale.sh" "${PLAIN[@]}" ;;
+    hol) "$EVAL/perf/hol.sh" "${WAF[@]}" ;;
+    verdicts) "$EVAL/waf/verdicts.sh" "${WAF[@]}" ;;
+    gotestwaf) "$EVAL/waf/gotestwaf.sh" "${WAF[@]}" ;;
+    tuned) "$EVAL/waf/tuned.sh" $(printf '%s\n' "${WAF[@]}" | sed -n 's/^\(wafi\|nginx\)-waf$/\1/p' | sort -u) ;;
+    datasets) "$EVAL/waf/datasets.sh" "${WAF[@]}" ;;
+    waffled) "$EVAL/waf/waffled.sh" "${WAF[@]}" ;;
+    wafbypass) "$EVAL/waf/wafbypass.sh" "${WAF[@]}" ;;
+    mutation) "$EVAL/waf/mutation.sh" "${WAF[@]}" ;;
     comparators) RIG=$RIG "$PROXIES_DIR/comparators.sh" install \
-        && { "$EVAL/gotestwaf.sh" "${CMP[@]}"; LEVELS=waf "$EVAL/blazehttp.sh" "${CMP[@]%-waf}"
-             "$EVAL/evasion.sh" "${CMP[@]}"; "$EVAL/datasets.sh" "${CMP[@]}"; } ;;
-    paranoia) "$EVAL/paranoia.sh" "${PARANOIA_WAF[@]}" ;;
-    ops) "$EVAL/ops.sh" "${WAF[@]}" "${PLAIN[@]}" ;;
-    evasion) "$EVAL/evasion.sh" "${WAF[@]}" ;;
-    h2spec) "$EVAL/h2spec.sh" "${PLAIN[@]}" ;;
-    tls) "$EVAL/tls.sh" "${PLAIN[@]}" ;;
-    llm) "$EVAL/llm.sh" "${MOCK:-$HOME/wafi-work/verify/build-sea/bin/eval/wafi-mock-llm}" ;;
-    smuggle) "$EVAL/smuggle.sh" "${PLAIN[@]}" ;;
-    exhaust) "$EVAL/exhaust.sh" "${WAF[@]}" "${PLAIN[@]}" ;;
-    websocket) "$EVAL/websocket.sh" ;;
-    h3spec) "$EVAL/h3spec.sh" ;;
-    smuggler) "$EVAL/smuggler.sh" "${PLAIN[@]}" ;;
-    slowhttp) "$EVAL/slowhttp.sh" "${PLAIN[@]}" ;;
+        && { "$EVAL/waf/gotestwaf.sh" "${CMP[@]}"; LEVELS=waf "$EVAL/waf/blazehttp.sh" "${CMP[@]%-waf}"
+             "$EVAL/waf/evasion.sh" "${CMP[@]}"; "$EVAL/waf/datasets.sh" "${CMP[@]}"; } ;;
+    paranoia) "$EVAL/waf/paranoia.sh" "${PARANOIA_WAF[@]}" ;;
+    ops) "$EVAL/ops/ops.sh" "${WAF[@]}" "${PLAIN[@]}" ;;
+    evasion) "$EVAL/waf/evasion.sh" "${WAF[@]}" ;;
+    h2spec) "$EVAL/conformance/h2spec.sh" "${PLAIN[@]}" ;;
+    tls) "$EVAL/conformance/tls.sh" "${PLAIN[@]}" ;;
+    llm) "$EVAL/llm/llm.sh" "${MOCK:-$HOME/wafi-work/verify/build-sea/bin/eval/wafi-mock-llm}" ;;
+    smuggle) "$EVAL/conformance/smuggle.sh" "${PLAIN[@]}" ;;
+    exhaust) "$EVAL/resilience/exhaust.sh" "${WAF[@]}" "${PLAIN[@]}" ;;
+    websocket) "$EVAL/conformance/websocket.sh" ;;
+    h3spec) "$EVAL/conformance/h3spec.sh" ;;
+    smuggler) "$EVAL/conformance/smuggler.sh" "${PLAIN[@]}" ;;
+    slowhttp) "$EVAL/resilience/slowhttp.sh" "${PLAIN[@]}" ;;
     garden) bin=${WAFI_BIN:-}
       if [ -z "$bin" ]; then bin=$(mktemp); scp -q "$PROXY:/usr/local/bin/wafi-gateway" "$bin"; fi
-      "$EVAL/garden.sh" "$bin" ;;
-    guardsets) "$EVAL/guardsets.sh" "${MOCK:-$HOME/wafi-work/verify/build-sea/bin/eval/wafi-mock-llm}" "${GUARD_SETS:-}" ;;
+      "$EVAL/conformance/garden.sh" "$bin" ;;
+    guardsets) "$EVAL/llm/guardsets.sh" "${MOCK:-$HOME/wafi-work/verify/build-sea/bin/eval/wafi-mock-llm}" "${GUARD_SETS:-}" ;;
   esac > "$OUT/$s.log" 2>&1
   code=$?
   added=$(( $(lines "$results") - before ))
@@ -115,7 +115,7 @@ for s in "${SCENARIOS[@]}"; do
     | tee -a "$OUT/status.jsonl"
   [ "$status" = ok ] || { echo "   $s: $status (exit $code); last lines of its log:"; tail -3 "$OUT/$s.log" | sed 's/^/     /'; }
 done
-python3 -I "$EVAL/report.py" "$OUT" > "$OUT/scorecard.md"
+python3 -I "$EVAL/lib/report.py" "$OUT" > "$OUT/scorecard.md"
 echo "scorecard: $OUT/scorecard.md ($failed failed, $partial partial)"
 if [ "${DOWN:-}" = 1 ] && [ "$failed" -eq 0 ] && [ "$partial" -eq 0 ]; then
   RIG=$RIG "$PROXIES_DIR/up.sh" down > /dev/null
