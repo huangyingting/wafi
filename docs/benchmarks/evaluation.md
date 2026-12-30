@@ -1545,8 +1545,10 @@ the CRS version and the check prints a note when it differs).
 
 ### The current baseline (2026-12-30)
 
-Commit `9ad67c6`, CRS 4.32.0, snapshot `20261230_v2.1` (salt
-`wafi-split-v2`). Every source is counted (`crs_regression` too).
+Commit `22f6588` (the rates of `val` and `eval_temporal` as first
+measured at `9ad67c6`; the API security CVEs became their non-holdout
+part there), CRS 4.32.0, snapshot `20261230_v2.1` (salt `wafi-split-v2`).
+Every source is counted (`crs_regression` too).
 
 | Slice | `n` | Metric | Rate |
 | --- | ---: | --- | ---: |
@@ -1562,7 +1564,7 @@ Commit `9ad67c6`, CRS 4.32.0, snapshot `20261230_v2.1` (salt
 | | 735 | `strong_construct` | 93.333% |
 | | 272 | `minimal_probe` | 33.824% |
 | `eval_temporal/benign_full` | 186 | FPR | 60.215% |
-| `api_security/cves_api_security` | 1,625 | TPR | 12.123% |
+| `api_security/cves_api_security_temporal` | 681 | TPR | 8.664% |
 
 - These are the combination's default (above) measured through the
   gateway's code; on `val`, `combo_dump` with `combo.py conf` gives the

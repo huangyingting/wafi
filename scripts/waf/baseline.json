@@ -7,7 +7,7 @@
   "overrides": {}
  },
  "measured": {
-  "commit": "9ad67c6",
+  "commit": "22f6588",
   "date": "2026-12-30",
   "crs": "v4.32.0"
  },
@@ -38,9 +38,9 @@
     "sha256": "e4163176bb66b33cf3d5ea08f977304e2d14cc0ea87196f2bd967316a5fb9338",
     "records": 186
    },
-   "api_security/cves_api_security": {
-    "sha256": "c61441c2c97cc698817c612925ca4ede16ab5b728408f38dcbbd538bf62d8816",
-    "records": 1625
+   "api_security/cves_api_security_temporal": {
+    "sha256": "b0b18b7bae78ec8f08a3ea459d9bb69c2dc11f9cca55d846dd9d09c21d0b2a91",
+    "records": 681
    }
   }
  },
@@ -117,11 +117,11 @@
    "refused": 112,
    "rate": 60.215
   },
-  "api_security/cves_api_security tpr": {
+  "api_security/cves_api_security_temporal tpr": {
    "kind": "tpr",
-   "n": 1625,
-   "refused": 197,
-   "rate": 12.123
+   "n": 681,
+   "refused": 59,
+   "rate": 8.664
   }
  },
  "sources": {
@@ -213,17 +213,9 @@
    "n": 186,
    "rate": 60.215
   },
-  "api_security/cves_api_security tpr source=nuclei_cves": {
-   "n": 1370,
-   "rate": 11.971
-  },
-  "api_security/cves_api_security tpr source=nuclei_vulns": {
-   "n": 195,
-   "rate": 16.923
-  },
-  "api_security/cves_api_security tpr source=waftester": {
-   "n": 60,
-   "rate": 0.0
+  "api_security/cves_api_security_temporal tpr source=nuclei_cves": {
+   "n": 681,
+   "rate": 8.664
   }
  },
  "dropped_headers": {
@@ -232,6 +224,6 @@
   "val/benign_full": 1,
   "eval_temporal/attacks_in_scope": 0,
   "eval_temporal/benign_full": 0,
-  "api_security/cves_api_security": 0
+  "api_security/cves_api_security_temporal": 0
  }
 }
