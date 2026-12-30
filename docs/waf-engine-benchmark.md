@@ -1,12 +1,27 @@
 # WAF engine benchmark: wafi-modsec against libmodsecurity and Coraza
 
-How wafi-modsec compares with the two other ModSecurity-compatible engines:
-libmodsecurity v3 (C++, the reference implementation) and Coraza v3 (Go).
-Same rules, same requests, each engine through its own API.
+How fast WaFi's WAF engine (`wafi-modsec`) evaluates the same rules as the
+two other ModSecurity-compatible engines: libmodsecurity v3 (C++, the
+reference implementation) and Coraza v3 (Go). It measures the engines
+alone, each through its own API, on one pinned CPU of an otherwise idle
+machine: no proxy, no network, no TLS. For the engines inside their proxies
+(nginx + ModSecurity, Caddy and Envoy + Coraza) on the evaluation rigs, see
+[proxy-benchmark-results.md](proxy-benchmark-results.md); for which
+ModSecurity features each engine implements, see
+[waf-feature-parity.md](waf-feature-parity.md).
+
+**Latest results:** Intel Ice Lake from 2026-12-26 (`4a7178e`); AMD Zen 4
+and Arm Neoverse N2 from 2026-12-28 (`de48ccc`). The Zen 4 and Neoverse N2
+numbers of 2026-12-26 are under [History](#history).
 
 ## Method
 
-`scripts/bench/waf-compare/run.sh` on a quiet Azure Spot VM:
+`scripts/bench/waf-compare/run.sh [rounds]` builds the three engines and
+times them. It is meant for a quiet VM: `scripts/bench/verify-vm.sh`
+creates a Spot VM of the given size (or reuses it), copies the working tree
+and a bench directory there, runs the command through Azure run-command
+(no SSH; as root, so the repository is at `/root/Fleet`) and brings the
+results back to `~/wafi-work/verify/<vm>/`:
 
 ```bash
 scripts/bench/verify-vm.sh wafcmp Standard_D4s_v5 waf-compare \
@@ -14,38 +29,40 @@ scripts/bench/verify-vm.sh wafcmp Standard_D4s_v5 waf-compare \
 scripts/bench/verify-vm.sh delete wafcmp
 ```
 
+Use `Standard_D4as_v6` for AMD Zen 4 and `Standard_D4ps_v6` for Azure
+Cobalt 100 (Arm). Results of each run are kept in
+`~/wafi-work/reports/waf-compare/`.
+
 - **Engines:**
   - libmodsecurity 3.0.19, built from the release tarball (SHA-256 checked) with PCRE2 and its JIT;
   - Coraza 3.9.0, default build (Go's `regexp`; the optional `coraza-wasilibs` regex plugin not used);
-  - wafi-modsec from the working tree, built fresh on the VM.
-- **Rules:** `waf.conf.in`, identical for all three:
-  - the engine settings of ModSecurity's `modsecurity.conf-recommended` that matter for a request (bodies on, the XML/JSON body processor rules, audit log off);
-  - then the shipped OWASP CRS (`third_party/coreruleset`), paranoia level 1.
-- **Requests:** `fixtures.json`: a browser GET with cookies, a form POST, a small and a 2 KB JSON POST, a multipart upload, a SQL injection and an XSS attempt.
+  - wafi-modsec from the working tree, built fresh on the VM (the `waf_compare` example of `wafi-modsec`).
+- **Rules:** `scripts/bench/waf-compare/waf.conf.in`, identical for all three:
+  - the engine settings of ModSecurity's `modsecurity.conf-recommended` that matter for a request (bodies on, the XML/JSON body processor rules, the request-body checks 200002–200004, audit log off). The body checks were added on 2026-12-28 (`a1acf47`), after the runs below, which ran without them;
+  - then the shipped OWASP CRS (`third_party/coreruleset`, 4.32), paranoia level 1.
+- **Requests:** `scripts/bench/waf-compare/fixtures.json`: a browser GET with cookies, a form POST, a small and a 2 KB JSON POST, a multipart upload, a SQL injection and an XSS attempt.
 - **Lifecycle per request:** connection, URI, headers, phases 1 and 2, logging. Each harness first checks every fixture's verdict (pass, or 403) and the report flags a mismatch.
 - **Timing:** one CPU (`taskset`), warm-up, then repeated requests. Five rounds with the order of the engines rotated; the median and range per request.
 
+**Warm and cold.** wafi-modsec keeps a cross-request verdict cache
+(`crates/wafi-modsec/src/engine/cross.rs`): a value it has judged before
+under the same rules is not judged again. The benchmark repeats each
+request, so the cache serves every repetition after the first: its best
+case, reported as **warm**. With `WAF_COMPARE_COLD=1` the cache is emptied
+before each timed request: its worst case, reported as **cold**. Real
+traffic sits between the two: headers repeat across requests, bodies mostly
+don't. libmodsecurity and Coraza have no such cache, so **the ratios below
+use cold**.
+
 ## Results
 
-### 2026-12-28, AMD and Arm after the 2026-12-27 engine work (`de48ccc`)
+µs per request, median of 5 rounds, one CPU. All three engines gave every
+expected verdict on every CPU.
 
-Same method and fixtures as below, on fresh Spot VMs. µs per request,
-median of 5 rounds, one CPU. Two numbers for ours:
-- **warm** (`run.sh`): the comparison repeats each request, so the
-  cross-request verdict cache (`engine/cross.rs`) serves every repetition
-  after the first, its best case;
-- **cold** (`WAF_COMPARE_COLD=1` with the `waf_compare` example): the
-  cache is emptied before each timed request, its worst case. Real traffic
-  sits between the two: headers repeat across requests, bodies mostly
-  don't.
+### AMD EPYC 9V74 (Zen 4, D4as_v6), 2026-12-28, `de48ccc`
 
-The ratios use cold, so they owe nothing to the cache. libmodsecurity and
-Coraza have no such cache. All three engines gave every expected verdict.
-`cargo test --release` for wafi-modsec, wafi-common and wafi-classifier passed
-on both CPUs, SIMD and `WAFI_SIMD=portable` (133 test binaries each).
-`scripts/bench/callgrind-check.sh` passed on AMD (x86-64 only).
-
-**AMD EPYC 9V74 (Zen 4, D4as_v6)**
+The "2026-12-26" column is ours (cold path, before the engine work of
+2026-12-27) for comparison.
 
 | request | ours warm | ours cold | 2026-12-26 | libmodsecurity 3.0.19 | Coraza 3.9.0 | libmodsecurity ÷ ours cold | Coraza ÷ ours cold |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -57,7 +74,7 @@ on both CPUs, SIMD and `WAFI_SIMD=portable` (133 test binaries each).
 | SQL injection (blocked) | 54.3 | 72.4 | 96 | 952 | 1,122 | 13.2× | 15.5× |
 | XSS (blocked) | 59.6 | 84.4 | 105 | 1,109 | 1,299 | 13.1× | 15.4× |
 
-**Azure Cobalt 100 (Arm Neoverse N2, D4ps_v6)**
+### Azure Cobalt 100 (Arm Neoverse N2, D4ps_v6), 2026-12-28, `de48ccc`
 
 | request | ours warm | ours cold | 2026-12-26 | libmodsecurity 3.0.19 | Coraza 3.9.0 | libmodsecurity ÷ ours cold | Coraza ÷ ours cold |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -70,15 +87,18 @@ on both CPUs, SIMD and `WAFI_SIMD=portable` (133 test binaries each).
 | XSS (blocked) | 101.2 | 152.1 | 172 | 1,360 | 1,510 | 8.9× | 9.9× |
 
 Cold, every request is faster than on 2026-12-26 on both CPUs: GET by 25%
-(AMD) and 20% (Arm); 2 KB JSON by 11% and 8%. Warm, by 40–50%, and 2 KB JSON
-2.2–2.4×. Ice Lake was not re-run here; the rig measurements
-(docs/proxy-benchmark-results.md) cover it end to end.
+(AMD) and 20% (Arm); 2 KB JSON by 11% and 8%. Warm, by 40–50%, and 2 KB
+JSON 2.2–2.4×. The run's checks: `cargo test --release` for wafi-modsec,
+wafi-common and wafi-classifier passed on both CPUs, on the SIMD and the
+portable path (`WAFI_SIMD=portable`; 133 test binaries each), and
+`scripts/bench/callgrind-check.sh` passed on AMD (it is x86-64 only).
 
-### 2026-12-26, after the multi-literal matcher (`4a7178e`)
+### Intel Xeon Platinum 8370C (Ice Lake, D4s_v5), 2026-12-26, `4a7178e`
 
-µs per request, median of 5 rounds (range in brackets), one CPU. All three engines gave every expected verdict on every CPU.
-
-**Intel Xeon Platinum 8370C (Ice Lake, D4s_v5)**
+Not re-run after the engine work of 2026-12-27; the rig measurements
+([proxy-benchmark-results.md](proxy-benchmark-results.md)) cover Ice Lake
+end to end. One number for ours: there was no warm/cold split yet. Range
+over the five rounds in brackets.
 
 | request | wafi-modsec | libmodsecurity 3.0.19 | Coraza 3.9.0 | libmodsecurity ÷ ours | Coraza ÷ ours |
 | --- | --- | --- | --- | --- | --- |
@@ -89,6 +109,62 @@ Cold, every request is faster than on 2026-12-26 on both CPUs: GET by 25%
 | multipart | 138 (136–139) | 1,269 (1,265–1,294) | 1,805 (1,797–1,865) | 9.2× | 13.1× |
 | SQL injection (blocked) | 110 (109–111) | 1,201 (1,198–1,210) | 1,385 (1,350–1,418) | 10.9× | 12.6× |
 | XSS (blocked) | 123 (121–125) | 1,380 (1,379–1,383) | 1,643 (1,606–1,693) | 11.2× | 13.4× |
+
+Against the first Ice Lake run (before the multi-literal matcher), the 2
+KB JSON request went from 643 to 599 µs; the small requests did not move
+beyond the run-to-run range.
+
+## Where the difference comes from
+
+- **Coraza** spends about 40% of its time in Go's standard `regexp`
+  (profile: `regexp.(*machine).add`, `step`, `tryBacktrack`). Its optional
+  `coraza-wasilibs` plugin swaps in RE2 and would narrow the gap.
+- **wafi-modsec** avoids work the other two repeat on every request:
+  - the setup rules at the start of phase 1 that only set transaction
+    variables run once, when the rules load, and their result is restored
+    per request;
+  - a rule whose targets a request lacks is skipped (the engine plans, per
+    rule, which targets are present and how wide they are);
+  - transformation chains are cached per value within a transaction;
+  - literal prefilters run before regexes: the strings each rule's regex
+    needs, for all the rules of a phase, are found in one pass over a text
+    by an in-house multi-literal DFA (`wafi_common::multi_literal`, about
+    2× the `aho-corasick` crate on the CRS's groups), shared by every
+    transformation chain that leaves the value as it is, and a rule none
+    of whose strings occur is passed over;
+  - each value's byte profile (its length and which byte values occur) is
+    worked out once and shared by every rule and every transformation
+    chain that leaves the value unchanged; a regex's requirements (a byte
+    every match needs, the alphabet it can match, a minimum length) then
+    rule a value out in constant time, however many rules ask;
+  - regexes run on linear-time automata (`regex-automata`'s lazy DFA,
+    compiled once at load), not a backtracking matcher: no ReDoS, and no
+    per-match setup; the PCRE-only patterns the CRS never uses go to a
+    bounded backtracking matcher;
+  - few allocations per transaction.
+
+  Each of these is gated on the CRS regression corpus (5,463 of 5,463
+  tests) and the ModSecurity suites.
+
+## Caveats
+
+- Three CPU families: Intel Ice Lake, AMD Zen 4 and Arm Neoverse N2. The
+  lead is smallest on Arm, where our per-request time is highest relative
+  to the others; Zen 5, Emerald/Granite Rapids and Cobalt 200 are not
+  measured yet (docs/azure-vm-sizes.md).
+- Request phases only. Response inspection (phases 3 and 4) is not in this
+  benchmark.
+- Paranoia level 1. Higher levels run more rules and regexes.
+- Speed is not coverage. The engines differ in the ModSecurity features
+  they implement (`scripts/waf-feature-inventory.py` lists them;
+  waf-feature-parity.md).
+
+## History
+
+### 2026-12-26, after the multi-literal matcher (`4a7178e`), AMD and Arm
+
+µs per request, median of 5 rounds (range in brackets), one CPU. Replaced
+by the 2026-12-28 runs above.
 
 **AMD EPYC 9V74 (Zen 4, D4as_v6)**
 
@@ -113,40 +189,3 @@ Cold, every request is faster than on 2026-12-26 on both CPUs: GET by 25%
 | multipart | 187 (186–188) | 1,223 (1,220–1,227) | 1,713 (1,666–1,729) | 6.5× | 9.2× |
 | SQL injection (blocked) | 162 (159–163) | 1,171 (1,167–1,173) | 1,293 (1,246–1,316) | 7.2× | 8.0× |
 | XSS (blocked) | 172 (170–173) | 1,346 (1,345–1,353) | 1,507 (1,469–1,552) | 7.8× | 8.8× |
-
-Against the first Ice Lake run (before the matcher), the 2 KB JSON request went from 643 to 599 µs; the small requests did not move beyond the run-to-run range.
-
-## Where the difference comes from
-
-- **Coraza** spends about 40% of its time in Go's standard `regexp` (profile: `regexp.(*machine).add`, `step`, `tryBacktrack`). Its optional `coraza-wasilibs` plugin swaps in RE2 and would narrow the gap.
-- **wafi-modsec** avoids work the other two repeat on every request:
-  - the TX-only setup rules at the start of phase 1 run once, when the rules load, and their result is restored per request;
-  - a rule whose targets a request lacks is skipped (target presence and width plans);
-  - transformation chains are cached per value within a transaction;
-  - literal prefilters run before regexes: the strings each rule's regex
-    needs, for all the rules of a phase, are found in one pass over a text
-    by an in-house multi-literal DFA (`wafi_common::multi_literal`, about
-    2× aho-corasick on the CRS's groups), shared by every transformation
-    chain that leaves the value as it is, and a rule none of whose strings
-    occur is passed over;
-  - each value's byte profile (its length and which byte values occur) is
-    worked out once and shared by every rule and every transformation chain
-    that leaves the value unchanged; a regex's requirements (a byte every
-    match needs, the alphabet it can match, a minimum length) then rule a
-    value out in constant time, however many rules ask;
-  - regexes run on linear-time automata (`regex-automata`'s lazy DFA,
-    compiled once at load), not a backtracking matcher: no ReDoS, and no
-    per-match setup; the PCRE-only patterns CRS never uses go to a bounded
-    backtracking matcher (#106);
-  - few allocations per transaction (#91).
-
-  Each of these is gated on the CRS corpus (5463/5463) and the ModSecurity suites.
-
-## Caveats
-
-- Three CPU families: Intel Ice Lake, AMD Zen 4 and Arm Neoverse N2. The lead is smallest on Arm, where our per-request time is highest relative to the others; Zen 5, Emerald/Granite Rapids and Cobalt 200 are not measured yet (docs/azure-vm-sizes.md).
-- Request phases only. Response inspection (phases 3 and 4) is not in this run.
-- Paranoia level 1. Higher levels run more rules and regexes.
-- Speed is not coverage. The engines differ in the ModSecurity features they implement (`scripts/waf-feature-inventory.py` lists them).
-
-Results of each run are kept in `~/wafi-work/reports/waf-compare/`.
