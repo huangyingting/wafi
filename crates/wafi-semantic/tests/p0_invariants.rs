@@ -1125,6 +1125,13 @@ fn batch_4c_xss_js_security_regressions() {
         (b"'in{a:alert(1)}//", "in before object literal"),
         (b"'in!alert(1)//", "in before unary !"),
         (b"'instanceof!alert(1)//", "instanceof before unary !"),
+        (b"'(alert(1))//", "direct call after single quote"),
+        (b"\"(alert(1))//", "direct call after double quote"),
+        (b"`(alert(1))//", "direct call after backtick"),
+        (b"'?.(alert(1))//", "optional call after single quote"),
+        (b"\"?.(alert(1))//", "optional call after double quote"),
+        (b"`?.(alert(1))//", "optional call after backtick"),
+        (b"'/*x*/(alert(1))//", "comment + direct call after quote"),
     ] {
         assert_high(payload, label);
     }

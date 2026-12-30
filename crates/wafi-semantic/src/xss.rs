@@ -1999,20 +1999,23 @@ fn strip_js_breakout_delimiter<'a>(
                 || s[off..].starts_with(b"//")
         })
     };
-    // Optional chaining (`'?.[alert(1)]//` and `'?.match(alert(1))//`) before
-    // single-char `?` so the leading `.` is not left behind.
+    // Optional chaining (`'?.[alert(1)]//`, `'?.(alert(1))//`, `'?.match(alert(1))//`)
+    // before single-char `?` so the leading `.` is not left behind.
     if trimmed.starts_with(b"?.") {
-        if trimmed.get(2) == Some(&b'[') {
-            return Some((b'[', &trimmed[2..]));
+        if let Some(&next) = trimmed.get(2)
+            && matches!(next, b'[' | b'(')
+        {
+            return Some((next, &trimmed[2..]));
         }
         if is_member_rhs(trimmed, 2) {
             return Some((b'.', &trimmed[2..]));
         }
     }
-    // Computed member access `'[alert(1)]//`: keep `[` so `analyze_breakout`
-    // parses `[alert(1)]` as a valid ArrayExpression containing the call.
-    if first == b'[' {
-        return Some((b'[', trimmed));
+    // Computed member access `'[alert(1)]//` and direct call `'(alert(1))//`
+    // (ECMAScript EvaluateCall evaluates argument expressions before checking
+    // IsCallable): keep `[`/`(` so `analyze_breakout` parses the full expression.
+    if matches!(first, b'[' | b'(') {
+        return Some((first, trimmed));
     }
     // Property/method access `'.match(alert(1))//` or `'./**/match(alert(1))//`:
     // require an identifier start, JS whitespace/LineTerminator, or comment after `.`.
@@ -2207,6 +2210,10 @@ fn try_js_quote_breakout(
                 span: i..span_end,
             },
         );
+    } else if first == b'(' && !parsed.valid_syntax && !parsed.over_budget {
+        // Parenthetical prose after a quoted term (`"term" (multi word note)`)
+        // fails strict JS syntax immediately and must not burn breakout probe budget.
+        return None;
     }
     Some(false)
 }
