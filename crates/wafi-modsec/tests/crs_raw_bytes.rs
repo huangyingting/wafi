@@ -25,7 +25,7 @@ fn engine() -> &'static ModSecurity {
             "Include \"{r}/crates/wafi-core/waf/engine.conf\"\n\
              SecRequestBodyLimit 1048576\n\
              Include \"{r}/third_party/coreruleset/crs-setup.conf.example\"\n\
-             Include \"{r}/crates/wafi-core/waf/crs-llm.conf\"\n\
+             Include \"{r}/crates/wafi-modsec/tests/data/llm-api-crs.conf\"\n\
              {TUNING}\n\
              Include \"{r}/third_party/coreruleset/rules/*.conf\"\n"
         ))

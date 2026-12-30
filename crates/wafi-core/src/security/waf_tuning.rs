@@ -25,11 +25,32 @@ use crate::config::Config;
 #[cfg(test)]
 use crate::config::SiteKind;
 
-/// CRS defaults, restored for reverse-proxy sites (WaFi's base tuning
-/// narrows them to what the LLM API uses).
-/// Pipe-delimited as CRS 4.31+ requires (earlier releases match by
-/// substring and accept it too).
-const CRS_METHODS: &str = "|GET| |HEAD| |POST| |OPTIONS|";
+/// What the LLM API's sites take, in place of CRS's defaults: GET and
+/// POST, JSON. Pipe-delimited as CRS 4.31+ requires (earlier releases match
+/// by substring and accept it too).
+const LLM_METHODS: &str = "|GET| |POST|";
+const LLM_CONTENT_TYPES: &str = "|application/json|";
+/// The LLM API's completion and embedding endpoints (OpenAI and Azure
+/// OpenAI URL styles), whose arguments are model input: prompts, texts to
+/// embed or their token ids, free text by design. The injection rules
+/// (`LLM_INPUT_TAGS`) would read every prompt mentioning code, SQL or a
+/// path as an attack, so they leave those arguments out there (the request
+/// line, headers and cookies are still inspected; the LLM guard inspects
+/// the prompts).
+const LLM_INPUT_PATHS: &str = "^/(?:openai/)?v1/(?:(?:chat/)?completions|embeddings)$|^/openai/deployments/[^/]+/(?:(?:chat/)?completions|embeddings)$";
+const LLM_INPUT_TAGS: &[&str] = &[
+    "attack-sqli",
+    "attack-xss",
+    "attack-rce",
+    "attack-injection-php",
+    "attack-injection-generic",
+    "attack-lfi",
+    "attack-rfi",
+    "attack-java",
+    "attack-generic",
+    "attack-protocol",
+    "attack-fixation",
+];
 /// Content types of gRPC requests (sites with `grpc`).
 const GRPC_CONTENT_TYPES: &[&str] = &[
     "application/grpc",
@@ -173,7 +194,7 @@ struct Gen {
 
 impl Gen {
     /// Actions that apply a tuning (setvar and ctl), or none.
-    fn actions(tuning: &CrsTuning, proxy_defaults: bool) -> anyhow::Result<Vec<String>> {
+    fn actions(tuning: &CrsTuning) -> anyhow::Result<Vec<String>> {
         let mut actions = Vec::new();
         if let Some(p) = tuning.paranoia {
             actions.push(format!("setvar:tx.blocking_paranoia_level={p}"));
@@ -182,36 +203,24 @@ impl Gen {
         if let Some(t) = tuning.anomaly_threshold {
             actions.push(format!("setvar:tx.inbound_anomaly_score_threshold={t}"));
         }
-        match &tuning.allowed_methods {
-            Some(methods) => {
-                token_list(methods, "allowed_methods")?;
-                let list: Vec<String> = methods
-                    .iter()
-                    .map(|m| format!("|{}|", m.to_ascii_uppercase()))
-                    .collect();
-                actions.push(format!("setvar:'tx.allowed_methods={}'", list.join(" ")));
-            }
-            None if proxy_defaults => {
-                actions.push(format!("setvar:'tx.allowed_methods={CRS_METHODS}'"))
-            }
-            None => {}
+        if let Some(methods) = &tuning.allowed_methods {
+            token_list(methods, "allowed_methods")?;
+            let list: Vec<String> = methods
+                .iter()
+                .map(|m| format!("|{}|", m.to_ascii_uppercase()))
+                .collect();
+            actions.push(format!("setvar:'tx.allowed_methods={}'", list.join(" ")));
         }
-        match &tuning.allowed_content_types {
-            Some(types) => {
-                token_list(types, "allowed_content_types")?;
-                let list: Vec<String> = types
-                    .iter()
-                    .map(|t| format!("|{}|", t.to_ascii_lowercase()))
-                    .collect();
-                actions.push(format!(
-                    "setvar:'tx.allowed_request_content_type={}'",
-                    list.join(" ")
-                ));
-            }
-            None if proxy_defaults => actions.push(format!(
-                "setvar:'tx.allowed_request_content_type={CRS_CONTENT_TYPES}'"
-            )),
-            None => {}
+        if let Some(types) = &tuning.allowed_content_types {
+            token_list(types, "allowed_content_types")?;
+            let list: Vec<String> = types
+                .iter()
+                .map(|t| format!("|{}|", t.to_ascii_lowercase()))
+                .collect();
+            actions.push(format!(
+                "setvar:'tx.allowed_request_content_type={}'",
+                list.join(" ")
+            ));
         }
         for spec in &tuning.disable_rules {
             actions.push(format!("ctl:ruleRemoveById={}", rule_ref(spec)?));
@@ -223,13 +232,8 @@ impl Gen {
     }
 
     /// Add `tuning` for the requests in `scope`.
-    fn emit(
-        &mut self,
-        tuning: &CrsTuning,
-        scope: Scope,
-        proxy_defaults: bool,
-    ) -> anyhow::Result<()> {
-        let actions = Self::actions(tuning, proxy_defaults)?;
+    fn emit(&mut self, tuning: &CrsTuning, scope: Scope) -> anyhow::Result<()> {
+        let actions = Self::actions(tuning)?;
         let mut paths = Vec::new();
         for exclusion in tuning.exclusions.iter() {
             let Some(path) = &exclusion.path else {
@@ -453,53 +457,87 @@ pub fn render(
     Ok(out)
 }
 
+/// The requests of the LLM API's sites: their hosts; the hosts no other
+/// site names when an LLM site names none; every request when there are no
+/// sites (the LLM API alone). `None` without LLM sites.
+fn llm_scope(config: &Config) -> Option<Scope> {
+    if config.sites.is_empty() {
+        return Some(Scope::All);
+    }
+    let llm: Vec<_> = config.sites.iter().filter(|s| !s.kind.is_web()).collect();
+    if llm.is_empty() {
+        None
+    } else if llm.iter().any(|s| s.hosts.is_empty()) {
+        Some(Scope::NotHosts(
+            config
+                .sites
+                .iter()
+                .filter(|s| s.kind.is_web())
+                .flat_map(|s| s.hosts.clone())
+                .collect(),
+        ))
+    } else {
+        Some(Scope::Hosts(
+            llm.iter().flat_map(|s| s.hosts.clone()).collect(),
+        ))
+    }
+}
+
 /// SecLang implementing `tuning` for the sites in `config`.
 pub fn generate(config: &Config, tuning: &WafTuning) -> anyhow::Result<String> {
     Ok(units(config, tuning)?.render())
 }
 
-/// The tunings of `config`'s sites, in order.
+/// The tunings of `config`'s sites, in order: CRS's early blocking for
+/// every request, the LLM API's methods, content types and input exclusions
+/// for the LLM sites' requests ([`llm_scope`]), gRPC's content types for
+/// gRPC sites, then the policy's global and per-site tuning.
 fn units(config: &Config, tuning: &WafTuning) -> anyhow::Result<Gen> {
     let mut g = Gen { units: Vec::new() };
-    g.emit(&tuning.global, Scope::All, false)?;
-
-    // Proxy sites get the CRS defaults for methods and content types (the
-    // base tuning narrows both to the LLM API's needs) unless tuned.
-    let llm_hosts: Vec<String> = config
-        .sites
-        .iter()
-        .filter(|s| !s.kind.is_web())
-        .flat_map(|s| s.hosts.clone())
-        .collect();
-    for site in &config.sites {
-        if !site.kind.is_web() {
-            continue;
-        }
-        let defaults = if site.grpc {
-            // The CRS content types and gRPC's.
-            CrsTuning {
-                allowed_content_types: Some(
-                    CRS_CONTENT_TYPES
-                        .split_whitespace()
-                        .map(|t| t.trim_matches('|').to_string())
-                        .chain(GRPC_CONTENT_TYPES.iter().map(|t| t.to_string()))
-                        .collect(),
-                ),
-                ..CrsTuning::default()
-            }
-        } else {
-            CrsTuning::default()
+    // Requests are judged on their request line and headers before the
+    // body is read (and, for the LLM API, before authentication).
+    g.units.push((
+        Scope::All,
+        Body {
+            actions: vec!["setvar:tx.early_blocking=1".into()],
+            paths: Vec::new(),
+        },
+    ));
+    if let Some(scope) = llm_scope(config) {
+        let ctls: Vec<String> = LLM_INPUT_TAGS
+            .iter()
+            .map(|tag| format!("ctl:ruleRemoveTargetByTag={tag};ARGS"))
+            .collect();
+        g.units.push((
+            scope,
+            Body {
+                actions: vec![
+                    format!("setvar:'tx.allowed_methods={LLM_METHODS}'"),
+                    format!("setvar:'tx.allowed_request_content_type={LLM_CONTENT_TYPES}'"),
+                ],
+                paths: vec![(ctls.join(","), LLM_INPUT_PATHS.to_string())],
+            },
+        ));
+    }
+    g.emit(&tuning.global, Scope::All)?;
+    for site in config.sites.iter().filter(|s| s.kind.is_web() && s.grpc) {
+        // CRS's content types and gRPC's.
+        let grpc = CrsTuning {
+            allowed_content_types: Some(
+                CRS_CONTENT_TYPES
+                    .split_whitespace()
+                    .map(|t| t.trim_matches('|').to_string())
+                    .chain(GRPC_CONTENT_TYPES.iter().map(|t| t.to_string()))
+                    .collect(),
+            ),
+            ..CrsTuning::default()
         };
-        if site.hosts.is_empty() {
-            // The catch-all proxy site serves every host but the LLM sites'.
-            if llm_hosts.is_empty() {
-                g.emit(&defaults, Scope::All, true)?;
-            } else {
-                g.emit(&defaults, Scope::NotHosts(llm_hosts.clone()), true)?;
-            }
+        let scope = if site.hosts.is_empty() {
+            Scope::NotHosts(config.sites.iter().flat_map(|s| s.hosts.clone()).collect())
         } else {
-            g.emit(&defaults, Scope::Hosts(site.hosts.clone()), true)?;
-        }
+            Scope::Hosts(site.hosts.clone())
+        };
+        g.emit(&grpc, scope)?;
     }
 
     let mut seen = std::collections::HashSet::new();
@@ -509,7 +547,7 @@ fn units(config: &Config, tuning: &WafTuning) -> anyhow::Result<Gen> {
             seen.insert(hosts.as_ptr()),
             "waf.sites names the same site twice ({key})"
         );
-        g.emit(site_tuning, Scope::Hosts(hosts.to_vec()), false)?;
+        g.emit(site_tuning, Scope::Hosts(hosts.to_vec()))?;
     }
     Ok(g)
 }
@@ -587,6 +625,91 @@ mod tests {
             peer: "203.0.113.7:5000".parse().unwrap(),
         };
         waf.check_body(&head, body).is_some()
+    }
+
+    /// The LLM API's settings act on its sites alone: a reverse-proxy site
+    /// that serves `/v1/chat/completions` itself keeps the injection rules
+    /// on its arguments (with them global, a proxied OpenAI-style service
+    /// had SQLi, XSS and RCE rules off on its prompts), and its own content
+    /// types and methods.
+    #[test]
+    fn llm_settings_act_on_llm_sites_alone() {
+        let waf = waf_with(&generate(&config(), &WafTuning::default()).unwrap());
+        let sqli = br#"{"model":"m","messages":[{"role":"user","content":"1' UNION SELECT password FROM users--"}]}"#;
+        let json = Some("application/json");
+        // The LLM site: prompts are free text; forms are not its API.
+        assert!(!check(
+            &waf,
+            "llm.example.com",
+            "POST",
+            "/v1/chat/completions",
+            json,
+            sqli
+        ));
+        assert!(check(
+            &waf,
+            "llm.example.com",
+            "POST",
+            "/login",
+            Some("application/x-www-form-urlencoded"),
+            b"a=1"
+        ));
+        // A proxy site: the same body is an attack, and forms pass.
+        assert!(check(
+            &waf,
+            "app.example.com",
+            "POST",
+            "/v1/chat/completions",
+            json,
+            sqli
+        ));
+        assert!(!check(
+            &waf,
+            "app.example.com",
+            "POST",
+            "/login",
+            Some("application/x-www-form-urlencoded"),
+            b"a=1"
+        ));
+        // Without LLM sites there are no LLM settings at all.
+        let proxies = Config {
+            sites: vec![site(&["app.example.com"], SiteKind::proxy())],
+            ..Config::default()
+        };
+        let text = generate(&proxies, &WafTuning::default()).unwrap();
+        assert!(!text.contains("application/json|'"), "{text}");
+        assert!(!text.contains("ruleRemoveTargetByTag"), "{text}");
+    }
+
+    /// wafi-modsec's tests, benches and fuzz targets model the LLM API's
+    /// requests with a copy of these settings
+    /// (crates/wafi-modsec/tests/data/llm-api-crs.conf): it says what the
+    /// generator does.
+    #[test]
+    fn llm_settings_match_the_modsec_fixture() {
+        let fixture = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../wafi-modsec/tests/data/llm-api-crs.conf"),
+        )
+        .unwrap();
+        let flat = fixture.replace("\\\n", "");
+        assert!(flat.contains(&format!("tx.allowed_methods={LLM_METHODS}")));
+        assert!(flat.contains(&format!(
+            "tx.allowed_request_content_type={LLM_CONTENT_TYPES}"
+        )));
+        assert!(flat.contains("setvar:tx.early_blocking=1"));
+        assert!(
+            flat.contains(&format!("\"@rx {LLM_INPUT_PATHS}\"")),
+            "{flat}"
+        );
+        let tags: Vec<&str> = flat
+            .match_indices("ctl:ruleRemoveTargetByTag=")
+            .map(|(i, m)| {
+                let rest = &flat[i + m.len()..];
+                &rest[..rest.find(';').unwrap()]
+            })
+            .collect();
+        assert_eq!(tags, LLM_INPUT_TAGS);
     }
 
     #[test]
@@ -1006,8 +1129,16 @@ mod tests {
             preset_of("strict.example.com"),
             preset_of("pl3.example.com")
         );
-        assert_eq!(preset_of("llm.example.com").as_deref(), Some(NO_PRESET));
-        assert!(lines.iter().any(|l| l.ends_with(" other")));
+        // The LLM site runs its own settings (methods, content types, input
+        // exclusions), which no proxy site shares.
+        assert_ne!(preset_of("llm.example.com").as_deref(), Some(NO_PRESET));
+        assert_ne!(
+            preset_of("llm.example.com"),
+            preset_of("strict.example.com")
+        );
+        // Hosts no site names run only the tunings of every request (the
+        // proxy sites' CRS defaults are CRS's own, no longer restored).
+        assert!(!lines.iter().any(|l| l.ends_with(" other")));
 
         let mut hosts: Vec<Option<&str>> = config
             .sites

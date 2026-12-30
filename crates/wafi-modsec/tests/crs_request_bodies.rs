@@ -37,7 +37,7 @@ fn engine(strict: bool) -> &'static ModSecurity {
             "Include \"{r}/crates/wafi-core/waf/engine.conf\"\n\
              SecRequestBodyLimit 1048576\n\
              Include \"{r}/third_party/coreruleset/crs-setup.conf.example\"\n\
-             Include \"{r}/crates/wafi-core/waf/crs-llm.conf\"\n\
+             Include \"{r}/crates/wafi-modsec/tests/data/llm-api-crs.conf\"\n\
              {TUNING}\n\
              Include \"{r}/third_party/coreruleset/rules/*.conf\"\n\
              {without}\n"
@@ -466,7 +466,7 @@ fn waffled_malformed_bodies_are_refused_and_salvaged_for_crs() {
         "Include \"{r}/crates/wafi-core/waf/engine.conf\"\n\
          SecRequestBodyLimit 1048576\n\
          Include \"{r}/third_party/coreruleset/crs-setup.conf.example\"\n\
-         Include \"{r}/crates/wafi-core/waf/crs-llm.conf\"\n\
+         Include \"{r}/crates/wafi-modsec/tests/data/llm-api-crs.conf\"\n\
          {TUNING}\n\
          Include \"{r}/third_party/coreruleset/rules/*.conf\"\n\
          SecRuleRemoveById 200002-200016 920470\n"
@@ -636,7 +636,7 @@ fn pass30_issue126_salvage_hardening_invariants() {
 
     // Helper that removes phase-1 Content-Type syntax/charset blocks
     // (920420/920470/920480) so phase-2 body-processor salvage is actually
-    // exercised even though `crs-llm.conf` enables `early_blocking=1`.
+    // exercised even though `llm-api-crs.conf` enables `early_blocking=1`.
     let repo = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
         .canonicalize()
         .expect("the repository");
@@ -651,7 +651,7 @@ fn pass30_issue126_salvage_hardening_invariants() {
             "Include \"{r}/crates/wafi-core/waf/engine.conf\"\n\
              SecRequestBodyLimit 1048576\n\
              Include \"{r}/third_party/coreruleset/crs-setup.conf.example\"\n\
-             Include \"{r}/crates/wafi-core/waf/crs-llm.conf\"\n\
+             Include \"{r}/crates/wafi-modsec/tests/data/llm-api-crs.conf\"\n\
              {TUNING}\n\
              Include \"{r}/third_party/coreruleset/rules/*.conf\"\n\
              SecRuleRemoveById 920420 920470 920480 920530 920620\n\
@@ -1277,7 +1277,7 @@ fn pass33_security_review_regressions() {
         "Include \"{r}/crates/wafi-core/waf/engine.conf\"\n\
          SecRequestBodyLimit 1048576\n\
          Include \"{r}/third_party/coreruleset/crs-setup.conf.example\"\n\
-         Include \"{r}/crates/wafi-core/waf/crs-llm.conf\"\n\
+         Include \"{r}/crates/wafi-modsec/tests/data/llm-api-crs.conf\"\n\
          {TUNING}\n\
          Include \"{r}/third_party/coreruleset/rules/*.conf\"\n\
          SecRuleRemoveById 920420 920470 920480 920530 920620 921421 200002-200016\n"
@@ -1453,7 +1453,7 @@ fn pass34_security_review_regressions() {
         "Include \"{r}/crates/wafi-core/waf/engine.conf\"\n\
          SecRequestBodyLimit 1048576\n\
          Include \"{r}/third_party/coreruleset/crs-setup.conf.example\"\n\
-         Include \"{r}/crates/wafi-core/waf/crs-llm.conf\"\n\
+         Include \"{r}/crates/wafi-modsec/tests/data/llm-api-crs.conf\"\n\
          {TUNING}\n\
          Include \"{r}/third_party/coreruleset/rules/*.conf\"\n\
          SecRuleRemoveById 920420 920470 920480 920530 920620 921421 200002-200016\n"
@@ -1621,7 +1621,7 @@ fn pass35_security_review_regressions() {
         "Include \"{r}/crates/wafi-core/waf/engine.conf\"\n\
          SecRequestBodyLimit 1048576\n\
          Include \"{r}/third_party/coreruleset/crs-setup.conf.example\"\n\
-         Include \"{r}/crates/wafi-core/waf/crs-llm.conf\"\n\
+         Include \"{r}/crates/wafi-modsec/tests/data/llm-api-crs.conf\"\n\
          {TUNING}\n\
          Include \"{r}/third_party/coreruleset/rules/*.conf\"\n\
          SecRuleRemoveById 920420 920470 920480 920530 920620 921421 200002-200016\n"

@@ -73,10 +73,6 @@ pub mod builtin {
     /// Engine settings: body access and processors, and the body-error
     /// rules of modsecurity.conf-recommended (200002-200016).
     pub const ENGINE: &str = include_str!("../waf/engine.conf");
-    /// CRS settings for the LLM API (methods, content types, completion
-    /// bodies), between crs-setup.conf and the CRS rules; proxy sites get
-    /// CRS's own defaults back from the tuning.
-    pub const CRS_LLM: &str = include_str!("../waf/crs-llm.conf");
     /// The semantic engine's rules (210001-210007).
     pub const SEMANTIC: &str = include_str!("../waf/semantic.conf");
 }
@@ -211,9 +207,9 @@ fn attack_rule(id: &str) -> bool {
 impl Waf {
     /// Load the rules, in this order: the built-in engine settings, the
     /// request body limit (`body_limit`: the largest a site accepts), the
-    /// CRS's setup, the built-in CRS settings for the LLM API, `tuning`
-    /// (generated SecLang: the policy's CRS tuning, response inspection,
-    /// virtual patches), `before_crs`, the CRS rules with the semantic rules before its
+    /// CRS's setup, `tuning` (generated SecLang: the LLM API's settings for
+    /// its sites, the policy's CRS tuning, response inspection, virtual
+    /// patches), `before_crs`, the CRS rules with the semantic rules before its
     /// blocking evaluation (REQUEST-949, so their anomaly score counts in
     /// it), then the operator's `rules`. Without the CRS, the semantic rules
     /// come after the tuning.
@@ -320,8 +316,6 @@ impl Waf {
                     dir.display()
                 );
                 include(&mut out, &dir.join("crs-setup.conf.example"))?;
-                out.push_str(builtin::CRS_LLM);
-                out.push('\n');
                 Some(files)
             }
             None => None,
@@ -830,8 +824,15 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
     }
 
+    /// The LLM gateway's WAF: the CRS with the tuning a configuration
+    /// without sites (the LLM API alone) gets.
     pub fn test_waf() -> Waf {
         let root = repo_root();
+        let tuning = crate::security::waf_tuning::generate(
+            &crate::config::Config::default(),
+            &Default::default(),
+        )
+        .unwrap();
         Waf::load(
             &WafConfig {
                 mode: Mode::Block,
@@ -841,17 +842,16 @@ mod tests {
                 rules: vec![],
             },
             1 << 20,
-            "",
+            &tuning,
         )
         .unwrap()
         .unwrap()
     }
 
     /// The operator's rule files come after the CRS and leave the tuning
-    /// where it belongs, before CRS's initialization. The gateway's tuning
-    /// widens crs-llm.conf's API defaults (JSON only) for proxied sites;
-    /// behind the CRS it came too late for CRS 920420's content type
-    /// policy, and every form POST was refused.
+    /// where it belongs, before CRS's initialization: a tuning that widens
+    /// the allowed content types behind the CRS came too late for CRS
+    /// 920420's content type policy, and every form POST was refused.
     #[test]
     fn rule_files_after_the_crs_keep_the_tuning_before_it() {
         let root = repo_root();
