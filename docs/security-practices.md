@@ -122,7 +122,7 @@ parsed; rule 200002 refuses such bodies.
    strict, bounded parser and fail closed (flag or block structurally
    ambiguous input at the policy layer) instead of chasing synthetic
    polyglot edge cases. The ZIP/DEFLATE decoder is the cautionary example:
-   52 review rounds grew it from 670 to 17,703 lines without converging,
+   17 review rounds in one day grew it from 670 to 17,703 lines without converging,
    on code no live request reached ([engineering-lessons.md](engineering-lessons.md) §4,
    issue #172).
 6. **Trust-boundary tiering and a complexity budget (AGENTS.md §2).**
