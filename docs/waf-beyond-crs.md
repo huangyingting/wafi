@@ -1,9 +1,18 @@
 # WAFs beyond CRS: open-appsec and SafeLine, and what WaFi takes from them
 
-How the two non-CRS WAFs of the evaluation detect attacks, why their
-numbers came out as they did (docs/evaluation.md, comparators;
-docs/proxy-benchmark-results.md), and the ideas WaFi takes from them. Analysis of
-2026-12-28.
+Most WAFs, WaFi's included, run the OWASP Core Rule Set (CRS): regular
+expressions and phrase lists that add to an anomaly score. Two free WAFs
+detect attacks differently: open-appsec scores keywords with a learned
+model, and SafeLine parses values with grammars of the attack languages.
+This document explains how each works, why their numbers in WaFi's
+evaluation came out as they did, and which of their ideas WaFi adopted. It
+is for readers who want to understand the design choices behind WaFi's
+semantic engine ([waf-semantic-engine.md](waf-semantic-engine.md)).
+
+The analysis and measurements are of 2026-12-28; the status of each idea
+in WaFi is of 2026-12-30. The full results:
+[evaluation.md](evaluation.md), "WAFs without the CRS", and
+[proxy-benchmark-results.md](proxy-benchmark-results.md).
 
 **Sources and limits.**
 - **open-appsec** 1.1.38: its agent and the Basic Model it ships are
@@ -21,13 +30,20 @@ docs/proxy-benchmark-results.md), and the ideas WaFi takes from them. Analysis o
   techniques. The full notes, with source paths, formulas and the binary
   metadata, are the appendices below.
 
-## Measured (rig 7, vendor defaults)
+## Measured (2026-12-28, one rig, vendor defaults)
+
+Each engine ran on the same rig (proxy D4s_v5, Xeon 8370C) with the
+vendor's default policy; WaFi ran the CRS 4.32 at paranoia level 1 (the
+semantic rules did not exist yet). The payload rows are evaluation
+scenario E9 (PayloadsAllTheThings and SecLists payloads), the evasions E5
+and E6 (the same attacks hidden by encodings and body formats), the CVE
+proofs of concept E10.
 
 | | WaFi (CRS 4.32 PL1) | open-appsec (prevent policy) | SafeLine (default policy) |
 | --- | ---: | ---: | ---: |
 | BlazeHTTP attacks blocked | 78.4% | **91.5%** | 70.7% |
 | BlazeHTTP benign blocked | 15.1% | 20.8% | **0.05%** |
-| payloads stopped (E9) | 58.3% | **84.7%** | 32.7% |
+| payloads stopped | 58.3% | **84.7%** | 32.7% |
 | payloads in headers stopped | 24.2% | **83.9%** | 17.8% |
 | evasions reaching the backend (of 165) | **5** | 6 | 63 |
 | CVE PoCs stopped (of 35) | **32** | 28 | 10 |
@@ -97,49 +113,73 @@ parse as a well-formed attack, gives 0.05% false positives. The same choices
 cost detection: medium and low findings pass, fragments and syntax its
 grammars lack are not attacks, and several modules ship off. The Java
 module's lookup detection is off in the shipped default configuration, so
-`${jndi:...}` in an arbitrary parameter passes (every Log4Shell variant in
-E10).
+`${jndi:...}` in an arbitrary parameter passes (every Log4Shell variant
+among the CVE proofs of concept).
 
 ## What WaFi takes from them
 
 Each must hold for every rule set and input (AGENTS.md, generality), stay
-deterministic, and run in-process.
+deterministic, and run in-process. Most of them became the semantic engine
+(`crates/wafi-semantic`, docs/waf-semantic-engine.md) and its rules
+(`crates/wafi-core/waf/semantic.conf`); each item says where it stands.
 
 1. **Generic detectors on every header**, not only those CRS names:
    libinjection SQLi/XSS and the command detectors on each header value,
    with per-header handling (cookies parsed, `User-Agent` and `Accept-*`
    formats). The largest measured gap (24.2% against 83.9%).
+   *Status:* done. The semantic rules inspect every request header (rule
+   210001) and the parsed cookies (210002).
 2. **A grammar confirmation stage**: lexers and grammars for SQL dialects,
    JavaScript/HTML, shell, and expression languages (JNDI lookups, OGNL,
    SpEL, Jinja2), to confirm noisy regex hits before they score (fewer
    false positives) and to catch obfuscated payloads regexes miss.
    libinjection is a token-pattern approximation of this.
+   *Status:* done, in 13 languages. Rather than confirming CRS hits, the
+   default WAF policy lets the semantic rules decide the injection classes
+   on their own (docs/evaluation.md, "Combining the CRS and the semantic
+   rules").
 3. **Risk tiers with a per-site action** ("block high only", "block all"):
    a precision/recall choice operators understand, beside paranoia level
    and threshold.
+   *Status:* findings carry a tier (Low, Medium, High); the shipped rules
+   block Medium and above, and a site or route can run the semantic rules
+   in `detect` mode (docs/gateway.md).
 4. **A recursive, type-sniffing decoder chain** with a depth limit (base64
    and hex runs, JSON in a parameter, XML, PHP-serialized, UTF-7, gzip and
    zip), its results inspected as nested arguments.
+   *Status:* partly done. The semantic engine's decoder
+   (`crates/wafi-semantic/src/decode.rs`) undoes URL encoding, HTML
+   entities, escape sequences (including UTF-7), base64 and hex, bounded
+   to 4 layers and 16 variants per value; JSON and XML bodies are parsed by
+   the WAF's body processors. gzip, zip and PHP-serialized values inside a
+   parameter are not decoded.
 5. **Offline-trained scoring, shipped as frozen weights** (keyword and
    keyword-pair features, a linear model). **Never learn online on the
    request path**: non-reproducible verdicts and poisoning were both
    measured on open-appsec.
+   *Status:* the rule holds (nothing learns on the request path); a frozen
+   scorer for the WAF's findings is designed, not built
+   (docs/waf-semantic-engine.md, "Judge").
 6. **Product, CVE and deserialisation detectors**: CRS misses Drupalgeddon2,
-   ProxyShell and F5 iControl at PL1 (E10); a detector pack closes such
+   ProxyShell and F5 iControl at PL1 (the CVE proofs of concept); a detector pack closes such
    gaps.
+   *Status:* not built as a pack. The semantic languages for lookups
+   (Log4j and expression languages), deserialisation, templates and code
+   cover some of these classes generically.
 7. **A shadow mode** for candidate detectors: run beside the production
    verdict, log disagreements, never change a verdict.
+   *Status:* `detect` mode records what the semantic rules would have
+   blocked without refusing (`crates/wafi-core/waf/modes-semantic.conf`).
 8. **Stay in-process.** Both pay an IPC round trip per request and pass
    requests when their detector falls behind; WaFi inspects on its own
    thread pool and refuses (503) rather than passes uninspected.
 
 ## Appendix A: open-appsec in detail
 
-Version analysed: 1.1.38 agent (the one measured on rig 7: basic model,
-vendor `prevent` policy, `cloud: false`), source
-github.com/openappsec/openappsec (cloned 2026-12-28; WAAP engine
-`components/security_apps/waap`, 46k lines C++). Analysis 2026-12-28,
-worker A.
+Version analysed: 1.1.38 agent (the one measured: basic model, vendor
+`prevent` policy, `cloud: false`), source github.com/openappsec/openappsec
+(cloned 2026-12-28; WAAP engine `components/security_apps/waap`, 46k lines
+C++). Analysis 2026-12-28.
 
 ### Licence
 
@@ -199,7 +239,7 @@ worker A.
 
 ### Why its numbers look the way they do
 
-- **High detection (BlazeHTTP 91.5%, E9 84.7%, headers 83.9%)**: every
+- **High detection (BlazeHTTP 91.5%, payload lists 84.7%, headers 83.9%)**: every
   location, including all headers, is deep-parsed and scanned by one
   generic keyword model; no per-rule targeting as in CRS (which at PL1
   inspects only a few headers: WaFi 24.2% on payloads in headers).
@@ -228,11 +268,11 @@ worker A.
 
 ## Appendix B: SafeLine CE in detail
 
-Version analysed: 9.4.7 (the one measured on rig 7, default policy).
+Version analysed: 9.4.7 (the one measured, default policy).
 Sources: github.com/chaitin/SafeLine (cloned 2026-12-28), the Docker Hub
 image `chaitin/safeline-detector:9.4.7` (layers fetched by the registry
 API into ~/wafi-work/research/safeline/img-detector-9.4.7), Chaitin's
-public articles. Analysis 2026-12-28, worker A.
+public articles. Analysis 2026-12-28.
 
 ### Licence and what was (not) done
 
@@ -243,8 +283,8 @@ public articles. Analysis 2026-12-28, worker A.
   all stripped ELF x86-64, shipped in the image. No public EULA text with a
   reverse-engineering clause was found; the vendor's CE terms forbid
   commercial use of the free edition (third-party summary:
-  https://www.pyyun.net/archives/1417.html). Being unsure, I limited the
-  binary work to **non-invasive static metadata**: ELF headers, NEEDED
+  https://www.pyyun.net/archives/1417.html). Being unsure, the analysis
+  limited the binary work to **non-invasive static metadata**: ELF headers, NEEDED
   libraries, the exported dynamic symbol table, and printable strings
   (incl. embedded source paths and config keys). **No disassembly or
   decompilation.** The `mgt` binary is packed (no section headers) and was
@@ -320,7 +360,7 @@ public articles. Analysis 2026-12-28, worker A.
   `StrictMode` denies all three); (b) a value is blocked only if it parses
   as a well-formed attack in a real grammar, so English text with SQL
   words, or URLs, do not trip it.
-- **Lower detection (BlazeHTTP 70.7%, E9 32.7%, evasions: 63 of 165
+- **Lower detection (BlazeHTTP 70.7%, payload lists 32.7%, evasions: 63 of 165
   reached the backend)**: medium/low-risk findings pass by default;
   several modules are off by default (`m_http`, `m_response`,
   `m_scanner`, `deep_detect: false`); payloads that are fragments rather
