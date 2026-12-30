@@ -597,12 +597,13 @@ fn assemble_hpp_window(engine: &Engine, values: &[&[u8]]) -> (Option<DetailedFin
 /// 1. Per-field context-tuned detection via [`inspect_field`].
 /// 2. Deterministic cross-surface HTTP Parameter Pollution (HPP) split-payload
 ///    assembly across duplicate query + form parameter names, emitting a finding
-///    ONLY when assembly produces a strictly higher tier than every individual value
-///    (eliminating self-double-counting).
-/// 3. Conservative cross-field promotion: promotes `Medium` to `High` ONLY when
-///    2+ distinct fields with distinct raw values independently produce the same
-///    repeated attack probe construct (e.g. `template.probe` across multiple fields),
-///    never double-counting a single field or mirrored query/cookie values.
+///    ONLY when the assembled value is `High` and strictly above every individual
+///    value. On Dev a `Medium` assembly found 1 attack against 14 (`benign_hard`)
+///    and 25 (`benign_full`) benign requests (GA4 batches of duplicate
+///    `javascript:void(0)` links), so it is not reported (#165).
+///
+/// Cross-field promotion (two fields with the same Medium probe made High) was
+/// removed: on Dev it gained 2 attacks against 3 benign requests (#165).
 pub(crate) fn detect_request(engine: &Engine, fields: &[Field<'_>]) -> RequestVerdict {
     let mut findings: Vec<FieldFinding> = Vec::new();
     let mut incomplete: Vec<IncompleteInspection> = Vec::new();
@@ -711,8 +712,10 @@ pub(crate) fn detect_request(engine: &Engine, fields: &[Field<'_>]) -> RequestVe
             });
         }
 
-        // Only emit HPP finding when assembly strictly improves over single-value verdicts (#165).
+        // Only emit an HPP finding when the assembly is High and strictly improves
+        // over single-value verdicts (#165).
         if let Some(detail) = hpp_best
+            && detail.finding.tier == Tier::High
             && group
                 .max_single_tier
                 .is_none_or(|single| detail.finding.tier > single)
@@ -729,73 +732,6 @@ pub(crate) fn detect_request(engine: &Engine, fields: &[Field<'_>]) -> RequestVe
                 detail,
                 from_hpp_assembly: true,
             });
-        }
-    }
-
-    // 3. Conservative cross-field promotion (#165): only promote Medium -> High when
-    //    >= 2 distinct non-HPP fields with distinct field names AND distinct raw values
-    //    independently hit the same active injection probe construct (such as multi-field
-    //    SSTI probes `a={{7*7}}&b={{9*9}}`), never double-counting HPP or mirrored values.
-    //    O(1)-state per construct (`first_name, first_val, diff_name_same_val, same_name_diff_val`)
-    //    keeps cross-field promotion strictly O(F * L) with zero heap allocations.
-    if effective_tier == Some(Tier::Medium) {
-        #[derive(Clone, Copy)]
-        struct ProbeSeen<'a> {
-            first_name: Option<&'a str>,
-            first_val: &'a [u8],
-            diff_name_same_val: bool,
-            same_name_diff_val: bool,
-        }
-        let mut seen: [Option<ProbeSeen<'_>>; 4] = [None; 4];
-        let mut promoted = false;
-        for f in &findings {
-            if f.from_hpp_assembly || f.detail.finding.tier != Tier::Medium {
-                continue;
-            }
-            let Some(idx) = f.field_index else {
-                continue;
-            };
-            // Only promote active probing constructs, not ambiguous standalone syntax/fragments.
-            let slot = match f.detail.finding.construct {
-                "template.probe" => 0,
-                "sql.tautology" => 1,
-                "sql.union_select" => 2,
-                "path.traversal" => 3,
-                _ => continue,
-            };
-            let raw_val = fields[idx].value;
-            let name = f.field_name.as_deref();
-            match &mut seen[slot] {
-                None => {
-                    seen[slot] = Some(ProbeSeen {
-                        first_name: name,
-                        first_val: raw_val,
-                        diff_name_same_val: false,
-                        same_name_diff_val: false,
-                    });
-                }
-                Some(st) => {
-                    let name_diff = st.first_name != name;
-                    let val_diff = st.first_val != raw_val;
-                    if name_diff && val_diff {
-                        promoted = true;
-                        break;
-                    }
-                    if name_diff {
-                        st.diff_name_same_val = true;
-                    } else if val_diff {
-                        st.same_name_diff_val = true;
-                    }
-                    if st.diff_name_same_val && st.same_name_diff_val {
-                        promoted = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if promoted {
-            effective_tier = Some(Tier::High);
-            correlated = true;
         }
     }
 

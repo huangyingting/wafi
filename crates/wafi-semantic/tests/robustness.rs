@@ -619,6 +619,34 @@ fn taxonomy_deserialization_and_multilang_coverage() {
 fn detect_request_fixes_and_determinism() {
     let engine = Engine::new(Config::default().with_decode());
 
+    // No cross-field promotion (removed, #165): the same Medium probe in two
+    // fields stays Medium.
+    let probes = engine.detect_request(&[
+        Field::new(Surface::QueryValue, Some("a"), b"{{7*7}}"),
+        Field::new(Surface::FormField, Some("b"), b"{{9*9}}"),
+    ]);
+    assert!(
+        probes.effective_tier.is_none_or(|t| t < Tier::High),
+        "{probes:?}"
+    );
+    assert!(!probes.correlated);
+
+    // An HPP assembly is reported only at High (#165): GA4-style duplicate
+    // `javascript:void(0)` links, each exempt alone, report nothing joined.
+    let ga4 = engine.detect_request(&[
+        Field::new(
+            Surface::QueryValue,
+            Some("ep.link_url"),
+            b"javascript:void(0)",
+        ),
+        Field::new(
+            Surface::QueryValue,
+            Some("ep.link_url"),
+            b"javascript:void(0)",
+        ),
+    ]);
+    assert!(ga4.findings.iter().all(|f| !f.from_hpp_assembly), "{ga4:?}");
+
     // 1. Single Medium + benign duplicate key must NOT self-double-count into High.
     let single_dup = engine.detect_request(&[
         Field::new(Surface::QueryValue, Some("id"), b"admin'-- "),
