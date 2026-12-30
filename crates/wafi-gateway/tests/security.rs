@@ -592,6 +592,16 @@ fn solve(token: &str) -> String {
         .to_string()
 }
 
+/// A nonce that does not solve `token`'s proof of work. A fixed one (say
+/// "000") solves a random token by chance, once in 2^difficulty tokens.
+fn wrong_nonce(token: &str) -> String {
+    let bits: u32 = token.split('.').nth(2).unwrap().parse().unwrap();
+    (0u64..)
+        .find(|n| wafi_core::security::challenge::work(&format!("{token}{n}")) < bits)
+        .unwrap()
+        .to_string()
+}
+
 #[tokio::test]
 async fn browsers_solve_the_challenge_and_get_a_clearance() {
     let gw = Gateway::start(
@@ -669,9 +679,13 @@ async fn browsers_solve_the_challenge_and_get_a_clearance() {
             )
             .send()
     };
-    let wrong = post(token.clone(), "0".repeat(3), "Mozilla/5.0 Firefox/130")
-        .await
-        .unwrap();
+    let wrong = post(
+        token.clone(),
+        wrong_nonce(&token),
+        "Mozilla/5.0 Firefox/130",
+    )
+    .await
+    .unwrap();
     assert_eq!(wrong.status(), 403);
     let solved = post(token.clone(), solve(&token), "Mozilla/5.0 Firefox/130")
         .await
