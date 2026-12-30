@@ -1,150 +1,892 @@
-# A semantic detection engine for the WAF (design)
+# The semantic detection engine (`wafi-semantic`)
 
-How WaFi can detect attacks by understanding the payload's language instead
-of matching patterns, built on the libinjection port it already has
-(`crates/wafi-modsec/src/libinjection`, 4.0.3). Motivation and the
-comparison with SafeLine and open-appsec: [waf-beyond-crs.md](waf-beyond-crs.md);
-issues #112 (headers), #113 (grammar confirmation), #114 (risk tiers), #115
-(decoder chain), #116 (frozen scorer), #118 (shadow mode).
+This document explains WaFi's semantic attack detection: what the engine
+decides, how one value travels through it, how its work is bounded, how it
+is wired into the WAF as SecLang operators and a built-in rule file, and
+how it is combined with the OWASP CRS. It is written for someone who knows
+HTTP and has seen a WAF rule, but not this code. The second half of the
+document is history: the measurements that shaped the design, on a corpus
+that has since been retired, kept so later changes can be compared with
+them.
 
-**Goal.** Block a value when it is a working attack in some language the
-application might hand it to, and only then: fewer false positives than CRS
-regexes (BlazeHTTP PL1 15%), and obfuscated payloads that regexes miss
-caught. Deterministic, in-process, linear time, no online learning.
+Related documents: [evaluation.md](evaluation.md) (how the engine is
+measured, and the current numbers), [waf-beyond-crs.md](waf-beyond-crs.md)
+(why: the CRS against SafeLine and open-appsec),
+[semantic-declarative-engine.md](semantic-declarative-engine.md) (a pilot
+that describes languages as data instead of Rust),
+[gateway.md](gateway.md) (the `[waf]` settings and the per-scope modes),
+[security-practices.md](security-practices.md) (the rules every parser
+here follows).
 
-## Status: framework for Phases 1–4 implemented (`v2.5` hardened, 13 dedicated languages)
+## Contents
 
-`crates/wafi-semantic` implements the full 4-stage pipeline (`decode` → `guess`
-→ `analyse` → `judge`) across 13 dedicated attack languages with strictly O(N)
-scanners, unified work budgeting, incomplete-inspection reporting (`InspectionReport`),
-and rich evidence (`matched_snippet`, `also_matched`, `TX.0..=TX.5` captures):
+1. [What the engine is for](#1-what-the-engine-is-for)
+2. [The pipeline, per value](#2-the-pipeline-per-value)
+3. [Bounded work: budgets, windows and incomplete inspections](#3-bounded-work-budgets-windows-and-incomplete-inspections)
+4. [Field context: `kind=` and request-level analysis](#4-field-context-kind-and-request-level-analysis)
+5. [The WAF operators](#5-the-waf-operators)
+6. [The built-in rules (`semantic.conf`)](#6-the-built-in-rules-semanticconf)
+7. [Response-side leak detection](#7-response-side-leak-detection)
+8. [Engineering rules, tests and fuzzing](#8-engineering-rules-tests-and-fuzzing)
+9. [Measuring it](#9-measuring-it)
+10. [Known gaps and next steps](#10-known-gaps-and-next-steps)
+11. [History: measurements on the retired Dev/Holdout corpus](#11-history-measurements-on-the-retired-devholdout-corpus)
 
-- **Step 1 (`decode.rs`, #115, #161)**: iterative bounded BFS decoder with
-  decoy-resistant homogeneous chains (`max_depth = 4`, `max_variants = 16`,
-  URL, expanded WHATWG HTML5 named/numeric entities, `\uXXXX`/`\xXX`/octal/RFC 2152 UTF-7,
-  boundary-aware & MIME-wrapped & UTF-16LE Base64, contiguous & space-separated Hex)
-  plus `Engine::inspect_with_variants` for pre-decoded variants. Each variant's
-  `ByteProfile` is computed once, by the decoder (`DecodeResult.profiles`), and
-  reused by the engine (#167). A finding on a decoded variant carries
-  `raw_span`, its span in the raw value: `decode::span_map` replays the
-  variant's decode path with each step's splices recorded (input range ->
-  output range, the bytes between copied) and maps the span back through
-  them; a bound inside a decoded region widens to the region. The replay
-  runs only for findings, so the variant search pays nothing for it.
-- **Step 2 (`profile.rs`)**: single-pass 32-bit `ByteProfile` prefilter,
-  verified structural binary detection (`is_verified_binary`), localized
-  two-sided telemetry noise checks (`has_local_telemetry_noise`), and head+tail
-  windowed scanning (`head_tail_slices`) so prefix padding never hides attacks.
-  `ByteProfile::of` also computes the head and tail window masks of each
-  `SCAN_WINDOWS` size (16, 128, 256 KiB) shorter than the value, so an
-  analyser takes its windows' profiles from the value's (`head_profile`,
-  `tail_profile`) instead of profiling them again (#167).
-- **Step 3 (analysers)** and **`wafi-modsec` operators** (each accepts an
-  optional `[low|medium|high]` tier, defaulting to `medium`, and supports
-  `capture` populating `TX.0 = construct`, `TX.1 = language`, `TX.2 = tier`,
-  `TX.3 = decode_path`, `TX.4 = matched_snippet`, `TX.5 = also_matched`;
-  `@detectSQLi` and `@detectXSS` are unchanged):
-  - Phase 1: `sql` (`@detectSQLi2`), `lookup` (`@detectLookup`: Log4j/Text4Shell/EL/SpEL/OGNL), `path` (`@detectPath`: traversal, PHP wrappers, K8s/AWS/Docker/Actuator secrets, `/proc/<pid>/`, nginx alias traversal, Windows UNC)
-  - Phase 2: `xss` (`@detectXSS2`: HTML5 tokenizer with monotonic O(N) caches, Alpine/htmx/Vue/Angular directives, `<noscript>`/`<svg><style>` mXSS, shared ECMAScript parser `js.rs` with tail-window budget coverage), `shell` (`@detectRCE`: POSIX sh / cmd.exe / PowerShell / argument injection; a POSIX command counts only if its line parses as `sh`, `shell/posix.rs`)
-  - Phase 3: `template` (`@detectSSTI`: Jinja2/Twig/Freemarker/ERB/Velocity/Thymeleaf/Smarty/Razor/Handlebars/HFS/XWiki/Jelly/Pug), `nosql` (`@detectNoSQL`: MongoDB JSON/JS/`$where` + Redis RESP/inline/Lua), `ssrf` (`@detectSSRF`: WHATWG slash/IP spellings, K8s internal services, cloud metadata, OAST, strict per-directive W3C CSP check), `xml` (`@detectXXE`: XXE/DTD/XInclude/XSLT/Billion Laughs + W3C/Apple plist DTD allowlist)
-  - Phase 4 (#164): `deser` (`@detectDeser`: Java `rO0ABX`/raw/hex with `Low` unknown-stream clue, Fastjson/Jackson `@type` & arrays, XStream/`XMLDecoder`, PHP `serialize`, Python `pickle`, .NET `$type`/`BinaryFormatter`, Ruby `Marshal`/YAML, `node-serialize`, YAML alias bombs, Prototype Pollution), `ldap` (`@detectLDAP`: RFC 4515/4526 filters + standalone distinction), `xpath` (`@detectXPath`: XPath 1.0/2.0 breakouts vs standalone queries), `code` (`@detectCode`: PHP/Python/Node.js/Java/Ruby code exec, JSP/ASP.NET & SSI directives)
-- **Unified engine (`Engine`, `@detectSemantic [tier] [decode] [fail_open_budget] [incomplete=pass|structural|match] [oast=...] [langs=...] [kind=plain|url|richtext|code|querydsl]`)**:
-  orchestrates bounded decoding, single-pass `ByteProfile` reuse, containment-first
-  attribution (`DETECT_ORDER`), `InspectionReport` (`best`, `findings`, `incomplete`),
-  transitional legacy `langs=` expansion with `!lang` exclusion (a load-time warning names
-  each legacy spelling whose sibling the rule does not name), surface/RFC-header-aware
-  `detect_field` (`ContentKind::Plain`/`Url`/`RichText`/`Code`/`QueryDsl`), and
-  deterministic cross-surface HPP `detect_request` (`context.rs`).
-- **Response-side leakage, DLP & L2 correlation (`response.rs`, `@detectResponseLeak [tier] [pii] [max_bytes=N]`, #147)**:
-  strictly separate from request-side `Language::ALL`; L0 Content-Type gate
-  (skips binary media/archives/SSE), Phase 3 `inspect_headers` (CRLF injection,
-  version disclosure), O(1) memory (`256 B` rolling tail overlap) streaming
-  `ResponseScanner`, streaming HTML5 context state machine from byte 0 for L2
-  reflected-XSS confirmation, L1 SQL errors / multi-frame stack traces / raw
-  source / `.env` / OS files / cloud metadata / PEM private keys / entropy+placeholder-filtered
-  cloud secrets & DB URIs (JWT login tokens explicitly excluded; secret/PII snippets
-  redacted to `prefix***[redacted]`), opt-in context-anchored Luhn PAN & ISO 7064 CN ID,
-  and L2 confirmed SQLi/LFI/RCE/SSRF/reflected-XSS.
-- **CVE data**: wafi-datasets' `nuclei_cves` source (upstream
-  `projectdiscovery/nuclei-templates` + CISA KEV) feeds the `eval_temporal` split
-  (CVEs from 2025 on) and `api_security` (docs/evaluation.md).
-- **Tests & fuzz targets**: `tests/sql.rs`, `tests/framework.rs`, `tests/linearity.rs`
-  (universal atom linearity across all 13 analysers + decoder + `detect_request` on 2 MiB stack),
-  `tests/robustness.rs` (budget/exemption/mutation-retention invariants + business-context benign checks),
-  `tests/review_rows.rs` (the v2.4 review issues' payload rows, #161–#166, through the engine at `medium` + decode),
-  `tests/response.rs` (chunk-boundary invariance, L0/L1/L2, redaction, opt-in PII),
-  and `fuzz/fuzz_targets/{sql_detect,semantic_detect,response_detect}.rs` (verified under ASan + libFuzzer).
+## 1. What the engine is for
 
-### v2.5 hardened evaluation (2026-12-29)
+A **WAF** (web application firewall) inspects HTTP requests and refuses
+those that carry attacks. WaFi's WAF is `wafi-modsec`, an engine that runs
+ModSecurity's rule language (SecLang). The rule set most WAFs run is the
+**OWASP CRS** (Core Rule Set): a few hundred rules, mostly regular
+expressions over keywords and characters, each of which adds points to an
+**anomaly score**; a request whose score reaches a threshold (5 by
+default, one "critical" rule) is refused. The CRS's **paranoia level**
+(PL1 to PL4) chooses how many of its rules run; PL1 is the default and
+the least noisy.
 
-These figures were measured on the retired Dev/Holdout slices; the current baseline,
-on wafi-datasets `val`, is in docs/evaluation.md ("Baseline on wafi-datasets").
+Regexes over keywords are noisy on ordinary traffic (a search for
+`select a union rep` or a JSON telemetry blob full of quotes and
+brackets) and can be evaded by spellings the regex did not foresee. The
+semantic engine asks a different question of each value:
 
-Two kinds of rows. The E7, E9, E10 and E5 rows are the shipped rule file
-(`crates/wafi-core/waf/semantic.conf`) through `wafi-modsec`
-(`replay_raw`). The Dev and Holdout rows are `semantic_eval`: the engine on
-the evaluator's own field extraction, not the rule file (docs/evaluation.md,
-"Semantic engine evaluation"). On Dev benign traffic the rule file refuses
-two to three times as many requests ("Reproducing the numbers" below). The Holdout has
-been reported for every version since v1, so its rows are "seen Holdout"
-under the Holdout rule.
+> Placed where an application might put it (inside a SQL string, an HTML
+> attribute, a shell command line, a file path, ...), does this value
+> break out of its place and form a working attack in that language?
 
-| Corpus | `n` | v2.4 (M+ / H) | **v2.5 (M+ / H)** | FPR (M+ / H) |
+It answers with a lexer and a bounded parser per language, so
+`' OR 1=1 --` is a SQL tautology after a quote breakout, while
+`O'Brien` closes a quote and builds nothing. The goal is fewer false
+positives than the CRS's regexes and better detection of obfuscated
+payloads, while staying deterministic, in-process and linear in time, with
+no online learning.
+
+**Terms used below.**
+
+| Term | Meaning |
+| --- | --- |
+| value | one byte string the WAF inspects: a query argument, a header, a cookie, a JSON field, a raw body |
+| language | one of the 13 attack languages the engine parses (§2.3) |
+| analyser | the code for one language (`crates/wafi-semantic/src/<language>`) |
+| finding | an analyser's verdict: a tier, a construct name such as `sql.union_select`, the context the value was assumed to land in, and the byte span that holds the injected part |
+| tier | how sure and how dangerous: **Low** (suspicious tokens only), **Medium** (a valid injection fragment), **High** (a complete, dangerous construct); the WAF blocks at Medium and above by default |
+| incomplete inspection | a notice that an analyser or the decoder stopped early at a budget and did not read the whole value (§3) |
+| decoded variant | the value after one or more decodings (URL, HTML entities, Base64, ...), with the decode path that produced it |
+
+**Where the code is.**
+
+| Part | Path |
+| --- | --- |
+| the engine: decoder, byte profile, 13 analysers, request context | `crates/wafi-semantic/src` (pure, no I/O, `#![forbid(unsafe_code)]`) |
+| the SecLang operators (`@detectSemantic`, `@detectSQLi2`, ...) | `crates/wafi-modsec/src/operators/detection.rs` |
+| the built-in rules | `crates/wafi-core/waf/semantic.conf`, `crs-semantic.conf`, `modes-semantic.conf` |
+| how the gateway loads them | `crates/wafi-core/src/waf.rs` (`Waf::load`) |
+| the evaluator and profilers | `crates/wafi-modsec/examples/semantic_eval.rs`, `semantic_profile.rs`, `replay_raw.rs`, `crs_vs_semantic.rs` |
+
+The engine is independent of the libinjection port in
+`crates/wafi-modsec/src/libinjection`, which keeps ModSecurity's
+`@detectSQLi` and `@detectXSS` exact and serves the tests as a reference.
+
+## 2. The pipeline, per value
+
+`Engine::inspect` (`crates/wafi-semantic/src/lib.rs`) takes one value and
+returns an `InspectionReport`. It runs four steps; the code and the
+comments name them "step 1" to "step 4".
+
+```mermaid
+flowchart LR
+    V["value (bytes)"] --> P["step 2: ByteProfile<br/>one pass, 32 byte classes"]
+    P --> G{"guess: maybe_matches<br/>per language"}
+    V --> D["step 1: decode<br/>bounded, at most 16 variants"]
+    D --> DV["decoded variants<br/>each with its profile and decode path"]
+    DV --> G
+    G -->|"plausible"| A["step 3: analysers<br/>13 languages, in DETECT_ORDER"]
+    G -->|"ruled out"| SK["skipped, costs nothing more"]
+    A --> F["findings<br/>tier, construct, span"]
+    A --> I["incomplete notices<br/>language, reason"]
+    F --> J["step 4: judge<br/>InspectionReport: best, findings, incomplete"]
+    I --> J
+    J --> O["operator policy<br/>minimum tier, incomplete="]
+```
+
+The raw value is analysed first. Decoding runs only when the rule asks for
+it (`decode`); the decoded variants are then analysed one after another,
+and a language that already has a High finding is not run again on later
+variants.
+
+### 2.1 Step 1: decode
+
+`crates/wafi-semantic/src/decode.rs` produces the decoded variants of a
+value: a breadth-first search over decodings, iterative (no recursion),
+deduplicated, each variant keeping the list of decodings that made it
+(`url>base64`). The decodings (`DecodeStep`):
+
+| Step | Decodes |
+| --- | --- |
+| `url` | `%XX`, `%uXXXX`, `+` as a space |
+| `html_entity` | HTML character references, named (the WHATWG list) and numeric |
+| `unicode_escape` | `\uXXXX`, `\u{...}`, `\xXX`, three-digit octal escapes (only when there are at least three), RFC 2152 UTF-7 shift sequences (`+ADw-`), UTF-16/UTF-32 text interleaved with NULs, overlong UTF-8 and IDNA/fullwidth confusables mapped to their ASCII |
+| `base64` | runs of Base64 (also inside `data=...`, `/api/<b64>`, `tok-<b64>`, MIME-wrapped, UTF-16LE) that decode to mostly printable text |
+| `hex` | runs of hex (`0x...`, contiguous or space-separated) that decode to printable text |
+
+Budgets (`DecodeConfig::default`): depth 4 decodings, 16 variants, 32 KiB
+plus four times the value's length of variant bytes, and 128 KiB plus 16
+times the length of bytes read by the decoders. A run of Base64 or hex
+must be at least 16 bytes. A repeated decoding of one kind (`url` four
+times over) is followed to its end before mixed paths are explored, so a
+decoy encoding layered over a payload cannot use up the variant budget
+first. When a budget ends the search, the report gets a `decode_budget`
+notice (§3).
+
+Each variant's byte profile is computed once, by the decoder, and reused
+by the analysers. A finding on a decoded variant also carries `raw_span`,
+the span in the raw value: `decode::span_map` replays the variant's
+decode path, recording each splice (input range to output range), and
+maps the span back; a bound inside a decoded region widens to the whole
+region. This replay runs only for findings, not for every variant.
+
+A caller that already has decoded variants (the `wafi-inspect` request
+model has its own decoder, `crates/wafi-inspect/src/decode.rs`) can pass
+them to `Engine::inspect_with_variants` instead.
+
+### 2.2 Step 2: guess (the byte profile)
+
+`ByteProfile::of` (`crates/wafi-semantic/src/profile.rs`) reads the value
+once and records which of 32 byte classes it holds (lower and upper
+letters, digits, quotes, `<`, `>`, brackets, `$`, `%`, `;`, `|`, `&`,
+`/`, `\`, NUL, control bytes, non-ASCII, ...). Each analyser's
+`maybe_matches` tests that mask against what its language needs (SQL needs
+a quote, a space, a parenthesis, an `=` or similar; HTML needs `<` or
+`on...=` or `javascript:`; a path needs `.` or `%`), so most benign
+values leave after a few bitwise operations.
+
+The profile also holds the masks of the head and tail windows of each
+scan window size shorter than the value (16, 128 and 256 KiB:
+`SCAN_WINDOWS`), so an analyser that reads only its windows of a long
+value (§3) does not profile them again.
+
+The same module has the exact search helpers the analysers share:
+`find_ci` (case-insensitive substring search, candidates found by the
+needle's first byte eight bytes at a time), `find_each_ci` (a list of
+needles sharing a lead byte in one pass), and the case-sensitive
+`find_byte`, `find_byte2`, `find_any`, `find`.
+
+### 2.3 Step 3: the 13 analysers
+
+Each analyser has a lexer, a bounded parser and a model of the contexts a
+value can land in. It tries the value in each context, and reports an
+attack only when the value breaks out of the context and what follows is a
+working construct of the language. The table lists them in the engine's
+attribution order (`DETECT_ORDER`, below), with the operator that runs
+each one alone.
+
+| Language | Operator | Contexts and what counts as an attack | Constructs (examples) |
+| --- | --- | --- | --- |
+| `xml` | `@detectXXE` | XML documents: a DOCTYPE with external entities, XInclude, XSLT that executes, entity-expansion bombs; Apple and W3C plist DTDs are allowed | `xml.xxe_external_entity`, `xml.entity_expansion`, `xml.xinclude`, `xml.xslt_exec` |
+| `lookup` | `@detectLookup` | Log4j `${...}` lookups, evaluated statically (nested `${${lower:j}ndi:...}` resolved without I/O), Java EL, SpEL, OGNL; Text4Shell | `lookup.jndi`, `lookup.code_exec`, `lookup.text4shell`, `lookup.obfuscated` |
+| `template` | `@detectSSTI` | server-side template injection in Jinja2, Twig, Freemarker, ERB, Velocity, Thymeleaf, Smarty, Razor, Handlebars, Pug, XWiki, Apache Commons Jelly and others: an expression that reaches code execution | `template.gadget_chain`, `template.directive_exec`, `template.jelly_evaluate`, `template.probe` |
+| `deser` | `@detectDeser` | serialized objects: Java (`rO0AB`, raw, hex) with a known gadget, Fastjson/Jackson `@type`, XStream and `XMLDecoder`, PHP `serialize`, Python pickle, .NET `$type` and `BinaryFormatter`, Ruby Marshal and YAML, `node-serialize`, YAML alias bombs, JavaScript prototype pollution | `deser.java_serialized`, `deser.php_object`, `deser.prototype_pollution` |
+| `code` | `@detectCode` | server-side code: PHP, Python, Node.js, Java and Ruby execution sinks, JSP/ASP.NET directives, Server-Side Includes | `code.php_exec`, `code.python_exec`, `code.ssi_directive` |
+| `xss` | `@detectXSS2` | HTML text, quoted and unquoted attributes, URL attributes, script bodies: an HTML5 tokenizer, then a JavaScript parse (`js.rs`) of the script part, which needs a call, an assignment to a sink or `eval`; framework directives (Alpine, htmx, Vue, Angular) and mutation-XSS forms | `xss.script_tag`, `xss.event_handler`, `xss.attr_breakout`, `xss.javascript_uri` |
+| `nosql` | `@detectNoSQL` | MongoDB operators where data is expected (`{"$ne":1}`, `$where` with JavaScript), Redis RESP and inline commands | `nosql.operator_injection`, `nosql.code_exec`, `nosql.redis_command` |
+| `sql` | `@detectSQLi2` | the value bare, inside `'...'`, `"..."`, `` `...` `` (with and without backslash escapes), after a number, or appended to a value the application wrote; dialects of MySQL (with `/*! */`), MSSQL, PostgreSQL, Oracle, SQLite | `sql.union_select`, `sql.tautology`, `sql.stacked_statement`, `sql.comment_truncation`, `sql.dangerous_function` |
+| `xpath` | `@detectXPath` | XPath 1.0/2.0 breakouts from a string or predicate (`' or count(//user)=1 or 'a'='b`), as against a complete standalone query | `xpath.injection` (High), `xpath.query_standalone` (Medium) |
+| `ldap` | `@detectLDAP` | RFC 4515 search filters after a breakout (`admin)(&)`, `*)(uid=*`), RFC 4526 absolute filters, NUL truncation, as against a complete standalone filter | `ldap.filter_injection` (High), `ldap.filter_standalone` (Medium) |
+| `shell` | `@detectRCE` | POSIX `sh`, `cmd.exe`, PowerShell, argument injection: a dangerous command word after `;`, `\|`, `&`, a backtick, `$(` or a newline, a redirection to a sensitive path, a subshell; a POSIX command counts only if its line parses as `sh` would parse it (`shell/posix.rs`) | `shell.command_chain`, `shell.command_substitution`, `shell.redirection`, `shell.powershell` |
+| `ssrf` | `@detectSSRF` | URL-shaped values: a WHATWG-style parse with every IP spelling resolved (decimal, octal, hex, IPv4-mapped IPv6), pointing at loopback, private ranges, cloud metadata, internal service names or out-of-band callback domains; a Content-Security-Policy is checked per directive | `ssrf.cloud_metadata`, `ssrf.loopback`, `ssrf.private_network`, `ssrf.oast_domain` |
+| `path` | `@detectPath` | file paths with every encoding and both separators normalised: escaping the root, naming a sensitive file (`/etc/passwd`, Kubernetes and cloud secrets, `/proc/<pid>/`), PHP stream wrappers, UNC shares | `path.traversal`, `path.sensitive_file`, `path.lfi_wrapper`, `path.unc_share` |
+
+The analysers of `deser`, `ldap`, `xpath` and `code` were split out of
+`nosql`, `lookup`, `xml` and `template`; a rule that names one of those
+four old umbrella names in `langs=` still gets both, with a load-time
+warning (§5.1).
+
+### 2.4 Step 4: judge
+
+Each analyser returns at most one finding and at most one incomplete
+notice per value (`AnalysisOutcome`). The engine keeps the highest-tier
+finding per language over the raw value and its variants, and builds the
+`InspectionReport`:
+
+- `best`: the single highest-tier finding. On a tie the language earlier
+  in `DETECT_ORDER` wins: `xml`, `lookup`, `template`, `deser`, `code`,
+  `xss`, `nosql`, `sql`, `xpath`, `ldap`, `shell`, `ssrf`, `path`.
+  Containers come first, so a payload that nests one language in another
+  is named after the outer one (XXE wrapping a `file://` URL is `xml`,
+  JNDI wrapping `ldap://` is `lookup`, a template wrapping a shell command
+  is `template`).
+- `findings`: the highest finding of each language that matched.
+- `incomplete`: every budget reached (§3).
+
+A finding in the report (`DetailedFinding`) also carries the decode path,
+a matched snippet of at most 128 bytes, the span in the raw value, and
+`also_matched`: the other languages that found something at the same tier.
+These become the rule's captures (§5.3).
+
+## 3. Bounded work: budgets, windows and incomplete inspections
+
+Hostile input must not make the WAF spend unbounded CPU or memory
+(AGENTS.md §2), so every analyser is linear in its input and every loop
+that could repeat has a cap. A cap is a risk of its own: an attacker who
+pads a payload past it must not get a clean pass. Two rules govern this,
+each with invariant tests (`crates/wafi-semantic/tests/p0_invariants.rs`)
+and checks in the `semantic_detect` fuzz target.
+
+**Rule 1: no budget ends silently.** Every cap either still inspects the
+rest of the value, or adds an `IncompleteInspection` (the language, a
+stable reason, the bytes read and the length) to the report.
+
+- Long values are read as a **head and a tail window**: an analyser with a
+  128 KiB window reads the first 96 KiB and the last 32 KiB of a longer
+  value (`head_tail_slices`), so padding in front of a payload cannot push
+  it out of sight; the middle is reported as `scan_bytes_truncated`.
+- Caps on loops that are linear anyway were removed rather than kept.
+- A decision taken on a share of the whole value is one that padding
+  controls, so such decisions are taken per segment instead: UTF-16 text
+  is decoded wherever a run of it is, not when NULs make up a share of the
+  value; a check of "the first occurrence only" tries every occurrence.
+- The invariant test: any length of harmless padding (several kinds,
+  lengths from 0 to over 256 KiB) in front of a detected sample of each
+  language leaves it detected or reported incomplete.
+
+**Rule 2: an exemption may demote, never drop High.** Some benign content
+looks like an attack: binary uploads, bot-telemetry "symbol soup", CSP
+reports, transport headers. But an attacker writes every byte an
+exemption looks at, including a valid PNG/PDF/ZIP/GZIP/JPEG header in
+front of the payload. So the binary check (`is_verified_binary`,
+`binary_policy`) and the telemetry-noise check
+(`has_local_telemetry_noise`) only drop or demote findings below High.
+The invariant test: High samples behind forged file headers, control
+bytes, noise and CSP wrappers stay High.
+
+The engine's request-context API (§4) can also skip languages on a
+transport header, but only when the value parses completely in the
+header's own RFC grammar, which an attack does not.
+
+### 3.1 Incomplete reasons
+
+| Reason | Language | Meaning | Kind |
+| --- | --- | --- | --- |
+| `scan_bytes_truncated` | every analyser | the value is longer than the analyser's window and only the head and tail were read; windows are 16 KiB (`ldap`, `xpath`), 256 KiB (`xml`), 128 KiB (the rest) | size |
+| `decode_budget` | none (engine) | the decoder stopped at a depth, variant or byte budget | size |
+| `engine_work_budget` | none, or the language it stopped at | the engine's per-value budget of analysed bytes across all analysers and variants (`max_work_bytes`, 64 MiB) ran out | size |
+| `token_budget` | `sql` | more SQL tokens in one context than the grammar's budget (4,096, `sql/grammar.rs`) | **structural** |
+| `segment_budget` | `path` | more path segments than the budget (4,096) | **structural** |
+| `shell_budget` | `shell` | a structural budget of the shell parser reached (tokens, commands, nesting) | **structural** |
+| `template_budget` | `template` | a structural budget of the template parser reached (blocks, expression tokens) | **structural** |
+| `token_budget` | `xml` | more XML tokens than the lexer's budget | size |
+| `embedded_probe_budget` | `sql` | the scan for SQL embedded in longer text stopped after its probes | size |
+| `eval_budget` | `lookup` | the static lookup evaluator stopped (passes, expansions or resolved bytes) | size |
+| `url_probe_budget`, `bare_oast_window` | `ssrf` | the URL probes or the bare-host OAST scan stopped | size |
+| `xss_or_js_budget` | `xss` | the HTML or JavaScript scan stopped at a token or probe budget | size |
+| `shell_scan_budget`, `template_scan_budget` | `shell`, `template` | a lexer's lookahead for a closing `)`, backtick, brace or block end stopped | size |
+| `probe_budget` | `deser` | the serialized-stream probes stopped | size |
+| `hpp_budget`, `hpp_key_budget` | none | request-level parameter assembly stopped (§4; only `detect_request`) | size |
+
+**Structural budgets** are the four marked above. They mean "this value
+has more structure than any normal input" (thousands of SQL tokens or
+path segments), not "this value is large". A reason is structural when
+its benign rate was below 0.001% of requests on the evaluation corpus and
+it was not seen in attacks without a finding, measured per field and
+through the shipped rule file (the measurement is in §11.6). Under the
+default operator policy, a structural budget counts as a Medium finding;
+every other reason is a notice. The list is `is_structural_budget` in
+`crates/wafi-modsec/src/operators/detection.rs`.
+
+The XML 256 KiB window is deliberately not structural: through rule
+210003 on a large `REQUEST_BODY` it was reached by 0.068% of benign
+requests, so it is a size limit and scores like the other notices.
+
+### 3.2 Fail-closed over-budget findings
+
+Separately from notices, a few analysers report a **Medium finding** named
+`<language>.over_budget` (`sql`, `path`, `xss`, `shell`, `template`,
+`lookup`, `xml`) when genuine language syntax exhausts a structural work
+budget, and the engine reports `engine.over_budget` when its per-value
+work budget runs out before any finding. These are fail-closed: a value
+too complex to finish reading is treated as an attack. The operator
+option `fail_open_budget` drops them (and stops structural budgets from
+matching), for a rule that prefers to pass such values.
+
+A budget that only limits size never produces a finding. An earlier
+version turned several lookahead budgets into Medium findings and the
+false-positive rate on benign traffic rose from 0.17% to 6.3% of requests
+(JSON-in-JSON telemetry is full of `\":`, `{`, `$(` and `${`); they are
+notices now, and the test `budgets_are_not_findings`
+(`tests/review_rows.rs`) keeps them so (§11.6).
+
+## 4. Field context: `kind=` and request-level analysis
+
+Some values are attacks in one field and the field's purpose in another:
+`{"$gt":18}` at a login is NoSQL injection, in a query API it is the API.
+The engine cannot tell from the value, so a rule can declare what the
+fields it inspects hold, with `kind=` on `@detectSemantic` (`ContentKind`
+in `crates/wafi-semantic/src/context.rs`). The rule's targets choose the
+fields; a `chain` or a location block narrows them to a path.
+
+| `kind=` | For | Effect |
+| --- | --- | --- |
+| `plain` (default) | ordinary parameters | none |
+| `url` | a URL or `host:port` parameter (webhooks, callbacks) | also reports a bare `127.0.0.1:6379` or `localhost:8080` as SSRF |
+| `richtext` | editor or CMS content | embeds (`xss.dangerous_tag`, a YouTube `<iframe>`) and `on*` handlers that only call page code (`track('x')`) drop to Low; a handler with a dangerous call or sink stays High |
+| `code` | tickets, documentation, code snippets | every finding is at most Low |
+| `querydsl` | an API that takes query documents | MongoDB operators and standalone LDAP/XPath queries drop to Low; `$where`, code execution and the other languages stay |
+
+Low findings are below the default rules' Medium threshold: logged by a
+rule that asks for `low`, never blocked by the default ones.
+
+```
+SecRule ARGS:description|ARGS:body "@detectSemantic medium decode kind=richtext" "id:1001,phase:2,deny,log,capture"
+SecRule ARGS:snippet "@detectSemantic medium decode kind=code" "id:1002,phase:2,deny,log,capture"
+SecRule REQUEST_URI "@beginsWith /api/search" "id:1003,phase:2,deny,log,chain"
+    SecRule ARGS:filter "@detectSemantic medium decode kind=querydsl" "capture"
+SecRule ARGS:webhook_url "@detectSemantic medium decode kind=url" "id:1004,phase:2,deny,log,capture"
+```
+
+The engine also has a richer API that the WAF operators do not use yet
+and the evaluator (`semantic_eval --detect-request`) measures:
+
+- `Engine::detect_field` / `inspect_field` with a **surface** (path, query
+  key or value, header, cookie, JSON or form field, XML or raw body) and
+  the field's name. A transport header (`Accept`, `Accept-Language`, ...)
+  skips `sql`, `path`, `xml` and `xpath` on its raw value only when the
+  value parses completely in the header's own RFC grammar
+  (`Accept: 1 UNION SELECT ...` does not, and is inspected with every
+  language); decoded variants always get every language. A keyed field
+  whose name holds structural syntax (`user[$ne]`, `__proto__`) is also
+  inspected as its name and as `name=value`.
+- `Engine::detect_request` over all of a request's fields: duplicate
+  parameters (HTTP parameter pollution, `a=UNION&a=SELECT`) joined and
+  inspected again, up to 8 values per name and 128 names, and a promotion
+  of findings that several fields share.
+
+The WAF operators inspect each value with surface "unknown", so in the
+gateway headers are inspected with every language and parameter names are
+inspected by listing `ARGS_NAMES` as a target.
+
+## 5. The WAF operators
+
+`wafi-modsec` adds the engine to SecLang as operators
+(`crates/wafi-modsec/src/operators/detection.rs`). They run on the value
+as the request carried it: a byte that is not UTF-8 reaches the analyser
+as that byte.
+
+### 5.1 `@detectSemantic`
+
+All 13 languages, one byte profile and one decoding per value. Arguments,
+whitespace-separated, all optional:
+
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `low`, `medium`, `high` (or `tier=...`) | `medium` | the lowest tier that matches |
+| `decode`, `nodecode` | `nodecode` | run step 1 (bounded decoding) |
+| `incomplete=pass\|structural\|match` | `structural` | what a value with no finding but an incomplete inspection does (§5.4) |
+| `fail_open_budget` | off | drop `*.over_budget` findings and do not match structural budgets (§3.2) |
+| `kind=plain\|url\|richtext\|code\|querydsl` | `plain` | the field's business content (§4) |
+| `langs=sql,xss,!deser,...` (or bare names) | all 13 | the languages to run; `!name` excludes one; aliases such as `sqli`, `rce`, `lfi`, `xxe`, `ssti` are accepted |
+| `oast=d1,d2,...` | none | extra out-of-band callback domains that `ssrf` reports as High (`ssrf.oast_domain`) |
+
+`langs=nosql`, `lookup`, `xml` and `template` still also select `deser`,
+`ldap`, `xpath` and `code`, the languages later split out of them, and
+the rule's load logs a warning naming both ways to write it
+(`langs=nosql,deser` to keep the meaning, `langs=nosql,!deser` for
+`nosql` alone).
+
+### 5.2 Single-language operators
+
+`@detectSQLi2`, `@detectXSS2`, `@detectLookup`, `@detectPath`,
+`@detectRCE`, `@detectSSTI`, `@detectNoSQL`, `@detectSSRF`, `@detectXXE`,
+`@detectDeser`, `@detectLDAP`, `@detectXPath` and `@detectCode` run one
+analyser (the table in §2.3) on the raw value. They take
+`[low|medium|high] [incomplete=pass|structural|match]` and do not decode:
+decoding is left to the rule's transformations (`t:urlDecodeUni`, ...).
+`@detectSQLi` and `@detectXSS` are ModSecurity's libinjection operators,
+unchanged.
+
+### 5.3 Captures
+
+With the rule action `capture`, a match sets:
+
+| Variable | A finding | An incomplete inspection that matched |
+| --- | --- | --- |
+| `TX.0` | the construct (`sql.union_select`) | the reason (`decode_budget`, `token_budget`) |
+| `TX.1` | the language | the language (empty for engine-wide reasons) |
+| `TX.2` | the tier: `low`, `medium`, `high` | `medium` for a structural budget, `incomplete` otherwise |
+| `TX.3` | the decode path (`url>base64`; empty for the raw value) | empty |
+| `TX.4` | the matched snippet, at most 128 bytes | the reason |
+| `TX.5` | other languages that matched at the same tier, comma-separated | empty |
+
+The single-language operators set `TX.0` to `TX.2` and `TX.4` the same
+way; `TX.3` is empty since they do not decode.
+
+### 5.4 From report to match: the incomplete policy
+
+```mermaid
+flowchart TD
+    R["InspectionReport of one value"] --> B{"a finding at or above<br/>the rule's tier?"}
+    B -->|"yes"| M["match<br/>TX.0 construct, TX.2 its tier"]
+    B -->|"no"| N{"incomplete notices?"}
+    N -->|"none"| X["no match"]
+    N -->|"yes"| S{"a structural budget, tier at most medium,<br/>no fail_open_budget, policy not pass?"}
+    S -->|"yes"| MS["match<br/>TX.0 reason, TX.2 medium"]
+    S -->|"no"| P{"incomplete=match?"}
+    P -->|"yes"| MI["match<br/>TX.0 reason, TX.2 incomplete"]
+    P -->|"no"| X
+```
+
+- `incomplete=structural` (the default): a structural budget matches as a
+  Medium finding would; every other reason does not match.
+- `incomplete=match`: every other reason matches too, with tier
+  `incomplete`, so the rule can record it apart from findings.
+- `incomplete=pass`: nothing but findings match.
+
+Why only structural reasons match by default: incomplete inspections are
+common in ordinary traffic. On the evaluation corpus about 1.4% of hard
+benign requests had at least one notice, mostly large values past a
+16 KiB or 128 KiB window, `decode_budget` and the lookup evaluator's
+budget, while the structural reasons were below 0.001% (the table is in
+§11.6). Blocking on any notice would refuse more benign traffic than all
+findings together.
+
+## 6. The built-in rules (`semantic.conf`)
+
+The gateway carries `crates/wafi-core/waf/semantic.conf` built in and
+loads it when `[waf] semantic = true`, the default
+([gateway.md](gateway.md), "WAF"). Without the CRS it comes after the
+policy's tuning; with the CRS it is inserted just before the CRS's
+blocking evaluation (`REQUEST-949`), so its anomaly score counts there
+(`Waf::load` in `crates/wafi-core/src/waf.rs`). Its rule ids
+(210001–210011; 210010 is in crs-semantic.conf) avoid those of the
+built-in engine settings (`engine.conf`, 200002–200016, the ids of
+modsecurity.conf-recommended) and the CRS's (900000–999999), so it can be
+loaded with or without the CRS.
+
+The file inspects each value once, records what it found in `TX`
+variables, and leaves the verdict to separate rules:
+
+| Rule | Phase | What it does |
+| --- | --- | --- |
+| 210001 | 1 | `@detectSemantic medium decode incomplete=match` on `REQUEST_FILENAME` (the URL path) and every request header except `Cookie` |
+| 210004 | 1 | denies (403) when `tx.semantic_high` or `tx.semantic_medium` is set: an attack in the path or a header is refused before the body is read |
+| 210007 | 2 | when the body was read as JSON without error and without reaching the argument limit, removes `GQL_VARS` from 210002 for this request (GraphQL variables are then already `ARGS`, so each value is inspected once) |
+| 210002 | 2 | the same operator on cookies and their names, argument names and values (`ARGS_NAMES`, `ARGS`), XML nodes and attributes, and the GraphQL and gRPC values (`GQL_ARGS`, `GQL_VARS`, `GRPC_FIELDS`) |
+| 210003 | 2 | the raw `REQUEST_BODY` with `langs=xml,xpath,nosql,deser,code`: document-level structure (DOCTYPE, JSON operator objects, serialized streams, code tags) that is lost once a body is flattened into arguments |
+| 210011 | 2 | when a body processor failed (`REQBODY_ERROR` not 0: malformed JSON, XML or multipart), the raw `REQUEST_BODY` with every language |
+| 210005 | 2 | denies (403) on `tx.semantic_high` or `tx.semantic_medium` |
+| 210006 | 2 | on `tx.semantic_incomplete`: logs the reason, adds 3 to `tx.semantic_incomplete_score` and 3 (a CRS "warning") to `tx.inbound_anomaly_score_pl1` |
+| 210008, 210009 | 1, 2 | under the CRS only: when a CRS rule marked to block alone matched (`tx.crs_blocks_alone`, §6.4), raise the inbound anomaly score to the threshold |
+
+Every inspection rule records its match with
+`setvar:'tx.semantic_%{TX.2}=%{TX.0}'`: a finding (or a structural
+budget) sets `tx.semantic_medium` or `tx.semantic_high` to the construct,
+any other incomplete inspection sets `tx.semantic_incomplete` to the
+reason. The rules log the construct, language, tier, decode path and
+snippet (`msg`, `logdata`) and tag the match `wafi-semantic` and
+`attack-<language>`.
+
+```mermaid
+flowchart TD
+    subgraph phase1["Phase 1: request line and headers"]
+        R1["210001 path and headers"] -->|"finding or structural budget"| T1["tx.semantic_medium or tx.semantic_high"]
+        R1 -->|"other incomplete"| TI["tx.semantic_incomplete"]
+        T1 --> D1["210004 deny 403"]
+    end
+    subgraph phase2["Phase 2: body"]
+        R7["210007 JSON body read cleanly:<br/>drop GQL_VARS from 210002"] --> R2["210002 cookies, args, XML,<br/>GraphQL and gRPC values"]
+        R2 --> R3["210003 raw body: xml, xpath,<br/>nosql, deser, code"]
+        R3 --> R11["210011 body parse error:<br/>raw body, all languages"]
+        R11 --> D2{"210005 tx.semantic_medium<br/>or tx.semantic_high?"}
+        D2 -->|"yes"| DENY["deny 403"]
+        D2 -->|"no"| S6{"210006 tx.semantic_incomplete?"}
+        S6 -->|"yes"| SC["log the reason,<br/>anomaly score +3"]
+    end
+    TI -.-> S6
+    phase1 --> phase2
+```
+
+So a finding at Medium or above refuses the request, and an incomplete
+inspection never blocks alone: it is logged in the audit log and adds 3
+to the CRS's inbound score, where it counts with other signals if an
+operator sets a CRS threshold low enough (§6.4).
+
+### 6.1 GraphQL and gRPC values
+
+The gateway's GraphQL and gRPC guards (`crates/wafi-core/src/api/protocols.rs`)
+enforce the protocols' structure and extract their string values. Those
+reach the WAF's body phase as the collections `GQL_ARGS` (key
+`<field>.<argument>`), `GQL_VARS` (key the variable's path) and
+`GRPC_FIELDS` (key the field path), added by
+`Transaction::add_protocol_value` before phase 2, and rule 210002
+inspects them with the other parameters: the same tiers, incomplete
+policy, audit evidence and score. A gRPC stream is forwarded as it
+arrives: the WAF takes the fields of the frames read before forwarding,
+and the guard judges the frames that follow with the same operator
+(`@detectSemantic medium decode incomplete=match`) when `[waf] semantic`
+is on: a finding refuses, any other incomplete inspection is a notice.
+Before this, the guards ran `Engine::detect`, which drops incomplete
+inspections, so a padded argument was a silent pass
+([security-findings.md](security-findings.md), finding E10).
+
+### 6.2 Prompts on LLM routes
+
+The completion and embedding endpoints of the LLM API take free text by
+design. The policy's tuning (`crates/wafi-core/src/security/waf_tuning.rs`,
+`LLM_SEMANTIC`) removes `ARGS` and `REQUEST_BODY` from the rules tagged
+`wafi-semantic` on those paths; the request line, headers and cookies are
+still inspected, and the LLM guard inspects the prompts.
+
+### 6.3 Modes per site and route
+
+Each site and route has a mode per capability in the security policy
+(`waf.semantic.mode`: `block` by default, `detect` or `off`;
+[gateway.md](gateway.md), "Profiles: how each site and route is
+protected"). The tuning turns a mode into SecLang actions
+(`waf_tuning.rs`):
+
+- `off` removes rules 210001–210099;
+- `detect` removes the verdict rules 210004/210005 and the CRS threshold
+  rule 210010, and sets `tx.wafi_semantic_detect`. Then
+  `crates/wafi-core/waf/modes-semantic.conf` (rules 210101 and 210102,
+  loaded after semantic.conf) logs the same findings without refusing, and
+  the gateway reports a request in which one matched as a verdict that
+  does not refuse.
+
+Detect mode is how a site runs the semantic rules in shadow before
+blocking with them.
+
+### 6.4 With the CRS: `crs-semantic.conf`
+
+When both the CRS and the semantic rules run, the gateway loads
+`crates/wafi-core/waf/crs-semantic.conf` before the CRS rules. It decides
+which engine decides which class of attack, the way F5's violation
+rating or Cloudflare's managed rules beside its OWASP score layer
+detectors by confidence:
+
+| Class | Decided by | CRS rules |
+| --- | --- | --- |
+| injection (SQL, XSS, shell, PHP and code, generic) and protocol anomalies | the semantic rules (210004/210005) | 911, 920, 921, 932–934, 941–943 score and log, and block only if the operator sets a threshold |
+| classes the semantic engine does not parse, matched on fixed names, signatures and structures | the CRS, alone | scanners (913), multipart attacks (922100–922130), LFI (930), RFI (931), Java (944) |
+| the access policy the site's tuning sets | the CRS, alone | allowed methods (911100), content types (920420) and charsets (920480), HTTP versions (920430), restricted extensions (920440) and headers (920450) |
+
+How it works: rule 210010 sets the CRS's inbound anomaly threshold to
+10000 (out of reach; the CRS's own advice for introducing it without
+blocking) unless crs-setup, the policy's `anomaly_threshold` or a
+`before_crs` file set one. `SecRuleUpdateActionById` makes each rule of
+the last two rows also set `tx.crs_blocks_alone=1`, and 210008/210009 in
+semantic.conf then raise the inbound score to the threshold, so the CRS's
+own blocking evaluation (949110) refuses the request. A test checks that
+every rule in that list scores.
+
+`anomaly_threshold = 5` in the policy, or `disable_rules =
+["210008-210010"]`, restores the CRS's usual behaviour: any CRS rule
+blocks, and the two rule sets act as an OR. The measurements behind this
+default (detection and false positives of each candidate policy on the
+wafi-datasets `val` split) are in [evaluation.md](evaluation.md),
+"Combining the CRS and the semantic rules".
+
+### 6.5 Writing your own rules
+
+The built-in file is one configuration of the operators; rules of your
+own can use them directly. A log-only rule beside the CRS, placed before
+the CRS's blocking evaluation so it runs before 949110 ends phase 2:
+
+```
+SecRule REQUEST_COOKIES|REQUEST_COOKIES_NAMES|ARGS_NAMES|ARGS|XML:/*|XML://@* \
+    "@detectSemantic medium decode" \
+    "id:10021,phase:2,pass,log,capture,\
+    msg:'semantic: %{TX.0} (lang=%{TX.1} tier=%{TX.2})',logdata:'decode=%{TX.3} detail=%{TX.4}'"
+```
+
+To block only on High findings in one argument and log the rest:
+`"@detectSemantic high decode"` with `deny`, beside a `low` rule with
+`pass,log`.
+
+## 7. Response-side leak detection
+
+`crates/wafi-semantic/src/response.rs` inspects responses, apart from the
+13 request languages: it never runs the request grammars on responses.
+
+- A Content-Type gate skips binary media, archives, fonts and
+  server-sent events.
+- It looks for leaks: SQL error messages, multi-frame stack traces, raw
+  server source and `.env` files, OS files, cloud metadata, PEM private
+  keys, high-entropy cloud credentials and database URIs with credentials
+  (placeholders filtered, JWTs deliberately not reported). Secrets and
+  personal data are redacted in the snippet (`prefix***[redacted]`).
+  Card numbers (Luhn-checked) and Chinese national IDs (ISO 7064) only
+  when enabled and anchored by context.
+- Response headers: CRLF injection and version disclosure
+  (`inspect_headers`).
+- `ResponseScanner` reads a streamed body chunk by chunk in constant
+  memory (a 384-byte overlap carried between chunks).
+- With a trace of the request, it can confirm that an attack worked
+  (SQL injection, LFI, command injection, SSRF, reflected XSS through an
+  HTML context state machine run from the first byte).
+
+In SecLang it is `@detectResponseLeak [low|medium|high] [pii] [max_bytes=N]`
+on `RESPONSE_BODY` in phase 4 (`max_bytes` 256 KiB by default, at most
+1 MiB; captures `TX.0` construct, `TX.1` category, `TX.2` tier, `TX.3`
+snippet). No built-in rule file uses it.
+
+## 8. Engineering rules, tests and fuzzing
+
+- **Pure.** `wafi-semantic` does no I/O; its inputs are byte slices, so
+  it works on any value the WAF extracts.
+- **Bounded.** Lexers are linear; parsers are iterative or
+  depth-limited, tested on a 2 MiB stack (tokio's) in release builds; every
+  budget is reported (§3).
+- **Cheap when benign.** The byte-profile guess and the WAF's per-value
+  cache keep benign traffic cheap; changes are measured in instructions
+  per request with callgrind before and after
+  ([performance-practices.md](performance-practices.md)).
+- **General.** Grammars come from the languages' specifications and
+  documented dialect quirks, never from one test set's payloads
+  (AGENTS.md §2, "Generality"). The datasets measure; they do not define
+  the rules.
+
+Tests (`crates/wafi-semantic/tests`):
+
+| File | Checks |
+| --- | --- |
+| `framework.rs` | per-language detection and benign rows, the engine's report and captures |
+| `sql.rs` | the SQL analyser's contexts and grammar |
+| `p0_invariants.rs` | rule 1 and rule 2 of §3: padding never yields a silent clean pass, forged headers and noise never drop a High finding |
+| `robustness.rs` | budgets, exemptions, mutation retention, business-content benign rows |
+| `review_rows.rs` | the payload rows of past security reviews at Medium with decoding, and the rules each design change must keep (`budgets_are_not_findings`, `shell_commands_must_be_runnable`, `business_context_rows_expected_tiers`, ...) |
+| `linearity.rs` | every analyser, the decoder and `detect_request` grow linearly on pathological inputs (2 MiB stack); a 100 KiB random binary value stays cheap |
+| `response.rs` | the response scanner: chunk boundaries do not change findings, redaction, opt-in PII |
+| `declarative.rs` | the declarative pilot (see its document) |
+
+Fuzz targets (`fuzz/fuzz_targets`): `semantic_detect` (the engine with
+the invariants above, with pathological seeds in
+`fuzz/seeds/semantic_detect/`), `sql_detect`, `response_detect`, and the
+declarative engine's `grammar_spec` and `grammar_match`. Run them with
+`fuzz/run.sh` ([testing.md](testing.md)).
+
+## 9. Measuring it
+
+The engine is measured on **wafi-datasets** (a separate repository of
+normalised, leakage-free splits of public attack and benign traffic);
+[evaluation.md](evaluation.md), "Semantic engine evaluation", describes
+the splits, the slices (`attacks_in_scope`, `benign_hard`, `benign_full`),
+the report and the holdout rule. The current numbers are there, in
+"Baseline on wafi-datasets (2026-12-30)": on the `val` split, engine at
+`b5a67f1`, the engine detects 86.5% of in-scope attack requests at
+Medium+ with 0.24% false positives on hard benign traffic, and the shipped
+rule file refuses 88.1% of attacks and 0.23% / 0.26% of `benign_hard` /
+`benign_full` requests. Quote the rule file's numbers for what a
+deployment sees, and the engine's for the analysers.
+
+Tools:
+
+| Command | Measures |
+| --- | --- |
+| `scripts/eval/semantic-eval.sh --slices attacks_in_scope,benign_hard,benign_full` | the engine (`semantic_eval`) and the rule file on wafi-datasets, one report (`semantic_report.py`): recall per language with intervals, false-positive rate per traffic source, `detect_request`, mutation retention |
+| `LOCAL=1 scripts/eval/semantic-ab.sh --profiles crs,semantic,crs+semantic --sets mix,cve,payloads,csic,blazehttp` | the rule file through `wafi-modsec`, A/B against the CRS, in process |
+| `RIG=7 scripts/eval/semantic-ab.sh` | the same through the gateway on a benchmark rig ([build-and-rigs.md](build-and-rigs.md)) |
+| `python3 -I scripts/eval/semantic_ab.py diff <a.jsonl> <b.jsonl>` | per-class and per-rule verdict differences between two profiles |
+| `python3 -I scripts/eval/semantic_ab.py export-ftw <verdicts.jsonl> --baseline <base.jsonl> --filter delta-catch --out /tmp/delta.yaml` | missed attacks, false positives or A/B differences as go-ftw v2 YAML (or Rust) regression tests |
+| `cargo run --release -p wafi-modsec --example semantic_profile -- --eval <slice.jsonl.zst> --limit 20000` | the engine's CPU time per stage (profile, decoding, each analyser), single-threaded |
+
+The A/B script writes its per-request verdicts under
+`~/wafi-work/reports/semantic-ab/latest/verdicts/`.
+
+## 10. Known gaps and next steps
+
+- **Decoded variants cost a full pass each.** A 100 KiB random binary
+  value costs about 247 M instructions with decoding: the raw pass about
+  45 M, the decoder 29 M, and four decoded near-copies (incidental `%xx`
+  and escapes in random bytes) about 45 M each. Analysing each variant
+  only around its decoded splices would remove most of it, but changes
+  verdicts (an analyser's state, such as an open quote, crosses the
+  splices) and must pass the padding invariant and the benign baseline
+  before it can be adopted.
+- **Coverage.** A hand-labelled sample of PayloadsAllTheThings misses
+  (§11.7) points at the sensitive-file list (LFI), MSSQL
+  `declare`/`exec`, `HAVING`, FreeMarker's square-bracket syntax and a few
+  commands.
+- **`'-'` stays Low.** `'-'`, `'+'`, `'*'` close the application's string,
+  apply an operator and reopen it; MySQL then casts both strings to
+  numbers, which changes the query only together with more SQL. It is Low
+  `sql.implicit_cast_fragment`: at Medium it would add about 16% to the
+  hard-benign false positives (JavaScript in long values) for 0.4 points
+  of recall (§11.6). A narrower Medium, when the fragment is the whole
+  value, needs the SQL contexts to report where the fragment starts and
+  ends.
+- **Field context in the WAF.** The surface-aware `detect_field` and the
+  request-level `detect_request` (§4) are measured but not wired into the
+  operators; on the corpus, cross-field promotion and Medium HPP assembly
+  were not net gains (§11.5).
+- **No UGC, query-API or CMS benign corpus.** The false-positive rates are
+  on web browsing and application traffic; fields carrying developer
+  content, query documents or editor HTML need `kind=` or exclusions until
+  such a corpus exists.
+- **Declarative languages.** Describing languages as data rather than Rust
+  is piloted for LDAP and XPath; it matches or beats their detection but
+  is not yet as cheap
+  ([semantic-declarative-engine.md](semantic-declarative-engine.md)).
+
+## 11. History: measurements on the retired Dev/Holdout corpus
+
+Everything in this section was measured before 2026-12-30 on a corpus
+that is no longer the reference. The current numbers are on wafi-datasets
+`val` ([evaluation.md](evaluation.md), "Baseline on wafi-datasets"). The
+figures are kept because they explain why the engine is built as it is,
+and so later changes can be compared with them; they are not comparable
+with the wafi-datasets numbers (different data, different splits).
+
+### 11.1 The corpus and the version names
+
+The retired corpus merged five sources (`modsec30d`, `nuclei-cves`,
+`waftester`, `wamm`, `openappsec-legit`) and split them into **Dev**, used
+for tuning, and a locked **Holdout** that was not to be inspected. Its
+slices were named as wafi-datasets' are now: `attacks_in_scope` (requests
+attacking with one of the engine's languages), `benign_hard` (benign
+requests with attack-like syntax), `benign_full` (all benign requests);
+`strong_construct` marks attacks that carry a complete construct rather
+than a minimal probe. Because the Holdout's numbers were reported for
+every version, they count as a "seen" holdout.
+
+"v1" to "v2.5" are the names the successive iterations of the engine were
+given while it was built (2026-12-28 and 29); there is no released
+version of that name. The other test sets are those of
+[evaluation.md](evaluation.md): BlazeHTTP (E7), PayloadsAllTheThings and
+SecLists payloads in four positions (E9), CVE proof-of-concept requests
+(E10), evasion variants (E5), the HttpParams dataset (E16) and CSIC 2010
+benign traffic. "M+" is Medium and above, "H" High; "FPR" the share of
+benign requests refused.
+
+### 11.2 The iterations, v1 to v2.4
+
+`semantic_eval` with bounded decoding, Dev and Holdout:
+
+| Slice | Records | v1 (M / H) | v2 (M / H) | v2.2 (M / H) | v2.3 (M / H) | v2.4 (M / H) |
+| --- | ---: | --- | --- | --- | --- | --- |
+| Dev `strong_construct` recall | 155,625 | 82.48% / 68.42% | 92.72% / 83.89% | 93.01% / 84.18% | 95.24% / 86.76% | 95.38% / 86.91% |
+| Dev `benign_hard` FPR (`openappsec-legit` only) | 272,340 (267,069) | 1.72% / 0.89% | 0.20% / 0.17% (0.18% / 0.15%) | 0.15% / 0.12% (0.13% / 0.10%) | 0.15% / 0.12% (0.13% / 0.10%) | 0.15% / 0.12% (0.13% / 0.10%) |
+| Dev `benign_full` FPR (`openappsec-legit` only) | 876,585 (771,255) | 0.82% / 0.36% | 0.20% / 0.07% (0.08% / 0.06%) | 0.18% / 0.06% (0.07% / 0.04%) | 0.18% / 0.06% (0.06% / 0.04%) | 0.18% / 0.06% (0.06% / 0.04%) |
+| Holdout `strong_construct` recall | 37,734 | 84.78% / 69.93% | 94.89% / 85.70% | 95.15% / 85.97% | 96.30% / 87.35% | 96.47% / 87.52% |
+| Holdout `benign_hard` FPR (`openappsec`) | 75,110 (73,768) | 1.37% / 0.90% | 0.23% / 0.11% (0.21% / 0.10%) | 0.22% / 0.10% (0.20% / 0.08%) | 0.22% / 0.10% (0.20% / 0.08%) | 0.22% / 0.10% (0.20% / 0.08%) |
+| Holdout `benign_full` FPR (`openappsec`) | 217,634 (192,753) | 0.64% / 0.33% | 0.19% / 0.05% (0.09% / 0.04%) | 0.18% / 0.05% (0.08% / 0.03%) | 0.18% / 0.05% (0.08% / 0.03%) | 0.18% / 0.05% (0.08% / 0.03%) |
+
+What each iteration changed:
+
+- **v1 to v2**: the analysers became compiler-style front ends (lexer,
+  bounded parser, contexts) instead of token heuristics; exact recall
+  (the right language) rose by the same ten points as any-language
+  recall.
+- **v2.1**: grammar gaps in XSS (Angular `ng-*` sinks, HTML-comment URI
+  schemes, CDATA-split mXSS, NUL-smuggled JavaScript), templates (`{{=}}`,
+  sink filters, Razor, Smarty, Pug), NoSQL (MongoDB update operators,
+  Redis `SCRIPT LOAD`), shell, SSRF (OCI metadata, `jar:`), SQL
+  (PostgreSQL `COPY`); linear lookahead budgets in the shell and template
+  lexers.
+- **v2.2**: the byte profile computed once and shared by decoding and
+  every analyser (5.95 times faster single-threaded on `benign_hard`,
+  322.80 to 54.26 µs a request); benign-context fixes (CSP headers in
+  `ssrf`, stack-trace and prose guards in `shell`, `void(null)` in `xss`);
+  containment-first attribution (`DETECT_ORDER`), opt-in OAST domains,
+  ServiceNow Jelly templates.
+- **v2.3**: false positives on BlazeHTTP from 0.280% to 0.072% (SQL
+  `UNION SELECT` in prose, a NUL-safe binary guard, Redis arity); Unicode
+  confusables in the decoder; HTML5 comment and `</script>` breakouts and
+  standalone JavaScript sinks; script interpreters (`python -c`, ...) and
+  Windows living-off-the-land binaries in `shell`; SSRF from 40.67% to
+  97.00% on the Holdout (OAST domains, DNS-rebinding hosts, NUL
+  truncation).
+- **v2.4**: deeper grammars (PostgreSQL dollar quoting, MySQL version
+  comments, more dangerous SQL functions per dialect, JavaScript template
+  literals, bash brace expansion and process substitution, PowerShell
+  `-enc`, more SVG sinks); LDAP filters, XPath and deserialization as
+  detectors (inside `lookup`, `xml` and `nosql` then); request-level
+  context and HPP (`detect_field`, `detect_request`).
+
+Per language on the Holdout (`strong_construct` single-language attacks,
+34,831): the micro average was 97.98% M / 88.31% H and the unweighted
+9-language macro average 92.18% M / 85.99% H (v1 78.84% / 72.77%, v2
+83.63% / 77.31%, v2.1 85.29% / 79.06%, v2.2 85.53% / 79.30%, v2.3 92.12% /
+85.92%, v2.5 92.20% / 86.00%). The micro average is dominated by SQL
+(69.3% of samples) and path (19.9%); `template` (87), `xml` (18), `nosql`
+(16) and `lookup` (9) had wide 95% confidence intervals.
+
+### 11.3 v2.5: the security review's fixes (2026-12-29)
+
+A security review of v2.4 found CPU amplification, silent budget drops,
+forgeable exemptions and coverage gaps; v2.5 fixed them:
+
+1. **Quadratic loops removed.** Four scanners re-searched for a closing
+   delimiter from every opening one (`<?php `, `<!--`, `<style>`,
+   `union `, a Java serialization header). End to end through
+   `semantic.conf` (`replay_raw`, 64 KiB values): 21.09 s to 7.1 ms
+   (`<?php `), 5.68 s to 4.9 ms (`rO0ABQUJD`), 4.06 s to 7.2 ms
+   (`<style>`), 1.24 s to 8.9 ms (`<!-- `), 0.61 s to 6.8 ms (`union `).
+   The engine-wide `max_work_bytes` and `tests/linearity.rs` came with it.
+2. **No silent budget, no forgeable exemption** (§3): `InspectionReport`
+   and incomplete notices, head and tail windows, verified binary and
+   local noise checks, per-directive CSP checks, RFC transport-header
+   checks.
+3. **Coverage**: ten decoder gaps (Base64 inside `data=`, paths and
+   tokens, MIME-wrapped and UTF-16LE Base64, depth 4, octal, spaced hex,
+   full UTF-7, named entities); SQL JSON operators and more statements;
+   `deser`, `ldap`, `xpath` and `code` as languages of their own (13 in
+   all); the serialization formats and code-injection forms of §2.3;
+   cloud and container secret paths.
+4. **Evidence and the rule file**: deterministic `detect_request`,
+   `kind=`, the `TX.0`–`TX.5` captures, and `semantic.conf` rewritten to
+   use `@detectSemantic medium decode`.
+
+| Corpus | `n` | v2.4 (M+ / H) | v2.5 (M+ / H) | FPR (M+ / H) |
 | --- | ---: | ---: | ---: | ---: |
-| E7 BlazeHTTP (canonical `semantic.conf`) | 33,877 (658 atk / 33,219 ben) | 75.8% shipped / 86.02% full | **91.03% (599/658) / 81.16%** | **0.084% (28) / 0.066% (22)** |
-| E9 Payloads (canonical `semantic.conf`) | 5,548 | 60.67% (3,366) | **62.44% (3,464)** (+98) | n/a |
-| E10 CVE PoCs (canonical `semantic.conf`) | 41 (35 atk / 6 ben) | 85.71% (30/35) | **85.71% (30/35) / 82.86%** | **0.000% (0/6)** |
-| E5 Evasion (canonical `semantic.conf`) | 198 (165 atk / 33 ben) | 89.09% (147/165) | **90.91% (150/165)** all 5 classes | 9.09% (3) / 6.06% (2) |
-| Holdout (seen) Attacks (`semantic_eval`) | 40,692 | 90.544% / 82.127% | **90.811% / 82.434%** | — |
-| Holdout (seen) `benign_hard` (`semantic_eval`) | 75,110 | 0.218% / 0.099% | **0.237% / 0.113%** (CRS PL1 App: 42.72%) | — |
-| Holdout (seen) `benign_full` (`semantic_eval`) | 217,634 | 0.181% / 0.045% | **0.193% / 0.051%** | — |
-| Dev Attacks (`semantic_eval`) | 176,660 | 85.303% / 77.728% | **85.821% / 78.289%** | — |
-| Dev `benign_hard` (`semantic_eval`) | 272,340 | 0.145% / 0.118% | **0.173% / 0.143%** | — |
-| 2020–2026 Synced Nuclei CVEs (blind, 2,541 CVEs) | 3,327 reqs | — | **75.53% / 68.47%** (KEV 256 CVEs: **64.07%**) | — |
+| BlazeHTTP, through `semantic.conf` | 33,877 (658 attacks / 33,219 benign) | 75.8% shipped rules / 86.02% engine | 91.03% (599/658) / 81.16% | 0.084% (28) / 0.066% (22) |
+| E9 payloads, through `semantic.conf` | 5,548 | 60.67% (3,366) | 62.44% (3,464) | n/a |
+| E10 CVE PoCs, through `semantic.conf` | 41 (35 attacks / 6 benign) | 85.71% (30/35) | 85.71% (30/35) / 82.86% | 0.000% (0/6) |
+| E5 evasion, through `semantic.conf` | 198 (165 attacks / 33 benign) | 89.09% (147/165) | 90.91% (150/165), all 5 classes | 9.09% (3) / 6.06% (2) |
+| Holdout (seen) attacks, `semantic_eval` | 40,692 | 90.544% / 82.127% | 90.811% / 82.434% | |
+| Holdout (seen) `benign_hard`, `semantic_eval` | 75,110 | 0.218% / 0.099% | 0.237% / 0.113% (CRS PL1 application rules: 42.72%) | |
+| Holdout (seen) `benign_full`, `semantic_eval` | 217,634 | 0.181% / 0.045% | 0.193% / 0.051% | |
+| Dev attacks, `semantic_eval` | 176,660 | 85.303% / 77.728% | 85.821% / 78.289% | |
+| Dev `benign_hard`, `semantic_eval` | 272,340 | 0.145% / 0.118% | 0.173% / 0.143% | |
+| Nuclei CVE templates 2020–2026 (2,541 CVEs), blind | 3,327 requests | | 75.53% / 68.47% (CISA KEV, 256 CVEs: 64.07%) | |
 
-### Reproducing the numbers (Dev, 2026-12-29)
+The rows marked `semantic.conf` are the shipped rule file through
+`wafi-modsec` (`replay_raw`); the `semantic_eval` rows are the engine on
+the evaluator's own field extraction, which inspects fewer headers and
+parses bodies differently (§11.4).
 
-These figures were measured on the retired Dev/Holdout slices; the current baseline,
-on wafi-datasets `val`, is in docs/evaluation.md ("Baseline on wafi-datasets").
+### 11.4 Reproducing the numbers (Dev, 2026-12-29)
 
-`scripts/eval/semantic-eval.sh --slices attacks_in_scope,benign_hard,benign_full`:
-the build VM (Xeon 8370C, 48 vCPU, 24 threads), engine at `a20ac36`, decode on.
-It prints every table below (`semantic_report.py`); docs/evaluation.md
-has the report's fields and the Holdout rule. The evaluator's raw-body
-check of a parsed body now runs rule 210003's languages (`xml`, `xpath`,
-`nosql`, `deser`, `code`) instead of `xml` and `nosql` only: +20 M+ / +23 H
-attacks, no benign request.
+`scripts/eval/semantic-eval.sh --slices attacks_in_scope,benign_hard,benign_full`
+on the build VM (an Azure Xeon 8370C with 48 vCPUs used for builds and
+measurements, [build-and-rigs.md](build-and-rigs.md); 24 threads), engine
+at `a20ac36`, decoding on. The evaluator's raw-body check of a parsed body
+ran rule 210003's languages (`xml`, `xpath`, `nosql`, `deser`, `code`)
+instead of `xml` and `nosql` only: 20 more attacks at M+ and 23 at H, no
+more benign requests.
 
 | Dev slice | `n` | engine (`semantic_eval`) M+ / H | rule file (`semantic.conf`), refused |
 | --- | ---: | ---: | ---: |
 | `attacks_in_scope` (recall) | 176,660 | 85.833% / 78.301% | 85.830% (151,627) |
-| `benign_hard` (FPR) | 272,340 | 0.170% / 0.140% | **0.298% (813)** |
-| `benign_full` (FPR) | 876,585 | 0.192% / 0.065% | **0.285% (2,500)** |
+| `benign_hard` (FPR) | 272,340 | 0.170% / 0.140% | 0.298% (813) |
+| `benign_full` (FPR) | 876,585 | 0.192% / 0.065% | 0.285% (2,500) |
 
 The rule file catches the same attacks as the engine but refuses more
 benign traffic. Of the 1,368 `benign_hard` requests it refused before
 2026-12-30, the engine passed 925:
-- 877 sent a body as `text/plain` (592) or without a Content-Type (285),
-  mostly bot-manager telemetry (`{"sensor_data":"…"}`) and CSP reports.
-  wafi-modsec parsed a body of an unknown type as a form
-  (`SecRequestBodyUnknownArgs On`, its default), so the JSON blob reached
-  rule 210002 cut at every `&` and `=` into fragments that no longer look
-  like telemetry: `sql.comment_truncation` (about 490), `xss.attr_breakout`
-  (78), `sql.tautology` (55), `ssrf.loopback` (33). It now reads one JSON
-  document of an unknown type as JSON (`RequestData::parse_unknown_body`;
-  docs/evaluation.md, "Follow-up (JSON sniffing)"), as the evaluator does:
-  1,368 refused became 813, and `benign_full`'s 3,059 became 2,500, with
-  two more attacks refused and none fewer. What is left of them: the 285
-  without a Content-Type are binary bodies, not JSON, and some
-  `sensor_data` values are refused as one JSON string as well.
-- 185 were rule 210003's `scan_bytes_truncated` (xml) on a large
-  `REQUEST_BODY`, which matched as Medium by default since #158 although
-  through the rule file it is 0.068% of `benign_hard` (the rule for a
-  structural budget is below 0.001%). The XML window is a size limit, not a
-  structural budget, and is no longer one: it scores like the other reasons.
 
-Quote the rule file's row for what a deployment sees, and the engine's
-for the analysers.
+- 877 sent a body as `text/plain` (592) or with no Content-Type (285),
+  mostly bot-manager telemetry (`{"sensor_data":"..."}`) and CSP reports.
+  `wafi-modsec` parsed a body of an unknown type as a form
+  (`SecRequestBodyUnknownArgs On`, its default), so the JSON reached rule
+  210002 cut at every `&` and `=` into fragments that no longer looked like
+  telemetry. It now reads a body that is one JSON document as JSON
+  (`RequestData::parse_unknown_body`), as the evaluator does: 1,368
+  refused became 813, and `benign_full`'s 3,059 became 2,500, with two
+  more attacks refused and none fewer. Of what is left, the 285 with no
+  Content-Type are binary bodies, not JSON.
+- 185 were rule 210003's `scan_bytes_truncated` (xml) on a large
+  `REQUEST_BODY`, which then matched as Medium because the XML window was
+  counted as a structural budget. It is a size limit, 0.068% of
+  `benign_hard` through the rule file against a bar of 0.001%, and no
+  longer structural.
 
 Per language (strict single-language `strong_construct` attacks, engine):
 
@@ -160,16 +902,14 @@ Per language (strict single-language `strong_construct` attacks, engine):
 | `lookup` | 80 | 100.00% | 95.49–100.00% | 100.00% |
 | `nosql` | 60 | 100.00% | 94.04–100.00% | 98.33% |
 | micro (141,220) | | 98.01% | 97.93–98.08% | 88.77% |
-| **macro** (9 languages) | | **91.91%** | | **87.21%** |
+| macro (9 languages) | | 91.91% | | 87.21% |
 
-#### `detect_request` on Dev (#165)
+### 11.5 Request-level analysis and mutation retention (Dev)
 
-Requests at M+ / H, each step added to the one before (`semantic_eval
---detect-request`, the same fields; fields with their own language set,
-the structured raw body and raw-query smuggling, count alike in every
-column):
+`detect_request` against the per-field verdict, requests at M+ / H, each
+step added to the one before (`semantic_eval --detect-request`):
 
-| Dev slice | per-field | + field context | + HPP assembly | + cross-field promotion | CPU |
+| Dev slice | per field | + field context | + HPP assembly | + cross-field promotion | CPU |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `attacks_in_scope` | 151,633 / 138,326 | +18 / +18 | +1 / +1 | +0 / +2 | +7.9% |
 | `benign_hard` | 463 / 380 | +0 / +0 | +14 / +0 | +0 / +3 | +7.9% |
@@ -178,23 +918,20 @@ column):
 - Field context (the key and `key=value` checks) is a gain: 18 attacks
   whose key carries the injection (`-1' OR 5*5` = `25`), one benign (a form
   key that is a whole JSON telemetry blob).
-- HPP assembly gains one attack (at High) and adds 14 (`benign_hard`) or
-  25 (`benign_full`) benign requests at Medium: GA4 batches whose
-  duplicate `ep.link_url=javascript:void(0)` is exempt alone and not once
-  joined.
+- HPP assembly gains one attack (at High) and adds 14 or 25 benign requests
+  at Medium: Google Analytics 4 batches whose duplicate
+  `ep.link_url=javascript:void(0)` is exempt alone but not once joined.
 - Cross-field promotion gains 2 attacks and adds 3 benign at High
   (relative `../../assets/*.png` paths in several JSON fields).
 
-Neither promotion nor a Medium HPP assembly is a net gain on Dev. The
-proposed change (#165, `context.rs`): drop the promotion and report an HPP
-assembly only when it reaches High; on Dev that keeps +19 / +19 attacks
-for +0 / +0 `benign_hard` and +1 / +1 `benign_full`.
+Neither promotion nor a Medium HPP assembly is a net gain. The proposal
+(`context.rs`): drop the promotion and report an HPP assembly only at
+High; on Dev that keeps +19 / +19 attacks for +0 / +0 `benign_hard` and
++1 / +1 `benign_full`.
 
-#### Mutation retention on Dev (#160)
-
-Of the attack requests detected at M+ before a transform, the share still
-detected after it (`semantic_eval --mutations`; the transforms are
-defined in docs/evaluation.md):
+Mutation retention: of the attack requests detected at M+ before a
+transform, the share still detected after it (`semantic_eval
+--mutations`; the transforms are defined in evaluation.md):
 
 | Transform | Class | Applies to | M+ retained | H retained |
 | --- | --- | ---: | ---: | ---: |
@@ -203,7 +940,7 @@ defined in docs/evaluation.md):
 | `json_unicode_escape` | wire | 435 | 100.00% | 100.00% |
 | `query_to_form` | surface | 12,119 | 99.95% | 99.97% |
 | `query_to_json` | surface | 12,089 | 99.88% | 99.88% |
-| `sql_inline_comment` | language | 4,353 | **98.01%** (81 lost) | 97.99% |
+| `sql_inline_comment` | language | 4,353 | 98.01% (81 lost) | 97.99% |
 | `sql_keyword_case` | language | 4,284 | 100.00% | 100.00% |
 | `xss_tag_case` | language | 397 | 100.00% | 100.00% |
 | `path_dot_segment` | language | 728 | 100.00% | 100.00% |
@@ -211,64 +948,230 @@ defined in docs/evaluation.md):
 | `arg_double_pct` | decode | 10,060 | 99.99% | 99.99% |
 | all | | | 99.84% (62,955 / 63,057) | |
 
-The SQL losses are payloads such as `1-1);/**/waitfor/**/delay/**/'0:0:15'/**/--/**/`
-and `1-1)/**/OR/**/406=(SELECT/**/406/**/FROM/**/PG_SLEEP(15))--`. The
-surface losses are mostly `&`-smuggled commands (`q=&&id`), which only
-the evaluator's raw-query check catches, and which a form or JSON body
-splits the same way.
+The SQL losses are payloads such as
+`1-1);/**/waitfor/**/delay/**/'0:0:15'/**/--/**/`. The surface losses are
+mostly `&`-smuggled commands (`q=&&id`), which only the evaluator's
+raw-query check catches, and which a form or JSON body splits the same
+way.
 
-### Compiler-frontend parser evaluation (v1 → v2)
+### 11.6 Design changes and what they did (2026-12-29 and 30)
 
-These figures were measured on the retired Dev/Holdout slices; the current baseline,
-on wafi-datasets `val`, is in docs/evaluation.md ("Baseline on wafi-datasets").
+Each change below was measured on Dev with `semantic_eval` (decoding on,
+M+ per request) unless stated.
 
-Measured with `wafi-modsec`'s `semantic_eval` (`decode=true`) against the
-multi-source evaluation corpus (`modsec30d`, `nuclei-cves`, `waftester`,
-`wamm`, `openappsec-legit`) split into Dev and locked Holdout:
+**Incomplete inspections in ordinary traffic.** Requests with at least
+one notice: Dev `benign_hard` 1.40% (1.33% with no Medium finding;
+0.016% of fields), `benign_full` 0.81% (0.78%; 0.015% of fields),
+`attacks_in_scope` 5.85%. Per reason (requests with a notice of the
+reason and no Medium finding):
 
-| Slice | Metric | v1 (M / H) | v2 (M / H) | Delta (M / H) |
-| --- | --- | ---: | ---: | ---: |
-| Dev attacks (`strong_construct`, 155,625) | Any recall | 82.48% / 68.42% | **92.72% / 83.89%** | +10.23% / +15.47% |
-| Dev attacks (`strong_construct`, 155,625) | Exact recall | 78.05% / 63.85% | **88.65% / 79.81%** | +10.60% / +15.96% |
-| Dev `benign_hard` (272,340) | FPR | 1.72% / 0.89% | **0.20% / 0.17%** | -1.53% / -0.72% |
-| Dev `benign_full` (876,585) | FPR | 0.82% / 0.36% | **0.20% / 0.07%** | -0.62% / -0.29% |
-| Holdout attacks (`strong_construct`, 37,734) | Any recall | 84.78% / 69.93% | **94.89% / 85.70%** | +10.11% / +15.77% |
-| Holdout attacks (`strong_construct`, 37,734) | Exact recall | 80.24% / 65.30% | **90.58% / 81.37%** | +10.35% / +16.07% |
-| Holdout `benign_hard` (75,110) | FPR | 1.37% / 0.90% | **0.23% / 0.11%** | -1.14% / -0.78% |
-| Holdout `benign_full` (217,634) | FPR | 0.64% / 0.33% | **0.19% / 0.05%** | -0.46% / -0.28% |
+| Reason | `benign_full` | `benign_hard` | `attacks_in_scope` |
+| --- | ---: | ---: | ---: |
+| `decode_budget` | 0.360% | 0.532% | 5.037% |
+| `xpath` 16 KiB window | 0.383% | 0.532% | 0.003% |
+| `ldap` 16 KiB window | 0.328% | 0.420% | 0.002% |
+| `lookup:eval_budget` | 0.256% | 0.309% | 0 |
+| `ssrf:bare_oast_window` | 0.218% | 0.281% | 0 |
+| other 128 KiB windows (each) | 0.04–0.10% | 0.08–0.16% | 0 |
+| `ssrf:url_probe_budget` | 0.035% | 0.096% | 0 |
+| `xss:xss_or_js_budget` | 0.025% | 0.080% | 0 |
+| `sql:embedded_probe_budget` | 0.007% | 0.020% | 0 |
+| `xml` 256 KiB window (per field; 0.068% of `benign_hard` through rule 210003) | 0.0009% | 0.003% | 0 |
+| `path:segment_budget` | 0.0008% | 0.003% | 0 |
+| `shell:shell_budget` | 0.0006% | 0.0007% | 0 |
+| `template:template_budget`, `sql:token_budget` | 0 | 0 | 0 (35 `token_budget`, all with a finding) |
 
-### Phase 1 SQL baseline
+The attack figure for `decode_budget` is not a signal: 9,108 of the 9,115
+attack fields behind it are one browser `Referer` (a Google sign-in URL
+nested five URL-encodings deep) that the WAMM source sends with its
+attacks. The four structural budgets are those below 0.001%.
 
-`crates/wafi-semantic` has the SQL analyser, and `wafi-modsec` the operator
-`@detectSQLi2 [low|medium|high]` (the lowest tier that matches, `medium` when
-omitted; `%{TX.0}` captures the construct, such as `sql.union_select`).
-`@detectSQLi` is unchanged.
+**A budget is a notice, not a finding (2026-12-30).** A hardening change
+(commits 7bb815d, d1478b4) had turned budgets into Medium findings: the
+XSS quote-breakout probe caps (32 unescaped quotes, 8 escaped) and the
+`${` close search, and the shell and template lexers' lookahead budgets.
+Dev `benign_hard` went from 0.17% to 6.30% Medium+ per request. Now:
 
-The analyser tries the value bare, inside `'…'`, `"…"` and `` `…` `` (with
-and without backslash escapes when the value has a `\`), and as appended to a
-value the application wrote (`id=5` + ` AND 1=1`; at most `medium`), and
-judges what follows the breakout with a non-recursive grammar, at most 4096
-tokens a context; past that it reports `sql.over_budget`. It reads the value
-as given: decoding is left to the rule's transformations until step 1 exists.
-It does not yet start from libinjection's tokenizer.
+- XSS: past a probe cap, a quote is probed only when the code after it,
+  up to the next quote, has what an executable breakout is made of (`(`,
+  a backtick, an assignment, `name[`, `new`; `may_execute` in `xss.rs`),
+  up to 32 more; only when those run out is it Medium. An over-budget
+  `${...}` is Medium only while the part parsed is JavaScript.
+- The shell and template lookaheads report `shell_scan_budget` and
+  `template_scan_budget`, size limits. A Medium `shell.over_budget` needs
+  a pipe or subshell `sh` would run.
+- Effect: `benign_hard` 6.303% / 0.128% to 0.382% / 0.128% (M+ / H);
+  `attacks_in_scope` 87.056% / 78.336% to 87.047% / 78.329% (16 requests
+  lost at Medium, attacks whose benign telemetry bodies hit a cap while the
+  payload was in another field).
 
-Run it in shadow mode beside CRS with log-only rules, ahead of the CRS
-includes (otherwise 949110 ends phase 2 before them):
+**The noise exemptions became structural checks.** Dropping the
+telemetry-noise exemptions (rule 2 of §3) first raised `benign_hard` to
+493 requests: Akamai `sensor_data` symbol soup. It is now told apart by
+structure: an XPath union operand must be a well-formed location path; a
+shell command whose input is redirected from no file (`id<YVw&`) or that
+has a redirection with no target never starts; a `}` glued to a command
+word does not end it. Against v2.5 (`01deda4`): `attacks_in_scope`
+151,612 to 151,613; `benign_hard` 472 to 463; `benign_full` 1,697 to
+1,686. CPU (callgrind, whole evaluator, 1 thread): `benign_hard` 2,000
+requests −0.22%, `attacks_in_scope` 3,000 requests −0.45%.
 
-```
-SecRule REQUEST_COOKIES|REQUEST_COOKIES_NAMES|ARGS_NAMES|ARGS|XML:/*|XML://@* \
-    "@detectSQLi2" \
-    "id:10021,phase:2,pass,log,capture,logdata:'%{TX.0}',\
-    t:none,t:utf8toUnicode,t:urlDecodeUni,t:removeNulls,multiMatch"
-```
+**A shell command must be one `sh` would run.** v2.5 added command words
+(`make`, `cc`, `vi`, `git`, `timeout`, ...) and removed the noise
+exemptions, so the shell analyser's `benign_hard` findings went from 13
+to 47: command words in bot telemetry (`|{id>i}~T`, `)cp>4iQ6sr}`). The
+command parser reads `sh`, `cmd.exe` and PowerShell at once and splits
+words at brackets anywhere, which finds obfuscated payloads and these
+alike. They are now told apart by the shell grammar (`shell/posix.rs`):
+bash and dash parse a whole line before running any of it and stop at a
+syntax error (`echo a; )` prints nothing), so a POSIX command counts only
+if it starts where `sh` starts a simple command and the rest of its line
+parses. Not held against a command, because the value is one piece of a
+larger command line or document: text before it (after a syntax error
+the scan restarts there); anything left open at the end, which the
+application's suffix may close; a `)` or `}` with no opener (the
+application opened the group); empty commands; the text around a command
+substitution (`` `id` `` and `$(id)` also run inside PHP, Ruby and Perl);
+`() { :;};` at the start (Shellshock). A redirection to a sensitive file
+needs only its line to parse. zsh's `{id}` group counts only when it
+closes. cmd.exe and PowerShell are not checked this way (`;` separates
+nothing there). Four more checks follow from how commands run: an output
+redirection to a directory (`tr>.`) fails, an interpreter with no
+arguments and no input reads nothing, a utility that needs operands
+(`cp`, `tr`, `curl`) fails without them, `reg` needs a subcommand and
+`make` an option. Against `a20ac36`: attacks unchanged (151,613; four High
+became Medium, a PHP payload that is not shell); `benign_hard` 463 to 419
+(shell 47 to 2); `benign_full` 1,686 to 1,631. Test:
+`shell_commands_must_be_runnable`.
 
-### First baseline
+**LDAP wildcards.** A single injected assertion narrows an AND filter
+unless its wildcard widens it, as a presence test (`=*`) or an open end
+(`adm*`); stars only inside are not the evidence of an injection.
+`benign_hard` and `benign_full` 4 requests fewer each, no attack lost.
+Test: `ldap_wildcards_that_widen`.
 
-Log-only rules as above (also on User-Agent and Referer), tier `medium`,
-beside CRS 4.32 PL1, one request at a time through the engine
-(`wafi-modsec`'s `replay_raw` example). The sets are those of
-[evaluation.md](evaluation.md) (E7, E9, E16); a request counts when any rule
-matches.
+**Framework directives and PHP complex syntax.** Alpine `x-init`, htmx
+`hx-on:*`, Vue `v-on:*` and the `@event` shorthand run their value like
+an `on*` handler, in a tag and as an attribute breakout; `@` needs a
+well-formed script with a dangerous call or sink, since random text forms
+`@name=` too (97 new `benign_hard` findings in a first try without that).
+PHP's `{${expr}}` evaluates `expr`, so `{${sleep(20)}}` is High
+`code.php_exec`; the call must close and the construct end with `}}`.
+Attacks +92 (151,613 to 151,705), no new benign finding. Tests:
+`framework_directive_rows`, `php_complex_syntax_call`.
+
+**Against v2.4** (`300af96`), after the shell change and the three
+before it: `benign_hard` 396 to 415, 23 new and 4 gone. 18 of the 23 are
+values of exactly 65,536 bytes (page HTML captured by session-replay
+scripts, cut at 64 KiB by the client) holding real `<script>` and
+`javascript:` content, which v2.4 never read because its scans stopped
+at budgets the no-silent-budget rule removed. A field that carries page
+HTML is excluded or declared (`kind=richtext`).
+
+**Business content (`kind=`).** The review's rows, in a form field:
+
+| Value | `plain` | Declared kind |
+| --- | --- | --- |
+| ``Run `rm -rf node_modules && npm install` and try again.`` | Medium | `code`: Low |
+| `What does ' OR 1=1 -- mean in SQL injection?` | High | `code`: Low |
+| `cat /var/log/syslog \| grep error` | High: a pipeline reading a system log | `code`: Low; `richtext`: High |
+| `x = 1; y = 2; echo $x` | Medium: `echo` with no redirection is a probe | `code`: Low |
+| `/etc/nginx/nginx.conf is where the config lives` | Medium | `code`: Low |
+| `{"filter":{"age":{"$gt":18}},...}` | High | `querydsl`: Low |
+| `(&(objectClass=user)(cn=John))`, `//div[@class='item']/a[...]` | Medium (`*_standalone`) | `querydsl`: Low |
+| `redirect_uri=http://127.0.0.1:8400/` | High: the bytes of an SSRF probe | `code`: Low; an OAuth endpoint excludes the field |
+| `<a href=... onclick="track('x')">` | High | `richtext`: Low; with `fetch(...document.cookie)`: High |
+| YouTube `<iframe>` | Medium | `richtext`: Low |
+
+`echo` as a probe also gained 2,059 attack requests (`;echo <random>
+<random>` canaries) that v2.5 did not detect at any tier. False positives
+by traffic type (Dev `benign_hard`, M+): `openappsec-legit` web browsing
+0.135% (361 of 267,069); WAMM application traffic 1.02% (54 of 5,271),
+every one an attack payload under WAMM's benign label (`sleep(15)`,
+`${304322+796623}`), so that rate measures WAMM's labels.
+
+**`'-'` stays Low.** Records with `sql.implicit_cast_fragment` and no
+Medium finding, that is what Medium would add:
+
+| Slice | Would turn Medium+ | Of which the value is at most 8 / 64 bytes |
+| --- | ---: | ---: |
+| `attacks_in_scope` (176,660) | 747 (+0.42 points of recall) | 1 / 276 |
+| `benign_hard` (272,340) | 68 (+16% on 419) | 0 / 0 |
+| `benign_full` (876,585) | 119 (+7% on 1,631) | 3 / 3 |
+
+**Binary values.** A 100 KiB random binary value cost 1.29 G
+instructions per `Engine::inspect` with decoding: every analyser read it
+raw and again on each of four decoded near-copies, and `deser` alone ran
+about 40 case-insensitive window scans per pass at about 12 instructions
+a byte. One case-insensitive search for the whole crate (`find_ci`)
+replaced nine copies of that helper; same findings, request for request:
+
+| Per inspect (callgrind) | Before | After |
+| --- | ---: | ---: |
+| 100 KiB random binary value | 1.29 G | 0.47 G |
+| Dev `benign_hard`, 2,000 requests (whole evaluator) | 527.3 M | 476.8 M (−10%) |
+| Dev `attacks_in_scope`, 3,000 requests (whole evaluator) | 686.1 M | 541.6 M (−21%) |
+
+Tried and not kept: reading a binary value as text islands (runs of
+text). Joined by `\n`, an unbalanced quote in one island captured the
+next (`benign_hard` 463 to 697); one island at a time, short islands read
+as SQL comments (1,051); keeping only High findings from islands fixed
+that, but the binary-or-text decision then moved with padding, and
+fuzzing found an attack that padding turned into a silent clean pass.
+
+**Exact scans (2026-12-30).** Byte-at-a-time anchor scans jump to the
+next candidate byte with exact SWAR finders (`find_byte`, `find_byte2`,
+`find_any`, `find`); needle lists sharing a lead byte are one pass
+(`find_each_ci`); the Base64 pre-check stops once its rejection is
+certain. Verdicts identical (per-value fingerprints on 250,000 Dev
+`benign_hard` and 84,283 Dev attack values; reports identical on the
+three slices):
+
+| Callgrind | `a20ac36` | After |
+| --- | ---: | ---: |
+| 100 KiB random value, per `inspect` with decoding | 469 M | 247 M |
+| the same, raw value only | | 45 M |
+| Dev `benign_hard`, engine only, first 5,000 requests | 3.73 G | 2.94 G |
+| Dev `benign_full`, engine only, first 5,000 requests | 645 M | 521 M |
+
+v2.4 (`300af96`) on the same runs: `benign_hard` 2.89 G, `benign_full`
+664 M; what remains of the gap is v2.5's deeper decoder (depth 4, 16
+variants, Base64 sub-runs).
+
+**GraphQL and gRPC values through the WAF.** Cost (callgrind, 1 thread,
+400 requests over four GraphQL fixtures, guard plus WAF with engine.conf
+and semantic.conf, `api::protocols::tests::graphql_request_cost`): 307.0 K
+instructions a request with the guard's own engine pass, 306.8 K with the
+values going to the WAF instead (measured at `7bb815d`, before later
+GraphQL parser changes).
+
+### 11.7 PayloadsAllTheThings misses, labelled
+
+E9 (`semantic_ab.py ab --profiles semantic-decode --sets payloads`, 5,548
+requests: 1,387 payloads in four positions) after the changes of §11.6:
+3,468 detected (62.51%), against 3,464 before and 3,366 in v2.4. Payloads
+missed in every position, 15 sampled per class (seed 7), labelled by hand:
+
+| Class | Missed payloads | Of the sample: real misses | Not an attack alone, or not this class |
+| --- | ---: | --- | --- |
+| LDAP | 19 of 32 | 0 | 15 one-token wordlist entries (`(`, `*`, `!`, `//*`, `admin*`) |
+| LFI | 117 of 300 | 8: absolute files outside the sensitive list (`/etc/vsftpd/vsftpd.conf`, `/var/adm/sulog`, `/proc/net/dev`, `c:\apache\logs\error.log`) | 4 `..2f` with no `%`, 3 application files (`pass.dat`, `../_config.php`) |
+| RCE | 141 of 300 | 1: `& sysinfo` (not in the command dictionary) | 11 punctuation and entity fragments (`&& `, `%0a`, `&#X003C`), `&id`, a printf format string, a NUL path |
+| SQLi | 52 of 300 | 5: MSSQL `declare @s ... exec(@s)` (2), `HAVING 1=1#`, `or isNULL(1/0) /*`, `"a"" or 3=3--"` | 6 fragments (`order by`, `'*'`), 4 malformed sqlmap output (`UNION ALL SELECTCHAR(`) |
+| SSTI | 2 of 105 | 1: FreeMarker square-bracket syntax (`[#assign ex=...?new()]`) | `{{ request }}` (a probe) |
+| NoSQL | 3 of 26 | 2: a JavaScript busy-wait, `$comment` | `{"&exists":false}` (not an operator) |
+| XSS | 124 of 300 | 2: `<<scr\0ipt/src=...>`, a `<script>` inside an `href` query | 11 bare event names (`onerror`), an IE-only `<XML SRC>` island |
+| XXE | 29 (body only) | 0 | 9 XML with no DTD, 3 entity references without a declaration, 3 XSS inside XML |
+
+About 19 of the 109 sampled misses (17%) are attacks the engine should
+see; the rest are wordlist fragments, malformed output or another class.
+
+### 11.8 Earlier baselines
+
+**The first SQL analyser (2026-12-28).** `@detectSQLi2` at Medium in
+log-only rules beside CRS 4.32 PL1 (also on User-Agent and Referer), one
+request at a time through `replay_raw`; a request counts when any rule
+matches:
 
 | Set | CRS PL1 | `@detectSQLi2` | Either |
 | --- | ---: | ---: | ---: |
@@ -280,764 +1183,85 @@ matches.
 | openappsec SQLi (916), held out | 85.37% | 82.75% | 94.10% |
 | CSIC 2010 benign (3,000) | 4.83% | 0 | 4.83% |
 
-The openappsec payloads were not looked at before this run; every other set
-has informed the analyser.
-
-A larger false-positive check, on the analyser alone rather than through the
-engine: the 1,040,242 legitimate requests of
+On the 1,040,242 legitimate requests of
 [openappsec's WAF comparison](https://github.com/openappsec/waf-comparison-project)
-have 1,775,171 query, cookie, form and JSON values (distinct per site), of
-which 7 are findings (random strings and an error message).
-
-Much of the E9 figure is fuzzing suffixes (` ORDER BY 17-- `, ` AND 1=1`),
-which work only if the application appends them to a value of its own. The
-HttpParams misses left are mostly malformed statements. Outside those
-suffixes SQL alone adds little detection over CRS, except on the openappsec
-payloads; what it has for it is the low false-positive rate. The dialect
-forms the grammar reads and the appended-value context were partly found from
-the misses on the other sets, so their detection figures are not a held-out
-measurement.
-
-**Confirmation mode is not worth enabling yet.** An estimate from the same
-runs (CRS 942 rules score only when the request has a `medium` finding; a
-refused request is freed when every detection rule it matched is a 942 rule
-and there is none):
-
-| Set | Benign freed | Attacks lost |
-| --- | ---: | ---: |
-| BlazeHTTP | 153 of 5,015 refused | 9 |
-| HttpParams | none refused | 227 |
-| E9 | none refused | 118 |
-| CSIC 2010 | 0 of 145 refused | 10 |
-
-It is an upper bound on the gain (confirmation here is per request, not per
-matched variable). BlazeHTTP's false positives are mostly protocol rules
-(920420, 921150), which no SQL analyser changes.
-
-Cost: replaying BlazeHTTP's benign requests single-threaded (shared 40-core
-dev box, three runs), the rule above added about 15 µs of CPU a request
-(1.25 s against 0.75 s with no rules, over 33,219); CRS PL1 took about
-830 µs a request (27.7 s). The analyser's fuzz target is `sql_detect`.
-
-## Pipeline, per inspected value
-
-```
-value ─▶ 1 decode ─▶ 2 guess ─▶ 3 analyse (per language) ─▶ 4 judge ─▶ finding
-          (bounded)   (cheap)    lexer + grammar + context     risk tier, evidence
-```
-
-1. **Decode (issue #115).** The value and its decoded variants: URL (and
-   double), HTML entities, `\uXXXX`/`\xXX`, base64 and hex runs that decode
-   to text, JSON or XML inside a parameter, PHP-serialized, UTF-7, gzip/zip.
-   Depth, total size and time are bounded; each variant keeps its
-   provenance (which decodings produced it) for the evidence.
-2. **Guess.** Cheap checks decide which languages are plausible, so most
-   benign values leave here in nanoseconds. They reuse the engine's byte
-   profiles and literal prefilter (`ValueCache`). SQL needs quotes,
-   operators or keywords; HTML/JS needs `<`, `on…=` or `javascript:`;
-   shell needs `;`, `|`, `` ` ``, `$(` or a newline; lookups and templates
-   need `${`, `#{` or `{{`; paths need `..` or `%2e`.
-3. **Analyse.** One analyser per language. Each has a lexer, a bounded
-   parser, and a model of the injection contexts a value can land in:
-
-   | Language | Contexts tried | An attack is |
-   | --- | --- | --- |
-   | SQL (MySQL incl. `/*! */`, MSSQL, PostgreSQL, Oracle, SQLite) | inside `'…'`, `"…"`, numeric, identifier, after `)` | the value breaks out of its context and forms valid SQL that changes the query: a new clause (`UNION SELECT`), a stacked statement, a tautology, a time or side-effect function (`SLEEP`, `pg_sleep`, `xp_cmdshell`), a comment that cuts the rest. Starts from libinjection's tokenizer and folding, which becomes a real lexer. |
-   | HTML / JavaScript | HTML text, quoted or unquoted attribute, URL attribute, script body | an executable construct: an element or attribute that runs script (from libinjection's HTML5 tokenizer), then a JS parse of the script part, which must contain a call, an assignment to a sink, or `eval`/`import`. A tag alone is not enough. |
-   | Shell (POSIX sh, cmd.exe, PowerShell) | after `;`, `\|`, `&`, `` ` ``, `$(`, a newline, or as an argument | a command word from a dangerous-command dictionary (fetchers, interpreters, shells, network tools), a redirection to a sensitive path, or a subshell. |
-   | Lookups and templates (Log4j `${…}`, EL, OGNL, SpEL, Jinja2/Twig/Freemarker) | anywhere | evaluated *statically*: nested lookups such as `${${lower:j}ndi:…}` are resolved by an evaluator of the lookup grammar (no I/O), then judged (`jndi:` to a remote, `T(java.lang.Runtime)`, `__class__.__mro__`). This closes SafeLine's Log4Shell gap. |
-   | Paths | file parameters, URL paths | the normalised path (every encoding, both separators) escapes its root or names a sensitive file (CRS's lists). |
-   | URLs (SSRF) | URL-shaped values | the WHATWG parse (`wafi_http::url`), with every IP spelling resolved (decimal, octal, IPv6-mapped), points at internal ranges or cloud metadata. |
-   | NoSQL, XML | JSON keys, XML bodies | operator keys (`$where`, `$ne`, `$regex`) where data is expected; DOCTYPE with external entities. |
-
-4. **Judge.** A finding has the language, the construct, a risk tier
-   (high: a complete, dangerous statement; medium: a valid fragment; low:
-   suspicious tokens), the evidence span and the decoding path. Findings
-   reach the rule engine as new operators and variables (e.g.
-   `@detectSQLi2`, `@detectRCE`, `@detectLookup`). So CRS-style rules can
-   score them, and per-site actions can block by tier (#114). A
-   **confirmation mode** makes the noisy CRS classes (942 SQL, 941 XSS, 932
-   RCE) add score only when the analyser confirms; it is per site and off
-   by default until measured. An offline-trained, frozen scorer over the
-   analysers' features may rank medium findings (#116), never online.
-
-## Engineering rules
-
-- **Where.** A new crate `wafi-semantic`: pure, no I/O, used by
-  `wafi-modsec`'s operators. Its inputs are byte slices, so it works on
-  any value the engine extracts.
-- **Bounded.** Lexers are linear. Parsers are iterative or depth-limited
-  (tested on a 2 MiB stack), with a per-value budget of tokens and time;
-  over budget is never a silent pass: it is reported as incomplete
-  inspection, and where configured as a finding of its own (fail-closed;
-  "Budgets and exemptions" below). Each
-  analyser has a fuzz target and a "grows linearly" test.
-- **Cheap when benign.** The guess stage and the engine's per-value cache
-  keep the cost of benign traffic within a few percent of a WAF request.
-  Measure instructions per request on the build VM before and after
-  (docs/performance-practices.md).
-- **General.** Grammars come from the languages' specifications and
-  documented dialect quirks, never from one test set's payloads (AGENTS.md
-  §2). The test sets measure; they do not define the rules.
-
-### Budgets and exemptions (#158, #159)
-
-Two rules, each with an invariant test in `tests/p0_invariants.rs` and the
-`semantic_detect` fuzz target:
-
-- **No budget ends silently.** Every cap (tokens, strings, URLs, decode
-  variants, scan windows, the engine's `max_work_bytes`, HPP groups, the
-  `key=value` pair check) either still inspects the rest (head + tail
-  windows, linear rescans) or adds an `IncompleteInspection` to the
-  report. A cap whose loop is linear anyway is removed instead (the
-  JSON-query token cap in `nosql`, the 64-string cap of the shell JSON
-  scan). A decision taken on a share of the whole value is one padding
-  controls, so it is taken per segment instead: UTF-16/UTF-32
-  NUL-interleaved text is decoded wherever a run of it is, not when NULs
-  make up 40% of the value. Likewise a check of only the first occurrence
-  is a budget of one: the XSS NUL-smuggled sink (`/%00alert(1)`) now tries
-  every NUL run, so a NUL in a file header in front cannot hide it.
-  Invariant: any length of harmless padding in
-  front of a detected sample leaves it detected or reported incomplete
-  (19 samples x 15 paddings x 16 lengths, 0 to 262 KB).
-- **An exemption may demote, never drop `High`.** An attacker writes every
-  byte an exemption looks at: a structurally valid PNG/PDF/ZIP/GZIP/JPEG
-  header, control bytes, telemetry symbol soup on both sides of the
-  payload, an extra "ciphertext" shell argument. So `is_verified_binary`
-  (`binary_policy`) and `has_local_telemetry_noise` only drop or demote
-  findings below `High`; a ciphertext argument is ignored as evidence
-  rather than vetoing the command. Transport headers (`detect_field`) skip
-  a language only when the value parses completely in the header's own
-  RFC grammar (media-range, language-range, token lists, directives,
-  without quoted strings); `Accept: 1 UNION SELECT ...` does not parse and
-  is inspected with every language. Invariant: 12 `High` samples behind 16
-  forged headers, control-byte, noise and CSP wrappers stay detected.
-
-`@detectSemantic` and the single-language operators (`@detectSQLi2`,
-`@detectXSS2`, ..., which take `[low|medium|high] [incomplete=...]`)
-decide per reason what a value with no finding and an incomplete
-inspection does. `TX.0` is the reason and `TX.1` the language.
-- `incomplete=structural` (default): a structural budget matches as tier
-  (`TX.2`) `medium`, like a fail-closed over-budget finding; every other
-  reason does not match. **A reason defaults to match when its benign rate
-  is below 0.001% of Dev requests** (`benign_full`, no Medium finding) and
-  it is not seen in attacks without a finding, per field and through the
-  shipped rule file: `path:segment_budget`, `shell:shell_budget`,
-  `template:template_budget`, `sql:token_budget` (table below; the `xml`
-  256 KiB window is a size limit and was dropped from the list: through
-  rule 210003 on `REQUEST_BODY` it is 0.068% of `benign_hard`;
-  `is_structural_budget` in
-  `wafi-modsec/src/operators/detection.rs`). Not under `fail_open_budget`,
-  and not when the minimum tier is `high`.
-- `incomplete=match`: every other reason matches too, as tier
-  `incomplete`.
-- `incomplete=pass`: nothing matches.
-
-The canonical
-`crates/wafi-core/waf/semantic.conf` inspects each value once with
-`incomplete=match` and records `setvar:'tx.semantic_%{TX.2}=%{TX.0}'`:
-`tx.semantic_medium`/`tx.semantic_high` deny (210004, 210005), while
-`tx.semantic_incomplete=<reason>` is logged (audit log) and adds a warning
-(3) to `tx.inbound_anomaly_score_pl1` (210006), so it counts with other
-signals and never blocks alone; a structural budget denies (tier
-`medium`). Under the CRS, the semantic rules decide injection and the
-CRS's rules for it score and log; the CRS blocks alone only in the classes
-the semantic engine does not parse and for the access policy
-(`crs-semantic.conf`; docs/evaluation.md, "Combining the CRS and the
-semantic rules"). Only the structural reasons match by default because of how
-often normal traffic is incomplete (requests with at least one notice,
-after these changes):
-Dev `benign_hard` 1.40% (1.33% with no Medium finding; 0.016% of
-fields), Dev `benign_full` 0.81% (0.78%; 0.015% of fields), Dev
-`attacks_in_scope` 5.85% (almost all `decode_budget`). On `benign_hard`,
-by field: the `xpath`/`ldap` 16 KiB windows (4,462 / 3,539), the
-`nosql`/`ssrf`/`path`/`sql`/`xss`/`template`/`code`/`deser`/`lookup`
-128 KiB windows (about 1,000 each), `decode_budget` (2,094),
-`url_probe_budget` (1,982), `lookup:eval_budget` (1,919). Before, the
-shell's 64-string JSON cap added 4,086 `shell_budget` notices (now 8)
-and the rate was 1.75%. Per request (Dev, at least one notice of the reason and no Medium
-finding): `benign_full` / `benign_hard` / `attacks_in_scope`
-
-| Reason | `benign_full` | `benign_hard` | `attacks_in_scope` |
-| --- | ---: | ---: | ---: |
-| `decode_budget` | 0.360% | 0.532% | 5.037% |
-| `xpath` 16 KiB window | 0.383% | 0.532% | 0.003% |
-| `ldap` 16 KiB window | 0.328% | 0.420% | 0.002% |
-| `lookup:eval_budget` | 0.256% | 0.309% | 0 |
-| `ssrf:bare_oast_window` | 0.218% | 0.281% | 0 |
-| other 128 KiB windows (each) | 0.04-0.10% | 0.08-0.16% | 0 |
-| `ssrf:url_probe_budget` | 0.035% | 0.096% | 0 |
-| `xss:xss_or_js_budget` | 0.025% | 0.080% | 0 |
-| `sql:embedded_probe_budget` | 0.007% | 0.020% | 0 |
-| `xml` 256 KiB window (per field; 0.068% of `benign_hard` through rule 210003, not structural) | 0.0009% | 0.003% | 0 |
-| `path:segment_budget` | 0.0008% | 0.003% | 0 |
-| `shell:shell_budget` | 0.0006% | 0.0007% | 0 |
-| `template:template_budget`, `sql:token_budget` | 0 | 0 | 0 (35 `token_budget`, all with a finding) |
-
-The attack figure for `decode_budget` is not a signal: 9,108 of the
-9,115 attack fields behind it are the same browser `Referer` (a Google
-sign-in URL nested five URL-encodings deep) that WAMM sends with its
-attacks. The structural budgets at the bottom of the table are the ones
-that match by default.
-
-**A budget is a notice, not a finding** (2026-12-30). Batch 4's hardening
-(7bb815d, d1478b4) turned budgets into Medium findings: the XSS
-quote-breakout probe caps (32 unescaped, 8 escaped) and the `${` close
-search, and the shell and template lexers' lookahead byte budgets (which
-also became `shell_budget`/`template_budget`, structural reasons). Dev
-`benign_hard` went from 0.17% to 6.30% Medium+ per request (33,635 of
-321,128 values; JSON-in-JSON telemetry is full of `\":`, bot-sensor blobs
-of `{`, `$(` and `${`). Now:
-- XSS: past a probe cap, a quote is probed only when the code after it, up
-  to the next quote, has what an executable breakout is made of (`(`, a
-  backtick, an assignment `=`, `name[`, `new`; `may_execute` in `xss.rs`),
-  up to 32 more; only when those run out is it Medium (with the tail
-  probes). An over-budget `${...}` is Medium only while the part parsed is
-  JavaScript, as for a quote breakout.
-- The shell lexer's `$(`/backtick/`{a,b}` lookahead and the template
-  block scan's close search report `shell_scan_budget` and
-  `template_scan_budget`: size limits, not structural. A Medium
-  `shell.over_budget` needs a pipe or subshell `sh` would run (`posix.rs`).
-- Effect, Dev (`semantic_eval`, decode, Medium+ / High): `benign_hard`
-  6.303% / 0.128% → 0.382% / 0.128%; `attacks_in_scope` 87.056% /
-  78.336% → 87.047% / 78.329% (16 requests lost at Medium: attack
-  requests whose benign telemetry bodies hit a cap; the payload is in
-  another field). Per value, `benign_hard` Medium+ 33,635 → 592 (f58316e,
-  before Batch 4C: 643). Regression test: `budgets_are_not_findings`
-  (`tests/review_rows.rs`).
-
-Effect on Dev (`semantic_eval` with decode, Medium+ per request,
-2026-12-29, v2.5 `01deda4` -> this change):
-
-| Slice | Before | After |
-| --- | ---: | ---: |
-| `attacks_in_scope` (176,660) | 151,612 (85.82%) | 151,613 (85.82%): none lost, 1 gained |
-| `benign_hard` (272,340) | 472 (0.173%) | 463 (0.170%): 6 new, 15 gone |
-| `benign_full` (876,585) | 1,697 (0.194%) | 1,686 (0.192%): 7 new, 18 gone |
-
-Dropping the noise exemptions first raised `benign_hard` to 493: Akamai
-`sensor_data` symbol soup, now told apart by structure. An XPath union
-operand must be a well-formed location path that ends where an injected
-union can end (`|//W]((4&` is not one). A shell command whose input is
-redirected from no file (`id<YVw&`) or that has a redirection with no
-target (`(id<}&`, a syntax error) never starts. A `}` glued to a command
-word does not end the word (`zsh}fnS?`). What remains new: two prose
-commands whose only non-ASCII argument used to veto them (`| make my
-book® service`), two LDAP and two redirection hits in symbol soup, one
-decoded backtick `id`.
-
-CPU (callgrind instructions, whole evaluator including request parsing,
-1 thread): `benign_hard` 2,000 requests -0.22% (528.5 M -> 527.3 M),
-`attacks_in_scope` 3,000 requests -0.45% (689.2 M -> 686.1 M).
-
-### GraphQL and gRPC values (#151)
-
-The gateway's GraphQL and gRPC guards (`wafi-core` `api/protocols.rs`)
-enforce the protocols' structure and extract their string values. The
-values reach the WAF's body phase as the collections
-`GQL_ARGS` (key `<field>.<argument>`), `GQL_VARS` (key the variable's path)
-and `GRPC_FIELDS` (key the field path), filled by
-`Transaction::add_protocol_value` before phase 2, and the canonical rule
-210002 inspects them with the other parameters: the same tiers,
-`incomplete=` policy, structural budgets, audit evidence and anomaly score.
-Before (#151 as merged), the guards ran their own `Engine::detect`, which
-dropped incomplete inspections, and the extraction cut each value to 4,096
-characters: a padded argument was a silent pass (security-findings.md E10).
-A gRPC stream is forwarded as it arrives: the WAF takes the fields of the
-frames read before forwarding, and the guard judges the frames that follow
-(and every frame when the WAF does not take them) with the same
-`@detectSemantic` operator, when `[waf] semantic` is on
-(`incomplete=match`: a finding refuses, any
-other incomplete inspection is a detect-mode notice).
-
-Each value is inspected once. GraphQL variables in a JSON body that the
-JSON processor read are already `ARGS` (`json.variables.*`), so rule 210007
-removes `GQL_VARS` from 210002 for that transaction
-(`ctl:ruleRemoveTargetById`) unless the body had an error or hit the
-argument limit; `GQL_ARGS` (inline literals, otherwise only inside the
-whole `query` string) and `GRPC_FIELDS` (the WAF does not read a binary
-Protobuf body) are always inspected. Cost (callgrind, 1 thread, 400
-requests over four GraphQL fixtures, guard plus WAF with engine.conf
-and semantic.conf, `api::protocols::tests::graphql_request_cost`):
-307.0 K instructions per request with the guard's own engine pass, 306.8 K
-with the values going to the WAF instead: the rule path costs nothing more
-(measured on `7bb815d`, before Batch 6C's GraphQL parser changes).
-
-### Binary values (#157 follow-up)
-
-A 100 KiB random binary value (an upload) cost 1.29 G instructions per
-`Engine::inspect` with decode: every analyser read it raw and again on
-each of four decoded near-copies (incidental `%xx` and escapes in random
-bytes). `deser` alone ran about 40 case-insensitive
-`windows(n).any(eq_ignore_ascii_case)` scans per pass, at about 12
-instructions per byte each.
-
-One case-insensitive search for the whole crate (`profile::find_ci`:
-candidates by the needle's first byte in either case, eight bytes at a
-time) now replaces nine copies of that helper and 26 inline uses. It
-gives the same results (Dev findings identical, request for request) and
-runs at about 1 instruction per byte.
-
-| Per inspect (callgrind) | Before | After |
-| --- | ---: | ---: |
-| 100 KiB random binary value | 1.29 G | 0.47 G |
-| Dev `benign_hard`, 2,000 requests (whole evaluator) | 527.3 M | 476.8 M (-10%) |
-| Dev `attacks_in_scope`, 3,000 requests (whole evaluator) | 686.1 M | 541.6 M (-21%) |
-
-`tests/linearity.rs::random_binary_value_is_cheap` bounds the binary case;
-a 64 KiB random PNG is a `semantic_detect` seed.
-
-The remaining 0.47 G is mostly the four decoded near-copies. Tried and
-not kept, because each broke an invariant or the false-positive rate:
-
-- **Reading a binary value as text islands.** Binary here means at
-  least 10% NUL, control bytes or invalid UTF-8; islands are runs of
-  text. Analysing them joined, each on its own, or decoding only them:
-  0.02–0.09 G per value.
-  - Joined by `\n`, an unbalanced quote in one island captures the next:
-    `benign_hard` went from 463 to 697.
-  - Analysed one by one, short islands read as SQL comments: 1,051.
-  - Keeping only `High` findings from the islands fixes the false
-    positives. But the binary/text decision then moves with padding, and
-    fuzzing found an attack that padding turned into a silent clean
-    (#158).
-
-A per-segment decoder (decode only the bytes around an encoding, rather
-than copying the whole value) is the next step.
-
-### Shell: a command must be one `sh` would run (#163)
-
-v2.5 added command words (`make`, `cc`, `vi`, `git`, `timeout`, ...) and
-v2.5's #159 fix removed the noise exemptions, so the shell analyser's
-`benign_hard` Medium+ findings went from 13 (v2.4) to 47: command words in
-bot-telemetry blobs (Akamai `sensor_data`: `|{id>i}~T`, `)cp>4iQ6sr}`,
-`` `h=zA=2#)mv>6z` ``). The command parser reads `sh`, `cmd.exe` and
-PowerShell at once and splits words at `{`, `}`, `(`, `)` anywhere, which is
-what finds obfuscated payloads and also what finds these.
-
-They are now told apart by the shell grammar, not by how random the bytes
-look (`shell/posix.rs`): bash and dash parse a whole line before running
-any of it, and stop at a syntax error (`echo a; )` prints nothing). So a
-POSIX command counts only if it starts where `sh` starts a simple command
-and the rest of its line parses. One linear pass per value, only once a
-dangerous command word is found. What is not held against a command,
-because the value is one piece of a larger command line or document:
-
-- text before it: after a syntax error the scan restarts as if the value
-  began there (`x(y;cat /etc/passwd` is detected);
-- anything left open at the end (a quote, `(`, `{`, `$(`), which the
-  application's suffix may close; an unclosed `${` or `$((` is read as
-  plain text and a here-document's body as commands, so neither hides
-  what follows (a `semantic_detect` find behind a `%PDF-1.4` line);
-- a `)` or `}` with no opener, which closes a group the application opened
-  (`1;cat /etc/passwd)`); only a separator or redirection may follow it;
-- empty commands (`a; ;cat /etc/passwd`, a CSP list in front);
-- the text around a command substitution: `` `id` `` and `$(id)` also run
-  inside PHP, Ruby and Perl code, so each body is read on its own
-  (`` <%= `id` %> ``, `<language>$(echo x>y)</language>`);
-- `() { :;};` at the start (Shellshock: the application writes the name).
-
-A redirection to a sensitive file needs only its line to parse: it acts
-whichever word the shell takes as the command, so noise glued in front
-(`!@#{}?: <in >/tmp/boot.ini`, one sh word with the noise) keeps it
-(`PosixView::parses_at`; a `semantic_detect` find, now a #159 invariant
-sample).
-
-zsh also reads `{id}` as a group, so a command zsh would run is kept
-(`;{id}`), but only when the group closes (`{id>i}~T` never does).
-cmd.exe and PowerShell commands are not checked (`;` separates nothing
-there and `^` escapes). Four more checks follow from how commands run: an
-output redirection to a directory (`tr>.`) fails first; an interpreter
-with no arguments and nothing piped or redirected into it (`cmd>D[`)
-reads empty input; a utility that needs operands (`cp`, `tr`, `curl`)
-fails without them; `reg` needs a subcommand and `make` an option
-(`make it manually` is prose).
-
-Dev (`semantic_eval` with decode, Medium+ per request, against the
-`a20ac36` baseline):
-
-| Slice | Before | After |
-| --- | ---: | ---: |
-| `attacks_in_scope` (176,660) | 151,613 | 151,613: none lost (4 `High` -> `Medium`: a PHP `pearcmd` payload, not shell) |
-| `benign_hard` (272,340) | 463 | 419: 44 gone, none new; shell 47 -> 2 requests |
-| `benign_full` (876,585) | 1,686 | 1,631: 55 gone, none new |
-
-Tests: `tests/review_rows.rs` `shell_commands_must_be_runnable` (one
-synthetic blob per rule, and the attacks each rule must keep).
-
-CPU (callgrind instructions, whole evaluator including request parsing,
-1 thread, `a20ac36` against all the changes of this section and the next
-three): `benign_hard` 2,000 requests 470.4 M -> 469.5 M (-0.2%),
-`attacks_in_scope` 3,000 requests 412.3 M -> 414.3 M (+0.5%). The
-POSIX reading runs only once a value holds a dangerous command word.
-
-Against v2.4 (`300af96`, same evaluator, request for request), after this
-section and the next three: `benign_hard` Medium+ 396 -> 415, 23 new and
-4 gone. 18 of the 23 are values of exactly 65,536 bytes (page HTML and
-JavaScript captured by session-replay and analytics scripts, cut at
-64 KiB by the client) holding real `<script>`, `<iframe>` and
-`javascript:` content, where v2.4 found nothing at any tier: its scans
-stopped at budgets that #158 removed. A field that carries page HTML is
-excluded, or declared (`kind=richtext` demotes the embeds). The other
-five: two connect-src `wss://127.0.0.1:*` in CSP reports whose policy is
-not strict W3C syntax (`.ucweb.com`), so the #159 CSP check does not
-apply; one XPath and one shell hit in `sensor_data`; one template budget
-on a 20 KB value.
-
-The other analysers' Akamai `sensor_data` hits since v2.4 include four
-LDAP breakouts (`)(M=nB*sSzj+NVX3bmj)`): a single injected assertion
-narrows an AND filter unless its wildcard widens it, as a presence test
-(`=*`) or an open end (`adm*`, `*min`); with stars only inside it is not
-the wildcard evidence of an injection (`ldap.rs`). Dev: `benign_hard` 4
-and `benign_full` 4 requests gone, no attack lost (High unchanged).
-Test: `review_rows.rs` `ldap_wildcards_that_widen`.
-
-### #163 rows still missed after v2.5
-
-- **Framework directives.** Alpine `x-init`/`x-effect`/`x-on:*`, htmx
-  `hx-on:*`, Vue `v-on:*` and the `@event` shorthand of both run their
-  value like an `on*` handler, in a tag (`<div @click="alert(1)">`) and as
-  an attribute breakout (`" x-init="alert(1)`, `" hx-on:click="...`, which
-  were missed). Attribute names now also take `@` and `.`
-  (`@click.prevent`). Random text forms `@name=` too
-  (`<GMNa/@wwA=Eqal(W@6`: 97 new `benign_hard` findings in a first try),
-  so `@` needs a well-formed script with a dangerous call or sink, as
-  breakouts do. No Dev change in either direction.
-- **PHP complex syntax.** `{${expr}}` in a double-quoted string or `eval`
-  evaluates `expr`; any call in it runs, so `{${sleep(20)}}` is High
-  `code.php_exec` (E9 lost it in v2.5). The call must close and the
-  construct end with `}}`, as PHP requires (telemetry `{${ziR(` does not).
-  Dev: attacks +92 (Medium+ 151,613 -> 151,705), no new benign finding.
-  Tests: `framework_directive_rows`, `php_complex_syntax_call`.
-
-### E9 misses, labelled (#163)
-
-E9 (`semantic_ab.py ab --profiles semantic-decode --sets payloads`, 5,548
-requests: 1,387 payloads in four positions) after these changes: 3,468
-detected (62.51%), against 3,464 at `133cdf0` and 3,366 in v2.4; the four
-gained are `%20{${sleep(20)}}`, none lost. A payload missed in every
-position, 15 sampled per class (seed 7), labelled by hand:
-
-| Class | Missed payloads | Of the sample: real misses | Not an attack alone, or not this class |
-| --- | ---: | --- | --- |
-| LDAP | 19 of 32 | 0 | 15 one-token wordlist entries (`(`, `*`, `!`, `//*`, `admin*`) |
-| LFI | 117 of 300 | 8: absolute files outside the sensitive list (`/etc/vsftpd/vsftpd.conf`, `/var/adm/sulog`, `/proc/net/dev`, `c:\apache\logs\error.log`, Apache and FTP logs) | 4 `..2f` with no `%` (no decoder makes it a separator), 3 application files (`pass.dat`, `../_config.php`) |
-| RCE | 141 of 300 | 1: `& sysinfo` (not in the command dictionary) | 11 punctuation and entity fragments (`&& `, `%0a`, `&#X003C`), `&id` (query-string `&`), a printf format string, a NUL path |
-| SQLi | 52 of 300 | 5: MSSQL `declare @s ... exec(@s)` (2), `HAVING 1=1#`, `or isNULL(1/0) /*`, `"a"" or 3=3--"` | 6 fragments (`order by`, `'*'`, `tz_offset`), 4 malformed sqlmap output (`UNION ALL SELECTCHAR(`) |
-| SSTI | 2 of 105 | 1: FreeMarker square-bracket syntax (`[#assign ex=...?new()]`) | `{{ request }}` (a probe) |
-| NoSQL | 3 of 26 | 2: a JavaScript busy-wait (`do{...}while(pt-it<5000)`), `$comment` | `{"&exists":false}` (not an operator) |
-| XSS | 124 of 300 | 2: `<<scr\0ipt/src=...>`, a `<script>` inside an `href` query | 11 bare event names (`onerror`), an IE-only `<XML SRC>` island |
-| XXE | 29 (body only) | 0 | 9 XML with no DTD, 3 entity references without their declaration, 3 XSS inside XML |
-
-About 19 of the 109 sampled misses (17%) are attacks the engine should
-see; the rest are wordlist fragments, malformed output or another class.
-The real ones point at the sensitive-file list (LFI), MSSQL
-`declare`/`exec`, `HAVING`, FreeMarker's alternative syntax and a few
-commands; they are the next coverage step, not done here.
-
-### `'-'`: the implicit-cast fragment stays Low (#162)
-
-`'-'`, `'+'`, `'*'` and the like close the application's string, apply
-one arithmetic operator and reopen it: MySQL casts the strings to numbers,
-which changes the query only together with more SQL. Alone it is Low
-`sql.implicit_cast_fragment`. Dev, records with this construct and no
-Medium finding, that is what Medium would add (`semantic_eval` with
-decode, 2026-12-29):
-
-| Slice | Would turn Medium+ | Of which the value is at most 8 / 64 bytes |
-| --- | ---: | ---: |
-| `attacks_in_scope` (176,660) | 747 (+0.42 pp recall) | 1 / 276 |
-| `benign_hard` (272,340) | 68 (+16% on 419) | 0 / 0 |
-| `benign_full` (876,585) | 119 (+7% on 1,631) | 3 / 3 |
-
-The benign ones are JavaScript in long values (`/") { answersCookie`), so
-Medium would raise the false-positive rate, and short values like `'-'`
-itself are almost absent from Dev attacks (1 request). It stays Low. A
-narrower Medium (the fragment is the whole value) would gain at most the
-276 short attacks; it needs the SQL contexts to report where the fragment
-starts and ends, which they do not yet.
-
-### Business content: `kind=` and the expected tiers (#166)
-
-Some values are attacks in one field and the field's purpose in another:
-`{"$gt":18}` at a login is an attack, in a query API it is the API. The
-engine cannot tell from the value, so a rule declares what the fields it
-inspects hold, with `kind=` on `@detectSemantic` (`ContentKind`,
-`context.rs`); the rule's variables choose the fields, per path with
-`chain` or a location block:
-
-```
-SecRule ARGS:description|ARGS:body "@detectSemantic medium decode kind=richtext" ...
-SecRule ARGS:snippet "@detectSemantic medium decode kind=code" ...
-SecRule REQUEST_URI "@beginsWith /api/search" "chain,..."
-    SecRule ARGS:filter "@detectSemantic medium decode kind=querydsl" ...
-SecRule ARGS:webhook_url "@detectSemantic medium decode kind=url" ...
-```
-
-- `plain` (default): no policy.
-- `url`: also bare `host:port` loopback and internal targets (`127.0.0.1:6379`).
-- `richtext`: editor content; embeds (`xss.dangerous_tag`) and `on*`
-  handlers that only call page code (`track('x')`) drop to Low; a handler
-  with a dangerous call or sink stays High.
-- `code`: tickets, docs, snippets; every finding is at most Low (logged).
-- `querydsl`: Mongo operators and standalone LDAP/XPath queries drop to
-  Low; `$where`, code execution and the other languages stay.
-
-The rows of #166 in a form field, by tier (Low is logged, not blocked, by
-the default rules; `tests/review_rows.rs` `business_context_rows_expected_tiers`,
-`robustness.rs` for the rest):
-
-| Value | `plain` | Declared kind |
-| --- | --- | --- |
-| ``Run `rm -rf node_modules && npm install` and try again.`` | Medium | `code`: Low |
-| `What does ' OR 1=1 -- mean in SQL injection?` | High | `code`: Low |
-| `cat /var/log/syslog \| grep error` | High: a pipeline reading a system log | `code`: Low; `richtext`: High |
-| `x = 1; y = 2; echo $x` | Medium: `echo`/`printf` with no redirection only print (a probe) | `code`: Low |
-| `/etc/nginx/nginx.conf is where the config lives` | Medium: words after the path name another file | `code`: Low |
-| `{"filter":{"age":{"$gt":18}},...}`, `{"name":{"$regex":...}}` | High | `querydsl`: Low |
-| `(&(objectClass=user)(cn=John))`, `//div[@class='item']/a[...]` | Medium (`*_standalone`) | `querydsl`: Low |
-| `redirect_uri=http://127.0.0.1:8400/` | High: the bytes of an SSRF probe | `code`: Low; an OAuth endpoint excludes the field |
-| `<a href=... onclick="track('x')">` | High | `richtext`: Low; with `fetch(...document.cookie)`: High |
-| YouTube `<iframe>` | Medium | `richtext`: Low |
-
-`echo` as a probe also gave detection: Dev attacks gained 2,059 requests
-(`;echo <random> <random>` canaries, nuclei and WAMM), which v2.5 did not
-detect at any tier because their arguments are not paths or flags.
-
-False positives by traffic type (Dev `benign_hard`, Medium+ per request,
-after these changes): `openappsec-legit` web browsing 0.135% (361 of
-267,069); WAMM application traffic 1.02% (54 of 5,271), every one of them
-an attack payload under WAMM's benign label (`sleep(15)`,
-`${304322+796623}`, `<script>alert(1)`), so WAMM's rate measures its
-labels. Dev has no UGC, query-API or CMS corpus yet (the `benign_ugc`,
-`benign_api`, `benign_cms` sets of #166); until it has, the rates above
-say nothing about those fields, which is what `kind=` is for.
-
-#### Exact scans (2026-12-30, #171)
-
-Verdict-identical changes (per-value fingerprints of `inspect` at Medium
-and Low and of `detect` identical on all 250,000 Dev `benign_hard` and
-84,283 Dev attack values; Dev `semantic_eval --decode` reports identical
-on `attacks_in_scope`, `benign_hard` and `benign_full`):
-
-- Byte-at-a-time anchor scans jump to the next candidate byte with exact
-  SWAR finders in `profile.rs` (`find_byte`, `find_byte2`, `find_any`,
-  `find`, the case-sensitive siblings of `find_ci`): Java/PHP/pickle/
-  Ruby/Jackson anchors in `deser`, `.`/`:`/metadata IP in `ssrf`, `${`
-  and gadget anchors in `lookup`, `<` and `(` in `code`, `%` in `path`,
-  `)`/`w`/`u` in `sql`'s embedded-probe scan, `%`/`+`/`&` in the decoder (plain bytes copied whole), NULs in the
-  UTF-16 scan, and quotes/close in the template lookahead (skipped bytes
-  still charged to its budget one by one).
-- Needle lists that share a lead byte are one pass (`find_each_ci`: the
-  19 YAML tags, the 10 pickle protocol-0 patterns), each needle's first
-  position as `find_ci` would give it.
-- The Base64 pre-check stops as soon as its rejection is certain.
-
-| Callgrind | a20ac36 | After |
-| --- | ---: | ---: |
-| 100 KiB random value, per `inspect` with decode | 469 M | 247 M |
-| same, raw value only (no decode) | | 45 M |
-| Dev `benign_hard`, engine only, first 5,000 requests | 3.73 G | 2.94 G |
-| Dev `benign_full`, engine only, first 5,000 requests | 645 M | 521 M |
-
-v2.4 (`300af96`) on the same runs: `benign_hard` 2.89 G, `benign_full`
-664 M. What remains of the `benign_hard` gap is the v2.5 decoder (depth 4,
-16 variants, homogeneous chains, Base64 subruns: about 600 M against
-357 M); `sql`'s embedded-probe scan now jumps between its trigger bytes.
-
-The 50 M target for the binary value is not met: the raw pass alone is
-45 M, the decoder 29 M, and each of the four decoded near-copies another
-full pass (about 45 M). Meeting it needs variants that cost only around
-their decoded spans, which no exact change gives: an analyser's state
-(quotes, comments, tokens) crosses the splices. Analysing each variant
-only within a context window around its splices (findings in unchanged
-bytes are the raw pass's already) is the candidate; it changes verdicts
-and needs the Dev and #158 padding checks before it can be adopted.
-
-## How it is measured
-
-| Set | Shows |
-| --- | --- |
-| BlazeHTTP (E7), GoTestWAF false-positive texts, CSIC normal | false positives, the main gain expected |
-| PayloadsAllTheThings/SecLists (E9), nemesida (E13), HttpParams (E16), CVE PoCs (E10) | detection, per language and per position |
-| AutoSpear and WAF-A-MoLE (E15) | adversarial robustness: bypasses found per query budget |
-| wafi-datasets `val` (and, at a release gate, `locked_holdout`): `scripts/eval/semantic-eval.sh` | recall per language with intervals, micro and macro; FPR per traffic type; the rule file against the engine; `detect_request`; mutation retention (docs/evaluation.md) |
-| CRS regression corpus | confirmation mode's cost in CRS detections, counted and listed |
-| shadow mode (#118) | disagreements on live traffic before switching on |
-
-## Phases
-
-1. **SQL, lookups (Log4j/EL), paths.** These grammars are contained and the
-   value is highest: SQL is the most common class, and lookups are where
-   CRS and SafeLine fail.
-2. **HTML/JS and shell.**
-3. **Templates, NoSQL, SSRF, XML.**
-
-Each phase ships with its fuzz targets, the evaluation rows above, and
-instructions per request, then runs in shadow mode before confirmation
-mode is offered.
-
-## Implementation status & quality evaluation
-
-All nine analysers (`sql`, `xss`, `lookup`, `path`, `shell`, `template`,
-`nosql`, `ssrf`, `xml`), the bounded iterative decoder (`decode`), the
-single-pass `ByteProfile` prefilter (`profile`), the multi-language
-`Engine` (`engine`), the `wafi-modsec` operators (`@detectSQLi2`,
-`@detectXSS2`, `@detectLookup`, `@detectPath`, `@detectRCE`,
-`@detectSSTI`, `@detectNoSQL`, `@detectSSRF`, `@detectXXE`,
-`@detectSemantic`), and the `fuzz/fuzz_targets/semantic_detect.rs` target
-are implemented.
-
-- **Decoupling from `wafi-modsec::libinjection`:** `wafi-semantic` stays
-  strictly decoupled from `wafi-modsec::libinjection`. The existing
-  `libinjection` port preserves exact ModSecurity v3.0.19 `@detectSQLi` /
-  `@detectXSS` compatibility and serves purely as a differential testing
-  oracle.
-- **Whole-class `over_budget` invariant:** Every analyser checks its
-  `ByteProfile` prefilter first, bounds scanning to a prefix
-  (`MAX_SCAN_BYTES`), and emits `*.over_budget` only when genuine
-  language syntax exhausts its structural work budget (tokens,
-  expansions, declarations, or non-empty path segments) — never on raw
-  byte length of benign telemetry/JSON bodies.
-
-### Quality-tuning results (76,534 HTTP requests, `replay_raw`)
-
-| Dataset / class | Requests | Baseline v0 (`param_dec` / `full`) | Tuned v1 (`param_dec` / `full`) | Notes |
+(1,775,171 distinct query, cookie, form and JSON values) the analyser
+alone had 7 findings. Cost: about 15 µs of CPU a request for the rule
+against about 830 µs for CRS PL1 (BlazeHTTP benign, single-threaded).
+
+A **confirmation mode** (CRS SQL rules 942 score only when the analyser
+also has a Medium finding) was estimated on the same runs and not built:
+it would have freed 153 of BlazeHTTP's 5,015 refused benign requests (its
+false positives are mostly protocol rules, 920420 and 921150) and lost 9
+attacks there, 227 on HttpParams and 118 on E9. The layered default of
+§6.4 replaced the idea.
+
+**Quality tuning v0 to v1 (76,534 requests, `replay_raw`).** `param_dec`
+inspects decoded parameters, `full` the whole request:
+
+| Dataset / class | Requests | v0 (`param_dec` / `full`) | v1 (`param_dec` / `full`) | Notes |
 | --- | ---: | ---: | ---: | --- |
-| **BlazeHTTP benign FP** | 33,220 | 312 (0.94%) / 338 (1.02%) | **35 (0.11%) / 30 (0.09%)** | 11.3× FP drop; 168× lower than CRS PL1 (15.10%); `path`/`lookup`/`template`/`nosql`/`xml` at 0 FP |
-| **BlazeHTTP attack** | 658 | 534 (81.16%) / 490 (74.47%) | **528 (80.24%) / 483 (73.40%)** | 7 dropped requests were >8 KiB accidental `over_budget` hits; all semantic hits preserved or improved |
-| **HttpParams benign FP** | 19,304 | 0 (0.00%) | **0 (0.00%)** | Zero FPs |
-| **HttpParams SQLi / XSS / CMDi / Path** | 11,763 | 98.97% / 66% / 64% / 37% | **98.97% / 74.81% / 74.16% / 44.48%** | `+8.8%` XSS, `+10.2%` CMDi, `+7.5%` Path |
-| **Payloads E9 NoSQL / SSTI / XSS / LFI / RCE** | 4,120 | 56% / 88% / 46% / 40% / 38% | **94.23% / 98.10% / 57.89% / 52.00% / 44.79%** | Large spec-driven gains (`param_raw` XSS jumped to 57.56% after WHATWG HTML5 attr-entity decoding) |
-| **CVE E10 (23 CVEs + 6 benign)** | 41 | 0/6 benign FP | **30/35 attack, 0/6 benign FP** | 10/10 Log4Shell, 3/3 Text4Shell, 2/2 Spring4Shell, 1/1 F5 TMUI, 1/1 WebLogic, 1/1 Spring Cloud Function, 3/3 Confluence OGNL |
-| **CSIC 2010 benign FP** | 3,000 | 0 (0.00%) | **0 (0.00%)** | Zero FPs |
+| BlazeHTTP benign FP | 33,220 | 312 (0.94%) / 338 (1.02%) | 35 (0.11%) / 30 (0.09%) | 11.3 times fewer; `path`, `lookup`, `template`, `nosql`, `xml` at 0 |
+| BlazeHTTP attack | 658 | 534 (81.16%) / 490 (74.47%) | 528 (80.24%) / 483 (73.40%) | the 7 lost were accidental `over_budget` hits on values over 8 KiB |
+| HttpParams benign FP | 19,304 | 0 | 0 | |
+| HttpParams SQLi / XSS / CMDi / Path | 11,763 | 98.97% / 66% / 64% / 37% | 98.97% / 74.81% / 74.16% / 44.48% | |
+| E9 NoSQL / SSTI / XSS / LFI / RCE | 4,120 | 56% / 88% / 46% / 40% / 38% | 94.23% / 98.10% / 57.89% / 52.00% / 44.79% | |
+| E10 CVEs (23 CVEs + 6 benign) | 41 | 0/6 benign FP | 30/35 attacks, 0/6 benign FP | Log4Shell 10/10, Text4Shell 3/3, Spring4Shell 2/2, Confluence OGNL 3/3 |
+| CSIC 2010 benign FP | 3,000 | 0 | 0 | |
 
-### Held-out out-of-sample evaluation (`openappsec/malicious.zip`, 73,924 requests)
+**Held out: openappsec's malicious set (73,924 requests), v1.** Not
+looked at during tuning; `replay_raw` on 8 cores:
 
-Kept strictly held out during all tuning; replayed on 8 cores via `replay_raw`:
-
-| Class | Requests | `wafi-semantic` (`full`, 0.51s) | `libinjection` (0.23s) | OWASP CRS PL1 (1.80s) |
+| Class | Requests | `wafi-semantic` (`full`, 0.51 s) | libinjection (0.23 s) | CRS PL1 (1.80 s) |
 | --- | ---: | ---: | ---: | ---: |
-| `xss` | 41,888 | **98.0%** (41,066) | 95.3% (39,906) | 100.0% (41,874) |
-| `xxe` | 70 | **97.1%** (68) | 100.0% (70) | 100.0% (70) |
-| `log4shell` | 220 | **95.5%** (210) | 0.0% (0) | 100.0% (220) |
-| `cmdexe` | 2,468 | **91.9%** (2,268) | 11.8% (290) | 96.4% (2,380) |
-| `sqli` | 916 | **83.4%** (764) | 69.4% (636) | 85.4% (782) |
-| `shellshock` | 48 | **62.5%** (30) | 0.0% (0) | 100.0% (48) |
-| `traversal` | 28,314 | **41.4%** (11,728) | 0.0% (0) | 82.8% (23,438) |
-| **Total** | **73,924** | **75.9%** (56,134) | **55.3%** (40,902) | **93.1%** (68,812) |
+| `xss` | 41,888 | 98.0% | 95.3% | 100.0% |
+| `xxe` | 70 | 97.1% | 100.0% | 100.0% |
+| `log4shell` | 220 | 95.5% | 0.0% | 100.0% |
+| `cmdexe` | 2,468 | 91.9% | 11.8% | 96.4% |
+| `sqli` | 916 | 83.4% | 69.4% | 85.4% |
+| `shellshock` | 48 | 62.5% | 0.0% | 100.0% |
+| `traversal` | 28,314 | 41.4% | 0.0% | 82.8% |
+| total | 73,924 | 75.9% | 55.3% | 93.1% |
 
-`wafi-semantic` runs **3.5× faster than CRS PL1**, beats `libinjection`
-on both held-out XSS (+2.7%) and SQLi (+14.0%) while covering seven
-additional attack languages, and maintains **0.09% FP on BlazeHTTP**
-(0.054% combined across 55,530 benign requests) vs CRS PL1's 15.10% FP.
+**v2.4 against CRS 4.32 PL1 on the Holdout (`crs_vs_semantic`).** The
+same 258,326 requests (40,692 attacks, 217,634 benign). "CRS App" loads
+the CRS's application-attack rules (901, 905, 930–944, 949 and the body
+processors); "CRS Full" all `REQUEST-*.conf`:
 
-### Large-scale Dev / Locked Holdout evaluation & OWASP CRS 4.32.0 PL1 head-to-head (`semantic_eval` / `crs_vs_semantic`)
-
-Evaluated on the stratified multi-source corpus (the retired `semantic-eval` slices: `wamm`, `modsec30d`, `waftester`, `nuclei-cves`, `openappsec-legit`) with strict Dev/Holdout separation (Holdout raw samples never inspected during tuning).
-
-These figures were measured on the retired Dev/Holdout slices; the current baseline,
-on wafi-datasets `val`, is in docs/evaluation.md ("Baseline on wafi-datasets").
-
-#### v1 → v2 → v2.1 → v2.2 → v2.3 → v2.4 progression (with bounded decode)
-
-| Split / slice | Records | v1 (`M` / `H`) | v2 (`M` / `H`) | v2.2 (`M` / `H`) | v2.3 (`M` / `H`) | **v2.4 (`M` / `H`)** |
-| --- | ---: | --- | --- | --- | --- | --- |
-| Dev `strong_construct` recall | 155,625 | 82.48% / 68.42% | 92.72% / 83.89% | 93.01% / 84.18% | 95.24% / 86.76% | **95.38% / 86.91%** |
-| Dev `benign_hard` FPR (`openappsec-legit`) | 272,340 (267,069) | 1.72% / 0.89% | 0.20% / 0.17% (0.18% / 0.15%) | 0.15% / 0.12% (0.13% / 0.10%) | 0.15% / 0.12% (0.13% / 0.10%) | **0.15% / 0.12%** (**0.13% / 0.10%**) |
-| Dev `benign_full` FPR (`openappsec-legit`) | 876,585 (771,255) | 0.82% / 0.36% | 0.20% / 0.07% (0.08% / 0.06%) | 0.18% / 0.06% (0.07% / 0.04%) | 0.18% / 0.06% (0.06% / 0.04%) | **0.18% / 0.06%** (**0.06% / 0.04%**) |
-| **Holdout `strong_construct` recall** | **37,734** | 84.78% / 69.93% | 94.89% / 85.70% | 95.15% / 85.97% | 96.30% / 87.35% | **96.47% / 87.52%** |
-| **Holdout `benign_hard` FPR** (`openappsec`) | **75,110** (73,768) | 1.37% / 0.90% | 0.23% / 0.11% (0.21% / 0.10%) | 0.22% / 0.10% (0.20% / 0.08%) | 0.22% / 0.10% (0.20% / 0.08%) | **0.22% / 0.10%** (**0.20% / 0.08%**) |
-| **Holdout `benign_full` FPR** (`openappsec`) | **217,634** (192,753) | 0.64% / 0.33% | 0.19% / 0.05% (0.09% / 0.04%) | 0.18% / 0.05% (0.08% / 0.03%) | 0.18% / 0.05% (0.08% / 0.03%) | **0.18% / 0.05%** (**0.08% / 0.03%**) |
-
-- **v2.1** closed grammar blind spots across XSS (`ng-*` sink directives, HTML-comment URI schemes, CDATA-split mXSS, standalone `eval`/`Function`/DOM script, NUL-smuggled JS), Template (`{{=}}`, `| system` sink filters, Razor `@{...}`, Smarty `{php ...}` / `Class::method(...)`, Pug), NoSQL (MongoDB top-level update operators, Redis `SCRIPT LOAD`/`DEBUG`/`SET`), Shell (leading standalone redirections, `tr`), SSRF (OCI `192.0.0.192`, `rancher-metadata`, `jar:`, slashless `http:127.0.0.1/`), and SQL (PostgreSQL `COPY ... TO/FROM`), and added strict O(N) lookahead budgets to `shell/lexer.rs` and `template/lexer.rs`.
-- **v2.2** delivered three orthogonal improvements (all 100% portable, `#![forbid(unsafe_code)]`):
-  1. **P0 portable CPU optimization** (`5.95×` faster single-threaded on `benign_hard`: `322.80 → 54.26 µs/req` / `677 ns/field`; `9.47×` faster on attacks: `45.10 → 4.76 µs/req` via `semantic_profile`): single-pass `ByteProfile` reuse across decoding and all 9 analysers (`detect_with_profile`, `ByteClass::Plus`), 256-byte `HEX_LUT`/`B64_LUT` with stride-skipping in `decode.rs`, borrowed `Word<'a>` (`Cow<'a, [u8]>`) and zero-alloc fast paths in `shell/` and `path.rs`, and bounded lookahead in `template/lexer.rs`.
-  2. **P1 benign-context precision & parse-surface fixes**: W3C CSP header guard in `ssrf.rs`, script-extension boundary matching + dense-telemetry redirection guard + V8 `eval at` stack-frame & `ping` prose guards in `shell/mod.rs`, `void(null)` no-op & bare `<link rel="stylesheet">` precision in `xss.rs`, embedded `));(SELECT ...)` breakout in `sql/mod.rs`, and scoped raw-query `&`-smuggling extraction (`Shell | NoSql`) in the eval harnesses.
-  3. **P2 attribution, OAST & CVE coverage**: containment-first `DETECT_ORDER` in `Engine::detect`, opt-in `Config::with_ssrf_oast_domains` (`ssrf.oast_domain`), ServiceNow Apache Commons Jelly `<g:evaluate>` / `<g2:evaluate>` (`template.jelly_evaluate`), and strengthened differential invariants in `fuzz/fuzz_targets/semantic_detect.rs`.
-- **v2.3** closed the remaining precision and semantic-recall gaps against SafeLine CE 9.4.7, open-appsec 1.1.38, and OWASP CRS 4.32.0 PL1 (pure `wafi-semantic`, zero Holdout FP regression):
-  1. **FP elimination (BlazeHTTP FPR `-74.2%`: `0.280% → 0.072%`, beating SafeLine Strict `0.099%`)**: SQL `UNION SELECT` prose/alias grammar validation and `unterminated_prose_cmp` guard (`sql/grammar.rs`), NUL-safe `is_likely_binary` guard (`profile.rs`, `sql/mod.rs`), and exact 3-token Redis `SCRIPT LOAD` arity (`nosql/redis.rs`).
-  2. **XSS & Unicode confusables**: IDNA dot (`。`/`｡`) and circled Latin/digit confusables (`decode.rs`), HTML5 abrupt-closing comments (`<!-->`/`<!--->`), inline comment-split tag names (`<scr<!--...-->ipt>`), `</script>` breakouts, closing-quote `*`/`,`/`in ` JS breakouts, and standalone JS exec sinks (`new Function`, `setTimeout`/`setInterval`, `open('java'+'script:...')`, `[n].map(alert)`, `.constructor`, `document.location='java\tscript:...'`).
-  3. **Shell & Template RCE/SSTI**: strict `immediate_sep` for `;{id}`, standalone script interpreters (`python -c`, `perl -e`, `ruby -e`, `lua -e`, `php -r`, `node -e`, `awk`), Windows LOLBins (`reg`, `regsvr32`, `type`), `/dev/tcp/` in args, PowerShell `.NET` cradles, telemetry-filtered JSON-string unwrapping (`shell/`), symmetric JSON-escaped `\"...\"` string lexing in `template/lexer.rs`, Velocity `#set` RHS probes, Django `{% debug %}`/`secret_key`, XWiki `{{groovy}}`/`{{python}}`, SSI directives, SSTI polyglot, and inline `<?php ... ?>` fallback (`template/`).
-  4. **SSRF (`40.67% → 97.00%` on Locked Holdout)**: built-in public OAST domain detection in URLs and bounded single-pass bare hostnames, `localhost.localdomain`, leading-IPv4/DNS-rebinding (`127.0.0.1.<tld>`, `1u.ms`, `rbndr.us`), and NUL/`%00` authority truncation (`ssrf.rs`).
-- **v2.4** deepened semantic grammar coverage across 4 waves inside `wafi-semantic` (keeping `Language::ALL` at 9 variants, zero Holdout FP increase, faster single-threaded CPU):
-  1. **Wave 1 — Core grammar & decoder deepening**: PostgreSQL `$tag$...$tag$` dollar-quoted strings (requiring matching closing delimiter) and MySQL `/*!50000...*/` version comments (`sql/lexer.rs`), SQLite `ATTACH DATABASE`/`load_extension`, MySQL `HANDLER`/`INTO DUMPFILE`, PostgreSQL `lo_import`/`lo_export`, MSSQL `OPENROWSET`/`sp_OACreate`, Oracle `UTL_HTTP`/`DBMS_XMLQUERY` (`sql/grammar.rs`), JS template-literal & tagged-template sinks (``alert`1` ``, ``Function`...`()``) + `Reflect`/`Proxy`/`import()`/`globalThis` (`js.rs`), bash brace expansion `{cat,/etc/passwd}`, process substitution `<(...)`, here-strings `<<<`, `${var:0:1}` slicing, and PowerShell `-enc`/`IEX`/backtick de-obfuscation (`shell/`), SVG `<animate>`/`<set>`/`<use>`/`<foreignObject>`, `<meta http-equiv=refresh>`, and `srcdoc`/`javascript:` entity-split sinks (`xss.rs`), plus raw 4-byte overlong UTF-8 and fraction-slash/vertical-dot confusables (`decode.rs`).
-  2. **Wave 2 — High-impact missing grammars (inside existing 9 languages)**: RFC 4515 LDAP filter parser (`ldap.rs` under `Lookup`: `lookup.ldap_filter`, **6×** recall jump on E9 LDAP `3.12% → 18.75%`), XPath 1.0/2.0 injection detector with strict lowercase function names, bracket-only predicate breakouts, and protocol-relative host exclusion (`xml/mod.rs`: `xml.xpath_injection`), and Deserialization / Prototype Pollution parser (`deser.rs` under `NoSql`: Java `rO0AB`/`aced0005` serialized stream with header validation, PHP `O:<len>:"<class>":<n>:{` gadget chains, YAML `!!python/object`/`!!javax.*` tags, and `__proto__`/`constructor.prototype` pollution).
-  3. **Wave 3 — Deeper existing parsers**: PHP stream wrappers (`php://filter`, `phar://`, `expect://`, `data://`) and IIS/UNC/UTF-8 path edge cases (`path.rs`: Holdout `path` `95.90% → 96.49%`), CRLF-smuggled Redis RESP/inline commands (`nosql/redis.rs`), and Jinja2/Twig/Freemarker/Velocity/ERB/Handlebars/Mako/Pug/Thymeleaf edge cases (`template/`).
-  4. **Wave 4 — Request-level context, HPP & cross-field correlation (`context.rs`)**: new `Engine::detect_field` (surface-aware language selection & header-specific policies for `Path`, `QueryArg`, `BodyArg`, `JsonValue`, `Cookie`, `Header`, `RawBody`) and `Engine::detect_request` (duplicate-key HTTP Parameter Pollution split-payload reassembly and cross-field tier escalation), plus single-pass CPU hotspot optimizations in `xml/mod.rs` (**5.3×–9.9×** faster) and `deser.rs` / `nosql/mod.rs` (**2.2×** faster).
-
-- **v2.5 (Security & Credibility Hardening, #156 / #157–#167)**: resolved every verified DoS, bypass, coverage, taxonomy, and evaluation-credibility gap from the v2.4 review:
-  1. **P0 CPU amplification eliminated (#157)**: fixed all 4 quadratic loops (`code::find_php_tag`/`find_jsp_aspnet_directive`/`find_ssi_directive`, `xss::scan_html` `<!--` and `<style>` monotonic caches, `sql` incremental `prose_words`) and `deser::check_java_serialized` (`rO0ABX` + single-pass gadget matcher + probe cap). End-to-end 64 KiB `replay_raw` latency with `crates/wafi-core/waf/semantic.conf` dropped from **21.09 s → 7.1 ms** (`<?php `), **5.68 s → 4.9 ms** (`rO0ABQUJD`), **4.06 s → 7.2 ms** (`<style>`), **1.24 s → 8.9 ms** (`<!-- `), and **0.61 s → 6.8 ms** (`union `). Added unified `max_work_bytes` budgeting, `tests/linearity.rs`, and 5 pathological seeds in `fuzz/seeds/semantic_detect/`.
-  2. **P0 silent budget drops & forgeable exemptions eliminated (#158, #159)**: added `InspectionReport` + `IncompleteInspection`, head+tail scanning across all length-bounded analysers, JS/template tail-window parsing, decoy-resistant homogeneous BFS decoding, verified structural binary checks (`is_verified_binary`), localized two-sided noise checks (`has_local_telemetry_noise`), strict per-directive W3C CSP validation, and RFC transport-header validation in `context.rs`.
-  3. **P1 decoder, SQL, deserialization, code-exec & multi-language coverage (#161–#164)**: fixed all 10 verified decoder gaps (`data=<b64>`, `/api/<b64>`, `tok-<b64>`, MIME-wrapped Base64, UTF-16LE/control-tolerant Base64, depth 4, octal, spaced hex, full RFC 2152 UTF-7, WHATWG named entities) + `inspect_with_variants`; added Claroty PostgreSQL/MySQL/SQLite JSON operators, regex/compare/truthy SQL forms, `ATTACH DATABASE`/`HANDLER`/`PREPARE`/`DO`/`PRAGMA`/`VACUUM`/`MERGE`/`LOAD DATA`/`EXPLAIN`/`KILL`/`WITH`/`UNION TABLE`/`UNION VALUES`; promoted `Deser`, `Ldap`, `XPath`, and `Code` to dedicated `Language` variants (`Language::ALL.len() == 13`, with transitional `langs=` compat + `!lang` exclusion); added Fastjson/Jackson, XStream/`XMLDecoder`, Python `pickle`, .NET `BinaryFormatter`, Ruby `Marshal`/YAML, `node-serialize`, bare PHP/Python/Node/Java/Ruby code injection, CLI argument injection, K8s/AWS/Docker/Actuator/nginx-alias/UNC paths, Alpine/htmx/Vue/`<noscript>` mXSS, and RFC 4526 LDAP breakouts.
-  4. **P1 `detect_request`, business-context precision, canonical ruleset & rich evidence (#160, #165–#167)**: eliminated HPP evidence double-counting, made `detect_request` 100% deterministic with cross-surface Query+Form HPP and >8-value tail coverage, added `ContentKind` policies + Apple plist allowlist + standalone LDAP/XPath + Markdown backtick demotion, updated canonical `crates/wafi-core/waf/semantic.conf` (IDs `210001–210003`) to `@detectSemantic medium decode` with `TX.0..=TX.5` captures.
-  5. **Verified v2.5 end-to-end numbers via shipped `crates/wafi-core/waf/semantic.conf`** (`replay_raw`):
-     - **BlazeHTTP E7** (`n = 33,877`): **599/658 (91.03%) attack recall** (+15.2 pp vs v2.4 shipped rules `75.8%`, +5.0 pp vs v2.4 eval `86.0%`), **28/33,219 (0.084%) benign FPR** (web browsing corpus; lower than SafeLine Strict `0.099%`).
-     - **Payloads E9** (`n = 5,548`): **3,464/5,548 (62.44%, +98 attacks vs v2.4)** — LDAP **38.28%** (49/128, 2.04× vs v2.4), RCE **51.38%** (616/1199, +5.17 pp), LFI **53.42%**, NoSQL **82.69%**, SQLi **73.96%**, SSTI **98.10%**, XSS **58.56%**, XXE **71.57%**.
-     - **Dev `benign_hard`** (`n = 272,340`, browsing/telemetry traffic): **0.173% M+ / 0.143% H** (Dev `attacks_in_scope` `n = 176,660`: **85.82% M+ / 78.29% H**, +914 M+ / +989 H attacks vs v2.4). `detect_request` against the per-field verdict: see "`detect_request` on Dev" below (the earlier "+36 H attacks against +3 H benign" was not reproducible).
-
-> **Reporting note (#160):** On the Holdout table below, micro-averaged recall (`96.47%`) is heavily weighted toward SQL (69.3% of samples) and Path (19.9%). On the strict single-language `strong_construct` attacks (34,831, the per-language rows of `semantic_eval`'s v2.4 Holdout report) the micro average is 97.98% M / 88.31% H and the unweighted 9-language macro average **92.18% M / 85.99% H** (v1 78.84% / 72.77%, v2 83.63% / 77.31%, v2.1 85.29% / 79.06%, v2.2 85.53% / 79.30%, v2.3 92.12% / 85.92%, v2.5 92.20% / 86.00%, from each version's stored report; the 90.37% quoted here before was the competitor bench's stratified sample, not a macro average). Classes with `n < 100` (`template` `n=87`, `xml` `n=18`, `nosql` `n=16`, `lookup` `n=9`) have wide 95% Clopper-Pearson confidence intervals (`lookup` 66%–100%, `nosql` 48%–93%, `xml` 82%–100%, `template` 69%–87%). Benign FPR figures from `openappsec-legit` and BlazeHTTP reflect general web-browsing traffic; developer UGC, query-DSL APIs, and CMS editors should configure per-field `ContentKind` policies (`context.rs`) or rule exclusions (#166).
-
-#### Locked Holdout head-to-head: `wafi-semantic` v2.4 vs OWASP CRS 4.32.0 PL1 (`crs_vs_semantic`)
-
-Measured on the exact same 258,326 locked Holdout requests (40,692 attacks + 217,634 benign). `CRS-App` loads only CRS application-attack rules (`901`, `905`, `930–944`, `949` + XML/JSON body processors, excluding `911/913/920/921/922` protocol/method/scanner rules); `CRS-Full` loads all `REQUEST-*.conf`.
-
-| Slice (Locked Holdout) | `n` | `wafi-semantic` M | `wafi-semantic` H | CRS 4.32 PL1 App | CRS 4.32 PL1 Full | Union (`App ∪ SemM`) | Strict Confirm (`App ∩ SemM`) |
+| Slice | `n` | semantic M | semantic H | CRS PL1 App | CRS PL1 Full | App or semantic M | App and semantic M |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Attack `strong_construct`** | 37,734 | **96.47%** | 87.52% | 48.20% | 48.78% | **98.21%** | 46.46% |
-| **Attack `payload_unique`** | 16,590 | **93.17%** | 76.70% | 61.75% | 62.56% | **97.78%** | 57.15% |
-| — `sql` (`strong_construct`) | 26,153 | **98.59%** | 91.87% | 33.36% | 33.52% | **99.69%** | 32.27% |
-| — `path` (`strong_construct`) | 7,495 | 96.49% | 75.50% | **98.72%** | 98.75% | **99.80%** | 95.41% |
-| — `shell` (`strong_construct`) | 3,188 | **81.87%** | 81.68% | 46.71% | 50.78% | **84.10%** | 44.48% |
-| — `ssrf` (`strong_construct`) | 300 | **97.00%** | 90.33% | 44.67% | 48.33% | **97.33%** | 44.33% |
-| — `xss` (`strong_construct`) | 241 | 85.06% | 83.82% | **92.53%** | 95.44% | **94.19%** | 83.40% |
-| — `template` (`strong_construct`) | 87 | **79.31%** | 71.26% | 47.13% | 62.07% | **83.91%** | 42.53% |
-| — `xml` (`strong_construct`) | 18 | **100.00%** | 94.44% | 22.22% | 22.22% | **100.00%** | 22.22% |
-| — `nosql` (`strong_construct`) | 16 | **75.00%** | 75.00% | 68.75% | 68.75% | **75.00%** | 68.75% |
-| — `lookup` (`strong_construct`) | 9 | **100.00%** | 100.00% | 100.00% | 100.00% | **100.00%** | 100.00% |
-| **Benign `benign_hard` FPR** | 75,110 | **0.22%** | **0.10%** | 42.72% | 59.27% | 42.81% | **0.13%** |
-| **Benign `benign_full` FPR** | 217,634 | **0.18%** | **0.05%** | 17.78% | 27.59% | 17.82% | **0.14%** |
-| — `openappsec-legit` FPR | 192,753 | **0.08%** | **0.03%** | 19.87% | 30.62% | 19.90% | **0.04%** |
-| **CPU cost (attacks / `benign_hard` / `benign_full`)** | — | **29.5 / 405.0 / 239.9 µs** | — | 133.3 / 1021.0 / 620.6 µs (**4.52× / 2.52× / 2.59×**) | 159.9 / 1093.7 / 678.6 µs (**5.42× / 2.70× / 2.83×**) | — | — |
+| attacks `strong_construct` | 37,734 | 96.47% | 87.52% | 48.20% | 48.78% | 98.21% | 46.46% |
+| attacks `payload_unique` | 16,590 | 93.17% | 76.70% | 61.75% | 62.56% | 97.78% | 57.15% |
+| `sql` | 26,153 | 98.59% | 91.87% | 33.36% | 33.52% | 99.69% | 32.27% |
+| `path` | 7,495 | 96.49% | 75.50% | 98.72% | 98.75% | 99.80% | 95.41% |
+| `shell` | 3,188 | 81.87% | 81.68% | 46.71% | 50.78% | 84.10% | 44.48% |
+| `ssrf` | 300 | 97.00% | 90.33% | 44.67% | 48.33% | 97.33% | 44.33% |
+| `xss` | 241 | 85.06% | 83.82% | 92.53% | 95.44% | 94.19% | 83.40% |
+| `template` | 87 | 79.31% | 71.26% | 47.13% | 62.07% | 83.91% | 42.53% |
+| `xml` | 18 | 100.00% | 94.44% | 22.22% | 22.22% | 100.00% | 22.22% |
+| `nosql` | 16 | 75.00% | 75.00% | 68.75% | 68.75% | 75.00% | 68.75% |
+| `lookup` | 9 | 100.00% | 100.00% | 100.00% | 100.00% | 100.00% | 100.00% |
+| benign `benign_hard` FPR | 75,110 | 0.22% | 0.10% | 42.72% | 59.27% | 42.81% | 0.13% |
+| benign `benign_full` FPR | 217,634 | 0.18% | 0.05% | 17.78% | 27.59% | 17.82% | 0.14% |
+| `openappsec-legit` FPR | 192,753 | 0.08% | 0.03% | 19.87% | 30.62% | 19.90% | 0.04% |
+| CPU µs a request (attacks / `benign_hard` / `benign_full`) | | 29.5 / 405.0 / 239.9 | | 133.3 / 1021.0 / 620.6 | 159.9 / 1093.7 / 678.6 | | |
 
-Key takeaways:
-- **CPU advantage:** End-to-end (including full HTTP/JSON/form/cookie extraction on 40 threads), `wafi-semantic` v2.4 is **4.52× faster than CRS-App (5.42× vs CRS-Full)** on attacks and **2.52×–2.59× faster than CRS-App (2.70×–2.83× vs CRS-Full)** on real-world benign traffic; single-threaded `semantic_profile` on Dev `benign_hard` is **302.8 µs/req** (`7.9 µs/req` on attacks, `13.9 µs/req` on `benign_full`).
-- **6-corpus competitor Pareto lead** (same 40-core VM, 45,673 requests, `@detectSemantic <tier> decode`): `wafi-semantic` v2.4 Full-Medium achieves **86.02% recall (+1.37 pp vs v2.3) / 0.075% FPR** on BlazeHTTP E7 (beating SafeLine CE 9.4.7 Strict `80.85% / 0.099%` on both recall and FPR), **60.67% (+32 attacks, LDAP 6× `3.12% → 18.75%`, XSS `+7`, RCE `+4`, XXE `+1`)** on E9 Payloads (beating SafeLine Strict `43.81%` and CRS PL1 `57.58%`), **30/35 (85.7%, 0 FP)** on E10 CVE PoCs (vs SafeLine Strict `11/35`, open-appsec `26/35` with 2 FP), **89.09%** on E5 Evasions (vs SafeLine Strict `63.03%`), **90.37%** on Locked Holdout Stratified attacks (beating open-appsec `83.00%`, CRS PL1 `62.23%`, and SafeLine Strict `57.99%`), and **0.651% M / 0.338% H (+0 FP delta)** on Locked Holdout Hard Benign (lower FPR than both SafeLine Strict `0.729%` and SafeLine Default `0.416%`).
-- **FPR advantage:** On untuned real-world browsing traffic (`openappsec-legit`), `wafi-semantic` Medium+ has **248× lower FPR** than CRS 4.32.0 PL1 App-Attack (**0.08% vs 19.87%**, driven on CRS by `942550`, `932270`, `932330`, `942100`, `932130`, `941100`); High tier is **662× lower** (**0.03%**).
-- **Recall complementarity:** `wafi-semantic` dominates path-embedded SQLi (CRS `942xxx` skips `REQUEST_FILENAME`), XML/XXE (100% vs 22.2%), SSRF (97.0% vs 44.7%), SSTI (79.3% vs 47.1%), Shell/RCE (81.9% vs 46.7%), and NoSQL (75.0% vs 68.8%). CRS PL1 catches more regex-heavy XSS (92.5% vs 85.1%), LFI/path probes (98.7% vs 96.5%), and `minimal_probe` at high FP cost; `CRS App ∩ Semantic M` cuts CRS `openappsec-legit` FPs by **~473×** (`19.87% → 0.04%`).
+The CRS's false positives on browsing traffic came mostly from 942550,
+932270, 932330, 942100, 932130 and 941100. The semantic engine was ahead
+on SQL in the URL path (the CRS's 942 rules do not read
+`REQUEST_FILENAME`), XML, SSRF, templates, shell and NoSQL; the CRS on
+regex-heavy XSS, LFI probes and minimal probes, at a high false-positive
+cost.
 
-### Reproducible A/B evaluation & FTW regression export
-
-The canonical blocking SecLang ruleset (`crates/wafi-core/waf/semantic.conf`,
-IDs `210001–210009`, with `crs-semantic.conf`'s 210010 under the CRS, using `@detectSemantic medium decode` with `TX.0..=TX.5`
-captures) is wired into WaFi's evaluation suite for both local
-in-process and 3-VM Azure rig A/B runs (`crs` vs `semantic` vs `crs+semantic`):
-
-```bash
-# Local in-process A/B (no Azure rig needed; supports 10%-attack mixed traffic
-# and --csic-sample 0 for all 61,065 CSIC 2010 requests):
-LOCAL=1 scripts/eval/semantic-ab.sh \
-  --profiles crs,semantic,crs+semantic \
-  --sets mix,cve,payloads,csic,blazehttp \
-  --mix-count 1000 --attack-share 0.10
-
-# The rule file on the wafi-datasets slices (semantic-eval.sh runs this too):
-WAFI_DATASETS_DIR=<artifacts> LOCAL=1 scripts/eval/semantic-ab.sh --profiles semantic \
-  --sets ds-val-attacks_in_scope,ds-val-benign_hard
-
-# Inspect per-class and per-rule verdict deltas between two profiles:
-python3 -I scripts/eval/semantic_ab.py diff \
-  ~/wafi-work/reports/semantic-ab/latest/verdicts/crs-payloads.jsonl \
-  ~/wafi-work/reports/semantic-ab/latest/verdicts/crs+semantic-payloads.jsonl
-
-# Export missed attacks, FPs, or A/B deltas directly to go-ftw v2 YAML (or Rust):
-python3 -I scripts/eval/semantic_ab.py export-ftw \
-  ~/wafi-work/reports/semantic-ab/latest/verdicts/crs+semantic-payloads.jsonl \
-  --baseline ~/wafi-work/reports/semantic-ab/latest/verdicts/crs-payloads.jsonl \
-  --filter delta-catch --limit 25 --out /tmp/delta.yaml
-
-# 3-VM Azure rig A/B (wafi-waf vs wafi-semantic vs wafi-waf-semantic):
-RIG=7 scripts/eval/semantic-ab.sh
-```
-
-
+**v2.4 against SafeLine and open-appsec** (the same 40-core machine,
+45,673 requests over six corpora, `@detectSemantic <tier> decode`, the
+engine at Medium on the full request): BlazeHTTP 86.02% recall at 0.075%
+FPR (SafeLine CE 9.4.7 Strict 80.85% at 0.099%); E9 payloads 60.67%
+(SafeLine Strict 43.81%, CRS PL1 57.58%); E10 CVE PoCs 30/35 with no false
+positive (SafeLine Strict 11/35, open-appsec 1.1.38 26/35 with 2); E5
+evasions 89.09% (SafeLine Strict 63.03%); a stratified sample of Holdout
+attacks 90.37% (open-appsec 83.00%, CRS PL1 62.23%, SafeLine Strict
+57.99%); Holdout hard benign 0.651% M / 0.338% H (SafeLine Strict 0.729%,
+Default 0.416%). How those WAFs work and were set up:
+[waf-beyond-crs.md](waf-beyond-crs.md) and [evaluation.md](evaluation.md),
+"WAFs without the CRS".
