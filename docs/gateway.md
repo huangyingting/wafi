@@ -1458,10 +1458,10 @@ its OWASP score do):
 The CRS's anomaly threshold is set out of reach (10000, rule 210010)
 unless crs-setup, the policy's `anomaly_threshold` or `before_crs` sets
 one, and rules 210008 and 210009 raise the score to it when a rule that
-blocks alone matched. On the WaFi evaluation dataset's validation split,
-this refused 0.65% / 1.08% of benign requests (its `benign_hard` /
-`benign_full` sets) against 45% / 23% for the CRS and the semantic rules
-as an OR, and caught 93.6% of attacks against 97.1%
+blocks alone matched. On the WaFi evaluation dataset's validation split
+(snapshot v2.1), this refused 1.02% / 1.49% of benign requests (its
+`benign_hard` / `benign_full` sets) against 49% / 25% for the CRS and the
+semantic rules as an OR, and caught 93.4% of attacks against 95.3%
 ([evaluation.md, Combining the CRS and the semantic rules](benchmarks/evaluation.md#combining-the-crs-and-the-semantic-rules-2026-12-30),
 2026-12-30). `anomaly_threshold = 5` or `disable_rules =
 ["210008-210010"]` restores blocking on any CRS rule, as does a scope whose

@@ -673,11 +673,12 @@ normalised, leakage-free splits of public attack and benign traffic);
 [evaluation.md](../benchmarks/evaluation.md), "Semantic engine evaluation", describes
 the splits, the slices (`attacks_in_scope`, `benign_hard`, `benign_full`),
 the report and the holdout rule. The current numbers are there, in
-"Baseline on wafi-datasets (2026-12-30)": on the `val` split, engine at
-`b5a67f1`, the engine detects 86.5% of in-scope attack requests at
-Medium+ with 0.24% false positives on hard benign traffic, and the shipped
-rule file refuses 88.1% of attacks and 0.23% / 0.26% of `benign_hard` /
-`benign_full` requests. Quote the rule file's numbers for what a
+"Baseline on wafi-datasets (2026-12-30)": on the `val` split of snapshot
+v2.1, engine at `9ad67c6`, the engine detects 86.6% of in-scope attack
+requests at Medium+ with 0.52% false positives on hard benign traffic
+(0.21% without the dataset's own deliberately hard source,
+`wafi_hard_benign`), and the shipped rule file refuses 88.3% of attacks
+and 0.51% / 0.38% of `benign_hard` / `benign_full` requests. Quote the rule file's numbers for what a
 deployment sees, and the engine's for the analysers.
 
 Tools:

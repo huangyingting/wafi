@@ -4,7 +4,8 @@ This document is for anyone who wants to know how WaFi (the gateway, its
 WAF and its LLM API) is evaluated against other gateways and WAFs: which
 scenarios are measured, on which machines and data, how to run them again,
 and what the latest numbers are. It also records how the WAF's default
-combination of rule sets was chosen.
+combination of rule sets was chosen, and how a change is checked against
+the WAF's detection baseline.
 
 Related documents:
 - [benchmarks/proxy-results.md](proxy-results.md): the scorecards
@@ -30,9 +31,10 @@ Related documents:
 6. [Running it](#running-it)
 7. [Semantic engine evaluation](#semantic-engine-evaluation)
 8. [Combining the CRS and the semantic rules](#combining-the-crs-and-the-semantic-rules-2026-12-30)
-9. [Results](#results)
-10. [History: superseded results](#history-superseded-results)
-11. [Notes on the tools](#notes-on-the-tools)
+9. [The detection regression check](#the-detection-regression-check)
+10. [Results](#results)
+11. [History: superseded results](#history-superseded-results)
+12. [Notes on the tools](#notes-on-the-tools)
 
 ## Terms
 
@@ -116,7 +118,7 @@ flowchart LR
 | **Rig pool** | rigs are shared: a run leases rigs for its duration, and idle rigs are deallocated. | `scripts/dev/rig-lease.sh`, `scripts/dev/rig-idle.sh` |
 | **Build VM** (Spot D48ds_v5) | release builds of `wafi-gateway`, the test gates, callgrind instruction counts. Not used for timing comparisons between engines. | `scripts/dev/vm.sh`, `build-bin.sh`, `cg.sh` |
 | **Quiet VM** (a fresh Spot VM of the size under test) | engine microbenchmarks that need an idle machine and one pinned CPU, on several CPU families (docs/benchmarks/waf-engine.md). | `scripts/dev/verify-vm.sh` |
-| **Any machine, no rig** | the dataset evaluations of the semantic engine and the WAF combination: the WAF engine runs in-process over recorded requests, so the results are counts, not times. | `scripts/waf/semantic-eval.sh`, `combo.py`, `LOCAL=1 semantic-ab.sh` |
+| **Any machine, no rig** | the dataset evaluations of the semantic engine and the WAF combination, and the detection regression check: the WAF engine runs in-process over recorded requests, so the results are counts, not times. | `scripts/waf/regression.sh`, `semantic-eval.sh`, `combo.py`, `LOCAL=1 semantic-ab.sh` |
 
 **Fairness between rigs.** Rigs of the same VM size differ by up to about
 20% in throughput (Spot VMs share hosts). So:
@@ -178,16 +180,33 @@ appears in two splits.
 
 The evaluation reads `$WAFI_DATASETS_DIR/02_splits/<split>/<slice>.jsonl.zst`,
 where `WAFI_DATASETS_DIR` is the artifacts directory of a wafi-datasets
-checkout or download (`uv run wafi-ds pull-hf --what splits` fetches the
-published splits; wafi-datasets' `docs/WAFI_INTEGRATION.md` has the
-commands).
+checkout or download. To fetch the published splits into a directory of
+their own (each file is checked against its SHA-256 in the snapshot's
+lock file):
+
+```bash
+git clone https://github.com/huangyingting/wafi-datasets && cd wafi-datasets
+uv run wafi-ds --data-root ~/wafi-datasets-v2 pull-hf \
+  --repo-id huangyingting/wafi-datasets --what splits
+# The snapshot's name is in the lock file, which pull-hf leaves in the
+# Hugging Face cache; keep a copy beside the splits:
+mkdir -p ~/wafi-datasets-v2/manifests
+cp ~/.cache/huggingface/hub/datasets--huangyingting--wafi-datasets/snapshots/*/manifests/latest.lock.json \
+  ~/wafi-datasets-v2/manifests/
+export WAFI_DATASETS_DIR=~/wafi-datasets-v2
+```
+
+(wafi-datasets' `docs/WAFI_INTEGRATION.md` has the other commands.) If
+the cache holds several snapshots, copy the lock file of the one just
+pulled; its `snapshot_id` must match the splits' `manifest.json`
+(`split_salt`, file checksums).
 
 | Split | Use |
 | --- | --- |
 | `train` | model training (the prompt and attack classifiers); diagnosing misses (`--splits train`): any record may be looked at. Never a baseline. |
 | `val` | the baseline every number in this document quotes, and threshold calibration. |
 | `locked_holdout` | a release's final numbers, once, under the holdout rule below. |
-| `eval_temporal` | CVEs newer than everything else (from 2025 on): zero-shot generalisation. |
+| `eval_temporal` | CVEs newer than everything else (from 2025 on): zero-shot generalisation. From snapshot v2.0 it also holds benign requests (186 in v2.1, all `wafi_hard_benign`, below). |
 | `api_security` | API security CVEs (BOLA/IDOR, broken access control, shadow endpoints, GraphQL), for `api_cve_eval`. |
 
 Each split holds the same *slices*:
@@ -196,8 +215,20 @@ Each split holds the same *slices*:
 | --- | --- |
 | `attacks_in_scope` | attacks in the 13 languages the semantic engine parses. Each is graded `strong_construct` (it carries a complete construct of its language) or `minimal_probe` (a short probe such as `/?id=1--`, with label noise). |
 | `attacks_out_of_scope` | attacks of other kinds |
-| `benign_hard` | legitimate requests with attack-like syntax (developer content, SQL in prose, encoded values) |
-| `benign_full` | all legitimate requests (it contains `benign_hard`) |
+| `benign_hard` | legitimate requests with attack-like syntax (developer content, SQL in prose, encoded values). From snapshot v2.0 each has a *subtype* (`benign_hard_subtype`), by where that syntax is: `api` (in the path, query or body of an API-shaped request: a JSON, XML or GraphQL body, an `/api/` path, an OAuth callback), `prose` (in the path, query or body of any other request: forms, search boxes, comments), `cookies` (only in cookies or forwarding headers). The files `benign_hard_api`, `benign_hard_cookies` and `benign_hard_prose` hold the same requests split by subtype. |
+| `benign_full` | all legitimate requests (it contains `benign_hard`; its other requests have the subtype `none`) |
+
+Snapshot v2.1 has three sources snapshot v1.0 did not have, two of them
+generated by wafi-datasets itself:
+- `wafi_hard_benign`: 2,790 legitimate requests written to be hard for a
+  WAF: developer SQL, HTML, Jinja, Python and TypeScript snippets, attack
+  syntax quoted in support tickets and documentation, encoded values
+  (URL, Base64, hex, JSON `\u00XX`), modern API payloads and cookies;
+- `wafi_evasion_synth`: synthetic attacks in several request locations and
+  encodings, for the rarer languages (XPath, LDAP, NoSQL, XML,
+  deserialisation, lookup, template, code);
+- `nuclei_vulns`: Nuclei's proof-of-concept templates of vulnerabilities
+  without a CVE id, beside its CVE templates (`nuclei_cves`).
 
 ### Holdout rule
 
@@ -238,10 +269,12 @@ snapshots with the same salt.
   membership. `modsec30d` (split by date), `eval_temporal` and
   `api_security` (by year and bucket) did not move.
 
-The baseline and the combination study below were measured on snapshot
-`20261230_v1.0`, before the re-salt. They have not been repeated on a v2
-snapshot yet; until they are, compare new numbers with them only on a v1
-snapshot.
+The current numbers below (the semantic engine's baseline, the
+combination's default and the detection regression check) are on
+snapshot `20261230_v2.1`. The first baseline and the combination study
+were measured on `20261230_v1.0`, before the re-salt; those numbers are
+kept, labelled, and are comparable only with other v1 numbers
+([History](#semantic-engine-baseline-on-the-retired-v1-split-2026-12-30)).
 
 ### Other third-party data
 
@@ -621,62 +654,77 @@ complements E15, which searches for SQL injection bypasses adaptively.
 
 ### Baseline on wafi-datasets (2026-12-30)
 
-The first numbers on wafi-datasets, on `val`. They replaced the retired
-Dev/Holdout figures as the reference (those stay in
-docs/waf/semantic-engine.md and docs/waf/declarative-engine.md,
-labelled).
+The reference numbers of the semantic engine and the API security engine,
+on `val` of snapshot `20261230_v2.1`. They replace the first baseline,
+measured the same day on the retired v1 split (kept in
+[History](#semantic-engine-baseline-on-the-retired-v1-split-2026-12-30)),
+and the retired Dev/Holdout figures (in docs/waf/semantic-engine.md and
+docs/waf/declarative-engine.md, labelled).
 
-- **Build:** engine and rule file at `b5a67f1` (the rule file then at
-  `scripts/bench/eval/semantic-rules.conf`, now
-  `crates/wafi-core/waf/semantic.conf`), tooling at `2c23d55`, release
-  build, decoding on.
-- **Machine:** 8 threads on a Xeon Platinum 8370C (8 vCPU).
-- **Data:** snapshot `20261230_v1.0` (splits built 2026-12-30T02:17Z, salt
-  `wafi-semantic-eval-v1`, since retired: see
-  [Snapshots and split salts](#snapshots-and-split-salts)).
+- **Build:** engine and rule file (`crates/wafi-core/waf/semantic.conf`)
+  at `9ad67c6`, release build, decoding on.
+- **Machine:** 48 threads on a Xeon Platinum 8370C (the build VM). The
+  results are counts and do not depend on the machine.
+- **Data:** snapshot `20261230_v2.1` (splits built 2026-12-30T10:56:46Z,
+  salt `wafi-split-v2`).
 - **Run:** `scripts/waf/semantic-eval.sh --slices
   attacks_in_scope,benign_hard,benign_full`. `locked_holdout` and
   `eval_temporal` were not run.
 
 | Slice | `n` | engine M+ / H | rule file refused (M+) |
 | --- | ---: | ---: | ---: |
-| `attacks_in_scope` (recall) | 28,727 | 86.459% / 78.790% | 88.102% (25,309) |
-| `benign_hard` (FPR) | 31,166 | 0.244% / 0.087% | 0.234% (73) |
-| `benign_full` (FPR) | 104,468 | 0.236% / 0.040% | 0.255% (266) |
+| `attacks_in_scope` (recall) | 30,889 | 86.600% / 79.264% | 88.280% (27,268 of 30,888) |
+| `benign_hard` (FPR) | 34,217 | 0.523% / 0.491% | 0.511% (175) |
+| `benign_full` (FPR) | 106,525 | 0.344% / 0.227% | 0.383% (408) |
+
+The rule file is measured through `replay_raw`, which leaves out one
+attack request (30,888 of 30,889).
 
 Attack recall counts every in-scope request, `minimal_probe` ones too
-(1,932 requests, 19.1% M+); `strong_construct` alone is 91.32% / 83.24%
+(2,028 requests, 21.40% M+); `strong_construct` alone is 91.18% / 83.50%
 M+ / H. Per language, on strict single-language `strong_construct` attacks
 (the small classes have wide intervals: `semantic_report.py` prints them):
 
 | Language | `n` | M+ / H recall |
 | --- | ---: | ---: |
-| `sql` | 13,143 | 98.56% / 91.73% |
-| `path` | 6,776 | 73.07% / 58.07% |
-| `xss` | 4,474 | 97.83% / 97.54% |
-| `shell` | 749 | 80.64% / 77.44% |
-| `lookup` | 108 | 99.07% / 98.15% |
+| `sql` | 14,304 | 98.56% / 91.53% |
+| `path` | 6,506 | 71.57% / 59.42% |
+| `xss` | 4,519 | 98.03% / 97.68% |
+| `shell` | 761 | 82.79% / 80.03% |
+| `ssrf` | 337 | 97.33% / 96.44% |
+| `lookup` | 112 | 100.00% / 96.43% |
 | `code` | 92 | 85.87% / 85.87% |
-| `ssrf` | 85 | 100.00% / 98.82% |
-| `template` | 50 | 88.00% / 76.00% |
-| `xml` | 42 | 92.86% / 88.10% |
-| `nosql` | 21 | 95.24% / 95.24% |
-| `deser` | 20 | 65.00% / 65.00% |
-| `ldap` | 17 | 82.35% / 76.47% |
-| `xpath` | 5 | 80.00% / 80.00% |
-| micro | 25,582 | 91.04% / 83.38% |
-| macro (mean of 13) | | 87.58% / 83.73% |
+| `template` | 77 | 88.31% / 57.14% |
+| `xml` | 49 | 95.92% / 93.88% |
+| `ldap` | 27 | 81.48% / 81.48% |
+| `nosql` | 25 | 88.00% / 88.00% |
+| `deser` | 22 | 63.64% / 63.64% |
+| `xpath` | 12 | 58.33% / 50.00% |
+| micro | 26,843 | 91.32% / 84.37% |
+| macro (mean of 13) | | 85.37% / 80.12% |
 
 Benign FPR (engine, M+) by source on `benign_full`:
-- `openappsec_legit` (web browsing, 89,459 requests): 0.120%;
-- `wamm` (application traffic, 14,041): 0.969%, eight times browsing's;
-- `hf_aiwaf` (synthetic hard benign, 872): 0.115%;
-- `crs_regression` (the CRS's own false-positive test cases, 96): 3.13%.
+- `openappsec_legit` (web browsing, 94,048 requests): 0.078%;
+- `wamm` (application traffic, 11,282): 1.170%, fifteen times browsing's;
+- `hf_aiwaf` (synthetic hard benign, 841): 0.119%;
+- `crs_regression` (the CRS's own false-positive test cases, 91): 3.30%;
+- `wafi_hard_benign` (wafi-datasets' own hard benign requests, 263):
+  59.70%. This new source is built to be hard (attack syntax quoted in
+  prose, code snippets, encoded values) and accounts for most of the
+  refusals on `benign_hard` (108 of 179); without it the engine's FPR is
+  0.21% on `benign_hard` and 0.20% on `benign_full`.
 
-Mutation retention on the attacks is 99.26–100% per transform
-(`sql_inline_comment` the lowest; 99.964% over all). The whole-request
-verdict (`detect_request`) adds 1 / 7 attacks (M+ / H) over the per-field
+Mutation retention on the attacks is 98.92–100% per transform
+(`sql_inline_comment` the lowest; 99.963% over all). The whole-request
+verdict (`detect_request`) adds 1 / 6 attacks (M+ / H) over the per-field
 verdict and no benign request.
+
+**Compared with the v1 baseline.** The engine is the same; the data are
+not (a new split salt, so other sites and days in `val`, and three new
+sources). Recall is about the same (86.60% against 86.46% M+). FPR rose on
+`benign_hard` (0.52% against 0.24%) because of `wafi_hard_benign`; on the
+sources both snapshots have, it fell on web browsing (0.078% against
+0.120%) and rose on application traffic (1.17% against 0.97%).
 
 **API security.** The API security engine checks requests against an API
 *contract* (the documented endpoints, parameters and schemas;
@@ -687,19 +735,19 @@ wafi-datasets' `docs/WAFI_INTEGRATION.md` has the commands) replays the
 
 | Set | requests | refused by the baseline contract | in CISA's KEV catalogue, refused | IDOR/BOLA traversal caught |
 | --- | ---: | ---: | ---: | ---: |
-| `cves_api_security` | 1,430 | 1,429 (99.93%) | 169/169 | 10/10 (0/10 single-ID false positives) |
+| `cves_api_security` | 1,625 | 1,624 (99.94%) | 169/169 | 10/10 (0/10 single-ID false positives) |
 | `cves_api_security_temporal` | 681 | 680 (99.85%) | 75/75 | 6/6 (0/6) |
 
 The contract holds no CVE pattern, so a CVE request is refused because its
 endpoint is undocumented (`unknown_endpoint`, every refusal); the one
 passed is `GET /health`, which the contract documents as public. By
-category (all CVEs): `auth_bypass_bac` 1,018/1,019, `shadow_exposure`
-317/317, `graphql` 60/60, `idor_bola` 34/34.
+category (all CVEs): `auth_bypass_bac` 1,092/1,093, `shadow_exposure`
+436/436, `graphql` 60/60, `idor_bola` 36/36.
 
 With `--benign`, a contract learned per site (Host) from every other
-request of `val/benign_full` refuses 35.05% of the rest (18,033 / 51,449;
-2,320 hosts, about 45 requests each): 13,190 undocumented endpoints, 3,187
-schema drift, 1,284 parameter-location conflicts, 372 parameter values.
+request of `val/benign_full` refuses 38.08% of the rest (19,925 / 52,329;
+2,758 hosts, about 39 requests each): 15,300 undocumented endpoints, 3,117
+schema drift, 1,147 parameter-location conflicts, 361 parameter values.
 Browsing traffic of a few dozen requests per host is the worst case for a
 learned contract (every new asset path is an unknown endpoint): this is a
 baseline for the learning, not a deployment's FPR.
@@ -936,10 +984,75 @@ attacks) is left out of the headline and listed apart. Rates in %:
   57, the access policy alone in 25, RFI (931) in 2) at +0.3 / +0.7 points
   of FPR.
 
-Caveats: `val` is one snapshot (v1.0, salt since retired), and
+Caveats: `val` is one snapshot (v1.0, salt since retired; the default on
+v2.1 is [below](#the-default-on-snapshot-v21)), and
 `minimal_probe` attacks carry label noise (the `text/plain` probes above).
 The per-request decision is the WAF's, not the gateway's mode (a site in
 `detect` mode refuses nothing).
+
+### The default on snapshot v2.1
+
+The study above was made on snapshot v1.0. On `val` of `20261230_v2.1`
+(engine at `9ad67c6`, the same commands) the candidates come out as
+follows. Rates are over every source, `crs_regression` included, as in
+the table of v1.0 above; T and the labels in brackets are the same.
+
+| Policy | TPR | `strong_construct` | `minimal_probe` | FPR `benign_hard` | FPR `benign_full` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Semantic rules only (M+) | 88.31% | 92.95% | 22.29% | 0.58% | 0.61% |
+| CRS only (PL1, T=5) | 59.40% | 59.95% | 51.58% | 49.11% | 24.72% |
+| **OR (before)**: CRS T=5, semantic M+ blocks, incomplete +3 | 95.20% | 97.73% | 59.27% | 49.19% | 24.79% |
+| Higher CRS threshold, semantic M+ blocks [C1]: T=7 | 92.31% | 96.48% | 32.99% | 22.80% | 8.93% |
+| same, T=10 | 90.82% | 94.91% | 32.59% | 18.48% | 7.43% |
+| same, T=15 | 89.22% | 93.65% | 26.13% | 6.88% | 3.43% |
+| same, T=20 | 88.63% | 93.19% | 23.62% | 4.41% | 2.43% |
+| One score [C2]: Medium +5, High +10, T=10 | 89.30% | 93.35% | 31.76% | 18.48% | 7.42% |
+| same, Medium +10, High +15, T=15 | 87.70% | 92.09% | 25.30% | 6.87% | 3.43% |
+| same, Medium +15, High +20, T=20 | 87.11% | 91.63% | 22.78% | 4.40% | 2.42% |
+| 932–934/941/942 log only, T=5 [C3a] | 93.61% | 96.55% | 51.73% | 26.74% | 14.37% |
+| 920420, 911100 log only, T=5 [C3b] | 94.88% | 97.69% | 55.03% | 31.64% | 16.61% |
+| C3a's and the protocol families log only, T=5 [C3c] | 92.80% | 96.28% | 43.39% | 0.83% | 0.80% |
+| As C3c, the access-policy rules still blocking alone [C3c′] | 93.15% | 96.33% | 47.83% | 26.31% | 12.23% |
+| Agreement [C4] | 93.61% | 96.55% | 51.73% | 26.74% | 14.37% |
+| T=7, the LFI rules (930) block alone [C5] | 93.83% | 97.08% | 47.68% | 22.80% | 8.96% |
+| T=7, the LFI rules and the access policy block alone [C6] | 94.12% | 97.09% | 51.87% | 36.86% | 16.03% |
+
+The candidates keep their order: the OR still refuses about a quarter of
+`benign_full`, and the default's layering keeps most of the OR's
+`strong_construct` detection at a fraction of its false positives.
+
+The default through the real rule set, `crs_regression` left out as in
+[the v1.0 measurement](#the-default-measured-through-the-real-rule-set)
+(rates in %):
+
+| Snapshot | TPR all / `strong_construct` / `minimal_probe` | FPR `benign_hard` / `benign_full` |
+| --- | --- | --- |
+| v1.0, as measured for the study | 93.63 / 96.69 / 44.49 | 0.65 / 1.08 |
+| v1.0, every body judged whole | 93.63 / 96.69 / 44.49 | 0.63 / 1.07 |
+| **v2.1** | **93.41 / 96.38 / 44.65** | **1.02 / 1.49** |
+
+- The second row corrects the first: `combo_dump` cut request bodies at
+  256 KiB, and a cut JSON body is a parse error (rule 200002) that the
+  request never had. It now judges every body whole; on v2.1, whose `val`
+  has more large bodies (223 over 256 KiB in `benign_full`), the cut
+  would have added about 110 false positives to `benign_full`.
+- Detection hardly moved (-0.2 points). The false positives rose by
+  0.4 points on both benign slices. Of the 1,585 `benign_full` requests
+  the default refuses, the semantic rules refuse 403 (v1.0: 265; 157 of
+  them are `wafi_hard_benign`, a source v1.0 did not have), the body-error
+  rules 234 (118) and the rules that block alone 948 (736): 920420 436
+  (325), 911100 158 (164), 931120 90 (57), 920450 69 (72), 920480 57 (1),
+  the LFI rules 930100–930130 148 (111), 920440 26 (21), 944150 1.
+- By source (`benign_full`, v1.0 → v2.1): `openappsec_legit` 0.81 →
+  1.08%, `wamm` 2.44 → 3.18%, `hf_aiwaf` 5.39 → 6.42%; `wafi_hard_benign`
+  59.70% (new). Attacks: `wamm` 95.01 → 94.19%, `openappsec_malicious`
+  92.25 → 93.04%, `modsec30d` 95.39 → 95.39%, `nuclei_cves` 84.41 →
+  89.51%, `payloads_curated` 77.72 → 80.69%, `waftester` 90.31 → 81.22%,
+  `hf_aiwaf` 70.70 → 69.33%; new: `nuclei_vulns` 83.53%,
+  `wafi_evasion_synth` 79.69%.
+- The sources are the same kinds of traffic, but other sites and days
+  (the new split salt), so a rate on one source can move by a fraction of
+  a point between snapshots without any change in the WAF.
 
 ### Reproducing it
 
@@ -958,6 +1071,168 @@ python3 scripts/waf/combo.py table out --variant base --verify combo
 ```
 
 A run of the three slices takes about 10 s on 46 threads.
+
+## The detection regression check
+
+`scripts/waf/regression.sh` checks that a change does not make the
+gateway's WAF worse at its job: it runs the default WAF over
+wafi-datasets' validation slices, computes how many attacks it refuses
+(TPR) and how many legitimate requests (FPR), and compares them with the
+numbers committed in `scripts/waf/baseline.json`. It fails when detection
+falls, or false positives rise, by more than a stated tolerance. Run it
+before committing a change to the rules (`crates/wafi-core/waf/`, the
+CRS), the tuning the gateway generates
+(`crates/wafi-core/src/security/waf_tuning.rs`), the WAF engine
+(`wafi-modsec`, `wafi-inspect`) or the semantic engine; it is also meant
+for the daily run on the build VM.
+
+```mermaid
+flowchart LR
+  data["wafi-datasets slices<br/>checked against manifest.json<br/>and the baseline's checksums"] --> run["waf_verdicts example:<br/>the gateway's rule assembly,<br/>one proxy site, default policy"]
+  run --> lines["one line per request:<br/>refused or not, which rules"]
+  lines --> rates["regression.py:<br/>TPR and FPR per slice"]
+  rates --> cmp{"within tolerance of<br/>baseline.json?"}
+  cmp -->|yes| ok["exit 0"]
+  cmp -->|no| fail["exit 1, the metric marked REGRESSION"]
+```
+
+### What it runs
+
+The measurement is the `waf_verdicts` example of `wafi-core`
+(`crates/wafi-core/examples/waf_verdicts.rs`). It does not copy the
+gateway's rule set; it builds it with the gateway's own code:
+- a gateway configuration with one reverse-proxy site and `[waf] crs`
+  pointing at `third_party/coreruleset`, and no security policy file, so
+  the policy's defaults apply: the CRS and the semantic rules both in
+  `block` (the site's overall `waf.mode`, `detect` by default, decides
+  whether a verdict refuses the request or is only recorded; it does not
+  change the verdict);
+- the tuning the gateway generates from them (`waf_tuning::render`: the
+  site's preset with the widened method and content-type lists), loaded
+  with `Waf::load` in the gateway's order (engine settings, CRS setup,
+  tuning, `crs-semantic.conf`, the CRS rules with `semantic.conf` before
+  REQUEST-949);
+- each request judged by `Waf::check_body` with the site as its scope,
+  as the proxy does. A request counts as refused when the WAF returns a
+  verdict: what a site whose `waf.mode` is `block` refuses.
+
+Two things differ from a live gateway, on purpose. The site's body limit
+is raised to 64 MiB, so that every body of the slices (the largest is
+53 MB) is judged by the rules rather than refused for its size (the
+default limit, 1 MiB, would refuse 90 of `val`'s legitimate requests).
+And a header that is not valid HTTP (a malformed record, such as a body
+line recorded as a header) is left out rather than refused by the HTTP
+parser; the run counts such requests (315 attack requests of v2.1's
+`val`).
+
+| Metric | Slices | Gated |
+| --- | --- | --- |
+| TPR: all, and per construct grade (`strong_construct`, `minimal_probe`) | `val/attacks_in_scope`, `eval_temporal/attacks_in_scope` | yes |
+| TPR | `api_security/cves_api_security` | yes |
+| FPR | `val/benign_hard`, and per subtype (`api`, `cookies`, `prose`); `val/benign_full`; `eval_temporal/benign_full` | yes |
+| TPR or FPR per source (`wamm`, `openappsec_legit`, ...) | every slice | no: printed when it changed, to show where a change comes from |
+
+`locked_holdout` is never read, and `train` is not used (see the
+[holdout rule](#holdout-rule)).
+
+### Tolerance and determinism
+
+The measurement is deterministic: the same build and data give the same
+verdict on every request. This was checked when the baseline was made:
+the per-request verdicts were identical at 48 and at 7 threads, and on the
+build VM and the development machine. So a metric that moves was moved by
+a change in the code, the rules or the tuning, never by noise, and the
+tolerance is not a noise margin. It lets small intended changes through
+(a fix that trades a few detections for fewer false positives) and stops
+larger ones until someone looks at them and updates the baseline.
+
+The tolerances are in `baseline.json`:
+- `tpr`: 0.3 percentage points (a TPR may fall by at most that much);
+- `fpr`: 0.1 points (an FPR may rise by at most that much);
+- `min_requests`: 2. A change of two requests or fewer always passes, so
+  small slices are not stopped by one request (one request is 0.54
+  points of `eval_temporal/benign_full`'s 186);
+- `overrides`: a tolerance for one metric by name (none yet).
+
+A metric that improves by more than its tolerance passes, marked "better:
+update the baseline", so that the baseline keeps up with the gains.
+
+The check refuses to compare other data: before measuring it compares
+each slice's SHA-256 (from the splits' `manifest.json`) with the
+baseline's and stops if they differ (another snapshot), as rates on other
+data say nothing about the code.
+
+### Running it
+
+```bash
+export WAFI_DATASETS_DIR=~/wafi-datasets-v2      # see "Splits" for the download
+scripts/waf/regression.sh                        # builds waf_verdicts with cargo, then checks
+scripts/waf/regression.sh --bin <path>/waf_verdicts   # with a binary built elsewhere
+```
+
+On the development machine, build the example on the build VM and fetch
+it (`scripts/dev/vm-cargo.sh <worktree> --fetch
+release/examples/waf_verdicts -- build --release -p wafi-core --example
+waf_verdicts`, which copies it to
+`~/wafi-work/verify/build-sea/bin/<worktree name>/`), then run with
+`--bin`. On the build VM the data live on the OS disk
+(`~/persist/wafi-datasets-v2`), which survives restarts (`/mnt` does
+not).
+
+| Exit status | Meaning |
+| --- | --- |
+| 0 | every gated metric within tolerance (or `--update` wrote the baseline) |
+| 1 | a regression: at least one metric is marked REGRESSION |
+| 2 | the data differ from the baseline's, or an error (a slice missing, a checksum wrong, a build failure) |
+
+The per-request lines and `metrics.json` go to
+`~/wafi-work/reports/waf-regression/<date>-<commit>/` (`--out` changes
+it); comparing two runs' lines shows which requests changed. A run takes
+about 25 s on the build VM (48 threads; 11 s with the data in the page
+cache) and about 32 s on an 8-vCPU development machine.
+
+**Changing detection on purpose.** Make the change, run the check, and
+read what moved (the per-source lines say where). If the change is
+intended, rewrite the baseline with `scripts/waf/regression.sh --update`
+and commit `scripts/waf/baseline.json` in the same commit as the change,
+saying in the message what moved and why. A new snapshot of
+wafi-datasets is adopted the same way (`--update` on the new data, in a
+commit of its own), and so is a new CRS version (the baseline records
+the CRS version and the check prints a note when it differs).
+
+### The current baseline (2026-12-30)
+
+Commit `9ad67c6`, CRS 4.32.0, snapshot `20261230_v2.1` (salt
+`wafi-split-v2`). Every source is counted (`crs_regression` too).
+
+| Slice | `n` | Metric | Rate |
+| --- | ---: | --- | ---: |
+| `val/attacks_in_scope` | 30,889 | TPR | 92.816% |
+| | 28,861 | `strong_construct` | 96.282% |
+| | 2,028 | `minimal_probe` | 43.491% |
+| `val/benign_hard` | 34,217 | FPR | 1.017% |
+| | 11,043 | `api` | 0.688% |
+| | 18,957 | `cookies` | 0.554% |
+| | 4,217 | `prose` | 3.960% |
+| `val/benign_full` | 106,525 | FPR | 1.498% |
+| `eval_temporal/attacks_in_scope` | 1,007 | TPR | 77.259% |
+| | 735 | `strong_construct` | 93.333% |
+| | 272 | `minimal_probe` | 33.824% |
+| `eval_temporal/benign_full` | 186 | FPR | 60.215% |
+| `api_security/cves_api_security` | 1,625 | TPR | 12.123% |
+
+- These are the combination's default (above) measured through the
+  gateway's code; on `val`, `combo_dump` with `combo.py conf` gives the
+  same verdict on every request but one (a record with a malformed header, which
+  `combo_dump` passes to the engine).
+- `eval_temporal/benign_full` is `wafi_hard_benign` only: requests built
+  to be hard, so its rate is high; it is a regression signal, not a
+  deployment's FPR.
+- The API security CVEs are mostly access-control flaws (undocumented
+  endpoints, missing authorisation, object ids), requests that carry no
+  attack syntax for the WAF to see; the API security engine catches them
+  ([Baseline on wafi-datasets](#baseline-on-wafi-datasets-2026-12-30)).
+  The WAF's 12% is gated only as a regression signal.
 
 ## Results
 
@@ -1941,6 +2216,93 @@ Sets with injections only show recall (R).
 
 Numbers below were replaced by a later measurement of the same scenario.
 They are kept for comparison; do not quote them as current.
+
+### Semantic engine baseline on the retired v1 split (2026-12-30)
+
+The first numbers on wafi-datasets, on `val` of snapshot v1.0, whose split
+salt was retired the same day ([Snapshots and split
+salts](#snapshots-and-split-salts)). They were replaced by the baseline on
+snapshot v2.1 ([Baseline on
+wafi-datasets](#baseline-on-wafi-datasets-2026-12-30)); compare them only
+with other v1 numbers.
+
+- **Build:** engine and rule file at `b5a67f1` (the rule file then at
+  `scripts/bench/eval/semantic-rules.conf`, now
+  `crates/wafi-core/waf/semantic.conf`), tooling at `2c23d55`, release
+  build, decoding on.
+- **Machine:** 8 threads on a Xeon Platinum 8370C (8 vCPU).
+- **Data:** snapshot `20261230_v1.0` (splits built 2026-12-30T02:17Z, salt
+  `wafi-semantic-eval-v1`, since retired: see
+  [Snapshots and split salts](#snapshots-and-split-salts)).
+- **Run:** `scripts/waf/semantic-eval.sh --slices
+  attacks_in_scope,benign_hard,benign_full`. `locked_holdout` and
+  `eval_temporal` were not run.
+
+| Slice | `n` | engine M+ / H | rule file refused (M+) |
+| --- | ---: | ---: | ---: |
+| `attacks_in_scope` (recall) | 28,727 | 86.459% / 78.790% | 88.102% (25,309) |
+| `benign_hard` (FPR) | 31,166 | 0.244% / 0.087% | 0.234% (73) |
+| `benign_full` (FPR) | 104,468 | 0.236% / 0.040% | 0.255% (266) |
+
+Attack recall counts every in-scope request, `minimal_probe` ones too
+(1,932 requests, 19.1% M+); `strong_construct` alone is 91.32% / 83.24%
+M+ / H. Per language, on strict single-language `strong_construct` attacks
+(the small classes have wide intervals: `semantic_report.py` prints them):
+
+| Language | `n` | M+ / H recall |
+| --- | ---: | ---: |
+| `sql` | 13,143 | 98.56% / 91.73% |
+| `path` | 6,776 | 73.07% / 58.07% |
+| `xss` | 4,474 | 97.83% / 97.54% |
+| `shell` | 749 | 80.64% / 77.44% |
+| `lookup` | 108 | 99.07% / 98.15% |
+| `code` | 92 | 85.87% / 85.87% |
+| `ssrf` | 85 | 100.00% / 98.82% |
+| `template` | 50 | 88.00% / 76.00% |
+| `xml` | 42 | 92.86% / 88.10% |
+| `nosql` | 21 | 95.24% / 95.24% |
+| `deser` | 20 | 65.00% / 65.00% |
+| `ldap` | 17 | 82.35% / 76.47% |
+| `xpath` | 5 | 80.00% / 80.00% |
+| micro | 25,582 | 91.04% / 83.38% |
+| macro (mean of 13) | | 87.58% / 83.73% |
+
+Benign FPR (engine, M+) by source on `benign_full`:
+- `openappsec_legit` (web browsing, 89,459 requests): 0.120%;
+- `wamm` (application traffic, 14,041): 0.969%, eight times browsing's;
+- `hf_aiwaf` (synthetic hard benign, 872): 0.115%;
+- `crs_regression` (the CRS's own false-positive test cases, 96): 3.13%.
+
+Mutation retention on the attacks is 99.26–100% per transform
+(`sql_inline_comment` the lowest; 99.964% over all). The whole-request
+verdict (`detect_request`) adds 1 / 7 attacks (M+ / H) over the per-field
+verdict and no benign request.
+
+**API security.** The API security engine checks requests against an API
+*contract* (the documented endpoints, parameters and schemas;
+docs/security/api-contract.md). `api_cve_eval` (an example of `wafi-core`;
+wafi-datasets' `docs/WAFI_INTEGRATION.md` has the commands) replays the
+`api_security` CVEs against a generic baseline contract, with `--benign
+02_splits/val/benign_full.jsonl.zst` and no limit:
+
+| Set | requests | refused by the baseline contract | in CISA's KEV catalogue, refused | IDOR/BOLA traversal caught |
+| --- | ---: | ---: | ---: | ---: |
+| `cves_api_security` | 1,430 | 1,429 (99.93%) | 169/169 | 10/10 (0/10 single-ID false positives) |
+| `cves_api_security_temporal` | 681 | 680 (99.85%) | 75/75 | 6/6 (0/6) |
+
+The contract holds no CVE pattern, so a CVE request is refused because its
+endpoint is undocumented (`unknown_endpoint`, every refusal); the one
+passed is `GET /health`, which the contract documents as public. By
+category (all CVEs): `auth_bypass_bac` 1,018/1,019, `shadow_exposure`
+317/317, `graphql` 60/60, `idor_bola` 34/34.
+
+With `--benign`, a contract learned per site (Host) from every other
+request of `val/benign_full` refuses 35.05% of the rest (18,033 / 51,449;
+2,320 hosts, about 45 requests each): 13,190 undocumented endpoints, 3,187
+schema drift, 1,284 parameter-location conflicts, 372 parameter values.
+Browsing traffic of a few dozen requests per host is the worst case for a
+learned contract (every new asset path is an unknown endpoint): this is a
+baseline for the learning, not a deployment's FPR.
 
 ### C5 WebSocket before the inspected relay was rewritten (2026-12-28)
 
