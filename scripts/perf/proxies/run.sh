@@ -23,14 +23,18 @@
 #            the latency at a given load
 #   calib    nginx, HTTP/1.1, 1 KiB: the same on every rig, to compare the
 #            rigs themselves
-# SECS (30) a measurement after 5 s of warm-up.
+# SECS (30) a measurement after WARMUP (5) s of warm-up.
+# SMOKE=1: every workload for seconds (SECS 3, WARMUP 1, RATES "1000 2000"),
+# to prove the scripts work, not to measure.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$1 CATEGORY=$2; shift 2
 RIG=${RIG:-2}
-SECS=${SECS:-30}
+[ "${SMOKE:-}" = 1 ] && : "${SECS:=3}" "${WARMUP:=1}" "${RATES:=1000 2000}"
+SECS=${SECS:-30} WARMUP=${WARMUP:-5}
 [[ "$RIG" =~ ^[0-9]+$ ]] || { echo "invalid RIG: $RIG" >&2; exit 2; }
 [[ "$SECS" =~ ^[0-9]+$ ]] || { echo "invalid SECS: $SECS" >&2; exit 2; }
+[[ "$WARMUP" =~ ^[1-9][0-9]*$ ]] || { echo "invalid WARMUP: $WARMUP" >&2; exit 2; }
 PROXY=azureuser@10.0.0.${RIG}0 CLIENT=azureuser@10.0.0.${RIG}1 TARGET=10.0.0.${RIG}0
 CPUS=$(ssh -n "$PROXY" nproc)
 MODEL=$(ssh -n "$PROXY" "lscpu | sed -n 's/^Model name: *//p'")
@@ -75,15 +79,17 @@ measure() { # proxy, idle rss, kind what n
   local proxy=$1 idle=$2 spec=$3 kind what n samples m sample_cmd load_cmd
   read -r kind what n <<< "$spec"
   samples=$(mktemp "$WORK_DIR/samples.XXXXXX")
-  sample_cmd=$(printf 'bench/sample.sh %q' "$((SECS + 7))")
-  load_cmd=$(printf 'TARGET=%q SECS=%q bench/load.sh %q %q %q %q' "$TARGET" "$SECS" "$proxy" "$kind" "$what" "$n")
+  sample_cmd=$(printf 'bench/sample.sh %q' "$((SECS + WARMUP + 2))")
+  load_cmd=$(printf 'TARGET=%q SECS=%q WARMUP=%q bench/load.sh %q %q %q %q' "$TARGET" "$SECS" "$WARMUP" "$proxy" "$kind" "$what" "$n")
   ssh -n "$PROXY" "$sample_cmd" > "$samples" &
   m=$(ssh -n "$CLIENT" "$load_cmd")
   wait
   # The steady seconds (after the warm-up, before the end): the CPU split's
   # averages; the memory's peak over the whole run.
-  local stats
-  stats=$(awk -v from=8 -v to=$((SECS + 4)) '
+  # (A run of a few seconds, as the smoke mode's, has no steady part: all of it.)
+  local stats from=$((WARMUP + 3)) to=$((SECS + WARMUP - 1))
+  [ "$from" -le "$to" ] || from=1
+  stats=$(awk -v from="$from" -v to="$to" '
     NR >= from && NR <= to { u += $1; s += $2; q += $3; i += $4; n++ }
     { if ($5 > peak) peak = $5 }
     END { if (!n) n = 1; printf "{\"usr_pct\":%.1f,\"sys_pct\":%.1f,\"soft_pct\":%.1f,\"cpu_pct\":%.1f,\"rss_peak_kib\":%d}",

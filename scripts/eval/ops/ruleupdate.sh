@@ -2,8 +2,8 @@
 # O2 (docs/benchmarks/evaluation.md): a rule update under load. Each engine runs its WAF
 # with an extra rule file (/etc/bench/waf-update.conf, empty at first: the
 # <engine>-upd variants this script writes). probe.py sends GET /1k with the
-# header X-Eval-Rule: on at RATE (500) a second for SECS (30); at second 10
-# a rule refusing that header is written into the file and the engine
+# header X-Eval-Rule: on at RATE (500) a second for SECS (30); at second
+# UPDATE_AT (10) a rule refusing that header is written into the file and the engine
 # reloads its configuration (wafi-gateway reload; nginx -s reload). Measured:
 # seconds until 99% of the probes were refused (the new rule in force), and
 # requests that failed outright (neither the 200 before nor the 403 after)
@@ -16,6 +16,8 @@ source "$(dirname "$0")/../lib/env.sh"
 RATE=${RATE:-500} SECS=${SECS:-30}
 validate_uint "$RATE" RATE
 validate_uint "$SECS" SECS
+UPDATE_AT=${UPDATE_AT:-10}
+validate_uint "$UPDATE_AT" UPDATE_AT
 for engine in "$@"; do validate_name "$engine" engine; done
 rig_up
 push_client
@@ -43,7 +45,7 @@ for engine in "$@"; do
   ssh -n "$PROXY" 'sudo sh -c ": > /etc/bench/waf-update.conf"'
   use_proxy "$variant"
   printf -v write 'echo %q | sudo tee /etc/bench/waf-update.conf > /dev/null' "$RULE"
-  ( sleep 10; date +%s.%N > "$OUT/.update-at"; ssh -n "$PROXY" "$write; $reload" ) &
+  ( sleep "$UPDATE_AT"; date +%s.%N > "$OUT/.update-at"; ssh -n "$PROXY" "$write; $reload" ) &
   updater=$!
   start=$(date +%s.%N)
   printf -v cmd 'python3 -I eval/probe.py --target %q --path /1k --rate %q --secs %q --header %q' \

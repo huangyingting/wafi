@@ -14,6 +14,7 @@
 #            STEP the ratio between rates (1.25)
 # SECS       each point's duration (20; wrk2 calibrates in the first seconds)
 # CONNS      connections (256)
+# POINTS     at most this many points an engine (unlimited: until two fail)
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 SECS=${SECS:-20} CONNS=${CONNS:-256} STEP=${STEP:-1.25}
@@ -23,6 +24,7 @@ validate_decimal "$STEP" STEP
 [ -n "${SLO_MS:-}" ] && validate_uint "$SLO_MS" SLO_MS
 [ -n "${START:-}" ] && validate_uint "$START" START
 [ -n "${WAF_START:-}" ] && validate_uint "$WAF_START" WAF_START
+[ -n "${POINTS:-}" ] && validate_uint "$POINTS" POINTS
 for engine in "$@"; do validate_name "$engine" engine; done
 rig_up
 mkdir -p "$OUT/mix"
@@ -34,8 +36,9 @@ CPUS=$(ssh -n "$PROXY" nproc)
 for engine in "$@"; do
   case $engine in *-waf) slo=${SLO_MS:-50} rate=${WAF_START:-25} ;; *) slo=${SLO_MS:-10} rate=${START:-5000} ;; esac
   use_proxy "$engine"
-  best=0 fails=0
-  while [ "$fails" -lt 2 ]; do
+  best=0 fails=0 points=0
+  while [ "$fails" -lt 2 ] && [ "$points" -lt "${POINTS:-1000000}" ]; do
+    points=$((points + 1))
     sample_start $((SECS + 3)) "$OUT/.samples"
     printf -v wrk_cmd 'ulimit -n 1000000; wrk2 -t16 -c%q -d%qs -R%q --timeout 10s -s eval/mix.lua %q | tail -1' \
       "$CONNS" "$SECS" "$rate" "https://$TARGET/"

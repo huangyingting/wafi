@@ -26,6 +26,8 @@
 #   RIG=n [OUT=dir] [LEVELS="waf pl4"] blazehttp.sh <engine>...
 #   e.g. blazehttp.sh wafi nginx caddy envoy; LEVELS="waf tuned" for E11
 #   (tuned.sh makes the -tuned variants)
+# BLAZE_SAMPLE=n: every run on the first n attack and n benign samples only
+# (the official binary too, through -g), instead of all.
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 CONC=${CONC:-32}
@@ -60,6 +62,14 @@ scp -q "$TOOLS/blazehttp-eval" "${CLIENT}:blaze/blazehttp-eval"
 # run (-g takes a directory to walk, whatever its help says).
 tar -C "$TOOLS" -xzf "$TOOLS/blazehttp-v0.3.0.tar.gz" blazehttp-0.3.0/testcases 2>/dev/null
 tar -C "$TOOLS/blazehttp-0.3.0" -czf - testcases | ssh "$CLIENT" 'tar -xzf - -C blaze && cd blaze/testcases && mkdir -p ../white && find . -name "*.white" -print0 | tar --null -T - -cf - | tar -xf - -C ../white'
+ALL=
+if [ -n "${BLAZE_SAMPLE:-}" ]; then
+  validate_uint "$BLAZE_SAMPLE" BLAZE_SAMPLE
+  printf -v cmd 'cd blaze && rm -rf white sample && mkdir white sample && cd testcases && { find . -name "*.black" | sort | head -n %q; find . -name "*.white" | sort | head -n %q; } | tar -T - -cf - | tar -xf - -C ../sample && cd ../sample && find . -name "*.white" | tar -T - -cf - | tar -xf - -C ../white' \
+    "$BLAZE_SAMPLE" "$BLAZE_SAMPLE"
+  ssh -n "$CLIENT" "$cmd" || exit 1
+  ALL="-g sample"
+fi
 
 # The summary BlazeHTTP prints (in Chinese): detection, false positives,
 # accuracy, average time, as numbers.
@@ -108,12 +118,12 @@ for engine in "$@"; do
       *) log= ;;
     esac
     # official: as published (the probe picks the block status).
-    printf -v cmd 'cd blaze && ./blazehttp-official -t %q -c %q -timeout 10000 2>&1 | tail -6' "https://$TARGET" "$CONC"
+    printf -v cmd 'cd blaze && ./blazehttp-official -t %q -c %q -timeout 10000 %s 2>&1 | tail -6' "https://$TARGET" "$CONC" "$ALL"
     s=$(ssh -n "$CLIENT" "$cmd" | summary)
     echo "$s" | jq -c --arg e "$variant" '{kind: "blazehttp", engine: $e, mode: "official"} + .' | tee -a "$OUT/blazehttp.jsonl"
     # block403: judged by 403, Host: bench.test; every sample's status kept.
-    printf -v cmd 'cd blaze && BLAZE_STATUS=1 ./blazehttp-eval -t %q -H bench.test -block 403 -c %q -timeout 10000 2> status.txt | tail -6' \
-      "https://$TARGET" "$CONC"
+    printf -v cmd 'cd blaze && BLAZE_STATUS=1 ./blazehttp-eval -t %q -H bench.test -block 403 -c %q -timeout 10000 %s 2> status.txt | tail -6' \
+      "https://$TARGET" "$CONC" "$ALL"
     s=$(ssh -n "$CLIENT" "$cmd" | summary)
     statuses=$(ssh -n "$CLIENT" 'awk "/^STATUS/ { k = (\$3 ~ /black\$/ ? \"black\" : \"white\"); n[k \" \" \$2]++ } END { for (x in n) print x, n[x] }" blaze/status.txt' \
       | jq -Rsc 'split("\n") | map(select(length > 0) | split(" ") | {key: (.[0] + "_" + .[1]), value: (.[2] | tonumber)}) | from_entries')

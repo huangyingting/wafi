@@ -8,7 +8,8 @@
 # means 403. Its requirements are installed in a virtual environment on the
 # client (versions in $OUT/wafbypass/pip-freeze.txt).
 # JSON lines in $OUT/wafbypass.jsonl (wafbypass.py summarize); the tool's
-# report per engine in $OUT/wafbypass/<engine>.json.
+# report per engine in $OUT/wafbypass/<engine>.json. WAFBYPASS_EXCLUDE: payload
+# directories left out (the tool's --exclude-dir, e.g. "XSS,RCE"; none).
 #
 #   RIG=n [OUT=dir] wafbypass.sh <engine>...
 set -uo pipefail
@@ -32,8 +33,8 @@ ssh -n "$CLIENT" 'set -e; cd ~/eval/wafbypass && tar xzf src.tar.gz -C src --str
   venv/bin/pip freeze' > "$OUT/wafbypass/pip-freeze.txt" || { echo "client setup failed" >&2; exit 1; }
 for engine in "$@"; do
   use_proxy "$engine"
-  printf -v cmd 'cd ~/eval/wafbypass/src && ../venv/bin/python main.py --host=%q --header=%q --block-code=403 --threads=8 --timeout=10 --json-format --no-progress > ../out.json' \
-    "https://$TARGET" "Host: bench.test"
+  printf -v cmd 'cd ~/eval/wafbypass/src && ../venv/bin/python main.py --host=%q --header=%q --block-code=403 --threads=8 --timeout=10 --json-format --no-progress%s > ../out.json' \
+    "https://$TARGET" "Host: bench.test" "${WAFBYPASS_EXCLUDE:+ --exclude-dir=$(printf %q "$WAFBYPASS_EXCLUDE")}"
   ssh -n "$CLIENT" "$cmd" || echo "waf-bypass failed: $engine" >&2
   scp -q "${CLIENT}:eval/wafbypass/out.json" "$OUT/wafbypass/$engine.json"
   python3 -I "$EVAL/waf/wafbypass.py" summarize "$OUT/wafbypass/$engine.json" "$engine" >> "$OUT/wafbypass.jsonl"

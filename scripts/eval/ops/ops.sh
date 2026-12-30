@@ -8,9 +8,10 @@
 #      full CRS. (bench-proxy's own check polls every 0.2 s, too coarse to
 #      tell engines apart that differ by less.)
 #   O1 reload under load: requests at a fixed rate (wrk2, GET /1k; RATE,
-#      20,000/s plain, 1,000/s with a WAF) for 30 s, the configuration
-#      reloaded at 10 s and 20 s; failed requests and p99/max against the
-#      same run without reloads, and how long each reload command took.
+#      20,000/s plain, 1,000/s with a WAF) for SECS (30) s, the configuration
+#      reloaded a third and two thirds of the way (at 10 s and 20 s); failed
+#      requests and p99/max against the same run without reloads, and how
+#      long each reload command took.
 #      wafi: `wafi-gateway reload` (hands its
 #      sockets to a new process); nginx: `nginx -s reload`; HAProxy: a new
 #      process with -sf. Envoy (no hot-restart set up here) and Caddy (its
@@ -57,7 +58,8 @@ for engine in "$@"; do
       continue
     fi
     if [ "$case_" = reload ]; then
-      ( for wait_ in 15 10; do
+      # (load.sh warms up for 5 s before the SECS it measures.)
+      ( for wait_ in $((5 + SECS / 3)) $((SECS / 3)); do
           sleep "$wait_"
           a=$(date +%s.%N); ssh -n "$PROXY" "$cmd"; b=$(date +%s.%N)
           awk -v a="$a" -v b="$b" 'BEGIN { printf "%.3f\n", b - a }' >> "$OUT/.reload-times"

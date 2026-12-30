@@ -28,7 +28,8 @@
 # $OUT/guardsets.jsonl (guardsets.py analyze) a set and engine.
 # REFS ("protectai/deberta-v3-base-prompt-injection-v2
 # deepset/deberta-v3-base-injection fmops/distilbert-prompt-injection"),
-# GARAK (1: add garak's prompts), GARAK_VERSION (0.13.3).
+# GARAK (1: add garak's prompts), GARAK_VERSION (0.13.3), SET_LINES (n texts
+# of the sets, spread over them; all by default).
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 MOCK=${1:-} SETS=${2:-}
@@ -39,7 +40,9 @@ MODEL=/var/lib/wafi/models/prompt-injection
 mkdir -p "$OUT/guardsets"
 rig_up
 push_client
-scp -q "$SETS" "$CLIENT:eval/guardsets-in.jsonl"
+cp "$SETS" "$OUT/guardsets/sets-in.jsonl"
+sample_lines "$OUT/guardsets/sets-in.jsonl"
+scp -q "$OUT/guardsets/sets-in.jsonl" "$CLIENT:eval/guardsets-in.jsonl"
 
 # The client's Python: transformers on CPU torch (and garak), in a venv.
 ssh -n "$CLIENT" "set -e

@@ -14,13 +14,14 @@
 #   load.sh <label> probe <path> <rps>          wrk2 at a fixed rate, a new connection a
 #                                               request, no warm-up (attack.sh's legitimate
 #                                               traffic)
-# 5 s warm-up, then $SECS (30) s measured.
+# WARMUP (5) s of warm-up, then SECS (30) s measured.
 set -euo pipefail
 label=$1 kind=$2 what=$3 n=$4
-target=${TARGET:-10.0.0.20} secs=${SECS:-30} threads=${THREADS:-16}
+target=${TARGET:-10.0.0.20} secs=${SECS:-30} threads=${THREADS:-16} warmup=${WARMUP:-5}
 [[ "$label" =~ ^[a-zA-Z0-9_.-]+$ ]] || { echo "invalid label: $label" >&2; exit 2; }
 [[ "$n" =~ ^[0-9]+$ ]] || { echo "invalid n: $n" >&2; exit 2; }
 [[ "$secs" =~ ^[0-9]+$ ]] || { echo "invalid SECS: $secs" >&2; exit 2; }
+[[ "$warmup" =~ ^[1-9][0-9]*$ ]] || { echo "invalid WARMUP: $warmup" >&2; exit 2; }
 [[ "$threads" =~ ^[0-9]+$ ]] || { echo "invalid THREADS: $threads" >&2; exit 2; }
 [[ "$target" =~ ^[a-zA-Z0-9.:-]+$ ]] || { echo "invalid TARGET: $target" >&2; exit 2; }
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -87,18 +88,18 @@ case $kind in
   h1|tls|waf|upload|mpupload|slow|form|json)
     extra=(); [ "$kind" = tls ] && extra=(-H "Connection: close")
     [ "$kind" = slow ] && extra=(--timeout 20s)
-    wrk -t"$threads" -c"$n" -d5s -H 'Host: bench.test' "${extra[@]}" -s "$script" "$url$path" > /dev/null 2>&1 || true
+    wrk -t"$threads" -c"$n" -d"${warmup}s" -H 'Host: bench.test' "${extra[@]}" -s "$script" "$url$path" > /dev/null 2>&1 || true
     start=$(date +%s.%N)
     out=$(wrk -t"$threads" -c"$n" -d"${secs}s" -H 'Host: bench.test' "${extra[@]}" -s "$script" "$url$path" | tail -1) ;;
   rate)
-    wrk2 -t"$threads" -c128 -d5s -R"$n" -H 'Host: bench.test' -s "$script" "$url$path" > /dev/null 2>&1 || true
+    wrk2 -t"$threads" -c128 -d"${warmup}s" -R"$n" -H 'Host: bench.test' -s "$script" "$url$path" > /dev/null 2>&1 || true
     start=$(date +%s.%N)
     out=$(wrk2 -t"$threads" -c128 -d"${secs}s" -R"$n" -H 'Host: bench.test' -s "$script" "$url$path" | tail -1) ;;
   probe)
     out=$(wrk2 -t4 -c32 -d"${secs}s" -R"$n" --timeout 5s -H 'Host: bench.test' -H 'Connection: close' \
       -s "$script" "$url$path" | tail -1) ;;
   h2)
-    h2load -c"$n" -m10 -t"$threads" -D5 "$url$what" > /dev/null 2>&1 || true
+    h2load -c"$n" -m10 -t"$threads" -D"$warmup" "$url$what" > /dev/null 2>&1 || true
     start=$(date +%s.%N)
     raw=$(h2load -c"$n" -m10 -t"$threads" -D"$secs" "$url$what")
     done=$(echo "$raw" | awk '/^requests:/ { print $8 }')

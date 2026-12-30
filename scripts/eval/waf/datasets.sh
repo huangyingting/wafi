@@ -16,7 +16,8 @@
 # never into this repository. Judged by status: 403 blocked; 400, 405, 413,
 # 414, 431 refused before or by the protocol layer; anything else passed.
 # JSON lines (attackset.py summarize) in $OUT/datasets.jsonl; every
-# request's status in $OUT/datasets/<engine>-<set>.jsonl.
+# request's status in $OUT/datasets/<engine>-<set>.jsonl. SET_LINES=n sends
+# n requests of each set, spread over it (env.sh sample_lines).
 #
 #   RIG=n [OUT=dir] [SETS="payloads csic cve httpparams"] datasets.sh <engine>...
 #   e.g. datasets.sh wafi-waf nginx-waf caddy-waf envoy-waf wafi-pl4 nginx-pl4
@@ -37,6 +38,7 @@ for set in "${SETS[@]}"; do
     httpparams) python3 -I "$EVAL/lib/attackset.py" build httpparams "$DATA" "$OUT/datasets/set-httpparams.jsonl" ;;
     *) echo "unknown set: $set" >&2; exit 2 ;;
   esac || exit 1
+  sample_lines "$OUT/datasets/set-$set.jsonl"
 done
 rig_up
 [[ " $* " == *"-rec "* ]] && { make_rec_variants || exit 1; }

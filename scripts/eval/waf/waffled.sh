@@ -11,7 +11,8 @@
 # and "router" (through the backend's router), so a WAF's count reads
 # against what reaches a framework at all.
 # JSON lines in $OUT/waffled.jsonl; every request's result in
-# $OUT/waffled/<engine>.jsonl.
+# $OUT/waffled/<engine>.jsonl. SET_LINES=n sends n of the requests, spread
+# over the set (env.sh sample_lines).
 #
 #   RIG=n [OUT=dir] waffled.sh <engine>...
 #   e.g. waffled.sh wafi-waf nginx-waf caddy-waf envoy-waf
@@ -22,6 +23,7 @@ DATA=${DATA:-$HOME/wafi-work/testdata/waffled}
 mkdir -p "$OUT/waffled"
 python3 -I "$EVAL/waf/waffled.py" fetch "$DATA" || exit 1
 python3 -I "$EVAL/waf/waffled.py" build "$DATA" "$OUT/waffled/set.jsonl" || exit 1
+sample_lines "$OUT/waffled/set.jsonl"
 rig_up
 
 # The echo servers. WAFFLED's Dockerfile resolves Laravel 10, which

@@ -6,7 +6,8 @@
 # h2load's per-request log gives the latency percentiles. The capacity is
 # the highest rate achieved (97% of it) with p99 within the SLO (SLO_MS: 10
 # plain, 50 with a WAF). One JSON line per point in $OUT/h2mix.jsonl, then a
-# summary line (kind "capacity").
+# summary line (kind "capacity"). POINTS: at most this many points an engine
+# (unlimited: until two fail).
 #
 #   RIG=n [OUT=dir] h2mix.sh <engine>...
 set -uo pipefail
@@ -15,6 +16,7 @@ SECS=${SECS:-20} CLIENTS=${CLIENTS:-64} STREAMS=${STREAMS:-10} STEP=${STEP:-1.25
 for v in "$SECS" "$CLIENTS" "$STREAMS"; do validate_uint "$v" number; done
 validate_decimal "$STEP" STEP
 [ -n "${SLO_MS:-}" ] && validate_uint "$SLO_MS" SLO_MS
+[ -n "${POINTS:-}" ] && validate_uint "$POINTS" POINTS
 for engine in "$@"; do validate_name "$engine" engine; done
 rig_up
 mkdir -p "$OUT/mix"
@@ -26,8 +28,9 @@ CPUS=$(ssh -n "$PROXY" nproc)
 for engine in "$@"; do
   case $engine in *-waf) slo=${SLO_MS:-50} rate=${WAF_START:-500} ;; *) slo=${SLO_MS:-10} rate=${START:-5000} ;; esac
   use_proxy "$engine"
-  best=0 fails=0
-  while [ "$fails" -lt 2 ]; do
+  best=0 fails=0 points=0
+  while [ "$fails" -lt 2 ] && [ "$points" -lt "${POINTS:-1000000}" ]; do
+    points=$((points + 1))
     per=$(( (rate + CLIENTS - 1) / CLIENTS ))
     sample_start $((SECS + 3)) "$OUT/.samples"
     # Percentiles from h2load's per-request log (h2stat.py).

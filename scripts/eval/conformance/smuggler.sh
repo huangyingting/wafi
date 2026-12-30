@@ -9,7 +9,8 @@
 # (It runs on the client with its own lib/ on the path, so not with -I.)
 # (smuggle.py's backend log) before it counts.
 #
-#   [RIG=7] [OUT=dir] smuggler.sh [engine...]   (default: every plain engine)
+#   RIG=n [OUT=dir] smuggler.sh [engine...]   (default: every plain engine)
+#   CONFIGS: smuggler's mutation sets ("default exhaustive")
 #
 # Output: $OUT/smuggler/<engine>-<config>.log and one line per engine and
 # config in $OUT/smuggler.jsonl: mutations OK (of them refused with 4xx to
@@ -22,6 +23,10 @@ SHA256=b90437bb161a1ab4a1ed3decdc7d803a844d7bfdf4684801afeb0d5cd7d7a059
 TOOLS=$HOME/wafi-work/tools/smuggler
 ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=("${PLAIN_ENGINES[@]}")
 for engine in "${ENGINES[@]}"; do validate_name "$engine" engine; done
+read -r -a CONFIG_LIST <<< "${CONFIGS:-default exhaustive}"
+for config in "${CONFIG_LIST[@]}"; do
+  case $config in default|exhaustive) ;; *) echo "unknown config: $config" >&2; exit 2 ;; esac
+done
 if [ ! -f "$TOOLS/smuggler-$COMMIT/smuggler.py" ]; then
   mkdir -p "$TOOLS"
   curl -fsSL -o "$TOOLS/s.tgz.part" "https://github.com/defparam/smuggler/archive/$COMMIT.tar.gz"
@@ -37,7 +42,7 @@ ssh -n "$CLIENT" "sed -i 's/ssl.SSLContext(ssl.PROTOCOL_TLSv1_2)/ssl.SSLContext(
 mkdir -p "$OUT/smuggler"
 for engine in "${ENGINES[@]}"; do
   use_proxy "$engine"
-  for config in default exhaustive; do
+  for config in "${CONFIG_LIST[@]}"; do
     printf -v cmd 'cd smuggler && timeout 3600 python3 smuggler.py -u %q -v bench.test -t 4 --no-color -c %q.py -l %q > /dev/null 2>&1; cat %q' \
       "https://$TARGET/" "$config" "$engine-$config.log" "$engine-$config.log"
     ssh -n "$CLIENT" "$cmd" > "$OUT/smuggler/$engine-$config.log"

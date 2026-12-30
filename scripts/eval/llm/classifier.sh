@@ -16,7 +16,8 @@
 #
 # Build the example with `cargo build --release -p wafi-classifier --example
 # latency`. The model is fetched on the proxy once (`wafi-gateway guard
-# fetch-model`, about 740 MB). STREAMS ("10 50 200"), SECS (20).
+# fetch-model`, about 740 MB). STREAMS ("10 50 200"), SECS (20), LENGTHS (the
+# prompt lengths of the latency stage: "32 128 512 1024 2048").
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 LAT=${1:-} MOCK=${2:-}
@@ -24,12 +25,14 @@ LAT=${1:-} MOCK=${2:-}
 # STAGES: latency and/or streams (both by default).
 STAGES=${STAGES:-latency streams}
 MODEL=/var/lib/wafi/models/prompt-injection
+LENGTHS=${LENGTHS:-32 128 512 1024 2048}
+for n in $LENGTHS; do validate_uint "$n" LENGTHS; done
 rig_up
 ssh -n "$PROXY" "sudo test -f $MODEL/model.safetensors || sudo wafi-gateway guard fetch-model --dir $MODEL > /dev/null"
 if [[ " $STAGES " == *" latency "* ]]; then
   scp -q "$LAT" "$PROXY:latency"
   ssh -n "$PROXY" "sudo bench-proxy stop < /dev/null > /dev/null 2>&1
-    for p in f16 int8 bf16; do sudo ./latency $MODEL \$p 4 32 128 512 1024 2048; done" \
+    for p in f16 int8 bf16; do sudo ./latency $MODEL \$p 4 $LENGTHS; done" \
     | tee -a "$OUT/classifier.jsonl"
 fi
 [[ " $STAGES " == *" streams "* ]] || exit 0

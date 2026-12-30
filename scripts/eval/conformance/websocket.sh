@@ -33,7 +33,9 @@
 # stay). Results: $OUT/websocket/<engine>/ (Autobahn's report, index.json)
 # and one line per engine in $OUT/websocket.jsonl: cases by behavior (OK,
 # NON-STRICT, INFORMATIONAL, UNIMPLEMENTED, FAILED) and the failed cases.
-# AUTOBAHN_IMAGE (crossbario/autobahn-testsuite:25.10.1), GORILLA (v1.5.3).
+# AUTOBAHN_IMAGE (crossbario/autobahn-testsuite:25.10.1), GORILLA (v1.5.3),
+# AUTOBAHN_CASES: the cases to run, a JSON list of Autobahn's case patterns
+# (["*"]; the exclusions above still apply).
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 ENGINES=("$@")
@@ -42,6 +44,8 @@ for engine in "${ENGINES[@]}"; do validate_name "$engine" engine; done
 IMAGE=${AUTOBAHN_IMAGE:-crossbario/autobahn-testsuite:25.10.1}
 [[ "$IMAGE" =~ ^[a-z0-9./_-]+:[A-Za-z0-9._-]+$ ]] || { echo "invalid image: $IMAGE" >&2; exit 2; }
 GORILLA=${GORILLA:-v1.5.3}
+CASES=${AUTOBAHN_CASES:-["*"]}
+jq -e 'type == "array" and all(type == "string")' <<< "$CASES" > /dev/null 2>&1 || { echo "invalid AUTOBAHN_CASES: $CASES" >&2; exit 2; }
 GORILLA_SHA256=707f217e9a46c516c289b71c45a4e51b11b5e0fcec54c1fbfecde47b8a001799
 TOOLS=$HOME/wafi-work/tools/wsecho
 if [ ! -x "$TOOLS/wsecho-$GORILLA" ]; then
@@ -136,8 +140,8 @@ for engine in "${ENGINES[@]}"; do
     # The binary cases only: 12.1, 12.4 and 13.* send text (JSON, HTML).
     wafi-wsib) extra='["12.1.*", "12.4.*", "13.*"]' ;;
   esac
-  spec=$(jq -n --arg url "wss://bench.test:443/f" --arg agent "$engine" --argjson extra "$extra" \
-    '{outdir: "/ab/reports", servers: [{agent: $agent, url: $url}], cases: ["*"],
+  spec=$(jq -n --arg url "wss://bench.test:443/f" --arg agent "$engine" --argjson extra "$extra" --argjson cases "$CASES" \
+    '{outdir: "/ab/reports", servers: [{agent: $agent, url: $url}], cases: $cases,
       "exclude-cases": (["9.3.*", "9.4.*", "9.5.*", "9.6.*", "9.7.*", "9.8.*"] + $extra), "exclude-agent-cases": {}}')
   printf -v run_cmd 'rm -rf ab && mkdir -p ab && printf %%s %q > ab/spec.json && sudo docker run --rm --net=host --add-host bench.test:%q -v "$PWD/ab:/ab" %q wstest -m fuzzingclient -s /ab/spec.json > ab/run.log 2>&1; sudo chown -R "$USER" ab' \
     "$spec" "$TARGET" "$IMAGE"

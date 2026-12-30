@@ -42,6 +42,10 @@
 # durations.jsonl; DURATIONS by default), and the lower bound.
 # STOP=1 deallocates every rig at the end (leased rigs are otherwise left to
 # the pool, which deallocates idle ones). PLAIN and WAF are passed to all.sh.
+# SMOKE=1 (all.sh's smoke mode): every scenario, those asked for by name
+# included, for seconds; one rig unless NRIGS or RIGS say otherwise, a
+# 3-second calibration, $OUT parallel-smoke-<time>; a rig keeps taking
+# scenarios after failed ones.
 set -uo pipefail
 EVAL=$(cd "$(dirname "$0")" && pwd)
 PROXIES_DIR=$(cd "$EVAL/../perf/proxies" && pwd)
@@ -50,15 +54,19 @@ BIN=${1:?usage: parallel.sh <wafi-gateway binary> [scenario...]}; shift
 SCENARIOS=("$@")
 [ ${#SCENARIOS[@]} -eq 0 ] && SCENARIOS=(slo h2mix scale hol conns resume verdicts blazehttp gotestwaf tuned
   paranoia evasion datasets waffled wafbypass mutation h2spec tls smuggle exhaust backend ops ruleupdate llm websocket h3spec smuggler slowhttp)
+[ "$#" -eq 0 ] && [ "${SMOKE:-}" = 1 ] && SCENARIOS+=(soak classifier guardsets garden comparators)
 for s in "${SCENARIOS[@]}"; do [[ "$s" =~ ^[a-z0-9]+$ ]] || { echo "invalid scenario: $s" >&2; exit 2; }; done
+[ "${SMOKE:-}" = 1 ] && { export SMOKE; : "${NRIGS:=1}"; }
 
 # Minutes each scenario took on one rig, every engine (the run of
-# 2026-12-29; garden and guardsets 2026-12-28). Only their order matters to
-# the queue: an estimate that is off delays nothing but the rig that runs it.
+# 2026-12-29; garden and guardsets 2026-12-28; soak and classifier
+# estimated). Only their order matters to the queue: an estimate that is off
+# delays nothing but the rig that runs it. The comparators go last (0): they
+# leave the docker daemon on the proxy.
 declare -A DURATIONS=([slo]=31 [h2mix]=28 [scale]=10 [hol]=6 [conns]=10 [resume]=7 [verdicts]=1
   [blazehttp]=37 [gotestwaf]=1 [paranoia]=4 [evasion]=5 [h2spec]=3 [tls]=4 [smuggle]=4
   [exhaust]=27 [backend]=12 [ops]=10 [ruleupdate]=1 [llm]=3 [tuned]=7 [datasets]=50 [waffled]=2 [wafbypass]=9 [mutation]=17
-  [websocket]=112 [h3spec]=3 [smuggler]=3 [slowhttp]=19 [garden]=45 [guardsets]=40)
+  [websocket]=112 [h3spec]=3 [smuggler]=3 [slowhttp]=19 [garden]=45 [guardsets]=40 [soak]=120 [classifier]=10 [comparators]=0)
 # Minutes recorded by an earlier run (durations.jsonl), by scenario.
 minutes_from() { # run dir or file -> "scenario minutes" lines
   local f=$1
@@ -110,7 +118,8 @@ if [ -n "${DRY:-}" ]; then
   exit 0
 fi
 
-OUT=${OUT:-$HOME/wafi-work/reports/eval/parallel-$(date -u +%Y%m%d-%H%M)}
+RUN_NAME=parallel-$(date -u +%Y%m%d-%H%M); [ "${SMOKE:-}" = 1 ] && RUN_NAME=parallel-smoke-$(date -u +%Y%m%d-%H%M)
+OUT=${OUT:-$HOME/wafi-work/reports/eval/$RUN_NAME}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 LEASE=${LEASE:-$(cd "$EVAL/../dev" && pwd)/rig-lease.sh} LEASE_OWNER=${LEASE_OWNER:-eval-parallel-$$}
@@ -181,7 +190,7 @@ for r in "${UP[@]}"; do
     p=azureuser@10.0.0.${r}0 c=azureuser@10.0.0.${r}1
     scp -q "$PROXIES_DIR/load.sh" "${c}:bench/"
     ssh -n "$p" 'sudo bench-proxy nginx < /dev/null > /dev/null'
-    ssh -n "$c" "TARGET=10.0.0.${r}0 SECS=20 bench/load.sh calib h1 /1k 256" \
+    ssh -n "$c" "TARGET=10.0.0.${r}0 SECS=$([ "${SMOKE:-}" = 1 ] && echo 3 || echo 20) bench/load.sh calib h1 /1k 256" \
       | jq -c --argjson rig "$r" --arg cpu "$(ssh -n "$p" "lscpu | sed -n 's/^Model name: *//p'")" \
         '{kind: "calib", rig: $rig, cpu: $cpu, rps, p99_us}'
     ssh -n "$p" 'sudo bench-proxy stop < /dev/null > /dev/null'
@@ -231,7 +240,8 @@ run_rig() { # rig: scenarios off the queue until it is empty
     echo "rig $r: $s ${st:-failed} after $(( (t1 - t0 + 30) / 60 )) min"
     if [ "${st:-failed}" = failed ]; then
       fails=$((fails + 1))
-      [ "$fails" -lt 2 ] || { echo "rig $r: two scenarios failed in a row, it takes no more"; return 1; }
+      # (Not in the smoke mode: there failures are what is looked for.)
+      [ "$fails" -lt 2 ] || [ "${SMOKE:-}" = 1 ] || { echo "rig $r: two scenarios failed in a row, it takes no more"; return 1; }
     else
       fails=0
     fi
@@ -271,7 +281,10 @@ rm -f "$QUEUE" "$QUEUE.lock"
 jq -s 'map({(.scenario): .rig}) | add // {}' "$OUT/durations.jsonl" > "$OUT/groups.json" 2> /dev/null || echo '{}' > "$OUT/groups.json"
 echo "minutes this run (DURATIONS_FROM=$OUT for the next run's order):"
 jq -rs 'map("[\(.scenario)]=\(.minutes | ceil)") | join(" ")' "$OUT/durations.jsonl" 2> /dev/null
-python3 -I "$EVAL/lib/report.py" "$OUT" > "$OUT/scorecard.md"
+{
+  [ "${SMOKE:-}" = 1 ] && printf '> **Smoke run (SMOKE=1):** every scenario for seconds, to prove the scripts work. These numbers are not measurements.\n\n'
+  python3 -I "$EVAL/lib/report.py" "$OUT"
+} > "$OUT/scorecard.md"
 echo "scorecard: $OUT/scorecard.md"
 if [ "${STOP:-}" = 1 ]; then
   for r in "${UP[@]}"; do RIG=$r "$PROXIES_DIR/up.sh" stop > /dev/null & JOBS+=($!); done

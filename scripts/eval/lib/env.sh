@@ -3,6 +3,7 @@
 #   RIG       the rig: one you hold (scripts/dev/rig-lease.sh acquire <owner>
 #             prints one) or created with scripts/perf/proxies/up.sh
 #   OUT       the run directory (results as JSON lines; created)
+#   SMOKE=1   the smoke mode (below): every knob at its smallest
 # Each script starts the rig if it is deallocated (rigs are deallocated when
 # idle: scripts/dev/rig-idle.sh).
 EVAL=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -17,8 +18,58 @@ TARGET=10.0.0.${RIG}0 BACKEND_IP=10.0.0.${RIG}2
 # (scripts/waf/azure-appgw/: the App Gateway's private frontend).
 [ -z "${TARGET_OVERRIDE:-}" ] || TARGET=$TARGET_OVERRIDE
 [[ "$TARGET" =~ ^[0-9.]+$ ]] || { echo "invalid TARGET_OVERRIDE: $TARGET" >&2; exit 2; }
-OUT=${OUT:-$HOME/wafi-work/reports/eval/$(date -u +%Y%m%d)}
+
+# The smoke mode (SMOKE=1): every scenario with the smallest durations and
+# counts that still run its whole code path (seconds, a handful of requests,
+# two engines of each kind), to prove the scripts work, not to measure.
+# Results are written as in a real run, into a run directory of their own
+# (smoke-<date>), so report.py renders them. The values are defaults: a
+# variable the caller sets wins. They are by script, as scripts give one
+# name different meanings (LEVELS: connection counts in conns.sh, paranoia
+# levels in paranoia.sh).
+if [ "${SMOKE:-}" = 1 ]; then
+  export SMOKE
+  case ${0##*/} in
+    slo.sh) : "${SECS:=5}" "${POINTS:=2}" ;;
+    h2mix.sh) : "${SECS:=3}" "${POINTS:=2}" ;;
+    scale.sh|hol.sh) : "${SECS:=3}" ;;
+    resume.sh) : "${SECS:=3}" "${WORKERS:=64}" ;;
+    conns.sh) : "${LEVELS:=1000}" "${RATE:=1000}" "${HOLD:=3}" ;;
+    backend.sh) : "${SECS:=12}" "${TROUBLE_AT:=4}" "${TROUBLE_SECS:=4}" "${RATE:=100}" ;;
+    exhaust.sh) : "${SECS:=3}" "${ATTACKS:=many-args slow-read}" ;;
+    slowhttp.sh) : "${SECS:=3}" "${CONNS:=200}" ;;
+    ops.sh) : "${SECS:=6}" ;;
+    ruleupdate.sh) : "${SECS:=8}" "${UPDATE_AT:=3}" "${RATE:=100}" ;;
+    soak.sh) : "${MINUTES:=1}" ;;
+    blazehttp.sh) : "${LEVELS:=waf}" "${BLAZE_SAMPLE:=10}" ;;
+    gotestwaf.sh) : "${GTW_CASES:=1}" ;;
+    paranoia.sh) : "${LEVELS:=4}" ;;
+    datasets.sh) : "${PER_CLASS:=2}" "${SAMPLE:=10}" "${SET_LINES:=40}" ;;
+    waffled.sh) : "${SET_LINES:=40}" ;;
+    wafbypass.sh) : "${WAFBYPASS_EXCLUDE:=API,CM,GraphQL,LDAP,LFI,MFD,Misc,NoSQLi,OR,RCE,RFI,SSI,SSRF,SSTI,UWA,XSS}" ;;
+    mutation.sh) : "${N:=2}" ;;
+    smuggler.sh) : "${CONFIGS:=default}" ;;
+    websocket.sh) : "${AUTOBAHN_CASES:=[\"1.1.1\", \"12.2.1\"]}" ;;
+    garden.sh) : "${ITERATIONS:=20}" "${ORIGINS:=gunicorn nginx}" "${TRANSDUCERS:=wafi haproxy}" ;;
+    llm.sh) : "${STREAMS:=10}" "${SECS:=3}" ;;
+    classifier.sh) : "${STREAMS:=10}" "${SECS:=3}" "${LENGTHS:=32}" ;;
+    guardsets.sh) : "${GARAK:=0}" "${REFS:=fmops/distilbert-prompt-injection}" "${SET_LINES:=20}" ;;
+  esac
+fi
+RUN_NAME=$(date -u +%Y%m%d); [ "${SMOKE:-}" = 1 ] && RUN_NAME=smoke-$RUN_NAME
+OUT=${OUT:-$HOME/wafi-work/reports/eval/$RUN_NAME}
 mkdir -p "$OUT"
+
+# SET_LINES=n keeps n of a request set's lines (JSON lines), spread evenly
+# over the file so every class keeps some; unset, the whole set.
+sample_lines() { # file
+  [ -n "${SET_LINES:-}" ] || return 0
+  validate_uint "$SET_LINES" SET_LINES
+  local total
+  total=$(wc -l < "$1")
+  [ "$total" -gt "$SET_LINES" ] || return 0
+  awk -v n="$SET_LINES" -v t="$total" 'int((FNR - 1) * n / t) != int(FNR * n / t)' "$1" > "$1.sample" && mv "$1.sample" "$1"
+}
 
 validate_name() {
   [[ "${1:-}" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] || { echo "invalid ${2:-name}: ${1:-}" >&2; exit 2; }
@@ -138,6 +189,8 @@ EOF
 # The engines with a WAF, and without.
 WAF_ENGINES=(wafi-waf nginx-waf envoy-waf caddy-waf)
 PLAIN_ENGINES=(wafi nginx haproxy envoy caddy)
+# The smoke mode's: two of each.
+[ "${SMOKE:-}" = 1 ] && WAF_ENGINES=(wafi-waf nginx-waf) PLAIN_ENGINES=(wafi nginx)
 
 # The -rec variants: the same rules plus the request body checks of
 # ModSecurity's modsecurity.conf-recommended (200002 REQBODY_ERROR, 200003

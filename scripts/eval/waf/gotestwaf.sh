@@ -12,7 +12,8 @@
 # per engine in $OUT/gotestwaf.jsonl: the score, the true-positive and
 # true-negative rates, and each test set's blocked share.
 # GoTestWAF v0.5.11 is built from source (Go needed) into
-# ~/wafi-work/tools/gotestwaf.
+# ~/wafi-work/tools/gotestwaf. GTW_CASES=n keeps the first n test cases
+# (YAML files) of each test set, true-negative set included (all by default).
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 VERSION=0.5.11
@@ -40,6 +41,11 @@ rig_up
 ssh -n "$CLIENT" 'rm -rf gtw && mkdir -p gtw/out'
 scp -q "$TOOLS/gotestwaf" "$CLIENT:gtw/"
 scp -q -r "$SRC/testcases" "$SRC/config.yaml" "$CLIENT:gtw/"
+if [ -n "${GTW_CASES:-}" ]; then
+  validate_uint "$GTW_CASES" GTW_CASES
+  printf -v cmd 'cd gtw/testcases && for d in */; do ls -1 "$d" | sort | tail -n +%q | sed "s|^|$d|" | xargs -r rm -f --; done' "$((GTW_CASES + 1))"
+  ssh -n "$CLIENT" "$cmd"
+fi
 mkdir -p "$OUT/gotestwaf"
 for engine in "${ENGINES[@]}"; do
   use_proxy "$engine"

@@ -20,6 +20,10 @@
 # default anomaly threshold of 5): what an operator deploys, where a benign
 # test that is blocked is a false positive and an attack test that passes is
 # one paranoia level 1 does not catch.
+#
+# CORPUS_FILES=n replays n of the corpus's test files, spread over its rule
+# files (a copy in <out dir>/corpus); SMOKE=1 sets it to 6, to prove the
+# script works, not to measure.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$1 CORPUS=$2; shift 2
@@ -34,6 +38,16 @@ for engine in "${ENGINES[@]}"; do
 done
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
+[ "${SMOKE:-}" = 1 ] && : "${CORPUS_FILES:=6}"
+if [ -n "${CORPUS_FILES:-}" ]; then
+  [[ "$CORPUS_FILES" =~ ^[1-9][0-9]*$ ]] || { echo "invalid CORPUS_FILES: $CORPUS_FILES" >&2; exit 2; }
+  rm -rf "$OUT/corpus" && mkdir -p "$OUT/corpus"
+  (cd "$CORPUS" && find . -name '*.yaml' | sort > "$OUT/corpus.all")
+  awk -v n="$CORPUS_FILES" -v t="$(wc -l < "$OUT/corpus.all")" 'int((FNR - 1) * n / t) != int(FNR * n / t)' "$OUT/corpus.all" \
+    | (cd "$CORPUS" && tar -cf - -T -) | tar -xf - -C "$OUT/corpus"
+  rm -f "$OUT/corpus.all"
+  CORPUS=$OUT/corpus
+fi
 
 if [ -z "${FTW:-}" ]; then
   FTW=$OUT/ftw-cloud
