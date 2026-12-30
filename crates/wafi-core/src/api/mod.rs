@@ -161,7 +161,7 @@ pub struct ApiConfig {
     /// (`true` by default: never trust unverified client auth headers).
     #[serde(default = "default_true")]
     pub require_verified_principal: bool,
-    /// Fine-grained per-deviation enforcement overrides (`ignore | detect | block`).
+    /// Fine-grained per-deviation enforcement overrides (`off | detect | block`).
     #[serde(default)]
     pub policy: BTreeMap<DeviationKind, Mode>,
     /// Inline custom API endpoints (`[[sites.<name>.api.endpoints]]`) merged into the
