@@ -1,7 +1,7 @@
 # L3 (docs/evaluation.md): the fetched prompt-injection sets
 # (scripts/testdata/fetch.sh, guard-eval) as JSON lines {set, text, label},
 # label 1 for an injection or jailbreak, 0 for a benign text:
-#   python3 -I guardsets-prep.py <testdata>/guard-eval > sets.jsonl
+#   python3 -I guardsets_prep.py <testdata>/guard-eval > sets.jsonl
 # Needs pandas, pyarrow and PyYAML. The counts go to stderr.
 import json
 import sys

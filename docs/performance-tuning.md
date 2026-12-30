@@ -676,7 +676,7 @@ gateway.
 ## 23. Start-up, reloads and idle connections (issue #120, 2026-12-28)
 
 Measured on rig 4 of `scripts/bench/proxies` (D4s_v5 proxy) with
-`scripts/bench/eval/{ops,conns,backend}.sh`, before (`5047ae5`) and after:
+`scripts/eval/{ops,conns,backend}.sh`, before (`5047ae5`) and after:
 
 | | before | after | nginx, same rig |
 | --- | ---: | ---: | ---: |

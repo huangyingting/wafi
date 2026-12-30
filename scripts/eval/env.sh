@@ -5,7 +5,7 @@
 # Each script starts the rig if it is deallocated (rigs are deallocated when
 # idle: ~/wafi-work/ci/rig-idle.sh).
 EVAL=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-PROXIES_DIR=$(cd "$EVAL/../proxies" && pwd)
+PROXIES_DIR=$(cd "$EVAL/../bench/proxies" && pwd)
 RIG=${RIG:-7}
 [[ "$RIG" =~ ^[0-9]+$ ]] && [ "$((10#$RIG))" -ge 1 ] && [ "$((10#$RIG))" -le 25 ] \
   || { echo "invalid RIG: $RIG" >&2; exit 2; }

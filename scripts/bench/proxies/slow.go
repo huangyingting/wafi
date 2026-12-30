@@ -3,7 +3,7 @@
 // answers once it has read the whole body (the upload runs: a proxy cannot
 // finish early and drop the rest); /flaky?pct=N answers 503 to N% of
 // requests (every request counted: a proxy that retries shows as more
-// requests here than its clients sent, eval/backend.sh), and /count reports
+// requests here than its clients sent, scripts/eval/backend.sh), and /count reports
 // the requests seen since the last /count.
 package main
 

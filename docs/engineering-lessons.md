@@ -182,7 +182,7 @@ something that went wrong or nearly did.
     lived on for two hours and ran under the next run on the same rigs. Start
     every long run in a process group of its own (`setsid`), record it, kill
     the group on exit, and check that a machine is idle before measuring on
-    it (scripts/bench/eval/parallel.sh does all three).
+    it (scripts/eval/parallel.sh does all three).
 
 ## 4. Archive parser differentials and heuristic non-convergence (ZIP/DEFLATE)
 

@@ -1,9 +1,10 @@
 //! Head-to-head evaluation of `wafi-semantic` vs OWASP CRS PL1 (Full & App-Attack)
-//! and combined / semantic-confirmation hybrid policies over `/data/wafi-datasets/semantic-eval/`.
+//! and combined / semantic-confirmation hybrid policies over the wafi-datasets splits
+//! (`$WAFI_DATASETS_DIR/02_splits/<split>/<slice>.jsonl.zst`).
 //!
 //! Usage:
 //!   cargo run --release -p wafi-modsec --example crs_vs_semantic -- \
-//!     --eval /data/wafi-datasets/semantic-eval/holdout/attacks_in_scope.jsonl.zst \
+//!     --eval $WAFI_DATASETS_DIR/02_splits/train/attacks_in_scope.jsonl.zst \
 //!     [--crs-dir third_party/coreruleset] [--threads 40] [--json-out report.json]
 
 #[path = "common/semantic_rules.rs"]

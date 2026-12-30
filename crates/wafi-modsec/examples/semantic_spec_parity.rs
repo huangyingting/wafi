@@ -8,7 +8,7 @@
 //! analyser when any of its values has a finding at Medium or above.
 //!
 //!   cargo run --release -p wafi-modsec --example semantic_spec_parity -- \
-//!     --slice <dev slice .jsonl.zst> [--class ldap|xpath] [--threads N] \
+//!     --slice <train slice .jsonl.zst> [--class ldap|xpath] [--threads N] \
 //!     [--diff-out diffs.jsonl] [--limit N]
 //!   cargo run --release -p wafi-modsec --example semantic_spec_parity -- \
 //!     --values <one payload a line>
@@ -17,7 +17,7 @@
 //! it judged, as a 4-byte little-endian length and the bytes, for
 //! `wafi-semantic`'s `spec_cost` example (instructions per value).
 //!
-//! Dev data only: never run it on Holdout.
+//! Train data only: never run it on locked_holdout.
 
 use serde::{Deserialize, Serialize};
 use std::fs::File;

@@ -79,7 +79,7 @@ Caddy, the WAF variants), so any rig runs any scenario.
   leased rig; deallocates a released one 5 minutes after its release; and
   one used without a lease once its three VMs have been quiet (load under
   0.3) for about 10 minutes and up for more than 10.
-- `scripts/bench/eval/parallel.sh` leases `NRIGS` rigs itself, renews them
+- `scripts/eval/parallel.sh` leases `NRIGS` rigs itself, renews them
   while it runs and releases them however it ends; `STOP=1` deallocates
   them at the end. Its rigs take the scenarios from one queue, so none
   stands idle while another has work queued; `DRY=1` shows the schedule

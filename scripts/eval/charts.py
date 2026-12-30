@@ -5,7 +5,7 @@
               [--ab <A/B dir>] [--flame-old <dir>] [--flame-new <dir>]
               [--zstd-before <bench txt>] [--zstd-after <bench txt>]
 
-Run dirs are scripts/bench/eval/parallel.sh outputs (scorecard.md and the
+Run dirs are scripts/eval/parallel.sh outputs (scorecard.md and the
 *.jsonl files); --ab holds <before|after>-<round>/resume.jsonl; the flame
 dirs are scripts/bench/proxies/profile.sh outputs (<workload>/by-crate.txt,
 stat.txt and <workload>.load.json); the zstd files are
@@ -171,7 +171,7 @@ def chart_tally(old, new, out):
         "Share of scorecard rows where WaFi leads, ties or trails nginx, HAProxy, Envoy and Caddy; "
         "count on each segment",
         "Evaluations of 2026-12-28 (b432894) and 2026-12-29 (53cf06c), 25 and 28 scenarios, "
-        "4 rigs each (Xeon 8370C, D4s_v5 proxy). scripts/bench/eval/report.py",
+        "4 rigs each (Xeon 8370C, D4s_v5 proxy). scripts/eval/report.py",
     )
     save(fig, out, "01-scorecard")
 
@@ -213,7 +213,7 @@ def chart_tls_memory(old, new, out):
         "P5: 50,000 keep-alive TLS connections held idle; memory of the proxy process over the "
         "connections",
         "Evaluation of 2026-12-29 (53cf06c) against 2026-12-28 (b432894); "
-        "scripts/bench/eval/conns.sh, D4s_v5 proxy",
+        "scripts/eval/conns.sh, D4s_v5 proxy",
     )
     save(fig, out, "02-idle-tls-memory")
 
@@ -263,7 +263,7 @@ def chart_handshake_ab(new, ab, out):
         "The TLS rewrite did not make handshakes more expensive",
         "P4 connection churn: the 595 µs in the full run did not reproduce when the two builds "
         "alternated on one rig",
-        "A/B on rig 5 (D4s_v5), 2026-12-29; scripts/bench/eval/resume.sh",
+        "A/B on rig 5 (D4s_v5), 2026-12-29; scripts/eval/resume.sh",
     )
     save(fig, out, "03-handshake-ab")
 
@@ -402,7 +402,7 @@ def chart_scale(new, out):
         "WaFi leads at every core count",
         "P6: saturated HTTP/1.1 GET /1k over TLS, the proxy limited to 1 core, 2 cores, then every vCPU",
         "Evaluation of 2026-12-29 (53cf06c), one rig for every engine (rig 3, D4s_v5); "
-        "scripts/bench/eval/scale.sh",
+        "scripts/eval/scale.sh",
     )
     save(fig, out, "06-scale-up")
 
@@ -436,7 +436,7 @@ def chart_slo_ratio(old, new, out):
         "Near capacity WaFi needs about 5% less CPU per request than nginx, in both runs",
         "P1 production mix: WaFi's proxy CPU per request ÷ nginx's at each offered rate (same rig within a run); "
         "the lower SLO step on 12-29 was the rig",
-        "Evaluations of 2026-12-28 and 2026-12-29; scripts/bench/eval/slo.sh",
+        "Evaluations of 2026-12-28 and 2026-12-29; scripts/eval/slo.sh",
     )
     save(fig, out, "07-slo-cpu-vs-nginx")
 

@@ -36,7 +36,7 @@ sed "s|@CRS@|/opt/bench/coreruleset|" "$HERE/waf.conf.in" > /etc/bench/waf.conf
 # 900005) and an inbound anomaly threshold of 1, so any matching rule blocks.
 ACC='SecAction "id:900005,phase:1,nolog,pass,ctl:ruleRemoveById=910000,setvar:tx.blocking_paranoia_level=4,setvar:tx.crs_validate_utf8_encoding=1,setvar:tx.arg_name_length=100,setvar:tx.arg_length=400,setvar:tx.total_arg_length=64000,setvar:tx.max_num_args=255,setvar:tx.max_file_size=64100,setvar:tx.combined_file_sizes=65535,setvar:tx.inbound_anomaly_score_threshold=1"'
 awk -v acc="$ACC" '/^Include .*crs-setup/ { print acc } { print }' /etc/bench/waf.conf > /etc/bench/waf-acc.conf
-# The paranoia level 4 variants (*-pl4, eval/blazehttp.sh): the same rules at
+# The paranoia level 4 variants (*-pl4, scripts/eval/blazehttp.sh): the same rules at
 # paranoia level 4 with CRS's default anomaly threshold (5), as a deployment
 # would run them, and as BlazeHTTP's published "ModSecurity PARANOIA 4".
 PL4='SecAction "id:900006,phase:1,nolog,pass,setvar:tx.blocking_paranoia_level=4"'
@@ -312,7 +312,7 @@ if [ -n "$CPUSET" ]; then
   PIN=(taskset -c "$CPUSET"); AFFINITY=(-p "CPUAffinity=${CPUSET//,/ }")
   THREADS=$(taskset -c "$CPUSET" nproc)
 fi
-# The moment the engine is started, for start-up timing (eval/ops.sh).
+# The moment the engine is started, for start-up timing (scripts/eval/ops.sh).
 date +%s.%N > /run/bench-proxy.started
 case "$1" in
   wafi|wafi-*) setsid nohup "${PIN[@]}" wafi-gateway serve --config "/etc/bench/$1.toml" < /dev/null > "/var/log/bench-$1.log" 2>&1 & ;;

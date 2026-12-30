@@ -44,7 +44,7 @@
 # the pool, which deallocates idle ones). PLAIN and WAF are passed to all.sh.
 set -uo pipefail
 EVAL=$(cd "$(dirname "$0")" && pwd)
-PROXIES_DIR=$(cd "$EVAL/../proxies" && pwd)
+PROXIES_DIR=$(cd "$EVAL/../bench/proxies" && pwd)
 BIN=${1:?usage: parallel.sh <wafi-gateway binary> [scenario...]}; shift
 [ -n "${DRY:-}" ] || [ -x "$BIN" ] || { echo "not an executable: $BIN" >&2; exit 2; }
 SCENARIOS=("$@")
@@ -113,7 +113,7 @@ fi
 OUT=${OUT:-$HOME/wafi-work/reports/eval/parallel-$(date -u +%Y%m%d-%H%M)}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
-LEASE=${LEASE:-$(cd "$EVAL/../../ci" && pwd)/rig-lease.sh} LEASE_OWNER=${LEASE_OWNER:-eval-parallel-$$}
+LEASE=${LEASE:-$(cd "$EVAL/../ci" && pwd)/rig-lease.sh} LEASE_OWNER=${LEASE_OWNER:-eval-parallel-$$}
 LEASED=() JOBS=() WORKERS=()
 # Waits for this step's jobs only (a bare wait would wait for the renewer).
 wait_jobs() { [ ${#JOBS[@]} -eq 0 ] || wait "${JOBS[@]}"; JOBS=(); }

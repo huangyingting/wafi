@@ -1,5 +1,6 @@
 //! End-to-end HTTP + value-level evaluation harness for `wafi-semantic` over
-//! `/data/wafi-datasets/semantic-eval/`.
+//! the wafi-datasets splits (`$WAFI_DATASETS_DIR/02_splits/<split>/<slice>.jsonl.zst`,
+//! Canonical HTTP v3).
 //!
 //! Uses the exact production `wafi_inspect::model::RequestData` parser so HTTP
 //! field extraction matches `wafi-modsec` with zero parser differential, and
@@ -12,13 +13,13 @@
 //! JSON body sent as `text/plain` or without a Content-Type as JSON). The
 //! raw-body check of a structured body runs the languages rule 210003 of
 //! `scripts/bench/eval/semantic-rules.conf` runs (read from that file).
-//! `scripts/bench/eval/semantic-eval.sh` runs it, and the rule file, over
-//! the Dev slices and prints the tables docs/waf-semantic-engine.md quotes.
+//! `scripts/eval/semantic-eval.sh` runs it, and the rule file, over the
+//! train (or val) slices and prints the tables docs/evaluation.md quotes.
 //!
 //! Usage:
 //!   # Evaluate one JSONL / .jsonl.zst slice (multi-threaded):
 //!   cargo run --release -p wafi-modsec --example semantic_eval -- \
-//!     --eval /data/wafi-datasets/semantic-eval/dev/attacks_in_scope.jsonl.zst \
+//!     --eval $WAFI_DATASETS_DIR/02_splits/train/attacks_in_scope.jsonl.zst \
 //!     [--no-decode] [--threads 8] [--json-out report.json] \
 //!     [--detect-request] [--mutations [--mutations-out mutated.jsonl.zst]] \
 //!     [--no-samples]
@@ -36,11 +37,9 @@
 //!
 //!   # Dump deduplicated value-level slices using the exact same wafi-inspect parser:
 //!   cargo run --release -p wafi-modsec --example semantic_eval -- \
-//!     --dump-values /data/wafi-datasets/semantic-eval/value_slices \
-//!     /data/wafi-datasets/semantic-eval/dev/attacks_in_scope.jsonl.zst \
-//!     /data/wafi-datasets/semantic-eval/holdout/attacks_in_scope.jsonl.zst \
-//!     --benign /data/wafi-datasets/semantic-eval/dev/benign_hard.jsonl.zst \
-//!     --benign /data/wafi-datasets/semantic-eval/holdout/benign_hard.jsonl.zst
+//!     --dump-values <out_dir> \
+//!     $WAFI_DATASETS_DIR/02_splits/train/attacks_in_scope.jsonl.zst \
+//!     --benign $WAFI_DATASETS_DIR/02_splits/train/benign_hard.jsonl.zst
 
 #[path = "common/semantic_rules.rs"]
 mod semantic_rules;
@@ -1696,7 +1695,7 @@ struct EvalOptions {
     /// Where `--mutations-out` writes the mutation set.
     mutations_out: Option<Mutex<ZstdWriter>>,
     /// Keep sample requests (misses, false positives, changed verdicts);
-    /// off for the Holdout, whose records nobody looks at.
+    /// off for locked_holdout, whose records nobody looks at.
     samples: bool,
 }
 
@@ -2076,7 +2075,7 @@ fn run_dump_values(
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
     for (lang, w) in writers {
         let n = w.finish()?;
-        println!("  value_slices/by_lang/{lang}.jsonl.zst -> {n} unique values");
+        println!("  by_lang/{lang}.jsonl.zst -> {n} unique values");
         counts.insert(format!("by_lang/{lang}.jsonl.zst"), n);
     }
 
@@ -2134,7 +2133,7 @@ fn run_dump_values(
     }
     let bn = benign_w.finish()?;
     println!(
-        "  value_slices/benign_hard_values.jsonl.zst -> {bn} unique values (elapsed {:.2}s)",
+        "  benign_hard_values.jsonl.zst -> {bn} unique values (elapsed {:.2}s)",
         start.elapsed().as_secs_f64()
     );
     counts.insert("benign_hard_values.jsonl.zst".to_string(), bn);

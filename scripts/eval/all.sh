@@ -15,7 +15,7 @@
 # performance scenarios, as it leaves the docker daemon on the proxy), garden
 # (C7: the HTTP Garden's images built on the client, about 30 minutes; the
 # wafi-gateway binary in WAFI_BIN, by default the proxy's own copy) and
-# guardsets (L3: GUARD_SETS, the guardsets-prep.py output). MOCK: the
+# guardsets (L3: GUARD_SETS, the guardsets_prep.py output). MOCK: the
 # wafi-mock-llm binary (default ~/wafi-work/verify/build-sea/bin/eval/).
 # PLAIN and WAF override the engine lists ("wafi nginx" ...).
 #

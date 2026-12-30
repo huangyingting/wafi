@@ -1,5 +1,5 @@
 //! Latency and throughput of the classifier by prompt length, for the
-//! evaluation's L2 scenario (scripts/bench/eval/classifier.sh):
+//! evaluation's L2 scenario (scripts/eval/classifier.sh):
 //! `latency <model dir> <f32|f16|bf16|int8> <threads> [tokens...]`.
 //!
 //! For each length, a text of about that many tokens is scored one at a time

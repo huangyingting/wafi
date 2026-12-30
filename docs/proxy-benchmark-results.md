@@ -102,7 +102,7 @@ unchanged: BlazeHTTP 78.27% at PL1, 1,506 false positives per 10,000.
 The 2026-12-28 run below is kept for comparison. Its builds (`b432894` and
 earlier) predate the changes above.
 
-## The evaluation of 2026-12-28 (scripts/bench/eval/parallel.sh)
+## The evaluation of 2026-12-28 (scripts/eval/parallel.sh)
 
 wafi-gateway built from `b432894` (per-site presets, DNS, digests, TLS
 resumption); 25 scenarios on 4 leased rigs (Xeon 8370C, proxy D4s_v5),

@@ -2,7 +2,7 @@
 current schema (CRS 4's, go-ftw 2's), so accuracy.sh can replay a CRS 3
 corpus through the WAF proxies.
 
-  ftw-v1-to-v2.py <CRS 3 tests/regression/tests> <out dir>
+  ftw_v1_to_v2.py <CRS 3 tests/regression/tests> <out dir>
 
 Per stage: `log_contains` becomes `log.match_regex`, `no_log_contains`
 `log.no_match_regex` (in cloud mode go-ftw counts the first as a test that

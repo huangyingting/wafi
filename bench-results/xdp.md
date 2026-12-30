@@ -1,7 +1,7 @@
 # XDP guard on Azure with Accelerated Networking
 
 Measured 2026-12-24, japaneast. Raw data: `xdp.json`. Runner:
-`scripts/bench/xdp.py`, setup `scripts/bench/xgw.sh` and `attack.sh`.
+`scripts/bench/xdp.py`, setup `scripts/bench/xdp-gateway.sh` and `attack.sh`.
 
 ## Setup
 

@@ -144,8 +144,8 @@ VMs.
 | build, tests, clippy, ModSecurity suites, CRS corpus | build VM | `scripts/ci/vm.sh <label> <tree> test suites crs clippy fmt` (about 13 min for all) |
 | instruction counts (A/B of a change) | build VM | `scripts/ci/cg.sh <label> <tree> <bench> "<group/fn>\|<iters>"` |
 | wall-time of a kernel per CPU family | quiet Spot VM, one per family | `scripts/bench/verify-vm.sh <vm> <size> <bench dir> <cmd>`, then `delete <vm>` |
-| the gateway against nginx, HAProxy, Envoy, Caddy | leased rigs | `scripts/bench/eval/parallel.sh <binary> [scenario...]` (leases `NRIGS` rigs, every engine of a scenario on one rig) |
-| one scenario while developing it | one leased rig | `RIG=$(scripts/ci/rig-lease.sh acquire <owner>)`, `RIG=$RIG scripts/bench/eval/<scenario>.sh`, `release` |
+| the gateway against nginx, HAProxy, Envoy, Caddy | leased rigs | `scripts/eval/parallel.sh <binary> [scenario...]` (leases `NRIGS` rigs, every engine of a scenario on one rig) |
+| one scenario while developing it | one leased rig | `RIG=$(scripts/ci/rig-lease.sh acquire <owner>)`, `RIG=$RIG scripts/eval/<scenario>.sh`, `release` |
 | long fuzzing | big Spot VM | `JOBS=8 AT_ONCE=6 fuzz/vm.sh start fuzz1 Standard_D48s_v5 3600`, `fetch`, `delete` |
 
 Rules of thumb:

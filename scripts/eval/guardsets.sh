@@ -23,7 +23,7 @@
 #
 #   [RIG=7] [OUT=dir] guardsets.sh <wafi-mock-llm binary> <sets.jsonl>
 #
-# <sets.jsonl>: {set, text, label} lines (guardsets-prep.py makes them from
+# <sets.jsonl>: {set, text, label} lines (guardsets_prep.py makes them from
 # the fetched sets). Results: $OUT/guardsets/<engine>.jsonl a text, and
 # $OUT/guardsets.jsonl (guardsets.py analyze) a set and engine.
 # REFS ("protectai/deberta-v3-base-prompt-injection-v2

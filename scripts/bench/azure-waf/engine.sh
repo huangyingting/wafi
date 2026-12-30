@@ -5,7 +5,7 @@
 #               bytes to the gateway's private frontend (10.0.250.10:443);
 #               TLS, HTTP/2 and the WAF are the gateway's. The extra L4 hop
 #               adds latency, so the performance runs target the gateway
-#               directly (TARGET_OVERRIDE in eval/env.sh) instead.
+#               directly (TARGET_OVERRIDE in scripts/eval/env.sh) instead.
 # and the like-for-like rule set for WaFi and nginx + ModSecurity:
 #   wafi-waf33, nginx-waf33   CRS 3.3.2 (the base of DRS 2.1) at paranoia
 #               level 1 and threshold 5, as the -waf variants (waf.conf.in,

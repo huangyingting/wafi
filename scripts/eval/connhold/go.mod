@@ -1,4 +1,4 @@
-module wafi/bench/eval/connhold
+module wafi/eval/connhold
 
 go 1.26.0
 

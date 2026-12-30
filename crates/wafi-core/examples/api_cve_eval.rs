@@ -1,6 +1,7 @@
 //! Zero-rule-fitting evaluation of WaFi's Contract-Driven API Security engine
-//! (`wafi_core::api`, Issues #149, #169) over the synced 2020–2026 API Security
-//! CVE corpus (`cves_api_security.jsonl.zst`).
+//! (`wafi_core::api`, Issues #149, #169) over wafi-datasets' API Security CVE
+//! split (`$WAFI_DATASETS_DIR/02_splits/api_security/*.jsonl.zst`, Canonical
+//! HTTP v3; the category is the record's `attack_class`).
 //!
 //! Declares a clean generic baseline OpenAPI 3.0.3 contract (zero CVE patterns),
 //! replays:
@@ -10,28 +11,43 @@
 //!   2. Synthesized benign normal-traffic requests (matching the contract) to
 //!      confirm 0.00% FPR;
 //!   3. Real IDOR/BOLA CVE endpoints replayed as multi-ID traversals through
-//!      `BolaTracker` (both path-ID and query-ID slots).
+//!      `BolaTracker` (both path-ID and query-ID slots);
+//!   4. with `--benign`, real benign traffic: per site (Host), a contract is
+//!      learned from every other request (`Inventory::openapi`) and enforced
+//!      on the rest; the share refused is the positive model's FPR.
 //!
 //! Usage:
 //!   cargo run --release -p wafi-core --example api_cve_eval -- \
-//!     /data/wafi-datasets/cves-2020-2026/cves_api_security.jsonl.zst
+//!     --cves $WAFI_DATASETS_DIR/02_splits/api_security/cves_api_security.jsonl.zst \
+//!     [--benign $WAFI_DATASETS_DIR/02_splits/val/benign_full.jsonl.zst] \
+//!     [--benign-limit 5000]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
 use std::net::IpAddr;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 
 use serde::Deserialize;
 use wafi_core::api::{
     ActorIdentity, ApiConfig, BolaConfig, ContractRequest, CustomEndpointSpec, CustomParamSpec,
     Inventory, Mode, SiteApi, Spec, extract_object_access,
 };
+use wafi_core::ext::VerifiedAuthMethod;
 
 #[derive(Debug, Deserialize)]
 struct ApiCveRecord {
     group_id: String,
-    api_category: String,
+    attack_class: String,
+    #[serde(default)]
     is_kev: bool,
+    method: String,
+    uri: String,
+    #[serde(default)]
+    headers: Vec<(String, String)>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BenignRecord {
     method: String,
     uri: String,
     #[serde(default)]
@@ -80,10 +96,115 @@ fn split_uri(uri: &str) -> (&str, &str) {
     }
 }
 
+fn zstd_lines(path: &str) -> anyhow::Result<(Child, std::io::Lines<BufReader<ChildStdout>>)> {
+    let mut child = Command::new("zstdcat")
+        .arg(path)
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let reader = BufReader::new(child.stdout.take().unwrap());
+    Ok((child, reader.lines()))
+}
+
+/// The share of real benign requests a contract learned from the same
+/// site's other requests refuses: per Host, even requests teach the
+/// inventory, odd ones are checked against `Spec::compile(inventory.openapi())`.
+fn benign_learned_contract(path: &str, limit: usize) -> anyhow::Result<()> {
+    let (mut child, lines) = zstd_lines(path)?;
+    let mut by_host: BTreeMap<String, Vec<BenignRecord>> = BTreeMap::new();
+    let mut n = 0usize;
+    for line in lines {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let rec: BenignRecord = wafi_common::json::from_str(&line)?;
+        let host = rec
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+            .map_or_else(String::new, |(_, v)| v.to_ascii_lowercase());
+        by_host.entry(host).or_default().push(rec);
+        n += 1;
+        if limit != 0 && n >= limit {
+            break;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let claims = BTreeMap::new();
+    let ip: IpAddr = "198.51.100.7".parse()?;
+    let now = 1_700_000_000u64;
+    let (mut checked, mut refused) = (0usize, 0usize);
+    let mut by_dev: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for (host, recs) in &by_host {
+        let inv = Inventory::default();
+        for rec in recs.iter().step_by(2) {
+            let (p, q) = split_uri(&rec.uri);
+            inv.record_detailed(
+                5000,
+                &rec.method,
+                p,
+                q,
+                None,
+                &[],
+                Some(ip),
+                false,
+                200,
+                now,
+            );
+        }
+        let spec = Spec::compile(&inv.openapi(host))?;
+        for rec in recs.iter().skip(1).step_by(2) {
+            let (p, q) = split_uri(&rec.uri);
+            let req = ContractRequest {
+                method: &rec.method,
+                path: p,
+                query: q,
+                headers: &rec.headers,
+                principal_id: None,
+                principal_scopes: &[],
+                principal_auth: None,
+                claims: &claims,
+                require_verified_principal: false,
+            };
+            checked += 1;
+            if let Err(dev) = spec.check_request(&req) {
+                refused += 1;
+                *by_dev.entry(dev.kind.as_str()).or_insert(0) += 1;
+            }
+        }
+    }
+    println!(
+        "Learned contract FPR : {refused}/{checked} ({:.2}%) over {} sites, {n} benign requests",
+        100.0 * refused as f64 / checked.max(1) as f64,
+        by_host.len()
+    );
+    println!("  By DeviationKind    : {by_dev:?}");
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
-    let path = std::env::args().nth(1).unwrap_or_else(|| {
-        "/data/wafi-datasets/cves-2020-2026/cves_api_security.jsonl.zst".to_string()
-    });
+    let mut cves: Option<String> = None;
+    let mut benign: Option<String> = None;
+    let mut benign_limit = 0usize;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--cves" => cves = args.next(),
+            "--benign" => benign = args.next(),
+            "--benign-limit" => {
+                benign_limit = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| anyhow::anyhow!("--benign-limit needs a number"))?;
+            }
+            _ => anyhow::bail!(
+                "usage: api_cve_eval --cves <cves.jsonl.zst> [--benign <benign.jsonl.zst>] [--benign-limit N]"
+            ),
+        }
+    }
+    let path = cves.ok_or_else(|| anyhow::anyhow!("--cves <cves.jsonl.zst> is required"))?;
     let doc = wafi_common::yaml::to_json(BASELINE_CONTRACT)?;
     let spec = Spec::compile(&doc)?;
     let inv = Inventory::default();
@@ -91,7 +212,8 @@ fn main() -> anyhow::Result<()> {
     let ip: IpAddr = "203.0.113.10".parse()?;
     let now = 1_700_000_000u64;
 
-    // 1. Verify benign baseline traffic -> 0% FPR.
+    // 1. Verify benign baseline traffic -> 0% FPR. A caller with a principal
+    //    was authenticated by the gateway (a verified bearer API key).
     let benign_cases = [
         ("GET", "/health", "", None),
         ("GET", "/api/v2/orders", "page=1&status=open", Some("u-1")),
@@ -107,7 +229,7 @@ fn main() -> anyhow::Result<()> {
             headers: &[],
             principal_id: pid,
             principal_scopes: &[],
-            principal_auth: None,
+            principal_auth: pid.map(|_| VerifiedAuthMethod::ApiKeyBearer),
             claims: &claims,
             require_verified_principal: true,
         };
@@ -116,12 +238,8 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    // 2. Stream all 2020-2026 API Security CVEs through positive contract + Shadow Inventory.
-    let mut child = Command::new("zstdcat")
-        .arg(&path)
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let reader = BufReader::new(child.stdout.take().unwrap());
+    // 2. Stream all API Security CVEs through positive contract + Shadow Inventory.
+    let (mut child, lines) = zstd_lines(&path)?;
 
     let mut total_reqs = 0usize;
     let mut blocked_reqs = 0usize;
@@ -132,7 +250,7 @@ fn main() -> anyhow::Result<()> {
     let mut idor_records: Vec<ApiCveRecord> = Vec::new();
     let mut seen_idor_cves: BTreeSet<String> = BTreeSet::new();
 
-    for line in reader.lines() {
+    for line in lines {
         let line = line?;
         if line.trim().is_empty() {
             continue;
@@ -154,7 +272,7 @@ fn main() -> anyhow::Result<()> {
             claims: &claims,
             require_verified_principal: true,
         };
-        let entry = by_cat.entry(rec.api_category.clone()).or_insert((0, 0));
+        let entry = by_cat.entry(rec.attack_class.clone()).or_insert((0, 0));
         entry.0 += 1;
         if let Err(dev) = spec.check_request(&creq) {
             blocked_reqs += 1;
@@ -177,7 +295,7 @@ fn main() -> anyhow::Result<()> {
             200,
             now,
         );
-        if rec.api_category == "idor_bola" && seen_idor_cves.insert(rec.group_id.clone()) {
+        if rec.attack_class == "idor_bola" && seen_idor_cves.insert(rec.group_id.clone()) {
             idor_records.push(rec);
         }
     }
@@ -304,10 +422,11 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    println!("=== WaFi Contract-Driven API Security Eval (2020-2026 CVEs, Zero CVE Rules) ===");
+    println!("=== WaFi Contract-Driven API Security Eval ({path}, Zero CVE Rules) ===");
     println!(
-        "Benign baseline FPR : {benign_fp}/{} (0.00%)",
-        benign_cases.len()
+        "Benign baseline FPR : {benign_fp}/{} ({:.2}%)",
+        benign_cases.len(),
+        100.0 * benign_fp as f64 / benign_cases.len() as f64
     );
     println!(
         "Positive Contract   : {blocked_reqs}/{total_reqs} ({:.2}%) | KEV: {kev_blk}/{kev_tot} ({:.2}%)",
@@ -326,6 +445,9 @@ fn main() -> anyhow::Result<()> {
         "IDOR/BOLA Traversal   : {idor_detected}/{idor_tested} ({:.2}%) detected on documented CVE endpoints | benign 1-ID FPR: {idor_benign_fp}/{idor_tested}",
         100.0 * idor_detected as f64 / idor_tested.max(1) as f64
     );
+    if let Some(b) = &benign {
+        benign_learned_contract(b, benign_limit)?;
+    }
 
     assert_eq!(benign_fp, 0);
     assert_eq!(idor_benign_fp, 0);

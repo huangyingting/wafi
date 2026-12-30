@@ -17,7 +17,7 @@ scorecard compares them on each axis and never folds them into one number.
 The existing kit (docs/proxy-benchmark.md, scripts/bench/proxies) provides
 the rigs, the per-engine configurations, saturation throughput, CRS corpus
 accuracy and the attack runs. This suite adds the scenarios below in
-`scripts/bench/eval/`.
+`scripts/eval/`.
 
 The results sections are dated and name their rig. The sections below
 were measured on builds before WaFi's own HTTP types and HTTP/3 replaced
@@ -117,21 +117,34 @@ HTTP/2, so engines see identical sequences.
 
 ### Semantic engine evaluation (wafi-semantic)
 
-The semantic engine (docs/waf-semantic-engine.md) is measured on its own
-corpus besides the sets above: `semantic-eval/`, built by
-`build_semantic_eval.py` from the five cleaned sources under
-`~/wafi-work/datasets/wafi-datasets/cleaned/` (never in the repo), split
-into Dev and Holdout by group (site, day, CVE, payload skeleton, endpoint)
-so no group is in both.
+The semantic engine (docs/waf-semantic-engine.md) and the API security
+engine are measured on wafi-datasets (github.com/huangyingting/wafi-datasets,
+the only data for evaluation and testing; never in this repo). Its
+`wafi-ds` pipeline fetches the sources, normalises them to Canonical HTTP v3
+and cuts leakage-free splits by group (site, day, CVE, payload skeleton,
+endpoint), so no group is in two splits. Set `WAFI_DATASETS_DIR` to its
+artifacts directory (`wafi-ds pull-hf --what splits`, docs/WAFI_INTEGRATION.md
+there); the evaluation reads `$WAFI_DATASETS_DIR/02_splits/<split>/<slice>.jsonl.zst`:
 
-One command builds the slices if they are missing, checks them against
-their manifest, runs `semantic_eval` and the shipped rule file on them, and
-prints the report:
+| Split | Use |
+| --- | --- |
+| `train` | tuning: look at any record, miss or false positive |
+| `val` | calibrating thresholds; quote it next to `train` |
+| `locked_holdout` | a release's final numbers only (the rule below) |
+| `eval_temporal` | CVEs newer than everything else (zero-shot) |
+| `api_security` | API security CVEs (`api_cve_eval`) |
+
+Slices: `attacks_in_scope` (the 13 languages), `attacks_out_of_scope`,
+`benign_hard` (benign requests with attack-like syntax), `benign_full`.
+
+One command checks the slices against `02_splits/manifest.json`, runs
+`semantic_eval` and the shipped rule file on them, and prints the report:
 
 ```bash
-scripts/bench/eval/semantic-eval.sh                       # Dev: attacks_in_scope, benign_hard
-scripts/bench/eval/semantic-eval.sh --slices attacks_in_scope,benign_hard,benign_full
-scripts/bench/eval/semantic-eval.sh --holdout "v2.6 release numbers"   # see the rule below
+export WAFI_DATASETS_DIR=<wafi-datasets artifacts>
+scripts/eval/semantic-eval.sh                       # train: attacks_in_scope, benign_hard
+scripts/eval/semantic-eval.sh --splits train,val --slices attacks_in_scope,benign_hard,benign_full
+scripts/eval/semantic-eval.sh --holdout "v2.6 release numbers"   # adds locked_holdout; see the rule below
 ```
 
 `semantic_eval` measures the engine on the evaluator's own field
@@ -141,9 +154,9 @@ sent as `text/plain` or without a Content-Type is parsed as JSON). Those
 are not the shipped rule file's (`semantic.conf`) values: it
 inspects every header, and a body as wafi-modsec's body processors parse
 it. So the script also runs the rule file through `wafi-modsec`
-(`semantic_ab.py`, sets `semeval-<split>-<slice>`) on the same slices, and
+(`semantic_ab.py`, sets `ds-<split>-<slice>`) on the same slices, and
 the report puts the two side by side; quote the rule file's row for what
-a deployment sees. On Dev (2026-12-29) they agree on attacks but not on
+a deployment sees. On the retired Dev slices (2026-12-29) they agree on attacks but not on
 benign traffic: the rule file refuses two to three times as many
 requests: telemetry beacons sent as `text/plain` or without a
 Content-Type, which wafi-modsec parsed as forms; since it reads one JSON
@@ -151,12 +164,12 @@ document as JSON there (2026-12-30), the gap is about half that
 (docs/waf-semantic-engine.md, "Reproducing the numbers").
 The raw-body check of a parsed body runs exactly rule 210003's languages
 (read from the rule file). The rule file is also measured on BlazeHTTP,
-E9 and E10 (`LOCAL=1 semantic.sh`).
+E9 and E10 (`LOCAL=1 semantic-ab.sh`).
 
 **The report every release gives** (`semantic_report.py`, from the JSON
 reports):
 1. the run: date, commit, machine, decode, the raw-body languages, the
-   data manifest;
+   splits' manifest (build date, split salt, checksum);
 2. headline: recall on the attack slice, FPR on each benign slice, at
    Medium+ and High, for the engine, and the rule file's refusals on the
    same slices;
@@ -193,24 +206,31 @@ not counted; the report gives how many requests each applies to.
 complements E15, which searches for bypasses of SQL injection adaptively.
 
 **Holdout rule.**
-1. Dev is for development: look at any Dev record, miss or false
-   positive, and tune on them.
-2. The Holdout gives a release's final numbers, once, after tuning has
+1. `train` is for development: look at any record, miss or false
+   positive, and tune on them. `val` calibrates thresholds.
+2. `locked_holdout` gives a release's final numbers, once, after tuning has
    stopped: `semantic-eval.sh --holdout "<release and why>"`, from a clean,
-   committed tree. The script records each use (date, commit, user, reason)
-   in `semantic-eval/holdout/USES.log` and keeps no sample records, only
-   counts.
-3. Nobody looks at Holdout records, misses or false positives, and no
-   change is made because of a Holdout result. If one is (a regression
-   seen there and fixed), that Holdout is spent.
-4. A Holdout serves one release report. After that, and once it is spent,
-   its numbers are labelled "seen Holdout", and the next release cuts a new
-   one from data the engine has not been tuned on (new sources or later
-   dates), with a new split salt in `build_semantic_eval.py`.
+   committed tree. The scripts append each use (date, commit, user, reason)
+   to `docs/locked-holdout-uses.log`, in the repo rather than beside the
+   data (a pulled copy or a cache, one per machine): commit the lines with
+   the numbers they produced. They keep no sample records, only counts.
+3. Nobody looks at `locked_holdout` records, misses or false positives,
+   and no change is made because of a `locked_holdout` result. If one is (a
+   regression seen there and fixed), that holdout is spent.
+4. A holdout serves one release report. After that, and once it is spent,
+   its numbers are labelled "seen holdout", and wafi-datasets cuts a new
+   one (a new split salt in its `manifests/holdout_guard.json`, or data the
+   engine has not been tuned on).
 
-The current Holdout (salt `wafi-semantic-eval-v1`) was reported for every
-version from v1 to v2.5, so its numbers are "seen Holdout". A new one is
-still to be cut.
+wafi-datasets keeps the salt of the retired Dev/Holdout split
+(`wafi-semantic-eval-v1`) on purpose: its `holdout_guard.json` names
+`openappsec_legit`, `wamm`, `modsec30d` and `waftester` as keeping that
+Holdout ("legacy holdout parity") and forbids changing the salt. That
+Holdout was reported for every version from v1 to v2.5, so `locked_holdout`
+numbers on those four sources are "seen holdout". `nuclei_cves` is split
+anew (by CVE and year), and `openappsec_malicious`, `crs_regression`,
+`hf_aiwaf` and `payloads_curated` are new. Report the two groups apart
+until a new holdout is cut.
 
 ### 3. Protocol correctness and smuggling
 
@@ -283,24 +303,24 @@ runs every scenario on the rigs scripts/bench/proxies creates.
 
 ## Running it
 
-The scripts are in `scripts/bench/eval/`. They use the rigs of
+The scripts are in `scripts/eval/`. They use the rigs of
 `scripts/bench/proxies` (`RIG=n`, default 7; created with `up.sh` and
 installed with `setup.sh`) and start a deallocated rig themselves. Results
 go to `$OUT` (default `~/wafi-work/reports/eval/<date>`), one JSON-lines
 file per scenario.
 
 ```bash
-scripts/bench/eval/all.sh                         # everything but the soak, then $OUT/scorecard.md (about 3 hours)
-scripts/bench/eval/all.sh soak                    # the one-hour soak, wafi and nginx (SOAK_ENGINES)
-scripts/bench/eval/all.sh gotestwaf evasion       # some scenarios
-PLAIN="wafi nginx" WAF="wafi-waf nginx-waf" scripts/bench/eval/all.sh slo
-python3 scripts/bench/eval/report.py "$OUT"       # the scorecard again
-scripts/bench/eval/parallel.sh target/release/wafi-gateway   # everything but the soak on six leased rigs at once (about 2 hours: the WebSocket run)
-NRIGS=2 scripts/bench/eval/parallel.sh <bin> h2spec tls      # some scenarios on two rigs
-RIGS="4 5" scripts/bench/eval/parallel.sh <bin> h2spec tls   # on rigs already held
-DRY=1 NRIGS=4 scripts/bench/eval/parallel.sh -               # the schedule only, no rig touched
-DRY=1 NRIGS=4 DRY_ACTUAL=<run> scripts/bench/eval/parallel.sh -   # ... with a run's real minutes
-python3 scripts/bench/eval/report.py <run> --compare <older run>   # <run>/compare-<older>.md: what changed beyond the rigs' noise
+scripts/eval/all.sh                         # everything but the soak, then $OUT/scorecard.md (about 3 hours)
+scripts/eval/all.sh soak                    # the one-hour soak, wafi and nginx (SOAK_ENGINES)
+scripts/eval/all.sh gotestwaf evasion       # some scenarios
+PLAIN="wafi nginx" WAF="wafi-waf nginx-waf" scripts/eval/all.sh slo
+python3 scripts/eval/report.py "$OUT"       # the scorecard again
+scripts/eval/parallel.sh target/release/wafi-gateway   # everything but the soak on six leased rigs at once (about 2 hours: the WebSocket run)
+NRIGS=2 scripts/eval/parallel.sh <bin> h2spec tls      # some scenarios on two rigs
+RIGS="4 5" scripts/eval/parallel.sh <bin> h2spec tls   # on rigs already held
+DRY=1 NRIGS=4 scripts/eval/parallel.sh -               # the schedule only, no rig touched
+DRY=1 NRIGS=4 DRY_ACTUAL=<run> scripts/eval/parallel.sh -   # ... with a run's real minutes
+python3 scripts/eval/report.py <run> --compare <older run>   # <run>/compare-<older>.md: what changed beyond the rigs' noise
 ```
 
 The rigs are a shared pool: `parallel.sh` leases `NRIGS` (6) with
@@ -411,7 +431,7 @@ failing.
 | C7 HTTP Garden | `garden.sh`, `garden/` (the Garden's images built on the client; wafi as one more transducer; `garden_fuzz.py`) | done |
 | C8 smuggler | `smuggler.sh` | done |
 | R6 slowhttptest | `slowhttp.sh` | done |
-| L3 public prompt-injection sets | `guardsets.sh`, `guardsets.py`, `guardsets-prep.py` (sets: `scripts/testdata/fetch.sh guard`) | done |
+| L3 public prompt-injection sets | `guardsets.sh`, `guardsets.py`, `guardsets_prep.py` (sets: `scripts/testdata/fetch.sh guard`) | done |
 
 **Run status.** `all.sh` records each scenario in `$OUT/status.jsonl`: `ok`
 (exit 0, results written), `partial` (a non-zero exit, but results written:
@@ -607,8 +627,8 @@ methods and content types CRS allows by default.
   media type, also each string's form arguments, since Rack reads such a
   POST as a form); anything else is still a form
   (`RequestData::parse_unknown_body`, docs/waf-feature-parity.md for the
-  security analysis). On Dev of the semantic corpus (`semantic_ab.py`,
-  `semeval-dev-*`, against the parent commit):
+  security analysis). On the retired Dev slices of the semantic corpus
+  (`semantic_ab.py`, against the parent commit):
 
   | | before | after |
   | --- | ---: | ---: |

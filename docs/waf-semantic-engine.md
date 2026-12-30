@@ -65,7 +65,7 @@ and rich evidence (`matched_snippet`, `also_matched`, `TX.0..=TX.5` captures):
   cloud secrets & DB URIs (JWT login tokens explicitly excluded; secret/PII snippets
   redacted to `prefix***[redacted]`), opt-in context-anchored Luhn PAN & ISO 7064 CN ID,
   and L2 confirmed SQLi/LFI/RCE/SSRF/reflected-XSS.
-- **CVE sync pipeline (`scripts/bench/eval/sync_cves.py`)**: pulls upstream
+- **CVE sync pipeline (`scripts/eval/sync_cves.py`)**: pulls upstream
   `projectdiscovery/nuclei-templates` (`http/cves/2020..2026`) + CISA KEV, filters out
   passive version-fingerprint and non-payload templates, and emits Schema v2 JSONL
   corpora (`cves_usable_in_scope`, `cves_usable_kev`, `cves_usable_2025_2026`).
@@ -102,7 +102,7 @@ under the Holdout rule.
 
 ### Reproducing the numbers (Dev, 2026-12-29)
 
-`scripts/bench/eval/semantic-eval.sh --slices attacks_in_scope,benign_hard,benign_full`:
+`scripts/eval/semantic-eval.sh --slices attacks_in_scope,benign_hard,benign_full`:
 the build VM (Xeon 8370C, 48 vCPU, 24 threads), engine at `a20ac36`, decode on.
 It prints every table below (`semantic_report.py`); docs/evaluation.md
 has the report's fields and the Holdout rule. The evaluator's raw-body
@@ -849,7 +849,7 @@ and needs the Dev and #158 padding checks before it can be adopted.
 | BlazeHTTP (E7), GoTestWAF false-positive texts, CSIC normal | false positives, the main gain expected |
 | PayloadsAllTheThings/SecLists (E9), nemesida (E13), HttpParams (E16), CVE PoCs (E10) | detection, per language and per position |
 | AutoSpear and WAF-A-MoLE (E15) | adversarial robustness: bypasses found per query budget |
-| `semantic-eval` Dev (and, once per release, a Holdout): `scripts/bench/eval/semantic-eval.sh` | recall per language with intervals, micro and macro; FPR per traffic type; the rule file against the engine; `detect_request`; mutation retention (docs/evaluation.md) |
+| `semantic-eval` Dev (and, once per release, a Holdout): `scripts/eval/semantic-eval.sh` | recall per language with intervals, micro and macro; FPR per traffic type; the rule file against the engine; `detect_request`; mutation retention (docs/evaluation.md) |
 | CRS regression corpus | confirmation mode's cost in CRS detections, counted and listed |
 | shadow mode (#118) | disagreements on live traffic before switching on |
 
@@ -1001,28 +1001,28 @@ in-process and 3-VM Azure rig A/B runs (`crs` vs `semantic` vs `crs+semantic`):
 ```bash
 # Local in-process A/B (no Azure rig needed; supports 10%-attack mixed traffic
 # and --csic-sample 0 for all 61,065 CSIC 2010 requests):
-LOCAL=1 scripts/bench/eval/semantic.sh \
+LOCAL=1 scripts/eval/semantic-ab.sh \
   --profiles crs,semantic,crs+semantic \
   --sets mix,cve,payloads,csic,blazehttp \
   --mix-count 1000 --attack-share 0.10
 
-# The rule file on the semantic-eval slices (semantic-eval.sh runs this too):
-LOCAL=1 scripts/bench/eval/semantic.sh --profiles semantic \
-  --sets semeval-dev-attacks_in_scope,semeval-dev-benign_hard
+# The rule file on the wafi-datasets slices (semantic-eval.sh runs this too):
+WAFI_DATASETS_DIR=<artifacts> LOCAL=1 scripts/eval/semantic-ab.sh --profiles semantic \
+  --sets ds-train-attacks_in_scope,ds-train-benign_hard
 
 # Inspect per-class and per-rule verdict deltas between two profiles:
-python3 -I scripts/bench/eval/semantic_ab.py diff \
+python3 -I scripts/eval/semantic_ab.py diff \
   ~/wafi-work/reports/semantic-ab/latest/verdicts/crs-payloads.jsonl \
   ~/wafi-work/reports/semantic-ab/latest/verdicts/crs+semantic-payloads.jsonl
 
 # Export missed attacks, FPs, or A/B deltas directly to go-ftw v2 YAML (or Rust):
-python3 -I scripts/bench/eval/semantic_ab.py export-ftw \
+python3 -I scripts/eval/semantic_ab.py export-ftw \
   ~/wafi-work/reports/semantic-ab/latest/verdicts/crs+semantic-payloads.jsonl \
   --baseline ~/wafi-work/reports/semantic-ab/latest/verdicts/crs-payloads.jsonl \
   --filter delta-catch --limit 25 --out /tmp/delta.yaml
 
 # 3-VM Azure rig A/B (wafi-waf vs wafi-semantic vs wafi-waf-semantic):
-RIG=7 scripts/bench/eval/semantic.sh
+RIG=7 scripts/eval/semantic-ab.sh
 ```
 
 

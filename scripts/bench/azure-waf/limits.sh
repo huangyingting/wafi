@@ -8,7 +8,7 @@
 #
 #   RIG=n OUT=dir limits.sh [engine...]   (default: appgw-waf wafi-waf nginx-waf)
 set -uo pipefail
-source "$(dirname "$0")/../eval/env.sh"
+source "$(dirname "$0")/../../eval/env.sh"
 ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=(appgw-waf wafi-waf nginx-waf)
 for e in "${ENGINES[@]}"; do validate_name "$e" engine; done
 rig_up

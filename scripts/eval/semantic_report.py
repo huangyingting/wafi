@@ -5,7 +5,8 @@ Reads the JSON reports `semantic_eval --json-out` wrote into one directory
 (`<split>_<slice>.json`, as semantic-eval.sh names them) and prints, as
 Markdown, the fields every release reports:
 
-  1. the run: date, commit, machine, decode, raw-body languages, data manifest;
+  1. the run: date, commit, machine, decode, raw-body languages, the
+     wafi-datasets splits' manifest;
   2. headline: recall on the attack slice and FPR on the benign slices, M+ / H;
   3. per language (strict single-language `strong_construct` attacks): n,
      recall with a 95% Clopper-Pearson interval, and the macro average
@@ -15,7 +16,7 @@ Markdown, the fields every release reports:
   6. mutation retention (#160) per transform, overall and as a macro average
      over languages.
 
-  semantic_report.py <dir> [--manifest <semantic-eval/manifest.json>] [--commit C]
+  semantic_report.py <dir> [--manifest <02_splits/manifest.json>] [--commit C]
 
 Stdlib only; run with `python3 -I`.
 """
@@ -33,9 +34,10 @@ import sys
 SLICE_ORDER = ("attacks_in_scope", "benign_hard", "benign_full")
 
 TRAFFIC_TYPE = {
-    "openappsec-legit": "web browsing (open-appsec WAF comparison, 692 sites)",
+    "openappsec_legit": "web browsing (open-appsec WAF comparison, 692 sites)",
     "wamm": "web application traffic (WAMM `000 - Normal`)",
-    "modsec30d": "production WAF log (30 days)",
+    "crs_regression": "CRS regression tests' benign cases (reported false positives)",
+    "hf_aiwaf": "synthetic hard-benign requests (ai-waf-dataset)",
 }
 
 
@@ -110,9 +112,9 @@ def ci(k: int, n: int) -> str:
 def load(d: pathlib.Path) -> dict[tuple[str, str], dict]:
     reports = {}
     for p in sorted(d.glob("*.json")):
-        split, _, slc = p.stem.partition("_")
-        if slc in SLICE_ORDER:
-            reports[(split, slc)] = json.loads(p.read_text())
+        for slc in SLICE_ORDER:
+            if p.stem.endswith("_" + slc):
+                reports[(p.stem[: -len(slc) - 1], slc)] = json.loads(p.read_text())
     return reports
 
 
@@ -141,7 +143,8 @@ def run_section(reports, args) -> None:
     if args.manifest and args.manifest.exists():
         man = json.loads(args.manifest.read_text())
         sha = hashlib.sha256(args.manifest.read_bytes()).hexdigest()[:16]
-        print(f"| data | `semantic-eval` built {man.get('generated_at_utc')}, manifest sha256 `{sha}…` |")
+        print(f"| data | wafi-datasets `02_splits` built {man.get('generated_at_utc')}, "
+              f"salt `{man.get('split_salt')}`, manifest sha256 `{sha}…` |")
     print(f"| splits | {', '.join(sorted({s for s, _ in reports}))} |")
     print()
 
@@ -170,7 +173,7 @@ def rule_file(d: pathlib.Path, reports) -> None:
     print("| --- | --- | ---: | ---: | ---: | --- |")
     for line in summary.read_text().splitlines():
         row = json.loads(line)
-        split, _, slc = row["set"][len("semeval-"):].partition("-")
+        split, _, slc = row["set"][len("ds-"):].partition("-")
         rep = reports.get((split, slc))
         if slc.startswith("attacks"):
             n, k, metric = row["attack_total"], row["attack_blocked"], "recall"
