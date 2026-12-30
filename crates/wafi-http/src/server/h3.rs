@@ -1245,7 +1245,9 @@ where
     let mut out = Vec::new();
     encode_headers_frame(Some(parts.status), &parts.headers, false, &mut out);
     write(send, &mut [Bytes::from(out)], timeout).await?;
-    if !is_head {
+    // HEAD, 204 and 304 never carry content (RFC 9110 §6.4.1), as in the
+    // HTTP/1.1 and HTTP/2 servers.
+    if !is_head && !matches!(parts.status.as_u16(), 204 | 304) {
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|e| e.to_string())?;
             match frame.into_data() {

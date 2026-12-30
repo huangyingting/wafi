@@ -31,7 +31,7 @@ echo "==> [5/12] wafi-http-types: RFC 3986 URI/authority/port/scheme and HeaderN
 cargo test -p wafi-http-types --test uri_differential --test header_diff --test msg_differential
 
 echo "==> [6/12] wafi-http: H1/H2/H3 server+client smuggling, cross-version parity, floods, wire fuzzing, router traversal"
-cargo test -p wafi-http --test h1_security --test h2_server_security --test h2_client --test h3_server --test cross_version --test router_security --test client --test h2_data_queues --test router_catch_all --test h1_response_framing
+cargo test -p wafi-http --test h1_security --test h2_server_security --test h2_client --test h3_server --test cross_version --test router_security --test client --test h2_data_queues --test router_catch_all --test h1_response_framing --test h3_response_framing
 
 echo "==> [7/12] wafi-core: decompression/polyglot, CRS/CT agreement, SSRF, SQL lexer, X.509 fuzz, origin, parser limits"
 cargo test -p wafi-core --test security_invariants --test dns_validation --test json_limits --test mmdb_crafted --test redis_limits --test schema_recursion --test operational_hardening --test api_security --test mysql_policy --test http_redirect --test zstd_frames --test api_auth_schemes --test postgres_policy --test redis_policy --test api_contract_responses
