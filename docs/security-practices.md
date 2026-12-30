@@ -30,10 +30,13 @@ Companion documents:
 2. **One canonical implementation across every security boundary.**
    Routing, WAF site presets, HTTP framing, and audit redaction must never
    re-implement host, authority, or media-type parsing independently.
-   - `wafi-core/src/sites.rs::strip_authority_host_port_bytes` is shared by
-     site routing and `wafi-core/src/waf.rs` per-site presets so an empty or
-     malformed port (`host:`, `host:x`) cannot route to one site while applying
-     another site's WAF policy (Pass-29, Pass-35).
+   - Per-site and per-route protection is chosen by the `ScopeKey` the
+     router resolved (`wafi-core/src/scope.rs`, #175): the WAF's presets,
+     modes, deep inspection and LLM protection never match the host or path
+     again, so a malformed port (`host:`, `host:x`), an encoded or dotted
+     path, or a path parameter cannot route to one site or route while
+     applying another's policy (Pass-29, Pass-35; earlier the WAF's presets
+     shared `sites.rs::strip_authority_host_port_bytes` with routing).
    - `wafi-http/src/semantics.rs` and `wafi-http/src/limits.rs` are shared by
      `server/{h1,h2,h3}.rs` so every HTTP version accepts and refuses the same
      requests.
@@ -325,7 +328,7 @@ fuzz/run.sh 60
 | HTTP/1.1, /2, /3 framing & DoS | `wafi-http` | `h1_security`, `h2_server_security`, `h2_client`, `h3_server`, `cross_version`, `router_security`, `client` | Request smuggling, `Host`==`:authority`, HTTP/1.0 & `CONNECT` validation (`pass35_rejects_malformed_http10_absolute_form_and_connect_targets`), `OPTIONS *` authority preservation (`pass35_alert11_*`), H2/H3 Rapid Reset & control floods (`pass35_alert9_*`), `STOP_SENDING` cancellation, H3 `open_uni()` timeout (`pass35_alert7_*`), non-blocking H3 streaming POST (`pass35_alert10_*`), path traversal |
 | WAF body parsing & WAFFLED salvage | `wafi-modsec` | `crs_request_bodies`, `hostile_bodies`, `security_invariants`, `persistent_collections` | WAFFLED #126 malformed body salvage (`waffled_malformed_bodies_are_refused_and_salvaged_for_crs`, `issue126_malformed_body_salvage_is_linear_and_stack_safe`), RFC 2231 behind decoy headers & XML/JSON salvage (`pass35_security_review_regressions`), linear scaling (`bodies_grow_linearly`), `ArgumentBudget`, SecLang #128 & Pass-28 lexer smuggling (`issue128_top_level_stray_backslash_preserves_pass28_invariants`), stand-in bijection |
 | Audit-log redaction & DoS | `wafi-modsec` | `audit_log` | 39 suites covering Pass-2..Pass-35: multi-backend multipart/XML/JSON/URL-encoded redaction, wide UTF-16 XML, embedded `<!DOCTYPE>` & comma-folded headers (`pass35_audit_redaction_and_dos_regressions`), `O(N)` adversarial DoS suite (`pass7_audit_redaction_and_dos_invariants` `P7-10`), symlink `O_NOFOLLOW` & native log injection |
-| Core proxy, routing, SSRF, protocols, decompression | `wafi-core` | `security_invariants`, `dns_validation`, `json_limits`, `mmdb_crafted`, `redis_limits`, `schema_recursion`, `operational_hardening`, lib `sites`/`waf`/`acme` | Site-routing vs WAF-preset host canonicalization parity (`pass29_preset_host_canonicalization_matches_site_routing`), gzip bomb ratio cap (`E3`), SQL/PG/MySQL/Redis protocol barriers, SSRF/DNS validation, X.509 fuzzing, MMDB cycle cap (`T12`), ACME JWS/HTTP-01 fake-CA issuance (`acme::issuance_tests`) |
+| Core proxy, routing, SSRF, protocols, decompression | `wafi-core` | `security_invariants`, `dns_validation`, `json_limits`, `mmdb_crafted`, `redis_limits`, `schema_recursion`, `operational_hardening`, lib `sites`/`waf`/`acme` | WAF presets by the router's scope, never the Host header (`waf::tests::scope_presets_keep_crs_initialization_prepared`, `waf_tuning::tests::settings_act_on_their_scopes_alone`), gzip bomb ratio cap (`E3`), SQL/PG/MySQL/Redis protocol barriers, SSRF/DNS validation, X.509 fuzzing, MMDB cycle cap (`T12`), ACME JWS/HTTP-01 fake-CA issuance (`acme::issuance_tests`) |
 | Common codecs, Unicode, regex, archives | `wafi-common` | `security_invariants`, `limits`, lib `ecma_regex` | 2 MiB stack recursion (`deep_nesting_is_refused_not_a_stack_overflow`), tar/PAX traversal, Punycode/IDNA linear bounds (`T5`), S3-FIFO cache bounds, YAML/regex/codec limits |
 | Auth & credential hygiene | `wafi-auth` | `security_invariants` | JWT algorithm/claim enforcement, `strip_credentials` differential matrix, per-/64 lockout, SSRF/config validation |
 | LLM guardrails & classifier | `wafi-llm`, `wafi-classifier` | `guard_invariants`, `safetensors_crafted`, `tokenizer_limits` | Cross-chunk SSE & Unicode NFKC/UTS #39 split-payload detection, tool-call JSON scanning, per-key fair-share throttling (`E5`), crafted safetensors & tokenizer resource caps |

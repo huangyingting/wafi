@@ -34,12 +34,17 @@ action = "block"
 status = 404
 when = { path_regex = '(?i)^/(?:\.env|\.git/|\.aws/|wp-(?:admin|login|content|includes)|phpmyadmin|xmlrpc\.php|actuator/|cgi-bin/|vendor/phpunit)' }
 
+# The WAF refuses what it finds (gateway.toml loads the rules; how they act
+# on each site and route is this file's, docs/gateway.md "Profiles").
+[defaults]
+waf = { mode = "block" }
+
 # LLM traffic: credentials pasted into prompts are recorded (kinds only,
 # never the values); credentials in completions are redacted; likely prompt
-# injections are recorded.
-[llm]
-input = { secrets = "detect", injection = "detect" }
-output = { secrets = "redact" }
+# injections are recorded. Personal data is not looked for.
+[defaults.llm]
+input = { pii = "off", secrets = "detect", injection = "detect" }
+output = { pii = "off", secrets = "redact" }
 
 # Prompt injections in prompts and tool results are refused by a classifier
 # run inside the gateway (protectai/deberta-v3-base-prompt-injection-v2;
@@ -47,7 +52,7 @@ output = { secrets = "redact" }
 # texts are scored. Requests pass if it has no verdict within 3 s. Sized for
 # the 2-vCPU gateway VM: one batch at a time, on both cores; weights in f16
 # (verdicts as f32, a third less memory).
-[llm.injection_model]
+[defaults.llm.injection_model]
 model_dir = "/var/lib/wafi/models/prompt-injection"
 mode = "block"
 threads = 2

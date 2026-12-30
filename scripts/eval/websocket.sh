@@ -6,7 +6,7 @@
 # this script). The proxies pass frames through once the upgrade is done, so
 # a failure is the proxy's; WaFi is measured twice: as a plain proxy
 # (wafi-ws) and with every message inspected (wafi-wsi: the WAF on and
-# `websocket` inspection in the site's policy (the site named bench.test,
+# `websocket` inspection in the site's policy (the site named bench, host bench.test,
 # which the client connects to), limits raised out of the way:
 # 16 MiB messages, binary allowed; permessage-deflate is agreed with the
 # client and its messages inflated for inspection). wafi-wsid is wafi-wsil
@@ -66,15 +66,21 @@ trap 'ssh -n "$BACKEND" "sudo systemctl stop bench-wsecho" 2> /dev/null; ssh -n 
 
 # The -ws variants: each engine's plain configuration with the echo server
 # as its upstream and what it needs to pass an upgrade on.
-POLICY='[sites."bench.test"]
+# The WAF blocking (the policy's mode, #175), and the site's messages inspected.
+POLICY='[defaults]
+waf = { mode = "block" }
+[sites.bench]
 websocket = { max_message_bytes = 16777216, max_messages_per_minute = 100000000, allow_binary = true }'
 POLICY_BIN=${POLICY/allow_binary = true/allow_binary = true, binary = \"limits\"}
+POLICY_DETECT=${POLICY/mode = \"block\"/mode = \"detect\"}
 ssh "$PROXY" "sudo bash -s" <<EOF
 set -e
 cd /etc/bench
 sed 's|:8080"|:9001"|' wafi.toml > wafi-ws.toml
 printf '%s\n' '$POLICY' > ws-policy.toml
-{ sed -e 's|:8080"|:9001"|' -e 's|^kind = "proxy"$|hosts = ["bench.test"]\nkind = "proxy"|' wafi-waf.toml; printf '[security]\npolicy_file = "/etc/bench/ws-policy.toml"\n'; } > wafi-wsi.toml
+sed -e 's|:8080"|:9001"|' -e 's|^name = "default"$|name = "bench"\nhosts = ["bench.test"]|' \
+    -e 's|/etc/bench/security-block.toml|/etc/bench/ws-policy.toml|' wafi-waf.toml > wafi-wsi.toml
+grep -q ws-policy.toml wafi-wsi.toml
 wafi-gateway check --config wafi-ws.toml > /dev/null
 wafi-gateway check --config wafi-wsi.toml > /dev/null
 # wafi-wsil: the same with the WAF's body limits (which a message is held
@@ -83,8 +89,10 @@ wafi-gateway check --config wafi-wsi.toml > /dev/null
 { cat waf.conf; printf 'SecRequestBodyLimit 33554432\nSecRequestBodyNoFilesLimit 33554432\n'; } > waf-wsl.conf
 sed 's|/etc/bench/waf.conf|/etc/bench/waf-wsl.conf|' wafi-wsi.toml > wafi-wsil.toml
 wafi-gateway check --config wafi-wsil.toml > /dev/null
-sed 's|^mode = "block"$|mode = "detect"|' wafi-wsil.toml > wafi-wsid.toml
-grep -q '^mode = "detect"$' wafi-wsid.toml
+printf '%s\n' '$POLICY_DETECT' > ws-policy-detect.toml
+grep -q 'mode = "detect"' ws-policy-detect.toml
+sed 's|/etc/bench/ws-policy.toml|/etc/bench/ws-policy-detect.toml|' wafi-wsil.toml > wafi-wsid.toml
+grep -q ws-policy-detect wafi-wsid.toml
 wafi-gateway check --config wafi-wsid.toml > /dev/null
 printf '%s\n' '$POLICY_BIN' > ws-policy-bin.toml
 grep -q 'binary = "limits"' ws-policy-bin.toml

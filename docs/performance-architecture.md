@@ -458,7 +458,7 @@ its precedence, and decides with a typed answer.
 | --- | --- | --- | --- |
 | 0 | WAF body phase | the site's WAF is on (with no body read: only if the edge guard left the body phase pending) | `Refuse`: the WAF's denial, `rejected:waf` |
 | 1 | antivirus (`scan_uploads`) | a body was read and is scannable | `Refuse`: 403 `rejected:malware`, or 503 when unavailable and not failing open |
-| 2 | API description (`[sites."<host>".api]`, its JSON Schemas) | the operation has a body description | `Note`: acted on after the rest (refused in block mode, recorded in detect mode) |
+| 2 | API description (`[sites.<name>.api]`, its JSON Schemas) | the operation has a body description | `Note`: acted on after the rest (refused in block mode, recorded in detect mode) |
 
 (A fourth, the policy's per-route `schemas`, at precedence 1, was removed
 2026-12-30: the API description covers it.)

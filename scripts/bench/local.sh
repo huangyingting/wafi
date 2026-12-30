@@ -28,7 +28,6 @@ max_connections_per_ip = 1000000
 name = "default"
 kind = "proxy"
 upstreams = ["http://127.0.0.1:18081"]
-waf = "off"
 CONF
 ulimit -n 1000000
 taskset -c 6,7 "$ROOT/target/release/examples/bench_backend" 127.0.0.1:18081 &

@@ -10,4 +10,3 @@ max_connections_per_ip = 1000000
 name = "default"
 kind = "proxy"
 upstreams = ["http://127.0.0.1:56062"]
-waf = "off"

@@ -33,8 +33,10 @@ PORT=${WAFI_PROFILE_PORT:-28443}
 WAF=${WAFI_PROFILE_WAF:-block}
 OUT=$WORK/waf-$WAF
 mkdir -p "$OUT"
-sed "s|@WORK@|$WORK|g; s|@DIR@|$DIR|g; s|@REPO@|$REPO|g; s|@PORT@|$PORT|g; s|@ADMIN_PORT@|$((PORT + 1))|g; s|@WAF@|$WAF|g" \
+sed "s|@WORK@|$WORK|g; s|@DIR@|$DIR|g; s|@REPO@|$REPO|g; s|@PORT@|$PORT|g; s|@ADMIN_PORT@|$((PORT + 1))|g" \
   "$DIR/gateway.toml.in" >"$WORK/gateway.toml"
+# The policy beside this script, with the WAF's mode (the policy's).
+{ cat "$DIR/security.toml"; printf '\n[floor]\nmode = "off"\n\n[defaults]\nwaf = { mode = "%s" }\n' "$WAF"; } >"$WORK/security.toml"
 python3 -I - "$WORK/body.json" <<'EOF'
 import json, sys
 body = {"user": {"name": "Alice Example", "email": "alice@example.com", "tags": ["a", "b", "c"]},

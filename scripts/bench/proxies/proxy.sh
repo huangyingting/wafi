@@ -67,7 +67,9 @@ max_connections = 1000000
 max_connections_per_ip = 1000000
 CONF
 }
-{ base; printf '[[sites]]\nname = "default"\nkind = "proxy"\nupstreams = ["http://%s"]\nwaf = "off"\n' $UP; } > /etc/bench/wafi.toml
+{ base; printf '[[sites]]\nname = "default"\nkind = "proxy"\nupstreams = ["http://%s"]\n' $UP; } > /etc/bench/wafi.toml
+# The WAF blocking: the policy's mode.
+printf '[defaults]\nwaf = { mode = "block" }\n' > /etc/bench/security-block.toml
 # wafi-gateway builds its WAF from the same CRS with its own engine settings
 # (crates/wafi-core/waf/engine.conf: the recommended body rules of waf.conf,
 # stricter) instead of waf.conf's; the variants' settings go before the CRS
@@ -75,7 +77,8 @@ CONF
 # other engines run it.
 wafi_waf() {
   base
-  printf '[waf]\nmode = "block"\ncrs = "/opt/bench/coreruleset"\nsemantic = false\nbefore_crs = [%s]\n' "$1"
+  printf '[waf]\ncrs = "/opt/bench/coreruleset"\nsemantic = false\nbefore_crs = [%s]\n' "$1"
+  printf '[security]\npolicy_file = "/etc/bench/security-block.toml"\n'
   printf '[[sites]]\nname = "default"\nkind = "proxy"\nupstreams = ["http://%s"]\n' $UP
 }
 wafi_waf '' > /etc/bench/wafi-waf.toml

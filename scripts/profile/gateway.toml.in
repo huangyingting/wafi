@@ -18,13 +18,14 @@ requests_per_minute_per_ip = 1000000000
 max_connections = 1000000
 max_connections_per_ip = 1000000
 
+# The WAF's mode is the policy's (profile.sh writes it: @DIR@/security.toml
+# with [defaults] waf.mode).
 [waf]
-mode = "@WAF@"
 crs = "@REPO@/third_party/coreruleset"
 semantic = false
 
 [security]
-policy_file = "@DIR@/security.toml"
+policy_file = "@WORK@/security.toml"
 audit_log = "@WORK@/logs/security.jsonl"
 state_dir = "@WORK@/state"
 

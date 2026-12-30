@@ -64,12 +64,13 @@ upstreams = ["http://127.0.0.1:$UP"]
 CONF
   if [ "$2" = 1 ]; then
     # The CRS alone (as the nginx comparison runs it), and any rule files.
-    printf '[waf]\nmode = "block"\ncrs = "%s"\nsemantic = false\nrules = [' "$REPO/third_party/coreruleset"
+    # Blocking: the policy's mode.
+    printf '[defaults]\nwaf = { mode = "block" }\n' > "$W/security.toml"
+    printf '[security]\npolicy_file = "%s"\n' "$W/security.toml"
+    printf '[waf]\ncrs = "%s"\nsemantic = false\nrules = [' "$REPO/third_party/coreruleset"
     sep=
     for f in $3; do printf '%s"%s"' "$sep" "$f"; sep=', '; done
     printf ']\n'
-  else
-    printf 'waf = "off"\n'
   fi
   [ "$1" = 1 ] && printf '[tls]\nmode = "files"\ncert_file = "%s"\nkey_file = "%s"\n' "$W/cert.pem" "$W/key.pem"
   return 0

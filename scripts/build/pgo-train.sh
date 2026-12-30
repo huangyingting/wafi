@@ -41,6 +41,8 @@ GPID=
 trap 'kill $UPID $GPID 2>/dev/null || true' EXIT
 
 # conf <listen> <admin port> <tls 0|1>
+# The profiling policy, the WAF blocking (the policy's mode).
+{ cat "$REPO/scripts/profile/security.toml"; printf '\n[defaults]\nwaf = { mode = "block" }\n'; } >"$WORK/security.toml"
 conf() {
   cat <<CONF
 listen = "127.0.0.1:$1"
@@ -54,10 +56,9 @@ requests_per_minute_per_ip = 1000000000
 max_connections = 1000000
 max_connections_per_ip = 1000000
 [waf]
-mode = "block"
 crs = "$REPO/third_party/coreruleset"
 [security]
-policy_file = "$REPO/scripts/profile/security.toml"
+policy_file = "$WORK/security.toml"
 audit_log = "$WORK/logs/security-$1.jsonl"
 state_dir = "$WORK/state"
 [[sites]]

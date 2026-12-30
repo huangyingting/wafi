@@ -76,11 +76,12 @@ The gateway reloads the file within two seconds.
 
 **WAF false positive.** Find the rule IDs in the security audit log
 (`waf_rules`) or the request log (`waf` field) and add a targeted exclusion
-to `[waf]` in `deploy/gateway/security.toml` (for example
-`exclusions = [{ rules = ["942100"], target = "ARGS:input" }]`; JSON
+to `[defaults]`'s `waf` in `deploy/gateway/security.toml` (for example
+`waf = { mode = "block", exclusions = [{ rules = ["942100"], target = "ARGS:input" }] }`; JSON
 arguments use ModSecurity v2 names, so `{"input": ...}` is `ARGS:input` and
 `{"a": {"b": ...}}` is `ARGS:a.b`), then
-run `configure`. For a quick stop-gap, set `waf_mode = "detect"`.
+run `configure`. For a quick stop-gap, set `waf_mode = "detect"` (the
+environment's, written into the policy's `[defaults]` by `configure`).
 
 **Change the security policy.** Edit `deploy/gateway/security.toml` and run
 `configure`, or edit `/etc/wafi/security.toml` on the gateway for an

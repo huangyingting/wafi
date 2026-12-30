@@ -39,9 +39,10 @@ NPID=$!
   printf '[[sites]]\nname = "default"\nkind = "proxy"\nupstreams = ["http://127.0.0.1:%s"]\n' $UP
   if [ "$MODE" = waf-get ]; then
     # The CRS alone, as the nginx comparison runs it.
-    printf '[waf]\nmode = "block"\ncrs = "%s"\nsemantic = false\n' "$REPO/third_party/coreruleset"
-  else
-    printf 'waf = "off"\n'
+    # Blocking: the policy's mode.
+    printf '[defaults]\nwaf = { mode = "block" }\n' > "$W/security.toml"
+    printf '[security]\npolicy_file = "%s"\n' "$W/security.toml"
+    printf '[waf]\ncrs = "%s"\nsemantic = false\n' "$REPO/third_party/coreruleset"
   fi
 } > "$W/gw.toml"
 URL="http://127.0.0.1:$PORT/products/search?q=wireless+headphones&category=audio&sort=price_asc&page=2"

@@ -419,7 +419,6 @@ domains = ["{env.state['gateway_fqdn']}"]
 production = {str(gw.get('acme_production', True)).lower()}
 
 [waf]
-mode = "{env.cfg.get('waf_mode', 'block')}"
 crs = "/usr/share/wafi/coreruleset"
 
 [security]
@@ -673,7 +672,13 @@ def configure(env: Env) -> None:
     for unit in [*(ROOT / "deploy/gateway/systemd").glob("*.service"),
                  *(ROOT / "deploy/gateway/systemd").glob("*.timer")]:
         shutil.copy2(unit, bundle / "systemd" / unit.name)
-    shutil.copy2(ROOT / "deploy/gateway/security.toml", bundle / "etc" / "security.toml")
+    # The WAF's mode is the policy's ([defaults] waf.mode): the environment's
+    # waf_mode, if it sets one.
+    policy = (ROOT / "deploy/gateway/security.toml").read_text()
+    blocking = 'waf = { mode = "block" }'
+    assert blocking in policy, "deploy/gateway/security.toml: [defaults] waf.mode"
+    policy = policy.replace(blocking, f'waf = {{ mode = "{env.cfg.get("waf_mode", "block")}" }}', 1)
+    (bundle / "etc" / "security.toml").write_text(policy)
     shutil.copy2(ROOT / "deploy/gateway/logrotate-wafi", bundle / "etc" / "logrotate-wafi")
     shutil.copy2(ROOT / "deploy/gateway/logrotate-hourly.conf", bundle / "etc" / "logrotate-hourly.conf")
     (bundle / "secrets" / "gateway-admin.token").write_text(env.admin_token() + "\n")

@@ -68,6 +68,12 @@ only in a product that includes every module it uses.
 **Policy sections** are compiled on every policy (re)load, together with the
 rest of the policy file: a broken section keeps the previous policy in force.
 The site handler finds the compiled section with `policy.part::<T>("mine")`.
+A section named after a capability of the policy's profiles (`llm`) is not a
+section of its own: it is a key of profiles and attachments (`[defaults.llm]`,
+`[sites.<name>.llm]`, a route's), merged per site and route (#175) and
+compiled once per distinct setting for the scopes of the module's kinds; the
+handler finds the one of its request's scope with
+`policy.part_for::<T>("llm", req.extensions().get::<ScopeKey>())`.
 
 **The running extension** may provide:
 

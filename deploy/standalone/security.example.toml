@@ -3,7 +3,7 @@
 #
 # The gateway reloads this file (and files it references) when they change.
 # Validate:  wafi-gateway check --config /etc/wafi/gateway.toml
-# Reference: docs/gateway.md, "Security policy".
+# Reference: docs/gateway.md, "Configuration model" and "Security policy".
 #
 # Evaluation order for every request: origin check ([edge] require_header),
 # bans, then [[rules]] top to bottom (the first allow / block / rate_limit /
@@ -111,40 +111,90 @@ unless = { verified_bot = true }
 # user_agent = "(?i)examplebot"
 # domains = [".crawl.example.com"]
 
-# ------------------------------------------------------------- CRS tuning
-# Global and per site (keyed by any hostname of the site).
-# [waf]
-# paranoia = 1
-# anomaly_threshold = 5
-#
-# [waf.sites."app.example.com"]
-# paranoia = 2
-# disable_rules = ["920350"]
-# allowed_methods = ["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS"]
-# exclusions = [
-#   { rules = ["942100"], target = "ARGS:search" },
-#   { tags = ["attack-xss"], target = "ARGS:html", path = "/cms/" },
-# ]
+# ------------------------------------------------------------- Protection by site and route
+# How each request is protected, by the site and route gateway.toml's router
+# resolved for it (sites by their name, routes by their path; nothing here
+# matches hosts or paths itself). A scope's settings are layers, a later one
+# winning:
+#   1. the built-in profile of its handler kind: "web" (proxy), "static",
+#      "llm"; "grpc" and "graphql" where a profile or attachment names them;
+#   2. [defaults], every request;
+#   3. [sites.<name>], the site;
+#   4. [sites.<name>.routes."<path>"], the route.
+# Each names a profile (profile = "...") and may override its keys: waf, api
+# (sites only), llm, inspect_responses, scan_uploads, websocket. Tables merge
+# key by key; scalars and lists replace, except waf.disable_rules,
+# waf.exclusions, llm.patterns and api.endpoints, which append.
+# A request's effective protection, and where each setting comes from:
+#   wafi-gateway check --config /etc/wafi/gateway.toml --explain app.example.com /admin/
 
-# ------------------------------------------------------------- Deep inspection
-# Reverse-proxy sites only, keyed by any hostname of the site.
-# [sites."app.example.com"]
+# What no site or route can go below: a policy that would is refused. The
+# default is narrow (mode = "off", crs_classes = [], the body-error rules);
+# raise it to your baseline.
+[floor]
+mode = "detect"                         # no scope turns the WAF off
+# crs_classes = ["protocol"]            # CRS 911, 920, 921 run everywhere (and cannot be tuned off)
+rules = ["200002-200016"]               # the body-error rules, never disabled or excluded
+# max_body_bytes = 10485760             # no site in gateway.toml accepts larger bodies
+
+# Each distinct effective WAF profile is one engine preset (wafi-gateway
+# check reports them); each distinct LLM protection has its own detectors.
+# [limits]
+# waf_presets = 64
+# llm_guards = 8
+
+# Every request. Start new deployments in "detect" and switch to "block"
+# once the logs show no false positives.
+[defaults.waf]
+mode = "block"                          # off | detect | block
+# paranoia = 1                          # CRS paranoia level 1-4
+# anomaly_threshold = 5
+# semantic = { mode = "detect" }        # the semantic rules only record; the CRS still blocks
+
+# A profile of your own: the built-in "web", stricter.
+[profiles.admin-strict]
+profile = "web"
+waf = { paranoia = 3, allowed_methods = ["GET", "POST"] }
+
+# The site named "app" in gateway.toml.
+[sites.app]
+profile = "web"                         # the built-in profile of proxy sites
+# Deep inspection (proxy and static sites and routes):
 # inspect_responses = true              # CRS data-leakage / error-page / web-shell rules
 # scan_uploads = true                   # needs [antivirus]
 # websocket = { max_message_bytes = 65536, max_messages_per_minute = 600, allow_binary = false }
-#
+
+# CRS tuning of the site (exclusions apply where they are attached: put one
+# for some paths on the route that serves them).
+# [sites.app.waf]
+# mode = "detect"                       # this site only records
+# paranoia = 2
+# disable_rules = ["942100-942199"]   # not the floor's rules
+# allowed_methods = ["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS"]
+# exclusions = [{ rules = ["942100"], target = "ARGS:search" }]
+
+# The route "/admin/" of site app: its own profile, one rule more off.
+[sites.app.routes."/admin/"]
+profile = "admin-strict"
+waf = { disable_rules = ["942440"] }    # appended to the profile's
+
+# The route "/ai/v1/" of site app is served by the LLM API (kind = "llm"):
+# the built-in "llm" profile, personal data blocked on this route.
+# [sites.app.routes."/ai/v1/"]
+# llm = { input = { pii = "block" } }
+
 # API protection: requests (and their JSON bodies) held to an OpenAPI
 # description, discovery, BOLA, sensitive data, GraphQL, gRPC (gRPC needs the
-# site's grpc = true in gateway.toml). Reloaded with this file; a site's state
-# (inventory, BOLA trackers, runtime contract edits) is kept while its api
-# settings and files are unchanged.
-# [sites."app.example.com".api]
+# site's grpc = true in gateway.toml). Per site; reloaded with this file. The
+# site's state (inventory, BOLA trackers, runtime contract edits) is kept by
+# its name while its api settings and files are unchanged.
+# [sites.app.api]
 # mode = "block"                        # off | detect | block
 # discover = true
 # openapi = "/etc/wafi/openapi/shop.yaml"
-# [sites."app.example.com".api.bola]
+# [sites.app.api.bola]
 # mode = "detect"
-# [sites."app.example.com".api.policy]
+# [sites.app.api.policy]
 # unknown_endpoint = "detect"           # per deviation kind: off | detect | block
 #
 # [antivirus]
@@ -152,21 +202,24 @@ unless = { verified_bot = true }
 # fail_open = false
 
 # ------------------------------------------------------------- LLM protection
+# For the scopes the LLM API serves (llm sites, kind = "llm" routes): the
+# default here, per site or route in [sites.<name>] attachments. The
+# built-in "llm" profile detects personal data, credentials and injection.
 # Kinds of findings are logged, never the values.
-# [llm]
+# [defaults.llm]
 # input = { pii = "redact", secrets = "block", injection = "detect" }   # off | detect | redact | block
 # output = { pii = "redact", secrets = "redact" }
 # pii_types = ["email", "phone", "credit_card", "iban", "cn_resident_id", "hk_id", "tw_id",
 #              "jp_my_number", "kr_rrn", "sg_nric", "my_nric", "in_aadhaar", "in_pan",
 #              "th_national_id", "id_nik"]          # default: all but ip_address
 #
-# [[llm.patterns]]
+# [[defaults.llm.patterns]]           # appended to the profiles' and sites'
 # name = "project-codename"
 # regex = "(?i)project\\s+falcon"
 # mode = "block"
 # scope = "input"                     # input | output | both
 #
-# [llm.injection_model]               # local prompt-injection classifier
+# [defaults.llm.injection_model]      # local prompt-injection classifier
 # model_dir = "/var/lib/wafi/models/prompt-injection"   # wafi-gateway guard fetch-model --dir ...
 # mode = "block"                    # detect | block
 # threshold = 0.5
@@ -179,7 +232,7 @@ unless = { verified_bot = true }
 # fail_open = true                    # pass requests that get no verdict in time
 # max_windows = 4                     # 510-token windows scored per text
 #
-# [llm.content_safety]                # Azure AI Content Safety
+# [defaults.llm.content_safety]       # Azure AI Content Safety
 # endpoint = "https://<resource>.cognitiveservices.azure.com"
 # auth = { kind = "managed_identity" }  # or { kind = "api_key", key_file = "/etc/wafi/secrets/content-safety.key" }
 # prompt_shields = "block"
@@ -187,3 +240,7 @@ unless = { verified_bot = true }
 # harm_threshold = 4
 # check_output = false
 # fail_open = true
+#
+# The site named "llm-api" in gateway.toml blocks personal data:
+# [sites.llm-api.llm]
+# input = { pii = "block" }

@@ -35,10 +35,10 @@ fi
 [[ " $STAGES " == *" streams "* ]] || exit 0
 export STREAMS=${STREAMS:-10 50 200} SECS=${SECS:-20}
 UNIQUE=1 KIND=classifier-off "$EVAL/llm.sh" "$MOCK"
-# The classifier is part of the security policy (its [llm] section), in a
+# The classifier is part of the security policy ([defaults.llm]), in a
 # file of its own that the configuration names.
 POLICY=/etc/bench/llm-policy.toml
-printf -v policy '[llm]\ninput = { injection = "block" }\n[llm.injection_model]\nmodel_dir = "%s"\n' "$MODEL"
+printf -v policy '[defaults.llm]\ninput = { injection = "block" }\n[defaults.llm.injection_model]\nmodel_dir = "%s"\n' "$MODEL"
 printf '%s' "$policy" | ssh "$PROXY" "sudo tee $POLICY > /dev/null"
 printf -v on '[security]\npolicy_file = "%s"\n' "$POLICY"
 UNIQUE=1 KIND=classifier-on LLM_EXTRA="$on" "$EVAL/llm.sh" "$MOCK"

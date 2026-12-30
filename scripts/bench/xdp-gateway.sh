@@ -22,7 +22,6 @@ max_connections_per_ip = 1000000
 name = "default"
 kind = "proxy"
 upstreams = ["http://10.80.1.30:8080"]
-waf = "off"
 [xdp]
 interface = "eth0"
 mode = "auto"

@@ -84,7 +84,7 @@ Next steps:
                 in $CONFIG, then systemctl enable --now wafi-xdp
   6. Optional:  prompt-injection classifier (~740 MB):
                 runuser -u wafi -- wafi-gateway guard fetch-model --dir /var/lib/wafi/models/prompt-injection
-                then enable [llm.injection_model] in /etc/wafi/security.toml
+                then enable [defaults.llm.injection_model] in /etc/wafi/security.toml
 EOF
   exit 0
 fi

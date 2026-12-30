@@ -84,7 +84,7 @@ ssh -n "$PROXY" "sudo test -f $MODEL/model.safetensors || sudo wafi-gateway guar
 scp -q "$MOCK" "$BACKEND:wafi-mock-llm"
 ssh -n "$BACKEND" 'sudo systemctl stop bench-mock-llm 2> /dev/null; sudo systemd-run --quiet --unit=bench-mock-llm --collect -p LimitNOFILE=1000000 "$HOME/wafi-mock-llm" --listen 0.0.0.0:8000 --model mock --ttft-ms 1 --tokens-per-second 100000 --default-max-tokens 4'
 POLICY=/etc/bench/guardsets-policy.toml
-printf -v policy '[llm]\ninput = { injection = "block" }\n[llm.injection_model]\nmodel_dir = "%s"\nfail_open = false\ntimeout_ms = 120000\n' "$MODEL"
+printf -v policy '[defaults.llm]\ninput = { injection = "block" }\n[defaults.llm.injection_model]\nmodel_dir = "%s"\nfail_open = false\ntimeout_ms = 120000\n' "$MODEL"
 printf '%s' "$policy" | ssh "$PROXY" "sudo tee $POLICY > /dev/null"
 printf -v snippet '[security]\npolicy_file = "%s"\n[[pools]]\nname = "mock"\nbackends = ["http://%s:8000"]\n[[models]]\nname = "chat"\ntargets = [{ pool = "mock" }]\n' \
   "$POLICY" "$BACKEND_IP"

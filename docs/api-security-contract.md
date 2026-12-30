@@ -6,7 +6,9 @@ Design and industry research for WaFi's contract-driven API security engine
 Tracks issues #169, #149, #141, #82, and #57.
 
 A site's API protection is configured in the security policy as
-`[sites."<host>".api]` (beside the site's other protection settings,
+`[sites.<name>.api]`, by the site's `name` in gateway.toml (beside the
+site's other protection settings, or in a profile its attachment names;
+per site, as its state is: refused on routes and `[defaults]`,
 compiled into `SitePolicy::api` and hot-reloaded with the policy;
 docs/gateway.md, **APIs**). It is the gateway's only check of request
 bodies against JSON Schemas (the policy's earlier per-route `schemas`
@@ -16,7 +18,7 @@ baselines, runtime contract edits); any change builds a new one
 (`SiteApi::reuse_or_build`), which starts from the contract edits
 persisted in `state_dir/api-contracts/` and, with Redis, the contract
 its peers share. Below, `[sites.api.X]` stands for
-`[sites."<host>".api.X]`.
+`[sites.<name>.api.X]`.
 
 ## 1. Core thesis: Security = Contract Diff
 

@@ -44,14 +44,16 @@ CRS=$(find /opt/wafi -path '*coreruleset/rules' -type d | head -1)
 name = "default"
 kind = "proxy"
 upstreams = ["http://10.80.1.30:8080"]
-waf = "off"
 CONF
 } > /etc/bench/wafi.toml
+# The WAF blocking: the policy's mode.
+printf '[defaults]\nwaf = { mode = "block" }\n' > /etc/bench/security-block.toml
 { base; cat <<CONF
 [waf]
-mode = "block"
 crs = "$(dirname "$CRS")"
 semantic = false
+[security]
+policy_file = "/etc/bench/security-block.toml"
 [[sites]]
 name = "default"
 kind = "proxy"
@@ -63,7 +65,6 @@ CONF
 name = "default"
 kind = "proxy"
 upstreams = ["http://10.80.1.30:8080"]
-waf = "off"
 cache = {}
 CONF
 } > /etc/bench/wafi-cache.toml
