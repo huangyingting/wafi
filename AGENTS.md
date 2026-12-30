@@ -117,11 +117,23 @@ binary end to end, clippy and fmt. Tests run in four layers
 (`docs/development/testing.md`). Base performance claims on instruction
 counts or a quiet machine.
 
+How work flows (`docs/development/releases.md`):
+- Develop on `dev` (the default branch). Before pushing, run
+  `scripts/test/quick.sh`; push small commits. GitHub CI on the push is the
+  gate (one required check, `ci-ok`).
+- `dev` red: fix forward within minutes or revert; a `dev-red` issue opens
+  and closes itself. Never leave `dev` red for others.
+- Run the build-VM gate before pushing only for large or cross-cutting
+  changes, end-to-end debugging, or when CI cannot run something.
+- `main` is releases only: one click on the prepare-release workflow, a PR
+  dev→main merged with a merge commit; the release builds itself. Never
+  push to `main`.
+
 ```bash
 scripts/test/quick.sh [--vm]                     # layer 0: changed crates, before a commit
-scripts/dev/vm.sh <label> <worktree> [step]...   # layer 1 on the build VM, before a push
-                                                 # (steps of scripts/test/gate.sh: test suites crs e2e clippy fmt;
-                                                 #  GitHub CI runs the same gate on every push)
+git push origin HEAD:dev                         # layer 1: GitHub CI runs scripts/test/gate.sh
+scripts/dev/vm.sh <label> <worktree> [step]...   # layer 1 on the build VM, for large changes
+                                                 # (steps: test suites crs e2e clippy fmt)
 scripts/dev/daily.sh                             # layer 2 by hand: fuzz, differential, callgrind, WAF detection
 SMOKE=1 RIG=<n> scripts/eval/all.sh              # layer 3 smoke: rig scripts still work
 
@@ -130,6 +142,7 @@ cargo test --release -p <crate>
 WAFI_SIMD=portable cargo test --release -p <crate>
 scripts/test/testdata/fetch.sh && WAFI_TEST_DATA=<dir> cargo test --release -p <crate> --test 'ext_*'
 scripts/test/security-audit-tests.sh             # security invariants & audit
+scripts/test/deny.sh                             # dependency advisories, licences, duplicates (cargo-deny)
 scripts/waf/regression.sh --fetch                # WAF detection vs scripts/waf/baseline.json
 (cd tools/compare && cargo test --release)       # differential tests
 fuzz/run.sh 60                                   # workspace fuzz targets
