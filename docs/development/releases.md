@@ -179,8 +179,10 @@ flowchart LR
 
 The `package` job builds three times on a 4-core runner: the plain musl
 build of both binaries, the instrumented build with its training run, and
-the optimised build (see the measured times in the workflow's summary
-page; the job's limit is five hours).
+the optimised build. In the rehearsal of 2026-12-30 (version 0.1.0) they
+took 12, 10 + 1 and 8 minutes: 32 minutes for the job, 53 for the whole
+workflow (the gate 17, the holdout step 4). The job prints its times in
+the run's summary page; its limit is five hours.
 
 **When a job fails**, fix the cause if it is a defect (on `dev`, then a new
 release pull request: the version is not tagged, so the same version can
