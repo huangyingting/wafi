@@ -226,6 +226,28 @@ pub fn persist_path(state_dir: Option<&Path>, site: &str) -> Option<PathBuf> {
     state_dir.map(|dir| dir.join("api-contracts").join(format!("{safe_name}.json")))
 }
 
+/// Contract edit files in `<state_dir>/api-contracts/` that belong to no
+/// site in `sites` (a site renamed or removed: its edits stay under the old
+/// name and the site starts afresh), in name order.
+pub fn orphaned_contract_files<'a>(
+    state_dir: &Path,
+    sites: impl IntoIterator<Item = &'a str>,
+) -> Vec<PathBuf> {
+    let owned: std::collections::HashSet<PathBuf> = sites
+        .into_iter()
+        .filter_map(|site| persist_path(Some(state_dir), site))
+        .collect();
+    let Ok(entries) = std::fs::read_dir(state_dir.join("api-contracts")) else {
+        return Vec::new();
+    };
+    let mut orphans: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "json") && !owned.contains(p))
+        .collect();
+    orphans.sort();
+    orphans
+}
+
 impl Default for ApiConfig {
     fn default() -> Self {
         Self {
@@ -4272,6 +4294,21 @@ impl std::ops::Deref for ApiOperation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contract_files_of_renamed_sites_are_found() {
+        let dir = wafi_common::scratch::Scratch::dir("wafi-api-orphans");
+        assert!(orphaned_contract_files(&dir, ["shop"]).is_empty());
+        std::fs::create_dir_all(dir.join("api-contracts")).unwrap();
+        for name in ["shop.json", "old-shop.json", "notes.txt"] {
+            std::fs::write(dir.join("api-contracts").join(name), "{}").unwrap();
+        }
+        assert_eq!(
+            orphaned_contract_files(&dir, ["shop", "blog"]),
+            vec![dir.join("api-contracts/old-shop.json")]
+        );
+        assert!(orphaned_contract_files(&dir, ["shop", "old-shop"]).is_empty());
+    }
 
     const SPEC: &str = r##"
 openapi: 3.0.3

@@ -241,6 +241,22 @@ struct PolicyProvenance {
     trusted_refs: policy::TrustedPolicyRefs,
 }
 
+/// Warn about API contract edits kept for no current site: a site renamed
+/// starts with fresh API state, its edits left under the old name.
+fn warn_orphaned_contracts(state_dir: &std::path::Path, config: &Config) {
+    let names: Vec<&str> = if config.sites.is_empty() {
+        vec!["default"]
+    } else {
+        config.sites.iter().map(|s| s.name.as_str()).collect()
+    };
+    for file in crate::api::orphaned_contract_files(state_dir, names) {
+        tracing::warn!(
+            file = %file.display(),
+            "API contract edits of no current site (renamed or removed?): its new name starts afresh; move the file to <state_dir>/api-contracts/<name>.json to keep them"
+        );
+    }
+}
+
 fn provenance_path(config: &Config) -> Option<PathBuf> {
     let policy_file = config.security.policy_file.as_ref()?;
     match &config.security.state_dir {
@@ -360,6 +376,9 @@ impl Security {
     pub fn new(config: &Config, metrics: &Metrics) -> anyhow::Result<Self> {
         let config = Arc::new(config.clone());
         let state_dir = config.security.state_dir.clone();
+        if let Some(dir) = &state_dir {
+            warn_orphaned_contracts(dir, &config);
+        }
         let feeds = Feeds::new(state_dir.clone());
         // Virtual patches kept here (with Redis they arrive with the sync).
         let patch_file = state_dir.as_ref().map(|d| d.join("patches.json"));

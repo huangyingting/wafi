@@ -2498,7 +2498,9 @@ contract edit made while a reload rebuilds the site is kept on disk but
 may be missing from the new one until the next restart or edit. A
 gateway.toml reload is a new process: it starts as after a restart (the
 persisted edits, Redis's contract; the inventory and trackers empty), and
-a renamed site starts as a new one. A policy
+a renamed site starts as a new one: its edits stay in
+`api-contracts/<old name>.json`, which the gateway names in a warning at
+start (move the file to the new name to keep them). A policy
 submitted over the admin API cannot name an `openapi` or `descriptor_set`
 the policy on disk does not (below).
 
