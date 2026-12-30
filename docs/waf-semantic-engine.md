@@ -549,6 +549,12 @@ because the value is one piece of a larger command line or document:
   (`` <%= `id` %> ``, `<language>$(echo x>y)</language>`);
 - `() { :;};` at the start (Shellshock: the application writes the name).
 
+A redirection to a sensitive file needs only its line to parse: it acts
+whichever word the shell takes as the command, so noise glued in front
+(`!@#{}?: <in >/tmp/boot.ini`, one sh word with the noise) keeps it
+(`PosixView::parses_at`; a `semantic_detect` find, now a #159 invariant
+sample).
+
 zsh also reads `{id}` as a group, so a command zsh would run is kept
 (`;{id}`), but only when the group closes (`{id>i}~T` never does).
 cmd.exe and PowerShell commands are not checked (`;` separates nothing

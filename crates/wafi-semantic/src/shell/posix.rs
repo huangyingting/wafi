@@ -38,6 +38,8 @@ pub(crate) struct PosixView {
     /// Commands starting in these ranges of a body have a syntax error later
     /// on their line.
     dead: Vec<(Range<usize>, usize)>,
+    /// The bodies read: the value and each substitution body.
+    bodies: Vec<Range<usize>>,
 }
 
 impl PosixView {
@@ -53,6 +55,24 @@ impl PosixView {
                     .iter()
                     .any(|(r, b)| *b == body && r.contains(&pos))
             })
+    }
+
+    /// Whether the line holding `pos` parses, read in the innermost body
+    /// that holds it, whichever command the shell finds there. A
+    /// redirection acts for whatever word starts its simple command
+    /// (`NOISE{}?: >/etc/x` still writes the file).
+    pub(crate) fn parses_at(&self, pos: usize) -> bool {
+        let body = self
+            .bodies
+            .iter()
+            .filter(|r| r.contains(&pos))
+            .map(|r| r.start)
+            .max()
+            .unwrap_or(0);
+        !self
+            .dead
+            .iter()
+            .any(|(r, b)| *b == body && r.contains(&pos))
     }
 }
 
@@ -237,6 +257,7 @@ fn scan_body(
     queue: &mut Vec<(Range<usize>, usize)>,
     out: &mut PosixView,
 ) {
+    out.bodies.push(range.clone());
     let end = range.end;
     let body = range.start;
     let mut i = range.start;
