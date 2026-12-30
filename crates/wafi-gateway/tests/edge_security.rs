@@ -1419,6 +1419,117 @@ async fn api_violations_are_only_recorded_in_detect_mode() {
     );
 }
 
+/// The API protection's checks that need no contract (`api::generic`)
+/// hold on a site without one: an unsigned JSON Web Token, a header only
+/// an authenticating proxy sets, and a write granting an administrator
+/// role without credentials are refused in block mode, before and after
+/// the body is read; the same requests signed, without the header, with
+/// an ordinary role or with credentials reach the application.
+#[tokio::test]
+async fn api_checks_without_a_contract_refuse_forged_identity() {
+    let edge = Edge2::start("[sites.app.api]\nmode = \"block\"\n").await;
+    // Each refusal from its own address, so that no reputation builds up.
+    let b64 = |s: &str| wafi_common::base64::encode_url(s.as_bytes());
+    let token = |alg: &str, sig: &str| {
+        format!(
+            "{}.{}.{sig}",
+            b64(&format!(r#"{{"alg":"{alg}","typ":"JWT"}}"#)),
+            b64(r#"{"sub":"admin"}"#)
+        )
+    };
+    let get = |ip: &str, headers: &[(&str, String)]| {
+        let mut req = edge
+            .http
+            .get(format!("{}/api/v1/me", edge.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", ip);
+        for (k, v) in headers {
+            req = req.header(*k, v);
+        }
+        req.send()
+    };
+    let unsigned = get(
+        "198.51.100.62",
+        &[("authorization", format!("Bearer {}", token("none", "")))],
+    )
+    .await
+    .unwrap();
+    assert_eq!(unsigned.status(), 401);
+    let body = unsigned.json::<Value>().await.unwrap();
+    assert_eq!(body["kind"], "unsigned_token");
+    assert_eq!(body["error"], "request refused by the API protection");
+    assert_eq!(
+        get(
+            "198.51.100.63",
+            &[(
+                "authorization",
+                format!("Bearer {}", token("HS256", "c2ln"))
+            )]
+        )
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+    let spoofed = get("198.51.100.64", &[("x-remote-user", "admin".into())])
+        .await
+        .unwrap();
+    assert_eq!(spoofed.status(), 403);
+    assert_eq!(
+        spoofed.json::<Value>().await.unwrap()["kind"],
+        "trusted_header_spoofing"
+    );
+    assert_eq!(get("198.51.100.63", &[]).await.unwrap().status(), 200);
+
+    let post = |ip: &str, body: &'static str, cookie: Option<&'static str>| {
+        let mut req = edge
+            .http
+            .post(format!("{}/api/v1/users", edge.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", ip)
+            .header("content-type", "application/json")
+            .body(body);
+        if let Some(c) = cookie {
+            req = req.header("cookie", c);
+        }
+        req.send()
+    };
+    let escalation = post(
+        "198.51.100.65",
+        r#"{"username":"eve","role":"administrator"}"#,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(escalation.status(), 403);
+    assert_eq!(
+        escalation.json::<Value>().await.unwrap()["kind"],
+        "anonymous_privilege_write"
+    );
+    assert_eq!(
+        post(
+            "198.51.100.63",
+            r#"{"username":"eve","role":"subscriber"}"#,
+            None
+        )
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+    assert_eq!(
+        post(
+            "198.51.100.63",
+            r#"{"username":"bob","role":"administrator"}"#,
+            Some("session=s1")
+        )
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+}
+
 /// The endpoints the site's API inventory has seen (`METHOD /template`),
 /// sorted.
 async fn api_inventory(edge: &Edge2) -> Vec<String> {

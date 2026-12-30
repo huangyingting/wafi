@@ -2260,7 +2260,23 @@ async fn handle_inner(
         .as_ref()
         .and_then(|a| a.graphql.as_ref())
         .filter(|g| g.matches_path(path));
-    let content_type = if inspection.is_some() || api_operation.is_some() || graphql_guard.is_some()
+    // The API protection's contract-free body check (`api::generic`):
+    // writes by a caller without credentials.
+    let api_generic_body = api.is_some()
+        && matches!(
+            *req.method(),
+            wafi_http_types::Method::POST
+                | wafi_http_types::Method::PUT
+                | wafi_http_types::Method::PATCH
+        )
+        && !crate::api::generic::carries_credentials(
+            req.headers().keys().map(|k| k.as_str()),
+            req.uri().query().unwrap_or(""),
+        );
+    let content_type = if inspection.is_some()
+        || api_operation.is_some()
+        || graphql_guard.is_some()
+        || api_generic_body
     {
         req.headers()
             .get(header::CONTENT_TYPE)
@@ -2303,6 +2319,7 @@ async fn handle_inner(
         && (mode != Mode::Off
             || antivirus.is_some()
             || api_operation.is_some()
+            || api_generic_body
             || graphql_guard.is_some())
     {
         use wafi_common::future::StreamExt;
@@ -2505,6 +2522,7 @@ async fn handle_inner(
             multiple_content_types,
             antivirus,
             api_operation: api_operation.as_ref(),
+            api_generic_body,
             body_read: true,
             protocol_values: protocol_values.as_ref(),
             graphql: graphql_guard.is_some(),
@@ -2563,6 +2581,7 @@ async fn handle_inner(
             multiple_content_types,
             antivirus: None,
             api_operation: api_operation.as_ref(),
+            api_generic_body: false,
             body_read: false,
             protocol_values: protocol_values.as_ref(),
             graphql: graphql_guard.is_some(),
@@ -2635,7 +2654,11 @@ async fn handle_inner(
         return (
             StatusCode::from_u16(violation.status).unwrap_or(StatusCode::BAD_REQUEST),
             wafi_http::router::Json(wafi_common::json!({
-                "error": "request body not in the API description",
+                "error": if violation.kind.is_contract_free() {
+                    violation.kind.refusal_text()
+                } else {
+                    "request body not in the API description"
+                },
                 "kind": violation.kind.as_str(),
                 "detail": violation.reason,
             })),
@@ -3385,6 +3408,9 @@ struct BodyChecks<'a> {
     multiple_content_types: bool,
     antivirus: Option<&'a crate::security::antivirus::AntivirusConfig>,
     api_operation: Option<&'a crate::api::ApiOperation>,
+    /// The contract-free body check applies (a write without credentials
+    /// on a site with API protection).
+    api_generic_body: bool,
     /// Whether the body was read (otherwise the checks see an empty body,
     /// and the WAF's body phase runs only if the edge guard left it
     /// pending).
@@ -3460,7 +3486,7 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
                             .is_some())
             }
             BodyCheck::Antivirus => c.body_read && c.antivirus.is_some(),
-            BodyCheck::Api => c.api_operation.is_some(),
+            BodyCheck::Api => c.api_operation.is_some() || c.api_generic_body,
         }
     }
 
@@ -3544,15 +3570,16 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
             BodyCheck::Api => {
                 // The API-description check parses and walks the whole body:
                 // a long one on the compute pool, as its WAF inspection (an
-                // empty one inline).
-                let api_op = c.api_operation.expect("configured");
-                let (operation, path_vals, query_vals, content_type, owned) = (
-                    Arc::clone(&api_op.operation),
-                    api_op.path_values.clone(),
-                    api_op.query_values.clone(),
-                    c.content_type.map(str::to_owned),
-                    body.clone(),
-                );
+                // empty one inline). The contract-free check runs with it.
+                let contract = c.api_operation.map(|op| {
+                    (
+                        Arc::clone(&op.operation),
+                        op.path_values.clone(),
+                        op.query_values.clone(),
+                    )
+                });
+                let generic = c.api_generic_body.then(|| parts.method.as_str().to_owned());
+                let (content_type, owned) = (c.content_type.map(str::to_owned), body.clone());
                 let check = crate::compute::Offload::new(
                     &app.compute.check,
                     app.config.edge.waf_offload_bytes,
@@ -3560,12 +3587,24 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
                 );
                 match check
                     .run(owned.len(), move || {
-                        operation.evaluate_body_contract(
-                            content_type.as_deref(),
-                            &owned,
-                            &path_vals,
-                            &query_vals,
-                        )
+                        let mut violations = contract.map_or_else(Vec::new, |(op, path, query)| {
+                            op.evaluate_body_contract(
+                                content_type.as_deref(),
+                                &owned,
+                                &path,
+                                &query,
+                            )
+                        });
+                        if let Some(method) = generic {
+                            // Without credentials, by construction.
+                            violations.extend(crate::api::generic::check_body(
+                                &method,
+                                false,
+                                content_type.as_deref(),
+                                &owned,
+                            ));
+                        }
+                        violations
                     })
                     .await
                 {

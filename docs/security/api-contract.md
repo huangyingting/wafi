@@ -3,9 +3,10 @@
 This document explains how WaFi protects APIs beyond what the WAF's rules
 do: the design of its contract-driven API security engine
 (`crates/wafi-core/src/api/`: `mod.rs`, `bola.rs`, `sensitive.rs`,
-`protocols.rs`; wired in `edge_guard.rs`, `site_proxy.rs` and `admin.rs`),
-the industry practice it follows, its memory bounds, its OpenAPI
-extensions and admin API, and the reviews it has had. It is for operators
+`protocols.rs`, `generic.rs`; wired in `edge_guard.rs`, `site_proxy.rs` and
+`admin.rs`), the checks it makes without a contract, the industry practice
+it follows, its memory bounds, its OpenAPI extensions and admin API, and
+the reviews it has had. It is for operators
 deciding what to turn on and for anyone changing the engine. The
 configuration keys are documented in [gateway.md](../gateway.md) under
 **APIs**. Design issues: #57, #82, #141, #149, #169.
@@ -144,11 +145,13 @@ sequenceDiagram
     participant P as Proxy handler
     participant U as Upstream
     C->>G: request
+    G->>G: checks without a contract: unsigned tokens, proxy-only headers
     G->>G: route by PathTrie, authentication and scopes, claim binding
     G->>G: parameter location conflicts, typed parameters
     G->>G: sequence prerequisites, active BOLA block
     G->>P: passes, with the matched operation attached
     P->>P: request body against Content-Type, JSON Schema, readOnly
+    P->>P: without a contract: a privileged role set without credentials
     P->>U: request
     U->>P: response
     P->>P: writeOnly and sensitive data in bounded JSON
@@ -158,6 +161,9 @@ sequenceDiagram
 
 1. **Inline, on the request** (request headers, then the body in the
    proxy handler):
+   - The [checks without a contract](#checks-without-a-contract): an
+     unsigned JSON Web Token, a header only an authenticating proxy sets
+     and, on the body, a privileged role set without credentials.
    - `PathTrie::match_request(method, path)`: the operation and its path
      parameters.
    - Authentication and BFLA scope checks, and the `x-wafi-bind` claim
@@ -203,11 +209,63 @@ and the reputation `signal` it feeds to the client's score):
 | `SequenceViolation` | `detect` | `api_violation` |
 | `AuthPostureRegression` | `detect` | `api_violation` |
 | `BolaAnomaly` (enumeration, stepping, probing, an unissued object) | `bola.mode` (off without `[sites.api.bola]`) | `bola_suspect` |
+| `UnsignedToken` (no contract needed: a JSON Web Token without a signature) | the site's `mode` | `auth_failure` |
+| `TrustedHeaderSpoofing` (no contract needed: a header only an authenticating proxy sets, from a client) | the site's `mode` | `auth_failure` |
+| `AnonymousPrivilegeWrite` (no contract needed: a write without credentials granting a privileged role) | the site's `mode` | `api_violation` |
 
 The site's `mode` defaults to `detect`. An operator can override any kind
 in `[sites.api.policy]` (`off | detect | block`, by the kind's snake-case
 name, e.g. `schema_drift`) without turning off the rest of the contract
 (`ApiConfig::action_for` in `crates/wafi-core/src/api/mod.rs`).
+
+### Checks without a contract
+
+Most of the engine compares a request with a contract. Three checks need
+none: each states a rule no legitimate client of any API breaks, so they
+run on every site with API protection (`[sites.<name>.api]`), with or
+without an `openapi` file or `endpoints`
+(`crates/wafi-core/src/api/generic.rs`). The first two run in the edge
+guard on the request's head, before the contract's checks; the third runs
+on the request body in the proxy handler, with the contract's body checks.
+
+| Kind | The rule | Example refused | Status |
+| --- | --- | --- | --- |
+| `unsigned_token` | A JSON Web Token (a JWS in compact form: three base64url parts, a JSON header with an `alg`) whose `alg` is `none` (in any case) or whose signature part is empty is not a credential: RFC 8725 (JSON Web Token best current practices) §2.1 and §3.1 require refusing them. Looked for in every header value (after a scheme such as `Bearer`), every cookie and every query parameter. | `Authorization: Bearer eyJhbGciOiJub25lIn0.eyJzdWIiOiJhZG1pbiJ9.` | 401 |
+| `trusted_header_spoofing` | The headers by which an authenticating proxy tells the application who the user is are set by that proxy, never by a client: Apache's and Authelia's `Remote-User` (and `Remote-Groups`, `Remote-Email`, `Remote-Name`), `X-Remote-User`, Grafana's and Gitea's `X-WebAuth-User`, oauth2-proxy's `X-Forwarded-User`, `X-Forwarded-Email`, `X-Forwarded-Preferred-Username`, `X-Forwarded-Groups`, `X-Forwarded-Access-Token` and `X-Auth-Request-*`, Kong's `X-Consumer-*`, `X-Authenticated-Userid`, `X-Authenticated-Scope` and `X-Credential-Identifier`, Azure App Service's `X-MS-Client-Principal*`, Google IAP's `X-Goog-Authenticated-User-*` and `X-Goog-IAP-JWT-Assertion`, the AWS load balancer's `X-Amzn-OIDC-*`. So is `X-Middleware-Subrequest`, by which Next.js marks its own middleware's subrequests. An application behind a misconfigured proxy (or none) takes such a header as proof of identity. | `X-Remote-User: admin` | 403 |
+| `anonymous_privilege_write` | A write (`POST`, `PUT`, `PATCH`) carrying no credential at all does not grant a privileged role: a JSON or form body that sets a role property (`role`, `roles`, `user_role`, `access_level`, `user_level`, `account_type`, `user_type`, `capabilities`, `permissions`) to `admin`, `administrator`, `root`, `superuser`, `super_admin`, `superadmin`, `sysadmin` or `owner`, or a privilege flag (`admin`, `is_admin`, `isAdmin`, `superuser`, `is_superuser`, `is_staff`) to true, at any depth (a form key `data[user][role]` counts as `role`; every member of a JSON object is read, so a duplicate key cannot hide one). "No credential" means no `Authorization` or `Cookie` header, no header and no query parameter whose name contains `token`, `auth`, `key`, `session`, `secret` or `signature`. This is mass assignment (OWASP API3) by an anonymous caller: self-registration that makes the new account an administrator. | `POST /register` `{"username":"eve","role":"administrator"}` | 403 |
+
+What they do not do, and why:
+- `anonymous_privilege_write` cannot tell a real session from a made-up
+  cookie: a caller who adds `Cookie: a=1` is not checked. It stops
+  exploit scripts and scanners, which send no credentials; the guarantee
+  against mass assignment is a contract that marks the property
+  `readOnly` (or `additionalProperties: false`), which holds for every
+  caller. It reads JSON and `application/x-www-form-urlencoded` bodies
+  (and a body without a `Content-Type` that looks like either), not
+  multipart forms.
+- `trusted_header_spoofing` is wrong for a site whose clients reach the
+  gateway through another authenticating proxy that sets one of these
+  headers (an SSO proxy in front of WaFi, Azure App Service
+  authentication, an AWS load balancer with OIDC): turn it off for that
+  site with `[sites.<name>.api.policy] trusted_header_spoofing = "off"`.
+  A site with `forward_auth` needs nothing: the gateway removes the
+  client's own copies of the headers that service returns (its
+  `copy_headers`) anyway ([gateway.md](../gateway.md), **Forward auth**),
+  and the check still refuses a client sending them.
+- Not added, because they did not hold for any API: refusing ambiguous
+  path encodings (`%2F`, `%5C`, dot segments) refused 3.2% of legitimate
+  requests in wafi-datasets' `val/benign_full` (APIs such as GitLab's put
+  `%2F` in path parameters), and caught 6 API CVE requests the WAF did
+  not; URLs to internal addresses in parameters (SSRF) are the WAF's
+  (the CRS's rules 934xxx), and legitimately appear in internal admin
+  APIs; a method-override header (`X-HTTP-Method-Override`) is used by
+  legitimate clients (9 requests of `val/benign_hard`), and which method
+  the application runs (the request's or the header's) is the
+  application's choice, so neither refusing it nor checking the contract
+  against one of the two methods is right for every API.
+
+The `api_contract` fuzz target (`fuzz/fuzz_targets/api_contract.rs`) runs
+the three on arbitrary headers, query strings and bodies.
 
 ## 4. Security and memory invariants
 

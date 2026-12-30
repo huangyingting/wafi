@@ -2986,7 +2986,23 @@ written as clients send the paths. Below, `api.bola` and the like stand for
   `deprecated_or_zombie`, `auth_violation`, `bfla_scope_violation`,
   `claim_binding_mismatch`, `param_location_conflict`, `param_validation`,
   `schema_drift`, `read_only_mass_assignment`, `write_only_data_exposure`,
-  `sequence_violation`, `auth_posture_regression`, `bola_anomaly`.
+  `sequence_violation`, `auth_posture_regression`, `bola_anomaly`, and the
+  three that need no contract (below): `unsigned_token`,
+  `trusted_header_spoofing`, `anonymous_privilege_write`.
+- **Checks without a contract**: on every site with API protection, with
+  or without a contract, three rules no legitimate client breaks are
+  enforced at the site's `mode`: a JSON Web Token without a signature
+  (`alg: none`, or an empty signature) is refused (401,
+  `unsigned_token`); a header only an authenticating proxy sets
+  (`Remote-User`, `X-Remote-User`, `X-WebAuth-User`, `X-Forwarded-User`,
+  `X-Auth-Request-User`, Kong's `X-Consumer-*`, ...) or Next.js's internal
+  `X-Middleware-Subrequest`, sent by a client, is refused (403,
+  `trusted_header_spoofing`; turn it off for a site behind another
+  authenticating proxy that sets one); a write without any credential
+  that sets a role property to an administrator role, or `is_admin` to
+  true, is refused (403, `anonymous_privilege_write`). The lists and
+  their limits are in [security/api-contract.md](security/api-contract.md),
+  **Checks without a contract**.
 
 ```toml
 # security.toml (the site itself, named shop, is in gateway.toml)

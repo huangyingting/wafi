@@ -33,6 +33,7 @@ use wafi_common::json::Value;
 use wafi_common::sharded::ShardedMap;
 
 pub mod bola;
+pub mod generic;
 pub mod protocols;
 pub mod sensitive;
 
@@ -71,6 +72,14 @@ pub enum DeviationKind {
     SequenceViolation,
     AuthPostureRegression,
     BolaAnomaly,
+    /// Contract-free: a JSON Web Token without a signature (`generic`).
+    UnsignedToken,
+    /// Contract-free: a header only an authenticating proxy sets, from a
+    /// client (`generic`).
+    TrustedHeaderSpoofing,
+    /// Contract-free: a write without credentials granting a privileged
+    /// role (`generic`).
+    AnonymousPrivilegeWrite,
 }
 
 impl DeviationKind {
@@ -89,6 +98,27 @@ impl DeviationKind {
             Self::SequenceViolation => "sequence_violation",
             Self::AuthPostureRegression => "auth_posture_regression",
             Self::BolaAnomaly => "bola_anomaly",
+            Self::UnsignedToken => "unsigned_token",
+            Self::TrustedHeaderSpoofing => "trusted_header_spoofing",
+            Self::AnonymousPrivilegeWrite => "anonymous_privilege_write",
+        }
+    }
+
+    /// Whether the kind comes from a check that needs no contract
+    /// ([`generic`]).
+    pub fn is_contract_free(self) -> bool {
+        matches!(
+            self,
+            Self::UnsignedToken | Self::TrustedHeaderSpoofing | Self::AnonymousPrivilegeWrite
+        )
+    }
+
+    /// The `error` of the JSON answer refusing a request for it.
+    pub fn refusal_text(self) -> &'static str {
+        if self.is_contract_free() {
+            "request refused by the API protection"
+        } else {
+            "request not in the API description"
         }
     }
 
@@ -98,7 +128,9 @@ impl DeviationKind {
             Self::ClaimBindingMismatch | Self::ParamLocationConflict | Self::BolaAnomaly => {
                 "bola_suspect"
             }
-            Self::AuthViolation => "auth_failure",
+            Self::AuthViolation | Self::UnsignedToken | Self::TrustedHeaderSpoofing => {
+                "auth_failure"
+            }
             _ => "api_violation",
         }
     }

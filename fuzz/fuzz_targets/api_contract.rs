@@ -2,7 +2,9 @@
 //! fuzzes OpenAPI 3.x compilation, `PathTrie` routing, `Spec::evaluate_request`,
 //! `Operation::check_body_contract`, `Operation::check_response_contract`,
 //! `Inventory::record_detailed` + `reconcile_at`, `BolaTracker`, `MiniHll`,
-//! and `ProvenanceBloom` on arbitrary bytes.
+//! `ProvenanceBloom`, and the checks without a contract (`api::generic`:
+//! tokens in headers, cookies and the query; privileged properties in JSON
+//! and form bodies) on arbitrary bytes.
 //!
 //! Asserts:
 //! - No panics, hangs, or stack overflows on arbitrary specs, paths, queries,
@@ -17,7 +19,7 @@ use std::net::IpAddr;
 use libfuzzer_sys::fuzz_target;
 use wafi_core::api::{
     ActorIdentity, ApiConfig, BolaConfig, ContractRequest, Inventory, MiniHll, ProvenanceBloom,
-    SiteApi, Spec, extract_object_access, parse_openapi_text,
+    SiteApi, Spec, extract_object_access, generic, parse_openapi_text,
 };
 
 const FIXED_CONTRACT: &str = r##"{
@@ -91,6 +93,24 @@ fuzz_target!(|data: &[u8]| {
         ("x-req".to_string(), hdr_val.clone()),
         ("cookie".to_string(), format!("region={hdr_val}; orderId={hdr_val}")),
     ];
+    // The checks without a contract, on the same parts: the header value as
+    // a bearer token, a cookie and an arbitrary header; the body as JSON,
+    // as a form, and sniffed.
+    let token_headers = vec![
+        ("authorization".to_string(), format!("Bearer {hdr_val}")),
+        ("cookie".to_string(), format!("s={hdr_val}")),
+        (hdr_val.clone(), hdr_val.clone()),
+    ];
+    let _ = generic::check_head(&query, &token_headers);
+    let _ = generic::carries_credentials([hdr_val.as_str()], &query);
+    for ct in [
+        Some("application/json"),
+        Some("application/x-www-form-urlencoded"),
+        None,
+    ] {
+        let _ = generic::check_body("POST", false, ct, body);
+    }
+
     let claims = BTreeMap::new();
     let creq = ContractRequest {
         method: if data[0] & 1 == 0 { "PUT" } else { "GET" },

@@ -1385,6 +1385,10 @@ async fn guarded_inner(
         }
         let mut matched_op_for_bola: Option<Arc<crate::api::Operation>> = None;
 
+        // The checks that need no contract (`api::generic`), then the
+        // contract's.
+        let mut deviations = crate::api::generic::check_head(&query, &req_headers);
+        let mut matched = None;
         if let Some(spec) = api_ref.current_spec() {
             let creq = crate::api::ContractRequest {
                 method: req.method().as_str(),
@@ -1398,77 +1402,75 @@ async fn guarded_inner(
                 require_verified_principal: api_ref.config.require_verified_principal,
             };
             let outcome = spec.evaluate_request(&creq);
-            // Process ALL collected deviations without short-circuiting detect-only
-            // items: block on the first `Mode::Block`, audit all `Detect`s,
-            // and keep `ApiOperation` attached whenever the request is not refused.
-            let mut blocking_dev: Option<crate::api::ContractDeviation> = None;
-            for dev in outcome.deviations {
-                let act = api_ref.config.action_for(dev.kind);
-                if act == crate::api::Mode::Off {
-                    continue;
-                }
-                ensure_request_id(&mut ctx);
-                let block = act == crate::api::Mode::Block;
-                let source = if dev.signal == "bola_suspect" {
-                    "api_bola"
-                } else {
-                    "api"
-                };
-                let event = SecurityEvent::new(
-                    &ctx,
-                    req.method().as_str(),
-                    req.uri(),
-                    req.headers(),
-                    if block { "block" } else { "detect" },
-                    source,
-                    if block { dev.status } else { 0 },
-                )
-                .rule(dev.kind.as_str())
-                .detail(dev.reason.clone());
-                app.security.refused(event, ip, false).await;
-                if block && blocking_dev.is_none() {
-                    blocking_dev = Some(dev);
-                    break;
-                }
+            deviations.extend(outcome.deviations);
+            matched = outcome.matched;
+        }
+        // Process ALL collected deviations without short-circuiting detect-only
+        // items: block on the first `Mode::Block`, audit all `Detect`s,
+        // and keep `ApiOperation` attached whenever the request is not refused.
+        let mut blocking_dev: Option<crate::api::ContractDeviation> = None;
+        for dev in deviations {
+            let act = api_ref.config.action_for(dev.kind);
+            if act == crate::api::Mode::Off {
+                continue;
             }
-            if let Some(violation) = blocking_dev {
-                let source = if violation.signal == "bola_suspect" {
-                    "api_bola"
-                } else {
-                    "api"
-                };
-                let status =
-                    StatusCode::from_u16(violation.status).unwrap_or(StatusCode::BAD_REQUEST);
-                let body = wafi_http::router::Json(wafi_common::json!({
-                    "error": "request not in the API description",
-                    "kind": violation.kind.as_str(),
-                    "detail": violation.reason,
-                }));
-                let response = refused(
-                    gw,
-                    handler,
-                    &ctx,
-                    &req,
-                    (status, body).into_response(),
-                    source,
-                    None,
-                    None,
-                    started,
-                );
-                return Err(as_grpc(
-                    grpc,
-                    response,
-                    "request not in the API description",
-                ));
+            ensure_request_id(&mut ctx);
+            let block = act == crate::api::Mode::Block;
+            let source = if dev.signal == "bola_suspect" {
+                "api_bola"
+            } else {
+                "api"
+            };
+            let event = SecurityEvent::new(
+                &ctx,
+                req.method().as_str(),
+                req.uri(),
+                req.headers(),
+                if block { "block" } else { "detect" },
+                source,
+                if block { dev.status } else { 0 },
+            )
+            .rule(dev.kind.as_str())
+            .detail(dev.reason.clone());
+            app.security.refused(event, ip, false).await;
+            if block && blocking_dev.is_none() {
+                blocking_dev = Some(dev);
+                break;
             }
-            if let Some(matched) = outcome.matched {
-                matched_op_for_bola = Some(Arc::clone(&matched.operation));
-                req.extensions_mut().insert(crate::api::ApiOperation {
-                    operation: matched.operation,
-                    path_values: matched.path_values,
-                    query_values: matched.query_values,
-                });
-            }
+        }
+        if let Some(violation) = blocking_dev {
+            let source = if violation.signal == "bola_suspect" {
+                "api_bola"
+            } else {
+                "api"
+            };
+            let status = StatusCode::from_u16(violation.status).unwrap_or(StatusCode::BAD_REQUEST);
+            let text = violation.kind.refusal_text();
+            let body = wafi_http::router::Json(wafi_common::json!({
+                "error": text,
+                "kind": violation.kind.as_str(),
+                "detail": violation.reason,
+            }));
+            let response = refused(
+                gw,
+                handler,
+                &ctx,
+                &req,
+                (status, body).into_response(),
+                source,
+                None,
+                None,
+                started,
+            );
+            return Err(as_grpc(grpc, response, text));
+        }
+        if let Some(matched) = matched {
+            matched_op_for_bola = Some(Arc::clone(&matched.operation));
+            req.extensions_mut().insert(crate::api::ApiOperation {
+                operation: matched.operation,
+                path_values: matched.path_values,
+                query_values: matched.query_values,
+            });
         }
 
         // Inline Sequence prerequisite check and active BOLA block check.
