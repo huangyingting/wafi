@@ -401,6 +401,7 @@ async fn start_slots() -> Running {
     let upstream = slot_upstream().await;
     start(Config {
         sites: vec![wafi_core::config::Site {
+            name: "app".into(),
             hosts: vec!["app.test".into()],
             kind: wafi_core::config::SiteKind::proxy(),
             upstreams: vec![format!("http://{upstream}")],

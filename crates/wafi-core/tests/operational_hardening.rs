@@ -95,6 +95,7 @@ rss_soft_limit_bytes = 1000
 rss_hard_limit_bytes = 2000
 
 [[sites]]
+name = "app"
 hosts = ["app.test"]
 kind = "proxy"
 upstreams = ["http://{up}"]
@@ -216,7 +217,7 @@ upstreams = ["{tcp_up}"]
     .await;
     assert_eq!(st_up, 200);
     let up_json: wafi_common::json::Value = wafi_common::json::from_str(&body_up).unwrap();
-    assert_eq!(up_json["sites"][0]["site"], "app.test");
+    assert_eq!(up_json["sites"][0]["site"], "app");
     assert_eq!(
         up_json["sites"][0]["routes"][0]["upstreams"][0]["healthy"],
         true

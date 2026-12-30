@@ -128,6 +128,7 @@ fn proxy_site(
     waf: Option<Mode>,
 ) -> Site {
     Site {
+        name: host.split('.').next().unwrap_or_default().into(),
         hosts: vec![host.into()],
         kind: SiteKind::proxy(),
         upstreams,
@@ -156,6 +157,7 @@ async fn dispatches_by_host() {
     let gw = gateway(Config {
         sites: vec![
             Site {
+                name: "llm".into(),
                 hosts: vec!["llm.test".into()],
                 kind: SiteKind::new("llm"),
                 upstreams: vec![],
@@ -1065,6 +1067,7 @@ async fn serves_static_files() {
     let gw = gateway(Config {
         sites: vec![
             Site {
+                name: "spa".into(),
                 hosts: vec!["spa.test".into()],
                 kind: SiteKind::static_files(),
                 root: Some(root.clone()),
@@ -1072,6 +1075,7 @@ async fn serves_static_files() {
                 ..Default::default()
             },
             Site {
+                name: "mix".into(),
                 hosts: vec!["mix.test".into()],
                 kind: SiteKind::proxy(),
                 upstreams: vec![format!("http://{up}")],

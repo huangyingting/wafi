@@ -683,6 +683,7 @@ mod tests {
                 headers: &headers,
                 authority: None,
                 peer: "203.0.113.7:5000".parse().unwrap(),
+                scope: None,
             };
             let report = guard
                 .inspect("POST", "", Some("application/json"), body)

@@ -190,6 +190,9 @@ pub struct RequestHead<'a> {
     /// expect one, so it is supplied from here when absent.
     pub authority: Option<&'a str>,
     pub peer: SocketAddr,
+    /// The site and route the edge guard resolved the request to (None:
+    /// no site).
+    pub scope: Option<&'a crate::scope::ScopeKey>,
 }
 
 /// Real detections are CRS rules 911100–944999 (requests) and 950100–956999
@@ -377,6 +380,7 @@ impl Waf {
                 headers: &headers,
                 authority: None,
                 peer,
+                scope: None,
             };
             let _ = match body {
                 Some(body) => self.check_body(&head, body),
@@ -783,6 +787,7 @@ pub(crate) struct OwnedHead {
     headers: HeaderMap,
     authority: Option<String>,
     peer: SocketAddr,
+    scope: Option<crate::scope::ScopeKey>,
 }
 
 impl OwnedHead {
@@ -794,6 +799,7 @@ impl OwnedHead {
             headers: head.headers.clone(),
             authority: head.authority.map(str::to_owned),
             peer: head.peer,
+            scope: head.scope.cloned(),
         }
     }
 
@@ -805,6 +811,7 @@ impl OwnedHead {
             headers: &self.headers,
             authority: self.authority.as_deref(),
             peer: self.peer,
+            scope: self.scope.as_ref(),
         }
     }
 }
@@ -838,6 +845,7 @@ mod tests {
         let root = repo_root();
         let llm = crate::config::Config {
             sites: vec![crate::config::Site {
+                name: "default".into(),
                 kind: crate::config::SiteKind::new("llm"),
                 ..Default::default()
             }],
@@ -1165,6 +1173,7 @@ mod tests {
             headers,
             authority: None,
             peer: "203.0.113.7:5000".parse().unwrap(),
+            scope: None,
         }
     }
 

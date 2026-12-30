@@ -96,7 +96,7 @@ struct Gw {
 async fn gateway(plugins: &str, site_plugins: &str, upstream: SocketAddr) -> Gw {
     install();
     let text = format!(
-        "admin_token_file = \"/unused\"\n{plugins}\n[[sites]]\nhosts = [\"app.test\"]\nupstreams = [\"http://{upstream}\"]\nplugins = {site_plugins}\n"
+        "admin_token_file = \"/unused\"\n{plugins}\n[[sites]]\nname = \"app\"\nhosts = [\"app.test\"]\nupstreams = [\"http://{upstream}\"]\nplugins = {site_plugins}\n"
     );
     let config = Config::parse(&text).unwrap();
     config.validate().unwrap();
@@ -390,7 +390,7 @@ fn plugins_are_checked_before_serving() {
     );
     // Sites must name plugins that exist.
     let text = format!(
-        "admin_token_file = \"/t\"\n[[plugins]]\nname = \"p\"\nfile = \"{}\"\n[[sites]]\nhosts = [\"a.test\"]\nupstreams = [\"http://x\"]\nplugins = [\"q\"]\n",
+        "admin_token_file = \"/t\"\n[[plugins]]\nname = \"p\"\nfile = \"{}\"\n[[sites]]\nname = \"a\"\nhosts = [\"a.test\"]\nupstreams = [\"http://x\"]\nplugins = [\"q\"]\n",
         ok.display()
     );
     let err = Config::parse(&text).unwrap().validate().unwrap_err();

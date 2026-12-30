@@ -84,6 +84,7 @@ impl Edge2 {
         let up = upstream().await;
         let mut config = Config {
             sites: vec![Site {
+                name: "app".into(),
                 hosts: vec!["app.test".into()],
                 kind: SiteKind::proxy(),
                 upstreams: vec![format!("http://{up}")],
@@ -1361,7 +1362,7 @@ async fn api_requests_are_held_to_the_description() {
     let (_, inventory) = edge
         .admin(
             reqwest::Method::GET,
-            "/admin/v1/api/inventory?site=app.test",
+            "/admin/v1/api/inventory?site=app",
             None,
         )
         .await;
@@ -1384,11 +1385,7 @@ async fn api_requests_are_held_to_the_description() {
     );
     assert!(paths.contains(&"POST /v1/orders".to_string()), "{paths:?}");
     let (_, draft) = edge
-        .admin(
-            reqwest::Method::GET,
-            "/admin/v1/api/openapi?site=app.test",
-            None,
-        )
+        .admin(reqwest::Method::GET, "/admin/v1/api/openapi?site=app", None)
         .await;
     let spec = wafi_core::api::Spec::compile(&draft).unwrap();
     assert!(spec.check("GET", "/v1/orders/5", "").is_ok());
@@ -1428,7 +1425,7 @@ async fn api_inventory(edge: &Edge2) -> Vec<String> {
     let (status, inventory) = edge
         .admin(
             reqwest::Method::GET,
-            "/admin/v1/api/inventory?site=app.test",
+            "/admin/v1/api/inventory?site=app",
             None,
         )
         .await;
@@ -1478,7 +1475,7 @@ async fn api_protection_is_hot_reloaded_with_the_policy() {
     let (status, added) = edge
         .admin(
             reqwest::Method::POST,
-            "/admin/v1/api/endpoints?site=app.test",
+            "/admin/v1/api/endpoints?site=app",
             Some(json!({"method": "GET", "path": "/v2/invoices"})),
         )
         .await;
@@ -1508,7 +1505,7 @@ async fn api_protection_is_hot_reloaded_with_the_policy() {
     let (_, contract) = edge
         .admin(
             reqwest::Method::GET,
-            "/admin/v1/api/contract?site=app.test",
+            "/admin/v1/api/contract?site=app",
             None,
         )
         .await;
@@ -1538,7 +1535,7 @@ async fn api_protection_is_hot_reloaded_with_the_policy() {
     let (status, _) = edge
         .admin(
             reqwest::Method::GET,
-            "/admin/v1/api/inventory?site=app.test",
+            "/admin/v1/api/inventory?site=app",
             None,
         )
         .await;
@@ -1572,7 +1569,7 @@ async fn api_runtime_custom_endpoints_governance_and_bola_blocking() {
     let (st, inv) = edge
         .admin(
             reqwest::Method::GET,
-            "/admin/v1/api/inventory?site=app.test",
+            "/admin/v1/api/inventory?site=app",
             None,
         )
         .await;
@@ -1584,7 +1581,7 @@ async fn api_runtime_custom_endpoints_governance_and_bola_blocking() {
     let (st, patch) = edge
         .admin(
             reqwest::Method::GET,
-            "/admin/v1/api/openapi/patch?site=app.test",
+            "/admin/v1/api/openapi/patch?site=app",
             None,
         )
         .await;
@@ -1595,7 +1592,7 @@ async fn api_runtime_custom_endpoints_governance_and_bola_blocking() {
     let (st, blk_patch) = edge
         .admin(
             reqwest::Method::POST,
-            "/admin/v1/api/inventory/block?site=app.test",
+            "/admin/v1/api/inventory/block?site=app",
             Some(json!({"method": "GET", "path": "/rest/domains/list", "status": 403})),
         )
         .await;
@@ -1610,7 +1607,7 @@ async fn api_runtime_custom_endpoints_governance_and_bola_blocking() {
     let (st, added) = edge
         .admin(
             reqwest::Method::POST,
-            "/admin/v1/api/endpoints?site=app.test",
+            "/admin/v1/api/endpoints?site=app",
             Some(json!({
                 "method": "GET",
                 "path": "/v2/invoices/{invoice_id}",
@@ -1624,7 +1621,7 @@ async fn api_runtime_custom_endpoints_governance_and_bola_blocking() {
     let (st, active_doc) = edge
         .admin(
             reqwest::Method::GET,
-            "/admin/v1/api/contract?site=app.test",
+            "/admin/v1/api/contract?site=app",
             None,
         )
         .await;
@@ -1634,7 +1631,7 @@ async fn api_runtime_custom_endpoints_governance_and_bola_blocking() {
     let (st, del) = edge
         .admin(
             reqwest::Method::DELETE,
-            "/admin/v1/api/endpoints?site=app.test&method=GET&path=/v2/invoices/%7Binvoice_id%7D",
+            "/admin/v1/api/endpoints?site=app&method=GET&path=/v2/invoices/%7Binvoice_id%7D",
             None,
         )
         .await;
@@ -1793,7 +1790,7 @@ async fn api_issue_82_sensitive_data_redact_and_block_live_gateway() {
     let (_, inv) = edge_redact
         .admin(
             reqwest::Method::GET,
-            "/admin/v1/api/inventory?site=app.test",
+            "/admin/v1/api/inventory?site=app",
             None,
         )
         .await;
@@ -1953,14 +1950,7 @@ deny_methods = ["acme.v1.Admin/*"]
     assert_eq!(probe_post.status(), 403);
 
     // 5. Also verify GrpcGuard directly (HTTP/2 live test lives in tests/grpc.rs).
-    let api = edge
-        .app
-        .security
-        .policy
-        .load()
-        .api("app.test")
-        .unwrap()
-        .clone();
+    let api = edge.app.security.policy.load().api("app").unwrap().clone();
     let grpc_guard = api.grpc.as_ref().unwrap();
     let denied = grpc_guard
         .inspect_path("/acme.v1.Admin/DropAll")
@@ -2154,7 +2144,7 @@ async fn false_positives_become_exclusions() {
     let (_, suggestions) = edge
         .admin(
             reqwest::Method::GET,
-            "/admin/v1/security/waf/suggestions?site=app.test",
+            "/admin/v1/security/waf/suggestions?site=app",
             None,
         )
         .await;
@@ -2167,7 +2157,7 @@ async fn false_positives_become_exclusions() {
         .clone();
     let toml = suggestion["toml"].as_str().unwrap();
     assert!(
-        toml.starts_with("[[waf.sites.\"app.test\".exclusions]]"),
+        toml.starts_with("[[waf.sites.\"app\".exclusions]]"),
         "{toml}"
     );
 

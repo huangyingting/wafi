@@ -157,15 +157,17 @@ fn token_list(values: &[String], what: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The site a tuning key names: all hostnames of that site.
+/// The site a tuning key names (by name or hostname): all its hostnames.
 fn site_hosts<'a>(config: &'a Config, key: &str) -> anyhow::Result<&'a [String]> {
     config
         .sites
         .iter()
-        .find(|s| s.hosts.iter().any(|h| h == key))
+        .find(|s| (s.name == key && !s.hosts.is_empty()) || s.hosts.iter().any(|h| h == key))
         .map(|s| s.hosts.as_slice())
         .ok_or_else(|| {
-            anyhow::anyhow!("waf.sites.\"{key}\" is not a hostname of a configured site")
+            anyhow::anyhow!(
+                "waf.sites.\"{key}\" names no configured site with hosts (by name or hostname)"
+            )
         })
 }
 
@@ -615,6 +617,10 @@ mod tests {
 
     fn site(hosts: &[&str], kind: SiteKind) -> Site {
         Site {
+            name: hosts
+                .first()
+                .map_or("default", |h| h.split('.').next().unwrap_or_default())
+                .into(),
             hosts: hosts.iter().map(|h| h.to_string()).collect(),
             kind,
             upstreams: vec!["http://127.0.0.1:1".into()],
@@ -676,6 +682,7 @@ mod tests {
             headers: &headers,
             authority: None,
             peer: "203.0.113.7:5000".parse().unwrap(),
+            scope: None,
         };
         waf.check_body(&head, body).is_some()
     }
@@ -982,7 +989,7 @@ mod tests {
         let mut t = WafTuning::default();
         t.sites
             .insert("nope.example.com".into(), CrsTuning::default());
-        assert!(bad(t).contains("not a hostname"));
+        assert!(bad(t).contains("names no configured site"));
         let mut t = WafTuning::default();
         t.global.disable_rules = vec!["942100\" \"id:1".into()];
         assert!(bad(t).contains("not a rule ID"));
@@ -1097,6 +1104,7 @@ mod tests {
             headers: &headers,
             authority: None,
             peer: "203.0.113.7:5000".parse().unwrap(),
+            scope: None,
         };
         let mut tx = waf.transaction(&head).unwrap();
         if tx.intervention().is_none() {

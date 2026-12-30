@@ -53,6 +53,7 @@ async fn instance_on(
     let state = dir.join(name);
     let config = Config {
         sites: vec![Site {
+            name: "default".into(),
             hosts: vec![],
             kind: SiteKind::proxy(),
             upstreams: vec![format!("http://{upstream}")],

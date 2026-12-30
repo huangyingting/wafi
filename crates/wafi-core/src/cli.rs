@@ -399,7 +399,7 @@ pub fn check(path: PathBuf) -> anyhow::Result<()> {
     let product = ext::product();
     if config.sites.is_empty() {
         if product.implicit_site {
-            println!("site: * -> {}", product.default_kind);
+            println!("site default: * -> {}", product.default_kind);
         } else {
             println!("sites: none (every request gets 421)");
         }
@@ -424,19 +424,35 @@ pub fn check(path: PathBuf) -> anyhow::Result<()> {
             _ => "",
         }))
         .collect();
-        match site.kind.as_str() {
+        // Routes a module serves (`/ai/ -> llm`).
+        let kind = site.kind.resolved();
+        let modules: String = site
+            .routes
+            .iter()
+            .map(|r| (r, r.kind_in(kind)))
+            .filter(|(_, k)| {
+                *k != crate::config::SiteKind::PROXY
+                    && *k != crate::config::SiteKind::STATIC
+                    && *k != kind
+            })
+            .map(|(r, k)| format!(", {} -> {k}", r.path))
+            .collect();
+        let name = &site.name;
+        match kind {
             crate::config::SiteKind::PROXY => {
                 let routes = site.routes.len() + usize::from(!site.upstreams.is_empty());
-                println!("site: {hosts} -> reverse proxy ({routes} route(s){extras})");
+                println!(
+                    "site {name}: {hosts} -> reverse proxy ({routes} route(s){modules}{extras})"
+                );
             }
             crate::config::SiteKind::STATIC => println!(
-                "site: {hosts} -> files in {}{}{extras}",
+                "site {name}: {hosts} -> files in {}{}{modules}{extras}",
                 site.root
                     .as_ref()
                     .map_or("?".into(), |r| r.display().to_string()),
                 if site.spa { " (single-page app)" } else { "" },
             ),
-            kind => println!("site: {hosts} -> {kind}{extras}"),
+            kind => println!("site {name}: {hosts} -> {kind}{extras}"),
         }
     }
     for tcp in &config.tcp {

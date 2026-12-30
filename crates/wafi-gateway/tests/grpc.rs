@@ -280,12 +280,14 @@ policy_file = "{dir}/policy.toml"
 
 const SITES: &str = r#"
 [[sites]]
+name = "grpc"
 hosts = ["grpc.test"]
 kind = "proxy"
 upstreams = ["http://{up}"]
 grpc = true
 
 [[sites]]
+name = "private"
 hosts = ["private.test"]
 kind = "proxy"
 upstreams = ["http://{up}"]
@@ -293,6 +295,7 @@ grpc = true
 auth = {}
 
 [[sites]]
+name = "web"
 hosts = ["web.test"]
 kind = "proxy"
 upstreams = ["http://{up}"]
@@ -548,6 +551,7 @@ async fn calls_upstreams_with_client_certificates_and_credentials() {
     let sites = format!(
         r#"
 [[sites]]
+name = "mtls"
 hosts = ["mtls.test"]
 kind = "proxy"
 upstreams = ["https://{up}"]
@@ -556,6 +560,7 @@ upstream_tls = {{ cert_file = "{cert}", key_file = "{key}", ca_file = "{ca}" }}
 upstream_auth = {{ kind = "api_key", key_file = "{api_key}" }}
 
 [[sites]]
+name = "nocert"
 hosts = ["nocert.test"]
 kind = "proxy"
 upstreams = ["https://{up}"]
@@ -563,6 +568,7 @@ grpc = true
 upstream_tls = {{ ca_file = "{ca}" }}
 
 [[sites]]
+name = "notoken"
 hosts = ["notoken.test"]
 kind = "proxy"
 upstreams = ["https://{up}"]
@@ -644,6 +650,7 @@ async fn refuses_in_grpc_form_for_forward_auth() {
     let sites = format!(
         r#"
 [[sites]]
+name = "guarded"
 hosts = ["guarded.test"]
 kind = "proxy"
 upstreams = ["http://{{up}}"]
@@ -651,6 +658,7 @@ grpc = true
 forward_auth = {{ url = "http://{auth_addr}/check" }}
 
 [[sites]]
+name = "authdown"
 hosts = ["authdown.test"]
 kind = "proxy"
 upstreams = ["http://{{up}}"]
@@ -742,6 +750,7 @@ async fn grpc_issue_151_protobuf_method_policy_and_semantic_blocking() {
     let gw = gateway_with(
         r#"
 [[sites]]
+name = "grpc"
 hosts = ["grpc.test"]
 kind = "proxy"
 upstreams = ["http://{up}"]

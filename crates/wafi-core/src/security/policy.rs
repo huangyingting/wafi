@@ -1332,15 +1332,15 @@ impl Policy {
             let Some(site) = config
                 .sites
                 .iter()
-                .find(|s| s.hosts.iter().any(|h| h == key))
+                .find(|s| &s.name == key || s.hosts.iter().any(|h| h == key))
             else {
-                bail!("sites.\"{key}\" is not a hostname of a configured site");
+                bail!("sites.\"{key}\" names no configured site (by name or hostname)");
             };
             ensure!(
                 site.kind.is_web(),
                 "sites.\"{key}\": deep inspection applies to web (proxy or static) sites"
             );
-            let name = site.hosts[0].clone();
+            let name = site.name.clone();
             ensure!(!sites.contains_key(&name), "sites names {name} twice");
             ensure!(
                 !inspection.scan_uploads || file.antivirus.is_some(),
@@ -1857,7 +1857,7 @@ mod tests {
     #[test]
     fn websocket_binary_is_validated_at_load() {
         let config = crate::config::Config::parse(
-            "admin_token_file = \"/unused\"\n[[sites]]\nhosts = [\"a.test\"]\nkind = \"proxy\"\nupstreams = [\"http://u\"]\n",
+            "admin_token_file = \"/unused\"\n[[sites]]\nname = \"a\"\nhosts = [\"a.test\"]\nkind = \"proxy\"\nupstreams = [\"http://u\"]\n",
         )
         .unwrap();
         let load = |ws: &str| {
@@ -1867,7 +1867,7 @@ mod tests {
                 &config,
             )
         };
-        let binary = |ws: &str| load(ws).unwrap().sites["a.test"].websocket.unwrap().binary;
+        let binary = |ws: &str| load(ws).unwrap().sites["a"].websocket.unwrap().binary;
         assert_eq!(binary(""), BinaryMessages::Waf);
         assert_eq!(binary("binary = \"waf\""), BinaryMessages::Waf);
         assert_eq!(binary("binary = \"limits\""), BinaryMessages::Limits);
@@ -1901,9 +1901,9 @@ mod tests {
         let config = crate::config::Config::parse(&format!(
             "admin_token_file = \"/unused\"\n\
              [security]\nstate_dir = \"{}\"\n\
-             [[sites]]\nhosts = [\"a.test\", \"www.a.test\"]\nkind = \"proxy\"\n\
+             [[sites]]\nname = \"a\"\nhosts = [\"a.test\", \"www.a.test\"]\nkind = \"proxy\"\n\
              upstreams = [\"http://u\"]\ngrpc = true\n\
-             [[sites]]\nhosts = [\"b.test\"]\nkind = \"proxy\"\nupstreams = [\"http://u\"]\n",
+             [[sites]]\nname = \"b\"\nhosts = [\"b.test\"]\nkind = \"proxy\"\nupstreams = [\"http://u\"]\n",
             dir.join("state").display()
         ))
         .unwrap();
@@ -1926,14 +1926,14 @@ mod tests {
             )
         };
         let first = compile(&text("block"), None).unwrap();
-        let api = first.api("a.test").expect("by the site's name").clone();
+        let api = first.api("a").expect("by the site's name").clone();
         assert!(api.bola.is_none() && api.grpc.is_some() && api.sensitive.is_some());
         assert!(first.watched.contains(&spec));
-        assert!(first.api("b.test").is_none());
+        assert!(first.api("b").is_none());
 
         // Unchanged: the same one.
         let same = compile(&text("block"), Some(&first)).unwrap();
-        assert!(Arc::ptr_eq(&api, same.api("a.test").unwrap()));
+        assert!(Arc::ptr_eq(&api, same.api("a").unwrap()));
         // A runtime contract edit (persisted), then the settings change: a
         // new one, which starts from the edit.
         let edited = wafi_common::json!({
@@ -1943,20 +1943,20 @@ mod tests {
         });
         api.replace_contract(edited).unwrap();
         let changed = compile(&text("detect"), Some(&same)).unwrap();
-        let rebuilt = changed.api("a.test").unwrap();
+        let rebuilt = changed.api("a").unwrap();
         assert!(!Arc::ptr_eq(&api, rebuilt));
         assert!(rebuilt.current_doc().unwrap()["paths"]["/v2/invoices"].is_object());
         // The description changing on disk builds it anew too.
         let again = compile(&text("detect"), Some(&changed)).unwrap();
-        assert!(Arc::ptr_eq(rebuilt, again.api("a.test").unwrap()));
+        assert!(Arc::ptr_eq(rebuilt, again.api("a").unwrap()));
         std::fs::write(&spec, shop("/v1/carts")).unwrap();
         let reread = compile(&text("detect"), Some(&again)).unwrap();
-        assert!(!Arc::ptr_eq(rebuilt, reread.api("a.test").unwrap()));
+        assert!(!Arc::ptr_eq(rebuilt, reread.api("a").unwrap()));
         // Off: none.
         assert!(
             compile(&text("off"), Some(&reread))
                 .unwrap()
-                .api("a.test")
+                .api("a")
                 .is_none()
         );
 
@@ -1967,7 +1967,7 @@ mod tests {
             ),
             (
                 "[sites.\"nope.test\".api]\nmode = \"block\"\n",
-                "not a hostname",
+                "names no configured site",
             ),
             (
                 "[sites.\"b.test\".api]\nenforce = \"block\"\n",

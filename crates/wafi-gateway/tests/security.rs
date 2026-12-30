@@ -111,6 +111,7 @@ impl Gateway {
         let mut config = Config {
             sites: vec![
                 Site {
+                    name: "app".into(),
                     hosts: vec!["app.test".into()],
                     kind: SiteKind::proxy(),
                     upstreams: vec![format!("http://{up}")],
@@ -120,6 +121,7 @@ impl Gateway {
                     ..Default::default()
                 },
                 Site {
+                    name: "llm".into(),
                     hosts: vec!["llm.test".into()],
                     kind: SiteKind::new("llm"),
                     upstreams: vec![],
@@ -790,6 +792,7 @@ async fn ja4_fingerprints_are_recorded_and_matchable() {
             key_file: dir.join("key.pem"),
         }),
         sites: vec![Site {
+            name: "default".into(),
             hosts: vec![],
             kind: SiteKind::proxy(),
             upstreams: vec![format!("http://{up}")],

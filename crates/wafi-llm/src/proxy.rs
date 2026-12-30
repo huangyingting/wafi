@@ -292,7 +292,16 @@ pub async fn completions(
     let headers = wafi_core::waf::wire_headers(req.headers(), req.extensions()).clone();
     let ctx = context(&app, peer, &req);
     let ip = ctx.ip;
-    let request_uri = req.uri().clone();
+    // The WAF goes on with what the edge guard saw: the URI before a
+    // route's `strip_prefix`, and the route's scope.
+    let request_uri = req
+        .extensions()
+        .get::<wafi_core::sites::RoutedUri>()
+        .map_or_else(|| req.uri().clone(), |r| r.0.clone());
+    let scope = req
+        .extensions()
+        .get::<wafi_core::scope::ScopeKey>()
+        .cloned();
     let record = RequestRecord {
         ts: wafi_common::util::unix_now(),
         request_id: ctx.request_id.clone(),
@@ -357,14 +366,13 @@ pub async fn completions(
             "Content-Type must be application/json",
         );
     }
-    let uri = req
-        .uri()
+    let uri = request_uri
         .path_and_query()
         .map(|p| p.as_str().to_owned())
         .unwrap_or_else(|| path.clone());
     let method = req.method().as_str().to_owned();
     let version = http_version(req.version());
-    let authority = req.uri().authority().map(|a| a.as_str().to_owned());
+    let authority = request_uri.authority().map(|a| a.as_str().to_owned());
     let pending_head = req.extensions().get::<PendingHead>().cloned();
     let body_timeout = std::time::Duration::from_millis(app.config.edge.body_read_timeout_ms);
     let body = match timeout(
@@ -405,6 +413,7 @@ pub async fn completions(
             headers: &headers,
             authority: authority.as_deref(),
             peer: SocketAddr::new(ip, peer.port()),
+            scope: scope.as_ref(),
         };
         let verdict = match waf
             .check_body_after_offloaded(

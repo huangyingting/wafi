@@ -226,6 +226,7 @@ fn waf_phase4_crs950020_and_content_type_smuggling_matrix() {
         headers: &req_h,
         authority: Some("example.com"),
         peer: "198.51.100.10:12345".parse().unwrap(),
+        scope: None,
     };
     let leak_body = b"<html>You have an error in your SQL syntax near ''</html>";
 

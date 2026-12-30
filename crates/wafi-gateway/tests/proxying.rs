@@ -152,6 +152,7 @@ async fn rewrites_redirects_and_header_rules() {
     let gw = gateway(&format!(
         r#"
 [[sites]]
+name = "rules"
 hosts = ["rules.test"]
 kind = "proxy"
 upstreams = ["http://{up}"]
@@ -208,6 +209,7 @@ async fn answers_cors() {
     let gw = gateway(&format!(
         r#"
 [[sites]]
+name = "api"
 hosts = ["api.test"]
 kind = "proxy"
 upstreams = ["http://{up}"]
@@ -287,30 +289,35 @@ async fn balances_load() {
     let gw = gateway(&format!(
         r#"
 [[sites]]
+name = "wrr"
 hosts = ["wrr.test"]
 kind = "proxy"
 upstreams = ["http://{a}", "http://{b}"]
 lb = {{ policy = "round_robin", weights = [3, 1] }}
 
 [[sites]]
+name = "hash"
 hosts = ["hash.test"]
 kind = "proxy"
 upstreams = ["http://{a}", "http://{b}", "http://{c}"]
 lb = {{ policy = "ip_hash" }}
 
 [[sites]]
+name = "header"
 hosts = ["header.test"]
 kind = "proxy"
 upstreams = ["http://{a}", "http://{b}", "http://{c}"]
 lb = {{ policy = "header", header = "x-user" }}
 
 [[sites]]
+name = "sticky"
 hosts = ["sticky.test"]
 kind = "proxy"
 upstreams = ["http://{a}", "http://{b}", "http://{c}"]
 lb = {{ policy = "cookie", cookie_max_age_secs = 60 }}
 
 [[sites]]
+name = "least"
 hosts = ["least.test"]
 kind = "proxy"
 upstreams = ["http://{a}", "http://{b}"]
@@ -398,24 +405,28 @@ async fn retries_by_method_and_times_out_per_route() {
     let gw = gateway(&format!(
         r#"
 [[sites]]
+name = "down"
 hosts = ["down.test"]
 kind = "proxy"
 upstreams = ["http://{down}", "http://{up}"]
 lb = {{ policy = "first" }}
 
 [[sites]]
+name = "failing"
 hosts = ["failing.test"]
 kind = "proxy"
 upstreams = ["http://{bad}", "http://{up}"]
 lb = {{ policy = "first" }}
 
 [[sites]]
+name = "failing-post"
 hosts = ["failing-post.test"]
 kind = "proxy"
 upstreams = ["http://{bad}", "http://{up}"]
 lb = {{ policy = "first" }}
 
 [[sites]]
+name = "posts"
 hosts = ["posts.test"]
 kind = "proxy"
 upstreams = ["http://{bad}", "http://{up}"]
@@ -423,6 +434,7 @@ lb = {{ policy = "first" }}
 retries = {{ non_idempotent = true }}
 
 [[sites]]
+name = "once"
 hosts = ["once.test"]
 kind = "proxy"
 upstreams = ["http://{bad}", "http://{up}"]
@@ -430,6 +442,7 @@ lb = {{ policy = "first" }}
 retries = {{ tries = 1 }}
 
 [[sites]]
+name = "slow"
 hosts = ["slow.test"]
 kind = "proxy"
 upstreams = ["http://{up}"]
@@ -482,6 +495,7 @@ endpoint = "http://{collector}/v1/traces"
 service_name = "gw-test"
 
 [[sites]]
+name = "trace"
 hosts = ["trace.test"]
 kind = "proxy"
 upstreams = ["http://{up}"]
@@ -660,18 +674,21 @@ async fn caches_responses() {
     let gw = gateway(&format!(
         r#"
 [[sites]]
+name = "cache"
 hosts = ["cache.test"]
 kind = "proxy"
 upstreams = ["http://{up}"]
 cache = {{}}
 
 [[sites]]
+name = "ttl"
 hosts = ["ttl.test"]
 kind = "proxy"
 upstreams = ["http://{up}"]
 cache = {{ default_ttl_secs = 60 }}
 
 [[sites]]
+name = "private"
 hosts = ["private.test"]
 kind = "proxy"
 upstreams = ["http://{up}"]
@@ -790,7 +807,7 @@ cache = {{}}
     // Purged through the admin API.
     let response = client()
         .delete(format!(
-            "http://{}/admin/v1/cache?site=cache.test&prefix=/cached",
+            "http://{}/admin/v1/cache?site=cache&prefix=/cached",
             gw.admin
         ))
         .bearer_auth("admin")
@@ -936,6 +953,7 @@ key_file = "{key}"
 ca_file = "{ca}"
 
 [[sites]]
+name = "mtls"
 hosts = ["mtls.test"]
 kind = "proxy"
 upstreams = ["http://{up}"]
@@ -943,12 +961,14 @@ client_certs = "required"
 forward_client_cert = true
 
 [[sites]]
+name = "opt"
 hosts = ["opt.test"]
 kind = "proxy"
 upstreams = ["http://{up}"]
 client_certs = "optional"
 
 [[sites]]
+name = "open"
 hosts = ["open.test"]
 kind = "proxy"
 upstreams = ["http://{up}"]
@@ -1082,6 +1102,7 @@ admin_token_file = "/unused"
 keys_file = "/unused"
 
 [[sites]]
+name = "priv-rule"
 hosts = ["priv-rule.test"]
 kind = "proxy"
 upstreams = ["http://{up}"]

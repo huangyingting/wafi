@@ -2,7 +2,8 @@
 //! edge guard (bans, policy rules, rate limits, WAF); extensions, compiled
 //! in, add:
 //!
-//! * site kinds (the LLM API) with their own handler and error format;
+//! * site and route kinds (the LLM API) with their own handler and error
+//!   format;
 //! * authentication of requests ([`Authenticator`]);
 //! * request and response filters ([`Filter`], e.g. proxy-wasm plugins);
 //! * configuration keys, `[[sites]]` keys and security policy sections of
@@ -128,15 +129,19 @@ pub trait Extension: Send + Sync + 'static {
     fn before_metrics(&self) {}
 }
 
-/// Serves the sites of an extension's kind.
+/// Serves the sites and routes of an extension's kind.
 pub trait SiteHandler: Send + Sync + 'static {
-    /// A request that passed the edge guard and authentication.
+    /// A request that passed the edge guard and authentication. On a route
+    /// with `strip_prefix`, its path is below the route's prefix with the
+    /// prefix taken off (the URI the edge guard saw is the request's
+    /// [`crate::sites::RoutedUri`]).
     fn handle(&self, site: Arc<Site>, req: Request) -> BoxFuture<'static, Response>;
     /// Every request must be authenticated (except `public_paths`).
     fn requires_auth(&self) -> bool {
         false
     }
-    /// Paths open without authentication (exact, normalized).
+    /// Paths open without authentication (exact, normalized; on a route
+    /// with `strip_prefix`, without the prefix).
     fn public_paths(&self) -> &[&str] {
         &[]
     }
@@ -278,8 +283,10 @@ pub trait Authenticator: Send + Sync + 'static {
         true
     }
 
-    /// `required`: the site's kind needs a principal. The authenticator
-    /// decides for other sites from their configuration.
+    /// `required`: the kind of the request's route (or site) needs a
+    /// principal, whatever the site's own configuration says. The
+    /// authenticator decides for other requests from the site's
+    /// configuration.
     fn authenticate<'a>(
         &'a self,
         site: &'a Site,
@@ -490,15 +497,21 @@ impl Gateway {
         }
         let mut filters = HashMap::new();
         for site in app.sites.all() {
-            let kind = site.kind.as_str();
-            if kind != crate::config::SiteKind::PROXY && kind != crate::config::SiteKind::STATIC {
+            let kinds = std::iter::once(&site.kind).chain(site.routes.iter().map(|r| &r.kind));
+            for kind in kinds.map(crate::config::SiteKind::as_str) {
+                if kind == crate::config::SiteKind::PROXY
+                    || kind == crate::config::SiteKind::STATIC
+                    || handlers.contains_key(kind)
+                {
+                    continue;
+                }
                 let handler = extensions
                     .iter()
                     .find_map(|e| e.site_handler(kind))
-                    .ok_or_else(|| anyhow::anyhow!("no extension serves sites of kind {kind}"))?;
+                    .ok_or_else(|| anyhow::anyhow!("no extension serves {kind} sites or routes"))?;
                 anyhow::ensure!(
                     !handler.requires_auth() || authenticator.is_some(),
-                    "sites of kind {kind} need an authentication extension"
+                    "{kind} sites and routes need an authentication extension"
                 );
                 handlers.insert(kind.to_string(), handler);
             }
@@ -533,8 +546,18 @@ impl Gateway {
         }))
     }
 
-    pub fn handler(&self, site: &Site) -> Option<&Arc<dyn SiteHandler>> {
-        self.handlers.get(site.kind.as_str())
+    /// The module's handler serving a route of a site (the site's own
+    /// without one); None for proxy and files.
+    #[inline]
+    pub fn handler(
+        &self,
+        site: &Site,
+        route: crate::sites::RouteMatch,
+    ) -> Option<&Arc<dyn SiteHandler>> {
+        if self.handlers.is_empty() {
+            return None;
+        }
+        self.handlers.get(site.kind_of(route).as_str())
     }
 
     pub fn authenticator(&self) -> Option<&Arc<dyn Authenticator>> {

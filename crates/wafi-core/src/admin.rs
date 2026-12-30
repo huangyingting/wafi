@@ -1051,13 +1051,7 @@ pub async fn api_inventory_block(
         ));
     }
     let regex = crate::api::template_to_path_regex(path);
-    let host = if !site.hosts.is_empty() {
-        site.hosts.clone()
-    } else if site.name != "default" {
-        vec![site.name.clone()]
-    } else {
-        Vec::new()
-    };
+    let host = site.hosts.clone();
     let security = gw.app.security.clone();
     let now = crate::security::state::now();
     // Append an 8-hex SHA-256 hash suffix so long paths with shared prefixes

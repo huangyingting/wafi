@@ -16,9 +16,10 @@ use wafi_http_types::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 
 use crate::App;
 use crate::reqlog::RequestRecord;
+use crate::scope::ScopeKey;
 use crate::security::RequestContext;
 use crate::security::audit::SecurityEvent;
-use crate::sites::{ProxyRoute, Site};
+use crate::sites::{ProxyRoute, RouteMatch, Site};
 use crate::waf::{Mode, RequestHead};
 
 /// Connection-scoped headers that must not be forwarded (RFC 9110 §7.6.1).
@@ -608,7 +609,7 @@ pub(crate) fn canonical_cache_headers(
             .get::<crate::ext::Principal>()
             .map_or("", |p| p.id.as_str()),
     };
-    if let Some(route) = site.route(req.uri().path()) {
+    if let Some(route) = site.route_at(crate::sites::route_of(site, req)) {
         let path_and_query = req.uri().path_and_query().map_or("/", |p| p.as_str());
         let (_, stripped) = route.upstream_target(path_and_query);
         forwarded_prefix(&mut headers, stripped);
@@ -1728,28 +1729,33 @@ pub async fn forward_auth(
     }
 }
 
+/// Proxy (or serve the files of) a request's route, as the edge guard
+/// resolved it.
 pub async fn handle(
     app: Arc<App>,
     site: Arc<Site>,
+    route: RouteMatch,
     peer: SocketAddr,
     host: String,
     mut req: Request,
 ) -> Response {
     let mut ctx = crate::edge_guard::take_context(&app, peer, &mut req);
     ctx.host = host;
-    handle_inner(app, site, peer, None, ctx, None, req).await
+    handle_inner(app, site, route, peer, None, ctx, None, req).await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_direct(
     app: Arc<App>,
     site: Arc<Site>,
+    route: RouteMatch,
     peer: SocketAddr,
     peer_ip: Option<HeaderValue>,
     ctx: RequestContext,
     policy: Arc<crate::security::policy::Policy>,
     req: Request,
 ) -> Response {
-    handle_inner(app, site, peer, peer_ip, ctx, Some(policy), req).await
+    handle_inner(app, site, route, peer, peer_ip, ctx, Some(policy), req).await
 }
 
 /// Lean reverse-proxy fast path for the common bodyless, single-attempt,
@@ -1761,6 +1767,7 @@ pub(crate) async fn handle_direct(
 pub(crate) async fn handle_fast(
     app: Arc<App>,
     site: Arc<Site>,
+    route: RouteMatch,
     peer: SocketAddr,
     peer_ip: Option<HeaderValue>,
     ip: IpAddr,
@@ -1805,7 +1812,7 @@ pub(crate) async fn handle_fast(
         if !can_fast {
             Prepared::Slow(req)
         } else {
-            let Some(route) = site.route(req.uri().path()) else {
+            let Some(route) = site.route_at(route) else {
                 site.inc_request_status(404, &app.metrics.site_requests);
                 return status(StatusCode::NOT_FOUND, "not found");
             };
@@ -1932,7 +1939,7 @@ pub(crate) async fn handle_fast(
         Prepared::Immediate(response) => return response,
         Prepared::Slow(req) => {
             return Box::pin(handle_slow_from_fast(
-                app, site, peer, peer_ip, ip, policy, req,
+                app, site, route, peer, peer_ip, ip, policy, req,
             ))
             .await;
         }
@@ -2010,6 +2017,7 @@ pub(crate) async fn handle_fast(
 async fn handle_slow_from_fast(
     app: Arc<App>,
     site: Arc<Site>,
+    route: RouteMatch,
     peer: SocketAddr,
     peer_ip: Option<HeaderValue>,
     ip: IpAddr,
@@ -2017,12 +2025,14 @@ async fn handle_slow_from_fast(
     req: Request,
 ) -> Response {
     let ctx = crate::edge_guard::context_for_fast(&app, peer, ip, &site, &req);
-    handle_inner(app, site, peer, peer_ip, ctx, Some(policy), req).await
+    handle_inner(app, site, route, peer, peer_ip, ctx, Some(policy), req).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_inner(
     app: Arc<App>,
     site: Arc<Site>,
+    route: RouteMatch,
     peer: SocketAddr,
     peer_ip: Option<HeaderValue>,
     mut ctx: RequestContext,
@@ -2058,7 +2068,12 @@ async fn handle_inner(
     } else {
         Logged::disabled()
     };
-    let Some(route) = site.route(path) else {
+    // The WAF's later phases (bodies, responses, messages) name the scope
+    // too; a request from the fast path does not carry it yet.
+    if app.waf().is_some() && req.extensions().get::<ScopeKey>().is_none() {
+        req.extensions_mut().insert(site.scope_of(route).clone());
+    }
+    let Some(route) = site.route_at(route) else {
         log.finish(&app, &site, 404, None, "no_route");
         return status(StatusCode::NOT_FOUND, "not found");
     };
@@ -3057,6 +3072,7 @@ async fn handle_inner(
                             headers: waf_req_headers,
                             authority: parts.uri.authority().map(|a| a.as_str()),
                             peer: SocketAddr::new(ip, peer.port()),
+                            scope: parts.extensions.get::<ScopeKey>(),
                         };
                         let request_body = waf_request_body
                             .as_ref()
@@ -3271,6 +3287,7 @@ async fn body_phase(
         headers: waf_req_headers,
         authority: parts.uri.authority().map(|a| a.as_str()),
         peer: SocketAddr::new(ctx.ip, peer.port()),
+        scope: parts.extensions.get::<ScopeKey>(),
     };
     let pending = parts.extensions.get::<crate::waf::PendingHead>();
     let verdict = match waf
@@ -4969,6 +4986,7 @@ async fn websocket(
                         headers: waf_req_headers,
                         authority: req.uri().authority().map(|a| a.as_str()),
                         peer: SocketAddr::new(ip, peer.port()),
+                        scope: req.extensions().get::<ScopeKey>(),
                     };
                     let empty_body = Bytes::new();
                     match Box::pin(inspect_response(
@@ -5081,9 +5099,10 @@ async fn websocket(
     *out.headers_mut() = resp_headers;
     let base = upstream.base.clone();
     let ctx = ctx.clone();
-    let (uri, headers) = (
+    let (uri, headers, scope) = (
         req.uri().clone(),
         crate::waf::wire_headers(req.headers(), req.extensions()).clone(),
+        req.extensions().get::<ScopeKey>().cloned(),
     );
     tokio::spawn(async move {
         let _route_permit = route_permit;
@@ -5094,7 +5113,7 @@ async fn websocket(
                         relay_messages(
                             &app,
                             &ctx,
-                            (&uri, &headers),
+                            (&uri, &headers, scope.as_ref()),
                             inspect,
                             deflate,
                             client,
@@ -5425,7 +5444,7 @@ enum ClientSide {
 async fn relay_messages<C, U>(
     app: &App,
     ctx: &RequestContext,
-    request: (&wafi_http_types::Uri, &HeaderMap),
+    request: (&wafi_http_types::Uri, &HeaderMap, Option<&ScopeKey>),
     inspect: MessageInspection,
     deflate: Option<Deflate>,
     client: C,
@@ -5442,7 +5461,7 @@ where
     // earlier messages, its close) is waited for this long.
     const GRACE: Duration = Duration::from_secs(5);
 
-    let (uri, upgrade_headers) = request;
+    let (uri, upgrade_headers, scope) = request;
     let limited = Limits {
         max_message: inspect.rules.max_message_bytes,
         max_frame: inspect.rules.max_message_bytes,
@@ -5480,6 +5499,7 @@ where
         headers: &headers,
         authority: uri.authority().map(|a| a.as_str()),
         peer: SocketAddr::new(ctx.ip, 0),
+        scope,
     };
 
     let (outcome, pending_close) = {
@@ -5821,6 +5841,7 @@ mod tests {
             headers,
             authority: None,
             peer: "203.0.113.7:0".parse().unwrap(),
+            scope: None,
         }
     }
 
@@ -6417,7 +6438,7 @@ mod ws_relay_tests {
             relay_messages(
                 &app,
                 &ctx,
-                (&uri, &headers),
+                (&uri, &headers, None),
                 inspect,
                 deflate,
                 relay_client,
@@ -6993,7 +7014,7 @@ mod ws_relay_tests {
             relay_messages(
                 &app,
                 &ctx,
-                (&uri, &headers),
+                (&uri, &headers, None),
                 inspect,
                 None,
                 relay_client,

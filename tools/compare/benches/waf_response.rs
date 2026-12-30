@@ -85,6 +85,7 @@ fn response(c: &mut Criterion) {
             headers: request_headers,
             authority: None,
             peer,
+            scope: None,
         };
         let mut g = c.benchmark_group(format!("waf_response/{method}"));
         g.bench_function("replayed", |b| {

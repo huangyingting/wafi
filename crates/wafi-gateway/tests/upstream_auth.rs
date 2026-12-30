@@ -103,6 +103,7 @@ async fn sends_keys_in_place_of_the_clients() {
     let gw = gateway(&format!(
         r#"
 [[sites]]
+name = "keyed"
 hosts = ["keyed.test"]
 kind = "proxy"
 upstreams = ["http://{up}"]
@@ -210,8 +211,9 @@ async fn fetches_caches_and_renews_oauth_tokens() {
     let dir = temp_dir();
     let secret = write(&dir, "secret", "s:e&cret");
     let site = |host: &str, auth: &str| {
+        let name = host.split('.').next().unwrap_or_default();
         format!(
-            "[[sites]]\nhosts = [\"{host}\"]\nkind = \"proxy\"\nupstreams = [\"http://{up}\"]\nupstream_auth = {{ kind = \"oauth\", client_secret_file = \"{secret}\", {auth} }}\n"
+            "[[sites]]\nname = \"{name}\"\nhosts = [\"{host}\"]\nkind = \"proxy\"\nupstreams = [\"http://{up}\"]\nupstream_auth = {{ kind = \"oauth\", client_secret_file = \"{secret}\", {auth} }}\n"
         )
     };
     let gw = gateway(
@@ -349,7 +351,7 @@ async fn sends_managed_identity_tokens() {
     // SAFETY: only this test (in this binary) reads it.
     unsafe { std::env::set_var("WAFI_IMDS_ENDPOINT", format!("http://{imds}/token")) };
     let gw = gateway(&format!(
-        "[[sites]]\nhosts = [\"mi.test\"]\nkind = \"proxy\"\nupstreams = [\"http://{up}\"]\nupstream_auth = {{ kind = \"managed_identity\", resource = \"api://orders\" }}\n"
+        "[[sites]]\nname = \"mi\"\nhosts = [\"mi.test\"]\nkind = \"proxy\"\nupstreams = [\"http://{up}\"]\nupstream_auth = {{ kind = \"managed_identity\", resource = \"api://orders\" }}\n"
     ))
     .await;
     let (status, seen) = get(&gw, "mi.test", "/", &[]).await;
@@ -509,6 +511,7 @@ async fn speaks_mutual_tls_to_upstreams() {
     let gw = gateway(&format!(
         r#"
 [[sites]]
+name = "mtls"
 hosts = ["mtls.test"]
 kind = "proxy"
 upstreams = ["https://{up}"]
@@ -517,17 +520,20 @@ upstream_auth = {{ kind = "api_key", key_file = "{api_key}" }}
 
 
 [[sites]]
+name = "nocert"
 hosts = ["nocert.test"]
 kind = "proxy"
 upstreams = ["https://{up}"]
 upstream_tls = {{ ca_file = "{ca}" }}
 
 [[sites]]
+name = "noca"
 hosts = ["noca.test"]
 kind = "proxy"
 upstreams = ["https://{up}"]
 
 [[sites]]
+name = "rotate"
 hosts = ["rotate.test"]
 kind = "proxy"
 upstreams = ["https://{up}"]
@@ -561,7 +567,7 @@ upstream_tls = {{ cert_file = "{rotate_cert}", key_file = "{rotate_key}", ca_fil
 async fn keeps_the_gateways_own_credentials_from_upstreams() {
     let up = serve(echo()).await;
     let gw = gateway(&format!(
-        "[[sites]]\nhosts = [\"app.test\"]\nkind = \"proxy\"\nupstreams = [\"http://{up}\"]\n\n  [sites.auth]\n"
+        "[[sites]]\nname = \"app\"\nhosts = [\"app.test\"]\nkind = \"proxy\"\nupstreams = [\"http://{up}\"]\n\n  [sites.auth]\n"
     ))
     .await;
     let bearer = format!("Bearer {}", gw.secret);
@@ -628,6 +634,7 @@ async fn authenticates_to_token_endpoints_with_signed_assertions() {
     let gw = gateway(&format!(
         r#"
 [[sites]]
+name = "jwt"
 hosts = ["jwt.test"]
 kind = "proxy"
 upstreams = ["http://{up}"]
@@ -772,6 +779,7 @@ async fn binds_tokens_with_dpop() {
     let gw = gateway(&format!(
         r#"
 [[sites]]
+name = "dpop"
 hosts = ["dpop.test"]
 kind = "proxy"
 upstreams = ["http://{up}"]

@@ -104,14 +104,18 @@ impl SiteKind {
     pub fn as_str(&self) -> &str {
         &self.0
     }
-    /// Served by the core (proxy or files), as opposed to an extension.
-    /// A site naming no kind has the product's default.
-    pub fn is_web(&self) -> bool {
-        let kind = if self.0.is_empty() {
+    /// The kind, or the product's default when none is named.
+    pub fn resolved(&self) -> &str {
+        if self.0.is_empty() {
             crate::ext::product().default_kind
         } else {
             &self.0
-        };
+        }
+    }
+    /// Served by the core (proxy or files), as opposed to an extension.
+    /// A site naming no kind has the product's default.
+    pub fn is_web(&self) -> bool {
+        let kind = self.resolved();
         kind == Self::PROXY || kind == Self::STATIC
     }
 }
@@ -131,6 +135,10 @@ impl std::fmt::Display for SiteKind {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Site {
+    /// Names the site in the security policy, logs, metrics and the admin
+    /// API: lower-case letters, digits and `-`, unique. Stays when its
+    /// hosts change.
+    pub name: String,
     /// Hostnames (exact, lower case). Empty: the default site.
     #[serde(default)]
     pub hosts: Vec<String>,
@@ -240,7 +248,15 @@ fn default_forward_auth_timeout() -> u64 {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SiteRoute {
+    /// A path prefix: the longest that a request's path (normalized) is
+    /// one of or below serves it.
     pub path: String,
+    /// What serves it: `proxy` (its `upstreams`), `static` (its `root`), or
+    /// a kind a module adds (`llm`), which serves the paths below `path`
+    /// (with `strip_prefix`, without it). Default: `proxy` with upstreams,
+    /// `static` with a root, else the site's kind.
+    #[serde(default)]
+    pub kind: SiteKind,
     /// Upstream servers, or
     #[serde(default)]
     pub upstreams: Vec<String>,
@@ -264,6 +280,32 @@ pub struct SiteRoute {
     pub timeouts: Option<RouteTimeouts>,
     /// Instead of the site's `bulkhead`.
     pub bulkhead: Option<BulkheadConfig>,
+}
+
+impl SiteRoute {
+    /// The route's kind in a site of `site_kind`.
+    pub fn kind_in<'a>(&'a self, site_kind: &'a str) -> &'a str {
+        if !self.kind.0.is_empty() {
+            self.kind.as_str()
+        } else if !self.upstreams.is_empty() {
+            SiteKind::PROXY
+        } else if self.root.is_some() {
+            SiteKind::STATIC
+        } else {
+            site_kind
+        }
+    }
+}
+
+/// A site's `name`: lower-case letters, digits and `-`, not starting with
+/// `-`.
+pub fn valid_site_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty()
+        && b[0] != b'-'
+        && b.len() <= 63
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
 /// Header changes: `set` replaces, `add` appends, `default` sets when
@@ -1709,11 +1751,17 @@ impl Config {
         Ok(config)
     }
 
-    /// Sites that name no kind get the product's default.
+    /// Sites that name no kind get the product's default; routes that name
+    /// none, theirs ([`SiteRoute::kind_in`]).
     pub fn resolve_kinds(&mut self) {
         for site in &mut self.sites {
             if site.kind.0.is_empty() {
                 site.kind = SiteKind::new(crate::ext::product().default_kind);
+            }
+            for route in &mut site.routes {
+                if route.kind.0.is_empty() {
+                    route.kind = SiteKind::new(route.kind_in(site.kind.as_str()));
+                }
             }
         }
     }
@@ -1794,23 +1842,21 @@ impl Config {
             }
         }
 
-        let kinds = crate::ext::known_kinds();
+        let mut names = HashSet::new();
         let mut hosts = HashSet::new();
         let mut default_sites = 0;
         for site in &self.sites {
-            let kind = if site.kind.0.is_empty() {
-                crate::ext::product().default_kind
-            } else {
-                site.kind.as_str()
-            };
             ensure!(
-                kinds.contains(&kind),
-                "site {:?}: kind {kind} is not served by {} (kinds: {})",
-                site.hosts,
-                crate::ext::product().name,
-                kinds.join(", ")
+                valid_site_name(&site.name),
+                "site name {:?} (hosts {:?}): lower-case letters, digits and - only, starting with a letter or digit",
+                site.name,
+                site.hosts
             );
-            let web = kind == SiteKind::PROXY || kind == SiteKind::STATIC;
+            ensure!(
+                names.insert(site.name.as_str()),
+                "site name {} is used twice",
+                site.name
+            );
             if site.hosts.is_empty() {
                 default_sites += 1;
             }
@@ -1824,115 +1870,8 @@ impl Config {
                     "host {host} appears in two sites"
                 );
             }
-            if kind == SiteKind::STATIC {
-                ensure!(
-                    site.root.is_some(),
-                    "static site {:?} has no root",
-                    site.hosts
-                );
-                ensure!(
-                    site.upstreams.is_empty(),
-                    "static site {:?} has upstreams",
-                    site.hosts
-                );
-            } else {
-                ensure!(
-                    site.root.is_none() && !site.spa,
-                    "site {:?}: root and spa are for static sites (or routes with root)",
-                    site.hosts
-                );
-            }
-            for route in &site.routes {
-                ensure!(
-                    route.upstreams.is_empty() != route.root.is_none(),
-                    "route {} needs either upstreams or root",
-                    route.path
-                );
-            }
-            for root in site
-                .root
-                .iter()
-                .chain(site.routes.iter().filter_map(|r| r.root.as_ref()))
-            {
-                ensure!(root.is_dir(), "root {} is not a directory", root.display());
-            }
-            ensure!(
-                !site.grpc || kind == SiteKind::PROXY,
-                "site {:?}: grpc is for proxy sites",
-                site.hosts
-            );
-            if let Some(check) = &site.health_check {
-                ensure!(kind == SiteKind::PROXY, "health_check is for proxy sites");
-                ensure!(
-                    check.path.starts_with('/'),
-                    "health_check.path must start with /"
-                );
-                ensure!(
-                    check.interval_secs >= 1,
-                    "health_check.interval_secs must be at least 1"
-                );
-                ensure!(
-                    check.fails >= 1 && check.passes >= 1,
-                    "health_check fails and passes must be at least 1"
-                );
-            }
-            if let Some(auth) = &site.forward_auth {
-                ensure!(
-                    web,
-                    "forward_auth is for proxy and static sites ({kind} sites have their own authentication)"
-                );
-                ensure!(
-                    auth.url.starts_with("http://") || auth.url.starts_with("https://"),
-                    "forward_auth.url must be an http(s) URL"
-                );
-                for name in &auth.copy_headers {
-                    ensure!(
-                        wafi_http_types::HeaderName::from_bytes(name.as_bytes()).is_ok(),
-                        "forward_auth.copy_headers: {name} is not a header name"
-                    );
-                }
-                for path in &auth.exclude_paths {
-                    ensure!(
-                        path.starts_with('/') && !path.trim_end_matches('/').is_empty(),
-                        "forward_auth.exclude_paths: {path} must be a path below /"
-                    );
-                }
-                ensure!(
-                    auth.timeout_ms >= 1,
-                    "forward_auth.timeout_ms must be at least 1"
-                );
-            }
-            validate_upstream_access(site, kind)?;
-            validate_site_rules(self, site, kind)
-                .with_context(|| format!("site {:?}", site.hosts))?;
-            if kind == SiteKind::PROXY {
-                ensure!(
-                    !site.upstreams.is_empty() || !site.routes.is_empty(),
-                    "proxy site {:?} has no upstreams",
-                    site.hosts
-                );
-                for upstream in site
-                    .upstreams
-                    .iter()
-                    .chain(site.routes.iter().flat_map(|r| &r.upstreams))
-                {
-                    ensure!(
-                        upstream.starts_with("http://") || upstream.starts_with("https://"),
-                        "upstream {upstream} must be an http(s) URL"
-                    );
-                }
-                for route in &site.routes {
-                    ensure!(
-                        route.path.starts_with('/'),
-                        "route path {} must start with /",
-                        route.path
-                    );
-                    ensure!(
-                        !route.strip_prefix || route.path != "/",
-                        "route /: strip_prefix has nothing to strip"
-                    );
-                }
-            }
+            self.validate_site(site)
+                .with_context(|| format!("site {}", site.name))?;
         }
         ensure!(default_sites <= 1, "only one site may omit hosts");
         // The rules are loaded only with [waf] mode on: a site cannot turn
@@ -2200,6 +2139,149 @@ impl Config {
     }
 }
 
+impl Config {
+    /// One site's settings (its name and hosts are checked with the others').
+    fn validate_site(&self, site: &Site) -> anyhow::Result<()> {
+        let kinds = crate::ext::known_kinds();
+        let product = crate::ext::product().name;
+        let kind = site.kind.resolved();
+        ensure!(
+            kinds.contains(&kind),
+            "kind {kind} is not served by {product} (kinds: {})",
+            kinds.join(", ")
+        );
+        let web = kind == SiteKind::PROXY || kind == SiteKind::STATIC;
+        ensure!(
+            web || site.upstreams.is_empty(),
+            "upstreams are for proxy sites ({kind} sites are served by their module)"
+        );
+        if kind == SiteKind::STATIC {
+            ensure!(site.root.is_some(), "a static site needs a root");
+            ensure!(site.upstreams.is_empty(), "a static site has no upstreams");
+        } else {
+            ensure!(
+                site.root.is_none() && !site.spa,
+                "root and spa are for static sites (or routes with root)"
+            );
+        }
+        let mut paths = HashSet::new();
+        for route in &site.routes {
+            let path = &route.path;
+            ensure!(path.starts_with('/'), "route path {path} must start with /");
+            ensure!(paths.insert(path.as_str()), "route {path} is defined twice");
+            ensure!(
+                !route.strip_prefix || path != "/",
+                "route /: strip_prefix has nothing to strip"
+            );
+            let route_kind = route.kind_in(kind);
+            ensure!(
+                kinds.contains(&route_kind),
+                "route {path}: kind {route_kind} is not served by {product} (kinds: {})",
+                kinds.join(", ")
+            );
+            ensure!(
+                web || route_kind == kind,
+                "route {path}: the routes of {kind} sites are {kind} routes"
+            );
+            match route_kind {
+                SiteKind::PROXY => ensure!(
+                    !route.upstreams.is_empty() && route.root.is_none(),
+                    "route {path}: a proxy route needs upstreams (and no root)"
+                ),
+                SiteKind::STATIC => ensure!(
+                    route.root.is_some() && route.upstreams.is_empty(),
+                    "route {path}: a static route needs a root (and no upstreams)"
+                ),
+                _ => {
+                    ensure!(
+                        route.upstreams.is_empty()
+                            && route.root.is_none()
+                            && route.upstream_auth.is_none()
+                            && route.upstream_tls.is_none()
+                            && route.lb.is_none()
+                            && route.retries.is_none()
+                            && route.timeouts.is_none()
+                            && route.bulkhead.is_none()
+                            && route.headers.request.is_empty(),
+                        "route {path}: {route_kind} routes are served by their module; upstreams, root, upstream_auth, upstream_tls, lb, retries, timeouts, bulkhead and headers.request are for proxy and static routes"
+                    );
+                }
+            }
+        }
+        for root in site
+            .root
+            .iter()
+            .chain(site.routes.iter().filter_map(|r| r.root.as_ref()))
+        {
+            ensure!(root.is_dir(), "root {} is not a directory", root.display());
+        }
+        ensure!(
+            !site.grpc || kind == SiteKind::PROXY,
+            "grpc is for proxy sites"
+        );
+        if let Some(check) = &site.health_check {
+            ensure!(kind == SiteKind::PROXY, "health_check is for proxy sites");
+            ensure!(
+                check.path.starts_with('/'),
+                "health_check.path must start with /"
+            );
+            ensure!(
+                check.interval_secs >= 1,
+                "health_check.interval_secs must be at least 1"
+            );
+            ensure!(
+                check.fails >= 1 && check.passes >= 1,
+                "health_check fails and passes must be at least 1"
+            );
+        }
+        if let Some(auth) = &site.forward_auth {
+            ensure!(
+                web,
+                "forward_auth is for proxy and static sites ({kind} sites have their own authentication)"
+            );
+            ensure!(
+                auth.url.starts_with("http://") || auth.url.starts_with("https://"),
+                "forward_auth.url must be an http(s) URL"
+            );
+            for name in &auth.copy_headers {
+                ensure!(
+                    wafi_http_types::HeaderName::from_bytes(name.as_bytes()).is_ok(),
+                    "forward_auth.copy_headers: {name} is not a header name"
+                );
+            }
+            for path in &auth.exclude_paths {
+                ensure!(
+                    path.starts_with('/') && !path.trim_end_matches('/').is_empty(),
+                    "forward_auth.exclude_paths: {path} must be a path below /"
+                );
+            }
+            ensure!(
+                auth.timeout_ms >= 1,
+                "forward_auth.timeout_ms must be at least 1"
+            );
+        }
+        validate_upstream_access(site, kind)?;
+        validate_site_rules(self, site, kind)?;
+        if kind == SiteKind::PROXY {
+            ensure!(
+                !site.upstreams.is_empty() || !site.routes.is_empty(),
+                "a proxy site needs upstreams or routes"
+            );
+        }
+        for upstream in site
+            .upstreams
+            .iter()
+            .chain(site.routes.iter().flat_map(|r| &r.upstreams))
+        {
+            ensure!(
+                upstream.starts_with("http://") || upstream.starts_with("https://"),
+                "upstream {upstream} must be an http(s) URL"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Settings of extension modules, with the text they came from (for error
 /// positions).
 #[derive(Clone, Debug, Default)]
@@ -2433,7 +2515,6 @@ fn check_header_ops(ops: &HeaderOps, protected: &[&str]) -> anyhow::Result<()> {
 
 /// `upstream_auth` and `upstream_tls` of a site and its routes.
 fn validate_upstream_access(site: &Site, kind: &str) -> anyhow::Result<()> {
-    let name = &site.hosts;
     let routes_set = site
         .routes
         .iter()
@@ -2441,7 +2522,7 @@ fn validate_upstream_access(site: &Site, kind: &str) -> anyhow::Result<()> {
     if kind != SiteKind::PROXY {
         ensure!(
             site.upstream_auth.is_none() && site.upstream_tls.is_none() && !routes_set,
-            "site {name:?}: upstream_auth and upstream_tls are for proxy sites"
+            "upstream_auth and upstream_tls are for proxy sites"
         );
         return Ok(());
     }
@@ -2596,10 +2677,7 @@ fn validate_upstream_access(site: &Site, kind: &str) -> anyhow::Result<()> {
             .iter()
             .filter(|(t, _)| std::ptr::eq(*t, tls))
             .any(|(_, ups)| ups.iter().any(|u| u.starts_with("https://")));
-        ensure!(
-            reaches,
-            "site {name:?}: upstream_tls applies to no https:// upstream"
-        );
+        ensure!(reaches, "upstream_tls applies to no https:// upstream");
     }
     Ok(())
 }
@@ -2627,7 +2705,7 @@ mod tests {
         };
         let config = parse(
             "[waf]\nmode = \"block\"\nsemantic = false\n\
-             [[sites]]\nhosts = [\"a.test\"]\nupstreams = [\"http://127.0.0.1:1\"]\n\
+             [[sites]]\nname = \"a\"\nhosts = [\"a.test\"]\nupstreams = [\"http://127.0.0.1:1\"]\n\
              grpc = true\nmax_body_bytes = 4194304\n",
         )
         .unwrap();
@@ -2638,7 +2716,7 @@ mod tests {
         );
         assert_eq!(config.largest_body_limit(), 4 << 20);
         let err = parse(
-            "[waf]\nmode = \"off\"\n[[sites]]\nhosts = [\"a.test\"]\n\
+            "[waf]\nmode = \"off\"\n[[sites]]\nname = \"a\"\nhosts = [\"a.test\"]\n\
              upstreams = [\"http://127.0.0.1:1\"]\nwaf = \"block\"\n",
         )
         .unwrap_err();
@@ -2646,8 +2724,8 @@ mod tests {
         // No old names (no compatibility), and no `[sites.api]` here.
         for old in [
             "[waf]\nrules = []\nenforce = \"block\"\n",
-            "[[sites]]\nhosts = [\"a.test\"]\nupstreams = [\"http://127.0.0.1:1\"]\n[sites.api]\nmode = \"block\"\n",
-            "[[sites]]\nhosts = [\"a.test\"]\nupstreams = [\"http://127.0.0.1:1\"]\ngrpc = true\n[sites.api.grpc]\nmode = \"block\"\n",
+            "[[sites]]\nname = \"a\"\nhosts = [\"a.test\"]\nupstreams = [\"http://127.0.0.1:1\"]\n[sites.api]\nmode = \"block\"\n",
+            "[[sites]]\nname = \"a\"\nhosts = [\"a.test\"]\nupstreams = [\"http://127.0.0.1:1\"]\ngrpc = true\n[sites.api.grpc]\nmode = \"block\"\n",
         ] {
             assert!(parse(old).is_err(), "{old}");
         }
@@ -2738,7 +2816,7 @@ mod tests {
         let file = file.display().to_string();
         let check = |upstream: &str, settings: &str| {
             Config::parse(&format!(
-                "admin_token_file = \"/unused\"\n[[sites]]\nhosts = [\"a.test\"]\nkind = \"proxy\"\nupstreams = [\"{upstream}\"]\n{settings}\n"
+                "admin_token_file = \"/unused\"\n[[sites]]\nname = \"a\"\nhosts = [\"a.test\"]\nkind = \"proxy\"\nupstreams = [\"{upstream}\"]\n{settings}\n"
             ))
             .and_then(|c| c.validate())
             .map_err(|e| format!("{e:#}"))
@@ -2857,10 +2935,83 @@ mod tests {
     }
 
     #[test]
+    fn sites_are_named_and_routes_checked() {
+        let check = |sites: &str| {
+            Config::parse(&format!("admin_token_file = \"/unused\"\n{sites}"))
+                .and_then(|c| c.validate())
+                .map_err(|e| format!("{e:#}"))
+        };
+        let site = |name: &str, host: &str| {
+            format!(
+                "[[sites]]\nname = \"{name}\"\nhosts = [\"{host}\"]\nupstreams = [\"http://u\"]\n"
+            )
+        };
+        assert_eq!(
+            check(&(site("app", "a.test") + &site("app-2", "b.test"))),
+            Ok(())
+        );
+        // Required, a slug, unique.
+        let e = check("[[sites]]\nhosts = [\"a.test\"]\nupstreams = [\"http://u\"]\n").unwrap_err();
+        assert!(e.contains("missing field `name`"), "{e}");
+        for bad in ["", "App", "a.test", "-a", "a_b", "a b", &"a".repeat(64)] {
+            let e = check(&site(bad, "a.test")).unwrap_err();
+            assert!(e.contains("lower-case letters, digits and -"), "{bad}: {e}");
+        }
+        let e = check(&(site("app", "a.test") + &site("app", "b.test"))).unwrap_err();
+        assert!(e.contains("site name app is used twice"), "{e}");
+        // Routes: below /, once each; their kinds as their settings say.
+        let routes = |routes: &str| check(&(site("app", "a.test") + routes));
+        assert_eq!(
+            routes(
+                "[[sites.routes]]\npath = \"/a/\"\nupstreams = [\"http://v\"]\n[[sites.routes]]\npath = \"/a\"\nkind = \"proxy\"\nupstreams = [\"http://w\"]\n"
+            ),
+            Ok(())
+        );
+        for (route, error) in [
+            (
+                "path = \"a/\"\nupstreams = [\"http://v\"]",
+                "route path a/ must start with /",
+            ),
+            ("path = \"/a/\"", "route /a/: a proxy route needs upstreams"),
+            (
+                "path = \"/a/\"\nkind = \"static\"\nupstreams = [\"http://v\"]",
+                "route /a/: a static route needs a root",
+            ),
+            (
+                "path = \"/a/\"\nkind = \"llm\"",
+                "route /a/: kind llm is not served by wafi-core",
+            ),
+            (
+                "path = \"/\"\nupstreams = [\"http://v\"]\nstrip_prefix = true",
+                "strip_prefix has nothing to strip",
+            ),
+            (
+                "path = \"/a/\"\nupstreams = [\"ftp://v\"]",
+                "must be an http(s) URL",
+            ),
+        ] {
+            let e = routes(&format!("[[sites.routes]]\n{route}\n")).unwrap_err();
+            assert!(e.contains(error), "{route}: {e}");
+            assert!(e.starts_with("site app: "), "{e}");
+        }
+        let twice = "[[sites.routes]]\npath = \"/a/\"\nupstreams = [\"http://v\"]\n";
+        let e = routes(&format!("{twice}{twice}")).unwrap_err();
+        assert!(e.contains("route /a/ is defined twice"), "{e}");
+        // Kinds resolved at parse: the route's own, else what it names.
+        let config = Config::parse(&format!(
+            "admin_token_file = \"/unused\"\n{}[[sites.routes]]\npath = \"/a/\"\nupstreams = [\"http://v\"]\n",
+            site("app", "a.test")
+        ))
+        .unwrap();
+        assert_eq!(config.sites[0].kind, "proxy");
+        assert_eq!(config.sites[0].routes[0].kind, "proxy");
+    }
+
+    #[test]
     fn site_rules_are_checked() {
         let check = |site: &str, extra: &str| {
             Config::parse(&format!(
-                "admin_token_file = \"/unused\"\n{extra}\n[[sites]]\nhosts = [\"a.test\"]\nkind = \"proxy\"\nupstreams = [\"http://u1\", \"http://u2\"]\n{site}\n"
+                "admin_token_file = \"/unused\"\n{extra}\n[[sites]]\nname = \"a\"\nhosts = [\"a.test\"]\nkind = \"proxy\"\nupstreams = [\"http://u1\", \"http://u2\"]\n{site}\n"
             ))
             .and_then(|c| c.validate())
             .map_err(|e| format!("{e:#}"))

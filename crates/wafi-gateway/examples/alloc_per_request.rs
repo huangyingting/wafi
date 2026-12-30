@@ -233,6 +233,7 @@ fn main() {
         rules: vec![],
     });
     let site = |host: &str| Site {
+        name: host.split('.').next().unwrap_or_default().into(),
         hosts: vec![host.into()],
         kind: SiteKind::proxy(),
         upstreams: vec![format!("http://127.0.0.1:{up}")],

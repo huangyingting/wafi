@@ -178,6 +178,7 @@ async fn bulkhead_isolates_fast_site_from_saturated_slow_site() {
     let cfg = format!(
         r#"
 [[sites]]
+name = "slow"
 hosts = ["slow.test"]
 upstreams = ["http://{slow_up}"]
 [sites.bulkhead]
@@ -185,6 +186,7 @@ max_in_flight = 4
 retry_after_secs = 2
 
 [[sites]]
+name = "fast"
 hosts = ["fast.test"]
 upstreams = ["http://{fast_up}"]
 "#
@@ -255,7 +257,7 @@ upstreams = ["http://{fast_up}"]
     let metric = app
         .metrics
         .bulkhead_rejected
-        .with_label_values(&["slow.test", "route"])
+        .with_label_values(&["slow", "route"])
         .get();
     assert_eq!(metric as usize, shed_count);
 
@@ -275,6 +277,7 @@ async fn bulkhead_bounded_queue_waits_then_sheds() {
     let cfg = format!(
         r#"
 [[sites]]
+name = "queued"
 hosts = ["queued.test"]
 upstreams = ["http://{up}"]
 [sites.bulkhead]
@@ -357,6 +360,7 @@ async fn streaming_mid_body_stall_aborts_on_idle_timeout_and_releases_bulkhead()
     let cfg = format!(
         r#"
 [[sites]]
+name = "stall"
 hosts = ["stall.test"]
 upstreams = ["http://{up_addr}"]
 [sites.timeouts]
@@ -417,6 +421,7 @@ async fn streaming_trickle_body_defeated_by_total_timeout() {
     let cfg = format!(
         r#"
 [[sites]]
+name = "trickle"
 hosts = ["trickle.test"]
 upstreams = ["http://{up_addr}"]
 [sites.timeouts]
@@ -456,6 +461,7 @@ async fn per_upstream_bulkhead_spills_over_to_idle_peer() {
     let cfg = format!(
         r#"
 [[sites]]
+name = "spill"
 hosts = ["spill.test"]
 upstreams = ["http://{slow_up}", "http://{fast_up}"]
 [sites.bulkhead]
@@ -518,6 +524,7 @@ max_ejection_percent = 34
 slow_start_ms = 300
 
 [[sites]]
+name = "cb"
 hosts = ["cb.test"]
 upstreams = ["http://{bad1}", "http://{bad2}", "http://{good}"]
 [sites.retries]
@@ -538,7 +545,7 @@ tries = 1
     assert_eq!(
         app.metrics
             .upstream_circuit_trips
-            .with_label_values(&["cb.test", &format!("http://{bad1}"), "5xx"])
+            .with_label_values(&["cb", &format!("http://{bad1}"), "5xx"])
             .get(),
         0,
         "single 503 must not trip consecutive_5xx=2 breaker"
@@ -554,12 +561,12 @@ tries = 1
     let bad1_trips = app
         .metrics
         .upstream_circuit_trips
-        .with_label_values(&["cb.test", &format!("http://{bad1}"), "5xx"])
+        .with_label_values(&["cb", &format!("http://{bad1}"), "5xx"])
         .get();
     let bad2_trips = app
         .metrics
         .upstream_circuit_trips
-        .with_label_values(&["cb.test", &format!("http://{bad2}"), "5xx"])
+        .with_label_values(&["cb", &format!("http://{bad2}"), "5xx"])
         .get();
     assert_eq!(
         bad1_trips, 1,
@@ -603,6 +610,7 @@ mode = "detect"
 rules = [{:?}]
 
 [[sites]]
+name = "membuf"
 hosts = ["membuf.test"]
 waf = "detect"
 max_body_bytes = 1024
@@ -641,7 +649,7 @@ upstreams = ["http://{up}"]
     assert_eq!(
         app.metrics
             .bulkhead_rejected
-            .with_label_values(&["membuf.test", "memory"])
+            .with_label_values(&["membuf", "memory"])
             .get(),
         2
     );
@@ -703,6 +711,7 @@ max_ejection_percent = 100
 slow_start_ms = 600
 
 [[sites]]
+name = "ramp"
 hosts = ["ramp.test"]
 upstreams = ["http://{up_a}", "http://{up_b}"]
 [sites.retries]

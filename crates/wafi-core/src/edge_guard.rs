@@ -23,6 +23,7 @@ use crate::reqlog::RequestRecord;
 use crate::security::audit::SecurityEvent;
 use crate::security::policy::{Facts, normalize_path};
 use crate::security::{Decision, Denial, Notes, RequestContext, challenge};
+use crate::sites::RouteMatch;
 use crate::waf::{Mode, RequestHead, Verdict};
 
 /// The client's address: the peer, or behind trusted proxies the address
@@ -396,6 +397,7 @@ pub async fn edge_guard(
 struct GuardPass {
     req: Request,
     site: Option<Arc<crate::sites::Site>>,
+    route: RouteMatch,
     ctx: RequestContext,
     policy: Arc<crate::security::policy::Policy>,
     api: Option<Arc<crate::api::SiteApi>>,
@@ -421,6 +423,7 @@ where
     let GuardPass {
         mut req,
         site,
+        route,
         ctx,
         policy,
         api,
@@ -432,6 +435,7 @@ where
     let ja4 = ctx.ja4.clone();
     if let Some(site) = site {
         req.extensions_mut().insert(site);
+        req.extensions_mut().insert(route);
     }
     req.extensions_mut().insert(ctx);
     let track_api = api.filter(|a| a.config.discover || a.bola.is_some());
@@ -474,6 +478,7 @@ enum FastGuard {
     Pass {
         req: Request,
         site: Arc<crate::sites::Site>,
+        route: RouteMatch,
         ip: IpAddr,
         policy: Arc<crate::security::policy::Policy>,
     },
@@ -549,11 +554,15 @@ fn try_guard_fast(gw: &Arc<Gateway>, peer: SocketAddr, mut req: Request) -> Fast
     };
     if site.client_certs.is_some()
         || policy.api(&site.name).is_some()
-        || gw.handler(&site).is_some()
         || gw.authenticator().is_some_and(|auth| auth.covers(&site))
         || site.rules.has_redirects()
         || (site.rules.cors.is_some() && crate::site_rules::is_preflight(&req))
     {
+        return FastGuard::Slow(req);
+    }
+    // The route, resolved once: the WAF and the handler use it.
+    let route = site.resolve(req.uri().path());
+    if gw.handler(&site, route).is_some() {
         return FastGuard::Slow(req);
     }
     // A WAF-enabled site keeps the fast path for requests without a body,
@@ -604,6 +613,7 @@ fn try_guard_fast(gw: &Arc<Gateway>, peer: SocketAddr, mut req: Request) -> Fast
             headers: req.headers(),
             authority: req.uri().authority().map(|a| a.as_str()),
             peer: SocketAddr::new(ip, peer.port()),
+            scope: Some(site.scope_of(route)),
         };
         // Kept for the response phases where they run, which then go on
         // with it.
@@ -629,6 +639,7 @@ fn try_guard_fast(gw: &Arc<Gateway>, peer: SocketAddr, mut req: Request) -> Fast
     FastGuard::Pass {
         req,
         site,
+        route,
         ip,
         policy,
     }
@@ -647,9 +658,10 @@ pub(crate) async fn guarded_direct(
         FastGuard::Pass {
             req,
             site,
+            route,
             ip,
             policy,
-        } => crate::sites::dispatch_fast(gw, peer, peer_ip, site, ip, policy, req).await,
+        } => crate::sites::dispatch_fast(gw, peer, peer_ip, site, route, ip, policy, req).await,
         FastGuard::Slow(req) => Box::pin(guarded_direct_slow(gw, peer, peer_ip, req)).await,
     }
 }
@@ -669,6 +681,7 @@ async fn guarded_direct_slow(
     let GuardPass {
         req,
         site,
+        route,
         ctx,
         policy,
         api,
@@ -676,7 +689,8 @@ async fn guarded_direct_slow(
     let track_api = api.filter(|a| a.config.discover || a.bola.is_some());
     let observe = !policy.behavior.is_empty();
     if track_api.is_none() && !observe {
-        return crate::sites::dispatch_direct(gw, peer, peer_ip, site, ctx, policy, req).await;
+        return crate::sites::dispatch_direct(gw, peer, peer_ip, site, route, ctx, policy, req)
+            .await;
     }
     let ip = ctx.ip;
     let site_name = site
@@ -689,7 +703,8 @@ async fn guarded_direct_slow(
         .as_ref()
         .map(|a| capture_api_request_meta(&req, a, ip, ja4.as_deref()));
     let app = gw.app.clone();
-    let response = crate::sites::dispatch_direct(gw, peer, peer_ip, site, ctx, policy, req).await;
+    let response =
+        crate::sites::dispatch_direct(gw, peer, peer_ip, site, route, ctx, policy, req).await;
     let resp_ct = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -944,8 +959,19 @@ async fn guarded_inner(
     let host_cow = crate::sites::request_host_cow(&req);
     let site = app.sites.find_ref(host_cow.as_deref()).cloned();
     let host = host_cow.map(std::borrow::Cow::into_owned);
-    // Refusals in the site's format (JSON for an API, text for web sites).
-    let handler = site.as_ref().and_then(|s| gw.handler(s)).cloned();
+    // The route, resolved once (after the site's rewrites, before any
+    // prefix is taken off): the policy, the WAF, authentication and the
+    // handler all use it, through the request's `ScopeKey` and
+    // `RouteMatch` (#175).
+    let route = site
+        .as_ref()
+        .map_or(RouteMatch::default(), |s| s.resolve(req.uri().path()));
+    if let Some(site) = &site {
+        req.extensions_mut().insert(site.scope_of(route).clone());
+    }
+    // Refusals in the format of the route's handler (JSON for an API, text
+    // for web sites).
+    let handler = site.as_ref().and_then(|s| gw.handler(s, route)).cloned();
     let handler = handler.as_deref();
     let started = (app.reqlog.enabled() || handler.is_some()).then(Instant::now);
     let policy = app.security.policy.load_full();
@@ -1230,18 +1256,21 @@ async fn guarded_inner(
 
     // Authentication, before the WAF: requests without valid credentials
     // are refused at the cost of a key lookup or a signature check.
+    // A route whose handler requires it is authenticated (except its
+    // public paths) whatever the site's own settings; others as the site
+    // asks.
+    let required = handler.filter(|h| h.requires_auth()).map(|h| {
+        let uri = site.as_ref().and_then(|s| s.handler_uri(route, req.uri()));
+        let normalized = normalize_path(uri.as_ref().unwrap_or(req.uri()).path());
+        !h.public_paths().iter().any(|p| *p == normalized)
+    });
     let auth = gw.authenticator().filter(|auth| {
         site.as_ref()
-            .is_some_and(|s| auth.covers(s) || handler.is_some_and(|h| h.requires_auth()))
+            .is_some_and(|s| required.unwrap_or_else(|| auth.covers(s)))
     });
     if let (Decision::Pass { .. }, Some(site), Some(auth)) = (&decision, &site, auth) {
         ensure_request_id(&mut ctx);
-        let required = handler.is_some_and(|h| {
-            h.requires_auth() && {
-                let normalized = normalize_path(req.uri().path());
-                !h.public_paths().iter().any(|p| *p == normalized)
-            }
-        });
+        let required = required.unwrap_or(false);
         match auth.authenticate(site, required, &ctx, &mut req).await {
             AuthOutcome::Skip => {}
             AuthOutcome::Allow(principal) => {
@@ -1571,6 +1600,7 @@ async fn guarded_inner(
             headers: req.headers(),
             authority: req.uri().authority().map(|a| a.as_str()),
             peer: SocketAddr::new(ip, peer.port()),
+            scope: site.as_ref().map(|s| s.scope_of(route)),
         };
         // Requests without a body are evaluated completely here (CRS checks
         // query arguments in phase 2); bodies are inspected after
@@ -1664,6 +1694,7 @@ async fn guarded_inner(
             return Ok(GuardPass {
                 req,
                 site,
+                route,
                 ctx,
                 policy,
                 api,

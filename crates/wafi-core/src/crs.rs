@@ -346,6 +346,7 @@ pub fn smoke_test(config: &Config, candidate: &Path) -> anyhow::Result<()> {
         headers: &headers,
         authority: None,
         peer: "203.0.113.1:1".parse().unwrap(),
+        scope: None,
     };
     ensure!(
         waf.check_body(

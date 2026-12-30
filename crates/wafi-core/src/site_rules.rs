@@ -575,6 +575,8 @@ pub(crate) struct ResponseRuleContext {
     request_id: String,
     trace_id: String,
     origin: Option<String>,
+    /// The route the edge guard resolved.
+    route: Option<crate::sites::RouteMatch>,
 }
 
 impl ResponseRuleContext {
@@ -612,6 +614,7 @@ impl ResponseRuleContext {
                 .get(header::ORIGIN)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string),
+            route: req.extensions().get::<crate::sites::RouteMatch>().copied(),
         }
     }
 
@@ -636,7 +639,11 @@ impl ResponseRuleContext {
         };
         let headers = response.headers_mut();
         site.rules.headers.response.apply(headers, &vars);
-        if let Some(route) = site.route(&self.path) {
+        let route = match self.route {
+            Some(route) => site.route_at(route),
+            None => site.route(&self.path),
+        };
+        if let Some(route) = route {
             route.headers.response.apply(headers, &vars);
         }
         if let Some(cors) = &site.rules.cors {
@@ -828,7 +835,10 @@ async fn apply_site_rules(
 }
 
 /// `uri` with a new path and query.
-fn rewrite_uri(uri: &wafi_http_types::Uri, target: &str) -> Option<wafi_http_types::Uri> {
+pub(crate) fn rewrite_uri(
+    uri: &wafi_http_types::Uri,
+    target: &str,
+) -> Option<wafi_http_types::Uri> {
     let mut parts = uri.clone().into_parts();
     parts.path_and_query = Some(target.parse().ok()?);
     wafi_http_types::Uri::from_parts(parts).ok()
