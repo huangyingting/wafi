@@ -2533,3 +2533,61 @@ paths:
         .all(|d| d.kind != DeviationKind::WriteOnlyDataExposure)
     );
 }
+
+/// A principal an external authenticator names (no verified method) gets
+/// the same verdict whatever else the request carries: a query string
+/// (`?page=1`) or an ordinary header used to count as a credential hint, so
+/// the same caller passed on `/orders/42` and got 401 on `/orders?page=1`.
+/// Credentials of a declared scheme still have to match the operation's.
+#[test]
+fn unverified_principal_verdict_does_not_depend_on_the_query() {
+    let spec = compile_yaml(
+        r##"
+openapi: 3.0.3
+info: {title: shop, version: "1"}
+security:
+  - bearerAuth: []
+components:
+  securitySchemes:
+    bearerAuth: {type: http, scheme: bearer}
+    apiKey: {type: apiKey, in: header, name: x-api-key}
+paths:
+  /orders:
+    get:
+      parameters:
+        - {name: page, in: query, schema: {type: integer}}
+  /orders/{id}:
+    get: {}
+"##,
+    );
+    let claims = BTreeMap::new();
+    let call = |path: &'static str, query: &'static str, headers: &[(String, String)]| {
+        spec.check_request(&ContractRequest {
+            method: "GET",
+            path,
+            query,
+            headers,
+            principal_id: Some("u-1"),
+            principal_scopes: &[],
+            principal_auth: None,
+            claims: &claims,
+            require_verified_principal: false,
+        })
+        .map(|_| ())
+        .map_err(|e| e.kind)
+    };
+    let accept = vec![("accept".to_string(), "application/json".to_string())];
+    let bearer = vec![("authorization".to_string(), "Bearer t".to_string())];
+    let api_key = vec![("x-api-key".to_string(), "k".to_string())];
+    for (path, query) in [("/orders", "page=1"), ("/orders/42", "")] {
+        assert_eq!(call(path, query, &[]), Ok(()), "{path}");
+        assert_eq!(call(path, query, &accept), Ok(()), "{path}");
+        assert_eq!(call(path, query, &bearer), Ok(()), "{path}");
+        // Another scheme's credentials do not satisfy bearerAuth.
+        assert_eq!(
+            call(path, query, &api_key),
+            Err(DeviationKind::AuthViolation),
+            "{path}"
+        );
+    }
+}

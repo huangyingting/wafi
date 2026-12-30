@@ -662,7 +662,7 @@ async fn llm_waf_inspects_wire_headers_before_connection_stripping() {
              \"id:170001,phase:1,deny,status:403\"\n\
          SecRule REQUEST_HEADERS:X-Phase1-Flag \"@streq score\" \
              \"id:170002,phase:1,pass,setvar:tx.llm_score=1\"\n\
-         SecRule REQUEST_BODY \"@contains trigger-body\" \
+         SecRule ARGS \"@contains trigger-body\" \
              \"id:170003,phase:2,deny,status:403,chain\"\n\
          SecRule TX:llm_score \"@eq 1\" \"\"\n",
     )

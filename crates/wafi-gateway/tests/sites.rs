@@ -472,6 +472,7 @@ async fn waf_sees_the_connection_header_the_client_sent() {
     std::fs::write(
         &rules,
         "SecRuleEngine On\n\
+         SecRequestBodyVariable Always\n\
          SecRule REQUEST_HEADERS:Connection \"@rx \\b(?:keep-alive|close),\\s?(?:keep-alive|close)\\b\" \
          \"id:920210,phase:1,deny,status:403\"\n\
          SecRule REQUEST_METHOD \"@rx ^(?:GET|HEAD)$\" \
@@ -873,6 +874,7 @@ async fn websocket_waf_sees_connection_nominated_headers_on_messages() {
     std::fs::write(
         &rules,
         "SecRuleEngine On\n\
+         SecRequestBodyVariable Always\n\
          SecRule REQUEST_HEADERS:X-Ws-Flag \"@streq armed\" \
          \"id:991801,phase:1,pass,setvar:tx.ws_armed=1\"\n\
          SecRule REQUEST_BODY \"@contains ws-evil\" \

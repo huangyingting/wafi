@@ -3414,12 +3414,18 @@ impl Spec {
         {
             return false;
         }
-        // Fallback when `principal_auth` is not populated (e.g. direct unit tests
-        // or external authenticators): if request carries credential headers/query
-        // matching at least one branch, restrict matching to branches whose
-        // schemes are present; otherwise allow single-scheme branch matching.
-        let any_hint_present = !req.headers.is_empty() || !req.query.is_empty();
-        if any_hint_present
+        // Fallback when `principal_auth` is not populated (external
+        // authenticators, direct unit tests): when the request carries the
+        // credentials of any declared scheme, only branches whose schemes are
+        // all present match; without any, the authenticator's principal
+        // stands. The test was any header or query string, so a query
+        // (`?page=1`) or an `Accept` header alone changed the verdict: the
+        // same caller passed on `/orders/42` and got 401 on `/orders?page=1`.
+        let credentials_present = self
+            .security_schemes
+            .values()
+            .any(|kind| single_scheme_present(Some(kind), req.headers, req.query));
+        if credentials_present
             && branch
                 .schemes
                 .iter()

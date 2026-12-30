@@ -1473,7 +1473,7 @@ async fn api_runtime_custom_endpoints_governance_and_bola_blocking() {
         .await;
     assert_eq!(st, 200);
     assert_eq!(inv["summary"]["shadow"], 1);
-    assert!(inv["bola"]["enabled"].as_bool().unwrap());
+    assert_ne!(inv["bola"]["mode"], "off");
 
     // 2. OpenAPI patch contains the shadow route.
     let (st, patch) = edge
