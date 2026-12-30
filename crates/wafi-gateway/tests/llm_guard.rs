@@ -647,7 +647,7 @@ fn batch_counts() -> (u64, u64) {
     (h.cumulative_counts()[0], h.get_sample_count())
 }
 
-/// Pass-17 H17-1: LLM `/v1/chat/completions` WAF inspection must inspect
+/// LLM `/v1/chat/completions` WAF inspection must inspect
 /// pre-stripped wire headers (`WafWireHeaders`) rather than post-`Connection`
 /// stripped headers, preventing `Connection: User-Agent` or
 /// `Connection: X-Phase1-Flag` from bypassing Phase 1 or Phase 1->2 WAF rules.

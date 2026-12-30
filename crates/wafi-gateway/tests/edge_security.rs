@@ -1666,7 +1666,7 @@ async fn api_runtime_custom_endpoints_governance_and_bola_blocking() {
 }
 
 #[tokio::test]
-async fn api_round1_p0_regressions_detect_short_circuit_and_32_header_bypass() {
+async fn api_detect_drift_and_header_padding_cannot_hide_blocked_deviations() {
     // Regression #1 (P0): appending `?extra=1` when `schema_drift = detect`
     // MUST NOT bypass `read_only_mass_assignment = block` on the request body!
     // Regression #2 (P0): prepending 35 dummy `X-Pad-*` headers MUST NOT hide
@@ -1745,7 +1745,7 @@ paths:
 }
 
 #[tokio::test]
-async fn api_issue_82_sensitive_data_redact_and_block_live_gateway() {
+async fn api_sensitive_data_redact_and_block_live_gateway() {
     // Upstream echoes JSON containing PII (CN resident ID + email).
     // Verify live gateway `redact` rewrites valid JSON + populates inventory,
     // and `block` returns 502 Bad Gateway!
@@ -1809,7 +1809,7 @@ async fn api_issue_82_sensitive_data_redact_and_block_live_gateway() {
 }
 
 #[tokio::test]
-async fn api_issue_151_graphql_and_grpc_protocol_protection_live_gateway() {
+async fn api_graphql_and_grpc_protocol_protection_live_gateway() {
     // A probe on GQL_VARS alone: it denies only if the value reached the
     // WAF through the GraphQL guard.
     let probe = wafi_common::scratch::Scratch::file("gql-probe", "conf");

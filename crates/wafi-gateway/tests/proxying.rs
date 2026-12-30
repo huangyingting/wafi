@@ -1080,7 +1080,7 @@ upstreams = ["http://{up}"]
 }
 
 #[tokio::test]
-async fn pass6_response_header_rules_apply_before_cache_and_mtls_not_shared() {
+async fn response_header_rules_apply_before_cache_and_mtls_not_shared() {
     wafi_gateway::install();
     let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let hits_clone = hits.clone();

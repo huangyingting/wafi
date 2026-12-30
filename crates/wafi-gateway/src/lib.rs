@@ -125,7 +125,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pass7_wave7d3_settings_new_has_no_default_admin_token() {
+    fn settings_new_has_no_default_admin_token() {
         let settings = Settings::new(Config::default(), KeyStore::from_entries(vec![]));
         assert!(settings.admin_token.is_empty());
         assert!(!wafi_common::util::bearer_matches(

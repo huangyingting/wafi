@@ -686,7 +686,7 @@ forward_auth = {{ url = "http://{dead}/check" }}
 }
 
 #[tokio::test]
-async fn pass6_rejects_non_post_http1_and_duplicate_ct_grpc_requests() {
+async fn rejects_non_post_http1_and_duplicate_ct_grpc_requests() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let up = grpc_server(seen.clone()).await;
     let gw = gateway(SITES, up).await;
@@ -741,7 +741,7 @@ async fn pass6_rejects_non_post_http1_and_duplicate_ct_grpc_requests() {
 }
 
 #[tokio::test]
-async fn grpc_issue_151_protobuf_method_policy_and_semantic_blocking() {
+async fn grpc_protobuf_method_policy_and_semantic_blocking() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let up = grpc_server(seen.clone()).await;
     // The guard's text fields reach the WAF as GRPC_FIELDS, which the
