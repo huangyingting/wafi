@@ -239,12 +239,13 @@ fn the_ir_reads_the_arguments_the_transaction_reads() {
                     "[1,\"x\",{\"k\":null}]",
                     "{\"n\":{\"m\":true}}",
                     "\"\\u0041\\n\"",
+                    "\"p=1&q=%27+\\\"&\"",
                 ]);
                 let tail = rng.pick(&["", "}", ",", "]", " trailing"]);
-                (
-                    "application/json".into(),
-                    format!("{{\"{key}\":{v}}}{tail}").into_bytes(),
-                )
+                // Under a type no processor takes, the document is sniffed
+                // (RequestData::parse_unknown_body)
+                let ct = rng.pick(&["application/json", "application/json", "text/plain", ""]);
+                (ct.into(), format!("{{\"{key}\":{v}}}{tail}").into_bytes())
             }
             2 => {
                 let t = rng.pick(&[
@@ -421,5 +422,65 @@ fn the_body_processor_is_chosen_as_the_waf_chooses_it() {
         failures.len(),
         cases.len(),
         failures.join("\n")
+    );
+}
+
+/// A request that sends a code point of the stand-ins' range (U+F780 to
+/// U+F7FF, `EF 9E xx` / `EF 9F xx`: wafi_inspect::bytes) in a cookie and in
+/// the target: the IR and the transaction both keep it as the stand-ins of
+/// its three bytes, so both list the same cookies and arguments, and each
+/// reads back as the bytes the request sent. (The inspect_ir fuzz target
+/// once fed its bare model the text unescaped and saw the two differ.)
+#[test]
+fn stand_in_code_points_the_request_sends_read_back_as_its_bytes() {
+    let waf = engine(&Config::default());
+    // The fuzz target's input: the Cookie header is the lossy text of
+    // `ef ef 9e 9b 9b 9b 9b`, U+FFFD U+F79B U+FFFD U+FFFD U+FFFD.
+    let cookie = String::from_utf8_lossy(b"\xef\xef\x9e\x9b\x9b\x9b\x9b").into_owned();
+    let target = "/p?k\u{F79B}=v\u{F7A0}";
+    let headers = vec![
+        ("Host".to_string(), "h".to_string()),
+        ("Cookie".to_string(), format!("{cookie}; s=\u{F780}x")),
+    ];
+    let request = Request {
+        method: "GET".into(),
+        target: target.into(),
+        protocol: "HTTP/1.1".into(),
+        headers: headers.clone(),
+        body: Bytes::new(),
+        processor: Processor::Auto,
+    };
+    let ir = Ir::new(Arc::new(Config::default()), &request);
+    let mut tx = waf.new_transaction();
+    tx.process_uri(target, "GET", "HTTP/1.1").unwrap();
+    for (n, v) in &headers {
+        tx.add_request_header(n, v).unwrap();
+    }
+    tx.process_request_headers().unwrap();
+    let model = tx.into_request_model();
+    let ours: Vec<_> = ir.model().cookies.iter().collect();
+    let theirs: Vec<_> = model.cookies.iter().collect();
+    assert_eq!(ours, theirs);
+    let bytes = |s: &str| wafi_inspect::bytes::request_bytes(s).into_owned();
+    let sent: Vec<_> = ours.iter().map(|(n, v)| (bytes(n), bytes(v))).collect();
+    assert!(
+        sent.contains(&(cookie.as_bytes().to_vec(), Vec::new())),
+        "{ours:?}"
+    );
+    assert!(
+        sent.contains(&(b"s".to_vec(), "\u{F780}x".as_bytes().to_vec())),
+        "{ours:?}"
+    );
+    let args: Vec<_> = ir.arguments().map(|(n, v)| (bytes(n), bytes(v))).collect();
+    assert_eq!(
+        args,
+        [(
+            "k\u{F79B}".as_bytes().to_vec(),
+            "v\u{F7A0}".as_bytes().to_vec()
+        )]
+    );
+    assert_eq!(
+        ir.model().args_get.iter().collect::<Vec<_>>(),
+        model.args_get.iter().collect::<Vec<_>>()
     );
 }

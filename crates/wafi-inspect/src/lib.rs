@@ -1,4 +1,4 @@
-//! WaFi's inspection layer (docs/performance-architecture.md §4).
+//! WaFi's inspection layer (docs/performance/architecture.md §4).
 //!
 //! - [`ir`]: the request analysis IR. A request is parsed once, lazily, into
 //!   named values (query, form, JSON, XML and multipart fields, NDJSON
@@ -23,9 +23,11 @@
 
 pub mod cascade;
 pub mod decode;
+pub mod graphql;
 pub mod ir;
 pub mod pipeline;
 pub mod profile;
+pub mod protobuf;
 pub mod sched;
 pub mod stage;
 pub mod stream;

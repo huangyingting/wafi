@@ -33,7 +33,12 @@ fn command(product: &Product) -> Command {
         .subcommand(
             Command::new("check")
                 .about("Validate a configuration (files, secrets, WAF rules) without serving")
-                .arg(config_arg()),
+                .arg(config_arg())
+                .arg(Arg::option("explain").help(
+                    "With a path after it (`--explain <host> <path>`): print the protection \
+                     of a request for that host and path, each setting with where it comes from",
+                ))
+                .arg(Arg::positional("path").help("The request path `--explain` explains")),
         )
         .subcommand(
             Command::new("reload")
@@ -216,7 +221,14 @@ pub fn main(product: Product) -> anyhow::Result<()> {
     runtime.block_on(async move {
         match name {
             "serve" => serve(m.required("config")).await,
-            "check" => check(m.required("config")),
+            "check" => match m.get::<String>("explain") {
+                Some(host) => explain(
+                    m.required("config"),
+                    &host,
+                    &m.get::<String>("path").unwrap_or_else(|| "/".into()),
+                ),
+                None => check(m.required("config")),
+            },
             "reload" => {
                 let pid: i32 = m.required("pid");
                 // The new process loads and checks the configuration itself,
@@ -399,7 +411,7 @@ pub fn check(path: PathBuf) -> anyhow::Result<()> {
     let product = ext::product();
     if config.sites.is_empty() {
         if product.implicit_site {
-            println!("site: * -> {}", product.default_kind);
+            println!("site default: * -> {}", product.default_kind);
         } else {
             println!("sites: none (every request gets 421)");
         }
@@ -424,19 +436,35 @@ pub fn check(path: PathBuf) -> anyhow::Result<()> {
             _ => "",
         }))
         .collect();
-        match site.kind.as_str() {
+        // Routes a module serves (`/ai/ -> llm`).
+        let kind = site.kind.resolved();
+        let modules: String = site
+            .routes
+            .iter()
+            .map(|r| (r, r.kind_in(kind)))
+            .filter(|(_, k)| {
+                *k != crate::config::SiteKind::PROXY
+                    && *k != crate::config::SiteKind::STATIC
+                    && *k != kind
+            })
+            .map(|(r, k)| format!(", {} -> {k}", r.path))
+            .collect();
+        let name = &site.name;
+        match kind {
             crate::config::SiteKind::PROXY => {
                 let routes = site.routes.len() + usize::from(!site.upstreams.is_empty());
-                println!("site: {hosts} -> reverse proxy ({routes} route(s){extras})");
+                println!(
+                    "site {name}: {hosts} -> reverse proxy ({routes} route(s){modules}{extras})"
+                );
             }
             crate::config::SiteKind::STATIC => println!(
-                "site: {hosts} -> files in {}{}{extras}",
+                "site {name}: {hosts} -> files in {}{}{modules}{extras}",
                 site.root
                     .as_ref()
                     .map_or("?".into(), |r| r.display().to_string()),
                 if site.spa { " (single-page app)" } else { "" },
             ),
-            kind => println!("site: {hosts} -> {kind}{extras}"),
+            kind => println!("site {name}: {hosts} -> {kind}{extras}"),
         }
     }
     for tcp in &config.tcp {
@@ -469,16 +497,25 @@ pub fn check(path: PathBuf) -> anyhow::Result<()> {
     }
     match &waf {
         Some(w) => {
-            let version = config
-                .waf
-                .iter()
-                .flat_map(|c| &c.rules)
-                .filter_map(|p| p.parent()?.parent())
-                .find_map(crate::crs::installed_version)
-                .unwrap_or_else(|| "unknown version".into());
-            println!("waf: {} (OWASP CRS {version})", w.mode.as_str())
+            let crs = match config.waf.as_ref().and_then(|c| c.crs.as_deref()) {
+                Some(dir) => format!(
+                    "OWASP CRS {}",
+                    crate::crs::installed_version(dir).unwrap_or_else(|| "unknown version".into())
+                ),
+                None => "no CRS".into(),
+            };
+            let presets = w.presets();
+            println!(
+                "waf: {crs}{}; {} preset(s) for the policy's distinct WAF profiles{}",
+                if w.semantic { ", semantic rules" } else { "" },
+                presets.len(),
+                presets
+                    .iter()
+                    .map(|(name, rules)| format!(", {name}: {rules} prepared rules"))
+                    .collect::<String>()
+            );
         }
-        None => println!("waf: off"),
+        None => println!("waf: off (no [waf])"),
     }
     if let Some(path) = &config.security.policy_file {
         println!(
@@ -519,6 +556,58 @@ pub fn check(path: PathBuf) -> anyhow::Result<()> {
     }
     println!("configuration OK");
     Ok(())
+}
+
+/// `check --explain <host> <path>`: the scope a request for `host` and
+/// `path` lands on, as the router resolves it, and its effective
+/// protection with where each setting comes from.
+pub fn explain(path: PathBuf, host: &str, request_path: &str) -> anyhow::Result<()> {
+    let config = Config::load(&path)?;
+    let file = match &config.security.policy_file {
+        Some(file) => {
+            let text = std::fs::read_to_string(file)
+                .map_err(|e| anyhow::anyhow!("reading {}: {e}", file.display()))?;
+            crate::security::policy::Policy::parse(&text)?
+        }
+        None => Default::default(),
+    };
+    let resolved = crate::security::profiles::resolve(
+        &crate::security::profiles::Attachments {
+            profiles: &file.profiles,
+            defaults: &file.defaults,
+            sites: &file.sites,
+            floor: &file.floor,
+            limits: &file.limits,
+        },
+        &config,
+    )?;
+    let sites = crate::sites::Sites::from_config(&config)?;
+    let scope = request_scope(&sites, host, request_path);
+    let found = resolved
+        .iter()
+        .find(|r| r.scope == scope)
+        .ok_or_else(|| anyhow::anyhow!("no scope for {host} {request_path}"))?;
+    print!(
+        "{}",
+        crate::security::profiles::explain(found, &config, &file.floor)
+    );
+    if scope.is_none() {
+        println!("(no site takes {host}: the gateway refuses the request before the WAF)");
+    }
+    Ok(())
+}
+
+/// The scope of a request, as the router resolves it: the site of its
+/// host, and the route of its path.
+fn request_scope(
+    sites: &crate::sites::Sites,
+    host: &str,
+    path: &str,
+) -> Option<crate::scope::ScopeKey> {
+    let host = String::from_utf8_lossy(crate::sites::strip_host_port_bytes(host.as_bytes()))
+        .to_ascii_lowercase();
+    let site = sites.find_ref(Some(&host))?;
+    Some(site.scope_of(site.resolve(path)).clone())
 }
 
 async fn serve(path: PathBuf) -> anyhow::Result<()> {

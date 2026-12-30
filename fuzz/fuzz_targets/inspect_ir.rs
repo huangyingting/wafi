@@ -96,9 +96,13 @@ fuzz_target!(|data: &[u8]| {
     };
     r.set_method("POST");
     r.set_protocol("HTTP/1.1");
-    r.set_uri(&target);
+    // The request's own text, as the transaction (`add_request_header`) and
+    // the IR make it: a code point of the stand-ins' range it sends becomes
+    // the stand-ins of its bytes (wafi_inspect::bytes).
+    let text = wafi_inspect::bytes::text_str;
+    r.set_uri(&text(&target));
     for (n, v) in &headers {
-        r.add_header(n, v);
+        r.add_header(&text(n), &text(v));
     }
     // The IR processes an empty body too, as the transaction does.
     {
@@ -118,9 +122,11 @@ fuzz_target!(|data: &[u8]| {
                     wafi_modsec::parser::XmlArgsMode::Off
                 });
             }
+            // A type no processor takes: JSON if the body is one strict
+            // JSON document, else a form, as the transaction reads it.
             Processor::Auto => {
                 if config.unknown_body_args {
-                    r.parse_form_body();
+                    r.parse_unknown_body(config.json_v2_names);
                 }
             }
             Processor::Ndjson | Processor::None => unreachable!(),

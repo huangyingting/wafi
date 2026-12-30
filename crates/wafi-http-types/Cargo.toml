@@ -4,6 +4,7 @@ description = "WaFi's HTTP message model (request, response, URI, headers, metho
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 [lib]

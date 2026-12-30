@@ -3,6 +3,7 @@ name = "wafi-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 
@@ -18,7 +19,7 @@ anyhow.workspace = true
 bytes.workspace = true
 getrandom.workspace = true
 serde.workspace = true
-tokio = { workspace = true, features = ["process"] }
+tokio = { workspace = true }
 toml.workspace = true
 tracing.workspace = true
 # Certificates (acme.rs, acme_client.rs: our own ACME client): challenge certificates, CSRs;
@@ -41,12 +42,15 @@ regex = "1"
 # The response cache (cache.rs): size-bounded, per-entry expiry.
 
 flate2 = "1"
-# Request bodies sent compressed are inspected decoded (coding.rs; zstd
-# with wafi_common::zstd).
+# Request bodies sent compressed are inspected decoded (coding.rs).
 brotli-decompressor = "6"
-# Encodes zstd responses only (compress.rs): request bodies are decoded by
-# wafi_common::zstd. zstd-sys (libzstd) is still linked for this.
-zstd = "0.14"
+# libzstd: decodes zstd request bodies (coding.rs) and encodes responses
+# (compress.rs). wafi_common::zstd is not used for decoding: it is slower
+# (owner's decision of 2026-12-29, docs/development/decisions.md).
+# Default features are disabled so ZSTD_LEGACY_SUPPORT (v0.4-v0.7 decoders,
+# which bypass window_log_max and allocate up to 128 MiB on 5-byte headers)
+# is never compiled in.
+zstd = { version = "0.14", default-features = false }
 brotli = "9"
 
 [target.'cfg(target_os = "linux")'.dependencies]

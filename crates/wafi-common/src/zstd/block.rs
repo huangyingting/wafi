@@ -1,10 +1,14 @@
 //! Compressed blocks (RFC 8878 §3.1.1.3): the literals section, the
 //! sequences section, and executing the sequences into the frame's history.
 
+use std::sync::OnceLock;
+
 use super::Error;
 use super::bits::Backward;
-use super::fse::{LL_DEFAULT, ML_DEFAULT, OF_DEFAULT, Table as FseTable, read_ncount};
-use super::huffman::{Table as HufTable, read_table};
+use super::fse::{
+    Cell as FseCell, LL_DEFAULT, ML_DEFAULT, OF_DEFAULT, Table as FseTable, read_ncount_into,
+};
+use super::huffman::{Table as HufTable, read_table_into};
 
 const LL_BASE: [u32; 36] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64,
@@ -27,27 +31,56 @@ const MAX_LL: usize = 35;
 const MAX_ML: usize = 52;
 const MAX_OF: usize = 31;
 
-/// What a frame carries from block to block: the last Huffman table and
-/// sequence tables (for the repeat modes), and the repeat offsets.
+/// Reusable decoder state hoisted onto [`super::Decoder`]: keeps backing
+/// buffers allocated across blocks and concatenated frames while resetting
+/// logical validity (`huffman_valid`, `tables_valid`, `reps`) at every frame
+/// boundary so state never leaks across frames.
 pub(super) struct FrameState {
     huffman: Option<HufTable>,
-    tables: Option<[SeqTable; 3]>,
+    huffman_valid: bool,
+    tables: [SeqTable; 3],
+    tables_valid: bool,
+    fse_scratch: Vec<FseCell>,
     pub(super) reps: [usize; 3],
+    /// The block's literals (`lits_len` of them), then `SLACK` bytes at
+    /// least: grown, never shrunk, so not zeroed again a block.
     literals: Vec<u8>,
+    lits_len: usize,
     /// The block's sequences, decoded before they are executed: (literal
     /// length, match length, offset).
-    seqs: Vec<(usize, usize, usize)>,
+    seqs: Vec<(u32, u32, usize)>,
+    /// Cumulative Huffman + FSE table cells written since last read by `Decoder`.
+    table_work: u64,
 }
 
 impl FrameState {
     pub(super) fn new() -> Self {
         Self {
             huffman: None,
-            tables: None,
+            huffman_valid: false,
+            tables: [SeqTable::empty(), SeqTable::empty(), SeqTable::empty()],
+            tables_valid: false,
+            fse_scratch: Vec::new(),
             reps: [1, 4, 8],
             literals: Vec::new(),
+            lits_len: 0,
             seqs: Vec::new(),
+            table_work: 0,
         }
+    }
+
+    /// Reset per-frame logical state while retaining allocated scratch buffers.
+    pub(super) fn reset_for_frame(&mut self) {
+        self.huffman_valid = false;
+        self.tables_valid = false;
+        self.reps = [1, 4, 8];
+        self.lits_len = 0;
+        self.seqs.clear();
+        self.table_work = 0;
+    }
+
+    pub(super) fn take_table_work(&mut self) -> u64 {
+        std::mem::take(&mut self.table_work)
     }
 }
 
@@ -80,15 +113,15 @@ fn literals(src: &[u8], state: &mut FrameState, block_max: usize) -> Result<usiz
     let b0 = src[0];
     let kind = b0 & 3;
     let format = (b0 >> 2) & 3;
-    state.literals.clear();
+    state.lits_len = 0;
     match kind {
         // Raw and RLE.
         0 | 1 => {
             let (header, size) = match format {
                 0 | 2 => (1, (b0 >> 3) as usize),
                 1 => {
-                    if kind == 1 && src.len() < 3 {
-                        return Err(Error::Corrupt("RLE literals header past the block"));
+                    if src.len() < if kind == 1 { 3 } else { 2 } {
+                        return Err(Error::Corrupt("literals header past the block"));
                     }
                     (2, (u16::from_le_bytes([src[0], src[1]]) >> 4) as usize)
                 }
@@ -109,13 +142,15 @@ fn literals(src: &[u8], state: &mut FrameState, block_max: usize) -> Result<usiz
                 let body = src
                     .get(header..header + size)
                     .ok_or(Error::Corrupt("raw literals past the block"))?;
-                state.literals.extend_from_slice(body);
+                literals_room(&mut state.literals, size).copy_from_slice(body);
+                state.lits_len = size;
                 Ok(header + size)
             } else {
                 let &b = src
                     .get(header)
                     .ok_or(Error::Corrupt("RLE literals past the block"))?;
-                state.literals.resize(size, b);
+                literals_room(&mut state.literals, size).fill(b);
+                state.lits_len = size;
                 Ok(header + 1)
             }
         }
@@ -155,23 +190,34 @@ fn literals(src: &[u8], state: &mut FrameState, block_max: usize) -> Result<usiz
                 .get(header..header + csize)
                 .ok_or(Error::Corrupt("compressed literals past the block"))?;
             let streams = if kind == 2 {
-                let (table, used) = read_table(body)?;
-                state.huffman = Some(table);
+                let (used, work) =
+                    read_table_into(body, &mut state.huffman, &mut state.fse_scratch)?;
+                state.huffman_valid = true;
+                state.table_work = state.table_work.saturating_add(work);
                 &body[used..]
             } else {
-                if state.huffman.is_none() {
+                if !state.huffman_valid {
                     return Err(Error::Corrupt("treeless literals without a previous tree"));
                 }
                 body
             };
-            let table = state.huffman.as_ref().expect("set above");
-            let mut lits = std::mem::take(&mut state.literals);
-            let res = table.decode(streams, size, four, &mut lits);
-            state.literals = lits;
-            res?;
+            let table = state.huffman.as_mut().expect("set above");
+            let out = literals_room(&mut state.literals, size);
+            let work = table.decode(streams, four, out)?;
+            state.table_work = state.table_work.saturating_add(work);
+            state.lits_len = size;
             Ok(header + csize)
         }
     }
+}
+
+/// The literals buffer with room for `n` literals and the slack after them
+/// (grown, never shrunk: zeroed once): the room for the literals.
+fn literals_room(lits: &mut Vec<u8>, n: usize) -> &mut [u8] {
+    if lits.len() < n + SLACK {
+        lits.resize(n + SLACK, 0);
+    }
+    &mut lits[..n]
 }
 
 /// A sequence decoding-table cell: the FSE cell with its code's value
@@ -199,42 +245,96 @@ enum Code {
     MatchLen,
 }
 
-impl SeqTable {
-    fn new(t: &FseTable, code: Code) -> Self {
-        let cells = t
-            .cells
-            .iter()
-            .map(|c| {
-                let s = c.symbol as usize;
-                let (base, extra) = match code {
-                    Code::LitLen => (LL_BASE[s], LL_BITS[s]),
-                    Code::MatchLen => (ML_BASE[s], ML_BITS[s]),
-                    Code::Offset => (1u32 << s, s as u8),
-                };
-                SeqCell {
-                    base,
-                    extra,
-                    bits: c.bits,
-                    next: c.base,
-                }
-            })
-            .collect();
-        Self { log: t.log, cells }
+#[inline]
+fn code_base_extra(code: Code, symbol: u8) -> (u32, u8) {
+    let s = symbol as usize;
+    match code {
+        Code::LitLen => (LL_BASE[s], LL_BITS[s]),
+        Code::MatchLen => (ML_BASE[s], ML_BITS[s]),
+        Code::Offset => (1u32 << s, s as u8),
     }
 }
 
-/// Builds or keeps one sequence table by its mode; the bytes it took.
-fn table_for(
+impl SeqTable {
+    fn empty() -> Self {
+        Self {
+            log: 0,
+            cells: Vec::new(),
+        }
+    }
+
+    fn fill_rle(&mut self, symbol: u8, code: Code) {
+        let (base, extra) = code_base_extra(code, symbol);
+        self.log = 0;
+        self.cells.clear();
+        self.cells.push(SeqCell {
+            base,
+            extra,
+            bits: 0,
+            next: 0,
+        });
+    }
+
+    fn fill_from_fse(&mut self, fse_cells: &[FseCell], log: u32, code: Code) {
+        self.log = log;
+        self.cells.clear();
+        self.cells.extend(fse_cells.iter().map(|c| {
+            let (base, extra) = code_base_extra(code, c.symbol);
+            SeqCell {
+                base,
+                extra,
+                bits: c.bits,
+                next: c.base,
+            }
+        }));
+    }
+}
+
+fn default_seq_table(code: Code) -> &'static SeqTable {
+    fn build(norm: &[i16], log: u32, code: Code) -> SeqTable {
+        let mut fse_cells = Vec::with_capacity(1usize << log);
+        FseTable::build_into(norm, log, &mut fse_cells).expect("predefined FSE table is valid");
+        let mut t = SeqTable::empty();
+        t.fill_from_fse(&fse_cells, log, code);
+        t
+    }
+    match code {
+        Code::LitLen => {
+            static LL: OnceLock<SeqTable> = OnceLock::new();
+            LL.get_or_init(|| build(&LL_DEFAULT, 6, Code::LitLen))
+        }
+        Code::Offset => {
+            static OF: OnceLock<SeqTable> = OnceLock::new();
+            OF.get_or_init(|| build(&OF_DEFAULT, 5, Code::Offset))
+        }
+        Code::MatchLen => {
+            static ML: OnceLock<SeqTable> = OnceLock::new();
+            ML.get_or_init(|| build(&ML_DEFAULT, 6, Code::MatchLen))
+        }
+    }
+}
+
+/// Builds or keeps one sequence table in place by its mode; returns
+/// `(bytes_consumed, table_cells_written)`.
+#[allow(clippy::too_many_arguments)]
+fn table_for_into(
     mode: u8,
     src: &[u8],
-    (default, code): ((&[i16], u32), Code),
+    code: Code,
     max_symbol: usize,
     max_log: u32,
-    previous: Option<&SeqTable>,
-) -> Result<(SeqTable, usize), Error> {
-    let seq = |t: FseTable| SeqTable::new(&t, code);
+    dst: &mut SeqTable,
+    prev_valid: bool,
+    fse_scratch: &mut Vec<FseCell>,
+) -> Result<(usize, u64), Error> {
     match mode {
-        0 => Ok((seq(FseTable::build(default.0, default.1)?), 0)),
+        0 => {
+            let def = default_seq_table(code);
+            dst.log = def.log;
+            dst.cells.clear();
+            dst.cells.extend_from_slice(&def.cells);
+            Ok((0, def.cells.len() as u64))
+        }
         1 => {
             let &s = src
                 .first()
@@ -242,18 +342,25 @@ fn table_for(
             if s as usize > max_symbol {
                 return Err(Error::Corrupt("RLE sequence code out of range"));
             }
-            Ok((seq(FseTable::rle(s)), 1))
+            dst.fill_rle(s, code);
+            Ok((1, 1))
         }
         2 => {
-            let (norm, log, used) = read_ncount(src, max_symbol, max_log)?;
-            Ok((seq(FseTable::build(&norm, log)?), used))
+            let mut norm = [0i16; 256];
+            let (n_sym, log, used) = read_ncount_into(src, max_symbol, max_log, &mut norm)?;
+            FseTable::build_into(&norm[..n_sym], log, fse_scratch)?;
+            dst.fill_from_fse(fse_scratch, log, code);
+            // Charge both FSE build + SeqTable copy plus fixed `norm`/`next` zeroing.
+            Ok((used, (2u64 << log).saturating_add(256)))
         }
-        _ => match previous {
-            Some(t) => Ok((t.clone(), 0)),
-            None => Err(Error::Corrupt(
-                "repeat sequence table without a previous one",
-            )),
-        },
+        _ => {
+            if !prev_valid {
+                return Err(Error::Corrupt(
+                    "repeat sequence table without a previous one",
+                ));
+            }
+            Ok((0, 0))
+        }
     }
 }
 
@@ -284,11 +391,18 @@ fn sequences(
         if at != src.len() {
             return Err(Error::Corrupt("data after an empty sequences section"));
         }
-        if state.literals.len() > block_max {
+        if state.lits_len > block_max {
             return Err(Error::Corrupt("block larger than the block maximum"));
         }
-        hist.extend_from_slice(&state.literals);
+        hist.extend_from_slice(&state.literals[..state.lits_len]);
         return Ok(());
+    }
+    // Every RFC 8878 sequence has match_length >= 3 (`ML_BASE[0] == 3`), so a
+    // block producing at most `block_max` bytes can never hold more than
+    // `block_max / 3` sequences. Reject impossible counts before reading tables
+    // or allocating `state.seqs`.
+    if count > block_max / 3 {
+        return Err(Error::Corrupt("too many sequences for the block maximum"));
     }
     let &modes = src
         .get(at)
@@ -297,36 +411,48 @@ fn sequences(
     if modes & 3 != 0 {
         return Err(Error::Corrupt("reserved sequence mode bits set"));
     }
-    let prev = state.tables.as_ref();
-    let (ll, n) = table_for(
+    let prev_valid = state.tables_valid;
+    let [ll_slot, of_slot, ml_slot] = &mut state.tables;
+    let (n, w_ll) = table_for_into(
         modes >> 6,
         &src[at..],
-        ((&LL_DEFAULT, 6), Code::LitLen),
+        Code::LitLen,
         MAX_LL,
         9,
-        prev.map(|t| &t[0]),
+        ll_slot,
+        prev_valid,
+        &mut state.fse_scratch,
     )?;
     at += n;
-    let (of, n) = table_for(
+    let (n, w_of) = table_for_into(
         (modes >> 4) & 3,
         &src[at..],
-        ((&OF_DEFAULT, 5), Code::Offset),
+        Code::Offset,
         MAX_OF,
         8,
-        prev.map(|t| &t[1]),
+        of_slot,
+        prev_valid,
+        &mut state.fse_scratch,
     )?;
     at += n;
-    let (ml, n) = table_for(
+    let (n, w_ml) = table_for_into(
         (modes >> 2) & 3,
         &src[at..],
-        ((&ML_DEFAULT, 6), Code::MatchLen),
+        Code::MatchLen,
         MAX_ML,
         9,
-        prev.map(|t| &t[2]),
+        ml_slot,
+        prev_valid,
+        &mut state.fse_scratch,
     )?;
     at += n;
-    let tables = state.tables.insert([ll, of, ml]);
-    let [ll, of, ml] = &*tables;
+    state.tables_valid = true;
+    state.table_work = state
+        .table_work
+        .saturating_add(w_ll)
+        .saturating_add(w_of)
+        .saturating_add(w_ml);
+    let [ll, of, ml] = &state.tables;
 
     // Decode every sequence first, checking each against the literals,
     // the block maximum and the window; then execute them.
@@ -334,10 +460,12 @@ fn sequences(
     let ls = bits.read(ll.log) as usize;
     let os = bits.read(of.log) as usize;
     let ms = bits.read(ml.log) as usize;
-    let lits_len = state.literals.len();
+    let lits_len = state.lits_len;
     let seqs = &mut state.seqs;
     seqs.clear();
-    seqs.reserve(count);
+    // Reserve only a modest prefix up front; invalid streams that fail early
+    // must not force an upfront allocation for the entire declared count.
+    seqs.reserve(count.min(1024));
     let mut dec = Decoding {
         states: [ls, os, ms],
         reps: state.reps,
@@ -346,10 +474,10 @@ fn sequences(
     };
     let limits = (lits_len, block_max, reach);
     let mut i = 0;
-    // Three refills a sequence at most: while they all leave 57 bits, the
-    // reads go unchecked.
-    while i < count && bits.far_from_start(3) {
-        seqs.push(dec.next::<true>([ll, of, ml], &mut bits, i + 1 < count, limits)?);
+    // Two refills a sequence at most: while they both leave 57 bits, the
+    // reads go unchecked (all but the last sequence, which reads no states).
+    while i + 1 < count && bits.far_from_start(2) {
+        seqs.push(dec.next::<true>([ll, of, ml], &mut bits, true, limits)?);
         i += 1;
     }
     while i < count {
@@ -365,9 +493,20 @@ fn sequences(
     if out + rest > block_max {
         return Err(Error::Corrupt("block larger than the block maximum"));
     }
-    execute(hist, &mut state.literals, &state.seqs, out + rest);
+    execute(hist, &state.literals, lits_len, &state.seqs, out + rest);
     Ok(())
 }
+
+/// The low `n` bits (n < 32), by `n`.
+const MASK: [u64; 32] = {
+    let mut m = [0u64; 32];
+    let mut n = 0;
+    while n < 32 {
+        m[n] = (1 << n) - 1;
+        n += 1;
+    }
+    m
+};
 
 /// The state of decoding a block's sequences.
 struct Decoding {
@@ -391,26 +530,54 @@ impl Decoding {
         bits: &mut Backward<'_>,
         more: bool,
         (lits_len, block_max, reach): (usize, usize, Reach),
-    ) -> Result<(usize, usize, usize), Error> {
-        let read = |bits: &mut Backward<'_>, n: u8| {
-            if FAST {
-                bits.read_fast(n as u32)
-            } else {
-                bits.read(n as u32)
-            }
-        };
+    ) -> Result<(u32, u32, usize), Error> {
         let l = llt.cells[self.states[0]];
         let o = oft.cells[self.states[1]];
         let m = mlt.cells[self.states[2]];
+        let (of_value, match_len, lit_len);
         if FAST {
-            bits.refill();
+            // Far from the stream's start, and not the last sequence.
+            bits.refill_fast();
+            let (oe, me, le) = (u32::from(o.extra), u32::from(m.extra), u32::from(l.extra));
+            let (lb, mb, ob) = (u32::from(l.bits), u32::from(m.bits), u32::from(o.bits));
+            let total = oe + me + le + lb + mb + ob;
+            if total <= 56 {
+                // All six fields (they follow one another) in one read,
+                // then apart: fewer variable shifts, which x86-64 without
+                // BMI2 makes slow (7 bits at most were left read).
+                let v = bits.read_fast(total);
+                let mut r = total - oe;
+                of_value = o.base as u64 + (v >> r);
+                r -= me;
+                match_len = m.base as usize + (v >> r & MASK[me as usize & 31]) as usize;
+                r -= le;
+                lit_len = l.base as usize + (v >> r & MASK[le as usize & 31]) as usize;
+                r -= lb;
+                self.states[0] = l.next as usize + (v >> r & MASK[lb as usize & 31]) as usize;
+                r -= mb;
+                self.states[2] = m.next as usize + (v >> r & MASK[mb as usize & 31]) as usize;
+                self.states[1] = o.next as usize + (v & MASK[ob as usize & 31]) as usize;
+            } else {
+                // At most 31 + 16 bits, then a refill for the rest (16 +
+                // 3 × 9), as libzstd's check.
+                of_value = o.base as u64 + bits.read_fast(oe);
+                match_len = m.base as usize + bits.read_fast(me) as usize;
+                bits.refill_fast();
+                lit_len = l.base as usize + bits.read_fast(le) as usize;
+                self.states[0] = l.next as usize + bits.read_fast(lb) as usize;
+                self.states[2] = m.next as usize + bits.read_fast(mb) as usize;
+                self.states[1] = o.next as usize + bits.read_fast(ob) as usize;
+            }
+        } else {
+            of_value = o.base as u64 + bits.read(o.extra as u32);
+            match_len = m.base as usize + bits.read(m.extra as u32) as usize;
+            lit_len = l.base as usize + bits.read(l.extra as u32) as usize;
+            if more {
+                self.states[0] = l.next as usize + bits.read(l.bits as u32) as usize;
+                self.states[2] = m.next as usize + bits.read(m.bits as u32) as usize;
+                self.states[1] = o.next as usize + bits.read(o.bits as u32) as usize;
+            }
         }
-        let of_value = o.base as u64 + read(bits, o.extra);
-        if FAST {
-            bits.ensure(u32::from(m.extra) + u32::from(l.extra));
-        }
-        let match_len = m.base as usize + read(bits, m.extra) as usize;
-        let lit_len = l.base as usize + read(bits, l.extra) as usize;
         let reps = &mut self.reps;
         let offset = if of_value > 3 {
             let o = (of_value - 3) as usize;
@@ -442,14 +609,6 @@ impl Decoding {
                 }
             }
         };
-        if more {
-            if FAST {
-                bits.ensure(u32::from(l.bits) + u32::from(m.bits) + u32::from(o.bits));
-            }
-            self.states[0] = l.next as usize + read(bits, l.bits) as usize;
-            self.states[2] = m.next as usize + read(bits, m.bits) as usize;
-            self.states[1] = o.next as usize + read(bits, o.bits) as usize;
-        }
         self.lit_at = self
             .lit_at
             .checked_add(lit_len)
@@ -466,7 +625,7 @@ impl Decoding {
             return Err(Error::Corrupt("match offset before the window"));
         }
         self.out += match_len;
-        Ok((lit_len, match_len, offset))
+        Ok((lit_len as u32, match_len as u32, offset))
     }
 }
 
@@ -475,15 +634,21 @@ impl Decoding {
 const SLACK: usize = 32;
 
 /// Appends the block's output (`total` bytes): each sequence's literals,
-/// then its match, then the literals left. The sequences were checked.
-fn execute(hist: &mut Vec<u8>, lits: &mut Vec<u8>, seqs: &[(usize, usize, usize)], total: usize) {
-    let lits_len = lits.len();
-    lits.resize(lits_len + SLACK, 0);
+/// then its match, then the literals left (`lits_len` of them in `lits`,
+/// then `SLACK` bytes). The sequences were checked.
+fn execute(
+    hist: &mut Vec<u8>,
+    lits: &[u8],
+    lits_len: usize,
+    seqs: &[(u32, u32, usize)],
+    total: usize,
+) {
     let start = hist.len();
     hist.resize(start + total + SLACK, 0);
     let mut op = start;
     let mut lp = 0;
     for &(ll, ml, off) in seqs {
+        let (ll, ml) = (ll as usize, ml as usize);
         let mut i = 0;
         while i < ll {
             hist[op + i..op + i + 16].copy_from_slice(&lits[lp + i..lp + i + 16]);
@@ -497,7 +662,6 @@ fn execute(hist: &mut Vec<u8>, lits: &mut Vec<u8>, seqs: &[(usize, usize, usize)
     let rest = lits_len - lp;
     hist[op..op + rest].copy_from_slice(&lits[lp..lits_len]);
     hist.truncate(op + rest);
-    lits.truncate(lits_len);
 }
 
 /// Writes `len` bytes at `op` copied from `offset` back, overlapping as

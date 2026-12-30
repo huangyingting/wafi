@@ -12,17 +12,22 @@ pub(crate) mod restpath;
 mod schema;
 pub(crate) use requirements::{is_dotted, is_token};
 mod traits;
+mod validate_dtd;
 mod validation;
 mod verify;
 
 pub use crate::bytes::Profile;
 pub use comparison::{BeginsWithOperator, ContainsOperator, EndsWithOperator, StreqOperator};
 pub use comparison::{EqOperator, GeOperator, GtOperator, LeOperator, LtOperator};
-pub use detection::{DetectSqliOperator, DetectXssOperator};
+pub use detection::{
+    DetectResponseLeakOperator, DetectSemanticOperator, DetectSqli2Operator, DetectSqliOperator,
+    DetectXssOperator, SemanticLanguageOperator,
+};
 pub(crate) use geo::geo_lookup;
 pub use network::{IpMatchOperator, RblOperator};
 pub use pattern::{PmOperator, RxOperator};
 pub use traits::{Operator, OperatorResult};
+pub use validate_dtd::ValidateDtdOperator;
 pub use validation::{ValidateUrlEncodingOperator, ValidateUtf8EncodingOperator};
 pub use verify::{VerifyCcOperator, VerifyCpfOperator, VerifySsnOperator};
 
@@ -71,6 +76,71 @@ pub fn compile_operator(spec: &OperatorSpec) -> Result<Arc<dyn Operator>> {
         OperatorName::Le => Ok(Arc::new(LeOperator::new(argument))),
         OperatorName::DetectSqli => Ok(Arc::new(DetectSqliOperator)),
         OperatorName::DetectXss => Ok(Arc::new(DetectXssOperator)),
+        OperatorName::DetectSqli2 => Ok(Arc::new(DetectSqli2Operator::new(argument)?)),
+        OperatorName::DetectXss2 => Ok(Arc::new(SemanticLanguageOperator::new(
+            wafi_semantic::Language::Xss,
+            "detectXSS2",
+            argument,
+        )?)),
+        OperatorName::DetectLookup => Ok(Arc::new(SemanticLanguageOperator::new(
+            wafi_semantic::Language::Lookup,
+            "detectLookup",
+            argument,
+        )?)),
+        OperatorName::DetectPath => Ok(Arc::new(SemanticLanguageOperator::new(
+            wafi_semantic::Language::Path,
+            "detectPath",
+            argument,
+        )?)),
+        OperatorName::DetectRce => Ok(Arc::new(SemanticLanguageOperator::new(
+            wafi_semantic::Language::Shell,
+            "detectRCE",
+            argument,
+        )?)),
+        OperatorName::DetectSsti => Ok(Arc::new(SemanticLanguageOperator::new(
+            wafi_semantic::Language::Template,
+            "detectSSTI",
+            argument,
+        )?)),
+        OperatorName::DetectNosql => Ok(Arc::new(SemanticLanguageOperator::new(
+            wafi_semantic::Language::NoSql,
+            "detectNoSQL",
+            argument,
+        )?)),
+        OperatorName::DetectSsrf => Ok(Arc::new(SemanticLanguageOperator::new(
+            wafi_semantic::Language::Ssrf,
+            "detectSSRF",
+            argument,
+        )?)),
+        OperatorName::DetectXxe => Ok(Arc::new(SemanticLanguageOperator::new(
+            wafi_semantic::Language::Xml,
+            "detectXXE",
+            argument,
+        )?)),
+        OperatorName::DetectDeser => Ok(Arc::new(SemanticLanguageOperator::new(
+            wafi_semantic::Language::Deser,
+            "detectDeser",
+            argument,
+        )?)),
+        OperatorName::DetectLdap => Ok(Arc::new(SemanticLanguageOperator::new(
+            wafi_semantic::Language::Ldap,
+            "detectLDAP",
+            argument,
+        )?)),
+        OperatorName::DetectXpath => Ok(Arc::new(SemanticLanguageOperator::new(
+            wafi_semantic::Language::XPath,
+            "detectXPath",
+            argument,
+        )?)),
+        OperatorName::DetectCode => Ok(Arc::new(SemanticLanguageOperator::new(
+            wafi_semantic::Language::Code,
+            "detectCode",
+            argument,
+        )?)),
+        OperatorName::DetectSemantic => Ok(Arc::new(DetectSemanticOperator::new(argument)?)),
+        OperatorName::DetectResponseLeak => {
+            Ok(Arc::new(DetectResponseLeakOperator::new(argument)?))
+        }
         OperatorName::ValidateUrlEncoding => Ok(Arc::new(ValidateUrlEncodingOperator)),
         OperatorName::ValidateUtf8Encoding => Ok(Arc::new(ValidateUtf8EncodingOperator)),
         OperatorName::IpMatch => Ok(Arc::new(
@@ -94,10 +164,11 @@ pub fn compile_operator(spec: &OperatorSpec) -> Result<Arc<dyn Operator>> {
         OperatorName::ValidateSchema if schema::JsonSchemaOperator::takes(argument) => {
             Ok(Arc::new(schema::JsonSchemaOperator::new(argument)?))
         }
-        // v3's XML Schema and DTD validation is not implemented, nor
-        // `@validateHash` (neither v3 nor Coraza has it): such a rule never
-        // matches, which is said when it loads rather than passed over.
-        OperatorName::ValidateHash | OperatorName::ValidateDtd | OperatorName::ValidateSchema => {
+        OperatorName::ValidateDtd => Ok(Arc::new(ValidateDtdOperator::new(argument)?)),
+        // v3's XML Schema validation is not implemented, nor `@validateHash`
+        // (neither v3 nor Coraza has it): such a rule never matches, which
+        // is said when it loads rather than passed over.
+        OperatorName::ValidateHash | OperatorName::ValidateSchema => {
             tracing::warn!(
                 operator = ?spec.name,
                 argument = %argument,
@@ -284,11 +355,7 @@ impl Operator for ValidateByteRangeOperator {
 /// `Within::evaluate` (`src/operators/within.cc`) finds it with
 /// `std::string::find`. An empty value always matches.
 fn within(list: &str, value: &str) -> OperatorResult {
-    if list.contains(value) {
-        OperatorResult::matched(value.to_owned())
-    } else {
-        OperatorResult::no_match()
-    }
+    OperatorResult::matched_if(list.contains(value), value)
 }
 
 /// A dynamic `@within` whose list is already held by the transaction.
@@ -305,6 +372,10 @@ impl<'a> WithinList<'a> {
 impl Operator for WithinList<'_> {
     fn execute(&self, value: &str) -> OperatorResult {
         within(self.list, value)
+    }
+
+    fn execute_for_rule(&self, value: &str, _negated: bool) -> OperatorResult {
+        OperatorResult::whole(self.list.contains(value), value)
     }
 
     fn name(&self) -> &'static str {
@@ -331,6 +402,10 @@ impl Operator for WithinOperator {
         within(&self.list, value)
     }
 
+    fn execute_for_rule(&self, value: &str, _negated: bool) -> OperatorResult {
+        OperatorResult::whole(self.list.contains(value), value)
+    }
+
     fn name(&self) -> &'static str {
         "within"
     }
@@ -350,18 +425,23 @@ impl NeOperator {
     }
 }
 
+impl NeOperator {
+    fn hit(&self, value: &str) -> bool {
+        // Try numeric comparison first, else compare the strings
+        match (value.parse::<i64>(), self.expected.parse::<i64>()) {
+            (Ok(a), Ok(b)) => a != b,
+            _ => value != self.expected,
+        }
+    }
+}
+
 impl Operator for NeOperator {
     fn execute(&self, value: &str) -> OperatorResult {
-        // Try numeric comparison first
-        if let (Ok(a), Ok(b)) = (value.parse::<i64>(), self.expected.parse::<i64>()) {
-            if a != b {
-                return OperatorResult::matched(value.to_string());
-            }
-        } else if value != self.expected {
-            // String comparison
-            return OperatorResult::matched(value.to_string());
-        }
-        OperatorResult::no_match()
+        OperatorResult::matched_if(self.hit(value), value)
+    }
+
+    fn execute_for_rule(&self, value: &str, _negated: bool) -> OperatorResult {
+        OperatorResult::whole(self.hit(value), value)
     }
 
     fn name(&self) -> &'static str {

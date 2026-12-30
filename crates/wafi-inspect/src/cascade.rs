@@ -1,5 +1,5 @@
 //! The orchestrator: runs stages in a cascade and combines their findings
-//! into one verdict (docs/performance-architecture.md §4).
+//! into one verdict (docs/performance/architecture.md §4).
 //!
 //! - Stages run by [`Precedence`](crate::stage::Precedence), then cheapest
 //!   first (their declared [`Cost`] on this request) within one precedence.
@@ -149,9 +149,17 @@ impl Cascade {
         let mut verdict = Verdict::empty();
         for (_, _, i) in order {
             let stage = &self.entries[i].stage;
-            if verdict.outcome == Outcome::Block
-                || verdict.highest.is_some_and(|t| t >= stage.max_tier())
-            {
+            let max_weight = match stage.max_tier() {
+                Tier::Low => self.policy.low,
+                Tier::Medium => self.policy.medium,
+                Tier::High => self.policy.high,
+            };
+            // Skip a stage only when already blocked, or when the stage can
+            // provably neither raise the highest tier nor add positive score
+            // toward a finite `block_score`.
+            let score_cannot_block = !self.policy.block_score.is_finite() || max_weight <= 0.0;
+            let tier_cannot_raise = verdict.highest.is_some_and(|t| t >= stage.max_tier());
+            if verdict.outcome == Outcome::Block || (score_cannot_block && tier_cannot_raise) {
                 verdict.skipped.push(stage.id().to_string());
                 continue;
             }
@@ -315,7 +323,7 @@ mod tests {
         let low = Contains::new("low", "a", Tier::Low, 2, false);
         let off = Contains::new("off", "a", Tier::High, 0, false);
         let cascade = Cascade::new(VerdictPolicy {
-            block_score: 100.0,
+            block_score: f32::INFINITY,
             block_tier: None,
             ..Default::default()
         })
@@ -329,6 +337,34 @@ mod tests {
         assert_eq!(v.skipped, ["low"]);
         assert_eq!(off.calls.load(Ordering::Relaxed), 0);
         assert_eq!(cascade.cost(&ir("/")), Cost(3));
+    }
+
+    #[test]
+    fn cumulative_scoring_runs_same_and_lower_tier_stages() {
+        // Default policy: block_score = 5.0, medium = 3.0, low = 1.0.
+        // Medium + Medium (6.0 >= 5.0) must not skip the second Medium stage.
+        let m1 = Contains::new("m1", "a", Tier::Medium, 1, false);
+        let m2 = Contains::new("m2", "b", Tier::Medium, 2, false);
+        let cascade = Cascade::new(VerdictPolicy::default())
+            .stage(m1.clone(), true)
+            .stage(m2.clone(), true);
+        let v = cascade.run(&ir("/?x=ab"));
+        assert_eq!(v.outcome, Outcome::Block);
+        assert_eq!(v.ran, ["m1", "m2"]);
+        assert!(v.skipped.is_empty());
+
+        // Medium + Low + Low (3.0 + 1.0 + 1.0 = 5.0 >= 5.0) must not skip Low stages.
+        let m = Contains::new("m", "a", Tier::Medium, 1, false);
+        let l1 = Contains::new("l1", "b", Tier::Low, 2, false);
+        let l2 = Contains::new("l2", "c", Tier::Low, 3, false);
+        let cascade = Cascade::new(VerdictPolicy::default())
+            .stage(m, true)
+            .stage(l1, true)
+            .stage(l2, true);
+        let v = cascade.run(&ir("/?x=abc"));
+        assert_eq!(v.outcome, Outcome::Block);
+        assert_eq!(v.ran, ["m", "l1", "l2"]);
+        assert!(v.skipped.is_empty());
     }
 
     #[test]

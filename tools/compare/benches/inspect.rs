@@ -1,10 +1,10 @@
 //! wafi-inspect's IR against wafi-modsec's own request extraction, on the
-//! WAF head-to-head fixtures (scripts/bench/waf-compare/fixtures.json).
+//! WAF head-to-head fixtures (scripts/perf/waf-engine/fixtures.json).
 //! `ir` builds the IR and lists its values, which includes the transaction's
 //! Content-Type routing (every header split, media types checked).
 //! `modsec-tx` is today's extraction as the WAF runs it: a rule-less
 //! transaction through the body phase, the baseline the IR must not exceed
-//! (docs/performance-architecture.md §4). `model` is the bare request
+//! (docs/performance/architecture.md §4). `model` is the bare request
 //! model with no routing, for reference.
 
 #[macro_use]
@@ -25,7 +25,7 @@ struct Fixture {
 }
 
 fn fixtures() -> Vec<Fixture> {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/bench/waf-compare/fixtures.json");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/perf/waf-engine/fixtures.json");
     let text = std::fs::read_to_string(path).expect("fixtures");
     let Json::Array(list) = wafi_common::json::from_str::<Json>(&text).expect("JSON") else {
         panic!("an array")

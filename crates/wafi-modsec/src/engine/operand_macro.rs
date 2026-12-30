@@ -67,6 +67,28 @@ impl<'a> OperandMacro<'a> {
     }
 }
 
+/// Where the first `%{` in `text` is: by its `%`, which most texts have
+/// none of, rather than by a substring search set up for every text.
+#[inline]
+pub(super) fn find_open(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    while let Some(at) = wafi_common::find::byte(b'%', &bytes[from..]) {
+        let at = from + at;
+        if bytes.get(at + 1) == Some(&b'{') {
+            return Some(at);
+        }
+        from = at + 1;
+    }
+    None
+}
+
+/// Whether `text` holds a `%{`, which may begin a macro.
+#[inline]
+pub(super) fn has_open(text: &str) -> bool {
+    find_open(text).is_some()
+}
+
 /// A single TX macro occupying the whole operand.
 pub(super) fn tx_key(text: &str) -> Option<&str> {
     let inner = text.strip_prefix("%{")?.strip_suffix('}')?;
@@ -94,7 +116,7 @@ pub(super) fn expand<'a>(
     let mut rest = arg;
     let mut copied = 0;
     let mut expanded = String::new();
-    while let Some(start) = rest.find("%{") {
+    while let Some(start) = find_open(rest) {
         let body = &rest[start + 2..];
         let Some(end) = body.find('}') else { break };
         if end == 0 {
@@ -150,6 +172,17 @@ pub(super) fn unresolvable(arg: &str) -> impl Iterator<Item = &str> {
 mod tests {
     use super::*;
     use regex::Captures;
+
+    #[test]
+    fn an_opening_is_found_as_a_substring_search_finds_it() {
+        for text in [
+            "", "%", "{", "%{", "a%{b}", "50%", "50% {x}", "%%{", "%%%{x}", "{%{", "%a%{", "%}{%",
+            "é%{é}", "%{%{",
+        ] {
+            assert_eq!(find_open(text), text.find("%{"), "{text:?}");
+            assert_eq!(has_open(text), text.contains("%{"), "{text:?}");
+        }
+    }
 
     fn resolve(operand: OperandMacro) -> String {
         match operand {

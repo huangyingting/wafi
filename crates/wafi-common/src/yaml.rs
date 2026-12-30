@@ -1864,7 +1864,7 @@ components:
     }
 
     #[test]
-    fn pass6_alert19_expanded_bytes_limit_and_linear_multiline_scanners() {
+    fn alias_byte_amplification_rejected_and_multiline_scalars_parse_linearly() {
         // String-amplifying alias bomb with low node count (< MAX_NODES) must
         // be rejected by the expanded-byte budget before cloning.
         let big = "x".repeat(1024);
@@ -1991,6 +1991,13 @@ components:
         assert_eq!(
             yaml("a: 0x+1\nb: 0o-7\n"),
             json!({"a": "0x+1", "b": "0o-7"})
+        );
+        // The core schema's hexadecimal and octal integers have no sign,
+        // and it has no binary ones (serde_yaml reads `-0o7` as -7 and
+        // `0b101` as 5: tools/compare/README.md).
+        assert_eq!(
+            yaml("a: -0o7\nb: +0x1F\nc: 0o7\nd: 0b101\n"),
+            json!({"a": "-0o7", "b": "+0x1F", "c": 7, "d": "0b101"})
         );
     }
 

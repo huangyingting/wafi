@@ -799,7 +799,7 @@ fn cyclic_json_schema_unevaluated_and_mmdb_overflow_invariants() {
 
 #[cfg(unix)]
 #[test]
-fn pass3_unix_sys_dirfd_and_kill_guards() {
+fn dirfd_refuses_symlinks_and_dotdot_and_kill_process_group_spares_pids_0_and_1() {
     use std::path::PathBuf;
     use wafi_common::{scratch::Scratch, unix_sys};
 
@@ -853,7 +853,7 @@ fn pass3_unix_sys_dirfd_and_kill_guards() {
     unix_sys::kill_process_group(u32::MAX);
 }
 
-/// Pass-11 `wafi-common` concurrency, panic-safety, and TLS reclamation invariants:
+/// `wafi-common` concurrency, panic-safety, and TLS reclamation invariants:
 /// - P11-C1: Dropping a cached `Current` payload that transitively owns two or
 ///   more nested `Current` cells (the live `Policy -> Feed { headers, set }`
 ///   shape) during `Cell::refresh()` or `Cell::drop()` must never re-enter
@@ -866,7 +866,7 @@ fn pass3_unix_sys_dirfd_and_kill_guards() {
 /// - P11-C3: Dropped `Current` cells recycle slot IDs and reclaim cross-thread
 ///   TLS-cached payloads on long-lived worker threads once any cell is loaded.
 #[test]
-fn pass11_current_and_sharded_invariants() {
+fn current_cell_drops_reentrantly_and_sharded_map_iterates_under_contention() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
     use std::time::Duration;

@@ -2,6 +2,7 @@
 
 use super::collection::HashMapCollection;
 use super::{RequestData, ResponseData, TxCollection};
+use crate::engine::text::{MatchedVars, Text};
 use crate::parser::{Selection, VariableName, VariableSpec, XmlTarget};
 use std::borrow::Cow;
 use std::fmt;
@@ -53,6 +54,13 @@ pub struct RuleContext<'a> {
     pub rule: Option<&'a crate::actions::RuleMetadata>,
     /// `WEBAPPID`: the rule set's `SecWebAppId`.
     pub web_app: &'a str,
+    /// The rule's operator reads the XML document tree (`@validateDTD`):
+    /// a bare `XML` is v3's one value for it, the tree, document or not.
+    pub document_tree: bool,
+    /// Per-transaction lazily parsed XML document tree for XPath rules.
+    pub xml_doc: Option<&'a std::cell::OnceCell<super::xpath::Document>>,
+    /// The running rule's `xmlns:prefix=uri` namespace bindings for XPath.
+    pub xmlns: &'a [(String, String)],
 }
 
 impl TransactionVars {
@@ -94,6 +102,15 @@ impl<'a> ResolvedName<'a> {
         name.push(':');
         name.push_str(member);
         name
+    }
+
+    /// [`rendered`](Self::rendered), kept in a transaction's arena of
+    /// texts: a scalar's name is not copied at all.
+    pub(crate) fn text(&self, texts: &mut wafi_common::arena::TextArena) -> Text {
+        match &self.member {
+            None => Text::Static(self.collection),
+            Some(member) => Text::concat(texts, &[self.collection, ":", member]),
+        }
     }
 
     fn scalar(name: &'static str) -> Self {
@@ -171,7 +188,9 @@ fn clock() -> Clock {
     let secs = since_epoch().as_secs() as i64;
     #[cfg(unix)]
     {
-        let t = secs as libc::time_t;
+        // The parameter type of localtime_r (libc::time_t, deprecated by name
+        // on musl since its 64-bit time change), inferred from the call.
+        let t = secs as _;
         // SAFETY: `tm` is plain data that localtime_r fills in; both
         // pointers are valid for the duration of the call.
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -244,8 +263,8 @@ pub struct VariableResolver<'a> {
     request: &'a RequestData,
     response: &'a ResponseData,
     tx: &'a TxCollection,
-    matched_var: Option<&'a str>,
-    matched_vars: &'a [(String, String)],
+    /// `MATCHED_VARS`; the last value is `MATCHED_VAR`.
+    matched_vars: MatchedVars<'a>,
     /// Carried alongside the other resolver inputs for symmetry; no variable
     /// reads it yet (`TX:0`..`TX:9` are served from the TX collection).
     #[allow(dead_code)]
@@ -254,12 +273,11 @@ pub struct VariableResolver<'a> {
 
 impl<'a> VariableResolver<'a> {
     /// Create a new resolver.
-    pub fn new(
+    pub(crate) fn new(
         request: &'a RequestData,
         response: &'a ResponseData,
         tx: &'a TxCollection,
-        matched_var: Option<&'a str>,
-        matched_vars: &'a [(String, String)],
+        matched_vars: MatchedVars<'a>,
         captures: &'a [String],
     ) -> Self {
         Self {
@@ -267,7 +285,6 @@ impl<'a> VariableResolver<'a> {
             request,
             response,
             tx,
-            matched_var,
             matched_vars,
             captures,
         }
@@ -535,13 +552,17 @@ impl<'a> VariableResolver<'a> {
                 "INBOUND_DATA_ERROR",
                 if request.inbound_data_error { "1" } else { "0" },
             ),
+            // `1` once the body went over its limit, `0` from phase 4 on
+            // when the body is inspected, empty otherwise (v3).
             VariableName::OutboundDataError => scalar(
                 visit,
                 "OUTBOUND_DATA_ERROR",
                 if response.outbound_data_error {
                     "1"
-                } else {
+                } else if response.inspected_length.is_some() {
                     "0"
+                } else {
+                    ""
                 },
             ),
             VariableName::RequestBody if !request.body_variable_hidden => {
@@ -625,6 +646,16 @@ impl<'a> VariableResolver<'a> {
                 selection,
                 false,
             ),
+            // Protocol values the host's GraphQL / gRPC guards give (#151).
+            VariableName::GqlArgs => {
+                visit_collection(visit, &request.gql_args, "GQL_ARGS", selection, false)
+            }
+            VariableName::GqlVars => {
+                visit_collection(visit, &request.gql_vars, "GQL_VARS", selection, false)
+            }
+            VariableName::GrpcFields => {
+                visit_collection(visit, &request.grpc_fields, "GRPC_FIELDS", selection, false)
+            }
             VariableName::MultipartName => visit_collection(
                 visit,
                 &request.multipart_names,
@@ -1007,17 +1038,12 @@ impl<'a> VariableResolver<'a> {
 
             // Matched variables
             VariableName::MatchedVar => {
-                if let Some(v) = self.matched_var {
+                if let Some(v) = self.matched_vars.last_value() {
                     scalar(visit, "MATCHED_VAR", v)
                 }
             }
             VariableName::MatchedVars => {
-                let matched_vars: &'a [(String, String)] = self.matched_vars;
-                members(
-                    visit,
-                    "MATCHED_VARS",
-                    matched_vars.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-                );
+                members(visit, "MATCHED_VARS", self.matched_vars.iter());
             }
             VariableName::MatchedVarName => {
                 if let Some((name, _)) = self.matched_vars.last() {
@@ -1025,11 +1051,10 @@ impl<'a> VariableResolver<'a> {
                 }
             }
             VariableName::MatchedVarsNames => {
-                let matched_vars: &'a [(String, String)] = self.matched_vars;
                 members(
                     visit,
                     "MATCHED_VARS_NAMES",
-                    matched_vars.iter().map(|(k, _)| (k.as_str(), k.as_str())),
+                    self.matched_vars.iter().map(|(k, _)| (k, k)),
                 );
             }
 
@@ -1056,9 +1081,51 @@ impl<'a> VariableResolver<'a> {
     ) where
         'a: 's,
     {
+        if selection.is_none() && self.context.is_some_and(|c| c.document_tree) {
+            visit(
+                ResolvedName::scalar(variable),
+                Cow::Borrowed("[XML document tree]"),
+            );
+            return;
+        }
         let Some(target) = XmlTarget::from_selection(selection.as_ref()) else {
-            // An XPath expression this engine cannot express. Reported when the
-            // rules load, so there is nothing to say per request.
+            // Any other XPath expression is evaluated over the document's
+            // tree, built for it (super::xpath); one outside the subset read
+            // there was reported when the rules loaded.
+            let Some(Selection::Key(expression)) = selection else {
+                return;
+            };
+            let request: &'a RequestData = self.request;
+            // As v3: no tree without the XML processor, or with OnlyArgs
+            // (whose XML collection is empty).
+            if request.body_processor != "XML"
+                || (!request.xml_document && request.xml.iter().next().is_none())
+            {
+                return;
+            }
+            let Some(xpath) = super::xpath::XPath::parse(expression) else {
+                return;
+            };
+            let xmlns = self.context.map_or(&[][..], |c| c.xmlns);
+            let build_doc = || {
+                super::xpath::Document::parse_with_content_types(
+                    &request.body,
+                    request.headers.values("content-type"),
+                )
+            };
+            let values = if let Some(cell) = self.context.and_then(|c| c.xml_doc) {
+                let document = cell.get_or_init(build_doc);
+                xpath.select_with_namespaces(document, xmlns)
+            } else {
+                let document = build_doc();
+                xpath.select_with_namespaces(&document, xmlns)
+            };
+            for value in values {
+                visit(
+                    ResolvedName::member(variable, expression.clone()),
+                    Cow::Owned(value),
+                );
+            }
             return;
         };
 
@@ -1079,6 +1146,17 @@ impl<'a> VariableResolver<'a> {
                 visit(
                     ResolvedName::member(variable, format!("/{}", path.replace('.', "/"))),
                     Cow::Borrowed(value),
+                );
+            }
+        }
+        // Mixed-content / multi-element document-order text (`xmlNodeGetContent(/*)`):
+        // ensures inline markup like `<q>1' <b>U</b>NION <b>S</b>ELECT</q>`
+        // cannot split a payload across elements to evade `XML:/*`.
+        if matches!(target, XmlTarget::Elements | XmlTarget::All) {
+            if let Some(root_text) = request.xml_root_text.as_deref() {
+                visit(
+                    ResolvedName::member(variable, "/*"),
+                    Cow::Borrowed(root_text),
                 );
             }
         }

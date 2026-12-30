@@ -1,7 +1,7 @@
 //! wafi-core's readers of what comes from the network and from files,
 //! against the crates they replaced: RESP replies (redis 1.8.5's parser),
 //! DNS answers (hickory-proto 0.26.4), MaxMind lookups (maxminddb
-//! 0.34.1), and wafi-guard's safetensors reader (safetensors 0.8.0). The
+//! 0.34.1), and wafi-classifier's safetensors reader (safetensors 0.8.0). The
 //! DB-IP databases (`WAFI_TEST_MMDB`) and the guard model
 //! (`WAFI_TEST_GUARD_MODEL`) are used where at hand, files built here
 //! otherwise.
@@ -218,7 +218,7 @@ fn safetensors(c: &mut Criterion) {
     let mut g = c.benchmark_group("safetensors/parse");
     g.bench_function("ours", |b| {
         b.iter(|| {
-            wafi_guard::safetensors::Tensors::parse(black_box(&file))
+            wafi_classifier::safetensors::Tensors::parse(black_box(&file))
                 .unwrap()
                 .names()
                 .count()

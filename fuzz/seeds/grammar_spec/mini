@@ -1,0 +1,27 @@
+
+language mini
+mode code
+token ws /[ \t]+/ skip
+token name /[a-z]+/
+token str /'[^']*'?/
+token lp "(" open paren
+token rp ")" close paren
+token eq "="
+token semi ";"
+mode sq
+token body /[^']+/
+token end "'" close q -> code
+context bare mode code
+context quoted mode sq stack q
+rule high mini.call in bare, quoted = name {lp}
+rule high mini.tautology in quoted = @ end name:kw str eq str
+rule medium mini.group_with_eq in bare = {lp name eq name}
+set kw or and
+expect high mini.call "f(x)"
+expect high mini.tautology "x' or 'a'='a"
+expect none "O'Brien"
+expect medium mini.group_with_eq "(a = b)"
+expect none "(a = b c)"
+
+===
+it' or 'x'='x

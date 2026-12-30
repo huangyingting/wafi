@@ -30,13 +30,15 @@
 //! preset and one for each preset, and each treats the other presets' rules
 //! as absent.
 
-use super::record::{DataRecord, MessageRecord, RuleAt};
+use super::record::{DataRecord, MessageRecord, Portion, RuleAt};
 use super::{OpenRecord, Transaction};
 use crate::actions::{DisruptiveOutcome, FlowOutcome, SetVarOperation};
 use crate::engine::control::{CtlDirective, TransactionControls};
 use crate::engine::operand_macro;
 use crate::engine::phase::Phase;
+use crate::engine::plan::PhaseHeads;
 use crate::engine::ruleset::CompiledRule;
+use crate::engine::text::Text;
 use crate::engine::values::ValueCache;
 use crate::parser::{OperatorName, VariableName};
 use crate::variables::HashMapCollection;
@@ -64,7 +66,8 @@ pub(in crate::engine) struct InitialState {
     /// The capture slots `tx` holds, a bit for each.
     capture_slots: u16,
     matched_rules: Vec<RuleAt>,
-    matched_vars: Vec<(String, String)>,
+    /// Detached from the arena of the transaction that made them.
+    matched_vars: Vec<(Text, Text)>,
     messages: Vec<MessageRecord>,
     captures: Vec<String>,
     pub(super) matched_data: Vec<DataRecord>,
@@ -92,6 +95,9 @@ impl InitialState {
         let mut controls = Vec::new();
         let mut matches = Vec::new();
         let mut values = ValueCache::default();
+        let mut fresh = crate::engine::text::arena();
+        // The rules run here without plans.
+        let heads = PhaseHeads::new(rules, &[]);
         let mine = |rule: &CompiledRule| rule.preset.is_none() || rule.preset == preset;
         let mut index = 0;
         while let Some(rule) = rules.get(index) {
@@ -119,14 +125,22 @@ impl InitialState {
                 && scratch.controls.removes_rule(
                     rule.id_number,
                     rule.tag_bloom,
-                    rule.tags(),
-                    rule.metadata.msg.as_deref(),
+                    || rule.tags(),
+                    || rule.metadata.msg.as_deref(),
                 );
             // A rule that does not match does nothing, whatever its actions.
             matches.clear();
+            fresh.reset();
             if !removed {
                 if scratch
-                    .evaluate_rule(rule, rule, None, &mut matches, &mut values)
+                    .evaluate_rule(
+                        rule,
+                        rule,
+                        None,
+                        None,
+                        (&mut matches, &mut fresh),
+                        &mut values,
+                    )
                     .is_err()
                 {
                     break;
@@ -146,6 +160,7 @@ impl InitialState {
                 .run_rules_from(
                     &rules[..index + 1],
                     &[],
+                    &heads,
                     index,
                     Phase::RequestHeaders,
                     &mut open_record,
@@ -181,6 +196,32 @@ impl InitialState {
             return None;
         }
         let (tx, capture_slots) = scratch.tx.into_shared();
+        let mut matched_data = scratch.matched_data.take_owned();
+        // Their texts outlive the transaction that made them.
+        let texts = &scratch.texts;
+        for record in &mut matched_data {
+            record.variable.detach(texts);
+            record.value.detach(texts);
+            if let Portion::Part(part) = &mut record.matched_portion {
+                part.detach(texts);
+            }
+        }
+        for (name, value) in &mut scratch.matched_vars {
+            name.detach(texts);
+            value.detach(texts);
+        }
+        // The open last record's value is filled in later, by the
+        // transaction: a portion that is that value is copied now, so that
+        // the record reads the same however soon it is published.
+        if let (Some(OpenRecord::Recorded(at)), Some((_, value))) =
+            (open_record, scratch.matched_vars.first())
+        {
+            if let Some(record) = matched_data.get_mut(at) {
+                if matches!(record.matched_portion, Portion::Value) {
+                    record.matched_portion = Portion::Part(Text::Own(value.get(texts).to_owned()));
+                }
+            }
+        }
         Some(Self {
             segments,
             tx,
@@ -189,7 +230,7 @@ impl InitialState {
             matched_vars: scratch.matched_vars,
             messages: scratch.messages.into_pending(),
             captures: scratch.captures,
-            matched_data: scratch.matched_data.take_owned(),
+            matched_data,
             controls,
             prepared: count,
             open_record,
@@ -260,15 +301,19 @@ impl InitialState {
         transaction
             .messages
             .extend(&self.messages[messages_from..run.messages_to], &ruleset);
-        let records = &self.matched_data[data_from..run.data_to];
         if segment == 0 && transaction.matched_data.is_empty() {
             // The records lead: the transaction shares them with the
             // ruleset, all but an open last one.
+            let records = &self.matched_data[data_from..run.data_to];
             transaction.matched_data.restore(records, open);
         } else {
-            transaction
-                .matched_data
-                .append(&mut records.to_vec(), &ruleset);
+            // Shared as well, after the transaction's own.
+            transaction.matched_data.append_initial(
+                data_from..run.data_to,
+                open,
+                &ruleset,
+                &transaction.texts,
+            );
         }
         if open {
             *open_record = Some(OpenRecord::Recorded(transaction.matched_data.len() - 1));
@@ -322,7 +367,7 @@ fn independent(chain: &[CompiledRule], later: &[CompiledRule], preset: Option<u1
             .filter(|rule| decides_on_tx(rule))
             .any(|rule| {
                 let msg = rule.metadata.msg.as_deref();
-                removals.removes_rule(rule.id_number, rule.tag_bloom, rule.tags(), msg)
+                removals.removes_rule(rule.id_number, rule.tag_bloom, || rule.tags(), || msg)
                     || removals.removes_targets()
                         && (removals.has_target_removals(rule.id.as_deref())
                             || removals.has_tag_target_removals(rule.tags())

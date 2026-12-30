@@ -1,5 +1,6 @@
-//! OpenAI-compatible simulator standing in for vLLM until GPU nodes serve
-//! real models. It reproduces the behaviours the gateway depends on: SSE
+//! OpenAI-compatible test backend standing in for vLLM: the gateway's LLM
+//! integration tests run against it, and so do deployments without model
+//! servers yet. It reproduces the behaviours the gateway depends on: SSE
 //! streaming, `stream_options.include_usage`, backend API keys, vLLM queue
 //! metrics, and aborting generation when the client disconnects.
 

@@ -53,11 +53,11 @@ async fn instance_on(
     let state = dir.join(name);
     let config = Config {
         sites: vec![Site {
+            name: "default".into(),
             hosts: vec![],
             kind: SiteKind::proxy(),
             upstreams: vec![format!("http://{upstream}")],
             routes: vec![],
-            waf: None,
             max_body_bytes: None,
             ..Default::default()
         }],
@@ -88,8 +88,7 @@ async fn instance_on(
 
 #[tokio::test]
 async fn instances_share_rate_limits_and_bans() {
-    let Ok(url) = std::env::var("WAFI_TEST_REDIS_URL") else {
-        eprintln!("WAFI_TEST_REDIS_URL not set; skipping");
+    let Some(url) = wafi_common::test_env::require("WAFI_TEST_REDIS_URL") else {
         return;
     };
     let dir = wafi_common::scratch::Scratch::dir("wafi-shared");
@@ -217,8 +216,7 @@ where
 
 #[tokio::test]
 async fn instances_share_reputation_and_enforcement() {
-    let Ok(url) = std::env::var("WAFI_TEST_REDIS_URL") else {
-        eprintln!("WAFI_TEST_REDIS_URL not set; skipping");
+    let Some(url) = wafi_common::test_env::require("WAFI_TEST_REDIS_URL") else {
         return;
     };
     let dir = wafi_common::scratch::Scratch::dir("wafi-shared-rep");
@@ -479,8 +477,7 @@ async fn redis_outage_falls_back_to_local_state() {
 #[tokio::test]
 async fn policies_reach_canaries_first_then_everyone() {
     use wafi_core::security::distribution::Stage;
-    let Ok(url) = std::env::var("WAFI_TEST_REDIS_URL") else {
-        eprintln!("WAFI_TEST_REDIS_URL not set; skipping");
+    let Some(url) = wafi_common::test_env::require("WAFI_TEST_REDIS_URL") else {
         return;
     };
     let dir = wafi_common::scratch::Scratch::dir("wafi-shared-policy");

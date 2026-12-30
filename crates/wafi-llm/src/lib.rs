@@ -9,6 +9,7 @@ pub mod error;
 pub mod guard;
 pub mod limits;
 pub mod metrics;
+pub mod node_table;
 pub mod nodes;
 pub mod proxy;
 pub mod routing;
@@ -20,7 +21,6 @@ use std::sync::{Arc, Weak};
 
 use wafi_common::cli::{Arg, Command, Matches};
 use wafi_common::future::BoxFuture;
-use wafi_common::gateway::NodeTable;
 use wafi_common::json;
 use wafi_core::App;
 use wafi_core::config::Config;
@@ -36,6 +36,7 @@ use wafi_http_types::StatusCode;
 use crate::config::{CONFIG_KEYS, LlmConfig};
 use crate::limits::Limiter;
 use crate::metrics::LlmMetrics;
+use crate::node_table::NodeTable;
 use crate::nodes::{NodeRegistry, UpdateError};
 use crate::routing::Router as ModelRouter;
 
@@ -90,7 +91,7 @@ impl Module for LlmModule {
             lines.push(format!(
                 "prompt-injection model: {} ({}, threshold {}, {}, {} thread(s), batches of up to {}{})",
                 model.model_dir.display(),
-                model.action.as_str(),
+                model.mode.as_str(),
                 model.threshold,
                 model.precision,
                 model.threads,
@@ -418,12 +419,12 @@ async fn guard_command(matches: &Matches) -> anyhow::Result<()> {
                 m.required("precision"),
                 m.flag("whole"),
             );
-            let options = wafi_guard::Options {
+            let options = wafi_classifier::Options {
                 threads,
                 precision: precision.parse()?,
                 ..Default::default()
             };
-            let classifier = wafi_guard::Classifier::load(&dir, "INJECTION", options)?;
+            let classifier = wafi_classifier::Classifier::load(&dir, "INJECTION", options)?;
             let texts: Vec<String> = if whole {
                 vec![std::io::read_to_string(std::io::stdin())?]
             } else {

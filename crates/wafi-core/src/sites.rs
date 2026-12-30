@@ -13,7 +13,8 @@ use wafi_http_types::{Request, StatusCode, header};
 
 use crate::config::{Config, SiteKind};
 use crate::ext::Gateway;
-use crate::waf::WafMode;
+use crate::paths::PathCase;
+use crate::scope::ScopeKey;
 
 /// Serializes rare circuit-breaker ejection checks (`max_ejection_percent`)
 /// across concurrent requests so two peers cannot simultaneously read
@@ -340,6 +341,12 @@ fn files(root: &std::path::Path, spa: bool) -> Files {
 
 pub struct ProxyRoute {
     pub prefix: String,
+    /// What serves it: `proxy` (upstreams), `static` (files), or a module's
+    /// kind (its handler).
+    pub kind: SiteKind,
+    /// Its scope: the site's and the route's path, or the site's alone for
+    /// the site's own upstreams or root.
+    pub scope: ScopeKey,
     /// Upstreams get the path without the prefix.
     pub strip: bool,
     pub upstreams: Vec<Arc<Upstream>>,
@@ -363,7 +370,9 @@ pub struct ProxyRoute {
     /// True when any upstream on this route has its own concurrency bulkhead.
     pub has_upstream_bulkhead: bool,
     /// The route's header changes (after the site's).
-    pub headers: crate::rules::Headers,
+    pub headers: crate::site_rules::Headers,
+    /// How its site compares paths: its prefix too.
+    pub path_case: PathCase,
 }
 
 #[inline]
@@ -385,17 +394,15 @@ fn has_path_ambiguity(path: &str) -> bool {
 }
 
 #[inline]
-fn route_matches_prefix(norm_path: &str, prefix: &str) -> bool {
+fn route_matches_prefix(norm_path: &str, prefix: &str, case: PathCase) -> bool {
     if prefix == "/" {
         return norm_path.starts_with('/');
     }
     if prefix.ends_with('/') {
-        norm_path.starts_with(prefix)
+        case.starts_with(norm_path, prefix)
     } else {
-        norm_path == prefix
-            || norm_path
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with('/'))
+        case.strip_prefix(norm_path, prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     }
 }
 
@@ -447,11 +454,12 @@ impl ProxyRoute {
             Some(q) => (&path_and_query[..q], Some(&path_and_query[q..])),
             None => (path_and_query, None),
         };
-        let raw_matches = !prefix.is_empty() && route_matches_prefix(raw_path, prefix);
+        let case = self.path_case;
+        let raw_matches = !prefix.is_empty() && route_matches_prefix(raw_path, prefix, case);
         let must_normalize =
             has_path_ambiguity(raw_path) || (self.strip && !prefix.is_empty() && !raw_matches);
         if !must_normalize {
-            return match path_and_query.strip_prefix(prefix) {
+            return match case.strip_prefix(path_and_query, prefix) {
                 Some(rest) if self.strip && !prefix.is_empty() => {
                     let rest = if rest.starts_with('/') {
                         Cow::Borrowed(rest)
@@ -465,7 +473,7 @@ impl ProxyRoute {
             };
         }
         let norm = encode_uri_path_bytes(&crate::security::policy::normalize_path(raw_path));
-        if self.strip && !prefix.is_empty() && route_matches_prefix(&norm, prefix) {
+        if self.strip && !prefix.is_empty() && route_matches_prefix(&norm, prefix, case) {
             let stripped = &norm[prefix.len()..];
             let mut target = if stripped.starts_with('/') {
                 stripped.to_string()
@@ -558,16 +566,21 @@ impl SiteRequestCounters {
 }
 
 pub struct Site {
-    /// Name for logs and metrics: the first host, or "default".
+    /// Its configured `name` (`default` for the implicit site): in the
+    /// security policy, logs, metrics and the admin API.
     pub name: String,
-    /// Pre-promoted `HeaderValue` for `name` when `name` is an explicit host,
+    /// The scope of requests no route takes.
+    pub scope: ScopeKey,
+    /// All configured hostnames routing to this site (empty for the default
+    /// catch-all site). Used by admin virtual patches so multi-host sites block
+    /// every configured hostname, not only `hosts[0]`.
+    pub hosts: Vec<String>,
+    /// Pre-promoted `HeaderValue` of the first host, when there is one,
     /// avoiding per-request `HeaderValue::from_str` + `promotable_even_clone`.
     pub(crate) host_header: Option<wafi_http_types::HeaderValue>,
     /// Pre-resolved `site_requests` counters for common status codes.
     pub(crate) request_counters: Option<SiteRequestCounters>,
     pub kind: SiteKind,
-    /// None: the global WAF mode.
-    pub waf: Option<WafMode>,
     pub max_body_bytes: usize,
     /// Longest prefix first.
     pub routes: Vec<ProxyRoute>,
@@ -577,14 +590,15 @@ pub struct Site {
     /// Forwards gRPC.
     pub grpc: bool,
     /// Rewrites, redirects, header changes, CORS.
-    pub rules: crate::rules::SiteRules,
+    pub rules: crate::site_rules::SiteRules,
     pub cache: Option<Arc<crate::cache::Cache>>,
     pub client_certs: Option<crate::config::ClientCertMode>,
     pub forward_client_cert: bool,
-    /// API discovery and validation (`[sites.api]`).
-    pub api: Option<Arc<crate::api::SiteApi>>,
     /// Proof of origin on upstream requests (`origin_auth`).
     pub origin_auth: Option<Arc<crate::origin::OriginAuth>>,
+    /// How its upstreams compare paths (`path_case`): its routes, rules and
+    /// the policy's path conditions compare them so.
+    pub path_case: PathCase,
 }
 
 impl Site {
@@ -606,21 +620,85 @@ impl Site {
             .inc();
     }
 
-    pub fn waf_mode(&self, global: Option<WafMode>) -> WafMode {
-        self.waf.or(global).unwrap_or(WafMode::Off)
-    }
-
-    pub fn route(&self, path: &str) -> Option<&ProxyRoute> {
+    /// The route of a request path: the longest prefix it is (normalized:
+    /// decoded, dot segments and `;` parameters resolved, as upstreams get
+    /// it) one of or below. Resolved once, by the edge guard; the rest of
+    /// the pipeline uses its [`RouteMatch`].
+    pub fn resolve(&self, path: &str) -> RouteMatch {
         let norm: Cow<'_, str> = if needs_route_normalization(path) {
             Cow::Owned(crate::security::policy::normalize_path(path))
         } else {
             Cow::Borrowed(path)
         };
-        self.routes
-            .iter()
-            .find(|r| route_matches_prefix(&norm, &r.prefix))
+        RouteMatch(
+            self.routes
+                .iter()
+                .position(|r| route_matches_prefix(&norm, &r.prefix, self.path_case)),
+        )
+    }
+
+    /// The route resolved.
+    #[inline]
+    pub fn route_at(&self, route: RouteMatch) -> Option<&ProxyRoute> {
+        route.0.and_then(|i| self.routes.get(i))
+    }
+
+    /// The route of a request path ([`resolve`](Self::resolve)).
+    pub fn route(&self, path: &str) -> Option<&ProxyRoute> {
+        self.route_at(self.resolve(path))
+    }
+
+    /// The scope of a route resolved.
+    #[inline]
+    pub fn scope_of(&self, route: RouteMatch) -> &ScopeKey {
+        self.route_at(route).map_or(&self.scope, |r| &r.scope)
+    }
+
+    /// The URI a module's route gives its handler: without the route's
+    /// prefix when it strips it, as a proxy route's upstream gets it (None:
+    /// the request's own).
+    pub fn handler_uri(
+        &self,
+        route: RouteMatch,
+        uri: &wafi_http_types::Uri,
+    ) -> Option<wafi_http_types::Uri> {
+        let r = self.route_at(route).filter(|r| r.strip)?;
+        let path_and_query = uri.path_and_query().map_or("/", |p| p.as_str());
+        let (target, _) = r.upstream_target(path_and_query);
+        if target == path_and_query {
+            return None;
+        }
+        crate::site_rules::rewrite_uri(uri, &target)
+    }
+
+    /// What serves a route resolved: its kind, or the site's without one.
+    #[inline]
+    pub fn kind_of(&self, route: RouteMatch) -> &SiteKind {
+        self.route_at(route).map_or(&self.kind, |r| &r.kind)
     }
 }
+
+/// The route of a request, resolved by the edge guard before the WAF looks
+/// at it (#175): an index into its site's routes, None when no route takes
+/// the path. The request carries it, with its [`ScopeKey`], to whatever
+/// serves it, so the protections and the handler agree on the route.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RouteMatch(pub Option<usize>);
+
+/// The route the edge guard resolved for a request (resolved now for one
+/// that did not pass it).
+pub fn route_of(site: &Site, req: &wafi_http::router::Request) -> RouteMatch {
+    req.extensions()
+        .get::<RouteMatch>()
+        .copied()
+        .unwrap_or_else(|| site.resolve(req.uri().path()))
+}
+
+/// The request's URI as the edge guard saw it, before a module's route
+/// took its prefix off (`strip_prefix`): what the WAF's later phases
+/// evaluate, as for proxied requests.
+#[derive(Clone, Debug)]
+pub struct RoutedUri(pub wafi_http_types::Uri);
 
 pub struct Sites {
     by_host: HashMap<String, Arc<Site>>,
@@ -642,6 +720,7 @@ impl Sites {
         let product = crate::ext::product();
         let sites: Vec<crate::config::Site> = if config.sites.is_empty() && product.implicit_site {
             vec![crate::config::Site {
+                name: "default".into(),
                 kind: SiteKind::new(product.default_kind),
                 ..Default::default()
             }]
@@ -649,6 +728,9 @@ impl Sites {
             config.sites.clone()
         };
         for site in sites {
+            let name = site.name.clone();
+            let site_kind = SiteKind::new(site.kind.resolved());
+            let site_scope = ScopeKey::site(name.as_str());
             // Routes without their own share the site's (and its tokens).
             let site_auth = site
                 .upstream_auth
@@ -710,6 +792,16 @@ impl Sites {
                          route: Option<&crate::config::SiteRoute>,
                          files: Option<Files>|
              -> anyhow::Result<ProxyRoute> {
+                // Routes of the configuration have scopes of their own; the
+                // site's upstreams or root, the site's.
+                let (kind, scope) = match route {
+                    Some(r) => (
+                        SiteKind::new(r.kind_in(site_kind.as_str())),
+                        ScopeKey::route(name.as_str(), r.path.as_str()),
+                    ),
+                    None if files.is_some() => (SiteKind::static_files(), site_scope.clone()),
+                    None => (SiteKind::proxy(), site_scope.clone()),
+                };
                 let has_upstreams = !upstreams.is_empty();
                 let auth = match route.and_then(|r| r.upstream_auth.as_ref()) {
                     Some(a) => Some(Arc::new(crate::upstream_auth::Credentials::new(a)?)),
@@ -772,6 +864,8 @@ impl Sites {
                     .collect();
                 Ok(ProxyRoute {
                     prefix: prefix.into(),
+                    kind,
+                    scope,
                     strip,
                     upstreams: built_upstreams,
                     files,
@@ -792,9 +886,10 @@ impl Sites {
                     bulkhead,
                     has_upstream_bulkhead,
                     headers: match route {
-                        Some(r) => crate::rules::Headers::new(&r.headers)?,
-                        None => crate::rules::Headers::default(),
+                        Some(r) => crate::site_rules::Headers::new(&r.headers)?,
+                        None => crate::site_rules::Headers::default(),
                     },
+                    path_case: site.path_case,
                 })
             };
             let mut routes: Vec<ProxyRoute> = Vec::new();
@@ -815,11 +910,6 @@ impl Sites {
                 routes.push(route("/", false, &[], None, Some(files(root, site.spa)))?);
             }
             routes.sort_by_key(|r| std::cmp::Reverse(r.prefix.len()));
-            let name = site
-                .hosts
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "default".into());
             let cache = site.cache.as_ref().map(|c| {
                 let (lookups, bytes) = match metrics {
                     Some(m) => (
@@ -835,14 +925,14 @@ impl Sites {
                         wafi_common::metrics::IntGauge::new("cache_bytes", "-").expect("metric"),
                     ),
                 };
-                Arc::new(crate::cache::Cache::new(c, &name, lookups, bytes))
+                Arc::new(crate::cache::Cache::new(
+                    c,
+                    &name,
+                    site.path_case,
+                    lookups,
+                    bytes,
+                ))
             });
-            let api = site
-                .api
-                .clone()
-                .map(|api| crate::api::SiteApi::new(api).map(Arc::new))
-                .transpose()
-                .map_err(|e| e.context(format!("site {name}: api")))?;
             let origin_auth = site
                 .origin_auth
                 .as_ref()
@@ -862,30 +952,28 @@ impl Sites {
             let runtime = Arc::new(Site {
                 origin_auth,
                 name,
+                scope: site_scope,
+                hosts: site.hosts.clone(),
                 host_header,
                 request_counters,
-                kind: if site.kind.0.is_empty() {
-                    SiteKind::new(product.default_kind)
-                } else {
-                    site.kind
-                },
-                waf: site.waf,
+                kind: site_kind,
                 max_body_bytes: site.max_body_bytes.unwrap_or(config.max_body_bytes),
                 routes,
                 compress: site.compress,
                 health_check: site.health_check.clone(),
                 forward_auth: site.forward_auth.clone(),
                 grpc: site.grpc,
-                rules: crate::rules::SiteRules::new(
+                rules: crate::site_rules::SiteRules::new(
                     &site.rewrites,
                     &site.redirects,
                     &site.headers,
                     site.cors.as_ref(),
+                    site.path_case,
                 )?,
                 cache,
                 client_certs: site.client_certs,
                 forward_client_cert: site.forward_client_cert,
-                api,
+                path_case: site.path_case,
             });
             if site.hosts.is_empty() {
                 default = Some(runtime.clone());
@@ -945,7 +1033,8 @@ pub async fn health_checks(
         .collect();
     let mut fails = vec![0u32; upstreams.len()];
     let mut passes = vec![0u32; upstreams.len()];
-    let host = site.name.clone();
+    // The site's first host; the default site's probes name the upstream's.
+    let host = site.hosts.first().cloned();
     let mut tick = tokio::time::interval(Duration::from_secs(check.interval_secs));
     loop {
         tick.tick().await;
@@ -953,11 +1042,13 @@ pub async fn health_checks(
             let client = tls
                 .as_ref()
                 .map_or(client.clone(), |t| t.current().http.clone());
-            let request = client
+            let mut request = client
                 .get(format!("{}{}", u.base, check.path))
-                .header(header::HOST, host.as_str())
                 .header(header::USER_AGENT, "wafi-gateway-health-check")
                 .timeout(Duration::from_millis(check.timeout_ms));
+            if let Some(host) = &host {
+                request = request.header(header::HOST, host.as_str());
+            }
             async move {
                 request
                     .send()
@@ -1019,22 +1110,33 @@ pub async fn dispatch(
     if let Some(resp) = crate::site_proxy::check_rss_shed(&app, &site, &req) {
         return resp;
     }
+    // The edge guard resolved the route too; a request that did not pass it
+    // is resolved here.
+    let route = match req.extensions().get::<RouteMatch>() {
+        Some(route) => *route,
+        None => {
+            let route = site.resolve(req.uri().path());
+            req.extensions_mut().insert(route);
+            req.extensions_mut().insert(site.scope_of(route).clone());
+            route
+        }
+    };
     if req
         .extensions()
         .get::<crate::security::RequestContext>()
         .is_none()
     {
-        let ctx = crate::guard::context(&app, peer, &req);
+        let ctx = crate::edge_guard::context(&app, peer, &req);
         req.extensions_mut().insert(ctx);
     }
     crate::site_proxy::strip_client_connection_headers_for_dispatch(&mut req, |req| {
         req.extensions()
-            .get::<crate::guard::WafBodyPending>()
+            .get::<crate::edge_guard::WafBodyPending>()
             .is_some()
             || req.extensions().get::<crate::waf::PendingHead>().is_some()
             || app.waf().is_some()
     });
-    let web = site.kind.is_web();
+    let web = site.kind_of(route).is_web();
     if web
         && site.forward_auth.is_some()
         && let Some(response) = Box::pin(crate::site_proxy::forward_auth(
@@ -1049,17 +1151,21 @@ pub async fn dispatch(
             .extensions()
             .get::<crate::security::RequestContext>()
             .cloned()
-            .unwrap_or_else(|| crate::guard::context(&app, peer, &req));
-        if let Some(response) = crate::rules::apply_redirect(&app, &site, &ctx, &req) {
+            .unwrap_or_else(|| crate::edge_guard::context(&app, peer, &req));
+        if let Some(response) = crate::site_rules::apply_redirect(&app, &site, &ctx, &req) {
             return response;
         }
     }
-    let handler = gw.handler(&site).cloned();
+    let handler = gw.handler(&site, route).cloned();
     let serve = {
         let (app, site) = (app.clone(), site.clone());
         move |req: wafi_http::router::Request| async move {
             match (handler, site.cache.clone()) {
-                (Some(handler), _) => handler.handle(site, req).await,
+                (Some(handler), _) => {
+                    let mut req = req;
+                    for_handler(&site, route, &mut req);
+                    handler.handle(site, req).await
+                }
                 (None, Some(cache)) => {
                     // A caller the gateway, forward_auth, or mTLS authenticated:
                     // only responses meant for any caller are shared.
@@ -1070,7 +1176,7 @@ pub async fn dispatch(
                     let mut req = req;
                     prepare_cached_client_cert(&site, &mut req);
                     let rule_ctx = site.has_response_rules().then(|| {
-                        crate::rules::ResponseRuleContext::capture(&app, peer, &host, &req)
+                        crate::site_rules::ResponseRuleContext::capture(&app, peer, &host, &req)
                     });
                     let vary_headers =
                         crate::site_proxy::canonical_cache_headers(&app, &site, peer, &host, &req);
@@ -1079,8 +1185,15 @@ pub async fn dispatch(
                         Some(vary_headers),
                         authenticated,
                         move |req| async move {
-                            let mut resp =
-                                crate::site_proxy::handle(app, site.clone(), peer, host, req).await;
+                            let mut resp = crate::site_proxy::handle(
+                                app,
+                                site.clone(),
+                                route,
+                                peer,
+                                host,
+                                req,
+                            )
+                            .await;
                             if let Some(rule_ctx) = rule_ctx {
                                 rule_ctx.apply(&site, &mut resp);
                             }
@@ -1089,7 +1202,7 @@ pub async fn dispatch(
                     ))
                     .await
                 }
-                (None, None) => crate::site_proxy::handle(app, site, peer, host, req).await,
+                (None, None) => crate::site_proxy::handle(app, site, route, peer, host, req).await,
             }
         }
     };
@@ -1106,7 +1219,7 @@ pub async fn dispatch(
 }
 
 /// Fast-path direct dispatch for requests that already passed
-/// [`crate::guard::try_guard_fast`]: keeps the async state machine minimal by
+/// [`crate::edge_guard::try_guard_fast`]: keeps the async state machine minimal by
 /// boxing `forward_auth`, custom `SiteHandler`, cache, and WASM filter paths.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch_fast(
@@ -1114,6 +1227,7 @@ pub(crate) async fn dispatch_fast(
     peer: std::net::SocketAddr,
     peer_ip: Option<wafi_http_types::HeaderValue>,
     site: Arc<Site>,
+    route: RouteMatch,
     ip: std::net::IpAddr,
     policy: Arc<crate::security::policy::Policy>,
     mut req: wafi_http::router::Request,
@@ -1127,18 +1241,19 @@ pub(crate) async fn dispatch_fast(
     crate::site_proxy::strip_client_connection_headers_for_dispatch(&mut req, |_| {
         gw.app.waf().is_some()
     });
-    let web = site.kind.is_web();
+    let web = site.kind_of(route).is_web();
     if (web && site.forward_auth.is_some())
         || site.cache.is_some()
-        || gw.handler(&site).is_some()
+        || gw.handler(&site, route).is_some()
         || !gw.filters(&site).is_empty()
     {
-        let ctx = crate::guard::context_for_fast(&gw.app, peer, ip, &site, &req);
+        let ctx = crate::edge_guard::context_for_fast(&gw.app, peer, ip, &site, &req);
         return Box::pin(dispatch_direct(
             gw,
             peer,
             peer_ip,
             Some(site),
+            route,
             ctx,
             policy,
             req,
@@ -1147,7 +1262,8 @@ pub(crate) async fn dispatch_fast(
     }
     let compress = web && site.compress;
     let mut response =
-        crate::site_proxy::handle_fast(gw.app.clone(), site, peer, peer_ip, ip, policy, req).await;
+        crate::site_proxy::handle_fast(gw.app.clone(), site, route, peer, peer_ip, ip, policy, req)
+            .await;
     if compress {
         response.extensions_mut().insert(Compress);
     }
@@ -1162,6 +1278,7 @@ pub(crate) async fn dispatch_direct(
     peer: std::net::SocketAddr,
     peer_ip: Option<wafi_http_types::HeaderValue>,
     site: Option<Arc<Site>>,
+    route: RouteMatch,
     mut ctx: crate::security::RequestContext,
     policy: Arc<crate::security::policy::Policy>,
     mut req: wafi_http::router::Request,
@@ -1178,14 +1295,14 @@ pub(crate) async fn dispatch_direct(
     }
     crate::site_proxy::strip_client_connection_headers_for_dispatch(&mut req, |req| {
         req.extensions()
-            .get::<crate::guard::WafBodyPending>()
+            .get::<crate::edge_guard::WafBodyPending>()
             .is_some()
             || req.extensions().get::<crate::waf::PendingHead>().is_some()
             || app.waf().is_some()
     });
-    let web = site.kind.is_web();
+    let web = site.kind_of(route).is_web();
     if web && site.forward_auth.is_some() {
-        crate::guard::ensure_request_id(&mut ctx);
+        crate::edge_guard::ensure_request_id(&mut ctx);
         let host = ctx.host.clone();
         req.extensions_mut().insert(ctx.clone());
         if let Some(response) = Box::pin(crate::site_proxy::forward_auth(
@@ -1197,16 +1314,17 @@ pub(crate) async fn dispatch_direct(
         }
     }
     if site.rules.has_redirects()
-        && let Some(response) = crate::rules::apply_redirect(app, &site, &ctx, &req)
+        && let Some(response) = crate::site_rules::apply_redirect(app, &site, &ctx, &req)
     {
         return response;
     }
-    let handler = gw.handler(&site).cloned();
+    let handler = gw.handler(&site, route).cloned();
     let filters = gw.filters(&site);
     if handler.is_none() && site.cache.is_none() && filters.is_empty() {
         let mut response = crate::site_proxy::handle_direct(
             gw.app.clone(),
             site.clone(),
+            route,
             peer,
             peer_ip,
             ctx,
@@ -1219,7 +1337,7 @@ pub(crate) async fn dispatch_direct(
         }
         return response;
     }
-    Box::pin(dispatch_cold(gw, peer, site, ctx, handler, req)).await
+    Box::pin(dispatch_cold(gw, peer, site, route, ctx, handler, req)).await
 }
 
 #[cold]
@@ -1229,26 +1347,36 @@ async fn dispatch_cold(
     gw: Arc<Gateway>,
     peer: std::net::SocketAddr,
     site: Arc<Site>,
+    route: RouteMatch,
     mut ctx: crate::security::RequestContext,
     handler: Option<Arc<dyn crate::ext::SiteHandler>>,
     mut req: wafi_http::router::Request,
 ) -> Response {
-    let web = site.kind.is_web();
+    let web = site.kind_of(route).is_web();
     let filters = gw.filters(&site);
     // Cold/optional path (custom SiteHandler, cache, or WASM filters): populate
     // ConnectInfo + request_id + extensions identically to the Router path.
-    crate::guard::ensure_request_id(&mut ctx);
+    crate::edge_guard::ensure_request_id(&mut ctx);
     let host = ctx.host.clone();
     req.extensions_mut()
         .insert(wafi_http::router::ConnectInfo(peer));
     req.extensions_mut().insert(site.clone());
     req.extensions_mut().insert(ctx);
+    req.extensions_mut().insert(route);
+    // From the fast path, which passes it along without the extension.
+    if req.extensions().get::<ScopeKey>().is_none() {
+        req.extensions_mut().insert(site.scope_of(route).clone());
+    }
     let app = gw.app.clone();
     let serve = {
         let (app, site) = (app.clone(), site.clone());
         move |req: wafi_http::router::Request| async move {
             match (handler, site.cache.clone()) {
-                (Some(handler), _) => handler.handle(site, req).await,
+                (Some(handler), _) => {
+                    let mut req = req;
+                    for_handler(&site, route, &mut req);
+                    handler.handle(site, req).await
+                }
                 (None, Some(cache)) => {
                     let authenticated = site.forward_auth.is_some()
                         || site.client_certs.is_some()
@@ -1257,7 +1385,7 @@ async fn dispatch_cold(
                     let mut req = req;
                     prepare_cached_client_cert(&site, &mut req);
                     let rule_ctx = site.has_response_rules().then(|| {
-                        crate::rules::ResponseRuleContext::capture(&app, peer, &host, &req)
+                        crate::site_rules::ResponseRuleContext::capture(&app, peer, &host, &req)
                     });
                     let vary_headers =
                         crate::site_proxy::canonical_cache_headers(&app, &site, peer, &host, &req);
@@ -1266,8 +1394,15 @@ async fn dispatch_cold(
                         Some(vary_headers),
                         authenticated,
                         move |req| async move {
-                            let mut resp =
-                                crate::site_proxy::handle(app, site.clone(), peer, host, req).await;
+                            let mut resp = crate::site_proxy::handle(
+                                app,
+                                site.clone(),
+                                route,
+                                peer,
+                                host,
+                                req,
+                            )
+                            .await;
                             if let Some(rule_ctx) = rule_ctx {
                                 rule_ctx.apply(&site, &mut resp);
                             }
@@ -1276,7 +1411,7 @@ async fn dispatch_cold(
                     ))
                     .await
                 }
-                (None, None) => crate::site_proxy::handle(app, site, peer, host, req).await,
+                (None, None) => crate::site_proxy::handle(app, site, route, peer, host, req).await,
             }
         }
     };
@@ -1289,6 +1424,15 @@ async fn dispatch_cold(
         response.extensions_mut().insert(Compress);
     }
     response
+}
+
+/// A request on a module's route, for its handler: the route's prefix
+/// taken off (`strip_prefix`), the URI the edge guard saw kept beside it.
+fn for_handler(site: &Site, route: RouteMatch, req: &mut wafi_http::router::Request) {
+    if let Some(uri) = site.handler_uri(route, req.uri()) {
+        let routed = std::mem::replace(req.uri_mut(), uri);
+        req.extensions_mut().insert(RoutedUri(routed));
+    }
 }
 
 fn has_verified_client_cert(req: &wafi_http::router::Request) -> bool {
@@ -1416,15 +1560,16 @@ mod tests {
         Config {
             sites: vec![
                 SiteConfig {
+                    name: "llm".into(),
                     hosts: vec!["llm.example.com".into()],
                     kind: SiteKind::new("llm"),
                     upstreams: vec![],
                     routes: vec![],
-                    waf: None,
                     max_body_bytes: None,
                     ..Default::default()
                 },
                 SiteConfig {
+                    name: "app".into(),
                     hosts: vec!["app.example.com".into()],
                     kind: SiteKind::proxy(),
                     upstreams: vec!["http://root".into()],
@@ -1433,13 +1578,65 @@ mod tests {
                         upstreams: vec!["http://api1".into(), "http://api2".into()],
                         ..Default::default()
                     }],
-                    waf: Some(WafMode::Detect),
                     max_body_bytes: Some(10),
                     ..Default::default()
                 },
             ],
             ..Config::default()
         }
+    }
+
+    #[test]
+    fn routes_resolve_to_their_scope_and_kind() {
+        let mut cfg = Config::default();
+        cfg.sites.push(SiteConfig {
+            name: "app".into(),
+            hosts: vec!["app.example.com".into()],
+            kind: SiteKind::proxy(),
+            upstreams: vec!["http://root".into()],
+            routes: vec![
+                SiteRoute {
+                    path: "/ai/".into(),
+                    kind: SiteKind::new("llm"),
+                    strip_prefix: true,
+                    ..SiteRoute::default()
+                },
+                SiteRoute {
+                    path: "/api".into(),
+                    upstreams: vec!["http://api".into()],
+                    ..SiteRoute::default()
+                },
+            ],
+            ..Default::default()
+        });
+        let sites = Sites::from_config(&cfg).unwrap();
+        let site = sites.find(Some("app.example.com")).unwrap();
+        assert_eq!(site.name, "app");
+
+        let ai = site.resolve("/x/../ai/v1/chat/completions");
+        assert_eq!(site.scope_of(ai), &ScopeKey::route("app", "/ai/"));
+        assert_eq!(site.kind_of(ai).as_str(), "llm");
+        let uri: wafi_http_types::Uri = "/ai/v1/chat/completions?x=1".parse().unwrap();
+        assert_eq!(
+            site.handler_uri(ai, &uri).unwrap(),
+            "/v1/chat/completions?x=1"
+        );
+        let api = site.resolve("/api/users");
+        assert_eq!(site.scope_of(api), &ScopeKey::route("app", "/api"));
+        assert_eq!(site.kind_of(api).as_str(), "proxy");
+        assert!(
+            site.handler_uri(api, &"/api/users".parse().unwrap())
+                .is_none()
+        );
+        // The site's own upstreams have the site's scope; so has a path no
+        // route takes.
+        let root = site.resolve("/apix");
+        assert_eq!(site.route_at(root).unwrap().prefix, "/");
+        assert_eq!(site.scope_of(root), &ScopeKey::site("app"));
+        let none = site.resolve("*");
+        assert!(site.route_at(none).is_none());
+        assert_eq!(site.scope_of(none), &ScopeKey::site("app"));
+        assert_eq!(site.kind_of(none).as_str(), "proxy");
     }
 
     #[test]
@@ -1452,7 +1649,6 @@ mod tests {
         let app = sites.find(Some("app.example.com")).unwrap();
         assert_eq!(app.route("/api/users").unwrap().prefix, "/api/");
         assert_eq!(app.route("/index.html").unwrap().prefix, "/");
-        assert_eq!(app.waf_mode(Some(WafMode::Block)), WafMode::Detect);
         assert_eq!(
             sites.find(Some("llm.example.com")).unwrap().kind,
             SiteKind::new("llm")
@@ -1572,9 +1768,73 @@ mod tests {
     }
 
     #[test]
-    fn pass3_alert5_site_route_and_upstream_target_normalize_ambiguous_paths() {
+    fn path_case_insensitive_sites_route_every_case() {
+        let site = |path_case| {
+            let mut cfg = Config::default();
+            cfg.sites.push(SiteConfig {
+                name: "app".into(),
+                hosts: vec!["app.example.com".into()],
+                kind: SiteKind::proxy(),
+                upstreams: vec!["http://root".into()],
+                path_case,
+                routes: vec![
+                    SiteRoute {
+                        path: "/admin/".into(),
+                        upstreams: vec!["http://admin".into()],
+                        strip_prefix: true,
+                        ..SiteRoute::default()
+                    },
+                    SiteRoute {
+                        path: "/api".into(),
+                        upstreams: vec!["http://api".into()],
+                        strip_prefix: true,
+                        ..SiteRoute::default()
+                    },
+                ],
+                ..SiteConfig::default()
+            });
+            Sites::from_config(&cfg)
+                .unwrap()
+                .find(Some("app.example.com"))
+                .unwrap()
+        };
+        let (sensitive, insensitive) = (site(PathCase::Sensitive), site(PathCase::Insensitive));
+        for (path, route, target) in [
+            ("/Admin/x?q=1", "/admin/", "/x?q=1"),
+            ("/ADMIN/x", "/admin/", "/x"),
+            ("/aDmIn/x", "/admin/", "/x"),
+            ("/%41dmin/x", "/admin/", "/x"),
+            ("/%2541dmin/x", "/", "/%2541dmin/x"),
+            ("/x/../ADMIN/x", "/admin/", "/x"),
+            ("/ADMIN;a=1/x", "/admin/", "/x"),
+            ("/API", "/api", "/"),
+            ("/Api/users", "/api", "/users"),
+            ("/APIx", "/", "/APIx"),
+        ] {
+            let r = insensitive.route(path).unwrap();
+            assert_eq!(r.prefix, route, "{path}");
+            assert_eq!(insensitive.scope_of(insensitive.resolve(path)), &r.scope);
+            let (got, stripped) = r.upstream_target(path);
+            if route != "/" {
+                assert_eq!(got, target, "{path}");
+                assert_eq!(stripped, Some(route.trim_end_matches('/')), "{path}");
+            }
+            // Where the upstreams compare case, another case is another path.
+            if path.bytes().any(|b| b.is_ascii_uppercase()) && !path.contains("%41") {
+                assert_eq!(sensitive.route(path).unwrap().prefix, "/", "{path}");
+                assert_eq!(
+                    sensitive.scope_of(sensitive.resolve(path)),
+                    &ScopeKey::site("app")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn site_route_and_upstream_target_normalize_ambiguous_paths() {
         let mut cfg = Config::default();
         cfg.sites.push(SiteConfig {
+            name: "app".into(),
             hosts: vec!["app.example.com".into()],
             kind: SiteKind::proxy(),
             routes: vec![

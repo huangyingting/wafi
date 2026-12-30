@@ -22,7 +22,7 @@ use crate::transformations::{TransformationPipeline, UnicodeMap};
 
 use super::operand_macro;
 use super::phase::Phase;
-use super::plan::RulePlan;
+use super::plan::{PhaseHeads, RulePlan};
 use super::transaction::InitialState;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -59,6 +59,9 @@ pub struct CompiledRule {
     /// Collected at load time: once a `ctl:ruleRemoveTargetByTag` has fired,
     /// every rule evaluated after it is asked for its tags.
     pub tags: Vec<String>,
+    /// The `xmlns:prefix=uri` bindings declared on this rule for XPath
+    /// namespace resolution.
+    pub xmlns: Vec<(String, String)>,
     /// The tags hashed into one word ([`tag_bloom`]): a transaction whose
     /// `ctl:` removed rules or targets by tag compares the strings only of a
     /// rule whose word shares a bit with the removed tags'.
@@ -326,7 +329,9 @@ impl Rules {
         Ok(names.into_boxed_slice())
     }
 
-    fn number_chains(&mut self) {
+    /// Number the rules' transformation chains; how many numbers there are
+    /// (every chain's is below it).
+    fn number_chains(&mut self) -> u32 {
         let mut numbers = HashMap::new();
         let mut number = |identity| {
             let next = UNTRANSFORMED + 1 + numbers.len() as u32;
@@ -356,6 +361,7 @@ impl Rules {
                 rule.transformations.set_id(id);
             }
         }
+        UNTRANSFORMED + 1 + numbers.len() as u32
     }
 }
 
@@ -380,9 +386,15 @@ pub struct CompiledRuleset {
     presets: Box<[Box<str>]>,
     /// A plan for every rule, by phase and position.
     plans: HashMap<Phase, Vec<RulePlan>>,
+    /// What the loop over each phase's rules reads of every rule, from the
+    /// rules and their final plans, by phase number.
+    heads: [PhaseHeads; 5],
     /// The strings the operators of each group of rules need, a group being
     /// the rules of a phase with one transformation chain (super::literals).
     chain_literals: Vec<Option<ChainLiterals>>,
+    /// How many transformation chains the rules have (their numbers are
+    /// below this).
+    chains: u32,
     /// The `SecComponentSignature` names, in the order written.
     components: Vec<String>,
     /// `SecWebAppId` (empty unless set, as in v3).
@@ -439,6 +451,21 @@ fn cacheable_verdict(rule: &CompiledRule) -> bool {
                 | Le
                 | DetectSqli
                 | DetectXss
+                | DetectSqli2
+                | DetectXss2
+                | DetectLookup
+                | DetectPath
+                | DetectRce
+                | DetectSsti
+                | DetectNosql
+                | DetectSsrf
+                | DetectXxe
+                | DetectDeser
+                | DetectLdap
+                | DetectXpath
+                | DetectCode
+                | DetectSemantic
+                | DetectResponseLeak
                 | ValidateUrlEncoding
                 | ValidateUtf8Encoding
                 | ValidateByteRange
@@ -472,7 +499,9 @@ impl CompiledRuleset {
             initial_states: Box::new([None]),
             presets: Box::default(),
             plans: HashMap::new(),
+            heads: [const { PhaseHeads::EMPTY }; 5],
             chain_literals: Vec::new(),
+            chains: 0,
             components: Vec::new(),
             web_app_id: Arc::from(""),
             geo_db: None,
@@ -680,11 +709,13 @@ impl CompiledRuleset {
                 Directive::SecResponseBodyLimitAction(value) => {
                     ruleset.body_config.response_limit_action = Some(value)
                 }
-                Directive::SecResponseBodyMimeType(values) => {
-                    ruleset.body_config.response_mime_types.extend(values)
-                }
+                Directive::SecResponseBodyMimeType(values) => ruleset
+                    .body_config
+                    .response_mime_types
+                    .get_or_insert_with(Vec::new)
+                    .extend(values),
                 Directive::SecResponseBodyMimeTypesClear => {
-                    ruleset.body_config.response_mime_types.clear()
+                    ruleset.body_config.response_mime_types = Some(Vec::new())
                 }
                 Directive::SecParseXmlIntoArgs(mode) => ruleset.body_config.xml_args = mode,
                 Directive::SecJsonArgNames(v2) => ruleset.body_config.json_v2_names = v2,
@@ -751,6 +782,7 @@ impl CompiledRuleset {
                     };
 
                     let tags = extract_tags(&rule.actions);
+                    let xmlns = extract_xmlns(&rule.actions);
                     let compiled = CompiledRule {
                         source: source_of(&rule.location),
                         id_number: id.as_deref().and_then(|id| id.trim().parse().ok()),
@@ -766,6 +798,7 @@ impl CompiledRuleset {
                         transformations,
                         tag_bloom: tags.iter().map(|tag| tag_bloom(tag)).fold(0, |a, b| a | b),
                         tags,
+                        xmlns,
                         multi_match: has_multi_match(&rule.actions),
                         skip_after_index: None,
                         on_match: execute_actions_without_metadata(&rule.actions, None),
@@ -846,6 +879,7 @@ impl CompiledRuleset {
                     let operator = compile_operator(&operator_spec)?;
 
                     let tags = extract_tags(&sec_action.actions);
+                    let xmlns = extract_xmlns(&sec_action.actions);
                     let compiled = CompiledRule {
                         source: source_of(&sec_action.location),
                         id_number: id.as_deref().and_then(|id| id.trim().parse().ok()),
@@ -861,6 +895,7 @@ impl CompiledRuleset {
                         transformations,
                         tag_bloom: tags.iter().map(|tag| tag_bloom(tag)).fold(0, |a, b| a | b),
                         tags,
+                        xmlns,
                         multi_match: has_multi_match(&sec_action.actions),
                         skip_after_index: None,
                         on_match: execute_actions_without_metadata(&sec_action.actions, None),
@@ -936,7 +971,7 @@ impl CompiledRuleset {
         });
         ruleset.audit_log =
             super::audit::AuditLog::open(&audit_config, ctl_audit_engine)?.map(Arc::new);
-        ruleset.rules.number_chains();
+        ruleset.chains = ruleset.rules.number_chains();
         report_unresolvable_operands(&unresolvable_operands);
 
         // The rules are final now. An engine that is off runs none of them.
@@ -983,6 +1018,13 @@ impl CompiledRuleset {
             }
         }
         ruleset.cross_slots = slots;
+        let rules = &ruleset.rules;
+        super::plan::number_unions(
+            ruleset
+                .plans
+                .iter_mut()
+                .flat_map(|(phase, plans)| rules.for_phase(*phase).iter().zip(plans.iter_mut())),
+        );
         static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         ruleset.cross_generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let rules = &ruleset.rules;
@@ -992,6 +1034,7 @@ impl CompiledRuleset {
                 .iter_mut()
                 .map(|(phase, plans)| (rules.for_phase(*phase), plans.as_mut_slice())),
         );
+        ruleset.heads = ruleset.phase_heads();
 
         Ok(ruleset)
     }
@@ -1006,11 +1049,31 @@ impl CompiledRuleset {
         self.plans.get(&phase).map_or(&[], Vec::as_slice)
     }
 
+    /// What the loop over a phase's rules reads of every rule, by position.
+    #[inline]
+    pub(super) fn heads_for_phase(&self, phase: Phase) -> &PhaseHeads {
+        &self.heads[phase as usize - 1]
+    }
+
+    fn phase_heads(&self) -> [PhaseHeads; 5] {
+        Phase::ALL
+            .map(|phase| PhaseHeads::new(self.rules.for_phase(phase), self.plans_for_phase(phase)))
+    }
+
     /// The ruleset's identity and slot count for the cache of verdicts
     /// across requests, if any rule has a slot.
     #[inline]
     pub(super) fn cross_cache(&self) -> Option<(u64, u32)> {
         (self.cross_slots > 0).then_some((self.cross_generation, self.cross_slots))
+    }
+
+    /// How many transformation chains the rules have: their numbers
+    /// ([`TransformationPipeline::id`]) are below this.
+    ///
+    /// [`TransformationPipeline::id`]: crate::transformations::TransformationPipeline::id
+    #[inline]
+    pub(super) fn chains(&self) -> u32 {
+        self.chains
     }
 
     /// The strings the operators of the rules of group `group` need.
@@ -1024,6 +1087,7 @@ impl CompiledRuleset {
     #[cfg(test)]
     pub(super) fn without_plans(mut self) -> Self {
         self.plans.clear();
+        self.heads = self.phase_heads();
         self
     }
 
@@ -1125,6 +1189,16 @@ fn extract_tags(actions: &[Action]) -> Vec<String> {
         .iter()
         .filter_map(|action| match action {
             Action::Metadata(MetadataAction::Tag(tag)) => Some(tag.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn extract_xmlns(actions: &[Action]) -> Vec<(String, String)> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Data(DataAction::Xmlns { prefix, uri }) => Some((prefix.clone(), uri.clone())),
             _ => None,
         })
         .collect()
@@ -1325,28 +1399,29 @@ fn apply_target_updates(ruleset: &mut CompiledRuleset, updates: &[TargetUpdate])
     }
 }
 
-/// The actions of the `SecRuleUpdateActionById` directives, by rule ID, in
-/// the order they were written.
+/// The `SecRuleUpdateActionById` directives: the ids and ranges each names
+/// and its actions, in the order they were written.
 ///
 /// ModSecurity v3 drops the actions that configure a rule (`id`, `phase`,
 /// `chain`, `rev`, `ver`, `maturity`, `accuracy`) from an update with a
 /// message (`RulesExceptions::loadUpdateActionById`,
 /// `src/rules_exceptions.cc:34-56`). They are dropped here too, with a
 /// warning.
-fn collect_action_updates(directives: &[Directive]) -> HashMap<u64, Vec<Action>> {
-    let mut updates: HashMap<u64, Vec<Action>> = HashMap::new();
+fn collect_action_updates(directives: &[Directive]) -> Vec<(Vec<RuleIdSelector>, Vec<Action>)> {
+    let mut updates = Vec::new();
     let mut ignored: BTreeMap<&'static str, usize> = BTreeMap::new();
     for directive in directives {
-        let Directive::SecRuleUpdateActionById { id, actions } = directive else {
+        let Directive::SecRuleUpdateActionById { ids, actions } = directive else {
             continue;
         };
-        let update = updates.entry(*id).or_default();
+        let mut update = Vec::new();
         for action in actions {
             match configuration_action(action) {
                 Some(name) => *ignored.entry(name).or_default() += 1,
                 None => update.push(action.clone()),
             }
         }
+        updates.push((ids.clone(), update));
     }
     for (action, count) in ignored {
         tracing::warn!(
@@ -1389,51 +1464,68 @@ struct UpdatedRule {
 }
 
 /// Remember `rule`, about to be stored at `index` of its phase, if an update
-/// names it.
+/// names it: the actions of every directive one of whose ids or ranges takes
+/// its id, each directive once, in the order they were written.
 fn note_updated_rule(
     rule: &CompiledRule,
     index: usize,
-    updates: &HashMap<u64, Vec<Action>>,
+    updates: &[(Vec<RuleIdSelector>, Vec<Action>)],
     defaults: &HashMap<Phase, Vec<Action>>,
     inherits_defaults: bool,
     updated: &mut Vec<UpdatedRule>,
 ) {
-    let Some((id, update)) = rule
-        .id
-        .as_ref()
-        .and_then(|id| id.parse::<u64>().ok())
-        .and_then(|id| updates.get(&id).map(|update| (id, update)))
-    else {
+    if updates.is_empty() {
+        return;
+    }
+    let Some(id) = rule.id.as_ref().and_then(|id| id.parse::<u64>().ok()) else {
         return;
     };
+    let update: Vec<Action> = updates
+        .iter()
+        .filter(|(ids, _)| ids.iter().any(|selector| selector.matches(id)))
+        .flat_map(|(_, actions)| actions.iter().cloned())
+        .collect();
+    if update.is_empty() {
+        return;
+    }
     updated.push(UpdatedRule {
         id,
         phase: rule.phase,
         index,
-        update: update.clone(),
+        update,
         defaults: defaults.get(&rule.phase).cloned().unwrap_or_default(),
         inherits_defaults,
     });
 }
 
-/// Warn about each `SecRuleUpdateActionById` that names no rule.
+/// Warn about each id, or range, of a `SecRuleUpdateActionById` that names
+/// no rule.
 ///
 /// ModSecurity v3 says nothing here, as it looks the update up by the ID of
 /// each rule it evaluates (`executeActionsAfterFullMatch`,
 /// `src/rule_with_actions.cc`). Now that the update takes effect, a
 /// mistyped ID is worth reporting.
-fn report_unmatched_action_updates(updates: &HashMap<u64, Vec<Action>>, updated: &[UpdatedRule]) {
+fn report_unmatched_action_updates(
+    updates: &[(Vec<RuleIdSelector>, Vec<Action>)],
+    updated: &[UpdatedRule],
+) {
     let matched: HashSet<u64> = updated.iter().map(|rule| rule.id).collect();
-    let unmatched: BTreeSet<u64> = updates
-        .keys()
-        .filter(|id| !matched.contains(id))
-        .copied()
-        .collect();
+    let mut unmatched: Vec<String> = Vec::new();
+    for selector in updates.iter().flat_map(|(ids, _)| ids) {
+        if !matched.iter().any(|id| selector.matches(*id)) {
+            unmatched.push(match *selector {
+                RuleIdSelector::Single(id) => id.to_string(),
+                RuleIdSelector::Range(start, end) => format!("{start}-{end}"),
+            });
+        }
+    }
+    unmatched.sort();
+    unmatched.dedup();
     for rule_id in unmatched {
         tracing::warn!(
-            rule_id,
+            rule_id = %rule_id,
             "SecRuleUpdateActionById names rule {rule_id}, but no rule has that \
-             id or the rule was removed; the update does nothing"
+             id or the rule was removed; the update does nothing for it"
         );
     }
 }
@@ -1446,9 +1538,12 @@ fn report_unmatched_action_updates(updates: &HashMap<u64, Vec<Action>>, updated:
 /// - transformations run after the rule's own; a `t:none` in the update
 ///   drops only the update's transformations before it
 ///   (`executeTransformations`, 403-427);
-/// - any other action marks the rule's disruptive action, `block` included,
-///   as already run (`executeActionsAfterFullMatch`, 265-295), so the rule
-///   takes the update's disruptive action, or none;
+/// - a disruptive action in the update replaces the rule's, `block`
+///   included; an update without one keeps the rule's. v3 marks the rule's
+///   disruptive action as already run whenever the update has any action
+///   that runs after the match (`executeActionsAfterFullMatch`, 265-295), so
+///   `SecRuleUpdateActionById 949110 "nolog"` took CRS's blocking away: here
+///   it does not (as Coraza and ModSecurity v2);
 /// - the other actions run after the defaults' and before the rule's own
 ///   (250-291), so the rule's own `msg`, `severity`, `logdata`, `status`,
 ///   `log` or `nolog` wins over the update's, which wins over a
@@ -1523,14 +1618,11 @@ fn apply_action_update(
         }
     }
 
-    if updated
-        .update
-        .iter()
-        .any(|action| !matches!(action, Action::Transformation(_)))
-    {
+    // Only a disruptive action in the update replaces the rule's: one
+    // without keeps the rule blocking (v3 drops it, failing open).
+    if !disruptive.is_empty() {
         let id = updated.id;
         let reason = match disruptive.as_slice() {
-            [] => Some(format!("gives rule {id} no disruptive action")),
             [Action::Disruptive(resolved)]
                 if !is_blocking(resolved)
                     && updated
@@ -1579,18 +1671,16 @@ fn apply_action_update(
     rule.metadata = rule_metadata_after_defaults(inherited, &actions);
     rule.metadata.tags.extend(tags);
     rule.full_match_setvars = execute_actions_without_metadata(&setvars, None).setvar_ops;
+    rule.xmlns = extract_xmlns(&actions);
     rule.actions = actions;
     Ok(())
 }
 
 /// Warn that an update takes away the blocking action of rule `id`, its own
 /// or the one it inherited from `SecDefaultAction`, which the parser has
-/// merged into its actions. `reason` says how: the update has no disruptive
-/// action, or its `block` resolves to a phase default that does not block
-/// (`pass` in CRS's anomaly scoring mode). ModSecurity v3 drops the action as
-/// well, but a tuning line such as `SecRuleUpdateActionById 949110 "nolog"`
-/// did nothing while the directive was ignored, so a ruleset that had one
-/// would stop blocking unnoticed.
+/// merged into its actions: its `block` resolves to a phase default that does
+/// not block (`pass` in CRS's anomaly scoring mode), so a ruleset with such
+/// a line would stop blocking unnoticed.
 fn warn_blocking_action_removed(rule: &CompiledRule, id: u64, reason: &str) {
     for action in &rule.actions {
         let Action::Disruptive(action) = action else {
@@ -1849,15 +1939,19 @@ fn ineffective_control_targets(actions: &[crate::parser::Action]) -> Vec<(String
 /// express.
 ///
 /// `XML:/*` and `XML://@*` are answered from the flattened body and cover every
-/// `XML:` target in the stock OWASP CRS. Anything richer needs a real XPath
-/// evaluator, and a rule asking for one inspects nothing through that target --
-/// worth saying at load time rather than leaving to be inferred from traffic.
+/// `XML:` target in the stock OWASP CRS; other expressions are evaluated over
+/// the document's tree (crate::variables::xpath). One outside that subset
+/// inspects nothing through that target -- worth saying at load time rather
+/// than leaving to be inferred from traffic.
 fn report_unsupported_xml_selectors(variables: &[VariableSpec], rule_id: &Option<String>) {
     for var in variables {
         if !matches!(var.name, VariableName::Xml | VariableName::RequestXml) {
             continue;
         }
-        if XmlTarget::from_selection(var.selection.as_ref()).is_some() {
+        if XmlTarget::from_selection(var.selection.as_ref()).is_some()
+            || matches!(&var.selection, Some(Selection::Key(k))
+                if crate::variables::xpath::XPath::parse(k).is_some())
+        {
             continue;
         }
         let selector = match &var.selection {
@@ -1868,9 +1962,8 @@ fn report_unsupported_xml_selectors(variables: &[VariableSpec], rule_id: &Option
         tracing::warn!(
             rule_id = %rule_id.as_deref().unwrap_or("(no id)"),
             selector = %selector,
-            "rule selects XML with an XPath expression this engine cannot \
-             evaluate; only XML:/* and XML://@* are supported, and this target \
-             will match nothing"
+            "rule selects XML with an XPath expression outside the subset this \
+             engine evaluates; this target will match nothing"
         );
     }
 }

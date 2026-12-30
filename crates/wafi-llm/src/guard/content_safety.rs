@@ -494,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn pass8_wave8c_validates_content_safety_endpoint_and_api_version() {
+    fn validates_content_safety_endpoint_and_api_version() {
         let mk = |endpoint: &str, api_version: &str| ContentSafetyConfig {
             endpoint: endpoint.into(),
             auth: ContentSafetyAuth::ManagedIdentity { client_id: None },

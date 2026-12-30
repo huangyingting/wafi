@@ -1,7 +1,7 @@
 //! Parser test vectors from established implementations against the RESP2
 //! reply reader (`redis::read_replies`) and the DNS answer reader
 //! (`dns::parse_answer`): hiredis's `test.c` reply-reader cases (redis/hiredis
-//! at 19a4db2, fetched by `scripts/testdata/fetch.sh hiredis` for
+//! at 19a4db2, fetched by `scripts/test/testdata/fetch.sh hiredis` for
 //! reference), and RFC 1035 (4.1.4 compression), RFC 3597 (unknown types)
 //! and the classic hostile shapes of DNS name compression.
 //!

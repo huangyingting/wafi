@@ -10,12 +10,12 @@ use libfuzzer_sys::fuzz_target;
 
 const JSON: &str = include_str!("../data/tokenizer-mini.json");
 
-fn both() -> &'static (wafi_guard::tokenizer::Tokenizer, tokenizers::Tokenizer) {
-    static BOTH: OnceLock<(wafi_guard::tokenizer::Tokenizer, tokenizers::Tokenizer)> =
+fn both() -> &'static (wafi_classifier::tokenizer::Tokenizer, tokenizers::Tokenizer) {
+    static BOTH: OnceLock<(wafi_classifier::tokenizer::Tokenizer, tokenizers::Tokenizer)> =
         OnceLock::new();
     BOTH.get_or_init(|| {
         let ours =
-            wafi_guard::tokenizer::Tokenizer::from_json(&serde_json::from_str(JSON).unwrap())
+            wafi_classifier::tokenizer::Tokenizer::from_json(&serde_json::from_str(JSON).unwrap())
                 .unwrap();
         let mut theirs: tokenizers::Tokenizer = JSON.parse().unwrap();
         theirs.with_truncation(None).unwrap();

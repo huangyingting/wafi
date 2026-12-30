@@ -146,6 +146,8 @@ pub struct Cache {
     lookups: wafi_common::metrics::IntCounterVec,
     bytes: wafi_common::metrics::IntGauge,
     site: String,
+    /// The site's `path_case`: keys and purges fold case with it.
+    path_case: crate::paths::PathCase,
 }
 
 /// What the response directives say.
@@ -218,10 +220,12 @@ impl Cache {
     pub fn new(
         config: &crate::config::Cache,
         site: &str,
+        path_case: crate::paths::PathCase,
         lookups: wafi_common::metrics::IntCounterVec,
         bytes: wafi_common::metrics::IntGauge,
     ) -> Self {
         Self {
+            path_case,
             entries: wafi_common::cache::Cache::new(config.max_bytes),
             config: config.clone(),
             locks: Arc::default(),
@@ -245,16 +249,17 @@ impl Cache {
                 let norm = crate::sites::encode_uri_path_bytes(
                     &crate::security::policy::normalize_path(prefix),
                 );
+                let norm = self.path_case.fold(&norm);
                 self.entries.retain(|key, _| {
                     let path = key.split('\0').nth(1).unwrap_or("");
-                    !path.starts_with(&norm)
+                    !path.starts_with(norm.as_ref())
                 });
             }
         }
         self.bytes.set(self.entries.weight() as i64);
     }
 
-    fn cache_key(host: &str, uri: &wafi_http_types::Uri) -> String {
+    fn cache_key(host: &str, uri: &wafi_http_types::Uri, case: crate::paths::PathCase) -> String {
         // Re-encode URI-reserved delimiters (`?`, `#`, `%`, spaces, etc.) after
         // path normalization and separate host/path/query with `\0` so `%3F` in
         // a path can never collide with a real `?` query string and cache keys
@@ -262,6 +267,9 @@ impl Cache {
         let norm_path = crate::sites::encode_uri_path_bytes(
             &crate::security::policy::normalize_path(uri.path()),
         );
+        // A site that ignores case serves one entry for every spelling, and
+        // a purge by prefix drops them all.
+        let norm_path = case.fold(&norm_path);
         match uri.query() {
             Some(q) => format!("{host}\0{norm_path}\0{q}"),
             None => format!("{host}\0{norm_path}"),
@@ -339,7 +347,7 @@ impl Cache {
                 .as_ref()
                 .is_some_and(|h| h.contains_key(header::AUTHORIZATION));
         let host = crate::sites::request_host(&req).unwrap_or_default();
-        let key = Self::cache_key(&host, req.uri());
+        let key = Self::cache_key(&host, req.uri(), self.path_case);
         let client_no_cache = self.config.honor_client_no_cache && {
             let d = directives(req.headers());
             d.no_cache || d.no_store || d.max_age == Some(0)
@@ -442,7 +450,7 @@ impl Cache {
                         *out.headers_mut() = merged_headers;
                         mark(&mut out, "fwd=stale; fwd-status=304");
                         out.extensions_mut()
-                            .insert(crate::rules::ResponseRulesApplied);
+                            .insert(crate::site_rules::ResponseRulesApplied);
                         return out;
                     }
                 }
@@ -730,7 +738,7 @@ impl Cache {
         }
         response
             .extensions_mut()
-            .insert(crate::rules::ResponseRulesApplied);
+            .insert(crate::site_rules::ResponseRulesApplied);
         response
     }
 }
@@ -947,6 +955,10 @@ mod tests {
     }
 
     fn test_cache() -> Arc<Cache> {
+        test_cache_case(crate::paths::PathCase::Sensitive)
+    }
+
+    fn test_cache_case(case: crate::paths::PathCase) -> Arc<Cache> {
         let reg = wafi_common::metrics::Registry::new();
         let lookups = wafi_common::metrics::IntCounterVec::new(
             wafi_common::metrics::Opts::new("test_cache_lookups", "lookups"),
@@ -966,6 +978,7 @@ mod tests {
                 lock_timeout_ms: 0,
             },
             "test",
+            case,
             lookups,
             bytes,
         ))
@@ -1120,15 +1133,56 @@ mod tests {
         );
     }
 
+    /// On a site whose upstreams ignore case (`path_case = "insensitive"`),
+    /// every spelling of a path is one entry, and a purge by prefix in any
+    /// spelling drops it; a case-sensitive site keeps them apart.
     #[tokio::test]
-    async fn pass7_wave7a2_7a3_cache_key_encoding_purge_and_upgrade_bypass() {
+    async fn case_insensitive_sites_cache_and_purge_one_entry_per_path() {
+        async fn get(cache: &Arc<Cache>, path: &str, body: &'static str) -> String {
+            let req = wafi_http_types::Request::builder()
+                .method(Method::GET)
+                .uri(path)
+                .header(header::HOST, "site.test")
+                .body(Body::empty())
+                .unwrap();
+            let resp = cache
+                .serve(req, false, move |_| async move {
+                    wafi_http_types::Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CACHE_CONTROL, "public, max-age=60")
+                        .body(Body::from(body))
+                        .unwrap()
+                })
+                .await;
+            let bytes = wafi_http::body::to_bytes(resp.into_body(), 1024)
+                .await
+                .unwrap();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        }
+        let insensitive = test_cache_case(crate::paths::PathCase::Insensitive);
+        assert_eq!(get(&insensitive, "/Img/A.png", "first").await, "first");
+        assert_eq!(get(&insensitive, "/img/a.png", "second").await, "first");
+        insensitive.purge(Some("/IMG/"));
+        assert_eq!(get(&insensitive, "/img/A.PNG", "third").await, "third");
+
+        let sensitive = test_cache();
+        assert_eq!(get(&sensitive, "/Img/A.png", "first").await, "first");
+        assert_eq!(get(&sensitive, "/img/a.png", "second").await, "second");
+        sensitive.purge(Some("/IMG/"));
+        assert_eq!(get(&sensitive, "/Img/A.png", "third").await, "first");
+    }
+
+    #[tokio::test]
+    async fn cache_keys_keep_encodings_distinct_purge_is_exact_and_upgrades_bypass() {
         let k_encoded_q = Cache::cache_key(
             "example.test",
             &"/a%3Fb".parse::<wafi_http_types::Uri>().unwrap(),
+            crate::paths::PathCase::Sensitive,
         );
         let k_real_q = Cache::cache_key(
             "example.test",
             &"/a?b".parse::<wafi_http_types::Uri>().unwrap(),
+            crate::paths::PathCase::Sensitive,
         );
         assert_ne!(
             k_encoded_q, k_real_q,
@@ -1137,10 +1191,12 @@ mod tests {
         let k_pct = Cache::cache_key(
             "example.test",
             &"/a%252Fb".parse::<wafi_http_types::Uri>().unwrap(),
+            crate::paths::PathCase::Sensitive,
         );
         let k_slash = Cache::cache_key(
             "example.test",
             &"/a%2Fb".parse::<wafi_http_types::Uri>().unwrap(),
+            crate::paths::PathCase::Sensitive,
         );
         assert_ne!(k_pct, k_slash, "double-encoded percent must stay distinct");
 
@@ -1288,7 +1344,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pass13_cache_lock_slot_reclaimed_on_waiter_timeout() {
+    async fn cache_lock_slot_reclaimed_on_waiter_timeout() {
         let cfg = crate::config::Cache {
             max_bytes: 1024 * 1024,
             max_entry_bytes: 64 * 1024,
@@ -1303,7 +1359,13 @@ mod tests {
         )
         .unwrap();
         let bytes = wafi_common::metrics::IntGauge::new("cache_lock_test_bytes", "-").unwrap();
-        let cache = Arc::new(Cache::new(&cfg, "t", lookups, bytes));
+        let cache = Arc::new(Cache::new(
+            &cfg,
+            "t",
+            crate::paths::PathCase::Sensitive,
+            lookups,
+            bytes,
+        ));
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
 
         let c1 = cache.clone();

@@ -14,12 +14,12 @@ use wafi_common::future::StreamExt;
 use wafi_common::json;
 use wafi_common::json::Value;
 use wafi_core::App;
+use wafi_core::edge_guard::{WafDetected, context, denial_error, http_version, waf_verdict};
 use wafi_core::ext::Principal;
-use wafi_core::guard::{WafDetected, context, denial_error, http_version, waf_verdict};
 use wafi_core::reqlog::RequestRecord;
 use wafi_core::security::Denial;
 use wafi_core::security::audit::SecurityEvent;
-use wafi_core::waf::{PendingHead, RequestHead, WafMode};
+use wafi_core::waf::{Mode, PendingHead, RequestHead};
 use wafi_http::Body;
 use wafi_http::router::{ConnectInfo, IntoResponse, Json, Request, Response, State};
 use wafi_http_types::{HeaderValue, StatusCode, header};
@@ -292,7 +292,17 @@ pub async fn completions(
     let headers = wafi_core::waf::wire_headers(req.headers(), req.extensions()).clone();
     let ctx = context(&app, peer, &req);
     let ip = ctx.ip;
-    let request_uri = req.uri().clone();
+    // The WAF goes on with what the edge guard saw: the URI before a
+    // route's `strip_prefix`, and the route's scope (its WAF mode and
+    // preset, and its LLM protection).
+    let request_uri = req
+        .extensions()
+        .get::<wafi_core::sites::RoutedUri>()
+        .map_or_else(|| req.uri().clone(), |r| r.0.clone());
+    let scope = req
+        .extensions()
+        .get::<wafi_core::scope::ScopeKey>()
+        .cloned();
     let record = RequestRecord {
         ts: wafi_common::util::unix_now(),
         request_id: ctx.request_id.clone(),
@@ -357,14 +367,13 @@ pub async fn completions(
             "Content-Type must be application/json",
         );
     }
-    let uri = req
-        .uri()
+    let uri = request_uri
         .path_and_query()
         .map(|p| p.as_str().to_owned())
         .unwrap_or_else(|| path.clone());
     let method = req.method().as_str().to_owned();
     let version = http_version(req.version());
-    let authority = req.uri().authority().map(|a| a.as_str().to_owned());
+    let authority = request_uri.authority().map(|a| a.as_str().to_owned());
     let pending_head = req.extensions().get::<PendingHead>().cloned();
     let body_timeout = std::time::Duration::from_millis(app.config.edge.body_read_timeout_ms);
     let body = match timeout(
@@ -394,10 +403,11 @@ pub async fn completions(
         }
     };
     let waf = app.waf();
-    let mode = site
-        .as_ref()
-        .map_or(WafMode::Off, |s| s.waf_mode(waf.as_ref().map(|w| w.mode)));
-    if let (Some(waf), true) = (waf, mode != WafMode::Off && !ctx.skip_waf) {
+    let mode = match &site {
+        Some(_) => app.security.policy.load().waf_mode(scope.as_ref()),
+        None => Mode::Off,
+    };
+    if let (Some(waf), true) = (waf, mode != Mode::Off && !ctx.skip_waf) {
         let head = RequestHead {
             method: &method,
             uri: &uri,
@@ -405,6 +415,7 @@ pub async fn completions(
             headers: &headers,
             authority: authority.as_deref(),
             peer: SocketAddr::new(ip, peer.port()),
+            scope: scope.as_ref(),
         };
         let verdict = match waf
             .check_body_after_offloaded(
@@ -419,7 +430,7 @@ pub async fn completions(
             // The compute pool had no room for a large prompt: refused in
             // block mode (it cannot go on uninspected), let through in
             // detect mode.
-            Err(wafi_core::compute::Busy(_)) if mode == WafMode::Block => {
+            Err(wafi_core::compute::Busy(_)) if mode == Mode::Block => {
                 return reject(
                     fin,
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -434,7 +445,7 @@ pub async fn completions(
             let (tag, denial) = waf_verdict(
                 &app,
                 &ctx,
-                mode,
+                (mode, scope.as_ref()),
                 &verdict,
                 (&method, &request_uri, &headers),
                 "waf",
@@ -544,7 +555,11 @@ pub async fn completions(
     }
 
     // Prompt protection (sensitive data, injection, Content Safety).
-    let guard = app.security.policy.load().part::<LlmGuard>("llm");
+    let guard = app
+        .security
+        .policy
+        .load()
+        .part_for::<LlmGuard>("llm", scope.as_ref());
     if let Some(guard) = &guard {
         match guard
             .inspect_request_for(&mut json, &app.imds, &key.id)
@@ -1216,10 +1231,15 @@ const STREAM_WRITE_MAX: usize = 64 * 1024;
 
 /// A streamed completion's body, read from the backend as the client takes
 /// it, in the connection's own task: no task and channel between them, and
-/// every event that has arrived by then goes out in one write (none is held
-/// back for more). The output filter (without Content Safety) runs on the
-/// way. When the stream ends, fails, times out, or the client goes away (the
-/// body is dropped), the request is finalized as the copying task did.
+/// every event that has arrived by then goes out in one write. With a
+/// coalescing window (`stream_coalesce_ms`), the backend is not read again
+/// until the window after a write has passed, so the events of a fast
+/// stream go out several to a read, TLS record and write; the first event,
+/// and one after a spell longer than the window, go at once, and none waits
+/// longer than the window. The output filter (without Content Safety) runs
+/// on the way. When the stream ends, fails, times out, or the client goes
+/// away (the body is dropped), the request is finalized as the copying task
+/// did.
 struct LlmStream {
     chunks: wafi_http::client::BytesStream,
     sse: SseProcessor,
@@ -1239,6 +1259,12 @@ struct LlmStream {
     /// Output to hand over before `out`: a chunk forwarded without a copy.
     whole: Option<Bytes>,
     done: bool,
+    /// The coalescing window (zero: none).
+    coalesce: std::time::Duration,
+    /// When output was last handed to the client.
+    last_write: Option<tokio::time::Instant>,
+    /// Wakes the stream at the end of a coalescing window (made on first use).
+    hold: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl LlmStream {
@@ -1257,6 +1283,7 @@ impl LlmStream {
         let mut sse = SseProcessor::new(client_wants_usage);
         sse.filter = filter;
         let now = tokio::time::Instant::now();
+        let coalesce = std::time::Duration::from_millis(llm.config.stream_coalesce_ms);
         let mut stream = Self {
             chunks,
             sse,
@@ -1270,6 +1297,9 @@ impl LlmStream {
             out: bytes::BytesMut::new(),
             whole: None,
             done: false,
+            coalesce,
+            last_write: None,
+            hold: None,
         };
         stream.take(first);
         stream
@@ -1382,9 +1412,41 @@ impl wafi_http_types::body::Body for LlmStream {
         if !this.done && this.deadline.as_mut().poll(cx).is_ready() {
             this.end("timeout");
         }
+        // Within the coalescing window after a write, with nothing left to
+        // hand over: wait for the window's end before reading the backend
+        // again (what it sends meanwhile waits in the socket).
+        if !this.done
+            && this.pending() == 0
+            && let Some(last) = this.last_write
+        {
+            let due = last + this.coalesce;
+            if tokio::time::Instant::now() < due {
+                let hold = this
+                    .hold
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(due)));
+                hold.as_mut().reset(due);
+                if hold.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+            }
+        }
         // Everything the backend has sent by now, up to one write's worth.
+        // When coalescing, with output in hand (which goes out now), the
+        // backend is read without asking to be woken: what it sends next
+        // waits for the window's end instead of waking the stream for each
+        // event. The caller polls again after the write, and the window's
+        // timer (or a read with `cx`, once it has passed) takes over.
+        let mut quiet = std::task::Context::from_waker(std::task::Waker::noop());
         while !this.done && this.pending() < STREAM_WRITE_MAX {
-            match wafi_common::future::Stream::poll_next(std::pin::Pin::new(&mut this.chunks), cx) {
+            let read_cx = if !this.coalesce.is_zero() && this.pending() > 0 {
+                &mut quiet
+            } else {
+                &mut *cx
+            };
+            match wafi_common::future::Stream::poll_next(
+                std::pin::Pin::new(&mut this.chunks),
+                read_cx,
+            ) {
                 Poll::Ready(Some(Ok(chunk))) => this.take(chunk),
                 Poll::Ready(Some(Err(_))) => this.end("upstream_error"),
                 Poll::Ready(None) => {
@@ -1417,18 +1479,16 @@ impl wafi_http_types::body::Body for LlmStream {
                 }
             }
         }
-        if let Some(whole) = this.whole.take() {
-            return Poll::Ready(Some(Ok(wafi_http_types::body::Frame::data(whole))));
+        let data = match this.whole.take() {
+            Some(whole) => whole,
+            None if !this.out.is_empty() => this.out.split().freeze(),
+            None if this.done => return Poll::Ready(None),
+            None => return Poll::Pending,
+        };
+        if !this.coalesce.is_zero() {
+            this.last_write = Some(tokio::time::Instant::now());
         }
-        if !this.out.is_empty() {
-            return Poll::Ready(Some(Ok(wafi_http_types::body::Frame::data(
-                this.out.split().freeze(),
-            ))));
-        }
-        if this.done {
-            return Poll::Ready(None);
-        }
-        Poll::Pending
+        Poll::Ready(Some(Ok(wafi_http_types::body::Frame::data(data))))
     }
 
     fn is_end_stream(&self) -> bool {

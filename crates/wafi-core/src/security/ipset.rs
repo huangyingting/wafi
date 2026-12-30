@@ -297,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn pass6_alert15_invalid_json_line_error_redacts_file_contents() {
+    fn invalid_json_line_error_redacts_file_contents() {
         let secret = "{\"secret_token\":\"super-secret-value-99999\"";
         let err = format!("{:#}", IpSet::parse_text(secret).unwrap_err());
         assert!(

@@ -82,6 +82,7 @@ response_body = true
 configuration = "stream=upper"
 
 [[sites]]
+name = "llm"
 hosts = ["llm.test"]
 kind = "llm"
 plugins = ["upper"]

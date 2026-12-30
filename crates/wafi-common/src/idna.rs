@@ -1236,7 +1236,7 @@ mod tests {
     /// every check on; an error where the file has one, else its result.
     #[test]
     fn unicode_idna_test() {
-        let Ok(dir) = std::env::var("WAFI_TEST_UCD") else {
+        let Some(dir) = crate::test_env::require("WAFI_TEST_UCD") else {
             return;
         };
         let text = std::fs::read_to_string(format!("{dir}/IdnaTestV2.txt")).unwrap();

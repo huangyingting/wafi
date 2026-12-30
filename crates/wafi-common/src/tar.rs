@@ -524,7 +524,7 @@ mod tests {
     }
 
     #[test]
-    fn pass17_tarmageddon_strict_pax_base256_and_octal() {
+    fn pax_records_parse_by_length_and_malformed_size_fields_fail_closed() {
         let pax_rec = |kv: &str| -> String {
             let mut len = kv.len() + 2;
             loop {

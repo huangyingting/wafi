@@ -3,7 +3,11 @@
 //! id (`RulesExceptions::loadUpdateActionById`, `src/rules_exceptions.cc`) and
 //! runs them when the rule is evaluated (`src/rule_with_actions.cc`): the
 //! transformations after the rule's own, the rest once the rule (its whole
-//! chain) has matched, in place of the rule's disruptive action.
+//! chain) has matched; a disruptive action in the update in place of the
+//! rule's. Unlike v3, an update without a disruptive action keeps the
+//! rule's (v3 drops it, so a `nolog` took a rule's blocking away), and an
+//! update names every id and range listed (as Coraza; v3 reads the first
+//! number).
 
 mod common;
 
@@ -109,17 +113,72 @@ fn a_status_in_the_update_goes_with_its_deny() {
     assert_eq!(intervention.map(|i| i.status), Some(404));
 }
 
-/// v3 marks the rule's disruptive action as done as soon as the update has
-/// any action that runs after the match (`executeActionsAfterFullMatch`,
-/// `src/rule_with_actions.cc`), so the rule's own `deny` no longer runs.
+/// An update without a disruptive action keeps the rule's: v3 marks the
+/// rule's disruptive action as done as soon as the update has any action that
+/// runs after the match (`executeActionsAfterFullMatch`,
+/// `src/rule_with_actions.cc`), which fails open; this does not.
 #[test]
-fn an_update_without_a_disruptive_action_drops_the_rules_own() {
+fn an_update_without_a_disruptive_action_keeps_the_rules_own() {
+    for update in [
+        "\"tag:'reviewed'\"",
+        "\"log,auditlog\"",
+        "nolog",
+        "\"msg:'x',severity:2\"",
+    ] {
+        let rules = format!("{DENY}SecRuleUpdateActionById 1 {update}");
+        let tx = run(&rules, "/?q=attack");
+        let intervention = tx
+            .intervention()
+            .unwrap_or_else(|| panic!("{update}: still denies"));
+        assert_eq!(intervention.status, 403, "{update}");
+        assert_eq!(intervention.rule_ids, ["1"], "{update}");
+    }
     let rules = format!("{DENY}SecRuleUpdateActionById 1 \"tag:'reviewed'\"");
-    assert!(!blocked(&rules, "/?q=attack"));
     assert!(
         messages(&rules, "/?q=attack")[0].contains("[tag \"reviewed\"]"),
         "the match still logs, with the tag"
     );
+}
+
+/// A CRS-style blocking rule (949110's shape) tuned with a non-disruptive
+/// update still blocks, its own and an inherited deny alike.
+#[test]
+fn a_crs_style_blocking_rule_still_denies_after_a_non_disruptive_update() {
+    let own = "SecRuleEngine On\n\
+         SecAction \"id:901100,phase:1,pass,nolog,setvar:tx.inbound_anomaly_score_threshold=5\"\n\
+         SecRule ARGS \"@contains attack\" \"id:942100,phase:2,pass,nolog,setvar:tx.blocking_inbound_anomaly_score=+5\"\n\
+         SecRule TX:BLOCKING_INBOUND_ANOMALY_SCORE \"@ge %{tx.inbound_anomaly_score_threshold}\" \
+         \"id:949110,phase:2,deny,status:403,t:none,log,msg:'Inbound Anomaly Score Exceeded',tag:'anomaly-evaluation',ver:'OWASP_CRS/4.14.0'\"\n";
+    let inherited = "SecRuleEngine On\n\
+         SecDefaultAction \"phase:2,log,auditlog,deny,status:403\"\n\
+         SecAction \"id:901100,phase:1,pass,nolog,setvar:tx.inbound_anomaly_score_threshold=5\"\n\
+         SecRule ARGS \"@contains attack\" \"id:942100,phase:2,pass,nolog,setvar:tx.blocking_inbound_anomaly_score=+5\"\n\
+         SecRule TX:BLOCKING_INBOUND_ANOMALY_SCORE \"@ge %{tx.inbound_anomaly_score_threshold}\" \
+         \"id:949110,phase:2,block,t:none,msg:'Inbound Anomaly Score Exceeded'\"\n";
+    for base in [own, inherited] {
+        for update in [
+            "nolog",
+            "\"t:none,log,auditlog\"",
+            "\"tag:'local'\"",
+            "\"msg:'Score exceeded',logdata:'%{tx.blocking_inbound_anomaly_score}'\"",
+        ] {
+            for where_ in ["after", "before"] {
+                let directive = format!("SecRuleUpdateActionById 949110 {update}\n");
+                let rules = if where_ == "after" {
+                    format!("{base}{directive}")
+                } else {
+                    format!("{directive}{base}")
+                };
+                let tx = run(&rules, "/?q=attack");
+                let intervention = tx
+                    .intervention()
+                    .unwrap_or_else(|| panic!("{update} {where_}"));
+                assert_eq!(intervention.status, 403, "{update} {where_}");
+                assert_eq!(intervention.rule_ids, ["949110"], "{update} {where_}");
+                assert!(!blocked(&rules, "/?q=fine"), "{update} {where_}");
+            }
+        }
+    }
 }
 
 /// Transformations are not run after the match, so they leave the rule's
@@ -203,7 +262,7 @@ fn an_update_to_a_chain_runs_when_the_whole_chain_matches() {
     assert_eq!(tx.tx().values("chained"), [] as [&str; 0]);
     let tx = run(&rules, "/?a=attack&b=attack");
     assert_eq!(tx.tx().values("chained"), ["1"]);
-    assert!(!tx.has_intervention(), "the setvar replaces the deny too");
+    assert!(tx.has_intervention(), "the chain keeps its deny");
 
     let rules = format!("{CHAIN}SecRuleUpdateActionById 1 pass");
     assert!(blocked(CHAIN, "/?a=attack&b=attack"));
@@ -245,19 +304,45 @@ fn id_and_phase_in_the_update_are_ignored_with_a_warning() {
     assert_eq!(intervention.rule_ids, ["1"]);
 }
 
-/// v3 reads the id with `std::stod` (`seclang-parser.yy`), which stops at
-/// the first character that is not part of a number: a range or a chain
-/// offset names its first rule only.
+/// Every id and range the directive lists is updated, each rule once, as
+/// Coraza does (v3 reads the first number only); a number with something
+/// else after it (`1:1`) is read as v3 reads it, as that number.
 #[test]
-fn a_range_or_offset_names_its_first_rule_only() {
-    let two = "SecRule ARGS \"@contains other\" \"id:2,phase:2,deny\"\n";
-    for selector in ["1-2", "1:1"] {
-        let rules = format!("{DENY}{two}SecRuleUpdateActionById {selector} pass");
-        let log = load_log(&rules);
-        assert!(log.contains(selector), "{selector}: {log}");
-        assert!(!blocked(&rules, "/?q=attack"), "{selector}");
-        assert!(blocked(&rules, "/?q=other"), "{selector}");
+fn every_id_and_range_listed_is_updated() {
+    let rule = |id: u32, arg: &str| {
+        format!("SecRule ARGS:{arg} \"@eq 1\" \"id:{id},phase:2,deny,status:403\"\n")
+    };
+    let base = format!(
+        "SecRuleEngine On\n{}{}{}{}",
+        rule(1, "a"),
+        rule(2, "b"),
+        rule(3, "c"),
+        rule(4, "d")
+    );
+    for (selector, passing, denying) in [
+        ("1 2", &["a", "b"][..], &["c", "d"][..]),
+        ("1-2", &["a", "b"], &["c", "d"]),
+        ("1-1 3", &["a", "c"], &["b", "d"]),
+        ("2-3 4", &["b", "c", "d"], &["a"]),
+        ("1 9 3", &["a", "c"], &["b", "d"]),
+        ("\"1 2\"", &["a", "b"], &["c", "d"]),
+        ("1:1", &["a"], &["b", "c", "d"]),
+    ] {
+        let rules = format!("{base}SecRuleUpdateActionById {selector} \"log,pass\"");
+        for arg in passing {
+            assert!(!blocked(&rules, &format!("/?{arg}=1")), "{selector}: {arg}");
+        }
+        for arg in denying {
+            assert!(blocked(&rules, &format!("/?{arg}=1")), "{selector}: {arg}");
+        }
     }
+    // A rule named by an id and a range of the same directive takes its
+    // actions once: a setvar counts one.
+    let rules = format!(
+        "{base}SecRuleUpdateActionById 1 1-2 \"pass,setvar:tx.n=+1\"\n\
+         SecRule TX:n \"@eq 1\" \"id:10,phase:2,pass,log\""
+    );
+    assert_eq!(run(&rules, "/?a=1").matched_rules(), ["1", "10"]);
 }
 
 /// What v3 rejects at load is skipped with a warning, so a configuration
@@ -280,30 +365,6 @@ fn an_update_v3_rejects_is_skipped_with_a_warning() {
 /// as in v3, which turns off the blocking of a rule tuned with, say, `nolog`.
 /// That is reported when the rules load, naming the rule and the action,
 /// including one the rule inherited from `SecDefaultAction` through `block`.
-#[test]
-fn an_update_that_removes_a_blocking_action_warns() {
-    let inherited = "SecRuleEngine On\n\
-         SecDefaultAction \"phase:2,log,deny\"\n\
-         SecRule ARGS \"@contains attack\" \"id:1,phase:2,block\"\n";
-    let redirect = "SecRuleEngine On\n\
-         SecRule ARGS \"@contains attack\" \"id:1,phase:2,redirect:https://example.org/\"\n";
-    let drop = "SecRuleEngine On\n\
-         SecRule ARGS \"@contains attack\" \"id:1,phase:2,drop\"\n";
-    for (rules, action) in [
-        (DENY, "deny"),
-        (inherited, "deny"),
-        (redirect, "redirect"),
-        (drop, "drop"),
-    ] {
-        let rules = format!("{rules}SecRuleUpdateActionById 1 nolog");
-        let log = load_log(&rules);
-        assert!(log.contains("rule_id=1"), "{action}: {log}");
-        assert!(log.contains(&format!("`{action}`")), "{action}: {log}");
-        assert!(log.contains("no longer blocks"), "{action}: {log}");
-        assert!(!blocked(&rules, "/?q=attack"), "{action}");
-    }
-}
-
 /// `block` in an update takes the phase's `SecDefaultAction` disruptive
 /// action, as v3's `Block::evaluate` does. Where that is `pass`, as in CRS's
 /// anomaly scoring mode, the update stops the rule from blocking just as one
@@ -330,6 +391,7 @@ fn an_update_that_keeps_the_rule_blocking_or_passing_does_not_warn() {
         format!("{DENY}SecRuleUpdateActionById 1 \"deny,nolog\""),
         format!("{DENY}SecRuleUpdateActionById 1 \"t:lowercase\""),
         format!("{pass}SecRuleUpdateActionById 1 nolog"),
+        format!("{DENY}SecRuleUpdateActionById 1 nolog"),
         format!("{pass}SecDefaultAction \"phase:2,log,pass\"\nSecRuleUpdateActionById 1 block"),
         format!(
             "SecDefaultAction \"phase:2,log,deny\"\n{DENY}SecRuleUpdateActionById 1 \"block,nolog\""

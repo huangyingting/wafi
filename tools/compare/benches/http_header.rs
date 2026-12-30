@@ -153,6 +153,57 @@ macro_rules! suite {
 fn headers(c: &mut Criterion) {
     suite!(c, "ours", wafi_http_types);
     suite!(c, "http", http);
+    parsed_response(c);
+}
+
+/// nginx's answer for a static file, as the HTTP/1.1 client parses it:
+/// names as on the wire, values packed in one block.
+const RESPONSE: &[(&str, &str)] = &[
+    ("Server", "nginx/1.24.0 (Ubuntu)"),
+    ("Date", "Tue, 29 Dec 2026 07:00:00 GMT"),
+    ("Content-Type", "text/plain"),
+    ("Content-Length", "2"),
+    ("Last-Modified", "Mon, 28 Dec 2026 10:00:00 GMT"),
+    ("ETag", "\"6770cd20-2\""),
+    ("Accept-Ranges", "bytes"),
+];
+
+/// A response's parsed fields built into a map: ours through the builder
+/// with one check of the packed values; `http` by `append` and
+/// `from_maybe_shared` per value, its fastest way.
+fn parsed_response(c: &mut Criterion) {
+    let packed: Vec<u8> = RESPONSE.iter().flat_map(|(_, v)| v.bytes()).collect();
+    let mut g = c.benchmark_group("http_header::response from parsed fields/7");
+    g.bench_function("ours", |b| {
+        use wafi_http_types::header::{HeaderMapBuilder, HeaderName, HeaderValueBlock};
+        b.iter(|| {
+            let block = HeaderValueBlock::new(Bytes::copy_from_slice(black_box(&packed))).unwrap();
+            let mut map = HeaderMapBuilder::with_capacity(RESPONSE.len() + 4);
+            let mut at = 0;
+            for (n, v) in RESPONSE {
+                let name = HeaderName::from_bytes(black_box(n.as_bytes())).unwrap();
+                map.append(name, block.value(at..at + v.len())).unwrap();
+                at += v.len();
+            }
+            black_box(map.finish()).len()
+        })
+    });
+    g.bench_function("http", |b| {
+        use http::header::{HeaderMap, HeaderName, HeaderValue};
+        b.iter(|| {
+            let block = Bytes::copy_from_slice(black_box(&packed));
+            let mut map = HeaderMap::with_capacity(RESPONSE.len() + 4);
+            let mut at = 0;
+            for (n, v) in RESPONSE {
+                let name = HeaderName::from_bytes(black_box(n.as_bytes())).unwrap();
+                let value = HeaderValue::from_maybe_shared(block.slice(at..at + v.len())).unwrap();
+                map.append(name, value);
+                at += v.len();
+            }
+            black_box(map).len()
+        })
+    });
+    g.finish();
 }
 
 bench_group!(benches, headers);

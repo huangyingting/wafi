@@ -56,9 +56,21 @@ pub(super) fn hex_value(c: u8) -> Option<u8> {
 /// the value nor `@validateUtf8Encoding` loses them. `None` when nothing was
 /// decoded.
 fn url_decode(input: &str, unicode: bool, map: Option<&UnicodeMap>) -> Option<String> {
+    let mut out = Vec::new();
+    url_decode_into(input, unicode, map, &mut out).then(|| crate::bytes::text_from_vec(out))
+}
+
+/// [`url_decode`], its bytes appended to `out`: whether anything was
+/// decoded.
+fn url_decode_into(
+    input: &str,
+    unicode: bool,
+    map: Option<&UnicodeMap>,
+    out: &mut Vec<u8>,
+) -> bool {
     let raw = crate::bytes::request_bytes(input);
     let b = &*raw;
-    let mut out = Vec::with_capacity(b.len());
+    out.reserve(b.len());
     let mut changed = false;
     let mut i = 0;
     while i < b.len() {
@@ -107,7 +119,7 @@ fn url_decode(input: &str, unicode: bool, map: Option<&UnicodeMap>) -> Option<St
             }
         }
     }
-    changed.then(|| crate::bytes::text_from_vec(out))
+    changed
 }
 
 /// URL decode transformation.
@@ -129,6 +141,10 @@ impl Transformation for UrlDecode {
 
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         url_decode(input, false, None).map_or(Cow::Borrowed(input), Cow::Owned)
+    }
+
+    fn transform_into(&self, input: &str, out: &mut String) -> bool {
+        super::bytes_into(out, |bytes| url_decode_into(input, false, None, bytes))
     }
 
     // Only `%` and `+` are changed.
@@ -159,6 +175,10 @@ impl Transformation for UrlDecodeUni {
         url_decode(input, true, None).map_or(Cow::Borrowed(input), Cow::Owned)
     }
 
+    fn transform_into(&self, input: &str, out: &mut String) -> bool {
+        super::bytes_into(out, |bytes| url_decode_into(input, true, None, bytes))
+    }
+
     // Every character but `%` and `+` is copied.
     fn leaves_unchanged(&self, input: &str) -> bool {
         lacks2(input.as_bytes(), b'%', b'+')
@@ -185,6 +205,12 @@ impl Transformation for MappedUrlDecodeUni {
 
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         url_decode(input, true, Some(&self.0)).map_or(Cow::Borrowed(input), Cow::Owned)
+    }
+
+    fn transform_into(&self, input: &str, out: &mut String) -> bool {
+        super::bytes_into(out, |bytes| {
+            url_decode_into(input, true, Some(&self.0), bytes)
+        })
     }
 
     fn leaves_unchanged(&self, input: &str) -> bool {
@@ -364,6 +390,12 @@ impl Transformation for HtmlEntityDecode {
             Some(decoded) => Cow::Owned(crate::bytes::text_from_vec(decoded)),
             None => Cow::Borrowed(input),
         }
+    }
+
+    fn transform_into(&self, input: &str, out: &mut String) -> bool {
+        super::bytes_into(out, |bytes| {
+            decode_entities_into(&crate::bytes::request_bytes(input), bytes)
+        })
     }
 
     // An entity starts with `&`.
@@ -576,6 +608,14 @@ fn named_entity(b: &[u8], start: usize, len: usize) -> Option<(u8, usize)> {
 /// The text with its references decoded, or `None` if it has none.
 fn decode_entities(b: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
+    decode_entities_into(b, &mut out).then_some(out)
+}
+
+/// [`decode_entities`], appended to `out`, which is empty: whether `b` has
+/// a reference (else `out` is left empty).
+fn decode_entities_into(b: &[u8], out: &mut Vec<u8>) -> bool {
+    debug_assert!(out.is_empty());
+    let mut found = false;
     let (mut copied, mut at) = (0, 0);
     // The next `&`: often a few bytes on (query strings, `&` after `&`),
     // where a look beats a call; then a vector search.
@@ -592,7 +632,8 @@ fn decode_entities(b: &[u8]) -> Option<Vec<u8>> {
     while let Some(amp) = next(at) {
         match reference_at(b, amp) {
             Some((byte, next)) => {
-                if out.capacity() == 0 {
+                if !found {
+                    found = true;
                     out.reserve(b.len());
                 }
                 out.extend_from_slice(&b[copied..amp]);
@@ -602,11 +643,11 @@ fn decode_entities(b: &[u8]) -> Option<Vec<u8>> {
             None => at = amp + 1,
         }
     }
-    if out.capacity() == 0 {
-        return None;
+    if !found {
+        return false;
     }
     out.extend_from_slice(&b[copied..]);
-    Some(out)
+    true
 }
 
 /// The digits of an escape, if every one of them is a hexadecimal digit.
@@ -634,10 +675,16 @@ fn low_byte(code: u32) -> u8 {
 /// neighbours it is the text they form, and where they form none it is kept
 /// as itself (crate::bytes).
 fn decode_escapes(input: &str, decode: fn(&[u8], &mut Vec<u8>)) -> String {
-    let input = crate::bytes::request_bytes(input);
-    let mut out = Vec::with_capacity(input.len());
-    decode(&input, &mut out);
+    let mut out = Vec::new();
+    decode_escapes_into(input, decode, &mut out);
     crate::bytes::text_from_vec(out)
+}
+
+/// [`decode_escapes`], its bytes appended to `out`.
+fn decode_escapes_into(input: &str, decode: fn(&[u8], &mut Vec<u8>), out: &mut Vec<u8>) {
+    let input = crate::bytes::request_bytes(input);
+    out.reserve(input.len());
+    decode(&input, out);
 }
 
 /// JavaScript decode transformation.
@@ -729,6 +776,16 @@ impl Transformation for JsDecode {
         Cow::Owned(decode_escapes(input, js_decode))
     }
 
+    fn transform_into(&self, input: &str, out: &mut String) -> bool {
+        if lacks(input.as_bytes(), b'\\') {
+            return false;
+        }
+        super::bytes_into(out, |bytes| {
+            decode_escapes_into(input, js_decode, bytes);
+            true
+        })
+    }
+
     // Every character but `\` is copied.
     fn leaves_unchanged(&self, input: &str) -> bool {
         lacks(input.as_bytes(), b'\\')
@@ -804,6 +861,16 @@ impl Transformation for CssDecode {
             return Cow::Borrowed(input);
         }
         Cow::Owned(decode_escapes(input, css_decode))
+    }
+
+    fn transform_into(&self, input: &str, out: &mut String) -> bool {
+        if lacks(input.as_bytes(), b'\\') {
+            return false;
+        }
+        super::bytes_into(out, |bytes| {
+            decode_escapes_into(input, css_decode, bytes);
+            true
+        })
     }
 
     // Every character but `\` is copied.

@@ -65,14 +65,15 @@ pub fn at_every_level(name: &str) -> bool {
     true
 }
 
-/// A directory of optional test data named by `var`, if set and present
-/// (the tests that need it say so and pass without).
+/// A directory of test data named by `var`, if set and present: the tests
+/// that need it say so and pass without, or fail under `WAFI_TEST_STRICT`
+/// (`wafi_common::test_env`).
 pub fn data_dir(var: &str) -> Option<std::path::PathBuf> {
-    let dir = std::path::PathBuf::from(std::env::var_os(var)?);
+    let dir = std::path::PathBuf::from(wafi_common::test_env::require(var)?);
     if dir.exists() {
         Some(dir)
     } else {
-        eprintln!("{var}={} does not exist; skipping", dir.display());
+        wafi_common::test_env::missing(&format!("{var}={} does not exist", dir.display()));
         None
     }
 }

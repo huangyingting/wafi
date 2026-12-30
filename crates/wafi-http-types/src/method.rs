@@ -75,6 +75,34 @@ const TCHAR: [bool; 256] = {
     table
 };
 
+/// Each byte itself if it may appear in a token, else 0.
+const TOKEN_BYTE: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut b = 0;
+    while b < 256 {
+        if TCHAR[b] {
+            table[b] = b as u8;
+        }
+        b += 1;
+    }
+    table
+};
+
+/// The bytes of a method of 3 to 8 bytes as one word: its first and last
+/// four bytes (overlapping below 8; a 3-byte one's first two and last
+/// two), which together are every byte, so two methods of one length have
+/// the same key only if they are the same.
+#[inline(always)]
+const fn key_of(src: &[u8]) -> u64 {
+    let n = src.len();
+    if n < 4 {
+        return u16::from_le_bytes([src[0], src[1]]) as u64
+            | (u16::from_le_bytes([src[n - 2], src[n - 1]]) as u64) << 16;
+    }
+    u32::from_le_bytes([src[0], src[1], src[2], src[3]]) as u64
+        | (u32::from_le_bytes([src[n - 4], src[n - 3], src[n - 2], src[n - 1]]) as u64) << 32
+}
+
 impl Method {
     /// GET
     pub const GET: Method = Method(Inner::Get);
@@ -99,49 +127,65 @@ impl Method {
 
     /// The method these bytes name: a standard one (case-sensitive, as
     /// RFC 9110 has it), else an extension method if they are a token.
+    /// The standard names are matched inline, at the caller; an extension
+    /// method is made out of line.
+    #[inline]
     pub fn from_bytes(src: &[u8]) -> Result<Method, InvalidMethod> {
-        // By length first, then the bytes: one comparison for most requests.
+        // By length first, then the bytes as one word against each name of
+        // that length: a byte-by-byte match compiled to a test per byte
+        // (seven for `OPTIONS`).
         let standard = match src.len() {
-            3 => match src {
-                b"GET" => Some(Inner::Get),
-                b"PUT" => Some(Inner::Put),
-                _ => None,
-            },
-            4 => match src {
-                b"POST" => Some(Inner::Post),
-                b"HEAD" => Some(Inner::Head),
-                _ => None,
-            },
-            5 => match src {
-                b"PATCH" => Some(Inner::Patch),
-                b"TRACE" => Some(Inner::Trace),
-                b"QUERY" => Some(Inner::Query),
-                _ => None,
-            },
-            6 if src == b"DELETE" => Some(Inner::Delete),
-            7 => match src {
-                b"OPTIONS" => Some(Inner::Options),
-                b"CONNECT" => Some(Inner::Connect),
-                _ => None,
-            },
+            3..=7 => {
+                let key = key_of(src);
+                let is = |name: &[u8]| key == key_of(name);
+                match src.len() {
+                    3 if is(b"GET") => Some(Inner::Get),
+                    3 if is(b"PUT") => Some(Inner::Put),
+                    4 if is(b"POST") => Some(Inner::Post),
+                    4 if is(b"HEAD") => Some(Inner::Head),
+                    5 if is(b"PATCH") => Some(Inner::Patch),
+                    5 if is(b"TRACE") => Some(Inner::Trace),
+                    5 if is(b"QUERY") => Some(Inner::Query),
+                    6 if is(b"DELETE") => Some(Inner::Delete),
+                    7 if is(b"OPTIONS") => Some(Inner::Options),
+                    7 if is(b"CONNECT") => Some(Inner::Connect),
+                    _ => None,
+                }
+            }
             _ => None,
         };
-        if let Some(inner) = standard {
-            return Ok(Method(inner));
+        match standard {
+            Some(inner) => Ok(Method(inner)),
+            None => Self::extension(src),
         }
-        if src.is_empty() || !src.iter().all(|&b| TCHAR[usize::from(b)]) {
-            return Err(InvalidMethod { _priv: () });
-        }
+    }
+
+    /// An extension method, if `src` is a token.
+    fn extension(src: &[u8]) -> Result<Method, InvalidMethod> {
         if src.len() <= Short::MAX {
+            // Checked as it is copied, in one pass with no early exit (as
+            // `http` does): each byte goes through the table, 0 if it may
+            // not stand in a token. Copying the bytes as they are would be
+            // compiled to a call to copy a few bytes and a second pass.
             let mut bytes = [0; Short::MAX];
-            bytes[..src.len()].copy_from_slice(src);
+            let mut ok = !src.is_empty();
+            for (out, &b) in bytes.iter_mut().zip(src) {
+                *out = TOKEN_BYTE[usize::from(b)];
+                ok &= *out != 0;
+            }
+            if !ok {
+                return Err(InvalidMethod { _priv: () });
+            }
             return Ok(Method(Inner::Short(Short {
                 bytes,
                 len: src.len() as u8,
             })));
         }
-        let text = std::str::from_utf8(src).map_err(|_| InvalidMethod { _priv: () })?;
-        Ok(Method(Inner::Long(text.into())))
+        if !src.iter().all(|&b| TCHAR[usize::from(b)]) {
+            return Err(InvalidMethod { _priv: () });
+        }
+        // Token bytes are ASCII.
+        Ok(Method(Inner::Long(crate::ascii_str(src).into())))
     }
 
     /// Whether the method is safe (RFC 9110 §9.2.1).
@@ -309,5 +353,79 @@ mod tests {
         assert!(Method::from_bytes(&[0xC0]).is_err());
         assert!(Method::from_bytes(b"GE T").is_err());
         assert!(!Method::POST.is_safe() && Method::PUT.is_idempotent());
+    }
+
+    #[test]
+    fn every_one_byte_change_of_a_standard_name_is_an_extension() {
+        let standard = [
+            Method::GET,
+            Method::PUT,
+            Method::POST,
+            Method::HEAD,
+            Method::PATCH,
+            Method::TRACE,
+            Method::QUERY,
+            Method::DELETE,
+            Method::OPTIONS,
+            Method::CONNECT,
+        ];
+        for m in &standard {
+            let name = m.as_str().as_bytes();
+            assert_eq!(Method::from_bytes(name).unwrap(), *m);
+            assert!(matches!(
+                Method::from_bytes(name).unwrap().0,
+                Inner::Get
+                    | Inner::Put
+                    | Inner::Post
+                    | Inner::Head
+                    | Inner::Patch
+                    | Inner::Trace
+                    | Inner::Query
+                    | Inner::Delete
+                    | Inner::Options
+                    | Inner::Connect
+            ));
+            for at in 0..name.len() {
+                for b in 0..=255u8 {
+                    if b == name[at] || !TCHAR[usize::from(b)] {
+                        continue;
+                    }
+                    let mut other = name.to_vec();
+                    other[at] = b;
+                    let parsed = Method::from_bytes(&other).unwrap();
+                    assert!(matches!(parsed.0, Inner::Short(_)), "{other:?}");
+                    assert_eq!(parsed.as_str().as_bytes(), &other[..]);
+                }
+            }
+            // Shorter and longer by a byte.
+            assert!(matches!(
+                Method::from_bytes(&name[1..]).unwrap().0,
+                Inner::Short(_)
+            ));
+            let mut longer = name.to_vec();
+            longer.push(b'X');
+            assert!(matches!(
+                Method::from_bytes(&longer).unwrap().0,
+                Inner::Short(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn every_byte_at_every_place_either_side_of_the_short_limit() {
+        for len in 1..=Short::MAX + 2 {
+            for at in 0..len {
+                for b in 0..=255u8 {
+                    let mut src = vec![b'X'; len];
+                    src[at] = b;
+                    let m = Method::from_bytes(&src);
+                    assert_eq!(m.is_ok(), TCHAR[usize::from(b)], "{len} {at} {b}");
+                    if let Ok(m) = m {
+                        assert_eq!(m.as_str().as_bytes(), &src[..]);
+                        assert_eq!(m.clone(), m);
+                    }
+                }
+            }
+        }
     }
 }

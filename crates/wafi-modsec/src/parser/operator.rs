@@ -93,6 +93,37 @@ pub enum OperatorName {
     DetectSqli,
     /// Detect XSS.
     DetectXss,
+    /// WaFi: SQL injection by grammar (`@detectSQLi2 [low|medium|high]`,
+    /// docs/waf/semantic-engine.md).
+    DetectSqli2,
+    /// WaFi: semantic XSS (`@detectXSS2 [low|medium|high]`).
+    DetectXss2,
+    /// WaFi: semantic Log4j / EL / SpEL / OGNL lookup (`@detectLookup [low|medium|high]`).
+    DetectLookup,
+    /// WaFi: semantic path traversal (`@detectPath [low|medium|high]`).
+    DetectPath,
+    /// WaFi: semantic shell / RCE (`@detectRCE [low|medium|high]`).
+    DetectRce,
+    /// WaFi: semantic template / SSTI (`@detectSSTI [low|medium|high]`).
+    DetectSsti,
+    /// WaFi: semantic NoSQL operator injection (`@detectNoSQL [low|medium|high]`).
+    DetectNosql,
+    /// WaFi: semantic SSRF (`@detectSSRF [low|medium|high]`).
+    DetectSsrf,
+    /// WaFi: semantic XML / XXE (`@detectXXE [low|medium|high]`).
+    DetectXxe,
+    /// WaFi: semantic deserialization & prototype pollution (`@detectDeser [low|medium|high]`).
+    DetectDeser,
+    /// WaFi: semantic LDAP filter injection (`@detectLDAP [low|medium|high]`).
+    DetectLdap,
+    /// WaFi: semantic XPath injection (`@detectXPath [low|medium|high]`).
+    DetectXpath,
+    /// WaFi: semantic server-side code injection (`@detectCode [low|medium|high]`).
+    DetectCode,
+    /// WaFi: unified multi-language semantic engine (`@detectSemantic [tier] [decode] [langs=...]`).
+    DetectSemantic,
+    /// WaFi: response-side leakage and DLP scanner (`@detectResponseLeak [tier] [pii]`).
+    DetectResponseLeak,
 
     // Validation
     /// Validate URL encoding.
@@ -179,6 +210,21 @@ fn operator_named(name: &str) -> Option<OperatorName> {
         "le" => Some(OperatorName::Le),
         "detectsqli" => Some(OperatorName::DetectSqli),
         "detectxss" => Some(OperatorName::DetectXss),
+        "detectsqli2" => Some(OperatorName::DetectSqli2),
+        "detectxss2" => Some(OperatorName::DetectXss2),
+        "detectlookup" => Some(OperatorName::DetectLookup),
+        "detectpath" => Some(OperatorName::DetectPath),
+        "detectrce" => Some(OperatorName::DetectRce),
+        "detectssti" => Some(OperatorName::DetectSsti),
+        "detectnosql" => Some(OperatorName::DetectNosql),
+        "detectssrf" => Some(OperatorName::DetectSsrf),
+        "detectxxe" => Some(OperatorName::DetectXxe),
+        "detectdeser" => Some(OperatorName::DetectDeser),
+        "detectldap" => Some(OperatorName::DetectLdap),
+        "detectxpath" => Some(OperatorName::DetectXpath),
+        "detectcode" => Some(OperatorName::DetectCode),
+        "detectsemantic" => Some(OperatorName::DetectSemantic),
+        "detectresponseleak" => Some(OperatorName::DetectResponseLeak),
         "validateurlencoding" => Some(OperatorName::ValidateUrlEncoding),
         "validateutf8encoding" => Some(OperatorName::ValidateUtf8Encoding),
         "validatebyterange" => Some(OperatorName::ValidateByteRange),
@@ -235,6 +281,21 @@ impl OperatorName {
             self,
             Self::DetectSqli
                 | Self::DetectXss
+                | Self::DetectSqli2
+                | Self::DetectXss2
+                | Self::DetectLookup
+                | Self::DetectPath
+                | Self::DetectRce
+                | Self::DetectSsti
+                | Self::DetectNosql
+                | Self::DetectSsrf
+                | Self::DetectXxe
+                | Self::DetectDeser
+                | Self::DetectLdap
+                | Self::DetectXpath
+                | Self::DetectCode
+                | Self::DetectSemantic
+                | Self::DetectResponseLeak
                 | Self::ValidateUrlEncoding
                 | Self::ValidateUtf8Encoding
                 | Self::NoMatch
@@ -254,6 +315,18 @@ impl OperatorName {
 /// Parse an operator specification from a string.
 #[inline]
 pub fn parse_operator(input: &str) -> Result<OperatorSpec> {
+    // v3's grammar wants an operator or a pattern after `!` and blanks:
+    // blanks alone, or a second `!`, are a syntax error (a bare `!` is a
+    // negated empty pattern, as Coraza reads it).
+    if let Some(after) = input.trim_start().strip_prefix('!') {
+        let rest = after.trim_start();
+        if rest.len() < after.len() && (rest.trim_end().is_empty() || rest.starts_with('!')) {
+            return Err(Error::parse(
+                format!("syntax error: a negated operator needs an operator: {input:?}"),
+                "1:1",
+            ));
+        }
+    }
     let input = input.trim();
     let bytes = input.as_bytes();
 

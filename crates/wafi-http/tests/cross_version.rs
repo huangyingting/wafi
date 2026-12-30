@@ -1,5 +1,5 @@
 //! One table of requests through the HTTP/1.1, HTTP/2 and HTTP/3 servers
-//! (docs/http-architecture.md, "How it is proven", L2): every version must
+//! (docs/architecture/http.md, "How it is proven", L2): every version must
 //! accept or refuse each alike, and hand the handler the same request
 //! (method, target, fields, body) when it accepts. The servers run in
 //! process with the same `wafi_http::limits::Limits`; the clients write

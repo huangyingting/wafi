@@ -44,11 +44,12 @@ fn check(dir: &Path, body: &str) -> (bool, String) {
 #[test]
 fn checks_what_the_edge_serves() {
     let dir = temp_dir();
-    let proxy = "[[sites]]\nhosts = [\"app.test\"]\nupstreams = [\"http://127.0.0.1:9\"]\n";
+    let proxy =
+        "[[sites]]\nname = \"app\"\nhosts = [\"app.test\"]\nupstreams = [\"http://127.0.0.1:9\"]\n";
     // Sites are proxies by default here.
     let (ok, out) = check(&dir, proxy);
     assert!(ok, "{out}");
-    assert!(out.contains("site: app.test -> reverse proxy"), "{out}");
+    assert!(out.contains("site app: app.test -> reverse proxy"), "{out}");
     // Authentication is part of the edge.
     let (ok, out) = check(
         &dir,
@@ -65,11 +66,29 @@ fn checks_what_the_edge_serves() {
     // The LLM API is not.
     let (ok, out) = check(&dir, &format!("{proxy}[[models]]\nname = \"m\"\n"));
     assert!(!ok && out.contains("unknown field `models`"), "{out}");
-    let (ok, out) = check(&dir, "[[sites]]\nhosts = [\"llm.test\"]\nkind = \"llm\"\n");
+    let (ok, out) = check(
+        &dir,
+        "[[sites]]\nname = \"llm\"\nhosts = [\"llm.test\"]\nkind = \"llm\"\n",
+    );
     assert!(
         !ok && out.contains("kind llm is not served by wafi-edge"),
         "{out}"
     );
+    // Nor in a route of a proxy site.
+    let (ok, out) = check(
+        &dir,
+        &format!("{proxy}[[sites.routes]]\npath = \"/ai/\"\nkind = \"llm\"\nstrip_prefix = true\n"),
+    );
+    assert!(
+        !ok && out.contains("route /ai/: kind llm is not served by wafi-edge"),
+        "{out}"
+    );
+    // Sites are named.
+    let (ok, out) = check(
+        &dir,
+        "[[sites]]\nhosts = [\"app.test\"]\nupstreams = [\"http://127.0.0.1:9\"]\n",
+    );
+    assert!(!ok && out.contains("missing field `name`"), "{out}");
 
     let version = Command::new(BIN).arg("version").output().unwrap();
     assert_eq!(
@@ -112,7 +131,7 @@ async fn serves_proxy_sites() {
     std::fs::write(
         &config,
         format!(
-            "listen = \"127.0.0.1:{port}\"\nadmin_listen = \"127.0.0.1:{admin}\"\nadmin_token_file = \"{d}/admin.token\"\nkeys_file = \"{d}/keys.json\"\n\n[security]\nstate_dir = \"{d}/state\"\n\n[[sites]]\nhosts = [\"app.test\"]\nupstreams = [\"http://{upstream}\"]\n\n[[sites]]\nhosts = [\"private.test\"]\nupstreams = [\"http://{upstream}\"]\nauth = {{}}\n",
+            "listen = \"127.0.0.1:{port}\"\nadmin_listen = \"127.0.0.1:{admin}\"\nadmin_token_file = \"{d}/admin.token\"\nkeys_file = \"{d}/keys.json\"\n\n[security]\nstate_dir = \"{d}/state\"\n\n[[sites]]\nname = \"app\"\nhosts = [\"app.test\"]\nupstreams = [\"http://{upstream}\"]\n\n[[sites]]\nname = \"private\"\nhosts = [\"private.test\"]\nupstreams = [\"http://{upstream}\"]\nauth = {{}}\n",
             d = dir.display()
         ),
     )

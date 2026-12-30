@@ -1416,6 +1416,72 @@ impl<T> HeaderMap<T> {
     }
 }
 
+/// Builds a map one field after another, as a parsed header block gives
+/// them: what `append` does, but whether a standard name is present is a
+/// bit, not a scan of the names so far (custom names are still looked up,
+/// and only once one is present), and room is reserved once.
+pub struct HeaderMapBuilder<T = HeaderValue> {
+    map: HeaderMap<T>,
+    /// The standard names present, by tag.
+    standard: u128,
+    /// Whether a custom name is present.
+    custom: bool,
+}
+
+const _: () = assert!(super::standard::COUNT <= 128);
+
+impl<T> HeaderMapBuilder<T> {
+    /// A builder with room for `capacity` names (at most the map's limit).
+    pub fn with_capacity(capacity: usize) -> HeaderMapBuilder<T> {
+        HeaderMapBuilder {
+            map: HeaderMap::with_capacity(capacity.min(MAX_KEYS)),
+            standard: 0,
+            custom: false,
+        }
+    }
+
+    /// Adds `value` after `key`'s other values, as `HeaderMap::try_append`.
+    #[inline]
+    pub fn append(&mut self, key: HeaderName, value: T) -> Result<(), MaxSizeReached> {
+        self.map.room_for_one()?;
+        let tag = key.tag();
+        let seen = if tag == CUSTOM {
+            mem::replace(&mut self.custom, true)
+        } else {
+            let bit = 1u128 << tag;
+            let seen = self.standard & bit != 0;
+            self.standard |= bit;
+            seen
+        };
+        match seen.then(|| self.map.find(&key)).flatten() {
+            Some(i) => {
+                self.map.entries[i].extra.push(value);
+                self.map.len += 1;
+            }
+            // Below the size that keeps an index, a new name is a push in
+            // place (`push` also keeps the index; room was made above).
+            None if self.map.index.is_none() && self.map.entries.len() < INDEX_AT => {
+                self.map.entries.push(Bucket {
+                    key,
+                    value,
+                    extra: Extra::new(),
+                });
+                self.map.len += 1;
+            }
+            None => {
+                self.map.push(key, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The map.
+    #[inline]
+    pub fn finish(self) -> HeaderMap<T> {
+        self.map
+    }
+}
+
 /// Equal when both hold the same values under the same names (in the same
 /// order per name; the order of names does not matter).
 impl<T: PartialEq> PartialEq for HeaderMap<T> {
@@ -1464,3 +1530,127 @@ impl fmt::Display for MaxSizeReached {
 }
 
 impl Error for MaxSizeReached {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::header::HeaderValueBlock;
+
+    /// The builder makes the map `append` makes: names in first-seen
+    /// order, each name's values in order, standard and custom, repeated
+    /// and not, below and past the size that keeps an index.
+    #[test]
+    fn builder_matches_append() {
+        let names = [
+            "server",
+            "x-a",
+            "set-cookie",
+            "etag",
+            "X-A",
+            "Set-Cookie",
+            "x-b",
+            "vary",
+            "x-a",
+        ];
+        for n in [0, 1, 5, 9, 40, 200] {
+            let mut by_append = HeaderMap::new();
+            let mut builder = HeaderMapBuilder::with_capacity(n);
+            for i in 0..n {
+                let text = match i % 7 {
+                    6 => format!("x-many-{}", i / 3),
+                    k => names[(i + k) % names.len()].to_string(),
+                };
+                let name = HeaderName::from_bytes(text.as_bytes()).unwrap();
+                let value = HeaderValue::from_str(&i.to_string()).unwrap();
+                by_append.append(name.clone(), value.clone());
+                builder.append(name, value).unwrap();
+            }
+            let built = builder.finish();
+            assert_eq!(built.len(), by_append.len());
+            assert!(built.iter().eq(by_append.iter()), "{n}");
+            for key in by_append.keys() {
+                assert!(built.get_all(key).iter().eq(by_append.get_all(key).iter()));
+            }
+        }
+    }
+
+    /// Custom names either side of the length held in place (22 bytes),
+    /// each made three ways (parsed from uppercase, parsed from lowercase,
+    /// static), meet in one map below and past the size that keeps a hash
+    /// index: one entry per name whichever way it was made, found by any
+    /// of the others or by text in any case, equal and hashed alike.
+    #[test]
+    fn names_held_in_place_or_shared_meet_in_one_map() {
+        use std::hash::BuildHasher;
+        let state = std::collections::hash_map::RandomState::new();
+        for count in [6, 40] {
+            let texts: Vec<String> = (0..count)
+                .map(|i| {
+                    let mut t = format!("x-{i:03}-");
+                    while t.len() < 20 + i % 6 {
+                        t.push('a');
+                    }
+                    t
+                })
+                .collect();
+            let ways = |t: &str| {
+                let leaked: &'static str = Box::leak(t.to_string().into_boxed_str());
+                [
+                    HeaderName::from_bytes(t.to_ascii_uppercase().as_bytes()).unwrap(),
+                    HeaderName::from_bytes(t.as_bytes()).unwrap(),
+                    HeaderName::from_static(leaked),
+                ]
+            };
+            let mut map = HeaderMap::new();
+            for (i, t) in texts.iter().enumerate() {
+                map.append(ways(t)[i % 3].clone(), HeaderValue::from(i));
+            }
+            for (i, t) in texts.iter().enumerate() {
+                map.append(ways(t)[(i + 1) % 3].clone(), HeaderValue::from(i + 1000));
+            }
+            assert_eq!(map.keys_len(), count);
+            assert_eq!(map.len(), 2 * count);
+            for (i, t) in texts.iter().enumerate() {
+                let names = ways(t);
+                for n in &names {
+                    assert_eq!(n.as_str(), t);
+                    assert_eq!(*n, names[0]);
+                    assert_eq!(state.hash_one(n), state.hash_one(&names[0]));
+                    let all: Vec<_> = map.get_all(n).iter().cloned().collect();
+                    assert_eq!(
+                        all,
+                        [HeaderValue::from(i), HeaderValue::from(i + 1000)],
+                        "{t}"
+                    );
+                }
+                assert_eq!(
+                    map.get(t.to_ascii_uppercase().as_str()),
+                    Some(&HeaderValue::from(i))
+                );
+            }
+            let copy = map.clone();
+            assert!(copy == map);
+            assert!(copy.keys().eq(map.keys()));
+            let mut less = map.clone();
+            for t in texts.iter().step_by(2) {
+                assert!(less.remove(t.as_str()).is_some());
+            }
+            for (i, t) in texts.iter().enumerate() {
+                assert_eq!(less.contains_key(t.as_str()), i % 2 == 1, "{t}");
+            }
+        }
+    }
+
+    #[test]
+    fn value_block_is_checked_once_and_sliced() {
+        let block =
+            HeaderValueBlock::new(bytes::Bytes::from_static(b"text/plain\xffgzip")).unwrap();
+        assert_eq!(block.value(0..10), "text/plain");
+        assert_eq!(block.value(11..15), "gzip");
+        assert_eq!(block.value(10..11).as_bytes(), b"\xff");
+        for bad in [&b"a\rb"[..], b"\n", b"\0", b"x\x7f", b"\x1f"] {
+            assert!(HeaderValueBlock::new(bytes::Bytes::copy_from_slice(bad)).is_err());
+        }
+        assert!(HeaderValueBlock::new(bytes::Bytes::from_static(b"a\tb ")).is_ok());
+    }
+}

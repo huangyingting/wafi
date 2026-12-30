@@ -52,19 +52,39 @@ fn u16s(bytes: &[u8]) -> Vec<u16> {
         .collect()
 }
 
-fn hash12(text: &str) -> String {
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// The first 12 hex digits of the SHA-256 of `text` (zeros for none).
+/// Every piece of a fingerprint is written into one string, without
+/// `format!`: a fingerprint is made on every new TLS connection.
+fn push_hash12(out: &mut String, text: &[u8]) {
     if text.is_empty() {
-        return "000000000000".into();
+        out.push_str("000000000000");
+        return;
     }
-    wafi_common::hex::encode(Sha256::digest(text.as_bytes()))[..12].to_string()
+    for &b in &Sha256::digest(text)[..6] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
 }
 
-fn join(values: &[u16]) -> String {
-    values
-        .iter()
-        .map(|v| format!("{v:04x}"))
-        .collect::<Vec<_>>()
-        .join(",")
+/// `values` as 4-digit lowercase hex, comma-separated.
+fn push_join(out: &mut String, values: &[u16]) {
+    for (i, v) in values.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        for shift in [12, 8, 4, 0] {
+            out.push(HEX[((v >> shift) & 0xf) as usize] as char);
+        }
+    }
+}
+
+/// Two decimal digits of a count capped at 99.
+fn push_count(out: &mut String, n: usize) {
+    let n = n.min(99) as u8;
+    out.push((b'0' + n / 10) as char);
+    out.push((b'0' + n % 10) as char);
 }
 
 /// Total bytes of the TLS record holding the ClientHello, once its header
@@ -287,25 +307,26 @@ pub fn fingerprint(record: &[u8]) -> Option<String> {
         0x0002 => "s2",
         _ => "00",
     };
-    let alpn = match alpn.filter(|a| !a.is_empty()) {
-        None => "00".to_string(),
+    let mut fp = String::with_capacity(36);
+    fp.push('t');
+    fp.push_str(version);
+    fp.push(if sni { 'd' } else { 'i' });
+    push_count(&mut fp, ciphers.len());
+    push_count(&mut fp, ext_types.len());
+    match alpn.filter(|a| !a.is_empty()) {
+        None => fp.push_str("00"),
         Some(a) => {
             let (first, last) = (a[0], a[a.len() - 1]);
             if first.is_ascii_alphanumeric() && last.is_ascii_alphanumeric() {
-                format!("{}{}", first as char, last as char)
+                fp.push(first as char);
+                fp.push(last as char);
             } else {
-                let h = wafi_common::hex::encode(&a);
-                format!("{}{}", &h[..1], &h[h.len() - 1..])
+                fp.push(HEX[(first >> 4) as usize] as char);
+                fp.push(HEX[(last & 0xf) as usize] as char);
             }
         }
-    };
-    let a = format!(
-        "t{version}{}{:02}{:02}{alpn}",
-        if sni { 'd' } else { 'i' },
-        ciphers.len().min(99),
-        ext_types.len().min(99),
-    );
-    let mut sorted_ciphers = ciphers.clone();
+    }
+    let mut sorted_ciphers = ciphers;
     sorted_ciphers.sort_unstable();
     let mut sorted_ext: Vec<u16> = ext_types
         .iter()
@@ -313,17 +334,25 @@ pub fn fingerprint(record: &[u8]) -> Option<String> {
         .filter(|t| *t != 0x0000 && *t != 0x0010)
         .collect();
     sorted_ext.sort_unstable();
-    let c_input = if sig_algs.is_empty() {
-        join(&sorted_ext)
+    // The hashed lists: 5 bytes a value at most, one buffer for both.
+    let mut text =
+        String::with_capacity(5 * (sorted_ciphers.len() + sorted_ext.len() + sig_algs.len()) + 1);
+    fp.push('_');
+    push_join(&mut text, &sorted_ciphers);
+    push_hash12(&mut fp, text.as_bytes());
+    fp.push('_');
+    if sorted_ext.is_empty() {
+        fp.push_str("000000000000");
     } else {
-        format!("{}_{}", join(&sorted_ext), join(&sig_algs))
-    };
-    let c = if sorted_ext.is_empty() {
-        "000000000000".to_string()
-    } else {
-        hash12(&c_input)
-    };
-    Some(format!("{a}_{}_{c}", hash12(&join(&sorted_ciphers))))
+        text.clear();
+        push_join(&mut text, &sorted_ext);
+        if !sig_algs.is_empty() {
+            text.push('_');
+            push_join(&mut text, &sig_algs);
+        }
+        push_hash12(&mut fp, text.as_bytes());
+    }
+    Some(fp)
 }
 
 /// Fingerprints of open connections, by peer address.
@@ -539,6 +568,47 @@ pub(crate) mod tests {
         );
     }
 
+    /// The pieces are written without `format!`: the same text as the
+    /// `format!` they replaced, for every value.
+    #[test]
+    fn pieces_match_their_formatted_text() {
+        let values: Vec<u16> = (0..=u16::MAX).step_by(7).chain([0xffff]).collect();
+        let mut out = String::new();
+        push_join(&mut out, &values);
+        let formatted: Vec<String> = values.iter().map(|v| format!("{v:04x}")).collect();
+        assert_eq!(out, formatted.join(","));
+        for n in [0, 1, 9, 10, 15, 99, 100, 4000] {
+            let mut out = String::new();
+            push_count(&mut out, n);
+            assert_eq!(out, format!("{:02}", n.min(99)));
+        }
+        for text in ["", "1301,1302", "0005,000a_0403"] {
+            let mut out = String::new();
+            push_hash12(&mut out, text.as_bytes());
+            let want = if text.is_empty() {
+                "000000000000".to_string()
+            } else {
+                wafi_common::hex::encode(Sha256::digest(text.as_bytes()))[..12].to_string()
+            };
+            assert_eq!(out, want);
+        }
+    }
+
+    /// An ALPN that does not start and end alphanumeric is given by the
+    /// first and last hex digits of its bytes.
+    #[test]
+    fn alpn_outside_alphanumerics_is_hex() {
+        let hello = chrome_hello();
+        let at = hello
+            .windows(5)
+            .position(|w| w == [0, 3, 2, b'h', b'2'])
+            .unwrap();
+        let mut odd = hello.clone();
+        odd[at + 3] = 0xa7;
+        odd[at + 4] = b'-';
+        assert!(fingerprint(&odd).unwrap().starts_with("t13d1516ad_"));
+    }
+
     #[test]
     fn rejects_garbage_and_truncation() {
         let hello = chrome_hello();
@@ -549,7 +619,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn pass3_alert7_reassembles_fragmented_client_hello_and_rejects_malformed() {
+    async fn reassembles_fragmented_client_hello_and_rejects_malformed() {
         use tokio::io::AsyncWriteExt;
 
         let single = chrome_hello();

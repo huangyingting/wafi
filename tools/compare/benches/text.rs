@@ -1,4 +1,4 @@
-//! wafi-common's text handling and wafi-guard's tokenizer against the
+//! wafi-common's text handling and wafi-classifier's tokenizer against the
 //! crates they replaced: serde_yaml 0.9.34 (OpenAPI descriptions), idna
 //! 1.1.0 and icu_normalizer 2.4.0, tokenizers 0.23.2; the inputs
 //! /tmp/perf-text's benches used. The tokenizer needs the guard model
@@ -168,13 +168,13 @@ fn tokenizer(c: &mut Criterion) {
         return;
     };
     let path = std::path::Path::new(&dir).join("tokenizer.json");
-    let ours = wafi_guard::tokenizer::Tokenizer::from_file(&path).unwrap();
+    let ours = wafi_classifier::tokenizer::Tokenizer::from_file(&path).unwrap();
     let mut theirs = tokenizers::Tokenizer::from_file(&path).unwrap();
     theirs.with_truncation(None).unwrap();
     let mut g = c.benchmark_group("tokenizer/load");
     g.sample_size(10);
     g.bench_function("ours", |b| {
-        b.iter(|| wafi_guard::tokenizer::Tokenizer::from_file(black_box(&path)).unwrap())
+        b.iter(|| wafi_classifier::tokenizer::Tokenizer::from_file(black_box(&path)).unwrap())
     });
     g.bench_function("tokenizers", |b| {
         b.iter(|| tokenizers::Tokenizer::from_file(black_box(&path)).unwrap())

@@ -3,7 +3,7 @@
 //! compares them with libfuzzy: [`hash`] is `fuzzy_hash_buf`, [`compare`]
 //! is `fuzzy_compare`, digest for digest and score for score (written from
 //! the algorithm; checked against libfuzzy in `tests` below, built by
-//! `scripts/testdata/ssdeep-ref.sh`, and against the ModSecurity suite's
+//! `scripts/test/testdata/ssdeep-ref.sh`, and against the ModSecurity suite's
 //! case).
 //!
 //! A digest is `blocksize:hash1:hash2`. A rolling hash over a window of 7
@@ -408,7 +408,7 @@ mod tests {
     /// `fuzzy_compare` of two digests (`compare <a> <b>`).
     #[test]
     fn same_as_libfuzzy() {
-        let Some(reference) = std::env::var_os("WAFI_SSDEEP_REF") else {
+        let Some(reference) = crate::test_env::require("WAFI_SSDEEP_REF") else {
             return;
         };
         let run = |args: &[&std::ffi::OsStr]| {

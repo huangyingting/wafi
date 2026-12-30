@@ -1,0 +1,18 @@
+Copyright (c) 2026 huangyingting. All rights reserved.
+
+WaFi is proprietary software. The source code is published for visibility
+only: no licence is granted to use, copy, modify, merge, publish,
+distribute, sublicense or sell it, in source or binary form, except with
+the copyright holder's prior written permission.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF
+OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Third-party components are under their own licences: see NOTICE for the
+code and data WaFi ships or was ported from, and THIRD-PARTY-LICENSES in a
+release package for the Rust crates linked into its binaries.

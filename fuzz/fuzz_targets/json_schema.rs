@@ -3,7 +3,8 @@
 //! request bodies are. No panic, no hang (patterns run in linear time,
 //! within the regex crate's size limit); `is_valid` agrees with the
 //! errors; the errors stop at the limit asked for; reading the instance
-//! from bytes gives the same errors. The schema cannot load other
+//! from bytes gives the same errors. An instance the reader refuses (not
+//! JSON, or a duplicate object key) is skipped. The schema cannot load other
 //! documents (no loader: no file is read).
 #![no_main]
 
@@ -18,7 +19,9 @@ fuzz_target!(|data: &[u8]| {
     let Ok(validator) = Validator::from_value(&schema) else {
         return;
     };
-    let Ok(value) = Value::parse_bytes(instance) else {
+    // Read as request bodies are (`errors_json`): a duplicate key is refused,
+    // so first-key-wins and last-key-wins readers cannot judge it apart.
+    let Ok(value) = Value::parse_bytes_unique(instance) else {
         return;
     };
     let errors = validator.errors(&value, 3);

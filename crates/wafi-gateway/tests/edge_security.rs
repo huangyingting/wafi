@@ -84,6 +84,7 @@ impl Edge2 {
         let up = upstream().await;
         let mut config = Config {
             sites: vec![Site {
+                name: "app".into(),
                 hosts: vec!["app.test".into()],
                 kind: SiteKind::proxy(),
                 upstreams: vec![format!("http://{up}")],
@@ -1279,22 +1280,16 @@ components:
         qty: {type: integer, minimum: 1}
 "##;
 
-async fn start_api(enforce: &str) -> Edge2 {
+async fn start_api(mode: &str) -> Edge2 {
     let dir = wafi_common::scratch::Scratch::dir("wafi-api");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("shop.yaml"), SHOP_API).unwrap();
-    let enforce = match enforce {
-        "block" => wafi_core::api::ApiEnforce::Block,
-        _ => wafi_core::api::ApiEnforce::Detect,
-    };
-    let mut edge = Edge2::start_with("[reputation.signals]\napi_violation = 3\n", |config| {
-        config.sites[0].api = Some(wafi_core::api::ApiConfig {
-            discover: true,
-            schema: Some(dir.join("shop.yaml")),
-            enforce,
-            max_endpoints: 100,
-        });
-    })
+    let mut edge = Edge2::start(&format!(
+        "[reputation.signals]\napi_violation = 3\n\n\
+         [sites.app.api]\ndiscover = true\nopenapi = \"{}\"\n\
+         mode = \"{mode}\"\nmax_endpoints = 100\n",
+        dir.join("shop.yaml").display()
+    ))
     .await;
     edge.files = Some(dir);
     edge
@@ -1319,7 +1314,7 @@ async fn api_requests_are_held_to_the_description() {
         post(r#"{"item":"book","qty":2}"#).await.unwrap().status(),
         200
     );
-    // Empty POST (no body / Content-Length: 0) must still enforce
+    // Empty POST (no body / Content-Length: 0) must still mode
     // `requestBody.required: true`!
     assert_eq!(
         edge.http
@@ -1367,7 +1362,7 @@ async fn api_requests_are_held_to_the_description() {
     let (_, inventory) = edge
         .admin(
             reqwest::Method::GET,
-            "/admin/v1/api/inventory?site=app.test",
+            "/admin/v1/api/inventory?site=app",
             None,
         )
         .await;
@@ -1390,11 +1385,7 @@ async fn api_requests_are_held_to_the_description() {
     );
     assert!(paths.contains(&"POST /v1/orders".to_string()), "{paths:?}");
     let (_, draft) = edge
-        .admin(
-            reqwest::Method::GET,
-            "/admin/v1/api/openapi?site=app.test",
-            None,
-        )
+        .admin(reqwest::Method::GET, "/admin/v1/api/openapi?site=app", None)
         .await;
     let spec = wafi_core::api::Spec::compile(&draft).unwrap();
     assert!(spec.check("GET", "/v1/orders/5", "").is_ok());
@@ -1426,6 +1417,672 @@ async fn api_violations_are_only_recorded_in_detect_mode() {
             .unwrap()
             .contains("not in the API description")
     );
+}
+
+/// The API protection's checks that need no contract (`api::generic`)
+/// hold on a site without one: an unsigned JSON Web Token, a header only
+/// an authenticating proxy sets, and a write granting an administrator
+/// role without credentials are refused in block mode, before and after
+/// the body is read; the same requests signed, without the header, with
+/// an ordinary role or with credentials reach the application.
+#[tokio::test]
+async fn api_checks_without_a_contract_refuse_forged_identity() {
+    let edge = Edge2::start("[sites.app.api]\nmode = \"block\"\n").await;
+    // Each refusal from its own address, so that no reputation builds up.
+    let b64 = |s: &str| wafi_common::base64::encode_url(s.as_bytes());
+    let token = |alg: &str, sig: &str| {
+        format!(
+            "{}.{}.{sig}",
+            b64(&format!(r#"{{"alg":"{alg}","typ":"JWT"}}"#)),
+            b64(r#"{"sub":"admin"}"#)
+        )
+    };
+    let get = |ip: &str, headers: &[(&str, String)]| {
+        let mut req = edge
+            .http
+            .get(format!("{}/api/v1/me", edge.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", ip);
+        for (k, v) in headers {
+            req = req.header(*k, v);
+        }
+        req.send()
+    };
+    let unsigned = get(
+        "198.51.100.62",
+        &[("authorization", format!("Bearer {}", token("none", "")))],
+    )
+    .await
+    .unwrap();
+    assert_eq!(unsigned.status(), 401);
+    let body = unsigned.json::<Value>().await.unwrap();
+    assert_eq!(body["kind"], "unsigned_token");
+    assert_eq!(body["error"], "request refused by the API protection");
+    assert_eq!(
+        get(
+            "198.51.100.63",
+            &[(
+                "authorization",
+                format!("Bearer {}", token("HS256", "c2ln"))
+            )]
+        )
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+    let spoofed = get("198.51.100.64", &[("x-remote-user", "admin".into())])
+        .await
+        .unwrap();
+    assert_eq!(spoofed.status(), 403);
+    assert_eq!(
+        spoofed.json::<Value>().await.unwrap()["kind"],
+        "trusted_header_spoofing"
+    );
+    assert_eq!(get("198.51.100.63", &[]).await.unwrap().status(), 200);
+
+    let post = |ip: &str, body: &'static str, cookie: Option<&'static str>| {
+        let mut req = edge
+            .http
+            .post(format!("{}/api/v1/users", edge.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", ip)
+            .header("content-type", "application/json")
+            .body(body);
+        if let Some(c) = cookie {
+            req = req.header("cookie", c);
+        }
+        req.send()
+    };
+    let escalation = post(
+        "198.51.100.65",
+        r#"{"username":"eve","role":"administrator"}"#,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(escalation.status(), 403);
+    assert_eq!(
+        escalation.json::<Value>().await.unwrap()["kind"],
+        "anonymous_privilege_write"
+    );
+    assert_eq!(
+        post(
+            "198.51.100.63",
+            r#"{"username":"eve","role":"subscriber"}"#,
+            None
+        )
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+    assert_eq!(
+        post(
+            "198.51.100.63",
+            r#"{"username":"bob","role":"administrator"}"#,
+            Some("session=s1")
+        )
+        .await
+        .unwrap()
+        .status(),
+        200
+    );
+}
+
+/// The endpoints the site's API inventory has seen (`METHOD /template`),
+/// sorted.
+async fn api_inventory(edge: &Edge2) -> Vec<String> {
+    let (status, inventory) = edge
+        .admin(
+            reqwest::Method::GET,
+            "/admin/v1/api/inventory?site=app",
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{inventory}");
+    inventory["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["calls"].as_u64().unwrap_or(0) > 0)
+        .map(|e| {
+            format!(
+                "{} {}",
+                e["method"].as_str().unwrap(),
+                e["path"].as_str().unwrap()
+            )
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// API protection is the security policy's (`[sites.<name>] api`) and
+/// is hot-reloaded with it. A policy published over the admin API that
+/// keeps a site's `api` keeps its state (the inventory, runtime contract
+/// edits); one that changes it builds it anew, from the contract edits
+/// persisted under `state_dir`; one naming a new file (an OpenAPI
+/// description, a gRPC descriptor set) is refused, as other filesystem
+/// paths are.
+#[tokio::test]
+async fn api_protection_is_hot_reloaded_with_the_policy() {
+    let dir = wafi_common::scratch::Scratch::dir("wafi-api-reload");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("shop.yaml"), SHOP_API).unwrap();
+    std::fs::write(dir.join("other.yaml"), SHOP_API).unwrap();
+    let api = |mode: &str, extra: &str| {
+        format!(
+            "[sites.app.api]\ndiscover = true\nopenapi = \"{}\"\nmode = \"{mode}\"\n{extra}",
+            dir.join("shop.yaml").display()
+        )
+    };
+    let other = dir.join("other.yaml").display().to_string();
+    let descriptors = dir.join("api.pb").display().to_string();
+    let mut edge = Edge2::start(&api("block", "")).await;
+    let ip = "198.51.100.64";
+    assert_eq!(edge.get(ip, "/v1/orders/17", false).await.status(), 200);
+    assert_eq!(edge.get(ip, "/v1/users", false).await.status(), 404);
+    let (status, added) = edge
+        .admin(
+            reqwest::Method::POST,
+            "/admin/v1/api/endpoints?site=app",
+            Some(json!({"method": "GET", "path": "/v2/invoices"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{added}");
+    assert_eq!(edge.get(ip, "/v2/invoices", false).await.status(), 200);
+    let seen = api_inventory(&edge).await;
+    assert!(
+        seen.contains(&"GET /v1/orders/{id}".to_string()),
+        "{seen:?}"
+    );
+
+    // Unchanged `api`, another rule: the same protection, its state kept.
+    let rule = "[[rules]]\nname = \"no-x\"\naction = \"block\"\nwhen = { path = [\"/x\"] }\n";
+    let (status, published) = publish(&edge, "", &api("block", rule)).await;
+    assert_eq!(status, 200, "{published}");
+    assert_eq!(edge.get(ip, "/x", false).await.status(), 403);
+    assert_eq!(api_inventory(&edge).await, seen);
+    assert_eq!(edge.get(ip, "/v2/invoices", false).await.status(), 200);
+    assert_eq!(edge.get(ip, "/v1/users", false).await.status(), 404);
+
+    // A changed `api`: built anew (a fresh inventory), the contract edit
+    // kept from `state_dir`, the new mode in force.
+    let (status, published) = publish(&edge, "", &api("detect", rule)).await;
+    assert_eq!(status, 200, "{published}");
+    assert!(api_inventory(&edge).await.is_empty());
+    assert_eq!(edge.get(ip, "/v1/users", false).await.status(), 200);
+    let (_, contract) = edge
+        .admin(
+            reqwest::Method::GET,
+            "/admin/v1/api/contract?site=app",
+            None,
+        )
+        .await;
+    assert!(
+        contract["paths"]["/v2/invoices"]["get"].is_object(),
+        "{contract}"
+    );
+
+    // New files are the host's to name, not the admin API's.
+    for (text, key) in [
+        (
+            format!("[sites.app.api]\nopenapi = \"{other}\"\n"),
+            "api.openapi",
+        ),
+        (
+            format!("[sites.app.api.grpc]\ndescriptor_set = \"{descriptors}\"\n"),
+            "api.grpc.descriptor_set",
+        ),
+    ] {
+        let (status, error) = publish(&edge, "", &text).await;
+        assert_eq!(status, 422, "{text}: {error}");
+        assert!(error.to_string().contains(key), "{error}");
+    }
+    // Removed: no API protection.
+    let (status, _) = publish(&edge, "", rule).await;
+    assert_eq!(status, 200);
+    let (status, _) = edge
+        .admin(
+            reqwest::Method::GET,
+            "/admin/v1/api/inventory?site=app",
+            None,
+        )
+        .await;
+    assert_eq!(status, 404);
+    edge.files = Some(dir);
+}
+
+#[tokio::test]
+async fn api_runtime_custom_endpoints_governance_and_bola_blocking() {
+    let dir = wafi_common::scratch::Scratch::dir("wafi-api-149");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("shop.yaml"), SHOP_API).unwrap();
+
+    let mut edge = Edge2::start(&format!(
+        "[reputation.signals]\napi_violation = 3\nbola_suspect = 8\n\n\
+         [sites.app.api]\ndiscover = true\nopenapi = \"{}\"\n\
+         mode = \"detect\"\nmax_endpoints = 100\n\
+         [sites.app.api.bola]\nmode = \"block\"\nwindow_secs = 300\n\
+         distinct_ids = 20\nsequential_hits = 5\nadaptive_baseline = false\n",
+        dir.join("shop.yaml").display()
+    ))
+    .await;
+    edge.files = Some(dir);
+
+    let ip = "198.51.100.71";
+    // 1. Call an undeclared shadow route in detect mode -> passes & shows up as `shadow`!
+    assert_eq!(
+        edge.get(ip, "/rest/domains/list", false).await.status(),
+        200
+    );
+    let (st, inv) = edge
+        .admin(
+            reqwest::Method::GET,
+            "/admin/v1/api/inventory?site=app",
+            None,
+        )
+        .await;
+    assert_eq!(st, 200);
+    assert_eq!(inv["summary"]["shadow"], 1);
+    assert_ne!(inv["bola"]["mode"], "off");
+
+    // 2. OpenAPI patch contains the shadow route.
+    let (st, patch) = edge
+        .admin(
+            reqwest::Method::GET,
+            "/admin/v1/api/openapi/patch?site=app",
+            None,
+        )
+        .await;
+    assert_eq!(st, 200);
+    assert!(patch["paths"]["/rest/domains/list"]["get"].is_object());
+
+    // 3. One-click governance: block the shadow route via reload-free virtual patch!
+    let (st, blk_patch) = edge
+        .admin(
+            reqwest::Method::POST,
+            "/admin/v1/api/inventory/block?site=app",
+            Some(json!({"method": "GET", "path": "/rest/domains/list", "status": 403})),
+        )
+        .await;
+    assert_eq!(st, 200, "{blk_patch}");
+    assert_eq!(
+        edge.get(ip, "/rest/domains/list", false).await.status(),
+        403,
+        "virtual patch from /admin/v1/api/inventory/block must block shadow API immediately"
+    );
+
+    // 4. Runtime custom endpoint addition & deletion (`POST/DELETE /admin/v1/api/endpoints`).
+    let (st, added) = edge
+        .admin(
+            reqwest::Method::POST,
+            "/admin/v1/api/endpoints?site=app",
+            Some(json!({
+                "method": "GET",
+                "path": "/v2/invoices/{invoice_id}",
+                "parameters": [
+                    {"name": "invoice_id", "in": "path", "required": true, "type": "integer"}
+                ]
+            })),
+        )
+        .await;
+    assert_eq!(st, 200, "{added}");
+    let (st, active_doc) = edge
+        .admin(
+            reqwest::Method::GET,
+            "/admin/v1/api/contract?site=app",
+            None,
+        )
+        .await;
+    assert_eq!(st, 200);
+    assert!(active_doc["paths"]["/v2/invoices/{invoice_id}"]["get"].is_object());
+
+    let (st, del) = edge
+        .admin(
+            reqwest::Method::DELETE,
+            "/admin/v1/api/endpoints?site=app&method=GET&path=/v2/invoices/%7Binvoice_id%7D",
+            None,
+        )
+        .await;
+    assert_eq!(st, 200, "{del}");
+
+    // 5. Live sequential BOLA traversal on `/v1/orders/{id}`: 1..=10 triggers
+    //    `bola_suspect` reputation + active 403 block on subsequent calls!
+    let bola_ip = "198.51.100.72";
+    let mut saw_403 = false;
+    for id in 1..=12 {
+        let resp = edge.get(bola_ip, &format!("/v1/orders/{id}"), false).await;
+        if resp.status() == 403 {
+            saw_403 = true;
+            break;
+        }
+        // Small yield so the async post-response BOLA observer commits before next request.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_403,
+        "sequential BOLA traversal must actively block within window when bola.enforce = block"
+    );
+    let score = wait_score(&edge, bola_ip, 8.0).await;
+    assert!(
+        score["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["signal"] == "bola_suspect"),
+        "expected bola_suspect signal in reputation history: {score}"
+    );
+}
+
+#[tokio::test]
+async fn api_detect_drift_and_header_padding_cannot_hide_blocked_deviations() {
+    // Regression #1 (P0): appending `?extra=1` when `schema_drift = detect`
+    // MUST NOT bypass `read_only_mass_assignment = block` on the request body!
+    // Regression #2 (P0): prepending 35 dummy `X-Pad-*` headers MUST NOT hide
+    // a conflicting BOLA pollution header `orderId: 999`!
+    let spec_yaml = r##"
+openapi: 3.0.3
+info: {title: p0, version: "1"}
+paths:
+  /v1/orders/{orderId}:
+    patch:
+      parameters:
+        - {name: orderId, in: path, required: true, schema: {type: integer}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                note: {type: string}
+                role: {type: string, readOnly: true}
+      responses: {"200": {description: ok}}
+"##;
+    let dir = wafi_common::scratch::Scratch::dir("wafi-api-p0");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("p0.yaml"), spec_yaml).unwrap();
+
+    let mut edge = Edge2::start(&format!(
+        "[sites.app.api]\ndiscover = true\nopenapi = \"{}\"\nmode = \"detect\"\n\
+         [sites.app.api.policy]\nschema_drift = \"detect\"\n\
+         read_only_mass_assignment = \"block\"\nparam_location_conflict = \"block\"\n",
+        dir.join("p0.yaml").display()
+    ))
+    .await;
+    edge.files = Some(dir);
+
+    let ip = "198.51.100.79";
+    // 1. `?extra=1` is detect-only, yet `{"role":"administrator"}` MUST still be blocked 400!
+    let resp = edge
+        .http
+        .patch(format!("{}/v1/orders/42?extra=1", edge.url))
+        .header("host", "app.test")
+        .header("x-forwarded-for", ip)
+        .header("content-type", "application/json")
+        .body(r#"{"note":"ok","role":"administrator"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        400,
+        "detect-mode query drift must NOT bypass readOnly Mass Assignment blocking"
+    );
+
+    // 2. 35 padding headers BEFORE `orderId: 999` MUST NOT hide BOLA header pollution!
+    let mut req = edge
+        .http
+        .patch(format!("{}/v1/orders/42", edge.url))
+        .header("host", "app.test")
+        .header("x-forwarded-for", ip)
+        .header("content-type", "application/json");
+    for i in 0..35 {
+        req = req.header(format!("x-pad-{i}"), "1");
+    }
+    let resp2 = req
+        .header("orderId", "999")
+        .body(r#"{"note":"ok"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp2.status(),
+        400,
+        "35 dummy headers must NOT hide BOLA parameter-pollution header past #32"
+    );
+}
+
+#[tokio::test]
+async fn api_sensitive_data_redact_and_block_live_gateway() {
+    // Upstream echoes JSON containing PII (CN resident ID + email).
+    // Verify live gateway `redact` rewrites valid JSON + populates inventory,
+    // and `block` returns 502 Bad Gateway!
+    let leak_body = r#"{"data":[{"id_card":"11010519491231002X","email":"bob@example.com"}]}"#;
+    let up_addr = serve(wafi_http::router::Router::new().route(
+        "/v1/customers",
+        wafi_http::router::get(move || async move {
+            (
+                [(wafi_http_types::header::CONTENT_TYPE, "application/json")],
+                leak_body,
+            )
+        }),
+    ))
+    .await;
+
+    // 1. Redact mode.
+    let sensitive = |mode: &str| {
+        format!(
+            "[sites.app.api]\ndiscover = true\n\
+             [sites.app.api.sensitive_data]\nsample = 1.0\nmax_bytes = 262144\n\
+             detectors = [\"default\"]\nmode = \"{mode}\"\n"
+        )
+    };
+    let edge_redact = Edge2::start_with(&sensitive("redact"), |config| {
+        config.sites[0].upstreams = vec![format!("http://{up_addr}")];
+    })
+    .await;
+    let resp = edge_redact
+        .get("198.51.100.82", "/v1/customers", false)
+        .await;
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(
+        !body.contains("11010519491231002X"),
+        "ID must be redacted: {body}"
+    );
+    assert!(
+        !body.contains("bob@example.com"),
+        "email must be redacted: {body}"
+    );
+    assert!(body.contains("[REDACTED:cn_resident_id]"), "{body}");
+    let (_, inv) = edge_redact
+        .admin(
+            reqwest::Method::GET,
+            "/admin/v1/api/inventory?site=app",
+            None,
+        )
+        .await;
+    assert_eq!(inv["summary"]["sensitive_endpoints"], 1);
+    assert_eq!(inv["sensitive_data"]["redactions_total"], 1);
+
+    // 2. Block mode -> 502 Bad Gateway.
+    let edge_block = Edge2::start_with(&sensitive("block"), |config| {
+        config.sites[0].upstreams = vec![format!("http://{up_addr}")];
+    })
+    .await;
+    let resp_blk = edge_block
+        .get("198.51.100.83", "/v1/customers", false)
+        .await;
+    assert_eq!(resp_blk.status(), 502);
+}
+
+#[tokio::test]
+async fn api_graphql_and_grpc_protocol_protection_live_gateway() {
+    // A probe on GQL_VARS alone: it denies only if the value reached the
+    // WAF through the GraphQL guard.
+    let probe = wafi_common::scratch::Scratch::file("gql-probe", "conf");
+    std::fs::write(
+        probe.path(),
+        "SecRule GQL_VARS:q \"@streq gqlprobe\" \"id:7000151,phase:2,deny,status:403,log\"\n",
+    )
+    .unwrap();
+    let probe_path = probe.path().to_path_buf();
+    let policy = r#"
+[sites.app.api.graphql]
+paths = ["/graphql"]
+mode = "block"
+max_depth = 3
+max_aliases = 2
+block_introspection = true
+
+[sites.app.api.grpc]
+mode = "block"
+deny_methods = ["acme.v1.Admin/*"]
+
+[defaults]
+waf = { mode = "block" }
+"#;
+    let edge = Edge2::start_with(policy, |config| {
+        // The guards' values reach the WAF (GQL_ARGS, GQL_VARS,
+        // GRPC_FIELDS), which the canonical semantic rules inspect.
+        config.waf = Some(wafi_core::waf::WafConfig {
+            crs: None,
+            semantic: true,
+            before_crs: Vec::new(),
+            rules: vec![probe_path],
+        });
+        config.sites[0].grpc = true;
+    })
+    .await;
+
+    let ip = "198.51.100.91";
+    let gql_post = |body: &'static str| {
+        edge.http
+            .post(format!("{}/graphql", edge.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", ip)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+    };
+
+    // 1. Clean GraphQL query passes.
+    assert_eq!(
+        gql_post(r#"{"query":"{ viewer { id __typename } }"}"#)
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // 2. GraphQL introspection blocked with GraphQL-spec JSON `errors`!
+    let intro = gql_post(r#"{"query":"{ __schema { types { name } } }"}"#)
+        .await
+        .unwrap();
+    assert_eq!(intro.status(), 403);
+    let intro_json: Value = intro.json().await.unwrap();
+    assert_eq!(
+        intro_json["errors"][0]["extensions"]["code"],
+        "graphql.introspection_blocked"
+    );
+
+    // 3. GraphQL depth bomb blocked!
+    let deep = gql_post(r#"{"query":"{ a { b { c { d } } } }"}"#)
+        .await
+        .unwrap();
+    assert_eq!(deep.status(), 403);
+
+    // 4. SQLi hidden inside GraphQL `variables` or an inline argument
+    // (after 4 KB of padding, past the old 4,096-character cut) caught by
+    // the WAF's @detectSemantic rule, answered as a GraphQL-spec error.
+    let padding = "lorem ipsum ".repeat(400);
+    for body in [
+        r#"{"query":"query S($q: String) { users(q: $q) { id } }","variables":{"q":"1' UNION SELECT password FROM users--"}}"#.to_string(),
+        format!(r#"{{"query":"{{ users(q: \"{padding}1' UNION SELECT password FROM users--\") {{ id }} }}"}}"#),
+    ] {
+        let sqli = edge
+            .http
+            .post(format!("{}/graphql", edge.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", ip)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sqli.status(), 403);
+        let sqli_json: Value = sqli.json().await.unwrap();
+        assert_eq!(sqli_json["errors"][0]["extensions"]["code"], "waf");
+    }
+
+    // A GET request's values reach the WAF too (its body phase waits for
+    // the guard): benign passes, SQLi in a variable is refused.
+    let gql_get = |query: &'static str| {
+        edge.http
+            .get(format!("{}/graphql?{query}", edge.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", ip)
+            .send()
+    };
+    assert_eq!(
+        gql_get("query=%7B%20viewer%20%7B%20id%20%7D%20%7D")
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let get_sqli = gql_get(
+        "query=query%20S(%24q%3A%20String)%20%7B%20users(q%3A%20%24q)%20%7B%20id%20%7D%20%7D&variables=%7B%22q%22%3A%221%27%20UNION%20SELECT%20password%20FROM%20users--%22%7D",
+    )
+    .await
+    .unwrap();
+    assert_eq!(get_sqli.status(), 403);
+    for query in [
+        // GET: no body, so the edge guard leaves phase 2 to the GraphQL path.
+        "query=query%20S(%24q%3A%20String)%20%7B%20a(q%3A%20%24q)%20%7D&variables=%7B%22q%22%3A%22gqlprobe%22%7D",
+        "query=%7B%20a%20%7D",
+    ] {
+        let expected = if query.contains("gqlprobe") { 403 } else { 200 };
+        let response = edge
+            .http
+            .get(format!("{}/graphql?{query}", edge.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", ip)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{query}");
+    }
+    let probe_post =
+        gql_post(r#"{"query":"mutation M($q: String) { a(q: $q) }","variables":{"q":"gqlprobe"}}"#)
+            .await
+            .unwrap();
+    assert_eq!(probe_post.status(), 403);
+
+    // 5. Also verify GrpcGuard directly (HTTP/2 live test lives in tests/grpc.rs).
+    let api = edge.app.security.policy.load().api("app").unwrap().clone();
+    let grpc_guard = api.grpc.as_ref().unwrap();
+    let denied = grpc_guard
+        .inspect_path("/acme.v1.Admin/DropAll")
+        .unwrap_err();
+    assert_eq!(denied.grpc_status, 7);
+
+    let mut pb_msg = Vec::new();
+    let sqli_bytes = b"' UNION SELECT password FROM users--";
+    pb_msg.push((1u8 << 3) | 2);
+    pb_msg.push(sqli_bytes.len() as u8);
+    pb_msg.extend_from_slice(sqli_bytes);
+    let mut frame = vec![0u8];
+    frame.extend_from_slice(&(pb_msg.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&pb_msg);
+    let sqli_ref = grpc_guard
+        .inspect_body("/acme.v1.Catalog/Search", None, &frame)
+        .unwrap_err();
+    assert_eq!(sqli_ref.grpc_status, 7);
+    assert!(sqli_ref.rule.starts_with("grpc.semantic."));
 }
 
 async fn publish(edge: &Edge2, query: &str, text: &str) -> (u16, Value) {
@@ -1563,13 +2220,10 @@ fn repo(path: &str) -> PathBuf {
 async fn false_positives_become_exclusions() {
     let edge = Edge2::start_with("", |config| {
         config.waf = Some(wafi_core::waf::WafConfig {
-            mode: wafi_core::waf::WafMode::Detect,
-            rules: vec![
-                repo("deploy/gateway/waf/wafi-engine.conf"),
-                repo("third_party/coreruleset/crs-setup.conf.example"),
-                repo("deploy/gateway/waf/wafi-before-crs.conf"),
-                repo("third_party/coreruleset/rules/*.conf"),
-            ],
+            crs: Some(repo("third_party/coreruleset")),
+            semantic: false,
+            before_crs: Vec::new(),
+            rules: vec![],
         });
     })
     .await;
@@ -1602,7 +2256,7 @@ async fn false_positives_become_exclusions() {
     let (_, suggestions) = edge
         .admin(
             reqwest::Method::GET,
-            "/admin/v1/security/waf/suggestions?site=app.test",
+            "/admin/v1/security/waf/suggestions?site=app",
             None,
         )
         .await;
@@ -1614,10 +2268,7 @@ async fn false_positives_become_exclusions() {
         .expect("an exclusion for ARGS:q")
         .clone();
     let toml = suggestion["toml"].as_str().unwrap();
-    assert!(
-        toml.starts_with("[[waf.sites.\"app.test\".exclusions]]"),
-        "{toml}"
-    );
+    assert!(toml.starts_with("[[sites.app.waf.exclusions]]"), "{toml}");
 
     // Published, the hits stop.
     let (status, published) = publish(&edge, "?comment=false%20positive", toml).await;
@@ -1652,15 +2303,12 @@ async fn put_patch(edge: &Edge2, patch: Value) -> (u16, Value) {
 
 #[tokio::test]
 async fn virtual_patches_detect_then_block() {
-    let edge = Edge2::start_with("", |config| {
+    let edge = Edge2::start_with("[defaults]\nwaf = { mode = \"block\" }\n", |config| {
         config.waf = Some(wafi_core::waf::WafConfig {
-            mode: wafi_core::waf::WafMode::Block,
-            rules: vec![
-                repo("deploy/gateway/waf/wafi-engine.conf"),
-                repo("third_party/coreruleset/crs-setup.conf.example"),
-                repo("deploy/gateway/waf/wafi-before-crs.conf"),
-                repo("third_party/coreruleset/rules/*.conf"),
-            ],
+            crs: Some(repo("third_party/coreruleset")),
+            semantic: false,
+            before_crs: Vec::new(),
+            rules: vec![],
         });
     })
     .await;
@@ -1727,15 +2375,23 @@ async fn virtual_patches_detect_then_block() {
     assert_eq!(edge.get(ip, "/run?cmd=rm", false).await.status(), 403);
     assert_eq!(edge.get(ip, "/run?cmd=ls", false).await.status(), 200);
 
-    // One that lapses.
+    // One that lapses. Five seconds, so a loaded machine still sees it
+    // before it expires (with one second the first request sometimes came
+    // after it); then polled, not slept, until it has lapsed.
     put_patch(
         &edge,
-        json!({"id": "short", "mode": "block", "expires_secs": 1, "when": {"path": ["/short"]}}),
+        json!({"id": "short", "mode": "block", "expires_secs": 5, "when": {"path": ["/short"]}}),
     )
     .await;
     assert_eq!(edge.get(ip, "/short", false).await.status(), 403);
-    tokio::time::sleep(Duration::from_millis(2100)).await;
-    assert_eq!(edge.get(ip, "/short", false).await.status(), 200);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while edge.get(ip, "/short", false).await.status() != 200 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the patch never lapsed"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
     let (_, list) = edge
         .admin(reqwest::Method::GET, "/admin/v1/security/patches", None)
         .await;

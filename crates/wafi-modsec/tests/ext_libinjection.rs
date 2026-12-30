@@ -3,7 +3,7 @@
 //! `tests/test-sqli-*.txt`, and the sample corpora of `data/` with the
 //! thresholds upstream's `make check` applies (`src/test-samples-*.sh`).
 //!
-//! Data: `scripts/testdata/fetch.sh libinjection`, read from
+//! Data: `scripts/test/testdata/fetch.sh libinjection`, read from
 //! `$WAFI_TEST_DATA/libinjection`; skipped when `WAFI_TEST_DATA` is unset.
 //!
 //! Not covered: `test-tokens-*`, `test-folding-*` and `test-html5-*` check
@@ -16,14 +16,11 @@ use std::path::{Path, PathBuf};
 use wafi_modsec::libinjection::{is_xss, sqli_fingerprint};
 
 fn data_dir() -> Option<PathBuf> {
-    let Some(root) = std::env::var_os("WAFI_TEST_DATA") else {
-        eprintln!("WAFI_TEST_DATA unset: skipping (see scripts/testdata/fetch.sh)");
-        return None;
-    };
+    let root = wafi_common::test_env::require("WAFI_TEST_DATA")?;
     let dir = PathBuf::from(root).join("libinjection");
     assert!(
         dir.is_dir(),
-        "{} missing: run scripts/testdata/fetch.sh",
+        "{} missing: run scripts/test/testdata/fetch.sh",
         dir.display()
     );
     Some(dir)

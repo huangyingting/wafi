@@ -33,7 +33,7 @@ pub struct TxCollection {
 }
 
 /// The keys of the capture slots `TX:0`..`TX:9`.
-pub(crate) const CAPTURE_KEYS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+const CAPTURE_KEYS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
 
 /// The bit of the capture slot a lowercased key names, if it names one.
 #[inline]
@@ -92,14 +92,50 @@ impl TxCollection {
         self.capture_slots = capture_slots;
     }
 
-    /// Delete the capture slots `0`..`9`. Hardly any of the ten is ever
-    /// held, so only those that may be are looked up.
-    pub(crate) fn delete_captures(&mut self) {
+    /// Publish the captures of a `capture` rule as `TX:0`..`TX:9`.
+    ///
+    /// `whole` is the text the operator matched (TX:0); `groups` are the regex
+    /// groups, in order (TX:1..., nine at most). Slots the match did not fill
+    /// are removed so a stale value from an earlier rule cannot be read.
+    ///
+    /// Clearing all ten slots first is deliberate, and differs from
+    /// libmodsecurity v3: there each capture is stored on its own and nothing
+    /// is removed (`operators/rx.cc:104-113`), so a higher slot written by an
+    /// earlier rule survives a match that did not fill it. A rule that reads
+    /// `%{tx.3}` after a match with two groups then sees the old value. No
+    /// ruleset should depend on a leftover like that, so the stale read is
+    /// closed here.
+    ///
+    /// The slots go as a `delete` and a `set` of each would put them. Hardly
+    /// any of the ten is ever held, so only those that may be are looked up,
+    /// and the key and text of one that was are written over rather than
+    /// freed and made again: a rule that captures after another allocates
+    /// nothing for them.
+    pub(crate) fn store_captures(&mut self, whole: Option<&str>, groups: &[String]) {
+        let mut spare: [Option<(String, String)>; 10] = Default::default();
         let mut held = self.capture_slots;
         while held != 0 {
             let slot = held.trailing_zeros() as usize;
             held &= held - 1;
-            self.delete(CAPTURE_KEYS[slot]);
+            let key = CAPTURE_KEYS[slot];
+            if let Some(position) = self.shared_position(key) {
+                self.change(position, Change::Deleted);
+            }
+            spare[slot] = self.data.remove(key);
+        }
+        self.capture_slots = 0;
+        let groups = groups.iter().take(9).map(String::as_str);
+        let texts = whole
+            .into_iter()
+            .map(|text| (0, text))
+            .chain((1..).zip(groups));
+        for (slot, text) in texts {
+            let (key, mut value) = spare[slot]
+                .take()
+                .unwrap_or_else(|| (CAPTURE_KEYS[slot].to_owned(), String::new()));
+            value.clear();
+            value.push_str(text);
+            self.set_lowered(Cow::Owned(key), value);
         }
     }
 
@@ -236,8 +272,15 @@ impl TxCollection {
 
     /// Set the lowercased `key`.
     fn set_lowered(&mut self, key: Cow<'_, str>, value: String) {
+        let position = self.shared_position(&key);
+        self.set_lowered_at(key, position, value);
+    }
+
+    /// [`set_lowered`](Self::set_lowered) of a key whose shared position is
+    /// known.
+    fn set_lowered_at(&mut self, key: Cow<'_, str>, position: Option<usize>, value: String) {
         self.capture_slots |= capture_slot(&key);
-        if let Some(position) = self.shared_position(&key) {
+        if let Some(position) = position {
             if !matches!(self.changed(position), Some(Change::Deleted)) {
                 self.change(position, Change::Set([value]));
                 return;
@@ -253,8 +296,15 @@ impl TxCollection {
     /// of the value it replaces where there is one, as for a score raised
     /// rule after rule.
     fn set_number(&mut self, key: Cow<'_, str>, n: i64) {
+        let position = self.shared_position(&key);
+        self.set_number_at(key, position, n);
+    }
+
+    /// [`set_number`](Self::set_number) of a key whose shared position is
+    /// known.
+    fn set_number_at(&mut self, key: Cow<'_, str>, position: Option<usize>, n: i64) {
         use std::fmt::Write;
-        let held = match self.shared_position(&key) {
+        let held = match position {
             Some(position) => match self
                 .changes
                 .iter_mut()
@@ -273,8 +323,50 @@ impl TxCollection {
                 value.clear();
                 let _ = write!(value, "{n}");
             }
-            None => self.set_lowered(key, n.to_string()),
+            None => self.set_lowered_at(key, position, n.to_string()),
         }
+    }
+
+    /// Where the shared variables hold the lowercased `key`, given as
+    /// `position` by a caller that looked it up when the ruleset loaded (as
+    /// for [`values_at`](Self::values_at)); `None` for a collection that
+    /// shares none.
+    #[inline]
+    fn known_position(&self, key: &str, position: Option<usize>) -> Option<usize> {
+        let shared = self.shared.as_ref()?;
+        debug_assert_eq!(shared.find(key).map(|(found, _)| found), position);
+        position
+    }
+
+    /// [`MutableCollection::set`] of the lowercased `key`, which the shared
+    /// variables hold at `position` (as for [`values_at`](Self::values_at)).
+    pub(crate) fn set_at(&mut self, key: &str, position: Option<usize>, value: String) {
+        let position = self.known_position(key, position);
+        self.set_lowered_at(Cow::Borrowed(key), position, value);
+    }
+
+    /// [`MutableCollection::increment`] (or, with `subtract`,
+    /// [`decrement`](MutableCollection::decrement)) of the lowercased `key`,
+    /// which the shared variables hold at `position`.
+    pub(crate) fn add_at(
+        &mut self,
+        key: &str,
+        position: Option<usize>,
+        amount: i64,
+        subtract: bool,
+    ) {
+        let position = self.known_position(key, position);
+        let held = self
+            .values_at(key, position)
+            .first()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let n = if subtract {
+            held.saturating_sub(amount)
+        } else {
+            held.saturating_add(amount)
+        };
+        self.set_number_at(Cow::Borrowed(key), position, n);
     }
 
     /// [`MutableCollection::set`] with the key borrowed: copied only when the
@@ -400,6 +492,51 @@ mod tests {
     }
 
     #[test]
+    fn stored_captures_read_like_captures_deleted_and_set() {
+        // The reference: what v3 does, every slot deleted, then set.
+        fn reference(tx: &mut TxCollection, whole: Option<&str>, groups: &[String]) {
+            for key in CAPTURE_KEYS {
+                tx.delete(key);
+            }
+            if let Some(whole) = whole {
+                tx.set("0".into(), whole.into());
+            }
+            for (i, group) in groups.iter().take(9).enumerate() {
+                tx.set(CAPTURE_KEYS[i + 1].into(), group.clone());
+            }
+        }
+        let groups: Vec<String> = (1..=11).map(|n| "g".repeat(n)).collect();
+        type Step = fn(&mut TxCollection);
+        let steps: [(Option<&str>, usize, Step); 6] = [
+            (Some("whole"), 2, |tx| tx.set("after".into(), "x".into())),
+            (Some("a much longer whole match"), 0, |_| {}),
+            (None, 11, |tx| tx.increment("3", 1)),
+            (Some("w"), 1, |tx| tx.delete("0")),
+            (None, 0, |tx| tx.set("1".into(), "set".into())),
+            (Some(""), 3, |_| {}),
+        ];
+        let mut prepared = TxCollection::new();
+        prepared.set("2".into(), "shared".into());
+        prepared.set("a".into(), "1".into());
+        let (variables, capture_slots) = prepared.into_shared();
+        for share in [false, true] {
+            let (mut stored, mut deleted) = (TxCollection::new(), TxCollection::new());
+            if share {
+                stored.share(&variables, capture_slots);
+                deleted.share(&variables, capture_slots);
+            }
+            for (number, (whole, n, step)) in steps.iter().enumerate() {
+                stored.store_captures(*whole, &groups[..*n]);
+                reference(&mut deleted, *whole, &groups[..*n]);
+                assert_eq!(stored.all(), deleted.all(), "share {share}, step {number}");
+                step(&mut stored);
+                step(&mut deleted);
+                assert_eq!(stored.all(), deleted.all(), "share {share}, step {number}");
+            }
+        }
+    }
+
+    #[test]
     fn only_the_capture_slots_that_are_held_are_deleted() {
         let mut prepared = TxCollection::new();
         prepared.set("1".into(), "shared".into());
@@ -412,12 +549,12 @@ mod tests {
         tx.increment("3", 2);
         tx.delete("3");
         assert_eq!(tx.capture_slots, 0b10_0000_0011);
-        tx.delete_captures();
+        tx.store_captures(None, &[]);
         assert_eq!(tx.capture_slots, 0);
         assert_eq!(tx.all(), [("10", "no slot")]);
         // A slot set again is found again.
         tx.set("1".into(), "again".into());
-        tx.delete_captures();
+        tx.store_captures(None, &[]);
         assert_eq!(tx.all(), [("10", "no slot")]);
         // Nothing is held after a clear.
         tx.set("2".into(), "two".into());
@@ -479,6 +616,75 @@ mod tests {
         shared.delete("a");
         shared.set("a".to_string(), "again".to_string());
         assert_eq!(shared.all(), [("b", "2"), ("c", "x"), ("a", "again")]);
+    }
+
+    #[test]
+    fn writes_by_known_position_read_like_writes_by_key() {
+        // Each step by key, and by the lowercased key and its position.
+        type Step = (
+            fn(&mut TxCollection),
+            &'static str,
+            fn(&mut TxCollection, Option<usize>),
+        );
+        let steps: [Step; 9] = [
+            (
+                |tx| tx.increment("A", 5),
+                "a",
+                |tx, at| tx.add_at("a", at, 5, false),
+            ),
+            (
+                |tx| tx.decrement("a", 9),
+                "a",
+                |tx, at| tx.add_at("a", at, 9, true),
+            ),
+            (
+                |tx| tx.increment("c", i64::MAX),
+                "c",
+                |tx, at| tx.add_at("c", at, i64::MAX, false),
+            ),
+            (
+                |tx| tx.decrement("c", i64::MAX),
+                "c",
+                |tx, at| tx.add_at("c", at, i64::MAX, true),
+            ),
+            (
+                |tx| tx.set("B".into(), "7".into()),
+                "b",
+                |tx, at| tx.set_at("b", at, "7".into()),
+            ),
+            (
+                |tx| tx.increment("b", 1),
+                "b",
+                |tx, at| tx.add_at("b", at, 1, false),
+            ),
+            (|tx| tx.delete("b"), "b", |tx, _| tx.delete("b")),
+            (
+                |tx| tx.increment("b", 2),
+                "b",
+                |tx, at| tx.add_at("b", at, 2, false),
+            ),
+            (
+                |tx| tx.increment("new", 3),
+                "new",
+                |tx, at| tx.add_at("new", at, 3, false),
+            ),
+        ];
+        let (mut by_key, mut own) = shared_and_own();
+        let (mut by_position, mut own_by_position) = shared_and_own();
+        let defaults = Arc::clone(by_position.shared.as_ref().unwrap());
+        for (number, (by_name, key, at)) in steps.iter().enumerate() {
+            let position = defaults.find(key).map(|(position, _)| position);
+            by_name(&mut by_key);
+            by_name(&mut own);
+            at(&mut by_position, position);
+            // A collection that shares nothing takes no position.
+            at(&mut own_by_position, position);
+            let expected = format!("{:?}", reads(&own));
+            for tx in [&by_key, &by_position, &own_by_position] {
+                assert_eq!(format!("{:?}", reads(tx)), expected, "after step {number}");
+                assert_eq!(tx.all(), own.all(), "after step {number}");
+            }
+        }
     }
 
     #[test]

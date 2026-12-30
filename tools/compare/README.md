@@ -1,10 +1,21 @@
 # tools/compare: WaFi's in-house code against the crates it replaced
 
-Differential tests and benchmarks. Each in-house replacement is compared with
-the third-party crate it replaced, at the version it replaced (the workspace's
-`Cargo.lock` at 6c09ae0). This directory is a Cargo workspace of its own, with
-its own `Cargo.lock`, so those crates never reach the main workspace's lock
-file (the root `Cargo.toml` excludes `tools/compare`).
+Differential tests and benchmarks. WaFi replaced many third-party crates
+on its request path with its own code; this directory checks each
+replacement against the crate it replaced, at the version it replaced (the
+versions in the main workspace's `Cargo.lock` as of 2026-12-25, commit
+`6c09ae0`):
+
+- a **differential test** feeds both the same generated inputs and requires
+  the same results and errors, apart from deliberate differences listed
+  below;
+- a **benchmark** compares their speed, portable path against portable path
+  and best path against best path ([testing.md](../../docs/development/testing.md#5-performance)).
+
+This directory is a Cargo workspace of its own, with its own `Cargo.lock`,
+so the replaced crates never reach the main workspace's lock file (the root
+`Cargo.toml` excludes `tools/compare`). Who reads this: anyone changing one
+of the replacements below, or adding one.
 
 | ours | replaced | test | bench |
 | --- | --- | --- | --- |
@@ -20,8 +31,8 @@ file (the root `Cargo.toml` excludes `tools/compare`).
 | `wafi_core::redis` (reply reader) | redis 1.8.5 | `resp.rs` | `io` |
 | `wafi_core::dns` (answer reader) | hickory-proto 0.26.4 (hickory-resolver's) | `dns.rs` | `io` |
 | `wafi_common::mmdb` (with `wafi_core::security::geo`) | maxminddb 0.34.1 | `geo.rs` | `io` |
-| `wafi_guard::tokenizer` | tokenizers 0.23.2 | `tokenizer.rs` | `text` |
-| `wafi_guard::safetensors` | safetensors 0.8.0 | `safetensors.rs` | `io` |
+| `wafi_classifier::tokenizer` | tokenizers 0.23.2 | `tokenizer.rs` | `text` |
+| `wafi_classifier::safetensors` | safetensors 0.8.0 | `safetensors.rs` | `io` |
 | `wafi_modsec` `t:md5`, `t:sha1`, `t:htmlEntityDecode` | md-5 0.10.6, sha1 0.10.7, html-escape 0.2.15 | `modsec.rs` | `modsec` |
 | `wafi_http::client` (outbound HTTP/1.1) | reqwest 0.13.5 | `crates/wafi-http/tests/client.rs` | `http_client` |
 | `wafi_http::url` (WHATWG http(s) URLs, for SSRF checks) | url 2.5.9 | `url.rs` | (none) |
@@ -39,11 +50,20 @@ file (the root `Cargo.toml` excludes `tools/compare`).
 | `wafi_common::current` (values replaced as a whole: policy, keys, TLS clients) | arc-swap 1.9.5 | (behaviour: unit tests) | `sync` |
 | `wafi_common::sharded` (concurrent maps: per-client counters, bans, caches) | dashmap 6.2.1 | (behaviour: unit tests, against a `BTreeMap` model) | `sync` |
 | `wafi_common::future` (`join_all`, stream helpers, `AtomicWaker`) | futures-util 0.3.34 | (behaviour: unit tests) | (none: glue) |
+| `wafi_common::logging` (log lines, text and JSON; `RUST_LOG` directives; the `log` bridge) | tracing-subscriber 0.3.24 (with tracing-log, tracing-serde, serde_json, sharded-slab and 6 more) | (behaviour: unit tests; wafi-modsec's log-capturing tests) | (none: off the request path) |
 | `wafi_common::find` (the WAF's byte and byte-string searches; AVX2/SSE2/NEON kernels) | memchr 2.8.4 | `find.rs` | `find` |
 | `wafi_modsec::Error` (Display, source) | thiserror 2 (a derive: no run-time code) | `crates/wafi-modsec/src/error.rs` | (none) |
 | `wafi_http_types` (Request, Response, Uri, headers, Method, StatusCode; `body`, `body::util`) | http 1.6.0, http-body 1.0, http-body-util 0.1 | `crates/wafi-http-types/tests/*_differential.rs`, `header_diff.rs` | `http_uri`, `http_header`, `http_misc` |
-| `wafi_http` servers and clients (HTTP/1.1, HTTP/2, HTTP/3) | hyper, h2, h3, h3-quinn | `crates/wafi-http/tests` (`cross_version.rs`, the security suites); h2spec, h3spec and the rig (docs/evaluation.md) | the rig (docs/proxy-comparison.md) |
-| `wafi_common::zstd` (`Content-Encoding: zstd` request bodies; the crate still encodes responses) | zstd 0.14.4 (libzstd 1.5.7) | `zstd.rs` (generated, edited, cut and random frames; the zstd project's corpus) | `zstd` |
+| `wafi_http` servers and clients (HTTP/1.1, HTTP/2, HTTP/3) | hyper, h2, h3, h3-quinn | `crates/wafi-http/tests` (`cross_version.rs`, the security suites); h2spec, h3spec and the rig (docs/benchmarks/evaluation.md) | the rig (docs/benchmarks/proxy-results.md) |
+| `wafi_common::zstd` (not used by the gateway: libzstd decodes and encodes; [component-results.md](../../docs/performance/component-results.md)) | zstd 0.14.4 (libzstd 1.5.7) | `zstd.rs` (generated, edited, cut and random frames; the zstd project's corpus) | `zstd` |
+
+Three benchmarks compare WaFi's code with an earlier version of itself
+rather than with a third-party crate: `inspect` (the request analysis model
+against wafi-modsec's own request extraction), `runtime` (the compute pool
+against the pool it replaced and tokio's `spawn_blocking`; the per-request
+arena; the result cache) and `waf_response` (inspecting a response by
+continuing the request's WAF transaction against replaying the request
+phases).
 
 ## Running the differential tests
 
@@ -54,8 +74,17 @@ COMPARE_SCALE=100 cargo test --profile compare  # 100 times the inputs (millions
 COMPARE_SEED=42 cargo test --profile compare    # other inputs (the default seed is fixed)
 ```
 
+The nightly run (`.github/workflows/nightly.yml`, and `scripts/dev/daily.sh`
+by hand on the build VM:
+[build-and-rigs.md](../../docs/development/build-and-rigs.md#the-daily-run))
+runs them with all the optional data below, strict (`WAFI_TEST_STRICT=1`:
+missing data fails), `COMPARE_SCALE=20` and the date as seed
+(`COMPARE_SEED=20261230`), so each night tries new inputs; rerun a failure
+with the seed it printed.
+
 The `compare` profile is optimized but builds quickly, and it keeps overflow
-checks and debug assertions on. What each test does:
+checks and debug assertions on; `cargo test --release` runs the same tests
+without them. What each test does:
 - Inputs come from a seeded generator (`src/lib.rs`): random and generated
   inputs, valid ones with edits, and edge-case corpora.
 - A failure shows its first inputs (`COMPARE_SHOW`, 5 by default) and the seed.
@@ -70,9 +99,9 @@ Optional data. A test that needs data skips (and passes) without it:
 | --- | --- | --- |
 | `WAFI_TEST_MMDB` | directory with `dbip-country.mmdb`, `dbip-asn.mmdb` (DB-IP lite) | `geo.rs`, bench `io` |
 | `WAFI_TEST_GUARD_MODEL` | the guard model (`wafi-gateway guard fetch-model --dir ...`) | `tokenizer.rs`, `safetensors.rs`, benches `text`, `io` |
-| `WAFI_TEST_JSON_SCHEMA` | JSON-Schema-Test-Suite's `validation` directory (`scripts/testdata/fetch.sh jsts`) | `json_schema.rs` |
+| `WAFI_TEST_JSON_SCHEMA` | JSON-Schema-Test-Suite's `validation` directory (`scripts/test/testdata/fetch.sh jsts`) | `json_schema.rs` |
 | `WAFI_TEST_YAML_CORPUS` | more YAML files (OpenAPI descriptions) | `yaml.rs`, bench `text` |
-| `WAFI_TEST_DATA` | `zstd/`: zstd's golden files and decodecorpus frames (`scripts/testdata/fetch.sh zstd`) | `zstd.rs` |
+| `WAFI_TEST_DATA` | `zstd/`: zstd's golden files and decodecorpus frames (`scripts/test/testdata/fetch.sh zstd`) | `zstd.rs` |
 | `node` on the `PATH` | V8, the ECMA-262 oracle | `unicode.rs` |
 
 ## Running the benchmarks
@@ -90,14 +119,14 @@ WAFI_BENCH_QUICK=1 cargo bench               # every benchmark briefly (CI: do t
 `--features soft` builds sha1 with its portable rounds. The other replaced
 crates have no vector paths of their own. Results are kept in
 `$CARGO_TARGET_DIR/wafi-bench.tsv` for the next run to compare with. Times on
-the shared dev machine are noisy, so measure on a quiet VM
-(`scripts/bench/verify-vm.sh`).
+a shared development machine are noisy, so measure on a quiet VM
+([build-and-rigs.md](../../docs/development/build-and-rigs.md), `scripts/dev/verify-vm.sh`).
 
 Instruction counts, which don't depend on the machine's load:
-`scripts/bench/callgrind-check.sh` runs key benchmarks under
+`scripts/perf/micro/callgrind-check.sh` runs key benchmarks under
 `valgrind --tool=callgrind` at `WAFI_SIMD=portable`. It compares instructions
-per iteration, ours and theirs, with `benches/callgrind-baseline.tsv`. CI runs
-it, and `--update` rewrites the baseline.
+per iteration, ours and theirs, with `benches/callgrind-baseline.tsv`. The
+nightly run runs it, and `--update` rewrites the baseline.
 
 ## Deliberate differences
 
@@ -125,7 +154,9 @@ describes its own. All of them:
 
 **cli.**
 - A value starting with `-` must be written `--opt=-x`.
-- After `--`, ours still reads a subcommand name.
+- After `--`, ours still reads a subcommand name (but no option, the
+  subcommand's either: `guard -- fetch-model --dir=/srv` is a usage error
+  in both).
 - When a line both asks for help and has a usage error, ours reports what
   comes first.
 - `help help` is not help to ours.
@@ -149,6 +180,12 @@ describes its own. All of them:
 - U+0085, U+2028 and U+2029 are no line breaks.
 - A top-level block scalar's indentation indicator counts from column -1.
 - `007` is the integer 7.
+- `-0o7`, `+0x1F` and `0b101` are text: the core schema's hexadecimal and
+  octal integers have no sign, and it has no binary ones (serde_yaml reads
+  -7, 31 and 5).
+- In flow, a lone `-` (`[-]`, `{a: -}`) is refused: `-` starts a plain scalar
+  only before a character the scalar may hold (yaml-test-suite G5U8);
+  libyaml reads `-`.
 - Anchors may hold any non-flow character.
 - `[:x]` is a plain scalar, and `{a:}` is `a` with an empty value.
 - In flow, `#` right after an indicator (`{a,#x}`) starts no comment (ours
@@ -158,16 +195,24 @@ describes its own. All of them:
   other than the standard ones, merge keys, anchors or tags on implicit keys,
   repeated keys, single-pair mappings in flow sequences.
 - Ours refuses flow collections that go back to their key's indentation, and a
-  block scalar indicator on the line after its key at the key's indentation.
+  block scalar indicator on the line after its key at the key's indentation
+  (also where a lone CR ends the key's line: `k:\r|-`).
 - Ours keeps integers past 64 bits and `.inf`/`.nan` as text.
 - Ours accepts control characters YAML does not allow in a stream (NUL among
   them).
 - A stream of only `...` is empty to ours (libyaml refuses it); a byte order
-  mark inside a document is refused by ours (libyaml takes it). Ours refuses
+  mark inside a document is refused by ours (libyaml takes it). libyaml
+  reads what follows a byte order mark starting the stream otherwise than
+  without it (`\u{feff}---` is the string `---`); ours reads the same with
+  and without the mark, and the rest is compared. Ours refuses
   empty explicit keys (`{? , a: 1}`) and tags it does not read (`!!binary`,
   `!!!`).
 - Reported 2026-12-25, excluded until fixed: ours takes tags libyaml cannot
   scan on flow keys (`{!d": 1}`).
+- Reported 2026-12-30, excluded until fixed: ours reads a byte order mark
+  after blank lines at the start as text (`\n\u{feff}:` is the key U+FEFF,
+  `\n\u{feff}\n` the string U+FEFF); YAML 1.2 takes it as a document
+  prefix.
 - libyaml refuses some long multi-line scalars, tabs before comments, and
   `!!null` without a value.
 
@@ -178,7 +223,7 @@ describes its own. All of them:
   (what ours accepts, it accepted, and idna's strict ToASCII accepts).
 - `hostname` with A-labels is checked against idna.
 - R-LDH labels (`ab--cd`) are accepted by ours, refused by jsonschema and UTS 46
-  CheckHyphens (for the owner to confirm).
+  CheckHyphens (not yet decided which is wanted).
 - Ours refuses Punycode past 1,000 characters to encode or 2,000 bytes to
   decode (quadratic time; a DNS label is 63 bytes at most). idna takes any
   length, so longer strings are left out.
@@ -257,7 +302,11 @@ them too): `<` or bare `"`/`'` quotes inside a start tag, `<` in an attribute
 value or name, attributes not separated by white space, an attribute or tag
 without a name, a character reference to a character XML does not allow,
 abrupt-closing `<!-->` / `<!--->` comments (`--` before `>`), a PI without a
-valid XML `Name` as its target, `<!DOCTYPE` outside the prolog or without white
+valid XML `Name` as its target, a DOCTYPE keyword in another case
+(`<!doctype`: XML 1.0 §2.8 spells it `<!DOCTYPE` and §6 matches literals
+exactly), a second DOCTYPE (§2.8), an XML declaration anywhere but at the
+very start (§2.8), `]]>` in character data (§2.4), `<!DOCTYPE` outside the
+prolog or without white
 space and a name or with trailing tokens / bare quotes / incomplete
 `SYSTEM`/`PUBLIC` external IDs, and a malformed XML declaration (read as one
 without a version, so the processor refuses the document as quick-xml's reading
@@ -299,9 +348,10 @@ Otherwise the same entries, paths, links, sizes and data, and errors at the
 same entry.
 
 **Bugs these tests found** (all reported, most fixed the same day): see
-~/wafi-work/reports/test-hardening.md. Fixed ones have regression tests in
-the crates' own `tests/` (crates/wafi-common/tests/yaml_conformance.rs,
-limits.rs; crates/wafi-core/tests/json_limits.rs).
+[testing.md](../../docs/development/testing.md#6-what-the-tests-found-2026-12-25-to-28).
+Fixed ones have regression tests in the crates' own `tests/`
+(`crates/wafi-common/tests/yaml_conformance.rs`, `limits.rs`;
+`crates/wafi-core/tests/json_limits.rs`).
 
 The comparisons the differential fuzz targets (fuzz/) share are in
 `src/diff/` (codecs, httpdate, JSON, YAML, Unicode), and the deliberate

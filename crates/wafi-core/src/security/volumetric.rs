@@ -5,7 +5,7 @@
 //! link in use. When that share stays over `threshold` for `for_secs`, it
 //! writes a `volumetric_suspected` audit event (at most every ten
 //! minutes) and, with `under_attack = true`, turns the under-attack mode
-//! on. What to do next is in docs/ddos-runbook.md.
+//! on. What to do next is in docs/security/ddos-runbook.md.
 
 use std::path::{Path, PathBuf};
 

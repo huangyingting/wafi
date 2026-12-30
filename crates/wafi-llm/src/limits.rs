@@ -87,10 +87,17 @@ impl Limiter {
         {
             return existing.clone();
         }
-        // Limits changed (or first use): start a fresh runtime.
-        let fresh = Arc::new(KeyRuntime::new(key));
-        self.keys.insert(key.id.clone(), fresh.clone());
-        fresh
+        // Limits changed (or first use): start a fresh runtime, under the
+        // shard's lock, so requests arriving together share the one made
+        // first (each with its own would each get the whole quota).
+        let mut slot = self
+            .keys
+            .entry(key.id.clone())
+            .or_insert_with(|| Arc::new(KeyRuntime::new(key)));
+        if !slot.value().matches(key) {
+            *slot.value_mut() = Arc::new(KeyRuntime::new(key));
+        }
+        slot.value().clone()
     }
 
     pub fn admit(&self, key: &KeyEntry) -> Result<Admission, Rejection> {

@@ -349,6 +349,15 @@ pub enum VariableName {
     MultipartUnmatchedBoundary,
     /// `MULTIPART_PART_HEADERS`
     MultipartPartHeaders,
+    /// WaFi: `GQL_ARGS` — the string arguments of a GraphQL request, keyed
+    /// `<field>.<argument>` (#151).
+    GqlArgs,
+    /// WaFi: `GQL_VARS` — the string variables of a GraphQL request, keyed
+    /// by path (`input:name`, `ids[0]`) (#151).
+    GqlVars,
+    /// WaFi: `GRPC_FIELDS` — the text fields of a gRPC request's Protobuf
+    /// messages, keyed by field path (#151).
+    GrpcFields,
     /// `MULTIPART_NAME` — the name of every multipart part.
     MultipartName,
     /// `MULTIPART_FILENAME` — the filename of every multipart part that has one.
@@ -436,8 +445,9 @@ pub enum VariableName {
 /// every `XML:` target in the stock rule set. Resolving those two costs nothing
 /// at request time and needs no XPath engine.
 ///
-/// Anything else is genuinely unsupported and is reported when the rules load,
-/// rather than resolving to nothing and leaving the rule silently dead.
+/// Any other expression is evaluated over the document's tree when it is read
+/// (`variables::xpath`); one outside the subset evaluated there is reported
+/// when the rules load, rather than resolving to nothing silently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XmlTarget {
     /// `XML:/*` -- element text.
@@ -534,6 +544,9 @@ impl VariableName {
             | VariableName::FilesCombinedSize
             | VariableName::UniqueId
             | VariableName::MultipartPartHeaders
+            | VariableName::GqlArgs
+            | VariableName::GqlVars
+            | VariableName::GrpcFields
             | VariableName::MultipartName
             | VariableName::MultipartFilename
             | VariableName::MultipartFilenameCharset
@@ -747,6 +760,9 @@ variable_names! {
     "MULTIPART_MISSING_SEMICOLON" => VariableName::MultipartMissingSemicolon,
     "MULTIPART_UNMATCHED_BOUNDARY" => VariableName::MultipartUnmatchedBoundary,
     "MULTIPART_PART_HEADERS" => VariableName::MultipartPartHeaders,
+    "GQL_ARGS" => VariableName::GqlArgs,
+    "GQL_VARS" => VariableName::GqlVars,
+    "GRPC_FIELDS" => VariableName::GrpcFields,
     "MULTIPART_NAME" => VariableName::MultipartName,
     "MULTIPART_FILENAME" => VariableName::MultipartFilename,
     "MULTIPART_FILENAME_CHARSET" => VariableName::MultipartFilenameCharset,
@@ -813,6 +829,9 @@ impl VariableName {
                 | Self::FilesTmpContent
                 | Self::FilesNames
                 | Self::MultipartPartHeaders
+                | Self::GqlArgs
+                | Self::GqlVars
+                | Self::GrpcFields
                 | Self::MultipartName
                 | Self::MultipartFilename
                 | Self::MultipartFilenameCharset
@@ -1032,8 +1051,15 @@ pub(crate) fn parse_single_variable(input: &str) -> Result<VariableSpec> {
         (false, input)
     };
 
-    // Find colon for selection (use memchr-style search)
-    let colon_pos = input.bytes().position(|b| b == b':');
+    // Find colon for selection (use memchr-style search). v3's scanner
+    // also takes a `.` after the name of a collection (`TX.score`).
+    let colon_pos = match input.bytes().position(|b| b == b':' || b == b'.') {
+        Some(dot) if input.as_bytes()[dot] == b'.' && !dot_selects(&input[..dot]) => input[dot..]
+            .bytes()
+            .position(|b| b == b':')
+            .map(|colon| dot + colon),
+        found => found,
+    };
 
     let (name_str, selection) = match colon_pos {
         Some(pos) => {
@@ -1070,9 +1096,58 @@ pub(crate) fn parse_single_variable(input: &str) -> Result<VariableSpec> {
     })
 }
 
+/// Whether v3's scanner reads `NAME.key` as `NAME:key` for this variable
+/// (the collections its scanner lists with `[:.]`).
+fn dot_selects(name: &str) -> bool {
+    [
+        "ARGS",
+        "ARGS_GET",
+        "ARGS_POST",
+        "ARGS_NAMES",
+        "ARGS_GET_NAMES",
+        "ARGS_POST_NAMES",
+        "ENV",
+        "FILES",
+        "FILES_NAMES",
+        "FILES_SIZES",
+        "FILES_TMP_CONTENT",
+        "FILES_TMPNAMES",
+        "GEO",
+        "GLOBAL",
+        "IP",
+        "MATCHED_VARS",
+        "MATCHED_VARS_NAMES",
+        "MULTIPART_FILENAME",
+        "MULTIPART_NAME",
+        "MULTIPART_PART_HEADERS",
+        "REQUEST_COOKIES",
+        "REQUEST_COOKIES_NAMES",
+        "REQUEST_HEADERS",
+        "REQUEST_HEADERS_NAMES",
+        "RESOURCE",
+        "RESPONSE_HEADERS",
+        "RESPONSE_HEADERS_NAMES",
+        "RULE",
+        "SESSION",
+        "TX",
+        "USER",
+    ]
+    .iter()
+    .any(|n| n.eq_ignore_ascii_case(name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dot_selects_a_key_of_a_collection_as_v3_reads_it() {
+        let vars = parse_variables("TX.partial|&ARGS.id|REQUEST_HEADERS.x.y").unwrap();
+        assert!(matches!(&vars[0].selection, Some(Selection::Key(k)) if k == "partial"));
+        assert!(vars[1].count_mode && vars[1].name == VariableName::Args);
+        assert!(matches!(&vars[2].selection, Some(Selection::Key(k)) if k == "x.y"));
+        assert!(parse_variables("REQUEST_URI.x").is_err());
+    }
 
     #[test]
     fn counted_names_are_the_target_without_its_ampersand() {

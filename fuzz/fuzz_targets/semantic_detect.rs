@@ -1,0 +1,220 @@
+//! Multi-language semantic detection engine (`wafi_semantic::Engine` with
+//! bounded decoding) on arbitrary bytes. Asserts no panic, no hang, and that:
+//! - every direct finding's span lies within the input across all 13 languages,
+//! - every prefilter accepts any input for which its analyser produces a finding,
+//! - `detect`, `detect_with_profile`, and `inspect_with_profile` agree,
+//! - `decode_variants` and `decode_variants_with_profile` produce identical variants,
+//!   and each variant's returned profile is its `ByteProfile`,
+//! - replaying a variant's path makes the same variant, its span map covers
+//!   the input, copied bytes map to equal input bytes, and every finding's
+//!   raw span lies within the input (#167),
+//! - `Engine::detect` and `Engine::inspect` agree on presence and max tier,
+//! - every `DetailedFinding.matched_snippet` is bounded to `<= 128` bytes,
+//! - `detect_request` is deterministic across repeated calls,
+//! - harmless padding of any length never turns a finding into "no finding,
+//!   complete" (#158), and a forged file header, control bytes or noise in
+//!   front of a High finding never clears it (#159).
+#![no_main]
+
+use libfuzzer_sys::fuzz_target;
+use wafi_semantic::context::{Field, Surface};
+use wafi_semantic::decode::{
+    DecodeConfig, decode_variants, decode_variants_with_profile, span_map,
+};
+use wafi_semantic::profile::ByteProfile;
+use wafi_semantic::{Config, Engine, Language, analyser};
+
+fuzz_target!(|data: &[u8]| {
+    let profile = ByteProfile::of(data);
+    for &lang in &Language::ALL {
+        let a = analyser(lang);
+        let direct = a.detect(data);
+        let with_prof = a.detect_with_profile(data, &profile);
+        let outcome = a.inspect_with_profile(data, &profile);
+        assert_eq!(
+            direct, with_prof,
+            "detect vs detect_with_profile mismatch for {lang:?}"
+        );
+        assert_eq!(
+            direct, outcome.finding,
+            "detect vs inspect_with_profile mismatch for {lang:?}"
+        );
+        if let Some(finding) = direct {
+            assert!(finding.span.start <= finding.span.end);
+            assert!(finding.span.end <= data.len());
+            if !finding.is_over_budget() {
+                assert!(
+                    a.maybe_matches(&profile),
+                    "prefilter rejected positive finding for {lang:?}"
+                );
+            }
+        }
+    }
+
+    let dcfg = DecodeConfig::default();
+    let d1 = decode_variants(data, &dcfg);
+    let d2 = decode_variants_with_profile(data, &profile, &dcfg);
+    assert_eq!(d1.variants, d2.variants);
+    assert_eq!(d1.over_budget, d2.over_budget);
+    // The decoder's profiles are the ones the engine uses (#167).
+    assert_eq!(d1.profiles.len(), d1.variants.len());
+    for (v, p) in d1.variants.iter().zip(&d1.profiles) {
+        assert_eq!(*p, ByteProfile::of(&v.bytes));
+    }
+    // Each variant maps back to the input: whole to whole, and every byte a
+    // step copied unchanged equals the raw byte it came from (#167).
+    if data.len() <= 8192 {
+        for v in &d1.variants {
+            let (bytes, map) = span_map(data, &v.path, &dcfg).expect("a variant's path replays");
+            assert_eq!(
+                bytes, v.bytes,
+                "replaying {:?} made another variant",
+                v.path
+            );
+            assert_eq!(map.steps().len(), v.path.len());
+            assert_eq!(map.to_raw(0..v.bytes.len()), 0..data.len());
+            for (pos, &b) in v.bytes.iter().enumerate() {
+                if let Some(r) = map.copied_from(pos) {
+                    assert_eq!(data[r], b, "copied byte {pos} maps to raw {r}");
+                }
+            }
+        }
+    }
+
+    let engine = Engine::new(
+        Config::default()
+            .with_decode()
+            .with_ssrf_oast_domains(["interact.sh", "oastify.com"]),
+    );
+    let best = engine.detect(data);
+    let report = engine.inspect(data);
+    let max_all = report.findings.iter().map(|d| d.finding.tier).max();
+    let best_tier = best.as_ref().map(|d| d.finding.tier);
+    assert_eq!(
+        best_tier, max_all,
+        "Engine::detect vs Engine::inspect max tier mismatch"
+    );
+    for d in &report.findings {
+        assert!(d.matched_snippet.len() <= 128);
+        // Every finding's span maps back into the input (#167).
+        let raw = d.raw_span.clone().expect("raw span of an engine finding");
+        assert!(raw.start <= raw.end && raw.end <= data.len());
+        if d.decode_path.is_empty() {
+            assert_eq!(raw, d.finding.span);
+        }
+    }
+
+    // Completeness & fake-magic invariant (#158, #159):
+    // Prepending a fake `%PDF-1.4\n` header when `data` produced a raw finding
+    // and begins with an explicit syntactic boundary (`'`, `"`, `;`, `<`, `{`, `|`)
+    // must never silently clear a finding (valid PDF binary verification must reject fake magic).
+    // A finding read from the value as a JSON document (`json_value`) is no
+    // exemption case: any prefix makes the value not JSON.
+    if let Some(ref b) = best
+        && b.decode_path.is_empty()
+        && b.finding.context != "json_value"
+        && data.len() <= 2048
+        && matches!(data.first(), Some(b'\'' | b'"' | b';' | b'<' | b'{' | b'|'))
+    {
+        let mut padded = Vec::with_capacity(9 + data.len());
+        padded.extend_from_slice(b"%PDF-1.4\n");
+        padded.extend_from_slice(data);
+        let pad_rep = engine.inspect(&padded);
+        assert!(
+            pad_rep.best.is_some() || !pad_rep.is_complete(),
+            "fake %PDF-1.4\\n prefix silently cleared {:?} finding",
+            b.finding.construct
+        );
+    }
+
+    // Padding invariant (#158): a sample still detected after two units of a
+    // harmless padding is never "no finding, complete" after any longer run.
+    if let Some(ref b) = best
+        && !b.finding.is_over_budget()
+        && data.len() <= 4096
+    {
+        const PADS: &[&[u8]] = &[
+            b" ",
+            b"a ",
+            b"1;",
+            b"1+",
+            b"\"aaa\",",
+            b"http://a.com/ ",
+            b"%41",
+        ];
+        const LENGTHS: &[usize] = &[600, 1100, 2100, 4200, 17_500];
+        let sel = data
+            .iter()
+            .fold(0usize, |h, &c| h.wrapping_mul(31).wrapping_add(c as usize));
+        let unit = PADS[sel % PADS.len()];
+        // Past the 128 KiB scan windows only now and then: it is slow.
+        let len = if sel % 16 == 0 {
+            140_000
+        } else {
+            LENGTHS[(sel / PADS.len()) % LENGTHS.len()]
+        };
+        let pad = |n: usize| {
+            let mut v = unit.repeat(n.div_ceil(unit.len()));
+            v.extend_from_slice(data);
+            v
+        };
+        if engine.detect(&pad(2 * unit.len())).is_some() {
+            let rep = engine.inspect(&pad(len));
+            assert!(
+                rep.best.is_some() || !rep.is_complete(),
+                "{len} B of {:?} padding silently cleared {:?}",
+                String::from_utf8_lossy(unit),
+                b.finding.construct
+            );
+        }
+    }
+
+    // Exemption invariant (#159): a forged file header, control bytes or
+    // telemetry noise in front of a High finding never clears it. A shell
+    // command at the start of a value that starts with a redirection is no
+    // case: what is glued in front is that simple command's first word, and
+    // the command becomes its argument (`x <a php a>a` runs `x`).
+    if let Some(ref b) = best
+        && b.finding.tier == wafi_semantic::Tier::High
+        && b.decode_path.is_empty()
+        && b.finding.context != "json_value"
+        && data.len() <= 2048
+        && matches!(data.first(), Some(b'\'' | b'"' | b';' | b'<' | b'|' | b'`'))
+        && !(b.language == Language::Shell && data[0] == b'<' && b.finding.span.start == 0)
+    {
+        const PREFIXES: &[&[u8]] = &[
+            b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\x01\0\0\0\x01\0\x08\x06\0\0\0\x1f\x15\xc4\x89",
+            b"\x1f\x8b\x08\0\0\0\0\0\0\x03\xed\x9d\x0b\x70\x14\xd5\x99\xc7\x7f\x92\x1b\x8c\xde\xf1\x03",
+            b"\x01abc\x01abc\x01abc\x01abc\x01abc\x01abc\x01abc\x01abc\x01abc\x01abc\x01abc\x01abc",
+            b"!@#%^*~[]{}?:!@#%^*~[]{}?:!@#%^*~[]{}?:!@#%^*~[]{}?:!@#%^*~[]{}?: ",
+        ];
+        for prefix in PREFIXES {
+            // A NUL ends a file name: a path behind a NUL-bearing header is no
+            // longer a traversal, which is no exemption.
+            if b.language == wafi_semantic::Language::Path && prefix.contains(&0) {
+                continue;
+            }
+            let mut wrapped = prefix.to_vec();
+            wrapped.extend_from_slice(data);
+            let rep = engine.inspect(&wrapped);
+            assert!(
+                rep.best.is_some() || !rep.is_complete(),
+                "prefix {:?} silently cleared {:?}",
+                String::from_utf8_lossy(prefix),
+                b.finding.construct
+            );
+        }
+    }
+
+    // Whole-request determinism (#165).
+    if data.len() >= 4 {
+        let mid = data.len() / 2;
+        let fields = [
+            Field::new(Surface::QueryValue, Some("a"), &data[..mid]),
+            Field::new(Surface::FormField, Some("a"), &data[mid..]),
+        ];
+        let v1 = engine.detect_request(&fields);
+        let v2 = engine.detect_request(&fields);
+        assert_eq!(v1, v2);
+    }
+});

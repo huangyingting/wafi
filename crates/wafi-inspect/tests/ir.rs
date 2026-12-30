@@ -113,7 +113,10 @@ fn every_body_type() {
         },
         request("/", &[("Content-Type", "text/xml")], xml_body),
     );
-    assert_eq!(args(&xml_on), pairs(&[("xml.order.item", "widget")]));
+    assert_eq!(
+        args(&xml_on),
+        pairs(&[("xml.order.item.@id", "7"), ("xml.order.item", "widget")])
+    );
 
     let mp = b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\none\r\n--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x.txt\"\r\n\r\nfile\r\n--b--\r\n";
     let multipart = ir(
@@ -249,7 +252,7 @@ fn hostile_bodies_stay_bounded_and_linear() {
 }
 
 #[test]
-fn issue126_malformed_bodies_flag_error_and_salvage_values() {
+fn malformed_bodies_flag_error_and_salvage_values() {
     // F-E14-1: NUL byte in multipart part header name still exposes field1.
     let mp = b"--real\r\ncontent-disposition: form-data; name=\"_charset_\"\r\n\r\nutf-8\r\n\
                --real\r\ncontent-disposition: form-data; name=\"field1\"\r\n\
@@ -333,6 +336,180 @@ fn issue126_malformed_bodies_flag_error_and_salvage_values() {
             .iter()
             .any(|(n, v)| *n == "ndjson.1.ok" && *v == "' OR 1=1 --"),
         "missing line 1 after malformed line 0: {nd_vals:?}"
+    );
+}
+
+#[test]
+fn json_salvage_pass2_budget_and_multipart_spans_stay_linear() {
+    // Alert #6: Pass-2 JSON salvage with `\x00:` key and thousands of repeated
+    // deep keys must respect the argument budget and stay fast (no O(N*D) clones).
+    let mut body = b"{\"trigger\x00:\"1\"".to_vec();
+    body.extend_from_slice(b",\"deep\":");
+    for i in 0..40 {
+        body.extend_from_slice(format!("{{\"k{i}_{}\":", "x".repeat(40)).as_bytes());
+    }
+    body.push(b'[');
+    for i in 0..2000 {
+        if i > 0 {
+            body.push(b',');
+        }
+        body.extend_from_slice(b"\"v\"");
+    }
+    body.push(b']');
+    body.extend_from_slice(&[b'}'; 41]);
+    let t = Instant::now();
+    let j_ir = ir("/json", &[("Content-Type", "application/json")], &body);
+    assert!(j_ir.model().body_error.is_some());
+    assert!(
+        t.elapsed() < Duration::from_secs(2),
+        "JSON salvage Pass-2 took {:?}",
+        t.elapsed()
+    );
+
+    // Alert #12: Ir::spans() with many multipart fields stays O(N) and maps spans accurately.
+    let mut mp = Vec::new();
+    for i in 0..2000 {
+        mp.extend_from_slice(
+            format!("--b\r\nContent-Disposition: form-data; name=\"f{i}\"\r\n\r\nval{i}\r\n")
+                .as_bytes(),
+        );
+    }
+    mp.extend_from_slice(b"--b--\r\n");
+    let mp_ir = ir(
+        "/mp",
+        &[("Content-Type", "multipart/form-data; boundary=b")],
+        &mp,
+    );
+    let t = Instant::now();
+    let mut count = 0usize;
+    for v in mp_ir.values_from(Source::Multipart) {
+        let span = v.span().expect("multipart value must have body span");
+        assert_eq!(&mp[span], v.text.as_bytes());
+        count += 1;
+    }
+    assert_eq!(count, 2000);
+    assert!(
+        t.elapsed() < Duration::from_millis(500),
+        "multipart span lookup took {:?}",
+        t.elapsed()
+    );
+
+    // Pass-38 Alert #14: Empty fields, same-name file uploads, and
+    // transfer-decoded multipart fields must stay 1-to-1 aligned with spans.
+    let tricky_mp = concat!(
+        "--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n\r\n",
+        "--b\r\nContent-Disposition: form-data; name=\"x\"; filename=\"f.bin\"\r\n\r\nFILE_BYTES\r\n",
+        "--b\r\nContent-Disposition: form-data; name=\"x\"\r\nContent-Transfer-Encoding: base64\r\n\r\nU0VDUkVU\r\n",
+        "--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nREAL_FIELD\r\n",
+        "--b--\r\n"
+    )
+    .as_bytes();
+    let tricky_ir = ir(
+        "/mp",
+        &[("Content-Type", "multipart/form-data; boundary=b")],
+        tricky_mp,
+    );
+    let vals: Vec<_> = tricky_ir.values_from(Source::Multipart).collect();
+    assert_eq!(vals.len(), 4);
+    assert_eq!(vals[0].text, "");
+    assert_eq!(vals[0].span(), None, "empty field must have None span");
+    assert_eq!(vals[1].text, "U0VDUkVU");
+    assert_eq!(&tricky_mp[vals[1].span().unwrap()], b"U0VDUkVU");
+    assert_eq!(vals[2].text, "SECRET");
+    assert_eq!(&tricky_mp[vals[2].span().unwrap()], b"U0VDUkVU");
+    assert_eq!(vals[3].text, "REAL_FIELD");
+    assert_eq!(&tricky_mp[vals[3].span().unwrap()], b"REAL_FIELD");
+
+    // Pass-39 Alert #13: Interleaved duplicate field names (`a`, `b`, `a`) are
+    // grouped by key in `HashMapCollection`; spans must follow the same key order.
+    let interleaved_mp = concat!(
+        "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nALPHA_1\r\n",
+        "--b\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\nBETA_ONLY\r\n",
+        "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nALPHA_2_LONG\r\n",
+        "--b--\r\n"
+    )
+    .as_bytes();
+    let inter_ir = ir(
+        "/mp",
+        &[("Content-Type", "multipart/form-data; boundary=b")],
+        interleaved_mp,
+    );
+    let ivals: Vec<_> = inter_ir.values_from(Source::Multipart).collect();
+    assert_eq!(ivals.len(), 3);
+    for v in &ivals {
+        let span = v.span().expect("interleaved field must have body span");
+        assert_eq!(
+            &interleaved_mp[span],
+            v.text.as_bytes(),
+            "span misaligned for field {:?} value {:?}",
+            v.name,
+            v.text
+        );
+    }
+    assert_eq!(ivals[0].text, "ALPHA_1");
+    assert_eq!(ivals[1].text, "ALPHA_2_LONG");
+    assert_eq!(ivals[2].text, "BETA_ONLY");
+}
+
+#[test]
+fn pua_standin_codepoints_preserve_utf8_and_with_model_keeps_processor() {
+    use wafi_inspect::decode::{DecodeBudget, Decoding};
+
+    // Alert 8: literal U+F780 in query and header must round-trip as valid UTF-8
+    // bytes (`EF 9E 80`) and never corrupt embedded JSON decoding.
+    let json_val = "{\"a\":\"\u{F780}\",\"q\":\"<script>\"}";
+    let pua_ir = ir(&format!("/?j={json_val}"), &[("X-Custom", json_val)], b"");
+    let q = pua_ir
+        .values_from(Source::Query)
+        .find(|v| v.name == "j")
+        .unwrap();
+    assert_eq!(q.bytes().as_ref(), json_val.as_bytes());
+    assert!(
+        q.decoded(&DecodeBudget::default())
+            .iter()
+            .any(|v| v.path == [Decoding::Json]
+                && String::from_utf8_lossy(&v.bytes).contains("<script>"))
+    );
+    let h = pua_ir
+        .values_from(Source::Header)
+        .find(|v| v.name == "X-Custom")
+        .unwrap();
+    assert_eq!(h.bytes().as_ref(), json_val.as_bytes());
+    assert!(
+        h.decoded(&DecodeBudget::default())
+            .iter()
+            .any(|v| v.path == [Decoding::Json]
+                && String::from_utf8_lossy(&v.bytes).contains("<script>"))
+    );
+
+    // Alert 9: Ir::with_model with model.body_processor == "" (unknown type parsed
+    // as form args by Transaction) must NOT leave Ir::processor as Processor::Ndjson.
+    let req = request(
+        "/nd",
+        &[("Content-Type", "application/x-ndjson")],
+        b"payload=UNION+SELECT+1",
+    );
+    let mut model = wafi_inspect::model::RequestData::new();
+    model.set_method("POST");
+    model.set_uri("/nd");
+    model.add_header("content-type", "application/x-ndjson");
+    model.append_body(&req.body);
+    model.parse_form_body_with_limit(false);
+    // Transaction leaves `body_processor` empty when no body processor matched.
+    assert_eq!(model.body_processor, "");
+    let adopted = Ir::with_model(Arc::new(Config::default()), &req, model);
+    assert_eq!(adopted.processor(), Processor::Auto);
+    assert!(
+        adopted
+            .values_from(Source::Form)
+            .any(|v| v.name == "payload" && v.text == "UNION SELECT 1"),
+        "adopted model lost form values under application/x-ndjson"
+    );
+    assert!(
+        adopted
+            .arguments()
+            .any(|(name, val)| name == "payload" && val == "UNION SELECT 1"),
+        "adopted model lost form arguments under application/x-ndjson"
     );
 }
 

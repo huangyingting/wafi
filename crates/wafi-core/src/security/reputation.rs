@@ -25,6 +25,8 @@ pub const DEFAULT_SIGNALS: &[(&str, f64)] = &[
     ("ja4_refused", 5.0),
     ("client_mismatch", 4.0),
     ("api_violation", 3.0),
+    ("api:excessive_data", 6.0),
+    ("bola_suspect", 8.0),
     ("antivirus", 10.0),
     ("schema", 2.0),
 ];

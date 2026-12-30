@@ -8,12 +8,12 @@ mod standard;
 mod value;
 
 pub use self::map::{
-    AsHeaderName, Drain, Entry, GetAll, HeaderMap, IntoHeaderName, IntoIter, Iter, IterMut, Keys,
-    MaxSizeReached, OccupiedEntry, VacantEntry, ValueDrain, ValueIter, ValueIterMut, Values,
-    ValuesMut,
+    AsHeaderName, Drain, Entry, GetAll, HeaderMap, HeaderMapBuilder, IntoHeaderName, IntoIter,
+    Iter, IterMut, Keys, MaxSizeReached, OccupiedEntry, VacantEntry, ValueDrain, ValueIter,
+    ValueIterMut, Values, ValuesMut,
 };
 pub use self::name::{HeaderName, InvalidHeaderName};
-pub use self::value::{HeaderValue, InvalidHeaderValue, ToStrError};
+pub use self::value::{HeaderValue, HeaderValueBlock, InvalidHeaderValue, ToStrError};
 
 #[rustfmt::skip]
 pub use self::standard::{

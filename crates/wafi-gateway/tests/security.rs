@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_common::json::Value;
-use wafi_core::config::{Config, Edge, RequiredHeader, SecurityConfig, Site, SiteKind};
-use wafi_core::waf::{WafConfig, WafMode};
+use wafi_core::config::{Config, Edge, RequiredHeader, SecurityConfig, Site, SiteKind, SiteRoute};
+use wafi_core::waf::WafConfig;
 use wafi_core::{App, admin_router, public_router};
 use wafi_gateway::{Settings, build};
 use wafi_http_types::HeaderMap;
@@ -102,41 +102,44 @@ struct Gateway {
     http: reqwest::Client,
 }
 
+/// A policy with the WAF blocking everywhere (the WAF's mode is the
+/// policy's, #175).
+fn blocking(policy: &str) -> String {
+    format!("{policy}\n[defaults]\nwaf = {{ mode = \"block\" }}\n")
+}
+
 impl Gateway {
     async fn start(policy: &str, customize: impl FnOnce(&mut Config)) -> Self {
         let dir = wafi_common::scratch::Scratch::dir("wafi-security");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("policy.toml"), policy).unwrap();
+        std::fs::write(dir.join("policy.toml"), blocking(policy)).unwrap();
         let up = upstream().await;
         let mut config = Config {
             sites: vec![
                 Site {
+                    name: "app".into(),
                     hosts: vec!["app.test".into()],
                     kind: SiteKind::proxy(),
                     upstreams: vec![format!("http://{up}")],
                     routes: vec![],
-                    waf: None,
                     max_body_bytes: None,
                     ..Default::default()
                 },
                 Site {
+                    name: "llm".into(),
                     hosts: vec!["llm.test".into()],
                     kind: SiteKind::new("llm"),
                     upstreams: vec![],
                     routes: vec![],
-                    waf: None,
                     max_body_bytes: None,
                     ..Default::default()
                 },
             ],
             waf: Some(WafConfig {
-                mode: WafMode::Block,
-                rules: vec![
-                    repo("deploy/gateway/waf/wafi-engine.conf"),
-                    repo("third_party/coreruleset/crs-setup.conf.example"),
-                    repo("deploy/gateway/waf/wafi-before-crs.conf"),
-                    repo("third_party/coreruleset/rules/*.conf"),
-                ],
+                crs: Some(repo("third_party/coreruleset")),
+                semantic: false,
+                before_crs: Vec::new(),
+                rules: vec![],
             }),
             edge: Edge {
                 // Tests reach the gateway from loopback and present the
@@ -452,7 +455,7 @@ async fn policy_reloads_while_running() {
     let policy = gw.dir.join("policy.toml");
     std::fs::write(
         &policy,
-        "[[rules]]\nname = \"beta\"\naction = \"block\"\nwhen = { path = [\"/beta\"] }\n",
+        blocking("[[rules]]\nname = \"beta\"\naction = \"block\"\nwhen = { path = [\"/beta\"] }\n"),
     )
     .unwrap();
     let mut blocked = false;
@@ -485,7 +488,7 @@ async fn policy_reloads_while_running() {
     // WAF tuning changes rebuild the rule set.
     std::fs::write(
         &policy,
-        "[waf.sites.\"app.test\"]\ndisable_rules = [\"942100-942999\"]\n",
+        blocking("[sites.app]\nwaf = { disable_rules = [\"942100-942999\"] }\n"),
     )
     .unwrap();
     let reload = reqwest::Client::new()
@@ -510,12 +513,20 @@ async fn policy_reloads_while_running() {
 
 #[tokio::test]
 async fn proxy_sites_accept_forms_and_tuning_is_per_site() {
+    // A path's exclusion is its route's (#175).
     let gw = Gateway::start(
         r#"
-        [waf.sites."app.test"]
-        exclusions = [{ tags = ["attack-xss"], target = "ARGS:html", path = "/cms" }]
+        [sites.app.routes."/cms/"]
+        waf = { exclusions = [{ tags = ["attack-xss"], target = "ARGS:html" }] }
         "#,
-        |_| {},
+        |config| {
+            let site = &mut config.sites[0];
+            site.routes.push(SiteRoute {
+                path: "/cms/".into(),
+                upstreams: site.upstreams.clone(),
+                ..Default::default()
+            });
+        },
     )
     .await;
     let post = |path: &'static str, body: &'static str| {
@@ -577,6 +588,16 @@ fn solve(token: &str) -> String {
     let bits: u32 = token.split('.').nth(2).unwrap().parse().unwrap();
     (0u64..)
         .find(|n| wafi_core::security::challenge::work(&format!("{token}{n}")) >= bits)
+        .unwrap()
+        .to_string()
+}
+
+/// A nonce that does not solve `token`'s proof of work. A fixed one (say
+/// "000") solves a random token by chance, once in 2^difficulty tokens.
+fn wrong_nonce(token: &str) -> String {
+    let bits: u32 = token.split('.').nth(2).unwrap().parse().unwrap();
+    (0u64..)
+        .find(|n| wafi_core::security::challenge::work(&format!("{token}{n}")) < bits)
         .unwrap()
         .to_string()
 }
@@ -658,9 +679,13 @@ async fn browsers_solve_the_challenge_and_get_a_clearance() {
             )
             .send()
     };
-    let wrong = post(token.clone(), "0".repeat(3), "Mozilla/5.0 Firefox/130")
-        .await
-        .unwrap();
+    let wrong = post(
+        token.clone(),
+        wrong_nonce(&token),
+        "Mozilla/5.0 Firefox/130",
+    )
+    .await
+    .unwrap();
     assert_eq!(wrong.status(), 403);
     let solved = post(token.clone(), solve(&token), "Mozilla/5.0 Firefox/130")
         .await
@@ -792,11 +817,11 @@ async fn ja4_fingerprints_are_recorded_and_matchable() {
             key_file: dir.join("key.pem"),
         }),
         sites: vec![Site {
+            name: "default".into(),
             hosts: vec![],
             kind: SiteKind::proxy(),
             upstreams: vec![format!("http://{up}")],
             routes: vec![],
-            waf: None,
             max_body_bytes: None,
             ..Default::default()
         }],
@@ -862,7 +887,7 @@ async fn ja4_fingerprints_are_recorded_and_matchable() {
 async fn responses_are_inspected_on_opted_in_sites() {
     let gw = Gateway::start(
         r#"
-        [sites."app.test"]
+        [sites.app]
         inspect_responses = true
         "#,
         |_| {},
@@ -895,26 +920,49 @@ async fn responses_are_inspected_on_opted_in_sites() {
     );
 }
 
+/// Request bodies held to the JSON Schemas of the site's API contract
+/// (`[sites.<name>] api`, the only body-schema mechanism): a body that
+/// does not match, is not JSON or is missing (an empty POST, no
+/// Content-Length, chunked framing) is refused, also on spellings of the
+/// path an application may route to the same handler.
 #[tokio::test]
-async fn request_bodies_are_validated_against_schemas() {
+async fn request_bodies_are_validated_against_the_api_contract() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let gw = Gateway::start("", |_| {}).await;
     std::fs::write(
-        gw.dir.join("order.json"),
-        r#"{"type":"object","required":["item","qty"],"additionalProperties":false,
-            "properties":{"item":{"type":"string","maxLength":40},"qty":{"$ref":"common.json#/$defs/positive"}}}"#,
+        gw.dir.join("orders.yaml"),
+        r##"
+openapi: 3.0.3
+info: {title: orders, version: "1"}
+paths:
+  /api/orders:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/Order"}
+components:
+  schemas:
+    Order:
+      type: object
+      required: [item, qty]
+      additionalProperties: false
+      properties:
+        item: {type: string, maxLength: 40}
+        qty: {$ref: "#/components/schemas/Positive"}
+    Positive: {type: integer, minimum: 1}
+"##,
     )
     .unwrap();
-    std::fs::write(
-        gw.dir.join("common.json"),
-        r#"{"$defs":{"positive":{"type":"integer","minimum":1}}}"#,
-    )
-    .unwrap();
+    // Block, but let routes outside the description through unvalidated.
     std::fs::write(
         gw.dir.join("policy.toml"),
-        format!(
-            "[sites.\"app.test\"]\nschemas = [{{ path = \"/api/orders\", schema_file = \"{}\" }}]\n",
-            gw.dir.join("order.json").display()
-        ),
+        blocking(&format!(
+            "[sites.app.api]\nmode = \"block\"\nopenapi = \"{}\"\n\
+             [sites.app.api.policy]\nunknown_endpoint = \"off\"\n",
+            gw.dir.join("orders.yaml").display()
+        )),
     )
     .unwrap();
     gw.app.security.reload(false).await.unwrap();
@@ -940,12 +988,11 @@ async fn request_bodies_are_validated_against_schemas() {
         .await
         .unwrap();
     assert_eq!(bad.status(), 400);
-    let details: Value = bad.json().await.unwrap();
-    let text = details["details"].to_string();
-    assert!(text.contains("/qty") && text.contains("admin"), "{text}");
+    let text = bad.text().await.unwrap();
+    assert!(text.contains("qty") && text.contains("admin"), "{text}");
     assert_eq!(post("/api/orders", "not json").await.unwrap().status(), 400);
     // Empty POST (no Content-Length / Content-Length: 0, no Content-Type)
-    // must still enforce `[sites.schemas]`.
+    // must still meet `requestBody.required`.
     assert_eq!(
         gw.http
             .post(format!("{}/api/orders", gw.url))
@@ -958,20 +1005,50 @@ async fn request_bodies_are_validated_against_schemas() {
             .unwrap()
             .status(),
         400,
-        "empty POST must not bypass [sites.schemas]"
+        "empty POST must not bypass the contract's request body"
     );
+    // Framings without a Content-Length: none (no body), and chunked.
+    let addr = gw.url.trim_start_matches("http://").to_string();
+    for (label, framing) in [
+        ("no-content-length", "\r\n".to_string()),
+        ("chunked", {
+            let body = r#"{"item":"book","qty":0,"admin":true}"#;
+            format!(
+                "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                body.len()
+            )
+        }),
+    ] {
+        let mut conn = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let request = format!(
+            "POST /api/orders HTTP/1.1\r\nHost: app.test\r\nX-Forwarded-For: 198.51.100.1\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: close\r\n{framing}"
+        );
+        conn.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), conn.read_to_end(&mut response)).await;
+        let status = String::from_utf8_lossy(&response)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            status.contains(" 400 "),
+            "{label} skipped the contract: {status}"
+        );
+    }
     // Spellings an application may route to the same handler do not get
-    // around the schema.
+    // around the contract.
     for path in [
         "/api/orders/",
         "/API/Orders",
         "/api/%6frders",
         "//api/./orders",
+        "/api/orders;x",
     ] {
         let resp = post(path, r#"{"item":"book","qty":0,"admin":true}"#)
             .await
             .unwrap();
-        assert_eq!(resp.status(), 400, "{path} skipped the schema");
+        assert_eq!(resp.status(), 400, "{path} skipped the contract");
     }
     // Other routes are not validated.
     assert_eq!(
@@ -981,7 +1058,7 @@ async fn request_bodies_are_validated_against_schemas() {
             .status(),
         200
     );
-    assert!(gw.audit().await.iter().any(|e| e["source"] == "schema"));
+    assert!(gw.audit().await.iter().any(|e| e["source"] == "api"));
 }
 
 #[tokio::test]
@@ -989,9 +1066,7 @@ async fn uploads_are_scanned_for_malware() {
     use wafi_core::security::antivirus::{EICAR, fake_clamd};
     let clamd = fake_clamd().await;
     let gw = Gateway::start(
-        &format!(
-            "[antivirus]\nclamd = \"tcp:{clamd}\"\n\n[sites.\"app.test\"]\nscan_uploads = true\n"
-        ),
+        &format!("[antivirus]\nclamd = \"tcp:{clamd}\"\n\n[sites.app]\nscan_uploads = true\n"),
         |_| {},
     )
     .await;
@@ -1021,7 +1096,7 @@ async fn uploads_are_scanned_for_malware() {
     // Without a scanner, uploads are refused (fail closed).
     std::fs::write(
         gw.dir.join("policy.toml"),
-        "[antivirus]\nclamd = \"tcp:127.0.0.1:1\"\ntimeout_ms = 500\n\n[sites.\"app.test\"]\nscan_uploads = true\n",
+        blocking("[antivirus]\nclamd = \"tcp:127.0.0.1:1\"\ntimeout_ms = 500\n\n[sites.app]\nscan_uploads = true\n"),
     )
     .unwrap();
     gw.app.security.reload(false).await.unwrap();
@@ -1047,7 +1122,7 @@ async fn websocket_messages_are_inspected() {
     use tokio_tungstenite::tungstenite::Message;
     let gw = Gateway::start(
         r#"
-        [sites."app.test"]
+        [sites.app]
         websocket = { max_message_bytes = 1024, max_messages_per_minute = 5, allow_binary = false }
         "#,
         |_| {},

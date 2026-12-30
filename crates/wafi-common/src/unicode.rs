@@ -1348,7 +1348,7 @@ mod tests {
     /// NFC(c4, c5) = c4, NFD and NFKC likewise, for every line.
     #[test]
     fn unicode_normalization_test() {
-        let Ok(dir) = std::env::var("WAFI_TEST_UCD") else {
+        let Some(dir) = crate::test_env::require("WAFI_TEST_UCD") else {
             return;
         };
         let text = std::fs::read_to_string(format!("{dir}/NormalizationTest.txt")).unwrap();
@@ -1380,7 +1380,7 @@ mod tests {
     }
 
     #[test]
-    fn pass13_streaming_unicode_equivalence_and_single_char_helpers() {
+    fn streaming_normalization_matches_whole_string_helpers() {
         // Multi-step starter composition (Hangul L+V+T, Kana+dakuten, accented Latin,
         // combining-mark canonical reordering, compatibility ligatures, and U+FDFA).
         let samples = [

@@ -1,4 +1,4 @@
-//! Message semantics shared by every HTTP version (docs/http-architecture.md,
+//! Message semantics shared by every HTTP version (docs/architecture/http.md,
 //! L2): the field rules of RFC 9110 and the request rules of HTTP/1.1
 //! (RFC 9112), HTTP/2 (RFC 9113 §8.2, §8.3) and HTTP/3 (RFC 9114 §4.2,
 //! §4.3), as functions over names and values that every server driver

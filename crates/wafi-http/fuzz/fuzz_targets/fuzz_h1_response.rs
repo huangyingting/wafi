@@ -2,7 +2,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use wafi_http::proto::h1::{BodyFraming, Limits, ParseStatus, parse_response_head};
-use wafi_http::headers::ParsedHeaders;
+use wafi_http::headers::{KnownHeader, ParsedHeaders};
 
 fuzz_target!(|data: &[u8]| {
     if data.len() > 65_536 {
@@ -43,6 +43,57 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             assert!(!(saw_cl && saw_te), "response accepted both CL and TE");
+
+            // The proxied build of the fields: every non-hop-by-hop field
+            // not nominated by `Connection` is kept, with its value.
+            let stripped = headers
+                .to_header_map_stripped(data)
+                .expect("parsed fields convert");
+            let full = headers.to_header_map(data).expect("parsed fields convert");
+            assert!(stripped.len() <= full.len());
+            let nominated = |name: &[u8]| {
+                headers.iter_known(KnownHeader::Connection).any(|c| {
+                    c.value(data)
+                        .split(|&b| b == b',')
+                        .any(|t| t.trim_ascii().eq_ignore_ascii_case(name))
+                })
+            };
+            let kept: Vec<_> = headers
+                .as_slice()
+                .iter()
+                .filter(|h| !h.known.is_hop_by_hop() && !nominated(h.name(data)))
+                .collect();
+            assert_eq!(stripped.len(), kept.len());
+            for h in &kept {
+                let name = wafi_http_types::header::HeaderName::from_bytes(h.name(data)).unwrap();
+                assert!(
+                    stripped
+                        .get_all(&name)
+                        .iter()
+                        .any(|v| v.as_bytes() == h.value(data)),
+                    "kept field lost its value"
+                );
+            }
+            // The same map as plain `append`s of each kept field make (the
+            // builder's bit-set lookup and the one-pass value check change
+            // nothing), every name spelled as on the wire, lowercased.
+            let mut reference = wafi_http_types::HeaderMap::new();
+            for h in &kept {
+                reference.append(
+                    wafi_http_types::header::HeaderName::from_bytes(h.name(data)).unwrap(),
+                    wafi_http_types::header::HeaderValue::from_bytes(h.value(data)).unwrap(),
+                );
+            }
+            assert!(stripped.iter().eq(reference.iter()), "builder differs from append");
+            for (name, _) in stripped.iter().chain(full.iter()) {
+                assert!(
+                    headers
+                        .as_slice()
+                        .iter()
+                        .any(|h| h.name(data).to_ascii_lowercase() == name.as_str().as_bytes()),
+                    "name not spelled as on the wire"
+                );
+            }
 
             let mut prefix_headers = ParsedHeaders::with_capacity(32);
             for &cut in &[

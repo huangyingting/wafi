@@ -1,5 +1,5 @@
 //! Where the inspection layer meets the compute scheduler (`wafi-runtime`,
-//! docs/performance-architecture.md §3). Small traits, so either side can
+//! docs/performance/architecture.md §3). Small traits, so either side can
 //! land first: `wafi-runtime` implements them, and until then the
 //! defaults here run everything inline and cache nothing.
 

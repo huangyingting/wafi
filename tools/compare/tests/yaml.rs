@@ -2,9 +2,9 @@
 //! `serde_json::Value`, as the gateway read OpenAPI descriptions):
 //!
 //! - the YAML files in the repository (its workflows, and the CRS
-//!   regression tests where scripts/crs-conformance.sh checked them out),
+//!   regression tests where scripts/test/crs-conformance.sh checked them out),
 //!   and a directory of more where `WAFI_TEST_YAML_CORPUS` names one
-//!   (`scripts/testdata/fetch.sh crs_tests`, OpenAPI descriptions);
+//!   (`scripts/test/testdata/fetch.sh crs_tests`, OpenAPI descriptions);
 //! - random JSON values written as YAML in random styles (block and flow
 //!   collections, compact sequences, plain, quoted and block scalars,
 //!   anchors and aliases, comments), which both must read back as the
@@ -57,7 +57,7 @@ fn corpus() -> Vec<(String, String)> {
 fn corpus_agrees() {
     let corpus = corpus();
     // The CRS regression tests (crates/wafi-modsec/test-rules, or
-    // `scripts/testdata/fetch.sh crs_tests` and WAFI_TEST_YAML_CORPUS)
+    // `scripts/test/testdata/fetch.sh crs_tests` and WAFI_TEST_YAML_CORPUS)
     // are 337 files; the repository's own workflows a few.
     eprintln!("yaml corpus: {} files", corpus.len());
     assert!(!corpus.is_empty());
@@ -375,4 +375,31 @@ fn edited_documents_agree() {
         },
         |doc| compare_doc(doc),
     );
+}
+
+/// Documents the daily run of 2026-12-30 and diff_yaml found ours and
+/// serde_yaml reading apart, each a deliberate difference (src/diff/yaml.rs):
+/// a lone `-` in flow, a signed octal integer, a block scalar indicator on
+/// the line after its key where a lone CR ends the key's line, and what
+/// follows a starting byte order mark; and one reported, left out until
+/// fixed (a byte order mark after blank lines).
+#[test]
+fn found_differences_stay_deliberate() {
+    for doc in [
+        "    dependsOn: [-]\n    jobs:\n      - template: templates/matrix.yml\n",
+        "{a: -}\n",
+        "      -0o7\n",
+        "a: +0x1F\nb: 0b101\n",
+        "in'fo: \r|-\n\n",
+        "m'eta:\r|-\n\n",
+        // (diff_yaml, after: what follows a starting byte order mark.)
+        "\u{feff}078",
+        "\u{feff}---",
+        " \n\n\n\n\u{feff}:",
+        "\n\u{feff}\n",
+    ] {
+        if let Err(e) = compare_doc(doc) {
+            panic!("{doc:?}: {e}");
+        }
+    }
 }

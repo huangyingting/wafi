@@ -10,7 +10,11 @@ pub struct Scratch(PathBuf);
 
 /// A fresh name under the temp directory: `prefix-<pid>-<random><ext>`.
 fn name(prefix: &str, ext: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
+    name_in(&std::env::temp_dir(), prefix, ext)
+}
+
+fn name_in(parent: &Path, prefix: &str, ext: &str) -> PathBuf {
+    parent.join(format!(
         "{prefix}-{}-{:x}{ext}",
         std::process::id(),
         crate::rand::u64(..)
@@ -20,7 +24,13 @@ fn name(prefix: &str, ext: &str) -> PathBuf {
 impl Scratch {
     /// A new, empty directory.
     pub fn dir(prefix: &str) -> Self {
-        let path = name(prefix, "");
+        Self::dir_in(&std::env::temp_dir(), prefix)
+    }
+
+    /// A new, empty directory in `parent` (a test that needs a path
+    /// relative to the working directory).
+    pub fn dir_in(parent: &Path, prefix: &str) -> Self {
+        let path = name_in(parent, prefix, "");
         std::fs::create_dir_all(&path).expect("create a scratch directory");
         Self(path)
     }
@@ -69,9 +79,11 @@ mod tests {
         std::fs::write(dir.join("x"), "1").unwrap();
         let file = Scratch::file("wafi-scratch-test", "txt");
         std::fs::write(&file, "1").unwrap();
+        let inner = Scratch::dir_in(&dir, "inner");
+        assert!(inner.starts_with(&*dir) && inner.is_dir());
         let (d, f) = (dir.to_path_buf(), file.to_path_buf());
         assert!(d.is_dir() && f.is_file());
-        drop((dir, file));
+        drop((inner, dir, file));
         assert!(!d.exists() && !f.exists());
     }
 }

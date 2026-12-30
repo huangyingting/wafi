@@ -619,19 +619,21 @@ impl TransactionControls {
     /// [`is_rule_removed`](Self::is_rule_removed) or
     /// [`is_rule_removed_by_tag`](Self::is_rule_removed_by_tag), for a rule
     /// whose id is the number `id_number` (`None` for one without a numeric
-    /// id) and whose tags hash to `tag_bloom`, with the tags themselves.
+    /// id) and whose tags hash to `tag_bloom`, with the tags themselves and
+    /// the rule's message, asked for only when they are needed.
     #[inline]
-    pub(crate) fn removes_rule<'a>(
+    pub(crate) fn removes_rule<'a, T: IntoIterator<Item = &'a str>>(
         &self,
         id_number: Option<u64>,
         tag_bloom: u64,
-        tags: impl IntoIterator<Item = &'a str>,
-        msg: Option<&str>,
+        tags: impl FnOnce() -> T,
+        msg: impl FnOnce() -> Option<&'a str>,
     ) -> bool {
         id_number.is_some_and(|id| self.removed_rules.iter().any(|r| r.holds(id)))
-            || self.removed_tags_bloom & tag_bloom != 0 && self.is_rule_removed_by_tag(tags)
+            || self.removed_tags_bloom & tag_bloom != 0 && self.is_rule_removed_by_tag(tags())
             || self.more.as_ref().is_some_and(|more| {
-                msg.is_some_and(|msg| more.removed_msgs.iter().any(|m| m == msg))
+                !more.removed_msgs.is_empty()
+                    && msg().is_some_and(|msg| more.removed_msgs.iter().any(|m| m == msg))
             })
     }
 

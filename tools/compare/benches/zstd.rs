@@ -81,6 +81,16 @@ fn drain(mut r: impl Read) -> usize {
 }
 
 fn decode(c: &mut Criterion) {
+    // Compressing every body (4 MiB at level 19 too) dominates a filtered
+    // run under callgrind: only the groups the filter picks are set up.
+    let filter = std::env::args().skip(1).find(|a| !a.starts_with('-'));
+    let wanted = |group: &str| {
+        filter.as_deref().is_none_or(|f| {
+            ["ours", "zstd"]
+                .iter()
+                .any(|who| format!("{group}/{who}").contains(f))
+        })
+    };
     let kinds = [
         ("json", json as fn(usize) -> Vec<u8>),
         ("logs", logs),
@@ -90,8 +100,12 @@ fn decode(c: &mut Criterion) {
         for n in [1 << 10, 16 << 10, 128 << 10, 1 << 20, 4 << 20] {
             let data = make(n);
             for level in [3, 19] {
+                let group = format!("zstd::decode/{kind}/{n}/l{level}");
+                if !wanted(&group) {
+                    continue;
+                }
                 let z = zstd::stream::encode_all(&data[..], level).unwrap();
-                let mut g = c.benchmark_group(format!("zstd::decode/{kind}/{n}/l{level}"));
+                let mut g = c.benchmark_group(group);
                 g.throughput(Throughput::Bytes(n as u64));
                 if n >= 1 << 20 {
                     g.sample_size(20);

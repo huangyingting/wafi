@@ -6,6 +6,7 @@
 //! rule runs without a plan.
 
 use super::ruleset::CompiledRule;
+use crate::actions::SanitiseOp;
 use crate::operators::{is_dotted, is_token};
 use crate::parser::{OperatorName, Selection, VariableName, VariableSpec};
 use crate::variables::{HashMapCollection, RequestData};
@@ -33,10 +34,99 @@ pub(super) enum TargetPlan {
     HeaderKey { key: String, lowered: String },
 }
 
-/// Request collections whose presence or width can rule out one target.
-struct TargetSources {
+/// What can rule out one target of a rule before its values are visited,
+/// laid out together for all the rule's targets: the request collections
+/// whose presence or width can, and whether what the phase learns of the
+/// variable's values as a whole can (the values' summary of the rule's
+/// chain, their misses across requests), which holds for a target that
+/// reads every value of a variable the request holds, as it is, for a rule
+/// that tests each value on its own.
+#[derive(Clone, Copy)]
+pub(super) struct Gate {
     presence: u64,
     widths: u8,
+    /// [`SUMMARY`] and [`CROSS`].
+    flags: u8,
+    pub(super) variable: VariableName,
+    /// The number of the target's variable and the rule's transformation
+    /// chain among the ruleset's ([`number_unions`]), for its summary.
+    pub(super) union: u16,
+}
+
+/// The target may be passed over by the summary of its values
+/// (`ValueCache::summary`).
+const SUMMARY: u8 = 1;
+/// The target may be passed over by its values' misses across requests
+/// (`ValueCache::every_value_missed`), if the rule has a slot there.
+const CROSS: u8 = 2;
+
+impl Gate {
+    fn of(rule: &CompiledRule, spec: &VariableSpec) -> Self {
+        let expands_operand = !rule.operand_unresolvable && rule.operand_has_macro;
+        let whole = rule.transformations.id() != 0
+            && super::values::holds_request_data(spec.name)
+            && spec.selection.is_none()
+            && !spec.count_mode
+            && !expands_operand;
+        let mut flags = 0;
+        if whole {
+            flags |= CROSS;
+            if !rule.operator_negated && !rule.multi_match {
+                flags |= SUMMARY;
+            }
+        }
+        Self {
+            presence: presence_source(spec),
+            widths: sources(spec),
+            flags,
+            variable: spec.name,
+            union: u16::MAX,
+        }
+    }
+
+    /// Whether no value of the target can match, going by the presence and
+    /// widths of the request's collections, for a rule whose operator needs
+    /// values of the lengths `shortest` ([`TooShort::shortest`]).
+    #[inline]
+    pub(super) fn rules_out(&self, shortest: &[u16; 4], widths: &Widths) -> bool {
+        self.presence & widths.present == 0
+            || self.widths != 0 && widths.all_too_short(self.widths, shortest)
+    }
+
+    /// Whether the values' summary may pass over the target.
+    #[inline]
+    pub(super) fn by_summary(&self) -> bool {
+        self.flags & SUMMARY != 0 && self.union != u16::MAX
+    }
+
+    /// Whether the values' misses across requests may pass over the target.
+    #[inline]
+    pub(super) fn by_misses(&self) -> bool {
+        self.flags & CROSS != 0
+    }
+}
+
+/// Number each pair of a variable and a transformation chain whose summary
+/// a target may ask for, so that a phase keeps summaries by number
+/// (`ValueCache::summary`). Pairs past `u16::MAX - 1` get none, and their
+/// targets are not passed over by summary.
+pub(super) fn number_unions<'a>(
+    plans: impl Iterator<Item = (&'a CompiledRule, &'a mut RulePlan)>,
+) -> u32 {
+    let mut numbers = std::collections::HashMap::new();
+    for (rule, plan) in plans {
+        for gate in plan.gates.iter_mut() {
+            if gate.flags & SUMMARY == 0 {
+                continue;
+            }
+            let next = numbers.len();
+            let number = *numbers
+                .entry((gate.variable, rule.transformations.id()))
+                .or_insert(next);
+            gate.union = u16::try_from(number).unwrap_or(u16::MAX);
+        }
+    }
+    numbers.len().min(usize::from(u16::MAX)) as u32
 }
 
 /// The result of comparing a shared TX default, valid while the transaction
@@ -44,6 +134,10 @@ struct TargetSources {
 pub(super) struct SharedComparison {
     pub(super) position: usize,
     pub(super) record: Option<super::transaction::MatchedData>,
+    /// Whether the rule's actions name `MATCHED_VAR` or its relatives (in a
+    /// macro): only then does a match put its variable and value where they
+    /// read them, for the rest of the rule.
+    pub(super) reads_matched: bool,
 }
 
 impl SharedComparison {
@@ -86,7 +180,104 @@ impl SharedComparison {
                 value: value.clone(),
                 matched_portion: result.matched_value,
             });
-        Some(Box::new(Self { position, record }))
+        // Every text an action holds is in its debug form: a name of the
+        // matched variables anywhere in it, in any case, counts.
+        // `sanitiseMatched` / `sanitiseMatchedBytes` also read `matched_vars`
+        // to redact the matched secret in audit logs.
+        let reads_matched = rule
+            .on_match
+            .sanitise_ops
+            .iter()
+            .any(|op| matches!(op, SanitiseOp::Matched | SanitiseOp::MatchedBytes(_, _)))
+            || format!("{:?}", rule.actions)
+                .to_ascii_lowercase()
+                .contains("matched_var");
+        Some(Box::new(Self {
+            position,
+            record,
+            reads_matched,
+        }))
+    }
+}
+
+/// A `%{tx.<key>}` operator argument: the key, lowercased as `TX` stores
+/// it, and where the variables a transaction shares hold it, if they do,
+/// for each initial state (as [`TargetPlan::TxKey`]).
+pub(super) struct OperandTx {
+    pub(super) lowered: Box<str>,
+    positions: Box<[Option<usize>]>,
+}
+
+impl OperandTx {
+    fn of(rule: &CompiledRule, shared_txs: &[Option<&HashMapCollection>]) -> Option<Self> {
+        use OperatorName::{Eq, Ge, Gt, Le, Lt, Within};
+        if !matches!(rule.operator_spec.name, Within | Eq | Gt | Lt | Ge | Le) {
+            return None;
+        }
+        Some(Self::key(
+            super::operand_macro::tx_key(&rule.operator_spec.argument)?,
+            shared_txs,
+        ))
+    }
+
+    /// The `TX` variable `key`, as a rule writes it.
+    fn key(key: &str, shared_txs: &[Option<&HashMapCollection>]) -> Self {
+        let lowered = key.to_ascii_lowercase();
+        let positions = shared_txs
+            .iter()
+            .map(|shared| {
+                shared
+                    .and_then(|tx| tx.find(&lowered))
+                    .map(|(position, _)| position)
+            })
+            .collect();
+        Self {
+            lowered: lowered.into_boxed_str(),
+            positions,
+        }
+    }
+
+    /// Where the variables initial state `state` shares hold the key.
+    #[inline]
+    pub(super) fn position(&self, state: usize) -> Option<usize> {
+        self.positions.get(state).copied().flatten()
+    }
+}
+
+/// What can be worked out of one `setvar` on `TX` when the ruleset loads:
+/// the variable it writes, unless a macro makes its name, and the variable
+/// its value reads, if that is one `%{tx.<key>}` (after the sign of an
+/// increment or a decrement).
+#[derive(Default)]
+pub(super) struct SetVarPlan {
+    pub(super) name: Option<OperandTx>,
+    pub(super) operand: Option<OperandTx>,
+}
+
+impl SetVarPlan {
+    fn of(op: &crate::actions::SetVarOp, shared_txs: &[Option<&HashMapCollection>]) -> Self {
+        use crate::actions::SetVarOperation;
+        if op.collection != "tx" {
+            return Self::default();
+        }
+        Self {
+            name: (!super::operand_macro::has_open(&op.name))
+                .then(|| OperandTx::key(&op.name, shared_txs)),
+            operand: match &op.operation {
+                SetVarOperation::Macro(raw) => {
+                    super::operand_macro::tx_key(raw.strip_prefix(['+', '-']).unwrap_or(raw))
+                        .map(|key| OperandTx::key(key, shared_txs))
+                }
+                _ => None,
+            },
+        }
+    }
+
+    fn of_all(
+        ops: &[crate::actions::SetVarOp],
+        shared_txs: &[Option<&HashMapCollection>],
+    ) -> Box<[Self]> {
+        ops.iter().map(|op| Self::of(op, shared_txs)).collect()
     }
 }
 
@@ -96,13 +287,16 @@ pub(super) struct RulePlan {
     /// empty when there is none in any.
     shared_comparisons: Box<[Option<Box<SharedComparison>>]>,
     possible_sources: u64,
-    pub(super) within_tx_key: Option<Box<str>>,
+    /// The TX variable an operator argument that is one `%{tx.<key>}`
+    /// names, for `@within` and the numeric comparisons: what the argument
+    /// expands to is that variable's first value.
+    pub(super) operand_tx: Option<OperandTx>,
     /// Union of the width sources for every target. Zero if any target
     /// cannot be ruled out by width, including count and scalar targets.
     all_width_sources: u8,
     targets: Vec<TargetPlan>,
-    /// The presence and width tests available for each target, in rule order.
-    sources: Vec<TargetSources>,
+    /// What can rule out each target, in rule order.
+    gates: Box<[Gate]>,
     /// Lengths below which a value of a narrow alphabet cannot match, as it
     /// stands before the rule's transformations.
     pub(super) too_short: Option<TooShort>,
@@ -113,6 +307,17 @@ pub(super) struct RulePlan {
     /// The rule's slot in the cache of verdicts across requests
     /// (super::cross), if its verdict depends on nothing but the value.
     pub(super) cross_slot: Option<u32>,
+    /// Whether the rule, if none of its targets can matter (by its gates),
+    /// leaves nothing behind, so that it is passed over without being set
+    /// up: it has targets, no macro in its operator's argument (which names
+    /// the running rule and copies a regex error into `TX`), and an
+    /// operator with no effect of its own (`@restPath`, `@geoLookup`).
+    pub(super) passable: bool,
+    /// The plans of the rule's `setvar`s on a match, in order
+    /// (`on_match.setvar_ops`), and of those on a full match
+    /// (`full_match_setvars`).
+    pub(super) setvars: Box<[SetVarPlan]>,
+    pub(super) full_match_setvars: Box<[SetVarPlan]>,
 }
 
 /// What a rule's operator needs of a value made only of token bytes (letters,
@@ -122,6 +327,10 @@ pub(super) struct TooShort {
     token: usize,
     dotted: usize,
     alphanumeric: usize,
+    /// For each [`Alphabet`], by its number, the length below which no value
+    /// of a collection written in it can match, at most `u16::MAX`: a shorter
+    /// bound rules out less, and keeps a rule's [`RuleHead`] small.
+    shortest: [u16; 4],
 }
 
 impl TooShort {
@@ -146,15 +355,18 @@ impl TooShort {
             || len < self.alphanumeric && profile.within(&ALPHANUMERIC)
     }
 
-    /// Whether no value of a collection as wide as `width` can match.
-    fn rules_out_all(&self, width: Width) -> bool {
-        match width.alphabet {
-            Alphabet::Alphanumeric => {
-                width.longest < self.token.max(self.dotted).max(self.alphanumeric)
-            }
-            Alphabet::Dotted => width.longest < self.token.max(self.dotted),
-            Alphabet::Token => width.longest < self.token,
-            Alphabet::Any => false,
+    fn new(token: usize, dotted: usize, alphanumeric: usize) -> Self {
+        let bound = |length: usize| u16::try_from(length).unwrap_or(u16::MAX);
+        let mut shortest = [0; 4];
+        shortest[Alphabet::Alphanumeric as usize] = bound(token.max(dotted).max(alphanumeric));
+        shortest[Alphabet::Dotted as usize] = bound(token.max(dotted));
+        shortest[Alphabet::Token as usize] = bound(token);
+        shortest[Alphabet::Any as usize] = 0;
+        Self {
+            token,
+            dotted,
+            alphanumeric,
+            shortest,
         }
     }
 
@@ -169,11 +381,12 @@ impl TooShort {
                 .all(|name| kept.iter().any(|k| k.eq_ignore_ascii_case(name)))
         };
         let keeps_dotted_words = keeps(KEEP_ALPHANUMERICS);
-        let bounds = Self {
-            token: if keeps(KEEP_TOKENS) { token } else { 0 },
-            dotted: if keeps_dotted_words { dotted } else { 0 },
-            alphanumeric: if keeps_dotted_words { alphanumeric } else { 0 },
-        };
+        let (token, dotted, alphanumeric) = (
+            if keeps(KEEP_TOKENS) { token } else { 0 },
+            if keeps_dotted_words { dotted } else { 0 },
+            if keeps_dotted_words { alphanumeric } else { 0 },
+        );
+        let bounds = Self::new(token, dotted, alphanumeric);
         (bounds.token > 1 || bounds.dotted > 1 || bounds.alphanumeric > 1).then_some(bounds)
     }
 }
@@ -242,40 +455,38 @@ impl RulePlan {
         if shared_comparisons.iter().all(Option::is_none) {
             shared_comparisons = Box::default();
         }
-        let sources: Vec<_> = rule
+        let gates: Box<[_]> = rule
             .variables
             .iter()
-            .map(|spec| TargetSources {
-                presence: presence_source(spec),
-                widths: sources(spec),
-            })
+            .map(|spec| Gate::of(rule, spec))
             .collect();
-        let all_width_sources = sources
+        let all_width_sources = gates
             .iter()
             .try_fold(0, |mask, source| {
                 (source.widths != 0).then_some(mask | source.widths)
             })
             .unwrap_or(0);
         Self {
-            within_tx_key: if rule.operator_spec.name == OperatorName::Within {
-                super::operand_macro::tx_key(&rule.operator_spec.argument)
-                    .map(|key| key.to_ascii_lowercase().into_boxed_str())
-            } else {
-                None
-            },
+            operand_tx: OperandTx::of(rule, shared_txs),
             all_width_sources,
             shared_comparisons,
-            possible_sources: if sources.is_empty() {
+            possible_sources: if gates.is_empty() {
                 ALWAYS
             } else {
-                sources
-                    .iter()
-                    .fold(0, |mask, source| mask | source.presence)
+                gates.iter().fold(0, |mask, gate| mask | gate.presence)
             },
-            sources,
+            gates,
             too_short: TooShort::of(rule),
             literal_slot: None,
             cross_slot: None,
+            passable: !rule.variables.is_empty()
+                && !rule.operand_has_macro
+                && !matches!(
+                    rule.operator_spec.name,
+                    OperatorName::RestPath | OperatorName::GeoLookup
+                ),
+            setvars: SetVarPlan::of_all(&rule.on_match.setvar_ops, shared_txs),
+            full_match_setvars: SetVarPlan::of_all(&rule.full_match_setvars, shared_txs),
             targets: rule
                 .variables
                 .iter()
@@ -284,34 +495,20 @@ impl RulePlan {
         }
     }
 
-    /// Whether presence or width rules out every target before evaluation.
-    pub(super) fn rules_out_rule(&self, widths: &Widths) -> bool {
-        self.possible_sources & widths.present == 0
-            || (self.all_width_sources != 0
-                && self
-                    .too_short
-                    .as_ref()
-                    .is_some_and(|bounds| widths.all_too_short(self.all_width_sources, bounds)))
-    }
-
     /// Whether no value of the target at `position` can match, going by the
     /// presence and widths of the request's collections.
-    #[inline]
+    #[cfg(test)]
     pub(super) fn rules_out_target(&self, position: usize, widths: &Widths) -> bool {
-        let Some(source) = self.sources.get(position) else {
-            return false;
-        };
-        if source.presence & widths.present == 0 {
-            return true;
-        }
-        let Some(bounds) = &self.too_short else {
-            return false;
-        };
-        let sources = source.widths;
-        sources != 0
-            && (0..SOURCES)
-                .filter(|source| sources & (1 << source) != 0)
-                .all(|source| bounds.rules_out_all(widths.collections[source]))
+        self.gates
+            .get(position)
+            .is_some_and(|gate| gate.rules_out(&self.shortest(), widths))
+    }
+
+    /// [`TooShort::shortest`], or no bound at all.
+    fn shortest(&self) -> [u16; 4] {
+        self.too_short
+            .as_ref()
+            .map_or([0; 4], |bounds| bounds.shortest)
     }
 
     /// The comparison of the shared TX default of initial state `state`.
@@ -323,6 +520,255 @@ impl RulePlan {
     /// The plan of the target at `position` in the rule.
     pub(super) fn target(&self, position: usize) -> &TargetPlan {
         self.targets.get(position).unwrap_or(&TargetPlan::Resolver)
+    }
+}
+
+/// What the loop over a phase's rules reads of every rule before it
+/// evaluates one, for each rule in the order the phase runs them: the
+/// rules' heads, 32 bytes each, and their gates, one after the other. A
+/// transaction streams through these instead of visiting each rule's
+/// [`CompiledRule`] and [`RulePlan`], which it reads only for a rule it
+/// evaluates or that matches. Built when the plans are final.
+pub(super) struct PhaseHeads {
+    heads: Vec<RuleHead>,
+    gates: Vec<Gate>,
+    /// What removes a rule, read only for a transaction whose `ctl:`s remove
+    /// rules or targets.
+    keys: Vec<RuleKey>,
+}
+
+/// A rule's plan, with its head and gates in [`PhaseHeads`].
+#[derive(Clone, Copy)]
+pub(super) struct Planned<'a> {
+    pub(super) plan: &'a RulePlan,
+    pub(super) head: &'a RuleHead,
+    pub(super) gates: &'a [Gate],
+}
+
+/// One rule's [`PhaseHeads`] entry.
+#[derive(Clone, Copy)]
+pub(super) struct RuleHead {
+    /// [`RulePlan`]'s `possible_sources`, or every source without a plan.
+    possible_sources: u64,
+    /// [`TooShort::shortest`], zero without bounds.
+    shortest: [u16; 4],
+    /// The rule's gates in [`PhaseHeads::gates`], from and to.
+    gates: u32,
+    gates_end: u32,
+    /// The rule's preset, with [`PRESET`].
+    preset: u16,
+    flags: u16,
+    all_width_sources: u8,
+}
+
+/// The rule has a plan.
+const PLANNED: u16 = 1;
+/// [`RulePlan::passable`].
+const PASSABLE: u16 = 1 << 1;
+/// The plan has a shared comparison for some initial state.
+const SHARED: u16 = 1 << 2;
+/// `CompiledRule::is_chain`.
+const CHAIN: u16 = 1 << 3;
+/// A link follows the rule (`CompiledRule::chain_next`).
+const LINKED: u16 = 1 << 4;
+/// The rule's actions include `capture`.
+const CAPTURE: u16 = 1 << 5;
+/// `CompiledRule::operand_has_macro`.
+const MACRO: u16 = 1 << 6;
+/// The operator has effects of its own (`@restPath`, `@geoLookup`).
+const EFFECTS: u16 = 1 << 7;
+/// The rule belongs to a preset (`CompiledRule::preset`).
+const PRESET: u16 = 1 << 8;
+
+/// What `ctl:ruleRemoveById` and `ctl:ruleRemoveByTag` check of a rule first.
+#[derive(Clone, Copy)]
+pub(super) struct RuleKey {
+    pub(super) id_number: Option<u64>,
+    pub(super) tag_bloom: u64,
+}
+
+impl PhaseHeads {
+    /// The heads of no rules.
+    pub(super) const EMPTY: Self = Self {
+        heads: Vec::new(),
+        gates: Vec::new(),
+        keys: Vec::new(),
+    };
+
+    /// The heads of `rules`, whose plans by position are `plans`: a rule
+    /// past its end has none.
+    pub(super) fn new(rules: &[CompiledRule], plans: &[RulePlan]) -> Self {
+        use crate::parser::{Action, DataAction};
+        let mut heads = Vec::with_capacity(rules.len());
+        let mut gates = Vec::new();
+        let mut keys = Vec::with_capacity(rules.len());
+        for (index, rule) in rules.iter().enumerate() {
+            let plan = plans.get(index);
+            let mut flags = 0;
+            let mut set = |flag, on: bool| {
+                if on {
+                    flags |= flag;
+                }
+            };
+            set(PLANNED, plan.is_some());
+            set(PASSABLE, plan.is_some_and(|plan| plan.passable));
+            set(
+                SHARED,
+                plan.is_some_and(|plan| !plan.shared_comparisons.is_empty()),
+            );
+            set(CHAIN, rule.is_chain);
+            set(LINKED, rule.chain_next.is_some());
+            set(
+                CAPTURE,
+                rule.actions
+                    .iter()
+                    .any(|a| matches!(a, Action::Data(DataAction::Capture))),
+            );
+            set(MACRO, rule.operand_has_macro);
+            set(
+                EFFECTS,
+                matches!(
+                    rule.operator_spec.name,
+                    OperatorName::RestPath | OperatorName::GeoLookup
+                ),
+            );
+            set(PRESET, rule.preset.is_some());
+            let start = gates.len();
+            if let Some(plan) = plan {
+                gates.extend_from_slice(&plan.gates);
+            }
+            heads.push(RuleHead {
+                possible_sources: plan.map_or(u64::MAX, |plan| plan.possible_sources),
+                shortest: plan.map_or([0; 4], RulePlan::shortest),
+                gates: u32::try_from(start).expect("gates of a phase"),
+                gates_end: u32::try_from(gates.len()).expect("gates of a phase"),
+                preset: rule.preset.unwrap_or(0),
+                flags,
+                all_width_sources: plan.map_or(0, |plan| plan.all_width_sources),
+            });
+            keys.push(RuleKey {
+                id_number: rule.id_number,
+                tag_bloom: rule.tag_bloom,
+            });
+        }
+        Self { heads, gates, keys }
+    }
+
+    /// The head of the rule at `index`.
+    #[inline]
+    pub(super) fn head(&self, index: usize) -> &RuleHead {
+        &self.heads[index]
+    }
+
+    /// What removes the rule at `index`.
+    #[inline]
+    pub(super) fn key(&self, index: usize) -> &RuleKey {
+        &self.keys[index]
+    }
+
+    /// The gates of the rule whose head is `head`, in rule order.
+    #[inline]
+    pub(super) fn gates(&self, head: &RuleHead) -> &[Gate] {
+        &self.gates[head.gates as usize..head.gates_end as usize]
+    }
+
+    /// Whether a link follows the rule at `index`.
+    #[inline]
+    pub(super) fn linked(&self, index: usize) -> bool {
+        self.heads[index].flags & LINKED != 0
+    }
+
+    /// The plan of the rule at `index`, among `plans`, with its head and
+    /// gates, if it has one.
+    #[inline]
+    pub(super) fn planned<'a>(
+        &'a self,
+        plans: &'a [RulePlan],
+        index: usize,
+    ) -> Option<Planned<'a>> {
+        let head = &self.heads[index];
+        head.planned().then(|| Planned {
+            plan: &plans[index],
+            head,
+            gates: self.gates(head),
+        })
+    }
+}
+
+impl RuleHead {
+    #[inline]
+    fn has(&self, flag: u16) -> bool {
+        self.flags & flag != 0
+    }
+
+    /// Whether the rule has a plan.
+    #[inline]
+    pub(super) fn planned(&self) -> bool {
+        self.has(PLANNED)
+    }
+
+    /// [`RulePlan::passable`].
+    #[inline]
+    pub(super) fn passable(&self) -> bool {
+        self.has(PASSABLE)
+    }
+
+    /// Whether the plan holds a shared comparison for some initial state.
+    #[inline]
+    pub(super) fn shares(&self) -> bool {
+        self.has(SHARED)
+    }
+
+    /// `CompiledRule::is_chain`.
+    #[inline]
+    pub(super) fn is_chain(&self) -> bool {
+        self.has(CHAIN)
+    }
+
+    /// Whether a link follows the rule (`CompiledRule::chain_next`).
+    #[inline]
+    pub(super) fn linked(&self) -> bool {
+        self.has(LINKED)
+    }
+
+    /// Whether the rule's actions include `capture`.
+    #[inline]
+    pub(super) fn captures(&self) -> bool {
+        self.has(CAPTURE)
+    }
+
+    /// `CompiledRule::operand_has_macro`.
+    #[inline]
+    pub(super) fn operand_has_macro(&self) -> bool {
+        self.has(MACRO)
+    }
+
+    /// Whether the operator has effects of its own (`@restPath`,
+    /// `@geoLookup`).
+    #[inline]
+    pub(super) fn operator_effects(&self) -> bool {
+        self.has(EFFECTS)
+    }
+
+    /// `CompiledRule::preset`.
+    #[inline]
+    pub(super) fn preset(&self) -> Option<u16> {
+        self.has(PRESET).then_some(self.preset)
+    }
+
+    /// Whether presence or width rules out every target before evaluation.
+    #[inline]
+    pub(super) fn rules_out_rule(&self, widths: &Widths) -> bool {
+        self.possible_sources & widths.present == 0
+            || self.all_width_sources != 0
+                && widths.all_too_short(self.all_width_sources, &self.shortest)
+    }
+
+    /// Whether no value of the target whose gate is `gate` can match, going
+    /// by the presence and widths of the request's collections.
+    #[inline]
+    pub(super) fn rules_out_gate(&self, gate: &Gate, widths: &Widths) -> bool {
+        gate.rules_out(&self.shortest, widths)
     }
 }
 
@@ -415,6 +861,8 @@ fn presence_source(spec: &VariableSpec) -> u64 {
         Args | ArgsNames => QUERY | BODY,
         ArgsGet | ArgsGetNames => QUERY,
         ArgsPost | ArgsPostNames => BODY,
+        // Bare, v3's one value: the document tree.
+        Xml | RequestXml if spec.selection.is_none() => ALWAYS,
         Xml | RequestXml => XML,
         RequestCookies | RequestCookiesNames => COOKIE,
         Files | FilesNames => FILE,
@@ -533,14 +981,29 @@ impl Width {
 pub(super) struct Widths {
     collections: [Width; SOURCES],
     present: u64,
+    /// No target is passed over before its values are visited
+    /// ([`set_target_gates`]).
+    pub(super) ungated: bool,
+}
+
+thread_local! {
+    static TARGET_GATES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether this thread's transactions pass over targets and rules before
+/// visiting their values, by what can rule them out ([`Gate`]): on unless
+/// a test that compares outcomes with and without turns it off.
+pub(super) fn set_target_gates(on: bool) {
+    TARGET_GATES.with(|gates| gates.set(on));
 }
 
 impl Widths {
-    /// Check only the collections selected by the mask.
-    fn all_too_short(&self, mut mask: u8, bounds: &TooShort) -> bool {
+    /// Whether no value of the collections selected by the mask can match,
+    /// by the lengths below which none can ([`TooShort::shortest`]).
+    fn all_too_short(&self, mut mask: u8, shortest: &[u16; 4]) -> bool {
         while mask != 0 {
-            let index = mask.trailing_zeros() as usize;
-            if !bounds.rules_out_all(self.collections[index]) {
+            let width = self.collections[mask.trailing_zeros() as usize];
+            if width.longest >= usize::from(shortest[width.alphabet as usize]) {
                 return false;
             }
             mask &= mask - 1;
@@ -549,6 +1012,16 @@ impl Widths {
     }
 
     pub(super) fn of(request: &RequestData) -> Self {
+        if !TARGET_GATES.with(std::cell::Cell::get) {
+            return Self {
+                collections: [Width {
+                    longest: usize::MAX,
+                    alphabet: Alphabet::Any,
+                }; SOURCES],
+                present: u64::MAX,
+                ungated: true,
+            };
+        }
         let values = |c: &'_ HashMapCollection| Width::of(c.iter().map(|(_, value)| value));
         // Bound the work for requests with many headers by treating every
         // header key as potentially present.
@@ -577,6 +1050,9 @@ impl Widths {
                 present |= bit;
             }
         }
+        if request.xml_document {
+            present |= XML;
+        }
         let mut get_names = Width::of_names(request.args_get.entries().map(|(name, _)| name), true);
         for (name, _) in request.args_path.entries() {
             get_names.extend(name);
@@ -586,6 +1062,7 @@ impl Widths {
         }
         Self {
             present,
+            ungated: false,
             collections: [
                 Width::of(
                     request
@@ -1016,11 +1493,7 @@ mod tests {
 
     #[test]
     fn bounds_rule_out_short_values_of_a_narrow_alphabet_only() {
-        let bounds = TooShort {
-            token: 4,
-            dotted: 4,
-            alphanumeric: 6,
-        };
+        let bounds = TooShort::new(4, 4, 6);
         for (value, out) in [
             ("", true),
             ("abc", true),
@@ -1036,11 +1509,7 @@ mod tests {
         }
         // A long value is not scanned.
         assert!(!bounds.rules_out("a".repeat(65).as_bytes()));
-        let letters_only = TooShort {
-            token: 0,
-            dotted: 0,
-            alphanumeric: 80,
-        };
+        let letters_only = TooShort::new(0, 0, 80);
         assert!(letters_only.rules_out("a".repeat(64).as_bytes()));
     }
 

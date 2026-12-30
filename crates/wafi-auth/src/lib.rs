@@ -65,11 +65,11 @@ impl Module for AuthModule {
             if let Some(site_auth) = config.site_section::<SiteAuth>(site, "auth")? {
                 ensure!(
                     site.kind.is_web(),
-                    "site {:?}: [sites.auth] is for proxy and static sites ({} sites always authenticate)",
-                    site.hosts,
+                    "site {}: [sites.auth] is for proxy and static sites ({} sites always authenticate)",
+                    site.name,
                     site.kind
                 );
-                site_auth.validate(&auth, &site_name(site))?;
+                site_auth.validate(&auth, &site.name)?;
             }
         }
         Ok(())
@@ -119,7 +119,7 @@ impl Module for AuthModule {
         let mut sites = HashMap::new();
         for site in &app.config.sites {
             if let Some(site_auth) = app.config.site_section::<SiteAuth>(site, "auth")? {
-                sites.insert(site_name(site), site_auth);
+                sites.insert(site.name.clone(), site_auth);
             }
         }
         Ok(Auth::new(app.clone(), config, keys, sites)?)
@@ -153,14 +153,6 @@ impl Module for AuthModule {
     fn run_command<'a>(&'a self, matches: &'a Matches) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move { keys_command(matches) })
     }
-}
-
-/// The name the core gives a site (its first host, or `default`).
-fn site_name(site: &wafi_core::config::Site) -> String {
-    site.hosts
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "default".into())
 }
 
 /// The running extension.
@@ -292,7 +284,9 @@ impl Authenticator for Authenticate {
     ) -> BoxFuture<'a, AuthOutcome> {
         Box::pin(async move {
             let auth = &self.0;
-            let site_auth = auth.sites.get(&site.name);
+            // A route whose kind requires a principal (the LLM API) takes any
+            // method; the site's settings are for its other requests.
+            let site_auth = auth.sites.get(&site.name).filter(|_| !required);
             let methods = match site_auth {
                 Some(s) => {
                     if wafi_core::paths::under_any(&s.exclude_paths, req.uri().path()) {
@@ -318,7 +312,8 @@ impl Authenticator for Authenticate {
                 });
             }
             match authenticate::authenticate(auth, req.headers(), methods).await {
-                Ok(entry) => {
+                Ok(verified) => {
+                    let entry = verified.entry;
                     if let Some(s) = site_auth {
                         authenticate::strip_credentials(req.headers_mut(), s.forward_token);
                     }
@@ -334,6 +329,9 @@ impl Authenticator for Authenticate {
                     AuthOutcome::Allow(Principal {
                         id: entry.id.clone(),
                         name: entry.name.clone(),
+                        scopes: verified.scopes,
+                        claims: verified.claims,
+                        auth_method: Some(verified.method),
                         data: entry,
                     })
                 }

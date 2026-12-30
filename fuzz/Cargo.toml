@@ -18,11 +18,14 @@ libfuzzer-sys = "0.4"
 bytes = "1"
 wafi-common = { path = "../crates/wafi-common" }
 wafi-core = { path = "../crates/wafi-core", features = ["test-hooks"] }
-wafi-guard = { path = "../crates/wafi-guard" }
+wafi-classifier = { path = "../crates/wafi-classifier" }
 wafi-modsec = { path = "../crates/wafi-modsec" }
+wafi-semantic = { path = "../crates/wafi-semantic" }
+wafi-grammar = { path = "../crates/wafi-grammar" }
 wafi-http = { path = "../crates/wafi-http" }
 wafi-http-types = { path = "../crates/wafi-http-types" }
 wafi-inspect = { path = "../crates/wafi-inspect" }
+wafi-mem = { path = "../crates/wafi-mem" }
 # The crate wafi-http-types replaces, for http_uri's differential check.
 http-orig = { package = "http", version = "=1.6.0" }
 # The differential comparisons, shared with tools/compare's tests.
@@ -72,6 +75,13 @@ bench = false
 [[bin]]
 name = "diff_find"
 path = "fuzz_targets/diff_find.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "diff_mem"
+path = "fuzz_targets/diff_mem.rs"
 test = false
 doc = false
 bench = false
@@ -296,6 +306,62 @@ bench = false
 [[bin]]
 name = "zstd"
 path = "fuzz_targets/zstd.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sql_detect"
+path = "fuzz_targets/sql_detect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "semantic_detect"
+path = "fuzz_targets/semantic_detect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "response_detect"
+path = "fuzz_targets/response_detect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "api_contract"
+path = "fuzz_targets/api_contract.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "grammar_spec"
+path = "fuzz_targets/grammar_spec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "graphql_parse"
+path = "fuzz_targets/graphql_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "protobuf_inspect"
+path = "fuzz_targets/protobuf_inspect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "grammar_match"
+path = "fuzz_targets/grammar_match.rs"
 test = false
 doc = false
 bench = false

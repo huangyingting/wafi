@@ -121,7 +121,7 @@ fn an_action_that_is_not_executed_leaves_the_audit_log_action_of_its_rule() {
 #[test]
 fn a_chain_link_inherits_the_defaults_of_its_starters_phase() {
     let rules = "SecRuleEngine On\n\
-        SecDefaultAction \"phase:1,pass,t:none\"\n\
+        SecDefaultAction \"phase:1,pass\"\n\
         SecDefaultAction \"phase:2,pass,t:lowercase\"\n\
         SecRule ARGS:q \"@streq TEA\" \"id:30,phase:1,pass,chain\"\n\
         SecRule ARGS:q \"@streq TEA\"";

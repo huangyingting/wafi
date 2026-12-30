@@ -1,5 +1,5 @@
 //! One taxonomy of why a request or a connection was refused, whichever
-//! HTTP version carried it (docs/http-architecture.md, L2): each driver
+//! HTTP version carried it (docs/architecture/http.md, L2): each driver
 //! maps a [`Kind`] to its wire (HTTP/1.1 a status and a close, HTTP/2 a
 //! RST_STREAM or a GOAWAY code, HTTP/3 a stream or connection error code),
 //! and logs and metrics use [`Kind::as_str`], so a refusal counts the same

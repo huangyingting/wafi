@@ -121,6 +121,13 @@ pub enum DataAction {
     /// `setenv:name=value`: set `ENV:name` for this transaction (macros in
     /// the text expanded when the rule matches).
     SetEnv(String),
+    /// `xmlns:prefix=uri`: bind an XML namespace prefix for XPath rules.
+    Xmlns {
+        /// Namespace prefix used in the rule's XPath expression.
+        prefix: String,
+        /// Namespace URI the prefix maps to.
+        uri: String,
+    },
 }
 
 /// SetVar specification.
@@ -330,23 +337,16 @@ pub fn parse_actions(input: &str) -> Result<Vec<Action>> {
     parse_actions_counting_accepted(input).map(|(actions, _)| actions)
 }
 
-/// Summary of a raw actions slice returned by [`scan_raw_actions`].
+/// Summary of an action list scanned for `chain` during failed-rule recovery.
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct RawActionsSummary {
+pub(crate) struct ActionChainScan {
     /// Whether any top-level comma-separated item is `chain`.
     pub(crate) has_chain: bool,
     /// Whether any top-level item has a recognized ModSecurity action name
     /// other than `chain`.
     pub(crate) has_known_non_chain: bool,
-    /// Whether any top-level item is an `id:` action.
-    pub(crate) has_id: bool,
-    /// Whether any top-level item is a `phase:` action.
-    pub(crate) has_phase: bool,
-    /// Whether any top-level item is a disruptive action (`deny`, `block`,
-    /// `drop`, `pass`, `allow`, `redirect`, `proxy`).
-    pub(crate) has_disruptive: bool,
-    /// Number of non-empty top-level comma-separated items observed.
-    pub(crate) item_count: usize,
+    /// Whether an inner quoted action value was left unclosed (fail closed).
+    pub(crate) unclosed_quote: bool,
 }
 
 /// Whether `name` (ASCII case-insensitive) is a recognized ModSecurity action
@@ -409,343 +409,97 @@ pub(crate) fn is_known_action_name(name: &str) -> bool {
     )
 }
 
-/// Single-pass raw actions scanner used as a fallback when `parse_actions`
-/// rejects a malformed or unknown-action list.
+/// Inspect a lexed action string for a top-level `chain` action.
 ///
-/// Matches `Lexer::read_quoted_string` + `parse_actions` semantics: when
-/// `outer_quote.is_some()`, BOTH `\"` and `\'` unescape to bare quote
-/// characters (never remaining escaped inside the decoded string). Inside a
-/// single-quoted value, an interior apostrophe (`don't`, `don\'t`) followed by
-/// a non-delimiter character when a later `'` exists stays inside the value
-/// rather than prematurely closing it.
-pub(crate) fn scan_raw_actions(raw: &str, outer_quote: Option<u8>) -> RawActionsSummary {
+/// Delegates to [`parse_actions_counting_accepted`] when the action list
+/// compiles cleanly; when a sibling action fails, falls back to a linear
+/// top-level comma scan that flags any unclosed inner quote so callers fail
+/// closed.
+pub(crate) fn scan_actions_for_chain(input: &str) -> ActionChainScan {
+    if let Ok((actions, accepted_count)) = parse_actions_counting_accepted(input) {
+        let chain_count = actions
+            .iter()
+            .filter(|a| matches!(a, Action::Flow(FlowAction::Chain)))
+            .count();
+        return ActionChainScan {
+            has_chain: chain_count > 0,
+            has_known_non_chain: accepted_count > chain_count,
+            unclosed_quote: false,
+        };
+    }
+
+    let normalized = normalize_line_continuations(input);
+    let mut scan = ActionChainScan::default();
     let mut current = String::new();
     let mut current_has_colon = false;
     let mut current_has_non_ws_after_colon = false;
     let mut in_quotes = false;
     let mut quote_char = '"';
-    let mut prev_char: Option<char> = None;
-    let mut summary = RawActionsSummary::default();
-    let last_sq = raw.rfind('\'');
-
-    let peek_decoded_next = |mut rem: &str| -> Option<char> {
-        loop {
-            if let Some(after) = rem.strip_prefix("\\\n") {
-                rem = after.trim_start_matches([' ', '\t']);
-                continue;
-            }
-            if let Some(after) = rem.strip_prefix("\\\r\n") {
-                rem = after.trim_start_matches([' ', '\t']);
-                continue;
-            }
-            if let Some(after) = rem.strip_prefix("\\\r") {
-                rem = after.trim_start_matches([' ', '\t']);
-                continue;
-            }
-            break;
-        }
-        let mut it = rem.chars();
-        let c = it.next()?;
-        if c == '\\' && outer_quote.is_some() {
-            return match it.next() {
-                Some('\\') => Some('\\'),
-                Some(q @ ('"' | '\'')) => Some(q),
-                Some('n') => Some('\n'),
-                Some('t') => Some('\t'),
-                Some('r') => Some('\r'),
-                _ => Some('\\'),
-            };
-        }
-        Some(c)
-    };
-
-    // Precompute unescaped `'` / `"` positions and whether each one is a plain
-    // closing quote (not an `action:'` value opener, not a mid-word apostrophe,
-    // not inside a `known_action:` unquoted value, and followed by a clean
-    // delimiter), plus positions of `:` belonging to known action names.
-    // All in a single O(N) pass so escaped inner quotes before clean delimiters
-    // make a strictly local decision without global parity inversion.
-    let mut unescaped_sq: Vec<(usize, bool)> = Vec::new();
-    let mut unescaped_dq: Vec<(usize, bool)> = Vec::new();
-    let mut known_colon_positions: Vec<usize> = Vec::new();
-    if outer_quote.is_some() {
-        let mut item_name = String::new();
-        let mut item_has_colon = false;
-        let mut item_known_colon = false;
-        let mut after_colon_ws_only = false;
-        let mut prev_scan: Option<char> = None;
-
-        let mut pre_feed = |c: char, was_escaped: bool, raw_pos: usize| {
-            if c == ',' {
-                item_name.clear();
-                item_has_colon = false;
-                item_known_colon = false;
-                after_colon_ws_only = false;
-                prev_scan = Some(c);
-                return;
-            }
-            if c == ':' && !item_has_colon {
-                item_has_colon = true;
-                item_known_colon = is_known_action_name(item_name.trim());
-                if item_known_colon {
-                    known_colon_positions.push(raw_pos);
-                }
-                after_colon_ws_only = true;
-                prev_scan = Some(c);
-                return;
-            }
-            if !was_escaped && matches!(c, '\'' | '"') {
-                let is_opener = item_has_colon && after_colon_ws_only;
-                let after_next = peek_decoded_next(&raw[raw_pos + 1..]);
-                let is_clean_after = after_next.is_none_or(|n| {
-                    super::lexer::is_line_terminator(n)
-                        || n.is_whitespace()
-                        || matches!(n, ',' | '#')
-                });
-                let is_mid_word = c == '\''
-                    && prev_scan.is_some_and(|p| p.is_ascii_alphanumeric())
-                    && after_next.is_some_and(|n| n.is_ascii_alphanumeric());
-                let is_plain_closer =
-                    !is_opener && !is_mid_word && !item_known_colon && is_clean_after;
-                if c == '\'' {
-                    unescaped_sq.push((raw_pos, is_plain_closer));
-                } else {
-                    unescaped_dq.push((raw_pos, is_plain_closer));
-                }
-            }
-            if !item_has_colon {
-                item_name.push(c);
-            } else if !c.is_whitespace() {
-                after_colon_ws_only = false;
-            }
-            prev_scan = Some(c);
-        };
-
-        let mut scan = raw.char_indices().peekable();
-        while let Some((idx, c)) = scan.next() {
-            if c == '\\' {
-                match scan.next() {
-                    Some((_, '\n')) => {
-                        while matches!(scan.peek(), Some((_, ' ' | '\t'))) {
-                            scan.next();
-                        }
-                    }
-                    Some((_, '\r')) => {
-                        if matches!(scan.peek(), Some((_, '\n'))) {
-                            scan.next();
-                        }
-                        while matches!(scan.peek(), Some((_, ' ' | '\t'))) {
-                            scan.next();
-                        }
-                    }
-                    Some((nidx, '\\')) => pre_feed('\\', true, nidx),
-                    Some((nidx, q @ ('"' | '\''))) => pre_feed(q, true, nidx),
-                    Some((nidx, 'n')) => pre_feed('\n', true, nidx),
-                    Some((nidx, 't')) => pre_feed('\t', true, nidx),
-                    Some((nidx, 'r')) => pre_feed('\r', true, nidx),
-                    Some((nidx, other)) => {
-                        pre_feed('\\', false, idx);
-                        pre_feed(other, false, nidx);
-                    }
-                    None => pre_feed('\\', false, idx),
-                }
-                continue;
-            }
-            pre_feed(c, false, idx);
-        }
-    }
-    let mut sq_cursor = 0usize;
-    let mut dq_cursor = 0usize;
 
     let mut record_item = |item: &str| {
         let trimmed = item.trim();
         if trimmed.is_empty() {
             return;
         }
-        summary.item_count += 1;
         let name = trimmed.split(':').next().unwrap_or("").trim();
-        if name.eq_ignore_ascii_case("chain") {
-            summary.has_chain = true;
+        if name.eq_ignore_ascii_case("chain") && !trimmed.contains(':') {
+            scan.has_chain = true;
         } else if is_known_action_name(name) {
-            summary.has_known_non_chain = true;
-            if name.eq_ignore_ascii_case("id") {
-                summary.has_id = true;
-            } else if name.eq_ignore_ascii_case("phase") {
-                summary.has_phase = true;
-            } else if name.eq_ignore_ascii_case("deny")
-                || name.eq_ignore_ascii_case("block")
-                || name.eq_ignore_ascii_case("drop")
-                || name.eq_ignore_ascii_case("pass")
-                || name.eq_ignore_ascii_case("allow")
-                || name.eq_ignore_ascii_case("redirect")
-                || name.eq_ignore_ascii_case("proxy")
-            {
-                summary.has_disruptive = true;
-            }
+            scan.has_known_non_chain = true;
         }
     };
 
-    let mut feed = |c: char, was_escaped: bool, raw_pos: usize, raw_end: usize| {
-        if in_quotes {
-            if c == quote_char {
-                let next_is_local_plain_closer =
-                    |table: &[(usize, bool)], cursor: &mut usize| -> bool {
-                        while *cursor < table.len() && table[*cursor].0 < raw_end {
-                            *cursor += 1;
-                        }
-                        let Some(&(qpos, is_plain_closer)) = table.get(*cursor) else {
-                            return false;
-                        };
-                        if !is_plain_closer {
-                            return false;
-                        }
-                        let k = known_colon_positions.partition_point(|&p| p < raw_end);
-                        known_colon_positions.get(k).is_none_or(|&p| p >= qpos)
-                    };
-                let mut escaped_inner_continues = || -> bool {
-                    if !(was_escaped && outer_quote.is_some_and(|oq| oq != quote_char as u8)) {
-                        return false;
-                    }
-                    if quote_char == '\'' {
-                        next_is_local_plain_closer(&unescaped_sq, &mut sq_cursor)
-                    } else {
-                        next_is_local_plain_closer(&unescaped_dq, &mut dq_cursor)
-                    }
-                };
-                let keep_open = if quote_char == '\'' && last_sq.is_some_and(|p| p > raw_pos) {
-                    let after_next = peek_decoded_next(&raw[raw_end..]);
-                    let is_clean_delim = after_next.is_none_or(|n| {
-                        super::lexer::is_line_terminator(n)
-                            || n.is_whitespace()
-                            || matches!(n, ',' | '#')
-                    });
-                    if !is_clean_delim
-                        && (was_escaped
-                            || prev_char == Some('\\')
-                            || (prev_char.is_some_and(|p| p.is_ascii_alphanumeric())
-                                && after_next.is_some_and(|n| n.is_ascii_alphanumeric())))
-                    {
-                        true
-                    } else {
-                        escaped_inner_continues()
-                    }
-                } else {
-                    escaped_inner_continues()
-                };
-                if !keep_open {
-                    in_quotes = false;
-                }
-            }
-            current.push(c);
-            prev_char = Some(c);
-            return;
-        }
+    for (idx, c) in normalized.char_indices() {
         match c {
-            '"' | '\'' => {
-                let starts_quoted_value = current_has_colon && !current_has_non_ws_after_colon;
-                if starts_quoted_value {
-                    in_quotes = true;
-                    quote_char = c;
-                }
+            '"' | '\'' if !in_quotes => {
                 if current_has_colon {
+                    if !current_has_non_ws_after_colon {
+                        in_quotes = true;
+                        quote_char = c;
+                    }
                     current_has_non_ws_after_colon = true;
                 }
                 current.push(c);
             }
-            ',' => {
+            c if in_quotes && c == quote_char => {
+                let rest = &normalized[idx + c.len_utf8()..];
+                let interior = rest.find(quote_char).is_some_and(|next_q| {
+                    let mid_word = rest
+                        .chars()
+                        .next()
+                        .is_some_and(|n| !n.is_whitespace() && n != ',');
+                    mid_word || !rest[..next_q].contains(':')
+                });
+                if !interior {
+                    in_quotes = false;
+                }
+                current.push(c);
+            }
+            ',' if !in_quotes => {
                 record_item(&current);
                 current.clear();
                 current_has_colon = false;
                 current_has_non_ws_after_colon = false;
             }
-            ':' => {
-                if !current_has_colon {
-                    current_has_colon = true;
-                } else {
-                    current_has_non_ws_after_colon = true;
-                }
-                current.push(c);
-            }
             _ => {
-                if current_has_colon && !c.is_whitespace() {
-                    current_has_non_ws_after_colon = true;
+                if !in_quotes {
+                    if !current_has_colon && c == ':' {
+                        current_has_colon = true;
+                    } else if current_has_colon && !c.is_whitespace() {
+                        current_has_non_ws_after_colon = true;
+                    }
                 }
                 current.push(c);
             }
         }
-        prev_char = Some(c);
-    };
-
-    let mut chars = raw.char_indices().peekable();
-    while let Some((idx, c)) = chars.next() {
-        let end = idx + c.len_utf8();
-        if c == '\\' {
-            if outer_quote.is_some() {
-                match chars.next() {
-                    Some((_, '\n')) => {
-                        while matches!(chars.peek(), Some((_, ' ' | '\t'))) {
-                            chars.next();
-                        }
-                    }
-                    Some((_, '\r')) => {
-                        if matches!(chars.peek(), Some((_, '\n'))) {
-                            chars.next();
-                        }
-                        while matches!(chars.peek(), Some((_, ' ' | '\t'))) {
-                            chars.next();
-                        }
-                    }
-                    Some((nidx, '\\')) => feed('\\', true, nidx, nidx + 1),
-                    Some((nidx, q @ ('"' | '\''))) => {
-                        // `Lexer::read_quoted_string` unescapes BOTH `\"` and
-                        // `\'` to bare quotes regardless of `outer_quote`.
-                        feed(q, true, nidx, nidx + 1);
-                    }
-                    Some((nidx, 'n')) => feed('\n', true, nidx, nidx + 1),
-                    Some((nidx, 't')) => feed('\t', true, nidx, nidx + 1),
-                    Some((nidx, 'r')) => feed('\r', true, nidx, nidx + 1),
-                    Some((nidx, other)) => {
-                        feed('\\', false, idx, end);
-                        feed(other, false, nidx, nidx + other.len_utf8());
-                    }
-                    None => feed('\\', false, idx, end),
-                }
-            } else {
-                // Unquoted actions token: `Lexer::read_word` and `parse_actions`
-                // only strip `\<LF>` / `\<CRLF>` continuations and keep every
-                // other `\` literal, so `msg:'a\',chain` closes at `'`.
-                match chars.peek().copied() {
-                    Some((_, '\n')) => {
-                        chars.next();
-                        while matches!(chars.peek(), Some((_, ' ' | '\t'))) {
-                            chars.next();
-                        }
-                    }
-                    Some((_, '\r')) => {
-                        let mut ahead = chars.clone();
-                        ahead.next();
-                        if matches!(ahead.peek(), Some((_, '\n'))) {
-                            chars.next();
-                            chars.next();
-                            while matches!(chars.peek(), Some((_, ' ' | '\t'))) {
-                                chars.next();
-                            }
-                        } else {
-                            feed('\\', false, idx, end);
-                        }
-                    }
-                    _ => feed('\\', false, idx, end),
-                }
-            }
-            continue;
-        }
-        feed(c, false, idx, end);
     }
 
-    if !in_quotes {
+    if in_quotes {
+        scan.unclosed_quote = true;
+    } else {
         record_item(&current);
     }
-    summary
+    scan
 }
 
 /// Parse a single action.
@@ -760,7 +514,11 @@ fn parse_single_action(input: &str) -> Result<Option<Action>> {
         .unwrap_or_default()
         .to_ascii_lowercase();
     let action = match name.as_str() {
-        "proxy" | "pause" | "xmlns" => None,
+        "xmlns" => {
+            let (prefix, uri) = check_xmlns(input.split_once(':').map_or("", |(_, v)| v))?;
+            Some(Action::Data(DataAction::Xmlns { prefix, uri }))
+        }
+        "proxy" | "pause" => None,
         _ => Some(parse_action(input)?),
     };
     if let Some(name) = match &action {
@@ -777,6 +535,33 @@ fn parse_single_action(input: &str) -> Result<Option<Action>> {
         );
     }
     Ok(action)
+}
+
+/// An `xmlns:prefix=href` value as v3 checks it at load (`XmlNS::init`): a
+/// name, `=`, and an `http://` href, quoted or not.
+fn check_xmlns(value: &str) -> Result<(String, String)> {
+    let error = |message: &str| Err(Error::parse(message.to_string(), "1:1"));
+    let value = single_quoted(value.trim());
+    let Some((scope, href)) = value.split_once('=') else {
+        return error("XMLS: Bad format, missing equals sign.");
+    };
+    if scope.is_empty() || href.is_empty() {
+        return error("XMLS: XMLNS is invalid. Expecting a name=value format.");
+    }
+    let href = match href.strip_prefix('\'') {
+        Some(inner) if href.len() > 3 => inner
+            .char_indices()
+            .last()
+            .map_or(inner, |(end, _)| &inner[..end]),
+        _ => href,
+    };
+    if !href.starts_with("http://") {
+        return Err(Error::parse(
+            format!("XMLS: Missing xmlns href for prefix: `{href}'."),
+            "1:1",
+        ));
+    }
+    Ok((scope.to_string(), href.to_string()))
 }
 
 /// `s` without one pair of single quotes around it.

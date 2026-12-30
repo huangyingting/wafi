@@ -332,7 +332,7 @@ mod tests {
             .arg(&script)
             .output()
         else {
-            eprintln!("node not installed; skipping");
+            wafi_common::test_env::missing("node is not installed");
             return;
         };
         let js: Vec<u32> = wafi_common::json::from_slice(&out.stdout).expect("node output");

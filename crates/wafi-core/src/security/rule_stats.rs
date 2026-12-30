@@ -2,8 +2,9 @@
 //! false positives into tuning. Every WAF rule and policy rule that matches
 //! is counted (blocked or only detected), with the sites, paths and — for
 //! CRS rules — the variables it matched, and a few request IDs to look up.
-//! Hits grouped by rule, site, path and variable become exclusions to paste
-//! into the policy (`[[waf.sites."host".exclusions]]`).
+//! Hits grouped by rule, site, route and variable become exclusions to
+//! paste into the policy (`[[sites.<name>.waf.exclusions]]`, or the
+//! route's: an exclusion for some paths is the route's that serves them).
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -14,6 +15,9 @@ use wafi_common::sharded::ShardedMap;
 const KEEP: usize = 20;
 const SAMPLES: usize = 5;
 
+/// Where a variable matched: site, route (empty for none), variable.
+type Place = (String, String, String);
+
 #[derive(Default)]
 struct Entry {
     hits: u64,
@@ -23,8 +27,8 @@ struct Entry {
     sites: BTreeMap<String, u64>,
     paths: BTreeMap<String, u64>,
     variables: BTreeMap<String, u64>,
-    /// (site, path, variable) for suggestions.
-    places: BTreeMap<(String, String, String), u64>,
+    /// (site, route, variable) for suggestions, with the paths seen.
+    places: BTreeMap<Place, (u64, BTreeMap<String, u64>)>,
     samples: VecDeque<String>,
 }
 
@@ -50,6 +54,8 @@ fn top(map: &BTreeMap<String, u64>) -> Value {
 /// One hit.
 pub struct Hit<'a> {
     pub site: &'a str,
+    /// The route of the site the request landed on (its `path`).
+    pub route: Option<&'a str>,
     pub path: &'a str,
     pub blocked: bool,
     pub request_id: &'a str,
@@ -82,13 +88,15 @@ impl RuleStats {
             count(&mut e.variables, variable);
             let place = (
                 hit.site.to_string(),
-                hit.path.to_string(),
+                hit.route.unwrap_or_default().to_string(),
                 variable.to_string(),
             );
-            if let Some(n) = e.places.get_mut(&place) {
+            if let Some((n, paths)) = e.places.get_mut(&place) {
                 *n += 1;
+                count(paths, hit.path);
             } else if e.places.len() < KEEP * 4 {
-                e.places.insert(place, 1);
+                e.places
+                    .insert(place, (1, BTreeMap::from([(hit.path.to_string(), 1)])));
             }
         }
         if !hit.request_id.is_empty() {
@@ -125,40 +133,51 @@ impl RuleStats {
     }
 
     /// Exclusions for WAF hits (on a site, if given), most hits first: what
-    /// to paste into the policy if those hits are false positives.
+    /// to paste into the policy if those hits are false positives — the
+    /// route's where the hits came through one, else the site's.
     pub fn suggestions(&self, site: Option<&str>) -> Vec<Value> {
-        // (site, path, variable) -> (rules, hits)
-        let mut groups: BTreeMap<(String, String, String), (Vec<String>, u64)> = BTreeMap::new();
+        // (site, route, variable) -> (rules, hits, paths)
+        type Group = (Vec<String>, u64, BTreeMap<String, u64>);
+        let mut groups: BTreeMap<(String, String, String), Group> = BTreeMap::new();
         for e in self.rules.iter() {
             let ((kind, rule), v) = (e.key(), e.value());
             if kind != "waf" {
                 continue;
             }
-            for ((s, path, variable), n) in &v.places {
+            for ((s, route, variable), (n, paths)) in &v.places {
                 if site.is_some_and(|wanted| wanted != s) {
                     continue;
                 }
                 let group = groups
-                    .entry((s.clone(), path.clone(), variable.clone()))
+                    .entry((s.clone(), route.clone(), variable.clone()))
                     .or_default();
                 if !group.0.contains(rule) {
                     group.0.push(rule.clone());
                 }
                 group.1 += n;
+                for (path, n) in paths {
+                    *group.2.entry(path.clone()).or_default() += n;
+                }
             }
         }
         let mut out: Vec<Value> = groups
             .into_iter()
-            .map(|((site, path, variable), (mut rules, hits))| {
+            .map(|((site, route, variable), (mut rules, hits, paths))| {
                 rules.sort();
                 let quoted: Vec<String> = rules.iter().map(|r| format!("\"{r}\"")).collect();
+                let at = if route.is_empty() {
+                    format!("sites.{site}")
+                } else {
+                    format!("sites.{site}.routes.{route:?}")
+                };
                 let toml = format!(
-                    "[[waf.sites.\"{site}\".exclusions]]\nrules = [{}]\ntarget = \"{variable}\"\npath = \"{path}\"\n",
+                    "[[{at}.waf.exclusions]]\nrules = [{}]\ntarget = \"{variable}\"\n",
                     quoted.join(", ")
                 );
                 json!({
                     "site": site,
-                    "path": path,
+                    "route": (!route.is_empty()).then_some(route),
+                    "paths": top(&paths),
                     "variable": variable,
                     "rules": rules,
                     "hits": hits,
@@ -183,8 +202,9 @@ mod tests {
                 "waf",
                 "942100",
                 &Hit {
-                    site: "app.test",
-                    path: "/search",
+                    site: "app",
+                    route: Some("/search/"),
+                    path: "/search/x",
                     blocked: i == 0,
                     request_id: &format!("req_{i}"),
                     variables: &["ARGS:q"],
@@ -195,8 +215,9 @@ mod tests {
             "waf",
             "942200",
             &Hit {
-                site: "app.test",
-                path: "/search",
+                site: "app",
+                route: Some("/search/"),
+                path: "/search/y",
                 blocked: false,
                 request_id: "req_9",
                 variables: &["ARGS:q"],
@@ -206,11 +227,24 @@ mod tests {
             "rule",
             "no-admin",
             &Hit {
-                site: "app.test",
+                site: "app",
+                route: None,
                 path: "/admin",
                 blocked: true,
                 request_id: "",
                 variables: &[],
+            },
+        );
+        stats.record(
+            "waf",
+            "941100",
+            &Hit {
+                site: "app",
+                route: None,
+                path: "/comments",
+                blocked: true,
+                request_id: "",
+                variables: &["ARGS:html"],
             },
         );
         let list = stats.list();
@@ -221,14 +255,25 @@ mod tests {
         assert_eq!(first["detected"], 2);
         assert_eq!(first["variables"][0]["value"], "ARGS:q");
         assert_eq!(first["samples"].as_array().unwrap().len(), 3);
-        let suggestions = stats.suggestions(Some("app.test"));
-        assert_eq!(suggestions.len(), 1);
+        // The route's where the hits came through one, else the site's;
+        // each parses as the policy reads it.
+        let suggestions = stats.suggestions(Some("app"));
+        assert_eq!(suggestions.len(), 2);
         assert_eq!(suggestions[0]["rules"], json!(["942100", "942200"]));
         assert_eq!(suggestions[0]["hits"], 4);
+        assert_eq!(suggestions[0]["paths"][0]["value"], "/search/x");
         assert_eq!(
             suggestions[0]["toml"],
-            "[[waf.sites.\"app.test\".exclusions]]\nrules = [\"942100\", \"942200\"]\ntarget = \"ARGS:q\"\npath = \"/search\"\n"
+            "[[sites.app.routes.\"/search/\".waf.exclusions]]\nrules = [\"942100\", \"942200\"]\ntarget = \"ARGS:q\"\n"
         );
+        assert_eq!(
+            suggestions[1]["toml"],
+            "[[sites.app.waf.exclusions]]\nrules = [\"941100\"]\ntarget = \"ARGS:html\"\n"
+        );
+        for s in &suggestions {
+            let file = super::super::policy::Policy::parse(s["toml"].as_str().unwrap()).unwrap();
+            assert!(file.sites["app"].waf.is_some() || !file.sites["app"].routes.is_empty());
+        }
         assert!(stats.suggestions(Some("other")).is_empty());
     }
 }

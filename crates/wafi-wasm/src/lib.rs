@@ -11,6 +11,9 @@
 //! upstreams = { auth = "http://127.0.0.1:9000" }   # what proxy_http_call may reach
 //!
 //! [[sites]]
+//! name = "app"
+//! hosts = ["app.example.com"]
+//! upstreams = ["http://127.0.0.1:8080"]
 //! plugins = ["headers"]
 //! ```
 
@@ -170,12 +173,7 @@ fn site_plugins(config: &Config) -> anyhow::Result<HashMap<String, Vec<String>>>
     let mut by_site = HashMap::new();
     for site in &config.sites {
         if let Some(names) = config.site_section::<Vec<String>>(site, "plugins")? {
-            let name = site
-                .hosts
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "default".into());
-            by_site.insert(name, names);
+            by_site.insert(site.name.clone(), names);
         }
     }
     Ok(by_site)

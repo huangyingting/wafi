@@ -103,14 +103,8 @@ pub fn build_parts(settings: Settings) -> anyhow::Result<Running> {
     let mut sites = HashMap::new();
     for site in &app.config.sites {
         if let Some(site_auth) = app.config.site_section::<SiteAuth>(site, "auth")? {
-            site_auth.validate(&settings.auth, &site.hosts.join(","))?;
-            sites.insert(
-                site.hosts
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "default".into()),
-                site_auth,
-            );
+            site_auth.validate(&settings.auth, &site.name)?;
+            sites.insert(site.name.clone(), site_auth);
         }
     }
     let auth = wafi_auth::Auth::new(app.clone(), settings.auth, settings.keys, sites)?;
@@ -118,13 +112,7 @@ pub fn build_parts(settings: Settings) -> anyhow::Result<Running> {
     let mut plugins = HashMap::new();
     for site in &app.config.sites {
         if let Some(names) = app.config.site_section::<Vec<String>>(site, "plugins")? {
-            plugins.insert(
-                site.hosts
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "default".into()),
-                names,
-            );
+            plugins.insert(site.name.clone(), names);
         }
     }
     let wasm = wafi_wasm::Wasm::new(&app, settings.wasm, plugins)?;
@@ -137,7 +125,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pass7_wave7d3_settings_new_has_no_default_admin_token() {
+    fn settings_new_has_no_default_admin_token() {
         let settings = Settings::new(Config::default(), KeyStore::from_entries(vec![]));
         assert!(settings.admin_token.is_empty());
         assert!(!wafi_common::util::bearer_matches(

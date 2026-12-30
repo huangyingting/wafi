@@ -31,7 +31,7 @@ use crate::bulkhead::{Bulkhead, BulkheadPermit, FdPermit};
 use crate::config::{TcpLbPolicy, TcpProtocol, TcpProxy, TcpTls, host_port};
 use crate::edge::ConnectionLimiter;
 use crate::ext::{Gateway, StreamContext, StreamSession};
-use crate::protocols::{CompiledProtocolPolicy, PreConnectOutcome, ProtocolInspector};
+use crate::l4_protocols::{CompiledProtocolPolicy, PreConnectOutcome, ProtocolInspector};
 use crate::proxy_proto::ProxyHeader;
 use crate::ratelimit::IpRateLimiter;
 use crate::security::ipset::{IpSet, client_key};
@@ -311,7 +311,7 @@ struct Listener {
     limiter: Arc<ConnectionLimiter>,
     ip_limiter: Option<IpRateLimiter>,
     /// TLS termination (ALPN cleared: no HTTP here).
-    tls: Option<tokio_rustls::TlsAcceptor>,
+    tls: Option<Arc<rustls::ServerConfig>>,
     /// TLS to upstreams with settings (client certificate, private CA).
     upstream_tls: Option<crate::upstream_tls::TlsClients>,
     default_pool: UpstreamPool,
@@ -454,7 +454,7 @@ pub async fn serve(
         (TcpTls::Terminate, Some(config)) => {
             let mut config = (*config).clone();
             config.alpn_protocols.clear();
-            Some(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
+            Some(Arc::new(config))
         }
         (TcpTls::Terminate, None) => bail!("tcp {}: TLS termination without [tls]", proxy.name),
         _ => None,
@@ -712,14 +712,15 @@ async fn connection(
     };
 
     let mut client: Box<dyn Io> = match &state.tls {
-        Some(acceptor) => {
-            let stream = tokio::time::timeout(handshake, acceptor.accept(tcp))
-                .await
-                .context("TLS handshake timed out")??;
-            if proxy.require_client_cert && stream.get_ref().1.peer_certificates().is_none() {
+        Some(config) => {
+            let (stream, name) =
+                tokio::time::timeout(handshake, crate::tls_stream::accept(tcp, config.clone()))
+                    .await
+                    .context("TLS handshake timed out")??;
+            if proxy.require_client_cert && stream.connection().peer_certificates().is_none() {
                 return Ok("no_client_cert");
             }
-            server_name = stream.get_ref().1.server_name().map(str::to_string);
+            server_name = name;
             Box::new(stream)
         }
         None => Box::new(tcp),
@@ -732,11 +733,11 @@ async fn connection(
     let mut prefetched = Bytes::new();
     let mut inspector: Option<Box<dyn ProtocolInspector>> = None;
     if let Some(policy) = &state.protocol_policy {
-        match crate::protocols::pre_connect(
+        match crate::l4_protocols::pre_connect(
             &mut client,
             client_addr,
             policy.clone(),
-            crate::protocols::ProtocolMetrics::from_metrics(&app.metrics),
+            crate::l4_protocols::ProtocolMetrics::from_metrics(&app.metrics),
             handshake,
         )
         .await?

@@ -1142,13 +1142,13 @@ async fn input_schema_position_matrix() {
     );
 }
 
-/// 6. Wave-18 invariants: `annotations[]` / `url_citation` strict allowlisting
+/// 6. `annotations[]` / `url_citation` strict allowlisting
 /// (zero-byte `(N-1)+1` key leakage and no arbitrary string buckets) plus
 /// cross-field / cross-bucket split-secret detection across single-chunk,
 /// multi-chunk (including padded out-of-order), and non-streaming completions,
 /// while preserving `Mode::Redact` for single-bucket PII alongside sibling fields.
 #[tokio::test]
-async fn wave18_annotations_allowlist_and_cross_bucket_split_invariants() {
+async fn annotations_allowlist_and_cross_bucket_split_invariants() {
     let guard = full_guard();
     let imds = wafi_http::client::Client::new();
 
@@ -1386,7 +1386,7 @@ async fn wave18_annotations_allowlist_and_cross_bucket_split_invariants() {
 }
 
 #[tokio::test]
-async fn pass19_stream_finish_closure_budget_isolation_and_unified_cross_segment_invariants() {
+async fn stream_finish_closure_budget_isolation_and_unified_cross_segment_invariants() {
     let guard = compile_guard(
         r#"
         output = { pii = "redact", secrets = "block" }
@@ -1696,7 +1696,7 @@ async fn pass19_stream_finish_closure_budget_isolation_and_unified_cross_segment
 }
 
 #[tokio::test]
-async fn pass20_cross_segment_budget_tool_json_done_finalization_and_no_eviction_invariants() {
+async fn cross_segment_budget_tool_json_done_finalization_and_no_eviction_invariants() {
     let guard = compile_guard(
         r#"
         output = { pii = "redact", secrets = "block" }
@@ -2133,7 +2133,7 @@ async fn pass20_cross_segment_budget_tool_json_done_finalization_and_no_eviction
 }
 
 #[tokio::test]
-async fn pass21_numeric_segments_head_tail_long_secrets_and_triple_budget_invariants() {
+async fn numeric_segments_head_tail_long_secrets_and_triple_budget_invariants() {
     let guard = compile_guard(
         r#"
         input = { secrets = "block", pii = "block" }
@@ -2487,8 +2487,7 @@ async fn pass21_numeric_segments_head_tail_long_secrets_and_triple_budget_invari
 }
 
 #[tokio::test]
-async fn pass22_partial_tool_numbers_multipart_input_quad_fail_closed_and_stream_pinned_meta_invariants()
- {
+async fn partial_tool_numbers_multipart_input_quad_fail_closed_and_stream_pinned_meta_invariants() {
     let guard = compile_guard(
         r#"
         input = { secrets = "block", pii = "block" }

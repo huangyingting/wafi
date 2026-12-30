@@ -22,9 +22,10 @@ fn engine() -> &'static ModSecurity {
             .expect("the repository");
         let r = repo.display();
         ModSecurity::from_string(&format!(
-            "Include \"{r}/deploy/gateway/waf/wafi-engine.conf\"\n\
+            "Include \"{r}/crates/wafi-core/waf/engine.conf\"\n\
+             SecRequestBodyLimit 1048576\n\
              Include \"{r}/third_party/coreruleset/crs-setup.conf.example\"\n\
-             Include \"{r}/deploy/gateway/waf/wafi-before-crs.conf\"\n\
+             Include \"{r}/crates/wafi-modsec/tests/data/llm-api-crs.conf\"\n\
              {TUNING}\n\
              Include \"{r}/third_party/coreruleset/rules/*.conf\"\n"
         ))

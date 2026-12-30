@@ -64,6 +64,12 @@ fn deeply_nested_bodies_do_not_overflow_the_stack() {
             "application/json",
             ("{\"a\":".repeat(n) + "1" + &"}".repeat(n)).into_bytes(),
         );
+        // Sniffed as JSON under a type no processor takes; too deep, read
+        // as a form instead
+        request(
+            "text/plain",
+            ("{\"a\":".repeat(n) + "1" + &"}".repeat(n)).into_bytes(),
+        );
         request(
             "application/xml",
             ("<a>".repeat(n) + &"</a>".repeat(n)).into_bytes(),
@@ -247,6 +253,21 @@ fn bodies_grow_linearly() {
             }),
         ),
         (
+            "sniffed json, form strings",
+            "text/plain",
+            Box::new(|n| format!("[{}1]", "\"a=1&\\\"\",".repeat(n / 8))),
+        ),
+        (
+            "sniffed json, one form string",
+            "text/plain",
+            Box::new(|n| format!("{{\"s\":\"{}\"}}", "a=%27&".repeat(n / 6))),
+        ),
+        (
+            "sniffed json, malformed at the end",
+            "text/plain",
+            Box::new(|n| format!("[{}1,]", "\"a=1&x\",".repeat(n / 9))),
+        ),
+        (
             "xml",
             "application/xml",
             Box::new(|n| format!("<r>{}</r>", "<a>x</a>".repeat(n / 8))),
@@ -318,7 +339,7 @@ fn bodies_grow_linearly() {
 }
 
 #[test]
-fn pass7_wave7a4_7a5_media_type_essence_and_no_files_limit() {
+fn media_type_essence_selects_processor_and_no_files_limit_holds() {
     // 1. Leading whitespace in Content-Type still selects URLENCODED and enforces NoFilesLimit.
     let engine = ModSecurity::from_string(
         r#"
@@ -432,7 +453,7 @@ fn pass7_wave7a4_7a5_media_type_essence_and_no_files_limit() {
 }
 
 #[test]
-fn issue126_malformed_body_salvage_is_linear_and_stack_safe() {
+fn malformed_body_salvage_is_linear_and_stack_safe() {
     // 1. Deeply nested malformed JSON and XML (triggering #126 salvage paths)
     // must not overflow tokio's 2 MiB stack.
     let n = 100_000usize;

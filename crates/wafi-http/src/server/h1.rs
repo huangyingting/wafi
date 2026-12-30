@@ -246,14 +246,19 @@ impl HttpBody for StreamingRequestBody {
 
 /// Serve HTTP/1.x requests on `io` starting from an already-allocated (and
 /// optionally pre-populated) `read_buf`.
-pub async fn serve<S, H, F, Fut, ResBody>(
+// Not an `async fn`: one would copy its arguments (the stream, the handler)
+// from the future's captures into locals of its own, keeping both for the
+// connection's lifetime (rust-lang/rust#62958). The block uses the captures
+// in place.
+#[allow(clippy::manual_async_fn)]
+pub fn serve<S, H, F, Fut, ResBody>(
     mut io: S,
     mut read_buf: ConnBuf,
     cfg: ServerConfig,
     drain: watch::Receiver<bool>,
     hooks: H,
     mut handler: F,
-) -> io::Result<()>
+) -> impl Future<Output = io::Result<()>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     H: ServerHooks,
@@ -262,298 +267,302 @@ where
     ResBody: HttpBody<Data = Bytes> + Unpin,
     ResBody::Error: std::fmt::Display,
 {
-    let mut write_buf = PooledBuf::new();
-    let mut parsed_headers = ParsedHeaders::with_capacity(32);
-    let mut requests_served: u64 = 0;
-    let mut drain_deadline: Option<tokio::time::Instant> = None;
-    // Register a single waiter on the shared `watch` channel for the lifetime
-    // of this connection instead of linking/unlinking on every keep-alive read.
-    let mut drain_watch = drain.clone();
-    let drain_wait = drain_watch.wait_for(|&draining| draining);
-    tokio::pin!(drain_wait);
+    async move {
+        let mut write_buf = PooledBuf::new();
+        let mut parsed_headers = ParsedHeaders::with_capacity(32);
+        let mut requests_served: u64 = 0;
+        let mut drain_deadline: Option<tokio::time::Instant> = None;
+        // Register a single waiter on the shared `watch` channel for the lifetime
+        // of this connection instead of linking/unlinking on every keep-alive read.
+        let mut drain_watch = drain.clone();
+        let drain_wait = drain_watch.wait_for(|&draining| draining);
+        tokio::pin!(drain_wait);
 
-    loop {
-        // Check if graceful drain was triggered before starting the next request.
-        if *drain.borrow() && drain_deadline.is_none() {
-            drain_deadline = Some(tokio::time::Instant::now() + cfg.drain_grace);
-        }
-
-        // 1. Read the next request head (with header_read_timeout once bytes arrive,
-        //    or immediately for a brand-new connection). While it waits, the
-        //    connection holds no buffer: the write buffer goes back to the
-        //    thread's pool here (taken again to write the response), the read
-        //    buffer in `read_more_lazy`.
-        write_buf.release();
-        let head = match read_request_head(
-            &mut io,
-            &mut read_buf,
-            &mut parsed_headers,
-            cfg,
-            requests_served,
-            drain_wait.as_mut(),
-            &mut drain_deadline,
-        )
-        .await?
-        {
-            ReadHeadOutcome::Parsed(head) => head,
-            ReadHeadOutcome::Closed => return Ok(()),
-            ReadHeadOutcome::ProtocolError(status, kind) => {
-                hooks.on_refused(kind);
-                let _ = write_error_response(&mut io, &mut write_buf, status).await;
-                let _ = io.shutdown().await;
-                return Ok(());
-            }
-        };
-
-        // 2. Build `wafi_http_types::Request<ServerBody>` from zero-copy parsed spans.
-        let filled = read_buf.filled();
-        let method = match Method::from_bytes(head.method(filled)) {
-            Ok(m) => m,
-            Err(_) => {
-                hooks.on_refused(crate::error::Kind::Malformed);
-                let _ =
-                    write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST).await;
-                let _ = io.shutdown().await;
-                return Ok(());
-            }
-        };
-        let raw_target = head.target(filled);
-        let uri: wafi_http_types::Uri = match raw_target.try_into() {
-            Ok(u) => u,
-            Err(_) => {
-                hooks.on_refused(crate::error::Kind::Malformed);
-                let _ =
-                    write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST).await;
-                let _ = io.shutdown().await;
-                return Ok(());
-            }
-        };
-        let header_map = match parsed_headers.to_header_map(filled) {
-            Ok(m) => m,
-            Err(_) => {
-                hooks.on_refused(crate::error::Kind::Malformed);
-                let _ =
-                    write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST).await;
-                let _ = io.shutdown().await;
-                return Ok(());
-            }
-        };
-        // RFC 9112 §3.2: the target's form must suit the method, its scheme
-        // and authority (if present, including HTTP/1.0 requests without a
-        // `Host` header and `CONNECT` authority-form targets) must satisfy
-        // HTTP authority syntax, and an authority in the target must equal
-        // `Host` (else a WAF, a router and an origin could each pick a
-        // different one). The rules are those every version shares
-        // (`crate::semantics`).
-        let form = if raw_target == b"*" {
-            Some(crate::semantics::TargetForm::Asterisk)
-        } else if raw_target.starts_with(b"/") {
-            Some(crate::semantics::TargetForm::Origin)
-        } else {
-            match (uri.scheme(), uri.authority()) {
-                (Some(_), Some(_)) => Some(crate::semantics::TargetForm::Absolute),
-                (None, Some(_)) => Some(crate::semantics::TargetForm::Authority),
-                _ => None,
-            }
-        };
-        let target_ok = form.is_some_and(|form| {
-            crate::semantics::check_target_form(&method, form).is_ok()
-                && uri
-                    .scheme()
-                    .is_none_or(|s| crate::semantics::is_valid_scheme(s.as_str().as_bytes()))
-                && uri
-                    .authority()
-                    .is_none_or(|a| crate::semantics::is_valid_authority(a.as_str().as_bytes()))
-                && match (
-                    uri.authority(),
-                    header_map.get(wafi_http_types::header::HOST),
-                ) {
-                    (Some(auth), Some(host)) => crate::semantics::host_matches_authority(
-                        host.as_bytes(),
-                        auth.as_str().as_bytes(),
-                    ),
-                    _ => true,
-                }
-        });
-        if !target_ok {
-            hooks.on_refused(crate::error::Kind::Malformed);
-            let _ = write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST).await;
-            let _ = io.shutdown().await;
-            return Ok(());
-        }
-        let is_head_req = method == Method::HEAD;
-        let version = head.version.to_http();
-        let mut keep_alive = head.keep_alive;
-        let expect_continue = head.expect_continue;
-        let framing = head.framing;
-        // RFC 9110 §7.8: only allow protocol upgrade handoff when the client
-        // explicitly negotiated `Connection: upgrade` + `Upgrade` AND carried
-        // no request body (prevents smuggling unread body bytes into the
-        // upgraded stream).
-        let can_upgrade = parsed_headers.get_first(KnownHeader::Upgrade).is_some()
-            && has_connection_token(filled, &parsed_headers, b"upgrade")
-            && matches!(framing, BodyFraming::Empty | BodyFraming::Fixed(0));
-        read_buf.consume(head.head_len);
-
-        // 3. Construct the request body (zero-channel fast path for Empty or
-        //    small already-buffered bodies; inline pumped stream otherwise).
-        let (body, stream_pump) = match framing {
-            BodyFraming::Empty => (ServerBody::Empty, None),
-            BodyFraming::Fixed(0) => (ServerBody::Empty, None),
-            BodyFraming::Fixed(len)
-                if !expect_continue
-                    && len <= INLINE_REQ_BODY_CAP as u64
-                    && read_buf.len() as u64 >= len =>
-            {
-                let n = len as usize;
-                let bytes = Bytes::copy_from_slice(&read_buf.filled()[..n]);
-                read_buf.consume(n);
-                (ServerBody::Full(Some(bytes)), None)
-            }
-            BodyFraming::Fixed(len) => {
-                let (tx, rx) = mpsc::channel(STREAM_BODY_CHANNEL_CAP);
-                let notify = expect_continue.then(|| Arc::new(Notify::new()));
-                let body = ServerBody::Stream(StreamingRequestBody {
-                    rx,
-                    expect_notify: notify.clone(),
-                    size_hint: SizeHint::with_exact(len),
-                    done: false,
-                });
-                (body, Some((tx, notify, PumpMode::Fixed(len))))
-            }
-            BodyFraming::Chunked => {
-                let (tx, rx) = mpsc::channel(STREAM_BODY_CHANNEL_CAP);
-                let notify = expect_continue.then(|| Arc::new(Notify::new()));
-                let body = ServerBody::Stream(StreamingRequestBody {
-                    rx,
-                    expect_notify: notify.clone(),
-                    size_hint: SizeHint::new(),
-                    done: false,
-                });
-                (
-                    body,
-                    Some((tx, notify, PumpMode::Chunked(ChunkDecoder::new()))),
-                )
-            }
-            BodyFraming::UntilEof => {
-                // Requests never have UntilEof framing (RFC 9112 §6.3).
-                hooks.on_refused(crate::error::Kind::Malformed);
-                let _ =
-                    write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST).await;
-                let _ = io.shutdown().await;
-                return Ok(());
-            }
-        };
-
-        let mut req = Request::new(body);
-        *req.method_mut() = method;
-        *req.uri_mut() = uri;
-        *req.version_mut() = version;
-        *req.headers_mut() = header_map;
-
-        // Allocate an upgrade channel ONLY when the request satisfies strict
-        // upgrade preconditions (zero overhead on normal HTTP requests!).
-        let upgrade_tx = if can_upgrade {
-            let (tx, rx) = oneshot::channel();
-            req.extensions_mut().insert(OnUpgrade::new(rx));
-            Some(tx)
-        } else {
-            None
-        };
-
-        requests_served += 1;
-        hooks.on_request_start();
-
-        // 4. Execute handler (inline fast path for Empty/Full; boxed
-        //    concurrent same-task pump for Streaming so `serve` does not embed
-        //    two copies of `Fut` + streaming state on every GET stack frame).
-        let (response, body_clean) = match stream_pump {
-            None => (handler(req).await, true),
-            Some((tx, notify, mode)) => {
-                Box::pin(drive_streaming_handler(
-                    &mut io,
-                    &mut read_buf,
-                    tx,
-                    notify,
-                    mode,
-                    cfg.body_read_idle_timeout,
-                    handler(req),
-                ))
-                .await
-            }
-        };
-
-        if !body_clean {
-            // Unread or malformed client request body: never reuse socket!
-            keep_alive = false;
-        }
-
-        // Check drain status before writing response headers so clients
-        // gracefully reconnect to a successor during rolling handoff.
-        if *drain.borrow() {
-            if drain_deadline.is_none() {
+        loop {
+            // Check if graceful drain was triggered before starting the next request.
+            if *drain.borrow() && drain_deadline.is_none() {
                 drain_deadline = Some(tokio::time::Instant::now() + cfg.drain_grace);
             }
-            keep_alive = false;
-        }
 
-        // 5. Handle `101 Switching Protocols` upgrade handoff.
-        if response.status() == StatusCode::SWITCHING_PROTOCOLS {
-            if body_clean
-                && matches!(framing, BodyFraming::Empty | BodyFraming::Fixed(0))
-                && let Some(tx) = upgrade_tx
+            // 1. Read the next request head (with header_read_timeout once bytes arrive,
+            //    or immediately for a brand-new connection). While it waits, the
+            //    connection holds no buffer: the write buffer goes back to the
+            //    thread's pool here (taken again to write the response), the read
+            //    buffer in `read_more_lazy`.
+            write_buf.release();
+            let head = match read_request_head(
+                &mut io,
+                &mut read_buf,
+                &mut parsed_headers,
+                cfg,
+                requests_served,
+                drain_wait.as_mut(),
+                &mut drain_deadline,
+            )
+            .await?
             {
-                let res =
-                    write_upgrade_response(&mut io, &mut write_buf, response.headers(), &hooks)
+                ReadHeadOutcome::Parsed(head) => head,
+                ReadHeadOutcome::Closed => return Ok(()),
+                ReadHeadOutcome::ProtocolError(status, kind) => {
+                    hooks.on_refused(kind);
+                    let _ = write_error_response(&mut io, &mut write_buf, status).await;
+                    let _ = io.shutdown().await;
+                    return Ok(());
+                }
+            };
+
+            // 2. Build `wafi_http_types::Request<ServerBody>` from zero-copy parsed spans.
+            let filled = read_buf.filled();
+            let method = match Method::from_bytes(head.method(filled)) {
+                Ok(m) => m,
+                Err(_) => {
+                    hooks.on_refused(crate::error::Kind::Malformed);
+                    let _ = write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST)
                         .await;
-                drop(response);
-                hooks.on_upgrade();
-                hooks.on_request_end();
-                res?;
-                let leftover = if read_buf.is_empty() {
-                    Vec::new()
-                } else {
-                    read_buf.filled().to_vec()
-                };
-                let _ = tx.send(Box::new(UpgradedStream::new(io, leftover)));
-                return Ok(());
-            }
-            // Handler returned 101 without a valid upgrade precondition or clean
-            // request body — refuse to hand off raw socket bytes and close.
-            drop(response);
-            let _ = write_error_response(&mut io, &mut write_buf, StatusCode::BAD_GATEWAY).await;
-            hooks.on_request_end();
-            let _ = io.shutdown().await;
-            return Ok(());
-        }
-
-        // 6. Write HTTP/1.x response (coalesced single-write fast path or streaming).
-        //    The write buffer is taken only now: a request whose body is slow
-        //    to come holds none while it waits.
-        write_buf.ensure();
-        let write_res = write_response(
-            &mut io,
-            &mut write_buf,
-            response,
-            version,
-            is_head_req,
-            &mut keep_alive,
-            &hooks,
-        )
-        .await;
-        hooks.on_request_end();
-
-        match write_res {
-            Ok(()) => {}
-            Err(_) => {
+                    let _ = io.shutdown().await;
+                    return Ok(());
+                }
+            };
+            let raw_target = head.target(filled);
+            let uri: wafi_http_types::Uri = match raw_target.try_into() {
+                Ok(u) => u,
+                Err(_) => {
+                    hooks.on_refused(crate::error::Kind::Malformed);
+                    let _ = write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST)
+                        .await;
+                    let _ = io.shutdown().await;
+                    return Ok(());
+                }
+            };
+            let header_map = match parsed_headers.to_header_map(filled) {
+                Ok(m) => m,
+                Err(_) => {
+                    hooks.on_refused(crate::error::Kind::Malformed);
+                    let _ = write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST)
+                        .await;
+                    let _ = io.shutdown().await;
+                    return Ok(());
+                }
+            };
+            // RFC 9112 §3.2: the target's form must suit the method, its scheme
+            // and authority (if present, including HTTP/1.0 requests without a
+            // `Host` header and `CONNECT` authority-form targets) must satisfy
+            // HTTP authority syntax, and an authority in the target must equal
+            // `Host` (else a WAF, a router and an origin could each pick a
+            // different one). The rules are those every version shares
+            // (`crate::semantics`).
+            let form = if raw_target == b"*" {
+                Some(crate::semantics::TargetForm::Asterisk)
+            } else if raw_target.starts_with(b"/") {
+                Some(crate::semantics::TargetForm::Origin)
+            } else {
+                match (uri.scheme(), uri.authority()) {
+                    (Some(_), Some(_)) => Some(crate::semantics::TargetForm::Absolute),
+                    (None, Some(_)) => Some(crate::semantics::TargetForm::Authority),
+                    _ => None,
+                }
+            };
+            let target_ok = form.is_some_and(|form| {
+                crate::semantics::check_target_form(&method, form).is_ok()
+                    && uri
+                        .scheme()
+                        .is_none_or(|s| crate::semantics::is_valid_scheme(s.as_str().as_bytes()))
+                    && uri
+                        .authority()
+                        .is_none_or(|a| crate::semantics::is_valid_authority(a.as_str().as_bytes()))
+                    && match (
+                        uri.authority(),
+                        header_map.get(wafi_http_types::header::HOST),
+                    ) {
+                        (Some(auth), Some(host)) => crate::semantics::host_matches_authority(
+                            host.as_bytes(),
+                            auth.as_str().as_bytes(),
+                        ),
+                        _ => true,
+                    }
+            });
+            if !target_ok {
+                hooks.on_refused(crate::error::Kind::Malformed);
+                let _ =
+                    write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST).await;
                 let _ = io.shutdown().await;
                 return Ok(());
             }
-        }
+            let is_head_req = method == Method::HEAD;
+            let version = head.version.to_http();
+            let mut keep_alive = head.keep_alive;
+            let expect_continue = head.expect_continue;
+            let framing = head.framing;
+            // RFC 9110 §7.8: only allow protocol upgrade handoff when the client
+            // explicitly negotiated `Connection: upgrade` + `Upgrade` AND carried
+            // no request body (prevents smuggling unread body bytes into the
+            // upgraded stream).
+            let can_upgrade = parsed_headers.get_first(KnownHeader::Upgrade).is_some()
+                && has_connection_token(filled, &parsed_headers, b"upgrade")
+                && matches!(framing, BodyFraming::Empty | BodyFraming::Fixed(0));
+            read_buf.consume(head.head_len);
 
-        if !keep_alive {
-            let _ = io.shutdown().await;
-            return Ok(());
+            // 3. Construct the request body (zero-channel fast path for Empty or
+            //    small already-buffered bodies; inline pumped stream otherwise).
+            let (body, stream_pump) = match framing {
+                BodyFraming::Empty => (ServerBody::Empty, None),
+                BodyFraming::Fixed(0) => (ServerBody::Empty, None),
+                BodyFraming::Fixed(len)
+                    if !expect_continue
+                        && len <= INLINE_REQ_BODY_CAP as u64
+                        && read_buf.len() as u64 >= len =>
+                {
+                    let n = len as usize;
+                    let bytes = Bytes::copy_from_slice(&read_buf.filled()[..n]);
+                    read_buf.consume(n);
+                    (ServerBody::Full(Some(bytes)), None)
+                }
+                BodyFraming::Fixed(len) => {
+                    let (tx, rx) = mpsc::channel(STREAM_BODY_CHANNEL_CAP);
+                    let notify = expect_continue.then(|| Arc::new(Notify::new()));
+                    let body = ServerBody::Stream(StreamingRequestBody {
+                        rx,
+                        expect_notify: notify.clone(),
+                        size_hint: SizeHint::with_exact(len),
+                        done: false,
+                    });
+                    (body, Some((tx, notify, PumpMode::Fixed(len))))
+                }
+                BodyFraming::Chunked => {
+                    let (tx, rx) = mpsc::channel(STREAM_BODY_CHANNEL_CAP);
+                    let notify = expect_continue.then(|| Arc::new(Notify::new()));
+                    let body = ServerBody::Stream(StreamingRequestBody {
+                        rx,
+                        expect_notify: notify.clone(),
+                        size_hint: SizeHint::new(),
+                        done: false,
+                    });
+                    (
+                        body,
+                        Some((tx, notify, PumpMode::Chunked(ChunkDecoder::new()))),
+                    )
+                }
+                BodyFraming::UntilEof => {
+                    // Requests never have UntilEof framing (RFC 9112 §6.3).
+                    hooks.on_refused(crate::error::Kind::Malformed);
+                    let _ = write_error_response(&mut io, &mut write_buf, StatusCode::BAD_REQUEST)
+                        .await;
+                    let _ = io.shutdown().await;
+                    return Ok(());
+                }
+            };
+
+            let mut req = Request::new(body);
+            *req.method_mut() = method;
+            *req.uri_mut() = uri;
+            *req.version_mut() = version;
+            *req.headers_mut() = header_map;
+
+            // Allocate an upgrade channel ONLY when the request satisfies strict
+            // upgrade preconditions (zero overhead on normal HTTP requests!).
+            let upgrade_tx = if can_upgrade {
+                let (tx, rx) = oneshot::channel();
+                req.extensions_mut().insert(OnUpgrade::new(rx));
+                Some(tx)
+            } else {
+                None
+            };
+
+            requests_served += 1;
+            hooks.on_request_start();
+
+            // 4. Execute handler (inline fast path for Empty/Full; boxed
+            //    concurrent same-task pump for Streaming so `serve` does not embed
+            //    two copies of `Fut` + streaming state on every GET stack frame).
+            let (response, body_clean) = match stream_pump {
+                None => (handler(req).await, true),
+                Some((tx, notify, mode)) => {
+                    Box::pin(drive_streaming_handler(
+                        &mut io,
+                        &mut read_buf,
+                        tx,
+                        notify,
+                        mode,
+                        cfg.body_read_idle_timeout,
+                        handler(req),
+                    ))
+                    .await
+                }
+            };
+
+            if !body_clean {
+                // Unread or malformed client request body: never reuse socket!
+                keep_alive = false;
+            }
+
+            // Check drain status before writing response headers so clients
+            // gracefully reconnect to a successor during rolling handoff.
+            if *drain.borrow() {
+                if drain_deadline.is_none() {
+                    drain_deadline = Some(tokio::time::Instant::now() + cfg.drain_grace);
+                }
+                keep_alive = false;
+            }
+
+            // 5. Handle `101 Switching Protocols` upgrade handoff.
+            if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+                if body_clean
+                    && matches!(framing, BodyFraming::Empty | BodyFraming::Fixed(0))
+                    && let Some(tx) = upgrade_tx
+                {
+                    let res =
+                        write_upgrade_response(&mut io, &mut write_buf, response.headers(), &hooks)
+                            .await;
+                    drop(response);
+                    hooks.on_upgrade();
+                    hooks.on_request_end();
+                    res?;
+                    let leftover = if read_buf.is_empty() {
+                        Vec::new()
+                    } else {
+                        read_buf.filled().to_vec()
+                    };
+                    let _ = tx.send(Box::new(UpgradedStream::new(io, leftover)));
+                    return Ok(());
+                }
+                // Handler returned 101 without a valid upgrade precondition or clean
+                // request body — refuse to hand off raw socket bytes and close.
+                drop(response);
+                let _ =
+                    write_error_response(&mut io, &mut write_buf, StatusCode::BAD_GATEWAY).await;
+                hooks.on_request_end();
+                let _ = io.shutdown().await;
+                return Ok(());
+            }
+
+            // 6. Write HTTP/1.x response (coalesced single-write fast path or streaming).
+            //    The write buffer is taken only now: a request whose body is slow
+            //    to come holds none while it waits.
+            write_buf.ensure();
+            let write_res = write_response(
+                &mut io,
+                &mut write_buf,
+                response,
+                version,
+                is_head_req,
+                &mut keep_alive,
+                &hooks,
+            )
+            .await;
+            hooks.on_request_end();
+
+            match write_res {
+                Ok(()) => {}
+                Err(_) => {
+                    let _ = io.shutdown().await;
+                    return Ok(());
+                }
+            }
+
+            if !keep_alive {
+                let _ = io.shutdown().await;
+                return Ok(());
+            }
         }
     }
 }

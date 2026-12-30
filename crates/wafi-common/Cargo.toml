@@ -3,6 +3,7 @@ name = "wafi-common"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
@@ -13,11 +14,14 @@ getrandom.workspace = true
 # JSON Schema `pattern`s (linear time); in-house replacement planned.
 regex = "1"
 serde.workspace = true
-tracing-subscriber.workspace = true
+# Log output (`logging`): the events of `tracing`, and the `log` records of
+# dependencies (rustls, aya, wasmtime). Replaced tracing-subscriber (#137).
+tracing.workspace = true
+log = { version = "0.4", features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
 # The C library this replaces, for round-trip tests of compressed frames.
-zstd = "0.14"
+zstd = { version = "0.14", default-features = false }

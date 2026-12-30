@@ -15,9 +15,10 @@ fn engine() -> &'static ModSecurity {
     ENGINE.get_or_init(|| {
         let r = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
         let directives = format!(
-            "Include \"{r}/deploy/gateway/waf/wafi-engine.conf\"\n\
+            "Include \"{r}/crates/wafi-core/waf/engine.conf\"\n\
+             SecRequestBodyLimit 1048576\n\
              Include \"{r}/third_party/coreruleset/crs-setup.conf.example\"\n\
-             Include \"{r}/deploy/gateway/waf/wafi-before-crs.conf\"\n\
+             Include \"{r}/crates/wafi-modsec/tests/data/llm-api-crs.conf\"\n\
              SecRule REQUEST_HEADERS:Host \"@rx ^(?:app\\.test|localhost)(?::[0-9]+)?$\" \"id:9000100,phase:1,pass,nolog,t:none,t:lowercase,setvar:'tx.allowed_methods=|GET| |HEAD| |POST| |OPTIONS|',setvar:'tx.allowed_request_content_type=|application/x-www-form-urlencoded| |multipart/form-data| |text/xml| |application/xml| |application/soap+xml| |application/json|'\"\n\
              Include \"{r}/third_party/coreruleset/rules/*.conf\"\n"
         );

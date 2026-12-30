@@ -2,7 +2,7 @@
 //! NIST CAVP's byte-oriented SHA-1 vectors (SHA1ShortMsg, SHA1LongMsg and
 //! the Monte Carlo test).
 //!
-//! Data: `scripts/testdata/fetch.sh rfc cavp`, read from `$WAFI_TEST_DATA`;
+//! Data: `scripts/test/testdata/fetch.sh rfc cavp`, read from `$WAFI_TEST_DATA`;
 //! skipped when `WAFI_TEST_DATA` is unset.
 //!
 //! The transformations take the engine's text and give the raw digest;
@@ -14,10 +14,7 @@ use std::path::PathBuf;
 use wafi_modsec::transformations::create_transformation;
 
 fn data_dir() -> Option<PathBuf> {
-    let Some(root) = std::env::var_os("WAFI_TEST_DATA") else {
-        eprintln!("WAFI_TEST_DATA unset: skipping (see scripts/testdata/fetch.sh)");
-        return None;
-    };
+    let root = wafi_common::test_env::require("WAFI_TEST_DATA")?;
     Some(PathBuf::from(root))
 }
 
@@ -62,7 +59,7 @@ fn unhex(s: &str) -> Vec<u8> {
 fn rfc1321_md5_test_suite() {
     let Some(root) = data_dir() else { return };
     let text = std::fs::read_to_string(root.join("rfc/rfc1321.txt"))
-        .expect("rfc1321.txt: run scripts/testdata/fetch.sh");
+        .expect("rfc1321.txt: run scripts/test/testdata/fetch.sh");
     let suite = text
         .rsplit_once("MD5 test suite:")
         .and_then(|(_, rest)| rest.split_once("Security Considerations"))
@@ -107,7 +104,7 @@ fn cavp_sha1_messages() {
     let mut total = 0;
     for file in ["SHA1ShortMsg.rsp", "SHA1LongMsg.rsp"] {
         let text = std::fs::read_to_string(root.join("nist-cavp").join(file))
-            .expect("CAVP vectors: run scripts/testdata/fetch.sh");
+            .expect("CAVP vectors: run scripts/test/testdata/fetch.sh");
         for (len, msg, md) in records(&text) {
             assert_eq!(digest("sha1", &msg), md, "{file} Len = {len}");
             total += 1;
@@ -121,7 +118,7 @@ fn cavp_sha1_messages() {
 fn cavp_sha1_monte_carlo() {
     let Some(root) = data_dir() else { return };
     let text = std::fs::read_to_string(root.join("nist-cavp/SHA1Monte.rsp"))
-        .expect("CAVP vectors: run scripts/testdata/fetch.sh");
+        .expect("CAVP vectors: run scripts/test/testdata/fetch.sh");
     let seed = text
         .lines()
         .find_map(|l| l.strip_prefix("Seed = "))

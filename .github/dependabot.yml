@@ -1,0 +1,86 @@
+# Dependabot's version updates (docs/development/releases.md, "Dependency
+# updates"): weekly, as pull requests to dev, the development branch.
+# Security updates (for a published advisory) also go to dev: GitHub
+# opens them against the default branch, which is dev.
+#
+# Minor and patch updates come as one pull request per ecosystem; a major
+# update comes alone, since it may need code changes. CI (ci.yml) checks
+# each pull request, deny.toml included.
+version: 2
+updates:
+  # The product: the workspace's crates.
+  - package-ecosystem: cargo
+    directory: /
+    target-branch: dev
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: Etc/UTC
+    groups:
+      cargo:
+        update-types: [minor, patch]
+    open-pull-requests-limit: 5
+    labels: [dependencies, rust]
+    commit-message:
+      prefix: deps
+
+  # The test tools' workspaces. tools/compare and fuzz pin the crates WaFi
+  # replaced at the versions it replaced (`=x.y.z`: the differential
+  # tests' reference); only their lock files are updated, so those pins
+  # stay and everything else moves.
+  - package-ecosystem: cargo
+    directories: [/tools/compare, /fuzz, /crates/wafi-http/fuzz]
+    target-branch: dev
+    versioning-strategy: lockfile-only
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: Etc/UTC
+    groups:
+      cargo-test-tools:
+        update-types: [minor, patch]
+    open-pull-requests-limit: 3
+    labels: [dependencies, rust]
+    commit-message:
+      prefix: deps
+
+  # The workflows' actions, pinned by commit (the version in a comment,
+  # which Dependabot updates with the commit).
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: dev
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: Etc/UTC
+    groups:
+      github-actions:
+        update-types: [minor, patch]
+    open-pull-requests-limit: 5
+    labels: [dependencies, github-actions]
+    commit-message:
+      prefix: ci
+
+  # The Go helpers of the benchmarks and evaluation: the Coraza harness,
+  # the HTTP/2 attack client, the connection-holding client.
+  - package-ecosystem: gomod
+    directories:
+      - /scripts/perf/waf-engine/coraza
+      - /scripts/perf/proxies/h2attack
+      - /scripts/eval/perf/connhold
+    target-branch: dev
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: Etc/UTC
+    groups:
+      gomod:
+        update-types: [minor, patch]
+    open-pull-requests-limit: 3
+    labels: [dependencies, go]
+    commit-message:
+      prefix: deps

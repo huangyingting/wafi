@@ -120,3 +120,20 @@ fn replace_form_matches_multi_word_collections() {
         "the REQUEST_HEADERS:X-Test target should have been replaced"
     );
 }
+
+/// Ids and ranges given as arguments of their own before the targets
+/// (`13-15 16 18`, as Coraza reads them) are all updated.
+#[test]
+fn ids_after_a_range_are_all_updated() {
+    let rules = "SecRuleEngine On\n\
+         SecRule ARGS:t \"@rx bbb\" \"id:14,phase:1,deny\"\n\
+         SecRule ARGS:t \"@rx bbb\" \"id:16,phase:1,deny\"\n\
+         SecRule ARGS:t \"@rx bbb\" \"id:18,phase:1,deny\"\n\
+         SecRule ARGS:t \"@rx bbb\" \"id:20,phase:1,deny\"\n\
+         SecRuleUpdateTargetById 13-15 16 18 \"!ARGS:t\"";
+    let m = wafi_modsec::ModSecurity::from_string(rules).expect("rules should load");
+    let mut tx = m.new_transaction();
+    tx.process_uri("/?t=bbb", "GET", "HTTP/1.1").unwrap();
+    tx.process_request_headers().unwrap();
+    assert_eq!(tx.matched_rules(), ["20"]);
+}

@@ -1,4 +1,4 @@
-//! One engine of the WAF head-to-head (scripts/bench/waf-compare/): loads a
+//! One engine of the WAF head-to-head (scripts/perf/waf-engine/): loads a
 //! rule configuration, checks each fixture's verdict, then times the
 //! request lifecycle (connection, URI, headers, phases 1–2 and logging) of
 //! each, `reps` times after a warm-up. The libmodsecurity and Coraza

@@ -1,5 +1,5 @@
 //! The request analysis IR: one lazy parse of a request into named values,
-//! shared by every stage (docs/performance-architecture.md §4).
+//! shared by every stage (docs/performance/architecture.md §4).
 //!
 //! Building an [`Ir`] costs nothing; each part is computed the first time a
 //! stage asks for it and kept:
@@ -35,7 +35,8 @@ pub struct Config {
     /// `SecParseXmlIntoArgs`.
     pub xml_args: XmlArgsMode,
     /// `SecRequestBodyUnknownArgs`: a body of a type no processor takes is
-    /// parsed as a form (On, the default).
+    /// parsed as JSON if it is one JSON document, else as a form (On, the
+    /// default; `RequestData::parse_unknown_body`).
     pub unknown_body_args: bool,
     /// Whether the request body is analysed at all (`SecRequestBodyAccess`).
     pub body_access: bool,
@@ -105,7 +106,8 @@ pub enum Source {
     /// A urlencoded body, or a body of no known type read as one
     /// (`ARGS_POST`).
     Form,
-    /// A JSON body (`ARGS_POST`, `json.` names).
+    /// A JSON body (`ARGS_POST`, `json.` names), one of no known type
+    /// sniffed as one included (with its strings' form arguments).
     Json,
     /// An XML body's leaf elements (`ARGS_POST` with `SecParseXmlIntoArgs`).
     Xml,
@@ -117,6 +119,10 @@ pub enum Source {
     Cookie,
     /// A header field (`REQUEST_HEADERS`), name as sent.
     Header,
+    /// A GraphQL argument literal or variable (`GQL_ARG:*`, `GQL_VAR:*`, #151).
+    GraphQl,
+    /// A gRPC Protobuf field (`GRPC_FIELD:*`, #151).
+    Grpc,
 }
 
 impl Source {
@@ -124,7 +130,13 @@ impl Source {
     pub fn is_argument(self) -> bool {
         matches!(
             self,
-            Source::Query | Source::Form | Source::Json | Source::Xml | Source::Multipart
+            Source::Query
+                | Source::Form
+                | Source::Json
+                | Source::Xml
+                | Source::Multipart
+                | Source::GraphQl
+                | Source::Grpc
         )
     }
 }
@@ -180,7 +192,14 @@ impl<'a> Value<'a> {
 
     /// The value's bytes as the request carried them.
     pub fn bytes(&self) -> std::borrow::Cow<'a, [u8]> {
-        crate::bytes::request_bytes(self.text)
+        if self.source == Source::Header {
+            // Header values in `Ir::values` are borrowed directly from plain
+            // UTF-8 `Request::headers` (preserving original name casing and
+            // arrival order), not stand-in-encoded `RequestData` fields.
+            std::borrow::Cow::Borrowed(self.text.as_bytes())
+        } else {
+            crate::bytes::request_bytes(self.text)
+        }
     }
 
     /// The value's decoded variants (URL, HTML entities, escapes, base64 and
@@ -258,6 +277,9 @@ impl<'r> Ir<'r> {
             "JSON" => Processor::Json,
             "XML" => Processor::Xml,
             "URLENCODED" => Processor::Urlencoded,
+            "NDJSON" => Processor::Ndjson,
+            "NONE" => Processor::None,
+            "" => Processor::Auto,
             _ => ir.processor,
         };
         // A fresh OnceLock: setting it cannot fail.
@@ -323,6 +345,9 @@ impl<'r> Ir<'r> {
     }
 
     fn body_source(&self) -> Source {
+        if self.model().body_sniffed_json {
+            return Source::Json;
+        }
         match self.processor {
             Processor::Json => Source::Json,
             Processor::Xml => Source::Xml,
@@ -388,14 +413,14 @@ impl<'r> Ir<'r> {
     fn spans(&self) -> &[Option<Range<usize>>] {
         self.spans.get_or_init(|| {
             let model = self.model();
-            if self.processor != Processor::Multipart || model.multipart_value_spans.is_empty() {
+            if self.processor != Processor::Multipart || model.multipart_args_post_spans.is_empty()
+            {
                 return Vec::new();
             }
-            let mut spans = model.multipart_value_spans.clone();
-            let mut out = vec![None; model.args_get.count()];
-            for (name, _) in model.args_post.iter() {
-                let at = spans.iter().position(|(n, _)| n == name);
-                out.push(at.map(|at| spans.remove(at).1));
+            let mut out = Vec::with_capacity(model.args_get.count() + model.args_post.count());
+            out.resize(model.args_get.count(), None);
+            for spans in model.multipart_args_post_spans.values() {
+                out.extend(spans.iter().cloned());
             }
             out
         })
@@ -404,11 +429,14 @@ impl<'r> Ir<'r> {
     fn build_model(&self) -> RequestData {
         let mut data = RequestData::new();
         data.limits = self.config.limits;
-        data.set_method(&self.request.method);
-        data.set_protocol(&self.request.protocol);
-        data.set_uri(&self.request.target);
+        data.set_method(&crate::bytes::text_str(&self.request.method));
+        data.set_protocol(&crate::bytes::text_str(&self.request.protocol));
+        data.set_uri(&crate::bytes::text_str(&self.request.target));
         for (name, value) in &self.request.headers {
-            data.add_header(name, value);
+            data.add_header(
+                &crate::bytes::text_str(name),
+                &crate::bytes::text_str(value),
+            );
         }
         if !self.config.body_access {
             return data;
@@ -456,7 +484,7 @@ impl<'r> Ir<'r> {
             Processor::Auto => {
                 // Auto resolved in `new`; a type no processor takes.
                 if self.config.unknown_body_args {
-                    data.parse_form_body_with_limit(false);
+                    data.parse_unknown_body(self.config.json_v2_names);
                 }
             }
         }

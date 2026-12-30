@@ -31,10 +31,10 @@ pub enum Directive {
     /// SecRuleUpdateTargetByMsg directive - update the targets of the rules
     /// with this exact message.
     SecRuleUpdateTargetByMsg(UpdateTargetByMetadata),
-    /// SecRuleUpdateActionById directive - run more actions with a rule.
+    /// SecRuleUpdateActionById directive - run more actions with rules.
     SecRuleUpdateActionById {
-        /// ID of the rule whose actions are being amended.
-        id: u64,
+        /// The ids and ranges of the rules whose actions are amended.
+        ids: Vec<RuleIdSelector>,
         /// Actions to run with that rule, as ModSecurity v3 runs them.
         actions: Vec<Action>,
     },
@@ -113,7 +113,8 @@ pub enum Directive {
     SecRequestBodyVariable(bool),
     /// SecRequestBodyUnknownArgs directive (a WaFi extension): with `On`
     /// (the default) a body of a type no body processor takes, such as
-    /// `text/plain`, is still parsed as a form into `ARGS`, so an attack sent
+    /// `text/plain`, is still parsed into `ARGS` (one JSON document as JSON,
+    /// anything else as a form), so an attack sent
     /// under such a type to an application that parses it anyway is
     /// inspected; `Off` leaves `ARGS` empty, as libmodsecurity v3, and only
     /// the rules reading `REQUEST_BODY` see the body. True means `On`.

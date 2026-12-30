@@ -19,7 +19,9 @@
 //!   closed (H3_CLOSED_CRITICAL_STREAM), and QPACK's errors;
 //! * a malformed request (pseudo-fields, connection-specific fields, `TE`,
 //!   `Host`, `Content-Length`: `crate::semantics`) is a stream error,
-//!   H3_MESSAGE_ERROR, and never reaches the handler;
+//!   H3_MESSAGE_ERROR, and never reaches the handler; so is a body that
+//!   disagrees with `Content-Length`, or malformed trailers, found while
+//!   the handler runs: both directions are reset (`StreamAbort`);
 //! * a header section over the limit is answered 431.
 //!
 //! Every read is bounded: control frames past `MAX_CONTROL_PAYLOAD` are
@@ -196,6 +198,29 @@ impl Shared {
 #[inline]
 fn code(c: u64) -> quinn::VarInt {
     quinn::VarInt::from_u64(c).unwrap_or(quinn::VarInt::MAX)
+}
+
+/// A stream error the body reader found after the handler started (a body
+/// that disagrees with `Content-Length`, malformed trailers: RFC 9114
+/// §4.1.2), for the request task to reset the response side too, whatever
+/// the handler is doing, as HTTP/2's RST_STREAM ends both directions.
+struct StreamAbort {
+    code: AtomicU64,
+    notify: tokio::sync::Notify,
+}
+
+impl StreamAbort {
+    /// Stop reading with `code`, and have the request task reset the
+    /// response side with it.
+    fn raise(&self, shared: &Shared, recv: &mut quinn::RecvStream, code: u64) {
+        if code == H3_MESSAGE_ERROR {
+            (shared.on_refused)(crate::error::Kind::Malformed);
+        }
+        shared.charge_rst();
+        let _ = recv.stop(self::code(code));
+        self.code.store(code, Ordering::Release);
+        self.notify.notify_one();
+    }
 }
 
 /// Counts a request as in flight until dropped.
@@ -998,19 +1023,17 @@ async fn request<F, Fut, B>(
             return;
         }
     };
-    let body = if eof_now {
+    // The body reader's stream error, if the request has a body.
+    let (body, abort) = if eof_now {
+        // No body, but a non-zero Content-Length: malformed (§4.1.2), a
+        // stream error as HTTP/2's RST_STREAM.
         if declared.is_some_and(|n| n > 0) {
             (shared.on_refused)(crate::error::Kind::Malformed);
-            let _ = send_error(
-                &mut send,
-                StatusCode::BAD_REQUEST,
-                "request body shorter than Content-Length",
-                limits.send_timeout,
-            )
-            .await;
+            shared.charge_rst();
+            let _ = send.reset(code(H3_MESSAGE_ERROR));
             return;
         }
-        Body::empty()
+        (Body::empty(), None)
     } else {
         let mut body_reader = BodyReader {
             shared: shared.clone(),
@@ -1019,10 +1042,16 @@ async fn request<F, Fut, B>(
             trailers_seen: false,
             max,
         };
+        let abort = Arc::new(StreamAbort {
+            code: AtomicU64::new(H3_NO_ERROR),
+            notify: tokio::sync::Notify::new(),
+        });
+        let task_abort = abort.clone();
         let deadline = tokio::time::Instant::now() + limits.body_read_total;
         let read_idle = limits.body_read_idle;
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
         tokio::spawn(async move {
+            let abort = task_abort;
             let io = std::io::Error::new;
             let mut received: u64 = 0;
             loop {
@@ -1049,13 +1078,17 @@ async fn request<F, Fut, B>(
                     Ok(Ok(BodyEvent::Data(chunk))) => {
                         received = received.saturating_add(chunk.len() as u64);
                         if declared.is_some_and(|n| received > n) {
+                            abort.raise(
+                                &body_reader.shared,
+                                &mut body_reader.r.recv,
+                                H3_MESSAGE_ERROR,
+                            );
                             let _ = tx
                                 .send(Err(io(
                                     std::io::ErrorKind::InvalidData,
                                     "request body exceeds Content-Length",
                                 )))
                                 .await;
-                            let _ = body_reader.r.recv.stop(code(H3_MESSAGE_ERROR));
                             return;
                         }
                         if !chunk.is_empty() && tx.send(Ok(chunk)).await.is_err() {
@@ -1066,6 +1099,11 @@ async fn request<F, Fut, B>(
                     Ok(Ok(BodyEvent::Trailers)) => {}
                     Ok(Ok(BodyEvent::End)) => {
                         if declared.is_some_and(|n| received != n) {
+                            abort.raise(
+                                &body_reader.shared,
+                                &mut body_reader.r.recv,
+                                H3_MESSAGE_ERROR,
+                            );
                             let _ = tx
                                 .send(Err(io(
                                     std::io::ErrorKind::UnexpectedEof,
@@ -1078,9 +1116,8 @@ async fn request<F, Fut, B>(
                     Ok(Err(end)) => {
                         match end {
                             StreamEnd::Connection(e) => body_reader.shared.fail(e),
-                            StreamEnd::Reset(_) => {
-                                body_reader.shared.charge_rst();
-                                let _ = body_reader.r.recv.stop(code(H3_REQUEST_REJECTED));
+                            StreamEnd::Reset(c) => {
+                                abort.raise(&body_reader.shared, &mut body_reader.r.recv, c);
                             }
                             StreamEnd::Respond(_, _) => {}
                         }
@@ -1102,7 +1139,7 @@ async fn request<F, Fut, B>(
                 }
             }
         });
-        Body::from_channel(rx)
+        (Body::from_channel(rx), Some(abort))
     };
     let is_head = head.method == Method::HEAD;
     let mut req = Request::new(body);
@@ -1117,12 +1154,40 @@ async fn request<F, Fut, B>(
             let _ = send.reset(code(H3_REQUEST_CANCELLED));
             return;
         }
+        code = aborted(abort.as_deref()) => {
+            let _ = send.reset(code);
+            return;
+        }
         resp = handler(req) => resp,
     };
-    if let Err(e) = send_response(&mut send, response, is_head, limits.send_timeout).await {
-        tracing::debug!(error = %e, "HTTP/3 response not sent");
-        shared.charge_rst();
-        let _ = send.reset(code(H3_INTERNAL_ERROR));
+    let sent = tokio::select! {
+        biased;
+        code = aborted(abort.as_deref()) => Err(code),
+        sent = send_response(&mut send, response, is_head, limits.send_timeout) => Ok(sent),
+    };
+    match sent {
+        Err(code) => {
+            let _ = send.reset(code);
+        }
+        Ok(Err(e)) => {
+            tracing::debug!(error = %e, "HTTP/3 response not sent");
+            shared.charge_rst();
+            let _ = send.reset(code(H3_INTERNAL_ERROR));
+        }
+        Ok(Ok(())) => {}
+    }
+}
+
+/// The body reader's stream error, to reset the response side with (the
+/// request side is already stopped, the reset counted); never, without a
+/// body.
+async fn aborted(abort: Option<&StreamAbort>) -> quinn::VarInt {
+    match abort {
+        Some(a) => {
+            a.notify.notified().await;
+            code(a.code.load(Ordering::Acquire))
+        }
+        None => std::future::pending().await,
     }
 }
 
@@ -1180,7 +1245,9 @@ where
     let mut out = Vec::new();
     encode_headers_frame(Some(parts.status), &parts.headers, false, &mut out);
     write(send, &mut [Bytes::from(out)], timeout).await?;
-    if !is_head {
+    // HEAD, 204 and 304 never carry content (RFC 9110 §6.4.1), as in the
+    // HTTP/1.1 and HTTP/2 servers.
+    if !is_head && !matches!(parts.status.as_u16(), 204 | 304) {
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|e| e.to_string())?;
             match frame.into_data() {

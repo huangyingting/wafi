@@ -248,9 +248,9 @@ fn documents_agree_with_quick_xml() {
             // `<` or bare quotes in a start tag, a tag or attribute without a
             // name, attributes not separated by white space, a reference to a
             // character XML does not allow, abrupt-closing `<!-->`/`<!--->`
-            // comments, malformed or out-of-prolog DOCTYPEs, a PI without a
-            // valid XML Name target, a PI containing `>`, and a malformed XML
-            // declaration.
+            // comments, malformed, repeated or out-of-prolog DOCTYPEs, a PI
+            // without a valid XML Name target, a PI containing `>`, an XML
+            // declaration not at the start or malformed, and `]]>` in text.
             const STRICTER: &[&str] = &[
                 "`<` in an attribute value",
                 // XML 1.0 §3.1: `<` is never legal inside a start tag (`<<b/>`).
@@ -278,6 +278,15 @@ fn documents_agree_with_quick_xml() {
                 "invalid syntax in DOCTYPE",
                 "unexpected quote in DOCTYPE",
                 "incomplete external ID in DOCTYPE",
+                // XML 1.0 §2.8: `prolog ::= XMLDecl? Misc* (doctypedecl
+                // Misc*)?`, one DOCTYPE at most.
+                "a duplicate DOCTYPE in the prolog",
+                // XML 1.0 §2.8: the XML declaration only at the very start
+                // (§2.6 reserves the PI target `xml`).
+                "an XML declaration outside the start of the document",
+                // XML 1.0 §2.4: CharData holds no `]]>` outside a CDATA
+                // section's end.
+                "`]]>` in character data",
                 // XML 1.0 §2.6: `PITarget ::= Name` (`<?)x?>`, `<?a/b ?>`).
                 "a processing instruction without a valid target",
                 // Deliberate WAF hardening (Pass-35): XML 1.0 §2.6 permits `>`
@@ -310,8 +319,18 @@ fn documents_agree_with_quick_xml() {
                     _ => Ok(()),
                 };
             }
+            // XML 1.0 §2.8 spells the keyword `<!DOCTYPE`, and §6 matches
+            // a grammar's literal strings exactly (libxml2 refuses
+            // `<!doctype` too); quick-xml takes it in any case.
+            let other_case_doctype = |e: &str| {
+                e.strip_prefix("unknown markup after `<!` at byte ")
+                    .and_then(|at| at.parse::<usize>().ok())
+                    .and_then(|at| doc.get(at + 2..at + 9))
+                    .is_some_and(|w| w.eq_ignore_ascii_case(b"DOCTYPE") && w != b"DOCTYPE")
+            };
             match (&o, &t) {
                 (Ok(a), Ok(b)) if a == b => Ok(()),
+                (Err(e), Ok(_)) if other_case_doctype(e) => Ok(()),
                 // A malformed declaration ours refuses, quick-xml read.
                 (Ok(a), Ok(b))
                     if a.contains(&"decl refused".to_string())

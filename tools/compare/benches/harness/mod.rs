@@ -16,7 +16,7 @@
 //!   at each level keep their own history;
 //! - `WAFI_BENCH_ITERS=n`: each benchmark runs exactly `n` iterations,
 //!   untimed, nothing printed but its name: for counting instructions
-//!   (`valgrind --tool=callgrind`, scripts/bench/callgrind-check.sh),
+//!   (`valgrind --tool=callgrind`, scripts/perf/micro/callgrind-check.sh),
 //!   which do not depend on a shared runner's load as times do.
 
 #![allow(dead_code)]

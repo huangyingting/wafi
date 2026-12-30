@@ -3,6 +3,7 @@ name = "wafi-wasm"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 # Plugins for the gateway core: proxy-wasm (ABI 0.2.1) modules run in

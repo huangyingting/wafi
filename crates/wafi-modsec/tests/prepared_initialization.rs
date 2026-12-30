@@ -798,7 +798,8 @@ SecRule ARGS:q "@streq tea" "id:3,phase:2,pass"
     }
 }
 
-/// Pass-17 E17-4 & E17-5:
+/// `ctl:ruleRemoveTarget*` directives that prepared initialization must not
+/// treat as independent:
 /// - E17-4: `ctl:ruleRemoveTargetByMsg=foo;bar;TX:a` uses `rsplit_once(';')`
 ///   via `CtlDirective::parse`, so prepared initialization must NOT treat it
 ///   as independent or desync from the reference engine.

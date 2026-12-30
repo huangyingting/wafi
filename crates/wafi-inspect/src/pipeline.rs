@@ -1,7 +1,7 @@
 //! Checks that decide: stages that may await (an antivirus over the network,
 //! work placed on the compute pool) and answer with a typed decision the
 //! caller turns into its own response, audit event and log outcome
-//! (docs/performance-architecture.md §10).
+//! (docs/performance/architecture.md §10).
 //!
 //! A [`Check`] is the deciding counterpart of a scoring [`Stage`]: where a
 //! stage returns findings a [`VerdictPolicy`] scores, a check returns a

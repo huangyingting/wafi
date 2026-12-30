@@ -2,7 +2,7 @@
 //! schema validator's (`json_schema::Value::parse_bytes`) and
 //! `wafi_common::json` (the LLM API's, the WAF's JSON bodies).
 //!
-//! Data: `scripts/testdata/fetch.sh json`, read from
+//! Data: `scripts/test/testdata/fetch.sh json`, read from
 //! `$WAFI_TEST_DATA/jsontestsuite`; skipped when `WAFI_TEST_DATA` is unset.
 //! Every `y_` case must parse, by both to the same value; every `n_` case
 //! must be refused by both; and `i_` cases (implementation-defined) and
@@ -15,14 +15,11 @@ use std::path::PathBuf;
 use wafi_core::json_schema::Value;
 
 fn data_dir(suite: &str) -> Option<PathBuf> {
-    let Some(root) = std::env::var_os("WAFI_TEST_DATA") else {
-        eprintln!("WAFI_TEST_DATA unset: skipping {suite} (see scripts/testdata/fetch.sh)");
-        return None;
-    };
+    let root = wafi_common::test_env::require("WAFI_TEST_DATA")?;
     let dir = PathBuf::from(root).join(suite);
     assert!(
         dir.is_dir(),
-        "{} missing: run scripts/testdata/fetch.sh",
+        "{} missing: run scripts/test/testdata/fetch.sh",
         dir.display()
     );
     Some(dir)

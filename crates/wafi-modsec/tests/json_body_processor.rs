@@ -168,12 +168,22 @@ fn json_content_types_are_recognised() {
 
 #[test]
 fn a_non_json_content_type_is_not_processed_as_json() {
-    // text/plain is not JSON; it should not be flattened into ARGS.
-    assert!(!run(
+    // text/plain does not select the JSON processor: a document is sniffed
+    // into ARGS (SecRequestBodyUnknownArgs On), but REQBODY_PROCESSOR stays
+    // empty and a body that is not JSON is no body error.
+    let processor = "SecRuleEngine On\n\
+         SecRule REQBODY_PROCESSOR \"@streq JSON\" \"id:1,phase:2,deny\"\n\
+         SecRule REQBODY_ERROR \"!@eq 0\" \"id:2,phase:2,deny\"";
+    for body in [&br#"{"q":"value"}"#[..], br#"{"q":"value""#] {
+        assert!(!run(processor, "text/plain", body));
+    }
+    assert!(run(
         &rule_on_arg("json.q"),
         "text/plain",
         br#"{"q":"value"}"#
     ));
+    let off = format!("SecRequestBodyUnknownArgs Off\n{}", rule_on_arg("json.q"));
+    assert!(!run(&off, "text/plain", br#"{"q":"value"}"#));
 }
 
 #[test]
@@ -401,7 +411,7 @@ fn a_document_with_trailing_data_is_still_inspected() {
 }
 
 #[test]
-fn pass19_json_content_type_charset_and_folding_validation() {
+fn json_content_type_charset_and_folding_validation() {
     let crs_200002 = "SecRuleEngine On\n\
          SecRequestBodyAccess On\n\
          SecRule REQBODY_ERROR \"!@eq 0\" \"id:200002,phase:2,deny,status:400\"";

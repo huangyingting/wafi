@@ -1,5 +1,5 @@
 //! The gateway's compute pool: one place for the CPU work too long to run
-//! on a connection's core (docs/performance-architecture.md §3, #138).
+//! on a connection's core (docs/performance/architecture.md §3, #138).
 //!
 //! The gateway serves each core from one single-threaded runtime
 //! (`edge.per_core_runtime`), so work done inline holds up every other
@@ -50,7 +50,8 @@ impl Compute {
         GLOBAL.get_or_init(|| Compute::new(edge))
     }
 
-    fn new(edge: &crate::config::Edge) -> Self {
+    /// A pool of its own, from `edge`; the gateway uses [`Compute::global`].
+    pub(crate) fn new(edge: &crate::config::Edge) -> Self {
         let floor = if edge.compute_key_floor_bytes == 0 {
             1 << 20
         } else {
@@ -86,9 +87,11 @@ impl Compute {
         self.pool.threads()
     }
 
-    /// The fairness key of a client address (a keyed hash).
+    /// The fairness key of a client address (a keyed hash), normalized the
+    /// same way as all other per-client limits (`ipset::client_key`: IPv4 as
+    /// is, IPv4-mapped IPv6 canonicalized, IPv6 masked to `/64`).
     pub fn client_key(&self, ip: IpAddr) -> u64 {
-        match ip {
+        match crate::security::ipset::client_key(ip) {
             IpAddr::V4(v4) => self.pool.key_of(&v4.octets()),
             IpAddr::V6(v6) => self.pool.key_of(&v6.octets()),
         }
@@ -236,5 +239,19 @@ mod tests {
         );
         // The pool still runs jobs afterwards.
         assert_eq!(offload.run(1, || 7).await, Ok(7));
+    }
+
+    #[test]
+    fn client_key_masks_ipv6_to_64_and_canonicalizes_mapped_v4() {
+        let c = compute();
+        let a: IpAddr = "2001:db8:abcd:1::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:abcd:1:ffff:ffff:ffff:fffe".parse().unwrap();
+        let other: IpAddr = "2001:db8:abcd:2::1".parse().unwrap();
+        assert_eq!(c.client_key(a), c.client_key(b));
+        assert_ne!(c.client_key(a), c.client_key(other));
+
+        let v4: IpAddr = "198.51.100.7".parse().unwrap();
+        let mapped: IpAddr = "::ffff:198.51.100.7".parse().unwrap();
+        assert_eq!(c.client_key(v4), c.client_key(mapped));
     }
 }

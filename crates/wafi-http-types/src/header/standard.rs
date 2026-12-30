@@ -180,13 +180,126 @@ const NAMES: [&str; COUNT] = [
     "x-xss-protection",
 ];
 
-/// The index of the standard name these lowercase bytes are, if any. (A
-/// `match` compiles to a tree on length and bytes; a perfect hash with a
-/// verifying compare, and a first/last-letter filter before the match,
-/// both measured slower.)
-#[inline]
+/// The index of the standard name these lowercase bytes are, if any (the
+/// reference `find_any_case` is tested against).
+#[cfg(test)]
 pub(super) fn find(lower: &[u8]) -> Option<u8> {
     StandardHeader::from_lowercase(lower).map(|s| s as u8)
+}
+
+/// The longest standard name.
+const LONGEST: usize = 35;
+/// Each name padded to whole words, for compares a word at a time.
+const PADDED: usize = 40;
+
+/// Each standard name padded with zeros, and with 0x20 where it has a
+/// letter: input `x` matches at a byte iff `x | mask == name`, so a
+/// letter in either case and every other byte exactly.
+const FOLDED: [([u8; PADDED], [u8; PADDED]); COUNT] = {
+    let mut out = [([0u8; PADDED], [0u8; PADDED]); COUNT];
+    let mut i = 0;
+    while i < COUNT {
+        let name = NAMES[i].as_bytes();
+        assert!(name.len() <= LONGEST && name.len() >= 2);
+        let mut j = 0;
+        while j < name.len() {
+            out[i].0[j] = name[j];
+            if name[j].is_ascii_lowercase() {
+                out[i].1[j] = 0x20;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+};
+
+/// Slots of the table below: 81 names in 512, found at the first slot
+/// or close after it (at most the third), and a name that is not
+/// standard mostly meets an empty slot at once (in 256 slots, clusters
+/// made `x-forwarded-for` probe 7).
+const SLOTS: usize = 512;
+
+/// Where a name of `len` bytes with these first and last bytes (case
+/// folded) is looked for first.
+#[inline(always)]
+const fn slot(len: usize, first: u8, last: u8) -> usize {
+    (len.wrapping_mul(37) ^ (first as usize).wrapping_mul(9) ^ (last as usize).wrapping_mul(3))
+        % SLOTS
+}
+
+/// The standard names by `slot`, open addressed (index + 1; 0 is empty).
+const TABLE: [u8; SLOTS] = {
+    let mut t = [0u8; SLOTS];
+    let mut i = 0;
+    while i < COUNT {
+        let name = NAMES[i].as_bytes();
+        let mut at = slot(name.len(), name[0], name[name.len() - 1]);
+        while t[at] != 0 {
+            at = (at + 1) % SLOTS;
+        }
+        t[at] = i as u8 + 1;
+        i += 1;
+    }
+    t
+};
+
+/// The index of the standard name `text` is in any case, if any: `None`
+/// for anything else, valid or not. No copy is folded: the length and the
+/// first and last bytes pick a slot, and the one candidate there (rarely
+/// two) is compared a word at a time, letters in either case. (Matching
+/// a folded copy against a `match` on the names, a tree on length and
+/// bytes, cost about 120 instructions a name; a perfect hash over the
+/// folded copy measured slower still: the copy was the cost.)
+#[inline]
+pub(super) fn find_any_case(text: &[u8]) -> Option<u8> {
+    let len = text.len();
+    if !(2..=LONGEST).contains(&len) {
+        return None;
+    }
+    let mut at = slot(len, text[0] | 0x20, text[len - 1] | 0x20);
+    loop {
+        let entry = TABLE[at];
+        if entry == 0 {
+            return None;
+        }
+        let i = entry as usize - 1;
+        if NAMES[i].len() == len && eq_folded(text, &FOLDED[i].0, &FOLDED[i].1) {
+            return Some(i as u8);
+        }
+        at = (at + 1) % SLOTS;
+    }
+}
+
+/// Whether `text` (2 to `LONGEST` bytes) is `name` with its letters in
+/// any case.
+#[inline(always)]
+fn eq_folded(text: &[u8], name: &[u8; PADDED], mask: &[u8; PADDED]) -> bool {
+    let n = text.len();
+    let word = |s: &[u8], at: usize| u64::from_le_bytes(s[at..at + 8].try_into().expect("8"));
+    if n < 8 {
+        let mut diff = 0u8;
+        for j in 0..n {
+            diff |= (text[j] | mask[j]) ^ name[j];
+        }
+        return diff == 0;
+    }
+    // Whole words, then the last 8 bytes (overlapping the words before).
+    let mut diff = 0u64;
+    let mut at = 0;
+    while at + 8 <= n {
+        diff |= (word(text, at) | word(mask, at)) ^ word(name, at);
+        at += 8;
+    }
+    let last = n - 8;
+    diff |= (word(text, last) | word(mask, last)) ^ word(name, last);
+    diff == 0
+}
+
+/// A standard name's lowercase text, by index.
+#[inline]
+pub(super) fn name_at(index: u8) -> &'static str {
+    NAMES[index as usize]
 }
 
 impl StandardHeader {
@@ -491,5 +604,31 @@ mod tests {
             assert_eq!(find(name.as_bytes()), Some(i as u8), "{name}");
         }
         assert_eq!(find(b"x-custom"), None);
+    }
+
+    #[test]
+    fn any_case_lookup_agrees_with_the_lowercase_match_on_every_one_byte_change() {
+        for name in NAMES {
+            let upper = name.to_ascii_uppercase();
+            assert_eq!(find_any_case(upper.as_bytes()), find(name.as_bytes()));
+            for at in 0..name.len() {
+                for b in 0..=255u8 {
+                    let mut text = name.as_bytes().to_vec();
+                    text[at] = b;
+                    let lower = text.to_ascii_lowercase();
+                    assert_eq!(find_any_case(&text), find(&lower), "{name} {at} {b:#x}");
+                }
+            }
+            // One byte longer or shorter, at either end.
+            let n = name.as_bytes();
+            for text in [&n[1..], &n[..n.len() - 1]] {
+                assert_eq!(find_any_case(text), find(text));
+            }
+            let longer = [n, b"s"].concat();
+            assert_eq!(find_any_case(&longer), find(&longer));
+        }
+        for text in [&b""[..], b"a", b"x-custom", &[b'a'; 36], &[b'a'; 300]] {
+            assert_eq!(find_any_case(text), None);
+        }
     }
 }

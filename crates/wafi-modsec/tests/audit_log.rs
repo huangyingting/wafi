@@ -368,7 +368,7 @@ fn audit_index_escaping_json_utf8_sanitise_and_symlink_hardening() {
 }
 
 #[test]
-fn audit_pass2_sanitise_completeness_and_native_injection_hardening() {
+fn sanitise_covers_every_field_and_native_record_blocks_injection() {
     // P2-10 + P2-11 + P2-12:
     //  - Unconditional/pass-only sanitise rule runs (not skipped by Initial::acts_on_tx)
     //  - match_text, message.msg, message.data, and hostname are all redacted
@@ -587,7 +587,7 @@ fn audit_pass2_sanitise_completeness_and_native_injection_hardening() {
 }
 
 #[test]
-fn pass3_audit_sanitise_parser_differentials() {
+fn sanitise_survives_multipart_urlencoded_json_and_raw_parser_differentials() {
     let dir = scratch("pass3-audit-sanitise");
 
     // (a) P3-7: Multipart mid-line `--b9--` decoy, folded Content-Disposition,
@@ -784,7 +784,7 @@ fn pass3_audit_sanitise_parser_differentials() {
 }
 
 #[test]
-fn pass4_audit_sanitise_completeness_invariants() {
+fn sanitise_covers_multipart_spans_headers_xml_php_names_and_deep_json() {
     let dir = scratch("pass4-audit-sanitise");
 
     // P4-5: Multipart exact-span redaction covers missing `;`, comma/space/quote
@@ -1135,9 +1135,10 @@ fn pass4_audit_sanitise_completeness_invariants() {
     }
 }
 
-/// Pass-5 audit-log redaction invariants (P5-7..P5-13).
+/// Audit-log redaction of multipart, XML, URI, JSON and response arguments
+/// (P5-7..P5-13 below).
 #[test]
-fn pass5_audit_redaction_invariants() {
+fn redaction_survives_duplicate_boundaries_xml_entities_and_malformed_json() {
     let dir = scratch("pass5-audit");
 
     // P5-7: Multipart fallback handles duplicate `name=`, duplicate
@@ -1320,9 +1321,9 @@ fn pass5_audit_redaction_invariants() {
         );
     }
 
-    // P5-11: `mask_json_flat_fallback` preserves V1 array indices (`.0`, `.1`)
-    // and masks bare scalar/object elements directly inside arrays without
-    // over-masking non-targeted indices.
+    // P5-11: Malformed JSON (`... trailing`) fails closed to `[REDACTED]`
+    // with zero secret leakage, while valid JSON preserves V1 array indices
+    // (`.0`, `.1`) without over-masking non-targeted siblings.
     {
         let log = dir.join("p511-json-arr-idx.log");
         let rules = format!(
@@ -1348,13 +1349,39 @@ fn pass5_audit_redaction_invariants() {
         for leaked in ["P511_PASS_0", "P511_TOK_0", "987654"] {
             assert!(
                 !text.contains(leaked),
-                "P5-11 JSON fallback array index leaked {leaked}:\n{text}"
+                "P5-11 malformed JSON leaked {leaked}:\n{text}"
+            );
+        }
+        assert!(
+            text.contains("[REDACTED]"),
+            "P5-11 malformed JSON should fail closed to [REDACTED]:\n{text}"
+        );
+
+        truncate_log(&log);
+        let mut tx_ok = waf.new_transaction();
+        tx_ok.process_uri("/j", "POST", "HTTP/1.1").unwrap();
+        tx_ok
+            .add_request_header("Content-Type", "application/json")
+            .unwrap();
+        tx_ok.process_request_headers().unwrap();
+        tx_ok
+            .append_request_body(
+                br#"{"passwords":["P511_PASS_0","KEEP_PASS_1"],"users":[{"token":"P511_TOK_0"},{"token":"KEEP_TOK_1"}],"pins":[987654,111222]}"#,
+            )
+            .unwrap();
+        tx_ok.process_request_body().unwrap();
+        tx_ok.process_logging().unwrap();
+        let text_ok = read(&log);
+        for leaked in ["P511_PASS_0", "P511_TOK_0", "987654"] {
+            assert!(
+                !text_ok.contains(leaked),
+                "P5-11 valid JSON array index leaked {leaked}:\n{text_ok}"
             );
         }
         for kept in ["KEEP_PASS_1", "KEEP_TOK_1", "111222"] {
             assert!(
-                text.contains(kept),
-                "P5-11 JSON fallback over-masked non-targeted sibling {kept}:\n{text}"
+                text_ok.contains(kept),
+                "P5-11 valid JSON over-masked non-targeted sibling {kept}:\n{text_ok}"
             );
         }
     }
@@ -1430,7 +1457,7 @@ fn pass5_audit_redaction_invariants() {
 }
 
 #[test]
-fn pass6_audit_redaction_and_dos_invariants() {
+fn redaction_survives_conflicting_content_types_and_doctype_quoting_linearly() {
     let dir = scratch("pass6");
 
     // P6-4a: Absent Content-Type with JSON+form hybrid decoy (`mask_json_args`
@@ -1789,7 +1816,7 @@ fn pass6_audit_redaction_and_dos_invariants() {
 }
 
 #[test]
-fn pass7_audit_redaction_and_dos_invariants() {
+fn redaction_keeps_offsets_with_empty_args_and_doctype_subsets_linearly() {
     let dir = scratch("pass7");
 
     // P7-6: XML `<!DOCTYPE` declarations (external PUBLIC with quoted `<!--`/`-->`,
@@ -2108,7 +2135,7 @@ fn pass7_audit_redaction_and_dos_invariants() {
 }
 
 #[test]
-fn pass8_audit_redaction_and_dos_invariants() {
+fn redaction_reaches_long_ancestor_xml_attrs_and_cfws_comments_linearly() {
     let dir = scratch("pass8");
 
     // P8-4: XML qualified attribute suffixes must never be starved by long
@@ -2429,7 +2456,7 @@ fn pass8_audit_redaction_and_dos_invariants() {
 }
 
 #[test]
-fn pass9_audit_redaction_and_dos_invariants() {
+fn redaction_handles_namespaced_ancestors_doctype_decoys_and_unclosed_cdata() {
     let dir = scratch("pass9");
 
     // P9-7: `mask_xml_args` must check namespace-qualified suffix targets when
@@ -2663,7 +2690,7 @@ fn pass9_audit_redaction_and_dos_invariants() {
     }
 }
 
-/// Pass-10 adversarial audit redaction & CPU-DoS invariants:
+/// Adversarial audit redaction & CPU-DoS invariants:
 /// - P10-5: Whitespace-split pseudo-parameters (`a=x boundary=p1..p8`) isolated
 ///   from Tier 1 so they cannot evict genuine `; boundary=REAL`.
 /// - P10-6: RFC 2045 inline comment before `"` (`a=(c)"x;boundary=f1"`) stays
@@ -2679,7 +2706,7 @@ fn pass9_audit_redaction_and_dos_invariants() {
 /// - P10-10: Unconditional `XmlDeclMemo::mark_visited_dead` after `deep_budget`
 ///   exhaustion eliminates `O(N^2)` CPU DoS on repeated `<!DOCTYPE ...[[[[`.
 #[test]
-fn pass10_audit_redaction_and_dos_invariants() {
+fn multipart_param_isolation_and_xml_declaration_scans_stay_linear() {
     let dir = scratch("pass10");
 
     // P10-5, P10-6, P10-7, P10-8: Multipart header parameter isolation & parity.
@@ -2826,7 +2853,7 @@ fn pass10_audit_redaction_and_dos_invariants() {
     }
 }
 
-/// Pass-11 adversarial multipart audit-redaction invariants:
+/// Adversarial multipart audit-redaction invariants:
 /// - P11-A1: Non-RFC-9110 `boundary =` / `boundary(c)=` decoys and single-quoted
 ///   multi-variant unquoting cannot evict strict `boundary=REAL` from Tier 0
 ///   (`strict_primary`) or `no_escape_strict`.
@@ -2840,7 +2867,7 @@ fn pass10_audit_redaction_and_dos_invariants() {
 ///   `a=x=`) and unclosed quotes before whitespace params (`a="x boundary=REAL`,
 ///   `a="x name="password"`) never swallow subsequent `boundary=` / `name=`.
 #[test]
-fn pass11_audit_redaction_invariants() {
+fn boundary_decoys_mid_token_quotes_and_rfc2231_cannot_evict_real_boundary() {
     let dir = scratch("pass11");
     let log = dir.join("p11-multipart.log");
     let rules = format!(
@@ -2955,7 +2982,7 @@ fn pass11_audit_redaction_invariants() {
     }
 }
 
-/// Pass-12 adversarial multipart audit redaction invariants (Alerts 8–13):
+/// Adversarial multipart audit redaction invariants:
 /// - P12-8: Independent per-tier `seen` isolation (`boundary(c)=REAL` /
 ///   `boundary =REAL` in `cfws_relaxed_primary` can never poison `strict_primary`
 ///   or `rfc2231_boundaries`), plus `push_groups` variant merging across
@@ -2978,7 +3005,7 @@ fn pass11_audit_redaction_invariants() {
 ///   (`a="x b="y name = "password"`, `a="x b="y name="my pass"`,
 ///   `a="x b="y boundary = "REAL"`).
 #[test]
-fn pass12_audit_redaction_invariants() {
+fn per_tier_boundary_pools_and_unclosed_quote_recovery_redact_secrets() {
     let dir = scratch("pass12");
     let log = dir.join("p12-multipart.log");
     let rules = format!(
@@ -3239,7 +3266,7 @@ fn pass12_audit_redaction_invariants() {
     );
 }
 
-/// Pass-13 adversarial multipart audit redaction invariants (Alerts 1–5):
+/// Adversarial multipart audit redaction invariants:
 /// - P13-A1: Linear `O(L)` complexity in `push_quote_agnostic_ws_params` on
 ///   `"=( ".repeat(4_000)` (no quadratic `O(L^2)` DoS via unclosed `(` comments).
 /// - P13-A2: `closed_eq_anomalous` separates cleanly closed `a="...; z="` decoys
@@ -3253,7 +3280,7 @@ fn pass12_audit_redaction_invariants() {
 ///   exact byte-span `(ptr, len)` secondary diffing preventing cap-2 starvation
 ///   and duplicate-value poisoning.
 #[test]
-fn pass13_audit_redaction_invariants() {
+fn rfc2231_charsets_tchar_boundaries_and_unclosed_comments_stay_linear() {
     let dir = scratch("pass13");
     let log = dir.join("p13.log");
     let rules = format!(
@@ -3499,7 +3526,7 @@ fn pass13_audit_redaction_invariants() {
 }
 
 #[test]
-fn pass28_audit_multipart_redaction_and_dos_invariants() {
+fn overlapping_boundaries_trailing_ws_decoys_and_control_separators_redact() {
     let dir = scratch("pass28");
     let log = dir.join("p28.log");
     let rules = format!(
@@ -3635,7 +3662,7 @@ fn pass28_audit_multipart_redaction_and_dos_invariants() {
     }
 }
 
-/// Pass-14 adversarial audit redaction & DoS invariants (`A1`–`A10`):
+/// Adversarial audit redaction & DoS invariants (`A1`–`A10`):
 /// - A1: `push_quote_agnostic_ws_params` linear `O(L)` byte budget + escaped
 ///   `\)` inside `(...)` prevents `O(L^2)` memory/CPU DoS while redacting head & tail.
 /// - A2: `MAX_VARIANTS_PER_GROUP` + single-pass `O(|raw|)` multipart indexing
@@ -3662,7 +3689,7 @@ fn pass28_audit_multipart_redaction_and_dos_invariants() {
 ///   (`xboundary=`, `x="boundary=..."`, unclosed `"`, mixed-case decoy before
 ///   all-caps `BOUNDARY=`) and colon-less header continuation unfolding.
 #[test]
-fn pass14_audit_redaction_invariants() {
+fn multipart_parity_with_tomcat_go_python_php_and_bounded_variants() {
     let dir = scratch("pass14");
     let log = dir.join("p14-audit.log");
     let rules = format!(
@@ -3989,7 +4016,7 @@ fn pass14_audit_redaction_invariants() {
     }
 }
 
-/// Pass-15 adversarial multipart audit-redaction & DoS invariants (`A1`–`A12`):
+/// Adversarial multipart audit-redaction & DoS invariants (`A1`–`A12`):
 /// - A1: Whitespace-only (`" "`, `"\t"`) and trailing-space (`"REAL "`) boundaries.
 /// - A2: Java Tomcat `<= 0x20` control-char trim, colon-less folded `Content-Disposition`,
 ///   and strict SP/HTAB header folding (preventing `\x0B` continuation spoofing).
@@ -4003,7 +4030,7 @@ fn pass14_audit_redaction_invariants() {
 /// - A10: Strict RFC 9110 param name SP/HTAB trim & ASCII-only RFC 2045 CFWS trim.
 /// - A11/A12: Strict `O(N)` RFC 2047 decoding and `<= 2*|raw|` disjoint CD-span caching.
 #[test]
-fn pass15_audit_redaction_invariants() {
+fn whitespace_boundaries_folded_headers_and_rfc2047_decoding_stay_linear() {
     let dir = scratch("pass15");
     let log = dir.join("p15-audit.log");
     let rules = format!(
@@ -4274,7 +4301,7 @@ fn pass15_audit_redaction_invariants() {
     }
 }
 
-/// Pass-16 adversarial multipart audit-redaction, panic & DoS invariants (`A16-1`..`A16-8`):
+/// Adversarial multipart audit-redaction, panic & DoS invariants (`A16-1`..`A16-8`):
 /// - A16-1: Strict CRLF boundary pass requires trailing `\r\n` on opening/preamble
 ///   boundaries (and `\r\n`/EOF on closing boundaries) so embedded `\r\n--B\n` /
 ///   `\r\n--B--\n` inside a field value never truncates strict redaction.
@@ -4297,7 +4324,7 @@ fn pass15_audit_redaction_invariants() {
 /// - A16-8: Long trailing-whitespace boundary (`"a" + " "*4096`) on a body with
 ///   thousands of space-padded lines completes in O(|raw|) (< 2s) and redacts.
 #[test]
-fn pass16_audit_redaction_invariants() {
+fn strict_crlf_pass_cfws_vertical_tab_and_rfc2047_non_utf8_never_panic() {
     let dir = scratch("pass16");
     let log = dir.join("p16-audit.log");
     let rules = format!(
@@ -4505,7 +4532,7 @@ fn pass16_audit_redaction_invariants() {
     );
 }
 
-/// Pass-17 adversarial multipart audit redaction invariants (E17-1..E17-3):
+/// Adversarial multipart audit redaction invariants (E17-1..E17-3):
 /// - E17-1: A leading-WS ` Content-Disposition:` line on part 2 (immediately
 ///   after `--boundary\r\n`) must NEVER be absorbed as a folded continuation of
 ///   part 1's `Content-Disposition:` (even after a >64KB preamble).
@@ -4516,7 +4543,7 @@ fn pass16_audit_redaction_invariants() {
 ///   variants) and pool flooding across >32 decoys must NEVER evict a distinct
 ///   pool's or lowercase >256-byte real boundary from the multiline fallback.
 #[test]
-fn pass17_audit_redaction_invariants() {
+fn leading_ws_disposition_bare_cr_and_variant_fanout_cannot_evict_boundary() {
     let dir = scratch("pass17");
     let log = dir.join("p17-multipart.log");
     let rules = format!(
@@ -4637,7 +4664,7 @@ fn pass17_audit_redaction_invariants() {
 }
 
 #[test]
-fn pass18_multipart_audit_redaction_invariants() {
+fn absent_decoy_boundaries_cannot_evict_real_multiline_boundary() {
     let dir = scratch("pass18");
     let log = dir.join("p18-audit.log");
     let rules = format!(
@@ -4754,7 +4781,7 @@ SecAction "id:18001,phase:2,pass,auditlog,sanitiseArg:password"
     }
 }
 
-/// Pass-19 adversarial multipart `Content-Disposition` span invariants (Alerts 2 & 3):
+/// Adversarial multipart `Content-Disposition` span invariants:
 /// - E19-1a: Repeated `--REAL` suffix in a `filename="...--REAL"` line followed
 ///   by a folded ` Content-Disposition: "; name="password"` continuation must not
 ///   split the enclosing part's CD span.
@@ -4775,7 +4802,7 @@ SecAction "id:18001,phase:2,pass,auditlog,sanitiseArg:password"
 ///   decoy preamble suffix (`filename="a--DEC\rX: 1"; name="password"\n`) must
 ///   not sever `cd_spans_lf`.
 #[test]
-fn pass19_audit_multipart_cd_span_invariants() {
+fn disposition_span_survives_boundary_suffixes_and_folded_continuations() {
     let dir = scratch("pass19");
     let log = dir.join("p19-audit.log");
     let rules = format!(
@@ -4870,7 +4897,7 @@ fn pass19_audit_multipart_cd_span_invariants() {
     }
 }
 
-/// Pass-20 adversarial multipart `Content-Disposition` span invariants (Alerts 1 & 2):
+/// Adversarial multipart `Content-Disposition` span invariants:
 /// - E20-1a: Preamble `Content-Disposition: x\r\n` + `preamble--B\r\n` +
 ///   leading-WS ` Content-Disposition:` containing embedded bare LF + colon
 ///   (`filename="a\nX: y"; name="password"`) must be redacted via `preamble_crlf`.
@@ -4894,7 +4921,7 @@ fn pass19_audit_multipart_cd_span_invariants() {
 /// - E20-2d: Standalone `\x0cContent-Disposition:` with its own colon-less
 ///   `\x0cContent-Disposition` folded RFC 2231 continuation after an unclosed CD.
 #[test]
-fn pass20_audit_multipart_cd_span_invariants() {
+fn disposition_span_survives_preamble_boundaries_and_control_char_prefixes() {
     let dir = scratch("pass20");
     let log = dir.join("p20-audit.log");
     let rules = format!(
@@ -4992,7 +5019,7 @@ fn pass20_audit_multipart_cd_span_invariants() {
     }
 }
 
-/// Pass-21 multipart audit-redaction invariants:
+/// Multipart audit-redaction invariants:
 /// - E21-1a: Preamble `Content-Disposition:` stays open across a second
 ///   candidate preamble suffix followed by a colon-bearing folded continuation.
 /// - E21-1b: Preamble `Content-Disposition:` stays open across a non-mode bare
@@ -5010,7 +5037,7 @@ fn pass20_audit_multipart_cd_span_invariants() {
 ///   (`--REAL\r` after `\n`) decoy boundary lines never split `cd_spans_crlf`,
 ///   `cd_spans_lf`, `preamble_*`, or `ctrl_*`.
 #[test]
-fn pass21_audit_multipart_cd_span_invariants() {
+fn preamble_disposition_stays_open_across_decoy_suffixes_and_nested_chains() {
     let dir = scratch("pass21");
     let log = dir.join("p21-audit.log");
     let rules = format!(
@@ -5118,7 +5145,7 @@ fn pass21_audit_multipart_cd_span_invariants() {
     }
 }
 
-/// Pass-22 multipart audit-redaction invariants (Alerts 1, 2, 3):
+/// Multipart audit-redaction invariants:
 /// - E22-1a..c: LF-only boundary pass (`lf_occ`) prevents embedded bare-CR decoy
 ///   boundaries (`\r--B\r`, `\r--B--\r`) inside an LF-only (`--B\n`) part with
 ///   unrelated `\r\n` (`has_crlf_in_raw == true`) from splitting or truncating
@@ -5133,7 +5160,7 @@ fn pass21_audit_multipart_cd_span_invariants() {
 ///   (`A -> B -> C -> D`) and non-WS `Content-Disposition:` decoys after a
 ///   candidate preamble suffix stay masked across `nested_preamble_cache`.
 #[test]
-fn pass22_audit_multipart_cd_span_invariants() {
+fn lf_only_and_bare_cr_boundaries_never_split_disposition_spans() {
     let dir = scratch("pass22");
     let log = dir.join("p22-audit.log");
     let rules = format!(
@@ -5253,7 +5280,7 @@ fn pass22_audit_multipart_cd_span_invariants() {
     }
 }
 
-/// Pass-23 adversarial multipart audit-redaction invariants (Alerts 7 & 8):
+/// Adversarial multipart audit-redaction invariants:
 /// - E23-1: `long_preamble_fallback` (>256-byte boundary) sets `found_strict`
 ///   and `found_lf` for non-closing boundaries preceded by bare `\n` or bare
 ///   `\r` (matching the main loop's first line-start boundary rules) while still
@@ -5262,7 +5289,7 @@ fn pass22_audit_multipart_cd_span_invariants() {
 ///   the second is colon-less + folded ` : ...` are tracked as both a fresh
 ///   standalone span (`ctrl_reset_*`) and a folded continuation (`ctrl_*`).
 #[test]
-fn pass23_audit_multipart_cd_span_invariants() {
+fn long_preamble_boundaries_and_repeated_control_prefixed_dispositions() {
     let dir = scratch("pass23");
     let log = dir.join("p23-multipart.log");
     let rules = format!(
@@ -5374,7 +5401,7 @@ fn pass23_audit_multipart_cd_span_invariants() {
     }
 }
 
-/// Pass-24 adversarial multipart audit-redaction invariants (Alerts 8 & 9):
+/// Adversarial multipart audit-redaction invariants:
 /// - E24-1: Self-overlapping `>256`-byte boundaries (260 dashes preceded by `-`,
 ///   `x*258 + "--"` preceded by `"--" + x*258`, and long-preamble overlapping
 ///   boundaries) are all found via linear-time KMP overlapping search without
@@ -5383,7 +5410,7 @@ fn pass23_audit_multipart_cd_span_invariants() {
 ///   colon-bearing Part C, LF-only `\x0c`, and mixed regular + `\x0b` chains)
 ///   are all redacted via `preamble_pairs`.
 #[test]
-fn pass24_audit_overlapping_boundary_and_ctrl_chain_invariants() {
+fn self_overlapping_long_boundaries_and_control_char_disposition_chains() {
     let dir = scratch("pass24");
     let log = dir.join("p24-multipart.log");
     let rules = format!(
@@ -5522,7 +5549,7 @@ fn pass24_audit_overlapping_boundary_and_ctrl_chain_invariants() {
     );
 }
 
-/// Pass-25 audit redaction invariants (Alert 12):
+/// Audit redaction invariant:
 /// Self-overlapping multiline multipart boundaries (`boundary="a:1\r\n--a:1"`,
 /// both at offset 0 and in a mid-line preamble, and LF-only) must advance past
 /// already-consumed delimiter bytes (`start < prev_part_start`) so an accepted
@@ -5530,7 +5557,7 @@ fn pass24_audit_overlapping_boundary_and_ctrl_chain_invariants() {
 /// running a line-start-only fallback pass when a mid-line preamble match
 /// occurred.
 #[test]
-fn pass25_audit_self_overlapping_multipart_boundary_invariants() {
+fn self_overlapping_multiline_boundaries_cannot_drop_parts() {
     let dir = scratch("pass25");
     let log = dir.join("p25_audit.log");
     let rules = format!(
@@ -5587,7 +5614,7 @@ fn pass25_audit_self_overlapping_multipart_boundary_invariants() {
     }
 }
 
-/// Pass-26 audit redaction invariants (A1 & A2):
+/// Audit redaction invariants:
 /// - A1: A line-start self-overlapping closing or trailing-WS boundary
 ///   (`boundary="a-- \r\n--a"`, `boundary="a \r\n\r\n--a"`) must never shadow a
 ///   clean opening boundary overlapping its bytes, and overlapping-boundary
@@ -5596,7 +5623,7 @@ fn pass25_audit_self_overlapping_multipart_boundary_invariants() {
 ///   sensitive field value (`boundary="a:1\n--a:1"`) must run an LF-or-CRLF pass
 ///   (rejecting bare `\r` prefix/suffix) so the secret is fully redacted.
 #[test]
-fn pass26_audit_overlapping_and_lf_multipart_invariants() {
+fn overlapping_closing_boundaries_and_lf_only_bodies_redact() {
     let dir = scratch("pass26");
     let log = dir.join("p26_audit.log");
     let rules = format!(
@@ -5688,7 +5715,7 @@ fn pass26_audit_overlapping_and_lf_multipart_invariants() {
     );
 }
 
-/// Pass-27 adversarial multipart audit-redaction & O(N) invariants:
+/// Adversarial multipart audit-redaction & O(N) invariants:
 /// - A1a: Folded `Content-Disposition` continuations (SP/HTAB and PHP colon-less)
 ///   with RFC 2231 `name*0`/`name*1` in overlapping-boundary parts redact secrets.
 /// - A1b: Greedy RFC 2046 part start with a leading non-`Content-Disposition`
@@ -5698,7 +5725,7 @@ fn pass26_audit_overlapping_and_lf_multipart_invariants() {
 /// - A3: Strict `O(N)` runtime on 2,000 folded `Content-Disposition` lines
 ///   inside a single overlapping-boundary header block.
 #[test]
-fn pass27_audit_redaction_invariants() {
+fn folded_and_unicode_space_dispositions_in_overlapping_parts_redact() {
     let dir = scratch("pass27");
     let log = dir.join("p27-audit.log");
     let rules = format!(
@@ -5844,7 +5871,7 @@ fn pass27_audit_redaction_invariants() {
 }
 
 #[test]
-fn pass29_multipart_bare_cr_leading_ws_decoy_and_preamble_extra_tw_redaction() {
+fn multipart_bare_cr_leading_ws_decoy_and_preamble_extra_tw_redaction() {
     let dir = scratch("pass29");
     let log = dir.join("p29-audit.log");
     let rules = format!(
@@ -5913,11 +5940,11 @@ fn pass29_multipart_bare_cr_leading_ws_decoy_and_preamble_extra_tw_redaction() {
     }
 }
 
-/// Issue #126: multipart parts salvaged after part-header or Content-Type
-/// errors must still record accurate `value_spans` so `sanitiseArg` redacts
-/// secrets in audit section C.
+/// Multipart parts salvaged after part-header or Content-Type errors must
+/// still record accurate `value_spans` so `sanitiseArg` redacts secrets in
+/// audit section C (issue #126).
 #[test]
-fn issue126_salvaged_multipart_parts_are_redacted_in_audit_log() {
+fn salvaged_multipart_parts_are_redacted_in_audit_log() {
     let dir = scratch("issue126");
     let log = dir.join("i126.log");
     let rules = format!(
@@ -5974,14 +6001,14 @@ fn issue126_salvaged_multipart_parts_are_redacted_in_audit_log() {
     }
 }
 
-/// Pass-30 Alerts 5 & 6: salvaged multipart duplicate `name=`, salvaged lenient
+/// Salvaged multipart duplicate `name=`, salvaged lenient
 /// JSON (single quotes, unquoted keys, comments, NUL trivia, NUL-terminated
 /// keys, `\xHH`/`\X` escapes, embedded `\x00:` in values), and salvaged XML
 /// (unquoted attributes, NUL tag whitespace, UTF-16LE/BE & UTF-32BE BOM/BOM-less/
 /// charset bodies) must all redact targeted secrets under `sanitiseArg` and
 /// `sanitiseMatched`.
 #[test]
-fn pass30_salvaged_multipart_json_xml_audit_redaction() {
+fn salvaged_multipart_json_xml_audit_redaction() {
     let dir = scratch("pass30_salvage");
     let log = dir.join("p30-audit.log");
     let rules = format!(
@@ -6337,8 +6364,8 @@ SecRule XML:/* "@contains P30_WIDE_MATCHED" "id:30012,phase:2,pass,auditlog,sani
     let raw_m = std::fs::read(&p31_log_m).unwrap();
     let text_m = String::from_utf8_lossy(&raw_m);
     assert!(
-        text_m.contains("{\"s\":\"****************\"}"),
-        "A31-8c: Part C did not redact JSON value with invalid \\u escape:\n{text_m}"
+        text_m.contains("[REDACTED]"),
+        "A31-8c: Part C did not fail closed on JSON with invalid \\u escape:\n{text_m}"
     );
     assert!(
         !raw_m.windows(b"_SECRET".len()).any(|w| w == b"_SECRET"),
@@ -6500,7 +6527,7 @@ SecRule XML:/* "@contains P30_WIDE_MATCHED" "id:30012,phase:2,pass,auditlog,sani
     }
 }
 
-/// Pass-33 security-review audit-redaction regressions:
+/// Audit-redaction regressions:
 /// - Alert 2: Unclosed quote pairing with later quoted `boundary="real"` or
 ///   folded `, application/json` / `, multipart/form-data` media type still
 ///   redacts secrets in audit section C.
@@ -6516,7 +6543,7 @@ SecRule XML:/* "@contains P30_WIDE_MATCHED" "id:30012,phase:2,pass,auditlog,sani
 ///   declarations, out-of-prolog `<!DOCTYPE`, prolog DOCTYPE embedded `>`, and
 ///   HTML5 `<!-->` / `<!--->` comments.
 #[test]
-fn pass33_audit_redaction_regressions() {
+fn unclosed_quotes_json_nul_keys_and_bogus_xml_declarations_redact() {
     let dir = scratch("pass33_audit");
     let log = dir.join("p33.log");
     let rules = format!(
@@ -6656,7 +6683,7 @@ fn pass33_audit_redaction_regressions() {
     }
 }
 
-/// Pass-34 security-review audit-redaction regressions:
+/// Audit-redaction regressions:
 /// - Alert 1: Malformed prolog `<!DOCTYPE [...]>` containing bare `<secret ...>`
 ///   elements or bare quotes before the first `>` must stop at `<secret` so
 ///   both attribute values (`@token`) and element text (`secret`) are redacted
@@ -6668,7 +6695,7 @@ fn pass33_audit_redaction_regressions() {
 /// - Alert 3 (audit twin): HTML5 bogus comment `<?x><secret>...</secret>?>`
 ///   must close at `>` rather than swallowing `<secret>` up to `?>`.
 #[test]
-fn pass34_audit_redaction_regressions() {
+fn malformed_doctype_folded_content_types_and_bogus_comments_redact() {
     let dir = scratch("pass34");
     let log = dir.join("p34-audit.log");
     let rules = format!(
@@ -6803,7 +6830,7 @@ fn pass34_audit_redaction_regressions() {
 }
 
 #[test]
-fn pass35_audit_redaction_and_dos_regressions() {
+fn embedded_doctype_quoted_gt_and_comma_folded_content_type_redact() {
     let dir = scratch("pass35");
     let log = dir.join("p35.log");
     let rules = format!(

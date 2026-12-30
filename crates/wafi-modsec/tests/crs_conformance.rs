@@ -31,7 +31,7 @@
 //! ```text
 //! mkdir -p test-rules
 //! git clone https://github.com/coreruleset/coreruleset.git test-rules/crs
-//! git -C test-rules/crs checkout v4.32.0   # the release CI pins (scripts/crs-conformance.sh)
+//! git -C test-rules/crs checkout v4.32.0   # the release CI pins (scripts/test/crs-conformance.sh)
 //! cp test-rules/crs/crs-setup.conf.example test-rules/crs/crs-setup.conf
 //! cargo test --test crs_conformance -- --nocapture
 //! ```
@@ -184,14 +184,16 @@ fn crs_dir() -> Option<PathBuf> {
     }
     // WaFi: without CRS_DIR and without a local checkout the corpus tests
     // are skipped, so `cargo test --workspace` works anywhere. CI's
-    // conformance job and scripts/crs-conformance.sh set CRS_DIR, which makes
+    // conformance job and scripts/test/crs-conformance.sh set CRS_DIR, which makes
     // the corpus mandatory there.
     let explicit = std::env::var_os("CRS_DIR").is_some();
     let dir = std::env::var("CRS_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("test-rules/crs"));
     if !explicit && !dir.join("crs-setup.conf").is_file() {
-        eprintln!("CRS corpus not present; run scripts/crs-conformance.sh for these tests");
+        wafi_common::test_env::missing(
+            "CRS corpus not present (CRS_DIR; scripts/test/crs-conformance.sh fetches it)",
+        );
         return None;
     }
     assert!(
@@ -435,9 +437,8 @@ fn run_stage_as(m: &ModSecurity, input: &Input, site: Option<AsSite<'_>>) -> (Ou
         headers.insert(0, ("Host".into(), host.into()));
     }
     let finish = |tx: &wafi_modsec::engine::Transaction| {
-        let Some((_, _, own)) = site else {
-            return (outcome(tx), String::new());
-        };
+        let every: &dyn Fn(&str) -> bool = &|_| true;
+        let own = site.map_or(every, |(_, _, own)| own);
         let mut result = outcome(tx);
         result.ids.retain(|id| own(id));
         result.log = result
@@ -906,7 +907,7 @@ fn crs_regression_corpus() {
     top("rules that fired but must not", spurious);
 
     // WaFi: report-only, for corpora other than the pinned commit (the exact
-    // count below only holds there). Set by scripts/crs-conformance.sh.
+    // count below only holds there). Set by scripts/test/crs-conformance.sh.
     if std::env::var_os("CRS_CONFORMANCE_REPORT").is_some_and(|v| !v.is_empty()) {
         return;
     }
@@ -1136,6 +1137,70 @@ type CorpusSite = (
 
 /// What a stage runs as: a host, its preset, and which rule ids to compare.
 type AsSite<'a> = (&'a str, Option<u16>, &'a dyn Fn(&str) -> bool);
+
+/// Rules and targets passed over before their values are visited
+/// (`plan::Gate`: the presence and widths of the request's collections,
+/// what earlier requests showed of the values, what the values hold
+/// together) change nothing: every corpus stage leaves the same rules
+/// matched, messages, matched data (rule, variable, value), TX and
+/// intervention with them as without them.
+#[test]
+fn passing_over_targets_changes_no_outcome_on_the_corpus() {
+    let Some(dir) = crs_dir() else { return };
+    let m = load(&dir, FTW_SETUP);
+    let root = dir.join("tests/regression/tests");
+    let (mut stages, mut differences) = (0u32, Vec::new());
+    for entry in yaml_files(&root) {
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Some(parsed) = wafi_common::yaml::to_json(&text)
+            .ok()
+            .and_then(|v| wafi_common::json::from_value::<TestFile>(v).ok())
+        else {
+            continue;
+        };
+        for t in &parsed.tests {
+            for stage in &t.stages {
+                stages += 1;
+                // Twice with them, so that the second run meets the
+                // verdicts the first left across requests.
+                wafi_modsec::engine::set_target_gates(true);
+                let _ = run_stage_as(&m, &stage.input, None);
+                let (a, a_trace) = run_stage_as(&m, &stage.input, None);
+                wafi_modsec::engine::set_target_gates(false);
+                let (b, b_trace) = run_stage_as(&m, &stage.input, None);
+                wafi_modsec::engine::set_target_gates(true);
+                if a.ids != b.ids || a.log != b.log || a_trace != b_trace {
+                    differences.push(format!(
+                        "{} {:?}:\n  gated   {:?}\n{}{}  ungated {:?}\n{}{}",
+                        entry.path().display(),
+                        t.test_id.as_ref().map(scalar),
+                        a.ids,
+                        a.log,
+                        a_trace,
+                        b.ids,
+                        b.log,
+                        b_trace
+                    ));
+                }
+            }
+        }
+    }
+    eprintln!("gated against ungated: {stages} stages");
+    assert!(stages > 4_000, "{stages}");
+    assert!(
+        differences.is_empty(),
+        "{} differences, the first:\n{}",
+        differences.len(),
+        differences
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
 
 /// Sites tuned every way the gateway tunes them, written both as rules
 /// matching the Host header (the canonical per-request form) and as presets

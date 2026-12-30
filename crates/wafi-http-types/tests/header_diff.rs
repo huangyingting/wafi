@@ -51,6 +51,16 @@ fn names_parse_as_http_parses_them() {
         "sec-websocket-key",
         "set-cookie",
         "te",
+        "server",
+        "last-modified",
+        "etag",
+        "accept-ranges",
+        "dnt",
+        "via",
+        "www-authenticate",
+        "if-modified-since",
+        "x-xss-protection",
+        "content-security-policy-report-only",
     ]
     .to_vec();
     for i in 0..200_000 {
@@ -61,6 +71,25 @@ fn names_parse_as_http_parses_them() {
             } else {
                 s.into_bytes()
             }
+        } else if i % 10 == 1 {
+            // A standard name in mixed case, one byte changed half the time
+            // (the any-case table must find exactly the standard names).
+            let mut s: Vec<u8> = rng
+                .pick(&standard)
+                .bytes()
+                .map(|b| {
+                    if rng.below(2) == 0 {
+                        b.to_ascii_uppercase()
+                    } else {
+                        b
+                    }
+                })
+                .collect();
+            if rng.below(2) == 0 {
+                let at = rng.below(s.len());
+                s[at] = rng.below(256) as u8;
+            }
+            s
         } else {
             random_bytes(&mut rng, if i % 1000 == 0 { 70_000 } else { 80 })
         };

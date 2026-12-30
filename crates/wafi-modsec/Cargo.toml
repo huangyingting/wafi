@@ -1,11 +1,13 @@
 [package]
 name = "wafi-modsec"
-version = "0.20.0"
+version.workspace = true
 edition = "2021"
 rust-version = "1.94.1"
 authors = ["Zentinel Contributors", "WaFi"]
 publish = false
-license = "Apache-2.0"
+# Derived from zentinel-modsec (Apache-2.0, LICENSE and NOTICE in this
+# directory); WaFi's changes are proprietary (the repository's LICENSE).
+license = "LicenseRef-Proprietary AND Apache-2.0"
 repository = "https://github.com/zentinelproxy/zentinel-modsec"
 description = "WaFi's copy of zentinel-modsec 0.20.0: a pure Rust ModSecurity rule engine, measured against the OWASP CRS regression suite"
 keywords = ["modsecurity", "waf", "security", "owasp", "crs"]
@@ -25,6 +27,8 @@ path = "src/main.rs"
 wafi-common = { path = "../wafi-common" }
 # The request model's parsers (one copy, shared with the inspection IR).
 wafi-inspect = { path = "../wafi-inspect" }
+# The semantic analysers behind @detectSQLi2, @detectXSS2, @detectRCE, @detectSemantic, etc.
+wafi-semantic = { path = "../wafi-semantic" }
 # Pattern matching
 regex = "1.10"
 # Syntax validation without building the automaton, so an invalid pattern is a
@@ -46,7 +50,6 @@ serde = "1.0"
 
 # Logging
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # TIME variables: the local time, read as libmodsecurity reads it.
 [target.'cfg(unix)'.dependencies]
@@ -58,7 +61,6 @@ default = []
 libmodsec-compare = []
 
 [dev-dependencies]
-tempfile = "3"
 bytes = "1"
 # Reading the OWASP CRS regression corpus in tests/crs_conformance.rs (YAML
 # read by wafi-common, our own reader).

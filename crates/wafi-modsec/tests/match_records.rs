@@ -378,3 +378,171 @@ SecRule TX:hits "@eq 2" "id:3,phase:2,pass"
     assert_eq!(tx.matched_rules(), ["1", "3"]);
     assert_eq!(tx_value(&tx, "hits").as_deref(), Some("2"));
 }
+
+/// The records of the rules a ruleset prepared (the leading rules of phase
+/// 1 that read only TX), in runs around a rule of the request: each in its
+/// place, the last open one completed, whether read before the phase or
+/// after it.
+#[test]
+fn records_of_prepared_runs_keep_their_place() {
+    let rules = r#"
+        SecRuleEngine On
+        SecAction "id:1,phase:1,pass,nolog,setvar:'tx.a=1'"
+        SecRule TX:a "@eq 1" "id:2,phase:1,pass,nolog,setvar:'tx.b=2'"
+        SecRule REQUEST_METHOD "@streq GET" "id:3,phase:1,pass,nolog"
+        SecRule TX:b "@eq 2" "id:4,phase:1,pass,nolog,setvar:'tx.c=3'"
+        SecRule TX:a "@rx ^(1)$" "id:5,phase:1,pass,nolog,capture,setvar:'tx.d=%{tx.1}'"
+        SecRule REQUEST_URI "@rx ^/(x)" "id:6,phase:1,pass,nolog"
+        SecRule TX:d "@eq 1" "id:7,phase:2,pass,nolog"
+    "#;
+    let engine = ModSecurity::from_string(rules).expect("rules load");
+    assert!(engine.prepared_rule_count_for(None) >= 4);
+    let expected = [
+        entry("2", "TX:a", "1", Some("1")),
+        entry("3", "REQUEST_METHOD", "GET", Some("GET")),
+        entry("4", "TX:b", "2", Some("2")),
+        entry("5", "TX:a", "1", Some("1")),
+        entry("6", "REQUEST_URI", "/x", Some("/x")),
+        entry("7", "TX:d", "1", Some("1")),
+    ];
+    for read_first in [false, true] {
+        let mut tx = engine.new_transaction();
+        tx.process_uri("/x", "GET", "HTTP/1.1").unwrap();
+        tx.add_request_header("Host", "shop.example").unwrap();
+        if read_first {
+            assert!(tx.matched_data().is_empty());
+        }
+        tx.process_request_headers().unwrap();
+        assert_eq!(
+            tx.matched_data(),
+            &expected[..5],
+            "read first: {read_first}"
+        );
+        tx.process_request_body().unwrap();
+        assert_eq!(tx.matched_data(), expected, "read first: {read_first}");
+        assert_eq!(tx.matched_rules(), ["1", "2", "3", "4", "5", "6", "7"]);
+    }
+}
+
+/// A rule comparing a TX value the ruleset prepared (a shared comparison)
+/// gives its message `MATCHED_VAR` and `MATCHED_VAR_NAME`, in any case, and
+/// one whose actions name neither still leaves its record.
+#[test]
+fn shared_comparisons_give_their_actions_the_matched_variable() {
+    let tx = run(
+        r#"
+        SecRuleEngine On
+        SecAction "id:1,phase:1,pass,nolog,setvar:'tx.a=1'"
+        SecRule REQUEST_METHOD "@streq GET" "id:2,phase:1,pass,nolog,setvar:'tx.m=1'"
+        SecRule TX:a "@eq 1" "id:3,phase:1,pass,log,msg:'%{MATCHED_VAR_NAME}=%{matched_var}'"
+        SecRule TX:a "@lt 2" "id:4,phase:1,pass,nolog"
+        SecRule TX:a "@gt 0" "id:5,phase:1,pass,log,logdata:'%{Matched_Vars}'"
+        "#,
+        "/",
+    );
+    assert_eq!(tx.matched_rules(), ["1", "2", "3", "4", "5"]);
+    let messages = tx.messages();
+    assert_eq!(messages[0].msg.as_deref(), Some("TX:a=1"));
+    assert_eq!(messages[1].data.as_deref(), Some("1"));
+    assert_eq!(
+        tx.matched_data()[1..],
+        [
+            entry("3", "TX:a", "1", Some("1")),
+            entry("4", "TX:a", "1", Some("1")),
+            entry("5", "TX:a", "1", Some("1")),
+        ]
+    );
+}
+
+/// A match whose portion is the whole value (a comparison, `@streq`, a
+/// capture of all of it) reports that value as its portion, for a rule, a
+/// chain's starter and link, and TX:0, whether the records were read before
+/// the phase or not.
+#[test]
+fn a_portion_that_is_the_whole_value_is_reported_as_it() {
+    let rules = r#"
+        SecRuleEngine On
+        SecRule ARGS:a "@streq banana" "id:1,phase:2,pass,nolog,chain"
+            SecRule ARGS:b "@rx ^.*$" "capture,setvar:'tx.seen=%{tx.0}'"
+        SecRule &ARGS "@eq 2" "id:2,phase:2,pass,nolog"
+        SecRule ARGS "@rx ^(.*)o$" "id:3,phase:2,pass,nolog,capture,setvar:'tx.last=%{tx.0}/%{tx.1}'"
+    "#;
+    let expected = [
+        entry("1", "ARGS:a", "banana", Some("banana")),
+        entry("", "ARGS:b", "avocado", Some("avocado")),
+        entry("2", "ARGS", "2", Some("2")),
+        entry("3", "ARGS:b", "avocado", Some("avocado")),
+    ];
+    for read_first in [false, true] {
+        let mut tx = transaction(rules, "/?a=banana&b=avocado");
+        tx.process_request_headers().unwrap();
+        if read_first {
+            assert!(tx.matched_data().is_empty());
+        }
+        tx.process_request_body().unwrap();
+        let data: Vec<_> = tx
+            .matched_data()
+            .iter()
+            .map(|d| {
+                (
+                    d.variable.as_str(),
+                    d.value.as_str(),
+                    d.matched_portion.as_deref(),
+                )
+            })
+            .collect();
+        let want: Vec<_> = expected
+            .iter()
+            .map(|d| {
+                (
+                    d.variable.as_str(),
+                    d.value.as_str(),
+                    d.matched_portion.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(data, want, "read first: {read_first}");
+        assert_eq!(tx_value(&tx, "seen").as_deref(), Some("avocado"));
+        assert_eq!(tx_value(&tx, "last").as_deref(), Some("avocado/avocad"));
+    }
+}
+
+#[test]
+fn shared_comparison_with_sanitise_matched_redacts_audit_log() {
+    let dir = wafi_common::scratch::Scratch::dir("wafi-match-records-sanitise");
+    for (idx, (action, expected_mask)) in [
+        ("sanitiseMatched", "*********"),
+        ("sanitiseMatchedBytes:1/1", "9*******1"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let log = dir.join(format!("shared-sanitise-{idx}.log"));
+        // Use `@gt 0` on a shared TX default so `SharedComparison::prepare`
+        // (which covers numeric Eq/Lt/Le/Gt/Ge) is guaranteed to execute.
+        let rules = format!(
+            "SecRuleEngine On\n\
+             SecAuditEngine On\n\
+             SecAuditLog {}\n\
+             SecAuditLogParts ABCHZ\n\
+             SecAction \"id:1,phase:1,pass,nolog,setvar:'tx.secret=987654321'\"\n\
+             SecRule REQUEST_METHOD \"@streq GET\" \"id:2,phase:1,pass,nolog\"\n\
+             SecRule TX:secret \"@gt 0\" \"id:3,phase:1,pass,auditlog,{action}\"",
+            log.display()
+        );
+        let engine = ModSecurity::from_string(&rules).expect("rules load");
+        let mut tx = engine.new_transaction();
+        tx.process_uri("/?tok=987654321", "GET", "HTTP/1.1")
+            .unwrap();
+        tx.add_request_header("Host", "shop.example").unwrap();
+        tx.add_request_header("X-Token", "987654321").unwrap();
+        tx.process_request_headers().unwrap();
+        tx.process_request_body().unwrap();
+        tx.process_logging().unwrap();
+        let audit = String::from_utf8_lossy(&std::fs::read(&log).unwrap()).into_owned();
+        assert!(
+            !audit.contains("987654321") && audit.contains(expected_mask),
+            "shared comparison with {action} failed to redact secret into {expected_mask}:\n{audit}"
+        );
+    }
+}

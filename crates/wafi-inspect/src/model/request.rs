@@ -47,6 +47,16 @@ pub struct RequestData {
     /// `xml.<path>`, attributes as `xml.<path>.@<name>`. Empty with
     /// `SecParseXmlIntoArgs OnlyArgs`, as v3 then builds no document.
     pub xml: HashMapCollection,
+    /// String arguments of a GraphQL request (`GQL_ARGS`, key
+    /// `<field>.<argument>`), given by the host's GraphQL guard (#151).
+    pub gql_args: HashMapCollection,
+    /// String variables of a GraphQL request (`GQL_VARS`, key the
+    /// variable's path, `input:name`, `ids[0]`), given by the host (#151).
+    pub gql_vars: HashMapCollection,
+    /// Text fields of a gRPC request's Protobuf messages (`GRPC_FIELDS`,
+    /// key the field path: its name, or tag numbers without a schema),
+    /// given by the host's gRPC guard (#151).
+    pub grpc_fields: HashMapCollection,
     /// Multipart part headers (key = part name, value = full header line),
     /// populated by the multipart body processor. Mirrors ModSecurity's
     /// `MULTIPART_PART_HEADERS` collection.
@@ -81,6 +91,13 @@ pub struct RequestData {
     /// `variables/multipart.rs` so audit-log redaction masks the exact parsed
     /// part values with zero parser differential.
     pub multipart_value_spans: Vec<(String, std::ops::Range<usize>)>,
+    /// Per-`args_post` entry body value spans for multipart form fields,
+    /// keyed identically to `args_post` (`OrderedMap` by field name) so
+    /// `Ir::spans()` aligns 1-to-1 with `HashMapCollection::iter()` even when
+    /// duplicate field names are interleaved (`a`, `b`, `a`), alongside empty
+    /// fields, file uploads, and transfer-decoded views.
+    pub multipart_args_post_spans:
+        wafi_common::ordered::OrderedMap<Vec<Option<std::ops::Range<usize>>>>,
     /// Identifier unique to this transaction. Backs `UNIQUE_ID`.
     pub unique_id: String,
     /// When the transaction was created. `DURATION` counts from here, on
@@ -90,6 +107,9 @@ pub struct RequestData {
     /// (`MULTIPART`, `URLENCODED`, `JSON`, or empty when none ran). Backs
     /// `REQBODY_PROCESSOR`.
     pub body_processor: String,
+    /// A body of a type no processor takes was read as one JSON document
+    /// ([`Self::parse_unknown_body`]); `body_processor` stays empty.
+    pub body_sniffed_json: bool,
     /// `REQUEST_BODY` is withheld (`SecRequestBodyVariable Processor` and
     /// no URLENCODED processor or forced variable).
     pub body_variable_hidden: bool,
@@ -104,6 +124,15 @@ pub struct RequestData {
     /// that the origin application happily accepts is a bypass when it
     /// happens quietly.
     pub body_error: Option<String>,
+    /// The XML processor read the body as a document tree, without an
+    /// error (v3 builds one unless SecParseXmlIntoArgs is OnlyArgs):
+    /// `@validateDTD` has a document to validate.
+    pub xml_document: bool,
+    /// Document-order concatenated text across all elements in an XML body
+    /// whenever text spans multiple elements (e.g. mixed content like
+    /// `<q>1' <b>U</b>NION <b>S</b>ELECT</q>`), matching ModSecurity v3's
+    /// `xmlNodeGetContent(/*)` so `XML:/*` cannot be bypassed by inline markup.
+    pub xml_root_text: Option<String>,
     /// Request body.
     pub body: Vec<u8>,
     /// Phase 2 has begun: `Some(whether the body is part of FULL_REQUEST)`
@@ -270,8 +299,8 @@ impl RequestData {
 
         if let Some((path, query)) = uri.split_once('?') {
             self.path = uri_decode(path);
+            self.parse_query_string(query);
             self.query_string = query.to_string();
-            self.parse_query_string(&self.query_string.clone());
         } else {
             self.path = uri_decode(uri);
             self.query_string.clear();
@@ -422,7 +451,7 @@ impl RequestData {
     /// Whether a PHP backend reads `ARGS_POST` under its own names
     /// (`resolver::php_name`): a form, not a JSON or XML body.
     pub fn php_post_names(&self) -> bool {
-        !matches!(self.body_processor.as_str(), "JSON" | "XML")
+        !self.body_sniffed_json && !matches!(self.body_processor.as_str(), "JSON" | "XML")
     }
 
     /// Get body as string.
@@ -558,6 +587,7 @@ impl RequestData {
             self.limits.no_files,
         );
         self.multipart_value_spans = mp.value_spans;
+        self.multipart_args_post_spans = wafi_common::ordered::OrderedMap::default();
         for (name, line) in mp.part_headers {
             self.multipart_part_headers.add(name, line);
         }
@@ -614,6 +644,10 @@ impl RequestData {
                 arguments_skipped = true;
             } else {
                 room -= 1;
+                let (spans, _) = self
+                    .multipart_args_post_spans
+                    .get_or_insert_with(part.name.clone(), Vec::new);
+                spans.push(part.raw_value_span);
                 self.args_post
                     .add(part.name, crate::bytes::text_from_vec(part.value));
             }
@@ -696,6 +730,163 @@ impl RequestData {
         }
     }
 
+    /// A body of a type no processor takes, under `SecRequestBodyUnknownArgs
+    /// On`: one complete JSON document is read as the JSON processor reads
+    /// it ([`Self::parse_sniffed_json_body`]), anything else as a form.
+    /// `REQBODY_PROCESSOR` stays empty and no body error comes of the
+    /// sniff: no processor took the declared type.
+    pub fn parse_unknown_body(&mut self, v2_names: bool) {
+        if !self.parse_sniffed_json_body(v2_names) {
+            self.parse_form_body_with_limit(false);
+        }
+    }
+
+    /// Read the body as JSON if it is one strict JSON document (an object
+    /// or an array, UTF-8, nothing after it) within the JSON processor's
+    /// limits (`SecRequestBodyNoFilesLimit`, `SecRequestBodyJsonDepthLimit`,
+    /// `SecArgumentsLimit`, the argument budget). False, with nothing
+    /// added, if not: the caller parses it as a form.
+    ///
+    /// Beacons, CSP reports and bot telemetry send JSON as `text/plain` or
+    /// with no type. Split on `&` and `=`, the document became fragments of
+    /// JSON syntax (`{"a":"x`, `1","b":[2]}`) and of opaque strings (Akamai's
+    /// `sensor_data`) that SQL, shell and JSON injection rules took for
+    /// attacks.
+    ///
+    /// Who reads such a body as a form: Rack (Rails, Sinatra) and Python's
+    /// `cgi` read a POST with no media type as one; for a declared type,
+    /// PHP, Rack, Django, Flask, Express, Go, Servlet containers and ASP.NET
+    /// read only the urlencoded and multipart types as forms, which the
+    /// transaction parses as such whatever their parameters. So with no
+    /// media type, where an application gets the form's fragments, the
+    /// form's view is kept where it differs from the document's: every
+    /// string, as written, that holds the argument separator, `=`, `%` or
+    /// `+` is parsed as a form too, its arguments added after the
+    /// document's. In a strict document those four bytes occur only inside
+    /// strings (`+` also in an exponent), so every fragment the application
+    /// can get is a string's form arguments, or the tail of one string, the
+    /// JSON between (whole strings, numbers, literals, `","`) and the head of
+    /// a later one: each piece inspected, the JSON syntax joining them not.
+    /// Under a declared type only code reading the raw body as a form itself
+    /// (`parse_str(file_get_contents('php://input'))`) would; for it, the
+    /// text of each fragment is in a JSON value, still `%`-encoded
+    /// (docs/waf/feature-parity.md).
+    ///
+    /// The sniff costs one byte check unless the body starts with `{` or `[`
+    /// and ends with `}` or `]`; a document that then fails is read again
+    /// as a form, so at most two linear passes, over at most
+    /// `SecRequestBodyNoFilesLimit` bytes.
+    fn parse_sniffed_json_body(&mut self, v2_names: bool) -> bool {
+        let text = self.body.trim_ascii();
+        if !matches!(
+            (text.first(), text.last()),
+            (Some(b'{'), Some(b'}')) | (Some(b'['), Some(b']'))
+        ) || self
+            .limits
+            .no_files
+            .is_some_and(|limit| self.body.len() > limit)
+        {
+            return false;
+        }
+        let mut room = self.argument_room();
+        let mut args = HashMapCollection::new();
+        let mut budget = ArgumentBudget::new(self.body.len());
+        let mut over_room = false;
+        if flatten_json_body_with_budget(
+            &self.body,
+            &mut args,
+            "json",
+            v2_names,
+            room,
+            self.limits.json_depth,
+            &mut budget,
+            None,
+            &mut over_room,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        // Strict JSON is UTF-8, and a string ends at the first `"` not
+        // escaped by a backslash
+        let Ok(text) = std::str::from_utf8(&self.body) else {
+            return false;
+        };
+        room = room.saturating_sub(args.count());
+        let separator = self.argument_separator();
+        let mut invalid_escape = false;
+        let untyped = self
+            .headers
+            .values("content-type")
+            .iter()
+            .all(|ct| super::content_type::media_type_essence(ct).is_empty());
+        let mut rest = if untyped { text } else { "" };
+        // Track whether an earlier `=` opened a form value that has not yet been
+        // closed by `separator`: any subsequent JSON object key (even without
+        // `[separator, '=', '%', '+']`) lands inside that form value, and any `=`
+        // inside an already-open value is literal value data rather than a new split.
+        let mut in_open_value = false;
+        while let Some(open) = rest.find('"') {
+            let bytes = rest.as_bytes();
+            let mut end = open + 1;
+            while let Some(&b) = bytes.get(end).filter(|&&b| b != b'"') {
+                end += if b == b'\\' { 2 } else { 1 };
+            }
+            let (Some(string), Some(after)) = (rest.get(open + 1..end), rest.get(end + 1..)) else {
+                return false;
+            };
+            rest = after;
+            let is_object_key = after.trim_ascii_start().starts_with(':');
+            let has_form_delim = string.contains([separator, '=', '%', '+']);
+            if !has_form_delim && !(in_open_value && (is_object_key || string.contains('\\'))) {
+                continue;
+            }
+            invalid_escape |= has_invalid_escape(string.as_bytes());
+            for (seg_idx, pair) in string.split(separator).enumerate() {
+                if seg_idx > 0 {
+                    in_open_value = false;
+                }
+                if pair.is_empty() {
+                    continue;
+                }
+                if room == 0 {
+                    return false;
+                }
+                room -= 1;
+                if in_open_value {
+                    // Already inside an open `k=` form value: preserve any `=`
+                    // verbatim inside the decoded value instead of splitting it.
+                    let decoded = form_decode(pair);
+                    args.add(decoded.clone(), decoded);
+                } else {
+                    match pair.split_once('=') {
+                        Some((key, value)) => {
+                            in_open_value = true;
+                            args.add(form_decode(key), form_decode(value));
+                        }
+                        None => {
+                            // A JSON string without `=` can still land in a form value when
+                            // parsed by a form decoder; record the decoded text as both key
+                            // and value so ARGS value-only rules inspect it too.
+                            let decoded = form_decode(pair);
+                            args.add(decoded.clone(), decoded);
+                        }
+                    }
+                }
+            }
+        }
+        self.urlencoded_error |= invalid_escape;
+        self.body_sniffed_json = true;
+        if self.args_post.count() == 0 {
+            self.args_post = args;
+        } else {
+            for (key, value) in args.iter() {
+                self.args_post.add(key.to_owned(), value.to_owned());
+            }
+        }
+        true
+    }
+
     /// Parse a JSON body into `args_post`, mirroring ModSecurity's JSON
     /// request body processor.
     ///
@@ -723,11 +914,10 @@ impl RequestData {
         // headers, duplicate headers, and parameter smuggling fail closed via
         // `REQBODY_ERROR` while still populating `ARGS_POST` for defense in
         // depth.
-        let mut ct_count = 0usize;
+        let content_types: Vec<String> = self.headers.values("content-type").to_vec();
         let mut ct_err: Option<String> = None;
-        for ct in self.headers.values("content-type") {
-            ct_count += 1;
-            if ct_count > 1 || validate_content_type_charset(ct, true).is_err() {
+        for (idx, ct) in content_types.iter().enumerate() {
+            if idx > 0 || validate_content_type_charset(ct, true).is_err() {
                 let msg = format!("JSON parsing error: {}", JSON_ENCODING_REFUSED);
                 self.body_error = Some(msg.clone());
                 ct_err = Some(msg);
@@ -749,22 +939,34 @@ impl RequestData {
             return Err(NO_FILES_LIMIT_EXCEEDED.into());
         }
 
+        // RFC 4627 / permissive JSON backends (Java Jackson, .NET, Python) can
+        // decode UTF-16/UTF-32 JSON bodies even though RFC 8259 mandates UTF-8.
+        // Decode wide bodies into UTF-8 for defense-in-depth inspection while
+        // always keeping `REQBODY_ERROR` set.
+        let wide_decoded = decode_json_utf16_or_utf32(&self.body, &content_types);
+        if wide_decoded.is_some() && ct_err.is_none() {
+            let msg = format!("JSON parsing error: {}", JSON_ENCODING_REFUSED);
+            self.body_error = Some(msg.clone());
+            ct_err = Some(msg);
+        }
+        let parse_body: &[u8] = wide_decoded.as_deref().unwrap_or(&self.body);
+
         // Arguments are added while the body is parsed, so a body that turns
         // out to be malformed, such as one cut short by `ProcessPartial`,
         // keeps what came before the error (see `super::json`).
         let room = self.argument_room();
-        let mut budget = ArgumentBudget::new(self.body.len());
-        let mut pass2_budget = ArgumentBudget::new(self.body.len());
+        let mut budget = ArgumentBudget::new(parse_body.len().max(self.body.len()));
+        let mut pass2_budget = ArgumentBudget::new(parse_body.len().max(self.body.len()));
         let mut over_room = false;
         if let Err(msg) = flatten_json_body_with_budget(
-            &self.body,
+            parse_body,
             &mut self.args_post,
             "json",
             v2_names,
             room,
             self.limits.json_depth,
             &mut budget,
-            &mut pass2_budget,
+            Some(&mut pass2_budget),
             &mut over_room,
         ) {
             self.arguments_limit_reached |= over_room || msg.contains("SecArgumentsLimit exceeded");
@@ -785,11 +987,10 @@ impl RequestData {
     pub fn parse_ndjson_body(&mut self, v2_names: bool) -> Result<(), String> {
         self.body_processor = "NDJSON".to_string();
 
-        let mut ct_count = 0usize;
+        let content_types: Vec<String> = self.headers.values("content-type").to_vec();
         let mut ct_err: Option<String> = None;
-        for ct in self.headers.values("content-type") {
-            ct_count += 1;
-            if ct_count > 1 || validate_content_type_charset(ct, true).is_err() {
+        for (idx, ct) in content_types.iter().enumerate() {
+            if idx > 0 || validate_content_type_charset(ct, true).is_err() {
                 let msg = format!("JSON parsing error: {}", JSON_ENCODING_REFUSED);
                 self.body_error = Some(msg.clone());
                 ct_err = Some(msg);
@@ -808,9 +1009,14 @@ impl RequestData {
         }
 
         let body = std::mem::take(&mut self.body);
-        let mut budget = ArgumentBudget::new(body.len());
-        let mut pass2_budget = ArgumentBudget::new(body.len());
-        for (line_no, line) in body
+        let wide_decoded = decode_json_utf16_or_utf32(&body, &content_types);
+        if wide_decoded.is_some() && self.body_error.is_none() {
+            self.body_error = Some(format!("JSON parsing error: {}", JSON_ENCODING_REFUSED));
+        }
+        let parse_body: &[u8] = wide_decoded.as_deref().unwrap_or(&body);
+        let mut budget = ArgumentBudget::new(parse_body.len().max(body.len()));
+        let mut pass2_budget = ArgumentBudget::new(parse_body.len().max(body.len()));
+        for (line_no, line) in parse_body
             .split(|&b| b == b'\n')
             .filter(|l| !l.iter().all(u8::is_ascii_whitespace))
             .enumerate()
@@ -829,7 +1035,7 @@ impl RequestData {
                 room,
                 self.limits.json_depth,
                 &mut budget,
-                &mut pass2_budget,
+                Some(&mut pass2_budget),
                 &mut over_room,
             );
             for (name, value) in line_args.iter() {
@@ -922,10 +1128,15 @@ impl RequestData {
         // and quoted-semicolon `charset` smuggling). Record the refusal and
         // still extract body text/attributes below for defense in depth.
         let mut ct_values: Vec<String> = Vec::new();
+        let mut ct_single_byte = false;
         for ct in self.headers.values("content-type") {
             ct_values.push(ct.to_string());
-            if ct_values.len() > 1 || validate_content_type_charset(ct, false).is_err() {
-                record_refusal(&mut refusal, XML_ENCODING_REFUSED);
+            match validate_content_type_charset(ct, false) {
+                Ok(Some(cs)) if ct_values.len() == 1 => {
+                    ct_single_byte = is_xml_non_utf8_ascii_encoding(cs.as_bytes());
+                }
+                Ok(_) if ct_values.len() == 1 => {}
+                _ => record_refusal(&mut refusal, XML_ENCODING_REFUSED),
             }
         }
 
@@ -936,10 +1147,7 @@ impl RequestData {
             0
         };
 
-        if self.body[bom_offset..]
-            .iter()
-            .all(|b| b.is_ascii_whitespace())
-        {
+        if self.body[bom_offset..].iter().all(|&b| is_xml_space(b)) {
             if let Some(r) = refusal {
                 refuse!(r);
             }
@@ -974,11 +1182,20 @@ impl RequestData {
         // salvages the remaining bytes so backend-readable content stays
         // visible to rules while `REQBODY_ERROR` is still set to 1.
         let mut first_error: Option<String> = None;
-        if wafi_common::find::byte(0, body).is_some() {
+        if let Some(&bad) = body
+            .iter()
+            .find(|&&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
+        {
+            let detail = if bad == 0 {
+                "NUL byte in XML body"
+            } else {
+                "illegal XML 1.0 control character in XML body"
+            };
             first_error.get_or_insert_with(|| {
-                "XML parsing error: XML: Failed to parse document (NUL byte in XML body).".into()
+                format!("XML parsing error: XML: Failed to parse document ({detail}).")
             });
         }
+        let mut decl_single_byte: Option<bool> = None;
 
         // `<item/>` arrives as an opening and a closing tag, so that it is
         // closed like any other element; end tags are checked against it.
@@ -992,6 +1209,17 @@ impl RequestData {
         let mut local_path: Vec<String> = Vec::new();
         // Whether each open element has a child element so far.
         let mut has_child: Vec<bool> = Vec::new();
+        // Unique ID per opened element to detect text spanning multiple elements.
+        let mut next_elem_id: usize = 0;
+        let mut elem_ids: Vec<usize> = Vec::new();
+        let mut doc_text = String::new();
+        let mut doc_text_last_elem: Option<usize> = None;
+        let mut doc_text_multi = false;
+        let mut doc_text_truncated = false;
+        // Post-wide-decode `body.len() * 3` covers worst-case 3x stand-in
+        // expansion (U+F780..=U+F7FF or declared single-byte 0x80..=0xFF)
+        // so valid XML text is never silently truncated.
+        let doc_text_cap = body.len().saturating_mul(3).max(65_536);
         // Whether the single XML 1.0 document root element has been opened.
         let mut seen_root = false;
         // Text arrives in fragments, split around entity references. Buffering
@@ -1007,6 +1235,37 @@ impl RequestData {
         let mut args_budget = ArgumentBudget::new(self.body.len());
         let mut unresolved_entity: Option<String> = None;
         let mut stopped_on_error = false;
+
+        macro_rules! push_doc_text {
+            ($chunk:expr) => {{
+                let chunk: &str = $chunk;
+                if into_xml && !chunk.is_empty() {
+                    if let Some(&cur_id) = elem_ids.last() {
+                        if let Some(prev_id) = doc_text_last_elem {
+                            if prev_id != cur_id {
+                                doc_text_multi = true;
+                            }
+                        }
+                        doc_text_last_elem = Some(cur_id);
+                        let avail = doc_text_cap.saturating_sub(doc_text.len());
+                        if avail > 0 {
+                            if chunk.len() <= avail {
+                                doc_text.push_str(chunk);
+                            } else {
+                                let mut end = avail;
+                                while end > 0 && !chunk.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                doc_text.push_str(&chunk[..end]);
+                                doc_text_truncated = true;
+                            }
+                        } else {
+                            doc_text_truncated = true;
+                        }
+                    }
+                }
+            }};
+        }
 
         macro_rules! cap {
             ($into:ident, $budget:ident, $name:expr, $value:expr) => {{
@@ -1035,8 +1294,12 @@ impl RequestData {
             let event = reader.next_event();
             match event {
                 Ok(Event::Decl { version, encoding }) => {
-                    if encoding.is_some_and(|e| xml_encoding_name(e) != XmlEncoding::Ascii) {
-                        record_refusal(&mut refusal, XML_ENCODING_REFUSED);
+                    if let Some(e) = encoding {
+                        if xml_encoding_name(e) != XmlEncoding::Ascii {
+                            record_refusal(&mut refusal, XML_ENCODING_REFUSED);
+                        } else {
+                            decl_single_byte = Some(is_xml_non_utf8_ascii_encoding(e));
+                        }
                     }
                     if version != Some(b"1.0") {
                         record_refusal(&mut refusal, XML_VERSION_REFUSED);
@@ -1066,6 +1329,10 @@ impl RequestData {
                             &mut xml_budget,
                             &mut args_budget,
                             &mut room,
+                            &mut doc_text,
+                            doc_text_cap,
+                            &mut doc_text_multi,
+                            &mut doc_text_truncated,
                         );
                     }
                 }
@@ -1091,6 +1358,8 @@ impl RequestData {
                     }
                     has_child.push(false);
                     text.push(String::new());
+                    elem_ids.push(next_elem_id);
+                    next_elem_id += 1;
 
                     // An attribute that is not well-formed (a value without
                     // quotes, no value, a repeated name, or `&#0;`) sets
@@ -1115,7 +1384,7 @@ impl RequestData {
                         // REQBODY_ERROR. For permitted non-UTF-8 single-byte
                         // encodings (e.g. ISO-8859-1), normalize via stand-in
                         // text consistently with `Event::Text`.
-                        let value = match attr.normalized_value() {
+                        let mut value = match attr.normalized_value() {
                             // The document's own text (crate::bytes)
                             Ok(value) => crate::bytes::text_str(&value).into_owned(),
                             Err(ValueError::NotUtf8) => {
@@ -1147,13 +1416,47 @@ impl RequestData {
                             }
                         };
                         parsed_keys.push(attr_name.clone());
-                        // A namespace declaration (`xmlns`, `xmlns:p`) is
-                        // document structure, not data (Namespaces in XML
-                        // 1.0, section 3). Flattening it put `xmlns` into
-                        // ARGS_NAMES, which CRS 941130 reads as an XSS
-                        // attribute vector, blocking any namespaced document.
-                        // The declaration stays visible in REQUEST_BODY.
-                        if is_namespace_declaration(&attr_name) {
+                        // Every attribute is an argument `<path>.@<name>`, as
+                        // v3's SAX handler adds it: a backend reads it, so
+                        // it counts against SecArgumentsLimit and the budget
+                        // like any other. A namespace declaration (`xmlns`,
+                        // `xmlns:p`) is document structure, not data
+                        // (Namespaces in XML 1.0, section 3): it is charged
+                        // as v3 charges it, but not added, nor to the XML
+                        // collection. As a name it put `xmlns` into
+                        // ARGS_NAMES and XML://@*, which CRS 941130 reads as
+                        // an XSS vector, blocking any namespaced document
+                        // (zentinelproxy/zentinel-modsec#60). Its value
+                        // stays visible in REQUEST_BODY.
+                        let declaration = is_namespace_declaration(&attr_name);
+                        if into_args {
+                            if room == 0 {
+                                self.arguments_limit_reached = true;
+                                let msg = "XML parsing error: XML: SecArgumentsLimit exceeded";
+                                self.body_error = Some(msg.into());
+                                return Err(msg.into());
+                            }
+                            room -= 1;
+                            let name = format!("xml.{}.@{}", local_path.join("."), attr_name);
+                            if declaration {
+                                if !args_budget.charge(name.len(), value.len()) {
+                                    let msg = format!(
+                                        "XML parsing error: XML: {}",
+                                        args_budget.message()
+                                    );
+                                    self.body_error = Some(msg.clone());
+                                    return Err(msg);
+                                }
+                            } else {
+                                let value = if into_xml {
+                                    value.clone()
+                                } else {
+                                    std::mem::take(&mut value)
+                                };
+                                cap!(args_post, args_budget, name, value);
+                            }
+                        }
+                        if declaration {
                             continue;
                         }
                         if into_xml {
@@ -1161,14 +1464,21 @@ impl RequestData {
                             cap!(xml, xml_budget, name, value);
                         }
                     }
-                    if attr_error && into_xml {
-                        let prefix = format!("xml.{}", path.join("."));
+                    if attr_error && (into_xml || into_args) {
+                        let xml_prefix = format!("xml.{}", path.join("."));
+                        let args_prefix = format!("xml.{}", local_path.join("."));
                         salvage_xml_attributes(
                             e.raw_attributes(),
-                            &prefix,
+                            &xml_prefix,
+                            &args_prefix,
                             parsed_keys.len(),
+                            into_xml,
+                            into_args,
                             &mut self.xml,
+                            &mut self.args_post,
                             &mut xml_budget,
+                            &mut args_budget,
+                            &mut room,
                         );
                     }
                 }
@@ -1179,7 +1489,11 @@ impl RequestData {
                             let name = format!("xml.{}", path.join("."));
                             cap!(xml, xml_budget, name, trimmed.to_string());
                         }
-                        if into_args && has_child.last() == Some(&false) {
+                        // A leaf, or an element whose own text (mixed
+                        // content, joined around its children) is more than
+                        // the blanks between tags, as v3 adds it.
+                        if into_args && (has_child.last() == Some(&false) || !is_blank(&collected))
+                        {
                             // Over SecArgumentsLimit the parse stops, an
                             // error, as v3's SAX handler stops it
                             if room == 0 {
@@ -1196,18 +1510,27 @@ impl RequestData {
                     path.pop();
                     local_path.pop();
                     has_child.pop();
+                    elem_ids.pop();
                 }
                 Ok(Event::Text(e)) => {
                     if let Some(current) = text.last_mut() {
                         match std::str::from_utf8(e) {
-                            Ok(t) => current.push_str(&crate::bytes::text_str(t)),
+                            Ok(t) => {
+                                let piece = crate::bytes::text_str(t);
+                                current.push_str(&piece);
+                                push_doc_text!(&piece);
+                            }
                             // Preserve non-UTF-8 bytes (e.g. ISO-8859-1 /
                             // Windows-1252 declared in the XML prolog) using
                             // stand-in characters rather than silently dropping
                             // the text node from XML:/* and ARGS.
-                            Err(_) => current.push_str(&crate::bytes::text_cow(e)),
+                            Err(_) => {
+                                let piece = crate::bytes::text_cow(e);
+                                current.push_str(&piece);
+                                push_doc_text!(&piece);
+                            }
                         }
-                    } else if !e.iter().all(u8::is_ascii_whitespace) {
+                    } else if !e.iter().all(|&b| is_xml_space(b)) {
                         record_parse_error!("character data outside root element");
                         let val = crate::bytes::text(e);
                         let trimmed = val.trim();
@@ -1237,7 +1560,9 @@ impl RequestData {
                     // CDATA is text that is deliberately not markup, and a
                     // classic place to hide a payload.
                     if let Some(current) = text.last_mut() {
-                        current.push_str(&crate::bytes::text_cow(e));
+                        let piece = crate::bytes::text_cow(e);
+                        current.push_str(&piece);
+                        push_doc_text!(&piece);
                     } else {
                         record_parse_error!("CDATA section outside root element");
                         let val = crate::bytes::text(e);
@@ -1273,7 +1598,9 @@ impl RequestData {
                     match resolve_entity(&name) {
                         Some(resolved) => {
                             if let Some(current) = text.last_mut() {
-                                current.push_str(&crate::bytes::text_str(&resolved));
+                                let piece = crate::bytes::text_str(&resolved);
+                                current.push_str(&piece);
+                                push_doc_text!(&piece);
                             }
                         }
                         None => {
@@ -1320,6 +1647,10 @@ impl RequestData {
                         &mut xml_budget,
                         &mut args_budget,
                         &mut room,
+                        &mut doc_text,
+                        doc_text_cap,
+                        &mut doc_text_multi,
+                        &mut doc_text_truncated,
                     );
                     break;
                 }
@@ -1346,6 +1677,30 @@ impl RequestData {
             record_parse_error!(format!("it ends with {open_count} element(s) still open"));
         }
 
+        if doc_text_truncated {
+            record_parse_error!("XML document text exceeded buffer limit");
+        }
+        if into_xml && doc_text_multi {
+            let trimmed = doc_text.trim();
+            if !trimmed.is_empty() {
+                self.xml_root_text = Some(trimmed.to_string());
+            }
+        }
+
+        // XML 1.0 §4.3.3: without a declared single-byte encoding (ISO-8859-*,
+        // Windows-125*, etc.) the document must be valid UTF-8, and §2.2
+        // forbids the non-characters U+FFFE and U+FFFF.
+        let allow_non_utf8 = decl_single_byte.unwrap_or(ct_single_byte);
+        if !allow_non_utf8 {
+            match std::str::from_utf8(body) {
+                Err(_) => record_parse_error!("invalid UTF-8 in XML body"),
+                Ok(s) if s.chars().any(|c| matches!(c, '\u{FFFE}' | '\u{FFFF}')) => {
+                    record_parse_error!("illegal XML 1.0 character");
+                }
+                Ok(_) => {}
+            }
+        }
+
         if !seen_root {
             record_parse_error!("document contains no root element");
         }
@@ -1354,7 +1709,11 @@ impl RequestData {
             refuse!(r);
         }
 
-        if let Some(msg) = first_error {
+        if let Some(mut msg) = first_error {
+            // With OnlyArgs v3 parses the body for ARGS alone, and says so.
+            if mode == crate::model::XmlArgsMode::OnlyArgs {
+                msg = "XML parsing error: XML: Failed to parse document for ARGS.".into();
+            }
             self.body_error = Some(msg.clone());
             return Err(msg);
         }
@@ -1371,6 +1730,7 @@ impl RequestData {
             return Err(msg);
         }
 
+        self.xml_document = into_xml;
         Ok(())
     }
 
@@ -1483,7 +1843,10 @@ fn is_json_utf8_charset(name: &str) -> bool {
 /// - empty or non-token `charset` values,
 /// - any `charset` outside the allowlist (UTF-8/ASCII for JSON; ASCII-compatible
 ///   XML encodings for XML).
-fn validate_content_type_charset(content_type: &str, json_only: bool) -> Result<(), ()> {
+fn validate_content_type_charset(
+    content_type: &str,
+    json_only: bool,
+) -> Result<Option<String>, ()> {
     let bytes = content_type.as_bytes();
     let mut segments: Vec<&str> = Vec::new();
     let mut in_quotes = false;
@@ -1530,6 +1893,7 @@ fn validate_content_type_charset(content_type: &str, json_only: bool) -> Result<
     }
 
     let mut seen_charset = false;
+    let mut found_charset: Option<String> = None;
     for raw_param in segments.into_iter().skip(1) {
         let param = raw_param.trim();
         if param.is_empty() {
@@ -1590,8 +1954,30 @@ fn validate_content_type_charset(content_type: &str, json_only: bool) -> Result<
         if !allowed {
             return Err(());
         }
+        found_charset = Some(charset.to_string());
     }
-    Ok(())
+    Ok(found_charset)
+}
+
+/// XML 1.0 §2.3 white space (`S ::= (#x20 | #x9 | #xD | #xA)+`).
+fn is_xml_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+/// Whether `name` is one of the allowed ASCII-compatible encodings other than
+/// UTF-8 / US-ASCII (e.g. `ISO-8859-1`, `Windows-1252`), where raw bytes
+/// `0x80..=0xFF` are legal single-byte / EUC characters rather than invalid
+/// UTF-8.
+fn is_xml_non_utf8_ascii_encoding(name: &[u8]) -> bool {
+    if xml_encoding_name(name) != XmlEncoding::Ascii {
+        return false;
+    }
+    let norm: String = name
+        .iter()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase() as char)
+        .collect();
+    !matches!(norm.as_str(), "UTF8" | "USASCII" | "ASCII")
 }
 
 /// The encoding families v3.0.19 tells apart (`EncodingFamily`).
@@ -2055,12 +2441,9 @@ fn detect_xml_wide_encoding(body: &[u8], content_types: &[String]) -> Option<Xml
 /// Decoded UTF-8 bytes of a UTF-16/UTF-32 XML body plus per-byte raw spans.
 pub type WideXmlDecoded = (Vec<u8>, Vec<(usize, usize)>);
 
-/// Decode a UTF-16 or UCS-4/UTF-32 XML body into UTF-8 along with the raw byte
-/// range `(start, end)` for every output UTF-8 byte so both `parse_xml_body`
-/// and audit redaction (`mask_xml_args` / `sanitiseMatched`) share the exact
-/// same wide-encoding detection and decoding logic. Single-pass `O(N)`.
-pub fn decode_xml_wide_with_spans(body: &[u8], content_types: &[String]) -> Option<WideXmlDecoded> {
-    let mode = detect_xml_wide_encoding(body, content_types)?;
+/// Decode a wide UTF-16/UTF-32 body into UTF-8 along with the raw byte range
+/// `(start, end)` for every output UTF-8 byte. Single-pass `O(N)`.
+fn decode_wide_bytes(body: &[u8], mode: XmlWide) -> WideXmlDecoded {
     let mut decoded = Vec::with_capacity(body.len());
     let mut spans = Vec::with_capacity(body.len());
     let mut push_char = |ch: char, start: usize, end: usize| {
@@ -2128,7 +2511,145 @@ pub fn decode_xml_wide_with_spans(body: &[u8], content_types: &[String]) -> Opti
             }
         }
     }
-    Some((decoded, spans))
+    (decoded, spans)
+}
+
+/// Decode a UTF-16 or UCS-4/UTF-32 XML body into UTF-8 along with the raw byte
+/// range `(start, end)` for every output UTF-8 byte so both `parse_xml_body`
+/// and audit redaction (`mask_xml_args` / `sanitiseMatched`) share the exact
+/// same wide-encoding detection and decoding logic. Single-pass `O(N)`.
+pub fn decode_xml_wide_with_spans(body: &[u8], content_types: &[String]) -> Option<WideXmlDecoded> {
+    let mode = detect_xml_wide_encoding(body, content_types)?;
+    Some(decode_wide_bytes(body, mode))
+}
+
+fn is_json_wide_first_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'{' | b'[' | b'"' | b'\'' | b' ' | b'\t' | b'\r' | b'\n' | b'-' | b'0'
+            ..=b'9' | b't' | b'f' | b'n' | b'/'
+    )
+}
+
+fn is_json_wide_ascii(b: u8) -> bool {
+    matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7E)
+}
+
+fn json_wide_matches_body(body: &[u8], wide: XmlWide) -> bool {
+    match wide {
+        XmlWide::Utf16Le(_) => {
+            let mut i = 0;
+            while i + 2 <= body.len() {
+                let u = u16::from_le_bytes([body[i], body[i + 1]]);
+                if matches!(u, 0x20 | 0x09 | 0x0A | 0x0D) {
+                    i += 2;
+                    continue;
+                }
+                return (u < 0x80 && is_json_wide_first_byte(u as u8))
+                    || (body.len() >= 4
+                        && body[..body.len().min(16)]
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .all(|c| c[0] != 0 && c[1] == 0));
+            }
+            false
+        }
+        XmlWide::Utf16Be(_) => {
+            let mut i = 0;
+            while i + 2 <= body.len() {
+                let u = u16::from_be_bytes([body[i], body[i + 1]]);
+                if matches!(u, 0x20 | 0x09 | 0x0A | 0x0D) {
+                    i += 2;
+                    continue;
+                }
+                return (u < 0x80 && is_json_wide_first_byte(u as u8))
+                    || (body.len() >= 4
+                        && body[..body.len().min(16)]
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .all(|c| c[0] == 0 && c[1] != 0));
+            }
+            false
+        }
+        XmlWide::Utf32Le(_) => {
+            let mut i = 0;
+            while i + 4 <= body.len() {
+                let u = u32::from_le_bytes([body[i], body[i + 1], body[i + 2], body[i + 3]]);
+                if matches!(u, 0x20 | 0x09 | 0x0A | 0x0D) {
+                    i += 4;
+                    continue;
+                }
+                return (u < 0x80 && is_json_wide_first_byte(u as u8))
+                    || (body.len() >= 8
+                        && body[..body.len().min(32)]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .all(|c| c[0] != 0 && c[1] == 0 && c[2] == 0 && c[3] == 0));
+            }
+            false
+        }
+        XmlWide::Utf32Be(_) => {
+            let mut i = 0;
+            while i + 4 <= body.len() {
+                let u = u32::from_be_bytes([body[i], body[i + 1], body[i + 2], body[i + 3]]);
+                if matches!(u, 0x20 | 0x09 | 0x0A | 0x0D) {
+                    i += 4;
+                    continue;
+                }
+                return (u < 0x80 && is_json_wide_first_byte(u as u8))
+                    || (body.len() >= 8
+                        && body[..body.len().min(32)]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .all(|c| c[0] == 0 && c[1] == 0 && c[2] == 0 && c[3] != 0));
+            }
+            false
+        }
+        XmlWide::Utf32Order2143 | XmlWide::Utf32Order3412 => false,
+    }
+}
+
+fn detect_json_wide_encoding(body: &[u8], content_types: &[String]) -> Option<XmlWide> {
+    match body {
+        [0xFF, 0xFE, 0x00, 0x00, ..] => Some(XmlWide::Utf32Le(4)),
+        [0x00, 0x00, 0xFE, 0xFF, ..] => Some(XmlWide::Utf32Be(4)),
+        [0xFE, 0xFF, ..] => Some(XmlWide::Utf16Be(2)),
+        [0xFF, 0xFE, ..] => Some(XmlWide::Utf16Le(2)),
+        [0, 0, 0, b, ..] if is_json_wide_first_byte(*b) => Some(XmlWide::Utf32Be(0)),
+        [b, 0, 0, 0, ..] if is_json_wide_first_byte(*b) => Some(XmlWide::Utf32Le(0)),
+        [0, b1, 0, b2, ..] if is_json_wide_first_byte(*b1) && is_json_wide_ascii(*b2) => {
+            Some(XmlWide::Utf16Be(0))
+        }
+        [b1, 0, b2, 0, ..] if is_json_wide_first_byte(*b1) && is_json_wide_ascii(*b2) => {
+            Some(XmlWide::Utf16Le(0))
+        }
+        _ => {
+            let candidates = collect_wide_charsets_from_content_types(content_types);
+            candidates
+                .iter()
+                .copied()
+                .find(|w| {
+                    matches!(w, XmlWide::Utf32Le(_) | XmlWide::Utf32Be(_))
+                        && json_wide_matches_body(body, *w)
+                })
+                .or_else(|| {
+                    candidates
+                        .into_iter()
+                        .find(|&w| json_wide_matches_body(body, w))
+                })
+        }
+    }
+}
+
+/// Decode a UTF-16 or UTF-32 JSON/NDJSON body into UTF-8 for defense-in-depth
+/// inspection while callers still keep `REQBODY_ERROR` set. Single-pass `O(N)`.
+fn decode_json_utf16_or_utf32(body: &[u8], content_types: &[String]) -> Option<Vec<u8>> {
+    let mode = detect_json_wide_encoding(body, content_types)?;
+    Some(decode_wide_bytes(body, mode).0)
 }
 
 /// Decode a UTF-16 or UCS-4/UTF-32 XML body into UTF-8 so content rules can
@@ -2208,7 +2729,11 @@ fn flush_open_xml_elements(
             let name = format!("xml.{}", path.join("."));
             let _ = salvage_add(xml, xml_budget, name, trimmed.to_string());
         }
-        if into_args && has_child.last() == Some(&false) && *room > 0 && !collected.is_empty() {
+        if into_args
+            && (has_child.last() == Some(&false) || !is_blank(&collected))
+            && *room > 0
+            && !collected.is_empty()
+        {
             let name = format!("xml.{}", local_path.join("."));
             if salvage_add(args_post, args_budget, name, collected) {
                 *room -= 1;
@@ -2223,13 +2748,21 @@ fn flush_open_xml_elements(
 /// Leniently extract attributes from a tag's raw attribute slice after a strict
 /// attribute error (unquoted value, duplicate attribute, malformed entity, etc.),
 /// skipping the first `skip_count` attributes already extracted by the strict
-/// loop and skipping `xmlns` / `xmlns:*` declarations. Single-pass `O(N)`.
+/// loop and skipping `xmlns` / `xmlns:*` declarations. Populates both `xml`
+/// (when `into_xml`) and `args_post` (when `into_args`). Single-pass `O(N)`.
+#[allow(clippy::too_many_arguments)]
 fn salvage_xml_attributes(
     raw: &[u8],
-    element_prefix: &str,
+    xml_prefix: &str,
+    args_prefix: &str,
     skip_count: usize,
+    into_xml: bool,
+    into_args: bool,
     xml: &mut HashMapCollection,
+    args_post: &mut HashMapCollection,
     xml_budget: &mut ArgumentBudget,
+    args_budget: &mut ArgumentBudget,
+    room: &mut usize,
 ) {
     let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0);
     let mut pos = 0;
@@ -2294,9 +2827,27 @@ fn salvage_xml_attributes(
             continue;
         }
         let raw_val = crate::bytes::text_cow(val_bytes);
-        let value = normalize_xml_text_lenient(&raw_val);
-        let name = format!("{element_prefix}.@{key}");
-        if !salvage_add(xml, xml_budget, name, value) {
+        let mut value = normalize_xml_text_lenient(&raw_val);
+        let mut kept_any = false;
+        if into_xml {
+            let name = format!("{xml_prefix}.@{key}");
+            let v = if into_args {
+                value.clone()
+            } else {
+                std::mem::take(&mut value)
+            };
+            if salvage_add(xml, xml_budget, name, v) {
+                kept_any = true;
+            }
+        }
+        if into_args && *room > 0 {
+            let name = format!("{args_prefix}.@{key}");
+            if salvage_add(args_post, args_budget, name, value) {
+                *room -= 1;
+                kept_any = true;
+            }
+        }
+        if !kept_any {
             break;
         }
     }
@@ -2337,8 +2888,9 @@ fn skip_xml_pe_ref(bytes: &[u8], i: usize) -> Option<usize> {
 
 /// Single-pass `O(N)` lenient XML tail scanner invoked only after
 /// `crate::xml::Reader` stops on a mid-document syntax error. Extracts
-/// remaining CDATA, element text, and tag attributes within `xml_budget`,
-/// `args_budget`, and `room` without ever expanding custom DTD entities.
+/// remaining CDATA, element text (coalesced across comments and PIs), and tag
+/// attributes within `xml_budget`, `args_budget`, and `room` without ever
+/// expanding custom DTD entities.
 #[allow(clippy::too_many_arguments)]
 fn salvage_xml_tail(
     tail: &[u8],
@@ -2350,6 +2902,10 @@ fn salvage_xml_tail(
     xml_budget: &mut ArgumentBudget,
     args_budget: &mut ArgumentBudget,
     room: &mut usize,
+    doc_text: &mut String,
+    doc_text_cap: usize,
+    doc_text_multi: &mut bool,
+    doc_text_truncated: &mut bool,
 ) {
     let mut pos = 0usize;
     let mut no_more_gt = false;
@@ -2358,6 +2914,67 @@ fn salvage_xml_tail(
     let mut cached_pi_gt: Option<usize> = None;
     let mut no_more_decl_gt = false;
     let mut doctype_scanned_up_to = 0usize;
+    let pending_cap = tail.len().saturating_mul(3).max(65_536);
+    let mut pending_text = String::new();
+    let flush_pending = |pending_text: &mut String,
+                         xml: &mut HashMapCollection,
+                         args_post: &mut HashMapCollection,
+                         xml_budget: &mut ArgumentBudget,
+                         args_budget: &mut ArgumentBudget,
+                         room: &mut usize,
+                         doc_text: &mut String,
+                         doc_text_multi: &mut bool,
+                         doc_text_truncated: &mut bool| {
+        if pending_text.is_empty() {
+            return;
+        }
+        let val = std::mem::take(pending_text);
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if into_xml {
+            let _ = salvage_add(xml, xml_budget, "xml.#salvage".into(), trimmed.to_string());
+            if !doc_text.is_empty() {
+                *doc_text_multi = true;
+            }
+            let avail = doc_text_cap.saturating_sub(doc_text.len());
+            if avail > 0 {
+                if val.len() <= avail {
+                    doc_text.push_str(&val);
+                } else {
+                    let mut end = avail;
+                    while end > 0 && !val.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    doc_text.push_str(&val[..end]);
+                    *doc_text_truncated = true;
+                }
+            } else {
+                *doc_text_truncated = true;
+            }
+        }
+        if into_args && *room > 0 && salvage_add(args_post, args_budget, "xml.#salvage".into(), val)
+        {
+            *room -= 1;
+        }
+    };
+    let append_pending = |pending_text: &mut String, chunk: &str| {
+        let avail = pending_cap.saturating_sub(pending_text.len());
+        if avail == 0 || chunk.is_empty() {
+            return;
+        }
+        if chunk.len() <= avail {
+            pending_text.push_str(chunk);
+        } else {
+            let mut end = avail;
+            while end > 0 && !chunk.is_char_boundary(end) {
+                end -= 1;
+            }
+            pending_text.push_str(&chunk[..end]);
+        }
+    };
+
     while pos < tail.len() {
         if tail[pos] == b'<' && !no_more_gt {
             if tail[pos..].starts_with(b"<![CDATA[") {
@@ -2374,29 +2991,15 @@ fn salvage_xml_tail(
                     }
                 };
                 let val = crate::bytes::text(&tail[start..end]);
-                let trimmed = val.trim();
-                if !trimmed.is_empty() {
-                    if into_xml {
-                        let _ = salvage_add(
-                            xml,
-                            xml_budget,
-                            "xml.#salvage".into(),
-                            trimmed.to_string(),
-                        );
-                    }
-                    if into_args
-                        && *room > 0
-                        && salvage_add(args_post, args_budget, "xml.#salvage".into(), val)
-                    {
-                        *room -= 1;
-                    }
-                }
+                append_pending(&mut pending_text, &val);
                 continue;
             }
             if tail[pos..].starts_with(b"<!--") {
                 pos += 4;
                 // HTML5 abrupt-closing empty comments (`<!-->` and `<!--->`)
                 // close immediately rather than swallowing up to a later `-->`.
+                // Keep `pending_text` open across comments so comment-split
+                // payloads (`a<!--c-->lert(1)`) reassemble into one value.
                 if tail[pos..].starts_with(b">") {
                     pos += 1;
                 } else if tail[pos..].starts_with(b"->") {
@@ -2438,6 +3041,17 @@ fn salvage_xml_tail(
                 continue;
             }
             if tail[pos..].starts_with(b"<!") {
+                flush_pending(
+                    &mut pending_text,
+                    xml,
+                    args_post,
+                    xml_budget,
+                    args_budget,
+                    room,
+                    doc_text,
+                    doc_text_multi,
+                    doc_text_truncated,
+                );
                 if no_more_decl_gt {
                     pos += 2;
                     continue;
@@ -2649,6 +3263,10 @@ fn salvage_xml_tail(
                                         xml_budget,
                                         args_budget,
                                         room,
+                                        doc_text,
+                                        doc_text_cap,
+                                        doc_text_multi,
+                                        doc_text_truncated,
                                     );
                                 }
                             }
@@ -2727,11 +3345,22 @@ fn salvage_xml_tail(
                 continue;
             };
             let inside = &tail[pos + 1..gt];
+            flush_pending(
+                &mut pending_text,
+                xml,
+                args_post,
+                xml_budget,
+                args_budget,
+                room,
+                doc_text,
+                doc_text_multi,
+                doc_text_truncated,
+            );
             pos = gt + 1;
             if !inside.starts_with(b"/") {
                 in_prolog = false;
             }
-            if into_xml && !inside.starts_with(b"/") {
+            if (into_xml || into_args) && !inside.starts_with(b"/") {
                 let trimmed = inside.strip_suffix(b"/").unwrap_or(inside);
                 let name_end = trimmed
                     .iter()
@@ -2739,8 +3368,22 @@ fn salvage_xml_tail(
                     .unwrap_or(trimmed.len());
                 if name_end > 0 && name_end < trimmed.len() {
                     let tag = decode_name(&trimmed[..name_end]);
-                    let prefix = format!("xml.{tag}");
-                    salvage_xml_attributes(&trimmed[name_end..], &prefix, 0, xml, xml_budget);
+                    let local_tag = tag.rsplit_once(':').map_or(tag.as_str(), |(_, l)| l);
+                    let xml_prefix = format!("xml.{tag}");
+                    let args_prefix = format!("xml.{local_tag}");
+                    salvage_xml_attributes(
+                        &trimmed[name_end..],
+                        &xml_prefix,
+                        &args_prefix,
+                        0,
+                        into_xml,
+                        into_args,
+                        xml,
+                        args_post,
+                        xml_budget,
+                        args_budget,
+                        room,
+                    );
                 }
             }
             continue;
@@ -2758,19 +3401,19 @@ fn salvage_xml_tail(
         }
         let raw = crate::bytes::text_cow(&tail[start..pos]);
         let val = normalize_xml_text_lenient(&raw);
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            if into_xml {
-                let _ = salvage_add(xml, xml_budget, "xml.#salvage".into(), trimmed.to_string());
-            }
-            if into_args
-                && *room > 0
-                && salvage_add(args_post, args_budget, "xml.#salvage".into(), val)
-            {
-                *room -= 1;
-            }
-        }
+        append_pending(&mut pending_text, &val);
     }
+    flush_pending(
+        &mut pending_text,
+        xml,
+        args_post,
+        xml_budget,
+        args_budget,
+        room,
+        doc_text,
+        doc_text_multi,
+        doc_text_truncated,
+    );
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -2821,6 +3464,12 @@ fn decode_name(raw: &[u8]) -> String {
 
 /// Whether an attribute's qualified name declares a namespace: `xmlns` itself
 /// or an `xmlns:<prefix>`.
+/// Only the white space between two tags (v3's `isBlank`).
+fn is_blank(text: &str) -> bool {
+    text.bytes()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+}
+
 fn is_namespace_declaration(name: &str) -> bool {
     name == "xmlns" || name.starts_with("xmlns:")
 }
@@ -3257,6 +3906,151 @@ mod tests {
                 .iter()
                 .any(|v| v.contains("UNION SELECT password FROM users")),
             "ARGS_POST must preserve non-UTF-8 Event::Text payload; got {arg_vals:?}"
+        );
+    }
+
+    #[test]
+    fn xml_attr_args_post_tail_coalescing_and_wide_json() {
+        // Alert 5: Malformed XML attributes (both in salvage_xml_attributes and
+        // after a parse error in salvage_xml_tail) must populate BOTH xml AND args_post.
+        let bad_xml = b"<?xml version=\"1.0\" encoding=\"UTF-16\"?><r a=\"' OR 1=1--\">&bad;<t b=\"UNION SELECT 1\"/></r>";
+        let (res, req) = xml(bad_xml);
+        assert!(res.is_err());
+        let xml_vals: Vec<&str> = req.xml.all().into_iter().map(|(_, v)| v).collect();
+        let arg_vals: Vec<&str> = req.args_post.all().into_iter().map(|(_, v)| v).collect();
+        assert!(
+            xml_vals.contains(&"' OR 1=1--") && arg_vals.contains(&"' OR 1=1--"),
+            "Alert 5: malformed XML attr missing from xml/args_post: xml={xml_vals:?} args={arg_vals:?}"
+        );
+        assert!(
+            xml_vals.contains(&"UNION SELECT 1") && arg_vals.contains(&"UNION SELECT 1"),
+            "Alert 5: tail XML attr missing from xml/args_post: xml={xml_vals:?} args={arg_vals:?}"
+        );
+
+        // Alert 8: salvage_xml_tail must coalesce text/CDATA split by comments
+        // and PIs into XML, ARGS_POST, and xml_root_text.
+        let split_xml =
+            b"<r><bad>&</bad><q>' OR <!--c-->1=1<?pi x?><![CDATA[ UNION SELECT 1]]></q></r>";
+        let (res, req) = xml(split_xml);
+        assert!(res.is_err());
+        let xml_vals: Vec<&str> = req.xml.all().into_iter().map(|(_, v)| v).collect();
+        let arg_vals: Vec<&str> = req.args_post.all().into_iter().map(|(_, v)| v).collect();
+        assert!(
+            xml_vals
+                .iter()
+                .any(|v| v.contains("' OR 1=1 UNION SELECT 1")),
+            "Alert 8: XML comment-split text not coalesced: {xml_vals:?}"
+        );
+        assert!(
+            arg_vals
+                .iter()
+                .any(|v| v.contains("' OR 1=1 UNION SELECT 1")),
+            "Alert 8: ARGS_POST comment-split text not coalesced: {arg_vals:?}"
+        );
+        assert!(
+            req.xml_root_text
+                .as_deref()
+                .is_some_and(|t| t.contains("' OR 1=1 UNION SELECT 1")),
+            "Alert 8: xml_root_text missing coalesced tail text: {:?}",
+            req.xml_root_text
+        );
+
+        // Alert 6A: UTF-16LE/BE and UTF-32LE/BE JSON and NDJSON bodies must keep
+        // REQBODY_ERROR set while salvaging values into ARGS_POST.
+        let plain_json = r#"{"q":"' OR 1=1--"}"#;
+        let utf16le_bom: Vec<u8> = std::iter::once(0xFFu8)
+            .chain(std::iter::once(0xFEu8))
+            .chain(plain_json.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        let utf16be_nobom: Vec<u8> = plain_json
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let utf32le_nobom: Vec<u8> = plain_json
+            .chars()
+            .flat_map(|c| (c as u32).to_le_bytes())
+            .collect();
+
+        for (label, ct, body) in [
+            ("utf16le_bom", "application/json", utf16le_bom.as_slice()),
+            (
+                "utf16be_nobom",
+                "application/json; charset=utf-16be",
+                utf16be_nobom.as_slice(),
+            ),
+            (
+                "utf32le_nobom",
+                "application/json",
+                utf32le_nobom.as_slice(),
+            ),
+        ] {
+            let mut req = RequestData::new();
+            req.add_header("Content-Type", ct);
+            req.append_body(body);
+            let r = req.parse_json_body(false);
+            assert!(r.is_err(), "Alert 6A ({label}): expected REQBODY_ERROR");
+            assert!(
+                req.args_post.all().iter().any(|(_, v)| *v == "' OR 1=1--"),
+                "Alert 6A ({label}): failed to salvage wide JSON into ARGS_POST: {:?}",
+                req.args_post.all()
+            );
+        }
+
+        let plain_ndjson = "{\"a\":1}\n{\"q\":\"' OR 9=9--\"}\n";
+        let ndjson_utf16le: Vec<u8> = plain_ndjson
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut req = RequestData::new();
+        req.add_header("Content-Type", "application/x-ndjson; charset=utf-16le");
+        req.append_body(&ndjson_utf16le);
+        let r = req.parse_ndjson_body(false);
+        assert!(r.is_err(), "Alert 6A (ndjson): expected REQBODY_ERROR");
+        assert!(
+            req.args_post.all().iter().any(|(_, v)| *v == "' OR 9=9--"),
+            "Alert 6A (ndjson): failed to salvage wide NDJSON: {:?}",
+            req.args_post.all()
+        );
+    }
+
+    #[test]
+    fn sniffed_json_string_without_equals_populates_args_post_value() {
+        let mut req = RequestData::new();
+        req.append_body(br#"{"q":"'; id #"}"#);
+        let parsed = req.parse_sniffed_json_body(false);
+        assert!(parsed, "valid JSON body must be sniffed");
+        assert!(
+            req.args_post.all().iter().any(|(_, v)| *v == "'; id #"),
+            "sniffed JSON string without '=' must populate ARGS_POST value: {:?}",
+            req.args_post.all()
+        );
+    }
+
+    #[test]
+    fn sniffed_json_open_form_value_preserves_subsequent_keys_and_equals() {
+        // Case 1: Untyped JSON where an earlier string opens `k=` and a subsequent
+        // JSON object key has NO `[&, =, %, +]` delimiters (`$(id)`).
+        let mut req = RequestData::new();
+        req.append_body(br#"{"a":"k=","$(id)":"1"}"#);
+        assert!(req.parse_sniffed_json_body(false));
+        assert!(
+            req.args_post.all().iter().any(|(_, v)| *v == "$(id)"),
+            "subsequent JSON object key inside open form value must be in ARGS_POST values: {:?}",
+            req.args_post.all()
+        );
+
+        // Case 2: Subsequent JSON object key contains `=` inside an already-open
+        // form value — must NOT be split in half on `=`.
+        let mut req2 = RequestData::new();
+        req2.append_body(br#"{"a":"k=","' OR '1'='1":"1"}"#);
+        assert!(req2.parse_sniffed_json_body(false));
+        assert!(
+            req2.args_post
+                .all()
+                .iter()
+                .any(|(_, v)| *v == "' OR '1'='1"),
+            "subsequent JSON key with '=' inside open form value must stay intact: {:?}",
+            req2.args_post.all()
         );
     }
 }

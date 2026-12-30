@@ -1,4 +1,4 @@
-//! wafi-guard's tokenizer (the prompt-injection model's DeBERTa-v3
+//! wafi-classifier's tokenizer (the prompt-injection model's DeBERTa-v3
 //! SentencePiece unigram, with its normalizer and pre-tokenizer) against
 //! Hugging Face's `tokenizers` 0.23.2 on the model's own tokenizer.json
 //! (`WAFI_TEST_GUARD_MODEL`; skipped without): random text in many
@@ -83,11 +83,10 @@ fn text(rng: &mut Rng, i: usize) -> String {
 #[test]
 fn ids_agree() {
     let Some(dir) = compare::data_dir("WAFI_TEST_GUARD_MODEL") else {
-        eprintln!("WAFI_TEST_GUARD_MODEL not set; skipping");
         return;
     };
     let path = dir.join("tokenizer.json");
-    let ours = wafi_guard::tokenizer::Tokenizer::from_file(&path).unwrap();
+    let ours = wafi_classifier::tokenizer::Tokenizer::from_file(&path).unwrap();
     let mut theirs = tokenizers::Tokenizer::from_file(&path).unwrap();
     theirs.with_truncation(None).unwrap();
     each("tokenizer", 30_000, text, |t| {

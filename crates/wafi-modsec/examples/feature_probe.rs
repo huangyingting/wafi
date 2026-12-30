@@ -4,7 +4,7 @@
 //! `supported` (it loads and does something), `accepted` (it loads and is
 //! ignored), `unimplemented` (a known name with no values), `refused`
 //! (known, but this probe's argument is refused), `unknown`.
-//! scripts/waf-feature-inventory.py feeds it the names ModSecurity v3 and
+//! scripts/waf/feature-inventory.py feeds it the names ModSecurity v3 and
 //! Coraza know.
 
 use std::io::BufRead;

@@ -802,8 +802,11 @@ impl State {
                 }
             }
             Message::UnderAttack { mode } => self.store_under_attack(mode),
-            // Scores and policies are other modules'.
-            Message::Score { .. } | Message::Policy { .. } | Message::Patches => {}
+            // Scores, policies, patches, and API contracts are handled by their modules.
+            Message::Score { .. }
+            | Message::Policy { .. }
+            | Message::Patches
+            | Message::ApiContract { .. } => {}
         }
         self.dirty.store(true, Ordering::Relaxed);
     }

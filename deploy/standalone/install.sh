@@ -26,8 +26,6 @@ for bin in wafi-gateway wafi-edge; do
   mv -f "/usr/local/bin/$bin.new" "/usr/local/bin/$bin"
 done
 
-install -m 0644 "$HERE"/waf/*.conf /etc/wafi/waf/
-
 # OWASP CRS: versioned directories, /usr/share/wafi/coreruleset a symlink to
 # the one in use (as `wafi-gateway waf update-crs` maintains it). A newer
 # CRS installed by update-crs is kept.
@@ -86,7 +84,7 @@ Next steps:
                 in $CONFIG, then systemctl enable --now wafi-xdp
   6. Optional:  prompt-injection classifier (~740 MB):
                 runuser -u wafi -- wafi-gateway guard fetch-model --dir /var/lib/wafi/models/prompt-injection
-                then enable [llm.injection_model] in /etc/wafi/security.toml
+                then enable [defaults.llm.injection_model] in /etc/wafi/security.toml
 EOF
   exit 0
 fi

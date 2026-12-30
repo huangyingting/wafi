@@ -3,9 +3,11 @@
 //! name `xml.o:order.@xmlns:o` put `xmlns` into ARGS_NAMES, which CRS 941130
 //! reads as an XSS attribute vector -- so every namespaced body was blocked.
 //!
-//! With `SecParseXmlIntoArgs On` an attribute is never an argument, as in
-//! ModSecurity v3, and an element is named by its local name; the rule below
-//! turns it on so that path is covered too.
+//! With `SecParseXmlIntoArgs On` an attribute is an argument, as in
+//! ModSecurity v3, but a namespace declaration is not (v3 adds it; it is
+//! still charged to SecArgumentsLimit and the budget, as v3 charges it), and
+//! an element is named by its local name; the rule below turns it on so that
+//! path is covered too.
 
 use wafi_modsec::ModSecurity;
 

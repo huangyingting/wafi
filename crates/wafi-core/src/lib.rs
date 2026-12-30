@@ -21,34 +21,37 @@ pub mod config;
 pub mod crs;
 pub mod dns;
 pub mod edge;
+pub mod edge_guard;
 pub mod ext;
 pub mod filters;
 pub mod forward_auth;
 pub mod grpc;
-pub mod guard;
 #[cfg(unix)]
 pub mod handoff;
 pub mod http3;
-pub mod inspect;
+pub mod inspect_runtime;
 pub mod ktls;
 /// Moved to `wafi_common` so the WAF engine can use it (`@validateSchema`).
 pub use wafi_common::json_schema;
 pub mod jws;
+pub mod l4_protocols;
+pub mod memory_pressure;
 pub mod metrics;
+pub mod mode;
 pub mod origin;
 pub mod paths;
-pub mod protocols;
 pub mod proxy_proto;
 pub mod ratelimit;
 pub mod redis;
 pub mod reqlog;
-pub mod rules;
-pub mod runtime_guard;
+pub mod scope;
 pub mod security;
 pub mod site_proxy;
+pub mod site_rules;
 pub mod sites;
 pub mod static_files;
 pub mod tcp;
+pub mod tls_stream;
 pub mod trace;
 pub mod udp;
 pub mod upstream_auth;
@@ -58,6 +61,8 @@ pub mod waf;
 pub mod x509;
 #[cfg(target_os = "linux")]
 pub mod xdp;
+
+pub use mode::Mode;
 
 use std::sync::Arc;
 
@@ -94,7 +99,7 @@ pub struct App {
     /// Process-wide file descriptor admission guard across L7 + L4 listeners.
     pub fd_budget: Arc<bulkhead::FdBudget>,
     /// Process RSS memory watermark guard (cache eviction + load shedding).
-    pub rss_guard: Arc<runtime_guard::RssGuard>,
+    pub rss_guard: Arc<memory_pressure::RssGuard>,
     /// TTL-respecting async DNS cache with stale-while-revalidate.
     pub dns_cache: Arc<dns::CachingResolver>,
     /// Live registry of active L4 TCP listeners for admin debug introspection.
@@ -174,7 +179,7 @@ impl App {
                 Some(metrics.fd_budget_used.clone()),
                 Some(metrics.fd_budget_limit.clone()),
             ),
-            rss_guard: runtime_guard::RssGuard::new(
+            rss_guard: memory_pressure::RssGuard::new(
                 config.edge.rss_soft_limit_bytes,
                 config.edge.rss_hard_limit_bytes,
                 Some(metrics.process_rss_bytes.clone()),
@@ -201,9 +206,9 @@ impl App {
 
     /// Sample process RSS against soft/hard watermarks, evicting response
     /// caches across sites when the soft watermark is reached.
-    pub fn check_rss_pressure(&self) -> runtime_guard::RssPressure {
+    pub fn check_rss_pressure(&self) -> memory_pressure::RssPressure {
         let (_, pressure) = self.rss_guard.sample();
-        if pressure >= runtime_guard::RssPressure::Soft && self.rss_guard.should_evict(5_000) {
+        if pressure >= memory_pressure::RssPressure::Soft && self.rss_guard.should_evict(5_000) {
             let mut purged = 0usize;
             for site in self.sites.all() {
                 if let Some(cache) = &site.cache {
@@ -247,6 +252,13 @@ impl App {
                     break;
                 };
                 app.ip_limiter.sweep();
+                let now = crate::security::state::now();
+                let policy = app.security.policy.load_full();
+                for site in policy.sites.values() {
+                    if let Some(bola) = site.api.as_ref().and_then(|a| a.bola.as_ref()) {
+                        bola.sweep(now);
+                    }
+                }
             }
         });
         let rss_app = Arc::downgrade(self);
@@ -261,6 +273,53 @@ impl App {
                 let _ = app.check_rss_pressure();
             }
         });
+        if let Some(shared) = self.security.state.shared.clone() {
+            let sync_app = Arc::downgrade(self);
+            let mut rx = self.security.subscribe_api_contracts();
+            tokio::spawn(async move {
+                // Startup catch-up from Redis shared `api_contracts` hash.
+                if let Some(app) = sync_app.upgrade()
+                    && let Some(all) = crate::security::shared::attempt(
+                        &shared,
+                        "api_contracts_sync",
+                        shared.all_api_contracts(),
+                    )
+                    .await
+                {
+                    let policy = app.security.policy.load_full();
+                    for (site_name, raw_doc) in all {
+                        if let Some(api) = policy.api(&site_name)
+                            && let Ok(doc) = crate::api::parse_openapi_text(&raw_doc)
+                            && let Err(e) = api.replace_contract(doc)
+                        {
+                            tracing::warn!(site = %site_name, error = %format!("{e:#}"), "failed applying synced API contract");
+                        }
+                    }
+                }
+                loop {
+                    let site_name = match rx.recv().await {
+                        Ok(s) => s,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
+                    let Some(app) = sync_app.upgrade() else {
+                        break;
+                    };
+                    if let Some(Some(raw_doc)) = crate::security::shared::attempt(
+                        &shared,
+                        "api_contract_fetch",
+                        shared.get_api_contract(&site_name),
+                    )
+                    .await
+                        && let Some(api) = app.security.policy.load_full().api(&site_name).cloned()
+                        && let Ok(doc) = crate::api::parse_openapi_text(&raw_doc)
+                        && let Err(e) = api.replace_contract(doc)
+                    {
+                        tracing::warn!(site = %site_name, error = %format!("{e:#}"), "failed applying peer API contract update");
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -307,7 +366,7 @@ fn stages(config: &config::Config) -> (bool, bool) {
 }
 
 /// The request pipeline: the edge guard, then the site's handler; HSTS and
-/// nosniff on every response (`rules::site_rules` sets them on its own
+/// nosniff on every response (`site_rules::site_rules` sets them on its own
 /// responses). Connection activity is tracked by the connection's service
 /// (`edge::accept_loop`).
 pub async fn serve_request(
@@ -324,7 +383,7 @@ pub(crate) async fn serve_request_direct(
     peer_ip: Option<wafi_http_types::HeaderValue>,
     req: wafi_http::router::Request,
 ) -> wafi_http::router::Response {
-    let mut response = guard::guarded_direct(gw, peer, peer_ip, req).await;
+    let mut response = edge_guard::guarded_direct(gw, peer, peer_ip, req).await;
     security_headers(response.headers_mut());
     response
 }
@@ -346,7 +405,7 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
     if rules {
         router = router.layer(wafi_http::router::middleware::from_fn_with_state(
             gw.clone(),
-            rules::site_rules,
+            site_rules::site_rules,
         ));
     }
     if app.config.http3 {
@@ -513,7 +572,20 @@ pub fn admin_router(gw: Arc<Gateway>) -> Router {
             get(admin::waf_suggestions),
         )
         .route("/admin/v1/api/inventory", get(admin::api_inventory))
+        .route(
+            "/admin/v1/api/inventory/block",
+            post(admin::api_inventory_block),
+        )
         .route("/admin/v1/api/openapi", get(admin::api_openapi))
+        .route("/admin/v1/api/openapi/patch", get(admin::api_openapi_patch))
+        .route(
+            "/admin/v1/api/contract",
+            get(admin::api_get_contract).put(admin::api_put_contract),
+        )
+        .route(
+            "/admin/v1/api/endpoints",
+            post(admin::api_upsert_endpoint).delete(admin::api_delete_endpoint),
+        )
         .route(
             "/admin/v1/security/enforcement/stream",
             get(admin::enforcement_stream),
@@ -769,4 +841,15 @@ mod net_guard_tests {
             "metadata hostname must be rejected at DNS resolve time"
         );
     }
+}
+
+/// Without the `test-hooks` feature, tests/ext_protocols.rs,
+/// tests/redis_limits.rs and the RESP and DNS hook tests compile to
+/// nothing: say so, and fail under WAFI_TEST_STRICT.
+#[cfg(all(test, not(feature = "test-hooks")))]
+#[test]
+fn test_hooks_are_on() {
+    wafi_common::test_env::missing(
+        "wafi-core's test-hooks feature is off (cargo test --features wafi-core/test-hooks)",
+    );
 }

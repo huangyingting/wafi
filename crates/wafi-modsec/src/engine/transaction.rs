@@ -9,27 +9,28 @@ mod initial;
 mod record;
 
 pub(super) use initial::InitialState;
-use record::{DataRecord, MatchDataLog, MessageRecord, Records, RuleAt};
+use record::{DataRecord, MatchDataLog, MessageRecord, Portion, Records, RuleAt};
 
 use super::chain::ChainState;
 use super::control::{CtlDirective, TransactionControls};
 use super::intervention::{Intervention, RuleMessage};
 use super::operand_macro::{self, OperandMacro};
 use super::phase::Phase;
-use super::plan::{RulePlan, TargetPlan, Widths};
+use super::plan::{PhaseHeads, Planned, RulePlan, TargetPlan, Widths};
 use super::ruleset::{CompiledRule, CompiledRuleset, RuleEngineMode};
 use super::scoring::ANOMALY_SCORE;
+use super::text::{MatchedVars, Text};
 use super::values::ValueCache;
 use crate::actions::{
     named_status, DisruptiveOutcome, FlowOutcome, SetVarOp as RuleSetVar, SetVarOperation,
 };
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::operators::{compile_operator, Operator};
-use crate::parser::{Action, DataAction, DisruptiveAction, OperatorSpec, VariableSpec};
+use crate::parser::{Action, DisruptiveAction, OperatorSpec, VariableSpec};
 use crate::transformations::TransformationPipeline;
 use crate::variables::{
     since_epoch, Collection, MutableCollection, RequestData, ResolvedName, ResponseData,
-    RuleContext, TransactionVars, TxCollection, VariableResolver, CAPTURE_KEYS,
+    RuleContext, TransactionVars, TxCollection, VariableResolver,
 };
 
 // Content-Type helpers: moved to wafi-inspect with the request model.
@@ -60,8 +61,11 @@ pub struct Transaction {
     /// What an `allow` that matched leaves unevaluated, until a phase it
     /// does not cover begins.
     allow: Option<AllowType>,
-    /// Matched variables for current rule evaluation.
-    matched_vars: Vec<(String, String)>,
+    /// Matched variables for current rule evaluation, their names and
+    /// values in `texts`.
+    matched_vars: Vec<(Text, Text)>,
+    /// The texts of the transaction's matches (`super::text`).
+    texts: wafi_common::arena::PooledText,
     /// The messages of the rules that matched (`RuleMessage`).
     messages: Records<MessageRecord>,
     /// Regex captures from last match.
@@ -70,6 +74,9 @@ pub struct Transaction {
     /// once it is over (the rule reads the request, so it cannot store
     /// into it).
     pending_effects: std::cell::RefCell<Vec<Effect>>,
+    /// Lazily parsed XML document tree for XPath rules, parsed at most once
+    /// per transaction instead of once per XPath rule.
+    xml_doc: std::cell::OnceCell<crate::variables::xpath::Document>,
     /// The headers as sent, names in their case and in order, kept only
     /// for an audit log (whose records list them so).
     audit_headers: Option<Box<audit::AuditHeaders>>,
@@ -114,9 +121,31 @@ pub struct Transaction {
 /// The variable a rule matched on.
 #[derive(Debug, Clone)]
 struct MatchedVariable {
-    name: String,
-    value: String,
-    portion: Option<String>,
+    name: Text,
+    value: Text,
+    portion: Portion,
+}
+
+impl MatchedVariable {
+    /// Its texts in the rule's arena, moved to the transaction's.
+    #[inline]
+    fn moved(&mut self, moved: wafi_common::arena::Moved) {
+        self.name.moved(moved);
+        self.value.moved(moved);
+        if let Portion::Part(part) = &mut self.portion {
+            part.moved(moved);
+        }
+    }
+
+    /// Its texts in the rule's arena, `fresh`, made its own.
+    #[cold]
+    fn detach(&mut self, fresh: &wafi_common::arena::TextArena) {
+        self.name.detach(fresh);
+        self.value.detach(fresh);
+        if let Portion::Part(part) = &mut self.portion {
+            part.detach(fresh);
+        }
+    }
 }
 
 /// What an operator that stores into the transaction found, kept until
@@ -137,10 +166,11 @@ enum TargetName<'a> {
 }
 
 impl TargetName<'_> {
-    fn rendered(&self) -> String {
+    /// The name rendered, in `texts` where it can be.
+    fn text(&self, texts: &mut wafi_common::arena::TextArena) -> Text {
         match self {
-            Self::Value(name) => name.rendered(),
-            Self::Count(spec) => spec.counted_name(),
+            Self::Value(name) => name.text(texts),
+            Self::Count(spec) => Text::Own(spec.counted_name()),
         }
     }
 }
@@ -317,9 +347,11 @@ impl Transaction {
             matched_rules: Records::default(),
             allow: None,
             matched_vars: Vec::new(),
+            texts: super::text::arena(),
             messages: Records::default(),
             captures: Vec::new(),
             pending_effects: Default::default(),
+            xml_doc: std::cell::OnceCell::new(),
             audit_headers: None,
             sanitise: None,
             vars: TransactionVars::default(),
@@ -392,7 +424,7 @@ impl Transaction {
     /// Pairs with [`matched_rules`](Self::matched_rules): that says which
     /// rules fired, this says what they saw.
     pub fn matched_data(&self) -> &[MatchedData] {
-        self.matched_data.as_slice(&self.ruleset)
+        self.matched_data.as_slice(&self.ruleset, &self.texts)
     }
 
     /// Record what every `setvar` does, for [`setvar_effects`](Self::setvar_effects).
@@ -507,6 +539,28 @@ impl Transaction {
     /// Append data to request body.
     pub fn append_request_body(&mut self, data: &[u8]) -> Result<()> {
         self.append_limited_body(data, true);
+        Ok(())
+    }
+
+    /// A value the host's GraphQL or gRPC guard projected from the request
+    /// (#151), for phase 2's rules: `GQL_ARG:<field>.<argument>` goes to
+    /// `GQL_ARGS`, `GQL_VAR:<path>` to `GQL_VARS`, `GRPC_FIELD:<path>` to
+    /// `GRPC_FIELDS`, keyed by what follows the prefix. Call it before
+    /// [`process_request_body`](Self::process_request_body). Another name
+    /// is an error.
+    pub fn add_protocol_value(&mut self, name: &str, value: &str) -> Result<()> {
+        let (collection, key) = if let Some(key) = name.strip_prefix("GQL_ARG:") {
+            (&mut self.request.gql_args, key)
+        } else if let Some(key) = name.strip_prefix("GQL_VAR:") {
+            (&mut self.request.gql_vars, key)
+        } else if let Some(key) = name.strip_prefix("GRPC_FIELD:") {
+            (&mut self.request.grpc_fields, key)
+        } else {
+            return Err(Error::UnknownVariable {
+                name: name.to_string(),
+            });
+        };
+        collection.add_ref(key, value.to_string());
         Ok(())
     }
 
@@ -659,12 +713,16 @@ impl Transaction {
             self.request.parse_form_body_with_limit(true);
             self.request.body_processor = "URLENCODED".to_string();
         } else {
-            // No processor takes this type. Parsing it as a form anyway
+            // No processor takes this type. Parsing it anyway
             // (`SecRequestBodyUnknownArgs On`) inspects an attack sent under
-            // a type the application parses regardless; v3 leaves ARGS empty.
+            // a type the application parses regardless: one JSON document as
+            // JSON (with no media type, also its strings as forms), anything
+            // else as a form (`RequestData::parse_unknown_body`). v3 leaves
+            // ARGS empty.
             self.request.body_processor.clear();
-            if self.ruleset.body_config().unknown_body_args {
-                self.request.parse_form_body_with_limit(false);
+            let config = self.ruleset.body_config();
+            if config.unknown_body_args {
+                self.request.parse_unknown_body(config.json_v2_names);
             }
         }
 
@@ -824,33 +882,27 @@ impl Transaction {
     }
 
     /// Whether the response body is inspected: SecResponseBodyAccess, and
-    /// a media type SecResponseBodyMimeType lists (or none listed, or one
+    /// a media type SecResponseBodyMimeType lists (or no list set, or one
     /// that cannot be told: several Content-Types, or one not UTF-8).
     fn inspects_response_body(&self) -> bool {
         let config = self.ruleset.body_config();
-        let mime_allowed = config.response_mime_types.is_empty()
+        let listed = |media: &str| {
+            config
+                .response_mime_types
+                .as_ref()
+                .is_some_and(|types| types.iter().any(|t| t.eq_ignore_ascii_case(media)))
+        };
+        let mime_allowed = config.response_mime_types.is_none()
             || self.response.has_invalid_content_type
             || self.response.content_types.len() > 1
             || self.response.content_types.iter().any(|ct| {
-                if has_ambiguous_or_malformed_response_content_type(ct) {
-                    return true;
-                }
-                let media = media_type_essence(ct);
-                config
-                    .response_mime_types
-                    .iter()
-                    .any(|t| t.eq_ignore_ascii_case(&media))
+                has_ambiguous_or_malformed_response_content_type(ct)
+                    || listed(&media_type_essence(ct))
             })
             || (self.response.content_types.is_empty()
                 && !self.response.content_type.is_empty()
                 && (has_ambiguous_or_malformed_response_content_type(&self.response.content_type)
-                    || {
-                        let media = media_type_essence(&self.response.content_type);
-                        config
-                            .response_mime_types
-                            .iter()
-                            .any(|t| t.eq_ignore_ascii_case(&media))
-                    }));
+                    || listed(&media_type_essence(&self.response.content_type))));
         self.controls
             .response_body_access_with_default(config.response_access)
             && (mime_allowed || self.controls.force_response_body_variable())
@@ -1000,7 +1052,7 @@ impl Transaction {
     /// inspection IR can adopt it (`wafi_inspect::Ir::with_model`) instead
     /// of parsing the request again: the WAF's parse, with every
     /// `ctl:requestBodyProcessor`, limit and body-error decision it made, is
-    /// the one later stages read (docs/performance-architecture.md §10).
+    /// the one later stages read (docs/performance/architecture.md §10).
     pub fn into_request_model(self) -> crate::variables::RequestData {
         self.request
     }
@@ -1049,14 +1101,22 @@ impl Transaction {
     /// A rule (or a chain, links and all) is over: as ModSecurity v3 clears
     /// MATCHED_VAR, MATCHED_VARS and their names after each rule
     /// (`RulesSet::cleanMatchedVars`), the rule's record takes its first
-    /// match's variable and value from them, and they are emptied.
+    /// match's variable and value from them, and they are emptied. Most
+    /// rules matched nothing, which leaves nothing to do.
+    #[inline]
     fn close_rule(&mut self, open_record: &mut Option<OpenRecord>) {
+        if open_record.is_some() || !self.matched_vars.is_empty() {
+            self.close_matched_rule(open_record);
+        }
+    }
+
+    /// [`close_rule`](Self::close_rule) of a rule that matched.
+    #[inline(never)]
+    fn close_matched_rule(&mut self, open_record: &mut Option<OpenRecord>) {
         if let Some(OpenRecord::Recorded(at)) = *open_record {
-            if let (Some((variable, value)), Some((name, matched))) =
-                (self.matched_data.get_mut(at), self.matched_vars.first_mut())
-            {
-                *variable = std::mem::take(name);
-                *value = std::mem::take(matched);
+            if let Some((name, matched)) = self.matched_vars.first_mut() {
+                let (name, matched) = (std::mem::take(name), std::mem::take(matched));
+                self.matched_data.fill(at, name, matched, &self.texts);
             }
             *open_record = None;
         }
@@ -1094,6 +1154,7 @@ impl Transaction {
         let ruleset = Arc::clone(&self.ruleset);
         let rules = ruleset.rules_for_phase(phase);
         let plans = ruleset.plans_for_phase(phase);
+        let heads = ruleset.heads_for_phase(phase);
         self.widths = Widths::of(&self.request);
 
         // The leading rules of phase 1 that read only TX leave the same state
@@ -1105,16 +1166,28 @@ impl Transaction {
             .initial_state(self.state)
             .filter(|_| phase == Phase::RequestHeaders && untouched && !self.record_setvar_effects);
         let mut values = ValueCache::take();
+        values.start(ruleset.chains());
         if let Some((generation, slots)) = ruleset.cross_cache() {
             values.start_cross(generation, slots);
         }
-        let result = self.run_rules_from(rules, plans, 0, phase, open_record, &mut values, initial);
+        let result = self.run_rules_from(
+            rules,
+            plans,
+            heads,
+            0,
+            phase,
+            open_record,
+            &mut values,
+            initial,
+        );
         values.give_back();
         result
     }
 
     /// Run `rules`, the rules of `phase`, from the one at `start`. `plans`
-    /// holds their plans by position; a rule past its end runs without one.
+    /// holds their plans by position, and `heads` what the loop reads of
+    /// each rule (one per rule; a rule whose head has no plan runs without
+    /// one).
     ///
     /// `initial`, the state prepared for phase 1, stands for the prepared
     /// rules: each run of them is taken over where it begins, instead of
@@ -1124,6 +1197,7 @@ impl Transaction {
         &mut self,
         rules: &[CompiledRule],
         plans: &[RulePlan],
+        heads: &PhaseHeads,
         start: usize,
         phase: Phase,
         open_record: &mut Option<OpenRecord>,
@@ -1151,6 +1225,9 @@ impl Transaction {
         // Every match is consumed before advancing the rule cursor. Reuse
         // the allocation for later rules that match several values.
         let mut matches = Vec::new();
+        // The texts of a rule's matches while it runs, which reads the
+        // transaction's (`MATCHED_VARS`); moved there after.
+        let mut fresh = super::text::arena();
         let mut idx = start;
         while idx < rules.len() {
             // Each rule starts with no MATCHED_VARS but its own; a chain's
@@ -1165,7 +1242,7 @@ impl Transaction {
             if skip_count > 0 {
                 skip_count -= 1;
                 idx += 1;
-                while idx < rules.len() && rules[idx - 1].chain_next.is_some() {
+                while idx < rules.len() && heads.linked(idx - 1) {
                     idx += 1;
                 }
                 continue;
@@ -1206,6 +1283,7 @@ impl Transaction {
             }
 
             let rule = &rules[idx];
+            let head = heads.head(idx);
 
             // ctl:ruleRemoveById or ctl:ruleRemoveByTag excluded this rule for
             // this transaction. Skip it as though it were not in the ruleset --
@@ -1215,24 +1293,26 @@ impl Transaction {
             // rule of another preset (super::ruleset::PRESET_TAG) is not in
             // this transaction's rules either.
             if !chain_state.in_chain
-                && (rule
-                    .preset
+                && (head
+                    .preset()
                     .is_some_and(|preset| usize::from(preset) + 1 != self.state)
-                    || self.controls.removes_rules()
-                        && self.controls.removes_rule(
-                            rule.id_number,
-                            rule.tag_bloom,
-                            rule.tags(),
-                            rule.metadata.msg.as_deref(),
-                        ))
+                    || self.controls.removes_rules() && {
+                        let key = heads.key(idx);
+                        self.controls.removes_rule(
+                            key.id_number,
+                            key.tag_bloom,
+                            || rule.tags(),
+                            || rule.metadata.msg.as_deref(),
+                        )
+                    })
             {
-                if rule.is_chain {
+                if head.is_chain() {
                     chain_state.reset();
                     pending_chain_links.clear();
                     pending_chain_data.clear();
                     open_record.take_if(|open| matches!(open, OpenRecord::Held(_)));
                     idx += 1;
-                    while idx < rules.len() && rules[idx - 1].chain_next.is_some() {
+                    while idx < rules.len() && heads.linked(idx - 1) {
                         idx += 1;
                     }
                     continue;
@@ -1242,7 +1322,7 @@ impl Transaction {
             }
 
             // Handle chain continuation
-            if chain_state.in_chain && !rule.is_chain && rule.chain_next.is_none() {
+            if chain_state.in_chain && !head.is_chain() && !head.linked() {
                 // End of chain, check if previous rules in chain matched
                 if !chain_state.chain_matched {
                     chain_state.reset();
@@ -1253,9 +1333,12 @@ impl Transaction {
             }
 
             // Evaluate rule
-            let plan = plans.get(idx);
-            let comparison = plan
-                .and_then(|plan| plan.shared_comparison(self.state))
+            // The plan is read only for a rule that has a shared comparison
+            // or that its head does not rule out.
+            let comparison = head
+                .shares()
+                .then(|| plans[idx].shared_comparison(self.state))
+                .flatten()
                 .filter(|comparison| {
                     !chain_state.in_chain
                         && self
@@ -1266,16 +1349,44 @@ impl Transaction {
                             })
                         && !(self.controls.removes_targets()
                             && (self.controls.has_target_removals(rule.id.as_deref())
-                                || self.controls.may_remove_targets_by_tag(rule.tag_bloom)
+                                || self
+                                    .controls
+                                    .may_remove_targets_by_tag(heads.key(idx).tag_bloom)
                                     && self.controls.has_tag_target_removals(rule.tags())
                                 || self
                                     .controls
                                     .has_msg_target_removals(rule.metadata.msg.as_deref())))
                 });
-            if comparison.is_none() && !plan.is_some_and(|plan| plan.rules_out_rule(&self.widths)) {
+            if comparison.is_none() && !(head.planned() && head.rules_out_rule(&self.widths)) {
+                // A rule none of whose targets can matter, by its gates, is
+                // passed over before anything is set up for it, if it leaves
+                // nothing behind (`RulePlan::passable`): what the steps
+                // after the evaluation do for a rule that did not match.
+                // Otherwise the evaluation starts at the first target that
+                // may matter.
+                let planned = heads.planned(plans, idx);
+                let mut first = None;
+                if let Some(planned) = planned.filter(|planned| {
+                    planned.head.passable() && !chain_state.in_chain && !self.widths.ungated
+                }) {
+                    first = self.first_target(rule, &planned, values);
+                    if first.is_none() {
+                        if head.is_chain() {
+                            chain_state.reset();
+                            pending_chain_links.clear();
+                            pending_chain_data.clear();
+                            open_record.take_if(|open| matches!(open, OpenRecord::Held(_)));
+                            while idx < rules.len() && heads.linked(idx) {
+                                idx += 1;
+                            }
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                }
                 // `%{rule.*}` in the operator's argument names this rule; a
                 // match records the acting rule itself (below).
-                if rule.operand_has_macro {
+                if head.operand_has_macro() {
                     self.running_rule = Some(RuleAt { phase, index: idx });
                 }
                 // A link's exclusions are its starter's.
@@ -1283,14 +1394,20 @@ impl Transaction {
                     Some(start) if chain_state.in_chain => &rules[start],
                     _ => rule,
                 };
-                self.evaluate_rule(rule, owner, plan, &mut matches, values)?;
-                if matches!(
-                    rule.operator_spec.name,
-                    crate::parser::OperatorName::RestPath | crate::parser::OperatorName::GeoLookup
-                ) {
+                // Empty: a rule's texts are moved out once it matched.
+                debug_assert!(fresh.is_empty());
+                self.evaluate_rule(
+                    rule,
+                    owner,
+                    planned.as_ref(),
+                    first,
+                    (&mut matches, &mut fresh),
+                    values,
+                )?;
+                if head.operator_effects() {
                     self.store_effects(values);
                 }
-                if rule.operand_has_macro && self.vars.regex_error.get() {
+                if head.operand_has_macro() && self.vars.regex_error.get() {
                     self.tx.set_str("MSC_PCRE_ERROR", "1".to_string());
                 }
                 // A backtracking search that stopped without an answer (v3's
@@ -1315,18 +1432,24 @@ impl Transaction {
                 // links before it in a chain (`close_rule` empties them when
                 // a rule is over).
                 if let Some(record) = prepared {
-                    self.matched_data
-                        .push_prepared(RuleAt { phase, index: idx }, &self.ruleset);
-                    self.matched_vars
-                        .push((record.variable.clone(), record.value.clone()));
+                    self.matched_data.push_prepared(
+                        RuleAt { phase, index: idx },
+                        &self.ruleset,
+                        &self.texts,
+                    );
+                    // Read by none but the rule's own actions: the rule is no
+                    // chain, and they are emptied once it is over.
+                    if comparison.is_some_and(|comparison| comparison.reads_matched) {
+                        self.matched_vars.push((
+                            Text::copy(&mut self.texts, &record.variable),
+                            Text::copy(&mut self.texts, &record.value),
+                        ));
+                    }
                 }
 
                 // What a match does was worked out when the rules loaded.
                 let on_match = &rule.on_match;
-                let capture = rule
-                    .actions
-                    .iter()
-                    .any(|a| matches!(a, Action::Data(DataAction::Capture)));
+                let capture = head.captures();
                 let link_rule_id = rule.id.as_deref().or_else(|| {
                     pending_chain_links
                         .first()
@@ -1358,10 +1481,42 @@ impl Transaction {
                 // `setvar:tx.x=%{MATCHED_VAR}` is read by the links after it).
                 // Every other action waits for the whole chain. A continuation
                 // link has no id; its effects belong to the chain's starter.
+                // The rule's texts, into the transaction's: one copy for all
+                // of them, or past the budget a String each.
+                let moved = if fresh.is_empty() {
+                    None
+                } else {
+                    let moved = self.texts.take_from(&mut fresh);
+                    if moved.is_err() {
+                        for m in &mut matches {
+                            if let Some(var) = &mut m.matched_variable {
+                                var.detach(&fresh);
+                            }
+                        }
+                        fresh.reset();
+                    }
+                    moved.ok()
+                };
                 for (n, m) in matches.drain(..).enumerate() {
+                    // What the match hit, for TX:0: its text, or (`Some(None)`)
+                    // the value the match leaves last in `matched_vars`.
                     let mut whole = None;
-                    if let Some(var) = m.matched_variable {
-                        whole = var.portion;
+                    if let Some(mut var) = m.matched_variable {
+                        if let Some(moved) = moved {
+                            var.moved(moved);
+                        }
+                        // The record keeps the first match's portion; TX:0
+                        // takes the text, a copy only of one the record keeps.
+                        let (portion, hit) = match (var.portion, capture) {
+                            (portion, false) => (portion, None),
+                            (Portion::Value, true) => (Portion::Value, Some(None)),
+                            (Portion::Part(part), true) if n == 0 => {
+                                (Portion::Part(part.clone()), Some(Some(part)))
+                            }
+                            (Portion::Part(part), true) => (Portion::None, Some(Some(part))),
+                            (Portion::None, true) => (Portion::None, None),
+                        };
+                        whole = hit;
                         // The audit record keeps the first match only: one
                         // entry per rule, however many values it hit. A rule's
                         // or a chain starter's variable and value stay in
@@ -1375,14 +1530,21 @@ impl Transaction {
                                 variable: if link {
                                     var.name.clone()
                                 } else {
-                                    String::new()
+                                    Text::default()
                                 },
                                 value: if link {
                                     var.value.clone()
                                 } else {
-                                    String::new()
+                                    Text::default()
                                 },
-                                matched_portion: if capture { whole.clone() } else { whole.take() },
+                                // Records read already publish this one
+                                // now, before its value is filled in.
+                                matched_portion: match portion {
+                                    Portion::Value if !link && self.matched_data.is_published() => {
+                                        Portion::Part(var.value.clone())
+                                    }
+                                    portion => portion,
+                                },
                             };
                             if link {
                                 pending_chain_data.push(entry);
@@ -1391,16 +1553,24 @@ impl Transaction {
                                 *open_record = Some(OpenRecord::Held(pending_chain_data.len() - 1));
                             } else {
                                 let at = self.matched_data.len();
-                                self.matched_data.push(entry, &self.ruleset);
+                                self.matched_data.push(entry, &self.ruleset, &self.texts);
                                 *open_record = Some(OpenRecord::Recorded(at));
                             }
                         }
                         self.matched_vars.push((var.name, var.value));
                     }
                     // TX:0 (the whole match) and TX:1..TX:9, before any setvar
-                    // reads `%{tx.N}`.
+                    // reads `%{tx.N}` (`TxCollection::store_captures`).
                     if capture {
-                        self.store_captures(whole, &m.captures);
+                        let whole = match &whole {
+                            Some(Some(part)) => Some(part.get(&self.texts)),
+                            Some(None) => self
+                                .matched_vars
+                                .last()
+                                .map(|(_, value)| value.get(&self.texts)),
+                            None => None,
+                        };
+                        self.tx.store_captures(whole, &m.captures);
                     }
                     if !on_match.setvar_ops.is_empty() {
                         // `%{rule.*}` in a setvar names this rule.
@@ -1411,14 +1581,19 @@ impl Transaction {
                     if !on_match.collection_ops.is_empty() {
                         self.name_collections(&on_match.collection_ops);
                     }
-                    for op in &on_match.setvar_ops {
-                        self.apply_setvar(op, link_rule_id);
+                    let setvars = if head.planned() {
+                        &plans[idx].setvars[..]
+                    } else {
+                        &[]
+                    };
+                    for (n, op) in on_match.setvar_ops.iter().enumerate() {
+                        self.apply_setvar(op, setvars.get(n), link_rule_id);
                     }
                     captures = m.captures;
                 }
 
-                if rule.is_chain {
-                    if rule.chain_next.is_some() {
+                if head.is_chain() {
+                    if head.linked() {
                         // A link that expects more links after it. Hold the
                         // starter's remaining actions: nothing else may fire until
                         // the whole chain has matched. The starter's id is held
@@ -1453,7 +1628,7 @@ impl Transaction {
                     chain_state.reset();
                     let base = self.matched_data.len();
                     self.matched_data
-                        .append(&mut pending_chain_data, &self.ruleset);
+                        .append(&mut pending_chain_data, &self.ruleset, &self.texts);
                     if let Some(OpenRecord::Held(at)) = *open_record {
                         *open_record = Some(OpenRecord::Recorded(base + at));
                     }
@@ -1479,8 +1654,13 @@ impl Transaction {
                 // An update's setvar runs once the rule has matched, before
                 // its message is expanded (`executeActionsAfterFullMatch`,
                 // `src/rule_with_actions.cc`).
-                for op in &acting_rule.full_match_setvars {
-                    self.apply_setvar(op, acting_rule.id.as_deref());
+                let setvars = if heads.head(acting_index).planned() {
+                    &plans[acting_index].full_match_setvars[..]
+                } else {
+                    &[]
+                };
+                for (n, op) in acting_rule.full_match_setvars.iter().enumerate() {
+                    self.apply_setvar(op, setvars.get(n), acting_rule.id.as_deref());
                 }
 
                 // The acting rule's metadata, prepared at load, with its
@@ -1494,7 +1674,7 @@ impl Transaction {
                 // A text without a macro is the rule's own and is not copied.
                 let expand = |text: &Option<String>| {
                     text.as_ref()
-                        .filter(|text| text.contains("%{"))
+                        .filter(|text| operand_macro::has_open(text))
                         .map(|text| self.expand_operator_macros(text).into_owned())
                 };
                 let mut texts = (logs || disruptive)
@@ -1635,12 +1815,12 @@ impl Transaction {
                 // whole cannot match: drop the starter's held actions and skip
                 // past the remaining links so they are never evaluated on
                 // their own.
-                if chain_state.in_chain || rule.is_chain {
+                if chain_state.in_chain || head.is_chain() {
                     chain_state.reset();
                     pending_chain_links.clear();
                     pending_chain_data.clear();
                     open_record.take_if(|open| matches!(open, OpenRecord::Held(_)));
-                    while idx < rules.len() && rules[idx].chain_next.is_some() {
+                    while idx < rules.len() && heads.linked(idx) {
                         idx += 1;
                     }
                     idx += 1;
@@ -1649,7 +1829,7 @@ impl Transaction {
             }
 
             // End chain if this is the last rule in chain
-            if chain_state.in_chain && !rule.is_chain {
+            if chain_state.in_chain && !head.is_chain() {
                 chain_state.end_chain();
             }
 
@@ -1669,28 +1849,11 @@ impl Transaction {
         &self,
         rule: &CompiledRule,
         owner: &CompiledRule,
-        plan: Option<&RulePlan>,
-        matches: &mut Vec<RuleMatch>,
+        planned: Option<&Planned<'_>>,
+        first: Option<usize>,
+        (matches, fresh): (&mut Vec<RuleMatch>, &mut wafi_common::arena::TextArena),
         values: &mut ValueCache,
     ) -> Result<()> {
-        let context = RuleContext {
-            vars: &self.vars,
-            rule: Some(&rule.metadata),
-            web_app: self.ruleset.web_app_id(),
-        };
-        let resolver = VariableResolver::new(
-            &self.request,
-            &self.response,
-            &self.tx,
-            // MATCHED_VAR is the value the previous rule matched on. This was
-            // a literal `None`, so a rule reading MATCHED_VAR could never
-            // fire, however many rules had matched before it.
-            self.matched_vars.last().map(|(_, value)| value.as_str()),
-            &self.matched_vars,
-            &self.captures,
-        )
-        .with_context(&context);
-
         // A rule with no variable specs at all (i.e. SecAction) runs its
         // operator unconditionally — this is how CRS sets up TX thresholds.
         if rule.variables.is_empty() {
@@ -1710,6 +1873,39 @@ impl Transaction {
             }
             return Ok(());
         }
+
+        // The targets no value of which can matter to the rule, up to the
+        // first one that may, are passed over before anything is set up for
+        // the rule; a rule none of whose targets can matter ends here. Each
+        // is asked what the loop below asks of it (`rules_out_by_gate`), at
+        // the same point: no value of the rule was visited before.
+        // `first` when the caller found it already.
+        let plan = planned.map(|planned| planned.plan);
+        let first = match (first, planned.filter(|_| !self.widths.ungated)) {
+            (Some(first), _) => first,
+            (None, Some(planned)) => match self.first_target(rule, planned, values) {
+                Some(first) => first,
+                None => return Ok(()),
+            },
+            (None, None) => 0,
+        };
+
+        let context = RuleContext {
+            vars: &self.vars,
+            rule: Some(&rule.metadata),
+            web_app: self.ruleset.web_app_id(),
+            document_tree: rule.operator_spec.name == crate::parser::OperatorName::ValidateDtd,
+            xml_doc: Some(&self.xml_doc),
+            xmlns: &rule.xmlns,
+        };
+        let resolver = VariableResolver::new(
+            &self.request,
+            &self.response,
+            &self.tx,
+            self.matched(),
+            &self.captures,
+        )
+        .with_context(&context);
 
         // If the operator argument references runtime macros (e.g.
         // `@ge %{tx.inbound_anomaly_score_threshold}`), expand them against the
@@ -1748,6 +1944,15 @@ impl Transaction {
         // The last value (by where the request holds it) the rule did not
         // match.
         let mut last_miss: Option<(usize, usize)> = None;
+        // An argument that is one `%{tx.<key>}` expands to the variable's
+        // first value, read where the shared variables hold it.
+        let operand_tx = plan.and_then(|plan| plan.operand_tx.as_ref());
+        let operand_value = |operand: &super::plan::OperandTx| {
+            self.tx
+                .values_at(&operand.lowered, operand.position(self.state))
+                .first()
+                .map_or("", String::as_str)
+        };
         let mut test = |name: TargetName<'_>,
                         variable: crate::parser::VariableName,
                         value: Cow<'_, str>,
@@ -1755,20 +1960,28 @@ impl Transaction {
                         values: &mut ValueCache| {
             let operator: &dyn Operator = if !expands_operand {
                 rule.operator.as_ref()
-            } else if let Some(key) = plan.and_then(|p| p.within_tx_key.as_deref()) {
+            } else if let Some(operand) = operand_tx
+                .filter(|_| rule.operator_spec.name == crate::parser::OperatorName::Within)
+            {
                 within_list.get_or_insert_with(|| {
-                    let list = self.tx.values(key).first().map_or("", String::as_str);
-                    crate::operators::WithinList::new(list)
+                    crate::operators::WithinList::new(operand_value(operand))
                 })
             } else if let Some(numeric) = numeric_operator.get_or_insert_with(|| {
                 use crate::parser::OperatorName::{Eq, Ge, Gt, Le, Lt};
                 matches!(rule.operator_spec.name, Eq | Gt | Lt | Ge | Le)
-                    .then(|| {
-                        let expanded = self.expand_operator_macros(&rule.operator_spec.argument);
-                        crate::operators::comparison::Numeric::new(
+                    .then(|| match operand_tx {
+                        Some(operand) => crate::operators::comparison::Numeric::new(
                             rule.operator_spec.name,
-                            &expanded,
-                        )
+                            operand_value(operand),
+                        ),
+                        None => {
+                            let expanded =
+                                self.expand_operator_macros(&rule.operator_spec.argument);
+                            crate::operators::comparison::Numeric::new(
+                                rule.operator_spec.name,
+                                &expanded,
+                            )
+                        }
                     })
                     .flatten()
             }) {
@@ -1814,15 +2027,37 @@ impl Transaction {
             let mut record = |transformed: &str, result: crate::operators::OperatorResult| {
                 let hit = result.matched != rule.operator_negated;
                 if hit {
+                    // ModSecurity's MATCHED_VAR is the *variable's* value,
+                    // not the portion the operator hit. The portion is
+                    // reported separately, since an audit log wants both:
+                    // the value to judge the match, the portion to see
+                    // what triggered it. A portion that is the whole value
+                    // (a comparison, `@rx ^.*$`) is that text, made once.
+                    let (value, portion) = match (result.matched_value, result.matched_range) {
+                        (Some(portion), _) if portion == transformed => {
+                            (Text::Own(portion), Portion::Value)
+                        }
+                        (Some(portion), _) => (
+                            Text::copy(fresh, transformed),
+                            Portion::Part(Text::Own(portion)),
+                        ),
+                        // Where it is in the value, which the operator did
+                        // not copy.
+                        (None, Some((0, end))) if end == transformed.len() => {
+                            (Text::copy(fresh, transformed), Portion::Value)
+                        }
+                        (None, Some((start, end))) => {
+                            let part = transformed.get(start..end);
+                            debug_assert!(part.is_some(), "a range of the value");
+                            let part = Text::copy(fresh, part.unwrap_or_default());
+                            (Text::copy(fresh, transformed), Portion::Part(part))
+                        }
+                        (None, None) => (Text::copy(fresh, transformed), Portion::None),
+                    };
                     let matched = MatchedVariable {
-                        name: name.rendered(),
-                        // ModSecurity's MATCHED_VAR is the *variable's* value,
-                        // not the portion the operator hit. The portion is
-                        // reported separately, since an audit log wants both:
-                        // the value to judge the match, the portion to see
-                        // what triggered it.
-                        value: transformed.to_owned(),
-                        portion: result.matched_value,
+                        name: name.text(fresh),
+                        value,
+                        portion,
                     };
                     matches.push(RuleMatch {
                         captures: result.captures,
@@ -1832,73 +2067,104 @@ impl Transaction {
                 hit
             };
 
-            // `@restpath` reads the variable's value with the request's raw
-            // target and stores what its placeholders took (ARGS_PATH).
-            if let Some(rest_path) = (rule.operator_spec.name
-                == crate::parser::OperatorName::RestPath)
-                .then(|| operator.as_rest_path())
-                .flatten()
-            {
-                let transformed = rule.transformations.apply(&value);
-                let found = rest_path.evaluate(
-                    variable,
-                    &transformed,
-                    &self.request.uri_raw,
-                    &self.request.method,
-                );
-                let result = match found {
-                    Some(args) => {
-                        self.pending_effects
-                            .borrow_mut()
-                            .extend(args.into_iter().map(|(k, v)| Effect::PathArgument(k, v)));
-                        crate::operators::OperatorResult::matched(transformed.to_string())
-                    }
-                    None => crate::operators::OperatorResult::no_match(),
-                };
-                record(&transformed, result);
-                return;
-            }
+            // The operators the engine runs itself, tested for once per value.
+            if matches!(
+                rule.operator_spec.name,
+                crate::parser::OperatorName::RestPath
+                    | crate::parser::OperatorName::Rbl
+                    | crate::parser::OperatorName::GeoLookup
+                    | crate::parser::OperatorName::ValidateDtd
+            ) {
+                // `@restpath` reads the variable's value with the request's raw
+                // target and stores what its placeholders took (ARGS_PATH).
+                if let Some(rest_path) = (rule.operator_spec.name
+                    == crate::parser::OperatorName::RestPath)
+                    .then(|| operator.as_rest_path())
+                    .flatten()
+                {
+                    let transformed = rule.transformations.apply(&value);
+                    let found = rest_path.evaluate(
+                        variable,
+                        &transformed,
+                        &self.request.uri_raw,
+                        &self.request.method,
+                    );
+                    let result = match found {
+                        Some(args) => {
+                            self.pending_effects
+                                .borrow_mut()
+                                .extend(args.into_iter().map(|(k, v)| Effect::PathArgument(k, v)));
+                            crate::operators::OperatorResult::whole(true, &transformed)
+                        }
+                        None => crate::operators::OperatorResult::no_match(),
+                    };
+                    record(&transformed, result);
+                    return;
+                }
 
-            // `@rbl` asks the engine's resolver whether the value is listed
-            // (as v3: no answer, no match; TX:0 the value with `capture`).
-            if let Some(rbl) = (rule.operator_spec.name == crate::parser::OperatorName::Rbl)
-                .then(|| operator.as_rbl())
-                .flatten()
-            {
-                let transformed = rule.transformations.apply(&value);
-                let listed = rbl
-                    .query(&transformed, self.ruleset.httpbl_key())
-                    .zip(self.ruleset.dns())
-                    .is_some_and(|(name, dns)| dns.resolve_ipv4(&name).is_some());
-                let result = if listed {
-                    crate::operators::OperatorResult::matched(transformed.to_string())
-                } else {
-                    crate::operators::OperatorResult::no_match()
-                };
-                record(&transformed, result);
-                return;
-            }
+                // `@rbl` asks the engine's resolver whether the value is listed
+                // (as v3: no answer, no match; TX:0 the value with `capture`).
+                if let Some(rbl) = (rule.operator_spec.name == crate::parser::OperatorName::Rbl)
+                    .then(|| operator.as_rbl())
+                    .flatten()
+                {
+                    let transformed = rule.transformations.apply(&value);
+                    let listed = rbl
+                        .query(&transformed, self.ruleset.httpbl_key())
+                        .zip(self.ruleset.dns())
+                        .is_some_and(|(name, dns)| dns.resolve_ipv4(&name).is_some());
+                    let result = if listed {
+                        crate::operators::OperatorResult::whole(true, &transformed)
+                    } else {
+                        crate::operators::OperatorResult::no_match()
+                    };
+                    record(&transformed, result);
+                    return;
+                }
 
-            // `@geoLookup` finds the value, an address, in the
-            // SecGeoLookupDb database and fills GEO (as v3: no database, no
-            // match).
-            if rule.operator_spec.name == crate::parser::OperatorName::GeoLookup {
-                let transformed = rule.transformations.apply(&value);
-                let found = self
-                    .ruleset
-                    .geo_db()
-                    .and_then(|db| crate::operators::geo_lookup(db, &transformed));
-                let result = match found {
-                    Some(fields) => {
-                        self.pending_effects
-                            .borrow_mut()
-                            .extend(fields.into_iter().map(|(k, v)| Effect::Geo(k, v)));
-                        crate::operators::OperatorResult::matched(transformed.to_string())
-                    }
-                    None => crate::operators::OperatorResult::no_match(),
-                };
-                record(&transformed, result);
-                return;
+                // `@geoLookup` finds the value, an address, in the
+                // SecGeoLookupDb database and fills GEO (as v3: no database, no
+                // match).
+                if rule.operator_spec.name == crate::parser::OperatorName::GeoLookup {
+                    let transformed = rule.transformations.apply(&value);
+                    let found = self
+                        .ruleset
+                        .geo_db()
+                        .and_then(|db| crate::operators::geo_lookup(db, &transformed));
+                    let result = match found {
+                        Some(fields) => {
+                            self.pending_effects
+                                .borrow_mut()
+                                .extend(fields.into_iter().map(|(k, v)| Effect::Geo(k, v)));
+                            crate::operators::OperatorResult::whole(true, &transformed)
+                        }
+                        None => crate::operators::OperatorResult::no_match(),
+                    };
+                    record(&transformed, result);
+                    return;
+                }
+
+                // `@validateDTD` validates the XML document the body processor
+                // read, whatever the value (as v3: no document, or one read
+                // with an error, is a match).
+                if let Some(dtd) = (rule.operator_spec.name
+                    == crate::parser::OperatorName::ValidateDtd)
+                    .then(|| operator.as_validate_dtd())
+                    .flatten()
+                {
+                    let body = &self.request.body;
+                    let document = self
+                        .request
+                        .xml_document
+                        .then(|| body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body));
+                    let result = if dtd.rejects(document) {
+                        crate::operators::OperatorResult::whole(true, &value)
+                    } else {
+                        crate::operators::OperatorResult::no_match()
+                    };
+                    record(&value, result);
+                    return;
+                }
             }
 
             // A value the request holds is transformed once per chain in a
@@ -1908,37 +2174,40 @@ impl Transaction {
             // A value the request holds that this rule found no match in
             // before (the same string, as a repeated argument name is) is
             // not tested again: its result is the same.
-            let held = match &value {
+            let place = match &value {
                 Cow::Borrowed(value) if cacheable => Some((value.as_ptr() as usize, value.len())),
                 _ => None,
             };
-            if held.is_some() && held == last_miss {
+            if place.is_some() && place == last_miss {
                 return;
             }
-            // A value an earlier request held, which this rule did not match
-            // then: the same bytes, the same verdict (super::cross).
-            let cross = match (&value, cross_slot) {
-                (Cow::Borrowed(value), Some(slot)) if cacheable => Some((*value, slot)),
+            // The value's number in the cache, looked up once for what the
+            // rule asks of it below; none when the cache is full.
+            let held = match &value {
+                Cow::Borrowed(value) if cacheable => values.held(value).map(|held| (held, *value)),
                 _ => None,
             };
-            if let Some((value, slot)) = cross {
-                if values.known_miss(value, slot) {
-                    last_miss = held;
+            // A value an earlier request held, which this rule did not match
+            // then: the same bytes, the same verdict (super::cross).
+            let cross = held.zip(cross_slot);
+            if let Some(((held, value), slot)) = cross {
+                if values.known_miss(held, value, slot) {
+                    last_miss = place;
                     return;
                 }
             }
 
             // multiMatch: see `match_stages`.
-            if let (Cow::Borrowed(value), true) = (&value, cacheable && rule.multi_match) {
-                match match_stages(values, value, rule, operator, too_short) {
+            if let (Some((held, value)), true) = (held, rule.multi_match) {
+                match match_stages(values, held, value, rule, operator, too_short) {
                     Ok(Some((stage, result))) => {
                         record(values.get(stage, value).0, result);
                         return;
                     }
                     Ok(None) => {
-                        last_miss = held;
-                        if let Some((value, slot)) = cross {
-                            values.note_miss(value, slot);
+                        last_miss = place;
+                        if let Some(((held, value), slot)) = cross {
+                            values.note_miss(held, value, slot);
                         }
                         return;
                     }
@@ -1947,38 +2216,34 @@ impl Transaction {
                 }
             }
 
-            if let (Cow::Borrowed(value), true) = (&value, cacheable && !rule.multi_match) {
-                let entry = match values.find(value, chain) {
+            if let (Some((held, value)), false) = (held, rule.multi_match) {
+                let entry = match values.find(held, chain) {
                     Some(entry) => entry,
                     None => {
                         // A value the rule's regex cannot match whatever the
                         // transformations make of it is not transformed.
                         if let Some(bounds) = too_short {
-                            let ruled_out = match values.untransformed(value) {
+                            let ruled_out = match values.untransformed(held, value) {
                                 Some(profile) => bounds.rules_out_profile(profile),
                                 None => bounds.rules_out(value.as_bytes()),
                             };
                             if ruled_out {
-                                last_miss = held;
-                                if let Some((value, slot)) = cross {
-                                    values.note_miss(value, slot);
+                                last_miss = place;
+                                if let Some(((held, value), slot)) = cross {
+                                    values.note_miss(held, value, slot);
                                 }
                                 return;
                             }
                         }
-                        let transformed = match values.untransformed(value).copied() {
-                            Some(profile) => rule.transformations.apply_profiled(value, &profile),
-                            None => rule.transformations.apply(value),
-                        };
-                        match values.insert(value, chain, transformed) {
+                        match values.transform(held, value, &rule.transformations) {
                             Ok(entry) => entry,
                             Err(transformed) => {
                                 let result =
                                     operator.execute_for_rule(&transformed, rule.operator_negated);
                                 if !record(&transformed, result) {
-                                    last_miss = held;
-                                    if let Some((value, slot)) = cross {
-                                        values.note_miss(value, slot);
+                                    last_miss = place;
+                                    if let Some(((held, value), slot)) = cross {
+                                        values.note_miss(held, value, slot);
                                     }
                                 }
                                 return;
@@ -2004,9 +2269,9 @@ impl Transaction {
                     },
                 );
                 if !hit {
-                    last_miss = held;
-                    if let Some((value, slot)) = cross {
-                        values.note_miss(value, slot);
+                    last_miss = place;
+                    if let Some(((held, value), slot)) = cross {
+                        values.note_miss(held, value, slot);
                     }
                 }
                 return;
@@ -2057,11 +2322,23 @@ impl Transaction {
         let filter_by_msg = removes && self.controls.has_msg_target_removals(owner_msg);
         let rule_has_removals = filter_by_id || filter_by_tag || filter_by_msg;
 
-        for (position, spec) in rule.variables.iter().enumerate() {
+        for (position, spec) in rule.variables.iter().enumerate().skip(first) {
             // An exclusion reduces the count, which is what a rule like
             // `SecRule &ARGS:x "@eq 0"` is asking about.
             let mut count = 0usize;
-            if plan.is_some_and(|plan| plan.rules_out_target(position, &self.widths)) {
+            // A target no value of which can matter is passed over: by the
+            // presence and widths of the request's collections, before its
+            // values are transformed by what earlier requests showed of
+            // them (super::cross), or by what the values hold together. The
+            // first target that may matter was found above.
+            if position > first
+                && planned.is_some_and(|planned| {
+                    planned
+                        .gates
+                        .get(position)
+                        .is_some_and(|gate| self.rules_out_by_gate(rule, planned, gate, values))
+                })
+            {
                 continue;
             }
             // An exclusion names one variable, so it can only take values of
@@ -2074,49 +2351,6 @@ impl Transaction {
                     spec,
                 );
             let cacheable = chain != 0 && super::values::holds_request_data(spec.name);
-            // A target all of whose values earlier requests showed this rule
-            // does not match is passed over before its values are
-            // transformed (super::cross). The first value not known ends the
-            // look.
-            if let Some(slot) = cross_slot.filter(|_| {
-                cacheable && spec.selection.is_none() && !spec.count_mode && !expands_operand
-            }) {
-                let mut all_known = true;
-                resolver.visit_all(spec.name, |_, value| {
-                    all_known = all_known
-                        && matches!(&value, Cow::Borrowed(value) if values.known_miss(value, slot));
-                });
-                if all_known {
-                    continue;
-                }
-            }
-            // A rule that no value of the target can match, by what the
-            // values hold together, passes over the whole target: its
-            // operator's checks of the values' profiles, and the strings its
-            // regex needs (super::literals). A negated one would match every
-            // value, and a count counts them.
-            if cacheable
-                && spec.selection.is_none()
-                && !spec.count_mode
-                && !rule.operator_negated
-                && !rule.multi_match
-                && !expands_operand
-            {
-                let summary = values.summary(
-                    spec.name,
-                    &rule.transformations,
-                    literal_slot.map(|(literals, _)| literals),
-                    |visit| resolver.visit_all(spec.name, |_, value| visit(value)),
-                );
-                if summary.is_some_and(|summary| {
-                    summary
-                        .profile
-                        .is_some_and(|profile| rule.operator.rules_out_profile(profile))
-                        || literal_slot.is_some_and(|(_, slot)| !summary.holds(slot))
-                }) {
-                    continue;
-                }
-            }
             let each = |name: ResolvedName<'_>, value: Cow<'_, str>| {
                 // Rendered only for a target a `ctl:` exclusion can concern.
                 if filter_targets && self.removes_value(owner, spec, &name.rendered()) {
@@ -2170,6 +2404,101 @@ impl Transaction {
         Ok(())
     }
 
+    /// Whether no value of the target of `rule` whose gate is `gate` can
+    /// matter to the rule, by what `plan` and the phase know of it
+    /// ([`Gate`](super::plan::Gate)):
+    /// - the presence and widths of the request's collections;
+    /// - a target all of whose values earlier requests showed this rule does
+    ///   not match, by what the values were shown together (super::cross);
+    /// - a rule that no value of the target can match, by what the values
+    ///   hold together: its operator's checks of the values' profiles, and
+    ///   the strings its regex needs (super::literals). A negated one would
+    ///   match every value, and a count counts them.
+    #[inline]
+    fn rules_out_by_gate(
+        &self,
+        rule: &CompiledRule,
+        planned: &Planned<'_>,
+        gate: &super::plan::Gate,
+        values: &mut ValueCache,
+    ) -> bool {
+        planned.head.rules_out_gate(gate, &self.widths)
+            || !self.widths.ungated
+                && gate.by_misses()
+                && self.rules_out_by_values(rule, planned.plan, gate, values)
+    }
+
+    /// The first target of `rule` that may matter, by its gates.
+    #[inline(always)]
+    fn first_target(
+        &self,
+        rule: &CompiledRule,
+        planned: &Planned<'_>,
+        values: &mut ValueCache,
+    ) -> Option<usize> {
+        planned
+            .gates
+            .iter()
+            .position(|gate| !self.rules_out_by_gate(rule, planned, gate, values))
+    }
+
+    /// [`rules_out_by_gate`](Self::rules_out_by_gate), by what the phase
+    /// knows of the target's values: out of line, as most targets are
+    /// settled by the request's collections.
+    #[inline(never)]
+    fn rules_out_by_values(
+        &self,
+        rule: &CompiledRule,
+        plan: &RulePlan,
+        gate: &super::plan::Gate,
+        values: &mut ValueCache,
+    ) -> bool {
+        // Every value of the variable, for the first rule to ask in a phase.
+        let visit = |visit: &mut dyn FnMut(Cow<'_, str>)| {
+            let context = RuleContext {
+                vars: &self.vars,
+                rule: Some(&rule.metadata),
+                web_app: self.ruleset.web_app_id(),
+                document_tree: rule.operator_spec.name == crate::parser::OperatorName::ValidateDtd,
+                xml_doc: Some(&self.xml_doc),
+                xmlns: &rule.xmlns,
+            };
+            VariableResolver::new(
+                &self.request,
+                &self.response,
+                &self.tx,
+                self.matched(),
+                &self.captures,
+            )
+            .with_context(&context)
+            .visit_all(gate.variable, |_, value| visit(value));
+        };
+        if let Some(slot) = plan.cross_slot {
+            if values.every_value_missed(gate.variable, slot, visit) {
+                return true;
+            }
+        }
+        if !gate.by_summary() {
+            return false;
+        }
+        let literal_slot = plan
+            .literal_slot
+            .and_then(|(group, slot)| Some((self.ruleset.chain_literals(group)?, slot)));
+        let summary = values.summary(
+            gate.variable,
+            gate.union,
+            &rule.transformations,
+            literal_slot.map(|(literals, _)| literals),
+            visit,
+        );
+        summary.is_some_and(|summary| {
+            literal_slot.is_some_and(|(_, slot)| !summary.holds(slot))
+                || summary
+                    .profile
+                    .is_some_and(|profile| rule.operator.rules_out_profile(profile))
+        })
+    }
+
     /// Whether a `ctl:` target removal by the id, a tag or the message of
     /// `owner` (a rule, or the starter of the chain a link is in) takes the
     /// value named `name` of target `spec`.
@@ -2188,7 +2517,9 @@ impl Transaction {
     /// it: the request's in phase 1, the response's up to phase 3.
     fn apply_control(&mut self, directive: CtlDirective) {
         let too_late = match directive {
-            CtlDirective::RequestBodyLimit(_) => self.phase > Phase::RequestHeaders,
+            CtlDirective::RequestBodyAccess(_)
+            | CtlDirective::RequestBodyLimit(_)
+            | CtlDirective::RequestBodyProcessor(_) => self.phase > Phase::RequestHeaders,
             CtlDirective::ResponseBodyAccess(_)
             | CtlDirective::ResponseBodyLimit(_)
             | CtlDirective::ResponseBodyProcessor(_) => self.phase > Phase::ResponseHeaders,
@@ -2233,6 +2564,11 @@ impl Transaction {
         }
     }
 
+    /// `MATCHED_VARS` as the rule running now reads them.
+    fn matched(&self) -> MatchedVars<'_> {
+        MatchedVars::new(&self.matched_vars, &self.texts)
+    }
+
     /// Expand `%{...}` macros in an operator argument, or a rule's message,
     /// against the transaction as it is now.
     ///
@@ -2246,11 +2582,9 @@ impl Transaction {
         let tx =
             |name: &str| Cow::Borrowed(self.tx.values(name).first().map_or("", String::as_str));
         operand_macro::expand(arg, |operand| match operand {
-            OperandMacro::MatchedVar => {
-                Cow::Borrowed(self.matched_vars.last().map_or("", |(_, v)| v.as_str()))
-            }
+            OperandMacro::MatchedVar => Cow::Borrowed(self.matched().last().map_or("", |(_, v)| v)),
             OperandMacro::MatchedVarName => {
-                Cow::Borrowed(self.matched_vars.last().map_or("", |(n, _)| n.as_str()))
+                Cow::Borrowed(self.matched().last().map_or("", |(n, _)| n))
             }
             OperandMacro::Tx(name) => tx(name),
             OperandMacro::Bare(name) => self
@@ -2286,13 +2620,15 @@ impl Transaction {
             vars: &self.vars,
             rule: self.running_metadata(),
             web_app: self.ruleset.web_app_id(),
+            document_tree: false,
+            xml_doc: Some(&self.xml_doc),
+            xmlns: &[],
         };
         let resolver = VariableResolver::new(
             &self.request,
             &self.response,
             &self.tx,
-            self.matched_vars.last().map(|(_, value)| value.as_str()),
-            &self.matched_vars,
+            self.matched(),
             &self.captures,
         )
         .with_context(&context);
@@ -2304,29 +2640,6 @@ impl Transaction {
                 .map(|(_, v)| v)
                 .unwrap_or_default(),
         )
-    }
-
-    /// Publish the captures of a `capture` rule as `TX:0`..`TX:9`.
-    ///
-    /// `whole` is the text the operator matched (TX:0); `groups` are the regex
-    /// groups, in order (TX:1...). Slots the match did not fill are removed so
-    /// a stale value from an earlier rule cannot be read.
-    ///
-    /// Clearing all ten slots first is deliberate, and differs from
-    /// libmodsecurity v3: there each capture is stored on its own and nothing
-    /// is removed (`operators/rx.cc:104-113`), so a higher slot written by an
-    /// earlier rule survives a match that did not fill it. A rule that reads
-    /// `%{tx.3}` after a match with two groups then sees the old value. No
-    /// ruleset should depend on a leftover like that, so the stale read is
-    /// closed here.
-    fn store_captures(&mut self, whole: Option<String>, groups: &[String]) {
-        self.tx.delete_captures();
-        if let Some(w) = whole {
-            self.tx.set(CAPTURE_KEYS[0].to_owned(), w);
-        }
-        for (i, g) in groups.iter().take(9).enumerate() {
-            self.tx.set(CAPTURE_KEYS[i + 1].to_owned(), g.clone());
-        }
     }
 
     /// v3's actions after a full match that this engine keeps on the
@@ -2370,7 +2683,7 @@ impl Transaction {
             let CollectionOp::Name(collection, raw) = op else {
                 continue;
             };
-            let key = if raw.contains("%{") {
+            let key = if operand_macro::has_open(raw) {
                 self.expand_operator_macros(raw).into_owned()
             } else {
                 raw.clone()
@@ -2400,7 +2713,7 @@ impl Transaction {
                 continue;
             };
             let expand = |text: &str| {
-                if text.contains("%{") {
+                if operand_macro::has_open(text) {
                     self.expand_operator_macros(text).into_owned()
                 } else {
                     text.to_string()
@@ -2522,7 +2835,7 @@ impl Transaction {
             _ => return String::new(),
         };
         let text = text.unwrap_or_default();
-        if !text.contains("%{") || self.expanding_rule_text.replace(true) {
+        if !operand_macro::has_open(text) || self.expanding_rule_text.replace(true) {
             return text.to_string();
         }
         let expanded = self.expand_operator_macros(text).into_owned();
@@ -2533,7 +2846,7 @@ impl Transaction {
     /// `setenv:name=value`: `ENV:name` for the rest of the transaction.
     /// Without a `=` nothing is set (v3 returns early too).
     fn apply_setenv(&mut self, text: &str) {
-        let text = if text.contains("%{") {
+        let text = if operand_macro::has_open(text) {
             self.expand_operator_macros(text).into_owned()
         } else {
             text.to_string()
@@ -2547,11 +2860,17 @@ impl Transaction {
     }
 
     /// Apply a setvar operation.
-    fn apply_setvar(&mut self, op: &RuleSetVar, rule_id: Option<&str>) {
+    /// `plan` is what the ruleset worked out of it, if it did.
+    fn apply_setvar(
+        &mut self,
+        op: &RuleSetVar,
+        plan: Option<&super::plan::SetVarPlan>,
+        rule_id: Option<&str>,
+    ) {
         // The variable name may carry a macro too (CRS 920450:
         // `tx.header_name_920450_%{tx.0}`, one variable per request header);
         // without expanding it every header would overwrite one variable.
-        let name = if op.name.contains("%{") {
+        let name = if operand_macro::has_open(&op.name) {
             Cow::Owned(self.expand_operator_macros(&op.name).into_owned())
         } else {
             Cow::Borrowed(op.name.as_str())
@@ -2562,7 +2881,16 @@ impl Transaction {
         let change = match &op.operation {
             SetVarOperation::Macro(raw) => {
                 let (kind, operand) = split_setvar_rhs(raw);
-                let operand = self.expand_operator_macros(operand);
+                // One `%{tx.<key>}` is read where the variable is.
+                let operand = match plan.and_then(|plan| plan.operand.as_ref()) {
+                    Some(tx) => Cow::Borrowed(
+                        self.tx
+                            .values_at(&tx.lowered, tx.position(self.state))
+                            .first()
+                            .map_or("", String::as_str),
+                    ),
+                    None => self.expand_operator_macros(operand),
+                };
                 match kind {
                     SetVarKind::Set => SetVarChange::Set(operand.into_owned()),
                     SetVarKind::Add => SetVarChange::Increment(leading_int(&operand)),
@@ -2591,9 +2919,24 @@ impl Transaction {
             }
             return;
         }
+        // A name without a macro was looked up when the ruleset loaded.
+        if let Some(key) = plan.and_then(|plan| plan.name.as_ref()) {
+            let position = key.position(self.state);
+            match change {
+                SetVarChange::Set(value) => self.tx.set_at(&key.lowered, position, value),
+                SetVarChange::Increment(n) => self.tx.add_at(&key.lowered, position, n, false),
+                SetVarChange::Decrement(n) => self.tx.add_at(&key.lowered, position, n, true),
+                SetVarChange::Delete => self.tx.delete(&key.lowered),
+            }
+            return;
+        }
         // The rule's own text is copied only where TX has to own it.
         match change {
-            SetVarChange::Set(value) => self.tx.set_str(&name, value),
+            // A name a macro made is TX's to keep, not to copy.
+            SetVarChange::Set(value) => match name {
+                Cow::Owned(name) => self.tx.set(name, value),
+                Cow::Borrowed(name) => self.tx.set_str(name, value),
+            },
             SetVarChange::Increment(n) => self.tx.increment(&name, n),
             SetVarChange::Decrement(n) => self.tx.decrement(&name, n),
             SetVarChange::Delete => self.tx.delete(&name),
@@ -2626,6 +2969,7 @@ fn decimal(mut n: usize, digits: &mut [u8; 20]) -> &str {
 #[inline(never)]
 fn match_stages(
     values: &mut ValueCache,
+    held: super::values::Held,
     value: &str,
     rule: &CompiledRule,
     operator: &dyn Operator,
@@ -2633,12 +2977,12 @@ fn match_stages(
 ) -> std::result::Result<Option<(usize, crate::operators::OperatorResult)>, ()> {
     if too_short.is_some_and(|bounds| {
         values
-            .untransformed(value)
+            .untransformed(held, value)
             .is_some_and(|profile| bounds.rules_out_profile(profile))
     }) {
         return Ok(None);
     }
-    let mut stage = values.untransformed_entry(value).ok_or(())?;
+    let mut stage = values.untransformed_entry(held, value).ok_or(())?;
     let mut changed = true;
     let mut stages = rule
         .stage_pipelines
@@ -2687,7 +3031,7 @@ fn match_stages(
         };
         consumed += 1;
         let (next, stage_changed) = values
-            .derive(value, stage, chain, transformation)
+            .derive(held, value, stage, chain, transformation)
             .ok_or(())?;
         changed = stage_changed;
         stage = next;
@@ -2815,6 +3159,105 @@ mod tests {
 
     fn make_ruleset(rules: &str) -> Arc<CompiledRuleset> {
         Arc::new(CompiledRuleset::from_string(rules).unwrap())
+    }
+
+    /// A request whose matches name more text than a transaction's arena
+    /// holds: the arena stops at its budget, and the texts past it are
+    /// Strings of their own, the same texts, for every reader.
+    #[test]
+    fn match_texts_stay_within_the_arena_budget() {
+        let ruleset = make_ruleset(
+            r#"
+            SecRule ARGS "@rx ^x$" "id:1,phase:1,pass,setvar:tx.last=%{MATCHED_VAR_NAME}"
+            SecRule ARGS "@rx ^x$" "id:2,phase:1,pass,chain"
+                SecRule MATCHED_VARS_NAMES "@rx _699$" "setvar:tx.chained=%{MATCHED_VAR}"
+        "#,
+        );
+        let name = |i: usize| format!("{}_{i}", "a".repeat(500));
+        let query: Vec<String> = (0..700).map(|i| format!("{}=x", name(i))).collect();
+        let uri = format!("/?{}", query.join("&"));
+        let mut tx = Transaction::new(ruleset, 403);
+        tx.process_uri(&uri, "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+
+        assert!(
+            700 * name(699).len() > super::super::text::TEXT_BUDGET,
+            "the names alone are past the budget"
+        );
+        let held = tx.texts.len();
+        assert!(held <= super::super::text::TEXT_BUDGET, "{held} bytes");
+        assert!(held > super::super::text::TEXT_BUDGET / 2, "filled: {held}");
+        assert_eq!(tx.texts.budget().limit(), super::super::text::TEXT_BUDGET);
+        let last = format!("ARGS:{}", name(699));
+        let read = |key: &str| {
+            tx.tx()
+                .get(key)
+                .and_then(|v| v.first().map(|s| s.to_string()))
+        };
+        assert_eq!(read("last"), Some(last.clone()));
+        assert_eq!(read("chained"), Some(format!("ARGS:{}", name(699))));
+        let data = tx.matched_data();
+        assert_eq!(data[0].variable, format!("ARGS:{}", name(0)));
+        assert_eq!(data[0].value, "x");
+        assert!(data
+            .iter()
+            .any(|d| d.variable == last || d.variable.ends_with("_699")));
+    }
+
+    /// A match an operator reports by where it is in the value
+    /// (`OperatorResult::matched_range`) is recorded, and captured, as the
+    /// text its copy would have been; a value with bytes that are not
+    /// UTF-8 is copied as before.
+    #[test]
+    fn matches_left_in_the_value_read_as_their_copies() {
+        let ruleset = make_ruleset(
+            r#"
+            SecRule REQUEST_HEADERS:a "@rx b+c" "id:1,phase:1,pass,capture,setvar:tx.a=%{TX.0}"
+            SecRule REQUEST_HEADERS:b "@rx b+c" "id:2,phase:1,pass,capture,setvar:tx.b=%{TX.0}"
+            SecRule REQUEST_HEADERS:c "@rx b+c" "id:3,phase:1,pass,capture,setvar:tx.c=%{TX.0}"
+            SecRule REQUEST_HEADERS:n "@ge 5" "id:4,phase:1,pass,capture,setvar:tx.n=%{TX.0}"
+            SecRule REQUEST_HEADERS:a "@within xxabbcyy" "id:5,phase:1,pass"
+        "#,
+        );
+        let mut tx = Transaction::new(ruleset, 403);
+        tx.process_uri("/", "GET", "HTTP/1.1").unwrap();
+        tx.add_request_header("a", "xxabbcyy").unwrap();
+        tx.add_request_header("b", "\u{e9}abbc\u{e9}").unwrap();
+        tx.add_request_header_bytes(b"c", b"\xffbbc\xfe").unwrap();
+        tx.add_request_header("n", "7").unwrap();
+        tx.process_request_headers().unwrap();
+
+        let read = |key: &str| {
+            tx.tx()
+                .get(key)
+                .and_then(|v| v.first().map(|s| s.to_string()))
+        };
+        for key in ["a", "b", "c"] {
+            assert_eq!(read(key).as_deref(), Some("bbc"), "TX:0 of {key}");
+        }
+        assert_eq!(read("n").as_deref(), Some("7"));
+        let data = tx.matched_data();
+        let got: Vec<_> = data
+            .iter()
+            .map(|d| {
+                (
+                    d.variable.as_str(),
+                    d.value.as_str(),
+                    d.matched_portion.as_deref(),
+                )
+            })
+            .collect();
+        let c = crate::bytes::text(b"\xffbbc\xfe");
+        assert_eq!(
+            got,
+            [
+                ("REQUEST_HEADERS:a", "xxabbcyy", Some("bbc")),
+                ("REQUEST_HEADERS:b", "\u{e9}abbc\u{e9}", Some("bbc")),
+                ("REQUEST_HEADERS:c", c.as_str(), Some("bbc")),
+                ("REQUEST_HEADERS:n", "7", Some("7")),
+                ("REQUEST_HEADERS:a", "xxabbcyy", Some("xxabbcyy")),
+            ]
+        );
     }
 
     #[test]

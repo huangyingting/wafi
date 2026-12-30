@@ -3,7 +3,7 @@
 //! runs it: load the rules, run a transaction through every phase with the
 //! case's connection, request and response, then compare.
 //!
-//! Data: `scripts/testdata/fetch.sh modsecurity`, read from
+//! Data: `scripts/test/testdata/fetch.sh modsecurity`, read from
 //! `$WAFI_TEST_DATA/modsecurity`; skipped when `WAFI_TEST_DATA` is unset.
 //!
 //! What is compared:
@@ -35,11 +35,15 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
-use wafi_modsec::ModSecurity;
+
+use wafi_modsec::error::SourceLocation;
+use wafi_modsec::parser::{Parser, ParserHost};
+use wafi_modsec::{CompiledRuleset, ModSecurity};
 
 /// Failures already reported or deliberate: per suite and file, how many
 /// cases fail, the severity (`high`, `medium`, `low`, `deviation`) and why
@@ -249,7 +253,6 @@ fn unsupported(case: &Case, rules: &str) -> Option<String> {
         ("secremoterules", "remote rules"),
         ("@rbl", "@rbl"),
         ("@gsblookup", "@gsbLookup"),
-        ("@validatedtd", "@validateDTD"),
         ("@validateschema", "@validateSchema"),
         ("@rsub", "@rsub"),
         ("@validatehash", "@validateHash"),
@@ -327,11 +330,15 @@ fn audit_log_path(rules: &str) -> Option<PathBuf> {
     })
 }
 
-/// Where the cases' uploads go: a directory of this process's.
+thread_local! {
+    /// The running suite's upload directory (`run_suite` owns it).
+    static UPLOADS: std::cell::RefCell<PathBuf> = const { std::cell::RefCell::new(PathBuf::new()) };
+}
+
+/// Where the cases' uploads go: a directory of the running suite's (the
+/// suites run at once, each on its own thread).
 fn upload_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("wafi-v3-uploads-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    dir
+    UPLOADS.with_borrow(Clone::clone)
 }
 
 /// One directive's words, quotes and escapes kept as written.
@@ -390,6 +397,49 @@ fn actions(list: &str) -> Vec<String> {
     }
     out.push(part);
     out
+}
+
+/// Includes resolved as v3's runner, which runs in its `test/` directory,
+/// finds them: a relative path is tried there first (v3's `find_resource`
+/// tries the working directory first), then the parser's own way.
+struct SuiteFiles(PathBuf);
+
+/// A host that changes nothing: the parser's own resolution.
+struct Plain;
+
+impl ParserHost for Plain {
+    fn unknown_directive(&self, _: &str, _: &str, _: &SourceLocation) -> wafi_modsec::Result<()> {
+        Ok(())
+    }
+}
+
+impl ParserHost for SuiteFiles {
+    fn includes(&self, file: Option<&Path>, operand: &Path) -> wafi_modsec::Result<Vec<PathBuf>> {
+        let local = self.0.join(operand);
+        if operand.is_relative() && local.is_file() {
+            return Plain.includes(file, &local);
+        }
+        Plain.includes(file, operand)
+    }
+
+    fn unknown_directive(
+        &self,
+        name: &str,
+        argument: &str,
+        at: &SourceLocation,
+    ) -> wafi_modsec::Result<()> {
+        Plain.unknown_directive(name, argument, at)
+    }
+}
+
+/// The rules loaded as [`ModSecurity::from_string`] loads them, with the
+/// suite's includes found as v3's runner finds them.
+fn load(rules: &str, tests: &Path) -> wafi_modsec::Result<ModSecurity> {
+    let mut parser = Parser::new().with_host(Arc::new(SuiteFiles(tests.to_path_buf())));
+    parser.parse(rules)?;
+    Ok(ModSecurity::new(CompiledRuleset::compile(
+        parser.into_directives(),
+    )?))
 }
 
 /// What a probe rule records for each value it matches: the value and the
@@ -669,7 +719,8 @@ fn run_case(root: &Path, suite: &str, file: &str, case: &Case, tally: &mut Tally
         return;
     }
     let started = Instant::now();
-    let outcome = catch_unwind(AssertUnwindSafe(|| check(case, &rules)));
+    let tests = root.join(suite).join("test");
+    let outcome = catch_unwind(AssertUnwindSafe(|| check(case, &rules, &tests)));
     let elapsed = started.elapsed();
     if elapsed > Duration::from_secs(1) {
         tally.slow.push(format!("{id}: {elapsed:?}"));
@@ -694,9 +745,9 @@ enum Outcome {
     Fail(String),
 }
 
-fn check(case: &Case, rules: &str) -> Outcome {
+fn check(case: &Case, rules: &str, tests: &Path) -> Outcome {
     let expected = &case.expected;
-    let engine = match ModSecurity::from_string(rules) {
+    let engine = match load(rules, tests) {
         Ok(engine) => engine,
         Err(e) if expected.parser_error.is_some() => {
             let _ = e;
@@ -739,7 +790,7 @@ fn check(case: &Case, rules: &str) -> Outcome {
     let want = expected.http_code.unwrap_or(200);
     if got.status != want {
         // What the rules saw, for the report.
-        let seen = ModSecurity::from_string(&probe_rules(rules))
+        let seen = load(&probe_rules(rules), tests)
             .map(|probe| run(&probe, case, rules).debug_log)
             .unwrap_or_default();
         let seen: Vec<&str> = seen
@@ -779,7 +830,7 @@ fn check(case: &Case, rules: &str) -> Outcome {
             let mut log = got.debug_log;
             // Every value the rules looked at.
             if pattern.contains("Target value") {
-                if let Ok(probe) = ModSecurity::from_string(&probe_rules(rules)) {
+                if let Ok(probe) = load(&probe_rules(rules), tests) {
                     log.push_str(&run(&probe, case, rules).debug_log);
                 }
             }
@@ -824,21 +875,16 @@ fn check(case: &Case, rules: &str) -> Outcome {
 }
 
 fn run_suite(suite: &str) {
-    let Some(root) = std::env::var_os("WAFI_TEST_DATA").map(PathBuf::from) else {
-        eprintln!("WAFI_TEST_DATA unset: skipping (see scripts/testdata/fetch.sh)");
+    let Some(root) = wafi_common::test_env::require("WAFI_TEST_DATA").map(PathBuf::from) else {
         return;
     };
-    // The uploads the cases kept, removed once the suite is over.
-    struct Cleanup;
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(upload_dir());
-        }
-    }
-    let _cleanup = Cleanup;
+    // The uploads the cases keep, removed once the suite is over (or fails);
+    // under /tmp whatever TMPDIR says, as the cases' rules expect.
+    let uploads = wafi_common::scratch::Scratch::dir_in(Path::new("/tmp"), "wafi-v3-uploads");
+    UPLOADS.set(uploads.to_path_buf());
     let dir = root.join(suite).join("test/test-cases/regression");
     let mut files: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("{}: {e}: run scripts/testdata/fetch.sh", dir.display()))
+        .unwrap_or_else(|e| panic!("{}: {e}: run scripts/test/testdata/fetch.sh", dir.display()))
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|e| e == "json"))
         .collect();

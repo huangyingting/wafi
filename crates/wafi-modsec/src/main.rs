@@ -56,7 +56,9 @@ fn main() -> Result<()> {
         2 => "debug",
         _ => "trace",
     };
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    wafi_common::logging::builder()
+        .filter(wafi_common::logging::Filter::parse(filter).expect("a level"))
+        .init();
 
     let (name, m) = matches.subcommand().expect("a subcommand is required");
     let rules: PathBuf = m.required("rules");

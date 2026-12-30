@@ -1,139 +1,183 @@
 # AGENTS.md
 
 General guidelines for working on WaFi. Details live in `docs/`; read the
-document for an area before changing it.
+relevant doc before changing an area.
 
-## 1. What WaFi is
+## 1. Repository map
 
-WaFi is a self-built gateway: a reverse proxy with a ModSecurity-compatible
-WAF running the OWASP CRS, TLS, edge protection (rate limits, bots, XDP),
-auth, an OpenAI-compatible LLM API with a pure-Rust prompt-injection
-classifier, and proxy-wasm plugins. It began as "Fleet", a multi-region
-Spot GPU LLM service for Asia (README.md).
+Self-built Rust gateway: HTTP/1.1–3 reverse proxy, ModSecurity-compatible WAF
+(OWASP CRS + semantic engine), TLS, edge protection, auth, OpenAI-compatible
+LLM proxy with pure-Rust prompt-injection classifier, and Proxy-Wasm plugins.
 
-| Crate | What it holds |
+| Crate | Role |
 | --- | --- |
-| `wafi-common` | in-house replacements: codecs, a bounded cache (S3-FIFO), metrics, YAML, Unicode (NFC/NFD/NFKC/UTS #39 skeletons/IDNA), ECMA-262 regex checker, SIMD level selection (`simd`), httpdate/glob/rand/ct_eq |
-| `wafi-core` | gateway core: proxy, static files, WAF glue, TLS/ACME, edge security, JSON + JSON Schema, Redis/DNS clients, MaxMind reader, L4 protocol inspectors (PostgreSQL, MySQL, Redis, SSH) |
-| `wafi-http-types` | the HTTP message model (Request, Response, Uri, headers, Method, StatusCode, Version, Extensions) and the body traits |
-| `wafi-http` | HTTP/1.1, HTTP/2 and HTTP/3 codecs and server/client drivers on shared semantics and limits, router, WHATWG URL parser, SSE, WebSocket (docs/http-architecture.md) |
-| `wafi-modsec` | the WAF engine: SecLang parser, ModSecurity v3.0.19 semantics, operators, transformations, libinjection port |
-| `wafi-inspect` | the request analysis IR, stages and cascade, and the request/body parsers wafi-modsec uses |
-| `wafi-runtime` | the compute pool (priorities, per-key fairness, deadlines, admission, reserved lanes, batching), per-request arenas, the stage result cache |
-| `wafi-guard` | DeBERTa prompt-injection classifier and tokenizer, with per-CPU kernels |
-| `wafi-auth`, `wafi-llm`, `wafi-wasm` | gateway auth (API keys, OAuth/OIDC, Entra, admin sessions), OpenAI-compatible LLM proxy + guardrails, Proxy-Wasm plugins |
-| `wafi-gateway`, `wafi-edge` | the two gateway binaries (with and without the LLM API) |
-| `wafi-controller`, `wafi-node-agent`, `wafi-mock-llm` | Fleet control-plane controller, GPU node agent, local mock LLM server |
-| `tools/compare` | differential tests and benchmarks against the crates we replaced (own workspace) |
-| `fuzz/` | cargo-fuzz targets (own workspace) |
+| `wafi-common` | in-house primitives: codecs, S3-FIFO cache, arenas, YAML, Unicode/IDNA, ECMA-262 regex checker, SIMD dispatch, metrics |
+| `wafi-core` | gateway core: proxy, static files, WAF glue (`src/waf.rs`, built-in rules in `crates/wafi-core/waf/`), API protection (`src/api/`), TLS/ACME, edge security, JSON/Schema, Redis/DNS/MaxMind, L4 inspectors |
+| `wafi-http-types` | HTTP message model (`Request`, `Response`, `Uri`, headers, body traits) |
+| `wafi-http` | HTTP/1.1, HTTP/2, HTTP/3 codecs and drivers on shared semantics/limits, router, WHATWG URL, SSE, WebSocket |
+| `wafi-modsec` | WAF engine: SecLang parser, ModSecurity v3.0.19 semantics, operators, transformations, libinjection port |
+| `wafi-semantic` | pure, I/O-free semantic attack analysis across 13 languages behind `@detectSQLi2`..`@detectSemantic` |
+| `wafi-inspect` | request analysis IR, cascade stages, and request/body parsers used by `wafi-modsec` |
+| `wafi-runtime` | priority/fair compute pool, deadlines, admission control, stage cache |
+| `wafi-mem` | SSE2 `memcpy`/`memmove`/`memset`/`memcmp`/`bcmp` exported on x86-64 musl static builds |
+| `wafi-grammar` | declarative injection grammar compiler (DFAs + token automata; pilot: LDAP, XPath) |
+| `wafi-classifier` | pure-Rust DeBERTa prompt-injection classifier and tokenizer with per-CPU kernels |
+| `wafi-auth`, `wafi-llm`, `wafi-wasm` | auth (API keys, OAuth/OIDC, Entra, sessions), LLM proxy + guardrails, Proxy-Wasm plugins |
+| `wafi-gateway`, `wafi-edge` | gateway binaries (with and without the LLM API) |
+| `wafi-mock-llm` | OpenAI-compatible test backend standing in for vLLM (LLM integration tests) |
+| `tools/compare`, `fuzz/` | separate workspaces for differential tests/benchmarks and cargo-fuzz targets |
+
+The Spot VM capacity manager that began here as "Fleet" (controller, node
+agent, per-tenant actuator, Azure deployment scripts) is now
+[spotkeeper](https://github.com/huangyingting/spotkeeper), which pins
+WaFi's crates; the gateway's side is the dynamic backend pool API
+(`PUT /admin/v1/nodes`, `wafi_llm::node_table`, `docs/gateway.md`).
+
+Every protection takes one switch, `mode = "off" | "detect" | "block"`
+(`wafi_core::mode::Mode`; sensitive data adds `redact`): `waf` (and its
+`crs` and `semantic`), `api` and each of its parts, in the security
+policy's profiles and attachments. `gateway.toml` says what serves a request
+(sites by `name`, routes, a handler `kind` per route); `security.toml` how
+it is protected, per site and route over a floor, chosen by the route the
+edge guard resolved (`docs/gateway.md`, **Configuration model**). The
+gateway assembles the WAF's rules itself from `[waf] crs` (the CRS
+directory), `semantic` (on by default) and `rules` (extra files).
 
 ## 2. Goals
 
-1. **Security first.** Hostile input must not crash the process, exhaust
-   CPU or memory, or change a WAF/security verdict. Read
-   docs/security-practices.md before changing any parser, protocol driver,
-   codec, redactor or policy boundary.
-   - Fix the whole bug class: search for sibling instances of the same
-     pattern (other protocols, parsers, codecs, endpoints, validators,
-     symmetric input/output/streaming paths) and fix them together.
-   - Every security fix gets a regression test.
-2. **Own the code on the request path.** Third-party crates on the hot or
-   untrusted-input path are replaced with in-house code, kept only if it is
-   conformant (official suites, differential tests against the replaced
-   crate), safe (fuzzed, limits tested), and faster than the replaced crate
-   in every measured case: single-threaded, on the portable (no-SIMD) path,
-   and on every CPU family (docs/testing.md).
-3. **Best in class.** Benchmark and read the fastest implementation in each
+1. **Security first.** Hostile input must not crash the process, exhaust CPU
+   or memory, or subvert a security verdict. Read `docs/security/practices.md`
+   before editing any parser, protocol driver, codec, redactor, or policy
+   boundary.
+   - **Fix the whole bug class within its trust boundary.** Sweep sibling
+     live untrusted paths (other HTTP versions, codecs, streaming/buffered
+     variants) together, and add a regression test for every security fix.
+     Adversarial audits apply to live untrusted network/API paths and
+     auth/tenant boundaries; trusted operator configs (e.g. SecLang files)
+     fail fast on syntax errors, and unwired/offline code is out of scope.
+   - **Strict + fail-closed over salvage or emulation.** Keep parsers small,
+     strict, and bounded. Never add open-ended malformed-input salvage,
+     backend-quirk emulation, or duplicate protocol parsers in redactors:
+     flag ambiguous/malformed input (`REQBODY_ERROR` / `IncompleteInspection`)
+     and enforce at the policy layer, or fail closed (whole-body redaction on
+     malformed bodies) (`docs/development/engineering-lessons.md` §4, #172).
+   - **Bound audit loops (max 2 rounds).** Separate *must-fix defects*
+     (panics, verified `O(N^2)` CPU / unbounded memory DoS, smuggling,
+     auth/BOLA/tenant bypasses, secret leaks) from *WAF detection edge cases*
+     (semantic parser differentials, FP-guard edges, rare budget-cap gaps).
+     Fix edge cases only for realistic attacks uncovered by CRS/normalization
+     without raising false positives (limits stay `IncompleteInspection`,
+     never findings). After 2 rounds per module/batch, fix only verified
+     must-fix defects and file the rest as issues.
+   - **Complexity budget.** If a production file exceeds **2,000 lines**, or
+     a single security fix adds **> +300 production lines** (excluding
+     tests), stop and review the architecture before patching
+     (`docs/security/practices.md` §1.6).
+
+2. **Own the code on the request path.** Replace third-party crates on hot or
+   untrusted-input paths only with in-house code that is conformant (official
+   suites + differential tests), safe (fuzzed, limits tested), and faster in
+   every measured case—single-threaded, on the portable baseline, and on
+   every CPU family (`docs/development/testing.md`). On untrusted request paths, security
+   wins over permissive reference quirks: refuse what the reference wrongly
+   accepts and record the reason in `.known` or `tools/compare/README.md`.
+
+3. **Best in class.** Benchmark and study the fastest implementation in each
    class: nginx (HTTP), simdjson/sonic-rs (JSON), Hyperscan/Vectorscan
    (multi-pattern regex), libmodsecurity/Coraza (WAF), llama.cpp/ggml/oneDNN
    (CPU inference), simdutf/aklomp-base64 (codecs), hiredis (RESP),
-   Caffeine/quick_cache (caches). Borrow techniques freely; verbatim code
-   needs a licence check and a NOTICE.
-4. **Gateway throughput vs nginx**, both plain serving and full-CRS WAF CPU
-   cost (docs/proxy-comparison.md, docs/performance-architecture.md).
+   Caffeine/quick_cache (caches). Borrow ideas freely; verbatim code needs a
+   licence check and a `NOTICE`.
 
-### Optimisation policy
+4. **Gateway throughput vs nginx**, for both plain serving and full-CRS WAF
+   CPU cost (`docs/benchmarks/proxy-results.md`,
+   `docs/performance/architecture.md`).
 
-- Algorithm and data layout first, CPU instructions second.
-- The portable path must win on its own. If a third-party crate is faster
-  without SIMD, read its source to find out why before closing the gap.
-- CPU instructions are selected at run time per CPU family, cached once,
-  with a portable fallback. `WAFI_SIMD=portable` forces the plain code;
-  tests run every path against the portable one.
-- In `#![deny(unsafe_code)]` crates, allow one narrow, `SAFETY`-commented
-  call site per kernel; keep the crate-wide deny.
-- Classifier precision: `f16` is the default (identical verdicts);
-  `bf16`/`int8` are opt-in (docs/gateway.md).
+### Optimisation policy & Generality
 
-### Generality
-
-An optimisation must hold for every valid input, configuration, rule set
-and CPU, not only for what it was measured on: derive it from properties
-of the code and data, not from one rule set's shape (file names, IDs,
-order, version) or one workload; prove it equivalent with differential
-tests; make limits that change behaviour configurable.
+- **Algorithm and data layout first, SIMD second.** The portable baseline
+  (x86-64 SSE2 / aarch64 NEON, forced via `WAFI_SIMD=portable`) must beat the
+  replaced crate on its own; if a crate wins without SIMD, read its source to
+  understand why before adding instructions.
+- **Runtime dispatch & narrow `unsafe`.** Select CPU kernels once at runtime
+  with a portable fallback and test every path against `WAFI_SIMD=portable`.
+  In `#![deny(unsafe_code)]` crates, keep the crate-wide deny with one
+  narrow, `SAFETY`-commented call site per kernel.
+- **Generality.** Every optimisation must hold for all valid inputs, configs,
+  rule sets, and CPUs—never fitted to one rule set's shape (file names, IDs,
+  order, version) or one workload. Prove equivalence with differential tests
+  and make behaviour-changing limits configurable.
 
 ## 3. Verifying a change
 
-A change is verified when it builds, the relevant tests and suites pass,
-clippy is clean and `cargo fmt --all --check` passes. Base performance
-claims on instruction counts or a quiet machine, not timing on a shared one.
+A change is verified when the gate (layer 1) passes: every test with its
+data and services in strict mode (`WAFI_TEST_STRICT=1`: a missing
+dependency fails), every conformance suite, the CRS corpus, the release
+binary end to end, clippy and fmt. Tests run in four layers
+(`docs/development/testing.md`). Base performance claims on instruction
+counts or a quiet machine.
+
+How work flows (`docs/development/releases.md`):
+- Develop on `dev` (the default branch). Before pushing, run
+  `scripts/test/quick.sh`; push small commits. GitHub CI on the push is the
+  gate (one required check, `ci-ok`).
+- `dev` red: fix forward within minutes or revert; a `dev-red` issue opens
+  and closes itself. Never leave `dev` red for others.
+- Run the build-VM gate before pushing only for large or cross-cutting
+  changes, end-to-end debugging, or when CI cannot run something.
+- `main` is releases only: one click on the prepare-release workflow, a PR
+  dev→main merged with a merge commit; the release builds itself. Never
+  push to `main`.
 
 ```bash
+scripts/test/quick.sh [--vm]                     # layer 0: changed crates, before a commit
+git push origin HEAD:dev                         # layer 1: GitHub CI runs scripts/test/gate.sh
+scripts/dev/vm.sh <label> <worktree> [step]...   # layer 1 on the build VM, for large changes
+                                                 # (steps: test suites crs e2e clippy fmt)
+scripts/dev/daily.sh                             # layer 2 by hand: fuzz, differential, callgrind, WAF detection
+SMOKE=1 RIG=<n> scripts/eval/all.sh              # layer 3 smoke: rig scripts still work
+
+# Inner loops (release builds use LTO; use --lib / --test <target>):
 cargo test --release -p <crate>
-WAFI_SIMD=portable cargo test --release -p <crate>      # the portable path
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all --check
-
-# External conformance suites (pinned, SHA-256 checked); the ext_* runners
-# skip when WAFI_TEST_DATA is unset. Run the WAF suites for any wafi-modsec change.
-scripts/testdata/fetch.sh
-WAFI_TEST_DATA=<dir> cargo test --release -p wafi-modsec --test 'ext_*'
-WAFI_TEST_DATA=<dir> cargo test --release -p wafi-common --test 'ext_*'
-
-scripts/security-audit-tests.sh          # security-invariant and audit suites
-scripts/crs-conformance.sh               # OWASP CRS corpus, exact count gate
-(cd tools/compare && cargo test --release)   # differential tests
-fuzz/run.sh 60                           # fuzz/'s targets, a minute each
-FUZZ_DIR=crates/wafi-http/fuzz fuzz/run.sh 60   # the HTTP/1.1 and HTTP/2 codecs
+WAFI_SIMD=portable cargo test --release -p <crate>
+scripts/test/testdata/fetch.sh && WAFI_TEST_DATA=<dir> cargo test --release -p <crate> --test 'ext_*'
+scripts/test/security-audit-tests.sh             # security invariants & audit
+scripts/test/deny.sh                             # dependency advisories, licences, duplicates (cargo-deny)
+scripts/waf/regression.sh --fetch                # WAF detection vs scripts/waf/baseline.json
+(cd tools/compare && cargo test --release)       # differential tests
+fuzz/run.sh 60                                   # workspace fuzz targets
+FUZZ_DIR=crates/wafi-http/fuzz fuzz/run.sh 60    # HTTP/1.1 & HTTP/2 codecs
 ```
 
-- `crates/wafi-modsec/tests/data/*.known` are ratchets: known failure
-  counts only go down.
-- Recursion is tested on a 2 MiB thread (tokio's stack) in release builds.
-- Timing tests that can fail under load and pass on rerun:
-  `deployments_share_threat_intelligence`,
-  `virtual_patches_detect_then_block`, `http3_serves_the_same_router`.
-- Full details: docs/testing.md.
+- A layer-2 finding (fuzz crash, differential mismatch) is fixed with a
+  regression test or recorded as a deliberate difference with its reason.
+- `crates/wafi-modsec/tests/data/*.known` are ratchets (known failures only
+  go down).
+- Test recursion on a 2 MiB thread (tokio's stack) in `--release`.
+- Known load-sensitive tests (pass on rerun):
+  `deployments_share_threat_intelligence`, `http3_serves_the_same_router`.
 
 ## 4. Profiling
 
-- `scripts/profile/profile.sh [scenario]`: the gateway under load with
-  perf and per-crate CPU shares.
-- `scripts/bench/callgrind-check.sh`: instructions per iteration of key
-  `tools/compare` benchmarks against a stored baseline.
-- For the WAF, compare instructions per transaction before and after a
-  change.
-- Read docs/performance-practices.md before optimising anything.
+- `scripts/perf/profile/profile.sh [scenario]`: gateway CPU profile per crate.
+- `scripts/perf/micro/callgrind-check.sh`: instructions/iter vs baseline (`tools/compare`).
+- For WAF changes, compare instructions per transaction before and after.
+- Read `docs/performance/practices.md` before optimising.
 
 ## 5. Documents
 
 | Topic | Document |
 | --- | --- |
-| security rules, review checklist, test catalog | docs/security-practices.md |
-| performance rules and pitfalls | docs/performance-practices.md, docs/performance-tuning.md |
-| workflow and differential-testing lessons | docs/engineering-lessons.md |
-| testing | docs/testing.md |
-| results per component vs replaced crate and best in class | docs/component-results.md |
-| WAF vs libmodsecurity/Coraza, feature parity | docs/waf-comparison.md, docs/waf-feature-parity.md |
-| test machines, build VM, rigs, CPU families | docs/agent-workloads.md, docs/build-and-rigs.md, docs/azure-vm-sizes.md |
-| dated owner decisions | docs/decisions.md |
+| gateway config & features | `docs/gateway.md` |
+| HTTP & performance architecture | `docs/architecture/http.md`, `docs/performance/architecture.md` |
+| security model, rules & findings | `docs/security/model.md`, `docs/security/practices.md`, `docs/security/findings.md` |
+| API security contract | `docs/security/api-contract.md` |
+| performance rules & tuning | `docs/performance/practices.md`, `docs/performance/tuning.md` |
+| WAF parity, semantic & grammar engines | `docs/waf/feature-parity.md`, `docs/waf/semantic-engine.md`, `docs/waf/declarative-engine.md` |
+| testing, engineering lessons & decisions | `docs/development/testing.md`, `docs/development/engineering-lessons.md`, `docs/development/decisions.md` |
+| benchmarks & component results | `docs/performance/component-results.md`, `docs/benchmarks/proxy-results.md`, `docs/benchmarks/waf-engine.md` |
 
-Add to these when a lesson recurs.
-
-**Documents can be out of date**, the performance and benchmark results
-most of all (each names the build and date it measured). Check a claim
-against the code before relying on it, and update the documents as you
-work: when a change makes a statement wrong, fix it in the same commit.
-When you rename or move a file, module, crate, setting or command, search
-`docs/` and the READMEs for the old name.
+Other area docs (operations, HA, DDoS, build rigs, eval sets) live in `docs/` (index: `docs/README.md`; scripts: `scripts/README.md`).
+**Documents can lag the code** (especially benchmarks): verify claims against
+source, and update affected docs in the same commit when changing code,
+names, settings, or commands.

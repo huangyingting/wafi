@@ -6,7 +6,8 @@
 name = "wafi-compare"
 version = "0.1.0"
 edition = "2024"
-license = "Proprietary"
+license = "LicenseRef-Proprietary"
+license-file = "../../LICENSE"
 publish = false
 
 [workspace]
@@ -14,7 +15,7 @@ publish = false
 [dependencies]
 wafi-common = { path = "../../crates/wafi-common" }
 wafi-core = { path = "../../crates/wafi-core", features = ["test-hooks"] }
-wafi-guard = { path = "../../crates/wafi-guard" }
+wafi-classifier = { path = "../../crates/wafi-classifier" }
 wafi-modsec = { path = "../../crates/wafi-modsec" }
 wafi-http = { path = "../../crates/wafi-http" }
 wafi-http-types = { path = "../../crates/wafi-http-types" }

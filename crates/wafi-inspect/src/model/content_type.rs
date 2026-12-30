@@ -2,7 +2,7 @@
 //! transaction: media-type essence, quote-aware comma splitting (RFC 9110
 //! folding) and which body processor a media type selects. Moved from
 //! wafi-modsec's `engine/transaction.rs` with the parsers (one copy;
-//! docs/performance-architecture.md §4).
+//! docs/performance/architecture.md §4).
 
 pub fn is_rfc9110_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric()

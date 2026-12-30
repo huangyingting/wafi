@@ -59,7 +59,10 @@ impl Gw {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("policy.toml"),
-            format!("[auto_ban]\nthreshold = {ban_after}\nwindow_secs = 60\nban_secs = 60\n"),
+            format!(
+                "[auto_ban]\nthreshold = {ban_after}\nwindow_secs = 60\nban_secs = 60\n\
+                 [defaults]\nwaf = {{ mode = \"block\" }}\n"
+            ),
         )
         .unwrap();
         let up = upstream().await;
@@ -71,8 +74,8 @@ trust_loopback_forwarded_for = true
 auth_lockout = {{ max_failures = {lockout_after}, window_secs = 60, block_secs = 60 }}
 
 [waf]
-mode = "block"
-rules = ["{engine}", "{setup}", "{before}", "{rules}"]
+crs = "{crs}"
+semantic = false
 
 [security]
 policy_file = "{dir}/policy.toml"
@@ -80,10 +83,7 @@ audit_log = "{dir}/audit.jsonl"
 
 {sites}
 "#,
-            engine = repo("deploy/gateway/waf/wafi-engine.conf").display(),
-            setup = repo("third_party/coreruleset/crs-setup.conf.example").display(),
-            before = repo("deploy/gateway/waf/wafi-before-crs.conf").display(),
-            rules = repo("third_party/coreruleset/rules/*.conf").display(),
+            crs = repo("third_party/coreruleset").display(),
             dir = dir.display(),
             sites = sites.replace("{up}", &up.to_string()),
             lockout_after = lockout_after,
@@ -136,12 +136,14 @@ audit_log = "{dir}/audit.jsonl"
 
 const SITES: &str = r#"
 [[sites]]
+name = "app"
 hosts = ["app.test"]
 kind = "proxy"
 upstreams = ["http://{up}"]
 auth = { exclude_paths = ["/public/"] }
 
 [[sites]]
+name = "open"
 hosts = ["open.test"]
 kind = "proxy"
 upstreams = ["http://{up}"]
@@ -289,24 +291,27 @@ fn module_settings_are_checked_where_they_belong() {
     );
     // A module's own section is checked by it.
     let err = parse(&format!(
-        "{base}[[sites]]\nhosts = [\"a.test\"]\nkind = \"proxy\"\nupstreams = [\"http://x\"]\nauth = {{ bogus = 1 }}\n"
+        "{base}[[sites]]\nname = \"a\"\nhosts = [\"a.test\"]\nkind = \"proxy\"\nupstreams = [\"http://x\"]\nauth = {{ bogus = 1 }}\n"
     ))
     .unwrap_err();
     assert!(err.contains("bogus"), "{err}");
     // Authentication settings on an LLM site make no sense: it always
     // authenticates.
     let err = parse(&format!(
-        "{base}[[sites]]\nhosts = [\"a.test\"]\nkind = \"llm\"\nauth = {{}}\n"
+        "{base}[[sites]]\nname = \"a\"\nhosts = [\"a.test\"]\nkind = \"llm\"\nauth = {{}}\n"
     ))
     .unwrap_err();
     assert!(err.contains("always authenticate"), "{err}");
     // Kinds no module serves.
     let err = parse(&format!(
-        "{base}[[sites]]\nhosts = [\"a.test\"]\nkind = \"ftp\"\n"
+        "{base}[[sites]]\nname = \"a\"\nhosts = [\"a.test\"]\nkind = \"ftp\"\n"
     ))
     .unwrap_err();
     assert!(err.contains("kind ftp") && err.contains("llm"), "{err}");
     // Sites without a kind are the product's default (the LLM API).
-    let config = Config::parse(&format!("{base}[[sites]]\nhosts = [\"a.test\"]\n")).unwrap();
+    let config = Config::parse(&format!(
+        "{base}[[sites]]\nname = \"a\"\nhosts = [\"a.test\"]\n"
+    ))
+    .unwrap();
     assert_eq!(config.sites[0].kind.as_str(), "llm");
 }

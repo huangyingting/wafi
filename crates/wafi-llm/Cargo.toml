@@ -3,6 +3,7 @@ name = "wafi-llm"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 
@@ -13,7 +14,7 @@ publish.workspace = true
 wafi-core = { path = "../wafi-core" }
 wafi-runtime = { path = "../wafi-runtime" }
 wafi-auth = { path = "../wafi-auth" }
-wafi-guard = { path = "../wafi-guard" }
+wafi-classifier = { path = "../wafi-classifier" }
 wafi-http.workspace = true
 wafi-http-types.workspace = true
 anyhow.workspace = true

@@ -7,7 +7,8 @@ exclude = ["tools/compare", "fuzz"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "Proprietary"
+license = "LicenseRef-Proprietary"
+license-file = "LICENSE"
 publish = false
 
 [workspace.dependencies]
@@ -23,7 +24,6 @@ serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "signal", "sync", "fs", "io-util"] }
 toml = "1"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 [profile.release]
 lto = "thin"

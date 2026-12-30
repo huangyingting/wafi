@@ -21,7 +21,10 @@ mod text;
 mod value;
 
 pub use de::from_value;
-pub use read::{Category, Error, from_slice, from_slice_seed, from_str, from_str_many};
+pub use read::{
+    Category, Error, from_slice, from_slice_seed, from_slice_unique, from_str, from_str_many,
+    from_str_unique,
+};
 pub use ser::{to_string, to_string_pretty, to_value, to_vec, to_vec_pretty, to_writer};
 pub use value::{Map, Number, Value};
 

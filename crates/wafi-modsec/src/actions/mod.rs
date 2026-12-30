@@ -383,6 +383,10 @@ fn execute_data(action: &DataAction, result: &mut ActionResult, _matched_value: 
             // Response body modification not implemented
         }
         DataAction::SetEnv(text) => result.env_ops.push(text.clone()),
+        DataAction::Xmlns { .. } => {
+            // Consumed at rule compile time (`CompiledRule::xmlns`) for XPath
+            // namespace resolution.
+        }
     }
 }
 

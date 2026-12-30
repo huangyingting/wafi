@@ -19,6 +19,7 @@ enum Kind {
     UriParts(uri::InvalidUriParts),
     HeaderName(header::InvalidHeaderName),
     HeaderValue(header::InvalidHeaderValue),
+    MaxSize(header::MaxSizeReached),
 }
 
 impl Error {
@@ -41,6 +42,7 @@ impl Error {
             Kind::UriParts(err) => err,
             Kind::HeaderName(err) => err,
             Kind::HeaderValue(err) => err,
+            Kind::MaxSize(err) => err,
         }
     }
 }
@@ -82,6 +84,7 @@ from! {
     uri::InvalidUriParts => UriParts,
     header::InvalidHeaderName => HeaderName,
     header::InvalidHeaderValue => HeaderValue,
+    header::MaxSizeReached => MaxSize,
 }
 
 impl From<std::convert::Infallible> for Error {

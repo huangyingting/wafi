@@ -1,18 +1,30 @@
 # WaFi Gateway
 
-A single static binary that terminates TLS for your hosts with automatic
-certificates, filters requests with the OWASP Core Rule Set, and serves either
-an **OpenAI / Azure OpenAI compatible LLM API** or **ordinary web applications
-behind a reverse proxy**. It runs inside WaFi, and standalone on any Linux VM
-in place of Caddy.
+This is the operator's manual of the WaFi gateway: how to install it, how
+to configure it, and how to run it. It is written for someone setting the
+gateway up for the first time, and it is the reference for every setting
+afterwards. It ships as the README of the release tarball.
+
+The gateway is a single static binary for x86-64 Linux. It terminates TLS
+for your hosts with automatic certificates, inspects requests with a web
+application firewall (the OWASP Core Rule Set and WaFi's own semantic
+rules), and serves either an **OpenAI / Azure OpenAI compatible LLM API** or
+**ordinary web applications behind a reverse proxy**, or both. It is the
+gateway of the WaFi LLM service, and runs standalone on any Linux VM in
+place of Caddy or nginx.
+
+New to the gateway? Read [How the gateway works](#how-the-gateway-works)
+for the terms and the overall picture, then [Install](#install) and
+[Configuration model](#configuration-model). The rest of the document is
+reference: look up the section you need.
 
 | Capability | How |
 | --- | --- |
 | Automatic HTTPS | Let's Encrypt (TLS-ALPN-01 on :443), one certificate per site, renewal, cache; optional :80 → HTTPS redirect; or your own certificate files |
-| WAF | OWASP CRS 4.32 in-process; `block`, `detect` or `off` per site; per-site paranoia, thresholds and exclusions; verified, tested, hot-swapped CRS updates |
+| WAF | OWASP CRS 4.32 and the semantic rules in-process; `block`, `detect` or `off` per site and route, and per capability (CRS, semantic rules); paranoia, thresholds and exclusions in profiles attached to sites and routes; verified, tested, hot-swapped CRS updates |
 | Security policy | Rules on IP sets and feeds, country/ASN, paths, headers, JA4, verified crawlers, DNS blocklists; allow / block / rate-limit / ban / challenge; automatic bans; reloaded live |
 | Bot defence | Browser proof-of-work challenge, crawler verification (reverse + forward DNS), JA4 TLS fingerprints |
-| Deep inspection | Response inspection, JSON Schema validation, ClamAV upload scanning, WebSocket message inspection |
+| Deep inspection | Response inspection, ClamAV upload scanning, WebSocket message inspection; API protection (OpenAPI contracts with JSON Schema request bodies, discovery, BOLA, sensitive data, GraphQL, gRPC) |
 | LLM protection | PII (incl. Asian national IDs) and credential detection with block / redact / log, prompt-injection heuristics and an in-process prompt-injection classifier (DeBERTa, pure Rust), Azure AI Content Safety, streamed output filtering |
 | Audit and SIEM | Security audit log; export to Azure Monitor / Sentinel, Splunk, HTTP; shared bans and limits across instances via Redis |
 | Edge protection | Connection caps (global, per IP), TLS/header/body timeouts, idle and slow-read cut-offs (sooner when nearly full), bans enforced before the TLS handshake, IPv6 clients counted per /64, per-IP request budget, HTTP/2 stream limits, size limits, trusted proxies / CDN origin lock |
@@ -23,9 +35,154 @@ in place of Caddy.
 | Reverse proxy | Host and path routing; load balancing (weighted round robin, least connections, random, failover, consistent hashing, sticky sessions) with passive and active health checks and method-aware retries; rewrites, redirects, header rules, CORS; an RFC 9111 response cache; streaming, WebSockets, gRPC (HTTP/2 to upstreams, streams both ways, trailers), credentials to upstreams (keys, OAuth client credentials, managed identity) and mutual TLS,  `X-Forwarded-*`, response compression (zstd, br, gzip) |
 | Static files | Sites or routes served from a directory: ranges, conditional requests, pre-compressed files, single-page apps |
 | Plugins | proxy-wasm (the Envoy / Istio plugin ABI): filters written with the Rust, Go or C++ SDKs, sandboxed in WebAssembly, on any site and TCP listener |
-| TCP (layer 4) | `[[tcp]]` listeners for databases, brokers or any TLS service: plain, TLS terminated, or TLS passed through by name (SNI); failover, PROXY protocol, bans, allow lists, connection caps, idle limits, zero-downtime reloads |
+| TCP (layer 4) | `[[tcp]]` listeners for databases, brokers or any TLS service: plain, TLS terminated, or TLS passed through by name (SNI); PostgreSQL, MySQL, Redis and SSH inspection (users, databases, commands, read-only); failover, PROXY protocol, bans, allow lists, connection caps, idle limits, zero-downtime reloads |
 | HTTP versions | HTTP/1.1, HTTP/2, and HTTP/3 (QUIC) on the same port, with the same protections |
 | Operations | `wafi-gateway check`; zero-downtime reloads and upgrades (`systemctl reload`: a new process takes over the sockets, bad configurations leave the old one serving); Prometheus metrics; JSON request log |
+
+## Contents
+
+- [How the gateway works](#how-the-gateway-works): terms, the path of a request, the two configuration files
+- [Products and modules](#products-and-modules): `wafi-gateway` and `wafi-edge`
+- [Install](#install)
+- [Configuration](#configuration)
+  - [Configuration model](#configuration-model): scopes, profiles, attachments, precedence, the floor
+  - [Global settings](#global-settings): listeners, admin API, body limit, timeouts, upstream connections
+  - [TLS](#tls): ACME, DNS challenges, on-demand certificates
+  - [Sites](#sites): routes, proxying, gRPC, files, headers, CORS, load balancing, cache, mutual TLS, forward auth, upstream credentials, plugins
+  - [TCP (layer 4)](#tcp-layer-4), [UDP](#udp)
+  - [WAF](#waf): what the WAF loads and how the CRS and the semantic rules decide together
+  - [Authentication](#authentication): API keys, Entra ID, any OAuth 2.0 / OpenID Connect provider
+  - [LLM routing](#llm-routing): pools, providers, models
+  - [Dynamic backend pool API](#dynamic-backend-pool-api): backends set at run time by an orchestrator
+- [Security policy](#security-policy)
+  - [Rules](#rules), [Bots](#bots)
+  - [Profiles: how each site and route is protected](#profiles-how-each-site-and-route-is-protected)
+  - [Deep inspection](#deep-inspection-proxy-and-static-sites-and-routes): responses, uploads, WebSocket messages
+  - [LLM protection](#llm-protection): personal data, credentials, prompt injection, Content Safety
+  - [Edge protection and DDoS](#edge-protection-and-ddos): connection limits, TLS, the compute pool, XDP
+  - [Reputation, escalation and the under-attack mode](#reputation-escalation-and-the-under-attack-mode)
+  - [Behaviour, client checks, threat intelligence, APIs](#behaviour-client-checks-threat-intelligence-apis)
+  - [Operators, policy versions, false positives, virtual patches](#operators-policy-versions-false-positives-virtual-patches)
+  - [Floods that fill the link](#floods-that-fill-the-link), [Several instances, SIEM, CDNs](#several-instances-siem-cdns), [Tracing](#tracing)
+- [Operations](#operations): commands, reloads, logs, metrics
+- [Migrating from Caddy](#migrating-from-caddy)
+
+## How the gateway works
+
+### Terms
+
+| Term | Meaning |
+| --- | --- |
+| **Site** | A `[[sites]]` entry in gateway.toml: the host names it answers and what serves them. Every site has a `name`. |
+| **Route** | A path prefix of a site (`[[sites.routes]]`), served by its own handler: `/api/` to other upstreams, `/assets/` from a directory, `/ai/` by the LLM API. |
+| **Handler kind** | What serves a site or route: `proxy` (forwards to upstream servers), `static` (files from a directory) or `llm` (the OpenAI-compatible LLM API, in `wafi-gateway` only). |
+| **Upstream** | A server the gateway forwards requests to. |
+| **Scope** | The site and route a request was resolved to. Protection is configured per scope, and every check after the resolution uses that one answer. |
+| **Edge guard** | The stage every public request passes before its handler sees it: site and route resolution, bans, policy rules, rate limits, authentication and the WAF on the request's head. |
+| **WAF** | Web application firewall: inspects requests (and optionally responses) for attacks. WaFi's WAF engine reads ModSecurity's rule language (SecLang) and follows libmodsecurity 3's behaviour. |
+| **CRS** | The OWASP Core Rule Set, the open rule set ModSecurity-compatible WAFs run (rule IDs 9xxxxx, grouped by attack class: SQL injection 942, XSS 941, ...). The release bundles CRS 4.32. |
+| **Anomaly score, threshold** | CRS rules add points to a request's anomaly score instead of blocking on their own; a request whose score reaches the inbound threshold (CRS's default 5) is blocked. |
+| **Paranoia level** | 1 to 4: how many CRS rules run. Higher levels catch more and refuse more legitimate traffic (false positives). |
+| **Semantic rules** | WaFi's own WAF rules (IDs 210001–210011): they parse values as SQL, HTML and JavaScript, shell, templates and other languages instead of matching patterns ([waf/semantic-engine.md](waf/semantic-engine.md)). |
+| **Mode** | How a protection acts: `off` (not evaluated), `detect` (findings are logged and audited, nothing is refused) or `block` (findings are refused). |
+| **Security policy** | security.toml: how requests are protected. It reloads without a restart. |
+| **Profile** | A named set of protection settings in the security policy (`[profiles.<name>]`). Built-in ones exist for each handler kind. |
+| **Attachment** | Where the policy applies a profile and overrides: `[defaults]` (every request), `[sites.<name>]` (a site), `[sites.<name>.routes."<path>"]` (a route). |
+| **Floor** | `[floor]`: the minimum protection no attachment may go below; a policy that does is refused. |
+| **Preset** | One compiled variant of the WAF's rules. Each distinct effective WAF setting becomes one preset; requests pick theirs by their scope. |
+| **BOLA** | Broken object-level authorization: a client reading other users' objects by changing an ID in the request (also called IDOR). API protection detects it. |
+| **JA4** | A fingerprint of a client's TLS handshake, which tells apart client software (a browser, a script library) whatever User-Agent it claims. |
+| **XDP** | eXpress Data Path: a Linux hook that runs a small program in the network driver, before the kernel's TCP stack. The gateway's optional packet filter uses it. |
+
+### The path of a request
+
+A request passes these stages in order. Any stage can refuse it; the
+refusal goes back through the response stages (headers, CORS), is logged,
+audited and counted toward the client's automatic ban and reputation.
+
+```mermaid
+flowchart TD
+    C([Client]) --> XDP["XDP packet filter, optional, in the network driver:<br/>bans, block lists, SYN and QUIC rates"]
+    XDP --> L["Listener: connection caps, bans and JA4 refusals<br/>before the TLS handshake, TLS, read timeouts"]
+    L --> PARSE["HTTP/1.1, HTTP/2 or HTTP/3 parser:<br/>size limits, request smuggling refused"]
+    PARSE --> RW["The site's rewrites"]
+    RW --> RES["Site by host, route by path:<br/>the request's scope"]
+    RES --> G["Edge guard: origin check, bans, policy rules,<br/>reputation and under-attack mode, per-IP budget,<br/>client certificates, CORS preflights"]
+    G --> AUTH["Authentication:<br/>API keys, OAuth / OpenID Connect, Entra ID"]
+    AUTH --> API["API protection on the request:<br/>contract, parameters, BOLA"]
+    API --> W1["WAF on the request line and headers<br/>(the whole request when it has no body)"]
+    W1 --> FA["forward_auth, then the site's redirects"]
+    FA --> PL["proxy-wasm plugins"]
+    PL --> H{"Handler of the route's kind"}
+    H -->|proxy| PX["Body: WAF body phase, upload scan,<br/>JSON Schema; then the upstream"]
+    H -->|static| ST["Files from root"]
+    H -->|llm| LL["WAF body phase, request limits,<br/>LLM protection of the prompts; then the model"]
+    PX --> RI["Response inspection:<br/>WAF response phases, API response checks"]
+    LL --> LO["LLM protection of the completion,<br/>streamed or not"]
+    RI --> OUT["Response headers, CORS, compression"]
+    ST --> OUT
+    LO --> OUT
+    OUT --> C2([Client])
+```
+
+Each stage is configured in one place:
+
+| Stage | Configured in | Section |
+| --- | --- | --- |
+| XDP filter | gateway.toml `[xdp]` | [Edge protection and DDoS](#edge-protection-and-ddos) |
+| Listener limits, TLS | gateway.toml `[edge]`, `[tls]` | [Edge protection and DDoS](#edge-protection-and-ddos), [TLS](#tls) |
+| Rewrites, routes, redirects, headers, CORS | gateway.toml `[[sites]]` | [Sites](#sites) |
+| Bans, rules, rate limits, bots, reputation | security.toml, global sections | [Security policy](#security-policy) |
+| Authentication | gateway.toml `[sites.auth]`, `[[oauth]]`, `[entra]`, `keys_file` | [Authentication](#authentication) |
+| API protection, WAF modes and tuning, deep inspection, LLM protection | security.toml, per scope | [Profiles](#profiles-how-each-site-and-route-is-protected) |
+| What the WAF loads | gateway.toml `[waf]` | [WAF](#waf) |
+| Handlers | gateway.toml `[[sites]]`, `[[pools]]`, `[[models]]` | [Sites](#sites), [LLM routing](#llm-routing) |
+
+Bans, policy rules, rate limits, reputation and XDP judge the client, so
+they are global. Everything from authentication on is set per site and
+route.
+
+### The two configuration files
+
+gateway.toml says **what serves** a request; security.toml (the security
+policy) says **how it is protected**. The policy refers to sites by their
+`name` and to routes by their `path`, never by host, so hosts can change
+without touching the policy:
+
+```mermaid
+flowchart LR
+    subgraph GW["gateway.toml: what serves"]
+        S["[[sites]] name = app<br/>hosts, kind = proxy, upstreams"]
+        R1["[[sites.routes]] path = /admin/"]
+        R2["[[sites.routes]] path = /ai/, kind = llm"]
+        S --> R1
+        S --> R2
+    end
+    subgraph SEC["security.toml: how it is protected"]
+        D["[defaults]"]
+        SA["[sites.app]"]
+        RA["[sites.app.routes.#quot;/admin/#quot;]"]
+        PR["[profiles.admin-strict]"]
+        F["[floor]"]
+    end
+    SA -. "by name" .-> S
+    RA -. "by path" .-> R1
+    RA -- "profile =" --> PR
+```
+
+A scope's effective settings are layers merged in order, a later layer
+winning, and then checked against the floor:
+
+```mermaid
+flowchart LR
+    B["built-in profile of the<br/>handler kind: web, static, llm"] --> D["[defaults]"]
+    D --> S["[sites.NAME]"]
+    S --> R["[sites.NAME.routes.#quot;PATH#quot;]"]
+    R --> E["effective settings<br/>of the scope"]
+    F["[floor]"] -. "every scope must keep it,<br/>else the policy is refused" .-> E
+```
+
+[Configuration model](#configuration-model) has the details.
 
 ## Products and modules
 
@@ -34,8 +191,8 @@ The gateway is a core (reverse proxy and WAF) with modules compiled in:
 | Crate | What it adds |
 | --- | --- |
 | `wafi-core` | Listeners (HTTP/1, 2, 3), TLS and certificates, XDP, the edge guard (bans, policy, rate limits, WAF), `proxy` and `static` sites, `forward_auth`, metrics, admin API, zero-downtime reloads |
-| `wafi-auth` | API keys, OAuth / OpenID Connect, Entra ID; lockout; `[sites.auth]` |
-| `wafi-llm` | `llm` sites (the OpenAI-compatible API), model routing, quotas, the `[llm]` policy section, `guard` command |
+| `wafi-auth` | API keys (`keys_file`, the `keys` command), OAuth / OpenID Connect (`[[oauth]]`), Entra ID (`[entra]`), lockout (`[auth_lockout]`), per-site authentication (`[sites.auth]`), operator sign-in to the admin API and console (`[admin_auth]`) |
+| `wafi-llm` | `llm` sites and routes (the OpenAI-compatible API), model routing, quotas, the policy's `llm` capability, `guard` command |
 | `wafi-wasm` | proxy-wasm plugins (`[[plugins]]`, per-site `plugins`) |
 
 Two products are built from them, from the same configuration format:
@@ -44,11 +201,11 @@ Two products are built from them, from the same configuration format:
   sites; without any `[[sites]]`, one LLM site answers every host. WaFi uses
   this one.
 * **`wafi-edge`**: core, auth and plugins. A reverse proxy and WAF for any web
-  application. Sites default to `proxy`, LLM settings are refused, and there
-  is no prompt-injection model in the binary.
+  application. Sites default to `proxy`, LLM settings and `llm` sites and
+  routes are refused, and there is no prompt-injection model in the binary.
 
 Each module owns its configuration keys (`keys_file`, `[[models]]`, ...),
-`[[sites]]` keys (`auth`) and security policy sections (`[llm]`). A key no
+`[[sites]]` keys (`auth`) and security policy capabilities (`llm`). A key no
 included module owns is an error, reported with its line and column. The
 release package contains both binaries. To run `wafi-edge` as the service,
 add a systemd drop-in:
@@ -62,21 +219,32 @@ ExecReload=
 ExecReload=/usr/local/bin/wafi-edge reload --config /etc/wafi/gateway.toml --pid $MAINPID
 ```
 
-`docs/extensions.md` describes the extension API for writing modules.
+[extensions.md](architecture/extensions.md) describes the extension API for writing modules.
 
 ## Install
 
 ```bash
 tar xzf wafi-gateway-<version>-linux-x86_64.tar.gz
 cd wafi-gateway-<version>-linux-x86_64
-sudo ./install.sh                      # first run: installs, writes /etc/wafi/gateway.toml
-sudo $EDITOR /etc/wafi/gateway.toml
+sudo ./install.sh                      # first run: installs, writes /etc/wafi/gateway.toml and security.toml
+sudo $EDITOR /etc/wafi/gateway.toml /etc/wafi/security.toml
 sudo wafi-gateway check --config /etc/wafi/gateway.toml
 sudo systemctl enable --now wafi-gateway
+sudo runuser -u wafi -- wafi-gateway keys create --name <client>   # an API key, for LLM sites
 ```
 
-Running `install.sh` again upgrades in place: it replaces the binary and WAF
-rules, validates the existing configuration and restarts the service.
+The first run creates the `wafi` user, the binaries in `/usr/local/bin`,
+the bundled CRS in `/usr/share/wafi/coreruleset`, an admin token in
+`/etc/wafi/secrets/gateway-admin.token`, an empty API key file, the systemd
+units (`wafi-gateway`, and the optional `wafi-crs-update.timer` and
+`wafi-xdp`), and the two annotated example configurations. It never
+overwrites an existing configuration.
+
+Running `install.sh` again upgrades in place: it replaces the binaries (the
+WAF's own rule files are built in) and the bundled CRS (unless a newer one
+was installed with `waf update-crs`), validates the existing configuration
+and reloads the running service, which hands its connections over to the
+new binary without dropping one.
 
 Requirements: x86_64 Linux with systemd; ports 443 (and 80 for the redirect)
 reachable; DNS for every site host pointing at the VM before enabling ACME.
@@ -84,7 +252,248 @@ reachable; DNS for every site host pointing at the VM before enabling ACME.
 ## Configuration
 
 `deploy/standalone/gateway.example.toml` (installed as
-`/etc/wafi/gateway.toml`) is annotated. Highlights:
+`/etc/wafi/gateway.toml`) and `deploy/standalone/security.example.toml`
+(installed as `/etc/wafi/security.toml`) are annotated; start from them.
+Unknown keys are refused, with their line and column, so a typo never
+passes silently. `wafi-gateway check --config <file>` validates both files
+(and every file they name) without serving.
+
+### Configuration model
+
+Two files, configured at the same scopes:
+
+| File | Holds | Applied by |
+| --- | --- | --- |
+| gateway.toml | **What serves a request**: listeners, TLS, sites (each with a `name`), their routes (`[[sites.routes]]`), the handler of each (`kind = "proxy"`, `"static"` or `"llm"`), and what handlers and engines load: upstreams, pools, providers and models, the CRS directory and rule files (`[waf]`) | a reload: a new process takes over the sockets; a configuration that fails leaves the old one serving |
+| security.toml (`[security] policy_file`) | **How it is protected**: profiles, their attachments to sites and routes, the floor; WAF modes and tuning, API protection, LLM protection, deep inspection; and the global controls (rules, IP sets, bans, rate limits, bots, reputation) | a hot reload: the file changing, `systemctl reload`, or the admin policy API; a broken policy is refused and the previous one stays |
+
+**Scopes.** Protection is set for every request, for a site, or for a
+route of a site:
+
+| Scope | Attachment in security.toml | Keyed by |
+| --- | --- | --- |
+| global | `[defaults]` | — |
+| site | `[sites.<name>]` | the site's `name` in gateway.toml, never a host: hosts can change without orphaning the policy |
+| route | `[sites.<name>.routes."<path>"]` | the route's `path`, exactly as gateway.toml writes it |
+
+**Where a request lands.** The edge guard resolves each request's site and
+route once, and everything after uses that answer:
+
+1. The site, by the request's host.
+2. The site's `rewrites`.
+3. The route: the longest route `path` that the normalized request path
+   is, or is below (**Sites**, below: prefix boundaries, normalization). A
+   path no route takes belongs to the site itself.
+4. Only then a route's `strip_prefix`, for its handler.
+
+This happens before authentication and the WAF's first phase (the request
+line and headers). The result, the request's scope (site name and route
+path), travels with the request: the WAF preset, the policy's attachments,
+authentication, API protection, LLM protection and the handler all use it,
+and none matches the host or path again. So a protection cannot disagree
+with the handler about the route a request is on, however the path is
+spelled (`/admin/..;/`, `/%61dmin/`, `//admin`;
+[security/model.md, Scopes](security/model.md#3-scopes-one-route-resolution-for-every-protection)). Requests for a host
+no site serves get the built-in `web` profile and `[defaults]`, until they
+are refused with 421.
+
+**Profiles and attachments.** `[profiles.<name>]` is a named set of
+capabilities: `waf`, `api`, `llm` and the deep-inspection keys (**Profiles**,
+under Security policy, has the keys). A profile can start from another,
+built-in or the policy's, with `profile = "<name>"`; names are letters,
+digits, `-`, `_` and `.`, at most 64. `[defaults]`, `[sites.<name>]` and
+`[sites.<name>.routes."<path>"]` each name a `profile` and may set any of
+its keys inline, as overrides:
+
+```toml
+# gateway.toml
+[waf]
+crs = "/usr/share/wafi/coreruleset"
+semantic = true
+
+[[sites]]
+name = "app"
+hosts = ["app.example.com"]
+kind = "proxy"
+upstreams = ["http://10.0.0.5:8080"]
+
+  [[sites.routes]]
+  path = "/admin/"
+  upstreams = ["http://10.0.0.6:8080"]
+
+  [[sites.routes]]
+  path = "/ai/"
+  kind = "llm"            # served by the LLM API: models, keys, quotas
+  strip_prefix = true
+
+# security.toml
+[defaults]
+waf = { mode = "block" }
+
+[profiles.admin-strict]
+profile = "web"
+waf = { paranoia = 3, allowed_methods = ["GET", "POST"] }
+
+[sites.app]
+profile = "web"                        # the built-in profile of proxy sites
+api = { mode = "block", openapi = "/etc/wafi/app-openapi.yaml" }
+
+[sites.app.routes."/admin/"]
+profile = "admin-strict"
+waf = { disable_rules = ["942440"] }   # appended to the profile's
+
+[sites.app.routes."/ai/"]
+llm = { input = { pii = "block" } }    # over the built-in llm profile
+```
+
+**Precedence.** A scope's settings are layers, merged in this order, a
+later layer winning:
+
+1. the built-in profile of the scope's handler kind (a route's `kind`,
+   else its site's);
+2. `[defaults]`;
+3. the site's attachment;
+4. the route's attachment.
+
+Each attachment contributes its profile first (after the profiles that
+one starts from), then its own keys. Tables merge key by key. Scalars and
+lists replace what came before, except `waf.disable_rules`,
+`waf.exclusions`, `llm.patterns` and `api.endpoints`, which append. A
+route without an attachment of its own has its site's. The site's
+`profile`, though, applies only to its routes of the site's kind: a route
+of another kind (the `llm` route `/ai/` above) starts from its own kind's
+built-in profile unless the route names a profile; the site's inline keys
+and `[defaults]` still apply to it. The profile a scope reports (audit
+log, `--explain`) is the one its most specific attachment names, else its
+built-in one.
+
+API protection keeps state per site (its inventory, BOLA trackers and
+runtime contract edits), so `api` is set only on `[sites.<name>]` or in a
+profile the site's attachment names; a route or `[defaults]` setting it
+is refused. Deep inspection applies to proxy and static scopes, and an
+attachment setting it on a site or route of another kind is refused.
+
+**Built-in profiles**, one per handler kind. The policy may name them, or
+start its own from one (`[profiles.mine] profile = "static"`), but not
+take their names:
+
+| Profile | Applied to | CRS | Semantic rules | API protection | LLM protection |
+| --- | --- | --- | --- | --- | --- |
+| `web` | `proxy` sites and routes | every class | on | when the site sets `api` | — |
+| `static` | `static` sites and routes | `protocol` and `lfi` (911, 920, 921, 930) | on (no bodies: URI, headers, query, cookies) | — | — |
+| `llm` | `llm` sites and routes | on, except on prompt fields | on, except on prompt fields | — | injection, personal data, credentials: `detect` |
+| `grpc`, `graphql` | where named (endpoints whose values the site's gRPC or GraphQL protection, `api.grpc` or `api.graphql`, extracts) | `protocol` | on (the extracted values) | the site's `api.grpc` or `api.graphql` | — |
+
+The built-ins set no `waf.mode`. With nothing set it is `detect`, so set
+`waf = { mode = "block" }` in `[defaults]` or a profile for the WAF to
+refuse what it finds.
+
+**The LLM relaxation.** Prompts are free text that legitimately contains
+code, SQL and markup, so the CRS's injection rules and the semantic rules
+would refuse ordinary prompts. The scopes whose handler is `llm` (an `llm`
+site, a `kind = "llm"` route) therefore get the LLM API's WAF settings (GET
+and POST, JSON only, the completion and embedding inputs left to LLM
+protection; [WAF](#waf), below), for a route with `strip_prefix` on the
+API's paths below its prefix. The relaxation follows from the handler kind,
+not from a switch, a profile or a path name: no other scope gets it,
+whatever its paths look like, so a proxied application with its own
+`/v1/chat/completions` keeps every rule.
+
+**The floor.** `[floor]` holds for every scope, whatever its attachments
+say. The default is narrow, the body-error rules (200002–200016, which
+refuse bodies the WAF could not parse) and nothing else, as operators turn
+CRS rules (920350, 920450, ...) and sites' WAF off routinely; raise it to
+your baseline:
+
+```toml
+[floor]
+mode = "detect"                 # the least waf.mode (and waf.crs.mode, where the CRS is loaded) of any scope; default "off"
+crs_classes = ["protocol"]      # CRS classes every scope where the WAF runs keeps (911, 920, 921); default none
+rules = ["200002-200016"]       # rules no such scope turns off or excludes a target from (the default)
+max_body_bytes = 10485760       # no site in gateway.toml accepts larger bodies; default unset
+```
+
+The floor classes' rules are protected like `rules`: with `crs_classes =
+["protocol"]`, no scope can turn off or exclude a target from 911, 920 or
+921. A policy below the floor at any scope is refused at load, naming the
+scope and the layer, and the previous policy stays. A route that ends up
+with a weaker profile than meant still keeps the baseline
+([security/model.md, Scopes](security/model.md#3-scopes-one-route-resolution-for-every-protection)).
+
+**The two files checked against each other.** The policy names sites by
+their `name` and routes by their `path` in gateway.toml; one naming a
+site, route or profile that does not exist is refused, and the policy in
+force stays. A gateway.toml reload is a new process that compiles the
+running policy against the new configuration: if the policy no longer
+fits (a site or route it names is gone, the floor's body limit is
+exceeded), the new process fails and the running one keeps serving
+(`wafi-gateway reload` prints why).
+
+**Cost, `--explain`, audit.** Each distinct effective WAF profile is an
+engine preset, capped by `[limits] waf_presets`; `wafi-gateway check
+--config <file> --explain <host> <path>` prints a request's scope, profile
+and every setting with the layers it comes from; the audit log records each
+decision's `site`, `route` and `profile`
+([Profiles](#profiles-how-each-site-and-route-is-protected), below).
+
+**What stays global.** Per-IP rate limits, bans and automatic bans,
+reputation, bot checks and XDP judge clients, not routes. They are not
+attached per scope; `[[rules]]` conditions (`host`, `path`, `method`,
+`ip`, ...) make their exceptions.
+
+**Keys of earlier releases are refused.** Protection used to be set in
+gateway.toml and per host. Those keys are not translated: `waf` on a
+`[[sites]]` entry, `[waf] mode` in gateway.toml, the policy's `[waf]`,
+`[waf.sites."<host>"]`, `[sites."<host>"]` keyed by host, the policy's
+top-level `[llm]`, and an exclusion's `path` are refused at load, with
+their line, so a configuration written for an earlier release fails
+`check` instead of running unprotected. Move them into attachments as
+above.
+
+### Global settings
+
+The top level of gateway.toml, with the defaults:
+
+```toml
+listen = "0.0.0.0:443"                 # the public listener (default 127.0.0.1:8080); HTTPS with [tls]
+http_redirect_listen = "0.0.0.0:80"    # optional: plain HTTP redirected to HTTPS (and ACME http-01)
+admin_listen = "127.0.0.1:9101"        # admin API, console and /metrics (the default); keep it private
+admin_token_file = "/etc/wafi/secrets/gateway-admin.token"   # required: the admin API's bearer token
+request_log = "/var/log/wafi/requests.jsonl"   # one JSON line per request; none when absent
+max_body_bytes = 1048576               # request body limit (1 MiB); a site may set its own
+http3 = false                          # also HTTP/3 on UDP at `listen` (needs [tls])
+trust_loopback_forwarded_for = false   # take X-Forwarded-For from a proxy on the same host
+
+[timeouts]                             # to upstreams; a site or route may set its own
+connect_ms = 3000
+first_byte_ms = 60000                  # until the response headers (and a stream's first chunk)
+idle_ms = 60000                        # longest silence between response chunks; 0: none
+total_ms = 1800000                     # the whole exchange; 0: none
+write_ms = 0                           # writing the request body upstream; 0: none
+
+[circuit]                              # failing upstreams taken out of rotation
+open_ms = 10000                        # how long an upstream stays out
+consecutive_failures = 1               # connection failures or timeouts in a row that take it out
+consecutive_5xx = 0                    # 502-504 answers in a row that take it out (0: only when the request is retried)
+max_ejection_percent = 100             # share of a route's upstreams that may be out at once
+slow_start_ms = 0                      # a recovered upstream's traffic ramps up over this long
+
+[upstream_pool]                        # kept-alive connections to upstreams
+idle_timeout_ms = 90000
+max_idle_per_origin = 1024             # per upstream and worker thread
+max_lifetime_ms = 300000               # 0: unlimited
+tcp_keepalive_ms = 60000               # 0: the system's
+tcp_user_timeout_ms = 30000            # 0: the system's
+connect_patience_ms = 5000             # waiting for a restarting upstream (Sites, below)
+```
+
+The other top-level keys belong to their own sections: `[tls]`, `[edge]`,
+`[waf]`, `[security]`, `[[sites]]`, `[[tcp]]`, `[[udp]]`, `[xdp]`,
+`[volumetric]`, `[client_certs]` and `[tracing]` (core); `keys_file`,
+`[auth_lockout]`, `[entra]`, `[[oauth]]` and `[admin_auth]` (authentication);
+`[[plugins]]` (plugins); and in `wafi-gateway` the LLM API's
+`[[pools]]`, `[[providers]]`, `[[models]]` and the keys in
+[LLM routing](#llm-routing).
 
 ### TLS
 
@@ -168,25 +577,27 @@ so the configuration is refused. Other limits:
 * HTTP/3 uses the certificates already issued; the first connection for a
   new name arrives over TCP anyway.
 
-`scripts/acme-pebble-check.sh` runs every challenge, wildcards, on-demand
+`scripts/test/acme-pebble-check.sh` runs every challenge, wildcards, on-demand
 issuance and the certificate cache against Pebble, Let's Encrypt's test CA.
 
 ### Sites
 
 ```toml
 [[sites]]
+name = "llm"
 hosts = ["llm.example.com"]
 kind = "llm"
 
 [[sites]]
+name = "app"
 hosts = ["app.example.com"]
 kind = "proxy"
 upstreams = ["http://127.0.0.1:3000"]
-waf = "detect"                 # overrides [waf] mode for this site
-max_body_bytes = 10485760
+max_body_bytes = 10485760     # how it is protected: the security policy's [sites.<name>]
 
 compress = true               # zstd/br/gzip for clients that accept it (off by default)
 health_check = { path = "/healthz", interval_secs = 10, timeout_ms = 2000, fails = 2, passes = 2 }
+# path_case = "insensitive"   # the upstreams ignore case (IIS); default "sensitive"
 
   [[sites.routes]]             # longest path prefix wins
   path = "/api/"
@@ -197,11 +608,17 @@ health_check = { path = "/healthz", interval_secs = 10, timeout_ms = 2000, fails
   path = "/v1/"
   upstreams = ["http://10.0.0.7:8080/legacy"]   # /v1/x -> /legacy/v1/x
 
-    [[sites.routes]]             # files next to proxied paths
+  [[sites.routes]]             # files next to proxied paths
   path = "/assets/"            # /assets/app.js -> /srv/assets/app.js
   root = "/srv/assets"
 
+  [[sites.routes]]             # the LLM API on this site's hosts
+  path = "/ai/"
+  kind = "llm"
+  strip_prefix = true          # /ai/v1/chat/completions -> /v1/chat/completions
+
 [[sites]]
+name = "api"
 hosts = ["api.example.com"]
 kind = "proxy"
 upstreams = ["http://127.0.0.1:50051"]   # h2c; https:// upstreams over TLS
@@ -209,6 +626,7 @@ grpc = true                    # gRPC calls (HTTP/2 to the upstream)
 max_body_bytes = 4194304       # per gRPC message
 
 [[sites]]
+name = "www"
 hosts = ["www.example.com"]
 kind = "static"                # files only
 root = "/srv/www"
@@ -217,7 +635,62 @@ compress = true
 ```
 
 Requests for hosts that match no site get `421 Misdirected Request` (a site
-without `hosts` is the catch-all). Proxy behaviour:
+without `hosts` is the catch-all).
+
+**Names.** Every site has a `name`: lower-case letters, digits and `-`, at
+most 63, unique. The security policy, logs, metrics (the `site` label), the
+audit log and the admin API (`?site=`) know a site by its name, which stays
+when its hosts change. Without any `[[sites]]`, wafi-gateway's one LLM site
+is named `default`.
+
+**Routes.** A site's `[[sites.routes]]` take path prefixes: the longest
+prefix that a request's path is, or is below, serves it; the site's own
+`upstreams` or `root` serve the rest. A prefix ending in `/` takes the paths
+below it (`/api/` takes `/api/x`, not `/api`); one without takes itself and
+the paths below (`/api` takes `/api` and `/api/x`, not `/apix`). Paths are
+compared normalized, as upstreams get them: percent-decoded once (`%2f` is a
+slash, `%2e%2e` a `..`), `.` and `..` segments, empty segments (`//`) and
+`;` parameters (`..;`) resolved, backslashes as slashes; overlong UTF-8 is
+not decoded. Prefixes are compared as the site's upstreams compare paths:
+`path_case = "sensitive"` (the default, as nginx, Apache and most servers):
+as written, `/API/` is not `/api/`; `path_case = "insensitive"` (IIS, some
+Windows and Java servers, which serve `/Admin/x` as `/admin/x`): without
+regard to ASCII case, so `/Admin/x`, `/ADMIN/x` and `/%41dmin/x` are the
+`/admin/` route's, with its protection and upstream, and `strip_prefix`
+takes off the length matched. Set it on every site whose upstreams ignore
+case: otherwise `/Admin/x` is the site's path, under the site's protection,
+while the upstream serves `/admin/x`. Routes differing only in case are
+refused there. The site's `rewrites` and `redirects` (`path`) and the
+security policy's `path` conditions (`[[rules]]`, virtual patches,
+`by = ["path"]` rate-limit counters, behaviour detectors, `distinct_paths`
+counted once per path) compare paths the same way for the site's requests,
+and so does its response cache (one entry for every spelling of a path;
+`DELETE /admin/v1/cache?prefix=` drops them all); regular expressions (`regex`,
+`path_regex`) are as written (start one with `(?i)`). Lists of paths
+exempt from authentication (`forward_auth.exclude_paths`, `auth`'s) stay
+as written: another case is authenticated.
+
+Each route is served by its `kind`: `proxy` (its `upstreams`), `static`
+(its `root`), or a module's (`llm`: the LLM API, in wafi-gateway only;
+wafi-edge refuses it). Without `kind`, a route with `upstreams` proxies,
+one with `root` serves files, and one with neither has its site's kind. A
+module's route has no `upstreams`, `root`, `upstream_auth`, `upstream_tls`,
+`lb`, `retries`, `timeouts`, `bulkhead` or `headers.request`; with
+`strip_prefix` its handler gets the path without the prefix, as a proxy
+route's upstream does (`/ai/v1/chat/completions` reaches the LLM API as
+`/v1/chat/completions`). It authenticates, refuses and logs as a site of
+its kind would (an `llm` route: API keys or tokens whatever the site's own
+`auth`, except its public `/healthz`; refusals in OpenAI's JSON form), and
+the site's `forward_auth` and `compress` are not applied to it. The routes
+of an `llm` site are `llm` routes.
+
+The edge guard resolves the site and the route of each request once, after
+the site's rewrites and before the WAF or anything else looks at it, and
+the request carries that resolution (its scope: site name and route path)
+to the end: the WAF, API protection, authentication, the handler and the
+upstream all use the same route, however the path is spelled.
+
+Proxy behaviour:
 
 * The original `Host` is kept; `X-Forwarded-For`, `X-Real-IP`,
   `X-Forwarded-Proto` and `X-Forwarded-Host` are set by the gateway (client
@@ -234,13 +707,15 @@ without `hosts` is the catch-all). Proxy behaviour:
   (WAF, schema, OpenAPI checks, antivirus), so compression does not hide
   an attack from them; the upstream gets the bytes as sent. A body that
   decodes past `max_body_bytes` gets 413, one in a coding the gateway cannot
-  decode 415, a corrupt one 400. (CRS itself refuses `Content-Encoding` on
-  requests, rule 920450; sites that accept compressed uploads remove that
-  rule.)
+  decode 415, a corrupt one 400. (The CRS refuses `Content-Encoding` on
+  requests, rule 920450, because WAF engines cannot read a compressed
+  body; the gateway can, so the default lists of proxy and file scopes
+  leave it out of the restricted headers. LLM sites keep the CRS's list.)
 * Upstream redirects are returned to the client, never followed.
 * Upstreams are used round-robin unless `lb` says otherwise (below). An
-  upstream that refuses connections or answers 502–504 is avoided for
-  `circuit.open_ms` (10 s).
+  upstream that refuses connections or times out, or answers 502–504 to a
+  request that is then retried, is taken out of rotation for
+  `circuit.open_ms` (10 s; `[circuit]` in [Global settings](#global-settings)).
 * Retries follow `retries` (below). By default, requests whose body was
   buffered (no body, or inspected by the WAF) go to the next upstream when
   one cannot be reached; idempotent ones also on a timeout or a 502–504.
@@ -285,9 +760,11 @@ with `content-type: application/grpc`):
   forwarded.
 * The edge guard checks a call as any request: bans, policy rules, rate
   limits, authentication (`auth`, `forward_auth`), the WAF on its headers
-  and path. Messages are binary (protobuf), so the WAF does not read them.
-  Each is limited to `max_body_bytes`: a larger one ends the call with
-  `RESOURCE_EXHAUSTED`.
+  and path. Messages are binary (protobuf): with the security policy's
+  `[sites.<name>.api.grpc]` the gateway's gRPC inspection reads them (methods, descriptor set, wire limits) and gives
+  their text fields to the WAF (`GRPC_FIELDS`, below under APIs); without
+  it the WAF does not read them. Each is limited to `max_body_bytes`: a
+  larger one ends the call with `RESOURCE_EXHAUSTED`.
 * Refusals come in gRPC's form (HTTP 200, `grpc-status` and
   `grpc-message`), which gRPC clients understand: policy and WAF blocks
   `PERMISSION_DENIED` (7), no or bad credentials `UNAUTHENTICATED` (16),
@@ -316,6 +793,7 @@ nginx's `add_header`, `proxy_set_header`, `return` and `rewrite`.
 
 ```toml
 [[sites]]
+name = "www"
 hosts = ["www.example.com"]
 kind = "proxy"
 upstreams = ["http://127.0.0.1:3000"]
@@ -343,9 +821,14 @@ redirects = [
 
 * **Order.** Rewrites run first, before bans, rules, authentication, the
   WAF and routing, which all see the new path (nginx's rewrite phase).
-  Redirects come next, answered at once. Header rules apply on the way out.
+  Redirects are answered after the edge guard and `forward_auth` have let
+  the request through, so a redirect rule cannot be used to skip bans,
+  rate limits, authentication or the WAF. Header rules apply on the way
+  out, refusals included.
 * **Matching.** `path` is exact, or a prefix when it ends in `*`. `regex`
-  gives captures as `$1`...`$9`. Matching is on the path as sent.
+  gives captures as `$1`...`$9`. Both match the normalized path:
+  percent-decoded, `.` and `..` segments resolved and `;` parameters
+  removed, so `/%6Fld/x` and `/x/../old/x` match a rule for `/old/*`.
 * **The query** is kept unless `to` has one, or places it with `{query}` or
   `{uri}`.
 * **Placeholders:** `{client_ip}`, `{host}`, `{method}`, `{path}`,
@@ -433,8 +916,25 @@ timeouts = { connect_ms = 2000, first_byte_ms = 30000 }
   [upstream_pool]
   connect_patience_ms = 5000
   ```
-* **Timeouts**, `connect_ms` and `first_byte_ms` (until the response
-  headers), replace `[timeouts]` for the site or route.
+* **Timeouts**, `connect_ms`, `first_byte_ms` (until the response
+  headers), `idle_ms` (between response chunks), `total_ms` (the whole
+  exchange) and `write_ms` (sending the request body), override the global
+  `[timeouts]` key by key: a route's key, else its site's, else the global
+  one.
+* **Bulkheads.** A slow upstream can hold every connection the gateway has
+  while requests to it pile up. `bulkhead` caps what one site or route,
+  and each of its upstreams, may have in flight; past the cap a request
+  waits up to `queue_timeout_ms` for a slot and is then refused with 503
+  and `Retry-After`, so the other sites keep being served:
+
+  ```toml
+  bulkhead = { max_in_flight = 500, max_upstream_in_flight = 200, queue_timeout_ms = 100 }
+  # retry_after_secs = 1
+  # adaptive = true          # lower the cap while latency rises (between adaptive_min_limit, 4, and max_in_flight)
+  ```
+
+  Every limit is 0 (none) by default. A route's `bulkhead` replaces its
+  site's.
 
 **Response cache.** An in-memory shared cache (RFC 9111) per proxy site,
 in place of nginx's `proxy_cache` or Varnish.
@@ -477,7 +977,7 @@ in place of nginx's `proxy_cache` or Varnish.
   happened. Metrics: `wafi_gateway_cache_lookups_total{site,result}` and
   `wafi_gateway_cache_bytes{site}`.
 * **Purge:** `curl -X DELETE -H "Authorization: Bearer $TOKEN"
-  '127.0.0.1:9101/admin/v1/cache?site=www.example.com&prefix=/assets/'`
+  '127.0.0.1:9101/admin/v1/cache?site=app&prefix=/assets/'`
   (both parameters optional).
 
 **Client certificates (mutual TLS).** Sites can require (or accept)
@@ -489,6 +989,7 @@ ca_file = "/etc/wafi/tls/clients-ca.pem"
 crl_files = ["/etc/wafi/tls/clients.crl"]    # revoked certificates
 
 [[sites]]
+name = "partners"
 hosts = ["partners.example.com"]
 kind = "proxy"
 upstreams = ["http://127.0.0.1:7000"]
@@ -555,6 +1056,7 @@ own; routes without one use the site's.
 
 ```toml
 [[sites]]
+name = "orders"
 hosts = ["orders.example.com"]
 kind = "proxy"
 upstreams = ["https://orders.internal:8443"]
@@ -685,14 +1187,18 @@ request_body = true              # show it request bodies (buffered up to max_bo
 # fail_open = false              # on failure: refuse the request (default) or let it through
 
 [[sites]]
+name = "app"
 hosts = ["app.example.com"]
+kind = "proxy"
 upstreams = ["http://127.0.0.1:3000"]
 plugins = ["coraza"]             # in order; responses pass them in reverse
 ```
 
 * **Where plugins run.** After the edge guard, authentication, the WAF on
   headers and `forward_auth`; before the site. A plugin can:
-  * rewrite the request (headers, `:path`, `:method`, body);
+  * rewrite the request (headers, `:path`, `:method`, body); a new path
+    goes to the upstream of the route the edge guard resolved (routes are
+    not resolved again);
   * answer it itself (`send_http_response`);
     * pause it while it calls an upstream: HTTP (`dispatch_http_call`), or
     gRPC (`dispatch_grpc_call`, `open_grpc_stream`), for services such as
@@ -782,13 +1288,85 @@ upstreams = ["10.0.0.9:443"]   # for names without a route
   checked against the system's roots. With settings, as for sites, it
   presents a client certificate and trusts a private CA:
   `upstream_tls = { cert_file = "...", key_file = "...", ca_file = "..." }`.
-  The files are reloaded when they change.
+  The files are reloaded when they change. `lb` chooses among them
+  (`round_robin`, the default, `least_conn`, best for long-lived database
+  and SSH sessions, `ip_hash` or `first`); an upstream whose connections
+  fail `circuit_consecutive_failures` times in a row (3) is skipped for
+  `circuit_open_ms` (10 s).
 * **Reloads.** Listeners are handed over to the new process without
   refusing a connection. Open connections go on in the old process for up
   to `drain_secs`.
 * **Metrics.** `wafi_gateway_tcp_connections_total{listener,outcome}`,
-  `..._tcp_active_connections`, `..._tcp_bytes_total{listener,direction}`.
+  `wafi_gateway_tcp_active_connections`,
+  `wafi_gateway_tcp_bytes_total{listener,direction}`.
 * **Plugins.** Plugins filter the data both ways (see Plugins above).
+
+More limits of a `[[tcp]]` listener, with their defaults:
+
+```toml
+accept_proxy_protocol = false     # read a PROXY v1/v2 header from edge.trusted_proxies (the real client address)
+max_upstream_connections = 0      # per upstream; past it, new connections go to another (0: none)
+connections_per_minute_per_ip = 0 # new connections a minute per client (0: none)
+connect_timeout_ms = 5000
+write_timeout_ms = 30000          # a write that does not complete (a client that stopped reading); 0: none
+max_session_secs = 0              # longest a connection may last (0: none)
+tcp_keepalive_secs = 60           # dead peers found by keepalive probes; 0: off
+tcp_user_timeout_ms = 30000       # unacknowledged data; 0: off
+relay_buffer_bytes = 32768        # per direction (4 KiB to 256 KiB)
+```
+
+**Database and SSH inspection.** With `protocol` set, the listener reads
+the protocol instead of passing bytes blindly, and enforces
+`protocol_policy` with the protocol's own error messages, so a refused
+command leaves the client's session usable:
+
+```toml
+[[tcp]]
+name = "postgres"
+listen = "0.0.0.0:5432"
+protocol = "postgres"                  # raw (default), postgres, mysql, redis or ssh
+upstreams = ["10.0.0.5:5432"]
+  [tcp.protocol_policy]
+  allowed_users = ["app", "reporting"]  # PostgreSQL and MySQL; empty: any
+  allowed_databases = ["shop"]          # PostgreSQL and MySQL; empty: any
+  blocked_commands = ["DROP", "TRUNCATE"]   # SQL verbs, or Redis commands such as FLUSHALL, CONFIG, KEYS
+  read_only = false                     # refuse statements or commands that write
+  slow_command_ms = 0                   # record statements slower than this (0: off)
+  # allow_scripts = false               # Redis: let Lua scripts and functions through blocked_commands
+  # max_auth_failures = 5               # Redis: failed AUTHs before the connection is closed (0: no limit)
+  # ssh_require_v2 = true               # SSH: refuse clients that are not SSH-2.0
+  # ssh_allowed_clients = []            # SSH: client banners allowed (substrings; empty: any)
+  # ssh_blocked_clients = ["libssh"]    # SSH: client banners refused
+  # ssh_banner_timeout_ms = 5000
+  # ssh_tarpit_ms = 0                   # SSH: delay before closing a refused client
+```
+
+* **PostgreSQL** sees the startup message (user and database) only when
+  the client does not encrypt to the gateway, so with any policy, or with
+  `[tcp.routes]` keyed by database name, the gateway answers the client's
+  request for TLS with "no" (`postgres_reject_ssl` forces this otherwise).
+  The client's traffic to the gateway is then unencrypted: use it only
+  where that network is trusted.
+* **Redis scripts.** A Lua script or function runs commands inside the
+  server, where the gateway cannot see them: `EVAL "return
+  redis.call('FLUSH'..'ALL')" 0` would run a blocked `FLUSHALL`. So when
+  `blocked_commands` is set, the gateway also refuses the commands that run
+  or load scripts: `EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO`, `FCALL`,
+  `FCALL_RO`, `SCRIPT LOAD`, `FUNCTION LOAD` and `FUNCTION RESTORE`. The
+  other `SCRIPT` and `FUNCTION` subcommands (`SCRIPT FLUSH`,
+  `FUNCTION LIST`, ...) still pass. `allow_scripts = true` lets Lua
+  scripts and functions through; a script can then run any command,
+  including blocked ones. Use it only for clients that need scripts (locks,
+  rate limiters) and are trusted not to abuse them. `read_only` refuses
+  the scripts that may write (`EVAL`, `EVALSHA`, `FCALL`, `SCRIPT`,
+  `FUNCTION`) whatever `allow_scripts` says; on its own it lets the read-only
+  variants (`EVAL_RO`, `EVALSHA_RO`, `FCALL_RO`) through, since the server
+  refuses writes inside them.
+* **Large values** (a `COPY`, a BLOB, a large Redis value) stream through:
+  the inspector holds at most 1 MiB of a frame.
+* **SSH** is inspected before any upstream connection is made: the
+  client's version banner is checked and a refused client never reaches
+  the server.
 
 **HTTP/3.** Set `http3 = true` (with `[tls]`) and open UDP on the `listen`
 port. Responses then advertise HTTP/3 (`Alt-Svc`), and browsers switch to
@@ -839,16 +1417,92 @@ sessions are not handed over).
 
 ```toml
 [waf]
-mode = "block"
-rules = ["/etc/wafi/waf/wafi-engine.conf", "/usr/share/wafi/coreruleset/crs-setup.conf.example",
-         "/etc/wafi/waf/wafi-before-crs.conf", "/usr/share/wafi/coreruleset/rules/*.conf"]
+crs = "/usr/share/wafi/coreruleset"     # the OWASP CRS directory; omit for none
+semantic = true                         # the semantic engine's rules (default)
+before_crs = ["/etc/wafi/waf/setup.conf"]  # optional: settings and exclusions before the CRS rules
+rules = ["/etc/wafi/waf/local.conf"]    # optional: your rule files, loaded last
 ```
 
-Requests without a body are inspected before routing; bodies are inspected
-after authentication (LLM) or after being read (proxy). LLM prompt fields are
-excluded from injection rules because prompts legitimately contain code and
-SQL. Tune per site in the security policy (below). Matches are logged with
-rule IDs and counted in `wafi_gateway_waf_rule_matches_total`.
+`[waf]` says what is loaded; how it acts on each site and route (`off`,
+`detect` or `block`, each capability's mode, tuning) is the security
+policy's ([Profiles](#profiles-how-each-site-and-route-is-protected)).
+Without `[waf]` there is no WAF.
+
+**The rule set.** The gateway assembles the rules itself, in this order,
+so the order is always right:
+
+1. its engine settings (`crates/wafi-core/waf/engine.conf`: body
+   processors, the body-error rules 200002–200016) and
+   `SecRequestBodyLimit`, set to the largest `max_body_bytes` of any site;
+2. the CRS's `crs-setup.conf.example`;
+3. the presets of the policy's profiles: their tuning (paranoia level,
+   threshold, removed rules, exclusions, allowed methods and content
+   types), the LLM API's settings for the scopes it serves (GET and POST,
+   JSON, no injection or semantic rules on completion and embedding
+   inputs), the proxy and file scopes' default lists (below), and gRPC's
+   content types for gRPC sites;
+4. `before_crs`, your settings in the slot the CRS reserves for them
+   (REQUEST-900: `tx.blocking_paranoia_level`, argument limits, ...);
+5. with the semantic rules, how the CRS and the semantic rules decide
+   together (`crs-semantic.conf`, below);
+6. the CRS rules, with the semantic rules (`@detectSemantic`, rules
+   210001–210011, `semantic.conf`) before the CRS's blocking evaluation
+   (REQUEST-949), so their findings count in it;
+7. the rules recording what a capability in `detect` would have blocked
+   (210101–210114, `modes-*.conf`), after the blocking evaluations;
+8. `rules`, your rule files.
+
+The built-in files are in `crates/wafi-core/waf/`. `semantic = false`
+leaves the semantic rules out of every scope; one scope leaves them out
+with its profile's `waf.semantic.mode = "off"`. A semantic finding refuses
+the request (rules 210004 and 210005, logged as the request's rules); an
+inspection that hit one of the engine's budgets (a value too large or
+nested too deep to inspect completely) only adds 3 to the anomaly score
+(210006).
+
+**How the CRS and the semantic rules decide together.** Each class of
+attack is decided by the engine that is precise for it (layered by
+confidence, as F5's violation rating or Cloudflare's managed rules beside
+its OWASP score do):
+
+| Class | CRS rules | Decided by |
+| --- | --- | --- |
+| Injection (SQL, XSS, shell, PHP, code, generic) and protocol anomalies | 911, 920, 921, 932–934, 941–943 | the semantic rules; these CRS rules score and log |
+| Classes the semantic engine does not parse: scanners, multipart attacks, local and remote file inclusion, Java | 913, 922100–922130, 930, 931, 944 | the CRS rule alone blocks |
+| The access policy: allowed methods, content types and charsets, HTTP versions, restricted extensions and headers | 911100, 920420, 920430, 920440, 920450, 920480 | the CRS rule alone blocks |
+
+The CRS's anomaly threshold is set out of reach (10000, rule 210010)
+unless crs-setup, the policy's `anomaly_threshold` or `before_crs` sets
+one, and rules 210008 and 210009 raise the score to it when a rule that
+blocks alone matched. On the WaFi evaluation dataset's validation split
+(snapshot v2.1), this refused 0.82% / 1.39% of benign requests (its
+`benign_hard` / `benign_full` sets) against 49% / 25% for the CRS and the
+semantic rules as an OR, and caught 93.4% of attacks against 95.3%
+([evaluation.md, Combining the CRS and the semantic rules](benchmarks/evaluation.md#combining-the-crs-and-the-semantic-rules-2026-12-30),
+2026-12-30). `anomaly_threshold = 5` or `disable_rules =
+["210008-210010"]` restores blocking on any CRS rule, as does a scope whose
+semantic rules are not blocking (`waf.semantic.mode` `detect` or `off`:
+the CRS then decides alone, at its own threshold).
+
+Proxy and file scopes' default lists are the CRS's widened with what browsers and APIs
+send as a matter of course: methods GET, HEAD, POST, OPTIONS, PUT, PATCH,
+DELETE (TRACE refused); content types the CRS's (forms, multipart, XML, JSON)
+and `text/plain`, `text/ping` (`<a ping>` hyperlink auditing),
+`application/csp-report`, `application/reports+json`; charsets `utf-8`,
+`utf8`, `iso-8859-1`, `iso-8859-15`, `windows-1252`; restricted headers
+the CRS's less `Content-Encoding`, as the gateway decodes compressed
+bodies for the WAF (above). A body of a type no processor takes is still
+inspected (parsed into arguments, as JSON if it is one document, else as
+a form). `allowed_methods` and `allowed_content_types` replace the
+methods and content types.
+
+Requests without a body are inspected before routing to the handler (the
+edge guard resolves the route first); bodies are inspected after
+authentication (LLM) or after being read (proxy). LLM prompt fields are
+excluded from the injection and semantic rules because prompts
+legitimately contain code and SQL ([LLM protection](#llm-protection) inspects them). Matches
+are logged with rule IDs and counted in
+`wafi_gateway_waf_rule_matches_total`.
 
 ### Authentication
 
@@ -857,6 +1511,7 @@ LLM sites always authenticate. Proxy and static sites do with
 
 ```toml
 [[sites]]
+name = "api"
 hosts = ["api.example.com"]
 kind = "proxy"
 upstreams = ["http://127.0.0.1:8000"]
@@ -865,7 +1520,7 @@ upstreams = ["http://127.0.0.1:8000"]
   api_keys = true                      # keys from keys_file (default)
   oauth = ["okta"]                     # [[oauth]] providers accepted; all when absent, none when []
   exclude_paths = ["/health", "/public/"]
-    identity_headers = true              # X-WaFi-Principal, X-WaFi-Principal-Name (default)
+  identity_headers = true              # X-WaFi-Principal, X-WaFi-Principal-Name (default)
   forward_token = false                # pass verified OAuth tokens on (default: no)
 ```
 
@@ -876,8 +1531,9 @@ upstreams = ["http://127.0.0.1:8000"]
 * **Failures.**
   * Each failure is audited (`source = "auth"`) and counts toward the
     policy's automatic ban, like a WAF block.
-  * After `auth_lockout.max_failures` failures in `window_secs`, the address
-    gets 429 for `block_secs`.
+  * After `max_failures` failures in `window_secs`, the address gets 429
+    for `block_secs` (top-level `[auth_lockout]`; defaults 20, 60 and
+    600).
   * An identity provider that is down (503 `auth_unavailable`) counts for
     neither.
 * **Identity headers.** The upstream learns the caller from
@@ -885,7 +1541,7 @@ upstreams = ["http://127.0.0.1:8000"]
   `X-WaFi-Principal-Name`.
   * Clients cannot set these headers: they are removed from every request, on
     every site.
-    * The caller is also the `key_id` of the request log.
+  * The caller is also the `key_id` of the request log.
 * **Credentials stay at the gateway.** The credential the gateway verified
   is removed before the request goes upstream, as Envoy's `jwt_authn` and
   Istio do by default.
@@ -900,13 +1556,20 @@ upstreams = ["http://127.0.0.1:8000"]
   browser sign-in (login pages, sessions), put Authelia, Authentik or
   oauth2-proxy behind `forward_auth`.
 
-API keys (stored as SHA-256 hashes; the gateway reloads the file within two
-seconds of a change):
+**API keys.** WaFi's own keys (`sk-wafi-...`) live in the file named by
+the top-level `keys_file` (`/var/lib/wafi/gateway/keys.json` in the example
+configuration), stored as SHA-256 hashes; the gateway reloads the file
+within two seconds of a change. Each key has its own quotas: requests and
+tokens per minute (`rpm`, `tpm`), concurrent requests and, optionally, the
+models it may use. The `keys` command edits the file (`--file`, default
+`/var/lib/wafi/gateway/keys.json`):
 
 ```bash
 sudo runuser -u wafi -- wafi-gateway keys create --name alice --rpm 600 --tpm 1000000
+#   also --max-concurrency 32 (default) and --models chat,embed (default: every model);
+#   prints the key's ID and its secret, which is shown only this once
 sudo runuser -u wafi -- wafi-gateway keys list
-sudo runuser -u wafi -- wafi-gateway keys revoke k_1a2b3c4d
+sudo runuser -u wafi -- wafi-gateway keys revoke k_1a2b3c4d    # disable; `keys enable` turns it on again
 ```
 
 Microsoft Entra ID, compatible with Azure OpenAI clients:
@@ -1020,22 +1683,31 @@ listed tenants, Entra's keys, the `tid` claim and the object ID as subject
 
 ### LLM routing
 
+`llm` sites and routes (in `wafi-gateway` only) serve the OpenAI API
+(`/v1/chat/completions`, `/v1/completions`, `/v1/models`), the same under
+`/openai/v1/`, the Azure OpenAI form
+(`/openai/deployments/{name}/chat/completions?api-version=...`, and
+`.../completions`), and a public `/healthz`. Clients name a public model;
+the gateway sends the request to a pool of your own OpenAI-compatible
+servers or to an external provider:
+
 ```toml
 [[pools]]                       # your OpenAI-compatible servers (vLLM, ...)
 name = "llama-70b"
-backends = ["http://10.0.1.10:8000", "http://10.0.1.11:8000"]
+backends = ["http://10.0.1.10:8000", "http://10.0.1.11:8000"]   # base URLs, without /v1
 
 [[providers]]                   # external OpenAI-compatible endpoints
 name = "azure-openai"
-base_url = "https://my-resource.openai.azure.com/openai/v1"
-auth = { kind = "managed_identity" }          # or api_key with key_file and header
+base_url = "https://my-resource.openai.azure.com/openai/v1"     # with the version path
+auth = { kind = "managed_identity" }          # or { kind = "api_key", key_file = "...", header = "api-key" }
+# headers = { "x-extra" = "..." }
 
 [[models]]                      # names clients use
 name = "chat"
 strategy = "priority"           # "weighted": spread by weight, others as fallback
 targets = [
-  { pool = "llama-70b" },
-  { provider = "azure-openai", model = "gpt-4o-mini" },
+  { pool = "llama-70b" },                              # model sent upstream: the pool's name
+  { provider = "azure-openai", model = "gpt-4o-mini", weight = 1 },
 ]
 ```
 
@@ -1043,6 +1715,105 @@ A request moves to the next node or target only before any byte reaches the
 client: no capacity, connection failure, timeout, 5xx or 429. If every target
 is rate limited the client gets 429; otherwise 502/503 with `Retry-After`.
 Without `[[models]]`, every pool is published under its own name.
+
+Other top-level settings of the LLM API, with their defaults:
+
+```toml
+max_concurrent_requests = 2048  # across all callers
+max_attempts = 3                # backends tried per request
+stream_coalesce_ms = 0          # see below; at most 100
+# backend_api_key_file = "/etc/wafi/secrets/backend.key"   # sent to pool backends (vLLM --api-key)
+# node_table_file = "/var/lib/wafi/gateway/nodes.json"    # see "Dynamic backend pool API" below
+
+[request_limits]                # requests asking for more are refused (400)
+max_output_tokens = 16384
+max_n = 4
+max_messages = 2048
+max_logprobs = 20
+max_stop_sequences = 8
+```
+
+Streamed completions go out as they arrive: whatever events the backend has
+sent by the time the client's connection can take more go in one write. The
+top-level `stream_coalesce_ms` sets a window:
+events that arrive within it after a write wait for its end and go out
+together, one read, TLS record and system call for several tokens. The
+first token, and any after a spell longer than the window, go at once; no
+token waits longer than the window; the events and their boundaries are
+the backend's. A window pays only when it spans two or more token gaps: at
+150 tokens a second per stream, 20 ms cut the gateway's CPU a token by a
+quarter at 1,000 streams (21 against 28 µs; the 99th percentile of the time
+to the first token no worse) and added about 10 ms to the 99th percentile
+of the gap between tokens; 10 ms gained nothing (2026-12-29;
+[evaluation.md](benchmarks/evaluation.md#l1-streamed-completions-and-stream-write-coalescing-2026-12-29)).
+
+
+### Dynamic backend pool API
+
+A pool's backends need not be fixed in `[[pools]]`. An orchestrator (an
+autoscaler, or a manager of short-lived VMs) can tell the gateway at run
+time which backends ("nodes") serve each pool, and take them away
+gracefully. [spotkeeper](https://github.com/huangyingting/spotkeeper), a
+manager of Azure Spot VM capacity, is one such orchestrator: it adds the
+replacement when Azure evicts a Spot VM and drains the VM that received
+the eviction notice.
+
+```mermaid
+sequenceDiagram
+    participant O as orchestrator
+    participant G as gateway (admin listener)
+    participant N as nodes
+    O->>G: PUT /admin/v1/nodes {version, nodes}
+    G-->>O: 200 {version}, or 409 stale_version
+    Note over G,N: new requests go to ready nodes only;<br/>draining nodes finish what they have
+    G->>N: requests
+```
+
+The orchestrator sends the complete table each time, on the admin listener
+with the admin token:
+
+```bash
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  127.0.0.1:9101/admin/v1/nodes -d '{
+  "version": 7,
+  "nodes": [
+    {"id": "jpe-1", "region": "japaneast", "model": "llama-70b",
+     "base_url": "http://10.77.1.11:8000", "state": "ready"},
+    {"id": "sea-1", "region": "southeastasia", "model": "llama-70b",
+     "base_url": "http://10.77.2.11:8000", "state": "draining"}
+  ]}'
+```
+
+- **`model`** is the pool the node serves: the name `[[models]]` targets
+  use (`{ pool = "llama-70b" }`), or, without `[[models]]`, the public
+  model name itself. Nodes join the `[[pools]]` backends of the same name,
+  which stay whatever the table says.
+- **`state`**: `ready` nodes take new requests; `draining` nodes take none
+  and finish those they have. A node missing from the table gets no new
+  requests either; requests already on it finish.
+- **`base_url`**: the backend's origin, without `/v1` (`http` or `https`,
+  no path, query or user name). Unspecified, multicast, broadcast,
+  link-local and cloud metadata addresses are refused.
+- **`version`**: a table older than the one the gateway holds is refused
+  (`409 {"error": "stale_version", "current": N}`); the same version again
+  is accepted. An orchestrator that restarts must not go back: spotkeeper
+  puts its restart count in the high 32 bits.
+- **`region`** labels the node in the metrics.
+
+A table with a node that lacks an `id` or `model`, or whose `base_url` is
+refused, is refused whole (`400 {"error": "invalid_node", "node_id": ...,
+"message": ...}`). `GET /admin/v1/nodes` returns the table in use, with
+each node's `ready`, `inflight` and `circuit_open` (a node that just
+failed is avoided for a while).
+
+Requests are balanced over a pool's ready nodes by the power of two
+choices: two at random, the one with fewer requests in flight. With
+`node_table_file` set, the gateway saves each accepted table there and
+loads it at start, so a restarted gateway routes at once instead of
+waiting for the orchestrator. Metrics: `wafi_gateway_node_ready`,
+`wafi_gateway_node_inflight_requests` (per node) and
+`wafi_gateway_node_table_version`. The types are in
+`crates/wafi-llm/src/node_table.rs`.
 
 ## Security policy
 
@@ -1057,12 +1828,22 @@ state_dir = "/var/lib/wafi/gateway/security" # bans, feed cache, challenge key
 ```
 
 `deploy/standalone/security.example.toml` (installed as
-`/etc/wafi/security.toml`) is annotated. Every request goes through: origin
-check (`[edge] require_header`), bans, the rules top to bottom (the first
-allow, block, rate-limit, ban or challenge decides), the per-IP request
-budget, then the WAF. The file reloads within two seconds of a change (also
-on `systemctl reload wafi-gateway` and `POST /admin/v1/security/reload`); a
-broken file is refused and the previous policy stays.
+`/etc/wafi/security.toml`) is annotated. Every request goes through: the
+origin check (`[edge] require_header`), bans, the rules top to bottom (the
+first allow, block, rate-limit, ban or challenge decides), throttles, the
+under-attack mode and the reputation ladder, the per-IP request budget,
+authentication, API protection, then the WAF
+([The path of a request](#the-path-of-a-request)). The file reloads within
+two seconds of a change (also on `systemctl reload wafi-gateway` and
+`POST /admin/v1/security/reload`); a broken file is refused and the
+previous policy stays.
+
+The file has two halves:
+
+| | Sections | Scope |
+| --- | --- | --- |
+| Client controls | `[[rules]]`, `[ip_sets.*]`, `[geo]`, `[auto_ban]`, `[challenge]`, `[[bots]]`, `[reputation]`, `[under_attack]`, `[[behavior]]`, `[client_checks]`, `[intel]`, `[antivirus]` | global; `[[rules]]` conditions narrow them to hosts, paths, methods |
+| Protection by scope | `[profiles.<name>]`, `[defaults]`, `[sites.<name>]`, `[sites.<name>.routes."<path>"]`, `[floor]`, `[limits]` | per site and route (**Configuration model**, above; **Profiles**, below) |
 
 ### Rules
 
@@ -1101,10 +1882,11 @@ dropping `;` path parameters, so `/public/..;/admin` and `/admin;x` match a
 rule for `/admin`, as Tomcat, Jetty and Spring route them),
 `path_regex`, `method`, `user_agent`, `headers = { name = "regex" }`,
 `query`, `ja4`, `verified_bot`, `claimed_bot`, `bot`, `dnsbl`. All given
-conditions must hold; lists match any entry; `unless` excludes. Paths and
-regexes are case-sensitive: start a regex with `(?i)` when the upstream
-treats paths case-insensitively (IIS, Windows), or `/ADMIN` gets past a
-rule for `/admin`. Actions:
+conditions must hold; lists match any entry; `unless` excludes. `path`
+compares case as the request's site does (`path_case` in gateway.toml:
+on a site whose upstreams ignore case, `/ADMIN` matches a rule for
+`/admin`); regexes are as written: start one with `(?i)` for any case.
+Actions:
 `allow` (skips remaining rules, the per-IP budget and the WAF), `block`
 (`status`), `log`, `rate_limit` (`limit.by`: ip, host, path, method, country,
 asn, ja4, `header:<name>`), `ban` (`ban_secs`), `challenge`. `dry_run = true`
@@ -1142,47 +1924,137 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" 127.0.0.1:9101/admin/v1/securit
 DNS lookups run only when a rule's other conditions already matched, and
 are cached.
 
-### CRS tuning
+### Profiles: how each site and route is protected
+
+gateway.toml says what serves a request (its sites, by `name`, and their
+routes, by `path`, each with its handler's `kind`); the policy says how it
+is protected, at the same scopes ([Configuration model](#configuration-model),
+above). The routes below are routes of site `app` in gateway.toml:
 
 ```toml
-[waf]                                   # all sites
-anomaly_threshold = 5
+[profiles.admin-strict]                 # a named set of capabilities
+waf = { mode = "block", paranoia = 3, allowed_methods = ["GET", "POST"] }
 
-[waf.sites."app.example.com"]           # any hostname of the site
-paranoia = 2
-disable_rules = ["920350", "942100-942199"]
-allowed_methods = ["GET", "HEAD", "POST", "PUT", "DELETE"]
-exclusions = [
+[defaults]                              # every request
+waf = { mode = "block", anomaly_threshold = 5 }
+
+[sites.app]                             # the site named app in gateway.toml
+profile = "web"                         # the built-in one of proxy sites (its default anyway)
+waf = { paranoia = 2, disable_rules = ["942100-942199"], exclusions = [
   { rules = ["942100"], target = "ARGS:search" },
-  { tags = ["attack-xss"], target = "ARGS:html", path = "/cms/" },
-]
+] }
+api = { mode = "block", openapi = "/etc/wafi/app-openapi.yaml" }
+inspect_responses = true
+
+[sites.app.routes."/admin/"]            # its route with path = "/admin/"
+profile = "admin-strict"
+
+[sites.app.routes."/cms/"]              # an exclusion for some paths: their route's
+waf = { exclusions = [{ tags = ["attack-xss"], target = "ARGS:html" }] }
+
+[sites.app.routes."/search/"]           # each capability's own mode
+waf = { semantic = { mode = "detect" }, crs = { mode = "block" } }
+
+[floor]                                 # what no attachment goes below (raised)
+mode = "detect"
+crs_classes = ["protocol"]
+rules = ["200002-200016"]               # the default
 ```
 
-The tuning becomes rules ahead of the CRS rule files, where crs-setup's
-settings are. Each site's tuning is a preset of the engine (rules tagged
-`wafi-preset/<n>`), chosen by the request's Host header (lowercase, port
-removed; a request without one gets the global tuning alone); sites tuned
-alike share one. The engine runs the rules that only set `TX`, CRS's
-initialization among them, once per preset when the rules load rather than
-for every request, and rule removals and path exclusions leave that intact.
-`ModSecurity::prepared_rule_count_for(preset)` tells how many rules a
-preset's requests take over.
+**Capabilities.** A profile, and an attachment's own keys, can set:
 
-### Deep inspection (proxy sites)
+| Key | What |
+| --- | --- |
+| `waf.mode` | `off` (not evaluated), `detect` (default: recorded, never refused), `block` |
+| `waf.crs` | `{ mode, classes }`: the CRS's mode (`block` by default; `detect` records its anomaly score reaching the threshold without refusing) and the request rule classes run (`protocol` = 911/920/921, `scanner`, `multipart`, `lfi`, `rfi`, `rce`, `php`, `generic`, `xss`, `sqli`, `fixation`, `java`; all by default) |
+| `waf.semantic` | `{ mode }`: the semantic rules' mode (`block` by default) |
+| `waf.paranoia`, `waf.anomaly_threshold` | CRS paranoia level 1-4, inbound anomaly threshold |
+| `waf.disable_rules` | rule IDs or ranges turned off (`"942100"`, `"942100-942199"`) |
+| `waf.exclusions` | `{ rules or tags, target }`: a variable (`ARGS:search`, `REQUEST_COOKIES:session`) the listed rules (single IDs) or the rules with the listed CRS tags (`attack-xss`) do not read. No `path`: an exclusion for some paths is set on the route that serves them, so it covers exactly the requests that route serves (add a route, with the site's upstreams, where the paths have none) |
+| `waf.allowed_methods`, `waf.allowed_content_types` | replace the scope's default lists ([WAF](#waf); gRPC sites keep gRPC's content types) |
+| `api` | API protection (below, under [APIs](#behaviour-client-checks-threat-intelligence-apis)): per site, its state being the site's; refused on routes and `[defaults]` |
+| `llm` | [LLM protection](#llm-protection), for the scopes the LLM API serves |
+| `inspect_responses`, `response_limit_bytes`, `response_types`, `scan_uploads`, `websocket` | [deep inspection](#deep-inspection-proxy-and-static-sites-and-routes), proxy and static scopes |
+
+Built-in profiles, precedence, the floor, the LLM relaxation and the
+validation against gateway.toml are in [Configuration model](#configuration-model),
+above.
+
+**Presets.** Each distinct effective WAF profile is a preset of the engine
+(its rules tagged `wafi-preset/<n>`), chosen by the scope the router
+resolved for the request, never by the Host header or path again; scopes
+alike share one, and a scope differing only in `waf.mode` (the gateway's
+switch, not the rules') shares it too. A route the tuning names no preset
+for takes its site's; requests no site takes take `[defaults]`'s. The
+engine runs the rules that only set variables (CRS's initialization among
+them) once per preset when the rules load, rather than for every request,
+so many presets cost memory at load, not time per request.
+`wafi-gateway check` reports the presets; `[limits] waf_presets` (default
+64) caps them, `llm_guards` (default 8) the distinct LLM protections.
+
+**Per-capability modes.** The engine makes one decision per request, so a
+capability in `detect` loses only its blocking rules in its scopes'
+presets: the CRS's blocking evaluation (949110/949111, 959100/959101) or the
+semantic verdicts (210004/210005). Rules after them (210101-210114) record
+what they would have blocked, and such a request's verdict is recorded
+(audit, metrics, the request log) and not refused, while the other
+capability still decides it: a scope with the semantic rules in `detect`
+and the CRS in `block` is refused by the CRS alone.
+
+**`--explain`.** `wafi-gateway check --config <file> --explain <host>
+<path>` resolves the request as the router does and prints its scope, its
+profile and each setting with the layers it comes from:
+
+```text
+scope: site app, route /admin/ (kind proxy, profile admin-strict)
+  waf.mode = block    # profile admin-strict (named by [sites.app.routes."/admin/"])
+  waf.crs.mode = block    # default
+  waf.crs.classes = all    # default
+  waf.semantic.mode = block    # default
+  waf.paranoia = 3    # profile admin-strict (named by [sites.app.routes."/admin/"])
+  waf.anomaly_threshold = 5    # [defaults]
+  waf.allowed_methods = ["GET", "POST"]    # profile admin-strict (named by [sites.app.routes."/admin/"])
+  waf.disable_rules = ["942100-942199"]    # [sites.app]
+  waf.exclusions: ARGS:search from rules ["942100"] tags []    # [sites.app]
+  api: the site's
+  inspect_responses = true    # [sites.app]
+floor: waf.mode >= detect, CRS classes [protocol], rules ["200002-200016"]
+```
+
+The audit log records the site, route and profile of each WAF decision
+(`site`, `route`, `profile`).
+
+### Deep inspection (proxy and static sites and routes)
 
 ```toml
-[sites."app.example.com"]
+[sites.app]                   # or a route of it, or a profile
 inspect_responses = true      # CRS data-leakage, error-page and web-shell rules; asks upstreams for identity encoding
 scan_uploads = true           # multipart files and binary bodies to ClamAV
-schemas = [{ path = "/api/orders", methods = ["POST"], schema_file = "/etc/wafi/schemas/order.json" }]
 websocket = { max_message_bytes = 65536, max_messages_per_minute = 600, allow_binary = false }
+# a site whose clients send protobuf, MessagePack or images:
+# websocket = { max_message_bytes = 1048576, binary = "limits" }
 
 [antivirus]
 clamd = "unix:/run/clamav/clamd.ctl"   # the wafi user must be allowed to use the socket
 fail_open = false                      # uploads are refused (503) while clamd is down
 ```
 
-Schema failures return 400 with the first errors; WebSocket violations
+Each key is a capability of profiles and attachments (above): a route
+inspected otherwise than its site has its own settings. The keys and their
+defaults:
+
+| Key | Default | What |
+| --- | --- | --- |
+| `inspect_responses` | `false` | Run the CRS response rules (data leakage, SQL error pages, web shells) over upstream responses; upstreams are asked for uncompressed responses |
+| `response_limit_bytes` | 1 MiB | Responses are buffered and inspected up to this size; beyond it only the first part is |
+| `response_types` | `text/html`, `text/plain`, `application/json`, `application/xml`, `text/xml` | Response content types inspected |
+| `scan_uploads` | `false` | Multipart files and binary bodies go to ClamAV (`[antivirus]`) |
+| `websocket` | none (messages not inspected) | WebSocket message inspection; its keys: `waf` (`true`: the WAF judges messages), `max_message_bytes` (1 MiB), `max_messages_per_minute` (0: no limit), `allow_binary` (`true`), `binary` (`"waf"`, below), `compression` (`true`: permessage-deflate accepted) |
+
+A site's API protection (its contract, request bodies against their JSON
+Schemas, BOLA, sensitive data, GraphQL, gRPC) is in the same table,
+`[sites.<name>.api]` (below, under
+[APIs](#behaviour-client-checks-threat-intelligence-apis)). WebSocket violations
 close the connection with 1008 (policy), 1003 (binary), 1009 (size,
 inflated size included), 1007 (a compressed message that does not inflate
 or is not UTF-8 text) or 1013 (the compute threads are full); a protocol
@@ -1190,43 +2062,136 @@ error closes it with 1002 after the upstream's reply in flight has been
 delivered. Each refusal is logged (`WebSocket connection closed by
 policy`, with the reason and close code) and audited.
 
-Response inspection goes on with the request's own WAF transaction, kept
-from the request phases: phases 3 and 4 run after them without evaluating
-the request line, headers or body a second time (with the full CRS, a
-small GET and its response cost 37% fewer instructions, a small JSON POST
-41% fewer; `tools/compare` bench `waf_response`, #138). Where no
-transaction was kept (the head changed on the way, or the rules were
-reloaded in between) the request is evaluated again first, as before.
+WebSocket messages are judged as JSON request bodies to the upgrade URL: a
+JSON object or array as it is, other text as `{"message": ...}`. Binary
+messages (`allow_binary = true`, the default) are judged as the site's
+`binary` says:
+
+| `binary` | A binary message that is valid UTF-8 | Any other binary message |
+| --- | --- | --- |
+| `"waf"` (default) | judged as text | judged as text, each invalid UTF-8 sequence read as U+FFFD |
+| `"limits"` | judged as text, each control character read as a space | not judged by the WAF rules |
+
+Under both, every binary message keeps `max_message_bytes`,
+`max_messages_per_minute`, and (compressed) `edge.max_decompression_ratio`
+and the memory budget; `binary` only decides whether CRS reads it.
+`"limits"` needs `waf = true` and `allow_binary = true` (anything else is
+refused at load).
+
+- **Why "limits".** CRS is written for text, and random bytes read as text
+  trip it. In a test with the full CRS, about a quarter of 64-byte random
+  messages were refused: most for a NUL byte (920270, "invalid character
+  in request", which any message of 1 KiB or more almost always holds),
+  some as SQL injection (942100, libinjection). Protobuf, MessagePack,
+  CBOR, images and audio are refused the same way under `"waf"`, and a
+  binary message over `SecRequestBodyLimit` (the largest `max_body_bytes`
+  of any site, 1 MiB by default) is refused as a too-large body, as text
+  is.
+- **Why valid UTF-8 is always judged.** The opcode is the client's claim.
+  Before `binary` existed (until 2026-12-29), binary messages were never
+  judged, so a client could
+  send its attack text with the binary opcode and pass. A message that
+  decodes as text is judged as text under either setting. Compressed,
+  encrypted or media bytes are practically never valid UTF-8 (a random
+  16-byte message is with odds of 1 in 10,000, a 64-byte one 1 in 10^16).
+  Small messages of protocols with ASCII-only content can be (a short
+  protobuf with small numbers and ASCII strings, the first bytes of a
+  bitmap); they are judged as text. Under `"limits"`, each control
+  character in them (U+0000 to U+001F but tab, line feed and carriage
+  return, and U+007F) is read as a space: binary protocols carry NUL and
+  other control bytes as data, which the CRS would refuse as invalid
+  characters (920270, and 920271 from paranoia level 2) rather than as
+  attack text, and the attack rules still see every other character in
+  place. Under `"waf"`, and in text messages, a NUL byte trips 920270 as
+  in a JSON request body. If that happens with a site's binary protocol,
+  use `"limits"`, or exclude those rules for the site's WebSocket path:
+  `waf.disable_rules` on the attachment of the route that serves it
+  (refused by a floor whose `crs_classes` includes `protocol`).
+- **What "limits" lets through.** Attack text with one invalid byte
+  added (`\xff<script>...`) is not UTF-8, so `"limits"` does not judge it;
+  nor does it refuse a NUL byte for itself (a file name cut short at a
+  NUL, `../x.php\0.png`, is judged as `../x.php .png`).
+  A backend that decodes binary messages leniently reads the attack
+  anyway: Node's `Buffer.toString()` and `TextDecoder` (and so
+  `JSON.parse` of the data), browsers, Java's `new String(bytes, UTF_8)`
+  and Go's `encoding/json` (inside strings) replace the invalid byte with
+  U+FFFD and keep the rest. A strict decoder (Python's `bytes.decode()`,
+  Rust's `str::from_utf8`, serde_json) refuses the message. `"waf"` judges
+  what the lenient decoders read (every ASCII byte stays in place).
+  **`"limits"` is safe only for a backend that treats binary messages as
+  opaque bytes**: it parses them as protobuf, MessagePack, CBOR or media
+  (images, audio), or stores them, and never decodes them as text. Where
+  in doubt, keep `"waf"`.
+- **Fragments and compression.** A message's type is its first frame's;
+  continuation frames join it, and the message is judged whole, inflated
+  (permessage-deflate) first.
+
+**WebSocket conformance.** In the Autobahn test suite run of 2026-12-29
+([benchmarks/proxy-results.md](benchmarks/proxy-results.md), case C5), the
+cases that failed with the WAF blocking are text messages (cases 12.1,
+12.4, 13.* and 9.1 send JSON and HTML files and long text with the text
+opcode, which the CRS refuses as attacks) and are not changed by `binary`.
+The binary cases (12.2 a bitmap, 12.3 German text, 12.5 a PDF) passed
+then, when binary messages were not judged; they are judged now (12.3,
+valid UTF-8, under either setting). The evaluation's `wafi-wsib` variant
+runs `binary = "limits"`; its run of 2026-12-30 refused case 12.2.1 (the
+bitmap's first 16 bytes, ASCII with NULs) for 920270, which `"limits"`
+now reads as spaces.
+
+**Response inspection** goes on with the request's own WAF transaction,
+kept from the request phases: the response phases (3 and 4) run after them
+without evaluating the request line, headers or body a second time (with
+the full CRS, a small GET and its response cost 37% fewer instructions, a
+small JSON POST 41% fewer; `tools/compare` benchmark `waf_response`). Where
+no transaction was kept (the request's head changed on the way, or the
+rules were reloaded in between) the request is evaluated again first.
 
 ### LLM protection
 
-These sections go in the **security policy file** (`[security]
-policy_file`, reloaded when it changes), like the `[sites."…"]` and
-`[antivirus]` sections above; the main configuration refuses `[llm]`.
+LLM protection is the `llm` capability of the **security policy**'s
+profiles (`[security] policy_file`, reloaded when it changes): in
+`[defaults]` for every scope the LLM API serves, in a site's or route's
+attachment (or a profile it names) for that one. It starts from the
+built-in `llm` profile, which detects (logs, never refuses) personal data,
+credentials and prompt injection in prompts and does not scan completions;
+each distinct setting is compiled once (`[limits] llm_guards`). The main
+configuration refuses `[llm]`, and so does the policy at its top level.
+Each finding type takes a mode: `off`, `detect` (log and audit), `redact`
+(replace the matched text, for personal data and credentials) or `block`.
 
 ```toml
-[llm]
-input = { pii = "redact", secrets = "block", injection = "log" }   # off | log | redact | block
+[defaults.llm]
+input = { pii = "redact", secrets = "block", injection = "detect" }   # off | detect | redact | block
 output = { pii = "redact", secrets = "redact" }
+# pii_types = [...]                     # the personal-data detectors run (default: all but IP addresses)
+# patterns = [{ name = "project", regex = "(?i)project-falcon", mode = "block", scope = "both" }]   # scope: input | output | both
 
-[llm.injection_model]                   # local prompt-injection classifier
+[sites.app.routes."/ai/".llm]           # one route's: merged over [defaults]'s
+input = { pii = "block" }
+
+[defaults.llm.injection_model]          # local prompt-injection classifier
 model_dir = "/var/lib/wafi/models/prompt-injection"
-action = "block"                        # log | block
+mode = "block"                          # detect | block (the default)
+threshold = 0.5                         # injection probability from which a text counts
 threads = 2                             # CPU threads, shared by the batches
 max_concurrency = 2                     # batches at once; other texts queue
 max_batch = 8                           # queued texts scored together
 precision = "f16"                       # f16 | f32 | bf16 | int8 (bf16, int8: opt-in)
-timeout_ms = 3000                       # no verdict in time (or none possible in time): pass (fail_open = true) or 503
+timeout_ms = 3000                       # longest wait for a verdict, queueing included
+fail_open = true                        # no verdict in time (or none possible in time): pass, or false: 503
+max_windows = 4                         # 510-token windows scored per text
+latin_only = true                       # score only texts mostly in Latin script
 client_floor_windows = 32               # windows an API key may always have queued; past it, a fair share (429 beyond)
 
-[llm.content_safety]                    # Azure AI Content Safety
+[defaults.llm.content_safety]           # Azure AI Content Safety
 endpoint = "https://my-safety.cognitiveservices.azure.com"
 auth = { kind = "managed_identity" }    # Cognitive Services User on the resource
-prompt_shields = "block"
-harm = "block"
-harm_threshold = 4
-check_output = true                     # completions too, streamed or not
+prompt_shields = "block"                # on user prompts and documents (tool results); default block
+harm = "block"                          # harm categories of prompts; default block
+harm_threshold = 4                      # severity (0, 2, 4, 6) that counts as harmful
+check_output = true                     # completions too, streamed or not (default false)
 output_window_chars = 500               # streamed text analyzed at once
+# fail_open = true                      # the service unreachable: let requests through (default)
 ```
 
 Personal data detectors: email, phone, payment card (Luhn), IBAN and
@@ -1234,7 +2199,7 @@ national IDs of China, Hong Kong, Taiwan, Japan (My Number), Korea, Singapore,
 Malaysia, India (Aadhaar, PAN), Thailand and Indonesia, validated by checksum
 or date; IP addresses opt-in. Credentials: private keys, cloud and SaaS API
 keys and tokens, JWTs, Azure storage keys and SAS, connection-string
-passwords; plus your own `[[llm.patterns]]`. Blocked prompts get
+passwords; plus your own `llm.patterns`. Blocked prompts get
 `400 content_filter` and never reach the model; blocked completions are
 withheld with `finish_reason: "content_filter"`, as Azure OpenAI does.
 Streams are filtered in flight.
@@ -1258,10 +2223,10 @@ What is inspected:
   harmful text reaches the client; a harmful window ends the stream with
   `finish_reason: "content_filter"`. Each window adds one call's latency.
 
-**Prompt-injection classifier.** `[llm.injection_model]` scores user
+**Prompt-injection classifier.** `llm.injection_model` scores user
 messages and tool results with
 [protectai/deberta-v3-base-prompt-injection-v2](https://huggingface.co/protectai/deberta-v3-base-prompt-injection-v2)
-(Apache-2.0) inside the gateway. The `wafi-guard` crate runs it in pure
+(Apache-2.0) inside the gateway. The `wafi-classifier` crate runs it in pure
 Rust, with no Python, PyTorch or ONNX runtime. At start-up it measures
 which of its kernels is fastest on the CPU (AVX-512, AVX2, NEON or
 portable, and the reduced-precision instructions below) and uses those.
@@ -1326,7 +2291,7 @@ rate unchanged.
   layers stay f16, because in int8 they changed verdicts.
 * **Speed** depends on the CPU family. Measured times for each precision,
   1 and 4 threads, short and long texts, are in
-  [choosing Azure VM sizes](azure-vm-sizes.md#classifier-speed-per-cpu-family).
+  [choosing Azure VM sizes](performance/azure-vm-sizes.md#classifier-speed-per-cpu-family).
   - When first measured (2026-12-23, Xeon 8370C, 4 threads, `f16`), a
     12-token prompt took 11 ms, 135 tokens 71 ms and 553 tokens 321 ms.
   - PyTorch on the same CPU took 62 ms at 15 tokens, about 115 ms at 135
@@ -1336,11 +2301,11 @@ rate unchanged.
 
   | Variable | Values | Overrides |
   | --- | --- | --- |
-  | `WAFI_GUARD_ISA` | `x86-64-v4`, `x86-64-v3`, `neon`, `portable` | the kernel level |
-  | `WAFI_GUARD_PRECISION` | `f32`, `f16`, `bf16`, `int8` | the configured precision |
-  | `WAFI_GUARD_DOT` | `amx`, `avx512`, `mmla` | the instruction for bf16 and int8 products |
-  | `WAFI_GUARD_BF16X3` | `on`, `off` | the use of bf16x3 |
-  | `WAFI_GUARD_WIDEN` | `on`, `off` | widening f16 weights a block at a time |
+  | `WAFI_CLASSIFIER_ISA` | `x86-64-v4`, `x86-64-v3`, `neon`, `portable` | the kernel level |
+  | `WAFI_CLASSIFIER_PRECISION` | `f32`, `f16`, `bf16`, `int8` | the configured precision |
+  | `WAFI_CLASSIFIER_DOT` | `amx`, `avx512`, `mmla` | the instruction for bf16 and int8 products |
+  | `WAFI_CLASSIFIER_BF16X3` | `on`, `off` | the use of bf16x3 |
+  | `WAFI_CLASSIFIER_WIDEN` | `on`, `off` | widening f16 weights a block at a time |
 
 **Batching.** Texts waiting for the model are scored together, up to
 `max_batch` (default 8). A lone request is scored at once. Under load, the
@@ -1363,8 +2328,9 @@ or is refused with 503, without first waiting out the timeout. Either way
 an overloaded classifier checks fewer prompts, so size it for the prompt
 rate. With 200 concurrent streams of distinct prompts on a Xeon
 8370C (4 vCPUs, f16), the median time to the first token was 3,053 ms
-before this (every request waited out the timeout) and is 52.5 ms now,
-while the model kept scoring about 40 prompts a second.
+while every request waited out the timeout, and 52.5 ms once requests that
+cannot be scored in time were answered at once, while the model kept
+scoring about 40 prompts a second.
 
 **Fair share between API keys.** The queue is shared by API key: scoring
 threads take texts round robin by key, so one key's backlog does not delay
@@ -1377,12 +2343,12 @@ keeps its text waiting (also alone, and also when the text then times out),
 gets no verdict, and it is **never** let through by `fail_open`:
 - in block mode the request is refused with 429 and `Retry-After: 1`
   (logged as `injection_model_throttled`);
-- in log mode it is logged and passes.
+- in detect mode it is recorded and passes.
 
 Metric result `throttled`. So a key that floods the classifier with
 distinct prompts has its own excess refused, and the other keys' prompts
 keep getting verdicts rather than falling into `fail_open`. A key whose
-prompts stay within the floor is scored exactly as before.
+prompts stay within the floor is never throttled.
 
 **Capacity.** 64-token prompts, milliseconds of scoring per prompt in
 batches of 8 (`batch_bench`), 1 and 4 threads:
@@ -1413,7 +2379,11 @@ How texts are scored:
 
 * **Long texts** are scored in overlapping 510-token windows, up to
   `max_windows` (default 4). A text counts as an injection if any window
-  does.
+  does. A longer text whose scored windows found nothing is *truncated*:
+  the rest could hide an injection, so in block mode the request is
+  refused (400, logged as `injection_model_limit_exceeded`) and in detect
+  mode it is recorded. A request with more texts than the classifier
+  inspects for one request (256) is treated the same way.
 * **Non-Latin text is skipped.** The model is English-trained and its
   verdicts on Chinese, Japanese, Hindi or Thai are unreliable, so by default
   only mostly-Latin texts are scored (`latin_only`).
@@ -1426,7 +2396,8 @@ Metrics:
   included.
 * `wafi_gateway_injection_model_batch_size`: texts scored together.
 * `wafi_gateway_injection_model_results_total{result}`, where `result` is
-  `injection`, `safe`, `cached`, `skipped`, `timeout` or `error`.
+  `injection`, `safe`, `truncated`, `cached`, `skipped`, `timeout`,
+  `overloaded`, `throttled` or `error`.
 
 ### Edge protection and DDoS
 
@@ -1438,7 +2409,7 @@ Connections are protected in layers, cheapest first.
 [edge]
 max_connections = 20000            # whole listener
 max_connections_per_ip = 256       # per client (IPv6: per /64)
-requests_per_minute_per_ip = 1200  # before authentication
+requests_per_minute_per_ip = 1200  # before authentication (0: no per-IP budget)
 tls_handshake_timeout_ms = 10000
 header_read_timeout_ms = 10000     # slowloris
 body_read_timeout_ms = 30000       # slow uploads (408)
@@ -1458,6 +2429,11 @@ tls_session_tickets = true         # TLS 1.3 resumption by tickets (keys in memo
 tls_session_cache = 10000          # sessions kept for resumption by ID (TLS 1.2); 0: none
 tls_tickets_per_connection = 2     # TLS 1.3 tickets after each handshake (1-8)
 tls_prefer_aes128 = true           # AES-128-GCM over AES-256-GCM unless the client puts ChaCha20 first
+max_buffered_body_bytes = 268435456  # request bodies held in memory at once, all clients (0: no cap)
+max_open_fds = 0                   # connections admitted across HTTP and TCP listeners (0: from the file descriptor limit)
+rss_soft_limit_bytes = 0           # memory above which response caches are emptied (0: none)
+rss_hard_limit_bytes = 0           # memory above which new requests (503) and TCP connections are shed (0: none)
+# trusted_proxies, client_ip_header, require_header: behind a CDN (Several instances, SIEM, CDNs)
 ```
 
 * **TLS session resumption.** A returning client resumes its session
@@ -1472,14 +2448,20 @@ tls_prefer_aes128 = true           # AES-128-GCM over AES-256-GCM unless the cli
   client (OpenSSL's default order) that lists AES-256-GCM first; a client
   that lists ChaCha20-Poly1305 first (no AES instructions) keeps its order.
   Under TLS 1.3 AES-128-GCM's key schedule runs on SHA-256, which CPUs
-  accelerate, where AES-256-GCM's runs on SHA-384: on a new connection a
-  request (wrk/OpenSSL, rig D4s_v5, 2026-12-28) proxy CPU fell from
-  411–438 µs to 357–368 µs (−14%) and connections a second rose 13%. Both
-  suites are in every safe default set; set it false for a policy that
-  requires AES-256. `tls_tickets_per_connection` (rustls's default 2):
-  one ticket saved 2–3% on the same load and kept 99.7–99.9% of returning
-  clients resuming (P4), but a client opening several connections at once
-  resumes only as many as it holds tickets, so the default stays 2.
+  accelerate, where AES-256-GCM's runs on SHA-384: with one request per new
+  connection (wrk with OpenSSL, on an Azure D4s_v5 VM, 2026-12-28) the
+  proxy's CPU per request fell from 411–438 µs to 357–368 µs (−14%) and
+  connections a second rose 13%. Both suites are in every safe default
+  set; set it false for a policy that requires AES-256.
+* **Tickets per connection.** `tls_tickets_per_connection` keeps rustls's
+  default of 2. One ticket would save little: 2–3% of CPU on the same load
+  (2026-12-28), and 26–66 thousand of about 9.4 million instructions a new
+  connection (0.3–0.7%, measured with callgrind on 2026-12-29), with the
+  same share of returning clients resuming (99.6–99.9%). But a TLS 1.3
+  ticket is used once, a browser on HTTP/1.1 opens about six connections at
+  once, and each connection past the tickets it holds pays a full
+  handshake, about twice the cost of a resumed one; the small saving does
+  not pay for that (decided 2026-12-29).
 
 * **Kernel TLS (`ktls`, off by default).** After a TLS 1.3 handshake with
   AES-GCM or ChaCha20-Poly1305, the traffic keys go to the kernel (`modprobe
@@ -1487,8 +2469,9 @@ tls_prefer_aes128 = true           # AES-128-GCM over AES-256-GCM unless the cli
   the module, for TLS 1.2 or for other ciphers, rustls keeps the connection.
   A client KeyUpdate ends a kernel TLS connection (browsers do not send one).
   It is off because on Azure, where the NIC does no TLS offload, it costs
-  more CPU than rustls with aws-lc (docs/performance-tuning.md §22); it is
-  for hosts whose NIC encrypts.
+  more CPU than rustls with aws-lc
+  ([performance/tuning.md §22](performance/tuning.md#22-measured-not-adopted-kernel-tls-and-io_uring-2026-12-27));
+  it is for hosts whose NIC encrypts.
 * **A runtime per core.** With `per_core_runtime` (the default), each core
   runs its own single-threaded runtime and accepts connections from the
   shared listening socket.
@@ -1498,7 +2481,17 @@ tls_prefer_aes128 = true           # AES-128-GCM over AES-256-GCM unless the cli
   * Background work (health checks, exporters, HTTP/3, TCP proxies) runs on
     the main runtime.
   * How the gateway was tuned, step by step, and the measurements:
-    [performance-tuning.md](performance-tuning.md).
+    [performance/tuning.md](performance/tuning.md).
+
+* **The compute pool.** CPU work too long to run on a connection's core
+  (large WAF inspections, decompressing bodies, JSON Schema checks) runs
+  on a separate pool of threads, `compute_threads` (half the cores by
+  default), so that one large body does not stall every other connection
+  of its core ([performance/architecture.md](performance/architecture.md)).
+  The pool holds at most `compute_max_jobs` jobs, and each client may
+  always have `compute_key_floor_bytes` of work in it; past that, while
+  others wait, a client gets at most an equal share. Work over either
+  limit is shed (refused) rather than queued ahead of everyone else's.
 
 * **Compressed request bodies.** A body sent with a Content-Encoding is
   decoded for whatever inspects it, on the compute pool (module `decode`;
@@ -1510,13 +2503,11 @@ tls_prefer_aes128 = true           # AES-128-GCM over AES-256-GCM unless the cli
   over its share, sheds the request (503, `rejected:decode_busy`).
 
 * **Long WAF inspections off the core.** A body of `waf_offload_bytes` or
-  more is inspected on the compute pool (`crate::compute`, the
-  `wafi-runtime` scheduler; docs/performance-architecture.md), half the
-  cores by default (`compute_threads`).
+  more is inspected on the compute pool.
   The request waits for the verdict without holding up its core. Inline, a
   64 KiB form (~30 ms of CRS) or a 1 MiB body (~65 ms) stalled every other
   connection of that core.
-  * On rig D4s_v5 (2026-12-27, base `3c1d864`): small WAF requests at
+  * Measured on an Azure D4s_v5 VM (2026-12-27): small WAF requests at
     2,000/s while four connections send large bodies. Next to 1 MiB
     multipart uploads, p99 15.7–19.6 ms inline, 4.8–4.9 ms offloaded; next
     to 64 KiB JSON, p99.9 9.3–69.6 ms inline, 5.8–7.4 ms offloaded.
@@ -1533,23 +2524,23 @@ tls_prefer_aes128 = true           # AES-128-GCM over AES-256-GCM unless the cli
     class: jobs, refusals by reason (`overloaded`, `throttled`, `expired`,
     `panicked`), queue and run time, waiting and running.
   * The same holds for the other checks that read a whole body or message:
-    - a WebSocket text message of `waf_offload_bytes` or more is judged on
+    - a WebSocket message of `waf_offload_bytes` or more is judged on
       these threads, its JSON parse included; a full queue closes the
       connection with 1013 (try again later) in block mode, and lets the
       message pass in detect mode;
-    - a site's JSON Schema check (`schemas`) and its API description's body
-      check run there too for a long body; a full queue sheds the request
+    - a site's API description's body check (its JSON Schemas) runs there
+      too for a long body; a full queue sheds the request
       (503, `rejected:check_busy`), since its body could not be checked.
-  * Not offloaded: gRPC messages, which the WAF does not inspect; streamed
-    LLM output filtering, which works on bounded windows
-    (`output_window_chars`); bodyless requests.
+  * Not offloaded: gRPC messages, which are read a message at a time as
+    they stream; streamed LLM output filtering, which works on bounded
+    windows (`output_window_chars`); bodyless requests.
 
 * **WAF sites on the fast path.** A request with no body to a WAF-enabled
   site is judged by the WAF in the edge guard's fast path and, when nothing
   matches, proxied there too. Only a match (block or detect) goes to the full
   guard, which takes the verdict along rather than evaluating again. A
   request with a body still takes the full path.
-  * On rig D4s_v5 (base `3c1d864`) this served browser GETs through CRS
+  * Measured on an Azure D4s_v5 VM (build of 2026-12-27): browser GETs through CRS
     4.32 at 23.0k requests/s, up from 21.7–21.9k (174 µs of CPU each, down
     from 183–185).
 
@@ -1575,7 +2566,7 @@ tls_prefer_aes128 = true           # AES-128-GCM over AES-256-GCM unless the cli
   refused. Absolute-form targets set `Host`, so routing, the WAF and the
   upstream all see the same host.
 
-The HTTP/1.1, HTTP/2 and HTTP/3 parsers (WaFi's own, `wafi-http`, on one set of message rules: docs/http-architecture.md) close off request smuggling:
+The HTTP/1.1, HTTP/2 and HTTP/3 parsers (WaFi's own, `wafi-http`, on one set of message rules: docs/architecture/http.md) close off request smuggling:
 
 * conflicting `Content-Length` values, invalid lengths, a final encoding
   other than chunked, `Transfer-Encoding` on HTTP/1.0, obs-fold, bare CR and
@@ -1664,7 +2655,7 @@ sudo wafi-gateway xdp status      # passed, allowed, denied, syn_limited, syn,
 * **Metrics.** The service writes its counters every 5 s to `stats_file`,
   and the gateway's `/metrics` shows them:
   * `wafi_gateway_xdp_packets_total{result}`;
-  * `wafi_gateway_xdp_attached{mode}` (0 when the guard stopped);
+  * `wafi_gateway_xdp_attached{mode}` (0 when the filter stopped);
   * `wafi_gateway_xdp_deny_entries` and `wafi_gateway_xdp_allow_entries`.
 * **Reload.** `systemctl reload wafi-xdp` (SIGHUP) reads the configuration
   again, and so does a check every 30 s. A broken configuration is
@@ -1681,7 +2672,7 @@ sudo wafi-gateway xdp status      # passed, allowed, denied, syn_limited, syn,
   stay as they are; they are never emptied.
 * **Azure.** The netvsc driver runs XDP natively (propagated to the
   Accelerated Networking VF) once LRO is off, which the service does itself.
-* **Measured.** In a namespace test (`scripts/test-xdp.sh`, run in CI):
+* **Measured.** In a namespace test (`scripts/test/xdp.sh`, run in CI):
   * a 250 kpps SYN flood from one source was cut to its 20/s rate while
     other clients were served normally;
   * banned and listed sources were dropped within 2 s of the ban;
@@ -1696,9 +2687,12 @@ For that, traffic has to be absorbed before it reaches the VM:
 
 * Azure's free DDoS infrastructure protection covers every public IP;
 * Azure DDoS IP Protection adapts that protection to your traffic, about
-  US$199 per IP a month. In WaFi, set `"ddos_ip_protection": true` in the
-  environment's `gateway` and run `deploy.py ... infra`. (`"http3": true`
-  likewise opens UDP 443 and turns HTTP/3 on.)
+  US$199 per IP a month. Turn it on for the gateway's public IP with
+  `az network public-ip update -g <rg> -n <ip> --ddos-protection-mode Enabled`.
+  A gateway deployed by [spotkeeper](https://github.com/huangyingting/spotkeeper)'s
+  scripts takes `"ddos_ip_protection": true` in its environment file's
+  `gateway` section instead (`"http3": true` there likewise opens UDP 443
+  and turns HTTP/3 on).
 * a CDN or proxy in front (Azure Front Door, Cloudflare), with
   `trusted_proxies` and `require_header` so the origin cannot be reached
   around it.
@@ -1718,7 +2712,8 @@ the challenge passes the challenge step, and its score keeps counting.
 
 ```toml
 [reputation]
-half_life_secs = 600
+half_life_secs = 600             # a score halves in this time
+# max_clients = 1000000         # clients tracked (the lowest scores go first)
 [reputation.signals]            # points per signal (defaults shown)
 waf_block = 5                   # a WAF block (waf_detect = 1 in detect mode)
 rule_block = 3                  # a rule's block or ban
@@ -1727,9 +2722,12 @@ auth_failure = 2                # failed authentication
 challenge_failed = 3            # a wrong proof of work
 ja4_refused = 5                 # a refused TLS fingerprint
 client_mismatch = 4             # client consistency checks
-api_violation = 3               # API positive validation
-antivirus = 10
-schema = 2
+api_violation = 3               # an API contract violation (APIs, below)
+bola_suspect = 8                # suspected BOLA (APIs, below)
+"api:excessive_data" = 6        # a response with far more records than usual
+antivirus = 10                  # an infected upload
+schema = 2                      # a request body against its JSON Schema
+# behavior:<name> signals: the behaviour detector's own points (below)
 
 [[reputation.ladder]]
 score = 10
@@ -1810,8 +2808,8 @@ throttles, network bans, JA4 bans, flagged networks and the mode.
 | `GET /admin/v1/security/enforcement` | what the driver must enforce |
 | `GET /admin/v1/security/enforcement/stream` | the same as server-sent events: a `snapshot`, then each `change` |
 
-The XDP guard follows the stream: a ban, a throttle or the mode reaches the
-driver as it is made (about 50 ms in `scripts/test-xdp.sh`), with a full
+The XDP filter follows the stream: a ban, a throttle or the mode reaches the
+driver as it is made (about 50 ms in `scripts/test/xdp.sh`), with a full
 snapshot every 30 seconds, and every `sync_secs` while the stream is down.
 Throttled sources get their own SYN rate in the driver (counter
 `throttled`).
@@ -1885,28 +2883,182 @@ refresh_secs = 300
 seed_ip_sets = { partner = 30 }                # clients in it start at 30
 ```
 
-**APIs** (`[sites.api]`, per site): discovery records the endpoints
-clients call, as method and path template (numbers, UUIDs, long hex and
-token segments become `{id}`, `{uuid}`, `{hex}`, `{token}`), with calls,
-status classes, query parameters and content types. Calls answered 404,
-405 or 501 are not recorded (scanners would fill the inventory), and a
-full inventory (`max_endpoints`) forgets an endpoint seen only once to make
-room; validation holds
-requests to an OpenAPI 3 description (YAML or JSON): unknown paths (404),
-methods (405), undeclared or missing query parameters (400), JSON bodies
-against their schema (400, 415). Violations are audited (`source = "api"`)
-and signalled (`api_violation`); `detect` only records them.
+**APIs** (`[sites.<name>.api]` in the security policy, by the `name` of a
+proxy or static site in gateway.toml, beside its other protection settings,
+or in a profile the site's attachment names; per site, not per route).
+API protection holds a site's API to a contract, its OpenAPI 3
+description and inline endpoints, and learns what clients actually call.
+It is the only check of request bodies against a JSON Schema. The contract
+is matched in the edge guard against the request's path after the site's
+rewrites and before any route's `strip_prefix`, so its templates are
+written as clients send the paths. Below, `api.bola` and the like stand for
+`[sites.<name>.api.bola]`. The design, threat model and every key are in
+[security/api-contract.md](security/api-contract.md).
+
+- **Switch (`mode`)**: `off | detect | block` for the whole site's API
+  protection and its contract deviations (default `detect`); BOLA, sensitive
+  data, GraphQL and gRPC each take their own `mode` too, `off` leaving that
+  part out.
+- **Discovery (`discover = true`)**: records the endpoints clients call as
+  method and path templates (`/orders/{id}`; `{uuid}`, `{hex}` and
+  `{token}` segments are recognised), with the types of their parameters,
+  leaving out the 404, 405 and 501 answers scanners cause. It sorts every
+  endpoint into one of four states against the contract:
+  `documented_active` (described and called), `drifted` (called otherwise
+  than described), `shadow` (called, not described) and `zombie`
+  (deprecated, unused for `zombie_after_secs`, 30 days by default, or an
+  older version beside a newer one: `/v1` while `/v2` is active). It also
+  notices an endpoint that used to require authentication answering 2xx
+  without it.
+- **Contract validation (`openapi` and/or inline `[[sites.<name>.api.endpoints]]`)**:
+  - *Matching.* The request is matched to its endpoint template; a path no
+    template matches exactly is matched again without regard to ASCII case,
+    so `/API/Orders` is held to `/api/orders`'s contract. Paths are
+    percent-decoded, `.`/`..` and `;` parameters resolved, and a trailing
+    slash ignored.
+  - *Authorization.* OpenAPI `security` requirements and scopes: a missing
+    credential is 401, a caller without the scope 403 (OWASP API Top 10:
+    broken function-level authorization). `x-wafi-bind` ties an object in
+    the path to a claim of the caller's identity (403 on a mismatch).
+  - *Parameters.* The same parameter in two places (query and body, say) is
+    refused (400), as parameter pollution can make the application read
+    another value than the gateway checked. `path`, `query`, `header` and
+    `cookie` parameters are checked against their types (`integer`,
+    `number`, `boolean`, `format: uuid`, `enum`, ranges, patterns, and
+    arrays in OpenAPI's `form`, `simple`, `spaceDelimited` and
+    `pipeDelimited` styles). Encodings the gateway does not validate
+    (`type: object` parameters, `content:` parameter maps) get a warning at
+    load, so they are not silently unchecked.
+  - *Request bodies.* JSON and `*+json` bodies are checked against their
+    schema (400, or 415 for another content type); duplicate keys are
+    refused, and a `readOnly: true` property sent by the client is refused
+    (mass assignment).
+  - *Responses* are checked within a size bound: their status, their
+    `Content-Type`, and `writeOnly: true` properties that must never be
+    returned (decoding gzip, deflate, br and zstd JSON responses first).
+- **BOLA (`api.bola`)**: broken object-level authorization, a client
+  reading objects that are not its own by changing an ID (also called
+  IDOR). Per endpoint and client, the gateway counts the distinct object IDs
+  requested in `window_secs` (`distinct_ids`), IDs stepped through one by
+  one (`sequential_hits`), and the share of 401, 403 and 404 answers
+  (`denied_ratio`), against thresholds and, with `adaptive_baseline`, against
+  what is normal for the endpoint. Optionally (`provenance`), a session's
+  request for an ID the gateway has not seen in that session's earlier
+  responses is flagged, and `x-wafi-requires` makes an endpoint require
+  another to have been called first in the session. `allow_actors` exempts
+  service accounts. With Redis, the counts are shared between instances.
+- **Sensitive data in responses (`api.sensitive_data`)**: the personal-data
+  and credential detectors of LLM protection (contact details, payment
+  cards, IBANs, Asian national IDs, keys and tokens) run over a `sample` of
+  buffered JSON responses, up to `max_bytes` (streamed responses are left
+  alone). Each finding's field (`$.data[*].id_card`) is recorded in the API
+  inventory and its OpenAPI export (`x-wafi-sensitive-data`). `mode` is
+  `off`, `detect`, `redact` or `block` (502). With `excessive_data`, an
+  operation that suddenly returns far more records than usual is flagged
+  (`api:excessive_data`).
+- **GraphQL (`api.graphql`)**, on `paths` (default `/graphql`): a parser
+  with bounds on the query's size, depth, complexity (list arguments
+  multiplying it), aliases, fields, directives, batch size and fragment
+  expansion (circular fragments refused), optional refusal of introspection
+  (`block_introspection`, `allow_typename`), of mutations and subscriptions,
+  and an allow list of persisted queries by SHA-256
+  (`allow_persisted_only`, `persisted_hashes`). Refusals are GraphQL-spec
+  JSON (`{"errors":[...]}`). The string arguments and variables go, whole,
+  to the WAF's request-body phase as `GQL_ARGS` (key `<field>.<argument>`)
+  and `GQL_VARS` (key the variable's path, `input:name`, `ids[0]`), which
+  the semantic rules (rule 210002) inspect, a bodyless GET's too. A WAF
+  refusal of a GraphQL request is a GraphQL-spec error with code `waf`.
+  Extracted names and values past a byte budget (8 times the request, at
+  least 64 KiB) refuse the request (`graphql.too_many_fields`).
+- **gRPC (`api.grpc`)** needs the site's `grpc = true` in gateway.toml
+  (checked when the policy loads). It reads protobuf messages within
+  bounds (message size, depth, fields, string and repeated lengths,
+  compressed messages), allows or denies methods (`allow_methods`,
+  `deny_methods`), and with `descriptor_set` (a compiled `.pb`
+  FileDescriptorSet) refuses unknown methods and fields and wrong wire
+  types; without one it reads the wire format and finds text fields by
+  their UTF-8. Refusals are gRPC statuses. The text fields of the messages
+  read before the request is forwarded go to the WAF's body phase as
+  `GRPC_FIELDS` (key the field path), inspected by the semantic rules as
+  GraphQL values are. Messages that stream after that are judged by the
+  guard itself with the semantic engine, when `[waf] semantic` is on: a
+  finding is refused per `api.grpc`'s `mode`, an incomplete inspection is a
+  detect-mode notice (`grpc.semantic_incomplete`).
+- **Per-deviation modes (`api.policy`)**: each kind of contract deviation
+  can have its own mode (`off`, `detect` or `block`): `unknown_endpoint`,
+  `deprecated_or_zombie`, `auth_violation`, `bfla_scope_violation`,
+  `claim_binding_mismatch`, `param_location_conflict`, `param_validation`,
+  `schema_drift`, `read_only_mass_assignment`, `write_only_data_exposure`,
+  `sequence_violation`, `auth_posture_regression`, `bola_anomaly`, and the
+  three that need no contract (below): `unsigned_token`,
+  `trusted_header_spoofing`, `anonymous_privilege_write`.
+- **Checks without a contract**: on every site with API protection, with
+  or without a contract, three rules no legitimate client breaks are
+  enforced at the site's `mode`: a JSON Web Token without a signature
+  (`alg: none`, or an empty signature) is refused (401,
+  `unsigned_token`); a header only an authenticating proxy sets
+  (`Remote-User`, `X-Remote-User`, `X-WebAuth-User`, `X-Forwarded-User`,
+  `X-Auth-Request-User`, Kong's `X-Consumer-*`, ...) or Next.js's internal
+  `X-Middleware-Subrequest`, sent by a client, is refused (403,
+  `trusted_header_spoofing`; turn it off for a site behind another
+  authenticating proxy that sets one); a write without any credential
+  that sets a role property to an administrator role, or `is_admin` to
+  true, is refused (403, `anonymous_privilege_write`). The lists and
+  their limits are in [security/api-contract.md](security/api-contract.md),
+  **Checks without a contract**.
 
 ```toml
-[[sites]]
-hosts = ["api.example.com"]
-upstreams = ["http://10.0.0.5:8080"]
-api = { discover = true, schema = "/etc/wafi/shop-openapi.yaml", enforce = "block" }
+# security.toml (the site itself, named shop, is in gateway.toml)
+[sites.shop.api]
+discover = true
+openapi = "/etc/wafi/shop-openapi.yaml"
+mode = "block"
+[sites.shop.api.bola]
+mode = "detect"
+[sites.shop.api.sensitive_data]
+sample = 0.1
+max_bytes = 262144
+detectors = ["default"]
+mode = "detect"
+[sites.shop.api.policy]
+unknown_endpoint = "detect"
 ```
 
-`GET /admin/v1/api/inventory?site=api.example.com` lists what was seen;
-`GET /admin/v1/api/openapi?site=...` exports it as an OpenAPI draft to
-start a description from.
+**Reloads.** A site's API protection reloads with the policy (a changed
+file, a version published over the admin API, the `openapi` file or
+`descriptor_set` changing on disk, both watched); its state is the
+site's, by `name`. A policy reload that leaves the
+site's `api` and the files it names as they were keeps it as it is: its
+inventory, BOLA trackers and baselines, sensitive-data baselines and
+runtime contract edits. Any change builds it anew: the inventory, the
+trackers and the baselines start empty, and the contract is the runtime
+edits persisted in `state_dir/api-contracts/<name>.json` when there are
+any (they take precedence over `openapi` and `endpoints`, as after a
+restart; delete the file, or `PUT` a contract, to go back to the
+description), otherwise `openapi` and `endpoints`. With Redis, the
+contract its peers share is applied to the new one, as at startup. A
+contract edit made while a reload rebuilds the site is kept on disk but
+may be missing from the new one until the next restart or edit. A
+gateway.toml reload is a new process: it starts as after a restart (the
+persisted edits, Redis's contract; the inventory and trackers empty), and
+a renamed site starts as a new one: its edits stay in
+`api-contracts/<old name>.json`, which the gateway names in a warning at
+start (move the file to the new name to keep them). A policy
+submitted over the admin API cannot name an `openapi` or `descriptor_set`
+the policy on disk does not (below).
+
+**The API admin endpoints** (`site` is the site's `name`; writes are
+audited, persisted to `state_dir/api-contracts/` and shared with the
+other instances through Redis):
+
+| Endpoint | What |
+| --- | --- |
+| `GET /admin/v1/api/inventory?site=...` | the endpoints seen, in their four states, with a BOLA summary |
+| `GET /admin/v1/api/openapi?site=...` | an OpenAPI draft of everything seen |
+| `GET /admin/v1/api/openapi/patch?site=...` | an OpenAPI patch with the shadow and drifted endpoints only |
+| `GET`, `PUT /admin/v1/api/contract?site=...` | read, or replace without a reload, the whole OpenAPI 3 contract (at most 4 MiB) |
+| `POST`, `DELETE /admin/v1/api/endpoints?site=...` | add (or promote a discovered endpoint into the contract) or retire single endpoints |
+| `POST /admin/v1/api/inventory/block?site=...` | block a shadow or zombie endpoint at once, as a virtual patch |
 
 ### Operators, policy versions, false positives, virtual patches
 
@@ -1918,7 +3070,7 @@ refreshed every five seconds), rule hits and exclusion suggestions, the
 policy (edit, validate, publish to all or canary, versions, rollback,
 instances), virtual patches, and discovered APIs. Sign in through
 `[admin_auth]`, or with the admin token (kept for the browser tab only).
-Buttons follow the operator's role. `scripts/console-smoke.sh` renders every
+Buttons follow the operator's role. `scripts/test/console-smoke.sh` renders every
 tab in headless Chrome.
 
 **Operators.** The admin token can do everything. With `[admin_auth]`,
@@ -1965,6 +3117,14 @@ in the state directory. `stage=canary` reaches instances with
 | `POST /admin/v1/security/policy/promote` | the canary version to all |
 | `GET /admin/v1/security/policy/status` | each instance's version, and errors |
 
+A policy submitted over the admin API (validated, published or rolled
+back to) cannot name a file the policy file on disk does not name in the
+same role (`ip_sets.*.file`, the geo databases, `intel.export_token_file`,
+a site's `api.openapi` and `api.grpc.descriptor_set`), send a
+`bearer_token_file` to another URL, fetch a feed from a private address,
+or change `antivirus.clamd` or an extension's endpoints and files: those
+are the host's to set, in the file.
+
 **False positives.** Every WAF and policy rule that matches is counted:
 blocked or detected, sites, paths, the variables CRS rules matched, sample
 request IDs (`GET /admin/v1/security/rules/stats`). Hits grouped by rule,
@@ -1990,26 +3150,36 @@ curl -X DELETE ... 127.0.0.1:9101/admin/v1/security/patches/cmd
 
 Matches are audited with `source = "patch"`; a patch may expire.
 
-**Origins** should only answer the gateway: see `origin-lockdown.md`
-(`origin_auth` on a site signs every upstream request; `deploy.py
-lock-origin` restricts the network).
+**Origins** should only answer the gateway, or attackers go around it:
+see [origin-lockdown.md](security/origin-lockdown.md). `origin_auth` on a site
+signs every upstream request (`X-WaFi-Origin`, checked by the origin or
+with `wafi-gateway origin verify`), and two network security group rules
+restrict the origin's network to the gateway (origin-lockdown.md gives
+them).
 
 ### Floods that fill the link
+
+A flood that fills the network link cannot be stopped on the VM, but it
+can be noticed: the gateway watches the interface's receive rate and, past
+a share of the VM size's bandwidth for a few seconds, raises an alarm and
+can turn the under-attack mode on.
 
 ```toml
 [volumetric]
 interface = "eth0"
 capacity_mbps = 12500        # the VM size's bandwidth
-threshold = 0.8
-for_secs = 3
+threshold = 0.8              # share of capacity_mbps that counts as a flood
+for_secs = 3                 # sustained this long
 under_attack = true          # also turn the under-attack mode on
 ```
 
-Metrics `wafi_gateway_nic_rx_bits_per_second`, `..._packets_per_second`,
-`..._dropped_per_second`, `wafi_gateway_nic_utilization_percent`; a
-`volumetric_suspected` audit event. Escalation (Azure DDoS IP Protection
-with `deploy.py ENV.json ddos enable --yes`, a scrubbing front) is in
-`ddos-runbook.md`; several gateways in `high-availability.md`.
+Metrics `wafi_gateway_nic_rx_bits_per_second`,
+`wafi_gateway_nic_rx_packets_per_second`,
+`wafi_gateway_nic_rx_dropped_per_second`,
+`wafi_gateway_nic_utilization_percent`; a `volumetric_suspected` audit
+event. What to do next (Azure DDoS IP Protection, a scrubbing service in
+front) is in [ddos-runbook.md](security/ddos-runbook.md); running several gateways
+in [high-availability.md](architecture/high-availability.md).
 
 ### Several instances, SIEM, CDNs
 
@@ -2088,27 +3258,44 @@ accept_incoming = true                      # continue the client's traceparent
 | Validate a change | `wafi-gateway check --config /etc/wafi/gateway.toml` |
 | Apply a configuration change or a new binary | `systemctl reload wafi-gateway`: checks the configuration, then a new process takes over the listening sockets; the old one finishes its requests (up to 60 s). No connection is refused, and a configuration that fails to start leaves the old process serving. HTTP/3 clients reconnect. |
 | Restart | `systemctl restart wafi-gateway` (in-flight requests get 60 s to finish, but new connections are refused while it restarts) |
-| Logs | `journalctl -u wafi-gateway`; requests in `/var/log/wafi/requests.jsonl`; security decisions in `/var/log/wafi/security.jsonl` |
+| Logs | `journalctl -u wafi-gateway` (text, or one JSON object a line with `WAFI_LOG_FORMAT=json`; `RUST_LOG` takes `level`, `target` and `target=level` directives, e.g. `info,rustls=warn`); requests in `/var/log/wafi/requests.jsonl`; security decisions in `/var/log/wafi/security.jsonl` |
 | Reload policy and WAF only | automatic on file change; `kill -HUP $(systemctl show -p MainPID --value wafi-gateway)` |
 | Update the CRS | `sudo wafi-gateway waf update-crs` (verify, test, switch, reload); `waf rollback`; weekly: `systemctl enable --now wafi-crs-update.timer` |
 | Metrics | `curl -H "Authorization: Bearer $(cat /etc/wafi/secrets/gateway-admin.token)" 127.0.0.1:9101/metrics` |
 
-Key metrics: `wafi_gateway_requests_total`, `..._time_to_first_byte_seconds`,
-`..._tokens_total`, `..._rejected_total{reason}`, `..._waf_matches_total`,
-`..._site_requests_total{site,status}`, `..._connections_rejected_total`,
-`..._connections_closed_total{reason}` (idle, send_stall, websocket_idle,
-banned, h2_flood), `..._upstream_healthy{site,upstream}`,
-`..._security_decisions_total{source,action}`,
-`..._security_rule_matches_total{rule,action}`, `..._security_reloads_total`,
-`..._security_exported_total{exporter,result}`, `..._security_redis_errors_total`,
-`..._upstream_retries_total{site,reason}`, `..._cache_lookups_total{site,result}`,
-`..._cache_bytes{site}`, `..._trace_spans_dropped_total{reason}`.
+**Commands.** Every command takes `--config` (default
+`/etc/wafi/gateway.toml`) where it reads the configuration;
+`wafi-gateway <command> --help` lists the options.
+
+| Command | What it does |
+| --- | --- |
+| `serve` | Run the gateway (what the systemd unit runs) |
+| `check [--explain <host> <path>]` | Validate the configuration, the security policy and every file they name, load the WAF rules and plugins, report the WAF presets, and exit; with `--explain`, print a request's scope and protection, each setting with where it comes from |
+| `reload --pid <pid>` | Hand the running gateway's sockets over to a new process with the configuration (what `systemctl reload` runs); if the new process fails, the old one keeps serving and the errors are printed |
+| `version` | The version and the modules included |
+| `waf update-crs [--version 4.32.0] [--sha256 ...] [--file ...] [--no-reload]` | Download a CRS release (default the latest), verify and test it, switch to it and reload; rolled back if the reload fails |
+| `waf rollback`, `waf version` | Switch back to the CRS used before the last update; print the installed CRS version |
+| `xdp run`, `xdp status` | Run the kernel packet filter (the `wafi-xdp` service, as root); print its counters |
+| `origin verify --secret-file ... --value ... --host ... --path ...` | Check an `X-WaFi-Origin` header value as an origin would (exit status 1 when it does not prove the request came through the gateway) |
+| `keys create\|list\|revoke\|enable` | Manage API keys ([Authentication](#authentication)) |
+| `guard fetch-model`, `guard score` | Download the prompt-injection model; score text from standard input ([LLM protection](#llm-protection); `wafi-gateway` only) |
+
+Key metrics: `wafi_gateway_requests_total`, `wafi_gateway_time_to_first_byte_seconds`,
+`wafi_gateway_tokens_total`, `wafi_gateway_rejected_total{reason}`, `wafi_gateway_waf_matches_total`,
+`wafi_gateway_site_requests_total{site,status}`, `wafi_gateway_connections_rejected_total`,
+`wafi_gateway_connections_closed_total{reason}` (idle, send_stall, websocket_idle,
+banned, h2_flood), `wafi_gateway_upstream_healthy{site,upstream}`,
+`wafi_gateway_security_decisions_total{source,action}`,
+`wafi_gateway_security_rule_matches_total{rule,action}`, `wafi_gateway_security_reloads_total`,
+`wafi_gateway_security_exported_total{exporter,result}`, `wafi_gateway_security_redis_errors_total`,
+`wafi_gateway_upstream_retries_total{site,reason}`, `wafi_gateway_cache_lookups_total{site,result}`,
+`wafi_gateway_cache_bytes{site}`, `wafi_gateway_trace_spans_dropped_total{reason}`.
 
 ## Migrating from Caddy
 
 | Caddyfile | wafi-gateway |
 | --- | --- |
-| `example.com { ... }` | `[[sites]] hosts = ["example.com"]` |
+| `example.com { ... }` | `[[sites]] name = "example" hosts = ["example.com"]` |
 | automatic HTTPS | `[tls] mode = "acme"` (certificates per site) |
 | `tls { dns azure ... }` / `*.example.com` | `challenge = "dns-01"`, `dns = { provider = "azure" \| "cloudflare" \| "exec" }` |
 | `on_demand_tls { ask ... }` | `on_demand = { ask = "...", allow = [...] }` |
@@ -2130,7 +3317,7 @@ banned, h2_flood), `..._upstream_healthy{site,upstream}`,
 | `transport http { tls_client_auth ...; tls_trusted_ca_certs ... }` | `upstream_tls = { cert_file, key_file, ca_file }` |
 | `reverse_proxy a b { lb_policy round_robin }` | several `upstreams` |
 | `request_body { max_size 10MB }` | `max_body_bytes` |
-| coraza-caddy | `[waf]` + per-site `waf`; tuning in the security policy |
+| coraza-caddy | `[waf]` (the rules); modes and tuning per site and route in the security policy |
 | caddy-ratelimit | `rate_limit` rules |
 | caddy-l4 (`layer4`) | `[[tcp]]`: plain, TLS terminated, or passed through by SNI |
 | `@blocked remote_ip ...` / geo plugins | `ip`, `ip_set`, `country` conditions |

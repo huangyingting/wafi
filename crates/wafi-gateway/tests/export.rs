@@ -54,11 +54,11 @@ async fn gateway(dir: &std::path::Path, exporters: Vec<ExporterConfig>) -> Strin
     let upstream = serve(wafi_http::router::Router::new().fallback(|| async { "ok" })).await;
     let config = Config {
         sites: vec![Site {
+            name: "default".into(),
             hosts: vec![],
             kind: SiteKind::proxy(),
             upstreams: vec![format!("http://{upstream}")],
             routes: vec![],
-            waf: None,
             max_body_bytes: None,
             ..Default::default()
         }],

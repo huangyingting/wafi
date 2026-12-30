@@ -4,7 +4,7 @@
 //! `test/test-cases/secrules-language-tests` submodule) and v3's own
 //! `test/test-cases/unit`.
 //!
-//! Data: `scripts/testdata/fetch.sh modsecurity`, read from
+//! Data: `scripts/test/testdata/fetch.sh modsecurity`, read from
 //! `$WAFI_TEST_DATA`; skipped when `WAFI_TEST_DATA` is unset.
 //!
 //! Each case is run as v3's `test/unit/unit.cc` runs it: the input and the
@@ -44,10 +44,7 @@ fn known_count(key: &str) -> Option<(usize, String)> {
 }
 
 fn data_dir() -> Option<PathBuf> {
-    let Some(root) = std::env::var_os("WAFI_TEST_DATA") else {
-        eprintln!("WAFI_TEST_DATA unset: skipping (see scripts/testdata/fetch.sh)");
-        return None;
-    };
+    let root = wafi_common::test_env::require("WAFI_TEST_DATA")?;
     Some(PathBuf::from(root))
 }
 
@@ -263,7 +260,7 @@ fn run_case(root: &Path, file: &Path, case: &wafi_common::json::Value, tally: &m
 
 fn run_dir(root: &Path, dir: &Path, tally: &mut Tally) {
     let mut files: Vec<_> = std::fs::read_dir(dir)
-        .unwrap_or_else(|e| panic!("{}: {e}: run scripts/testdata/fetch.sh", dir.display()))
+        .unwrap_or_else(|e| panic!("{}: {e}: run scripts/test/testdata/fetch.sh", dir.display()))
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|e| e == "json"))
         .collect();

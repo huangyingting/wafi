@@ -3,7 +3,7 @@
 
 use super::Error;
 use super::bits::{Backward, load};
-use super::fse::{Table as FseTable, read_ncount};
+use super::fse::{Cell as FseCell, Table as FseTable, read_ncount_into};
 
 /// The longest code libzstd decodes (its table capacity); the format's
 /// encoders stay at 11.
@@ -18,14 +18,41 @@ pub(super) struct Table {
     pub(super) log: u32,
     /// Indexed by the next `log` bits: (symbol, code length).
     cells: Box<[(u8, u8); CELLS]>,
+    /// Indexed by the next `MAX_LOG` bits: the one or two symbols whose
+    /// codes fit in them (as libzstd's `HUF_DEltX2`). Built from `cells`
+    /// when a block's literals are worth it, at most once a tree.
+    pairs: Option<Box<[Pair; CELLS]>>,
+    has_pairs: bool,
 }
 
-/// Reads a Huffman tree description at the start of `src`: the decoding
-/// table and the bytes it took. As libzstd's `HUF_readStats`.
-pub(super) fn read_table(src: &[u8]) -> Result<(Table, usize), Error> {
+/// A double-symbol cell, from the low byte: the symbols (the second one
+/// meaningless when there is one), the bits their codes take, and how many
+/// there are.
+type Pair = u32;
+
+fn pair(first: u8, second: u8, bits: u8, count: u8) -> Pair {
+    u32::from_le_bytes([first, second, bits, count])
+}
+
+/// Literals from which double-symbol decoding pays for building its table
+/// (4096 cells): two symbols a lookup when their codes take 12 bits at
+/// most (libzstd's double-symbol tables take 11, too few for two of the
+/// 6-bit codes of 64 even symbols), so half the dependent lookups. A block
+/// this large has at least 1 KiB of streams (a bit a literal), so the
+/// build is well inside the table-work budget it is charged to.
+const PAIR_FROM: usize = 8192;
+
+/// Reads a Huffman tree description at the start of `src` into `slot`
+/// (reusing its heap table buffer across blocks and concatenated frames),
+/// returning `(bytes_read, table_cells_written)`. As libzstd's `HUF_readStats`.
+pub(super) fn read_table_into(
+    src: &[u8],
+    slot: &mut Option<Table>,
+    fse_scratch: &mut Vec<FseCell>,
+) -> Result<(usize, u64), Error> {
     let &header = src.first().ok_or(Error::Corrupt("missing Huffman tree"))?;
     let mut weights = [0u8; 256];
-    let (count, used) = if header >= 128 {
+    let (count, used, fse_work) = if header >= 128 {
         let count = header as usize - 127;
         let bytes = count.div_ceil(2);
         if bytes + 1 > src.len() {
@@ -35,14 +62,14 @@ pub(super) fn read_table(src: &[u8]) -> Result<(Table, usize), Error> {
             let b = src[1 + i / 2];
             weights[i] = if i % 2 == 0 { b >> 4 } else { b & 15 };
         }
-        (count, bytes + 1)
+        (count, bytes + 1, 0u64)
     } else {
         let size = header as usize;
         if size + 1 > src.len() {
             return Err(Error::Corrupt("Huffman weights past the section"));
         }
-        let count = fse_weights(&src[1..1 + size], &mut weights)?;
-        (count, size + 1)
+        let (count, work) = fse_weights(&src[1..1 + size], &mut weights, fse_scratch)?;
+        (count, size + 1, work)
     };
     // The last weight is implied: what makes the total a power of two.
     let mut rank = [0u32; MAX_LOG as usize + 1];
@@ -75,13 +102,22 @@ pub(super) fn read_table(src: &[u8]) -> Result<(Table, usize), Error> {
     }
     let symbols = count + 1;
     // Cells by weight, lightest (longest code) first, symbols in order.
+    // Every cell in `0..(1 << log)` is overwritten below because the tree is
+    // complete, so reusing `slot`'s buffer needs no 8 KiB zero-fill.
     let mut start = [0u32; MAX_LOG as usize + 2];
     let mut next = 0u32;
     for w in 1..=log as usize {
         start[w] = next;
         next += rank[w] << (w - 1);
     }
-    let mut cells = Box::new([(0u8, 0u8); CELLS]);
+    let table = slot.get_or_insert_with(|| Table {
+        log,
+        cells: Box::new([(0u8, 0u8); CELLS]),
+        pairs: None,
+        has_pairs: false,
+    });
+    table.log = log;
+    table.has_pairs = false;
     for (s, &w) in weights[..symbols].iter().enumerate() {
         if w == 0 {
             continue;
@@ -89,12 +125,17 @@ pub(super) fn read_table(src: &[u8]) -> Result<(Table, usize), Error> {
         let len = (1u32 << w) >> 1;
         let bits = (log + 1 - w as u32) as u8;
         let from = start[w as usize] as usize;
-        for c in &mut cells[from..from + len as usize] {
+        for c in &mut table.cells[from..from + len as usize] {
             *c = (s as u8, bits);
         }
         start[w as usize] += len;
     }
-    Ok((Table { log, cells }, used))
+    // Charge table cells plus fixed/linear work (`weights` zeroing + rank/fill loops + FSE weights).
+    let work = (1u64 << log)
+        .saturating_add(256)
+        .saturating_add(count as u64)
+        .saturating_add(fse_work);
+    Ok((used, work))
 }
 
 /// Errors of one of four Huffman streams: the start marker is named, as it
@@ -156,9 +197,14 @@ impl Fast {
 
 /// FSE-compressed weights: two interleaved states over one backward
 /// stream, as libzstd's `FSE_decompress_usingDTable` (at most 255 out).
-fn fse_weights(src: &[u8], out: &mut [u8; 256]) -> Result<usize, Error> {
-    let (norm, log, used) = read_ncount(src, 255, 6)?;
-    let table = FseTable::build(&norm, log)?;
+fn fse_weights(
+    src: &[u8],
+    out: &mut [u8; 256],
+    scratch: &mut Vec<FseCell>,
+) -> Result<(usize, u64), Error> {
+    let mut norm = [0i16; 256];
+    let (n_sym, log, used) = read_ncount_into(src, 255, 6, &mut norm)?;
+    FseTable::build_into(&norm[..n_sym], log, scratch)?;
     let mut bits = Backward::new(&src[used..])?;
     let mut s1 = bits.read(log) as usize;
     let mut s2 = bits.read(log) as usize;
@@ -171,29 +217,31 @@ fn fse_weights(src: &[u8], out: &mut [u8; 256]) -> Result<usize, Error> {
         if n > CAP - 2 {
             return Err(Error::Corrupt("too many Huffman weights"));
         }
-        let c = table.cells[s1];
+        let c = scratch[s1];
         out[n] = c.symbol;
         n += 1;
         s1 = c.base as usize + bits.read(c.bits as u32) as usize;
         if bits.overflowed() {
-            out[n] = table.cells[s2].symbol;
+            out[n] = scratch[s2].symbol;
             n += 1;
             break;
         }
         if n > CAP - 2 {
             return Err(Error::Corrupt("too many Huffman weights"));
         }
-        let c = table.cells[s2];
+        let c = scratch[s2];
         out[n] = c.symbol;
         n += 1;
         s2 = c.base as usize + bits.read(c.bits as u32) as usize;
         if bits.overflowed() {
-            out[n] = table.cells[s1].symbol;
+            out[n] = scratch[s1].symbol;
             n += 1;
             break;
         }
     }
-    Ok(n)
+    // Charge FSE table cells plus fixed `norm`/`next` zeroing and per-weight decode loop.
+    let work = (1u64 << log).saturating_add(256).saturating_add(n as u64);
+    Ok((n, work))
 }
 
 impl Table {
@@ -233,20 +281,61 @@ impl Table {
         Ok(())
     }
 
-    /// The literals of a block: `n` symbols from one stream or four, into
-    /// `out` (replacing what it held).
-    pub(super) fn decode(
-        &self,
-        src: &[u8],
-        n: usize,
-        four: bool,
-        out: &mut Vec<u8>,
-    ) -> Result<(), Error> {
-        out.clear();
-        out.resize(n, 0);
+    /// Builds the double-symbol cells; returns the work done (cells
+    /// written and read). In the single-symbol table each symbol's cells
+    /// are a run, the longest codes first; a first symbol's cells here are
+    /// its run (in `MAX_LOG` bits), within which the bits after its code
+    /// pick what follows, the same for every first symbol of that code
+    /// length: a row, built once a length and copied for the next symbol
+    /// of that length (whose run comes right after), the first symbol added.
+    fn build_pairs(&mut self) -> u64 {
+        let log = self.log;
+        let scale = MAX_LOG - log;
+        let cells = &*self.cells;
+        let pairs = self
+            .pairs
+            .get_or_insert_with(|| vec![0; CELLS].try_into().expect("CELLS cells"));
+        let mut row_len = 0;
+        let mut i = 0;
+        let mut work = 0u64;
+        while i < 1 << log {
+            let (s1, n1) = cells[i];
+            // Codes are 1 to `log` bits long (a complete tree).
+            let len = CELLS >> n1;
+            let at = i << scale;
+            let (done, run) = pairs.split_at_mut(at);
+            let run = &mut run[..len];
+            if len == row_len {
+                for (p, &q) in run.iter_mut().zip(&done[at - len..]) {
+                    *p = (q & !0xFF) | s1 as Pair;
+                }
+            } else {
+                for (j, p) in run.iter_mut().enumerate() {
+                    let (s2, n2) = cells[((j << n1) >> scale) & (CELLS - 1)];
+                    *p = if n1 + n2 <= MAX_LOG as u8 {
+                        pair(s1, s2, n1 + n2, 2)
+                    } else {
+                        pair(s1, 0, n1, 1)
+                    };
+                }
+                row_len = len;
+            }
+            work += len as u64 + 1;
+            i += 1 << (log - n1 as u32);
+        }
+        self.has_pairs = true;
+        work
+    }
+
+    /// The literals of a block: `out.len()` symbols from one stream or
+    /// four, into `out` (every byte written); returns the table work done
+    /// (the double-symbol cells, when built). `&mut`: they may be.
+    pub(super) fn decode(&mut self, src: &[u8], four: bool, out: &mut [u8]) -> Result<u64, Error> {
+        let n = out.len();
         if !four {
             let mut bits = Backward::new(src)?;
-            return self.finish_stream(&mut bits, out, 0);
+            self.finish_stream(&mut bits, out, 0)?;
+            return Ok(0);
         }
         if src.len() < 10 {
             return Err(Error::Corrupt("four Huffman streams in under 10 bytes"));
@@ -270,30 +359,81 @@ impl Table {
         let (o3, o4) = rest.split_at_mut(segment);
         let streams = [s1, s2, s3, s4];
         let mut fast = [Fast::default(); 4];
-        let mut at = 0;
+        let mut at = [0; 4];
+        let mut work = 0;
         if streams.iter().all(|s| s.len() >= 16) {
             for (f, s) in fast.iter_mut().zip(streams) {
                 *f = Fast::new(s).map_err(unmarked)?;
             }
-            // The four streams interleaved (independent work for the CPU
-            // to overlap), four symbols each a reload, while every stream
-            // has 8 bytes below its window and room for four more (the last
-            // stream is the shortest).
-            let shift = 64 - self.log;
-            let cells = &*self.cells;
-            let [mut f1, mut f2, mut f3, mut f4] = fast;
-            let chunks = o1
-                .as_chunks_mut::<4>()
+            let outs = [&mut *o1, &mut *o2, &mut *o3, &mut *o4];
+            at = if n >= PAIR_FROM {
+                if !self.has_pairs {
+                    work = self.build_pairs();
+                }
+                self.pairs_loop(streams, outs, &mut fast)
+            } else if self.log == MAX_LOG {
+                [self.fast_loop::<4>(MAX_LOG, streams, outs, &mut fast); 4]
+            } else if self.log == 11 {
+                // The usual log (encoders stay at 11): a constant shift.
+                [self.fast_loop::<5>(11, streams, outs, &mut fast); 4]
+            } else {
+                [self.fast_loop::<5>(self.log, streams, outs, &mut fast); 4]
+            };
+        }
+        let mut bits = [
+            fast[0].resume(s1)?,
+            fast[1].resume(s2)?,
+            fast[2].resume(s3)?,
+            fast[3].resume(s4)?,
+        ];
+        let [b1, b2, b3, b4] = &mut bits;
+        self.finish_stream(b1, o1, at[0])?;
+        self.finish_stream(b2, o2, at[1])?;
+        self.finish_stream(b3, o3, at[2])?;
+        self.finish_stream(b4, o4, at[3])?;
+        Ok(work)
+    }
+
+    /// The four streams interleaved (independent work for the CPU to
+    /// overlap), `N` symbols each a reload, `log` bits a lookup (the
+    /// table's log; `N * log` <= 55), while every stream has 8 bytes below
+    /// its container and its output room for `N` more (the last segment
+    /// is the shortest): the symbols written to each output.
+    #[inline(always)]
+    fn fast_loop<const N: usize>(
+        &self,
+        log: u32,
+        [s1, s2, s3, s4]: [&[u8]; 4],
+        [o1, o2, o3, o4]: [&mut [u8]; 4],
+        fast: &mut [Fast; 4],
+    ) -> usize {
+        debug_assert!(N as u32 * log <= 55);
+        let shift = 64 - log;
+        let cells = &*self.cells;
+        let [mut f1, mut f2, mut f3, mut f4] = *fast;
+        let mut at = 0;
+        loop {
+            // A reload moves a container down at most 7 bytes (55 bits and
+            // the 7 left over), so this many rounds keep every `ip` >= 8
+            // before each, unchecked (as libzstd's fast loop).
+            let ip = f1.ip.min(f2.ip).min(f3.ip).min(f4.ip);
+            if ip < 8 {
+                break;
+            }
+            let rounds = ((ip - 8) / 7 + 1).min((o4.len() - at) / N);
+            if rounds == 0 {
+                break;
+            }
+            let end = at + rounds * N;
+            let chunks = o1[at..end]
+                .as_chunks_mut::<N>()
                 .0
                 .iter_mut()
-                .zip(o2.as_chunks_mut::<4>().0)
-                .zip(o3.as_chunks_mut::<4>().0)
-                .zip(o4.as_chunks_mut::<4>().0);
+                .zip(o2[at..end].as_chunks_mut::<N>().0)
+                .zip(o3[at..end].as_chunks_mut::<N>().0)
+                .zip(o4[at..end].as_chunks_mut::<N>().0);
             for (((c1, c2), c3), c4) in chunks {
-                if f1.ip < 8 || f2.ip < 8 || f3.ip < 8 || f4.ip < 8 {
-                    break;
-                }
-                for k in 0..4 {
+                for k in 0..N {
                     c1[k] = f1.symbol(cells, shift);
                     c2[k] = f2.symbol(cells, shift);
                     c3[k] = f3.symbol(cells, shift);
@@ -303,20 +443,139 @@ impl Table {
                 f2.reload(s2);
                 f3.reload(s3);
                 f4.reload(s4);
-                at += 4;
             }
-            fast = [f1, f2, f3, f4];
+            at = end;
         }
-        let mut bits = [
-            fast[0].resume(s1)?,
-            fast[1].resume(s2)?,
-            fast[2].resume(s3)?,
-            fast[3].resume(s4)?,
-        ];
-        let [b1, b2, b3, b4] = &mut bits;
-        self.finish_stream(b1, o1, at)?;
-        self.finish_stream(b2, o2, at)?;
-        self.finish_stream(b3, o3, at)?;
-        self.finish_stream(b4, o4, at)
+        *fast = [f1, f2, f3, f4];
+        at
+    }
+
+    /// As [`Table::fast_loop`] with double-symbol cells (libzstd's
+    /// `HUF_decompress4X2`, wider): four lookups a reload (4 × 12 bits),
+    /// each one or two symbols, while every output has room for ten more
+    /// (so that no lookup decodes past its segment's last symbol). The
+    /// symbols written to each output.
+    fn pairs_loop(
+        &self,
+        [s1, s2, s3, s4]: [&[u8]; 4],
+        [o1, o2, o3, o4]: [&mut [u8]; 4],
+        fast: &mut [Fast; 4],
+    ) -> [usize; 4] {
+        let pairs = self.pairs.as_deref().expect("pairs built");
+        let [mut f1, mut f2, mut f3, mut f4] = *fast;
+        let [mut p1, mut p2, mut p3, mut p4] = [0usize; 4];
+        /// A round's output: up to 8 symbols, each write 2 bytes, at an
+        /// offset kept under 8 (so the writes need no check).
+        type Window = [u8; 10];
+        #[inline(always)]
+        fn step(f: &mut Fast, pairs: &[Pair; CELLS], w: &mut Window, k: &mut usize) {
+            let c = pairs[(f.bits >> (64 - MAX_LOG)) as usize];
+            f.bits <<= (c >> 16) & 0xFF;
+            let at = *k & 7;
+            w[at..at + 2].copy_from_slice(&(c as u16).to_le_bytes());
+            *k += (c >> 24) as usize;
+        }
+        #[inline(always)]
+        fn window(out: &mut [u8], at: usize) -> &mut Window {
+            (&mut out[at..at + 10]).try_into().expect("10 bytes")
+        }
+        loop {
+            let ip = f1.ip.min(f2.ip).min(f3.ip).min(f4.ip);
+            if ip < 8 {
+                break;
+            }
+            let room = (o1.len() - p1)
+                .min(o2.len() - p2)
+                .min(o3.len() - p3)
+                .min(o4.len() - p4);
+            // 48 bits a round: a reload moves a container down 7 bytes at most.
+            let rounds = ((ip - 8) / 7 + 1).min(room.saturating_sub(2) / 8);
+            if rounds == 0 {
+                break;
+            }
+            for _ in 0..rounds {
+                let (w1, w2) = (window(o1, p1), window(o2, p2));
+                let (w3, w4) = (window(o3, p3), window(o4, p4));
+                let mut k = [0usize; 4];
+                for _ in 0..4 {
+                    step(&mut f1, pairs, w1, &mut k[0]);
+                    step(&mut f2, pairs, w2, &mut k[1]);
+                    step(&mut f3, pairs, w3, &mut k[2]);
+                    step(&mut f4, pairs, w4, &mut k[3]);
+                }
+                p1 += k[0];
+                p2 += k[1];
+                p3 += k[2];
+                p4 += k[3];
+                f1.reload(s1);
+                f2.reload(s2);
+                f3.reload(s3);
+                f4.reload(s4);
+            }
+        }
+        *fast = [f1, f2, f3, f4];
+        [p1, p2, p3, p4]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Trees from random weights (direct representation), the double-symbol
+    /// cells against their definition: the first code in the index's bits,
+    /// then the next if it fits in the rest.
+    #[test]
+    fn pairs_are_the_codes_that_fit() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut slot = None;
+        let mut scratch = Vec::new();
+        let mut built = 0;
+        while built < 300 {
+            let count = 2 + (rand() % 120) as usize;
+            let top = 1 + (rand() % 12) as u8;
+            let mut src = vec![127 + count as u8];
+            for _ in 0..count.div_ceil(2) {
+                let w = |r: u64| {
+                    if r % 3 == 0 {
+                        0
+                    } else {
+                        (r % top as u64) as u8 + 1
+                    }
+                };
+                src.push(w(rand()) << 4 | w(rand()));
+            }
+            if read_table_into(&src, &mut slot, &mut scratch).is_err() {
+                continue;
+            }
+            built += 1;
+            let table = slot.as_mut().expect("built");
+            let work = table.build_pairs();
+            assert!(work <= 2 * CELLS as u64, "work {work}");
+            let scale = MAX_LOG - table.log;
+            let cells = &table.cells;
+            let cell = |i: usize| cells[(i & (CELLS - 1)) >> scale];
+            for (i, &got) in table.pairs.as_deref().expect("built").iter().enumerate() {
+                let (s1, n1) = cell(i);
+                let (s2, n2) = cell(i << n1);
+                let want = if n1 + n2 <= MAX_LOG as u8 {
+                    pair(s1, s2, n1 + n2, 2)
+                } else {
+                    pair(s1, 0, n1, 1)
+                };
+                let mask = if want >> 24 == 2 {
+                    u32::MAX
+                } else {
+                    0xFFFF_00FF
+                };
+                assert_eq!(got & mask, want, "index {i} of {src:?}");
+            }
+        }
     }
 }

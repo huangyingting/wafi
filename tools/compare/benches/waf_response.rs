@@ -11,7 +11,7 @@ mod harness;
 use std::net::SocketAddr;
 
 use harness::{Criterion, black_box};
-use wafi_core::waf::{RequestHead, Waf, WafConfig, WafMode};
+use wafi_core::waf::{RequestHead, Waf, WafConfig};
 use wafi_http_types::header::{HeaderMap, HeaderName, HeaderValue};
 
 fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
@@ -27,25 +27,24 @@ fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
 
 fn waf() -> Waf {
     let crs = concat!(env!("CARGO_MANIFEST_DIR"), "/../../third_party/coreruleset");
-    let conf = std::env::temp_dir().join(format!("wafi-bench-waf-{}.conf", std::process::id()));
+    let conf = wafi_common::scratch::Scratch::file("wafi-bench-waf", "conf");
     std::fs::write(
         &conf,
-        format!(
-            "SecRuleEngine On\nSecRequestBodyAccess On\nSecResponseBodyAccess On\n\
-             SecResponseBodyMimeType text/plain text/html application/json\n\
-             SecRule REQUEST_HEADERS:Content-Type \"^application/json\" \
-             \"id:'200001',phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=JSON\"\n\
-             Include {crs}/crs-setup.conf.example\nInclude {crs}/rules/*.conf\n"
-        ),
+        "SecResponseBodyAccess On\n\
+         SecResponseBodyMimeType text/plain text/html application/json\n",
     )
     .unwrap();
-    let waf = Waf::load(&WafConfig {
-        mode: WafMode::Block,
-        rules: vec![conf.clone()],
-    })
-    .unwrap()
+    let waf = Waf::load(
+        &WafConfig {
+            crs: Some(crs.into()),
+            semantic: false,
+            before_crs: Vec::new(),
+            rules: vec![conf.to_path_buf()],
+        },
+        1 << 20,
+        "",
+    )
     .unwrap();
-    std::fs::remove_file(&conf).unwrap();
     waf
 }
 
@@ -84,6 +83,7 @@ fn response(c: &mut Criterion) {
             headers: request_headers,
             authority: None,
             peer,
+            scope: None,
         };
         let mut g = c.benchmark_group(format!("waf_response/{method}"));
         g.bench_function("replayed", |b| {

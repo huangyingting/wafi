@@ -17,6 +17,10 @@
 # (default 1) that many targets at the same time (on a VM: JOBS × AT_ONCE
 # cores). Each target runs in logs/<target>/, where the processes of
 # JOBS > 1 write their fuzz-<n>.log, and its output goes to run.log.
+# A corpus only grows, so before fuzzing, a target's corpus larger than
+# CORPUS_MAX_MB (default 64) is minimised: libFuzzer's -merge=1 (what
+# `cargo fuzz cmin` runs) keeps only the inputs that reach code the others
+# do not. CMIN=always minimises every corpus, CMIN=never none.
 set -uo pipefail
 cd "${FUZZ_DIR:-$(dirname "$0")}" || exit 1
 SECONDS_EACH=${1:?usage: fuzz/run.sh <seconds per target> [target...]}
@@ -65,6 +69,39 @@ run() { # target [env...]
 }
 
 AT_ONCE=${AT_ONCE:-1}
+CMIN=${CMIN:-auto}
+CORPUS_MAX_MB=${CORPUS_MAX_MB:-64}
+
+# Minimise a target's corpus (see above) into a new directory that then
+# replaces it; when the merge fails the corpus stays as it was.
+minimise() { # target
+  local t=$1 c=corpus/$1 mb files
+  [ -d "$c" ] || return 0
+  mb=$(du -sm "$c" | cut -f1)
+  [ "$CMIN" = always ] || [ "$mb" -gt "$CORPUS_MAX_MB" ] || return 0
+  files=$(find "$c" -type f | wc -l)
+  rm -rf "$c.cmin"
+  mkdir -p "$c.cmin" "logs/$t"
+  if (cd "logs/$t" && "$BIN/$t" -merge=1 -timeout=10 -rss_limit_mb=4096 -max_len=65536 \
+    "$OLDPWD/$c.cmin" "$OLDPWD/$c" >cmin.log 2>&1); then
+    rm -rf "$c" && mv "$c.cmin" "$c"
+    echo "== $t: corpus minimised, $files files ($mb MB) -> $(find "$c" -type f | wc -l) files ($(du -sm "$c" | cut -f1) MB)"
+  else
+    rm -rf "$c.cmin"
+    echo "== $t: corpus minimising failed, kept as it was (logs/$t/cmin.log)"
+  fi
+}
+
+if [ "$CMIN" != never ]; then
+  for t in "${TARGETS[@]}"; do
+    while [ "$(jobs -rp | wc -l)" -ge "$AT_ONCE" ]; do
+      wait -n
+    done
+    minimise "$t" &
+  done
+  wait
+fi
+
 runs=()
 for t in "${TARGETS[@]}"; do
   runs+=("$t")

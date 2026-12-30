@@ -1,130 +1,325 @@
+# The gate (layer 1, docs/development/testing.md) on every push to dev and
+# every pull request to dev or main: scripts/test/gate.sh's steps, as the
+# build VM runs them (scripts/dev/vm.sh), split into jobs that fit a
+# 4-vCPU runner, plus the differential tests against the crates WaFi
+# replaced, a benchmark smoke run and the dependency policy (cargo-deny).
+# The tests are strict (WAFI_TEST_STRICT=1, set by gate.sh): a missing test
+# dependency fails, so a green run means every test ran.
+#
+# One job, ci-ok, sums up the others: it is the check that branch
+# protection requires (docs/development/releases.md). The release workflow
+# (release.yml) runs this workflow again on the commit it releases.
 name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [dev]
   pull_request:
+    branches: [dev, main]
+  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
+# One run per pull request or branch. A newer push to a pull request (or a
+# scratch branch) cancels the run in progress; on dev and main the run in
+# progress finishes and only the newest waiting run follows it, so that a
+# busy dev still gets a verdict. (github.workflow is the caller's name when
+# release.yml calls this workflow: its run is a group of its own.)
+concurrency:
+  group: gate-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/dev' && github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  # The test data, kept between runs (actions/cache below).
+  TESTDATA: /home/runner/wafi-testdata
+
+# bash -eo pipefail (a step's pipe fails when a command in it does).
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  rust:
+  # cargo fmt --check and clippy -D warnings (gate.sh fmt clippy).
+  lint:
     runs-on: ubuntu-24.04
-    # Several instances sharing state (tests/shared_state.rs).
-    services:
-      redis:
-        image: redis:7-alpine
-        ports:
-          - 6379:6379
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
+          toolchain: stable
           components: rustfmt, clippy
+          targets: wasm32-wasip1
+      # Build caches are saved by runs on dev only (the repository's 10 GB
+      # of cache would otherwise churn); every branch restores dev's.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: lint
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+      - run: scripts/test/gate.sh fmt clippy
+        env:
+          OUT: ${{ runner.temp }}/gate
+      - name: The logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gate-lint
+          path: ${{ runner.temp }}/gate
+          retention-days: 14
+
+  # The workspace's tests in four groups of crates side by side
+  # (scripts/test/gate.sh test:<group>; "rest" is every crate in no other
+  # group), each with the test data, the guard model, the reference
+  # programs and Redis (plain, AUTH, ACL, TLS).
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    # The release profile without thin LTO and with parallel code
+    # generation: the same code and the same optimisation level, built in a
+    # fraction of the time on a small runner.
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [base, waf, core, rest]
+    name: test (${{ matrix.group }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
           # wafi-wasm's tests build a proxy-wasm plugin with the Rust SDK.
           targets: wasm32-wasip1
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: test-${{ matrix.group }}
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+      - name: Tools (libpcre2 for the regex reference, Redis), kernel TLS
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libpcre2-dev redis-server >/dev/null
+          sudo systemctl stop redis-server || true
+          sudo modprobe tls
+      - name: The test data
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            /home/runner/wafi-testdata
+            !/home/runner/wafi-testdata/guard-model
+          key: testdata-all-${{ hashFiles('scripts/test/testdata/*.sh') }}
+      - name: The guard model
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/runner/wafi-testdata/guard-model
+          key: guard-model-${{ hashFiles('crates/wafi-llm/src/guard/injection_model.rs') }}
+      - run: scripts/test/gate.sh "test:${{ matrix.group }}"
         env:
-          WAFI_TEST_REDIS_URL: redis://127.0.0.1:6379
+          OUT: ${{ runner.temp }}/gate
+      - name: The logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gate-test-${{ matrix.group }}
+          path: |
+            ${{ runner.temp }}/gate
+            !${{ runner.temp }}/gate/redis
+          retention-days: 14
 
-  # The WAF engine against the OWASP CRS regression corpus (exact-count gate
-  # at the pinned commit; crates/wafi-modsec/README.md).
-  waf-conformance:
+  # Every crate's ext_* conformance runners with their data, strict
+  # (gate.sh suites), and the OWASP CRS regression corpus, exact pass
+  # count (gate.sh crs).
+  conformance:
     runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: scripts/crs-conformance.sh
-
-  # The WAF engine against ModSecurity v3.0.19's own regression and unit
-  # suites (v3.0.14's regression suite too), libinjection's and the digest
-  # vectors. Known failures are ratcheted in crates/wafi-modsec/tests/data/
-  # *.known: a new failure fails the job. The runners skip when
-  # WAFI_TEST_DATA is unset, so the job sets it and fetches the data
-  # (pinned, SHA-256 checked, cached by the fetch script's contents).
-  waf-modsecurity-suites:
-    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    # As in test: the release profile built faster, the same code.
     env:
-      WAFI_TEST_DATA: /home/runner/wafi-testdata
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    strategy:
+      fail-fast: false
+      matrix:
+        step: [suites, crs]
+    name: ${{ matrix.step }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/cache@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.step }}
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+      - name: libpcre2 (the regex reference program, built with the data)
+        if: matrix.step == 'suites'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libpcre2-dev >/dev/null
+      - name: The test data
+        if: matrix.step == 'suites'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            /home/runner/wafi-testdata
+            !/home/runner/wafi-testdata/guard-model
+          key: testdata-all-${{ hashFiles('scripts/test/testdata/*.sh') }}
+      - name: The guard model
+        if: matrix.step == 'suites'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/runner/wafi-testdata/guard-model
+          key: guard-model-${{ hashFiles('crates/wafi-llm/src/guard/injection_model.rs') }}
+      - run: scripts/test/gate.sh "${{ matrix.step }}"
+        env:
+          OUT: ${{ runner.temp }}/gate
+      - name: The logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gate-${{ matrix.step }}
+          path: ${{ runner.temp }}/gate
+          retention-days: 14
+
+  # The release gateway end to end: proxy features over real TLS, the
+  # console in headless Chrome, ACME against Pebble (Docker), the XDP guard
+  # in a network namespace (sudo, clang).
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    # As in test: the release profile built faster, the same code.
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: e2e
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+      - run: scripts/test/gate.sh e2e
+        env:
+          OUT: ${{ runner.temp }}/gate
+      - name: The logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gate-e2e
+          path: ${{ runner.temp }}/gate
+          retention-days: 14
+
+  # tools/compare: ours against the crates replaced, at the versions
+  # replaced, on random, generated and edited inputs (deliberate
+  # differences listed in tools/compare/README.md), at their normal size;
+  # the nightly run uses twenty times the inputs.
+  differential:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: tools/compare
+          key: differential
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+      # V8, the oracle for ECMA-262 pattern syntax (RegExp modifiers and
+      # duplicate group names need a recent one).
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - name: The test data (JSON-Schema-Test-Suite, the CRS tests)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /home/runner/wafi-testdata
-          key: wafi-testdata-${{ hashFiles('scripts/testdata/fetch.sh') }}
-      - run: scripts/testdata/fetch.sh modsecurity libinjection rfc cavp
-      - run: >-
-          cargo test --release -p wafi-modsec
-          --test ext_modsec_regression --test ext_modsec_unit
-          --test ext_libinjection --test ext_digests -- --nocapture
+          key: testdata-compare-${{ hashFiles('scripts/test/testdata/fetch.sh') }}
+      - name: Fetch JSON-Schema-Test-Suite and the CRS tests (YAML)
+        run: WAFI_TEST_DATA=$TESTDATA scripts/test/testdata/fetch.sh jsts crs_tests
+      - name: Differential tests
+        working-directory: tools/compare
+        run: |
+          export WAFI_TEST_JSON_SCHEMA=$TESTDATA/json-schema-test-suite/validation \
+            WAFI_TEST_YAML_CORPUS=$TESTDATA/crs-tests
+          cargo test --profile compare
 
-  # The XDP filter end to end in a network namespace (needs root; clang
-  # compiles the eBPF program).
-  xdp:
+  # The benchmarks: every one runs (briefly), and key ones' instructions
+  # per iteration, ours and the replaced crate's, stay within 15% of
+  # tools/compare/benches/callgrind-baseline.tsv
+  # (scripts/perf/micro/callgrind-check.sh; portable code on both sides).
+  bench-smoke:
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p wafi-gateway
-      - run: scripts/test-xdp.sh
-      # The proxy features with the release binary over real TLS: client
-      # certificates, rules, CORS, balancing, the cache, tracing, a reload
-      # under load.
-      - run: python3 scripts/proxy-e2e.py
-      # The console in headless Chrome (preinstalled on the runner).
-      - run: GW=target/release/wafi-gateway scripts/console-smoke.sh
-
-  # Certificates from Pebble (Let's Encrypt's test CA): every challenge,
-  # wildcards, on-demand issuance, the cache.
-  acme:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p wafi-gateway
-      - run: scripts/acme-pebble-check.sh
-
-  actuator:
-    runs-on: ubuntu-24.04
-    defaults:
-      run:
-        working-directory: actuator
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
-          python-version: "3.12"
-      - run: pip install -r requirements.txt
-      - run: python -m unittest discover -s tests -v
-      # deploy.py's pure parts (NSG rules, DDoS protection, gateway layout).
-      - run: python -m unittest discover -s ../scripts/tests -v
-
-  end-to-end:
-    runs-on: ubuntu-24.04
-    needs: [rust, actuator]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-python@v5
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          python-version: "3.12"
-      - run: pip install -r actuator/requirements.txt
-      - run: cargo build --workspace
-      - run: python scripts/local-e2e.py
+          workspaces: |
+            .
+            tools/compare
+          key: bench-smoke
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind >/dev/null
+      - name: wafi-modsec's benchmarks compile
+        run: cargo bench -p wafi-modsec --no-run
+      # The YAML benchmark reads the CRS regression tests where
+      # scripts/test/crs-conformance.sh checks the CRS out; without them
+      # it measures nothing and callgrind-check.sh fails (NOT MEASURED).
+      - name: The test data (the CRS tests)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/runner/wafi-testdata
+          key: testdata-crs-tests-${{ hashFiles('scripts/test/testdata/fetch.sh') }}
+      - name: The CRS tests (YAML)
+        run: |
+          WAFI_TEST_DATA=$TESTDATA scripts/test/testdata/fetch.sh crs_tests
+          mkdir -p crates/wafi-modsec/test-rules/crs
+          ln -sfn "$TESTDATA/crs-tests/tests" crates/wafi-modsec/test-rules/crs/tests
+      - name: Every comparison benchmark runs
+        working-directory: tools/compare
+        run: WAFI_BENCH_QUICK=1 cargo bench
+      - name: Instruction counts against the baseline
+        run: scripts/perf/micro/callgrind-check.sh
 
-  bicep:
+  # The dependency policy (deny.toml): known vulnerabilities, unmaintained
+  # and yanked crates, licences, duplicate and banned crates, sources.
+  deny:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - run: az bicep install
-      - run: for f in infra/*/main.bicep; do az bicep build --file "$f" --stdout > /dev/null; done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+        with:
+          tool: cargo-deny@0.22.0
+      - run: scripts/test/deny.sh
+
+  # The one check branch protection requires: every job above succeeded.
+  # A failed, cancelled or skipped job fails it.
+  ci-ok:
+    if: always()
+    needs: [lint, test, conformance, e2e, differential, bench-smoke, deny]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          bad=$(echo "$NEEDS" | jq -r '[to_entries[] | select(.value.result != "success") | .key] | join(" ")')
+          if [ -n "$bad" ]; then
+            echo "::error::not successful: $bad"
+            exit 1
+          fi

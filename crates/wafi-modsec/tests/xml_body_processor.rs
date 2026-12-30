@@ -148,8 +148,10 @@ fn elements_are_named_by_their_path() {
     ));
 }
 
+/// An attribute is in XML://@* and, as v3 adds it, an argument
+/// `<path>.@<name>`.
 #[test]
-fn attributes_are_in_xml_not_args() {
+fn attributes_are_in_xml_and_args() {
     let attribute = |target: &str| {
         let rules = format!(
             "SecRuleEngine On\nSecParseXmlIntoArgs On\nSecRule {target} \"@streq 7\" \"id:1,phase:2,deny\""
@@ -161,18 +163,30 @@ fn attributes_are_in_xml_not_args() {
         )
     };
     assert!(attribute("XML://@*"));
-    assert!(!attribute("ARGS"));
+    assert!(attribute("ARGS:xml.order.item.@id"));
 }
 
+/// An element with children is an argument only for its own text (mixed
+/// content, joined around the children), as v3 adds it; blanks between
+/// tags are none.
 #[test]
-fn an_element_with_a_child_is_not_an_argument() {
-    let rules = "SecRuleEngine On\n\
-         SecParseXmlIntoArgs On\n\
-         SecRule ARGS_NAMES \"@streq xml.order\" \"id:1,phase:2,deny\"";
+fn an_element_with_a_child_is_an_argument_for_its_own_text() {
+    let rules = |operator: &str| {
+        format!(
+            "SecRuleEngine On\n\
+             SecParseXmlIntoArgs On\n\
+             SecRule ARGS:xml.order \"{operator}\" \"id:1,phase:2,deny\""
+        )
+    };
+    let body = br#"<order>pre<item>widget</item>post</order>"#;
+    assert!(run(&rules("@streq prepost"), "application/xml", body));
+    let blank = br#"<order>
+  <item>widget</item>
+</order>"#;
     assert!(!run(
-        rules,
+        &rules("@unconditionalMatch"),
         "application/xml",
-        br#"<order>pre<item>widget</item></order>"#
+        blank
     ));
 }
 
@@ -472,7 +486,7 @@ fn xmlns_entities_are_validated_and_latin1_attributes_are_preserved() {
 }
 
 #[test]
-fn pass17_content_type_charset_smuggling_sets_reqbody_error() {
+fn content_type_charset_smuggling_sets_reqbody_error() {
     let body = br#"<root><v>ok</v></root>"#;
     // Valid quoted parameter with benign semicolon and valid quoted charset passes.
     assert!(!run(
@@ -570,4 +584,27 @@ fn pass17_content_type_charset_smuggling_sets_reqbody_error() {
         mp_tx.has_intervention(),
         "reverse-order comma-folded multipart Content-Type must trigger MULTIPART_STRICT_ERROR"
     );
+}
+
+#[test]
+fn xml_1_0_strict_prolog_comment_cdata_and_control_bytes_set_reqbody_error() {
+    for bad in [
+        b"<r>\x0c<a>ok</a></r>".as_slice(),
+        b"<r><a>\x01</a></r>".as_slice(),
+        b"<r><a>caf\xe9</a></r>".as_slice(),
+        "<r><a>\u{fffe}</a></r>".as_bytes(),
+        b"<r><!--a--b--></r>".as_slice(),
+        b"<r><!--a---></r>".as_slice(),
+        b"<r>a]]>b</r>".as_slice(),
+        b" <?xml version=\"1.0\"?><r/>".as_slice(),
+        b"<?XML version=\"1.0\"?><r/>".as_slice(),
+        b"<!DOCTYPE r><!DOCTYPE r><r/>".as_slice(),
+        b"<!doctype r><r/>".as_slice(),
+    ] {
+        assert!(
+            run(BODY_ERROR_RULE, "application/xml", bad),
+            "expected REQBODY_ERROR for {:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
 }

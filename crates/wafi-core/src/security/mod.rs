@@ -10,6 +10,7 @@ pub mod bots;
 pub mod challenge;
 pub mod consistency;
 pub mod counter;
+pub mod detectors;
 pub mod distribution;
 pub mod export;
 pub mod feeds;
@@ -18,6 +19,7 @@ pub mod ipset;
 pub mod ja4;
 pub mod patches;
 pub mod policy;
+pub mod profiles;
 pub mod reputation;
 pub mod rule_stats;
 pub mod shared;
@@ -47,6 +49,7 @@ use self::policy::{Action, Facts, Policy, PolicyFile};
 use self::state::State;
 use crate::config::Config;
 use crate::metrics::Metrics;
+use crate::paths::PathCase;
 use crate::waf::Waf;
 
 /// What the edge learned about a request, available to later stages as a
@@ -238,6 +241,22 @@ struct PolicyProvenance {
     trusted_refs: policy::TrustedPolicyRefs,
 }
 
+/// Warn about API contract edits kept for no current site: a site renamed
+/// starts with fresh API state, its edits left under the old name.
+fn warn_orphaned_contracts(state_dir: &std::path::Path, config: &Config) {
+    let names: Vec<&str> = if config.sites.is_empty() {
+        vec!["default"]
+    } else {
+        config.sites.iter().map(|s| s.name.as_str()).collect()
+    };
+    for file in crate::api::orphaned_contract_files(state_dir, names) {
+        tracing::warn!(
+            file = %file.display(),
+            "API contract edits of no current site (renamed or removed?): its new name starts afresh; move the file to <state_dir>/api-contracts/<name>.json to keep them"
+        );
+    }
+}
+
 fn provenance_path(config: &Config) -> Option<PathBuf> {
     let policy_file = config.security.policy_file.as_ref()?;
     match &config.security.state_dir {
@@ -311,6 +330,7 @@ pub struct Security {
     pub requests: counter::Sharded,
     pub refusals: counter::Sharded,
     dns: Current<DnsChecks>,
+    api_contract_tx: tokio::sync::broadcast::Sender<String>,
     metrics: SecurityMetrics,
 }
 
@@ -356,6 +376,9 @@ impl Security {
     pub fn new(config: &Config, metrics: &Metrics) -> anyhow::Result<Self> {
         let config = Arc::new(config.clone());
         let state_dir = config.security.state_dir.clone();
+        if let Some(dir) = &state_dir {
+            warn_orphaned_contracts(dir, &config);
+        }
         let feeds = Feeds::new(state_dir.clone());
         // Virtual patches kept here (with Redis they arrive with the sync).
         let patch_file = state_dir.as_ref().map(|d| d.join("patches.json"));
@@ -373,6 +396,7 @@ impl Security {
         let loaded = Self::load(
             &config,
             &feeds,
+            None,
             None,
             true,
             &patch_set.seclang,
@@ -423,6 +447,7 @@ impl Security {
             requests: counter::Sharded::default(),
             refusals: counter::Sharded::default(),
             dns: Current::from_pointee(DnsChecks::new(Dns::system())),
+            api_contract_tx: tokio::sync::broadcast::channel(64).0,
             policy: Current::from_pointee(loaded.policy),
             waf: CurrentOption::new(loaded.waf.flatten().map(Arc::new)),
             tuning: Mutex::new(loaded.tuning),
@@ -455,10 +480,13 @@ impl Security {
     }
 
     /// Read and compile the policy; load the WAF when its tuning changed
-    /// (`previous` is the tuning in use) or when forced.
+    /// (`previous` is the tuning in use) or when forced. `in_force` is the
+    /// policy in force, whose unchanged API protections are kept.
+    #[allow(clippy::too_many_arguments)]
     fn load(
         config: &Config,
         feeds: &Feeds,
+        in_force: Option<&Policy>,
         previous: Option<&str>,
         force_waf: bool,
         patches: &str,
@@ -489,14 +517,14 @@ impl Security {
         } else {
             None
         };
-        let policy = Policy::compile_with_trusted_feeds(file, feeds, config, trusted_feed_urls)?;
-        let mut tuning = waf_tuning::generate(config, &policy.waf)?;
-        tuning.push_str(&waf_tuning::response_directives(&policy));
-        tuning.push_str(patches);
+        let policy =
+            Policy::compile_with_trusted_feeds(file, feeds, config, trusted_feed_urls, in_force)?;
+        let tuning = waf_tuning::render(&policy, patches)?;
         let waf = match &config.waf {
-            Some(waf_config) if force_waf || previous != Some(tuning.as_str()) => {
-                Some(Waf::load_with(waf_config, &tuning).context("loading WAF rules")?)
-            }
+            Some(waf_config) if force_waf || previous != Some(tuning.as_str()) => Some(Some(
+                Waf::load(waf_config, config.largest_body_limit(), &tuning)
+                    .context("loading WAF rules")?,
+            )),
             _ => None,
         };
         paths.extend(policy.watched.iter().cloned());
@@ -514,7 +542,7 @@ impl Security {
     /// (`wafi-gateway check`).
     pub fn check(config: &Config) -> anyhow::Result<(Policy, Option<Waf>)> {
         let feeds = Feeds::new(None);
-        let loaded = Self::load(config, &feeds, None, true, "", None, None)?;
+        let loaded = Self::load(config, &feeds, None, None, true, "", None, None)?;
         Ok((loaded.policy, loaded.waf.flatten()))
     }
 
@@ -533,9 +561,11 @@ impl Security {
         let last_api_hash = *self.last_api_policy_hash.lock().unwrap();
         let result = tokio::task::spawn_blocking(move || {
             let patches = this.patches.load().seclang.clone();
+            let in_force = this.policy.load_full();
             Self::load(
                 &this.config,
                 &this.feeds,
+                Some(&in_force),
                 Some(&previous),
                 force_waf,
                 &patches,
@@ -550,7 +580,26 @@ impl Security {
                 let rules = loaded.policy.rules.len();
                 *self.state.syn_factor.lock().unwrap() = loaded.policy.under_attack.syn_factor;
                 self.feeds.retain(&loaded.policy.feed_urls);
+                // A site's API protection built anew takes the contract its
+                // peers share (Redis), as at startup.
+                let rebuilt: Vec<String> = {
+                    let old = self.policy.load();
+                    loaded
+                        .policy
+                        .sites
+                        .iter()
+                        .filter(|(name, site)| {
+                            site.api.as_ref().is_some_and(|api| {
+                                old.api(name).is_none_or(|old| !Arc::ptr_eq(old, api))
+                            })
+                        })
+                        .map(|(name, _)| name.clone())
+                        .collect()
+                };
                 self.policy.store(Arc::new(loaded.policy));
+                for site in rebuilt {
+                    let _ = self.api_contract_tx.send(site);
+                }
                 if let Some(waf) = loaded.waf {
                     self.waf.store(waf.map(Arc::new));
                     tracing::info!("WAF rules reloaded");
@@ -699,10 +748,9 @@ impl Security {
             let policy = self.policy.load_full();
             let config = self.config.clone();
             tokio::task::spawn_blocking(move || {
-                let mut tuning = waf_tuning::generate(&config, &policy.waf)?;
-                tuning.push_str(&waf_tuning::response_directives(&policy));
-                tuning.push_str(&set.seclang);
-                Waf::load_with(&waf, &tuning).context("loading WAF rules with the patch")
+                let tuning = waf_tuning::render(&policy, &set.seclang)?;
+                Waf::load(&waf, config.largest_body_limit(), &tuning)
+                    .context("loading WAF rules with the patch")
             })
             .await
             .context("validation task failed")??;
@@ -726,11 +774,12 @@ impl Security {
                 &Feeds::new(None),
                 &config,
                 Some(&trusted.feed_urls),
+                None,
             )?;
-            let mut tuning = waf_tuning::generate(&config, &policy.waf)?;
-            tuning.push_str(&waf_tuning::response_directives(&policy));
+            let tuning = waf_tuning::render(&policy, "")?;
             if let Some(waf) = &config.waf {
-                Waf::load_with(waf, &tuning).context("loading WAF rules")?;
+                Waf::load(waf, config.largest_body_limit(), &tuning)
+                    .context("loading WAF rules")?;
             }
             Ok(())
         })
@@ -918,7 +967,7 @@ impl Security {
                 rates.packets_per_second,
                 rates.dropped_per_second
             );
-            tracing::error!(%detail, "volumetric attack suspected: see docs/ddos-runbook.md");
+            tracing::error!(%detail, "volumetric attack suspected: see docs/security/ddos-runbook.md");
             self.audit.record(SecurityEvent {
                 ts: wafi_common::util::unix_now(),
                 action: "detect".into(),
@@ -1011,6 +1060,9 @@ impl Security {
                                         tokio::spawn(async move { this.sync_policy().await });
                                     }
                                 }
+                                Ok(shared::Message::ApiContract { site }) => {
+                                    let _ = this.api_contract_tx.send(site);
+                                }
                                 Ok(change) => this.state.apply(change),
                                 Err(e) => {
                                     tracing::warn!(error = %e, "ignoring a malformed state message")
@@ -1074,6 +1126,7 @@ impl Security {
                 &patch.id,
                 &rule_stats::Hit {
                     site: facts.host,
+                    route: None,
                     path: facts.path,
                     blocked: !rule.dry_run,
                     request_id: "",
@@ -1102,6 +1155,7 @@ impl Security {
                 &rule.name,
                 &rule_stats::Hit {
                     site: facts.host,
+                    route: None,
                     path: facts.path,
                     blocked: !rule.dry_run
                         && matches!(
@@ -1271,7 +1325,8 @@ fn signal_of(source: &str, action: &str) -> Option<&'static str> {
         ("challenge", _) => "challenge_failed",
         ("antivirus", "block") => "antivirus",
         ("schema", "block") => "schema",
-        ("api", "block" | "detect") => "api_violation",
+        ("api" | "api_graphql" | "api_grpc", "block" | "detect") => "api_violation",
+        ("api_bola", "block" | "detect") => "bola_suspect",
         ("behavior", _) => return None,
         _ => return None,
     })
@@ -1674,17 +1729,17 @@ impl Security {
 
     /// Whether a response to this request counts for a behaviour detector
     /// (checked before spending anything on it).
-    pub fn observes(&self, method: &str, path: &str, status: u16) -> bool {
+    pub fn observes(&self, method: &str, path: &str, case: PathCase, status: u16) -> bool {
         self.policy
             .load()
             .behavior
             .iter()
-            .any(|d| d.matches(method, path, status))
+            .any(|d| d.matches(method, path, case, status))
     }
 
     /// Count a response toward the behaviour detectors it matches; a
     /// detector that fires signals the client's reputation and is audited.
-    pub async fn observe(&self, ip: IpAddr, method: &str, path: &str, status: u16) {
+    pub async fn observe(&self, ip: IpAddr, method: &str, path: &str, case: PathCase, status: u16) {
         if self.client_ip.is_trusted(ip) {
             return;
         }
@@ -1693,7 +1748,7 @@ impl Security {
         for detector in policy
             .behavior
             .iter()
-            .filter(|d| d.matches(method, path, status))
+            .filter(|d| d.matches(method, path, case, status))
         {
             let fired = match (detector.threshold, detector.distinct_paths) {
                 (Some(threshold), _) => {
@@ -1705,10 +1760,12 @@ impl Security {
                         .then(|| format!("{} in {}s", hit.count, detector.window_secs))
                 }
                 (None, Some(limit)) => {
+                    // Case variants of one path are one path on a site
+                    // that ignores case.
                     let n = self.distinct.add(
                         &detector.name,
                         key,
-                        path,
+                        &case.fold(path),
                         detector.window_secs,
                         limit,
                         state::now(),
@@ -1738,6 +1795,109 @@ impl Security {
             self.signal_points(ip, &detector.signal, detector.points)
                 .await;
         }
+    }
+
+    /// Observe one completed API object access for contract-native BOLA / IDOR
+    /// tracking (local 64B `MiniHll` + optional Redis HLL cross-instance sync),
+    /// auditing alerts and signalling `bola_suspect` on the reputation ladder.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn observe_bola(
+        &self,
+        site: &str,
+        api: &Arc<crate::api::SiteApi>,
+        actor: crate::api::ActorIdentity,
+        access: crate::api::ObjectAccess,
+        status: u16,
+        ip: IpAddr,
+        path: &str,
+    ) {
+        if self.client_ip.is_trusted(ip) {
+            return;
+        }
+        let Some(bola) = &api.bola else {
+            return;
+        };
+        let now = state::now();
+        let cluster_distinct = if let Some(shared) = &self.state.shared {
+            let rkey = bola.redis_key(site, &actor, &access, now);
+            shared::attempt(
+                shared,
+                "bola_add",
+                shared.bola_add(&rkey, access.cluster_id_hash, bola.config.window_secs),
+            )
+            .await
+        } else {
+            None
+        };
+        let Some(alert) = bola.observe(&actor, &access, status, cluster_distinct, now) else {
+            return;
+        };
+        let detail = alert.detail();
+        tracing::warn!(%ip, site, %detail, "API BOLA / IDOR detector fired");
+        self.metrics
+            .enforcement
+            .with_label_values(&[alert.mode, "api_bola"])
+            .inc();
+        self.audit.record(SecurityEvent {
+            ts: wafi_common::util::unix_now(),
+            action: alert.mode.into(),
+            source: "api_bola".into(),
+            rule: Some(alert.signal.into()),
+            client_ip: ip.to_string(),
+            site: Some(site.to_string()),
+            method: access.method.clone(),
+            path: path.chars().take(200).collect(),
+            status,
+            detail: Some(detail),
+            ..Default::default()
+        });
+        self.signal_points(ip, alert.signal, alert.points).await;
+    }
+
+    /// Subscribe to peer-announced API contract update notifications (Redis pub/sub).
+    pub fn subscribe_api_contracts(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.api_contract_tx.subscribe()
+    }
+
+    /// Record an asynchronous post-response API contract deviation (such as
+    /// `AuthPostureRegression` or `WriteOnlyDataExposure`).
+    pub async fn record_api_deviation(
+        &self,
+        site: &str,
+        ip: IpAddr,
+        method: &str,
+        path: &str,
+        status: u16,
+        dev: crate::api::ContractDeviation,
+    ) {
+        if self.client_ip.is_trusted(ip) {
+            return;
+        }
+        tracing::warn!(
+            %ip,
+            site,
+            kind = dev.kind.as_str(),
+            reason = %dev.reason,
+            "API contract post-response deviation"
+        );
+        self.metrics
+            .enforcement
+            .with_label_values(&["detect", "api"])
+            .inc();
+        self.audit.record(SecurityEvent {
+            ts: wafi_common::util::unix_now(),
+            action: "detect".into(),
+            source: "api".into(),
+            rule: Some(dev.kind.as_str().into()),
+            client_ip: ip.to_string(),
+            site: Some(site.to_string()),
+            method: method.to_string(),
+            path: path.chars().take(200).collect(),
+            status,
+            detail: Some(dev.reason),
+            ..Default::default()
+        });
+        self.signal(ip, dev.signal).await;
     }
 
     /// Whether a TLS client fingerprint is refused before the handshake
@@ -1838,7 +1998,7 @@ mod tests {
     }
 
     #[test]
-    fn pass3_alert6_xff_walks_right_to_left_immune_to_attacker_left_poisoning() {
+    fn xff_walks_right_to_left_immune_to_attacker_left_poisoning() {
         let r = resolver(&["10.0.0.0/8", "147.243.0.0/16"], "x-forwarded-for");
         let proxy: SocketAddr = "10.1.2.3:5000".parse().unwrap();
 
@@ -1879,7 +2039,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pass6_alert13_api_policy_provenance_survives_restart() {
+    async fn api_policy_provenance_survives_restart() {
         let dir = wafi_common::scratch::Scratch::dir("wafi-prov");
         std::fs::create_dir_all(&dir).unwrap();
         let policy_path = dir.join("policy.toml");

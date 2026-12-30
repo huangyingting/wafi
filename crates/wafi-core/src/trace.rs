@@ -411,7 +411,7 @@ pub async fn trace_requests(
         ),
         (
             "client.address",
-            Value::from(crate::guard::client_ip(&app, peer, req.headers()).to_string()),
+            Value::from(crate::edge_guard::client_ip(&app, peer, req.headers()).to_string()),
         ),
         (
             "network.protocol.version",
@@ -436,7 +436,7 @@ pub async fn trace_requests(
     {
         attributes.push((
             "user_agent.original",
-            Value::from(crate::guard::truncate_str(agent, 256)),
+            Value::from(crate::edge_guard::truncate_str(agent, 256)),
         ));
     }
     let response = next.run(req).await;

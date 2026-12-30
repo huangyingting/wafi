@@ -281,13 +281,8 @@ impl IpMatchOperator {
     }
 }
 
-impl Operator for IpMatchOperator {
-    /// A value with a NUL byte is not an address, but a backend that reads
-    /// it as a C string sees the address before the NUL; so, as v3.0.19
-    /// does, a rule looks up that part, unless it is negated (an allow
-    /// list), where the value is no match and the rule fires: "10.0.0.1\0x"
-    /// gets past neither a deny list nor an allow list.
-    fn execute(&self, value: &str) -> OperatorResult {
+impl IpMatchOperator {
+    fn hit(&self, value: &str) -> bool {
         // An address has no NUL, so the NUL is looked for only when the
         // value is none; a negated rule then has its no match already.
         let ip = parse_ip(value).or_else(|| {
@@ -297,10 +292,22 @@ impl Operator for IpMatchOperator {
             let nul = value.bytes().position(|b| b == 0)?;
             parse_ip(&value[..nul])
         });
-        match ip {
-            Some(ip) if self.contains(&ip) => OperatorResult::matched(value.to_string()),
-            _ => OperatorResult::no_match(),
-        }
+        ip.is_some_and(|ip| self.contains(&ip))
+    }
+}
+
+impl Operator for IpMatchOperator {
+    /// A value with a NUL byte is not an address, but a backend that reads
+    /// it as a C string sees the address before the NUL; so, as v3.0.19
+    /// does, a rule looks up that part, unless it is negated (an allow
+    /// list), where the value is no match and the rule fires: "10.0.0.1\0x"
+    /// gets past neither a deny list nor an allow list.
+    fn execute(&self, value: &str) -> OperatorResult {
+        OperatorResult::matched_if(self.hit(value), value)
+    }
+
+    fn execute_for_rule(&self, value: &str, _negated: bool) -> OperatorResult {
+        OperatorResult::whole(self.hit(value), value)
     }
 
     fn name(&self) -> &'static str {

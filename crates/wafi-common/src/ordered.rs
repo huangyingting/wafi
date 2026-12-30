@@ -127,6 +127,11 @@ impl<V> OrderedMap<V> {
         self.entries.is_empty()
     }
 
+    /// How many entries fit without allocating.
+    pub fn capacity(&self) -> usize {
+        self.entries.capacity()
+    }
+
     /// Remove every entry, keeping the memory.
     pub fn clear(&mut self) {
         self.entries.clear();
@@ -186,12 +191,17 @@ impl<V> OrderedMap<V> {
 
     /// Remove `key`, the entries after it moving up one.
     pub fn shift_remove(&mut self, key: &str) -> Option<V> {
+        self.shift_remove_entry(key).map(|(_, value)| value)
+    }
+
+    /// [`shift_remove`](Self::shift_remove), giving the key back too.
+    pub fn shift_remove_entry(&mut self, key: &str) -> Option<(String, V)> {
         let i = self.position(key)?;
         let entry = self.entries.remove(i);
         if !self.slots.is_empty() {
             self.rebuild(self.slots.len());
         }
-        Some(entry.value)
+        Some((entry.key, entry.value))
     }
 
     /// Keys and values in insertion order.

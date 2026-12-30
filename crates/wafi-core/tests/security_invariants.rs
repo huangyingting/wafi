@@ -18,7 +18,7 @@ use wafi_core::bulkhead::MemoryBudget;
 use wafi_core::coding::{self, CodingError};
 use wafi_core::paths;
 use wafi_core::security::policy::SitePolicy;
-use wafi_core::waf::{RequestHead, Waf, WafConfig, WafMode};
+use wafi_core::waf::{RequestHead, Waf, WafConfig};
 use wafi_http_types::{HeaderMap, HeaderValue, header};
 
 fn compress_gzip(data: &[u8]) -> Vec<u8> {
@@ -205,12 +205,7 @@ fn waf_phase4_crs950020_and_content_type_smuggling_matrix() {
          SecMarker BEGIN-RESPONSE-959-BLOCKING-EVALUATION\n",
     )
     .unwrap();
-    let waf = Waf::load(&WafConfig {
-        mode: WafMode::Block,
-        rules: vec![rules.to_path_buf()],
-    })
-    .unwrap()
-    .unwrap();
+    let waf = Waf::load(&WafConfig::bare(vec![rules.to_path_buf()]), 1 << 20, "").unwrap();
     let _ = std::fs::remove_file(&rules);
 
     let mut req_h = HeaderMap::new();
@@ -225,6 +220,7 @@ fn waf_phase4_crs950020_and_content_type_smuggling_matrix() {
         headers: &req_h,
         authority: Some("example.com"),
         peer: "198.51.100.10:12345".parse().unwrap(),
+        scope: None,
     };
     let leak_body = b"<html>You have an error in your SQL syntax near ''</html>";
 
@@ -258,9 +254,9 @@ fn waf_phase4_crs950020_and_content_type_smuggling_matrix() {
             "text/html".into(),
             "application/json".into(),
         ],
-        schemas: Vec::new(),
         scan_uploads: false,
         websocket: None,
+        api: None,
     };
 
     let inspectable_header_cases: Vec<(&str, HeaderMap)> = vec![
@@ -686,7 +682,7 @@ fn ssrf_backend_ip_metadata_and_exporter_url_matrix() {
 ///    `EXPLAIN ANALYZE`, and seeded hostile SQL fuzzing.
 #[test]
 fn sql_lexer_evasion_and_fuzz_matrix() {
-    use wafi_core::protocols::{SqlDialect, sql_statement_verbs_for};
+    use wafi_core::l4_protocols::{SqlDialect, sql_statement_verbs_for};
 
     // PostgreSQL evasion matrix: every payload contains a mutating verb that MUST be extracted.
     let pg_cases: &[(&str, &str)] = &[

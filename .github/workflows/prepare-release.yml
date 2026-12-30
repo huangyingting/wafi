@@ -1,0 +1,119 @@
+# Prepares a release (docs/development/releases.md): run by hand on dev
+# with the version to release. It sets that version and drafts its
+# CHANGELOG.md section in one commit on dev (scripts/release/prepare.sh),
+# pushes it, and opens the release pull request from dev to main. A
+# person then edits the CHANGELOG draft on dev (the pull request follows
+# dev), waits for the checks, and merges with a merge commit; release.yml
+# does the rest.
+#
+# The pull request comes from dev itself, not from a release branch: main
+# then only ever gains dev's commits and merge commits, so dev and main
+# never diverge and nothing has to be merged back.
+#
+# Pushes and pull requests made with the workflow's own token start no
+# workflows (GitHub's rule against loops). With a RELEASE_TOKEN secret (a
+# fine-grained token with contents and pull-requests write on this
+# repository) the checks start at once; without one they start at the
+# next push to dev, such as the CHANGELOG edit.
+name: prepare-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version to release, X.Y.Z
+        required: true
+        type: string
+      dry-run:
+        description: Only show the commit (no push, no pull request); runs on any branch
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prepare-release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      VERSION: ${{ inputs.version }}
+      DRY_RUN: ${{ inputs.dry-run }}
+      GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+    steps:
+      - name: On dev
+        if: ${{ !inputs.dry-run && github.ref != 'refs/heads/dev' }}
+        run: |
+          echo "::error::a release is prepared on dev (this run is on $GITHUB_REF)"
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Every commit since the last release, and the tags.
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
+      - name: No release pull request is open
+        if: ${{ !inputs.dry-run }}
+        run: |
+          open=$(gh pr list --base main --head dev --state open --json url --jq '.[].url')
+          if [ -n "$open" ]; then
+            echo "::error::a release pull request is open: $open"
+            exit 1
+          fi
+      - name: The version and the CHANGELOG draft, one commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          scripts/release/prepare.sh "$VERSION"
+          scripts/release/check.sh --head dev
+          git show --stat HEAD
+          {
+            echo "## Release $VERSION: the commit"
+            echo '```'
+            git show --stat --format='%h %s' HEAD
+            echo '```'
+            echo "## The CHANGELOG draft"
+            python3 -I scripts/release/changelog.py section "$VERSION"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Push to dev
+        if: ${{ !inputs.dry-run }}
+        run: |
+          # Others push to dev too: put the commit on the newest dev.
+          for attempt in 1 2 3; do
+            if git push origin HEAD:refs/heads/dev; then exit 0; fi
+            echo "dev moved (attempt $attempt): rebasing"
+            git pull --rebase origin dev
+          done
+          echo "::error::could not push to dev"
+          exit 1
+      - name: The release pull request
+        if: ${{ !inputs.dry-run }}
+        run: |
+          body=$(mktemp)
+          cat > "$body" <<EOF
+          Release $VERSION: merging this into main tags v$VERSION and publishes the release (.github/workflows/release.yml).
+
+          Before merging:
+          - [ ] Edit CHANGELOG.md's section for $VERSION on dev (it is a draft from the commit subjects): what changed for someone running WaFi, related lines merged, internal ones dropped, the drafting comment removed. Commits to dev update this pull request.
+          - [ ] The checks \`ci-ok\` and \`release-pr\` are green. They start with the next push to dev when the workflow pushed with its own token; close and reopen this pull request to start them without a change.
+          - [ ] Merge with **Create a merge commit** (not squash, not rebase), so that dev and main keep the same commits.
+
+          See docs/development/releases.md.
+          EOF
+          gh pr create --base main --head dev --title "Release v$VERSION" --body-file "$body"

@@ -1,26 +1,47 @@
 # fuzz: libFuzzer targets for what WaFi reads from outside
 
-This directory has one target per parser or decoder that sees untrusted input,
-and differential targets against the crates WaFi replaced. It is a cargo-fuzz
-workspace of its own (excluded from the main one), built with
-AddressSanitizer, debug assertions and overflow checks.
+Fuzzing feeds a function millions of generated inputs, guided by the code
+paths they reach, to find crashes, hangs and runaway memory use. This
+directory has one target per parser or decoder that sees untrusted input,
+and differential targets that compare WaFi's code with the crates it
+replaced. It is a cargo-fuzz workspace of its own (excluded from the main
+one), built with AddressSanitizer, debug assertions and overflow checks.
+How fuzzing fits with the other tests: [testing.md](../docs/development/testing.md#3-fuzzing-limits-and-hostile-input).
 
 ```sh
 cargo install cargo-fuzz             # once; targets need a nightly toolchain
 fuzz/run.sh 60                       # every target, a minute each
 fuzz/run.sh 600 yaml json_schema     # some, longer
-JOBS=8 fuzz/run.sh 3600              # 8 processes per target, on a VM
+JOBS=8 fuzz/run.sh 3600              # 8 processes per target, on a big machine
+JOBS=8 AT_ONCE=6 fuzz/vm.sh start fuzz1 Standard_D48s_v5 3600   # on a throwaway Azure Spot VM
+DAILY_FUZZ_SECONDS=600 scripts/dev/daily.sh fuzz                 # the daily run's fuzzing, on the build VM
 cargo +nightly fuzz run yaml fuzz/corpus/yaml fuzz/seeds/yaml   # one, by hand
 ```
 
 - **Seeds** are in `seeds/<target>` (small, kept in the repository).
   Differential targets use the seeds of the target they compare (`diff_yaml`
-  uses `seeds/yaml`).
-- **Corpora** grow in `corpus/<target>` (not kept).
+  uses `seeds/yaml`). An input that once failed is kept there too, once
+  its bug (or the target's) is fixed, under a name saying what it found
+  (`seeds/inspect_ir/cookie-stand-in-code-point-1`), so every run tries it
+  again; the fix itself gets a regression test in its crate.
+- **Corpora** grow in `corpus/<target>` (not kept). `run.sh` minimises a
+  corpus past `CORPUS_MAX_MB` (64) before fuzzing it, keeping only the
+  inputs that reach code the others do not (libFuzzer's `-merge=1`, as
+  `cargo fuzz cmin`); `CMIN=always` minimises every corpus (the daily and
+  nightly runs do on Sundays), `CMIN=never` none.
 - **Crashes, hangs** (over 10 s) and runs out of memory (4 GiB) land in
   `artifacts/<target>/`. To reproduce one:
   `cargo +nightly fuzz run <target> artifacts/<target>/<file>`.
-- **CI** runs every target nightly (`.github/workflows/nightly.yml`).
+- **Every night** `.github/workflows/nightly.yml` fuzzes every target of
+  both workspaces on GitHub's runners, 10 minutes each, in shards whose
+  corpora the Actions cache keeps between nights; a failing input is
+  uploaded as the run's artifact `fuzz-failures-<workspace>-<shard>`.
+  `scripts/dev/daily.sh fuzz` does the same on the build VM, by hand: every
+  target at once for 30 minutes, corpora kept in the VM's
+  `~/persist/fuzz-corpus/`, failing inputs run again alone and saved in
+  `~/wafi-work/reports/daily/<date>/fuzz/`. Both run the codec targets a
+  second time at `WAFI_SIMD=portable`, as `run.sh` always does
+  ([build-and-rigs.md](../docs/development/build-and-rigs.md#the-daily-run)).
 
 ## Targets
 
@@ -44,11 +65,19 @@ nothing hangs or exhausts memory). Each also checks:
 | `glob` | glob patterns and names, split at NUL | an escaped name matches itself |
 | `html_entities` | `t:htmlEntityDecode` | `leaves_unchanged` keeps its promise |
 | `waf_transformations` | chains of the WAF's transformations (chosen by the first bytes) on a value | each keeps its `leaves_unchanged` promise; the pipeline gives what they give one after another |
+| `sql_detect` | any bytes, by the SQL injection analyser (`wafi_semantic::sql::detect`, `@detectSQLi2`) | a finding's span lies within the value |
+| `semantic_detect` | any bytes, across all 13 semantic analysers and bounded decoding (`wafi_semantic::Engine`, `@detectSemantic`) | finding spans lie within the value, `%PDF-` decoy cannot suppress findings, `detect_request` is order-independent |
+| `response_detect` | any bytes and random chunk splits through the streaming response leakage/DLP/L2 scanner (`wafi_semantic::response::ResponseScanner`, `@detectResponseLeak`) | no panic/hang, spans within scan limit, bounded redacted snippets, streaming chunk invariance |
+| `api_contract` | arbitrary OpenAPI specs and NUL-delimited path/query/header/JSON bodies through `wafi_core::api` (`PathTrie`, `Spec::evaluate_request`, `check_body_contract`, `Inventory::reconcile_at`, `BolaTracker`, `MiniHll`, `ProvenanceBloom`) | no panic/hang/stack overflow, `BolaTracker` entry caps, `shadow_high_risk <= shadow`, zero Bloom false negatives |
+| `graphql_parse` | arbitrary GraphQL HTTP JSON/batch/raw/GET inputs through `wafi_inspect::graphql` | no panic, hang, or stack overflow under deep nesting, circular fragments, or DAG bombs |
+| `protobuf_inspect` | arbitrary Protobuf `FileDescriptorSet` and gRPC frames (raw & gzip) through `wafi_inspect::protobuf` | no panic, hang, gzip-bomb OOM, or stack overflow |
+| `grammar_spec` | a `wafi-grammar` language spec and a value (`<spec>\n===\n<value>`): the spec compiler, then the compiled spec on the value | a span lies in the value; the derived prefilter never changes a verdict |
+| `grammar_match` | any bytes through the shipped declarative specs (wafi-semantic's LDAP and XPath) | a span lies in the input; the languages together judge as each alone; prefilters never change a verdict; a finding behind a little harmless padding stays a finding (or the inspection says it is incomplete) behind a lot of it |
 | `multi_literal` | string sets and a text (NUL-separated; the first byte picks case folding and DFA, NFA or a hybrid) | all strings found and the first one found are what a naive search finds |
 | `waf_request` | whole requests (request line, headers, body) through the gateway's rules (OWASP CRS, `third_party/coreruleset`, the gateway's tuning) | an intervention's status is a status |
 | `form` | query strings and form bodies through serde (`wafi_common::form`) | pairs written and read back are the same |
 | `xml` | the WAF's XML body reader (`wafi_inspect::xml`, re-exported by wafi-modsec) | each event takes input forward; attribute values normalise or fail cleanly |
-| `inspect_ir` | whole requests through wafi-inspect's IR | every part within its budgets |
+| `inspect_ir` | whole requests through wafi-inspect's IR | every part within its budgets; arguments, body error and cookies as wafi-modsec's request model reads them from the same text |
 | `h3_frame` | HTTP/3 frames as the server reads a stream (`wafi_http::proto::h3::frame`) | a decoded SETTINGS re-encodes to what decodes alike |
 | `h3_qpack` | QPACK field sections (`wafi_http::proto::h3::qpack`) | within the size limit; what decodes re-encodes to the same fields |
 | `websocket` | WebSocket frames, server and client side, with and without permessage-deflate (`wafi_http::ws`) | under small limits, so the limit paths run |
@@ -64,6 +93,7 @@ nothing hangs or exhausts memory). Each also checks:
 | `diff_httpdate` | against httpdate | |
 | `diff_tokenizer` | against tokenizers, on `data/tokenizer-mini.json` | |
 | `diff_find` | against memchr | |
+| `diff_mem` | `wafi_mem` (the static release's `memcpy`, `memmove`, `memset`, `memcmp`, `bcmp`) against byte loops | no access outside the regions (AddressSanitizer) |
 | `diff_ipnet` | against ipnet | |
 | `diff_json_value` | `wafi_common::json` (the LLM API's values) against serde_json | |
 | `diff_sha256` | against sha2, whole and in pieces | |
@@ -73,7 +103,7 @@ workspace, `crates/wafi-http/fuzz` (`fuzz_h1_request`, `fuzz_h1_response`,
 `fuzz_h1_chunked`, `fuzz_h1_server`, `fuzz_h2_frame`, `fuzz_hpack`,
 `fuzz_h2_server`, `fuzz_h2_client`, `fuzz_router_sse_simd`), run by the
 same script: `FUZZ_DIR=crates/wafi-http/fuzz fuzz/run.sh <seconds>
-[target...]`. CI fuzzes both workspaces nightly.
+[target...]`. The nightly run fuzzes both workspaces.
 
 The differential targets use the comparisons of `tools/compare`'s tests
 (`tools/compare/src/diff`). The deliberate differences are listed there and in

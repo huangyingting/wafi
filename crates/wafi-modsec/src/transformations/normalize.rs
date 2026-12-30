@@ -37,6 +37,16 @@ impl Transformation for Lowercase {
         Cow::Owned(input.to_ascii_lowercase())
     }
 
+    fn transform_into(&self, input: &str, out: &mut String) -> bool {
+        if self.leaves_unchanged(input) {
+            return false;
+        }
+        let start = out.len();
+        out.push_str(input);
+        out[start..].make_ascii_lowercase();
+        true
+    }
+
     // Only `A-Z` change.
     fn leaves_unchanged(&self, input: &str) -> bool {
         !input.bytes().any(|b| b.is_ascii_uppercase())
@@ -160,6 +170,30 @@ impl Transformation for RemoveWhitespace {
 
     fn max_len(&self, input_len: usize) -> Option<usize> {
         Some(input_len)
+    }
+
+    fn transform_into(&self, input: &str, out: &mut String) -> bool {
+        // ASCII stays ASCII with bytes taken out: written as it is.
+        if !input.is_ascii() {
+            return match self.transform(input) {
+                Cow::Owned(text) => {
+                    out.push_str(&text);
+                    true
+                }
+                Cow::Borrowed(_) => false,
+            };
+        }
+        // The runs between the whitespace, each copied whole.
+        let start = out.len();
+        let mut from = 0;
+        for (at, &b) in input.as_bytes().iter().enumerate() {
+            if is_ascii_whitespace_char(b) {
+                out.push_str(&input[from..at]);
+                from = at + 1;
+            }
+        }
+        out.push_str(&input[from..]);
+        out.len() - start != input.len()
     }
 
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
@@ -880,49 +914,17 @@ impl Transformation for CmdLine {
     /// `in (set)` has become `in(set)`.
     fn transform<'a>(&self, input: &'a str) -> Cow<'a, str> {
         let mut result = String::with_capacity(input.len());
-        // Whether the last character written was a space we introduced, and so
-        // may still be removed by a following `/` or `(`.
-        let mut pending_space = false;
-
-        for c in input.chars() {
-            match c {
-                // Deleted outright.
-                '\\' | '"' | '\'' | '^' => {}
-                // Separators and whitespace collapse to one space.
-                ',' | ';' => {
-                    if !pending_space {
-                        result.push(' ');
-                        pending_space = true;
-                    }
-                }
-                c if c.is_whitespace() => {
-                    if !pending_space {
-                        result.push(' ');
-                        pending_space = true;
-                    }
-                }
-                // A space before either of these is dropped.
-                '/' | '(' => {
-                    if pending_space {
-                        result.pop();
-                    }
-                    pending_space = false;
-                    result.push(c);
-                }
-                _ => {
-                    pending_space = false;
-                    // ASCII-only lowercasing matches ModSecurity v3 `cmd_line.cc`
-                    // and `Lowercase`, preserving `max_len(input_len) == Some(input_len)`
-                    // against Unicode case-folding expansion (`İ`, `Ⱥ`, `Ⱦ`).
-                    result.push(c.to_ascii_lowercase());
-                }
-            }
+        match self.transform_into(input, &mut result) {
+            true => Cow::Owned(result),
+            false => Cow::Borrowed(input),
         }
+    }
 
-        if result == input {
-            Cow::Borrowed(input)
-        } else {
-            Cow::Owned(result)
+    fn transform_into(&self, input: &str, result: &mut String) -> bool {
+        result.reserve(input.len());
+        match input.is_ascii() {
+            true => cmd_line_ascii(input, result),
+            false => cmd_line_chars(input, result),
         }
     }
 
@@ -945,6 +947,106 @@ impl Transformation for CmdLine {
     fn name(&self) -> &'static str {
         "cmdLine"
     }
+}
+
+/// [`CmdLine`]'s `transform_into`, a character at a time.
+fn cmd_line_chars(input: &str, result: &mut String) -> bool {
+    // Whether the last character written was a space we introduced, and so
+    // may still be removed by a following `/` or `(`.
+    let mut pending_space = false;
+
+    for c in input.chars() {
+        match c {
+            // Deleted outright.
+            '\\' | '"' | '\'' | '^' => {}
+            // Separators and whitespace collapse to one space.
+            ',' | ';' => {
+                if !pending_space {
+                    result.push(' ');
+                    pending_space = true;
+                }
+            }
+            c if c.is_whitespace() => {
+                if !pending_space {
+                    result.push(' ');
+                    pending_space = true;
+                }
+            }
+            // A space before either of these is dropped.
+            '/' | '(' => {
+                if pending_space {
+                    result.pop();
+                }
+                pending_space = false;
+                result.push(c);
+            }
+            _ => {
+                pending_space = false;
+                // ASCII-only lowercasing matches ModSecurity v3 `cmd_line.cc`
+                // and `Lowercase`, preserving `max_len(input_len) == Some(input_len)`
+                // against Unicode case-folding expansion (`İ`, `Ⱥ`, `Ⱦ`).
+                result.push(c.to_ascii_lowercase());
+            }
+        }
+    }
+
+    result != input
+}
+
+/// The ASCII bytes `t:cmdLine` does something with other than lower-case
+/// them: those deleted, the separators and whitespace, `/` and `(`.
+const CMD_LINE_SPECIAL: [bool; 256] = {
+    let mut special = [false; 256];
+    let mut b = 0;
+    while b < 128 {
+        special[b] = matches!(
+            b as u8,
+            b'\\' | b'"' | b'\'' | b'^' | b',' | b';' | b'/' | b'(' | b'\t'..=b'\r' | b' '
+        );
+        b += 1;
+    }
+    special
+};
+
+/// [`CmdLine`]'s `transform_into` of ASCII text, on bytes: the same steps,
+/// as `char::is_whitespace` of an ASCII character is
+/// [`is_ascii_whitespace_char`]. The runs between the bytes it does
+/// something with are copied whole, and lower-cased together.
+fn cmd_line_ascii(input: &str, result: &mut String) -> bool {
+    let start = result.len();
+    let mut pending_space = false;
+    // Where the run of bytes copied as they are starts.
+    let mut from = 0;
+    for (at, &b) in input.as_bytes().iter().enumerate() {
+        if !CMD_LINE_SPECIAL[usize::from(b)] {
+            continue;
+        }
+        if from < at {
+            result.push_str(&input[from..at]);
+            pending_space = false;
+        }
+        from = at + 1;
+        match b {
+            b'\\' | b'"' | b'\'' | b'^' => {}
+            b'/' | b'(' => {
+                if pending_space {
+                    result.pop();
+                }
+                pending_space = false;
+                result.push(char::from(b));
+            }
+            // Separators and whitespace
+            _ => {
+                if !pending_space {
+                    result.push(' ');
+                    pending_space = true;
+                }
+            }
+        }
+    }
+    result.push_str(&input[from..]);
+    result[start..].make_ascii_lowercase();
+    result[start..] != *input
 }
 
 /// Escape sequence decode transformation.
@@ -1085,6 +1187,39 @@ mod tests {
         assert!(!SqlHexDecode.leaves_unchanged("0X41"));
         assert!(SqlHexDecode.leaves_unchanged("0 x41"));
         assert!(matches!(SqlHexDecode.transform("0xg"), Cow::Borrowed(_)));
+    }
+
+    /// The byte-at-a-time paths for ASCII text of `t:cmdLine` and
+    /// `t:removeWhitespace` (`transform_into`) make what the character paths
+    /// make, on random ASCII text and after what a buffer holds.
+    #[test]
+    fn ascii_paths_make_what_the_character_paths_make() {
+        let mut seed = 0x05ee_d0fa_5c11_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let alphabet = b" \t\n\x0b\x0c\r\x1c\\\"'^,;/(aZ0. \x7f";
+        for _ in 0..20_000 {
+            let len = (next() % 24) as usize;
+            let narrow = 1 + (next() % alphabet.len() as u64) as usize;
+            let value: String = (0..len)
+                .map(|_| char::from(alphabet[(next() % narrow as u64) as usize]))
+                .collect();
+            let (mut bytes, mut chars) = (String::new(), String::new());
+            let changed = cmd_line_ascii(&value, &mut bytes);
+            assert_eq!(changed, cmd_line_chars(&value, &mut chars), "{value:?}");
+            assert_eq!(bytes, chars, "{value:?}");
+            assert_eq!(CmdLine.transform(&value), chars.as_str(), "{value:?}");
+
+            let mut into = "held".to_string();
+            let changed = RemoveWhitespace.transform_into(&value, &mut into);
+            let made = RemoveWhitespace.transform(&value);
+            assert_eq!(changed, matches!(made, Cow::Owned(_)), "{value:?}");
+            assert_eq!(into, format!("held{made}"), "{value:?}");
+        }
     }
 
     /// v3.0.19's remove_comments.cc and replace_comments.cc

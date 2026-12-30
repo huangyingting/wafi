@@ -457,3 +457,80 @@ fn the_transaction_reports_the_engine_mode_in_force() {
         assert_eq!(tx.engine_mode(), mode, "{uri}");
     }
 }
+
+#[test]
+fn phase2_request_body_processor_and_access_ctl_are_ignored_as_too_late() {
+    // Pass-46 Finding #7: `ctl:requestBodyProcessor` and `ctl:requestBodyAccess`
+    // in phase 2 must be ignored because the request body has already been
+    // parsed at the end of phase 1. Allowing phase-2 `ctl:requestBodyProcessor`
+    // to mutate `request.body_processor` would let `php_post_names()` flip
+    // mid-phase without invalidating `ValueCache::every_value_missed` on
+    // `ARGS_NAMES` / `ARGS_POST_NAMES`.
+
+    // Direction 1: JSON body + phase-2 `ctl:requestBodyProcessor=URLENCODED`
+    // must not retroactively synthesize PHP alias `json_user_id`, and phase-2
+    // `ctl:requestBodyAccess=Off` must not hide `ARGS_POST:json.q`.
+    let json_rules = r#"
+SecRuleEngine On
+SecAction "id:20,phase:2,pass,nolog,ctl:requestBodyProcessor=URLENCODED,ctl:requestBodyAccess=Off"
+SecRule ARGS_POST_NAMES "@streq json_user_id" "id:30,phase:2,deny"
+SecRule ARGS_POST:json.q "@streq ok" "id:40,phase:2,pass,nolog"
+"#;
+    let msc = engine(json_rules);
+    let mut tx = msc.new_transaction();
+    tx.process_uri("/", "POST", "HTTP/1.1").unwrap();
+    tx.add_request_header("Content-Type", "application/json")
+        .unwrap();
+    tx.process_request_headers().unwrap();
+    tx.append_request_body(br#"{"user.id":"1","q":"ok"}"#)
+        .unwrap();
+    tx.process_request_body().unwrap();
+
+    assert!(
+        !tx.has_intervention(),
+        "phase-2 ctl:requestBodyProcessor=URLENCODED must not retroactively enable PHP post-name aliasing"
+    );
+    assert!(
+        tx.matched_rules().iter().any(|id| id == "40"),
+        "phase-2 ctl:requestBodyAccess=Off must not suppress already-parsed request body arguments"
+    );
+
+    // Direction 2: URLENCODED body + phase-2 `ctl:requestBodyProcessor=JSON`
+    // must not turn off PHP aliasing mid-phase and bypass `ARGS_POST_NAMES`.
+    let form_rules = r#"
+SecRuleEngine On
+SecAction "id:20,phase:2,pass,nolog,ctl:requestBodyProcessor=JSON"
+SecRule ARGS_POST_NAMES "@streq user_id" "id:30,phase:2,deny"
+"#;
+    let msc_form = engine(form_rules);
+    let mut tx_form = msc_form.new_transaction();
+    tx_form.process_uri("/", "POST", "HTTP/1.1").unwrap();
+    tx_form
+        .add_request_header("Content-Type", "application/x-www-form-urlencoded")
+        .unwrap();
+    tx_form.process_request_headers().unwrap();
+    tx_form.append_request_body(b"user.id=1").unwrap();
+    tx_form.process_request_body().unwrap();
+    assert!(
+        tx_form.has_intervention(),
+        "phase-2 ctl:requestBodyProcessor=JSON must not disable PHP post-name aliasing mid-phase"
+    );
+
+    // Control: `ctl:requestBodyProcessor=URLENCODED` in phase 1 still takes
+    // effect before body parsing and produces PHP alias `user_id`.
+    let phase1_rules = r#"
+SecRuleEngine On
+SecAction "id:1,phase:1,pass,nolog,ctl:requestBodyProcessor=URLENCODED"
+SecRule ARGS_POST_NAMES "@streq user_id" "id:2,phase:2,deny"
+"#;
+    let msc1 = engine(phase1_rules);
+    let mut tx1 = msc1.new_transaction();
+    tx1.process_uri("/", "POST", "HTTP/1.1").unwrap();
+    tx1.process_request_headers().unwrap();
+    tx1.append_request_body(b"user.id=1").unwrap();
+    tx1.process_request_body().unwrap();
+    assert!(
+        tx1.has_intervention(),
+        "phase-1 ctl:requestBodyProcessor=URLENCODED must still take effect"
+    );
+}

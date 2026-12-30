@@ -11,6 +11,8 @@ use anyhow::ensure;
 use serde::Deserialize;
 use wafi_common::sharded::ShardedMap;
 
+use crate::paths::PathCase;
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BehaviorConfig {
@@ -119,14 +121,15 @@ impl Detector {
         })
     }
 
-    /// Whether a response counts for this detector.
-    pub fn matches(&self, method: &str, path: &str, status: u16) -> bool {
+    /// Whether a response counts for this detector (paths compared as the
+    /// request's site compares them).
+    pub fn matches(&self, method: &str, path: &str, case: PathCase, status: u16) -> bool {
         (self.statuses.is_empty() || self.statuses.contains(&status))
             && (self.methods.is_empty() || self.methods.iter().any(|m| m == method))
             && (self.paths.is_empty()
                 || self.paths.iter().any(|p| match p {
-                    PathPattern::Exact(e) => e == path,
-                    PathPattern::Prefix(prefix) => path.starts_with(prefix.as_str()),
+                    PathPattern::Exact(e) => case.same(path, e),
+                    PathPattern::Prefix(prefix) => case.starts_with(path, prefix),
                 }))
     }
 }
@@ -205,13 +208,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d.signal, "behavior:credential_stuffing");
-        assert!(d.matches("POST", "/login", 401));
-        assert!(d.matches("POST", "/api/auth/token", 403));
-        assert!(!d.matches("GET", "/login", 401));
-        assert!(!d.matches("POST", "/login", 200));
-        assert!(!d.matches("POST", "/logins", 401));
+        let s = PathCase::Sensitive;
+        assert!(d.matches("POST", "/login", s, 401));
+        assert!(d.matches("POST", "/api/auth/token", s, 403));
+        assert!(!d.matches("GET", "/login", s, 401));
+        assert!(!d.matches("POST", "/login", s, 200));
+        assert!(!d.matches("POST", "/logins", s, 401));
+        // Other spellings count where the site's upstreams ignore case.
+        assert!(!d.matches("POST", "/LOGIN", s, 401));
+        assert!(d.matches("POST", "/LOGIN", PathCase::Insensitive, 401));
+        assert!(d.matches("POST", "/API/Auth/token", PathCase::Insensitive, 403));
         let any = detector("name = \"enum\"\nstatus = [404]\nthreshold = 30").unwrap();
-        assert!(any.matches("GET", "/anything", 404));
+        assert!(any.matches("GET", "/anything", s, 404));
     }
 
     #[test]
@@ -238,5 +246,33 @@ mod tests {
         assert_eq!(seen.add("s", ip, "/a", 60, 3, 180), 1);
         seen.sweep(500);
         assert!(seen.seen.is_empty());
+    }
+
+    /// On a site that ignores case, spellings of one path count once (the
+    /// detector is fed `PathCase::fold`): `/A` and `/a` are one path, as the
+    /// upstream serves them.
+    #[test]
+    fn case_variants_are_one_path_where_case_is_ignored() {
+        use crate::paths::PathCase;
+        let seen = DistinctPaths::default();
+        let ip: IpAddr = "198.51.100.1".parse().unwrap();
+        for (i, p) in ["/Login", "/LOGIN", "/login", "/lOgIn"].iter().enumerate() {
+            assert_eq!(
+                seen.add(
+                    "s",
+                    ip,
+                    &PathCase::Insensitive.fold(p),
+                    60,
+                    3,
+                    120 + i as u64
+                ),
+                1
+            );
+        }
+        let sensitive = DistinctPaths::default();
+        for p in ["/Login", "/LOGIN"] {
+            sensitive.add("s", ip, &PathCase::Sensitive.fold(p), 60, 3, 120);
+        }
+        assert_eq!(sensitive.add("s", ip, "/login", 60, 3, 121), 3);
     }
 }

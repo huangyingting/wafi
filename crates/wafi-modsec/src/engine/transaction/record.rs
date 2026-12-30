@@ -13,7 +13,9 @@ use super::MatchedData;
 use crate::engine::intervention::RuleMessage;
 use crate::engine::phase::Phase;
 use crate::engine::ruleset::{CompiledRule, CompiledRuleset};
+use crate::engine::text::Text;
 use std::sync::{Mutex, OnceLock};
+use wafi_common::arena::TextArena;
 
 /// Where a rule sits in its ruleset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,24 +141,46 @@ impl<R: Record> Records<R> {
     }
 }
 
+/// What of its value a match hit, as [`MatchedData::matched_portion`]
+/// reports it.
+#[derive(Debug, Clone)]
+pub(in crate::engine) enum Portion {
+    /// Nothing the operator reported.
+    None,
+    /// The whole value (a comparison, `@rx ^.*$`): copied only if the
+    /// records are read.
+    Value,
+    /// Part of it.
+    Part(Text),
+}
+
 /// What a rule matched, as [`MatchedData`] reports it, with the rule held by
 /// its position: its id is copied only if the records are read.
 #[derive(Debug, Clone)]
 pub(in crate::engine) struct DataRecord {
     /// The rule whose id the record carries, if it has one.
     pub(super) rule: Option<RuleAt>,
-    pub(super) variable: String,
-    pub(super) value: String,
-    pub(super) matched_portion: Option<String>,
+    /// In the arena of the transaction's texts, unless the record is the
+    /// ruleset's (detached).
+    pub(super) variable: Text,
+    pub(super) value: Text,
+    pub(super) matched_portion: Portion,
 }
 
 impl DataRecord {
-    fn publish(self, ruleset: &CompiledRuleset) -> MatchedData {
+    /// `texts` is the arena of the transaction that made the record.
+    fn publish(self, ruleset: &CompiledRuleset, texts: &TextArena) -> MatchedData {
+        let value = self.value.into_string(texts);
+        let matched_portion = match self.matched_portion {
+            Portion::None => None,
+            Portion::Value => Some(value.clone()),
+            Portion::Part(portion) => Some(portion.into_string(texts)),
+        };
         MatchedData {
             rule_id: self.rule.and_then(|at| at.rule(ruleset)?.id.clone()),
-            variable: self.variable,
-            value: self.value,
-            matched_portion: self.matched_portion,
+            variable: self.variable.into_string(texts),
+            value,
+            matched_portion,
         }
     }
 }
@@ -178,7 +202,33 @@ struct MatchDataSuffix {
     owned: Vec<DataRecord>,
     /// Prepared records interleave with owned ones. The index is the number
     /// of owned records preceding this one.
-    prepared: Vec<(usize, RuleAt)>,
+    prepared: Vec<(usize, Shared)>,
+}
+
+/// A record the ruleset holds, which a transaction refers to instead of
+/// copying it.
+#[derive(Clone, Copy)]
+enum Shared {
+    /// That of a shared comparison (super::super::plan::SharedComparison).
+    Comparison(RuleAt),
+    /// Record `i` of the transaction's initial state, past those it begins
+    /// with ([`MatchDataLog::restore`]).
+    Initial(usize),
+}
+
+impl Shared {
+    fn publish(self, ruleset: &CompiledRuleset, state: usize, texts: &TextArena) -> MatchedData {
+        match self {
+            Self::Comparison(at) => at.prepared_data(ruleset, state).clone(),
+            // Detached: `texts` holds none of it.
+            Self::Initial(i) => ruleset
+                .initial_state(state)
+                .expect("prepared match data")
+                .matched_data[i]
+                .clone()
+                .publish(ruleset, texts),
+        }
+    }
 }
 
 impl RuleAt {
@@ -209,21 +259,39 @@ impl MatchDataLog {
     }
 
     /// Add a record after the others.
-    pub(super) fn push(&mut self, record: DataRecord, ruleset: &CompiledRuleset) {
+    pub(super) fn push(
+        &mut self,
+        record: DataRecord,
+        ruleset: &CompiledRuleset,
+        texts: &TextArena,
+    ) {
         match self.published.get_mut() {
-            Some(records) => records.push(record.publish(ruleset)),
+            Some(records) => records.push(record.publish(ruleset, texts)),
             None => self.suffix.get_mut().unwrap().owned.push(record),
         }
     }
 
     /// Add `records` after the others, leaving it empty.
-    pub(super) fn append(&mut self, records: &mut Vec<DataRecord>, ruleset: &CompiledRuleset) {
+    pub(super) fn append(
+        &mut self,
+        records: &mut Vec<DataRecord>,
+        ruleset: &CompiledRuleset,
+        texts: &TextArena,
+    ) {
         match self.published.get_mut() {
-            Some(published) => {
-                published.extend(records.drain(..).map(|record| record.publish(ruleset)))
-            }
+            Some(published) => published.extend(
+                records
+                    .drain(..)
+                    .map(|record| record.publish(ruleset, texts)),
+            ),
             None => self.suffix.get_mut().unwrap().owned.append(records),
         }
+    }
+
+    /// Whether the records were read, so that one added now is published at
+    /// once, its variable and value still to be filled in (`get_mut`).
+    pub(super) fn is_published(&self) -> bool {
+        self.published.get().is_some()
     }
 
     /// Whether the transaction recorded anything yet, of its own or shared.
@@ -246,20 +314,22 @@ impl MatchDataLog {
         }
     }
 
-    /// The variable and value of record `at` (counted as [`len`](Self::len)
-    /// counts), to fill in.
-    pub(super) fn get_mut(&mut self, at: usize) -> Option<(&mut String, &mut String)> {
+    /// Fill in the variable and value of record `at` (counted as
+    /// [`len`](Self::len) counts); `texts` is the transaction's.
+    pub(super) fn fill(&mut self, at: usize, variable: Text, value: Text, texts: &TextArena) {
         match self.published.get_mut() {
-            Some(records) => records
-                .get_mut(at)
-                .map(|record| (&mut record.variable, &mut record.value)),
-            None => self
-                .suffix
-                .get_mut()
-                .unwrap()
-                .owned
-                .get_mut(at)
-                .map(|record| (&mut record.variable, &mut record.value)),
+            Some(records) => {
+                if let Some(record) = records.get_mut(at) {
+                    record.variable = variable.into_string(texts);
+                    record.value = value.into_string(texts);
+                }
+            }
+            None => {
+                if let Some(record) = self.suffix.get_mut().unwrap().owned.get_mut(at) {
+                    record.variable = variable;
+                    record.value = value;
+                }
+            }
         }
     }
 
@@ -269,16 +339,56 @@ impl MatchDataLog {
         std::mem::take(&mut self.suffix.get_mut().unwrap().owned)
     }
 
-    pub(super) fn push_prepared(&mut self, at: RuleAt, ruleset: &CompiledRuleset) {
-        if let Some(records) = self.published.get_mut() {
-            records.push(at.prepared_data(ruleset, self.state).clone());
-        } else {
-            let suffix = self.suffix.get_mut().unwrap();
-            suffix.prepared.push((suffix.owned.len(), at));
+    pub(super) fn push_prepared(
+        &mut self,
+        at: RuleAt,
+        ruleset: &CompiledRuleset,
+        texts: &TextArena,
+    ) {
+        self.push_shared(Shared::Comparison(at), ruleset, texts);
+    }
+
+    /// Add the records `range` of the transaction's initial state after the
+    /// others, as a run of its prepared rules left them; the last one copied
+    /// when it is open, for the transaction to complete.
+    pub(super) fn append_initial(
+        &mut self,
+        range: std::ops::Range<usize>,
+        last_is_open: bool,
+        ruleset: &CompiledRuleset,
+        texts: &TextArena,
+    ) {
+        let shared = range.start..range.end - usize::from(last_is_open && !range.is_empty());
+        if self.published.get().is_none() {
+            self.suffix
+                .get_mut()
+                .unwrap()
+                .prepared
+                .reserve(shared.len());
+        }
+        for i in shared.clone() {
+            self.push_shared(Shared::Initial(i), ruleset, texts);
+        }
+        if shared.end < range.end {
+            let record = ruleset
+                .initial_state(self.state)
+                .expect("prepared match data")
+                .matched_data[shared.end]
+                .clone();
+            self.push(record, ruleset, texts);
         }
     }
 
-    pub(super) fn as_slice(&self, ruleset: &CompiledRuleset) -> &[MatchedData] {
+    fn push_shared(&mut self, shared: Shared, ruleset: &CompiledRuleset, texts: &TextArena) {
+        if let Some(records) = self.published.get_mut() {
+            records.push(shared.publish(ruleset, self.state, texts));
+        } else {
+            let suffix = self.suffix.get_mut().unwrap();
+            suffix.prepared.push((suffix.owned.len(), shared));
+        }
+    }
+
+    pub(super) fn as_slice(&self, ruleset: &CompiledRuleset, texts: &TextArena) -> &[MatchedData] {
         self.published.get_or_init(|| {
             // Readers share &Transaction. Only the first one takes ownership of
             // the suffix, and subsequent phases append to the published vector.
@@ -292,17 +402,17 @@ impl MatchDataLog {
                 records.extend(
                     initial.matched_data[..self.prefix_len]
                         .iter()
-                        .map(|record| record.clone().publish(ruleset)),
+                        .map(|record| record.clone().publish(ruleset, texts)),
                 );
             }
             let mut owned = suffix
                 .owned
                 .into_iter()
-                .map(|record| record.publish(ruleset));
+                .map(|record| record.publish(ruleset, texts));
             let mut consumed = 0;
-            for (before, at) in suffix.prepared {
+            for (before, shared) in suffix.prepared {
                 records.extend(owned.by_ref().take(before - consumed));
-                records.push(at.prepared_data(ruleset, self.state).clone());
+                records.push(shared.publish(ruleset, self.state, texts));
                 consumed = before;
             }
             records.extend(owned);

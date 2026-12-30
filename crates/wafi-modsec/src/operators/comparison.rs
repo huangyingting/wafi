@@ -146,11 +146,11 @@ impl StreqOperator {
 
 impl Operator for StreqOperator {
     fn execute(&self, value: &str) -> OperatorResult {
-        if value == self.expected {
-            OperatorResult::matched(value.to_string())
-        } else {
-            OperatorResult::no_match()
-        }
+        OperatorResult::matched_if(value == self.expected, value)
+    }
+
+    fn execute_for_rule(&self, value: &str, _negated: bool) -> OperatorResult {
+        OperatorResult::whole(value == self.expected, value)
     }
 
     fn name(&self) -> &'static str {
@@ -210,11 +210,11 @@ impl EqOperator {
 
 impl Operator for EqOperator {
     fn execute(&self, value: &str) -> OperatorResult {
-        if leading_integer(value) == self.target {
-            OperatorResult::matched(value.to_string())
-        } else {
-            OperatorResult::no_match()
-        }
+        OperatorResult::matched_if(leading_integer(value) == self.target, value)
+    }
+
+    fn execute_for_rule(&self, value: &str, _negated: bool) -> OperatorResult {
+        OperatorResult::whole(leading_integer(value) == self.target, value)
     }
 
     fn name(&self) -> &'static str {
@@ -238,11 +238,11 @@ impl GtOperator {
 
 impl Operator for GtOperator {
     fn execute(&self, value: &str) -> OperatorResult {
-        if leading_integer(value) > self.target {
-            OperatorResult::matched(value.to_string())
-        } else {
-            OperatorResult::no_match()
-        }
+        OperatorResult::matched_if(leading_integer(value) > self.target, value)
+    }
+
+    fn execute_for_rule(&self, value: &str, _negated: bool) -> OperatorResult {
+        OperatorResult::whole(leading_integer(value) > self.target, value)
     }
 
     fn name(&self) -> &'static str {
@@ -266,11 +266,11 @@ impl LtOperator {
 
 impl Operator for LtOperator {
     fn execute(&self, value: &str) -> OperatorResult {
-        if leading_integer(value) < self.target {
-            OperatorResult::matched(value.to_string())
-        } else {
-            OperatorResult::no_match()
-        }
+        OperatorResult::matched_if(leading_integer(value) < self.target, value)
+    }
+
+    fn execute_for_rule(&self, value: &str, _negated: bool) -> OperatorResult {
+        OperatorResult::whole(leading_integer(value) < self.target, value)
     }
 
     fn name(&self) -> &'static str {
@@ -332,11 +332,11 @@ impl GeOperator {
 
 impl Operator for GeOperator {
     fn execute(&self, value: &str) -> OperatorResult {
-        if leading_integer(value) >= self.target {
-            OperatorResult::matched(value.to_string())
-        } else {
-            OperatorResult::no_match()
-        }
+        OperatorResult::matched_if(leading_integer(value) >= self.target, value)
+    }
+
+    fn execute_for_rule(&self, value: &str, _negated: bool) -> OperatorResult {
+        OperatorResult::whole(leading_integer(value) >= self.target, value)
     }
 
     fn name(&self) -> &'static str {
@@ -360,11 +360,11 @@ impl LeOperator {
 
 impl Operator for LeOperator {
     fn execute(&self, value: &str) -> OperatorResult {
-        if leading_integer(value) <= self.target {
-            OperatorResult::matched(value.to_string())
-        } else {
-            OperatorResult::no_match()
-        }
+        OperatorResult::matched_if(leading_integer(value) <= self.target, value)
+    }
+
+    fn execute_for_rule(&self, value: &str, _negated: bool) -> OperatorResult {
+        OperatorResult::whole(leading_integer(value) <= self.target, value)
     }
 
     fn name(&self) -> &'static str {

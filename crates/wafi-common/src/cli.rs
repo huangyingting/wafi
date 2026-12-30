@@ -4,7 +4,8 @@
 //! flags, repeated and comma-delimited values, positional arguments,
 //! required arguments, defaults and environment variables (used when the
 //! option is absent, before the default), `-h`/`--help`, `help <command>`
-//! and `--version`. `--` ends the options.
+//! and `--version`. `--` ends the options, its subcommand's too (a
+//! subcommand's name after it is still read as one).
 //!
 //! Values are kept as strings and parsed (`FromStr`) when read. A value
 //! that does not parse is a usage error then, as an unknown option or a
@@ -236,6 +237,18 @@ impl Command {
         args: &[String],
         env: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Matches, Error> {
+        self.parse_from(path, args, env, false)
+    }
+
+    /// `args` for this command; `options_ended`: a `--` came before them
+    /// (a command's), so none of them is an option, its subcommands' either.
+    fn parse_from(
+        &self,
+        path: &str,
+        args: &[String],
+        env: &dyn Fn(&str) -> Option<String>,
+        options_ended: bool,
+    ) -> Result<Matches, Error> {
         let usage = self.usage(path);
         let fail = |message: String| Error::usage(&message, &usage);
         let mut entries: Vec<Entry> = self
@@ -250,7 +263,7 @@ impl Command {
         let mut positionals =
             (0..self.args.len()).filter(|&i| self.args[i].kind == Kind::Positional);
         let mut subcommand = None;
-        let mut options_ended = false;
+        let mut options_ended = options_ended;
         let mut i = 0;
         while i < args.len() {
             let arg = &args[i];
@@ -262,7 +275,8 @@ impl Command {
                         return Err(self.help_for(path, &args[i..], &usage));
                     }
                     let sub = sub.expect("found");
-                    let matches = sub.parse_args(&format!("{path} {arg}"), &args[i..], env)?;
+                    let matches =
+                        sub.parse_from(&format!("{path} {arg}"), &args[i..], env, options_ended)?;
                     subcommand = Some((sub.name, Box::new(matches)));
                     break;
                 }
@@ -806,6 +820,13 @@ mod tests {
             m.subcommand().unwrap().1.required::<String>("file"),
             "keys.json"
         );
+        // A subcommand named after `--` is still one, but `--` ended the
+        // options for it too: `--file=x` is an argument, which `list` has not.
+        assert!(parse(&["keys", "--", "list"]).is_ok());
+        usage_error(&["keys", "--", "list", "--file=x"]);
+        let m = parse(&["keys", "--", "revoke", "--file=x"]).unwrap();
+        let revoke = m.subcommand().unwrap().1.subcommand().unwrap().1;
+        assert_eq!(revoke.required::<String>("id"), "--file=x");
     }
 
     #[test]

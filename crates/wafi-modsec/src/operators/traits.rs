@@ -9,6 +9,11 @@ pub struct OperatorResult {
     pub captures: Vec<String>,
     /// The matched value.
     pub matched_value: Option<String>,
+    /// Where the match is in the value tested (byte offsets, on character
+    /// boundaries), which `matched_value` then leaves out: within a rule
+    /// ([`Operator::execute_for_rule`]) an operator does not copy what the
+    /// engine has already. A comparison's match is the whole value.
+    pub matched_range: Option<(usize, usize)>,
 }
 
 impl OperatorResult {
@@ -18,6 +23,7 @@ impl OperatorResult {
             matched: false,
             captures: Vec::new(),
             matched_value: None,
+            matched_range: None,
         }
     }
 
@@ -27,6 +33,36 @@ impl OperatorResult {
             matched: true,
             captures: Vec::new(),
             matched_value: Some(value),
+            matched_range: None,
+        }
+    }
+
+    /// A match of all of `value` if `hit`: reported as its text.
+    pub fn matched_if(hit: bool, value: &str) -> Self {
+        if hit {
+            Self::matched(value.to_owned())
+        } else {
+            Self::no_match()
+        }
+    }
+
+    /// A match of the whole of `value` if `hit`, its text left out
+    /// ([`matched_range`](Self::matched_range)).
+    pub fn whole(hit: bool, value: &str) -> Self {
+        Self {
+            matched: hit,
+            matched_range: hit.then_some((0, value.len())),
+            ..Self::default()
+        }
+    }
+
+    /// A match of the bytes `start..end` of the value tested, its text left
+    /// out ([`matched_range`](Self::matched_range)).
+    pub fn matched_at(start: usize, end: usize) -> Self {
+        Self {
+            matched: true,
+            matched_range: Some((start, end)),
+            ..Self::default()
         }
     }
 
@@ -36,6 +72,7 @@ impl OperatorResult {
             matched: true,
             captures,
             matched_value: Some(value),
+            matched_range: None,
         }
     }
 }
@@ -115,6 +152,12 @@ pub trait Operator: Send + Sync {
 
     /// The operator as `@rbl`, which the engine runs with its resolver.
     fn as_rbl(&self) -> Option<&super::network::RblOperator> {
+        None
+    }
+
+    /// The operator as `@validateDTD`, which the engine runs against the
+    /// transaction's XML document.
+    fn as_validate_dtd(&self) -> Option<&super::validate_dtd::ValidateDtdOperator> {
         None
     }
 
