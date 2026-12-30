@@ -547,8 +547,10 @@ fn parse_tokens<'a>(
                     });
                     node.span.end = base_off + tokens[i + 1].span.end;
                     i += 2;
-                } else if matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokKind::Subshell { .. }))
-                {
+                } else if matches!(
+                    tokens.get(i + 1).map(|t| &t.kind),
+                    Some(TokKind::Subshell { .. })
+                ) {
                     // Dynamic redirect target via command substitution (`> $(cmd)`, `< `cmd``);
                     // leave the subshell token to be queued on the next iteration.
                     i += 1;

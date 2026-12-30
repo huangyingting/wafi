@@ -365,10 +365,10 @@ pub(crate) fn find_balanced_template_close(after: &[u8]) -> (Option<usize>, bool
         return (Some(pos), over_budget);
     }
     if over_budget {
-        let fallback = after
-            .iter()
-            .position(|&b| b == b'}')
-            .or_else(|| after.get(MAX_JS_BYTES..).and_then(|s| s.iter().position(|&b| b == b'}').map(|rel| MAX_JS_BYTES + rel)));
+        // Use the last `}` (or full slice) rather than the first `}` so a leading
+        // `{}` or `/*}` comment before an over-budget payload does not truncate
+        // the slice before `js_tail_window`/`js_middle_comment_window` run.
+        let fallback = after.iter().rposition(|&b| b == b'}').or(Some(after.len()));
         return (fallback, true);
     }
     (None, false)
@@ -727,10 +727,7 @@ fn lex_internal(
             b'(' => {
                 let is_stmt_head = tokens.last().is_some_and(|t| {
                     t.kind == TokKind::Ident
-                        && matches!(
-                            &src[t.span.clone()],
-                            b"if" | b"while" | b"for" | b"with"
-                        )
+                        && matches!(&src[t.span.clone()], b"if" | b"while" | b"for" | b"with")
                 });
                 paren_is_stmt_head.push(is_stmt_head);
                 i += 1;
@@ -752,14 +749,19 @@ fn lex_internal(
             b'{' => {
                 let is_block = match tokens.last() {
                     None => true,
-                    Some(t) => matches!(
-                        t.kind,
-                        TokKind::Semicolon | TokKind::LBrace | TokKind::RBrace | TokKind::RParen
-                    ) || (t.kind == TokKind::Ident
-                        && matches!(
-                            &src[t.span.clone()],
-                            b"else" | b"do" | b"try" | b"finally"
-                        )),
+                    Some(t) => {
+                        matches!(
+                            t.kind,
+                            TokKind::Semicolon
+                                | TokKind::LBrace
+                                | TokKind::RBrace
+                                | TokKind::RParen
+                        ) || (t.kind == TokKind::Ident
+                            && matches!(
+                                &src[t.span.clone()],
+                                b"else" | b"do" | b"try" | b"finally"
+                            ))
+                    }
                 };
                 brace_is_block.push(is_block);
                 brace_depth += 1;
@@ -2171,7 +2173,7 @@ fn js_tail_window(src: &[u8]) -> &[u8] {
     let mut pos = src.len();
     while pos > min_start {
         pos -= 1;
-        if matches!(src[pos], b';' | b'\n') {
+        if matches!(src[pos], b';' | b'\n' | b',') {
             seps += 1;
             if seps >= 16 {
                 return &src[pos + 1..];
@@ -2236,8 +2238,31 @@ pub(crate) fn analyze_breakout(src: &[u8], host_quote: Option<u8>) -> JsAnalysis
             .into_iter()
             .flatten()
         {
-            let (tt, _) = lex(win, host_quote);
-            let tout = JsParser::new(win, &tt, true).run();
+            // A tail slice cut out of an over-budget parenthesized/bracketed
+            // expression (e.g. `({},1,...,alert(1))`) may end with unmatched
+            // closing delimiters from the head; parse in script mode when a
+            // strict-breakout pass fails only on trailing closers, or trim
+            // unmatched trailing `)`/`]`/`}` before strict breakout parsing.
+            let win_trimmed = win.trim_ascii_end();
+            let mut trimmed_end = win_trimmed.len();
+            while trimmed_end > 0 && matches!(win_trimmed[trimmed_end - 1], b')' | b']' | b'}') {
+                let sub = &win_trimmed[..trimmed_end];
+                let (open_ch, close_ch) = match win_trimmed[trimmed_end - 1] {
+                    b')' => (b'(', b')'),
+                    b']' => (b'[', b']'),
+                    _ => (b'{', b'}'),
+                };
+                let opens = sub.iter().filter(|&&b| b == open_ch).count();
+                let closes = sub.iter().filter(|&&b| b == close_ch).count();
+                if closes > opens {
+                    trimmed_end -= 1;
+                } else {
+                    break;
+                }
+            }
+            let win_eff = &win_trimmed[..trimmed_end];
+            let (tt, _) = lex(win_eff, host_quote);
+            let tout = JsParser::new(win_eff, &tt, true).run();
             if tout.is_breakout_executable() {
                 out.valid_syntax = true;
                 out.has_call |= tout.has_call;

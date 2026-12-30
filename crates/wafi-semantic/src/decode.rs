@@ -1021,6 +1021,47 @@ fn is_binary_ctrl_byte(b: u8) -> bool {
     (b < 0x20 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7f
 }
 
+/// Count non-ASCII bytes belonging to valid UTF-8 multibyte sequences in `buf`.
+/// When `allow_trailing_partial` is true (for the 12-byte pre-check prefix), up to
+/// 3 trailing bytes of a valid incomplete UTF-8 sequence at the end of `buf` are
+/// also counted so a multibyte char straddling byte 12 is not falsely rejected.
+fn count_valid_utf8_multibyte(buf: &[u8], allow_trailing_partial: bool) -> usize {
+    let mut count = 0usize;
+    let mut k = 0usize;
+    while k < buf.len() {
+        let b = buf[k];
+        if b < 0x80 {
+            k += 1;
+            continue;
+        }
+        let seq_len = if (0xC2..=0xDF).contains(&b) {
+            2
+        } else if (0xE0..=0xEF).contains(&b) {
+            3
+        } else if (0xF0..=0xF4).contains(&b) {
+            4
+        } else {
+            k += 1;
+            continue;
+        };
+        if k + seq_len <= buf.len() {
+            if std::str::from_utf8(&buf[k..k + seq_len]).is_ok() {
+                count += seq_len;
+                k += seq_len;
+                continue;
+            }
+            k += 1;
+        } else if allow_trailing_partial && buf[k + 1..].iter().all(|&c| (0x80..=0xBF).contains(&c))
+        {
+            count += buf.len() - k;
+            break;
+        } else {
+            break;
+        }
+    }
+    count
+}
+
 fn decode_base64_text(src: &[u8]) -> Option<Vec<u8>> {
     let end = src.iter().rposition(|&b| b != b'=')?;
     let trimmed = &src[..=end];
@@ -1029,8 +1070,8 @@ fn decode_base64_text(src: &[u8]) -> Option<Vec<u8>> {
     }
     // Zero-allocation pre-check on the first 4 groups (12 decoded bytes):
     // rejects binary/random tokens, UUIDs, and hashes without allocating,
-    // while accepting UTF-16LE/BE NUL-interleaved ASCII (`PowerShell -enc`)
-    // and payloads with a lone control/NUL byte (#161).
+    // while accepting UTF-16LE/BE NUL-interleaved ASCII (`PowerShell -enc`),
+    // valid UTF-8 multibyte text, and payloads with a lone control/NUL byte (#161).
     let mut stack = [0u8; 12];
     let mut stack_len = 0usize;
     let mut printable = 0usize;
@@ -1059,7 +1100,12 @@ fn decode_base64_text(src: &[u8]) -> Option<Vec<u8>> {
     }
     let looks_utf16 =
         nuls >= 4 && non_nul_ctrl == 0 && printable >= 4 && nuls + printable == stack_len;
-    if !looks_utf16 && (non_nul_ctrl > 1 || nuls > 1 || printable + 2 < stack_len) {
+    let pre_utf8 = if printable < stack_len && !looks_utf16 {
+        count_valid_utf8_multibyte(&stack[..stack_len], true)
+    } else {
+        0
+    };
+    if !looks_utf16 && (non_nul_ctrl > 1 || nuls > 1 || printable + pre_utf8 + 2 < stack_len) {
         return None;
     }
 
@@ -1137,8 +1183,13 @@ fn decode_base64_text(src: &[u8]) -> Option<Vec<u8>> {
         return Some(out.into_iter().filter(|&b| b != 0).collect());
     }
     let total_ctrl = nuls + non_nul_ctrl;
+    let utf8_extra = if printable < out.len() {
+        count_valid_utf8_multibyte(&out, false)
+    } else {
+        0
+    };
     if total_ctrl <= max_ctrl
-        && printable * 20 >= out.len() * 18
+        && (printable + utf8_extra) * 20 >= out.len() * 18
         && (out.len() >= 12 || total_ctrl == 0)
     {
         if total_ctrl > 0 {
@@ -1167,6 +1218,14 @@ fn decode_b64_run_or_subruns(run: &[u8], min_run: usize) -> Option<Vec<u8>> {
     }
     let mut out: Option<Vec<u8>> = None;
     let mut pos = 0usize;
+    let mut front_tail_probes = 0usize;
+    // Track up to 4 most recent delimiter positions (run offset, out len) so if
+    // a deeply prefixed path (`/a/b/c/d/e/f/<b64-with-slash>`) leaves an
+    // undecoded suffix after the first 4 delimiters, we can still decode the
+    // contiguous suffix without losing earlier decoded segments.
+    let mut tail_ring: [(usize, usize); 4] = [(0, 0); 4];
+    let mut tail_ring_len = 0usize;
+    let mut had_undecoded_tail = false;
     while pos < run.len() {
         if matches!(run[pos], b'/' | b'-' | b'_') {
             if let Some(v) = out.as_mut() {
@@ -1180,49 +1239,52 @@ fn decode_b64_run_or_subruns(run: &[u8], min_run: usize) -> Option<Vec<u8>> {
             pos += 1;
         }
         let seg = &run[seg_start..pos];
+        let has_more_delims = pos < run.len();
+        if seg_start > 0 && has_more_delims {
+            let out_len_here = out.as_ref().map_or(seg_start, Vec::len);
+            if front_tail_probes < 4 {
+                front_tail_probes += 1;
+                let tail = &run[seg_start..];
+                if tail.len() >= min_run
+                    && let Some(dec) = decode_base64_text(tail)
+                {
+                    ensure_out(&mut out, run, seg_start).extend_from_slice(&dec);
+                    return out;
+                }
+            } else {
+                if tail_ring_len < 4 {
+                    tail_ring[tail_ring_len] = (seg_start, out_len_here);
+                    tail_ring_len += 1;
+                } else {
+                    tail_ring.rotate_left(1);
+                    tail_ring[3] = (seg_start, out_len_here);
+                }
+            }
+        }
         if seg.len() >= min_run
             && let Some(dec) = decode_base64_text(seg)
         {
             ensure_out(&mut out, run, seg_start).extend_from_slice(&dec);
+            had_undecoded_tail = false;
             continue;
         }
+        had_undecoded_tail = true;
         if let Some(v) = out.as_mut() {
             v.extend_from_slice(seg);
         }
     }
-    // If per-segment decoding produced nothing, try bounded tails after
-    // `/`, `-`, or `_` delimiters from both front (first 4) and back (last 4)
-    // so `/api/v1/<b64-with-slash>`, `token-<b64-with-slash>`, and
-    // `token_<b64-with-slash>` all decode in O(N).
-    if out.is_none() {
-        let mut delim_positions: [usize; 8] = [0; 8];
-        let mut delim_count = 0usize;
-        for (idx, &b) in run.iter().enumerate() {
-            if matches!(b, b'/' | b'-' | b'_') && delim_count < 4 {
-                delim_positions[delim_count] = idx + 1;
-                delim_count += 1;
-            }
-        }
-        let mut tail_found = 0usize;
-        for idx in (0..run.len()).rev() {
-            if matches!(run[idx], b'/' | b'-' | b'_') {
-                let start = idx + 1;
-                if !delim_positions[..delim_count].contains(&start) && delim_count < 8 {
-                    delim_positions[delim_count] = start;
-                    delim_count += 1;
-                    tail_found += 1;
-                    if tail_found >= 4 {
-                        break;
-                    }
-                }
-            }
-        }
-        for &start in &delim_positions[..delim_count] {
+    if had_undecoded_tail && tail_ring_len > 0 {
+        for &(start, out_len_here) in tail_ring[..tail_ring_len].iter().rev() {
             let tail = &run[start..];
             if tail.len() >= min_run
                 && let Some(dec) = decode_base64_text(tail)
             {
-                ensure_out(&mut out, run, start).extend_from_slice(&dec);
+                if let Some(v) = out.as_mut() {
+                    v.truncate(out_len_here);
+                    v.extend_from_slice(&dec);
+                } else {
+                    ensure_out(&mut out, run, start).extend_from_slice(&dec);
+                }
                 return out;
             }
         }

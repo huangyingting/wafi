@@ -685,9 +685,10 @@ fn scan_html(
     let mut style_close_eof = false;
     let mut checked_css_until: usize = 0;
     let mut checked_foreign_style_until: usize = 0;
-    let mut next_noscript_close: Option<usize> = None;
-    let mut noscript_close_eof = false;
-    let mut last_noscript_close: Option<usize> = None;
+    // Per-tag monotonic close caches for HTML5 RAWTEXT/RCDATA elements:
+    // 0=textarea, 1=title, 2=xmp, 3=noembed, 4=noframes, 5=noscript.
+    let mut next_raw_tag_close: [Option<usize>; 6] = [None; 6];
+    let mut raw_tag_eof_mask: u8 = 0;
     let mut next_script_close: Option<usize> = None;
     let mut script_close_eof = false;
     let mut next_gt: Option<usize> = None;
@@ -997,8 +998,7 @@ fn scan_html(
                         .iter()
                         .take_while(|&&b| !is_html_space(b) && b != b'>' && b != b'<')
                         .any(|&b| b == b'`');
-                if k < input.len()
-                    && (input[k] == b'"' || input[k] == b'\'' || is_backtick_quoted)
+                if k < input.len() && (input[k] == b'"' || input[k] == b'\'' || is_backtick_quoted)
                 {
                     let q = input[k];
                     k += 1;
@@ -1044,32 +1044,31 @@ fn scan_html(
             } else {
                 // Malformed `<svg alert(document.domain)>`: attribute name immediately
                 // followed by `(` containing an executable JS sink call.
-                let gt_pos = if tag_name.eq_ignore_ascii_case(b"svg")
-                    && i < input.len()
-                    && input[i] == b'('
-                {
-                    if gt_eof {
-                        None
-                    } else if let Some(pos) = next_gt
-                        && pos >= attr_start
+                let gt_pos =
+                    if tag_name.eq_ignore_ascii_case(b"svg") && i < input.len() && input[i] == b'('
                     {
-                        Some(pos)
-                    } else {
-                        match input[attr_start..].iter().position(|&b| b == b'>') {
-                            Some(rel) => {
-                                let pos = attr_start + rel;
-                                next_gt = Some(pos);
-                                Some(pos)
-                            }
-                            None => {
-                                gt_eof = true;
-                                None
+                        if gt_eof {
+                            None
+                        } else if let Some(pos) = next_gt
+                            && pos >= attr_start
+                        {
+                            Some(pos)
+                        } else {
+                            match input[attr_start..].iter().position(|&b| b == b'>') {
+                                Some(rel) => {
+                                    let pos = attr_start + rel;
+                                    next_gt = Some(pos);
+                                    Some(pos)
+                                }
+                                None => {
+                                    gt_eof = true;
+                                    None
+                                }
                             }
                         }
-                    }
-                } else {
-                    None
-                };
+                    } else {
+                        None
+                    };
                 if let Some(gt) = gt_pos {
                     let expr = &input[attr_start..gt];
                     if crate::js::analyze_breakout(expr, None).is_breakout_executable() {
@@ -1338,8 +1337,12 @@ fn scan_html(
             let trimmed_name = aname.trim_ascii();
             let anim_danger = anim_vals.iter().flatten().any(|&aval| {
                 if is_url_attr(trimmed_name) {
-                    aval.split(|&b| b == b';')
-                        .any(|part| check_dangerous_uri(part).is_some())
+                    // Check full unsplit URI first (`data:text/html;charset=utf-8,...`,
+                    // `java&#x09;script:void(0);alert(1)`), then SMIL `;`-separated `values`.
+                    check_dangerous_uri(aval).is_some()
+                        || aval
+                            .split(|&b| b == b';')
+                            .any(|part| check_dangerous_uri(part).is_some())
                 } else if is_known_event_handler(trimmed_name) {
                     js_is_executable(aval)
                 } else {
@@ -1470,7 +1473,7 @@ fn scan_html(
             {
                 pos
             } else {
-                match find_ci(&input[body_start..][..], b"</style>") {
+                match find_named_rawtext_close(&input[body_start..], b"style") {
                     Some(rel) => {
                         let pos = body_start + rel;
                         next_style_close = Some(pos);
@@ -1555,52 +1558,84 @@ fn scan_html(
                     }
                 }
             }
-        } else if allow_srcdoc && tag_name.eq_ignore_ascii_case(b"noscript") && closed {
-            // HTML5 scripting-enabled mXSS: `<noscript>` is RAWTEXT when JS is enabled,
-            // so `</noscript>`, `</noscript >`, or `</noscript/x>` inside an attribute
-            // terminates `<noscript>` and exposes trailing HTML as live DOM (#163).
-            let close_pos = if noscript_close_eof {
-                None
-            } else if let Some(pos) = next_noscript_close
-                && pos >= i
-            {
-                Some(pos)
-            } else {
-                match find_named_rawtext_close(&input[i..], b"noscript") {
-                    Some(rel) => {
-                        let pos = i + rel;
-                        next_noscript_close = Some(pos);
-                        Some(pos)
-                    }
-                    None => {
-                        noscript_close_eof = true;
-                        None
-                    }
-                }
-            };
-            if let Some(pos) = close_pos
-                && last_noscript_close != Some(pos)
-            {
-                last_noscript_close = Some(pos);
-                let after_tag = pos + 10; // `</noscript`
+            // In HTML namespace (`foreign_depth == 0`), `<style>` is RAWTEXT, so
+            // `</style>` / `</style >` / `</style/x>` inside a fake attribute quote
+            // terminates `<style>` and exposes trailing markup as live DOM.
+            if foreign_depth == 0 && body_end < input.len() {
+                let after_tag = body_end + 7; // `</style`
                 if let Some(gt_rel) = input
                     .get(after_tag..)
                     .and_then(|s| s.iter().position(|&b| b == b'>'))
                 {
-                    let after = &input[after_tag + gt_rel + 1..];
-                    if after.contains(&b'<') {
-                        let ap = ByteProfile::of(after);
-                        scan_html(
-                            after,
-                            &ap,
-                            "noscript_mxss",
-                            false,
-                            tokens,
-                            token_limit,
-                            best,
-                            over_budget,
-                        );
+                    i = after_tag + gt_rel + 1;
+                }
+            }
+        } else if closed
+            && foreign_depth == 0
+            && let Some((raw_idx, raw_name)) = if tag_name.eq_ignore_ascii_case(b"textarea") {
+                Some((0usize, &b"textarea"[..]))
+            } else if tag_name.eq_ignore_ascii_case(b"title") {
+                Some((1, &b"title"[..]))
+            } else if tag_name.eq_ignore_ascii_case(b"xmp") {
+                Some((2, &b"xmp"[..]))
+            } else if tag_name.eq_ignore_ascii_case(b"noembed") {
+                Some((3, &b"noembed"[..]))
+            } else if tag_name.eq_ignore_ascii_case(b"noframes") {
+                Some((4, &b"noframes"[..]))
+            } else if tag_name.eq_ignore_ascii_case(b"noscript") {
+                Some((5, &b"noscript"[..]))
+            } else {
+                None
+            }
+        {
+            // HTML5 RAWTEXT/RCDATA elements: closing `</tag>`, `</tag >`, or `</tag/x>`
+            // terminates the element even inside an attribute-like quote (`<textarea><p title="</textarea><img ...>`).
+            let bit = 1u8 << raw_idx;
+            let close_pos = if (raw_tag_eof_mask & bit) != 0 {
+                None
+            } else if let Some(pos) = next_raw_tag_close[raw_idx]
+                && pos >= i
+            {
+                Some(pos)
+            } else {
+                match find_named_rawtext_close(&input[i..], raw_name) {
+                    Some(rel) => {
+                        let pos = i + rel;
+                        next_raw_tag_close[raw_idx] = Some(pos);
+                        Some(pos)
                     }
+                    None => {
+                        raw_tag_eof_mask |= bit;
+                        None
+                    }
+                }
+            };
+            if let Some(pos) = close_pos {
+                let after_tag = pos + 2 + raw_name.len();
+                if let Some(gt_rel) = input
+                    .get(after_tag..)
+                    .and_then(|s| s.iter().position(|&b| b == b'>'))
+                {
+                    // For `<noscript>`, also scan its disjoint inner body so no-JS
+                    // fallback XSS (`<noscript><img onerror=alert(1)></noscript>`)
+                    // stays detected while advancing `i` past `</noscript...>` in O(N).
+                    if raw_idx == 5 && allow_srcdoc && pos > i {
+                        let inner = &input[i..pos];
+                        if inner.contains(&b'<') {
+                            let ip = ByteProfile::of(inner);
+                            scan_html(
+                                inner,
+                                &ip,
+                                context,
+                                false,
+                                tokens,
+                                token_limit,
+                                best,
+                                over_budget,
+                            );
+                        }
+                    }
+                    i = after_tag + gt_rel + 1;
                 }
             }
         } else if is_dangerous_embed_tag(tag_name) && closed && (!is_plain_close || has_src) {
@@ -1727,17 +1762,45 @@ fn scan_js_breakout(
 ) {
     let mut found = None;
     scan_js_breakout_text(input, profile, &mut found, over_budget);
-    if let Some(f) = binary_policy(found, is_verified_binary(input, profile)) {
+    // Preserve `xss.over_budget` through `binary_policy` so forged binary headers
+    // cannot suppress JS breakout budget exhaustion; real binary uploads never
+    // contain 32+ valid JS breakout candidates or `${...}` interpolations.
+    let keep = match found {
+        Some(f) if f.construct == "xss.over_budget" => Some(f),
+        other => binary_policy(other, is_verified_binary(input, profile)),
+    };
+    if let Some(f) = keep {
         update_best(best, f);
     }
 }
 
-/// Strip a JS binary/statement delimiter right after a closing host quote
-/// (`;`, `)`, `}`, `]`, `+`, `-`, `*`, `/`, `%`, `^`, `,`, `|`, `&`, `?`, `=`,
-/// `!`, `<`, `>`, `:`, `in `, `of `, or ECMAScript LineTerminator ASI). Skips
-/// ECMAScript whitespace (including `\x0b`, NBSP, BOM, U+2028/U+2029) and
-/// leading `//` / `/*...*/` comments before matching operators.
-fn strip_js_breakout_delimiter(after: &[u8]) -> Option<(u8, &[u8])> {
+/// Monotonic comment-delimiter cache for `strip_js_breakout_delimiter` so
+/// pathological `"//`×32k or `"/*`×32k floods remain strictly O(N) (#157).
+#[derive(Default)]
+struct BreakoutCommentCache {
+    next_lt: usize,
+    lt_eof: bool,
+    lt_eof_from: usize,
+    next_block_end: usize,
+    next_block_had_lt: bool,
+    block_eof: bool,
+    block_eof_from: usize,
+    comment_steps: usize,
+    budget_hit: bool,
+}
+
+/// Strip a JS binary/statement/member delimiter right after a closing host quote
+/// (`;`, `)`, `}`, `]`, `[`, `.`, `+`, `-`, `*`, `/`, `%`, `^`, `,`, `|`, `&`, `?`,
+/// `=`, `!`, `<`, `>`, `:`, `in`, `of`, `instanceof`, or ECMAScript LineTerminator
+/// ASI). Skips ECMAScript whitespace (including `\x0b`, NBSP, BOM, U+2028/U+2029)
+/// and leading `//` / `/*...*/` comments in strictly O(N) amortized time via `cache`.
+fn strip_js_breakout_delimiter<'a>(
+    input: &'a [u8],
+    start: usize,
+    cache: &mut BreakoutCommentCache,
+) -> Option<(u8, &'a [u8])> {
+    const MAX_COMMENT_STEPS: usize = 16_384;
+    let after = &input[start..];
     let mut pos = 0usize;
     let mut had_newline = false;
     while pos < after.len() {
@@ -1753,32 +1816,78 @@ fn strip_js_breakout_delimiter(after: &[u8]) -> Option<(u8, &[u8])> {
             continue;
         }
         if after[pos..].starts_with(b"//") {
-            pos += 2;
-            while pos < after.len() && crate::js::js_line_terminator_len(after, pos) == 0 {
-                pos += 1;
+            let abs = start + pos + 2;
+            if cache.lt_eof && abs >= cache.lt_eof_from {
+                return None;
             }
-            continue;
+            if cache.next_lt >= abs && !cache.lt_eof {
+                pos = cache.next_lt - start;
+                continue;
+            }
+            if cache.comment_steps >= MAX_COMMENT_STEPS {
+                cache.budget_hit = true;
+                return None;
+            }
+            let mut k = abs;
+            let mut found = None;
+            while k < input.len() {
+                if crate::js::js_line_terminator_len(input, k) > 0 {
+                    found = Some(k);
+                    break;
+                }
+                k += 1;
+            }
+            cache.comment_steps += 1;
+            if let Some(lt_pos) = found {
+                cache.next_lt = lt_pos;
+                pos = lt_pos - start;
+                continue;
+            } else {
+                cache.lt_eof = true;
+                cache.lt_eof_from = abs;
+                return None;
+            }
         }
         if after[pos..].starts_with(b"/*") {
-            pos += 2;
+            let abs = start + pos + 2;
+            if cache.block_eof && abs >= cache.block_eof_from {
+                return None;
+            }
+            if cache.next_block_end >= abs && !cache.block_eof {
+                had_newline |= cache.next_block_had_lt;
+                pos = cache.next_block_end + 2 - start;
+                continue;
+            }
+            if cache.comment_steps >= MAX_COMMENT_STEPS {
+                cache.budget_hit = true;
+                return None;
+            }
+            let mut k = abs;
             let mut closed = false;
-            while pos + 1 < after.len() {
-                if after[pos] == b'*' && after[pos + 1] == b'/' {
-                    pos += 2;
+            let mut block_lt = false;
+            while k + 1 < input.len() {
+                if input[k] == b'*' && input[k + 1] == b'/' {
                     closed = true;
                     break;
                 }
-                let clt = crate::js::js_line_terminator_len(after, pos);
+                let clt = crate::js::js_line_terminator_len(input, k);
                 if clt > 0 {
-                    had_newline = true;
-                    pos += clt;
+                    block_lt = true;
+                    k += clt;
                 } else {
-                    pos += 1;
+                    k += 1;
                 }
             }
+            cache.comment_steps += 1;
             if !closed {
+                cache.block_eof = true;
+                cache.block_eof_from = abs;
                 return None;
             }
+            cache.next_block_end = k;
+            cache.next_block_had_lt = block_lt;
+            had_newline |= block_lt;
+            pos = k + 2 - start;
             continue;
         }
         break;
@@ -1805,6 +1914,22 @@ fn strip_js_breakout_delimiter(after: &[u8]) -> Option<(u8, &[u8])> {
             return Some((first, &trimmed[op.len()..]));
         }
     }
+    // Computed member access `'[alert(1)]//`: keep `[` so `analyze_breakout`
+    // parses `[alert(1)]` as a valid ArrayExpression containing the call.
+    if first == b'[' {
+        return Some((b'[', trimmed));
+    }
+    // Property/method access `'.match(alert(1))//`: require an identifier start
+    // (or JS whitespace) after `.` so sentence-ending prose `"foo". ` is skipped.
+    if first == b'.'
+        && trimmed.get(1).is_some_and(|&b| {
+            b.is_ascii_alphabetic()
+                || matches!(b, b'_' | b'$')
+                || crate::js::js_ws_len(trimmed, 1) > 0
+        })
+    {
+        return Some((b'.', &trimmed[1..]));
+    }
     if matches!(
         first,
         b';' | b')'
@@ -1828,12 +1953,22 @@ fn strip_js_breakout_delimiter(after: &[u8]) -> Option<(u8, &[u8])> {
     ) {
         return Some((first, &trimmed[1..]));
     }
-    if trimmed.len() >= 4
+    let is_kw_delim = |s: &[u8], off: usize| -> bool {
+        s.get(off).is_some_and(|&b| {
+            crate::js::js_ws_len(s, off) > 0
+                || matches!(b, b'(' | b'[')
+                || s[off..].starts_with(b"/*")
+                || s[off..].starts_with(b"//")
+        })
+    };
+    if trimmed.len() > 10 && &trimmed[..10] == b"instanceof" && is_kw_delim(trimmed, 10) {
+        return Some((b'i', &trimmed[10..]));
+    }
+    if trimmed.len() > 2
         && (trimmed[..2] == *b"in" || trimmed[..2] == *b"of")
-        && crate::js::js_ws_len(trimmed, 2) > 0
+        && is_kw_delim(trimmed, 2)
     {
-        let ws = crate::js::js_ws_len(trimmed, 2);
-        return Some((b'i', &trimmed[2 + ws..]));
+        return Some((b'i', &trimmed[2..]));
     }
     if had_newline {
         // Automatic Semicolon Insertion after closing quote + LineTerminator (`'\nalert(1)//`, `'\u{2028}alert(1)//`).
@@ -1853,25 +1988,57 @@ fn is_odd_backslash_escaped(input: &[u8], idx: usize) -> bool {
     bs % 2 == 1
 }
 
+/// Returns true if `stmt` begins with a pure JSON scalar (`true`, `false`, `null`,
+/// or a JSON number) immediately terminated by `,`, `}`, or `]`. Because `lex`
+/// with `stop_at_quote = Some(b'"')` stops before the next `"`, such JSON value
+/// slots can never execute JS and must not consume breakout probe budget.
+fn is_pure_json_scalar_slot(stmt: &[u8]) -> bool {
+    let rest = if let Some(r) = stmt.strip_prefix(b"true") {
+        r
+    } else if let Some(r) = stmt.strip_prefix(b"false") {
+        r
+    } else if let Some(r) = stmt.strip_prefix(b"null") {
+        r
+    } else {
+        let mut k = 0usize;
+        if stmt.first() == Some(&b'-') {
+            k += 1;
+        }
+        let digit_start = k;
+        while k < stmt.len()
+            && (stmt[k].is_ascii_digit() || matches!(stmt[k], b'.' | b'e' | b'E' | b'+' | b'-'))
+        {
+            k += 1;
+        }
+        if k == digit_start {
+            return false;
+        }
+        &stmt[k..]
+    };
+    let t = rest.trim_ascii_start();
+    t.is_empty() || matches!(t.first(), Some(b',' | b'}' | b']'))
+}
+
 fn try_js_quote_breakout(
     input: &[u8],
     i: usize,
     quote: u8,
     ctx: &'static str,
+    cache: &mut BreakoutCommentCache,
     best: &mut Option<Finding>,
     over_budget: &mut bool,
 ) -> Option<bool> {
-    let after = &input[i + 1..];
-    let (first, stmt_full) = strip_js_breakout_delimiter(after)?;
+    let (first, stmt_full) = strip_js_breakout_delimiter(input, i + 1, cache)?;
     let stmt = stmt_full.trim_ascii_start();
-    // Skip JSON object field separator `","key":`.
-    let looks_like_json_field = first == b','
-        && stmt.starts_with(b"\"")
-        && stmt[1..]
-            .iter()
-            .position(|&b| b == b'"')
-            .is_some_and(|qend| stmt[1 + qend + 1..].trim_ascii_start().starts_with(b":"));
-    if looks_like_json_field || stmt.is_empty() {
+    // Skip empty statements, statements starting immediately with `quote`
+    // (`stop_at_quote` yields 0 tokens so no finding is possible — e.g. JSON
+    // `"k":"v"` / `["a","b"]`), and pure JSON scalar fields `"k":123,`.
+    if stmt.is_empty()
+        || stmt.first() == Some(&quote)
+        || (quote == b'"'
+            && matches!(first, b':' | b',' | b'}' | b']')
+            && is_pure_json_scalar_slot(stmt))
+    {
         return None;
     }
     let span_end = (i + 1 + stmt_full.len().min(1024)).min(input.len());
@@ -1921,20 +2088,28 @@ fn scan_js_breakout_text(
         if !profile.has(cls) {
             continue;
         }
+        let mut cache = BreakoutCommentCache::default();
         let mut i = 0usize;
         let mut inspected = 0usize;
         let mut esc_inspected = 0usize;
         let mut matched_high = false;
         let mut hit_cap_at = None;
+        let mut esc_hit_cap_at = None;
         while i < input.len() {
             if input[i] == quote {
                 if is_odd_backslash_escaped(input, i) {
                     // Check a bounded number of backslash-escaped quotes (for
                     // sanitizer-escape breakouts like `\\\";alert(1)//`) without
                     // letting `\";` floods consume the unescaped quote budget.
-                    if esc_inspected < MAX_ESC_QUOTE_PROBES
-                        && let Some(is_high) =
-                            try_js_quote_breakout(input, i, quote, ctx, best, over_budget)
+                    if esc_inspected >= MAX_ESC_QUOTE_PROBES {
+                        if esc_hit_cap_at.is_none()
+                            && strip_js_breakout_delimiter(input, i + 1, &mut cache).is_some()
+                        {
+                            *over_budget = true;
+                            esc_hit_cap_at = Some(i);
+                        }
+                    } else if let Some(is_high) =
+                        try_js_quote_breakout(input, i, quote, ctx, &mut cache, best, over_budget)
                     {
                         esc_inspected += 1;
                         if is_high {
@@ -1943,13 +2118,23 @@ fn scan_js_breakout_text(
                         }
                     }
                 } else if inspected >= MAX_QUOTE_PROBES {
-                    if strip_js_breakout_delimiter(&input[i + 1..]).is_some() {
-                        *over_budget = true;
-                        hit_cap_at = Some(i);
-                        break;
+                    if let Some((first, stmt_full)) =
+                        strip_js_breakout_delimiter(input, i + 1, &mut cache)
+                    {
+                        let stmt = stmt_full.trim_ascii_start();
+                        let skip_trivial = stmt.is_empty()
+                            || stmt.first() == Some(&quote)
+                            || (quote == b'"'
+                                && matches!(first, b':' | b',' | b'}' | b']')
+                                && is_pure_json_scalar_slot(stmt));
+                        if !skip_trivial {
+                            *over_budget = true;
+                            hit_cap_at = Some(i);
+                            break;
+                        }
                     }
                 } else if let Some(is_high) =
-                    try_js_quote_breakout(input, i, quote, ctx, best, over_budget)
+                    try_js_quote_breakout(input, i, quote, ctx, &mut cache, best, over_budget)
                 {
                     inspected += 1;
                     if is_high {
@@ -1960,6 +2145,20 @@ fn scan_js_breakout_text(
             }
             i += 1;
         }
+        if cache.budget_hit {
+            *over_budget = true;
+            if !matched_high {
+                update_best(
+                    best,
+                    Finding {
+                        tier: Tier::Medium,
+                        construct: "xss.over_budget",
+                        context: ctx,
+                        span: 0..input.len(),
+                    },
+                );
+            }
+        }
         if !matched_high && let Some(cap_pos) = hit_cap_at {
             // Probe up to `TAIL_PROBES` trailing unescaped quote candidates so
             // prefix padding cannot hide a trailing breakout payload.
@@ -1967,16 +2166,73 @@ fn scan_js_breakout_text(
             let mut j = input.len();
             while j > cap_pos && tail_inspected < TAIL_PROBES {
                 j -= 1;
-                if input[j] == quote
-                    && !is_odd_backslash_escaped(input, j)
-                    && let Some(is_high) =
-                        try_js_quote_breakout(input, j, quote, ctx, best, over_budget)
-                {
-                    tail_inspected += 1;
-                    if is_high {
-                        break;
+                if input[j] == quote && !is_odd_backslash_escaped(input, j) {
+                    let mut tail_cache = BreakoutCommentCache::default();
+                    if let Some(is_high) = try_js_quote_breakout(
+                        input,
+                        j,
+                        quote,
+                        ctx,
+                        &mut tail_cache,
+                        best,
+                        over_budget,
+                    ) {
+                        tail_inspected += 1;
+                        if is_high {
+                            matched_high = true;
+                            break;
+                        }
                     }
                 }
+            }
+            if !matched_high {
+                update_best(
+                    best,
+                    Finding {
+                        tier: Tier::Medium,
+                        construct: "xss.over_budget",
+                        context: ctx,
+                        span: cap_pos..input.len(),
+                    },
+                );
+            }
+        }
+        if !matched_high && let Some(cap_pos) = esc_hit_cap_at {
+            // Probe up to `TAIL_PROBES` trailing escaped-quote candidates so
+            // `\";a`×8 prefix floods cannot hide `\\\";alert(1)//`.
+            let mut tail_inspected = 0usize;
+            let mut j = input.len();
+            while j > cap_pos && tail_inspected < TAIL_PROBES {
+                j -= 1;
+                if input[j] == quote && is_odd_backslash_escaped(input, j) {
+                    let mut tail_cache = BreakoutCommentCache::default();
+                    if let Some(is_high) = try_js_quote_breakout(
+                        input,
+                        j,
+                        quote,
+                        ctx,
+                        &mut tail_cache,
+                        best,
+                        over_budget,
+                    ) {
+                        tail_inspected += 1;
+                        if is_high {
+                            matched_high = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !matched_high {
+                update_best(
+                    best,
+                    Finding {
+                        tier: Tier::Medium,
+                        construct: "xss.over_budget",
+                        context: ctx,
+                        span: cap_pos..input.len(),
+                    },
+                );
             }
         }
     }
@@ -2017,8 +2273,30 @@ fn scan_js_breakout_text(
                     matched_high = true;
                     break;
                 }
+                if close_ob || parsed.over_budget {
+                    update_best(
+                        best,
+                        Finding {
+                            tier: Tier::Medium,
+                            construct: "xss.over_budget",
+                            context: "js_template",
+                            span: pos..(pos + 2 + end + 1).min(input.len()),
+                        },
+                    );
+                }
                 search_from = pos + 2 + end + 1;
             } else {
+                if close_ob {
+                    update_best(
+                        best,
+                        Finding {
+                            tier: Tier::Medium,
+                            construct: "xss.over_budget",
+                            context: "js_template",
+                            span: pos..input.len(),
+                        },
+                    );
+                }
                 search_from = pos + 2;
             }
         }
@@ -2054,9 +2332,21 @@ fn scan_js_breakout_text(
                                 span: pos..pos + 2 + end + 1,
                             },
                         );
+                        matched_high = true;
                         break;
                     }
                 }
+            }
+            if !matched_high {
+                update_best(
+                    best,
+                    Finding {
+                        tier: Tier::Medium,
+                        construct: "xss.over_budget",
+                        context: "js_template",
+                        span: cap_pos..input.len(),
+                    },
+                );
             }
         }
     }
@@ -2401,64 +2691,105 @@ fn detect_window(slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, bool)
     }
 
     // 2b. Embedded `javascript:` URI fallback (e.g. `location=?javascript:alert(1)`),
-    // scanning multiple occurrences so a benign `javascript:void(0)` prefix
-    // cannot mask a subsequent `javascript:alert(1)`.
+    // scanning multiple occurrences + tail fallback + over_budget reporting so
+    // benign `javascript:void(0)` prefixes cannot mask a subsequent `javascript:alert(1)`.
     if best.as_ref().is_none_or(|f| f.tier < Tier::High) && profile.has(ByteClass::Colon) {
+        const MAX_JS_URI_PROBES: usize = 16;
+        const TAIL_JS_URI_PROBES: usize = 8;
+        let check_js_uri_at = |pos: usize, best: &mut Option<Finding>| -> bool {
+            let tail = &slice[pos..];
+            let uri_end = if pos >= 2 && &slice[pos - 2..pos] == b"\\\"" {
+                tail.windows(2)
+                    .position(|w| w == b"\\\"")
+                    .unwrap_or(tail.len())
+            } else if pos >= 1 && matches!(slice[pos - 1], b'"' | b'\'' | b'`') {
+                let q = slice[pos - 1];
+                tail.iter().position(|&b| b == q).unwrap_or(tail.len())
+            } else if pos >= 1 && slice[pos - 1] == b'=' {
+                let mut k = 0usize;
+                while k < tail.len() {
+                    let b = tail[k];
+                    if matches!(b, b'<' | b'>' | b'\r' | b'\n' | b'"' | b'\'') {
+                        break;
+                    }
+                    if b == b'&'
+                        && (k == 0 || tail[k - 1] != b'&')
+                        && tail.get(k + 1) != Some(&b'&')
+                    {
+                        break;
+                    }
+                    k += 1;
+                }
+                k
+            } else {
+                tail.iter()
+                    .position(|&b| matches!(b, b'<' | b'>' | b'\r' | b'\n'))
+                    .unwrap_or(tail.len())
+            };
+            if let Some((tier, construct)) = check_dangerous_uri(&tail[..uri_end]) {
+                update_best(
+                    best,
+                    Finding {
+                        tier,
+                        construct,
+                        context: "url",
+                        span: pos..pos + uri_end,
+                    },
+                );
+                return best.as_ref().is_some_and(|f| f.tier == Tier::High);
+            }
+            false
+        };
         let mut ci = 10usize;
         let mut matches_checked = 0usize;
-        while ci < slice.len() && matches_checked < 16 {
+        let mut hit_js_cap_at = None;
+        while ci < slice.len() {
             if slice[ci] == b':' && slice[ci - 10..ci].eq_ignore_ascii_case(b"javascript") {
                 let pos = ci - 10;
                 if pos == 0 || !slice[pos - 1].is_ascii_alphanumeric() {
+                    if matches_checked >= MAX_JS_URI_PROBES {
+                        over_budget = true;
+                        hit_js_cap_at = Some(pos);
+                        break;
+                    }
                     matches_checked += 1;
-                    let tail = &slice[pos..];
-                    let uri_end = if pos >= 2 && &slice[pos - 2..pos] == b"\\\"" {
-                        tail.windows(2)
-                            .position(|w| w == b"\\\"")
-                            .unwrap_or(tail.len())
-                    } else if pos >= 1 && matches!(slice[pos - 1], b'"' | b'\'' | b'`') {
-                        let q = slice[pos - 1];
-                        tail.iter().position(|&b| b == q).unwrap_or(tail.len())
-                    } else if pos >= 1 && slice[pos - 1] == b'=' {
-                        let mut k = 0usize;
-                        while k < tail.len() {
-                            let b = tail[k];
-                            if matches!(b, b'<' | b'>' | b'\r' | b'\n' | b'"' | b'\'') {
-                                break;
-                            }
-                            if b == b'&'
-                                && (k == 0 || tail[k - 1] != b'&')
-                                && tail.get(k + 1) != Some(&b'&')
-                            {
-                                break;
-                            }
-                            k += 1;
-                        }
-                        k
-                    } else {
-                        tail.iter()
-                            .position(|&b| matches!(b, b'<' | b'>' | b'\r' | b'\n'))
-                            .unwrap_or(tail.len())
-                    };
-                    if let Some((tier, construct)) = check_dangerous_uri(&tail[..uri_end]) {
-                        update_best(
-                            &mut best,
-                            Finding {
-                                tier,
-                                construct,
-                                context: "url",
-                                span: pos..pos + uri_end,
-                            },
-                        );
-                        if best.as_ref().is_some_and(|f| f.tier == Tier::High) {
-                            break;
-                        }
+                    if check_js_uri_at(pos, &mut best) {
+                        break;
                     }
                 }
                 ci += 11;
                 continue;
             }
             ci += 1;
+        }
+        if best.as_ref().is_none_or(|f| f.tier < Tier::High)
+            && let Some(cap_pos) = hit_js_cap_at
+        {
+            let mut tail_checked = 0usize;
+            let mut k = slice.len();
+            while k > cap_pos + 10 && tail_checked < TAIL_JS_URI_PROBES {
+                k -= 1;
+                if slice[k] == b':' && slice[k - 10..k].eq_ignore_ascii_case(b"javascript") {
+                    let pos = k - 10;
+                    if pos == 0 || !slice[pos - 1].is_ascii_alphanumeric() {
+                        tail_checked += 1;
+                        if check_js_uri_at(pos, &mut best) {
+                            break;
+                        }
+                    }
+                }
+            }
+            if best.as_ref().is_none_or(|f| f.tier < Tier::High) {
+                update_best(
+                    &mut best,
+                    Finding {
+                        tier: Tier::Medium,
+                        construct: "xss.over_budget",
+                        context: "url",
+                        span: cap_pos..slice.len(),
+                    },
+                );
+            }
         }
     }
 

@@ -2080,7 +2080,13 @@ mod tests {
             other_queued_windows, 0,
             "same-request jobs must not count as external backlog"
         );
-        assert!(!outlasts_timeout(other_queued_windows as f64, 1.0, 1.5, 2, 3000));
+        assert!(!outlasts_timeout(
+            other_queued_windows as f64,
+            1.0,
+            1.5,
+            2,
+            3000
+        ));
         drop(receivers);
     }
 

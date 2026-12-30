@@ -1055,7 +1055,8 @@ fn judge_command(
                 matches!(r.kind, RedirKind::In) && {
                     let t: &[u8] = &r.target.norm;
                     let is_shell_expansion = t.starts_with(b"$") || t.starts_with(b"~/");
-                    let has_path_char = t.contains(&b'/') || t.contains(&b'\\') || t.contains(&b'.');
+                    let has_path_char =
+                        t.contains(&b'/') || t.contains(&b'\\') || t.contains(&b'.');
                     if is_shell_expansion {
                         false
                     } else {

@@ -962,9 +962,12 @@ pub(crate) fn lex_expr(expr: &[u8]) -> (Vec<ExprTok>, bool, bool) {
                 }
             }
             if !acc.is_empty()
-                || folded
-                    .last()
-                    .is_none_or(|t| !matches!(t.kind, ExprTokKind::Plus | ExprTokKind::Tilde | ExprTokKind::Dot))
+                || folded.last().is_none_or(|t| {
+                    !matches!(
+                        t.kind,
+                        ExprTokKind::Plus | ExprTokKind::Tilde | ExprTokKind::Dot
+                    )
+                })
             {
                 folded.push(ExprTok {
                     kind: ExprTokKind::String(acc),

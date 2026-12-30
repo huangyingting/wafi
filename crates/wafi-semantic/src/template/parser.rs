@@ -451,8 +451,7 @@ impl<'a> ExprParser<'a> {
             let mut q = self.pos + 2;
             let max_q = (self.pos + 2 + 16).min(self.tokens.len());
             let mut type_name = Vec::new();
-            while q < max_q && self.tokens[q].kind != ExprTokKind::RParen && type_name.len() < 128
-            {
+            while q < max_q && self.tokens[q].kind != ExprTokKind::RParen && type_name.len() < 128 {
                 match &self.tokens[q].kind {
                     ExprTokKind::Ident(part) => type_name.extend_from_slice(part),
                     ExprTokKind::Dot => type_name.push(b'.'),

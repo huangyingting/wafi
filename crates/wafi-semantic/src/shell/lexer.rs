@@ -514,7 +514,11 @@ fn scan_dollar_subshell(
                     b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&' | b'('
                 ))
         {
-            while i < src.len() && i - start < 4096 && *budget > 0 && src[i] != b'\n' && src[i] != b'\r'
+            while i < src.len()
+                && i - start < 4096
+                && *budget > 0
+                && src[i] != b'\n'
+                && src[i] != b'\r'
             {
                 *budget -= 1;
                 i += 1;
@@ -645,7 +649,10 @@ fn try_lex_brace_list<'a>(
     let mut saw_comma = false;
     let mut depth = 0usize;
 
-    while i < src.len() && i - start < MAX_BRACE_BYTES && items.len() < MAX_BRACE_ITEMS && *budget > 0
+    while i < src.len()
+        && i - start < MAX_BRACE_BYTES
+        && items.len() < MAX_BRACE_ITEMS
+        && *budget > 0
     {
         *budget -= 1;
         if src[i] == b'}' && depth == 0 {
@@ -982,8 +989,7 @@ fn lex_word<'a>(
                 if c == b'$'
                     && src.get(*i + 1) == Some(&b'(')
                     && !is_arith_expansion(src, *i)
-                    && let Some((inner, end)) =
-                        scan_dollar_subshell(src, *i, budget, over_budget)
+                    && let Some((inner, end)) = scan_dollar_subshell(src, *i, budget, over_budget)
                 {
                     embedded_subs.push((inner, false, *i..end));
                     *i = end;
