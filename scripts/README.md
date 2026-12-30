@@ -45,3 +45,32 @@ proxy on a rig as part of the whole evaluation.
 The scripts that deploy the gateway with its Spot VM pools on Azure (and
 its end-to-end tests) moved with that deployment to
 [spotkeeper](https://github.com/huangyingting/spotkeeper).
+
+## Smoke mode: do the rig scripts still work?
+
+The rig scripts (`eval/` and `perf/proxies/`) take hours and run only in
+measurement campaigns, so a renamed file or a changed tool can break them
+unnoticed until the next campaign. `SMOKE=1` runs them at the smallest
+durations and counts that still go through every step of every scenario —
+seconds per measurement, a handful of requests per set, two engines of
+each kind — and writes the results as a real run does, so the report and
+scorecard scripts are exercised too. It proves the scripts work; its
+numbers are not measurements, and each report says so at its top.
+
+| Command | What it runs | About |
+| --- | --- | --- |
+| `SMOKE=1 RIG=n eval/all.sh` | every scenario of the evaluation on rig `n`, those normally asked for by name included (the soak as a one-minute run, the classifier, the prompt-injection sets, the HTTP Garden, the WAFs without the CRS), into `~/wafi-work/reports/eval/smoke-<date>/` | 50 minutes |
+| `SMOKE=1 RIGS=n eval/parallel.sh <wafi-gateway>` | the same through `parallel.sh`: the rig made ready (`setup.sh` installs the binary), calibrated, and fed from the queue | 50 minutes (75 the first time on a rig: Docker, images, Python packages and the classifier model are installed) |
+| `SMOKE=1 RIG=n perf/proxies/all.sh <wafi-gateway> <out>` | the proxy comparison on one rig: set-up, every workload of every category, the CRS corpus and the attacks, then the report | 10 minutes |
+| `SMOKE=1 RIG=n perf/proxies/run.sh <out.jsonl> <category>` | one category's workloads for 3 s each | 1 minute |
+
+Lease the rig first (`dev/rig-lease.sh acquire <owner>` prints its number;
+`release` it after). The knobs each scenario shortens are listed in
+`eval/lib/env.sh` (one table, by script); any knob set on the command line
+wins over the smoke value. What a smoke run needs besides the rig: the
+`wafi-mock-llm` binary (`MOCK`) and the classifier's `latency` example
+(`CLASSIFIER_LAT`), built on the build VM
+([build-and-rigs.md](../docs/development/build-and-rigs.md)); external
+tools are downloaded as in a real run. Details: [the evaluation's "Running
+it"](../docs/benchmarks/evaluation.md#running-it) and
+[`perf/proxies/README.md`](perf/proxies/README.md).

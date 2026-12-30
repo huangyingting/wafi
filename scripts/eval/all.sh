@@ -23,7 +23,7 @@
 # SMOKE=1: every scenario, those asked for by name included (comparators
 # last), at the smallest durations and counts (lib/env.sh), on two engines
 # of each kind, into $OUT smoke-<date>: whether the scripts still work, in
-# well under an hour. Not a measurement: the scorecard says so at its top.
+# about 50 minutes. Not a measurement: the scorecard says so at its top.
 # The soak runs one minute, on wafi; guardsets, without GUARD_SETS, sends a
 # few texts of its own.
 #

@@ -43,9 +43,34 @@ RIG=2 scripts/perf/proxies/accuracy.sh out/acc <corpus dir> wafi   # VARIANT=waf
 RIG=2 scripts/perf/proxies/attack.sh out/attack.jsonl wafi
 python3 scripts/perf/proxies/report.py out/ # markdown tables
 scripts/perf/proxies/profile.sh out/ wafi-gateway-with-symbols
-RIG=7 scripts/perf/proxies/comparators.sh install   # open-appsec and SafeLine in Docker on the proxy
+RIG=2 scripts/perf/proxies/comparators.sh install   # open-appsec and SafeLine in Docker on the proxy
 RIG=2 scripts/perf/proxies/up.sh down      # delete the rig
+SMOKE=1 RIG=2 scripts/perf/proxies/all.sh target/release/wafi-gateway out/   # the smoke mode on one leased rig (below)
 ```
+
+`all.sh` puts each engine on a rig of its own (rig 2 WaFi, 3 nginx, 4
+HAProxy, 5 Envoy, 6 Caddy); `RIG_ENGINES` changes that, e.g.
+`RIG_ENGINES="4:wafi,nginx"` runs both engines on rig 4, one after the
+other. `campaign.sh` takes the same variable.
+
+### Smoke mode
+
+The kit takes hours and runs only in campaigns, so `SMOKE=1` checks that
+its scripts still work, in about 10 minutes, on one rig that already
+exists — lease it first (`scripts/dev/rig-lease.sh acquire <owner>`) and
+release it after. Its numbers are not measurements; the report says so at
+its top.
+
+| Script | In the smoke mode |
+| --- | --- |
+| `all.sh` | needs `RIG`; `ENGINES` (`wafi nginx`) all on that rig; steps `setup campaign accuracy attack report` (no `up` or `down`: the rig belongs to the pool) |
+| `run.sh` | every workload of the category for 3 s after a 1 s warm-up (`SECS`, `WARMUP`); `latency` at 1,000 and 2,000 requests/s (`RATES`) |
+| `accuracy.sh` | 6 test files of the CRS corpus, spread over its rules (`CORPUS_FILES`) |
+| `attack.sh` | `none flood slowloris rapid-reset` (one attack of each tool, `ATTACKS`), 12 s each (`ATTACK_SECS`) |
+
+Any of these variables set on the command line wins over its smoke value.
+The evaluation's scripts have the same mode
+([evaluation.md](../../../docs/benchmarks/evaluation.md), "Smoke mode").
 
 `<corpus dir>` is the CRS regression corpus of the CRS version the engine
 loads (`<dir>/tests/regression/tests`).

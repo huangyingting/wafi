@@ -21,7 +21,7 @@
 # measure: ENGINES ("wafi nginx") all on that rig, steps setup campaign
 # accuracy attack report (no up or down: the rig is the pool's), every
 # workload for 3 s, 6 corpus files, 4 attacks of 12 s (run.sh, accuracy.sh,
-# attack.sh say how). The report says so at its top. About 15 minutes.
+# attack.sh say how). The report says so at its top. About 10 minutes.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)

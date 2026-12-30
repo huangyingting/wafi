@@ -408,19 +408,37 @@ one. The scenarios use these names:
 | `openappsec-waf`, `safeline-waf` | WAFs without the CRS, in Docker on the proxy machine (`comparators.sh`) |
 | `appgw-waf` | Azure Application Gateway reached through an L4 passthrough (`scripts/waf/azure-appgw/`) |
 
+How a variant is made differs by engine. nginx + ModSecurity and Caddy +
+Coraza load one rule file, `waf.conf`, so their variants load a copy of it
+with the setting inserted before the CRS (`waf-pl4.conf`,
+`waf-tuned.conf`, ...). wafi-gateway builds its WAF itself from the CRS
+directory and its own engine settings (`crates/wafi-core/waf/engine.conf`),
+so its variants keep `wafi-waf.toml` and add the setting as a file in
+`[waf] before_crs` (loaded after the engine settings and the CRS set-up,
+before the CRS rules: `acc.conf`, `pl4.conf`, `paranoia-pl<N>.conf`,
+`tuned.conf`, `tunedv3.conf`, `wsl.conf`) or, for the rule update (O2), in
+`[waf] rules` (loaded last). The scripts that make variants check that
+each one names its file, so a variant can no longer silently be the plain
+`-waf` configuration under another name (on 2026-12-30 the smoke mode found
+`wafi-pl<N>`, `wafi-tuned`, `wafi-upd` and `wafi-wsil` doing exactly that
+after `wafi-waf.toml` moved to the `[waf] crs` keys).
+
 ## Running it
 
 The scripts are in `scripts/eval/`. They use the rigs of
-`scripts/perf/proxies` (`RIG=n`, default 7; created with `up.sh` and
-installed with `setup.sh`) and start a deallocated rig themselves. Results
-go to `$OUT` (default `~/wafi-work/reports/eval/<date>`), one JSON-lines
-file per scenario.
+`scripts/perf/proxies` (created with `up.sh` and installed with
+`setup.sh`): `RIG=n` names the rig, which must be one you hold
+(`scripts/dev/rig-lease.sh acquire <owner>` prints a free one; there is no
+default), and they start it if it is deallocated. `parallel.sh` leases its
+rigs itself. Results go to `$OUT` (default
+`~/wafi-work/reports/eval/<date>`), one JSON-lines file per scenario.
 
 ```bash
-scripts/eval/all.sh                         # every scenario but the soak on one rig, then $OUT/scorecard.md (about 3 hours)
-scripts/eval/all.sh soak                    # the one-hour soak, wafi and nginx (SOAK_ENGINES)
-scripts/eval/all.sh gotestwaf evasion       # some scenarios
-PLAIN="wafi nginx" WAF="wafi-waf nginx-waf" scripts/eval/all.sh slo   # some engines
+RIG=n scripts/eval/all.sh                   # every scenario but the soak on one rig, then $OUT/scorecard.md (about 3 hours)
+RIG=n scripts/eval/all.sh soak              # the one-hour soak, wafi and nginx (SOAK_ENGINES)
+RIG=n scripts/eval/all.sh gotestwaf evasion # some scenarios
+RIG=n PLAIN="wafi nginx" WAF="wafi-waf nginx-waf" scripts/eval/all.sh slo   # some engines
+SMOKE=1 RIG=n MOCK=<wafi-mock-llm> CLASSIFIER_LAT=<latency> scripts/eval/all.sh   # the smoke mode, below
 python3 scripts/eval/lib/report.py "$OUT"       # the scorecard again
 
 scripts/eval/parallel.sh target/release/wafi-gateway   # every scenario but the soak, on six leased rigs at once (about 2 hours)
@@ -434,11 +452,72 @@ python3 scripts/eval/lib/report.py <run> --compare <older run>   # <run>/compare
 `all.sh`'s default list is every scenario whose script is in
 `scripts/eval/`, except the soak (O4), the comparators (WAFs without the
 CRS), the HTTP Garden (C7), the prompt-injection sets (L3) and the
-classifier latency (L2, `classifier.sh`): those are asked for by name
-(`all.sh soak`, `all.sh comparators`, `all.sh garden`, `all.sh
-guardsets`) or run directly. The scenarios the proxy kit measures (E1, P8,
-R1, R3) run with `scripts/perf/proxies/` (benchmarks/proxy-cases.md). The
-LLM scenarios need the `wafi-mock-llm` binary (`MOCK`).
+classifier (L2): those are asked for by name (`all.sh soak`, `all.sh
+comparators`, `all.sh garden`, `all.sh guardsets`, `all.sh classifier`).
+The scenarios the proxy kit measures (E1, P8, R1, R3) run with
+`scripts/perf/proxies/` (benchmarks/proxy-cases.md). The LLM scenarios
+need the `wafi-mock-llm` binary (`MOCK`); the classifier also needs
+wafi-classifier's `latency` example (`CLASSIFIER_LAT`, built with `cargo
+build --release -p wafi-classifier --example latency`), and the
+prompt-injection sets the texts `guardsets_prep.py` makes (`GUARD_SETS`).
+
+### Smoke mode (`SMOKE=1`)
+
+A full run takes hours, so the scripts are otherwise exercised only in
+campaigns, and a moved file or a changed external tool breaks them
+unnoticed. `SMOKE=1` runs every scenario — those asked for by name
+included — with the smallest durations and counts that still go through
+all of its steps, to prove the scripts work. It is the "campaign" test
+layer's quick check, run by hand on one leased rig.
+
+```mermaid
+flowchart LR
+  lease["rig-lease.sh acquire"] --> run["SMOKE=1 RIG=n all.sh<br/>(or SMOKE=1 RIGS=n parallel.sh bin)"]
+  run --> scen["each scenario: lib/env.sh sets its knobs<br/>to the smoke values, unless already set"]
+  scen --> out["OUT smoke-date: status.jsonl,<br/>results, scorecard.md marked as a smoke run"]
+  out --> release["rig-lease.sh release"]
+```
+
+- **Engines.** Two of each kind: `wafi`, `nginx`, `wafi-waf`, `nginx-waf`
+  (`PLAIN` and `WAF` override them). Scenarios with their own engine lists
+  (WebSocket's variants, h3spec's HTTP/3 engines) keep them.
+- **Knobs.** `scripts/eval/lib/env.sh` holds one table, by script, of the
+  smoke values: a few seconds per measurement (`SECS`), two points of each
+  SLO ladder (`POINTS`), 1,000 connections for P5, the backend in trouble
+  for 4 s, two of the exhaustion attacks and 200 slow connections,
+  paranoia level 4 only, a one-minute soak on wafi only, 10 BlazeHTTP
+  samples of each kind (`BLAZE_SAMPLE`), the first GoTestWAF test case of
+  each set (`GTW_CASES`), 40 requests of each attack set (`SET_LINES`),
+  the SQL injection and false-positive payloads of waf-bypass, two
+  mutation seeds, smuggler's default set, two Autobahn cases
+  (`AUTOBAHN_CASES`), 20 HTTP Garden iterations on two origins and two
+  proxies, 10 LLM streams, one reference classifier and no garak for L3. A
+  variable set on the command line wins over its smoke value.
+- **Output.** Results go to their own run directory (`smoke-<date>`, or
+  `parallel-smoke-<time>` for `parallel.sh`), never into a real run's, and
+  are written as in a real run, so `status.jsonl` and the scorecard are
+  produced the same way. The scorecard says at its top that its numbers
+  are not measurements.
+- **What it needs.** The rig (leased); `MOCK` and `CLASSIFIER_LAT` built on
+  the build VM; `GUARD_SETS` is optional (without it, four texts of its
+  own). External tools are downloaded as in a real run. Docker is
+  installed on the client and the backend where scenarios need it, and the
+  comparators leave the docker daemon on the proxy, as in a real run.
+- **`parallel.sh`.** `SMOKE=1` makes it lease one rig (unless `NRIGS` or
+  `RIGS` say otherwise), calibrate for 3 s and queue every scenario; a rig
+  keeps taking scenarios after failed ones (in a real run it stops after
+  two in a row), since failures are what a smoke run looks for.
+- **The proxy kit.** `SMOKE=1 RIG=n scripts/perf/proxies/all.sh <binary>
+  <out>` does the same for the proxy comparison on one rig
+  ([scripts/perf/proxies/README.md](../../scripts/perf/proxies/README.md)).
+- **How long.** On 2026-12-30, on rig 2 through `parallel.sh`: 33
+  scenarios in 51 minutes, all `ok` (the first pass on that rig took 73
+  minutes, installing Docker, the HTTP Garden's and the comparators'
+  images, the client's Python packages and the classifier's model). The
+  proxy kit took 10 minutes. The first pass found the breakages listed
+  under [Engine variants](#engine-variants) and a few more in the scripts
+  (the client's Python copied from the wrong directory, the HTTP Garden
+  failing on its second run on a client).
 
 ### Several rigs at once (`parallel.sh`)
 

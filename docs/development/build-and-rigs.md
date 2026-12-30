@@ -123,6 +123,10 @@ HAProxy, Envoy, Caddy, the WAF variants), so any rig runs any scenario
   them at the end. Its rigs take the scenarios from one queue, so none
   stands idle while another has work queued; `DRY=1` shows the schedule
   without a rig ([evaluation.md](../benchmarks/evaluation.md), "Running it").
+- `SMOKE=1` runs the rig scripts (`scripts/eval/all.sh`, `parallel.sh`,
+  `scripts/perf/proxies/all.sh`) for seconds per scenario on one leased
+  rig, to check they still work after a change to them or to the rigs
+  ([scripts/README.md](../../scripts/README.md), "Smoke mode").
 - `RIG=n scripts/perf/proxies/up.sh down` deletes a rig when the whole
   effort is over.
 
