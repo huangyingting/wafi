@@ -170,13 +170,17 @@ fuzz_target!(|data: &[u8]| {
     }
 
     // Exemption invariant (#159): a forged file header, control bytes or
-    // telemetry noise in front of a High finding never clears it.
+    // telemetry noise in front of a High finding never clears it. A shell
+    // command at the start of a value that starts with a redirection is no
+    // case: what is glued in front is that simple command's first word, and
+    // the command becomes its argument (`x <a php a>a` runs `x`).
     if let Some(ref b) = best
         && b.finding.tier == wafi_semantic::Tier::High
         && b.decode_path.is_empty()
         && b.finding.context != "json_value"
         && data.len() <= 2048
         && matches!(data.first(), Some(b'\'' | b'"' | b';' | b'<' | b'|' | b'`'))
+        && !(b.language == Language::Shell && data[0] == b'<' && b.finding.span.start == 0)
     {
         const PREFIXES: &[&[u8]] = &[
             b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\x01\0\0\0\x01\0\x08\x06\0\0\0\x1f\x15\xc4\x89",

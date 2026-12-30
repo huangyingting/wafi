@@ -426,6 +426,80 @@ fn exemption_prefixes_never_drop_a_high_finding() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Fuzz rows (`semantic_detect`, after the POSIX reading of shell commands):
+/// a forged header in front of a value whose shell command only a JSON
+/// reading or a quote breakout found cleared it. A command substitution runs
+/// wherever it is after a quote breakout: glued to a word (`"a`id``), after
+/// glob characters (`"?`id``) or inside a double-quoted string
+/// (`'"a`id``), so the breakout probes read it and the header changes
+/// nothing. A finding of a part read on its own (a breakout's tail, a JSON
+/// string) has its span in the value, and a JSON reading says so
+/// (`json_value`).
+#[test]
+fn forged_headers_keep_substitutions_after_a_quote_breakout() {
+    let engine = engine();
+    let high = |input: &[u8]| {
+        let rep = engine.inspect(input);
+        let shell = rep
+            .findings
+            .iter()
+            .find(|d| d.language == wafi_semantic::Language::Shell);
+        assert!(
+            shell.is_some_and(|d| d.finding.tier == Tier::High),
+            "{:?}: {}",
+            String::from_utf8_lossy(input),
+            describe(&rep)
+        );
+    };
+    let mut png = png_header();
+    png.extend_from_slice(&binary_junk(16));
+    let headers: [&[u8]; 4] = [b"", b"%PDF-1.4\n", &png, b"\x01abc\x01abc\x01abc"];
+    for value in [
+        &b"'\"a`id`"[..],
+        b"'\"?`id`",
+        b"'\")`id`",
+        b"x\"a`id`",
+        b"x\"@`id`",
+        b"x'$(id)",
+        // The minimised fuzz inputs.
+        b"{'\"a`id`",
+        b"{'\"?`id`",
+        b"{'\")`id`",
+        b"{\"`\"\"a`id`",
+        b"{\"\"'\"]`id`",
+    ] {
+        for header in headers {
+            let mut input = header.to_vec();
+            input.extend_from_slice(value);
+            high(&input);
+        }
+    }
+
+    // Spans in the value, not in the part read.
+    let rep = engine.inspect(b"abcdefgh'; cat /etc/passwd");
+    let shell = rep
+        .findings
+        .iter()
+        .find(|d| d.language == wafi_semantic::Language::Shell)
+        .unwrap();
+    assert_eq!(shell.matched_snippet, "cat /etc/passwd");
+    let rep = engine.inspect(br#"{"mtu":"; bash -c id"}"#);
+    let best = rep.best.unwrap();
+    assert_eq!(
+        (best.finding.context, best.matched_snippet.as_str()),
+        ("json_value", "bash -c id")
+    );
+
+    // A value that starts with a redirection is one simple command with
+    // whatever is glued in front: the front word is then the command, and
+    // `php` its argument (`sh -c 'x <a php a>a'` runs `x`). A separator in
+    // between keeps it a command.
+    high(b"<a php a>a");
+    high(b"x; <a php a>a");
+    let rep = engine.inspect(b"x <a php a>a");
+    assert!(rep.best.is_none(), "{}", describe(&rep));
+}
+
 /// Every payload row of the forged-exemption report (issue #159): a file
 /// header, control bytes or noise in front of an attack never drops it.
 #[test]
