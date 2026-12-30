@@ -48,7 +48,7 @@ before it runs, and more.
 ```mermaid
 flowchart LR
     L0["Layer 0: before a commit<br/>scripts/test/quick.sh<br/>minutes, the changed crates"]
-    L1["Layer 1: the gate, before every push<br/>scripts/test/gate.sh<br/>GitHub CI on every push; build VM by hand<br/>about 35 min, everything, strict"]
+    L1["Layer 1: the gate, before every push<br/>scripts/test/gate.sh<br/>GitHub CI on every push to dev; build VM by hand<br/>about 35 min, everything, strict"]
     L2["Layer 2: every night<br/>.github/workflows/nightly.yml<br/>scripts/dev/daily.sh on the build VM<br/>fuzzing, differential tests,<br/>instruction counts, WAF detection"]
     L3["Layer 3: campaigns, by hand<br/>scripts/eval, scripts/perf/proxies on leased rigs<br/>SMOKE=1: minutes, proves the scripts work"]
     L0 --> L1 --> L2 --> L3
@@ -57,8 +57,8 @@ flowchart LR
 | Layer | When | Where | Entry point | What it runs | Time |
 | --- | --- | --- | --- | --- | --- |
 | 0 | before a commit | development machine (or the build VM with `--vm`) | `scripts/test/quick.sh` | format check, clippy and the release tests of the crates the branch changed | minutes |
-| 1 | before every push; on every push and pull request | GitHub Actions (`ci.yml`, `conformance.yml`); the build VM by hand (`scripts/dev/vm.sh`) | `scripts/test/gate.sh` | every test of the workspace with all its data and services, in strict mode; every conformance suite; the CRS corpus; the release binary end to end; clippy; format | about 35 minutes on the build VM |
-| 2 | every night (02:17 UTC); by hand for longer runs | GitHub Actions (`nightly.yml`); the build VM (`scripts/dev/daily.sh`) | the workflow; `scripts/dev/daily.sh` | fuzzing of every target; the differential tests at twenty times their inputs; instruction counts against the stored baseline; the WAF detection regression check | about an hour |
+| 1 | before every push; on every push to `dev` and every pull request | GitHub Actions (`ci.yml`); the build VM by hand (`scripts/dev/vm.sh`) | `scripts/test/gate.sh` | every test of the workspace with all its data and services, in strict mode; every conformance suite; the CRS corpus; the release binary end to end; clippy; format; on GitHub also the differential tests, a benchmark smoke run and the dependency policy | about 35 minutes on the build VM |
+| 2 | every night (02:17 UTC); by hand for longer runs | GitHub Actions (`nightly.yml`); the build VM (`scripts/dev/daily.sh`) | the workflow; `scripts/dev/daily.sh` | fuzzing of every target; the differential tests at twenty times their inputs; instruction counts against the stored baseline; the WAF detection regression check; on GitHub also the dependencies against that night's security advisories | about an hour |
 | 3 | before a release or a performance claim | leased benchmark rigs (three Spot VMs each) | `scripts/eval/all.sh`, `scripts/eval/parallel.sh`, `scripts/perf/proxies/all.sh` | the evaluation's scenarios and the proxy comparison; `SMOKE=1` runs each for seconds | hours; smoke about an hour |
 
 A change is verified when layer 1 passes. Layers 2 and 3 find what a
@@ -89,7 +89,7 @@ scripts/test/quick.sh --vm            # the same on the build VM
 scripts/test/quick.sh --dependants    # also the crates that depend on them
 ```
 
-"Changed" means changed since the merge base with `origin/security/review`
+"Changed" means changed since the merge base with `origin/dev`
 (committed, uncommitted and untracked); a change to `Cargo.toml` or
 `Cargo.lock` tests the whole workspace. Tests with outside dependencies
 skip here; the gate runs them.
@@ -116,12 +116,17 @@ Docker, clang and sudo; `scripts/dev/build-vm-provision.sh` installs them on
 the build VM.
 
 **On GitHub.** `ci.yml` runs the lint steps, `test:<group>` for the four
-groups in parallel, and `e2e`; `conformance.yml` runs `suites` and `crs`,
-the `tools/compare` differential tests at their normal size, and a
-benchmark smoke run (the benchmarks compile and run once; instruction
-counts against the baseline). Both start on every push to `main` and
-`security/review`, on pull requests, and by hand. The test data and build
-artefacts are cached between runs.
+groups in parallel, `suites`, `crs` and `e2e`, plus the `tools/compare`
+differential tests at their normal size, a benchmark smoke run (the
+benchmarks compile and run once; instruction counts against the baseline)
+and `deny`, the dependency policy (`scripts/test/deny.sh`: known
+vulnerabilities, licences, duplicate crates, sources). It starts on every
+push to `dev`, on every pull request to `dev` or `main`, and by hand; its
+last job, `ci-ok`, passes only when every other job did, and is the check
+branch protection requires. The test data and build artefacts are cached
+between runs. [releases.md](releases.md#continuous-integration) describes
+the workflow, and how the release workflow runs it again on the commit it
+releases.
 
 **On a build VM** (48 cores, started on demand; there are two,
 [build-and-rigs.md](build-and-rigs.md#choosing-a-vm)):
@@ -160,13 +165,17 @@ Four parts, each with a clear verdict:
 | callgrind | instructions per iteration of key benchmarks against `tools/compare/benches/callgrind-baseline.tsv` (§5) | a benchmark is more than 15% slower, or measured nothing |
 | waf | `scripts/waf/regression.sh`: the gateway's default WAF over the wafi-datasets validation split, against `scripts/waf/baseline.json` ([evaluation.md](../benchmarks/evaluation.md#the-detection-regression-check)) | detection falls or false positives rise beyond the stated tolerance |
 
-**On GitHub** (`nightly.yml`, 02:17 UTC, from the default branch `main`;
+**On GitHub** (`nightly.yml`, 02:17 UTC, from the default branch `dev`;
 also by hand with the seconds per fuzz target): fuzzing in eight shards,
-ten minutes per target; failing inputs are uploaded as artefacts.
+ten minutes per target; failing inputs are uploaded as artefacts. A fifth
+part, `advisories`, checks every workspace's dependencies against
+RustSec's advisory database fetched that night (`scripts/test/deny.sh
+advisories`), so that a vulnerability published for a dependency shows the
+next morning rather than at the next push.
 
 **On the build VM** (`scripts/dev/daily.sh`, by hand): the same parts with
 thirty minutes per fuzz target, all targets at once, about an hour in all.
-It checks out `origin/security/review` into `~/wafi-work/wt-daily` and
+It checks out `origin/dev` into `~/wafi-work/wt-daily` and
 writes `~/wafi-work/reports/daily/<date>/summary.txt`, one line per part;
 exit 0 when everything passed, 1 on a regression, 2 when it could not run.
 

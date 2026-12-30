@@ -74,13 +74,14 @@ flowchart TB
 | [benchmarks/waf-engine.md](benchmarks/waf-engine.md) | The WAF engine against libmodsecurity and Coraza |
 | [benchmarks/results/](benchmarks/results/README.md) | Raw results of the early Azure benchmarks and the XDP filter |
 | `benchmarks/charts/` | Charts of evaluation runs |
-| `benchmarks/locked-holdout-uses.log` | Every use of the locked holdout split (the rule: [evaluation.md](benchmarks/evaluation.md)) |
+| `benchmarks/locked-holdout-uses.log` | Every use of the locked holdout split outside a release (a release's use is in its notes; the rule: [evaluation.md](benchmarks/evaluation.md)) |
 
 ## Development
 
 | Document | What it covers |
 | --- | --- |
 | [development/testing.md](development/testing.md) | Every test layer and how to run it |
+| [development/releases.md](development/releases.md) | The branches (`dev`, `main`), CI, making a release, hotfixes, the dependency and licence rules |
 | [development/build-and-rigs.md](development/build-and-rigs.md) | The build VM, the gates, the benchmark rigs |
 | [development/agent-workloads.md](development/agent-workloads.md) | Running work with parallel agents on Spot VMs |
 | [development/decisions.md](development/decisions.md) | Decisions, dated, with what each replaced |

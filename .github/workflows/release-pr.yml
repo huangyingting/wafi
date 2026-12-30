@@ -20,6 +20,9 @@ concurrency:
   group: release-pr-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: never
+
 defaults:
   run:
     shell: bash
