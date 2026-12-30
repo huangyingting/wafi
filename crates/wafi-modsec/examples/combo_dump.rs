@@ -28,7 +28,6 @@ use wafi_modsec::engine::SetVarChange;
 use wafi_modsec::variables::Collection;
 use wafi_modsec::ModSecurity;
 
-const MAX_BODY: usize = 256 * 1024;
 const BATCH: usize = 64;
 const LANGS: [&str; 13] = [
     "sql", "lookup", "path", "xss", "shell", "template", "nosql", "ssrf", "xml", "deser", "ldap",
@@ -69,11 +68,12 @@ struct Line<'a> {
 }
 
 fn run(waf: &ModSecurity, rec: &Record) -> String {
+    // The whole body: one cut short is a JSON or multipart parse error
+    // (200002) the request never had.
     let body = match &rec.body_b64 {
         Some(b64) => wafi_common::base64::decode(b64.as_bytes()).unwrap_or_default(),
         None => rec.body.as_bytes().to_vec(),
     };
-    let body = &body[..body.len().min(MAX_BODY)];
     let mut tx = waf.new_transaction();
     tx.set_record_setvar_effects(true);
     tx.set_client_addr("127.0.0.1", 40000);
@@ -87,7 +87,7 @@ fn run(waf: &ModSecurity, rec: &Record) -> String {
     let mut has_cl = false;
     for (name, value) in &rec.headers {
         if name.eq_ignore_ascii_case("content-length") {
-            // The body as recorded, which may be cut.
+            // The body as recorded, which the dataset may have cut.
             has_cl = true;
             let _ = tx.add_request_header(name, &body.len().to_string());
             continue;
@@ -99,7 +99,7 @@ fn run(waf: &ModSecurity, rec: &Record) -> String {
     }
     let _ = tx.process_request_headers();
     if !body.is_empty() {
-        let _ = tx.append_request_body(body);
+        let _ = tx.append_request_body(&body);
     }
     let _ = tx.process_request_body();
     let mut m = Vec::new();

@@ -57,6 +57,7 @@ MP_TAIL = "\r\n------WebKitFormBoundaryMix7a--\r\n"
 SUPPORTED_PROFILES = ("crs", "semantic", "semantic-decode", "crs+semantic", "libinjection")
 DS_SPLITS = ("train", "val", "locked_holdout", "eval_temporal", "api_security")
 DS_SLICES = ("attacks_in_scope", "attacks_out_of_scope", "benign_hard", "benign_full",
+             "benign_hard_api", "benign_hard_cookies", "benign_hard_prose",
              "cves_api_security", "cves_api_security_temporal")
 SUPPORTED_SETS = (
     "mix",

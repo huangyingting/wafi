@@ -1,6 +1,7 @@
 //! The WAF's verdict on each request of a wafi-datasets slice, through the
 //! gateway's own rule assembly: a gateway configuration with one reverse
-//! proxy site and `[waf] crs`, the security policy (`--policy`, default:
+//! proxy site (its body limit raised so that every body is judged) and
+//! `[waf] crs`, the security policy (`--policy`, default:
 //! none, so the defaults), the tuning the gateway generates from them
 //! (`waf_tuning::render`) and `Waf::load`, then `Waf::check_body` with the
 //! site's scope, as a proxy site checks a request. It is the detection
@@ -35,6 +36,10 @@ use wafi_http_types::header::{HeaderName, HeaderValue};
 
 const BATCH: usize = 64;
 const SITE: &str = "web";
+/// The site's body limit: larger than any body of the slices (53 MB), so
+/// that every body is judged by the rules. A site's default (1 MiB) would
+/// refuse the larger ones for their size, which is not a detection.
+const MAX_BODY: usize = 64 << 20;
 
 #[derive(Deserialize)]
 struct Record {
@@ -156,6 +161,7 @@ fn main() -> anyhow::Result<()> {
     let config = Config::parse(&format!(
         r#"
         admin_token_file = "/unused"
+        max_body_bytes = {MAX_BODY}
         [waf]
         crs = "{crs}"
 

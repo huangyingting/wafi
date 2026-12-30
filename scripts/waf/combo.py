@@ -54,7 +54,9 @@ def cmd_conf(args):
     out = [
         f'Include "{waf}/engine.conf"',
         "SecRuleEngine DetectionOnly",
-        "SecRequestBodyLimit 13107200",
+        # Larger than any body of the slices (53 MB), so that every body is
+        # judged by the rules rather than refused for its size.
+        "SecRequestBodyLimit 67108864",
         f'Include "{crs}/crs-setup.conf.example"',
         # waf_tuning.rs's web-site defaults (WEB_METHODS, WEB_CONTENT_TYPES,
         # WEB_CHARSETS); `--crs-defaults`: the CRS's own lists.

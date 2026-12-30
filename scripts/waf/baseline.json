@@ -88,8 +88,8 @@
   "val/benign_full fpr": {
    "kind": "fpr",
    "n": 106525,
-   "refused": 1686,
-   "rate": 1.583
+   "refused": 1596,
+   "rate": 1.498
   },
   "eval_temporal/attacks_in_scope tpr": {
    "kind": "tpr",
@@ -193,7 +193,7 @@
   },
   "val/benign_full fpr source=openappsec_legit": {
    "n": 94048,
-   "rate": 1.175
+   "rate": 1.079
   },
   "val/benign_full fpr source=wafi_hard_benign": {
    "n": 263,

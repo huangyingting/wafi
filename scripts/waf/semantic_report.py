@@ -38,6 +38,8 @@ TRAFFIC_TYPE = {
     "wamm": "web application traffic (WAMM `000 - Normal`)",
     "crs_regression": "CRS regression tests' benign cases (reported false positives)",
     "hf_aiwaf": "synthetic hard-benign requests (ai-waf-dataset)",
+    "wafi_hard_benign": "synthetic hard-benign requests (wafi-datasets' own: attack syntax "
+    "quoted in prose, encoded values, API payloads)",
 }
 
 
