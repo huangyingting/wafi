@@ -1,0 +1,235 @@
+{
+ "about": "WAF detection regression baseline (scripts/waf/regression.sh; docs/benchmarks/evaluation.md, \"The detection regression check\"). Rates in percent. A TPR may fall, and an FPR rise, by at most its tolerance in percentage points (`tpr`, `fpr`, per-metric `overrides`), and never less than `min_requests` requests' worth. The measurement is deterministic (the same build and data give the same verdict on every request, whatever the thread count or machine), so every change comes from the code, the rules or the tuning: the tolerances let small intended changes through and stop larger ones. Change detection on purpose, then rewrite this file with `scripts/waf/regression.sh --update` and commit it with the change.",
+ "tolerance": {
+  "tpr": 0.3,
+  "fpr": 0.1,
+  "min_requests": 2,
+  "overrides": {}
+ },
+ "measured": {
+  "commit": "9ad67c6",
+  "date": "2026-12-30",
+  "crs": "v4.32.0"
+ },
+ "dataset": {
+  "snapshot": "20261230_v2.1",
+  "split_salt": "wafi-split-v2",
+  "splits_generated_at": "2026-12-30T10:56:46Z",
+  "slices": {
+   "val/attacks_in_scope": {
+    "sha256": "6483f1649ef97a24068b912014d674ade580b3f9f0a91bd50f0a011d64534192",
+    "records": 30889
+   },
+   "val/benign_hard": {
+    "sha256": "d28cb7fcd4f94948cfb6c727593a2d92627a0f5ecf6bf05d18cfc8a5db5ee769",
+    "records": 34217
+   },
+   "val/benign_full": {
+    "sha256": "460ea7c557a317d84664fdef8fd6c2b42625c19c413f0aaed5cd0eb0faa5cf66",
+    "records": 106525
+   },
+   "eval_temporal/attacks_in_scope": {
+    "sha256": "dc0b15f35c51de5cecab7d990535f6dc3c3974df634855eee931fe32ec04ad17",
+    "records": 1007
+   },
+   "eval_temporal/benign_full": {
+    "sha256": "e4163176bb66b33cf3d5ea08f977304e2d14cc0ea87196f2bd967316a5fb9338",
+    "records": 186
+   },
+   "api_security/cves_api_security": {
+    "sha256": "c61441c2c97cc698817c612925ca4ede16ab5b728408f38dcbbd538bf62d8816",
+    "records": 1625
+   }
+  }
+ },
+ "metrics": {
+  "val/attacks_in_scope tpr": {
+   "kind": "tpr",
+   "n": 30889,
+   "refused": 28670,
+   "rate": 92.816
+  },
+  "val/attacks_in_scope tpr minimal_probe": {
+   "kind": "tpr",
+   "n": 2028,
+   "refused": 882,
+   "rate": 43.491
+  },
+  "val/attacks_in_scope tpr strong_construct": {
+   "kind": "tpr",
+   "n": 28861,
+   "refused": 27788,
+   "rate": 96.282
+  },
+  "val/benign_hard fpr": {
+   "kind": "fpr",
+   "n": 34217,
+   "refused": 348,
+   "rate": 1.017
+  },
+  "val/benign_hard fpr api": {
+   "kind": "fpr",
+   "n": 11043,
+   "refused": 76,
+   "rate": 0.688
+  },
+  "val/benign_hard fpr cookies": {
+   "kind": "fpr",
+   "n": 18957,
+   "refused": 105,
+   "rate": 0.554
+  },
+  "val/benign_hard fpr prose": {
+   "kind": "fpr",
+   "n": 4217,
+   "refused": 167,
+   "rate": 3.96
+  },
+  "val/benign_full fpr": {
+   "kind": "fpr",
+   "n": 106525,
+   "refused": 1686,
+   "rate": 1.583
+  },
+  "eval_temporal/attacks_in_scope tpr": {
+   "kind": "tpr",
+   "n": 1007,
+   "refused": 778,
+   "rate": 77.259
+  },
+  "eval_temporal/attacks_in_scope tpr minimal_probe": {
+   "kind": "tpr",
+   "n": 272,
+   "refused": 92,
+   "rate": 33.824
+  },
+  "eval_temporal/attacks_in_scope tpr strong_construct": {
+   "kind": "tpr",
+   "n": 735,
+   "refused": 686,
+   "rate": 93.333
+  },
+  "eval_temporal/benign_full fpr": {
+   "kind": "fpr",
+   "n": 186,
+   "refused": 112,
+   "rate": 60.215
+  },
+  "api_security/cves_api_security tpr": {
+   "kind": "tpr",
+   "n": 1625,
+   "refused": 197,
+   "rate": 12.123
+  }
+ },
+ "sources": {
+  "val/attacks_in_scope tpr source=crs_regression": {
+   "n": 364,
+   "rate": 43.407
+  },
+  "val/attacks_in_scope tpr source=hf_aiwaf": {
+   "n": 326,
+   "rate": 69.018
+  },
+  "val/attacks_in_scope tpr source=modsec30d": {
+   "n": 4125,
+   "rate": 95.394
+  },
+  "val/attacks_in_scope tpr source=nuclei_cves": {
+   "n": 324,
+   "rate": 89.506
+  },
+  "val/attacks_in_scope tpr source=nuclei_vulns": {
+   "n": 85,
+   "rate": 83.529
+  },
+  "val/attacks_in_scope tpr source=openappsec_malicious": {
+   "n": 7328,
+   "rate": 93.04
+  },
+  "val/attacks_in_scope tpr source=payloads_curated": {
+   "n": 378,
+   "rate": 80.688
+  },
+  "val/attacks_in_scope tpr source=wafi_evasion_synth": {
+   "n": 128,
+   "rate": 79.688
+  },
+  "val/attacks_in_scope tpr source=waftester": {
+   "n": 229,
+   "rate": 81.223
+  },
+  "val/attacks_in_scope tpr source=wamm": {
+   "n": 17602,
+   "rate": 94.194
+  },
+  "val/benign_hard fpr source=crs_regression": {
+   "n": 11,
+   "rate": 0.0
+  },
+  "val/benign_hard fpr source=hf_aiwaf": {
+   "n": 54,
+   "rate": 20.37
+  },
+  "val/benign_hard fpr source=openappsec_legit": {
+   "n": 33425,
+   "rate": 0.661
+  },
+  "val/benign_hard fpr source=wafi_hard_benign": {
+   "n": 153,
+   "rate": 70.588
+  },
+  "val/benign_hard fpr source=wamm": {
+   "n": 574,
+   "rate": 1.394
+  },
+  "val/benign_full fpr source=crs_regression": {
+   "n": 91,
+   "rate": 12.088
+  },
+  "val/benign_full fpr source=hf_aiwaf": {
+   "n": 841,
+   "rate": 6.421
+  },
+  "val/benign_full fpr source=openappsec_legit": {
+   "n": 94048,
+   "rate": 1.175
+  },
+  "val/benign_full fpr source=wafi_hard_benign": {
+   "n": 263,
+   "rate": 59.696
+  },
+  "val/benign_full fpr source=wamm": {
+   "n": 11282,
+   "rate": 3.182
+  },
+  "eval_temporal/attacks_in_scope tpr source=nuclei_cves": {
+   "n": 1007,
+   "rate": 77.259
+  },
+  "eval_temporal/benign_full fpr source=wafi_hard_benign": {
+   "n": 186,
+   "rate": 60.215
+  },
+  "api_security/cves_api_security tpr source=nuclei_cves": {
+   "n": 1370,
+   "rate": 11.971
+  },
+  "api_security/cves_api_security tpr source=nuclei_vulns": {
+   "n": 195,
+   "rate": 16.923
+  },
+  "api_security/cves_api_security tpr source=waftester": {
+   "n": 60,
+   "rate": 0.0
+  }
+ },
+ "dropped_headers": {
+  "val/attacks_in_scope": 315,
+  "val/benign_hard": 0,
+  "val/benign_full": 1,
+  "eval_temporal/attacks_in_scope": 0,
+  "eval_temporal/benign_full": 0,
+  "api_security/cves_api_security": 0
+ }
+}
