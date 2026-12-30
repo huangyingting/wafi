@@ -5158,7 +5158,11 @@ struct MessageInspection {
 /// The opcode is the client's claim: a binary message that is valid UTF-8 is
 /// judged as text, and with `binary = "waf"` any other is too, each invalid
 /// sequence read as U+FFFD (every ASCII byte stays as the upstream may read
-/// it). With `binary = "limits"` those others are not judged.
+/// it). With `binary = "limits"` those others are not judged, and in the
+/// ones judged each control character (NUL among them) is read as a space:
+/// binary protocols carry them as data, and the CRS would refuse them as
+/// invalid characters (920270) rather than as attack text, which stays in
+/// place.
 async fn message_violation(
     inspect: &MessageInspection,
     head: &RequestHead<'_>,
@@ -5181,6 +5185,7 @@ async fn message_violation(
     let text = match message {
         Message::Text(text) => Cow::Borrowed(text.as_str()),
         Message::Binary(data) => match std::str::from_utf8(data) {
+            Ok(text) if inspect.rules.binary == BinaryMessages::Limits => controls_as_spaces(text),
             Ok(text) => Cow::Borrowed(text),
             Err(_) if inspect.rules.binary == BinaryMessages::Limits => return Ok(None),
             Err(_) => String::from_utf8_lossy(data),
@@ -5210,6 +5215,27 @@ async fn message_violation(
         };
         (1008, reason, Some(verdict))
     }))
+}
+
+/// `text` with each control character but tab, line feed and carriage
+/// return (U+0000 to U+001F, U+007F) as a space; borrowed when it has none.
+fn controls_as_spaces(text: &str) -> std::borrow::Cow<'_, str> {
+    let control = |b: u8| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0x7f;
+    if !text.bytes().any(control) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    // ASCII for ASCII: the text stays UTF-8.
+    let spaced: String = text
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && control(c as u8) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    std::borrow::Cow::Owned(spaced)
 }
 
 /// The WAF's verdict on a text message, judged as a JSON request body to the
@@ -6015,6 +6041,66 @@ mod tests {
             .unwrap();
             assert_eq!(refused.map(|(code, _, _)| code), Some(1003));
         }
+    }
+
+    /// Under `binary = "limits"`, a binary message that is valid UTF-8 is
+    /// judged for attack text, not for the control bytes binary protocols
+    /// carry: the first 16 bytes of a bitmap (Autobahn case 12.2.1: ASCII
+    /// with NULs, refused by 920270 as an invalid character) pass, attack
+    /// text with NULs around it is still refused. `"waf"` and text messages
+    /// keep the NUL check, as a JSON request body does (920270 on ARGS).
+    #[tokio::test(flavor = "current_thread")]
+    async fn limits_reads_control_bytes_of_binary_messages_as_spaces() {
+        use crate::security::policy::BinaryMessages;
+        use wafi_http::ws::Message;
+        let headers = message_headers();
+        let head = message_head(&headers);
+        let binary = |data: &[u8]| Message::Binary(Bytes::copy_from_slice(data));
+        let bitmap = b"BM6\x04\x04\0\0\0\0\x006\x04\0\0(\0";
+        let attack = b"\0\x01plain <script>alert(1)</script>\0\x7f";
+        // A small protobuf (field 1 = 5, field 2 = "testing", field 3 empty):
+        // ASCII, so valid UTF-8.
+        let protobuf = b"\x08\x05\x12\x07testing\x1a\x00";
+        assert!(
+            [&bitmap[..], &attack[..], &protobuf[..]]
+                .iter()
+                .all(|data| std::str::from_utf8(data).is_ok())
+        );
+        let judge = |binary_mode, message: Message| {
+            let mut inspect = message_inspection();
+            inspect.rules.binary = binary_mode;
+            let head = &head;
+            async move {
+                message_violation(&inspect, head, &message, &crate::compute::Offload::inline())
+                    .await
+                    .unwrap()
+                    .map(|(_, reason, _)| reason)
+            }
+        };
+        assert_eq!(judge(BinaryMessages::Limits, binary(bitmap)).await, None);
+        assert_eq!(judge(BinaryMessages::Limits, binary(protobuf)).await, None);
+        let refused = judge(BinaryMessages::Limits, binary(attack)).await;
+        assert!(
+            refused.as_ref().is_some_and(|r| !r.contains("920270")),
+            "{refused:?}"
+        );
+        let nul = judge(BinaryMessages::Waf, binary(bitmap)).await;
+        assert!(
+            nul.as_ref().is_some_and(|r| r.contains("920270")),
+            "{nul:?}"
+        );
+        let text = Message::Text(String::from_utf8(bitmap.to_vec()).unwrap());
+        let nul = judge(BinaryMessages::Limits, text).await;
+        assert!(
+            nul.as_ref().is_some_and(|r| r.contains("920270")),
+            "{nul:?}"
+        );
+        assert_eq!(controls_as_spaces("a\tb\nc"), "a\tb\nc");
+        assert!(matches!(
+            controls_as_spaces("plain é"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(controls_as_spaces("\0é\x1f\x7f\r"), " é  \r");
     }
 
     /// While a long message is judged, the core goes on serving its other

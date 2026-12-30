@@ -2051,7 +2051,7 @@ messages (`allow_binary = true`, the default) are judged as the site's
 | `binary` | A binary message that is valid UTF-8 | Any other binary message |
 | --- | --- | --- |
 | `"waf"` (default) | judged as text | judged as text, each invalid UTF-8 sequence read as U+FFFD |
-| `"limits"` | judged as text | not judged by the WAF rules |
+| `"limits"` | judged as text, each control character read as a space | not judged by the WAF rules |
 
 Under both, every binary message keeps `max_message_bytes`,
 `max_messages_per_minute`, and (compressed) `edge.max_decompression_ratio`
@@ -2076,13 +2076,22 @@ refused at load).
   encrypted or media bytes are practically never valid UTF-8 (a random
   16-byte message is with odds of 1 in 10,000, a 64-byte one 1 in 10^16).
   Small messages of protocols with ASCII-only content can be (a short
-  protobuf with small numbers and ASCII strings); they are judged as text,
-  and a NUL byte in one trips 920270 (other control bytes trip 920271 from
-  paranoia level 2). If that happens, exclude those rules for the site's
-  WebSocket path: `waf.disable_rules` on the attachment of the route that
-  serves it (refused by a floor whose `crs_classes` includes `protocol`).
+  protobuf with small numbers and ASCII strings, the first bytes of a
+  bitmap); they are judged as text. Under `"limits"`, each control
+  character in them (U+0000 to U+001F but tab, line feed and carriage
+  return, and U+007F) is read as a space: binary protocols carry NUL and
+  other control bytes as data, which the CRS would refuse as invalid
+  characters (920270, and 920271 from paranoia level 2) rather than as
+  attack text, and the attack rules still see every other character in
+  place. Under `"waf"`, and in text messages, a NUL byte trips 920270 as
+  in a JSON request body. If that happens with a site's binary protocol,
+  use `"limits"`, or exclude those rules for the site's WebSocket path:
+  `waf.disable_rules` on the attachment of the route that serves it
+  (refused by a floor whose `crs_classes` includes `protocol`).
 - **What "limits" lets through.** Attack text with one invalid byte
-  added (`\xff<script>...`) is not UTF-8, so `"limits"` does not judge it.
+  added (`\xff<script>...`) is not UTF-8, so `"limits"` does not judge it;
+  nor does it refuse a NUL byte for itself (a file name cut short at a
+  NUL, `../x.php\0.png`, is judged as `../x.php .png`).
   A backend that decodes binary messages leniently reads the attack
   anyway: Node's `Buffer.toString()` and `TextDecoder` (and so
   `JSON.parse` of the data), browsers, Java's `new String(bytes, UTF_8)`
@@ -2106,7 +2115,9 @@ opcode, which the CRS refuses as attacks) and are not changed by `binary`.
 The binary cases (12.2 a bitmap, 12.3 German text, 12.5 a PDF) passed
 then, when binary messages were not judged; they are judged now (12.3,
 valid UTF-8, under either setting). The evaluation's `wafi-wsib` variant
-runs `binary = "limits"`.
+runs `binary = "limits"`; its run of 2026-12-30 refused case 12.2.1 (the
+bitmap's first 16 bytes, ASCII with NULs) for 920270, which `"limits"`
+now reads as spaces.
 
 **Response inspection** goes on with the request's own WAF transaction,
 kept from the request phases: the response phases (3 and 4) run after them
