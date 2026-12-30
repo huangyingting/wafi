@@ -306,6 +306,142 @@ Browsing traffic over a few dozen requests a host is the worst case for
 a learned contract (every new asset path is an unknown endpoint); it is a
 baseline for the learning, not a deployment FPR.
 
+### Combining the CRS and the semantic rules (2026-12-30)
+
+The CRS and the semantic rules together detect the most, but refused
+benign requests are the CRS's. Until this study they combined as an OR: a
+CRS anomaly score of 5 (PL1: one critical rule) blocked, a semantic
+Medium+ finding blocked (210004/210005), an incomplete semantic inspection
+added 3 to the CRS's score (210006). The question was a policy with the
+OR's detection and the semantic rules' false positives, in configuration
+only.
+
+**Method.** `combo_dump` (crates/wafi-modsec/examples) runs each request
+of a slice through the gateway's rule set for a proxy site (engine.conf,
+crs-setup, crs-llm.conf, the proxy defaults the tuning restores, CRS
+4.32.0 with semantic.conf before REQUEST-949) with `SecRuleEngine
+DetectionOnly`, so every rule runs, and writes what each rule added to
+`TX:inbound_anomaly_score_pl1` (from `setvar_effects`: a rule scores once
+for each value it matches), the semantic findings with their languages and
+tiers, the incomplete inspection and the body errors. Every policy below
+is computed from those lines (`scripts/eval/combo.py table`); the one
+implemented was then run through the real rule set and its blocking
+decisions match the computation request for request. Engine at `739779c`,
+wafi-datasets `20261230_v1.0`, val only. All policies include the
+body-error rules (200002–200016), which refuse whatever the policy.
+
+| Policy | TPR | `strong_construct` | `minimal_probe` | FPR `benign_hard` | FPR `benign_full` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Semantic only (M+) | 88.19% | 93.08% | 20.29% | 0.38% | 0.38% |
+| CRS only (PL1, T=5) | 63.47% | 62.78% | 72.93% | 45.18% | 22.96% |
+| **OR (before)**: CRS T=5, semantic M+ blocks, incomplete +3 | **96.85%** | **98.09%** | 79.66% | 45.18% | 22.99% |
+| C1 CRS T=7, semantic M+ blocks | 93.92% | 96.94% | 52.07% | 11.34% | 5.22% |
+| C1 CRS T=10 | 90.99% | 95.42% | 29.55% | 8.63% | 4.33% |
+| C1 CRS T=15 | 89.25% | 93.93% | 24.33% | 4.48% | 2.58% |
+| C1 CRS T=20 | 88.57% | 93.37% | 22.05% | 3.65% | 2.18% |
+| C2 one score: M +5, H +10, T=10 | 90.05% | 94.45% | 28.93% | 8.63% | 4.31% |
+| C2 one score: M +10, H +15, T=15 | 88.30% | 92.96% | 23.71% | 4.48% | 2.56% |
+| C2 one score: M +15, H +20, T=20 | 87.62% | 92.40% | 21.43% | 3.65% | 2.16% |
+| C3a CRS 932–934/941/942 (the classes the semantic engine parses) log only, T=5 | 95.20% | 96.87% | 72.00% | 27.27% | 13.27% |
+| C3b CRS 920420/911100 (content type, method) log only, T=5 | 95.08% | 98.07% | 53.73% | 25.25% | 15.05% |
+| C3c C3a + 911/920/921/943 log only, T=5 | 92.88% | 96.60% | 41.25% | 0.58% | 0.53% |
+| C3d C3c, the access policy rules still blocking | 94.70% | 96.66% | 67.55% | 25.13% | 10.76% |
+| C4 932–934/941/942 count only with a semantic finding (Low+, a run with `@detectSemantic low`) of their class | 95.22% | 96.89% | 72.05% | 27.27% | 13.27% |
+| C5 T=7, LFI (930) blocks alone | 95.55% | 97.57% | 67.49% | 11.34% | 5.25% |
+| **C6 (now the default)**: T=7, LFI and the access policy block alone | **95.82%** | **97.58%** | 71.33% | **28.98%** | **12.63%** |
+
+`attacks_in_scope` is 28,727 requests (26,795 `strong_construct`, 1,932
+`minimal_probe`), `benign_hard` 31,166, `benign_full` 104,468 (it contains
+`benign_hard`).
+
+**Where the CRS's false positives come from.** Of the 23,622
+`benign_full` requests the OR refused on the CRS alone, one rule made the
+whole score in 19,577: 920420 (content type not in the allowed list) 7,925,
+932270 5,065, 942550 1,882, 942100 1,552, 921140 1,223, 943110 495, 911100
+347. The other 4,045 combine rules. (A rule matching two values scores
+twice.) The CRS-only catches among attacks are a different
+set: the LFI rules (930100/930110/930120/930130: 1,294 attacks the
+semantic rules missed, against 103 benign requests), protocol rules
+(920250 UTF-8 abuse 595, 920420 512, 920270 85) and the regex rules of the
+semantic classes (942100 121, 932130 113, 942160 79, 932160 74, 941390
+66). So single PL1 regex hits are mostly false positives on ordinary
+traffic, LFI hits are mostly attacks, and 920420 is both.
+
+**What each candidate shows.**
+- C1: a threshold of 7 means no single PL1 rule blocks (a critical rule
+  scores 5), and removes three quarters of the false positives; beyond 7
+  the CRS adds little detection.
+- C2, one score: the semantic finding has to be worth the threshold, so
+  it is the OR with a higher CRS threshold (C1) or less.
+- C3: dropping whole families either keeps most false positives (C3a:
+  920420 remains) or loses the CRS's LFI and protocol catches with them
+  (C3c reaches the semantic false-positive level at 92.88%).
+- C4, agreement: the semantic engine reports Low almost never (41 attacks,
+  6 benign requests on val), so requiring a semantic finding of the class
+  is C3a; agreement with a Medium+ finding adds nothing, as that finding
+  blocks alone.
+- C6 is C1 with two exceptions that follow from the attribution: the LFI
+  rules (they match traversal and the OS and restricted file names of the
+  CRS's data files; 930130 `/.git/`, `/.env`) and the access policy the
+  site's tuning sets (allowed methods, content types and charsets, HTTP
+  versions, restricted extensions and headers) still block alone. The
+  access policy is configuration, not detection: an operator who lists
+  the allowed methods expects the others refused, and a content type
+  outside the list may be one the body processors do not parse.
+
+**Recommendation and default.** C6 is the gateway's default from this
+commit (crates/wafi-core/waf/crs-semantic.conf, rules 210008–210010): TPR
+95.82% against 96.85% (−1.03 points; `strong_construct` −0.51), FPR
+28.98% / 12.63% against 45.18% / 22.99% (−36% / −45%). Per source, attacks
+(before → after): `wamm` 98.75 → 98.27%, `openappsec_malicious` 94.84 →
+94.47%, `modsec30d` 97.96 → 96.63%, `nuclei_cves` 87.06 → 86.76%,
+`waftester` 94.71 → 91.19%, `payloads_curated` 84.08 → 80.11%, `hf_aiwaf`
+84.41 → 79.30%, `crs_regression` 80.11 → 52.66% (CRS's own tests, most
+written to trip one rule); benign_full: `openappsec_legit` 25.89 →
+13.95%, `wamm` 5.03 → 4.07%, `hf_aiwaf` 13.42 → 12.84%, `crs_regression`
+34.38 → 32.29%. The threshold rule applies only when nothing set a
+threshold (crs-setup, the policy's `anomaly_threshold`, `before_crs`), and
+only with the semantic rules; `anomaly_threshold = 5` restores the OR.
+
+**What is left is the content-type list.** 920420 alone refuses 6,178 of
+the 8,915 `benign_hard` requests C6 refuses on the CRS alone (7,925 of
+12,800 in `benign_full`): browser beacons and analytics posts
+(`navigator.sendBeacon` sends `text/plain`: 9,703 of the 10,155 920420
+hits in `benign_full`; then `application/csp-report`, protobuf). With
+`text/plain` allowed, C6 is 94.18% TPR at 8.71% / 4.88% FPR, and the OR
+95.22% at 26.00% / 15.62% (the OR loses 1.6 points of attacks with it,
+469 requests, 460 of them `wamm` probes: `text/plain` POSTs caught by
+920420, 429 of them with an incomplete inspection, not by what they
+carry). Whether proxy sites
+should allow `text/plain` by default is a policy decision for the owner
+(`allowed_content_types` per site today).
+
+**For false positives at the semantic level**, C3c keeps the CRS only
+where it is precise (913, 922, 930, 931, 944): 92.88% TPR (+4.7 points
+over the semantic rules alone) at 0.58% / 0.53% FPR. It is a
+configuration, not the default: `disable_rules = ["911100-911999",
+"920100-921999", "932100-934999", "941100-943999"]` and `anomaly_threshold
+= 5` in the policy (which also drops the access policy rules).
+
+Caveats: val is one snapshot, and `minimal_probe` attacks carry label
+noise (the `text/plain` probes above); the per-request decision is the WAF's, not
+the gateway's mode (`detect` refuses nothing). Reproduce:
+
+```bash
+# sem_eval.conf: semantic.conf recording each finding's language
+sed "s/setvar:'tx.semantic_%{TX.2}=%{TX.0}',/&setvar:'tx.semlang_%{TX.1}=%{TX.2}',/" \
+  crates/wafi-core/waf/semantic.conf > sem_eval.conf
+python3 scripts/eval/combo.py conf --no-combination --semantic sem_eval.conf > base.conf
+python3 scripts/eval/combo.py conf --semantic sem_eval.conf > combo.conf
+for v in base combo; do for s in attacks_in_scope benign_hard benign_full; do
+  cargo run --release -p wafi-modsec --example combo_dump -- --conf $v.conf \
+    --eval $WAFI_DATASETS_DIR/02_splits/val/$s.jsonl.zst > out/$v.$s.jsonl
+done; done
+python3 scripts/eval/combo.py table out --variant base --verify combo
+```
+
+A run of the three slices takes about 10 s on 46 threads.
+
 ### 3. Protocol correctness and smuggling
 
 | ID | Scenario | Metric |
