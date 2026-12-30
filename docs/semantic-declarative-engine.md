@@ -507,6 +507,41 @@ presence (it costs less than the `ByteProfile`). The spec's 256 KiB
 window against the analysers' 16 KiB makes no difference on these sets
 (their values are shorter); it only removes incomplete notices.
 
+### 7.4.1 After the CPU work (2026-12-30, same harness)
+
+`spec_cost` under callgrind on the same value sets (local toolchain,
+portable path; about 2% run-to-run spread from the token DFA's hash
+seeds). `new` is both languages through `declarative::inspect_all` (one
+gate and one literal scan per value); `new-ldap` and `new-xpath` each
+alone. Hand-written as in §7.4:
+
+| Values | hand-written LDAP+XPath | pilot LDAP+XPath | now, together | now, LDAP alone | now, XPath alone |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `req_benign_full` | 681 | 1,790 | **563** | 431 | 618 |
+| `req_benign_hard` | 238 | 1,338 | 469 | 237 | 539 |
+| `req_attacks_in_scope` | 291 | 2,096 | 892 | 304 | 895 |
+| `benign_hard` values (syntax-heavy) | 52,694 | 232,395 | 122,955 | 35,594 | 92,436 |
+| `by_lang` attack values | 2,132 | 12,312 | 6,181 | 731 | 6,133 |
+
+What did it, in order of effect: the lazy token DFA in front of the Pike
+VM (the VM had cost about 800 instructions a token on the `...` rules);
+the flattened gate (eight table lookups instead of a loop over 24 rule
+checks); one literal scan for both languages on a branch-light automaton;
+`whole` rules anchored at the first token; the token-level gate; lexer
+runs found eight bytes at a time. Every finding (tier, construct,
+context, span) is the same as the pilot's on all six value sets, per
+spec and together.
+
+Not reached: the realistic `req_benign_hard` and `req_attacks_in_scope`
+sets are about 2x and 3x the hand-written analysers, the syntax-heavy
+set 2.3x and the attack values 2.9x. On those, lexing whole values in
+every context is now the largest cost (three XPath contexts read the
+value three times), then the literal scan (about 8 instructions a byte)
+and the VM on values the DFA lets through. The remaining plan steps
+address exactly that: lexing in windows around literal hits (step 2),
+per-context escape-byte gating (step 3) and the presence from the IR
+(step 5); and the VM could be told by the DFA where a match ends.
+
 ### 7.5 Fuzzing
 
 `fuzz/run.sh` on the build VM, 600 s per target with 4 processes each,
@@ -532,7 +567,7 @@ match; split into a `:` token and the `:=` operator it loads.
 | --- | --- |
 | Recall | Matches or beats: no attack request lost on any Dev slice, LDAP +7 and XPath +23 requests on `attacks_out_of_scope`, 26 of 27 labelled XPath values alone. |
 | False positives | Better: `benign_hard` LDAP 4 to 3 and XPath 1 to 0 requests, `benign_full` LDAP 4 to 3 and XPath 2 to 1; no benign request is flagged by the pilot alone. |
-| CPU | No: 1.4 to 10 times the hand-written analysers' instructions per value on every set (LDAP 53 to 507 and XPath 632 to 1,283 on realistic `benign_full` values; 4 to 6 times on syntax-heavy values). Small in absolute terms (about 1,800 instructions a value for both), but AGENTS.md §2 asks a replacement to be no slower anywhere. |
+| CPU | Not yet: the pilot was 1.4 to 10 times the hand-written analysers' instructions per value; after the CPU work (§7.4.1) both languages together cost less on realistic `benign_full` values (563 against 681) but still 2 to 3 times as much on the other sets. AGENTS.md §2 asks a replacement to be no slower anywhere. |
 | Cost of a language | About 60 lines of grammar and rules and 25 corpus lines per language, against 470-570 lines of Rust; every rule change was a spec edit, and the linear-time check, the derived prefilters, the incomplete reporting and the evidence spans came with the engine. |
 
 **Recommendation: go for the engine, no-go yet for migrating the next
@@ -547,7 +582,7 @@ next language, in this order:
    bit per language), and the per-rule byte-class checks of all
    languages flattened into a few mask tests, so a value no rule of any
    language can match costs a few instructions, as with the
-   `ByteProfile`.
+   `ByteProfile`. **Done** (`SpecSet`, `gate.rs`; §7.4.1).
 2. Lex only where a match can be: spec-declared synchronisation points
    (tokens after which the lexer state is known, such as LDAP's `)(` in
    filter mode), so a context is lexed in windows around literal hits
@@ -555,7 +590,9 @@ next language, in this order:
    with an LDAP literal hold 5.97 MB; windows of 64 bytes before and 256
    after each hit hold 0.45 MB, 13 times less to lex.
 3. A lazy token-level DFA for the unanchored rules instead of the Pike
-   VM (one table lookup per token).
+   VM (one table lookup per token). **Done** as a filter in front of the
+   VM (`dfa.rs`; §7.4.1); the VM still decides values the DFA lets
+   through.
 4. The `Presence` in the `wafi-inspect` IR next to the `ByteProfile` (or
    replacing it), computed once per value.
 
