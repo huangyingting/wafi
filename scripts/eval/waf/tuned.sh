@@ -17,7 +17,7 @@
 # Off, so a body no processor takes (text/plain, x-ndjson) fills no ARGS,
 # as in libmodsecurity v3 (WaFi's default parses it, fail-closed).
 #
-#   [RIG=7] [OUT=dir] [LEVELS=tuned] tuned.sh [engine...]   (default: wafi nginx)
+#   RIG=n [OUT=dir] [LEVELS=tuned] tuned.sh [engine...]   (default: wafi nginx)
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=(wafi nginx)
@@ -26,13 +26,26 @@ for engine in "${ENGINES[@]}"; do
 done
 rig_up
 TUNED="SecAction \"id:900007,phase:1,nolog,pass,setvar:'tx.allowed_methods=|GET| |HEAD| |POST| |OPTIONS| |PUT| |PATCH| |DELETE|',setvar:'tx.allowed_request_content_type=|application/x-www-form-urlencoded| |multipart/form-data| |text/xml| |application/xml| |application/soap+xml| |application/json| |text/plain| |application/x-ndjson| |application/graphql|'\""
-printf -v make 'sudo sh -c %q' "awk -v t=$(printf %q "$TUNED") '/^Include .*crs-setup/ { print t } { print }' /etc/bench/waf.conf > /etc/bench/waf-tuned.conf
-sed 's|/etc/bench/waf.conf|/etc/bench/waf-tuned.conf|' /etc/bench/wafi-waf.toml > /etc/bench/wafi-tuned.toml
-{ echo 'SecRequestBodyUnknownArgs Off'; cat /etc/bench/waf-tuned.conf; } > /etc/bench/waf-tunedv3.conf
-sed 's|/etc/bench/waf.conf|/etc/bench/waf-tunedv3.conf|' /etc/bench/wafi-waf.toml > /etc/bench/wafi-tunedv3.toml
+# nginx loads waf-tuned.conf (waf.conf with the profile before the CRS);
+# wafi-gateway, which builds its WAF from the CRS itself, the profile alone
+# as its [waf] before_crs (tuned.conf, and tunedv3.conf with
+# SecRequestBodyUnknownArgs Off). Each variant is checked to load its
+# profile: a substitution that matched nothing would run the -waf rules
+# under the -tuned name.
+printf -v make 'sudo sh -c %q' "set -e
+awk -v t=$(printf %q "$TUNED") '/^Include .*crs-setup/ { print t } { print }' /etc/bench/waf.conf > /etc/bench/waf-tuned.conf
+printf '%s\n' $(printf %q "$TUNED") > /etc/bench/tuned.conf
+{ echo 'SecRequestBodyUnknownArgs Off'; cat /etc/bench/tuned.conf; } > /etc/bench/tunedv3.conf
+sed 's|^before_crs = .*|before_crs = [\"/etc/bench/tuned.conf\"]|' /etc/bench/wafi-waf.toml > /etc/bench/wafi-tuned.toml
+sed 's|^before_crs = .*|before_crs = [\"/etc/bench/tunedv3.conf\"]|' /etc/bench/wafi-waf.toml > /etc/bench/wafi-tunedv3.toml
 sed 's|/etc/bench/waf.conf|/etc/bench/waf-tuned.conf|' /etc/bench/nginx-waf.conf > /etc/bench/nginx-tuned.conf
-wafi-gateway check --config /etc/bench/wafi-tuned.toml > /dev/null &&
-wafi-gateway check --config /etc/bench/wafi-tunedv3.toml > /dev/null && nginx -t -c /etc/bench/nginx-tuned.conf 2> /dev/null"
+grep -q 900007 /etc/bench/waf-tuned.conf
+grep -q /etc/bench/tuned.conf /etc/bench/wafi-tuned.toml
+grep -q /etc/bench/tunedv3.conf /etc/bench/wafi-tunedv3.toml
+grep -q /etc/bench/waf-tuned.conf /etc/bench/nginx-tuned.conf
+wafi-gateway check --config /etc/bench/wafi-tuned.toml > /dev/null
+wafi-gateway check --config /etc/bench/wafi-tunedv3.toml > /dev/null
+nginx -t -c /etc/bench/nginx-tuned.conf 2> /dev/null"
 ssh -n "$PROXY" "$make" || { echo "could not make the tuned variants" >&2; exit 1; }
 LEVELS=${LEVELS:-tuned}
 VARIANTS=()

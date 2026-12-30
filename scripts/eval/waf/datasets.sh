@@ -18,7 +18,7 @@
 # JSON lines (attackset.py summarize) in $OUT/datasets.jsonl; every
 # request's status in $OUT/datasets/<engine>-<set>.jsonl.
 #
-#   [RIG=7] [OUT=dir] [SETS="payloads csic cve httpparams"] datasets.sh <engine>...
+#   RIG=n [OUT=dir] [SETS="payloads csic cve httpparams"] datasets.sh <engine>...
 #   e.g. datasets.sh wafi-waf nginx-waf caddy-waf envoy-waf wafi-pl4 nginx-pl4
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
@@ -53,6 +53,6 @@ for engine in "$@"; do
     secs=$(echo "$(date +%s.%N) - $start" | bc)
     python3 -I "$EVAL/lib/attackset.py" summarize "$OUT/datasets/set-$set.jsonl" "$OUT/datasets/$engine-$set.jsonl" "$engine" \
       | jq -c --argjson s "$secs" '. + {seconds: $s}' >> "$OUT/datasets.jsonl"
-    echo "$engine $set: $(wc -l < "$OUT/datasets/$engine-$set.jsonl") requests in ${secs%.*} s"
+    printf '%s %s: %d requests in %.0f s\n' "$engine" "$set" "$(wc -l < "$OUT/datasets/$engine-$set.jsonl")" "$secs"
   done
 done

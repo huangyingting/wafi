@@ -8,7 +8,7 @@
 # `limited-quic`) and envoy-h3 (a QUIC listener beside the TCP one).
 # Ubuntu's nginx 1.24 is built without HTTP/3, so it is not measured.
 #
-#   [RIG=7] [OUT=dir] h3spec.sh [engine...]
+#   RIG=n [OUT=dir] h3spec.sh [engine...]
 #     (default: wafi-h3 caddy haproxy-h3 envoy-h3)
 #
 # Output: $OUT/h3spec/<engine>.txt and one line per engine in

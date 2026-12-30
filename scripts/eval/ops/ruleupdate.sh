@@ -10,7 +10,7 @@
 # across the change. Envoy (no hot restart here) and Caddy (admin API off)
 # are not run. One JSON line per engine in $OUT/ruleupdate.jsonl.
 #
-#   [RIG=7] [OUT=dir] ruleupdate.sh <engine>...     e.g. wafi-waf nginx-waf
+#   RIG=n [OUT=dir] ruleupdate.sh <engine>...     e.g. wafi-waf nginx-waf
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 RATE=${RATE:-500} SECS=${SECS:-30}
@@ -19,12 +19,18 @@ validate_uint "$SECS" SECS
 for engine in "$@"; do validate_name "$engine" engine; done
 rig_up
 push_client
-# The -upd variants: the benchmark WAF plus the update file.
-ssh -n "$PROXY" 'sudo sh -c "
+# The -upd variants: the benchmark WAF plus the update file (nginx: included
+# after waf.conf; wafi-gateway, which builds its WAF from the CRS itself: as
+# its [waf] rules, loaded last). Checked to load it: a substitution that
+# matched nothing would leave the rule out, and the update never take effect.
+ssh -n "$PROXY" 'sudo sh -c "set -e
   : > /etc/bench/waf-update.conf
   { cat /etc/bench/waf.conf; echo Include /etc/bench/waf-update.conf; } > /etc/bench/waf-upd.conf
-  sed s,/etc/bench/waf.conf,/etc/bench/waf-upd.conf, /etc/bench/wafi-waf.toml > /etc/bench/wafi-upd.toml
-  sed s,/etc/bench/waf.conf,/etc/bench/waf-upd.conf, /etc/bench/nginx-waf.conf > /etc/bench/nginx-upd.conf"'
+  sed \"/^before_crs = /a rules = [\\\"/etc/bench/waf-update.conf\\\"]\" /etc/bench/wafi-waf.toml > /etc/bench/wafi-upd.toml
+  sed s,/etc/bench/waf.conf,/etc/bench/waf-upd.conf, /etc/bench/nginx-waf.conf > /etc/bench/nginx-upd.conf
+  grep -q waf-update.conf /etc/bench/wafi-upd.toml
+  grep -q waf-upd.conf /etc/bench/nginx-upd.conf
+  wafi-gateway check --config /etc/bench/wafi-upd.toml > /dev/null"' || { echo "could not make the -upd variants" >&2; exit 1; }
 RULE='SecRule REQUEST_HEADERS:X-Eval-Rule "@streq on" "id:1999001,phase:1,deny,status:403,log,msg:'"'"'rule update probe'"'"'"'
 
 for engine in "$@"; do

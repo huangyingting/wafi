@@ -14,7 +14,7 @@
 # again, p99 over the run, and the backend's requests a client request.
 # One JSON line per engine and case in $OUT/backend.jsonl.
 #
-#   [RIG=7] [OUT=dir] backend.sh <engine>...
+#   RIG=n [OUT=dir] backend.sh <engine>...
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 RATE=${RATE:-500} SECS=${SECS:-40}

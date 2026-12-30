@@ -11,7 +11,7 @@
 # answered by caddy and the -h3 variants (env.sh h3_variants: wafi-h3,
 # haproxy-h3, envoy-h3), and skipped where QUIC is not.
 #
-#   [RIG=7] [OUT=dir] smuggle.sh [engine...]   (default: every plain engine)
+#   RIG=n [OUT=dir] smuggle.sh [engine...]   (default: every plain engine)
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=("${PLAIN_ENGINES[@]}")

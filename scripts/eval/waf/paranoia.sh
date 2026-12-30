@@ -2,12 +2,14 @@
 # E4 (docs/benchmarks/evaluation.md): detection against false positives at each paranoia
 # level. For PL1 to PL4 (anomaly threshold 5), each WAF engine gets a
 # variant of its benchmark configuration (made here on the proxy machine:
-# waf-pl<N>.conf and the engine configs that load it), and GoTestWAF runs
+# waf-pl<N>.conf and the engine configs that load it; for wafi-gateway,
+# which builds its WAF from the CRS itself, the level's SecAction in
+# paranoia-pl<N>.conf as its [waf] before_crs), and GoTestWAF runs
 # against it. One line per engine and level in $OUT/paranoia.jsonl: the
 # attacks blocked (true positives) and the benign texts passed (true
 # negatives): the points of each engine's ROC-style curve.
 #
-#   [RIG=7] [OUT=dir] paranoia.sh [engine...]   (default: wafi-waf nginx-waf caddy-waf)
+#   RIG=n [OUT=dir] paranoia.sh [engine...]   (default: wafi-waf nginx-waf caddy-waf)
 #
 # Envoy's WASM filter carries its own rules and is left out (its directives
 # could set the level too; not done here).
@@ -22,14 +24,22 @@ for n in "${level_list[@]}"; do
 done
 rig_up
 printf -v pl_args '%q ' "${level_list[@]}"
-ssh "$PROXY" "bash -s -- $pl_args" <<'REMOTE'
+ssh "$PROXY" "bash -s -- $pl_args" <<'REMOTE' || { echo "could not make the paranoia variants" >&2; exit 1; }
 set -euo pipefail
 for n in "$@"; do
-  awk -v n="$n" '/^Include .*crs-setup/ { print "SecAction \"id:900000,phase:1,nolog,pass,setvar:tx.blocking_paranoia_level=" n "\"" } { print }' \
-    /etc/bench/waf.conf | sudo tee "/etc/bench/waf-pl$n.conf" > /dev/null
-  sudo sed "s|/etc/bench/waf.conf|/etc/bench/waf-pl$n.conf|" /etc/bench/wafi-waf.toml | sudo tee "/etc/bench/wafi-pl$n.toml" > /dev/null
+  level="SecAction \"id:900000,phase:1,nolog,pass,setvar:tx.blocking_paranoia_level=$n\""
+  awk -v l="$level" '/^Include .*crs-setup/ { print l } { print }' /etc/bench/waf.conf | sudo tee "/etc/bench/waf-pl$n.conf" > /dev/null
+  echo "$level" | sudo tee "/etc/bench/paranoia-pl$n.conf" > /dev/null
+  sudo sed "s|^before_crs = .*|before_crs = [\"/etc/bench/paranoia-pl$n.conf\"]|" /etc/bench/wafi-waf.toml | sudo tee "/etc/bench/wafi-pl$n.toml" > /dev/null
   sudo sed "s|/etc/bench/waf.conf|/etc/bench/waf-pl$n.conf|" /etc/bench/nginx-waf.conf | sudo tee "/etc/bench/nginx-pl$n.conf" > /dev/null
   sudo sed "s|/etc/bench/waf.conf|/etc/bench/waf-pl$n.conf|" /etc/bench/Caddyfile-waf | sudo tee "/etc/bench/Caddyfile-pl$n" > /dev/null
+  # Each variant really loads its level: a substitution that matched
+  # nothing (the configurations changed) would run PL1 under the level's name.
+  grep -q "blocking_paranoia_level=$n" "/etc/bench/waf-pl$n.conf"
+  grep -q "paranoia-pl$n.conf" "/etc/bench/wafi-pl$n.toml"
+  grep -q "waf-pl$n.conf" "/etc/bench/nginx-pl$n.conf"
+  grep -q "waf-pl$n.conf" "/etc/bench/Caddyfile-pl$n"
+  sudo wafi-gateway check --config "/etc/bench/wafi-pl$n.toml" > /dev/null
 done
 REMOTE
 for engine in "${ENGINES[@]}"; do

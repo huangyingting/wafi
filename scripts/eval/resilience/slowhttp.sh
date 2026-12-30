@@ -13,7 +13,7 @@
 # open (pending/connected) or closed by the proxy at the end; one JSON line
 # per run in $OUT/slowhttp.jsonl.
 #
-#   [RIG=7] [OUT=dir] slowhttp.sh [engine...]   (default: every plain engine)
+#   RIG=n [OUT=dir] slowhttp.sh [engine...]   (default: every plain engine)
 #
 # ATTACKS (all four), CONNS (8000), RATE (100), SECS (40).
 set -uo pipefail

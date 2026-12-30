@@ -10,7 +10,7 @@
 # machine's CPU and memory per stream. One JSON line per run in
 # $OUT/llm.jsonl.
 #
-#   [RIG=7] [OUT=dir] llm.sh <wafi-mock-llm binary>
+#   RIG=n [OUT=dir] llm.sh <wafi-mock-llm binary>
 #
 # STREAMS ("100 1000 2000"), SECS (30), TTFT_MS (50), TPS (200).
 # The rig's client (16 vCPUs of Python) and mock (8 vCPUs) carry about 1,500

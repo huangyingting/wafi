@@ -10,7 +10,7 @@
 # JSON lines in $OUT/wafbypass.jsonl (wafbypass.py summarize); the tool's
 # report per engine in $OUT/wafbypass/<engine>.json.
 #
-#   [RIG=7] [OUT=dir] wafbypass.sh <engine>...
+#   RIG=n [OUT=dir] wafbypass.sh <engine>...
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 for engine in "$@"; do validate_name "$engine" engine; done

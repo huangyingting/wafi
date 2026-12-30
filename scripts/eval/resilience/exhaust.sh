@@ -6,7 +6,7 @@
 # legitimate requests' rate, p99 and failures; the attack's own rate; the
 # proxy's CPU; and the CPU it spent per attack request (the amplification).
 #
-#   [RIG=7] [OUT=dir] exhaust.sh <engine>...     e.g. exhaust.sh wafi-waf nginx-waf
+#   RIG=n [OUT=dir] exhaust.sh <engine>...     e.g. exhaust.sh wafi-waf nginx-waf
 #
 # Attacks: the exhaust.py bodies (many-args deep-json many-parts gzip-bomb
 # long-arg many-cookies; wrk, 64 connections) for WAF engines; slow-read

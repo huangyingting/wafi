@@ -5,7 +5,7 @@
 # and attacks let through. One line per engine in $OUT/verdicts.jsonl; each
 # request's status in $OUT/verdicts/<engine>.json.
 #
-#   [RIG=7] [OUT=dir] verdicts.sh [engine...]   (default: every WAF engine)
+#   RIG=n [OUT=dir] verdicts.sh [engine...]   (default: every WAF engine)
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=("${WAF_ENGINES[@]}")

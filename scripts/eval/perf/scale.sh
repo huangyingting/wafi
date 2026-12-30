@@ -13,7 +13,7 @@
 # core shared by two threads, which halves a second thread's yield and read
 # as poor scaling for every engine alike.
 #
-#   [RIG=7] [OUT=dir] scale.sh [engine...]   (default: every plain engine)
+#   RIG=n [OUT=dir] scale.sh [engine...]   (default: every plain engine)
 #
 # CPUSETS overrides the sets (e.g. "0 0,2 0-3").
 set -uo pipefail

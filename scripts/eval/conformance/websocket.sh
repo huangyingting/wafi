@@ -25,7 +25,7 @@
 # runs them under "limits" (12.3, German text, valid UTF-8, is judged under
 # either setting).
 #
-#   [RIG=7] [OUT=dir] websocket.sh [engine...]
+#   RIG=n [OUT=dir] websocket.sh [engine...]
 #     (default: wafi-ws wafi-wsi wafi-wsil wafi-wsid wafi-wsib nginx-ws haproxy-ws envoy-ws caddy-ws)
 #
 # The cases: all but the long 9.3-9.8 performance cases (fragmented and
@@ -85,9 +85,11 @@ wafi-gateway check --config wafi-ws.toml > /dev/null
 wafi-gateway check --config wafi-wsi.toml > /dev/null
 # wafi-wsil: the same with the WAF's body limits (which a message is held
 # to: 128 KiB without files, 12.5 MiB in all in the rig's rules) raised to
-# 32 MiB, to tell the WAF's refusals from protocol failures.
-{ cat waf.conf; printf 'SecRequestBodyLimit 33554432\nSecRequestBodyNoFilesLimit 33554432\n'; } > waf-wsl.conf
-sed 's|/etc/bench/waf.conf|/etc/bench/waf-wsl.conf|' wafi-wsi.toml > wafi-wsil.toml
+# 32 MiB, to tell the WAF's refusals from protocol failures: the limits as
+# its [waf] before_crs, after the gateway's own engine settings.
+printf 'SecRequestBodyLimit 33554432\nSecRequestBodyNoFilesLimit 33554432\n' > wsl.conf
+sed 's|^before_crs = .*|before_crs = ["/etc/bench/wsl.conf"]|' wafi-wsi.toml > wafi-wsil.toml
+grep -q /etc/bench/wsl.conf wafi-wsil.toml
 wafi-gateway check --config wafi-wsil.toml > /dev/null
 printf '%s\n' '$POLICY_DETECT' > ws-policy-detect.toml
 grep -q 'mode = "detect"' ws-policy-detect.toml

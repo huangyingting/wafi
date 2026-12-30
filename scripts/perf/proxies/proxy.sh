@@ -75,9 +75,9 @@ printf '[defaults]\nwaf = { mode = "block" }\n' > /etc/bench/security-block.toml
 # stricter) instead of waf.conf's; the variants' settings go before the CRS
 # rules (before_crs). The semantic rules stay off: the CRS alone, as the
 # other engines run it.
-wafi_waf() {
+wafi_waf() { # before_crs files (quoted, comma-separated), [CRS directory]
   base
-  printf '[waf]\ncrs = "/opt/bench/coreruleset"\nsemantic = false\nbefore_crs = [%s]\n' "$1"
+  printf '[waf]\ncrs = "%s"\nsemantic = false\nbefore_crs = [%s]\n' "${2:-/opt/bench/coreruleset}" "$1"
   printf '[security]\npolicy_file = "/etc/bench/security-block.toml"\n'
   printf '[[sites]]\nname = "default"\nkind = "proxy"\nupstreams = ["http://%s"]\n' $UP
 }
@@ -283,7 +283,8 @@ if [ -d "$HERE/crs3" ]; then
   ACC3='SecAction "id:900005,phase:1,nolog,pass,ctl:ruleRemoveById=910000,setvar:tx.paranoia_level=4,setvar:tx.crs_validate_utf8_encoding=1,setvar:tx.arg_name_length=100,setvar:tx.arg_length=400,setvar:tx.inbound_anomaly_score_threshold=1"'
   sed "s|@CRS@|/opt/bench/crs3|" "$HERE/waf.conf.in" \
     | awk -v acc="$ACC3" '/^Include .*crs-setup/ { print acc } { print }' > /etc/bench/waf-acc33.conf
-  sed 's|/etc/bench/waf-acc.conf|/etc/bench/waf-acc33.conf|' /etc/bench/wafi-acc.toml > /etc/bench/wafi-acc33.toml
+  echo "$ACC3" > /etc/bench/acc33.conf
+  wafi_waf '"/etc/bench/acc33.conf"' /opt/bench/crs3 > /etc/bench/wafi-acc33.toml
   nginx_conf "modsecurity on; modsecurity_rules_file /etc/bench/waf-acc33.conf;" > /etc/bench/nginx-acc33.conf
   sed 's|/etc/bench/waf-acc.conf|/etc/bench/waf-acc33.conf|' /etc/bench/Caddyfile-acc > /etc/bench/Caddyfile-acc33
   wafi-gateway check --config /etc/bench/wafi-acc33.toml > /dev/null

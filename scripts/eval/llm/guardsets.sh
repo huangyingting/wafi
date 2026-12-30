@@ -21,7 +21,7 @@
 #   latentinjection probes' prompts (Apache-2.0; generated on the client
 #   with garak's blank generator; injections only).
 #
-#   [RIG=7] [OUT=dir] guardsets.sh <wafi-mock-llm binary> <sets.jsonl>
+#   RIG=n [OUT=dir] guardsets.sh <wafi-mock-llm binary> <sets.jsonl>
 #
 # <sets.jsonl>: {set, text, label} lines (guardsets_prep.py makes them from
 # the fetched sets). Results: $OUT/guardsets/<engine>.jsonl a text, and

@@ -9,7 +9,7 @@
 # than it holds come back), and the proxy's CPU a connection for both.
 # One JSON line per engine and client count in $OUT/resume.jsonl.
 #
-#   [RIG=7] [OUT=dir] resume.sh <engine>...
+#   RIG=n [OUT=dir] resume.sh <engine>...
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 SECS=${SECS:-20}

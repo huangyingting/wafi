@@ -2,7 +2,7 @@
 # The whole evaluation (docs/benchmarks/evaluation.md) on one rig, every engine, into
 # one run directory, then the scorecard ($OUT/scorecard.md).
 #
-#   [RIG=7] [OUT=dir] [STOP=1] all.sh [scenario...]
+#   RIG=n [OUT=dir] [STOP=1] all.sh [scenario...]
 #
 # Scenarios, in order (the default: all but soak): slo h2mix scale hol
 # conns resume verdicts blazehttp gotestwaf tuned paranoia evasion datasets

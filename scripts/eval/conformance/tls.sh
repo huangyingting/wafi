@@ -6,7 +6,7 @@
 # left out of the counts; so is testssl's rating, which a self-signed
 # certificate caps at T for every engine.
 #
-#   [RIG=7] [OUT=dir] tls.sh [engine...]   (default: every plain engine)
+#   RIG=n [OUT=dir] tls.sh [engine...]   (default: every plain engine)
 #
 # Output: $OUT/tls/<engine>.json (testssl's findings) and one line per engine
 # in $OUT/tls.jsonl: the rating, protocols offered, and findings per severity

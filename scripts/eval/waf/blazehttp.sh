@@ -23,7 +23,7 @@
 #              lines; nginx: ModSecurity's [id "..."] in its error log).
 # JSON lines in $OUT/blazehttp.jsonl.
 #
-#   [RIG=7] [OUT=dir] [LEVELS="waf pl4"] blazehttp.sh <engine>...
+#   RIG=n [OUT=dir] [LEVELS="waf pl4"] blazehttp.sh <engine>...
 #   e.g. blazehttp.sh wafi nginx caddy envoy; LEVELS="waf tuned" for E11
 #   (tuned.sh makes the -tuned variants)
 set -uo pipefail

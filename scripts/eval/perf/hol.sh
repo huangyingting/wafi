@@ -5,7 +5,7 @@
 # 1 MiB uploads): the small requests' p99 should not follow the large ones.
 # One JSON line per engine and case in $OUT/hol.jsonl.
 #
-#   [RIG=7] [OUT=dir] hol.sh <engine>...       e.g. hol.sh wafi-waf nginx-waf
+#   RIG=n [OUT=dir] hol.sh <engine>...       e.g. hol.sh wafi-waf nginx-waf
 #
 # RATE   the small requests' rate (200/s: within every WAF's capacity with
 #        half its cores busy)

@@ -9,7 +9,7 @@
 # (p99 median, memory, descriptors). One JSON line a minute (kind
 # "soak_minute") and a summary per engine (kind "soak") in $OUT/soak.jsonl.
 #
-#   [RIG=7] [OUT=dir] soak.sh <engine>...
+#   RIG=n [OUT=dir] soak.sh <engine>...
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 MINUTES=${MINUTES:-60} CONNS=${CONNS:-256}

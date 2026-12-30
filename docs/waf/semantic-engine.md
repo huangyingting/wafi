@@ -687,7 +687,7 @@ Tools:
 | --- | --- |
 | `scripts/waf/semantic-eval.sh --slices attacks_in_scope,benign_hard,benign_full` | the engine (`semantic_eval`) and the rule file on wafi-datasets, one report (`semantic_report.py`): recall per language with intervals, false-positive rate per traffic source, `detect_request`, mutation retention |
 | `LOCAL=1 scripts/waf/semantic-ab.sh --profiles crs,semantic,crs+semantic --sets mix,cve,payloads,csic,blazehttp` | the rule file through `wafi-modsec`, A/B against the CRS, in process |
-| `RIG=7 scripts/waf/semantic-ab.sh` | the same through the gateway on a benchmark rig ([build-and-rigs.md](../development/build-and-rigs.md)) |
+| `RIG=n scripts/waf/semantic-ab.sh` | the same through the gateway on a benchmark rig you hold ([build-and-rigs.md](../development/build-and-rigs.md)) |
 | `python3 -I scripts/waf/semantic_ab.py diff <a.jsonl> <b.jsonl>` | per-class and per-rule verdict differences between two profiles |
 | `python3 -I scripts/waf/semantic_ab.py export-ftw <verdicts.jsonl> --baseline <base.jsonl> --filter delta-catch --out /tmp/delta.yaml` | missed attacks, false positives or A/B differences as go-ftw v2 YAML (or Rust) regression tests |
 | `cargo run --release -p wafi-modsec --example semantic_profile -- --eval <slice.jsonl.zst> --limit 20000` | the engine's CPU time per stage (profile, decoding, each analyser), single-threaded |

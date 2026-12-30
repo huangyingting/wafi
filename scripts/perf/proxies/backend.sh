@@ -21,7 +21,11 @@ if [ ! -x /usr/local/go/bin/go ]; then
 fi
 slow_dir=$(mktemp -d)
 trap 'rm -rf "$slow_dir"' EXIT
-(cd "$slow_dir" && cp "$HERE/slow.go" . && HOME=/root GOCACHE=/root/.cache/go /usr/local/go/bin/go build -o /usr/local/bin/slow slow.go)
+# Built beside it and renamed over it: go build refuses to overwrite a file
+# that is not a Go binary (rig 2's was found damaged, all zeros, after a
+# Spot deallocation), and a rename also replaces a binary that is running.
+(cd "$slow_dir" && cp "$HERE/slow.go" . && HOME=/root GOCACHE=/root/.cache/go /usr/local/go/bin/go build -o slow slow.go \
+  && cp slow /usr/local/bin/slow.new && mv -f /usr/local/bin/slow.new /usr/local/bin/slow)
 # A persistent unit, so it comes back when a stopped rig starts (up.sh start).
 cat > /etc/systemd/system/bench-slow.service <<'UNIT'
 [Unit]

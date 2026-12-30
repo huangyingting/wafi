@@ -13,7 +13,7 @@
 # JSON lines in $OUT/waffled.jsonl; every request's result in
 # $OUT/waffled/<engine>.jsonl.
 #
-#   [RIG=7] [OUT=dir] waffled.sh <engine>...
+#   RIG=n [OUT=dir] waffled.sh <engine>...
 #   e.g. waffled.sh wafi-waf nginx-waf caddy-waf envoy-waf
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"

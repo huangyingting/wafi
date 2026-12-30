@@ -4,7 +4,7 @@
 # Built from source with a current Go: the release binary's old Go offers
 # only TLS 1.2, and the proxies here accept TLS 1.3 alone.
 #
-#   [RIG=7] [OUT=dir] h2spec.sh [engine...]   (default: every plain engine)
+#   RIG=n [OUT=dir] h2spec.sh [engine...]   (default: every plain engine)
 #
 # Output: $OUT/h2spec/<engine>.xml (JUnit) and .txt, and one line per engine
 # in $OUT/h2spec.jsonl: cases passed, failed and skipped, and the failed

@@ -8,7 +8,7 @@
 # plain, 50 with a WAF). One JSON line per point in $OUT/h2mix.jsonl, then a
 # summary line (kind "capacity").
 #
-#   [RIG=7] [OUT=dir] h2mix.sh <engine>...
+#   RIG=n [OUT=dir] h2mix.sh <engine>...
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 SECS=${SECS:-20} CLIENTS=${CLIENTS:-64} STREAMS=${STREAMS:-10} STEP=${STEP:-1.25}

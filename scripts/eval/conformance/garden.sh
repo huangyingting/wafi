@@ -9,7 +9,7 @@
 # per proxy, the streams it forwarded that the origin servers disagree
 # about (or all reject), though they agreed about the input.
 #
-#   [RIG=7] [OUT=dir] garden.sh <wafi-gateway binary>
+#   RIG=n [OUT=dir] garden.sh <wafi-gateway binary>
 #
 # ORIGINS (gunicorn waitress aiohttp uvicorn nginx hyper go_stdlib),
 # TRANSDUCERS (wafi haproxy nginx_proxy; the Garden's Envoy is built from
@@ -37,13 +37,18 @@ ssh -n "$CLIENT" "set -e
   sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker-compose-v2 python3-venv > /dev/null 2>&1 || true
   test -x gardenvenv/bin/python || python3 -m venv gardenvenv
   gardenvenv/bin/pip -q install docker pyyaml tqdm > /dev/null
-  rm -rf http-garden && mkdir http-garden && cd http-garden
+  # (sudo: an earlier run's fuzzer, run as root, and the containers, which
+  # mount tools/, leave root-owned bytecode there.)
+  sudo rm -rf http-garden && mkdir http-garden && cd http-garden
   curl -fsSL -o g.tgz https://github.com/narfindustries/http-garden/archive/$COMMIT.tar.gz
   echo '$SHA256  g.tgz' | sha256sum -c - > /dev/null
   tar -xz --strip-components=1 -f g.tgz && rm g.tgz
-  mkdir -p images/wafi"
+  mkdir -p images/wafi" || { echo "the Garden could not be set up on the client" >&2; exit 1; }
 scp -q "$EVAL/conformance/garden/Dockerfile" "$EVAL/conformance/garden/start.sh" "$EVAL/conformance/garden/wafi.toml" "$CLIENT:http-garden/images/wafi/"
 scp -q "$BIN" "$CLIENT:http-garden/images/wafi/wafi-gateway"
+# Executable whatever the copy's mode (a binary fetched into a mktemp file is
+# 0600, and the image's start then failed with "Permission denied").
+ssh -n "$CLIENT" 'chmod 0755 http-garden/images/wafi/wafi-gateway http-garden/images/wafi/start.sh'
 scp -q "$EVAL/conformance/garden/garden_fuzz.py" "$CLIENT:http-garden/"
 # wafi as a transducer of the Garden's compose file.
 ssh -n "$CLIENT" "cd http-garden && ../gardenvenv/bin/python -I -c '
@@ -56,9 +61,9 @@ yaml.safe_dump(d, open(\"docker-compose.yml\", \"w\"), sort_keys=False)
 printf -v up_cmd 'cd http-garden && sudo docker pull -q debian:trixie-slim > /dev/null && sudo docker build -q ./images/http-garden-soil -t http-garden-soil > /dev/null && sudo docker compose build -q %s > build.log 2>&1 && sudo docker compose up -d %s > up.log 2>&1; echo $?' \
   "$ORIGINS $TRANSDUCERS" "$ORIGINS $TRANSDUCERS"
 rc=$(ssh -n "$CLIENT" "$up_cmd")
-[ "$rc" = 0 ] || { echo "garden build/start failed ($rc)" >&2; ssh -n "$CLIENT" 'tail -30 http-garden/build.log http-garden/up.log' >&2; exit 1; }
+[ "$rc" = 0 ] || { echo "garden build/start failed ($rc)" >&2; ssh -n "$CLIENT" 'tail -n 30 http-garden/build.log http-garden/up.log' >&2; exit 1; }
 sleep 10
 printf -v fuzz_cmd 'cd http-garden && sudo ../gardenvenv/bin/python -I garden_fuzz.py "$PWD" %q %q %s 2> fuzz.err' "$ITERATIONS" "$SEED" "$TRANSDUCERS"
 ssh -n "$CLIENT" "$fuzz_cmd" > "$OUT/garden/findings.jsonl"
 grep '"kind": "garden"' "$OUT/garden/findings.jsonl" | tee -a "$OUT/garden.jsonl"
-ssh -n "$CLIENT" 'tail -5 http-garden/fuzz.err; cd http-garden && sudo docker compose down > /dev/null 2>&1'
+ssh -n "$CLIENT" 'tail -n 5 http-garden/fuzz.err; cd http-garden && sudo docker compose down > /dev/null 2>&1'

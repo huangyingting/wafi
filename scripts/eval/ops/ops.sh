@@ -17,7 +17,7 @@
 #      admin API is off here) are marked n/a.
 # One JSON line per engine and measure in $OUT/ops.jsonl.
 #
-#   [RIG=7] [OUT=dir] ops.sh <engine>...
+#   RIG=n [OUT=dir] ops.sh <engine>...
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 SECS=${SECS:-30}

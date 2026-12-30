@@ -8,7 +8,7 @@
 # JSON lines in $OUT/mutation.jsonl; every seed's outcome, and the variant
 # that passed, in $OUT/mutation/<engine>-<tool>.jsonl.
 #
-#   [RIG=7] [OUT=dir] [N=60] [TOOLS="autospear wafamole"] mutation.sh <engine>...
+#   RIG=n [OUT=dir] [N=60] [TOOLS="autospear wafamole"] mutation.sh <engine>...
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 for engine in "$@"; do validate_name "$engine" engine; done

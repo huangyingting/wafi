@@ -11,7 +11,7 @@
 # memory passes MAX_RSS_MIB (10240: the D4s_v5 proxy has 16 GiB).
 # One JSON line per engine and count in $OUT/conns.jsonl.
 #
-#   [RIG=7] [OUT=dir] conns.sh <engine>...
+#   RIG=n [OUT=dir] conns.sh <engine>...
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 read -r -a LEVELS <<< "${LEVELS:-10000 50000 100000}"

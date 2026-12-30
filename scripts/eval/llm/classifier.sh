@@ -12,7 +12,7 @@
 #    it lets through; then the same at int8.
 # Results in $OUT/classifier.jsonl (1) and classifier-{off,on,int8}.jsonl (2).
 #
-#   [RIG=7] [OUT=dir] classifier.sh <latency example binary> <wafi-mock-llm binary>
+#   RIG=n [OUT=dir] classifier.sh <latency example binary> <wafi-mock-llm binary>
 #
 # Build the example with `cargo build --release -p wafi-classifier --example
 # latency`. The model is fetched on the proxy once (`wafi-gateway guard

@@ -1,12 +1,14 @@
 # Sourced by the evaluation scripts (docs/benchmarks/evaluation.md): the rig, and
 # helpers to drive it.
-#   RIG       the rig (scripts/perf/proxies/up.sh; 7 by default)
+#   RIG       the rig: one you hold (scripts/dev/rig-lease.sh acquire <owner>
+#             prints one) or created with scripts/perf/proxies/up.sh
 #   OUT       the run directory (results as JSON lines; created)
 # Each script starts the rig if it is deallocated (rigs are deallocated when
-# idle: ~/wafi-work/ci/rig-idle.sh).
+# idle: scripts/dev/rig-idle.sh).
 EVAL=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 PROXIES_DIR=$(cd "$EVAL/../perf/proxies" && pwd)
-RIG=${RIG:-7}
+RIG=${RIG:-}
+[ -n "$RIG" ] || { echo "set RIG to a rig you hold (scripts/dev/rig-lease.sh acquire <owner>)" >&2; exit 2; }
 [[ "$RIG" =~ ^[0-9]+$ ]] && [ "$((10#$RIG))" -ge 1 ] && [ "$((10#$RIG))" -le 25 ] \
   || { echo "invalid RIG: $RIG" >&2; exit 2; }
 PROXY=azureuser@10.0.0.${RIG}0 CLIENT=azureuser@10.0.0.${RIG}1 BACKEND=azureuser@10.0.0.${RIG}2
@@ -51,11 +53,13 @@ use_proxy() {
   sleep 2
 }
 
-# Copy the evaluation and load scripts to the client.
+# Copy the evaluation and load scripts to the client: every scenario's
+# Python, side by side in ~/eval (the client runs eval/probe.py,
+# eval/smuggle.py, ...).
 push_client() {
   ssh -n "$CLIENT" 'mkdir -p ~/bench ~/eval'
   scp -q "$PROXIES_DIR/load.sh" "$CLIENT:bench/"
-  scp -q -r "$EVAL"/*.py "$EVAL"/*.lua "$CLIENT:eval/" 2>/dev/null || true
+  scp -q "$EVAL"/*/*.py "$CLIENT:eval/"
 }
 
 # CPU and memory of the proxy machine over a run: start, then collect.
@@ -141,7 +145,9 @@ PLAIN_ENGINES=(wafi nginx haproxy envoy caddy)
 # set up before waf.conf.in had them (a1acf47; a rig keeps its waf.conf
 # until setup.sh runs again): wafi-rec, nginx-rec, caddy-rec. Envoy's
 # filter loads Coraza's recommended configuration (@demo-conf), which has
-# them already.
+# them already, and so does wafi-gateway's built-in engine configuration
+# (crates/wafi-core/waf/engine.conf): wafi-rec is wafi-waf under the -rec
+# name.
 make_rec_variants() {
 cat > "$OUT/rec.conf" <<'REC'
 SecRule REQBODY_ERROR "!@eq 0" "id:'200002',phase:2,t:none,log,deny,status:400,msg:'Failed to parse request body.',logdata:'%{reqbody_error_msg}',severity:2"

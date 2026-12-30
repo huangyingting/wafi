@@ -20,11 +20,11 @@
 # has loaded the policy. open-appsec starts from a fresh state every time
 # (below).
 #
-#   [RIG=7] comparators.sh install       (also reinstalls bench-proxy from proxy.sh)
-#   [RIG=7] comparators.sh remove        (containers, images and files; docker stays)
+#   RIG=n comparators.sh install       (also reinstalls bench-proxy from proxy.sh)
+#   RIG=n comparators.sh remove        (containers, images and files; docker stays)
 set -euo pipefail
 DIR=$(cd "$(dirname "$0")" && pwd)
-RIG=${RIG:-7}
+RIG=${RIG:?set RIG to a rig you hold (scripts/dev/rig-lease.sh acquire <owner>)}
 PROXY=azureuser@10.0.0.${RIG}0
 OPENAPPSEC_VERSION=1.1.38
 OPENAPPSEC_AGENT=ghcr.io/openappsec/agent@sha256:e8f2ef2b33a6d96ad22a3289bceb44e5364d25691e82a8d881f682c3f015433a
