@@ -4973,7 +4973,7 @@ mod tests {
     }
 
     #[test]
-    fn pass7_wave7b2_unique_items_exact_numeric_hashing() {
+    fn unique_items_compares_big_numbers_exactly_and_stays_linear() {
         let schema =
             Validator::compile(&Value::parse(r#"{"uniqueItems": true}"#).unwrap(), "", None)
                 .unwrap();
@@ -5010,7 +5010,7 @@ mod tests {
     }
 
     #[test]
-    fn pass12_duplicate_json_object_keys_are_rejected() {
+    fn duplicate_json_object_keys_are_rejected() {
         assert!(Value::parse_unique(r#"{"role":"user","role":"admin"}"#).is_err());
         assert!(Value::parse_unique(r#"{"a":{"k":1,"k":2}}"#).is_err());
         assert!(Value::parse_unique(r#"{"a":1,"b":2}"#).is_ok());

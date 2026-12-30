@@ -803,7 +803,7 @@ mod tests {
     }
 
     #[test]
-    fn pass7_wave7b1_named_group_scoping_and_linear_complexity() {
+    fn duplicate_group_names_only_in_sibling_alternatives_and_check_stays_linear() {
         // ES2025 sibling disjunction alternatives may reuse a group name.
         assert!(is_valid("(?<a>x)|(?<a>y)"));
         assert!(is_valid("(?:(?<a>x)|(?<a>y))|(?<a>z)"));

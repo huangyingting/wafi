@@ -1864,7 +1864,7 @@ components:
     }
 
     #[test]
-    fn pass6_alert19_expanded_bytes_limit_and_linear_multiline_scanners() {
+    fn alias_byte_amplification_rejected_and_multiline_scalars_parse_linearly() {
         // String-amplifying alias bomb with low node count (< MAX_NODES) must
         // be rejected by the expanded-byte budget before cloning.
         let big = "x".repeat(1024);

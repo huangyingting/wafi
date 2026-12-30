@@ -1380,7 +1380,7 @@ mod tests {
     }
 
     #[test]
-    fn pass13_streaming_unicode_equivalence_and_single_char_helpers() {
+    fn streaming_normalization_matches_whole_string_helpers() {
         // Multi-step starter composition (Hangul L+V+T, Kana+dakuten, accented Latin,
         // combining-mark canonical reordering, compatibility ligatures, and U+FDFA).
         let samples = [
