@@ -33,7 +33,7 @@ pub struct WafConfig {
     pub mode: Mode,
     /// The OWASP CRS directory: `crs-setup.conf.example` and `rules/*.conf`
     /// (the packages install it at /usr/share/wafi/coreruleset; `wafi-gateway
-    /// crs-update` replaces it). Absent: no CRS.
+    /// waf update-crs` replaces it). Absent: no CRS.
     #[serde(default)]
     pub crs: Option<PathBuf>,
     /// The semantic engine's rules (built in: `waf/semantic.conf`), on by

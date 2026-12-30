@@ -1,6 +1,6 @@
 """Actuator core: observe VM power, accept desired state, reconcile.
 
-Rules (see docs/architecture.md):
+Rules (see docs/fleet-architecture.md):
 * Power is observed with one batched ``statusOnly`` list per subscription.
 * Desired state is persisted before any action; requests carrying an older
   controller epoch or generation are rejected.

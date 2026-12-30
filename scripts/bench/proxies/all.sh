@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The whole proxy comparison (docs/proxy-benchmark.md), from nothing to the
+# The whole proxy comparison (docs/proxy-benchmark-cases.md), from nothing to the
 # report:
 #   1. a rig per engine (up.sh; 2 wafi, 3 nginx, 4 HAProxy, 5 Envoy, 6 Caddy)
 #      and their software (setup.sh);

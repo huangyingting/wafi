@@ -5,8 +5,8 @@
 //! - Reports exact normalized JSONPath field paths (e.g. `$.data[*].id_card`,
 //!   `$.user.email`) so findings merge into the site's API `Inventory` and
 //!   OpenAPI export (`x-wafi-sensitive-data`).
-//! - Supports `log` (audit only),/// `off`, `detect` (default), `redact` or `block`.(JSON-preserving value redaction),
-//!   and `block` (502 Bad Gateway + audit).
+//! - `mode`: `detect` (audit only), `redact` (JSON-preserving value
+//!   redaction) or `block` (502 Bad Gateway + audit); `off` builds nothing.
 //! - Tracks per-operation JSON array record counts with an online EWMA /
 //!   variance baseline to detect **Excessive Data Exposure** (`api:excessive_data`).
 //! - Leaves streaming responses (SSE, chunked large downloads) untouched.
@@ -36,7 +36,7 @@ const MAX_PATH_BYTES: usize = 256;
 
 /// What finding sensitive data in a JSON API response does
 /// (`[sites.api.sensitive_data] mode`): the protections' `off | detect |
-/// block`, and/// `off`, `detect` (default), `redact` or `block`.(masked in the response).
+/// block`, and `redact` (masked in the response).
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SensitiveDataMode {
@@ -72,7 +72,7 @@ pub struct SensitiveDataConfig {
     /// explicit detector names such as `"cn_resident_id"`, `"credit_card"`).
     #[serde(default = "default_detectors")]
     pub detectors: Vec<String>,
-    /// `off`, `detect` (default), `redact` or `block`.| `redact` | `block`, default `log`).
+    /// `off`, `detect` (default), `redact` or `block`.
     #[serde(default)]
     pub mode: SensitiveDataMode,
     /// Enable per-operation JSON record-count EWMA baseline for Excessive Data
