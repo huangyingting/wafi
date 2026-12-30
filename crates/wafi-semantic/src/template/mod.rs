@@ -268,7 +268,9 @@ pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutc
         detect_window(head, &hp)
     };
     let mut incomplete = None;
+    let mut scanned = head.len();
     if let Some((tail_offset, tail_slice)) = tail {
+        scanned += tail_slice.len();
         if best.as_ref().is_none_or(|b| b.tier < Tier::High) {
             let tp = ByteProfile::of(tail_slice);
             let (tf, tob) = detect_window(tail_slice, &tp);
@@ -282,15 +284,15 @@ pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutc
         incomplete = Some(IncompleteInspection {
             language: Some(Language::Template),
             reason: "scan_bytes_truncated",
-            scanned_bytes: head.len() + tail_slice.len(),
+            scanned_bytes: scanned,
             input_bytes: input.len(),
         });
     }
-    if over_budget && incomplete.is_none() {
+    if over_budget {
         incomplete = Some(IncompleteInspection {
             language: Some(Language::Template),
             reason: "template_budget",
-            scanned_bytes: input.len().min(MAX_SCAN_BYTES),
+            scanned_bytes: scanned,
             input_bytes: input.len(),
         });
     }

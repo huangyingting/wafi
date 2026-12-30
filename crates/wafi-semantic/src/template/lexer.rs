@@ -57,12 +57,49 @@ pub(crate) enum ExprTokKind {
     Comma,
     Colon,
     Semicolon,
+    Op,
     Other,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct ExprTok {
     pub kind: ExprTokKind,
+}
+
+/// Run a single speculative delimiter search with at most `per_probe_cap` bytes
+/// drawn from the shared `total_budget`, debiting only the bytes actually spent.
+#[inline]
+fn with_capped_budget<T>(
+    total_budget: &mut usize,
+    per_probe_cap: usize,
+    f: impl FnOnce(&mut usize) -> T,
+) -> T {
+    let cap = (*total_budget).min(per_probe_cap);
+    let mut sub = cap;
+    let res = f(&mut sub);
+    let spent = cap - sub;
+    *total_budget = total_budget.saturating_sub(spent);
+    res
+}
+
+fn find_bytes_ci_bounded(haystack: &[u8], needle: &[u8], budget: &mut usize) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() || *budget == 0 {
+        return None;
+    }
+    let limit = (haystack.len() - needle.len() + 1).min(*budget);
+    let first = needle[0];
+    let mut i = 0;
+    while i < limit {
+        if haystack[i].eq_ignore_ascii_case(&first)
+            && haystack[i..i + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            *budget = budget.saturating_sub(i + 1);
+            return Some(i);
+        }
+        i += 1;
+    }
+    *budget = budget.saturating_sub(limit);
+    None
 }
 
 fn find_bytes_bounded(haystack: &[u8], needle: &[u8], budget: &mut usize) -> Option<usize> {
@@ -190,65 +227,92 @@ pub(crate) fn extract_blocks(input: &[u8]) -> BlockScan {
         match input[i] {
             b'{' => {
                 let next = input[i + 1];
-                // Jinja2 / Twig / Handlebars / Angular / doT.js: `{{ ... }}` and `{{= ... }}`
+                // Jinja2 / Twig / Handlebars / Angular / doT.js: `{{ ... }}`, `{{- ... -}}`, `{{+ ... +}}`, `{{= ... }}`
                 if next == b'{' {
                     let mut body_start = i + 2;
-                    if matches!(input.get(body_start), Some(b'=' | b'-')) {
+                    if matches!(input.get(body_start), Some(b'=' | b'-' | b'+')) {
                         body_start += 1;
                     }
-                    let body_end =
-                        find_close_quote_aware(input, body_start, b"}}", &mut lookahead_budget)
-                            .or_else(|| {
-                                find_bytes_bounded(
-                                    &input[body_start..],
-                                    b"}}",
-                                    &mut lookahead_budget,
-                                )
+                    let closed = with_capped_budget(&mut lookahead_budget, 4096, |b| {
+                        find_close_quote_aware(input, body_start, b"}}", b).or_else(|| {
+                            find_bytes_bounded(&input[body_start..], b"}}", b)
                                 .map(|r| body_start + r)
-                            })
-                            .unwrap_or(input.len());
-                    let span_end = (body_end + 2).min(input.len());
-                    out.blocks.push(TemplateBlock {
-                        kind: BlockKind::Expr { strong_delim: true },
-                        engine: "jinja",
-                        body: body_start..body_end,
-                        span: i..span_end,
+                        })
                     });
-                    i = span_end;
+                    if let Some(mut body_end) = closed {
+                        let span_end = (body_end + 2).min(input.len());
+                        if body_end > body_start
+                            && matches!(input.get(body_end - 1), Some(b'-' | b'+'))
+                        {
+                            body_end -= 1;
+                        }
+                        out.blocks.push(TemplateBlock {
+                            kind: BlockKind::Expr { strong_delim: true },
+                            engine: "jinja",
+                            body: body_start..body_end,
+                            span: i..span_end,
+                        });
+                        i = span_end;
+                    } else {
+                        // Unclosed opener: emit a bounded speculative block and advance only
+                        // past `{{` so later real blocks (`{{'#set(...)`) are never swallowed.
+                        let body_end = (body_start + 512).min(input.len());
+                        out.blocks.push(TemplateBlock {
+                            kind: BlockKind::Expr { strong_delim: true },
+                            engine: "jinja",
+                            body: body_start..body_end,
+                            span: i..body_end,
+                        });
+                        i += 2;
+                    }
                     continue;
                 }
 
-                // Jinja2 / Twig / Django / Pebble directive: `{% ... %}`
+                // Jinja2 / Twig / Django / Pebble directive: `{% ... %}`, `{%- ... -%}`, `{%+ ... +%}`
                 if next == b'%' {
-                    let body_start = i + 2;
-                    let body_end =
-                        find_close_quote_aware(input, body_start, b"%}", &mut lookahead_budget)
-                            .or_else(|| {
-                                find_bytes_bounded(
-                                    &input[body_start..],
-                                    b"%}",
-                                    &mut lookahead_budget,
-                                )
+                    let mut body_start = i + 2;
+                    if matches!(input.get(body_start), Some(b'-' | b'+')) {
+                        body_start += 1;
+                    }
+                    let closed = with_capped_budget(&mut lookahead_budget, 4096, |b| {
+                        find_close_quote_aware(input, body_start, b"%}", b).or_else(|| {
+                            find_bytes_bounded(&input[body_start..], b"%}", b)
                                 .map(|r| body_start + r)
-                            })
-                            .unwrap_or(input.len());
-                    let span_end = (body_end + 2).min(input.len());
-                    out.blocks.push(TemplateBlock {
-                        kind: BlockKind::Directive,
-                        engine: "jinja_stmt",
-                        body: body_start..body_end,
-                        span: i..span_end,
+                        })
                     });
-                    i = span_end;
+                    if let Some(mut body_end) = closed {
+                        let span_end = (body_end + 2).min(input.len());
+                        if body_end > body_start
+                            && matches!(input.get(body_end - 1), Some(b'-' | b'+'))
+                        {
+                            body_end -= 1;
+                        }
+                        out.blocks.push(TemplateBlock {
+                            kind: BlockKind::Directive,
+                            engine: "jinja_stmt",
+                            body: body_start..body_end,
+                            span: i..span_end,
+                        });
+                        i = span_end;
+                    } else {
+                        let body_end = (body_start + 512).min(input.len());
+                        out.blocks.push(TemplateBlock {
+                            kind: BlockKind::Directive,
+                            engine: "jinja_stmt",
+                            body: body_start..body_end,
+                            span: i..body_end,
+                        });
+                        i += 2;
+                    }
                     continue;
                 }
 
                 // Smarty: `{$var...}`
                 if next == b'$' && input.get(i + 2).is_some_and(u8::is_ascii_alphabetic) {
                     let body_start = i + 1;
-                    if let Some(body_end) =
-                        find_close_quote_aware(input, body_start, b"}", &mut lookahead_budget)
-                    {
+                    if let Some(body_end) = with_capped_budget(&mut lookahead_budget, 1024, |b| {
+                        find_close_quote_aware(input, body_start, b"}", b)
+                    }) {
                         out.blocks.push(TemplateBlock {
                             kind: BlockKind::Expr { strong_delim: true },
                             engine: "smarty",
@@ -260,21 +324,64 @@ pub(crate) fn extract_blocks(input: &[u8]) -> BlockScan {
                     }
                 }
 
-                // Smarty / Latte single-brace PHP block: `{php ...}`
-                if input[i + 1..].len() >= 4
-                    && input[i + 1..i + 4].eq_ignore_ascii_case(b"php")
-                    && input[i + 4].is_ascii_whitespace()
-                    && let Some(close) =
-                        find_balanced_delim(input, i, b'{', b'}', &mut lookahead_budget)
+                // Smarty `{php}...{/php}` and Latte `{php ...}` blocks.
+                if input[i + 1..].len() >= 4 && input[i + 1..i + 4].eq_ignore_ascii_case(b"php") {
+                    if input[i + 4] == b'}' {
+                        let body_start = i + 5;
+                        let close = with_capped_budget(&mut lookahead_budget, 4096, |b| {
+                            find_bytes_ci_bounded(&input[body_start..], b"{/php}", b)
+                                .map(|r| body_start + r)
+                        });
+                        let body_end = close.unwrap_or((body_start + 512).min(input.len()));
+                        let span_end = close.map_or(body_end, |c| (c + 6).min(input.len()));
+                        out.blocks.push(TemplateBlock {
+                            kind: BlockKind::Directive,
+                            engine: "smarty_php",
+                            body: body_start..body_end,
+                            span: i..span_end,
+                        });
+                        i = if close.is_some() { span_end } else { i + 5 };
+                        continue;
+                    }
+                    if input[i + 4].is_ascii_whitespace()
+                        && let Some(close) = with_capped_budget(&mut lookahead_budget, 2048, |b| {
+                            find_balanced_delim(input, i, b'{', b'}', b)
+                        })
+                    {
+                        out.blocks.push(TemplateBlock {
+                            kind: BlockKind::Directive,
+                            engine: "smarty_php",
+                            body: i + 5..close,
+                            span: i..close + 1,
+                        });
+                        i = close + 1;
+                        continue;
+                    }
+                }
+
+                // Smarty `{if <expr>}` conditional execution block (requires call/var/static syntax
+                // inside the condition to avoid matching ordinary English prose `{if ...}`).
+                if input[i + 1..].len() >= 3
+                    && input[i + 1..i + 3].eq_ignore_ascii_case(b"if")
+                    && input[i + 3].is_ascii_whitespace()
+                    && let Some(close) = with_capped_budget(&mut lookahead_budget, 1024, |b| {
+                        find_balanced_delim(input, i, b'{', b'}', b)
+                    })
                 {
-                    out.blocks.push(TemplateBlock {
-                        kind: BlockKind::Directive,
-                        engine: "smarty_php",
-                        body: i + 5..close,
-                        span: i..close + 1,
-                    });
-                    i = close + 1;
-                    continue;
+                    let body = &input[i + 4..close];
+                    if body.contains(&b'(')
+                        || body.contains(&b'$')
+                        || body.windows(2).any(|w| w == b"::")
+                    {
+                        out.blocks.push(TemplateBlock {
+                            kind: BlockKind::Expr { strong_delim: true },
+                            engine: "smarty",
+                            body: i + 4..close,
+                            span: i..close + 1,
+                        });
+                        i = close + 1;
+                        continue;
+                    }
                 }
 
                 // Smarty / Latte static method call block: `{ClassName::method(...)}`
@@ -288,8 +395,9 @@ pub(crate) fn extract_blocks(input: &[u8]) -> BlockScan {
                         && input[k] == b':'
                         && input[k + 1] == b':'
                         && input[k + 2].is_ascii_alphabetic()
-                        && let Some(close) =
-                            find_balanced_delim(input, i, b'{', b'}', &mut lookahead_budget)
+                        && let Some(close) = with_capped_budget(&mut lookahead_budget, 1024, |b| {
+                            find_balanced_delim(input, i, b'{', b'}', b)
+                        })
                         && input[k + 2..close].contains(&b'(')
                     {
                         out.blocks.push(TemplateBlock {
@@ -306,9 +414,9 @@ pub(crate) fn extract_blocks(input: &[u8]) -> BlockScan {
                 // HFS macro template block: `{.exec|... .}`, `{.add|... .}`
                 if next == b'.' {
                     let body_start = i + 2;
-                    if let Some(rel) =
-                        find_bytes_bounded(&input[body_start..], b".}", &mut lookahead_budget)
-                    {
+                    if let Some(rel) = with_capped_budget(&mut lookahead_budget, 1024, |b| {
+                        find_bytes_bounded(&input[body_start..], b".}", b)
+                    }) {
                         let body_end = body_start + rel;
                         out.blocks.push(TemplateBlock {
                             kind: BlockKind::Directive,
@@ -331,10 +439,9 @@ pub(crate) fn extract_blocks(input: &[u8]) -> BlockScan {
                         continue;
                     }
                     let body_start = i + 2;
-                    let body_end =
-                        find_close_quote_aware(input, body_start, b"}", &mut lookahead_budget)
-                            .unwrap_or(input.len());
-                    let span_end = (body_end + 1).min(input.len());
+                    let closed = with_capped_budget(&mut lookahead_budget, 4096, |b| {
+                        find_close_quote_aware(input, body_start, b"}", b)
+                    });
                     let is_thymeleaf_pre = i >= 2 && &input[i - 2..i] == b"__";
                     let strong = is_thymeleaf_pre || input[i] == b'#';
                     let engine = if is_thymeleaf_pre {
@@ -344,15 +451,31 @@ pub(crate) fn extract_blocks(input: &[u8]) -> BlockScan {
                     } else {
                         "dollar_brace"
                     };
-                    out.blocks.push(TemplateBlock {
-                        kind: BlockKind::Expr {
-                            strong_delim: strong,
-                        },
-                        engine,
-                        body: body_start..body_end,
-                        span: i..span_end,
-                    });
-                    i = span_end;
+                    if let Some(body_end) = closed {
+                        let span_end = (body_end + 1).min(input.len());
+                        out.blocks.push(TemplateBlock {
+                            kind: BlockKind::Expr {
+                                strong_delim: strong,
+                            },
+                            engine,
+                            body: body_start..body_end,
+                            span: i..span_end,
+                        });
+                        i = span_end;
+                    } else {
+                        // Unclosed `${`/`#{`/`*{`: do not swallow subsequent real blocks
+                        // such as `${'{{''.__class__...}}`.
+                        let body_end = (body_start + 512).min(input.len());
+                        out.blocks.push(TemplateBlock {
+                            kind: BlockKind::Expr {
+                                strong_delim: strong,
+                            },
+                            engine,
+                            body: body_start..body_end,
+                            span: i..body_end,
+                        });
+                        i += 2;
+                    }
                     continue;
                 }
 
@@ -448,11 +571,14 @@ pub(crate) fn extract_blocks(input: &[u8]) -> BlockScan {
             }
             b'[' => {
                 // Thymeleaf / AngularJS / Vue / Pebble inline expression: `[[ ... ]]`
+                // Cap lookahead to 260 bytes (matching the <=256 body check) so unclosed `[[`
+                // prefixes cannot starve `lookahead_budget` for later blocks.
                 if input[i + 1] == b'[' {
                     let body_start = i + 2;
-                    if let Some(body_end) =
-                        find_close_quote_aware(input, body_start, b"]]", &mut lookahead_budget)
-                        && body_end > body_start
+                    let scan_end = (body_start + 260).min(input.len());
+                    if let Some(body_end) = with_capped_budget(&mut lookahead_budget, 260, |b| {
+                        find_close_quote_aware(&input[..scan_end], body_start, b"]]", b)
+                    }) && body_end > body_start
                         && body_end - body_start <= 256
                     {
                         out.blocks.push(TemplateBlock {
@@ -474,54 +600,76 @@ pub(crate) fn extract_blocks(input: &[u8]) -> BlockScan {
                 if next == b'%' {
                     let is_expr = input.get(i + 2) == Some(&b'=');
                     let body_start = i + if is_expr { 3 } else { 2 };
-                    let body_end =
-                        find_close_quote_aware(input, body_start, b"%>", &mut lookahead_budget)
-                            .or_else(|| {
-                                find_bytes_bounded(
-                                    &input[body_start..],
-                                    b"%>",
-                                    &mut lookahead_budget,
-                                )
+                    let closed = with_capped_budget(&mut lookahead_budget, 4096, |b| {
+                        find_close_quote_aware(input, body_start, b"%>", b).or_else(|| {
+                            find_bytes_bounded(&input[body_start..], b"%>", b)
                                 .map(|r| body_start + r)
-                            })
-                            .unwrap_or(input.len());
-                    let span_end = (body_end + 2).min(input.len());
-                    out.blocks.push(TemplateBlock {
-                        kind: if is_expr {
-                            BlockKind::Expr { strong_delim: true }
-                        } else {
-                            BlockKind::Directive
-                        },
-                        engine: "erb",
-                        body: body_start..body_end,
-                        span: i..span_end,
+                        })
                     });
-                    i = span_end;
+                    if let Some(body_end) = closed {
+                        let span_end = (body_end + 2).min(input.len());
+                        out.blocks.push(TemplateBlock {
+                            kind: if is_expr {
+                                BlockKind::Expr { strong_delim: true }
+                            } else {
+                                BlockKind::Directive
+                            },
+                            engine: "erb",
+                            body: body_start..body_end,
+                            span: i..span_end,
+                        });
+                        i = span_end;
+                    } else {
+                        let body_end = (body_start + 512).min(input.len());
+                        out.blocks.push(TemplateBlock {
+                            kind: if is_expr {
+                                BlockKind::Expr { strong_delim: true }
+                            } else {
+                                BlockKind::Directive
+                            },
+                            engine: "erb",
+                            body: body_start..body_end,
+                            span: i..body_end,
+                        });
+                        i = body_start;
+                    }
                     continue;
                 }
 
                 // Freemarker directive: `<#assign ...>`, `<#eval ...>`, `<#include ...>`, `<#list ...>`
                 if next == b'#' && input.get(i + 2).is_some_and(u8::is_ascii_alphabetic) {
                     let body_start = i + 2;
-                    let body_end =
-                        find_close_quote_aware(input, body_start, b">", &mut lookahead_budget)
-                            .unwrap_or(input.len());
-                    let span_end = (body_end + 1).min(input.len());
-                    out.blocks.push(TemplateBlock {
-                        kind: BlockKind::Directive,
-                        engine: "freemarker",
-                        body: body_start..body_end,
-                        span: i..span_end,
+                    let closed = with_capped_budget(&mut lookahead_budget, 4096, |b| {
+                        find_close_quote_aware(input, body_start, b">", b)
                     });
-                    i = span_end;
+                    if let Some(body_end) = closed {
+                        let span_end = (body_end + 1).min(input.len());
+                        out.blocks.push(TemplateBlock {
+                            kind: BlockKind::Directive,
+                            engine: "freemarker",
+                            body: body_start..body_end,
+                            span: i..span_end,
+                        });
+                        i = span_end;
+                    } else {
+                        let body_end = (body_start + 512).min(input.len());
+                        out.blocks.push(TemplateBlock {
+                            kind: BlockKind::Directive,
+                            engine: "freemarker",
+                            body: body_start..body_end,
+                            span: i..body_end,
+                        });
+                        i += 2;
+                    }
                     continue;
                 }
             }
             b'@' => {
                 // Razor: `@( ... )` and `@{ ... }`
                 if input[i + 1] == b'('
-                    && let Some(close) =
-                        find_balanced_delim(input, i + 1, b'(', b')', &mut lookahead_budget)
+                    && let Some(close) = with_capped_budget(&mut lookahead_budget, 2048, |b| {
+                        find_balanced_delim(input, i + 1, b'(', b')', b)
+                    })
                 {
                     out.blocks.push(TemplateBlock {
                         kind: BlockKind::Expr { strong_delim: true },
@@ -533,8 +681,9 @@ pub(crate) fn extract_blocks(input: &[u8]) -> BlockScan {
                     continue;
                 }
                 if input[i + 1] == b'{'
-                    && let Some(close) =
-                        find_balanced_delim(input, i + 1, b'{', b'}', &mut lookahead_budget)
+                    && let Some(close) = with_capped_budget(&mut lookahead_budget, 2048, |b| {
+                        find_balanced_delim(input, i + 1, b'{', b'}', b)
+                    })
                 {
                     out.blocks.push(TemplateBlock {
                         kind: BlockKind::Directive,
@@ -550,6 +699,10 @@ pub(crate) fn extract_blocks(input: &[u8]) -> BlockScan {
         }
 
         i += 1;
+    }
+
+    if lookahead_budget == 0 {
+        out.over_budget = true;
     }
 
     out
@@ -593,6 +746,24 @@ fn decode_template_string(inner: &[u8]) -> Vec<u8> {
                             i += 6;
                             continue;
                         }
+                    }
+                }
+                b'U' if i + 9 < inner.len() => {
+                    let mut cp = 0u32;
+                    let mut ok = true;
+                    for k in 0..8 {
+                        if let Some(d) = hex_val(inner[i + 2 + k]) {
+                            cp = (cp << 4) | (d as u32);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok && let Some(ch) = char::from_u32(cp) {
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        i += 10;
+                        continue;
                     }
                 }
                 b'0'..=b'7' => {
@@ -706,7 +877,7 @@ pub(crate) fn lex_expr(expr: &[u8]) -> (Vec<ExprTok>, bool, bool) {
                 i += 1;
             }
             raw_tokens.push(ExprTok {
-                kind: ExprTokKind::Ident(expr[start..i].to_vec()),
+                kind: ExprTokKind::Ident(expr[start..i.min(start + 256)].to_vec()),
             });
             continue;
         }
@@ -717,11 +888,11 @@ pub(crate) fn lex_expr(expr: &[u8]) -> (Vec<ExprTok>, bool, bool) {
                 i += 1;
             }
             raw_tokens.push(ExprTok {
-                kind: ExprTokKind::Number(expr[start..i].to_vec()),
+                kind: ExprTokKind::Number(expr[start..i.min(start + 64)].to_vec()),
             });
             continue;
         }
-        // Punctuation
+        // Punctuation & template operators
         let kind = match b {
             b'.' => ExprTokKind::Dot,
             b'[' => ExprTokKind::LBracket,
@@ -739,6 +910,7 @@ pub(crate) fn lex_expr(expr: &[u8]) -> (Vec<ExprTok>, bool, bool) {
             b',' => ExprTokKind::Comma,
             b':' => ExprTokKind::Colon,
             b';' => ExprTokKind::Semicolon,
+            b'%' | b'<' | b'>' | b'!' | b'&' | b'^' => ExprTokKind::Op,
             _ => {
                 other_tokens += 1;
                 ExprTokKind::Other
@@ -750,30 +922,57 @@ pub(crate) fn lex_expr(expr: &[u8]) -> (Vec<ExprTok>, bool, bool) {
 
     let noise_high = raw_tokens.len() >= 16 && other_tokens * 16 >= raw_tokens.len();
 
-    // Constant-fold adjacent string concatenations (`'a' + 'b'` or `'a' ~ 'b'`).
+    // Constant-fold adjacent string concatenations (`'a' + 'b'`, `'a' ~ 'b'`, PHP `'a' . 'b'`,
+    // and Python/Jinja2 implicit adjacent literals `'a' 'b'`) without cloning every token.
     let mut folded: Vec<ExprTok> = Vec::with_capacity(raw_tokens.len());
-    let mut idx = 0usize;
-    while idx < raw_tokens.len() {
-        if let ExprTokKind::String(mut acc) = raw_tokens[idx].kind.clone() {
-            while idx + 2 < raw_tokens.len()
-                && matches!(
-                    raw_tokens[idx + 1].kind,
-                    ExprTokKind::Plus | ExprTokKind::Tilde
-                )
-                && let ExprTokKind::String(ref next) = raw_tokens[idx + 2].kind
-            {
-                if acc.len() + next.len() <= 256 {
-                    acc.extend_from_slice(next);
+    let mut iter = raw_tokens.into_iter().peekable();
+    while let Some(tok) = iter.next() {
+        if let ExprTokKind::String(mut acc) = tok.kind {
+            loop {
+                match iter.peek().map(|t| &t.kind) {
+                    Some(ExprTokKind::String(_)) => {
+                        if let Some(ExprTok {
+                            kind: ExprTokKind::String(next),
+                        }) = iter.next()
+                            && acc.len() + next.len() <= 256
+                        {
+                            acc.extend_from_slice(&next);
+                        }
+                    }
+                    Some(ExprTokKind::Plus | ExprTokKind::Tilde | ExprTokKind::Dot) => {
+                        let sep = iter.next().unwrap();
+                        if matches!(iter.peek().map(|t| &t.kind), Some(ExprTokKind::String(_))) {
+                            if let Some(ExprTok {
+                                kind: ExprTokKind::String(next),
+                            }) = iter.next()
+                                && acc.len() + next.len() <= 256
+                            {
+                                acc.extend_from_slice(&next);
+                            }
+                        } else {
+                            folded.push(ExprTok {
+                                kind: ExprTokKind::String(acc),
+                            });
+                            folded.push(sep);
+                            acc = Vec::new();
+                            break;
+                        }
+                    }
+                    _ => break,
                 }
-                idx += 2;
             }
-            folded.push(ExprTok {
-                kind: ExprTokKind::String(acc),
-            });
+            if !acc.is_empty()
+                || folded
+                    .last()
+                    .is_none_or(|t| !matches!(t.kind, ExprTokKind::Plus | ExprTokKind::Tilde | ExprTokKind::Dot))
+            {
+                folded.push(ExprTok {
+                    kind: ExprTokKind::String(acc),
+                });
+            }
         } else {
-            folded.push(raw_tokens[idx].clone());
+            folded.push(tok);
         }
-        idx += 1;
     }
 
     (folded, over_budget, noise_high)

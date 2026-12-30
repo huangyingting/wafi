@@ -125,7 +125,12 @@ fn match_ifs_sep(src: &[u8], pos: usize) -> Option<usize> {
         && let Some(close) = rest[4..].iter().take(16).position(|&b| b == b'}')
     {
         let inner_tail = &rest[4..4 + close];
-        if inner_tail.is_empty() || inner_tail.starts_with(b":") {
+        if inner_tail.is_empty()
+            || matches!(
+                inner_tail[0],
+                b':' | b'-' | b'+' | b'=' | b'?' | b'%' | b'#' | b'/'
+            )
+        {
             return Some(1 + 4 + close + 1);
         }
     }
@@ -139,14 +144,44 @@ fn is_shell_op_start(b: u8) -> bool {
     )
 }
 
+/// Returns `true` only when `$((` at `start` is a genuine arithmetic expansion `$(( ... ))`
+/// (its matching inner `)` is immediately followed by `)`), rather than bash command
+/// substitution of a subshell like `$((whoami) )`.
+fn is_arith_expansion(src: &[u8], start: usize) -> bool {
+    if src.get(start..start + 3) != Some(b"$((") {
+        return false;
+    }
+    let mut i = start + 3;
+    let limit = (start + 128).min(src.len());
+    let mut depth = 1usize;
+    while i < limit {
+        match src[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return src.get(i + 1) == Some(&b')');
+                }
+            }
+            b';' | b'|' | b'`' | b'\n' | b'\r' => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Lex a shell input slice into a bounded stream of normalized [`Token`]s.
 pub(crate) fn lex<'a>(src: &'a [u8]) -> LexResult<'a> {
     let src = &src[..src.len().min(MAX_SCAN_BYTES)];
     let mut tokens = Vec::with_capacity(32);
     let mut i = 0usize;
     let mut pending_ifs = false;
-    // Total byte budget for speculative `$(...)` / `` `...` `` lookahead so adversarial
-    // unclosed runs like `b"$(".repeat(20_000)` stay strictly O(n).
+    let mut over_budget = false;
+    // Monotonic cache of whether any closing backtick exists past the last unclosed backtick.
+    let mut backtick_eof = false;
+    // Total byte budget for speculative `$(...)` / `` `...` `` / `{a,b}` lookahead so
+    // adversarial unclosed runs stay strictly O(n).
     let mut lookahead_budget = src.len().max(4096) * 2;
 
     while i < src.len() {
@@ -169,12 +204,12 @@ pub(crate) fn lex<'a>(src: &'a [u8]) -> LexResult<'a> {
             i += len;
             continue;
         }
-        // Shell comment `# ...` (only when preceded by start/whitespace/separator).
+        // Shell comment `# ...` (only when preceded by start/whitespace/separator; NOT `{` since `{#` is a word).
         if b == b'#'
             && (i == 0
                 || matches!(
                     src[i - 1],
-                    b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&' | b'(' | b'{'
+                    b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&' | b'('
                 ))
         {
             while i < src.len() && src[i] != b'\n' && src[i] != b'\r' {
@@ -271,7 +306,9 @@ pub(crate) fn lex<'a>(src: &'a [u8]) -> LexResult<'a> {
         }
         // Brace expansion `{cmd,arg1,arg2}` vs POSIX compound group `{ ... }`
         if b == b'{' {
-            if let Some((brace_words, end_pos)) = try_lex_brace_list(src, i) {
+            if let Some((brace_words, end_pos)) =
+                try_lex_brace_list(src, i, &mut lookahead_budget, &mut over_budget)
+            {
                 tokens.push(Token {
                     kind: TokKind::BraceList(brace_words),
                     span: i..end_pos,
@@ -324,9 +361,11 @@ pub(crate) fn lex<'a>(src: &'a [u8]) -> LexResult<'a> {
             continue;
         }
         // Standalone command substitution `$(...)` or `` `...` ``
-        if b == b'$' && src.get(i + 1) == Some(&b'(') && src.get(i + 2) != Some(&b'(') {
+        if b == b'$' && src.get(i + 1) == Some(&b'(') && !is_arith_expansion(src, i) {
             let start = i;
-            if let Some((inner, end)) = scan_dollar_subshell(src, i, &mut lookahead_budget) {
+            if let Some((inner, end)) =
+                scan_dollar_subshell(src, i, &mut lookahead_budget, &mut over_budget)
+            {
                 tokens.push(Token {
                     kind: TokKind::Subshell {
                         inner,
@@ -339,9 +378,15 @@ pub(crate) fn lex<'a>(src: &'a [u8]) -> LexResult<'a> {
                 continue;
             }
         }
-        if b == b'`' {
+        if b == b'`' && !backtick_eof {
             let start = i;
-            if let Some((inner, end)) = scan_backtick_subshell(src, i, &mut lookahead_budget) {
+            if let Some((inner, end)) = scan_backtick_subshell(
+                src,
+                i,
+                &mut lookahead_budget,
+                &mut over_budget,
+                &mut backtick_eof,
+            ) {
                 tokens.push(Token {
                     kind: TokKind::Subshell {
                         inner,
@@ -357,7 +402,14 @@ pub(crate) fn lex<'a>(src: &'a [u8]) -> LexResult<'a> {
 
         // Otherwise lex a shell Word (which may also emit embedded `$(...)`/`` `...` `` subshells).
         let wstart = i;
-        let (word, embedded_subs) = lex_word(src, &mut i, pending_ifs, &mut lookahead_budget);
+        let (word, embedded_subs) = lex_word(
+            src,
+            &mut i,
+            pending_ifs,
+            &mut lookahead_budget,
+            &mut over_budget,
+            &mut backtick_eof,
+        );
         pending_ifs = false;
         if !word.norm.is_empty() || word.unclosed_quote {
             tokens.push(Token {
@@ -384,7 +436,7 @@ pub(crate) fn lex<'a>(src: &'a [u8]) -> LexResult<'a> {
 
     LexResult {
         tokens,
-        over_budget: false,
+        over_budget,
     }
 }
 
@@ -419,16 +471,20 @@ fn lex_redir_op(src: &[u8], i: &mut usize) -> RedirKind {
     }
 }
 
-/// Scan `$( ... )` respecting nested parens and quotes; returns `(inner_span, end_pos)`.
+/// Scan `$( ... )` respecting nested parens, quotes, `#...\n` comments, and
+/// `case ... in pat) ... ;; esac` pattern parens; returns `(inner_span, end_pos)`.
 fn scan_dollar_subshell(
     src: &[u8],
     start: usize,
     budget: &mut usize,
+    over_budget: &mut bool,
 ) -> Option<(Range<usize>, usize)> {
     let mut i = start + 2;
     let mut depth = 1usize;
     let mut in_single = false;
     let mut in_double = false;
+    let mut case_depth = 0usize;
+    let mut expecting_case_pat = false;
     while i < src.len() && i - start < 4096 && *budget > 0 {
         *budget -= 1;
         let b = src[i];
@@ -450,6 +506,54 @@ fn scan_dollar_subshell(
             i += 1;
             continue;
         }
+        // Shell comments inside `$(...)`: `# ... \n` hides `)` inside the comment.
+        if b == b'#'
+            && (i == start + 2
+                || matches!(
+                    src[i - 1],
+                    b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&' | b'('
+                ))
+        {
+            while i < src.len() && i - start < 4096 && *budget > 0 && src[i] != b'\n' && src[i] != b'\r'
+            {
+                *budget -= 1;
+                i += 1;
+            }
+            continue;
+        }
+        // Track POSIX `case <word> in pat) ... ;; esac` so unmatched `)` in case patterns
+        // does not prematurely close `$(...)`.
+        if b.is_ascii_alphabetic()
+            && (i == start + 2
+                || matches!(
+                    src[i - 1],
+                    b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&' | b'('
+                ))
+        {
+            let kw_start = i;
+            let mut kw_end = i + 1;
+            while kw_end < src.len()
+                && kw_end - kw_start <= 8
+                && (src[kw_end].is_ascii_alphanumeric() || src[kw_end] == b'_')
+            {
+                kw_end += 1;
+            }
+            let kw = &src[kw_start..kw_end];
+            if kw == b"case" {
+                case_depth += 1;
+                i = kw_end;
+                continue;
+            } else if kw == b"in" && case_depth > 0 {
+                expecting_case_pat = true;
+                i = kw_end;
+                continue;
+            } else if kw == b"esac" && case_depth > 0 {
+                case_depth -= 1;
+                expecting_case_pat = false;
+                i = kw_end;
+                continue;
+            }
+        }
         match b {
             b'\\' if i + 1 < src.len() => i += 2,
             b'\'' => {
@@ -460,11 +564,25 @@ fn scan_dollar_subshell(
                 in_double = true;
                 i += 1;
             }
+            b';' if case_depth > 0 && src.get(i + 1) == Some(&b';') => {
+                expecting_case_pat = true;
+                i += 2;
+            }
             b'(' => {
-                depth += 1;
-                i += 1;
+                if expecting_case_pat {
+                    // Optional leading `(` in POSIX `case` pattern `(pat)`.
+                    i += 1;
+                } else {
+                    depth += 1;
+                    i += 1;
+                }
             }
             b')' => {
+                if expecting_case_pat && depth == 1 {
+                    expecting_case_pat = false;
+                    i += 1;
+                    continue;
+                }
                 depth -= 1;
                 if depth == 0 {
                     return Some((start + 2..i, i + 1));
@@ -474,6 +592,9 @@ fn scan_dollar_subshell(
             _ => i += 1,
         }
     }
+    if i < src.len() && (i - start >= 4096 || *budget == 0) {
+        *over_budget = true;
+    }
     None
 }
 
@@ -482,7 +603,12 @@ fn scan_backtick_subshell(
     src: &[u8],
     start: usize,
     budget: &mut usize,
+    over_budget: &mut bool,
+    backtick_eof: &mut bool,
 ) -> Option<(Range<usize>, usize)> {
+    if *backtick_eof {
+        return None;
+    }
     let mut i = start + 1;
     while i < src.len() && i - start < 4096 && *budget > 0 {
         *budget -= 1;
@@ -495,18 +621,33 @@ fn scan_backtick_subshell(
         }
         i += 1;
     }
+    if i >= src.len() {
+        *backtick_eof = true;
+    } else if i - start >= 4096 || *budget == 0 {
+        *over_budget = true;
+    }
     None
 }
 
 /// Try to lex a bash brace expansion `{cmd,arg1,arg2}` (no unquoted whitespace
 /// or `;`, at least one unquoted `,`, closed by `}`).
-fn try_lex_brace_list<'a>(src: &'a [u8], start: usize) -> Option<(Vec<Word<'a>>, usize)> {
+fn try_lex_brace_list<'a>(
+    src: &'a [u8],
+    start: usize,
+    budget: &mut usize,
+    over_budget: &mut bool,
+) -> Option<(Vec<Word<'a>>, usize)> {
+    const MAX_BRACE_BYTES: usize = 1024;
+    const MAX_BRACE_ITEMS: usize = 64;
+
     let mut i = start + 1;
     let mut items = Vec::new();
     let mut saw_comma = false;
     let mut depth = 0usize;
 
-    while i < src.len() && i - start < 512 && items.len() < 16 {
+    while i < src.len() && i - start < MAX_BRACE_BYTES && items.len() < MAX_BRACE_ITEMS && *budget > 0
+    {
+        *budget -= 1;
         if src[i] == b'}' && depth == 0 {
             if saw_comma && !items.is_empty() {
                 return Some((items, i + 1));
@@ -526,7 +667,12 @@ fn try_lex_brace_list<'a>(src: &'a [u8], start: usize) -> Option<(Vec<Word<'a>>,
         let mut norm = Vec::new();
         let mut obfuscated = false;
         let mut has_glob = false;
-        while i < src.len() && i - start < 512 {
+        while i < src.len()
+            && i - start < MAX_BRACE_BYTES
+            && norm.len() < MAX_BRACE_BYTES
+            && *budget > 0
+        {
+            *budget -= 1;
             let c = src[i];
             if c == b'{' {
                 depth += 1;
@@ -546,11 +692,17 @@ fn try_lex_brace_list<'a>(src: &'a [u8], start: usize) -> Option<(Vec<Word<'a>>,
             } else if c == b'\'' {
                 obfuscated = true;
                 i += 1;
-                while i < src.len() && src[i] != b'\'' {
+                while i < src.len()
+                    && i - start < MAX_BRACE_BYTES
+                    && norm.len() < MAX_BRACE_BYTES
+                    && *budget > 0
+                    && src[i] != b'\''
+                {
+                    *budget -= 1;
                     norm.push(src[i]);
                     i += 1;
                 }
-                if i < src.len() {
+                if i < src.len() && src[i] == b'\'' {
                     i += 1;
                 } else {
                     return None;
@@ -558,7 +710,13 @@ fn try_lex_brace_list<'a>(src: &'a [u8], start: usize) -> Option<(Vec<Word<'a>>,
             } else if c == b'"' {
                 obfuscated = true;
                 i += 1;
-                while i < src.len() && src[i] != b'"' {
+                while i < src.len()
+                    && i - start < MAX_BRACE_BYTES
+                    && norm.len() < MAX_BRACE_BYTES
+                    && *budget > 0
+                    && src[i] != b'"'
+                {
+                    *budget -= 1;
                     if src[i] == b'\\' && i + 1 < src.len() {
                         norm.push(src[i + 1]);
                         i += 2;
@@ -567,11 +725,14 @@ fn try_lex_brace_list<'a>(src: &'a [u8], start: usize) -> Option<(Vec<Word<'a>>,
                         i += 1;
                     }
                 }
-                if i < src.len() {
+                if i < src.len() && src[i] == b'"' {
                     i += 1;
                 } else {
                     return None;
                 }
+            } else if c == b'$' && src.get(i + 1).is_some_and(|&n| matches!(n, b'@' | b'*')) {
+                obfuscated = true;
+                i += 2;
             } else if c == b'\\' && i + 1 < src.len() {
                 obfuscated = true;
                 norm.push(src[i + 1]);
@@ -596,6 +757,32 @@ fn try_lex_brace_list<'a>(src: &'a [u8], start: usize) -> Option<(Vec<Word<'a>>,
             whole_quoted: false,
         });
     }
+    // If a genuine brace-expansion list hit the item or byte cap, still emit the
+    // parsed prefix items (and mark over_budget) when a valid closing `}` exists
+    // without intervening whitespace/separators, so padding after the first items
+    // cannot hide `{bash,-c,whoami,...}` or `{curl,-s,http://evil.com/<long>}`.
+    if saw_comma && !items.is_empty() && i < src.len() && *budget > 0 {
+        let mut scan = i;
+        while scan < src.len() && *budget > 0 {
+            *budget -= 1;
+            let c = src[scan];
+            if c == b'{' {
+                depth += 1;
+            } else if c == b'}' {
+                if depth == 0 {
+                    *over_budget = true;
+                    return Some((items, scan + 1));
+                }
+                depth -= 1;
+            } else if matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&') {
+                return None;
+            }
+            scan += 1;
+        }
+        if *budget == 0 {
+            *over_budget = true;
+        }
+    }
     None
 }
 
@@ -609,6 +796,8 @@ fn lex_word<'a>(
     i: &mut usize,
     after_ifs: bool,
     budget: &mut usize,
+    over_budget: &mut bool,
+    backtick_eof: &mut bool,
 ) -> (Word<'a>, Vec<EmbeddedSubshell>) {
     // Zero-allocation fast path: scan plain unquoted/unescaped words directly as a
     // borrowed slice (covers ~98% of words in HTTP headers, cookies, and URLs).
@@ -762,6 +951,12 @@ fn lex_word<'a>(
             }
             continue;
         }
+        // Bash locale-quoted string `$"..."` (equivalent to double-quoted string).
+        if b == b'$' && src.get(*i + 1) == Some(&b'"') {
+            *i += 1;
+            obfuscated = true;
+            continue;
+        }
         // Double-quoted segment `"..."`
         if b == b'"' {
             *i += 1;
@@ -786,15 +981,17 @@ fn lex_word<'a>(
                 // Embedded command substitution inside double quotes (`"$(id)"` or `` "`id`" ``).
                 if c == b'$'
                     && src.get(*i + 1) == Some(&b'(')
-                    && src.get(*i + 2) != Some(&b'(')
-                    && let Some((inner, end)) = scan_dollar_subshell(src, *i, budget)
+                    && !is_arith_expansion(src, *i)
+                    && let Some((inner, end)) =
+                        scan_dollar_subshell(src, *i, budget, over_budget)
                 {
                     embedded_subs.push((inner, false, *i..end));
                     *i = end;
                     continue;
                 }
                 if c == b'`'
-                    && let Some((inner, end)) = scan_backtick_subshell(src, *i, budget)
+                    && let Some((inner, end)) =
+                        scan_backtick_subshell(src, *i, budget, over_budget, backtick_eof)
                 {
                     embedded_subs.push((inner, true, *i..end));
                     *i = end;
@@ -821,8 +1018,8 @@ fn lex_word<'a>(
         // Embedded command substitution inside an unquoted word (`foo=$(id)`, `a$(whoami)b`).
         if b == b'$'
             && src.get(*i + 1) == Some(&b'(')
-            && src.get(*i + 2) != Some(&b'(')
-            && let Some((inner, end)) = scan_dollar_subshell(src, *i, budget)
+            && !is_arith_expansion(src, *i)
+            && let Some((inner, end)) = scan_dollar_subshell(src, *i, budget, over_budget)
         {
             if inner.is_empty() {
                 // Empty `$()` splice obfuscation (`c$()at`).
@@ -834,7 +1031,9 @@ fn lex_word<'a>(
             continue;
         }
         if b == b'`' {
-            if let Some((inner, end)) = scan_backtick_subshell(src, *i, budget) {
+            if let Some((inner, end)) =
+                scan_backtick_subshell(src, *i, budget, over_budget, backtick_eof)
+            {
                 if inner.is_empty() {
                     obfuscated = true;
                 } else {
@@ -887,16 +1086,37 @@ fn lex_word<'a>(
                 continue;
             }
         }
-        // Backslash escape (`w\hoami`, `/b\in/s\h`). Keep Windows path separators `C:\Windows\...` intact!
+        // POSIX backslash line continuation (`\<LF>` / `\<CR><LF>`) and unquoted
+        // backslash escapes (`w\hoami`, `python\3`, `\'`, `\"`, `` \` ``). Keep
+        // Windows path separators `C:\Windows\...` intact!
         if b == b'\\' && *i + 1 < src.len() {
             let looks_win_path = norm.len() >= 2 && norm[1] == b':';
             let next = src[*i + 1];
-            if !looks_win_path && (next.is_ascii_alphabetic() || next == b'/' || next == b'.') {
-                obfuscated = true;
-                norm.push(next);
-                *i += 2;
-                had_unquoted_bytes = true;
-                continue;
+            if !looks_win_path {
+                if next == b'\n' {
+                    obfuscated = true;
+                    *i += 2;
+                    continue;
+                }
+                if next == b'\r' && src.get(*i + 2) == Some(&b'\n') {
+                    obfuscated = true;
+                    *i += 3;
+                    continue;
+                }
+                if next.is_ascii_alphanumeric()
+                    || matches!(
+                        next,
+                        b'/' | b'.' | b'\'' | b'"' | b'`' | b'-' | b'_' | b' ' | b';' | b'|' | b'&'
+                    )
+                {
+                    if next.is_ascii_alphanumeric() || matches!(next, b'/' | b'.' | b'-') {
+                        obfuscated = true;
+                    }
+                    norm.push(next);
+                    *i += 2;
+                    had_unquoted_bytes = true;
+                    continue;
+                }
             }
         }
         // Windows cmd.exe caret escape (`w^h^o^a^m^i`, `p^o^w^e^r^s^h^e^l^l`).

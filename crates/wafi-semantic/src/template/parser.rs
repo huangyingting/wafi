@@ -88,6 +88,8 @@ fn is_exec_sink_fn(name: &[u8]) -> bool {
         b"proc_open",
         b"phpinfo",
         b"eval",
+        b"call_user_func",
+        b"call_user_func_array",
         b"registerundefinedfiltercallback",
         b"getfilter",
         b"subclasses",
@@ -190,10 +192,13 @@ pub(crate) fn analyze_expr(
         over_budget: expr_over_budget && !noise_high,
         ..ExprVerdict::default()
     };
-    if expr_over_budget && strong_delim && !noise_high {
-        verdict.record(Tier::Medium, "template.over_budget");
-        // Also inspect the trailing window of the expression so padding like
-        // `{{1+1+...600x...config.__class__...}}` still detects the High gadget (#158).
+    if expr_over_budget && strong_delim {
+        if !noise_high {
+            verdict.record(Tier::Medium, "template.over_budget");
+        }
+        // Always inspect the trailing window of an over-budget strong-delimiter expression
+        // (even when the head was noisy) so padding like `{{1%1%...config.__class__...}}`
+        // cannot hide a High gadget (#158).
         if expr_bytes.len() > 256 {
             let tail = &expr_bytes[expr_bytes.len().saturating_sub(512)..];
             let (tail_tokens, _, tail_noise) = lexer::lex_expr(tail);
@@ -323,10 +328,18 @@ pub(crate) fn analyze_directive(body: &[u8], engine: &'static str) -> ExprVerdic
                     }
                 }
             }
-            "erb" | "razor_code" | "smarty_php" => {
+            "erb" | "razor_code" => {
                 let inner = analyze_expr(body, true, engine);
                 if let Some(t) = inner.best_tier {
                     verdict.record(t, inner.construct);
+                }
+            }
+            "smarty_php" => {
+                let inner = analyze_expr(body, true, engine);
+                if let Some(t) = inner.best_tier {
+                    verdict.record(t, inner.construct);
+                } else if body.contains(&b'(') || body.contains(&b';') || body.contains(&b'$') {
+                    verdict.record(Tier::High, "template.directive_exec");
                 }
             }
             _ => {}
@@ -363,7 +376,7 @@ impl<'a> ExprParser<'a> {
 
     fn parse_all(&mut self) {
         let mut steps = 0usize;
-        while self.pos < self.tokens.len() && steps < 256 {
+        while self.pos < self.tokens.len() && steps < 512 {
             steps += 1;
             let before = self.pos;
             self.parse_chain();
@@ -371,14 +384,17 @@ impl<'a> ExprParser<'a> {
                 self.bump();
             }
         }
+        if self.pos < self.tokens.len() {
+            self.verdict.over_budget = true;
+            if self.strong_delim {
+                self.verdict.record(Tier::Medium, "template.over_budget");
+            }
+        }
     }
 
     /// Parse a postfix access/call/filter/builtin chain:
     /// `primary ( '.' ident | '[' expr ']' | '(' args ')' | '|' filter ['(' args ')'] | '?' builtin ['(' args ')'] )*`
     fn parse_chain(&mut self) {
-        if self.depth >= MAX_DEPTH {
-            return;
-        }
         let Some(first) = self.peek() else {
             return;
         };
@@ -391,6 +407,15 @@ impl<'a> ExprParser<'a> {
                 && id.eq_ignore_ascii_case(b"lookup")
             {
                 self.verdict.record(Tier::High, "template.gadget_chain");
+            }
+            if self.depth >= MAX_DEPTH {
+                // Flatten excess parenthesis nesting rather than discarding the inner gadget.
+                self.verdict.over_budget = true;
+                if self.strong_delim {
+                    self.verdict.record(Tier::Medium, "template.over_budget");
+                }
+                self.bump();
+                return;
             }
             self.depth += 1;
             self.bump();
@@ -415,7 +440,7 @@ impl<'a> ExprParser<'a> {
             return;
         }
 
-        // Check SpEL `T(java.lang.Runtime)` type expression!
+        // Check SpEL `T(java.lang.Runtime)` type expression (strictly bounded).
         if let ExprTokKind::Ident(ref id) = first.kind
             && id.as_slice() == b"T"
             && self
@@ -424,12 +449,14 @@ impl<'a> ExprParser<'a> {
                 .is_some_and(|t| t.kind == ExprTokKind::LParen)
         {
             let mut q = self.pos + 2;
+            let max_q = (self.pos + 2 + 16).min(self.tokens.len());
             let mut type_name = Vec::new();
-            while q < self.tokens.len() && self.tokens[q].kind != ExprTokKind::RParen {
+            while q < max_q && self.tokens[q].kind != ExprTokKind::RParen && type_name.len() < 128
+            {
                 match &self.tokens[q].kind {
                     ExprTokKind::Ident(part) => type_name.extend_from_slice(part),
                     ExprTokKind::Dot => type_name.push(b'.'),
-                    _ => {}
+                    _ => break,
                 }
                 q += 1;
             }
@@ -456,6 +483,14 @@ impl<'a> ExprParser<'a> {
                 self.bump();
             }
             ExprTokKind::LBracket => {
+                if self.depth >= MAX_DEPTH {
+                    self.verdict.over_budget = true;
+                    if self.strong_delim {
+                        self.verdict.record(Tier::Medium, "template.over_budget");
+                    }
+                    self.bump();
+                    return;
+                }
                 self.depth += 1;
                 self.bump();
                 let mut n = 0;
@@ -485,9 +520,6 @@ impl<'a> ExprParser<'a> {
     }
 
     fn parse_postfix_from(&mut self, mut state: ChainState) {
-        if self.depth >= MAX_DEPTH {
-            return;
-        }
         let mut steps = 0usize;
         while steps < 64 {
             let Some(tok) = self.peek() else {
@@ -539,6 +571,11 @@ impl<'a> ExprParser<'a> {
                         state.push_member(&k, self.strong_delim, self.engine, self.verdict);
                         if self.peek().is_some_and(|t| t.kind == ExprTokKind::RBracket) {
                             self.bump();
+                        }
+                    } else if self.depth >= MAX_DEPTH {
+                        self.verdict.over_budget = true;
+                        if self.strong_delim {
+                            self.verdict.record(Tier::Medium, "template.over_budget");
                         }
                     } else {
                         self.depth += 1;
@@ -622,7 +659,6 @@ impl<'a> ExprParser<'a> {
     }
 
     fn parse_call_args_and_get_first_string(&mut self) -> Option<Vec<u8>> {
-        self.depth += 1;
         self.bump(); // '('
         let first_str = if let Some(ExprTok {
             kind: ExprTokKind::String(s),
@@ -632,6 +668,14 @@ impl<'a> ExprParser<'a> {
         } else {
             None
         };
+        if self.depth >= MAX_DEPTH {
+            self.verdict.over_budget = true;
+            if self.strong_delim {
+                self.verdict.record(Tier::Medium, "template.over_budget");
+            }
+            return first_str;
+        }
+        self.depth += 1;
         let mut n = 0;
         while self.pos < self.tokens.len()
             && self.peek().is_some_and(|t| t.kind != ExprTokKind::RParen)

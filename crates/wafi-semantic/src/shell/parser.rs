@@ -125,6 +125,7 @@ pub(crate) fn parse<'a>(src: &'a [u8]) -> ParsedShell<'a> {
     }
 
     fold_shell_variables(&mut out.commands);
+    normalize_command_prefixes(&mut out.commands);
 
     out
 }
@@ -191,6 +192,91 @@ fn fold_shell_variables(commands: &mut [CommandNode<'_>]) {
             if let Some(expanded) = expand_vars_in_word(&w.norm, &env, MAX_EXPANDED) {
                 w.norm = Cow::Owned(expanded);
                 w.obfuscated = true;
+            }
+        }
+        for r in &mut node.redirects {
+            if !r.target.norm.contains(&b'$') && !r.target.norm.contains(&b'%') {
+                continue;
+            }
+            if let Some(expanded) = expand_vars_in_word(&r.target.norm, &env, MAX_EXPANDED) {
+                r.target.norm = Cow::Owned(expanded);
+                r.target.obfuscated = true;
+            }
+        }
+    }
+}
+
+/// Strip leading POSIX command-prefix keywords/builtins (`!`, `command`, `time`,
+/// `builtin`, `exec`, `nohup`, `nice`) and split glued Windows `cmd/c` / `cmd.exe/c`
+/// tokens so `node.argv[0]` resolves to the actual executed command.
+fn normalize_command_prefixes(commands: &mut [CommandNode<'_>]) {
+    for node in commands.iter_mut() {
+        let mut stripped = 0usize;
+        while node.argv.len() >= 2 && stripped < 4 {
+            let first = node.argv[0].norm.as_ref();
+            let is_start = matches!(node.relation, CmdRelation::Start);
+            if first == b"!" {
+                node.argv.remove(0);
+                stripped += 1;
+            } else if first == b"command" || first == b"time" {
+                if is_start && node.argv.len() < 3 && !node.argv[1].norm.starts_with(b"/") {
+                    break;
+                }
+                node.argv.remove(0);
+                // Strip optional POSIX `-p` flag when another command word follows.
+                if node.argv.len() >= 2 && node.argv[0].norm.as_ref() == b"-p" {
+                    node.argv.remove(0);
+                }
+                stripped += 1;
+            } else if first == b"builtin" || first == b"nohup" {
+                node.argv.remove(0);
+                stripped += 1;
+            } else if first == b"nice" {
+                if is_start && node.argv.len() < 3 && !node.argv[1].norm.starts_with(b"/") {
+                    break;
+                }
+                node.argv.remove(0);
+                // Strip optional `-n <prio>` or `-<prio>` when another command word follows.
+                if node.argv.len() >= 3 && node.argv[0].norm.as_ref() == b"-n" {
+                    node.argv.drain(0..2);
+                } else if node.argv.len() >= 2
+                    && node.argv[0].norm.starts_with(b"-")
+                    && node.argv[0].norm[1..].iter().all(u8::is_ascii_digit)
+                {
+                    node.argv.remove(0);
+                }
+                stripped += 1;
+            } else if first == b"exec"
+                && !node.argv[1].norm.starts_with(b"-")
+                && !node.argv[1].norm.is_empty()
+            {
+                node.argv.remove(0);
+                stripped += 1;
+            } else {
+                break;
+            }
+        }
+        // Split glued Windows `cmd/c` / `cmd/k` / `cmd.exe/c` / `cmd.exe/k` command tokens.
+        if let Some(first) = node.argv.first() {
+            let norm = first.norm.as_ref();
+            let split_at = if norm.len() >= 5 && norm[..5].eq_ignore_ascii_case(b"cmd/c")
+                || norm.len() >= 5 && norm[..5].eq_ignore_ascii_case(b"cmd/k")
+            {
+                Some(3usize)
+            } else if norm.len() >= 9 && norm[..9].eq_ignore_ascii_case(b"cmd.exe/c")
+                || norm.len() >= 9 && norm[..9].eq_ignore_ascii_case(b"cmd.exe/k")
+            {
+                Some(7usize)
+            } else {
+                None
+            };
+            if let Some(pos) = split_at {
+                let cmd_part = norm[..pos].to_vec();
+                let flag_part = norm[pos..].to_vec();
+                let mut flag_word = first.clone();
+                flag_word.norm = Cow::Owned(flag_part);
+                node.argv[0].norm = Cow::Owned(cmd_part);
+                node.argv.insert(1, flag_word);
             }
         }
     }
@@ -421,15 +507,19 @@ fn parse_tokens<'a>(
                 i = j;
             }
             TokKind::Subshell { inner, backtick } => {
-                if depth < MAX_SUBSHELL_DEPTH && !inner.is_empty() {
-                    queue.push((
-                        &slice[inner.clone()],
-                        base_off + inner.start,
-                        CmdRelation::Subshell {
-                            backtick: *backtick,
-                        },
-                        depth + 1,
-                    ));
+                if !inner.is_empty() {
+                    if depth < MAX_SUBSHELL_DEPTH {
+                        queue.push((
+                            &slice[inner.clone()],
+                            base_off + inner.start,
+                            CmdRelation::Subshell {
+                                backtick: *backtick,
+                            },
+                            depth + 1,
+                        ));
+                    } else {
+                        out.over_budget = true;
+                    }
                 }
                 // Record a placeholder arg if we are mid-command (`echo $(id)`).
                 if let Some(ref mut node) = cur {
@@ -457,6 +547,23 @@ fn parse_tokens<'a>(
                     });
                     node.span.end = base_off + tokens[i + 1].span.end;
                     i += 2;
+                } else if matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokKind::Subshell { .. }))
+                {
+                    // Dynamic redirect target via command substitution (`> $(cmd)`, `< `cmd``);
+                    // leave the subshell token to be queued on the next iteration.
+                    i += 1;
+                } else if matches!(
+                    tokens.get(i + 1).map(|t| &t.kind),
+                    Some(TokKind::Redir {
+                        kind: RedirKind::In | RedirKind::Out
+                    })
+                ) && matches!(tokens.get(i + 2).map(|t| &t.kind), Some(TokKind::LParen))
+                {
+                    // Bash process substitution redirect (`> >(wc)`, `< <(cmd)`).
+                    i += 2;
+                } else if matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokKind::LParen)) {
+                    // Process substitution (`<(cmd)` / `>(cmd)`).
+                    i += 1;
                 } else {
                     node.has_dangling_redirect = true;
                     i += 1;
