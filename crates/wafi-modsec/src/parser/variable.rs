@@ -349,6 +349,15 @@ pub enum VariableName {
     MultipartUnmatchedBoundary,
     /// `MULTIPART_PART_HEADERS`
     MultipartPartHeaders,
+    /// WaFi: `GQL_ARGS` — the string arguments of a GraphQL request, keyed
+    /// `<field>.<argument>` (#151).
+    GqlArgs,
+    /// WaFi: `GQL_VARS` — the string variables of a GraphQL request, keyed
+    /// by path (`input:name`, `ids[0]`) (#151).
+    GqlVars,
+    /// WaFi: `GRPC_FIELDS` — the text fields of a gRPC request's Protobuf
+    /// messages, keyed by field path (#151).
+    GrpcFields,
     /// `MULTIPART_NAME` — the name of every multipart part.
     MultipartName,
     /// `MULTIPART_FILENAME` — the filename of every multipart part that has one.
@@ -535,6 +544,9 @@ impl VariableName {
             | VariableName::FilesCombinedSize
             | VariableName::UniqueId
             | VariableName::MultipartPartHeaders
+            | VariableName::GqlArgs
+            | VariableName::GqlVars
+            | VariableName::GrpcFields
             | VariableName::MultipartName
             | VariableName::MultipartFilename
             | VariableName::MultipartFilenameCharset
@@ -748,6 +760,9 @@ variable_names! {
     "MULTIPART_MISSING_SEMICOLON" => VariableName::MultipartMissingSemicolon,
     "MULTIPART_UNMATCHED_BOUNDARY" => VariableName::MultipartUnmatchedBoundary,
     "MULTIPART_PART_HEADERS" => VariableName::MultipartPartHeaders,
+    "GQL_ARGS" => VariableName::GqlArgs,
+    "GQL_VARS" => VariableName::GqlVars,
+    "GRPC_FIELDS" => VariableName::GrpcFields,
     "MULTIPART_NAME" => VariableName::MultipartName,
     "MULTIPART_FILENAME" => VariableName::MultipartFilename,
     "MULTIPART_FILENAME_CHARSET" => VariableName::MultipartFilenameCharset,
@@ -814,6 +829,9 @@ impl VariableName {
                 | Self::FilesTmpContent
                 | Self::FilesNames
                 | Self::MultipartPartHeaders
+                | Self::GqlArgs
+                | Self::GqlVars
+                | Self::GrpcFields
                 | Self::MultipartName
                 | Self::MultipartFilename
                 | Self::MultipartFilenameCharset

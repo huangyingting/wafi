@@ -225,11 +225,13 @@ with 0 failures).
   GraphQL lexer & AST analyzer enforcing depth, complexity (list multipliers),
   aliases, fields, directives, batching, circular-fragment & DAG-bomb budgets,
   introspection blocking, persisted-query allowlists, and `GQL_ARG:*`/`GQL_VAR:*`
-  projection into `wafi-semantic`.
+  projection into the WAF's `GQL_ARGS` / `GQL_VARS` (inspected by the
+  `@detectSemantic` rules).
 - `wafi_inspect::protobuf`: zero-dependency, explicit-stack gRPC & Protobuf
   inspector with both `.pb` `FileDescriptorSet` schema validation and zero-
   config UTF-8 wire sniffing, bounded `gzip` decompression-bomb guard, method
-  allow/deny lists, and `GRPC_FIELD:*` projection into `wafi-semantic`.
+  allow/deny lists, and `GRPC_FIELD:*` projection into the WAF's
+  `GRPC_FIELDS`.
 - Wired into `wafi-core` (`[sites.api.graphql]` / `[sites.api.grpc]`) with
   GraphQL-spec JSON errors, native `grpc-status` responses, and ASan fuzz
   targets `graphql_parse` & `protobuf_inspect`.

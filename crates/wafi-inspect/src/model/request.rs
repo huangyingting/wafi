@@ -47,6 +47,16 @@ pub struct RequestData {
     /// `xml.<path>`, attributes as `xml.<path>.@<name>`. Empty with
     /// `SecParseXmlIntoArgs OnlyArgs`, as v3 then builds no document.
     pub xml: HashMapCollection,
+    /// String arguments of a GraphQL request (`GQL_ARGS`, key
+    /// `<field>.<argument>`), given by the host's GraphQL guard (#151).
+    pub gql_args: HashMapCollection,
+    /// String variables of a GraphQL request (`GQL_VARS`, key the
+    /// variable's path, `input:name`, `ids[0]`), given by the host (#151).
+    pub gql_vars: HashMapCollection,
+    /// Text fields of a gRPC request's Protobuf messages (`GRPC_FIELDS`,
+    /// key the field path: its name, or tag numbers without a schema),
+    /// given by the host's gRPC guard (#151).
+    pub grpc_fields: HashMapCollection,
     /// Multipart part headers (key = part name, value = full header line),
     /// populated by the multipart body processor. Mirrors ModSecurity's
     /// `MULTIPART_PART_HEADERS` collection.

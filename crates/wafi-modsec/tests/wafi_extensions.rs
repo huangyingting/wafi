@@ -483,3 +483,120 @@ fn detect_response_leak_operator_phase4_captures_and_redaction() {
     );
     assert!(jwt_hits.is_empty(), "JWT must not FP: {jwt_hits:?}");
 }
+
+/// [`run`] with values a GraphQL or gRPC guard projected (#151).
+fn run_with_values(
+    rules: &str,
+    content_type: &str,
+    body: &str,
+    values: &[(&str, &str)],
+) -> Vec<String> {
+    let m = ModSecurity::from_string(&format!(
+        "SecRuleEngine On\nSecRequestBodyAccess On\n{rules}"
+    ))
+    .expect("rules load");
+    let mut tx = m.new_transaction();
+    tx.process_uri("/graphql", "POST", "HTTP/1.1").unwrap();
+    tx.add_request_header("Host", "example.com").unwrap();
+    tx.add_request_header("Content-Type", content_type).unwrap();
+    tx.add_request_header("Content-Length", &body.len().to_string())
+        .unwrap();
+    tx.process_request_headers().unwrap();
+    tx.append_request_body(body.as_bytes()).unwrap();
+    for (name, value) in values {
+        tx.add_protocol_value(name, value).unwrap();
+    }
+    tx.process_request_body().unwrap();
+    tx.matched_rules().to_vec()
+}
+
+/// The values the gateway's GraphQL and gRPC guards extract are rule
+/// targets (`GQL_ARGS`, `GQL_VARS`, `GRPC_FIELDS`, #151), keyed by what
+/// follows the projection's prefix.
+#[test]
+fn protocol_values_are_rule_targets() {
+    let rules = r#"
+        SecRule GQL_ARGS:users.q "@streq a" "id:1,phase:2,pass"
+        SecRule GQL_VARS:input:name "@streq b" "id:2,phase:2,pass"
+        SecRule GRPC_FIELDS:1:2 "@streq c" "id:3,phase:2,pass"
+        SecRule &GQL_ARGS "@eq 2" "id:4,phase:2,pass"
+        SecRule GQL_ARGS|GQL_VARS|GRPC_FIELDS "@streq d" "id:5,phase:2,pass,capture,chain"
+            SecRule MATCHED_VAR_NAME "@streq GRPC_FIELDS:3" "t:none"
+    "#;
+    let values = [
+        ("GQL_ARG:users.q", "a"),
+        ("GQL_ARG:users.r", "x"),
+        ("GQL_VAR:input:name", "b"),
+        ("GRPC_FIELD:1:2", "c"),
+        ("GRPC_FIELD:3", "d"),
+    ];
+    let matched = run_with_values(rules, "application/json", "{}", &values);
+    for id in ["1", "2", "3", "4", "5"] {
+        assert!(has(&matched, id), "{id} in {matched:?}");
+    }
+    assert!(run_with_values(rules, "application/json", "{}", &[]).is_empty());
+
+    // Only the three projections are taken.
+    let m = ModSecurity::from_string("SecRuleEngine On").unwrap();
+    let mut tx = m.new_transaction();
+    assert!(tx.add_protocol_value("ARGS:q", "x").is_err());
+}
+
+/// The canonical semantic rules inspect the guards' values as they do
+/// parameters: a finding denies; a value padded past a scan window is an
+/// incomplete inspection, logged and scored, never a silent pass (#158);
+/// GraphQL variables the JSON processor already made ARGS are inspected
+/// once.
+#[test]
+fn canonical_semantic_rules_inspect_protocol_values() {
+    let canonical = include_str!("../../../scripts/bench/eval/semantic-rules.conf");
+    let sqli = "1' UNION SELECT password FROM users--";
+    for name in ["GQL_ARG:users.q", "GQL_VAR:q", "GRPC_FIELD:1"] {
+        let matched = run_with_values(canonical, "application/graphql", "{ a }", &[(name, sqli)]);
+        assert!(
+            has(&matched, "210002") && has(&matched, "210005"),
+            "{name}: {matched:?}"
+        );
+    }
+    let side: String = "lorem ipsum dolor sit amet "
+        .chars()
+        .cycle()
+        .take(30_000)
+        .collect();
+    let padded = format!("{side}*)(uid=*))(|(uid=* {side}");
+    for name in ["GQL_ARG:users.q", "GQL_VAR:q", "GRPC_FIELD:1"] {
+        let matched = run_with_values(
+            canonical,
+            "application/graphql",
+            "{ a }",
+            &[(name, &padded)],
+        );
+        assert!(
+            has(&matched, "210002") && has(&matched, "210006") && !has(&matched, "210005"),
+            "{name}: {matched:?}"
+        );
+    }
+    let benign = [
+        ("GQL_ARG:users.q", "hello world"),
+        ("GQL_VAR:q", "2026-12-30"),
+        ("GRPC_FIELD:1", "alice@example.com"),
+    ];
+    assert!(run_with_values(canonical, "application/graphql", "{ a }", &benign).is_empty());
+
+    // A JSON body read by the JSON processor (the forced processor, as
+    // wafi-engine.conf / CRS set it): its variables are ARGS, so
+    // GQL_VARS is not inspected again (the value only GQL_VARS holds here
+    // shows it); GQL_ARGS still is.
+    let json = format!(
+        "SecRule REQUEST_HEADERS:Content-Type \"@beginsWith application/json\" \
+         \"id:1,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON\"\n{canonical}"
+    );
+    let body = r#"{"query":"{ a }","variables":{"q":"hello"}}"#;
+    let matched = run_with_values(&json, "application/json", body, &[("GQL_VAR:q", sqli)]);
+    assert!(!has(&matched, "210002"), "{matched:?}");
+    let matched = run_with_values(&json, "application/json", body, &[("GQL_ARG:a.q", sqli)]);
+    assert!(has(&matched, "210005"), "{matched:?}");
+    // A JSON body the processor could not read: GQL_VARS is inspected.
+    let matched = run_with_values(&json, "application/json", "{", &[("GQL_VAR:q", sqli)]);
+    assert!(has(&matched, "210005"), "{matched:?}");
+}

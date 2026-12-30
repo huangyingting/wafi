@@ -24,7 +24,7 @@ use super::values::ValueCache;
 use crate::actions::{
     named_status, DisruptiveOutcome, FlowOutcome, SetVarOp as RuleSetVar, SetVarOperation,
 };
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::operators::{compile_operator, Operator};
 use crate::parser::{Action, DisruptiveAction, OperatorSpec, VariableSpec};
 use crate::transformations::TransformationPipeline;
@@ -539,6 +539,28 @@ impl Transaction {
     /// Append data to request body.
     pub fn append_request_body(&mut self, data: &[u8]) -> Result<()> {
         self.append_limited_body(data, true);
+        Ok(())
+    }
+
+    /// A value the host's GraphQL or gRPC guard projected from the request
+    /// (#151), for phase 2's rules: `GQL_ARG:<field>.<argument>` goes to
+    /// `GQL_ARGS`, `GQL_VAR:<path>` to `GQL_VARS`, `GRPC_FIELD:<path>` to
+    /// `GRPC_FIELDS`, keyed by what follows the prefix. Call it before
+    /// [`process_request_body`](Self::process_request_body). Another name
+    /// is an error.
+    pub fn add_protocol_value(&mut self, name: &str, value: &str) -> Result<()> {
+        let (collection, key) = if let Some(key) = name.strip_prefix("GQL_ARG:") {
+            (&mut self.request.gql_args, key)
+        } else if let Some(key) = name.strip_prefix("GQL_VAR:") {
+            (&mut self.request.gql_vars, key)
+        } else if let Some(key) = name.strip_prefix("GRPC_FIELD:") {
+            (&mut self.request.grpc_fields, key)
+        } else {
+            return Err(Error::UnknownVariable {
+                name: name.to_string(),
+            });
+        };
+        collection.add_ref(key, value.to_string());
         Ok(())
     }
 

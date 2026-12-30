@@ -646,6 +646,16 @@ impl<'a> VariableResolver<'a> {
                 selection,
                 false,
             ),
+            // Protocol values the host's GraphQL / gRPC guards give (#151).
+            VariableName::GqlArgs => {
+                visit_collection(visit, &request.gql_args, "GQL_ARGS", selection, false)
+            }
+            VariableName::GqlVars => {
+                visit_collection(visit, &request.gql_vars, "GQL_VARS", selection, false)
+            }
+            VariableName::GrpcFields => {
+                visit_collection(visit, &request.grpc_fields, "GRPC_FIELDS", selection, false)
+            }
             VariableName::MultipartName => visit_collection(
                 visit,
                 &request.multipart_names,

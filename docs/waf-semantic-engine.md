@@ -507,6 +507,38 @@ CPU (callgrind instructions, whole evaluator including request parsing,
 1 thread): `benign_hard` 2,000 requests -0.22% (528.5 M -> 527.3 M),
 `attacks_in_scope` 3,000 requests -0.45% (689.2 M -> 686.1 M).
 
+### GraphQL and gRPC values (#151)
+
+The gateway's GraphQL and gRPC guards (`wafi-core` `api_protocols.rs`)
+enforce the protocols' structure and extract their string values. The
+values reach the WAF's body phase as the collections
+`GQL_ARGS` (key `<field>.<argument>`), `GQL_VARS` (key the variable's path)
+and `GRPC_FIELDS` (key the field path), filled by
+`Transaction::add_protocol_value` before phase 2, and the canonical rule
+210002 inspects them with the other parameters: the same tiers,
+`incomplete=` policy, structural budgets, audit evidence and anomaly score.
+Before (#151 as merged), the guards ran their own `Engine::detect`, which
+dropped incomplete inspections, and the extraction cut each value to 4,096
+characters: a padded argument was a silent pass (security-findings.md E10).
+A gRPC stream is forwarded as it arrives: the WAF takes the fields of the
+frames read before forwarding, and the guard judges the frames that follow
+(and every frame when the WAF does not take them) with the same
+`@detectSemantic` operator (`incomplete=match`: a finding refuses, any
+other incomplete inspection is a detect-mode notice).
+
+Each value is inspected once. GraphQL variables in a JSON body that the
+JSON processor read are already `ARGS` (`json.variables.*`), so rule 210007
+removes `GQL_VARS` from 210002 for that transaction
+(`ctl:ruleRemoveTargetById`) unless the body had an error or hit the
+argument limit; `GQL_ARGS` (inline literals, otherwise only inside the
+whole `query` string) and `GRPC_FIELDS` (the WAF does not read a binary
+Protobuf body) are always inspected. Cost (callgrind, 1 thread, 400
+requests over four GraphQL fixtures, guard plus WAF with wafi-engine.conf
+and semantic-rules.conf, `api::protocols::tests::graphql_request_cost`):
+307.0 K instructions per request with the guard's own engine pass, 306.8 K
+with the values going to the WAF instead: the rule path costs nothing more
+(measured on `7bb815d`, before Batch 6C's GraphQL parser changes).
+
 ### Binary values (#157 follow-up)
 
 A 100 KiB random binary value (an upload) cost 1.29 G instructions per

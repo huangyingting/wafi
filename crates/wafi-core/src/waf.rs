@@ -131,6 +131,21 @@ fn head_fingerprint(head: &RequestHead<'_>) -> u64 {
     h.finish()
 }
 
+/// Values a GraphQL or gRPC guard projected from a request (`GQL_ARG:*`,
+/// `GQL_VAR:*`, `GRPC_FIELD:*`, name and value), for the WAF's `GQL_ARGS`,
+/// `GQL_VARS` and `GRPC_FIELDS` (#151).
+pub type ProtocolValues = Arc<[(String, String)]>;
+
+fn add_protocol_values(
+    tx: &mut wafi_modsec::engine::Transaction,
+    values: &[(String, String)],
+) -> wafi_modsec::Result<()> {
+    for (name, value) in values {
+        tx.add_protocol_value(name, value)?;
+    }
+    Ok(())
+}
+
 /// The request line and headers as seen on the wire.
 pub struct RequestHead<'a> {
     pub method: &'a str,
@@ -445,16 +460,31 @@ impl Waf {
         body: &[u8],
         pending: Option<&PendingHead>,
     ) -> Option<Verdict> {
+        self.check_body_after_with(head, body, pending, &[])
+    }
+
+    /// [`check_body_after`](Self::check_body_after) with the values a
+    /// GraphQL or gRPC guard projected from the request (`GQL_ARG:*`,
+    /// `GQL_VAR:*`, `GRPC_FIELD:*`): phase 2's rules see them as `GQL_ARGS`,
+    /// `GQL_VARS` and `GRPC_FIELDS` (#151).
+    pub fn check_body_after_with(
+        &self,
+        head: &RequestHead<'_>,
+        body: &[u8],
+        pending: Option<&PendingHead>,
+        values: &[(String, String)],
+    ) -> Option<Verdict> {
         let fingerprint = head_fingerprint(head);
         // A transaction past its body phase is not this one's to go on with.
         let Some((mut tx, false)) = self.take_kept(pending, fingerprint) else {
-            return self.check_body(head, body);
+            return self.check_body_with(head, body, values);
         };
         if let Some(v) = Self::verdict(&tx) {
             return Some(v);
         }
         let result = tx
             .append_request_body(body)
+            .and_then(|()| add_protocol_values(&mut tx, values))
             .and_then(|()| tx.process_request_body());
         match result {
             Ok(()) => {
@@ -557,11 +587,23 @@ impl Waf {
 
     /// Phases 1 and 2 with the complete request body.
     pub fn check_body(&self, head: &RequestHead<'_>, body: &[u8]) -> Option<Verdict> {
+        self.check_body_with(head, body, &[])
+    }
+
+    /// [`check_body`](Self::check_body) with a guard's protocol values
+    /// ([`check_body_after_with`](Self::check_body_after_with)).
+    pub fn check_body_with(
+        &self,
+        head: &RequestHead<'_>,
+        body: &[u8],
+        values: &[(String, String)],
+    ) -> Option<Verdict> {
         let result = self.transaction(head).and_then(|mut tx| {
             if let Some(v) = Self::verdict(&tx) {
                 return Ok(Some(v));
             }
             tx.append_request_body(body).map_err(|e| e.to_string())?;
+            add_protocol_values(&mut tx, values).map_err(|e| e.to_string())?;
             tx.process_request_body().map_err(|e| e.to_string())?;
             Ok(Self::verdict(&tx))
         });
@@ -586,18 +628,41 @@ impl Waf {
         pending: Option<&PendingHead>,
         offload: &crate::compute::Offload,
     ) -> Result<Option<Verdict>, crate::compute::Busy> {
-        if offload.runs_inline(body.len()) {
-            return Ok(self.check_body_after(head, body, pending));
+        self.check_body_after_offloaded_with(head, body, pending, offload, None)
+            .await
+    }
+
+    /// [`check_body_after_offloaded`](Self::check_body_after_offloaded)
+    /// with a guard's protocol values
+    /// ([`check_body_after_with`](Self::check_body_after_with)), which count
+    /// toward the size that decides the offload.
+    pub async fn check_body_after_offloaded_with(
+        self: &Arc<Self>,
+        head: &RequestHead<'_>,
+        body: &[u8],
+        pending: Option<&PendingHead>,
+        offload: &crate::compute::Offload,
+        values: Option<&ProtocolValues>,
+    ) -> Result<Option<Verdict>, crate::compute::Busy> {
+        let size = body.len()
+            + values.map_or(0, |v| {
+                v.iter().map(|(name, value)| name.len() + value.len()).sum()
+            });
+        if offload.runs_inline(size) {
+            let values = values.map_or(&[][..], |v| &v[..]);
+            return Ok(self.check_body_after_with(head, body, pending, values));
         }
-        let (waf, owned, copy, pending) = (
+        let (waf, owned, copy, pending, values) = (
             Arc::clone(self),
             OwnedHead::of(head),
             bytes::Bytes::copy_from_slice(body),
             pending.cloned(),
+            values.cloned(),
         );
         offload
-            .run(body.len(), move || {
-                waf.check_body_after(&owned.head(), &copy, pending.as_ref())
+            .run(size, move || {
+                let values = values.as_deref().unwrap_or(&[]);
+                waf.check_body_after_with(&owned.head(), &copy, pending.as_ref(), values)
             })
             .await
     }

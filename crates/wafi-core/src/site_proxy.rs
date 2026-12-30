@@ -818,11 +818,12 @@ async fn grpc(
     app: &Arc<App>,
     site: &Arc<Site>,
     route: &ProxyRoute,
-    ip: IpAddr,
+    (ip, peer): (IpAddr, SocketAddr),
     host: &str,
     ctx: &RequestContext,
     req: Request,
     log: Logged,
+    waf: Option<(&Arc<crate::waf::Waf>, WafMode)>,
 ) -> Response {
     use crate::grpc::{code, error, forward};
     // Issue #151: gRPC method allow/deny + FileDescriptorSet + Protobuf wire
@@ -831,6 +832,15 @@ async fn grpc(
     let mut req = req;
     let streaming_refusal: Arc<std::sync::Mutex<Option<crate::api::GrpcRefusal>>> =
         Arc::new(std::sync::Mutex::new(None));
+    // The values of the frames read before forwarding go to the WAF's body
+    // phase (`GRPC_FIELDS`) when it is still to run; the guard judges the
+    // frames that stream after it, and all of them otherwise.
+    let waf_takes_values = waf.is_some()
+        && req
+            .extensions()
+            .get::<crate::guard::WafBodyPending>()
+            .is_some();
+    let mut waf_values: Vec<(String, String)> = Vec::new();
     if let Some(grpc_guard) = site.api.as_ref().and_then(|a| a.grpc.as_ref()) {
         let req_path = req.uri().path().to_string();
         let block = grpc_guard.config.enforce == crate::api::ApiEnforce::Block;
@@ -1025,15 +1035,39 @@ async fn grpc(
                                 rem = &rem[take..];
                                 if buf.len() == frame_wire {
                                     let frame = buf.split_to(frame_wire).freeze();
-                                    let (refusal, notice) = match grpc_guard.inspect_single_frame(
-                                        &req_path,
-                                        enc.as_deref(),
-                                        compressed,
-                                        &frame[5..],
-                                        &mut frames_inspected,
-                                        &mut fields_decoded,
-                                    ) {
-                                        Ok((_, notice)) => (notice, true),
+                                    let inspected =
+                                        if waf_takes_values && grpc_guard.config.semantic_inspect {
+                                            grpc_guard
+                                                .extract_single_frame(
+                                                    &req_path,
+                                                    enc.as_deref(),
+                                                    (compressed, &frame[5..]),
+                                                    &mut frames_inspected,
+                                                    &mut fields_decoded,
+                                                )
+                                                .map(|report| {
+                                                    waf_values.extend(
+                                                        report
+                                                            .values
+                                                            .into_iter()
+                                                            .map(|v| (v.name, v.value)),
+                                                    );
+                                                    None
+                                                })
+                                        } else {
+                                            grpc_guard
+                                                .inspect_single_frame(
+                                                    &req_path,
+                                                    enc.as_deref(),
+                                                    compressed,
+                                                    &frame[5..],
+                                                    &mut frames_inspected,
+                                                    &mut fields_decoded,
+                                                )
+                                                .map(|(_, notice)| notice)
+                                        };
+                                    let (refusal, notice) = match inspected {
+                                        Ok(notice) => (notice, true),
                                         Err(refusal) => (Some(refusal), false),
                                     };
                                     if let Some(refusal) = refusal {
@@ -1437,6 +1471,39 @@ async fn grpc(
                 req = Request::from_parts(parts, rebuilt);
             }
         }
+    }
+    // The WAF's body phase the edge guard left pending: the binary
+    // Protobuf body is not read; the first frames' text fields are
+    // (`GRPC_FIELDS`).
+    if let Some((waf, mode)) = waf
+        && req
+            .extensions_mut()
+            .remove::<crate::guard::WafBodyPending>()
+            .is_some()
+    {
+        let values: Option<crate::waf::ProtocolValues> =
+            (!waf_values.is_empty()).then(|| waf_values.into());
+        let (parts, body) = req.into_parts();
+        if let Some((tag, denial)) = Box::pin(body_phase(
+            app,
+            ctx,
+            waf,
+            mode,
+            &parts,
+            peer,
+            (b"", values.as_ref()),
+        ))
+        .await
+        {
+            let mut log = log;
+            log.set_waf(tag);
+            log.finish(app, site, denial.status, None, "rejected:waf");
+            return error(
+                code::PERMISSION_DENIED,
+                "request blocked by security policy",
+            );
+        }
+        req = Request::from_parts(parts, body);
     }
     let mut route_permit = match &route.bulkhead {
         Some(bh) => match bh.acquire().await {
@@ -2018,7 +2085,7 @@ async fn handle_inner(
             crate::guard::ensure_request_id(&mut ctx);
             let (parts, body) = req.into_parts();
             if let Some((tag, denial)) =
-                Box::pin(body_phase(&app, &ctx, waf, mode, &parts, peer, b"")).await
+                Box::pin(body_phase(&app, &ctx, waf, mode, &parts, peer, (b"", None))).await
             {
                 log.set_waf(tag);
                 log.finish(&app, &site, denial.status, None, "rejected:waf");
@@ -2046,27 +2113,22 @@ async fn handle_inner(
             );
         }
         crate::guard::ensure_request_id(&mut ctx);
-        if req
-            .extensions_mut()
-            .remove::<crate::guard::WafBodyPending>()
-            .is_some()
-            && let (Some(waf), true) = (&waf, mode != WafMode::Off)
-        {
-            let (parts, body) = req.into_parts();
-            if let Some((tag, denial)) =
-                Box::pin(body_phase(&app, &ctx, waf, mode, &parts, peer, b"")).await
-            {
-                log.set_waf(tag);
-                log.finish(&app, &site, denial.status, None, "rejected:waf");
-                return crate::grpc::error(
-                    crate::grpc::code::PERMISSION_DENIED,
-                    "request blocked by security policy",
-                );
-            }
-            req = Request::from_parts(parts, body);
-        }
         let host = ctx.host.clone();
-        return Box::pin(grpc(&app, &site, route, ip, &host, &ctx, req, log)).await;
+        // The WAF's body phase the edge guard left pending runs in `grpc`,
+        // after the gRPC guard has read the first frames (`GRPC_FIELDS`).
+        let waf = waf.as_ref().filter(|_| mode != WafMode::Off);
+        return Box::pin(grpc(
+            &app,
+            &site,
+            route,
+            (ip, peer),
+            &host,
+            &ctx,
+            req,
+            log,
+            waf.map(|w| (w, mode)),
+        ))
+        .await;
     }
     let policy = policy.unwrap_or_else(|| app.security.policy.load_full());
     let inspection = if policy.sites.is_empty() {
@@ -2096,7 +2158,7 @@ async fn handle_inner(
         {
             let (parts, body) = req.into_parts();
             if let Some((tag, denial)) =
-                Box::pin(body_phase(&app, &ctx, waf, mode, &parts, peer, b"")).await
+                Box::pin(body_phase(&app, &ctx, waf, mode, &parts, peer, (b"", None))).await
             {
                 log.set_waf(tag);
                 log.finish(&app, &site, denial.status, None, "rejected:waf");
@@ -2392,6 +2454,30 @@ async fn handle_inner(
                     .into_response();
             }
         };
+        // The GraphQL guard reads the request first, so that the WAF's rules
+        // see its values (`GQL_ARGS`, `GQL_VARS`); its refusal is acted on
+        // after the body checks, as before.
+        let mut protocol_values = None;
+        if let Some(gql) = graphql_guard {
+            if multiple_content_types || invalid_content_type {
+                graphql_refusal = Some(crate::api::GraphQlRefusal {
+                    rule: "graphql.malformed_payload".into(),
+                    status: 400,
+                    message: "ambiguous or non-ASCII Content-Type header on GraphQL request".into(),
+                    operation: None,
+                });
+            } else {
+                match gql.inspect(
+                    parts.method.as_str(),
+                    parts.uri.query().unwrap_or(""),
+                    content_type.as_deref(),
+                    &inspected,
+                ) {
+                    Ok(report) => protocol_values = gql.protocol_values(report),
+                    Err(refusal) => graphql_refusal = Some(refusal),
+                }
+            }
+        }
         let checks = BodyChecks {
             app: &app,
             site: &site,
@@ -2407,6 +2493,8 @@ async fn handle_inner(
             antivirus,
             api_operation: api_operation.as_ref(),
             body_read: true,
+            protocol_values: protocol_values.as_ref(),
+            graphql: graphql_guard.is_some(),
         };
         match Box::pin(checks.run(&mut ctx, log, &inspected)).await {
             Ok((kept, violations)) => {
@@ -2414,24 +2502,6 @@ async fn handle_inner(
                 api_violations = violations;
             }
             Err(refused) => return refused,
-        }
-        if let Some(gql) = graphql_guard {
-            if multiple_content_types || invalid_content_type {
-                graphql_refusal = Some(crate::api::GraphQlRefusal {
-                    rule: "graphql.malformed_payload".into(),
-                    status: 400,
-                    message: "ambiguous or non-ASCII Content-Type header on GraphQL request".into(),
-                    operation: None,
-                    notice: false,
-                });
-            } else if let Err(refusal) = gql.inspect(
-                parts.method.as_str(),
-                parts.uri.query().unwrap_or(""),
-                content_type.as_deref(),
-                &inspected,
-            ) {
-                graphql_refusal = Some(refusal);
-            }
         }
         if keep_waf_decoded {
             waf_request_body = Some(inspected);
@@ -2444,6 +2514,30 @@ async fn handle_inner(
     } else {
         // No body was read: the same checks on an empty body (the WAF's
         // body phase only if the edge guard left it pending).
+        // The GraphQL guard reads the request first, so that the WAF's rules
+        // see its values (`GQL_ARGS`, `GQL_VARS`); its refusal is acted on
+        // after the body checks, as before.
+        let mut protocol_values = None;
+        if let Some(gql) = graphql_guard {
+            if multiple_content_types || invalid_content_type {
+                graphql_refusal = Some(crate::api::GraphQlRefusal {
+                    rule: "graphql.malformed_payload".into(),
+                    status: 400,
+                    message: "ambiguous or non-ASCII Content-Type header on GraphQL request".into(),
+                    operation: None,
+                });
+            } else {
+                match gql.inspect(
+                    parts.method.as_str(),
+                    parts.uri.query().unwrap_or(""),
+                    content_type.as_deref(),
+                    b"",
+                ) {
+                    Ok(report) => protocol_values = gql.protocol_values(report),
+                    Err(refusal) => graphql_refusal = Some(refusal),
+                }
+            }
+        }
         let checks = BodyChecks {
             app: &app,
             site: &site,
@@ -2459,6 +2553,8 @@ async fn handle_inner(
             antivirus: None,
             api_operation: api_operation.as_ref(),
             body_read: false,
+            protocol_values: protocol_values.as_ref(),
+            graphql: graphql_guard.is_some(),
         };
         match Box::pin(checks.run(&mut ctx, log, &Bytes::new())).await {
             Ok((kept, violations)) => {
@@ -2467,29 +2563,10 @@ async fn handle_inner(
             }
             Err(refused) => return refused,
         }
-        if let Some(gql) = graphql_guard {
-            if multiple_content_types || invalid_content_type {
-                graphql_refusal = Some(crate::api::GraphQlRefusal {
-                    rule: "graphql.malformed_payload".into(),
-                    status: 400,
-                    message: "ambiguous or non-ASCII Content-Type header on GraphQL request".into(),
-                    operation: None,
-                    notice: false,
-                });
-            } else if let Err(refusal) = gql.inspect(
-                parts.method.as_str(),
-                parts.uri.query().unwrap_or(""),
-                content_type.as_deref(),
-                b"",
-            ) {
-                graphql_refusal = Some(refusal);
-            }
-        }
     }
     if let (Some(gql), Some(refusal)) = (graphql_guard, graphql_refusal) {
         crate::guard::ensure_request_id(&mut ctx);
-        // A notice (an incomplete inspection) never blocks alone.
-        let block = gql.config.enforce == crate::api::ApiEnforce::Block && !refusal.notice;
+        let block = gql.config.enforce == crate::api::ApiEnforce::Block;
         let detail = match &refusal.operation {
             Some(op) => format!("op={op} {}", refusal.message),
             None => refusal.message.clone(),
@@ -3193,7 +3270,7 @@ async fn body_phase(
     mode: WafMode,
     parts: &wafi_http_types::request::Parts,
     peer: SocketAddr,
-    bytes: &[u8],
+    (bytes, values): (&[u8], Option<&crate::waf::ProtocolValues>),
 ) -> Option<(String, crate::security::Denial)> {
     let uri = parts.uri.path_and_query().map_or("/", |p| p.as_str());
     let waf_req_headers = crate::waf::wire_headers(&parts.headers, &parts.extensions);
@@ -3207,7 +3284,7 @@ async fn body_phase(
     };
     let pending = parts.extensions.get::<crate::waf::PendingHead>();
     let verdict = match waf
-        .check_body_after_offloaded(&head, bytes, pending, &waf_offload(app, ctx.ip))
+        .check_body_after_offloaded_with(&head, bytes, pending, &waf_offload(app, ctx.ip), values)
         .await
     {
         Ok(verdict) => verdict?,
@@ -3306,6 +3383,10 @@ struct BodyChecks<'a> {
     /// and the WAF's body phase runs only if the edge guard left it
     /// pending).
     body_read: bool,
+    /// The GraphQL guard's values for the WAF (`GQL_ARGS`, `GQL_VARS`).
+    protocol_values: Option<&'a crate::waf::ProtocolValues>,
+    /// A GraphQL endpoint: a WAF refusal is a GraphQL-spec error.
+    graphql: bool,
 }
 
 /// What a body check answers when it refuses (the response, already logged
@@ -3393,15 +3474,26 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
             BodyCheck::Waf => {
                 let waf = c.waf.expect("configured");
                 crate::guard::ensure_request_id(cx.ctx);
-                if let Some((tag, denial)) =
-                    Box::pin(body_phase(app, cx.ctx, waf, c.mode, parts, c.peer, body)).await
+                if let Some((tag, denial)) = Box::pin(body_phase(
+                    app,
+                    cx.ctx,
+                    waf,
+                    c.mode,
+                    parts,
+                    c.peer,
+                    (body, c.protocol_values),
+                ))
+                .await
                 {
                     let mut log = cx.log.take().expect("one refusal finishes the line");
                     log.set_waf(tag);
                     log.finish(app, site, denial.status, None, "rejected:waf");
-                    return Decision::Refuse(BodyAnswer::Refused(crate::guard::denial_response(
-                        &denial, None,
-                    )));
+                    let response = if c.graphql {
+                        graphql_denial(&denial)
+                    } else {
+                        crate::guard::denial_response(&denial, None)
+                    };
+                    return Decision::Refuse(BodyAnswer::Refused(response));
                 }
                 Decision::Allow
             }
@@ -3590,6 +3682,24 @@ impl BodyChecks<'_> {
             .unwrap_or_default();
         Ok((cx.log.expect("no refusal finished the line"), violations))
     }
+}
+
+/// A WAF refusal of a GraphQL request, as a GraphQL-spec error
+/// (`{"errors":[...]}`, code `waf`).
+fn graphql_denial(denial: &crate::security::Denial) -> Response {
+    let mut response = crate::api::GraphQlRefusal {
+        rule: "waf".to_string(),
+        status: denial.status,
+        message: "request blocked by security policy".to_string(),
+        operation: None,
+    }
+    .into_response();
+    if let Some(secs) = denial.retry_after {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, secs.into());
+    }
+    response
 }
 
 fn waf_busy(app: &App, mode: WafMode) -> Option<(String, crate::security::Denial)> {

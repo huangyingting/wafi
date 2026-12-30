@@ -2013,20 +2013,31 @@ discovery, positive validation, lifecycle governance and BOLA/IDOR protection.
     `max_depth`, `max_complexity` (with list-argument multipliers),
     `max_aliases`, `max_fields`, `max_directives`, `max_batch_size`, circular
     fragment & DAG-bomb protection, `block_introspection` (with optional
-    `allow_typename`), `allow_persisted_only` SHA-256 allowlists, and
-    `@detectSemantic` scanning of projected `GQL_ARG:*` / `GQL_VAR:*` values
-    (returns GraphQL-spec JSON `{"errors":[...]}`). Projected names and
-    values past a byte budget (8 x the request, at least 64 KiB) refuse the
-    request (`graphql.too_many_fields`). An incomplete semantic inspection
-    (#158) is recorded as a detect-mode notice (`graphql.semantic_incomplete`)
-    and never blocks alone.
+    `allow_typename`), and `allow_persisted_only` SHA-256 allowlists
+    (returns GraphQL-spec JSON `{"errors":[...]}`). With `semantic_inspect`
+    (default on) the string arguments and variables go, whole, to the WAF's
+    request-body phase as `GQL_ARGS` (key `<field>.<argument>`) and
+    `GQL_VARS` (key the variable's path, `input:name`, `ids[0]`), which the
+    canonical semantic rules (scripts/bench/eval/semantic-rules.conf, rule
+    210002) inspect with `@detectSemantic`: one policy for tiers,
+    incomplete inspections (#158), audit and anomaly score. A WAF refusal
+    of a GraphQL request is a GraphQL-spec error with code `waf`. Projected
+    names and values past a byte budget (8 x the request, at least 64 KiB)
+    refuse the request (`graphql.too_many_fields`). `semantic_tier` is
+    ignored (a warning at load): the rule's tier decides.
   - gRPC / Protobuf: pure-Rust iterative inspector (`wafi_inspect::protobuf`)
     with method allow/deny lists, optional `.pb` `FileDescriptorSet` schema
     validation (unknown method/field, wire-type mismatch, string & repeated
     limits) or zero-config wire UTF-8 sniffing, bounded `gzip` decompression-bomb
     guard, and `@detectSemantic` scanning of `GRPC_FIELD:*` values (returns native
-    `grpc-status` headers). An incomplete semantic inspection of a field is a
-    detect-mode notice (`grpc.semantic_incomplete`).
+    `grpc-status` headers). With `semantic_inspect` the text fields of the
+    frames read before forwarding go to the WAF's body phase as
+    `GRPC_FIELDS` (key the field path), inspected by the semantic rules as
+    GraphQL values are; the WAF's body phase for a gRPC call runs after the
+    guard has read them. The frames that stream after it (and every frame
+    when the WAF does not take them) the guard judges itself with
+    `@detectSemantic` at `semantic_tier`: a finding refuses, an incomplete
+    inspection is a detect-mode notice (`grpc.semantic_incomplete`).
 - **Granular enforcement (`[sites.api.policy]`)**: override any `DeviationKind`
   independently to `ignore`, `detect`, or `block`.
 

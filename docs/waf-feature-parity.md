@@ -39,6 +39,7 @@ Suites:
 
 | Feature | Commit |
 | --- | --- |
+| WaFi's GQL_ARGS, GQL_VARS, GRPC_FIELDS: the values the gateway's GraphQL and gRPC guards extract (`Transaction::add_protocol_value`) | #151 |
 | SecArgumentSeparator, FULL_REQUEST(_LENGTH), header blanks trimmed, quoted `maturity`/`accuracy` | `136f589` |
 | HIGHEST_SEVERITY, RULE and `%{rule.*}`, ENV + `setenv`, REMOTE_USER, URLENCODED_ERROR, STATUS(_LINE), RESPONSE_PROTOCOL, RESPONSE_CONTENT_LENGTH, MODSEC_BUILD, MSC_PCRE_ERROR | `be0bc3b` |
 | `@rxGlobal`, `@verifySVNR`, `%{COLLECTION:key}` macros | `be0bc3b` |

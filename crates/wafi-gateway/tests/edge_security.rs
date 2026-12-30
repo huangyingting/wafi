@@ -1742,6 +1742,15 @@ async fn api_issue_82_sensitive_data_redact_and_block_live_gateway() {
 #[tokio::test]
 async fn api_issue_151_graphql_and_grpc_protocol_protection_live_gateway() {
     let edge = Edge2::start_with("", |config| {
+        // The guards' values reach the WAF (GQL_ARGS, GQL_VARS,
+        // GRPC_FIELDS), which the canonical semantic rules inspect.
+        config.waf = Some(wafi_core::waf::WafConfig {
+            mode: wafi_core::waf::WafMode::Block,
+            rules: vec![
+                repo("deploy/gateway/waf/wafi-engine.conf"),
+                repo("scripts/bench/eval/semantic-rules.conf"),
+            ],
+        });
         config.sites[0].grpc = true;
         config.sites[0].api = Some(wafi_core::api::ApiConfig {
             graphql: Some(wafi_core::api::GraphQlSiteConfig {
@@ -1807,20 +1816,28 @@ async fn api_issue_151_graphql_and_grpc_protocol_protection_live_gateway() {
         .unwrap();
     assert_eq!(deep.status(), 403);
 
-    // 4. SQLi hidden inside GraphQL `variables` caught by `wafi-semantic`!
-    let sqli = gql_post(
-        r#"{"query":"query S($q: String) { users(q: $q) { id } }","variables":{"q":"1' UNION SELECT password FROM users--"}}"#,
-    )
-    .await
-    .unwrap();
-    assert_eq!(sqli.status(), 403);
-    let sqli_json: Value = sqli.json().await.unwrap();
-    assert!(
-        sqli_json["errors"][0]["extensions"]["code"]
-            .as_str()
-            .unwrap()
-            .starts_with("graphql.semantic.")
-    );
+    // 4. SQLi hidden inside GraphQL `variables` or an inline argument
+    // (after 4 KB of padding, past the old 4,096-character cut) caught by
+    // the WAF's @detectSemantic rule, answered as a GraphQL-spec error.
+    let padding = "lorem ipsum ".repeat(400);
+    for body in [
+        r#"{"query":"query S($q: String) { users(q: $q) { id } }","variables":{"q":"1' UNION SELECT password FROM users--"}}"#.to_string(),
+        format!(r#"{{"query":"{{ users(q: \"{padding}1' UNION SELECT password FROM users--\") {{ id }} }}"}}"#),
+    ] {
+        let sqli = edge
+            .http
+            .post(format!("{}/graphql", edge.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", ip)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sqli.status(), 403);
+        let sqli_json: Value = sqli.json().await.unwrap();
+        assert_eq!(sqli_json["errors"][0]["extensions"]["code"], "waf");
+    }
 
     // 5. Also verify GrpcGuard directly (HTTP/2 live test lives in tests/grpc.rs).
     let site = edge

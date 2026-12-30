@@ -1,12 +1,19 @@
 //! GraphQL & gRPC (Protobuf) deep protocol API security guards (Issue #151).
 //!
 //! Wraps `wafi_inspect::graphql` and `wafi_inspect::protobuf` with per-site
-//! enforcement (`detect` | `block`), optional `FileDescriptorSet` loading, and
-//! semantic analysis of all extracted `GQL_ARG:*`, `GQL_VAR:*`, and
-//! `GRPC_FIELD:*` values by the WAF's `@detectSemantic` operator, so they are
-//! judged by the same policy as WAF rule targets: tiers, fail-closed
-//! over-budget findings, structural budgets, and incomplete inspections
-//! (#158), which are never a silent pass.
+//! enforcement (`detect` | `block`) of their structural policies and
+//! optional `FileDescriptorSet` loading. The string values they extract
+//! (`GQL_ARG:*`, `GQL_VAR:*`, `GRPC_FIELD:*`) go to the WAF's request-body
+//! phase as `GQL_ARGS`, `GQL_VARS` and `GRPC_FIELDS`
+//! ([`crate::waf::Waf::check_body_after_with`]), so rules inspect them with
+//! the one `@detectSemantic` policy: tiers, structural budgets, incomplete
+//! inspections (#158), audit evidence and anomaly score
+//! (scripts/bench/eval/semantic-rules.conf).
+//!
+//! The frames of a gRPC stream after the first ones arrive once the WAF's
+//! transaction is over: the gRPC guard judges those itself, with the same
+//! operator and policy ([`GrpcGuard::inspect_single_frame`]), as it does
+//! every frame when the WAF does not take the values.
 
 use std::path::PathBuf;
 
@@ -20,6 +27,7 @@ use wafi_inspect::protobuf::{self, DescriptorSet, GrpcConfig, GrpcReport};
 use wafi_modsec::operators::{DetectSemanticOperator, Operator};
 
 use super::ApiEnforce;
+use crate::waf::ProtocolValues;
 
 /// Site configuration for GraphQL protection (`[sites.api.graphql]`).
 #[derive(Clone, Debug, Deserialize)]
@@ -32,13 +40,14 @@ pub struct GraphQlSiteConfig {
     /// JSON error response.
     #[serde(default)]
     pub enforce: ApiEnforce,
-    /// Run `@detectSemantic` across extracted `GQL_ARG:*` and `GQL_VAR:*`
-    /// values (default `true`).
+    /// Give the extracted `GQL_ARG:*` and `GQL_VAR:*` values to the WAF's
+    /// rules as `GQL_ARGS` and `GQL_VARS` (default `true`).
     #[serde(default = "default_true")]
     pub semantic_inspect: bool,
-    /// Minimum semantic tier (`low` | `medium` | `high`, default `medium`).
-    #[serde(default = "default_tier")]
-    pub semantic_tier: String,
+    /// Ignored (a warning at load): the WAF rule's `@detectSemantic` tier
+    /// decides.
+    #[serde(default)]
+    pub semantic_tier: Option<String>,
     #[serde(flatten)]
     pub limits: GraphQlConfig,
 }
@@ -49,7 +58,7 @@ impl Default for GraphQlSiteConfig {
             paths: default_graphql_paths(),
             enforce: ApiEnforce::Detect,
             semantic_inspect: true,
-            semantic_tier: default_tier(),
+            semantic_tier: None,
             limits: GraphQlConfig::default(),
         }
     }
@@ -67,11 +76,14 @@ pub struct GrpcSiteConfig {
     /// trailers-only status error (`grpc-status`).
     #[serde(default)]
     pub enforce: ApiEnforce,
-    /// Run `@detectSemantic` across extracted `GRPC_FIELD:*` text values
-    /// (default `true`).
+    /// Inspect the extracted `GRPC_FIELD:*` text values (default `true`):
+    /// the WAF's rules take the first frames' as `GRPC_FIELDS`; the guard
+    /// judges the rest (and all of them without the WAF) with
+    /// `@detectSemantic`.
     #[serde(default = "default_true")]
     pub semantic_inspect: bool,
-    /// Minimum semantic tier (`low` | `medium` | `high`, default `medium`).
+    /// Minimum tier of the guard's own `@detectSemantic` inspection (`low` |
+    /// `medium` | `high`, default `medium`).
     #[serde(default = "default_tier")]
     pub semantic_tier: String,
     #[serde(flatten)]
@@ -175,9 +187,6 @@ pub struct GraphQlRefusal {
     pub status: u16,
     pub message: String,
     pub operation: Option<String>,
-    /// A notice, not a refusal: recorded in `detect` mode whatever the
-    /// site's `enforce` (an incomplete semantic inspection, #158).
-    pub notice: bool,
 }
 
 impl GraphQlRefusal {
@@ -202,7 +211,6 @@ impl GraphQlRefusal {
 /// Compiled per-site GraphQL protocol guard.
 pub struct GraphQlGuard {
     pub config: GraphQlSiteConfig,
-    semantic: Option<DetectSemanticOperator>,
 }
 
 impl GraphQlGuard {
@@ -211,8 +219,13 @@ impl GraphQlGuard {
             !config.paths.is_empty(),
             "api.graphql.paths must contain at least one path"
         );
-        let semantic = build_semantic(config.semantic_inspect, &config.semantic_tier)?;
-        Ok(Self { config, semantic })
+        if let Some(tier) = &config.semantic_tier {
+            tracing::warn!(
+                semantic_tier = %tier,
+                "api.graphql.semantic_tier is ignored: the WAF's @detectSemantic rules judge the values"
+            );
+        }
+        Ok(Self { config })
     }
 
     /// Whether canonicalized `path` targets a GraphQL endpoint on this site
@@ -234,8 +247,7 @@ impl GraphQlGuard {
     }
 
     /// Inspect an HTTP GraphQL request (`GET` or `POST`), enforcing structural
-    /// anti-DoS policies and optional `@detectSemantic` scanning of projected
-    /// `GQL_ARG:*` and `GQL_VAR:*` values.
+    /// anti-DoS policies.
     pub fn inspect(
         &self,
         method: &str,
@@ -243,7 +255,7 @@ impl GraphQlGuard {
         content_type: Option<&str>,
         body: &[u8],
     ) -> Result<GraphQlReport, GraphQlRefusal> {
-        let report = graphql::inspect_http_request(
+        graphql::inspect_http_request(
             method,
             query_string,
             content_type,
@@ -255,39 +267,30 @@ impl GraphQlGuard {
             status: v.kind.http_status(),
             message: v.message,
             operation: v.operation,
-            notice: false,
-        })?;
-
-        let Some(operator) = &self.semantic else {
-            return Ok(report);
-        };
-        let values = report
-            .values
-            .iter()
-            .filter(|v| v.name != "GQL_OP")
-            .map(|v| (v.name.as_str(), v.value.as_str()));
-        let hit = semantic_scan(operator, values);
-        let refusal = |rule: String, message: String, notice: bool| GraphQlRefusal {
-            rule,
-            status: 403,
-            message,
-            operation: report.operations.first().cloned(),
-            notice,
-        };
-        match hit {
-            Some((name, SemanticHit::Finding { construct, tier })) => Err(refusal(
-                format!("graphql.semantic.{construct}"),
-                format!("GraphQL {name} triggered {construct} ({tier} tier)"),
-                false,
-            )),
-            Some((name, SemanticHit::Incomplete { reason, language })) => Err(refusal(
-                "graphql.semantic_incomplete".to_string(),
-                format!("GraphQL {name} inspection incomplete: {reason} (lang={language})"),
-                true,
-            )),
-            None => Ok(report),
-        }
+        })
     }
+
+    /// The report's `GQL_ARG:*` and `GQL_VAR:*` values for the WAF
+    /// (`GQL_ARGS`, `GQL_VARS`), with `semantic_inspect`.
+    pub fn protocol_values(&self, report: GraphQlReport) -> Option<ProtocolValues> {
+        protocol_values(
+            self.config.semantic_inspect,
+            report
+                .values
+                .into_iter()
+                .filter(|v| v.name != "GQL_OP")
+                .map(|v| (v.name, v.value)),
+        )
+    }
+}
+
+/// The values for the WAF, if `enabled` and there are any.
+fn protocol_values(
+    enabled: bool,
+    values: impl Iterator<Item = (String, String)>,
+) -> Option<ProtocolValues> {
+    let values: Vec<(String, String)> = values.collect();
+    (enabled && !values.is_empty()).then(|| values.into())
 }
 
 /// Refusal from [`GrpcGuard`].
@@ -372,6 +375,39 @@ impl GrpcGuard {
         )
         .map_err(grpc_refusal)?;
         self.judge(report)
+    }
+
+    /// [`inspect_single_frame`](Self::inspect_single_frame) without the
+    /// semantic verdict: for a frame whose values go to the WAF
+    /// ([`protocol_values`](Self::protocol_values)).
+    pub fn extract_single_frame(
+        &self,
+        path: &str,
+        grpc_encoding: Option<&str>,
+        (compressed, payload): (u8, &[u8]),
+        frames_inspected: &mut usize,
+        fields_decoded: &mut usize,
+    ) -> Result<GrpcReport, GrpcRefusal> {
+        protobuf::inspect_grpc_single_frame(
+            path,
+            grpc_encoding,
+            compressed,
+            payload,
+            self.descriptors.as_ref(),
+            &self.config.limits,
+            frames_inspected,
+            fields_decoded,
+        )
+        .map_err(grpc_refusal)
+    }
+
+    /// The report's `GRPC_FIELD:*` values for the WAF (`GRPC_FIELDS`), with
+    /// `semantic_inspect`.
+    pub fn protocol_values(&self, report: GrpcReport) -> Option<ProtocolValues> {
+        protocol_values(
+            self.config.semantic_inspect,
+            report.values.into_iter().map(|v| (v.name, v.value)),
+        )
     }
 
     /// Inspect a single complete gRPC frame (`compressed` flag + `payload`)
@@ -492,22 +528,74 @@ mod tests {
             .inspect_body("/acme.v1.Catalog/Search", None, body)
     }
 
-    /// #158 on the API path: a GraphQL argument padded past the engine's
-    /// scan window used to be a clean pass (`detect` dropped the notice).
+    fn json_string(s: &str) -> String {
+        json::to_string(&json::Value::String(s.to_string())).unwrap()
+    }
+
+    /// The guard judges no GraphQL value: each goes to the WAF whole
+    /// (`GQL_ARGS`, `GQL_VARS`), where the semantic rules inspect it (the
+    /// padded-argument case: wafi-modsec's
+    /// `canonical_semantic_rules_inspect_protocol_values`).
     #[test]
-    fn graphql_argument_padded_past_the_budget_is_not_a_clean_pass() {
-        let query = format!("{{ users(q: \"{}\") {{ id }} }}", padded(LDAP, 30_000));
-        let refusal = graphql(&query, "application/graphql").unwrap_err();
-        assert_eq!(refusal.rule, "graphql.semantic_incomplete", "{refusal:?}");
-        assert!(refusal.notice);
-        // Unpadded, it is a finding.
-        let query = format!("{{ users(q: \"{LDAP}\") {{ id }} }}");
-        let refusal = graphql(&query, "application/graphql").unwrap_err();
-        assert!(
-            refusal.rule.starts_with("graphql.semantic.ldap"),
-            "{refusal:?}"
+    fn graphql_values_go_to_the_waf_whole() {
+        let guard = GraphQlGuard::compile(GraphQlSiteConfig::default()).unwrap();
+        let long = format!("{}{SQLI}", "a ".repeat(3_000));
+        // The GraphQL string literal, escaped again inside the JSON `query`.
+        let inner = json_string(&json_string(&long));
+        let body = format!(
+            r#"{{"query":"query S($q: String) {{ users(q: $q, r: {}) {{ id }} }}","operationName":"S","variables":{{"q":{}}}}}"#,
+            &inner[1..inner.len() - 1],
+            json_string(&long)
         );
-        assert!(!refusal.notice);
+        let report = guard
+            .inspect("POST", "", Some("application/json"), body.as_bytes())
+            .unwrap();
+        let values = guard.protocol_values(report).unwrap();
+        assert!(
+            values.iter().all(|(name, _)| name != "GQL_OP"),
+            "{values:?}"
+        );
+        for name in ["GQL_VAR:q", "GQL_ARG:users.r"] {
+            assert!(
+                values.iter().any(|(n, v)| n == name && *v == long),
+                "{name} in {values:?}"
+            );
+        }
+        let off = GraphQlGuard::compile(GraphQlSiteConfig {
+            semantic_inspect: false,
+            ..Default::default()
+        })
+        .unwrap();
+        let report = off
+            .inspect("POST", "", Some("application/json"), body.as_bytes())
+            .unwrap();
+        assert!(off.protocol_values(report).is_none());
+        // Nor padded LDAP: no verdict here.
+        let query = format!("{{ users(q: \"{}\") {{ id }} }}", padded(LDAP, 30_000));
+        assert!(graphql(&query, "application/graphql").is_ok());
+    }
+
+    /// A frame for the WAF is extracted, not judged.
+    #[test]
+    fn grpc_frames_for_the_waf_are_extracted_whole() {
+        let guard = GrpcGuard::with_descriptors(GrpcSiteConfig::default(), None).unwrap();
+        let frame = grpc_frame(SQLI.as_bytes());
+        let (mut frames, mut fields) = (0, 0);
+        let report = guard
+            .extract_single_frame(
+                "/acme.v1.Catalog/Search",
+                None,
+                (0, &frame[5..]),
+                &mut frames,
+                &mut fields,
+            )
+            .unwrap();
+        let values = guard.protocol_values(report).unwrap();
+        assert_eq!(
+            &values[..],
+            &[("GRPC_FIELD:1".to_string(), SQLI.to_string())]
+        );
+        assert_eq!(frames, 1);
     }
 
     /// A long field name repeated by many arguments amplified the projected
@@ -616,5 +704,56 @@ mod tests {
             .unwrap_err();
         assert_eq!(f3_err.rule, "grpc.frame_limit_exceeded");
         assert_eq!(f3_err.grpc_status, crate::grpc::code::RESOURCE_EXHAUSTED);
+    }
+
+    /// Instructions per GraphQL request through the guard and the WAF with
+    /// the canonical semantic rules (callgrind; `GQL_BENCH_N` requests after
+    /// setup, run once with 0 to subtract it).
+    #[test]
+    #[ignore]
+    fn graphql_request_cost() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let waf = crate::waf::Waf::load(&crate::waf::WafConfig {
+            mode: crate::waf::WafMode::Block,
+            rules: vec![
+                root.join("deploy/gateway/waf/wafi-engine.conf"),
+                root.join("scripts/bench/eval/semantic-rules.conf"),
+            ],
+        })
+        .unwrap()
+        .unwrap();
+        let guard = GraphQlGuard::compile(GraphQlSiteConfig::default()).unwrap();
+        let mut headers = wafi_http_types::HeaderMap::new();
+        headers.insert("host", "api.test".parse().unwrap());
+        headers.insert("content-type", "application/json".parse().unwrap());
+        let bodies = [
+            r#"{"query":"query Search($q: String!, $after: String) { products(query: $q, first: 20, after: $after, sort: \"price_asc\") { edges { node { id name price } } } }","operationName":"Search","variables":{"q":"red running shoes","after":"Y3Vyc29yOjQw"}}"#,
+            r#"{"query":"mutation Update($input: ProfileInput!) { updateProfile(id: \"u-1842\", input: $input) { id } }","variables":{"input":{"name":"Alice Smith","email":"alice@example.com","bio":"Coffee, hiking and distributed systems."}}}"#,
+            r#"{"query":"{ viewer { id orders(status: \"shipped\", first: 10) { id total } } }"}"#,
+            r#"{"query":"mutation Add($p: ProductInput!) { addProduct(note: \"Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a\", input: $p) { id } }","variables":{"p":{"title":"Trail runner","description":"Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop. Lightweight trail running shoe with a breathable mesh upper, a rock plate, and a 6 mm drop."}}}"#,
+        ];
+        let n: usize = std::env::var("GQL_BENCH_N")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let mut blocked = 0;
+        for i in 0..n {
+            let body = bodies[i % bodies.len()].as_bytes();
+            let head = crate::waf::RequestHead {
+                method: "POST",
+                uri: "/graphql",
+                version: "HTTP/1.1",
+                headers: &headers,
+                authority: None,
+                peer: "203.0.113.7:5000".parse().unwrap(),
+            };
+            let report = guard
+                .inspect("POST", "", Some("application/json"), body)
+                .unwrap();
+            let values = guard.protocol_values(report);
+            let values = values.as_deref().unwrap_or(&[]);
+            blocked += usize::from(waf.check_body_with(&head, body, values).is_some());
+        }
+        assert_eq!(blocked, 0);
     }
 }
