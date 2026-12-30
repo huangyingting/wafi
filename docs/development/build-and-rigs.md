@@ -5,7 +5,7 @@ How WaFi is built, gated and measured since 2026-12-27. This is for anyone
 run the full test gate or a benchmark. Two kinds of Azure Spot VM do the
 work:
 
-- a large **build VM** that starts on demand and stops when idle; it runs
+- two large **build VMs** that start on demand and stop when idle; they run
   the builds, the test gate ([testing.md](testing.md#layer-1-the-gate-before-every-push)),
   instruction counts and, by hand, the slow checks of the
   [daily run](#the-daily-run);
@@ -22,7 +22,8 @@ repository in `$WAFI_CI_STATE` (default `~/wafi-work/ci`).
 flowchart LR
     subgraph vnet["AgentOS-vnet, 10.0.0.0/16, southeastasia"]
         dev["development machine: worktrees, scripts/dev"]
-        build["build VM build-sea, 10.0.0.5: Spot D48ds_v5"]
+        build["build VM 1: build-sea, 10.0.0.5, Spot D48ds_v5"]
+        build2["build VM 2: build-sea-2, 10.0.0.6, Spot D48ds_v5"]
         subgraph rig["rig n: wafi-bench-sea n"]
             proxy["proxy 10.0.0.n0: D4s_v5"]
             client["client 10.0.0.n1: D16s_v5"]
@@ -30,6 +31,7 @@ flowchart LR
         end
     end
     dev -- "vm.sh: rsync and SSH" --> build
+    dev -- "vm.sh --vm 2" --> build2
     dev -- "rig-lease.sh acquire, SSH" --> rig
     client --> proxy --> backend
 ```
@@ -47,48 +49,105 @@ flowchart LR
   dependency, the suites, the CRS corpus, e2e, clippy, fmt) took about 45
   minutes on 2026-12-30, with a second gate running beside it; the strict
   `test` step alone about 23 minutes.
-- Cost (southeastasia Spot prices, 2026-12): the build VM bills about
+- Cost (southeastasia Spot prices, 2026-12): a build VM bills about
   $0.53/h and a rig about $0.31/h, only while running. Deallocated VMs
-  still pay for disks and public IPs.
+  still pay for disks and public IPs. The second build VM costs nothing
+  while nobody uses it: it starts when a gate asks for it and is
+  deallocated 20 idle minutes later, like the first.
 
-## The build VM
+## The build VMs
 
-| | |
-| --- | --- |
-| name, resource group | `build-sea`, `wafi-build-sea` (southeastasia) |
-| size | Spot `Standard_D48ds_v5`, eviction policy **Deallocate** |
-| address | 10.0.0.5 on `AgentOS-vnet`/`default`; a public IP for outbound only, no inbound rules |
-| disks | OS disk 256 GB: toolchain, `~/persist/testdata`, `~/persist/guard-model`, `~/persist/fuzz-corpus`; `/mnt`: fast temporary disk with the trees and target directories, wiped on deallocation |
+There are two identical build VMs. Until 2026-12-30 there was one, which
+ran at most two gates at once, and five workers queued behind it.
 
-- `scripts/dev/build-vm-up.sh` creates and provisions it: build packages,
+| | VM 1 (the default) | VM 2 |
+| --- | --- | --- |
+| name, resource group | `build-sea`, `wafi-build-sea` (southeastasia) | `build-sea-2`, `wafi-build-sea` |
+| size | Spot `Standard_D48ds_v5`, eviction policy **Deallocate** | the same |
+| address | 10.0.0.5 on `AgentOS-vnet`/`default` | 10.0.0.6, the same subnet |
+| network | a public IP for outbound only; its own network security group with no inbound rules (no public SSH) | the same |
+| disks | OS disk 256 GB: toolchain, `~/persist/testdata` (with the guard model in `testdata/guard-model`), `~/persist/guard-model`, `~/persist/wafi-datasets-v2`, `~/persist/fuzz-corpus`; `/mnt`: fast temporary disk with the trees and target directories, wiped on deallocation | the same, without the fuzz corpora (the daily run uses VM 1) |
+
+### Choosing a VM
+
+Every script that uses a build VM takes its number from `BUILD_VM_N`
+(default 1); `vm.sh` and `vm-cargo.sh` also take `--vm <n>` as their first
+argument. `scripts/dev/vm-select.sh`, which they all source, maps the
+number to the VM: 1 is `build-sea` at 10.0.0.5, any other `n` is
+`build-sea-<n>` at 10.0.0.(4+n). `BUILD_VM` (`user@host`), `BUILD_VM_IP`,
+`BUILD_VM_NAME` and `BUILD_VM_RG` still override one part each.
+
+    scripts/dev/vm.sh <label> <worktree>                # VM 1
+    scripts/dev/vm.sh --vm 2 <label> <worktree>         # VM 2
+    scripts/dev/vm.sh --vm any <label> <worktree>       # the first free slot of either
+    BUILD_VM_N=2 scripts/dev/vm.sh <label> <worktree>   # the same as --vm 2
+    scripts/dev/vm-cargo.sh --vm 2 <worktree> -- test --release -p wafi-http
+    BUILD_VM_N=2 scripts/test/quick.sh --vm             # quick.sh through vm-cargo.sh
+
+- **Slots per VM.** Each VM runs at most `VM_SLOTS` (2) gates at once, so
+  two VMs run four. A gate that finds its VM's slots taken waits for one
+  of that VM's slots; it does not move to the other VM by itself.
+- **`--vm any`** takes the first free slot of the VMs in `BUILD_VMS`
+  (default `1 2`), trying first the VM this worktree's last gate ran on
+  (`$WAFI_CI_STATE/vm-last-<name>`), because its tree and target directory
+  are warm there. A worktree's first gate on a VM, and the first after the
+  VM was deallocated (which wipes `/mnt`), builds from scratch (the first
+  full gate on VM 2, alone on it, took about 28 minutes, the `test` step
+  13 of them). A worker who stays on one VM gets faster gates than one who
+  alternates.
+- **Which to pick.** Keep a worktree on one VM. When several people or
+  agents work at once, give about half of them VM 2; otherwise `--vm any`
+  spreads the load. The daily run (`daily.sh`) stays on VM 1, where the
+  fuzz corpora are.
+- **Per-VM state.** Gate slots, activity marks, the start lock, the
+  worktree locks and the idle log are per VM, so the two VMs neither share
+  slots nor keep each other awake: VM 1's in `$WAFI_CI_STATE`
+  (`~/wafi-work/ci`) as before, VM n's in `$WAFI_CI_STATE/vm<n>/`.
+- **Reports** come back to `~/wafi-work/verify/<VM name>/<label>/`
+  (`build-sea` or `build-sea-2`); `vm-cargo.sh --fetch` copies artifacts
+  to `~/wafi-work/verify/build-sea/bin/<name>/` from either VM.
+
+### Creating, starting and stopping a VM
+
+- `scripts/dev/build-vm-up.sh` creates and provisions one
+  (`BUILD_VM_N=2 scripts/dev/build-vm-up.sh` for VM 2): build packages,
   clang, Rust with clippy, rustfmt and `wasm32-wasip1`, the tools of the
   gate and of the [daily run](#the-daily-run) (`scripts/dev/build-vm-provision.sh`,
   [below](#the-gate)), and in `~/persist` the test data and the guard
-  model. (The first build VM used the Delete eviction policy and lost
-  everything to an eviction on 2026-12-28.)
-- `scripts/dev/vm-ensure.sh` starts it if deallocated (about a minute),
+  model, copied from this machine (`~/wafi-work/testdata`,
+  `~/models/deberta-v3-base-prompt-injection-v2`). With `BUILD_VM_FROM=<n>`
+  it copies `~/persist`'s `testdata`, `guard-model` and `wafi-datasets-v2`
+  (the slices `scripts/waf/regression.sh` reads) from running build VM n
+  instead, streamed through this machine; VM 2 was made that way:
+  `BUILD_VM_N=2 BUILD_VM_FROM=1 scripts/dev/build-vm-up.sh`. While it runs
+  it marks the VM active, so the idle job does not deallocate a VM half
+  provisioned. (The first build VM used the Delete eviction policy and
+  lost everything to an eviction on 2026-12-28.)
+- `scripts/dev/vm-ensure.sh` starts the chosen VM if deallocated (about a minute),
   waits for SSH and restores `/mnt/build/testdata` from `~/persist`. It is
   serialised by a lock, so several callers may run it at once. When Spot
   capacity refuses the start it says so: build locally then.
-- `scripts/dev/vm-idle.sh`, from cron every 5 minutes, deallocates it after
-  20 idle minutes. Busy means a live caller (`$STATE/active/<label>.<pid>`
-  with that process alive), activity within the last 20 minutes
-  (`$STATE/last-active`) or a load average over 2 on the VM (someone
-  working there by hand).
+- `scripts/dev/vm-idle.sh`, from cron every 5 minutes, one line per VM,
+  deallocates a VM after 20 idle minutes. Busy means a live caller
+  (`<VM state>/active/<label>.<pid>` with that process alive), activity
+  within the last 20 minutes (`<VM state>/last-active`) or a load average
+  over 2 on the VM (someone working there by hand).
 
 What runs there:
 
 | Script | Use |
 | --- | --- |
-| `scripts/dev/vm.sh <label> <worktree> [step]...` | the gate of a worktree ([below](#the-gate)): with no step all of `test`, `suites`, `crs`, `e2e`, `clippy`, `fmt`; also `compare:<t1,t2>`, `bench:<name>:<filter>` (defined in `scripts/dev/gates.sh`); report in `~/wafi-work/verify/build-sea/<label>/report.txt`, logs beside it. At most `VM_SLOTS` (2) gates run at once and the rest wait (five at once took the VM to a load of 230 and made each gate three times as long); one gate at a time per worktree |
-| `scripts/dev/vm-cargo.sh <worktree> [--fetch <path>]... -- <cargo args>` | any cargo command; `--fetch release/wafi-gateway` copies artifacts back to `~/wafi-work/verify/build-sea/bin/<name>/` |
+| `scripts/dev/vm.sh [--vm <n>\|any] <label> <worktree> [step]...` | the gate of a worktree ([below](#the-gate)): with no step all of `test`, `suites`, `crs`, `e2e`, `clippy`, `fmt`; also `compare:<t1,t2>`, `bench:<name>:<filter>` (defined in `scripts/dev/gates.sh`); report in `~/wafi-work/verify/<VM name>/<label>/report.txt`, logs beside it. At most `VM_SLOTS` (2) gates run at once per VM and the rest wait (five at once took the VM to a load of 230 and made each gate three times as long); one gate at a time per worktree |
+| `scripts/dev/vm-cargo.sh [--vm <n>] <worktree> [--fetch <path>]... -- <cargo args>` | any cargo command; `--fetch release/wafi-gateway` copies artifacts back to `~/wafi-work/verify/build-sea/bin/<name>/` |
 | `scripts/dev/build-bin.sh <label> <worktree> <out>` | a release `wafi-gateway` of a worktree |
 | `scripts/perf/micro/cg.sh <label> <worktree> <bench> "<group/fn>\|<iters>"...` | callgrind instructions per iteration of `tools/compare` benchmarks, portable path (as `scripts/perf/micro/callgrind-check.sh`) |
-| `scripts/dev/daily.sh [part]...` | the [daily run](#the-daily-run) by hand: fuzzing, differential tests, instruction counts and the WAF detection regression of the newest pushed commit; report in `~/wafi-work/reports/daily/<date>/` |
+| `scripts/dev/daily.sh [part]...` | the [daily run](#the-daily-run) by hand, on VM 1: fuzzing, differential tests, instruction counts and the WAF detection regression of the newest pushed commit; report in `~/wafi-work/reports/daily/<date>/` |
 | `scripts/dev/fetch-result.sh <vm> <stamp>` | collect a `scripts/dev/verify-vm.sh` result blob when run-command returned early (`WAFI_BENCH_STORAGE`) |
 
+`build-bin.sh`, `cg.sh` and `daily.sh` take the VM from `BUILD_VM_N`.
+
 The **label** names one gate run and its report directory. Each worktree keeps its own tree and target directory
-on the VM (`/mnt/build/src-<name>`, `target-<name>`, where `<name>` is the
+on each VM (`/mnt/build/src-<name>`, `target-<name>`, where `<name>` is the
 worktree's directory name without its `wt-` prefix, and `main` for the main
 tree), so a worktree's builds stay warm and two trees never share
 artifacts. Tar and rsync keep modification times, and a stale artifact once
@@ -185,7 +244,7 @@ it already; the workflows add libpcre2, Redis and the `tls` module.
 time on the VM (a lock; the report says when it waited). They use the
 release gateway of the gate's own target directory.
 
-**The report** (`~/wafi-work/verify/build-sea/<label>/report.txt`) has a
+**The report** (`~/wafi-work/verify/<VM name>/<label>/report.txt`) has a
 line per step and sub-step with its exit status and time, the test totals
 (`N passed, N failed, N ignored (N test binaries)`), failing tests,
 panics, errors and any line ending in `: skipping`, and each conformance
@@ -246,12 +305,14 @@ HAProxy, Envoy, Caddy, the WAF variants), so any rig runs any scenario
 - `RIG=n scripts/perf/proxies/up.sh down` deletes a rig when the whole
   effort is over.
 
-Cron on the development machine (`crontab -l`) runs copies of the two idle
-scripts kept in `$WAFI_CI_STATE` (`~/wafi-work/ci`), so a checkout, rebase
-or half-finished edit in a working tree never changes what cron runs; copy
-a script there again after changing it:
+Cron on the development machine (`crontab -l`) runs copies of the idle
+scripts kept in `$WAFI_CI_STATE` (`~/wafi-work/ci`; `vm-idle.sh` with the
+`vm-select.sh` it sources), so a checkout, rebase or half-finished edit in
+a working tree never changes what cron runs; copy a script there again
+after changing it. `vm-idle.sh` runs once per build VM:
 
     */5 * * * * PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/azadmin /home/azadmin/wafi-work/ci/vm-idle.sh
+    */5 * * * * PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/azadmin BUILD_VM_N=2 /home/azadmin/wafi-work/ci/vm-idle.sh
     */2 * * * * PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/azadmin /home/azadmin/wafi-work/ci/rig-idle.sh
 
 ## The daily run
@@ -266,7 +327,7 @@ what was pushed:
 | `fuzz` | every target of both cargo-fuzz workspaces (`fuzz/` and `crates/wafi-http/fuzz`, [fuzz/README.md](../../fuzz/README.md)) for a bounded time each, from the corpora of the days before | a target crashes, runs out of memory, leaks, or hangs (over 10 s on one input) |
 | `compare` | `tools/compare`'s differential tests (WaFi's code against the crates it replaced, [tools/compare/README.md](../../tools/compare/README.md)) with all their optional data, strict (`WAFI_TEST_STRICT=1`: missing data fails a test instead of skipping it), 20 times the usual number of inputs, and the date as the random seed, so every day tries other inputs | a test fails, or they do not build |
 | `callgrind` | `scripts/perf/micro/callgrind-check.sh`: instructions per iteration of key benchmarks, counted by valgrind, against the committed `tools/compare/benches/callgrind-baseline.tsv` | WaFi's side takes over 15% more instructions than the baseline (and more relative to the replaced crate too) |
-| `waf` | `scripts/waf/regression.sh`: the WAF's detection and false-positive rates on wafi-datasets' validation slices against `scripts/waf/baseline.json` ([evaluation.md](../benchmarks/evaluation.md)) | a rate moved beyond its tolerance |
+| `waf` | `scripts/waf/regression.sh`: the WAF's detection and false-positive rates on wafi-datasets' validation slices (fetched and checked by `--fetch` into `~/persist/wafi-datasets-v2` on the VM) against `scripts/waf/baseline.json` ([evaluation.md](../benchmarks/evaluation.md)) | a rate moved beyond its tolerance |
 
 They run in two places:
 
@@ -318,9 +379,7 @@ How `daily.sh` runs:
   prompt-injection classifier's files, from
   `~/models/deberta-v3-base-prompt-injection-v2` on the development
   machine to the VM's `~/persist/testdata/guard-model`, where the gate
-  reads it too) and of wafi-datasets' splits (from
-  `~/wafi-work/datasets/wafi-datasets-artifacts` to
-  `~/persist/wafi-datasets-artifacts`), and copies the tree to
+  reads it too), and copies the tree to
   `/mnt/build/src-daily`. Its build directories are
   `/mnt/build/target-daily-*`, so nothing it builds meets a gate's
   artifacts.
@@ -329,8 +388,10 @@ How `daily.sh` runs:
   10, so a gate started meanwhile gets the cores first. It holds `vm.sh`'s
   lock of the tree `daily` (`$WAFI_CI_STATE/vm-tree-daily.lock`), so one
   daily run runs at a time; a second one exits at once.
+- **Which VM.** VM 1, where the fuzz corpora are; `BUILD_VM_N=2` runs it on
+  VM 2 (whose corpora then start empty).
 - **Idle shutdown.** While it runs, `$WAFI_CI_STATE/active/daily.<pid>`
-  marks it active, and `vm-idle.sh` does not deallocate the VM.
+  (VM 1's state) marks it active, and `vm-idle.sh` does not deallocate the VM.
 - **Corpora.** The fuzzers' corpora live on the VM's OS disk,
   `~/persist/fuzz-corpus/fuzz/` and `~/persist/fuzz-corpus/wafi-http/`
   (the tree's `corpus/` links there), because `/mnt` is wiped when the VM
@@ -454,7 +515,8 @@ packages are built with PGO by default (`scripts/release/package-gateway.sh`;
   `lowPriorityCores` by support ticket
   (`az support in-subscription tickets create`), auto-approved within a
   minute. southeastasia holds 240 Spot vCPUs, and deallocated VMs still
-  count against it.
+  count against it: the two build VMs take 96, so four rigs (28 each) fit
+  beside them, five just (236).
 - A rig deallocated during its first boot (by rig-idle.sh, before up.sh
   held a lease) came back with empty SSH host keys and an empty
   `/etc/sudoers.d/90-cloud-init-users`: SSH refused, setup failed on

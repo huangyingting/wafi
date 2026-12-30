@@ -113,14 +113,18 @@ key in `~/.ssh/id_rsa` (the scripts put the public key on every VM).
    "Compute-VM (cores-vCPUs) subscription limit increases", quota type
    `lowPriorityCores`, region and new limit (240 in southeastasia was
    enough for the build VM and six rigs). Deallocated VMs still count.
-2. **Build VM**: `scripts/dev/build-vm-up.sh` (Spot D48ds_v5 at 10.0.0.5,
+2. **Build VMs**: `scripts/dev/build-vm-up.sh` (Spot D48ds_v5 at 10.0.0.5,
    eviction Deallocate; provisions Rust, clang, valgrind, test data). Fetch
    the test data on the development machine first:
-   `scripts/test/testdata/fetch.sh`.
+   `scripts/test/testdata/fetch.sh`. A second one, so gates do not queue:
+   `BUILD_VM_N=2 BUILD_VM_FROM=1 scripts/dev/build-vm-up.sh` (10.0.0.6,
+   its data copied from the first; workers pick it with `vm.sh --vm 2`,
+   [build-and-rigs.md](build-and-rigs.md#choosing-a-vm)).
 3. **Cron** on the development machine (stops idle VMs; without it a
    forgotten VM bills all night):
    ```
    */5 * * * * PATH=/usr/local/bin:/usr/bin:/bin HOME=$HOME <repo>/scripts/dev/vm-idle.sh
+   */5 * * * * PATH=/usr/local/bin:/usr/bin:/bin HOME=$HOME BUILD_VM_N=2 <repo>/scripts/dev/vm-idle.sh
    */2 * * * * PATH=/usr/local/bin:/usr/bin:/bin HOME=$HOME <repo>/scripts/dev/rig-idle.sh
    ```
 4. **Rigs**, as many as the work needs at once (each 28 Spot vCPUs):
@@ -203,7 +207,7 @@ Rules of thumb:
 
 | Machine | Spot $/h | Note |
 | --- | ---: | --- |
-| build VM D48ds_v5 | 0.53 | stops after 20 idle minutes |
+| build VM D48ds_v5 (two of them) | 0.53 each | each stops after 20 idle minutes |
 | a rig (D4s_v5 + D16s_v5 + D8s_v5) | 0.31 | stops 5 minutes after release |
 | quiet CPU VM D4s_v5 / D4as_v5 | about 0.04 | delete after the run |
 
