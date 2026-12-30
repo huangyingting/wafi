@@ -2150,15 +2150,23 @@ async fn virtual_patches_detect_then_block() {
     assert_eq!(edge.get(ip, "/run?cmd=rm", false).await.status(), 403);
     assert_eq!(edge.get(ip, "/run?cmd=ls", false).await.status(), 200);
 
-    // One that lapses.
+    // One that lapses. Five seconds, so a loaded machine still sees it
+    // before it expires (with one second the first request sometimes came
+    // after it); then polled, not slept, until it has lapsed.
     put_patch(
         &edge,
-        json!({"id": "short", "mode": "block", "expires_secs": 1, "when": {"path": ["/short"]}}),
+        json!({"id": "short", "mode": "block", "expires_secs": 5, "when": {"path": ["/short"]}}),
     )
     .await;
     assert_eq!(edge.get(ip, "/short", false).await.status(), 403);
-    tokio::time::sleep(Duration::from_millis(2100)).await;
-    assert_eq!(edge.get(ip, "/short", false).await.status(), 200);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while edge.get(ip, "/short", false).await.status() != 200 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the patch never lapsed"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
     let (_, list) = edge
         .admin(reqwest::Method::GET, "/admin/v1/security/patches", None)
         .await;

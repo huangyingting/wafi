@@ -117,8 +117,7 @@ FUZZ_DIR=crates/wafi-http/fuzz fuzz/run.sh 60   # the HTTP/1.1 and HTTP/2 codecs
   counts only go down.
 - Recursion is tested on a 2 MiB thread (tokio's stack) in release builds.
 - Timing tests that can fail under load and pass on rerun:
-  `deployments_share_threat_intelligence`,
-  `virtual_patches_detect_then_block`, `http3_serves_the_same_router`.
+  `deployments_share_threat_intelligence`, `http3_serves_the_same_router`.
 - Full details: docs/testing.md.
 
 ## 4. Profiling
