@@ -9,18 +9,19 @@ use libfuzzer_sys::fuzz_target;
 use wafi_semantic::declarative::{LDAP, Presence, XPATH, inspect_all};
 
 fuzz_target!(|data: &[u8]| {
-    // Both languages together (one gate, one literal scan) judge as each
-    // alone without its prefilters.
+    // Both languages together (one gate, one literal scan) find what each
+    // finds alone without its prefilters and token DFA.
     let mut together = Vec::new();
     inspect_all(data, &Presence::of(data), |o| {
-        together.push(o.finding.map(|f| (f.construct, f.context, f.span)))
+        if let Some(f) = o.finding {
+            together.push((f.construct, f.context, f.span));
+        }
     });
     let mut alone = Vec::new();
     for a in [&LDAP, &XPATH] {
         let mut s = wafi_grammar::Scratch::default();
-        let o = a.spec().inspect_unfiltered(data, &mut s);
-        if o.best.is_some() || o.incomplete.is_some() {
-            alone.push(o.best.map(|m| (m.construct, m.context, m.span)));
+        if let Some(m) = a.spec().inspect_unfiltered(data, &mut s).best {
+            alone.push((m.construct, m.context, m.span));
         }
     }
     assert_eq!(together, alone, "languages together judged differently");

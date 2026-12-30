@@ -6,10 +6,10 @@
 //! become `kind ...`, and `whole`, `balanced` and `bytes` are left to the
 //! VM. A state is the set of pattern-automaton states alive before a token
 //! (closed under the anchors of its position), and whether the escape has
-//! passed; plain positions are cached per (state, token class), the first
-//! token, the escape and the end are stepped without the cache. Built per
-//! thread and context, at most [`MAX_STATES`] states, then started afresh,
-//! so a value costs at most one state construction a token.
+//! passed; transitions are cached per (state, token class) for plain
+//! positions, the escape and the end. One DFA per thread, spec and context,
+//! at most [`MAX_STATES`] states: a value that needs more is left to the
+//! VM, and the cache starts afresh.
 
 use std::collections::HashMap;
 
@@ -18,14 +18,32 @@ use crate::{Tok, pred_ok};
 
 /// States a cache holds before it is cleared.
 const MAX_STATES: usize = 4096;
+/// DFAs a scratch keeps (per spec and context).
+pub(crate) const MAX_DFAS: usize = 64;
 const UNKNOWN: u32 = u32::MAX;
+/// In a step's result: a rule may match.
+pub(crate) const HIT: u32 = 1 << 31;
+/// In a step's result: no rule can match any more.
+pub(crate) const DEAD: u32 = 1 << 30;
+const ID: u32 = DEAD - 1;
 
 const AT_START: u8 = 1;
 const AT_ESCAPE: u8 = 2;
 const AT_END: u8 = 4;
 
+/// What the position after a token is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Next {
+    Plain,
+    Escape,
+    End,
+}
+
 #[derive(Default)]
 pub(crate) struct Dfa {
+    /// Automaton entries of the rules it reads, by where they start (as
+    /// `Compiled::rule_starts`).
+    seeds: [Vec<u32>; 4],
     /// The state sets; `past` (the escape has passed) is the key's flag.
     sets: Vec<Box<[u32]>>,
     past: Vec<bool>,
@@ -33,22 +51,35 @@ pub(crate) struct Dfa {
     /// Token classes: a kind, or a kind with words.
     classes: HashMap<(u16, u64), u32>,
     nclass: usize,
-    /// `trans[state * stride + class]`: to the next state at a plain
-    /// position, at the escape, and whether the end is a hit (0 or 1).
+    /// `trans[state * stride + class]`: the step's result to a plain
+    /// position, to the escape, and to the end.
     trans: Vec<u32>,
     trans_esc: Vec<u32>,
     trans_end: Vec<u32>,
+    stride: usize,
     /// The state at the first token, without and with the escape there.
     starts: [u32; 2],
-    stride: usize,
     /// Scratch for stepping.
     work: Vec<u32>,
     seen: Vec<u32>,
     stamp: u32,
     kernel: Vec<u32>,
+    seed_buf: Vec<u32>,
 }
 
 impl Dfa {
+    /// The DFA of the rules of `ctx` (`nkinds` token kinds).
+    pub(crate) fn new(ctx: &Context, nkinds: usize) -> Dfa {
+        let mut d = Dfa::default();
+        for (l, &s) in ctx.starts.iter().enumerate() {
+            if s != NONE {
+                d.seeds[l].push(s);
+            }
+        }
+        d.reset(nkinds);
+        d
+    }
+
     fn reset(&mut self, nkinds: usize) {
         self.sets.clear();
         self.past.clear();
@@ -62,10 +93,17 @@ impl Dfa {
         self.starts = [UNKNOWN; 2];
     }
 
-    fn class(&mut self, t: &Tok) -> usize {
+    /// The class of token `t`.
+    #[inline(always)]
+    pub(crate) fn class(&mut self, t: &Tok) -> usize {
         if t.words == 0 {
             return t.kind as usize;
         }
+        self.word_class(t)
+    }
+
+    #[inline(never)]
+    fn word_class(&mut self, t: &Tok) -> usize {
         let n = self.nclass;
         let c = *self.classes.entry((t.kind, t.words)).or_insert(n as u32) as usize;
         if c == n {
@@ -87,8 +125,9 @@ impl Dfa {
         c
     }
 
-    /// Close `self.kernel` plus `seeds` under the anchors `flags`; intern.
-    fn close(&mut self, c: &Compiled, seeds: &[u32], flags: u8, past: bool) -> u32 {
+    /// Close `self.kernel` plus the seeds of the `leads` classes under the
+    /// anchors `flags`; intern. Returns the state with [`HIT`] and [`DEAD`].
+    fn close(&mut self, c: &Compiled, leads: &[usize], flags: u8, past: bool) -> u32 {
         let p = c.prog.len();
         if self.seen.len() < 2 * p {
             self.seen.resize(2 * p, 0);
@@ -102,8 +141,11 @@ impl Dfa {
         let mut out: Vec<u32> = Vec::new();
         let mut hit = false;
         self.work.clear();
-        self.work
-            .extend(seeds.iter().copied().filter(|&s| s != NONE));
+        self.seed_buf.clear();
+        for &l in leads {
+            self.seed_buf.extend_from_slice(&self.seeds[l]);
+        }
+        self.work.append(&mut self.seed_buf);
         self.work.append(&mut self.kernel);
         while let Some(s) = self.work.pop() {
             let su = s as usize;
@@ -140,21 +182,27 @@ impl Dfa {
             }
         }
         out.sort_unstable();
+        // Nothing alive and nothing can start: no rule can match from here.
+        let dead = out.is_empty()
+            && self.seeds[0].is_empty()
+            && self.seeds[3].is_empty()
+            && (past || self.seeds[1].is_empty());
         let key = (out.into_boxed_slice(), past);
-        if let Some(&id) = self.ids.get(&key) {
-            // The same set can be a hit at one position and not another
-            // (anchors): a hit is reported by the caller from `hit`.
-            return id | if hit { 1 << 31 } else { 0 };
-        }
-        let id = self.sets.len() as u32;
-        self.sets.push(key.0.clone());
-        self.past.push(past);
-        self.ids.insert(key, id);
-        let n = (id as usize + 1) * self.stride;
-        self.trans.resize(n, UNKNOWN);
-        self.trans_esc.resize(n, UNKNOWN);
-        self.trans_end.resize(n, UNKNOWN);
-        id | if hit { 1 << 31 } else { 0 }
+        let id = match self.ids.get(&key) {
+            Some(&id) => id,
+            None => {
+                let id = self.sets.len() as u32;
+                self.sets.push(key.0.clone());
+                self.past.push(past);
+                self.ids.insert(key, id);
+                let n = (id as usize + 1) * self.stride;
+                self.trans.resize(n, UNKNOWN);
+                self.trans_esc.resize(n, UNKNOWN);
+                self.trans_end.resize(n, UNKNOWN);
+                id
+            }
+        };
+        id | if hit { HIT } else { 0 } | if dead { DEAD } else { 0 }
     }
 
     /// The pattern states after state `s` takes token `t`.
@@ -174,81 +222,65 @@ impl Dfa {
             }
         }
     }
-}
 
-/// Whether some rule of context `ctx` may match `toks` (escape token
-/// `escape`, `NONE` when none). False only when none can.
-pub(crate) fn may_match(
-    c: &Compiled,
-    ctx: &Context,
-    toks: &[Tok],
-    escape: u32,
-    dfa: &mut Dfa,
-) -> bool {
-    let t = toks.len();
-    if t == 0 {
-        return false;
-    }
-    if dfa.sets.len() >= MAX_STATES || dfa.stride == 0 {
-        dfa.reset(c.kinds.len());
-    }
-    let st = ctx.starts;
-    let esc = escape as usize;
-    // Position 0.
-    let past = esc == 0;
-    let mut s = dfa.starts[past as usize];
-    if s == UNKNOWN {
-        let flags = AT_START | if past { AT_ESCAPE } else { 0 };
-        dfa.kernel.clear();
-        let mut seeds = [st[0], NONE, st[2], NONE];
-        if past {
-            seeds[1] = st[1];
-            seeds[3] = st[3];
+    /// The state before the first token (the escape when `escape`).
+    pub(crate) fn start(&mut self, c: &Compiled, escape: bool) -> u32 {
+        if self.sets.len() >= MAX_STATES {
+            self.reset(c.kinds.len());
         }
-        s = dfa.close(c, &seeds, flags, past);
-        dfa.starts[past as usize] = s;
+        let mut s = self.starts[escape as usize];
+        if s == UNKNOWN {
+            self.kernel.clear();
+            s = if escape {
+                self.close(c, &[0, 1, 2, 3], AT_START | AT_ESCAPE, true)
+            } else {
+                self.close(c, &[0, 2], AT_START, false)
+            };
+            self.starts[escape as usize] = s;
+        }
+        s
     }
-    if s >> 31 != 0 {
-        return true;
-    }
-    for (i, tok) in toks.iter().enumerate() {
-        let next = i + 1;
-        let cl = dfa.class(tok);
-        let slot = s as usize * dfa.stride + cl;
-        let to = if next == t {
-            // The end: no token follows, so nothing new starts.
-            let mut to = dfa.trans_end[slot];
-            if to == UNKNOWN {
-                dfa.kernel(c, s, tok);
-                to = dfa.close(c, &[], AT_END, dfa.past[s as usize]) >> 31;
-                dfa.trans_end[s as usize * dfa.stride + cl] = to;
-            }
-            return to != 0;
-        } else if next == esc {
-            let mut to = dfa.trans_esc[slot];
-            if to == UNKNOWN {
-                dfa.kernel(c, s, tok);
-                to = dfa.close(c, &[st[0], st[1], st[3]], AT_ESCAPE, true);
-                dfa.trans_esc[s as usize * dfa.stride + cl] = to;
-            }
-            to
-        } else {
-            let mut to = dfa.trans[slot];
-            if to == UNKNOWN {
-                let past = dfa.past[s as usize];
-                dfa.kernel(c, s, tok);
-                let seeds = [st[0], if past { st[3] } else { NONE }];
-                to = dfa.close(c, &seeds, 0, past);
-                dfa.trans[s as usize * dfa.stride + cl] = to;
-            }
-            to
+
+    /// The cached result of state `s` taking a token of class `cl` with
+    /// `next` after it, or `None`.
+    #[inline(always)]
+    pub(crate) fn cached(&self, s: u32, cl: usize, next: Next) -> Option<u32> {
+        let slot = (s & ID) as usize * self.stride + cl;
+        let to = match next {
+            Next::Plain => self.trans[slot],
+            Next::Escape => self.trans_esc[slot],
+            Next::End => self.trans_end[slot],
         };
-        if to >> 31 != 0 || dfa.sets.len() > MAX_STATES {
-            // A rule may match; or too many states for this cache: the VM
-            // decides this value (the cache starts afresh with the next).
-            return true;
-        }
-        s = to;
+        (to != UNKNOWN).then_some(to)
     }
-    false
+
+    /// State `s` takes token `t` (class `cl`); the position after it is
+    /// `next`. With [`Next::End`] the result is [`HIT`] or 0.
+    #[inline(never)]
+    pub(crate) fn step(&mut self, c: &Compiled, s: u32, t: &Tok, cl: usize, next: Next) -> u32 {
+        let s = s & ID;
+        let past = self.past[s as usize];
+        self.kernel(c, s, t);
+        let to = match next {
+            Next::Plain => {
+                let leads: &[usize] = if past { &[0, 3] } else { &[0] };
+                self.close(c, leads, 0, past)
+            }
+            Next::Escape => self.close(c, &[0, 1, 3], AT_ESCAPE, true),
+            // No token follows, so nothing new starts.
+            Next::End => self.close(c, &[], AT_END, past) & HIT,
+        };
+        if self.sets.len() > MAX_STATES {
+            // Too many states for this cache: the VM decides this value
+            // (the cache starts afresh with the next).
+            return HIT;
+        }
+        let slot = s as usize * self.stride + cl;
+        match next {
+            Next::Plain => self.trans[slot] = to,
+            Next::Escape => self.trans_esc[slot] = to,
+            Next::End => self.trans_end[slot] = to,
+        }
+        to
+    }
 }

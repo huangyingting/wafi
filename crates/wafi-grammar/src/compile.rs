@@ -131,6 +131,15 @@ pub(crate) struct Context {
     pub rules: Vec<u32>,
     /// Per rule (same order): its token-level requirements.
     pub treqs: Vec<Vec<TokReq>>,
+    /// Number of the context's first (context, rule) pair: pairs count the
+    /// rules of each context in turn, as the prefilter reports them.
+    pub pair_base: usize,
+    /// The rules (bit per rule, in order; none past 64) whose matches start
+    /// at the escape and read at most `bound` tokens (no repetition, `...`
+    /// or group; no `whole` or `balanced`): when only these can match,
+    /// lexing stops `bound` tokens after the escape.
+    pub bounded: u64,
+    pub bound: usize,
     /// Per rule (same order): the byte classes that must all be present
     /// (`all`), and class sets each of which must have one present (`any`).
     pub reqs: Vec<RuleCheck>,
@@ -434,6 +443,18 @@ fn lead(p: &Pat) -> u8 {
             if v.iter().all(|e| lead(e) == l) { l } else { 0 }
         }
         _ => 0,
+    }
+}
+
+/// The most tokens a match of `p` reads; `None` when unbounded.
+fn max_tokens(p: &Pat) -> Option<usize> {
+    match p {
+        Pat::Kind(_) | Pat::KindSet(..) | Pat::Text(_) | Pat::Any => Some(1),
+        Pat::Escape | Pat::Start | Pat::End => Some(0),
+        Pat::Seq(v) => v.iter().map(max_tokens).sum(),
+        Pat::Alt(v) => v.iter().map(max_tokens).try_fold(0, |m, n| Some(m.max(n?))),
+        Pat::Opt(e) => max_tokens(e),
+        Pat::AnyRun | Pat::Star(_) | Pat::Plus(_) | Pat::Group(..) | Pat::Ref(_) => None,
     }
 }
 
@@ -854,6 +875,7 @@ pub(crate) fn compile(
     let (lits, lit_masks) = crate::literal::Lits::build(&rule_lits);
 
     let mut contexts = Vec::new();
+    let mut pairs = 0;
     for cd in &ast.contexts {
         if contexts.iter().any(|c: &Context| c.name == cd.name) {
             return Err(err(
@@ -919,6 +941,19 @@ pub(crate) fn compile(
             tr.dedup();
             ctx_treqs.push(tr);
         }
+        let (mut bounded, mut bound) = (0u64, 0usize);
+        for (i, &r) in ctx_rules.iter().enumerate() {
+            let rl = &rules[r as usize];
+            if let Some(n) = max_tokens(&expanded[r as usize])
+                && i < 64
+                && rule_starts[r as usize].1 == 1
+                && !rl.whole
+                && !rl.balanced
+            {
+                bounded |= 1 << i;
+                bound = bound.max(n);
+            }
+        }
         let mut starts = [NONE; 4];
         for &r in ctx_rules.iter().rev() {
             let (s, l) = rule_starts[r as usize];
@@ -934,10 +969,14 @@ pub(crate) fn compile(
             mode,
             stack,
             starts,
+            bounded,
+            bound,
+            pair_base: pairs,
             rules: ctx_rules,
             treqs: ctx_treqs,
             reqs: ctx_reqs,
         });
+        pairs += contexts.last().map_or(0, |c: &Context| c.rules.len());
     }
     for rd in &ast.rules {
         for c in &rd.contexts {

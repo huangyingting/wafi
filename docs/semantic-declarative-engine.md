@@ -163,12 +163,18 @@ At load, per spec (`crates/wafi-grammar/src/compile.rs`):
      and one comparison, with no bounds check.
    - *Flattened.* The (context, rule) requirements of every spec are
      deduplicated into checks, a check that a weaker one of the same
-     contexts implies is dropped, and up to 32 checks are decided together
-     by eight lookups on the presence (per presence byte: the checks one
-     of whose classes it lacks, and the class sets it has none of).
+     (context, rule) pairs implies is dropped, and up to 64 checks are
+     decided together by eight lookups on the presence (per presence
+     byte: the checks one of whose classes it lacks, and per class set the
+     checks it has none of) and one lookup per string the scan found. The
+     result names the (context, rule) pairs that can match.
    - *Tokens.* Per rule, the token kinds and set words every match must
      contain; after lexing a context, the VM runs only when the tokens
-     seen cover some rule's.
+     seen cover those of some rule the other prefilters let through.
+   - *Bounded.* When the only rules of a context that can match start at
+     the escape and read at most `n` tokens (no repetition, `...` or
+     group, no `whole` or `balanced`), lexing stops `n` tokens after the
+     escape (XPath's `' or ...` rules).
    - A `SpecSet` judges several specs together: one presence gate and
      one literal scan per value for all of them
      (`wafi_semantic::declarative::inspect_all`).

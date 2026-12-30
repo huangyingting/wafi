@@ -1,8 +1,9 @@
 //! The derived prefilter, flattened (docs/semantic-declarative-engine.md
 //! §1.4): every rule's byte-class and literal requirements, deduplicated
 //! across rules, contexts and specs, with the checks another check already
-//! implies dropped. Up to 32 checks are decided together by eight table
-//! lookups on the value's byte-class presence, so a value no rule of any
+//! implies dropped. Up to 64 checks are decided together by eight table
+//! lookups on the value's byte-class presence, and their literal
+//! requirements by one lookup per string found, so a value no rule of any
 //! spec can match costs a few dozen instructions.
 
 use crate::compile::Context;
@@ -10,23 +11,22 @@ use crate::literal::{ALWAYS, Found};
 
 /// Most checks a gate evaluates; the rest are merged into one weaker check.
 const MAX_CHECKS: usize = 64;
-/// Most checks the lookup tables decide (one bit per check and `any` slot).
-const TABLE_CHECKS: usize = 32;
 
 /// One distinct check: the byte classes it needs (all of `all`, one of each
 /// `any`), the literal strings (one of each `lits` mask; [`ALWAYS`] when
-/// none), and the contexts of one spec it lets through.
+/// none), and the (context, rule) pairs of one spec it lets through (bit
+/// per pair; pairs from 127 on share bit 127).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Check {
     all: u64,
     any: [u64; 2],
     lits: [Found; 2],
     spec: usize,
-    ctxs: u64,
+    pairs: u128,
 }
 
 impl Check {
-    #[inline]
+    #[cfg(test)]
     fn passes(&self, p: u64) -> bool {
         p & self.all == self.all && p & self.any[0] != 0 && p & self.any[1] != 0
     }
@@ -48,22 +48,27 @@ impl Check {
     }
 }
 
-/// Per byte of a presence and its value: `(kill, unmet)` (see [`Gate`]).
-type Tables = [[(u64, u64); 256]; 8];
+/// Per byte of a presence and its value: `(kill, unmet[0], unmet[1])` (see
+/// [`Gate`]).
+type Tables = [[(u64, u64, u64); 256]; 8];
 
 /// The checks of one or more specs: which contexts of each a value can
 /// match in.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct Gate {
     checks: Vec<Check>,
+    /// A bit per check.
+    all: u64,
     /// Checks with a literal requirement (bit per check).
     lit_checks: u64,
-    /// With at most [`TABLE_CHECKS`] checks, per byte of the presence:
-    /// the checks one of whose `all` classes the byte lacks (`kill`), and the
-    /// `any` slots (bit `slot * 32 + check`) the byte has no class of
-    /// (`unmet`). A check fails when one byte kills it or every byte leaves
-    /// one of its slots unmet.
-    tables: Option<Box<Tables>>,
+    /// Per byte of the presence: the checks one of whose `all` classes the
+    /// byte lacks (`kill`), and per `any` slot the checks the byte has no
+    /// class of that slot for (`unmet`). A check fails when one byte kills
+    /// it or every byte leaves one of its slots unmet.
+    tables: Box<Tables>,
+    /// Per `lits` slot and string bit: the checks whose slot that string
+    /// meets.
+    sat: [Vec<u64>; 2],
 }
 
 /// The `n` most selective masks (fewest bits), padded with `pad`.
@@ -83,20 +88,20 @@ impl Gate {
     pub(crate) fn build(specs: &[(&[Context], &[Vec<Found>])]) -> Gate {
         let mut checks: Vec<Check> = Vec::new();
         for (spec, (contexts, lit_masks)) in specs.iter().enumerate() {
-            for (ci, ctx) in contexts.iter().enumerate() {
-                for (rc, &r) in ctx.reqs.iter().zip(&ctx.rules) {
+            for ctx in contexts.iter() {
+                for (i, (rc, &r)) in ctx.reqs.iter().zip(&ctx.rules).enumerate() {
                     let c = Check {
                         all: rc.all,
                         any: pick(rc.any.clone(), |m| m.count_ones(), u64::MAX),
                         lits: pick(lit_masks[r as usize].clone(), |m| m.count_ones(), ALWAYS),
                         spec,
-                        ctxs: 1 << ci,
+                        pairs: 1 << (ctx.pair_base + i).min(127),
                     };
                     match checks
                         .iter_mut()
                         .find(|x| x.spec == spec && x.same_needs(&c))
                     {
-                        Some(x) => x.ctxs |= c.ctxs,
+                        Some(x) => x.pairs |= c.pairs,
                         None => checks.push(c),
                     }
                 }
@@ -109,9 +114,9 @@ impl Gate {
             let covered = checks.iter().enumerate().any(|(j, w)| {
                 j != i
                     && w.spec == c.spec
-                    && w.ctxs & c.ctxs == c.ctxs
+                    && w.pairs & c.pairs == c.pairs
                     && w.implied_by(c)
-                    && !(c.implied_by(w) && c.ctxs == w.ctxs && j > i)
+                    && !(c.implied_by(w) && c.pairs == w.pairs && j > i)
             });
             if !covered {
                 keep.push(*c);
@@ -131,14 +136,21 @@ impl Gate {
                     any: [u64::MAX; 2],
                     lits: [ALWAYS; 2],
                     spec,
-                    ctxs: mine.iter().fold(0, |a, c| a | c.ctxs),
+                    pairs: mine.iter().fold(0, |a, c| a | c.pairs),
                 });
             }
         }
         let mut g = Gate {
             checks: keep,
-            ..Gate::default()
+            all: 0,
+            lit_checks: 0,
+            tables: Box::new([[(0, 0, 0); 256]; 8]),
+            sat: [Vec::new(), Vec::new()],
         };
+        g.all = u64::MAX >> (64 - g.checks.len().max(1));
+        if g.checks.is_empty() {
+            g.all = 0;
+        }
         for (i, c) in g.checks.iter().enumerate() {
             if c.lits != [ALWAYS; 2] {
                 g.lit_checks |= 1 << i;
@@ -149,10 +161,7 @@ impl Gate {
     }
 
     fn fill_tables(&mut self) {
-        if self.checks.len() > TABLE_CHECKS {
-            return;
-        }
-        let mut t = Box::new([[(0u64, 0u64); 256]; 8]);
+        let mut t = Box::new([[(0u64, 0u64, 0u64); 256]; 8]);
         for (j, tj) in t.iter_mut().enumerate() {
             let byte = 0xffu64 << (8 * j);
             for (x, e) in tj.iter_mut().enumerate() {
@@ -161,42 +170,40 @@ impl Gate {
                     if c.all & byte & !x != 0 {
                         e.0 |= 1 << i;
                     }
-                    for (s, &a) in c.any.iter().enumerate() {
-                        if a & byte & x == 0 {
-                            e.1 |= 1 << (s * 32 + i);
-                        }
+                    if c.any[0] & byte & x == 0 {
+                        e.1 |= 1 << i;
+                    }
+                    if c.any[1] & byte & x == 0 {
+                        e.2 |= 1 << i;
                     }
                 }
             }
         }
-        self.tables = Some(t);
+        self.tables = t;
+        self.sat = [vec![0; 128], vec![0; 128]];
+        for (i, c) in self.checks.iter().enumerate() {
+            for (slot, &l) in c.lits.iter().enumerate() {
+                for (b, sat) in self.sat[slot].iter_mut().enumerate() {
+                    if l & (1 << b) != 0 {
+                        *sat |= 1 << i;
+                    }
+                }
+            }
+        }
     }
 
     /// The checks whose byte classes are present in `p` (bit per check); 0
     /// when no rule of any context can match.
     #[inline]
     pub(crate) fn by_presence(&self, p: u64) -> u64 {
-        match &self.tables {
-            Some(t) => {
-                let (mut kill, mut unmet) = (0u64, u64::MAX);
-                for (j, tj) in t.iter().enumerate() {
-                    let e = tj[(p >> (8 * j)) as u8 as usize];
-                    kill |= e.0;
-                    unmet &= e.1;
-                }
-                kill |= unmet | unmet >> 32;
-                !kill & ((1u64 << self.checks.len()) - 1)
-            }
-            None => {
-                let mut out = 0;
-                for (i, c) in self.checks.iter().enumerate() {
-                    if c.passes(p) {
-                        out |= 1 << i;
-                    }
-                }
-                out
-            }
+        let (mut kill, mut unmet0, mut unmet1) = (0u64, u64::MAX, u64::MAX);
+        for (j, tj) in self.tables.iter().enumerate() {
+            let e = tj[(p >> (8 * j)) as u8 as usize];
+            kill |= e.0;
+            unmet0 &= e.1;
+            unmet1 &= e.2;
         }
+        !(kill | unmet0 | unmet1) & self.all
     }
 
     /// Whether the checks `passing` include one with a literal requirement.
@@ -205,17 +212,36 @@ impl Gate {
         passing & self.lit_checks != 0
     }
 
-    /// The contexts the checks `passing` let through, given the strings
-    /// `found` (with [`ALWAYS`] set): `ctxs[spec]` (bit per context).
+    /// Of the checks `passing`, those whose strings are in `found` (with
+    /// [`ALWAYS`] set; `Found::MAX` when the strings were not looked for).
     #[inline]
-    pub(crate) fn contexts(&self, mut passing: u64, found: Found, ctxs: &mut [u64]) {
-        while passing != 0 {
-            let c = &self.checks[passing.trailing_zeros() as usize];
-            passing &= passing - 1;
-            if found & c.lits[0] != 0 && found & c.lits[1] != 0 {
-                ctxs[c.spec] |= c.ctxs;
+    pub(crate) fn with_literals(&self, passing: u64, mut found: Found) -> u64 {
+        if found == Found::MAX {
+            return passing;
+        }
+        let (mut ok0, mut ok1) = (0, 0);
+        while found != 0 {
+            let b = found.trailing_zeros() as usize;
+            found &= found - 1;
+            ok0 |= self.sat[0][b];
+            ok1 |= self.sat[1][b];
+        }
+        passing & ok0 & ok1
+    }
+
+    /// The (context, rule) pairs of spec `spec` the checks `checks` (that
+    /// pass both prefilters) let through.
+    #[inline]
+    pub(crate) fn pairs(&self, spec: usize, mut checks: u64) -> u128 {
+        let mut pairs = 0;
+        while checks != 0 {
+            let c = &self.checks[checks.trailing_zeros() as usize];
+            checks &= checks - 1;
+            if c.spec == spec {
+                pairs |= c.pairs;
             }
         }
+        pairs
     }
 }
 
@@ -225,7 +251,7 @@ mod tests {
 
     #[test]
     fn tables_agree_with_the_checks() {
-        let mut g = Gate::default();
+        let mut g = Gate::build(&[]);
         let mut x = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = || {
             x ^= x << 13;
@@ -233,22 +259,27 @@ mod tests {
             x ^= x << 17;
             x
         };
-        for _ in 0..TABLE_CHECKS {
+        for _ in 0..MAX_CHECKS {
             let (a, b, c) = (next(), next(), next());
             g.checks.push(Check {
                 all: a & next() & next(),
                 any: [b, if c & 1 == 0 { u64::MAX } else { c & next() }],
                 lits: [ALWAYS; 2],
                 spec: 0,
-                ctxs: 1,
+                pairs: 1,
             });
         }
-        let plain = g.clone();
+        g.all = u64::MAX;
         g.fill_tables();
-        assert!(g.tables.is_some());
         for _ in 0..20_000 {
             let p = next() & next() | next() & next() & next();
-            assert_eq!(g.by_presence(p), plain.by_presence(p), "{p:#x}");
+            let want = g
+                .checks
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.passes(p))
+                .fold(0, |m, (i, _)| m | 1 << i);
+            assert_eq!(g.by_presence(p), want, "{p:#x}");
         }
     }
 }

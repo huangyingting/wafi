@@ -331,17 +331,14 @@ impl Spec {
     #[doc(hidden)]
     pub fn contexts_passing(&self, presence: &Presence) -> Vec<(&str, bool)> {
         let g = &self.c.gate;
-        let mut ctxs = [0];
-        g.contexts(g.by_presence(presence.0), Found::MAX, &mut ctxs);
-        self.context_bits(ctxs[0])
+        self.context_bits(g.pairs(0, g.by_presence(presence.0)))
     }
 
-    fn context_bits(&self, ctxs: u64) -> Vec<(&str, bool)> {
+    fn context_bits(&self, pairs: u128) -> Vec<(&str, bool)> {
         self.c
             .contexts
             .iter()
-            .enumerate()
-            .map(|(i, ctx)| (ctx.name.as_str(), ctxs & (1 << i) != 0))
+            .map(|ctx| (ctx.name.as_str(), rule_mask(ctx, pairs) != 0))
             .collect()
     }
 
@@ -373,13 +370,11 @@ impl Spec {
     #[doc(hidden)]
     pub fn contexts_passing_literals(&self, input: &[u8]) -> Vec<(&str, bool)> {
         let g = &self.c.gate;
-        let mut ctxs = [0];
-        g.contexts(
+        let checks = g.with_literals(
             g.by_presence(Presence::of(input).0),
             self.c.lits.scan(input),
-            &mut ctxs,
         );
-        self.context_bits(ctxs[0])
+        self.context_bits(g.pairs(0, checks))
     }
 
     /// The derived prefilter: false only when no rule of any context can match.
@@ -420,7 +415,7 @@ impl Spec {
         }
         // The contexts whose rules can match: by byte classes, then by the
         // strings of the literal prefilter (one pass, only when needed).
-        let mut ctxs = u64::MAX;
+        let mut pairs = u128::MAX;
         if filtered {
             let g = &self.c.gate;
             let passing = g.by_presence(presence.0);
@@ -432,38 +427,38 @@ impl Spec {
             } else {
                 Found::MAX
             };
-            let mut c = [0];
-            g.contexts(passing, found, &mut c);
-            if c[0] == 0 {
+            let checks = g.with_literals(passing, found);
+            if checks == 0 {
                 return out;
             }
-            ctxs = c[0];
+            pairs = g.pairs(0, checks);
         }
-        self.inspect_contexts(input, ctxs, scratch, &mut out);
+        self.inspect_contexts(input, pairs, scratch, &mut out);
         out
     }
 
-    /// Read `input` in the contexts `ctxs` (bit per context).
+    /// Read `input` with the (context, rule) pairs `pairs` (as the
+    /// prefilter reports them).
     fn inspect_contexts<'s>(
         &'s self,
         input: &[u8],
-        ctxs: u64,
+        pairs: u128,
         scratch: &mut Scratch,
         out: &mut Outcome<'s>,
     ) {
         let scan = self.c.scan;
         if input.len() <= scan {
-            self.window(input, 0, ctxs, scratch, out);
+            self.window(input, 0, pairs, scratch, out);
         } else {
             out.incomplete = Some(Incomplete {
                 reason: "scan_bytes_truncated",
                 scanned_bytes: 2 * scan,
                 input_bytes: input.len(),
             });
-            self.window(&input[..scan], 0, ctxs, scratch, out);
+            self.window(&input[..scan], 0, pairs, scratch, out);
             if out.best.as_ref().is_none_or(|m| m.tier != Tier::High) {
                 let off = input.len() - scan;
-                self.window(&input[off..], off, ctxs, scratch, out);
+                self.window(&input[off..], off, pairs, scratch, out);
             }
         }
     }
@@ -499,16 +494,18 @@ impl Spec {
         &'s self,
         input: &[u8],
         offset: usize,
-        ctxs: u64,
+        pairs: u128,
         s: &mut Scratch,
         out: &mut Outcome<'s>,
     ) {
         let c = &self.c;
         for (ci, ctx) in c.contexts.iter().enumerate() {
-            if ctxs & (1 << ci) == 0 {
+            let rules = rule_mask(ctx, pairs);
+            if rules == 0 {
                 continue;
             }
-            let lx = lex(c, ctx, input, s);
+            let lx = lex(c, ctx, rules, input, s);
+
             if (lx.tok_budget || lx.depth_budget) && out.incomplete.is_none() {
                 out.incomplete = Some(Incomplete {
                     reason: if lx.tok_budget {
@@ -525,12 +522,21 @@ impl Spec {
             }
             // Some rule's tokens all occur.
             if !s.unfiltered
-                && !ctx.treqs.iter().any(|rq| {
-                    rq.iter()
-                        .all(|&(k, w)| lx.kinds & k != 0 || lx.words & w != 0)
+                && !ctx.treqs.iter().enumerate().any(|(i, rq)| {
+                    (i >= 64 || rules & (1 << i) != 0)
+                        && rq
+                            .iter()
+                            .all(|&(k, w)| lx.kinds & k != 0 || lx.words & w != 0)
                 })
             {
                 continue;
+            }
+            // The token DFA.
+            if !s.unfiltered {
+                let d = dfa_index(s, self, ci, ctx);
+                if !dfa_hits(c, &mut s.dfas[d].1, &s.toks, lx.escape) {
+                    continue;
+                }
             }
             let Some((r, st, en)) = self.judge(ci, ctx, input, &lx, s) else {
                 continue;
@@ -565,24 +571,7 @@ impl Spec {
         s: &mut Scratch,
     ) -> Option<(u32, u32, u32)> {
         let c = &self.c;
-        let Scratch {
-            toks,
-            vm,
-            dfas,
-            unfiltered,
-            ..
-        } = s;
-        let key = (self.id, ci);
-        let d = match dfas.iter().position(|(k, _)| *k == key) {
-            Some(i) => &mut dfas[i].1,
-            None => {
-                dfas.push((key, dfa::Dfa::default()));
-                &mut dfas.last_mut()?.1
-            }
-        };
-        if !*unfiltered && !dfa::may_match(c, ctx, toks, lx.escape, d) {
-            return None;
-        }
+        let Scratch { toks, vm, .. } = s;
         let t = toks.len();
         if vm.mark.len() < c.prog.len() {
             vm.mark.resize(c.prog.len(), 0);
@@ -690,10 +679,11 @@ pub struct SpecSet {
 /// Most specs a [`SpecSet`] holds.
 pub const MAX_SET: usize = 16;
 
-/// Which contexts of each spec of a [`SpecSet`] can match a value (bit per
-/// context); see [`SpecSet::gate`].
+/// The prefilter checks of a [`SpecSet`] a value passes (they name the
+/// (context, rule) pairs of each spec that can match it); see
+/// [`SpecSet::gate`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SetGate([u64; MAX_SET]);
+pub struct SetGate(u64);
 
 impl SpecSet {
     /// Panics with more than [`MAX_SET`] specs.
@@ -733,9 +723,8 @@ impl SpecSet {
         } else {
             Found::MAX
         };
-        let mut out = SetGate::default();
-        g.contexts(passing, found, &mut out.0);
-        (out != SetGate::default()).then_some(out)
+        let checks = g.with_literals(passing, found);
+        (checks != 0).then_some(SetGate(checks))
     }
 
     /// Judge `input` with every spec its gate lets through: `out[i]` is spec
@@ -748,8 +737,9 @@ impl SpecSet {
         out: &mut [Outcome<'s>],
     ) {
         for (i, spec) in self.specs.iter().enumerate() {
-            if gate.0[i] != 0 {
-                spec.inspect_contexts(input, gate.0[i], scratch, &mut out[i]);
+            let pairs = self.gate.pairs(i, gate.0);
+            if pairs != 0 {
+                spec.inspect_contexts(input, pairs, scratch, &mut out[i]);
             }
         }
     }
@@ -852,8 +842,101 @@ fn first_steps_into(c: &Compiled, start: u32, out: &mut [Vec<u32>]) -> Option<()
     Some(())
 }
 
+/// The rules of `ctx` among the (context, rule) pairs `pairs`: bit per
+/// rule of the context in its order (all bits from rule 64 on, or when the
+/// context's pairs reach the shared bit 127, are kept together).
+#[inline]
+fn rule_mask(ctx: &Context, pairs: u128) -> u64 {
+    let (b, n) = (ctx.pair_base, ctx.rules.len());
+    if n == 0 {
+        return 0;
+    }
+    if b + n <= 127 && n <= 64 {
+        return (pairs >> b) as u64 & (u64::MAX >> (64 - n));
+    }
+    let mut m = 0;
+    for i in 0..n.min(64) {
+        if pairs & (1 << (b + i).min(127)) != 0 {
+            m |= 1 << i;
+        }
+    }
+    if n > 64 && pairs >> b.min(127) != 0 {
+        m = u64::MAX;
+    }
+    m
+}
+
+/// The sets and pattern texts `text` is in (bits of [`Compiled::words`]).
+#[inline(always)]
+fn words_of(c: &Compiled, text: &[u8]) -> u64 {
+    let mut out = 0;
+    for (w, ci, bit) in &c.words[text[0].to_ascii_lowercase() as usize] {
+        if w.len() == text.len()
+            && (if *ci {
+                w.eq_ignore_ascii_case(text)
+            } else {
+                **w == *text
+            })
+        {
+            out |= bit;
+        }
+    }
+    out
+}
+
+/// The scratch's token DFA for context `ci` of `spec`.
+fn dfa_index(s: &mut Scratch, spec: &Spec, ci: usize, ctx: &Context) -> usize {
+    let key = (spec.id, ci);
+    match s.dfas.iter().position(|(k, _)| *k == key) {
+        Some(i) => i,
+        None => {
+            if s.dfas.len() >= dfa::MAX_DFAS {
+                s.dfas.clear();
+            }
+            s.dfas.push((key, dfa::Dfa::new(ctx, spec.c.kinds.len())));
+            s.dfas.len() - 1
+        }
+    }
+}
+
+/// Whether some rule `d` reads may match `toks` (escape token `escape`).
+fn dfa_hits(c: &Compiled, d: &mut dfa::Dfa, toks: &[Tok], escape: u32) -> bool {
+    let t = toks.len();
+    if t == 0 {
+        return false;
+    }
+    let mut s = d.start(c, escape == 0);
+    if s & dfa::HIT != 0 {
+        return true;
+    }
+    for (i, tok) in toks.iter().enumerate() {
+        let next = if i + 1 == t {
+            dfa::Next::End
+        } else if i + 1 == escape as usize {
+            dfa::Next::Escape
+        } else {
+            dfa::Next::Plain
+        };
+        let cl = d.class(tok);
+        s = match d.cached(s, cl, next) {
+            Some(to) => to,
+            None => d.step(c, s, tok, cl, next),
+        };
+        if s & dfa::HIT != 0 {
+            return true;
+        }
+        if s & dfa::DEAD != 0 || next == dfa::Next::End {
+            return false;
+        }
+    }
+    false
+}
+
 /// Lex `input` in context `ctx` into `s.toks`.
-fn lex(c: &Compiled, ctx: &Context, input: &[u8], s: &mut Scratch) -> LexOut {
+fn lex(c: &Compiled, ctx: &Context, rules: u64, input: &[u8], s: &mut Scratch) -> LexOut {
+    // When only rules that start at the escape and read at most `bound`
+    // tokens can match, lexing stops that many tokens after the escape.
+    let stop = (!s.unfiltered && rules & !ctx.bounded == 0).then_some(ctx.bound);
     let toks = &mut s.toks;
     let stack = &mut s.stack;
     toks.clear();
@@ -992,6 +1075,12 @@ fn lex(c: &Compiled, ctx: &Context, input: &[u8], s: &mut Scratch) -> LexOut {
                 }
             }
             toks.push(tok);
+            if let Some(b) = stop
+                && escape != NONE
+                && toks.len() > escape as usize + b
+            {
+                break;
+            }
         }
         pos += n;
         if let Some(g) = tr.goto {
@@ -1001,20 +1090,8 @@ fn lex(c: &Compiled, ctx: &Context, input: &[u8], s: &mut Scratch) -> LexOut {
     // Which sets and texts each token is (one lookup a token).
     for t in toks.iter_mut() {
         out.kinds |= compile::kind_bit(t.kind);
-        if !c.kind_words[t.kind as usize] {
-            continue;
-        }
-        let text = &input[t.start as usize..t.end as usize];
-        for (w, ci, bit) in &c.words[text[0].to_ascii_lowercase() as usize] {
-            if w.len() == text.len()
-                && (if *ci {
-                    w.eq_ignore_ascii_case(text)
-                } else {
-                    **w == *text
-                })
-            {
-                t.words |= bit;
-            }
+        if c.kind_words[t.kind as usize] {
+            t.words = words_of(c, &input[t.start as usize..t.end as usize]);
         }
         out.words |= t.words;
     }
