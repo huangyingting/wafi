@@ -182,6 +182,12 @@ build of both binaries, the instrumented build with its training run, and
 the optimised build (see the measured times in the workflow's summary
 page; the job's limit is five hours).
 
+**When a job fails**, fix the cause if it is a defect (on `dev`, then a new
+release pull request: the version is not tagged, so the same version can
+be released again) or, for a test known to fail under load, re-run the
+failed jobs of the same run. Re-running only the failed jobs keeps the
+holdout from running twice unless the holdout job itself failed.
+
 **The locked holdout.** wafi-datasets keeps a split, `locked_holdout`, that
 no tuning ever looks at, so that a release's detection numbers are not
 flattered by having been tuned on
