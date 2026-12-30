@@ -1,15 +1,19 @@
 # fuzz: libFuzzer targets for what WaFi reads from outside
 
-This directory has one target per parser or decoder that sees untrusted input,
-and differential targets against the crates WaFi replaced. It is a cargo-fuzz
-workspace of its own (excluded from the main one), built with
-AddressSanitizer, debug assertions and overflow checks.
+Fuzzing feeds a function millions of generated inputs, guided by the code
+paths they reach, to find crashes, hangs and runaway memory use. This
+directory has one target per parser or decoder that sees untrusted input,
+and differential targets that compare WaFi's code with the crates it
+replaced. It is a cargo-fuzz workspace of its own (excluded from the main
+one), built with AddressSanitizer, debug assertions and overflow checks.
+How fuzzing fits with the other tests: [testing.md](../docs/testing.md#3-fuzzing-limits-and-hostile-input).
 
 ```sh
 cargo install cargo-fuzz             # once; targets need a nightly toolchain
 fuzz/run.sh 60                       # every target, a minute each
 fuzz/run.sh 600 yaml json_schema     # some, longer
-JOBS=8 fuzz/run.sh 3600              # 8 processes per target, on a VM
+JOBS=8 fuzz/run.sh 3600              # 8 processes per target, on a big machine
+JOBS=8 AT_ONCE=6 fuzz/vm.sh start fuzz1 Standard_D48s_v5 3600   # on a throwaway Azure Spot VM
 cargo +nightly fuzz run yaml fuzz/corpus/yaml fuzz/seeds/yaml   # one, by hand
 ```
 
@@ -20,7 +24,8 @@ cargo +nightly fuzz run yaml fuzz/corpus/yaml fuzz/seeds/yaml   # one, by hand
 - **Crashes, hangs** (over 10 s) and runs out of memory (4 GiB) land in
   `artifacts/<target>/`. To reproduce one:
   `cargo +nightly fuzz run <target> artifacts/<target>/<file>`.
-- **CI** runs every target nightly (`.github/workflows/nightly.yml`).
+- **CI** runs every target nightly (`.github/workflows/nightly.yml`), and
+  the codec targets a second time at `WAFI_SIMD=portable`.
 
 ## Targets
 
@@ -48,8 +53,10 @@ nothing hangs or exhausts memory). Each also checks:
 | `semantic_detect` | any bytes, across all 13 semantic analysers and bounded decoding (`wafi_semantic::Engine`, `@detectSemantic`) | finding spans lie within the value, `%PDF-` decoy cannot suppress findings, `detect_request` is order-independent |
 | `response_detect` | any bytes and random chunk splits through the streaming response leakage/DLP/L2 scanner (`wafi_semantic::response::ResponseScanner`, `@detectResponseLeak`) | no panic/hang, spans within scan limit, bounded redacted snippets, streaming chunk invariance |
 | `api_contract` | arbitrary OpenAPI specs and NUL-delimited path/query/header/JSON bodies through `wafi_core::api` (`PathTrie`, `Spec::evaluate_request`, `check_body_contract`, `Inventory::reconcile_at`, `BolaTracker`, `MiniHll`, `ProvenanceBloom`) | no panic/hang/stack overflow, `BolaTracker` entry caps, `shadow_high_risk <= shadow`, zero Bloom false negatives |
-| `graphql_parse` | arbitrary GraphQL HTTP JSON/batch/raw/GET inputs through `wafi_inspect::graphql` (#151) | no panic, hang, or stack overflow under deep nesting, circular fragments, or DAG bombs |
-| `protobuf_inspect` | arbitrary Protobuf `FileDescriptorSet` and gRPC frames (raw & gzip) through `wafi_inspect::protobuf` (#151) | no panic, hang, gzip-bomb OOM, or stack overflow |
+| `graphql_parse` | arbitrary GraphQL HTTP JSON/batch/raw/GET inputs through `wafi_inspect::graphql` | no panic, hang, or stack overflow under deep nesting, circular fragments, or DAG bombs |
+| `protobuf_inspect` | arbitrary Protobuf `FileDescriptorSet` and gRPC frames (raw & gzip) through `wafi_inspect::protobuf` | no panic, hang, gzip-bomb OOM, or stack overflow |
+| `grammar_spec` | a `wafi-grammar` language spec and a value (`<spec>\n===\n<value>`): the spec compiler, then the compiled spec on the value | a span lies in the value; the derived prefilter never changes a verdict |
+| `grammar_match` | any bytes through the shipped declarative specs (wafi-semantic's LDAP and XPath) | a span lies in the input; the languages together judge as each alone; prefilters never change a verdict; a finding behind a little harmless padding stays a finding (or the inspection says it is incomplete) behind a lot of it |
 | `multi_literal` | string sets and a text (NUL-separated; the first byte picks case folding and DFA, NFA or a hybrid) | all strings found and the first one found are what a naive search finds |
 | `waf_request` | whole requests (request line, headers, body) through the gateway's rules (OWASP CRS, `third_party/coreruleset`, the gateway's tuning) | an intervention's status is a status |
 | `form` | query strings and form bodies through serde (`wafi_common::form`) | pairs written and read back are the same |
