@@ -1,7 +1,7 @@
 //! Per-stage profiler for `wafi-semantic` over real HTTP slices.
 //!
 //! Measures exact single-threaded CPU time spent in `ByteProfile::of`,
-//! `decode::decode_variants`, and each of the 9 language analysers (plus
+//! `decode::decode_variants`, and each language analyser (`Language::ALL`) (plus
 //! `maybe_matches` pass counts), and can be wrapped with `perf stat` for
 //! hardware instruction counts.
 //!

@@ -2,8 +2,7 @@
 # (docs/semantic-declarative-engine.md).
 #
 # A value lands inside a quoted string of a predicate (`[@name='` VALUE `']`,
-# contexts `squote`/`dquote`), as a number in a predicate (`[` VALUE `]`,
-# context `predicate`), or is a whole expression (context `bare`).
+# contexts `squote`/`dquote`) or is a whole expression (context `bare`).
 
 language xpath
 limit scan 262144
