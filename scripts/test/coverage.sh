@@ -135,13 +135,6 @@ else
   echo "coverage.sh: Redis did not start; the Redis tests will skip" >&2
 fi
 
-# The Proxy-Wasm test plugin, where crates/wafi-wasm/tests/plugins.rs
-# reads it: its own build there follows CARGO_TARGET_DIR (set above) and
-# would put it elsewhere.
-(unset CARGO_TARGET_DIR; cargo build --quiet --release --target wasm32-wasip1 \
-  --manifest-path crates/wafi-wasm/tests/plugin/Cargo.toml) ||
-  echo "coverage.sh: the Wasm test plugin did not build (rustup target add wasm32-wasip1)" >&2
-
 ARGS=("$@"); [ ${#ARGS[@]} = 0 ] && ARGS=(--workspace)
 IGNORE='(/tests/|/benches/|/examples/)'
 start=$SECONDS

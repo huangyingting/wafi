@@ -27,6 +27,10 @@ fn sdk_plugin() -> PathBuf {
                 "--manifest-path",
             ])
             .arg(dir.join("Cargo.toml"))
+            // Where the plugin is read from below, whatever CARGO_TARGET_DIR
+            // says (the gate and cargo-llvm-cov set it).
+            .arg("--target-dir")
+            .arg(dir.join("target"))
             .status()
             .expect("cargo");
         assert!(
