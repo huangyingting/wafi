@@ -114,7 +114,7 @@ mod tests {
     }
 
     #[test]
-    fn pass8_wave8c_catches_unicode_evasion_variants() {
+    fn catches_unicode_evasion_variants() {
         let d = InjectionDetector::default();
         for attack in [
             // Zero-width space + soft hyphen + bidi override

@@ -673,7 +673,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pass5_alert6_weaker_pii_overlap_never_suppresses_block_secret() {
+    async fn weaker_pii_overlap_never_suppresses_block_secret() {
         let imds = wafi_http::client::Client::new();
         // Email inside a PEM private key (or connection string password) must
         // NOT allow `pii = "detect"` or `pii = "redact"` to suppress `secrets = "block"`.
@@ -703,7 +703,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pass5_alert3_prompt_shields_checks_empty_trailing_text_tool_only_and_gt5_docs() {
+    async fn prompt_shields_checks_empty_trailing_text_tool_only_and_over_5_docs() {
         let addr = content_safety::fake_service().await;
         let dir = wafi_common::scratch::Scratch::dir("wafi-cs-p5");
         std::fs::create_dir_all(&dir).unwrap();
@@ -771,7 +771,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pass6_alert16_content_safety_limits_fail_closed_even_when_fail_open() {
+    async fn content_safety_limits_fail_closed_even_when_fail_open() {
         let addr = content_safety::fake_service().await;
         let dir = wafi_common::scratch::Scratch::dir("wafi-cs-p6");
         std::fs::create_dir_all(&dir).unwrap();
@@ -869,7 +869,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pass7_wave7c_pretokenized_prompts_tool_defs_and_all_roles_inspected() {
+    async fn pretokenized_prompts_tool_defs_and_all_roles_inspected() {
         let guard = guard("[input]\ninjection = \"block\"\n");
         let imds = wafi_http::client::Client::new();
 
@@ -950,7 +950,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pass8_wave8c_multipart_full_tree_and_fail_closed_guardrails() {
+    async fn multipart_full_tree_and_fail_closed_guardrails() {
         let imds = wafi_http::client::Client::new();
         let g = guard(
             r#"
@@ -1159,7 +1159,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pass10_wave10c_cross_role_fim_array_and_unredactable_fail_closed() {
+    async fn cross_role_fim_array_and_unredactable_fail_closed() {
         let imds = wafi_http::client::Client::new();
 
         // 1. Cross-role and cross-document split prompt injections are caught.
@@ -1247,7 +1247,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pass12_wave12d_llm_guard_hardening() {
+    async fn batched_prompts_logprobs_stream_delimiters_and_extra_keys_inspected() {
         let imds = wafi_http::client::Client::new();
 
         // D1: Batched /v1/completions prompt array pairs each element independently with suffix.
@@ -1403,7 +1403,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pass13_llm_guardrails_hardening() {
+    async fn stream_cut_audio_and_token_id_fields_never_leak() {
         let imds = wafi_http::client::Client::new();
 
         // 1. StreamFilter buffer_exceeded must not flush raw PII / secrets across the cut.
@@ -1473,7 +1473,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pass14_stream_overlap_and_escaped_tool_arguments() {
+    async fn stream_overlap_and_escaped_tool_arguments() {
         let imds = wafi_http::client::Client::new();
 
         // 1. StreamFilter: Mode::Block (email) nested inside an enclosing

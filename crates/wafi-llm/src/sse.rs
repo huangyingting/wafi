@@ -657,7 +657,7 @@ mod tests {
     }
 
     #[test]
-    fn pass6_alert17_multiline_sse_data_and_non_json_filtered_fail_closed() {
+    fn multiline_sse_data_and_non_json_filtered_fail_closed() {
         let cfg: crate::guard::LlmConfig = toml::from_str(
             r#"
             [output]

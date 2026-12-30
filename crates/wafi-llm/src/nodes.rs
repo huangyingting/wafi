@@ -442,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn pass8_wave8c_validates_node_base_urls_against_ssrf_and_smuggling() {
+    fn validates_node_base_urls_against_ssrf_and_smuggling() {
         for ok in [
             ("http://127.0.0.1:8000", "http://127.0.0.1:8000"),
             ("https://10.0.0.5:8443/", "https://10.0.0.5:8443"),
