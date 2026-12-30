@@ -13,7 +13,7 @@ use tokio::net::{TcpListener, TcpStream};
 use wafi_core::App;
 use wafi_core::config::{Config, TcpProxy};
 use wafi_core::ext::Gateway;
-use wafi_core::runtime_guard::RssPressure;
+use wafi_core::memory_pressure::RssPressure;
 
 async fn http_upstream(hits: Arc<AtomicUsize>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

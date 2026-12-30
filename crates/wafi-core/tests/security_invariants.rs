@@ -686,7 +686,7 @@ fn ssrf_backend_ip_metadata_and_exporter_url_matrix() {
 ///    `EXPLAIN ANALYZE`, and seeded hostile SQL fuzzing.
 #[test]
 fn sql_lexer_evasion_and_fuzz_matrix() {
-    use wafi_core::protocols::{SqlDialect, sql_statement_verbs_for};
+    use wafi_core::l4_protocols::{SqlDialect, sql_statement_verbs_for};
 
     // PostgreSQL evasion matrix: every payload contains a mutating verb that MUST be extracted.
     let pg_cases: &[(&str, &str)] = &[

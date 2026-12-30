@@ -29,7 +29,7 @@ where
     F: FnOnce(Request) -> Fut,
     Fut: std::future::Future<Output = Response>,
 {
-    let ctx = crate::guard::context(app, peer, &req);
+    let ctx = crate::edge_guard::context(app, peer, &req);
     let filter_ctx = FilterContext {
         request_id: ctx.request_id.clone(),
         client: SocketAddr::new(ctx.ip, peer.port()),
@@ -52,7 +52,7 @@ where
 
     // Request phase.
     let (mut parts, mut body) = req.into_parts();
-    let has_body = crate::guard::declares_body(&parts.headers, &body);
+    let has_body = crate::edge_guard::declares_body(&parts.headers, &body);
     let wants_body = filters.iter().any(|f| f.wants_request_body());
     let mut buffered = if wants_body {
         let body = std::mem::take(&mut body);

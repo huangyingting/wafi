@@ -32,11 +32,8 @@ use wafi_common::json;
 use wafi_common::json::Value;
 use wafi_common::sharded::ShardedMap;
 
-#[path = "api_bola.rs"]
 pub mod bola;
-#[path = "api_protocols.rs"]
 pub mod protocols;
-#[path = "api_sensitive.rs"]
 pub mod sensitive;
 
 pub use bola::{

@@ -15,7 +15,7 @@ use wafi_common::json;
 use wafi_common::json::Value;
 use wafi_core::App;
 use wafi_core::ext::Principal;
-use wafi_core::guard::{WafDetected, context, denial_error, http_version, waf_verdict};
+use wafi_core::edge_guard::{WafDetected, context, denial_error, http_version, waf_verdict};
 use wafi_core::reqlog::RequestRecord;
 use wafi_core::security::Denial;
 use wafi_core::security::audit::SecurityEvent;

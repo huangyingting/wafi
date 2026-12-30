@@ -595,7 +595,7 @@ impl ResponseRuleContext {
             .map(|t| t.trace_id())
             .unwrap_or_default();
         Self {
-            client_ip: crate::guard::client_ip(app, peer, req.headers()).to_string(),
+            client_ip: crate::edge_guard::client_ip(app, peer, req.headers()).to_string(),
             host: host.to_string(),
             method: req.method().as_str().to_string(),
             path: req.uri().path().to_string(),
@@ -739,7 +739,7 @@ async fn apply_site_rules(
     next: Next,
 ) -> Response {
     let app = &gw.app;
-    let request_id: Arc<str> = crate::guard::request_id().into();
+    let request_id: Arc<str> = crate::edge_guard::request_id().into();
     req.extensions_mut().insert(RequestId(request_id.clone()));
     let host = crate::sites::request_host(&req);
     let Some(site) = app
@@ -750,7 +750,7 @@ async fn apply_site_rules(
         return next.run(req).await;
     };
     let host = host.unwrap_or_default();
-    let client_ip = crate::guard::client_ip(app, peer, req.headers()).to_string();
+    let client_ip = crate::edge_guard::client_ip(app, peer, req.headers()).to_string();
     let scheme = if app.config.tls.is_some() {
         "https"
     } else {

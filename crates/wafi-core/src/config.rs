@@ -2228,9 +2228,9 @@ fn validate_site_rules(config: &Config, site: &Site, kind: &str) -> anyhow::Resu
             proxy || rules.request.is_empty(),
             "headers.request is for proxy sites"
         );
-        check_header_ops(&rules.request, crate::rules::PROTECTED_REQUEST)
+        check_header_ops(&rules.request, crate::site_rules::PROTECTED_REQUEST)
             .context("headers.request")?;
-        check_header_ops(&rules.response, crate::rules::PROTECTED_RESPONSE)
+        check_header_ops(&rules.response, crate::site_rules::PROTECTED_RESPONSE)
             .context("headers.response")?;
     }
     if let Some(cors) = &site.cors {
@@ -2240,7 +2240,7 @@ fn validate_site_rules(config: &Config, site: &Site, kind: &str) -> anyhow::Resu
         );
         for origin in &cors.allow_origins {
             ensure!(
-                crate::rules::valid_origin_pattern(origin),
+                crate::site_rules::valid_origin_pattern(origin),
                 "cors.allow_origins: {origin} is not *, scheme://host[:port] or scheme://*.domain"
             );
         }
@@ -2262,9 +2262,9 @@ fn validate_site_rules(config: &Config, site: &Site, kind: &str) -> anyhow::Resu
         }
     }
     for redirect in &site.redirects {
-        crate::rules::check_matcher(redirect.path.as_deref(), redirect.regex.as_deref())
+        crate::site_rules::check_matcher(redirect.path.as_deref(), redirect.regex.as_deref())
             .context("redirects")?;
-        crate::rules::check_target(&redirect.to, true).context("redirects.to")?;
+        crate::site_rules::check_target(&redirect.to, true).context("redirects.to")?;
         ensure!(
             matches!(redirect.status, 301 | 302 | 303 | 307 | 308),
             "redirects.status {} is not a redirect",
@@ -2272,9 +2272,9 @@ fn validate_site_rules(config: &Config, site: &Site, kind: &str) -> anyhow::Resu
         );
     }
     for rewrite in &site.rewrites {
-        crate::rules::check_matcher(rewrite.path.as_deref(), rewrite.regex.as_deref())
+        crate::site_rules::check_matcher(rewrite.path.as_deref(), rewrite.regex.as_deref())
             .context("rewrites")?;
-        crate::rules::check_target(&rewrite.to, false).context("rewrites.to")?;
+        crate::site_rules::check_target(&rewrite.to, false).context("rewrites.to")?;
     }
     let proxy_only = site.lb.is_some()
         || site.retries.is_some()
@@ -2411,7 +2411,7 @@ fn check_header_ops(ops: &HeaderOps, protected: &[&str]) -> anyhow::Result<()> {
         .chain(ops.add.values())
         .chain(ops.default.values())
     {
-        crate::rules::check_template(value)?;
+        crate::site_rules::check_template(value)?;
         ensure!(
             !value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0),
             "header values cannot hold line breaks"

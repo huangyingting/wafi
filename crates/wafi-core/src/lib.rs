@@ -25,11 +25,11 @@ pub mod ext;
 pub mod filters;
 pub mod forward_auth;
 pub mod grpc;
-pub mod guard;
+pub mod edge_guard;
 #[cfg(unix)]
 pub mod handoff;
 pub mod http3;
-pub mod inspect;
+pub mod inspect_runtime;
 pub mod ktls;
 /// Moved to `wafi_common` so the WAF engine can use it (`@validateSchema`).
 pub use wafi_common::json_schema;
@@ -37,13 +37,13 @@ pub mod jws;
 pub mod metrics;
 pub mod origin;
 pub mod paths;
-pub mod protocols;
+pub mod l4_protocols;
 pub mod proxy_proto;
 pub mod ratelimit;
 pub mod redis;
 pub mod reqlog;
-pub mod rules;
-pub mod runtime_guard;
+pub mod site_rules;
+pub mod memory_pressure;
 pub mod security;
 pub mod site_proxy;
 pub mod sites;
@@ -95,7 +95,7 @@ pub struct App {
     /// Process-wide file descriptor admission guard across L7 + L4 listeners.
     pub fd_budget: Arc<bulkhead::FdBudget>,
     /// Process RSS memory watermark guard (cache eviction + load shedding).
-    pub rss_guard: Arc<runtime_guard::RssGuard>,
+    pub rss_guard: Arc<memory_pressure::RssGuard>,
     /// TTL-respecting async DNS cache with stale-while-revalidate.
     pub dns_cache: Arc<dns::CachingResolver>,
     /// Live registry of active L4 TCP listeners for admin debug introspection.
@@ -175,7 +175,7 @@ impl App {
                 Some(metrics.fd_budget_used.clone()),
                 Some(metrics.fd_budget_limit.clone()),
             ),
-            rss_guard: runtime_guard::RssGuard::new(
+            rss_guard: memory_pressure::RssGuard::new(
                 config.edge.rss_soft_limit_bytes,
                 config.edge.rss_hard_limit_bytes,
                 Some(metrics.process_rss_bytes.clone()),
@@ -202,9 +202,9 @@ impl App {
 
     /// Sample process RSS against soft/hard watermarks, evicting response
     /// caches across sites when the soft watermark is reached.
-    pub fn check_rss_pressure(&self) -> runtime_guard::RssPressure {
+    pub fn check_rss_pressure(&self) -> memory_pressure::RssPressure {
         let (_, pressure) = self.rss_guard.sample();
-        if pressure >= runtime_guard::RssPressure::Soft && self.rss_guard.should_evict(5_000) {
+        if pressure >= memory_pressure::RssPressure::Soft && self.rss_guard.should_evict(5_000) {
             let mut purged = 0usize;
             for site in self.sites.all() {
                 if let Some(cache) = &site.cache {
@@ -364,7 +364,7 @@ fn stages(config: &config::Config) -> (bool, bool) {
 }
 
 /// The request pipeline: the edge guard, then the site's handler; HSTS and
-/// nosniff on every response (`rules::site_rules` sets them on its own
+/// nosniff on every response (`site_rules::site_rules` sets them on its own
 /// responses). Connection activity is tracked by the connection's service
 /// (`edge::accept_loop`).
 pub async fn serve_request(
@@ -381,7 +381,7 @@ pub(crate) async fn serve_request_direct(
     peer_ip: Option<wafi_http_types::HeaderValue>,
     req: wafi_http::router::Request,
 ) -> wafi_http::router::Response {
-    let mut response = guard::guarded_direct(gw, peer, peer_ip, req).await;
+    let mut response = edge_guard::guarded_direct(gw, peer, peer_ip, req).await;
     security_headers(response.headers_mut());
     response
 }
@@ -403,7 +403,7 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
     if rules {
         router = router.layer(wafi_http::router::middleware::from_fn_with_state(
             gw.clone(),
-            rules::site_rules,
+            site_rules::site_rules,
         ));
     }
     if app.config.http3 {

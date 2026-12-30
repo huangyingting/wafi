@@ -31,7 +31,7 @@ use crate::bulkhead::{Bulkhead, BulkheadPermit, FdPermit};
 use crate::config::{TcpLbPolicy, TcpProtocol, TcpProxy, TcpTls, host_port};
 use crate::edge::ConnectionLimiter;
 use crate::ext::{Gateway, StreamContext, StreamSession};
-use crate::protocols::{CompiledProtocolPolicy, PreConnectOutcome, ProtocolInspector};
+use crate::l4_protocols::{CompiledProtocolPolicy, PreConnectOutcome, ProtocolInspector};
 use crate::proxy_proto::ProxyHeader;
 use crate::ratelimit::IpRateLimiter;
 use crate::security::ipset::{IpSet, client_key};
@@ -733,11 +733,11 @@ async fn connection(
     let mut prefetched = Bytes::new();
     let mut inspector: Option<Box<dyn ProtocolInspector>> = None;
     if let Some(policy) = &state.protocol_policy {
-        match crate::protocols::pre_connect(
+        match crate::l4_protocols::pre_connect(
             &mut client,
             client_addr,
             policy.clone(),
-            crate::protocols::ProtocolMetrics::from_metrics(&app.metrics),
+            crate::l4_protocols::ProtocolMetrics::from_metrics(&app.metrics),
             handshake,
         )
         .await?

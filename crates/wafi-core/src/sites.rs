@@ -363,7 +363,7 @@ pub struct ProxyRoute {
     /// True when any upstream on this route has its own concurrency bulkhead.
     pub has_upstream_bulkhead: bool,
     /// The route's header changes (after the site's).
-    pub headers: crate::rules::Headers,
+    pub headers: crate::site_rules::Headers,
 }
 
 #[inline]
@@ -581,7 +581,7 @@ pub struct Site {
     /// Forwards gRPC.
     pub grpc: bool,
     /// Rewrites, redirects, header changes, CORS.
-    pub rules: crate::rules::SiteRules,
+    pub rules: crate::site_rules::SiteRules,
     pub cache: Option<Arc<crate::cache::Cache>>,
     pub client_certs: Option<crate::config::ClientCertMode>,
     pub forward_client_cert: bool,
@@ -796,8 +796,8 @@ impl Sites {
                     bulkhead,
                     has_upstream_bulkhead,
                     headers: match route {
-                        Some(r) => crate::rules::Headers::new(&r.headers)?,
-                        None => crate::rules::Headers::default(),
+                        Some(r) => crate::site_rules::Headers::new(&r.headers)?,
+                        None => crate::site_rules::Headers::default(),
                     },
                 })
             };
@@ -896,7 +896,7 @@ impl Sites {
                 health_check: site.health_check.clone(),
                 forward_auth: site.forward_auth.clone(),
                 grpc: site.grpc,
-                rules: crate::rules::SiteRules::new(
+                rules: crate::site_rules::SiteRules::new(
                     &site.rewrites,
                     &site.redirects,
                     &site.headers,
@@ -1044,12 +1044,12 @@ pub async fn dispatch(
         .get::<crate::security::RequestContext>()
         .is_none()
     {
-        let ctx = crate::guard::context(&app, peer, &req);
+        let ctx = crate::edge_guard::context(&app, peer, &req);
         req.extensions_mut().insert(ctx);
     }
     crate::site_proxy::strip_client_connection_headers_for_dispatch(&mut req, |req| {
         req.extensions()
-            .get::<crate::guard::WafBodyPending>()
+            .get::<crate::edge_guard::WafBodyPending>()
             .is_some()
             || req.extensions().get::<crate::waf::PendingHead>().is_some()
             || app.waf().is_some()
@@ -1069,8 +1069,8 @@ pub async fn dispatch(
             .extensions()
             .get::<crate::security::RequestContext>()
             .cloned()
-            .unwrap_or_else(|| crate::guard::context(&app, peer, &req));
-        if let Some(response) = crate::rules::apply_redirect(&app, &site, &ctx, &req) {
+            .unwrap_or_else(|| crate::edge_guard::context(&app, peer, &req));
+        if let Some(response) = crate::site_rules::apply_redirect(&app, &site, &ctx, &req) {
             return response;
         }
     }
@@ -1090,7 +1090,7 @@ pub async fn dispatch(
                     let mut req = req;
                     prepare_cached_client_cert(&site, &mut req);
                     let rule_ctx = site.has_response_rules().then(|| {
-                        crate::rules::ResponseRuleContext::capture(&app, peer, &host, &req)
+                        crate::site_rules::ResponseRuleContext::capture(&app, peer, &host, &req)
                     });
                     let vary_headers =
                         crate::site_proxy::canonical_cache_headers(&app, &site, peer, &host, &req);
@@ -1126,7 +1126,7 @@ pub async fn dispatch(
 }
 
 /// Fast-path direct dispatch for requests that already passed
-/// [`crate::guard::try_guard_fast`]: keeps the async state machine minimal by
+/// [`crate::edge_guard::try_guard_fast`]: keeps the async state machine minimal by
 /// boxing `forward_auth`, custom `SiteHandler`, cache, and WASM filter paths.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch_fast(
@@ -1153,7 +1153,7 @@ pub(crate) async fn dispatch_fast(
         || gw.handler(&site).is_some()
         || !gw.filters(&site).is_empty()
     {
-        let ctx = crate::guard::context_for_fast(&gw.app, peer, ip, &site, &req);
+        let ctx = crate::edge_guard::context_for_fast(&gw.app, peer, ip, &site, &req);
         return Box::pin(dispatch_direct(
             gw,
             peer,
@@ -1198,14 +1198,14 @@ pub(crate) async fn dispatch_direct(
     }
     crate::site_proxy::strip_client_connection_headers_for_dispatch(&mut req, |req| {
         req.extensions()
-            .get::<crate::guard::WafBodyPending>()
+            .get::<crate::edge_guard::WafBodyPending>()
             .is_some()
             || req.extensions().get::<crate::waf::PendingHead>().is_some()
             || app.waf().is_some()
     });
     let web = site.kind.is_web();
     if web && site.forward_auth.is_some() {
-        crate::guard::ensure_request_id(&mut ctx);
+        crate::edge_guard::ensure_request_id(&mut ctx);
         let host = ctx.host.clone();
         req.extensions_mut().insert(ctx.clone());
         if let Some(response) = Box::pin(crate::site_proxy::forward_auth(
@@ -1217,7 +1217,7 @@ pub(crate) async fn dispatch_direct(
         }
     }
     if site.rules.has_redirects()
-        && let Some(response) = crate::rules::apply_redirect(app, &site, &ctx, &req)
+        && let Some(response) = crate::site_rules::apply_redirect(app, &site, &ctx, &req)
     {
         return response;
     }
@@ -1257,7 +1257,7 @@ async fn dispatch_cold(
     let filters = gw.filters(&site);
     // Cold/optional path (custom SiteHandler, cache, or WASM filters): populate
     // ConnectInfo + request_id + extensions identically to the Router path.
-    crate::guard::ensure_request_id(&mut ctx);
+    crate::edge_guard::ensure_request_id(&mut ctx);
     let host = ctx.host.clone();
     req.extensions_mut()
         .insert(wafi_http::router::ConnectInfo(peer));
@@ -1277,7 +1277,7 @@ async fn dispatch_cold(
                     let mut req = req;
                     prepare_cached_client_cert(&site, &mut req);
                     let rule_ctx = site.has_response_rules().then(|| {
-                        crate::rules::ResponseRuleContext::capture(&app, peer, &host, &req)
+                        crate::site_rules::ResponseRuleContext::capture(&app, peer, &host, &req)
                     });
                     let vary_headers =
                         crate::site_proxy::canonical_cache_headers(&app, &site, peer, &host, &req);

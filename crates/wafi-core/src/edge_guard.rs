@@ -34,7 +34,7 @@ pub fn client_ip(app: &App, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
 /// The request's identifier: the one given before the guard, or a new one.
 fn given_request_id(req: &Request) -> String {
     req.extensions()
-        .get::<crate::rules::RequestId>()
+        .get::<crate::site_rules::RequestId>()
         .map_or_else(request_id, |id| id.0.to_string())
 }
 
@@ -44,7 +44,7 @@ fn given_request_id(req: &Request) -> String {
 #[inline]
 fn given_request_id_lazy(req: &Request) -> String {
     req.extensions()
-        .get::<crate::rules::RequestId>()
+        .get::<crate::site_rules::RequestId>()
         .map_or_else(String::new, |id| id.0.to_string())
 }
 
@@ -552,7 +552,7 @@ fn try_guard_fast(gw: &Arc<Gateway>, peer: SocketAddr, mut req: Request) -> Fast
         || gw.handler(&site).is_some()
         || gw.authenticator().is_some_and(|auth| auth.covers(&site))
         || site.rules.has_redirects()
-        || (site.rules.cors.is_some() && crate::rules::is_preflight(&req))
+        || (site.rules.cors.is_some() && crate::site_rules::is_preflight(&req))
     {
         return FastGuard::Slow(req);
     }
@@ -1202,7 +1202,7 @@ async fn guarded_inner(
     // before authentication (browsers send them without credentials).
     if let (Decision::Pass { .. }, Some(cors)) =
         (&decision, site.as_ref().and_then(|s| s.rules.cors.as_ref()))
-        && crate::rules::is_preflight(&req)
+        && crate::site_rules::is_preflight(&req)
     {
         return Err(cors.preflight(req.headers()));
     }

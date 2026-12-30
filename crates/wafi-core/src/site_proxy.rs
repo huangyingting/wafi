@@ -571,7 +571,7 @@ pub(crate) fn canonical_cache_headers(
         .extensions()
         .get::<RequestContext>()
         .cloned()
-        .unwrap_or_else(|| crate::guard::context(app, peer, req));
+        .unwrap_or_else(|| crate::edge_guard::context(app, peer, req));
     let mut headers = upstream_headers(app, req.headers(), ctx.ip, host, false);
     if site.forward_client_cert
         && let Some(cert) = req
@@ -590,7 +590,7 @@ pub(crate) fn canonical_cache_headers(
         .get::<crate::trace::TraceContext>()
         .map(|t| t.trace_id())
         .unwrap_or_default();
-    let vars = crate::rules::Vars {
+    let vars = crate::site_rules::Vars {
         client_ip: ctx.ip.to_string(),
         host,
         method: req.method().as_str(),
@@ -613,7 +613,7 @@ pub(crate) fn canonical_cache_headers(
         let (_, stripped) = route.upstream_target(path_and_query);
         forwarded_prefix(&mut headers, stripped);
         if !site.rules.headers.request.is_empty() || !route.headers.request.is_empty() {
-            crate::rules::apply_request(site, route, &mut headers, &vars);
+            crate::site_rules::apply_request(site, route, &mut headers, &vars);
         }
     } else if !site.rules.headers.request.is_empty() {
         site.rules.headers.request.apply(&mut headers, &vars);
@@ -653,7 +653,7 @@ fn prepare(
         return;
     }
     let trace_id = trace.map(|t| t.trace_id()).unwrap_or_default();
-    let vars = crate::rules::Vars {
+    let vars = crate::site_rules::Vars {
         client_ip: ctx.ip.to_string(),
         host,
         method: parts.method.as_str(),
@@ -671,7 +671,7 @@ fn prepare(
             .get::<crate::ext::Principal>()
             .map_or("", |p| p.id.as_str()),
     };
-    crate::rules::apply_request(site, route, headers, &vars);
+    crate::site_rules::apply_request(site, route, headers, &vars);
 }
 
 /// A client span for an upstream attempt (sampled traces), its
@@ -838,7 +838,7 @@ async fn grpc(
     let waf_takes_values = waf.is_some()
         && req
             .extensions()
-            .get::<crate::guard::WafBodyPending>()
+            .get::<crate::edge_guard::WafBodyPending>()
             .is_some();
     let mut waf_values: Vec<(String, String)> = Vec::new();
     if let Some(grpc_guard) = site.api.as_ref().and_then(|a| a.grpc.as_ref()) {
@@ -1478,7 +1478,7 @@ async fn grpc(
     if let Some((waf, mode)) = waf
         && req
             .extensions_mut()
-            .remove::<crate::guard::WafBodyPending>()
+            .remove::<crate::edge_guard::WafBodyPending>()
             .is_some()
     {
         let values: Option<crate::waf::ProtocolValues> =
@@ -1655,10 +1655,10 @@ pub async fn forward_auth(
     // Resolve client IP / context before stripping any client-nominated
     // Connection headers so a custom `edge.client_ip_header` cannot be stripped
     // before `client_ip()` reads it.
-    let ctx = crate::guard::context(app, peer, req);
+    let ctx = crate::edge_guard::context(app, peer, req);
     strip_client_connection_headers_for_dispatch(req, |req| {
         req.extensions()
-            .get::<crate::guard::WafBodyPending>()
+            .get::<crate::edge_guard::WafBodyPending>()
             .is_some()
             || req.extensions().get::<crate::waf::PendingHead>().is_some()
             || app.waf().is_some()
@@ -1674,7 +1674,7 @@ pub async fn forward_auth(
             request_id: ctx.request_id.clone(),
             ja4: ctx.ja4.as_deref().map(str::to_string),
             trace_id: ctx.trace_id.clone(),
-            endpoint: format!("{host}{}", crate::guard::truncate_str(&path, 200)),
+            endpoint: format!("{host}{}", crate::edge_guard::truncate_str(&path, 200)),
             client_ip: ctx.ip.to_string(),
             ..Default::default()
         })
@@ -1733,7 +1733,7 @@ pub async fn handle(
     host: String,
     mut req: Request,
 ) -> Response {
-    let mut ctx = crate::guard::take_context(&app, peer, &mut req);
+    let mut ctx = crate::edge_guard::take_context(&app, peer, &mut req);
     ctx.host = host;
     handle_inner(app, site, peer, None, ctx, None, req).await
 }
@@ -1799,7 +1799,7 @@ pub(crate) async fn handle_fast(
                 .get::<crate::trace::TraceContext>()
                 .is_none()
             && !is_websocket(&req)
-            && !crate::guard::declares_body(req.headers(), req.body());
+            && !crate::edge_guard::declares_body(req.headers(), req.body());
         if !can_fast {
             Prepared::Slow(req)
         } else {
@@ -2014,7 +2014,7 @@ async fn handle_slow_from_fast(
     policy: Arc<crate::security::policy::Policy>,
     req: Request,
 ) -> Response {
-    let ctx = crate::guard::context_for_fast(&app, peer, ip, &site, &req);
+    let ctx = crate::edge_guard::context_for_fast(&app, peer, ip, &site, &req);
     handle_inner(app, site, peer, peer_ip, ctx, Some(policy), req).await
 }
 
@@ -2034,13 +2034,13 @@ async fn handle_inner(
     let path = uri.path();
     // The record is built only when a request log is kept.
     let mut log = if app.reqlog.enabled() {
-        crate::guard::ensure_request_id(&mut ctx);
+        crate::edge_guard::ensure_request_id(&mut ctx);
         Logged::enabled(RequestRecord {
             ts: wafi_common::util::unix_now(),
             request_id: ctx.request_id.clone(),
             ja4: ctx.ja4.as_deref().map(str::to_string),
             trace_id: ctx.trace_id.clone(),
-            endpoint: format!("{}{}", ctx.host, crate::guard::truncate_str(path, 200)),
+            endpoint: format!("{}{}", ctx.host, crate::edge_guard::truncate_str(path, 200)),
             client_ip: ip.to_string(),
             key_id: req
                 .extensions()
@@ -2050,7 +2050,7 @@ async fn handle_inner(
                 .headers()
                 .get(header::USER_AGENT)
                 .and_then(|v| v.to_str().ok())
-                .map(|s| crate::guard::truncate(s, 200)),
+                .map(|s| crate::edge_guard::truncate(s, 200)),
             ..Default::default()
         })
     } else {
@@ -2078,18 +2078,18 @@ async fn handle_inner(
     if let Some(files) = &route.files {
         if req
             .extensions_mut()
-            .remove::<crate::guard::WafBodyPending>()
+            .remove::<crate::edge_guard::WafBodyPending>()
             .is_some()
             && let (Some(waf), true) = (&waf, mode != WafMode::Off)
         {
-            crate::guard::ensure_request_id(&mut ctx);
+            crate::edge_guard::ensure_request_id(&mut ctx);
             let (parts, body) = req.into_parts();
             if let Some((tag, denial)) =
                 Box::pin(body_phase(&app, &ctx, waf, mode, &parts, peer, (b"", None))).await
             {
                 log.set_waf(tag);
                 log.finish(&app, &site, denial.status, None, "rejected:waf");
-                return crate::guard::denial_response(&denial, None);
+                return crate::edge_guard::denial_response(&denial, None);
             }
             req = Request::from_parts(parts, body);
         }
@@ -2112,7 +2112,7 @@ async fn handle_inner(
                 "gRPC requires HTTP/2 POST",
             );
         }
-        crate::guard::ensure_request_id(&mut ctx);
+        crate::edge_guard::ensure_request_id(&mut ctx);
         let host = ctx.host.clone();
         // The WAF's body phase the edge guard left pending runs in `grpc`,
         // after the gRPC guard has read the first frames (`GRPC_FIELDS`).
@@ -2137,11 +2137,11 @@ async fn handle_inner(
         policy.sites.get(&site.name).cloned()
     };
     if is_websocket(&req) {
-        crate::guard::ensure_request_id(&mut ctx);
+        crate::edge_guard::ensure_request_id(&mut ctx);
         // RFC 6455 / RFC 9110 §7.8: WebSocket GET upgrades must not carry a
         // request body. Rejecting non-empty bodies prevents smuggling and
         // closes the deferred WAF Phase 2 (`WafBodyPending`) bypass.
-        if crate::guard::declares_body(req.headers(), req.body())
+        if crate::edge_guard::declares_body(req.headers(), req.body())
             || req.headers().contains_key(header::TRANSFER_ENCODING)
         {
             log.finish(&app, &site, 400, None, "rejected:upgrade_with_body");
@@ -2152,7 +2152,7 @@ async fn handle_inner(
         }
         if req
             .extensions_mut()
-            .remove::<crate::guard::WafBodyPending>()
+            .remove::<crate::edge_guard::WafBodyPending>()
             .is_some()
             && let (Some(waf), true) = (&waf, mode != WafMode::Off)
         {
@@ -2162,7 +2162,7 @@ async fn handle_inner(
             {
                 log.set_waf(tag);
                 log.finish(&app, &site, denial.status, None, "rejected:waf");
-                return crate::guard::denial_response(&denial, None);
+                return crate::edge_guard::denial_response(&denial, None);
             }
             req = Request::from_parts(parts, body);
         }
@@ -2226,7 +2226,7 @@ async fn handle_inner(
     };
     // HTTP/2 bodies need neither Content-Length nor Transfer-Encoding; the
     // body stream itself knows whether anything follows the headers.
-    let has_body = crate::guard::declares_body(req.headers(), req.body());
+    let has_body = crate::edge_guard::declares_body(req.headers(), req.body());
     // Resolve API operation, standalone JSON schema, and Content-Type even when
     // `!has_body` so required request bodies (`requestBody.required = true` or
     // `[sites.schemas]`) cannot be bypassed by omitting Content-Length or
@@ -2291,7 +2291,7 @@ async fn handle_inner(
             || graphql_guard.is_some())
     {
         use wafi_common::future::StreamExt;
-        crate::guard::ensure_request_id(&mut ctx);
+        crate::edge_guard::ensure_request_id(&mut ctx);
         let initial_reserve = declared.unwrap_or(0);
         let Some(mut mem_permit) = app.body_budget.try_reserve(initial_reserve) else {
             app.metrics
@@ -2565,7 +2565,7 @@ async fn handle_inner(
         }
     }
     if let (Some(gql), Some(refusal)) = (graphql_guard, graphql_refusal) {
-        crate::guard::ensure_request_id(&mut ctx);
+        crate::edge_guard::ensure_request_id(&mut ctx);
         let block = gql.config.enforce == crate::api::ApiEnforce::Block;
         let detail = match &refusal.operation {
             Some(op) => format!("op={op} {}", refusal.message),
@@ -2599,7 +2599,7 @@ async fn handle_inner(
         if action == crate::api::PolicyAction::Ignore {
             continue;
         }
-        crate::guard::ensure_request_id(&mut ctx);
+        crate::edge_guard::ensure_request_id(&mut ctx);
         let block = action == crate::api::PolicyAction::Block;
         let source = if violation.signal == "bola_suspect" {
             "api_bola"
@@ -2717,7 +2717,7 @@ async fn handle_inner(
     let (target, stripped) = route.upstream_target(path_and_query);
     forwarded_prefix(&mut headers, stripped);
     if !site.rules.headers.request.is_empty() || !route.headers.request.is_empty() {
-        crate::guard::ensure_request_id(&mut ctx);
+        crate::edge_guard::ensure_request_id(&mut ctx);
     }
     prepare(&app, &site, route, &ctx, &ctx.host, &parts, &mut headers);
     if inspect_responses || api_inspect_responses {
@@ -3053,7 +3053,7 @@ async fn handle_inner(
                     (Some(waf), Some(insp))
                         if inspect_responses && insp.inspects_headers(&headers) =>
                     {
-                        crate::guard::ensure_request_id(&mut ctx);
+                        crate::edge_guard::ensure_request_id(&mut ctx);
                         let waf_req_headers = parts
                             .extensions
                             .get::<WafWireHeaders>()
@@ -3062,7 +3062,7 @@ async fn handle_inner(
                         let head = RequestHead {
                             method: parts.method.as_str(),
                             uri: path_and_query,
-                            version: crate::guard::http_version(parts.version),
+                            version: crate::edge_guard::http_version(parts.version),
                             headers: waf_req_headers,
                             authority: parts.uri.authority().map(|a| a.as_str()),
                             peer: SocketAddr::new(ip, peer.port()),
@@ -3277,7 +3277,7 @@ async fn body_phase(
     let head = RequestHead {
         method: parts.method.as_str(),
         uri,
-        version: crate::guard::http_version(parts.version),
+        version: crate::edge_guard::http_version(parts.version),
         headers: waf_req_headers,
         authority: parts.uri.authority().map(|a| a.as_str()),
         peer: SocketAddr::new(ctx.ip, peer.port()),
@@ -3290,7 +3290,7 @@ async fn body_phase(
         Ok(verdict) => verdict?,
         Err(crate::compute::Busy(_)) => return waf_busy(app, mode),
     };
-    let (tag, denial) = crate::guard::waf_verdict(
+    let (tag, denial) = crate::edge_guard::waf_verdict(
         app,
         ctx,
         mode,
@@ -3457,7 +3457,7 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
                     && (c.body_read
                         || c.parts
                             .extensions
-                            .get::<crate::guard::WafBodyPending>()
+                            .get::<crate::edge_guard::WafBodyPending>()
                             .is_some())
             }
             BodyCheck::Schema => c.schema.is_some(),
@@ -3473,7 +3473,7 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
         match self {
             BodyCheck::Waf => {
                 let waf = c.waf.expect("configured");
-                crate::guard::ensure_request_id(cx.ctx);
+                crate::edge_guard::ensure_request_id(cx.ctx);
                 if let Some((tag, denial)) = Box::pin(body_phase(
                     app,
                     cx.ctx,
@@ -3491,7 +3491,7 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
                     let response = if c.graphql {
                         graphql_denial(&denial)
                     } else {
-                        crate::guard::denial_response(&denial, None)
+                        crate::edge_guard::denial_response(&denial, None)
                     };
                     return Decision::Refuse(BodyAnswer::Refused(response));
                 }
@@ -3533,7 +3533,7 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
                 let Some(errors) = errors else {
                     return Decision::Allow;
                 };
-                crate::guard::ensure_request_id(cx.ctx);
+                crate::edge_guard::ensure_request_id(cx.ctx);
                 let event = SecurityEvent::new(
                     cx.ctx,
                     parts.method.as_str(),
@@ -3812,7 +3812,7 @@ async fn api_response_fail_closed(
     json_error: &'static str,
     json_kind: &str,
 ) -> Response {
-    crate::guard::ensure_request_id(ctx);
+    crate::edge_guard::ensure_request_id(ctx);
     let event = SecurityEvent::new(
         ctx,
         req_method,
@@ -4821,7 +4821,7 @@ async fn inspect_response(
         },
     };
     if let Some(verdict) = verdict {
-        let (_, denial) = crate::guard::waf_verdict(
+        let (_, denial) = crate::edge_guard::waf_verdict(
             app,
             ctx,
             mode,
@@ -5079,7 +5079,7 @@ async fn websocket(
                     let head = RequestHead {
                         method: req.method().as_str(),
                         uri: &path_and_query,
-                        version: crate::guard::http_version(req.version()),
+                        version: crate::edge_guard::http_version(req.version()),
                         headers: waf_req_headers,
                         authority: req.uri().authority().map(|a| a.as_str()),
                         peer: SocketAddr::new(ip, peer.port()),

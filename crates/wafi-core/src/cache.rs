@@ -442,7 +442,7 @@ impl Cache {
                         *out.headers_mut() = merged_headers;
                         mark(&mut out, "fwd=stale; fwd-status=304");
                         out.extensions_mut()
-                            .insert(crate::rules::ResponseRulesApplied);
+                            .insert(crate::site_rules::ResponseRulesApplied);
                         return out;
                     }
                 }
@@ -730,7 +730,7 @@ impl Cache {
         }
         response
             .extensions_mut()
-            .insert(crate::rules::ResponseRulesApplied);
+            .insert(crate::site_rules::ResponseRulesApplied);
         response
     }
 }

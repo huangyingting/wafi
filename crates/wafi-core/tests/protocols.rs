@@ -380,7 +380,7 @@ async fn spawn_mock_mysql() -> SocketAddr {
                             tokio::time::sleep(Duration::from_millis(45)).await;
                         }
                         if sql.contains("BAD") {
-                            let err = wafi_core::protocols::mysql_err_packet(
+                            let err = wafi_core::l4_protocols::mysql_err_packet(
                                 seq.wrapping_add(1),
                                 1064,
                                 b"42000",
