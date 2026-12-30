@@ -1817,12 +1817,15 @@ fn v2_4_semantic_deepening_and_context_regressions() {
     assert!(hpp_xss.correlated);
     assert!(hpp_xss.findings.iter().any(|f| f.from_hpp_assembly));
 
+    // Cross-field promotion is removed (#165: on Dev it gained 2 attacks
+    // against 3 benign requests): the same Medium probe in two fields
+    // stays Medium.
     let multi_med = engine.detect_request(&[
         Field::new(Surface::QueryValue, Some("a"), b"{{7*7}}"),
         Field::new(Surface::QueryValue, Some("b"), b"{{9*9}}"),
     ]);
-    assert_eq!(multi_med.effective_tier, Some(Tier::High));
-    assert!(multi_med.correlated);
+    assert_eq!(multi_med.effective_tier, Some(Tier::Medium));
+    assert!(!multi_med.correlated);
 }
 
 #[test]
