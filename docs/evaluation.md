@@ -156,10 +156,10 @@ inspects every header, and a body as wafi-modsec's body processors parse
 it. So the script also runs the rule file through `wafi-modsec`
 (`semantic_ab.py`, sets `ds-<split>-<slice>`) on the same slices, and
 the report puts the two side by side; quote the rule file's row for what
-a deployment sees. On the retired Dev slices (2026-12-29) they agree on attacks but not on
-benign traffic: the rule file refuses two to three times as many
-requests: telemetry beacons sent as `text/plain` or without a
-Content-Type, which wafi-modsec parsed as forms; since it reads one JSON
+a deployment sees. On the retired Dev slices (2026-12-29) they agreed on
+attacks but not on benign traffic: the rule file refused two to three
+times as many requests: telemetry beacons sent as `text/plain` or without
+a Content-Type, which wafi-modsec parsed as forms; since it reads one JSON
 document as JSON there (2026-12-30), the gap is about half that
 (docs/waf-semantic-engine.md, "Reproducing the numbers").
 The raw-body check of a parsed body runs exactly rule 210003's languages
@@ -231,6 +231,82 @@ numbers on those four sources are "seen holdout". `nuclei_cves` is split
 anew (by CVE and year), and `openappsec_malicious`, `crs_regression`,
 `hf_aiwaf` and `payloads_curated` are new. Report the two groups apart
 until a new holdout is cut.
+
+### Baseline on wafi-datasets (2026-12-30)
+
+The first numbers on wafi-datasets, replacing the retired Dev/Holdout
+figures as the reference (those stay in docs/waf-semantic-engine.md and
+docs/semantic-declarative-engine.md, labelled). Engine at `b5a67f1`
+(tooling `2c23d55`), release build, decode on, 8 threads on this
+machine's Xeon Platinum 8370C (8 vCPU); snapshot `20261230_v1.0` (splits
+built 2026-12-30T02:17Z, salt `wafi-semantic-eval-v1`). Run:
+`scripts/eval/semantic-eval.sh --splits train,val --slices
+attacks_in_scope,benign_hard,benign_full` (20 minutes, most of it the
+rule file's replay of the benign slices). `locked_holdout` and
+`eval_temporal` were not run.
+
+| Split | Slice | `n` | engine M+ / H | rule file refused (M+) |
+| --- | --- | ---: | ---: | ---: |
+| train | `attacks_in_scope` (recall) | 217,939 | 82.357% / 75.297% | 83.940% (182,937) |
+| train | `benign_hard` (FPR) | 230,468 | 0.488% / 0.165% | 0.339% (781) |
+| train | `benign_full` (FPR) | 779,819 | 0.294% / 0.073% | 0.288% (2,242) |
+| val | `attacks_in_scope` (recall) | 28,727 | 86.459% / 78.790% | 88.102% (25,309) |
+| val | `benign_hard` (FPR) | 31,166 | 0.244% / 0.087% | 0.234% (73) |
+| val | `benign_full` (FPR) | 104,468 | 0.236% / 0.040% | 0.255% (266) |
+
+Attack recall counts every in-scope request, `minimal_probe` ones too
+(train: 22,572 requests, 13.8% M+); `strong_construct` alone is 90.28% /
+82.60% M+ / H on train. Per language, strict single-language
+`strong_construct` attacks (M+ / H recall):
+
+| Language | train `n` | train | val `n` | val |
+| --- | ---: | ---: | ---: | ---: |
+| `sql` | 97,663 | 98.09% / 91.21% | 13,143 | 98.56% / 91.73% |
+| `path` | 46,543 | 72.18% / 59.15% | 6,776 | 73.07% / 58.07% |
+| `xss` | 30,920 | 97.35% / 97.04% | 4,474 | 97.83% / 97.54% |
+| `shell` | 2,832 | 68.75% / 64.37% | 749 | 80.64% / 77.44% |
+| `ssrf` | 1,633 | 97.49% / 93.20% | 85 | 100.00% / 98.82% |
+| `template` | 614 | 73.62% / 62.70% | 50 | 88.00% / 76.00% |
+| `xml` | 351 | 94.02% / 92.31% | 42 | 92.86% / 88.10% |
+| `lookup` | 172 | 93.60% / 77.33% | 108 | 99.07% / 98.15% |
+| `nosql` | 151 | 96.03% / 94.70% | 21 | 95.24% / 95.24% |
+| `deser` | 149 | 63.76% / 63.76% | 20 | 65.00% / 65.00% |
+| `code` | 111 | 82.88% / 82.88% | 92 | 85.87% / 85.87% |
+| `ldap` | 100 | 66.00% / 60.00% | 17 | 82.35% / 76.47% |
+| `xpath` | 33 | 75.76% / 69.70% | 5 | 80.00% / 80.00% |
+| micro | 181,272 | 90.69% / 83.42% | 25,582 | 91.04% / 83.38% |
+| macro (mean of 13) | | 83.04% / 77.57% | | 87.58% / 83.73% |
+
+Benign FPR (engine, M+) by source, train / val `benign_full`:
+`openappsec_legit` (web browsing) 0.186% / 0.120%; `wamm` (application
+traffic) 1.069% / 0.969%; `hf_aiwaf` (synthetic hard benign) 0.234% /
+0.115%; `crs_regression` (CRS's own false-positive cases, 665 / 96
+requests) 5.41% / 3.13%. WAMM's rate is six to eight times browsing's.
+Mutation retention
+on train attacks is 98.2–100% per transform (`sql_inline_comment` the
+lowest); `detect_request` adds +24 / +25 attacks (M+ / H) over the
+per-field verdict on train and no benign request.
+
+**API security** (`api_cve_eval`, docs/WAFI_INTEGRATION.md's commands,
+`--benign 02_splits/val/benign_full.jsonl.zst` with no limit):
+
+| Set | requests | refused by the baseline contract | KEV | IDOR/BOLA traversal caught |
+| --- | ---: | ---: | ---: | ---: |
+| `cves_api_security` | 1,430 | 1,429 (99.93%) | 169/169 | 10/10 (0/10 single-ID false positives) |
+| `cves_api_security_temporal` | 681 | 680 (99.85%) | 75/75 | 6/6 (0/6) |
+
+The contract is a generic one with no CVE pattern, so a CVE request is
+refused because its endpoint is undocumented (`unknown_endpoint`, every
+refusal); the one passed is `GET /health`, which the contract documents
+as public. By category (all): `auth_bypass_bac` 1,018/1,019,
+`shadow_exposure` 317/317, `graphql` 60/60, `idor_bola` 34/34. With
+`--benign`, a contract learned per site (Host) from every other request
+of `val/benign_full` refuses 35.05% of the rest (18,033 / 51,449; 2,320
+hosts, about 45 requests each): 13,190 undocumented endpoints, 3,187
+schema drift, 1,284 parameter-location conflicts, 372 parameter values.
+Browsing traffic over a few dozen requests a host is the worst case for
+a learned contract (every new asset path is an unknown endpoint); it is a
+baseline for the learning, not a deployment FPR.
 
 ### 3. Protocol correctness and smuggling
 
@@ -408,7 +484,7 @@ failing.
 | E7 BlazeHTTP | `blazehttp.sh`, `blazehttp-eval.patch` | done |
 | E9/E10 attack datasets, CVE PoCs | `datasets.sh`, `attackset.py` (the files are fetched at run time, pinned by commit and SHA-256, into `~/wafi-work/testdata/evalx`; never committed) | done |
 | E11 default against tuned CRS | `tuned.sh` (makes the `-tuned` variants; `LEVELS` in `blazehttp.sh`) | done |
-| E12 open-appsec WAF Comparison Project | deferred (the data is fetched and pinned: legitimate.zip sha256 `58faee18…d778`, malicious.zip `131314e5…7b2b`, into `~/wafi-work/testdata/wcp`) | deferred |
+| E12 open-appsec WAF Comparison Project | deferred (its requests are in wafi-datasets, sources `openappsec_legit` and `openappsec_malicious`, split across `train`, `val` and `locked_holdout`) | deferred |
 | E14 WAFFLED parsing discrepancies | `waffled.sh`, `waffled.py` (the source fetched at run time, pinned by commit and SHA-256; the echo servers built in docker on the backend; the backend's nginx routes `X-Waffled-Port` to them during the run) | done |
 | E13 waf-bypass (nemesida) | `wafbypass.sh`, `wafbypass.py` (the tool pinned by commit and SHA-256, run from the client in a virtual environment) | done |
 | E15 adversarial mutation | `mutation.sh`, `mutation.py` (AutoSpear and WAF-A-MoLE pinned by commit and SHA-256; their mutation code, our block/pass oracle) | done |

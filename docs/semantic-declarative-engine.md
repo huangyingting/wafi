@@ -359,6 +359,9 @@ read. Then shadow mode (#118) before the hand-written code is deleted.
 
 ## 7. Pilot results (2026-12-30, Dev only)
 
+These figures were measured on the retired Dev/Holdout slices; the current baseline,
+on wafi-datasets `train` and `val`, is in docs/evaluation.md ("Baseline on wafi-datasets").
+
 ### 7.1 What was built
 
 | Part | Where | Size |
