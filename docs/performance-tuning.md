@@ -1,21 +1,106 @@
-# Performance tuning wafi-gateway: a field course
+# Performance tuning wafi-gateway: what was measured and what was decided
 
-What we learned taking the gateway from 35,000 to 78,000 proxied requests a
+This document records every tuning step of the gateway's serving path:
+the question that started it, how it was measured, the result (with the
+build and date it was measured on) and what was decided. It is for a
+developer who wants to know why the code is the way it is before changing
+it, or who is about to tune something similar and wants the method and
+the pitfalls.
+
+How it fits with the other performance documents:
+- [performance-architecture.md](performance-architecture.md): how the
+  gateway is built for speed today (threads, the request path, the WAF,
+  caches, SIMD selection, the release build). Start there.
+- [performance-practices.md](performance-practices.md): the rules the
+  project optimises by, distilled from the sections below and from
+  replacing third-party crates.
+- [proxy-benchmark-results.md](proxy-benchmark-results.md): the current
+  results against nginx, HAProxy, Envoy and Caddy.
+
+**How to read it.** Each section opens with a summary: the question, the
+method, the result and the decision. The details follow. Sections 0–21
+are history: they were measured on 2026-12-24 and 2026-12-25, when the
+gateway still used hyper, axum and the `http` crate, and then on the first
+version of WaFi's own HTTP stack. Their code names refer to code that has
+since been replaced and their numbers are **superseded**; the lessons and
+the habits still hold. Sections 22–28 (2026-12-27 to 2026-12-29) describe
+the current code.
+
+## Contents
+
+| § | Question | Decision | Measured |
+| --- | --- | --- | --- |
+| **Part 1** | **The first round, on hyper (history)** | | |
+| [0](#0-the-bench) | How to measure a proxy fairly? | always beside nginx and Caddy on the same VMs | 2026-12-24 |
+| [1](#1-read-cpu-before-reading-anything-else) | Where to look first? | high CPU: profile; low CPU: find the wait | 2026-12-24 |
+| [2](#2-the-helloretryrequest-trap-1482--7675-tls-connectionss) | Why were TLS handshakes slow at low CPU? | offer only X25519MLKEM768, X25519, P-256 (adopted) | 2026-12-24 |
+| [3](#3-never-sleep-while-waiting-for-bytes) | Why did browser handshakes pay 5 ms more? | peek without sleeping (adopted) | 2026-12-24 |
+| [4](#4-small-kernel-defaults) | Was the listen backlog too small? | backlog 4096 (adopted) | 2026-12-24 |
+| [5](#5-profiling-rust-in-production) | How to profile the stripped release binary? | profiling builds in a separate target directory | 2026-12-24 |
+| [6](#6-the-per-request-tax-35396--46283-reqs) | What did a flat profile mean? | remove small per-request costs (adopted) | 2026-12-24 |
+| [7](#7-pay-only-for-what-you-use-46283--56698-reqs) | What did unused middleware cost? | install layers only when configured (adopted) | 2026-12-24 |
+| [8](#8-count-syscalls-before-blaming-the-kernel) | Were syscalls the gap to nginx? | no: user-space CPU per request was | 2026-12-24 |
+| [9](#9-thread-per-core-57998--68422-reqs) | Did work stealing cost locality? | one runtime per core, on by default (adopted) | 2026-12-24 |
+| [10](#10-xdp-on-azure-with-accelerated-networking) | Does XDP work under Azure's accelerated networking? | yes; driver-level drops kept | 2026-12-24 |
+| [11](#11-a-future-is-memory-35) | What did large futures cost? | box rare branches (adopted) | 2026-12-24 |
+| [12](#12-one-pipeline-not-a-stack-of-layers-11) | What did the remaining layers cost? | one direct pipeline (adopted) | 2026-12-24 |
+| [13](#13-own-the-upstream-connections-89) | What did a general client pool cost? | per-thread upstream lists (adopted) | 2026-12-24 |
+| [14](#14-count-allocations-not-allocator-time-47--30) | Which allocations to remove? | count them per request, remove one by one | 2026-12-24 |
+| [15](#15-what-was-left-on-2026-12-24) | What was left? | replace hyper (§17) | 2026-12-24 |
+| [16](#16-checklist) | – | the checklist (still current) | – |
+| **Part 2** | **Replacing hyper with wafi-http (history)** | | |
+| [17](#17-replacing-hyper-with-wafi-http) | What stood between WaFi and nginx on HTTP/1.1? | profile the gap to the microsecond | 2026-12-25 |
+| [18](#18-eliminate-per-request-work-before-touching-simd-396k--433k-594--146-allocations-a-request) | Where did 18 µs of user CPU a request go? | remove per-request work first (adopted) | 2026-12-25 |
+| [19](#19-the-headermap-resize-cascade-146--578-allocations-a-request-0-reallocations) | Why 14.6 allocations a request? | pre-size header maps (adopted, since replaced) | 2026-12-25 |
+| [20](#20-disassemble-the-async-future-49-kb-stack-frames-and-a-global-lock-433k--492k) | Why was `memmove` hot? | small hot futures, cold paths boxed (adopted) | 2026-12-25 |
+| [21](#21-what-was-left-on-2026-12-25-and-when-to-stop) | Is the last 5% on HTTP/1.1 worth it? | stop tuning HTTP/1.1 there | 2026-12-25 |
+| **Part 3** | **Current measurements** | | |
+| [22](#22-measured-not-adopted-kernel-tls-and-io_uring-2026-12-27) | Do kernel TLS or io_uring pay? | neither on Azure (not adopted) | 2026-12-27 |
+| [23](#23-start-up-reloads-and-idle-connections-2026-12-28) | Why slow start-up, reloads and large idle connections? | kernel entropy, signal first, own TLS buffers (adopted) | 2026-12-28/29 |
+| [24](#24-measured-not-adopted-conntrack-notrack-and-steering-connections-by-cpu-2026-12-29) | Do untracked connections or CPU steering pay? | no measurable gain (not adopted) | 2026-12-29 |
+| [25](#25-proxied-header-maps-from-parsed-fields-2026-12-29) | What did building header maps cost? | build maps from parsed fields (adopted) | 2026-12-29 |
+| [26](#26-where-the-cycles-go-cache-branch-and-atomic-costs-per-request-2026-12-29) | Without hardware counters, where do the cycles go? | front-end bound: work on code layout | 2026-12-29 |
+| [27](#27-code-layout-from-profiles-pgo-then-bolt-2026-12-29) | Do PGO and BOLT pay? | PGO for every release; BOLT opt-in | 2026-12-29 |
+| [28](#28-string-functions-for-the-static-release-wafi-mem-2026-12-29) | Why was the static (musl) build slower? | own `memcpy` and kin for musl x86-64 (adopted) | 2026-12-29 |
+
+## Terms and machines
+
+| Term | Meaning |
+| --- | --- |
+| req/s | proxied requests per second, the load generator's count |
+| CPU µs a request | the proxy's busy CPU time divided by the requests it served; "user" counts only user-space time |
+| the first bench | three Azure VMs created by `scripts/bench/rig.sh` and driven by `scripts/bench/run.py` (§0); used for §0–§16 |
+| the local pinned rig | one Linux host, with the backend, the proxy and the load generator pinned to separate cores (§17); used for §17–§21 |
+| a rig | three Azure Spot VMs (proxy D4s_v5 with 4 vCPUs, client D16s_v5, backend D8s_v5) created by `scripts/bench/proxies/up.sh`; several exist, numbered by `RIG=n` ([build-and-rigs.md](build-and-rigs.md), [scripts/bench/proxies/README.md](../scripts/bench/proxies/README.md)); used from §22 on. A/B comparisons run both sides on one rig |
+| the build VM | the 48-core Azure Spot VM where the project is built, tested and run under callgrind ([build-and-rigs.md](build-and-rigs.md)) |
+| callgrind | valgrind's tool that counts executed instructions exactly, unaffected by machine load |
+| `alloc_per_request` | an example program (`crates/wafi-gateway/examples/alloc_per_request.rs`) that runs the gateway in process on one current-thread runtime and counts instructions (under callgrind) and allocations per request. Modes: `plain`, `tls`, `tls-new`, `h2`, `waf-get`, `waf-json`, `waf-sites`, `waf-large`; `UPSTREAM=nginx` makes its upstream answer with nginx's response fields |
+| PMU | a CPU's hardware performance-monitoring unit (cycles, cache and branch misses); Azure VMs expose none, see §26 |
+
+---
+
+## Part 1: the first round, on hyper (2026-12-24, history)
+
+*This part took the gateway from 35,000 to 78,000 proxied requests a
 second, and new TLS connections from 1,482 to 8,500 a second, on the same
 4-vCPU Azure VM (static release, median of three rounds;
-`bench-results/README.md`). It is written as a course: each lesson is a symptom, how it
-was found, the cause, the fix and what it bought, then the habit to keep.
-The wrong turns are included, because they cost as much time as the fixes
-and teach as much.
+[bench-results/README.md](../bench-results/README.md), raw data in
+`bench-results/`). It is written as a course: each lesson is a symptom,
+how it was found, the cause, the fix and what it bought, then the habit to
+keep. The wrong turns are included, because they cost as much time as the
+fixes and teach as much. The gateway then used hyper, h2, reqwest, axum
+and the `http` crate; the lessons name the code as it was.*
 
-Results and raw data: `bench-results/`. Scripts: `scripts/bench/`.
+### 0. The bench
 
-Written 2026-12-24, when the gateway still used hyper, h2, reqwest and the
-`http` crate; the lessons name the code as it was then. The HTTP stack has
-since been replaced by WaFi's own (docs/http-architecture.md), and the
-current measurements are in docs/proxy-benchmark-results.md.
-
-## 0. The bench
+> **Question.** How to measure a proxy so that its number means
+> something?
+>
+> **Method.** Three Azure VMs; nginx and Caddy measured on the same
+> machines with the same certificate and upstream.
+>
+> **Decision.** Every result is reported beside a reference proxy on the
+> same machines.
 
 | Machine | Role | Size |
 | --- | --- | --- |
@@ -24,7 +109,8 @@ current measurements are in docs/proxy-benchmark-results.md.
 | bench-backend | upstream: nginx serving fixed 1 KB / 16 KB bodies | D4s_v5 |
 
 * **The machines.** All are Spot VMs with Accelerated Networking (the NIC's
-  Mellanox VF), in one subnet, running Ubuntu 24.04 with kernel 7.0.
+  Mellanox virtual function), in one subnet, running Ubuntu 24.04 with
+  kernel 7.0.
 * **Fairness.**
   * TLS 1.3 with the same P-256 certificate.
   * The same upstream.
@@ -34,16 +120,21 @@ current measurements are in docs/proxy-benchmark-results.md.
     time window.
 * **No SSH.** Everything runs through `az vm run-command`
   (`scripts/bench/run.py`). Binaries travel through a storage account with
-  Entra-only access and short user-delegation SAS URLs.
+  Entra-only access and short user-delegation SAS URLs. (The later rigs,
+  §22 on, are reached by SSH on private addresses.)
 
 **Habit: measure against a reference on the same machine.** A number alone
 ("35k req/s") says nothing. Next to nginx (102k) and Caddy (23k) on the same
 VM, it says exactly how much is left on the table.
 
-## 1. Read CPU before reading anything else
+### 1. Read CPU before reading anything else
 
-The first run gave 35k req/s for keep-alive traffic at 99% CPU, and **1,482
-new TLS connections/s at 31% CPU**. Caddy did 6,323 at 98%.
+> **Question.** The first run gave 35k req/s for keep-alive traffic at 99%
+> CPU, and 1,482 new TLS connections/s at only 31% CPU (Caddy: 6,323 at
+> 98%). Where to look first?
+>
+> **Decision.** Read the CPU first: busy means profile, idle means find
+> the wait.
 
 * **High CPU, low throughput:** the code does too much per request, so
   profile it.
@@ -51,9 +142,22 @@ new TLS connections/s at 31% CPU**. Caddy did 6,323 at 98%.
   trip, a queue), so look for the wait, not the hot loop.
 
 Per-thread CPU (`top -H`) showed all four runtime threads at 30%: not one
-thread holding everything up. Something made every handshake wait.
+thread holding everything up. Something made every handshake wait (§2).
 
-## 2. Lesson: the HelloRetryRequest trap (1,482 → 7,675 TLS connections/s)
+### 2. The HelloRetryRequest trap (1,482 → 7,675 TLS connections/s)
+
+> **Question.** Why did new TLS connections wait, at low CPU?
+>
+> **Method.** Time the phases, remove layers, read the wire (`tcpdump`)
+> and the protocol (`openssl s_client -trace`).
+>
+> **Result** (2026-12-24, the first bench). rustls asked most clients to
+> repeat their hello with another key-exchange group. Offering only the
+> groups clients send shares for: 1,482 → 7,675 new connections/s.
+>
+> **Decision.** Adopted: the server offers X25519MLKEM768, X25519 and
+> P-256 (`edge::server_provider` in `crates/wafi-core/src/edge.rs`),
+> pinned by a unit test.
 
 **Finding it.**
 
@@ -92,9 +196,18 @@ about 60% more than nginx's 5,835 on the same VM.
 * Isolate by removing one layer at a time (TLS off, upstream direct).
 * When a number is low and the CPU is idle, count round trips.
 
-## 3. Lesson: never sleep while waiting for bytes
+### 3. Never sleep while waiting for bytes
 
-The JA4 fingerprint peeks at the ClientHello before rustls reads it. When
+> **Question.** Why did every browser handshake take 5 ms or more longer?
+>
+> **Result** (2026-12-24). The JA4 fingerprinting code slept 5 ms when a
+> ClientHello had not fully arrived.
+>
+> **Decision.** Adopted: a non-blocking peek that waits on readiness
+> (`crates/wafi-core/src/security/ja4.rs`).
+
+The JA4 fingerprint (a hash of the ClientHello's fields that identifies
+the client software) peeks at the ClientHello before rustls reads it. When
 the hello was incomplete, the code slept 5 ms and peeked again. Browsers'
 post-quantum hellos (about 1.8 KB) span two TCP segments, so every browser
 handshake paid 5 ms or more.
@@ -113,21 +226,34 @@ two parts 30 ms apart and expects it whole, promptly, still unconsumed.
 **Habit:** a fixed `sleep` in an I/O path is almost always latency waiting
 to be found under load.
 
-## 4. Lesson: small kernel defaults
+### 4. Small kernel defaults
 
-`ss -ltn` showed the listener's backlog at 128, the Rust standard library's
-default; nginx asks for 511, and Go servers for `somaxconn`. Bursts of new
-connections beyond the queue are dropped and retried a second later. The
-listener now asks for 4096 (`handoff::deepen_backlog`; calling `listen()`
-again on a listening socket only changes the backlog).
+> **Question.** Were bursts of new connections dropped by the listener?
+>
+> **Result** (2026-12-24). The listen backlog was 128, the Rust standard
+> library's default.
+>
+> **Decision.** Adopted: the listener asks for 4096
+> (`handoff::deepen_backlog` in `crates/wafi-core/src/handoff.rs`).
+
+`ss -ltn` showed the listener's backlog at 128; nginx asks for 511, and Go
+servers for `somaxconn`. Bursts of new connections beyond the queue are
+dropped and retried a second later. Calling `listen()` again on a
+listening socket only changes the backlog, so the gateway does that.
 
 **Habit:** read what the process actually got (`ss -ltn`, `ulimit -n`,
 `sysctl`), not what you think you configured.
 
-## 5. Lesson: profiling Rust in production
+### 5. Profiling Rust in production
 
-The release binary is stripped, so perf shows addresses only. Two builds
-made profiling possible:
+> **Question.** How to profile the release binary, which is stripped?
+>
+> **Method.** Two extra builds of the same optimisation: one with symbols,
+> one with frame pointers for call graphs.
+>
+> **Decision.** Profiling builds go to a separate target directory, so the
+> measured release binary stays the same. Inclusive percentages in async
+> code are cross-checked with a measurement.
 
 ```bash
 # symbols, same optimisation
@@ -145,17 +271,28 @@ perf report --no-children --sort symbol     # where the CPU is spent itself
 perf report --children --sort symbol        # inclusive: what a function causes
 ```
 
+(The current scripts do this for you: `scripts/profile/profile.sh` locally
+and `scripts/bench/proxies/profile.sh` on a rig, which records DWARF call
+graphs (`--call-graph dwarf`) of a build with line tables; see
+[flamegraphs/README.md](flamegraphs/README.md).)
+
 **Pitfall: inclusive time in async code.** A middleware's inclusive
 percentage does not include work done after its future returns. The
-response body is polled later, from hyper's dispatcher. Subtracting nested
-middleware percentages to get "the cost of each layer" gave wrong answers
-in one round. Cross-check any conclusion with a measurement.
+response body is polled later, from the HTTP server's dispatcher.
+Subtracting nested middleware percentages to get "the cost of each layer"
+gave wrong answers in one round. Cross-check any conclusion with a
+measurement.
 
-## 6. Lesson: the per-request tax (35,396 → 46,283 req/s)
+### 6. The per-request tax (35,396 → 46,283 req/s)
 
-The flat profile had no hot spot: the allocator (mimalloc) took about 10%,
-and the rest was spread over dozens of functions. That shape means many
-small costs per request. Fixes:
+> **Question.** The profile was flat: the allocator (mimalloc) about 10%,
+> the rest spread over dozens of functions. What does that shape mean?
+>
+> **Result** (2026-12-24). Many small costs per request. Removing them:
+> 35,396 → 46,283 req/s.
+>
+> **Decision.** Adopted; every allocation on the request path is
+> questioned.
 
 * **The upstream client.** Proxied requests went through reqwest, which
   parses a URL (`url::Parser`) and adds layers for every request. Now they
@@ -175,7 +312,16 @@ small costs per request. Fixes:
 **Habit:** in a proxy every allocation is paid per request. Ask of each
 one: is it needed, is it needed now, can it be borrowed?
 
-## 7. Lesson: pay only for what you use (46,283 → 56,698 req/s)
+### 7. Pay only for what you use (46,283 → 56,698 req/s)
+
+> **Question.** What did middleware that the configuration did not use
+> cost?
+>
+> **Result** (2026-12-24). Six layers on every request, each boxing a
+> future and cloning a service. Installing them only when used: +22%.
+>
+> **Decision.** Adopted. Today the router's optional stages are chosen in
+> `public_service` and `stages` (`crates/wafi-core/src/lib.rs`).
 
 Each axum `from_fn` middleware boxes a future and clones the inner service,
 for every request. The public router stacked six of them unconditionally:
@@ -201,53 +347,78 @@ binary. Download to a temporary file and `mv` it into place.
 `--version`, or a symbol you just added) before believing a number, whether
 it is a gain or a loss.
 
-## 8. Lesson: count syscalls before blaming the kernel
+### 8. Count syscalls before blaming the kernel
 
-The kernel took about 40% of CPU, so the obvious suspect was syscalls:
+> **Question.** The kernel took about 40% of the CPU. Were syscalls the
+> gap to nginx?
+>
+> **Method.** Count syscalls per request with `perf stat`.
+>
+> **Result** (2026-12-24). 4.3 syscalls a request against nginx's 6.3. The
+> gap was user-space CPU: about 95 µs a request against nginx's 43 µs.
+>
+> **Decision.** Work on user-space CPU (§9 on).
 
 ```bash
 perf stat -e raw_syscalls:sys_enter -p <pids> -- sleep 8
 ```
 
-wafi-gateway made 4.3 syscalls per request, nginx 6.3. So the gap was not
-the number of syscalls but user-space CPU per request: about 95 µs against
-nginx's 43 µs.
-
 **Habit:** turn a hunch into a per-request number before acting on it.
 
-## 9. Lesson: thread per core (57,998 → 68,422 req/s)
+### 9. Thread per core (57,998 → 68,422 req/s)
 
-Two entries stood out in the profile: hyper's client channel (`Rx<Envelope>`)
-and tokio's waker machinery.
+> **Question.** The profile showed hyper's client channel and tokio's
+> waker machinery. Did the work-stealing runtime cost locality?
+>
+> **Method.** The same binary with both runtime models.
+>
+> **Result** (2026-12-24). One single-threaded runtime per core: HTTP/1.1
+> +18%, HTTP/2 +21%.
+>
+> **Decision.** Adopted: `edge.per_core_runtime`, on by default
+> (`edge::accept_loops`; [performance-architecture.md](performance-architecture.md) §1.1).
 
-* **Where the cost came from.** Each proxied request crosses from the
+* **Where the cost came from.** Each proxied request crossed from the
   connection's task to the upstream connection's task, and back. On tokio's
-  work-stealing runtime those tasks often run on different cores. That
-  means two cross-core wakeups per request (futexes, inter-processor
-  interrupts) and caches that are always cold.
+  work-stealing runtime those tasks often ran on different cores. That
+  meant two cross-core wake-ups per request (futexes, inter-processor
+  interrupts) and caches that were always cold.
 * **The nginx model.** nginx never does this: each worker is
   single-threaded and owns its connections.
 * **Fix: `edge.per_core_runtime`, on by default.**
   * One single-threaded tokio runtime per core.
-  * Each accepts from the same listening socket.
+  * Each accepts from the same listening socket (today each has its own
+    socket of one `SO_REUSEPORT` group).
   * The upstream client is thread-local, so the upstream connections a
     request uses live on its core too.
   * Background tasks (health checks, exporters, HTTP/3, TCP proxies) stay
     on the main runtime.
-* **Result.** Measured on the same binary both ways: HTTP/1.1 +18%,
-  HTTP/2 +21%.
 
 **Habit:** a runtime's scheduling model is a performance decision. Work
 stealing balances uneven work; a proxy's requests are uniform and benefit
 more from locality.
 
-## 10. Lesson: XDP on Azure with Accelerated Networking
+### 10. XDP on Azure with Accelerated Networking
+
+> **Question.** Does the gateway's XDP guard (an eBPF program that drops
+> banned sources' packets in the network driver,
+> `crates/wafi-core/src/xdp.rs`) work on Azure VMs with Accelerated
+> Networking?
+>
+> **Method.** A 2.2 Mpps UDP flood from a banned source, with and without
+> the guard; the drop counted by the NIC's own counters.
+>
+> **Result** (2026-12-24). Dropped in the driver; legitimate p99 2.9 ms
+> with the guard, 807 ms without.
+>
+> **Decision.** Kept.
 
 * **Prove the path.** Under Accelerated Networking, packets arrive through
-  the Mellanox VF, not netvsc. netvsc passes the XDP program to the VF
-  driver, and the VF does not list it in `ip link`. The proof is the VF's
-  own counters: `ethtool -S eth0 | grep rx_xdp_drop` (2,165,612/s) matched
-  the guard's `denied` counter (2,165,578/s).
+  the Mellanox virtual function (VF), not the synthetic netvsc device.
+  netvsc passes the XDP program to the VF driver, and the VF does not list
+  it in `ip link`. The proof is the VF's own counters:
+  `ethtool -S eth0 | grep rx_xdp_drop` (2,165,612/s) matched the guard's
+  `denied` counter (2,165,578/s).
 * **Drop in the driver.** A 2.2 Mpps UDP flood from a banned source was
   dropped in the driver. Legitimate p99 stayed at 2.9 ms with no errors.
   Without the guard only 28% of the flood reached the stack, and the
@@ -259,13 +430,24 @@ more from locality.
   peer in tests, that means an XDP program on the peer. The first test
   failed because of this, not because of the cookies.
 
-## 11. Lesson: a future is memory (+3–5%)
+### 11. A future is memory (+3–5%)
+
+> **Question.** `memmove` was the largest single user-space entry in the
+> profile. Why?
+>
+> **Method.** Future sizes from `-Zprint-type-sizes`; before/after on one
+> machine with pinned cores (`scripts/bench/local.sh`).
+>
+> **Result** (2026-12-24). Boxing rare branches: HTTP/1.1 +3.6%, HTTP/2
+> +4.8%.
+>
+> **Decision.** Adopted; hot futures are kept small (see also §20).
 
 An `async fn`'s future holds the state of everything it awaits, so a
 function that *can* call a large future carries its size in every
 request, even when that branch never runs. Moving such a future (into a
-box, a task, a slot of hyper's dispatcher) is a `memmove` of all of it;
-`memmove` was the largest single user-space entry in the profile.
+box, a task, a slot of the server's dispatcher) is a `memmove` of all of
+it.
 
 * **Measure sizes**: `RUSTFLAGS=-Zprint-type-sizes cargo +nightly build`
   lists every future's size and its largest variants.
@@ -276,16 +458,20 @@ box, a task, a slot of hyper's dispatcher) is a `memmove` of all of it;
 * **Skip work the configuration rules out**: a site with no policy rules
   checks bans only, without the policy evaluation future.
 
-Measured on one machine with pinned cores (`scripts/bench/local.sh`):
-HTTP/1.1 +3.6%, HTTP/2 +4.8%.
-
 **Habit:** in async Rust, size is a cost. Keep the hot path's futures
 small and box what is rare.
 
-## 12. Lesson: one pipeline, not a stack of layers (+11%)
+### 12. One pipeline, not a stack of layers (+11%)
 
-After lesson 7, two `from_fn` layers were left on every request (the edge
-guard and connection tracking), inside axum's router.
+> **Question.** After §7, two middleware layers were left on every
+> request (the edge guard and connection tracking). What did they cost?
+>
+> **Result** (2026-12-24, local bench). Merging them: HTTP/1.1 +7.6%;
+> bypassing the router when nothing needs it: +3% more.
+>
+> **Decision.** Adopted: the edge guard calls the dispatcher directly,
+> and `PublicService::Direct` skips the router
+> ([performance-architecture.md](performance-architecture.md) §1.2).
 
 * **The guard calls the dispatcher directly.** It is generic over what
   runs next, so the router's handler is one function: guard, then
@@ -301,9 +487,18 @@ guard and connection tracking), inside axum's router.
   (`PublicService::Direct`): one box per request instead of axum's route,
   service and handler futures.
 
-Local bench: HTTP/1.1 +7.6% for the merge, +3% more without the router.
+### 13. Own the upstream connections (+8–9%)
 
-## 13. Lesson: own the upstream connections (+8–9%)
+> **Question.** What did a general-purpose HTTP client pool cost per
+> request?
+>
+> **Result** (2026-12-24, local bench). A per-thread list of idle
+> upstream connections, as nginx keeps: HTTP/1.1 +8%, HTTP/2 +9%.
+>
+> **Decision.** Adopted. Today `wafi_http::client::h1` keeps the idle
+> list per thread and drives each connection inline on the request's
+> task, with no task per connection
+> (`crates/wafi-core/src/upstream_pool.rs`).
 
 A general HTTP client pool, per request:
 
@@ -314,11 +509,11 @@ A general HTTP client pool, per request:
    return it.
 
 nginx keeps a plain list of idle upstream connections per worker.
-`upstream_pool.rs` does the same, using hyper only for HTTP:
+`upstream_pool.rs` then did the same, using hyper only for HTTP:
 
-* Connections are hyper's low-level client connections
+* Connections were hyper's low-level client connections
   (`hyper::client::conn::http1`), each driven by a task on the same core
-  as the requests that use it (lesson 9).
+  as the requests that use it (§9).
 * Idle connections wait in a per-thread list (most recently used first,
   expired after 90 s), with no lock.
 * A connection goes back to the list when its response body is dropped
@@ -328,17 +523,25 @@ nginx keeps a plain list of idle upstream connections per worker.
 * Origins are parsed once per upstream; the client's own request target is
   reused when it passes through whole.
 
-Local bench: HTTP/1.1 +8%, HTTP/2 +9%.
-
 **Habit:** a general-purpose component pays for cases you do not have.
 Where it sits on every request, own the part that matters and keep the
-library for the hard part (here, HTTP parsing).
+library for the hard part (then, HTTP parsing).
 
-## 14. Lesson: count allocations, not allocator time (47 → 30)
+### 14. Count allocations, not allocator time (47 → 30)
+
+> **Question.** Which allocations to remove?
+>
+> **Method.** A uprobe on the allocator during a fixed run, divided by
+> the requests served, with the stacks resolved.
+>
+> **Result** (2026-12-24). 47 allocations per proxied request, about 25 of
+> them the gateway's own; 30 after the fixes.
+>
+> **Decision.** Count per request, then remove line by line (the method
+> used again in §18–§19).
 
 The allocator's share of a profile says little about which allocations
-to remove. Counting them does: a uprobe on the allocator during a fixed
-run, divided by the requests served.
+to remove. Counting them does:
 
 ```bash
 sudo bpftrace -e 'uprobe:BIN:mi_malloc_aligned,uprobe:BIN:mi_zalloc_aligned,
@@ -362,25 +565,31 @@ gave 47 allocations per proxied request, about 25 of them ours:
 Async code makes line attribution coarse (an allocation shows on the
 `await` that polls it), so read the code the stack points to.
 
-## 15. What is left
+### 15. What was left on 2026-12-24
 
-The release stands at 83% of nginx on keep-alive HTTP/1.1, level with it
-on 16 KB bodies, and 62% on HTTP/2. It is 49% ahead of nginx on new TLS
-connections and 3–5× ahead of Caddy.
+> **Result** (2026-12-24, superseded). The release stood at 83% of nginx
+> on keep-alive HTTP/1.1, level with it on 16 KB bodies, and 62% on
+> HTTP/2; 49% ahead of nginx on new TLS connections and 3–5× ahead of
+> Caddy.
+>
+> **Decision.** Replace hyper (Part 2).
 
-* **HTTP/2.** hyper's server runs each stream as a task and shares the
+* **HTTP/2.** hyper's server ran each stream as a task and shared the
   connection through locks; nginx handles streams within one worker.
-* **Allocation.** 30 allocations per request, most in hyper, http's header
-  types and rustls. nginx allocates per request from a pool and frees it
-  in one go.
-* **Metrics.** Per-site counters are looked up by label for each request
+* **Allocation.** 30 allocations per request, most in hyper, the `http`
+  crate's header types and rustls. nginx allocates per request from a pool
+  and frees it in one go.
+* **Metrics.** Per-site counters were looked up by label for each request
   and incremented on a counter shared by all cores.
 * **What nginx does not do.** The gateway checks bans, policy and rate
   limits, tracks every connection against slow-client attacks, counts
   metrics, and can run a WAF on every request. Some of that cost is the
   product.
 
-## 16. Checklist
+### 16. Checklist
+
+Still current; [performance-practices.md](performance-practices.md) is its
+companion for components.
 
 1. Same machine, same certificate, same upstream; a reference proxy beside
    yours.
@@ -390,7 +599,7 @@ connections and 3–5× ahead of Caddy.
 4. Check what the protocol actually negotiated.
 5. Profile with symbols and frame pointers; distrust inclusive percentages
    in async code.
-6. Count per request: syscalls, allocations, wakeups.
+6. Count per request: syscalls, allocations, wake-ups.
 7. Install only what the configuration uses.
 8. Prefer locality (a runtime per core, connections per core) for
    uniform request work.
@@ -413,216 +622,305 @@ connections and 3–5× ahead of Caddy.
 
 ---
 
-## 17. Second round: replacing `hyper` with `wafi-http` and overtaking nginx
+## Part 2: replacing hyper with wafi-http (2026-12-25, history)
 
-After Lesson 15, the remaining structural ceiling was `hyper` + `axum`:
-separate per-stream Tokio tasks on HTTP/2, channel/lock handoffs between
-connection and handler, and opaque header/body types that left ~59
+*This part's numbers come from a local loopback rig and are superseded by
+[proxy-benchmark-results.md](proxy-benchmark-results.md). The header map
+types it names (`http::HeaderMap`, `http::Extensions`) were replaced
+afterwards by WaFi's own `wafi-http-types`.*
+
+### 17. Replacing hyper with wafi-http
+
+> **Question.** After §15, what stood between WaFi and nginx on plain
+> HTTP/1.1?
+>
+> **Method.** Replace hyper and axum with WaFi's own HTTP crate, then
+> profile the remaining gap on a pinned local rig.
+>
+> **Result** (2026-12-25, commit `f347b7d`). Ahead of nginx 1.24 on
+> HTTP/2 and new TLS handshakes at once, but 39.6k req/s against nginx's
+> 52.0k (76%) on plain HTTP/1.1 with 1 KiB responses.
+>
+> **Decision.** Account for every microsecond of the HTTP/1.1 gap (§18–§20).
+
+After §15, the remaining structural limit was hyper and axum: a separate
+Tokio task per HTTP/2 stream, channel and lock hand-offs between the
+connection and the handler, and header and body types that left about 59
 allocations per proxied request on a pinned loopback benchmark.
 
-We replaced `hyper` (HTTP/1.1 client/server, HTTP/2 server/client, router,
-body) with our own `wafi-http` crate: inline same-task request handling,
-per-thread upstream keep-alive pools, unzeroed pooled read/write buffers,
-SIMD-accelerated (with portable fallback) framing/token scanning, and a
-single-task multiplexed HTTP/2 engine.
+hyper (the HTTP/1.1 and HTTP/2 servers and clients), axum's router and the
+body types were replaced by WaFi's own `wafi-http` crate
+([http-architecture.md](http-architecture.md)): requests handled inline
+on the connection's task, per-thread upstream keep-alive pools, pooled
+read and write buffers that are not zeroed, framing and token scanning
+with run-time-selected SIMD (with a portable fallback), and an HTTP/2
+engine that multiplexes all of a connection's streams in one task.
 
-That immediately put WaFi ahead of nginx 1.24 on HTTP/2 and new TLS
-handshakes, yet on **plain HTTP/1.1 `/1k`** (`wrk -t4 -c128`, 2 pinned proxy
-cores, 2 backend cores, 4 load cores), baseline `wafi-http` (`f347b7d`)
-still sat at **39.6k req/s vs nginx's 52.0k req/s** (76% of nginx) —
-despite nginx using zero special SIMD instructions. Following Rule 13, we
-profiled until we knew every microsecond of that gap.
+That put WaFi ahead of nginx 1.24 on HTTP/2 and new TLS handshakes at
+once. Yet on plain HTTP/1.1 with 1 KiB responses (`wrk -t4 -c128`, 2
+pinned proxy cores, 2 backend cores, 4 load cores) the first `wafi-http`
+build (`f347b7d`) made 39.6k req/s against nginx's 52.0k (76% of nginx),
+though nginx uses no special SIMD instructions. Following checklist item
+13 (§16), the gap was profiled until every microsecond of it was
+accounted for.
 
-### Measurement discipline (pinned 3-way local rig)
+#### The pinned three-way local rig
 
-All numbers below were measured on the same Linux x86_64 host with strict
+All numbers of §17–§21 were measured on one Linux x86-64 host with strict
 CPU pinning (`taskset`):
 
-* **Cores 6–7:** `bench_backend` (fixed 1 KB / 16 KB HTTP/1.1 origin)
-* **Cores 2–3:** proxy under test (pinned with `taskset` to two cores, so `per_core_runtime = true` starts two runtimes
-  vs `nginx 1.24.0` with `worker_processes 2; worker_cpu_affinity 00000100 00001000; reuseport`)
-* **Cores 0, 1, 4, 5:** load generator (`wrk` / `h2load`)
+* **Cores 6–7:** `bench_backend` (a fixed 1 KB / 16 KB HTTP/1.1 origin).
+* **Cores 2–3:** the proxy under test. The gateway pinned to two cores
+  starts two runtimes (`per_core_runtime = true`), against nginx 1.24.0
+  with `worker_processes 2; worker_cpu_affinity 00000100 00001000;
+  reuseport`.
+* **Cores 0, 1, 4, 5:** the load generator (`wrk` / `h2load`).
 * **Symbols without bias:** `Cargo.toml` sets `strip = true` in release;
-  profiling builds used `CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=true`
-  in a separate target directory so the measured release binary stayed identical.
+  profiling builds used `CARGO_PROFILE_RELEASE_STRIP=none
+  CARGO_PROFILE_RELEASE_DEBUG=true` in a separate target directory, so the
+  measured release binary stayed identical.
 
-## 18. Lesson: eliminate per-request work before touching SIMD (39.6k → 43.3k, 59.4 → 14.6 allocs/req)
+### 18. Eliminate per-request work before touching SIMD (39.6k → 43.3k, 59.4 → 14.6 allocations a request)
 
-**Finding it.** `perf` + `bpftrace` on `f347b7d` at 39.6k req/s showed
-**37.8% user-space CPU (`18.1 µs/req`)**, **59.4 mimalloc allocations per
-request**, and heavy time in vDSO `clock_gettime`, `http::Extensions`
-hashing, `HeaderMap` rebuilding, `DashMap` emptiness probes, and `String`
-clones for `host`, `peer_ip`, `request_id`, and `PoolKey`.
+> **Question.** Where did 18.1 µs of user-space CPU a request go?
+>
+> **Method.** `perf` and `bpftrace` (allocations per request) on
+> `f347b7d` at 39.6k req/s.
+>
+> **Result** (2026-12-25, local pinned rig). HTTP/1.1 1 KiB 39.6k → 43.3k
+> req/s (+9.4%), 16 KiB 33.5k → 36.2k (+8.0%, within 3% of nginx); user
+> CPU 18.1 → 14.5 µs a request; allocations 59.4 → 14.6 a request (−75%).
+>
+> **Decision.** Adopted.
 
-**Fixes (Batch 1 & Batch 2):**
+**Finding it.** The profile showed 37.8% user-space CPU (18.1 µs a
+request), 59.4 mimalloc allocations per request, and much time in the
+vDSO's `clock_gettime`, hashing in `http::Extensions` (a type-keyed map
+attached to every request), rebuilding `HeaderMap`s, emptiness probes of
+`DashMap`s (sharded concurrent maps), and `String` clones of the host,
+peer IP, request id and upstream pool key.
 
-1. **Short-slice inline path before SIMD (`wafi-http/src/simd.rs`).**
-   HTTP header names are typically 4–16 bytes (`Host`, `Date`, `Connection`).
-   Dispatching through an indirect function pointer + AVX2 lane setup cost
-   more than scanning `< 16` bytes directly inline. Keeping the short-slice
-   portable fast path inline and reserving SIMD for `>= 16` bytes improved
-   both portable and AVX2 paths.
-2. **Known-header O(1) lookup and single-pass hop-by-hop stripping
-   (`wafi-http/src/headers.rs`, `client/h1.rs`).**
+**Fixes:**
+
+1. **A short-slice path before SIMD (`wafi-http/src/simd.rs`).** HTTP
+   header names are typically 4–16 bytes (`Host`, `Date`, `Connection`).
+   Dispatching through an indirect function pointer and setting up AVX2
+   lanes cost more than scanning fewer than 16 bytes directly. Keeping the
+   short-slice portable path inline and reserving SIMD for 16 bytes and
+   more improved both the portable and the AVX2 paths.
+2. **Known headers without hashing, and hop-by-hop headers stripped in one
+   pass (`wafi-http/src/headers.rs`, `client/h1.rs`).**
    `KnownHeader::to_header_name()` maps common headers straight to static
-   `HeaderName` constants without hashing or byte validation;
-   `to_header_map_stripped()` omits RFC 9110 §7.6.1 hop-by-hop headers and
-   `Connection`-nominated headers during construction instead of inserting
-   and removing them afterward (`send_proxied`).
-3. **Reusable per-connection header scratch & `Copy` `PoolKey`
-   (`wafi-http/src/client/h1.rs`, `server/h1.rs`).**
-   Each pooled `UpstreamConn` keeps its own `ParsedHeaders` Vec across
-   requests; `PoolKey` uses `Copy` IDs instead of cloning `(String, u16)` on
-   every checkout; Slowloris `header_deadline` is armed lazily only when a
-   read returns `Incomplete` (not on complete keep-alive requests).
-4. **Coarse monotonic clock (`CLOCK_MONOTONIC_COARSE`) & atomic fast paths
+   header names, with no hashing or byte validation;
+   `to_header_map_stripped()` leaves out the hop-by-hop headers of RFC 9110
+   §7.6.1 and those `Connection` names while building the map, instead of
+   inserting and then removing them (`send_proxied`).
+3. **Per-connection header scratch, and a `Copy` pool key
+   (`wafi-http/src/client/h1.rs`, `server/h1.rs`).** Each pooled upstream
+   connection keeps its parsed-header vector across requests; the pool key
+   is a pair of numeric ids instead of a cloned `(String, u16)` on every
+   checkout; the slow-client header deadline is armed only when a read
+   returns an incomplete head, not on every complete keep-alive request.
+4. **A coarse monotonic clock and atomic fast paths
    (`wafi-core/src/security/state.rs`, `security/mod.rs`, `balance.rs`).**
-   Coarse epoch reads cut vDSO `clock_gettime` below 0.5%; atomic counters
-   short-circuit empty bans, throttles, under-attack flags, and ASN flags
-   without touching `DashMap` shards; `InFlight::maybe` skips atomic
-   inc/dec when the balancer does not track concurrency.
-5. **Zero-`Extensions` direct pipeline & in-place upstream header prep
-   (`wafi-core/src/edge.rs`, `lib.rs`, `edge_guard.rs`, `sites.rs`, `site_proxy.rs`).**
-   `peer_ip` (`HeaderValue`) is formatted once per connection; `Site`,
-   `Policy`, and `RequestContext` pass directly by argument instead of
-   allocating an `http::Extensions` map on every request; `request_id` is
-   generated lazily only when logging/auditing/header-rules need it;
-   `Logged` boxes its disabled-by-default `RequestRecord`; and
-   `prepare_upstream_headers_in_place` mutates the request's `HeaderMap` in
-   place instead of allocating a second `HeaderMap` (verified by an
-   equivalence unit test against the builder).
+   Reading `CLOCK_MONOTONIC_COARSE` cut the vDSO's `clock_gettime` below
+   0.5%; atomic counters answer "no bans, throttles, under-attack flags or
+   ASN flags" without touching the maps' shards; `InFlight::maybe` skips
+   the in-flight count when the balancer does not use it.
+5. **No `Extensions` map on the direct pipeline, and upstream headers
+   prepared in place (`wafi-core/src/edge.rs`, `lib.rs`, `edge_guard.rs`,
+   `sites.rs`, `site_proxy.rs`).** The peer IP header value is formatted
+   once per connection; the site, policy and request context are passed as
+   arguments instead of through a per-request `Extensions` map; the request
+   id is generated only when logging, auditing or header rules need it;
+   the disabled-by-default request-log record is boxed; and
+   `prepare_upstream_headers_in_place` edits the request's header map
+   instead of allocating a second one (checked by an equivalence test
+   against the builder).
 
-**Result.** Plain H1 `/1k` rose **39.6k → 43.3k req/s (+9.4%)**, `/16k`
-rose **33.5k → 36.2k req/s (+8.0%, within 3% of nginx)**, user-space CPU
-dropped **18.1 → 14.5 µs/req**, and heap allocations fell **75%
-(`59.4 → 14.6` allocs/req)**.
+### 19. The HeaderMap resize cascade (14.6 → 5.78 allocations a request, 0 reallocations)
 
-## 19. Lesson: the `HeaderMap` resize cascade (14.6 → 5.78 allocs/req, 0 reallocs)
-
-**Finding it.** We printed a size histogram of every `mi_malloc_aligned`
-and `mi_realloc_aligned` call over 2 seconds (`N = 30,750` requests):
+> **Question.** Which of the remaining 14.6 allocations a request could
+> go?
+>
+> **Method.** A histogram of the sizes of every allocation and
+> reallocation over 2 s (30,750 requests).
+>
+> **Result** (2026-12-25, local pinned rig). 11 of them were two header
+> maps growing step by step. Pre-sizing them: 5.78 allocations a request,
+> no reallocation at all.
+>
+> **Decision.** Adopted then; the header maps have since been rebuilt on
+> WaFi's own types (§25).
 
 ```text
-malloc[4]:   2*N   malloc[8]:   2*N   malloc[16]:  2*N   malloc[32]:  2*N   (HeaderMap indices!)
-malloc[104]: 1*N   malloc[208]: 1*N   realloc[208]: 1*N  realloc[312]: 2*N  realloc[624]: 2*N  (entries!)
+malloc[4]:   2*N   malloc[8]:   2*N   malloc[16]:  2*N   malloc[32]:  2*N   (HeaderMap indices)
+malloc[104]: 1*N   malloc[208]: 1*N   realloc[208]: 1*N  realloc[312]: 2*N  realloc[624]: 2*N  (entries)
 ```
 
-**Cause.** **11 of the remaining 14.6 allocations per request** were two
-`HeaderMap` resize cascades: `to_header_map` and `to_header_map_stripped`
-called `HeaderMap::with_capacity(self.headers.len())` (often 1–2 headers).
-When `prepare_upstream_headers_in_place` added 4 `X-Forwarded-*` headers
-and `security_headers` added response headers, `http::HeaderMap` grew its
-index table (`4 → 8 → 16 → 32`) and reallocated + rehashed its entry array
-(`104 → 208 → 312 → 624`) **twice per request**.
+**Cause.** `to_header_map` and `to_header_map_stripped` called
+`HeaderMap::with_capacity(self.headers.len())`, often for 1–2 headers.
+When `prepare_upstream_headers_in_place` added four `X-Forwarded-*`
+headers and `security_headers` added response headers, `http::HeaderMap`
+grew its index table (4 → 8 → 16 → 32) and reallocated and rehashed its
+entry array (104 → 208 → 312 → 624 bytes) twice per request.
 
-Meanwhile, `perf` showed another `0.62%` CPU inside `parse_hdr` +
-`StandardHeader::from_bytes` + `hash_elem_using::<HdrName>` caused by
-`req.headers_mut().remove(PRINCIPAL_HEADER)` passing `&str` instead of a
-`const HeaderName::from_static(...)`.
+Meanwhile `perf` showed another 0.62% of the CPU in `parse_hdr`,
+`StandardHeader::from_bytes` and `hash_elem_using::<HdrName>`, caused by
+`req.headers_mut().remove(PRINCIPAL_HEADER)` passing a `&str` instead of a
+constant `HeaderName`.
 
 **Fix.**
 
-* Pre-size request `HeaderMap` to `len + 6` (min 12) and response
-  `HeaderMap` to `len + 4` (min 12) in `wafi-http/src/headers.rs`.
-* Replace `&str` removals with `const HeaderName::from_static(...)` in
+* Request header maps pre-sized to `len + 6` (at least 12) and response
+  header maps to `len + 4` (at least 12) in `wafi-http/src/headers.rs`.
+* `&str` removals replaced by constant `HeaderName`s in
   `wafi-core/src/edge_guard.rs`.
 
-**Result.** **`mi_realloc` dropped to literally zero calls**, total heap
-allocations fell to **5.78 allocs/req (-90.3% from `f347b7d`)**, and
-`try_grow` / `parse_hdr` vanished from the profile.
+**Result.** No `mi_realloc` call at all; 5.78 allocations a request
+(−90.3% from `f347b7d`); `try_grow` and `parse_hdr` gone from the profile.
 
-## 20. Lesson: disassemble the async future — 49 KB stack frames and global `watch` lock (43.3k → 49.2k `/1k`, 40.5k `/16k`)
+### 20. Disassemble the async future: 49 KB stack frames and a global lock (43.3k → 49.2k)
 
-**Finding it.** Even after cutting allocations 75%, `perf report` on Batch
-1+2 still showed `__memmove_avx_unaligned_erms` at `3.16%` and the top five
-async closure symbols at `6.43%` (~10% of total CPU combined!). Running
-`perf annotate` and `objdump -d` on the hot closures exposed a classic
-Rust `async fn` trap:
+> **Question.** Why were `memmove` and the async closures about 10% of
+> the CPU after §18–§19?
+>
+> **Method.** `perf annotate` and `objdump -d` on the hot `poll`
+> functions: stack-frame sizes, stack probes, code size.
+>
+> **Result** (2026-12-25, local pinned rig). About 49 KB of stack frames
+> per keep-alive request and a global lock taken twice a request. After
+> the fixes: HTTP/1.1 1 KiB 43.3k → 49.2k req/s, 16 KiB 40.5k req/s.
+>
+> **Decision.** Adopted: a synchronous fast path for the edge guard and
+> the proxy, cold paths boxed (they are the `try_guard_fast` and
+> `handle_fast` of [performance-architecture.md](performance-architecture.md) §1.2).
 
-| Function (`poll` state machine) | Stack frame (Batch 1+2) | Stack probes (`0x1000`) | Code size | Why |
+**Finding it.** Even after cutting allocations by 75%, `perf report`
+showed `__memmove_avx_unaligned_erms` at 3.16% and the top five async
+closure symbols at 6.43%. Disassembling the hot closures exposed a classic
+trap of Rust's `async fn`:
+
+| Function (its `poll` state machine) | Stack frame | Stack probes (4 KiB pages) | Code size | Why |
 |---|---:|---:|---:|---|
-| `server::h1::serve` | **19,704 B** | **5** | ~32 KB | Embedded `Fut` twice across `match stream_pump` arms |
-| `sites::dispatch_direct` | **9,464 B** | **2** | ~18 KB | Embedded both `site_proxy` and unboxed cold cache/filter/handler closure |
-| `site_proxy::handle_inner` | **9,240 B** | **2** | **62 KB** | Unboxed files, gRPC, WebSocket, retries, body buffering, WAF, tracing |
-| `edge_guard::guarded_inner` | **8,264 B** | **2** | **44 KB** | Unboxed rules, auth, API spec, challenge, WAF — despite **never yielding** on the hot path |
-| `client::h1::send_inner` | (inlined) | — | — | Unboxed `UpstreamConn::connect` (DNS + TCP + rustls handshake) + 2× `send_on_conn` + streaming write |
+| `server::h1::serve` | 19,704 B | 5 | ~32 KB | the handler's future embedded twice across the arms of one `match` |
+| `sites::dispatch_direct` | 9,464 B | 2 | ~18 KB | embedded `site_proxy` and the unboxed cold cache, filter and handler paths |
+| `site_proxy::handle_inner` | 9,240 B | 2 | 62 KB | unboxed static files, gRPC, WebSocket, retries, body buffering, WAF, tracing |
+| `edge_guard::guarded_inner` | 8,264 B | 2 | 44 KB | unboxed rules, authentication, API description, challenge, WAF, though it never yields on the hot path |
+| `client::h1::send_inner` | (inlined) | – | – | unboxed `UpstreamConn::connect` (DNS, TCP and the rustls handshake), two `send_on_conn` and a streaming write |
 
-Every keep-alive request pushed **~49 KB of stack frames** (larger than the
-32 KB L1 data cache!) with **11 stack-probe loops**, copying multi-KB
-future enums via `__memmove_avx_unaligned_erms` on every poll.
+Every keep-alive request pushed about 49 KB of stack frames (more than
+the 32 KB L1 data cache) with 11 stack-probe loops, copying futures of
+several KB with `memmove` on every poll.
 
-In addition, `server::h1::read_request_head` created and dropped a fresh
+Besides, `server::h1::read_request_head` created and dropped a new
 `drain.changed()` future inside `tokio::select!` on every keep-alive
-request — registering and unlinking a waiter on Tokio's global `watch`
-`Notify` mutex **43,000 times per second** across cores.
+request: registering and unlinking a waiter on the mutex of a `watch`
+channel shared by every connection, 43,000 times a second across cores.
 
-**Fixes (Batch 3 & Batch 3b):**
+**Fixes:**
 
-1. **Pin `drain_watch.wait_for(|&d| d)` once per connection** outside the
-   keep-alive loop in `wafi-http/src/server/h1.rs` (zero per-request mutex
-   or waker churn; instant graceful drain preserved).
-2. **Synchronous `try_guard_fast` in `wafi-core/src/edge_guard.rs`.**
-   Runs every applicable read-only security check synchronously (zero async
-   state machine, zero `ctx.host` / `ctx.site` / `request_id` `String`
-   allocations), falling back with zero side effects to
-   `#[cold] #[inline(never)] Box::pin(guarded_direct_slow(...))` whenever
-   any rule, ban, throttle, auth, CORS preflight, API spec, or WAF path
-   applies.
-3. **Lean `site_proxy::handle_fast` + `sites::dispatch_fast`.**
-   Copies the request host into a 256-byte stack buffer (dropped before the
-   sole `.await`), mutates headers in place, and forwards directly with
-   only `(app, site, upstream, in_flight, first_byte, request)` crossing
-   `.await`. Cold features (`forward_auth`, custom `SiteHandler`, cache,
-   WASM filters, retries, bodies, files, gRPC, WebSockets, origin auth,
-   upstream TLS/auth, tracing, cookie LB) box to `#[cold] #[inline(never)]`
-   helpers.
-4. **Box cold transport paths in `wafi-http`.**
+1. **Wait for the drain signal once per connection**
+   (`drain_watch.wait_for(...)`, pinned outside the keep-alive loop in
+   `wafi-http/src/server/h1.rs`): no per-request mutex or waker churn, and
+   a graceful drain still reaches the connection at once.
+2. **A synchronous `try_guard_fast` in `wafi-core/src/edge_guard.rs`.**
+   It runs every read-only security check that applies synchronously (no
+   async state machine, no host, site or request-id strings) and falls back,
+   with no side effects, to a `#[cold] #[inline(never)]`, boxed
+   `guarded_direct_slow` whenever any rule, ban, throttle, authentication,
+   CORS preflight, API description or WAF path applies.
+3. **Lean `site_proxy::handle_fast` and `sites::dispatch_fast`.** They
+   copy the request host into a 256-byte stack buffer (dropped before the
+   one `.await`), edit headers in place, and forward with only the app,
+   site, upstream, in-flight guard, first-byte timeout and request held
+   across the `.await`. Cold features (forward authentication, custom site
+   handlers, the cache, WASM filters, retries, bodies, static files, gRPC,
+   WebSockets, origin authentication, upstream TLS and credentials,
+   tracing, cookie-based balancing) go to `#[cold] #[inline(never)]`
+   helpers, boxed.
+4. **Cold transport paths boxed in `wafi-http`.**
    `drive_streaming_handler` (`server/h1.rs`), `dial_and_send` and
    `write_streaming_body` (`client/h1.rs`) are `#[cold] #[inline(never)]`
-   and invoked via `Box::pin(...)`, keeping DNS/TCP/rustls connect and
-   streaming-body loops off the keep-alive hot path.
+   and called through `Box::pin(...)`, which keeps DNS, TCP and TLS connect
+   and the streaming-body loops off the keep-alive hot path.
 
-### Final 3-way benchmark scoreboard (pinned 2 proxy cores, 4 load cores, 2 backend cores)
+#### Scoreboard of 2026-12-25 (superseded)
 
-| Workload | WaFi `f347b7d` (Before) | **WaFi Optimized (Batch 1–3b)** | Gain vs `f347b7d` | Nginx 1.24.0 | **WaFi vs Nginx** |
+Pinned local rig: 2 proxy cores, 4 load cores, 2 backend cores. "Before"
+is the first `wafi-http` build (`f347b7d`); "after" includes §18–§20.
+
+| Workload | WaFi before | WaFi after | Gain | nginx 1.24.0 | WaFi / nginx |
 |---|---:|---:|---:|---:|---:|
-| **Plain H1 `/1k`** (`wrk -t4 -c128`) | 39,602 req/s | **49,237 req/s** (peak 49,686) | **+24.3%** | 51,952 req/s | **94.8%** |
-| **Plain H1 `/16k`** (`wrk -t4 -c128`) | 33,426 req/s | **40,547 req/s** (peak 41,127) | **+21.3%** | 37,609 req/s | **1.08× (+7.8%)** |
-| **HTTPS H1 `/1k`** (TLS 1.3, `wrk -t4 -c64`) | 32,851 req/s | **41,153 req/s** (p99 3.78 ms) | **+25.3%** | 36,381 req/s | **1.13× (+13.1%)** |
-| **HTTPS H1 `/16k`** (TLS 1.3, `wrk -t4 -c64`) | 25,929 req/s | **30,339 req/s** (p99 4.77 ms) | **+17.0%** | 20,022 req/s | **1.52× (+51.5%)** |
-| **HTTPS H2 `/1k` m10** (`h2load -c32 -m10`) | 49,653 req/s | **63,089 req/s** (peak 64,032) | **+27.1%** | 42,123 req/s | **1.50× (+49.8%)** |
-| **HTTPS H2 `/1k` m50** (`h2load -c32 -m50`) | 47,265 req/s | **61,586 req/s** (peak 62,205) | **+30.3%** | 27,889 req/s | **2.21× (+120.8%)** |
-| **HTTPS H2 `/16k` m50** (`h2load -c32 -m50`) | 25,366 req/s | **29,157 req/s** (steady) | **+14.9%** | 14,692 req/s | **1.98× (+98.5%)** |
-| **New TLS 1.3/s** (P-256, `Conn: close`) | 4,702 req/s | **4,941 req/s** (peak 4,984) | **+5.1%** | 3,008 req/s | **1.64× (+64.3%)** |
-| **WAF CRS Block** (SQLi 403, `wrk -c64`) | 8,224 req/s | **8,508 req/s** | **+3.5%** | — | — |
-| **WAF CRS Clean Pass** (`/1k` 200, `wrk -c64`) | 10,798 req/s | **11,266 req/s** | **+4.3%** | — | — |
-| **User-space CPU** (Plain H1 `/1k`, `perf`) | 18.1 µs/req | **11.0 µs/req** (**72.6% kernel**) | **-39.3%** | — | — |
-| **Heap allocations** (Plain H1 `/1k`, `bpftrace`) | 59.4 allocs/req | **5.78 allocs/req** (**0 reallocs**) | **-90.3%** | — | — |
+| plain HTTP/1.1 `/1k` (`wrk -t4 -c128`) | 39,602 req/s | 49,237 req/s (peak 49,686) | +24.3% | 51,952 req/s | 0.95 |
+| plain HTTP/1.1 `/16k` (`wrk -t4 -c128`) | 33,426 req/s | 40,547 req/s (peak 41,127) | +21.3% | 37,609 req/s | 1.08 |
+| HTTPS HTTP/1.1 `/1k` (TLS 1.3, `wrk -t4 -c64`) | 32,851 req/s | 41,153 req/s (p99 3.78 ms) | +25.3% | 36,381 req/s | 1.13 |
+| HTTPS HTTP/1.1 `/16k` (TLS 1.3, `wrk -t4 -c64`) | 25,929 req/s | 30,339 req/s (p99 4.77 ms) | +17.0% | 20,022 req/s | 1.52 |
+| HTTPS HTTP/2 `/1k`, 10 streams (`h2load -c32 -m10`) | 49,653 req/s | 63,089 req/s (peak 64,032) | +27.1% | 42,123 req/s | 1.50 |
+| HTTPS HTTP/2 `/1k`, 50 streams (`h2load -c32 -m50`) | 47,265 req/s | 61,586 req/s (peak 62,205) | +30.3% | 27,889 req/s | 2.21 |
+| HTTPS HTTP/2 `/16k`, 50 streams (`h2load -c32 -m50`) | 25,366 req/s | 29,157 req/s | +14.9% | 14,692 req/s | 1.98 |
+| new TLS 1.3 connections/s (P-256, `Connection: close`) | 4,702 | 4,941 (peak 4,984) | +5.1% | 3,008 | 1.64 |
+| WAF (CRS), blocked SQL injection (403, `wrk -c64`) | 8,224 req/s | 8,508 req/s | +3.5% | – | – |
+| WAF (CRS), clean request (`/1k` 200, `wrk -c64`) | 10,798 req/s | 11,266 req/s | +4.3% | – | – |
+| user-space CPU, plain HTTP/1.1 `/1k` (`perf`) | 18.1 µs/req | 11.0 µs/req (72.6% of CPU in the kernel) | −39.3% | – | – |
+| heap allocations, plain HTTP/1.1 `/1k` (`bpftrace`) | 59.4 a request | 5.78 a request (0 reallocations) | −90.3% | – | – |
 
-WaFi now **beats nginx 1.24.0 on 7 of 8 proxying workloads** (+8% on Plain
-H1 `/16k`, +13% to +52% on HTTPS H1, +50% to +121% on HTTPS HTTP/2, +64%
-on new TLS 1.3 handshakes/sec) and sits at **94.8% of nginx on Plain H1
-`/1k`** while keeping every security gate, zero `unsafe` in `wafi-core`,
-and a portable SIMD fallback.
+WaFi then beat nginx 1.24.0 on 7 of 8 proxying workloads (+8% on plain
+HTTP/1.1 `/16k`, +13% to +52% on HTTPS HTTP/1.1, +50% to +121% on HTTPS
+HTTP/2, +64% on new TLS 1.3 handshakes a second) and stood at 95% of nginx
+on plain HTTP/1.1 `/1k`, with every security check in place and a portable
+fallback for every SIMD path.
 
-## 21. What is left now (and when to stop)
+### 21. What was left on 2026-12-25, and when to stop
 
-At 49.2k req/s on loopback, **72.6% of CPU is the Linux kernel** (TCP
-stack + `nftables` conntrack), leaving only **11.0 µs/req in user space**
-and **5.78 heap allocations/req** (1 KB response body `Bytes`, `Date`
-header, `Host` header, `Uri`, and two `HeaderMap` backing tables). Closing
-the last ~5% on Plain H1 `/1k` against nginx's C arena pool would require
-bypassing the `http::HeaderMap` / `http::Uri` crate types entirely with a
-custom raw-slice wire proxy. That is a steep complexity trade-off for a 5%
-loopback delta when real HTTPS and HTTP/2 workloads are already **1.13× to
-2.21× faster than nginx**. Stop polishing the HTTP/1.1 micro-hot-path here
-and invest the next round in architectural resilience (slow-upstream
-isolation, L4 TCP/DB/SSH proxying, and production operational hardening).
+> **Question.** Is the last 5% against nginx on plain HTTP/1.1 worth
+> chasing?
+>
+> **Result** (2026-12-25, local pinned rig). At 49.2k req/s, 72.6% of
+> the CPU was the Linux kernel (the TCP stack and nftables' connection
+> tracking), leaving 11.0 µs a request in user space and 5.78 heap
+> allocations a request.
+>
+> **Decision.** Stop tuning the HTTP/1.1 hot path there and invest in
+> resilience (slow-upstream isolation, L4 TCP, database and SSH proxying,
+> operational hardening). Later events: the `http` crate's types were
+> replaced by `wafi-http-types` anyway, and the header maps rebuilt on
+> them (§25); WaFi now leads nginx on HTTP/1.1 1 KiB on one core
+> ([proxy-benchmark-results.md](proxy-benchmark-results.md)).
 
-## 22. Measured, not adopted: kernel TLS and io_uring (2026-12-27)
+The 5.78 allocations were the 1 KB response body's `Bytes`, the `Date`
+header, the `Host` header, the `Uri`, and two `HeaderMap` backing tables.
+Closing the last ~5% against nginx's per-request memory pool would have
+meant bypassing the `http::HeaderMap` and `http::Uri` types with a custom
+raw-slice proxy path: a steep complexity cost for a 5% loopback
+difference, when real HTTPS and HTTP/2 workloads were already 1.13× to
+2.21× faster than nginx.
 
-Both were measured on an Azure D4s_v5 (Ice Lake, kernel 7.0) against a
-D16s_v5 client, the rig of `scripts/bench/proxies`.
+---
+
+## Part 3: current measurements (2026-12-27 to 2026-12-29)
+
+*These sections were measured on the rigs of `scripts/bench/proxies`
+(D4s_v5 proxy, Xeon Platinum 8370C, Ice Lake), on the build VM under
+callgrind, and natively on quiet VMs of other CPU families.*
+
+### 22. Measured, not adopted: kernel TLS and io_uring (2026-12-27)
+
+> **Question.** Would kernel TLS (kTLS, the kernel encrypting TLS
+> records after the handshake) or io_uring (completion-based I/O) lower
+> the CPU a request?
+>
+> **Method.** kTLS: the same binary with `edge.ktls` on and off, CPU time
+> per request on a rig (D4s_v5 proxy against a D16s_v5 client). io_uring:
+> a minimal HTTP/1.1 server on epoll and on io_uring (`tools/uring-bench`).
+>
+> **Result** (2026-12-27). kTLS costs 6–22% more CPU a request on Azure;
+> io_uring gains about 9% at saturation in a server whose own code is 10%
+> of its CPU, and nothing at a fixed load.
+>
+> **Decision.** Neither adopted. kTLS stays available, off by default;
+> io_uring is to be revisited if softirq and syscalls, not user space,
+> become what limits the gateway.
 
 **Kernel TLS** (`edge.ktls`, `crates/wafi-core/src/ktls.rs`) works, but is
 off by default. It is the same binary either way. CPU time per request:
@@ -648,11 +946,11 @@ share rose by more (30.8% → 45.9%).
 of the CPU, so it was not built. kTLS pays where the NIC encrypts (bare-metal
 ConnectX-6 Dx and later) or for static files sent with `sendfile`.
 
-**io_uring**, measured outside the gateway. `tools/uring-bench` is the same
-minimal HTTP/1.1 server (keep-alive GETs, 1 KiB answers, one `SO_REUSEPORT`
-listener and one thread per core) on tokio's epoll, or on io_uring
-(multishot accept; recv and send batched into one `io_uring_enter` a round).
-Plain HTTP, so TLS does not hide the I/O model:
+**io_uring**, measured outside the gateway. [tools/uring-bench](../tools/uring-bench)
+is the same minimal HTTP/1.1 server (keep-alive GETs, 1 KiB answers, one
+`SO_REUSEPORT` listener and one thread per core) on tokio's epoll, or on
+io_uring (multishot accept; recv and send batched into one
+`io_uring_enter` a round). Plain HTTP, so TLS does not hide the I/O model:
 
 | | epoll (tokio) | io_uring |
 | --- | ---: | ---: |
@@ -668,24 +966,44 @@ io_uring gains about 9% at saturation, in a server whose own code is about
 10% of its CPU; at a fixed load it gains nothing. The gateway spends far
 more in user space (TLS, HTTP, proxying), so its share would be smaller
 still. Its I/O is built on tokio's readiness model: the HTTP/1.1 and HTTP/2
-servers, tokio-rustls and the upstream pool. Moving to completion-based
+servers, the TLS stream and the upstream pool. Moving to completion-based
 I/O, with owned buffers, means rewriting all of them. Not worth it now;
 revisit if softirq and syscalls, not user space, become what limits the
 gateway.
 
-## 23. Start-up, reloads and idle connections (issue #120, 2026-12-28)
+### 23. Start-up, reloads and idle connections (2026-12-28)
 
-Measured on rig 4 of `scripts/bench/proxies` (D4s_v5 proxy) with
-`scripts/eval/{ops,conns,backend}.sh`, before (`5047ae5`) and after:
+> **Question.** Why did start-up take 60 ms, a reload command 1 s, and an
+> idle TLS connection more memory than nginx's?
+>
+> **Method.** The evaluation's operations scenarios on a rig
+> (`scripts/eval/ops.sh`, `conns.sh`, `backend.sh`), before (commit
+> `5047ae5`) and after; a profile of start-up; a heap profile (DHAT) of
+> 1,000 idle connections.
+>
+> **Result** (2026-12-28 and 2026-12-29). Start-up 60–63 → 19–25 ms;
+> reload command 1.01 → 0.80–0.84 s; failures while an upstream restarts
+> 100% → 2.6%; an idle TLS connection 16.8 → 8.6 KiB (HTTP/1.1), against
+> nginx's 16.1 KiB.
+>
+> **Decision.** All adopted: aws-lc seeded from the kernel, the reload
+> command signals first, restarting upstreams waited for, and TLS served
+> through rustls's unbuffered API with buffers released when idle
+> (issue #120).
+
+Measured on one rig (`scripts/bench/proxies`, D4s_v5 proxy), before
+(`5047ae5`) and after. The scenario ids are those of
+[evaluation.md](evaluation.md): O3 start-up, O1 reload under load, P5 many
+connections, R5 backend trouble.
 
 | | before | after | nginx, same rig |
 | --- | ---: | ---: | ---: |
-| O3 start-up to the first answer | 60–63 ms | 19–25 ms | 169 ms (one run; 37 ms in the clean run) |
-| O1 reload command (over ssh) | 1.01–1.02 s | 0.80–0.84 s | 0.83 s |
-| O1 requests failed across reloads | 0 | 0 | 334 (one run) |
-| P5 memory an idle TLS connection, 10k / 50k | 17.2 / 16.9 KiB | 16.8 / 16.3 KiB | 16 / 15 KiB |
-| R5 flapping upstream, failed during the trouble | 100% | 2.6% | (99% in the clean run) |
-| R5 blackholed upstream, failed during the trouble | 3.4% | 0.0% | (0.0%) |
+| start-up to the first answer (O3) | 60–63 ms | 19–25 ms | 169 ms (one run; 37 ms in the clean run) |
+| reload command, over ssh (O1) | 1.01–1.02 s | 0.80–0.84 s | 0.83 s |
+| requests failed across reloads (O1) | 0 | 0 | 334 (one run) |
+| memory of an idle TLS connection, 10k / 50k connections (P5) | 17.2 / 16.9 KiB | 16.8 / 16.3 KiB | 16 / 15 KiB |
+| flapping upstream: requests failed during the trouble (R5) | 100% | 2.6% | (99% in the clean run) |
+| black-holed upstream: requests failed during the trouble (R5) | 3.4% | 0.0% | (0.0%) |
 
 **Start-up was aws-lc's entropy, not ours.** A profile of the start-up
 (`perf record` from `exec` to the first answer) showed the main thread
@@ -709,28 +1027,29 @@ well.
 
 **An upstream that restarts** (connection refused, reset or timed out:
 nothing was sent) is now waited for, with backoff, up to
-`upstream_pool.connect_patience_ms` (5 s by default; docs/gateway.md),
+`upstream_pool.connect_patience_ms` (5 s by default; [gateway.md](gateway.md)),
 unless the request can fail over to another upstream, which it does at
 once. The requests sent while the upstream was down waited instead of
-failing: R5's flap case went from 100% failed to 2.6% (HAProxy, which
+failing: the flapping case went from 100% failed to 2.6% (HAProxy, which
 queues and retries, 1.9%), with the waits HAProxy shows too (10.6 s for
 the longest, the requests queued behind the 64 probe connections).
 Instructions per request (`alloc_per_request`, callgrind): plain 48,762 →
 48,768, waf-get 537,120 → 539,307 (+0.4%).
 
-**Idle connections.** Each connection's task kept room for the
-ALPN-less sniffing path (the stream and its buffer) whatever the protocol;
-that path is boxed now, which saved about 1.4 KB a connection. What is left
-is mostly rustls: `ServerConnection` is 1,168 bytes, and its receive buffer
-(`DeframerVecBuffer`, 4 KiB once a record has arrived) is never released,
-even when the connection is idle and the buffer empty. nginx frees
-OpenSSL's buffers on idle connections (`SSL_MODE_RELEASE_BUFFERS`). Closing
-the gap needs rustls to release an empty buffer (an upstream change), its
-unbuffered API (`UnbufferedServerConnection`, our own buffers, released
-when idle), or our own record layer after the handshake, as the kTLS
-hand-over does with the extracted secrets.
+**Idle connections, first round.** Each connection's task kept room for
+the sniffing path of connections without ALPN (the stream and its buffer)
+whatever the protocol; that path is boxed now, which saved about 1.4 KB a
+connection. What was left was mostly rustls: `ServerConnection` is 1,168
+bytes, and its receive buffer (`DeframerVecBuffer`, 4 KiB once a record
+has arrived) is never released, even when the connection is idle and the
+buffer empty. nginx frees OpenSSL's buffers on idle connections
+(`SSL_MODE_RELEASE_BUFFERS`). Closing the gap needed rustls to release an
+empty buffer (an upstream change), its unbuffered API
+(`UnbufferedServerConnection`, our own buffers, released when idle), or
+our own record layer after the handshake, as the kTLS hand-over does with
+the extracted secrets. The second round took the unbuffered API.
 
-### Idle connections, second round (2026-12-29)
+#### Idle connections, second round (2026-12-29)
 
 A heap profile of 1,000 idle HTTP/1.1 TLS connections (DHAT, the system
 allocator) put each at about 14.5 KB: the boxed HTTP/1.1 future 4,912 B,
@@ -742,11 +1061,11 @@ connection inside), for no reason but layout.
 
 | | before | after | nginx, same rig |
 | --- | ---: | ---: | ---: |
-| P5 memory an idle TLS connection, HTTP/1.1, 10k / 50k | 16.8 / 16.3 KiB | 8.6 / 8.1 KiB | 16.1 / 15.0 KiB |
-| P5 the same over HTTP/2, 10k / 50k | 21.6 / 19.4 KiB | 10.9 / 9.4 KiB | – |
+| memory of an idle TLS connection, HTTP/1.1, 10k / 50k connections | 16.8 / 16.3 KiB | 8.6 / 8.1 KiB | 16.1 / 15.0 KiB |
+| the same over HTTP/2, 10k / 50k | 21.6 / 19.4 KiB | 10.9 / 9.4 KiB | – |
 
-(Rig 3, D4s_v5 proxy, `conns.sh`; handshake p99 and first-response p99
-unchanged or lower, nothing failed.)
+(One rig, D4s_v5 proxy, `scripts/eval/conns.sh`; handshake p99 and
+first-response p99 unchanged or lower, nothing failed.)
 
 1. **An `async fn` keeps two copies of what it is given.** Its arguments
    are captured by the future and then moved into locals of its own, and
@@ -766,20 +1085,20 @@ unchanged or lower, nothing failed.)
    configuration it cloned for every connection. The task now only holds
    boxed futures across its awaits, and one shared `Arc` for the
    listener's configuration: 2,176 → 256 B.
-3. **rustls's receive buffer.** `tls_stream.rs` serves TLS through
-   rustls's unbuffered API (`UnbufferedServerConnection`) with our own
-   buffers: received bytes go into a buffer from the thread's pool that
-   goes back as soon as every record in it is processed and the socket
-   has nothing more, the records to send into one that goes back once
-   sent. rustls still does all of the protocol and the cryptography, and
-   its limits hold (64 KiB for a handshake message, one record
-   otherwise). The ClientHello is read first by rustls's `Acceptor` to
-   pick the configuration (client certificates, ACME on demand, the
-   suite order), as `LazyConfigAcceptor` did; the connection then
-   processes the same bytes from the start, so the two read one
-   ClientHello the same way. The kTLS path keeps the buffered stream (its
-   connections end up in the kernel). The TCP proxy's TLS termination
-   (`tcp.rs`) uses the same stream.
+3. **rustls's receive buffer.** `crates/wafi-core/src/tls_stream.rs`
+   serves TLS through rustls's unbuffered API
+   (`UnbufferedServerConnection`) with the gateway's own buffers: received
+   bytes go into a buffer from the thread's pool that goes back as soon as
+   every record in it is processed and the socket has nothing more, the
+   records to send into one that goes back once sent. rustls still does
+   all of the protocol and the cryptography, and its limits hold (64 KiB
+   for a handshake message, one record otherwise). The ClientHello is read
+   first by rustls's `Acceptor` to pick the configuration (client
+   certificates, ACME on demand, the suite order), as `LazyConfigAcceptor`
+   did; the connection then processes the same bytes from the start, so
+   the two read one ClientHello the same way. The kTLS path keeps the
+   buffered stream (its connections end up in the kernel). The TCP proxy's
+   TLS termination (`tcp.rs`) uses the same stream.
 
 What it costs: a second parse of the ClientHello per handshake (rustls's
 `Acceptor` and the connection), and one more copy of each record sent
@@ -789,13 +1108,14 @@ response's head and a small body) are gathered into one record, as
 rustls's own vectored write does; large ones are encrypted where they are,
 and every record of a write leaves in one send. Instructions per request
 (`alloc_per_request`, callgrind, median of three): plain 48,825 → 48,722,
-`tls` (new: plain over TLS 1.3 through the edge listener, the client's
-rustls included) 58,429 → 58,434; allocations per request unchanged (18
-and 16). Throughput (`proxies/run.sh plain`, rig 3, two alternating
-pairs, mean): HTTP/1.1 1 KiB 104.5k → 105.4k/s, 16 KiB 64.1k → 64.4k/s,
-new TLS connections 11,576 → 11,683/s, HTTP/2 118.3k → 121.3k/s, the CPU a
-request the same or lower. (A first pair on a freshly started rig read
-up to 15% lower for whichever binary ran first: alternate, and repeat.)
+`tls` (plain over TLS 1.3 through the edge listener, the client's rustls
+included) 58,429 → 58,434; allocations per request unchanged (18 and 16).
+Throughput (`scripts/bench/proxies/run.sh <out> plain` on one rig, two
+alternating pairs, mean): HTTP/1.1 1 KiB 104.5k → 105.4k/s, 16 KiB 64.1k →
+64.4k/s, new TLS connections 11,576 → 11,683/s, HTTP/2 118.3k → 121.3k/s,
+the CPU a request the same or lower. (A first pair on a freshly started
+rig read up to 15% lower for whichever binary ran first: alternate, and
+repeat.)
 
 What is left: an idle HTTP/1.1 connection is now about 3.3 KB of futures
 (the HTTP/1.1 server's largest state is writing a response; the idle one is
@@ -804,13 +1124,25 @@ inside the stream, its handshake joiner 640 B, the two AEAD contexts
 1,184 B, the traffic state 224 B) and the parsed-header scratch. rustls's
 own allocations need rustls changes.
 
-## 24. Measured, not adopted: conntrack NOTRACK and steering connections by CPU (2026-12-29)
+### 24. Measured, not adopted: conntrack NOTRACK and steering connections by CPU (2026-12-29)
 
-Plain proxying is 55–64% kernel time on the D4s_v5 rig (flame graphs of
-`be04323`, docs/flamegraphs). Two leads from those profiles were measured
-on rig 3 (`scripts/bench/proxies/run.sh plain wafi`, SECS=20), one binary,
-variants alternated, four rounds each (pin alone: two). Req/s, median of
-the rounds (range), and CPU a request, mean:
+> **Question.** Plain proxying is 55–64% kernel time on a rig. Would
+> untracked connections (no netfilter connection tracking) or steering
+> each connection to the CPU whose network queue received it lower it?
+>
+> **Method.** One binary, variants alternated on one rig
+> (`scripts/bench/proxies/run.sh <out> plain wafi`, `SECS=20`), four
+> rounds each (pinning alone: two); kernel profiles of each.
+>
+> **Result** (2026-12-29). Every difference inside the spread of the base
+> runs; the kernel's share unchanged.
+>
+> **Decision.** Neither adopted. Removing connection tracking would need
+> a stateless host firewall: a security trade, not tuning.
+
+The leads came from the flame graphs of 2026-12-29
+([flamegraphs/README.md](flamegraphs/README.md)). Requests a second,
+median of the rounds (range), and CPU a request, mean:
 
 | variant | HTTP/1.1 1 KiB | HTTP/1.1 16 KiB | new TLS conn. | HTTP/2 1 KiB |
 | --- | --- | --- | --- | --- |
@@ -827,7 +1159,7 @@ was (64%, 69%, 43%, 55%) in every variant.
 **conntrack.** On every Azure Ubuntu VM `nf_conntrack` is loaded and
 tracks every flow even without a firewall of ours: the Azure agent's
 `table ip security` OUTPUT rule (`ct state invalid,new drop` for
-168.63.129.16) uses it. The gateway VM's own nftables (infra/gateway)
+168.63.129.16) uses it. The gateway VM's own nftables (`infra/gateway`)
 also admit replies by `ct state established`. `__nf_conntrack_find_get`
 and its kin are about 4% of the gateway's samples; all netfilter symbols
 about 6% (`profile.sh`, HTTP/1.1 1 KiB). A raw-table `notrack` for the
@@ -867,7 +1199,7 @@ pay, because the premise was wrong:
   and ~3,000 context switches a second at 100k req/s), and the machine took
   about 170 function-call IPIs and 1.4 rescheduling IPIs a second
   (`/proc/interrupts`, system-wide). `__wake_up_sync_key` under
-  `sock_def_readable` is epoll's wakeup on data arrival
+  `sock_def_readable` is epoll's wake-up on data arrival
   (`ep_poll_callback`), paid on whatever CPU; its time shows under
   `_raw_spin_unlock_irqrestore` because interrupts are re-enabled there.
 - Steering fixes only the client side. The upstream connection's packets
@@ -879,7 +1211,22 @@ pay, because the premise was wrong:
 - With steering, NET_RX softirq runs rose about 20% (smaller NAPI
   batches), offsetting any locality gain.
 
-## 25. Proxied header maps from parsed fields (2026-12-29)
+### 25. Proxied header maps from parsed fields (2026-12-29)
+
+> **Question.** Turning a parsed header block into a header map, twice a
+> proxied request, took about 7.8k of a plain request's 56.7k
+> instructions. Where did they go?
+>
+> **Method.** Callgrind per function (`alloc_per_request`,
+> `UPSTREAM=nginx`), and `tools/compare` cases against the `http` crate.
+>
+> **Result** (2026-12-29, build VM, against commit `4bac125`). A plain
+> proxied request 56,705 → 54,446 instructions (−4.0%); a response's map
+> 4,038 → 2,816 instructions.
+>
+> **Decision.** Adopted (`HeaderMapBuilder`, `HeaderValueBlock`).
+> Holding short values in place was measured and not adopted; an overlay
+> instead of a map was not built.
 
 Every proxied request turned its parsed header block into a `HeaderMap`
 twice: the request's (`ParsedHeaders::to_header_map`, 3,777 instructions
@@ -902,9 +1249,10 @@ What changed (`wafi-http-types` `header/`, `wafi-http` `headers.rs`):
   checked in one pass, and cut into values with no check of their own.
   Safe by construction: only a block whose every byte passed can be cut.
 - **Standard names in any case without a folded copy:** see
-  component-results.md (`HeaderName::from_bytes` 14 names: 3,012 →
-  2,489; never-repeated custom names 5,194 → 4,962; `http` 3,019 and
-  5,265). Lookups by text use it too (8 lookups 1,263 → 1,032).
+  [component-results.md](component-results.md) (`HeaderName::from_bytes`
+  14 names: 3,012 → 2,489; never-repeated custom names 5,194 → 4,962;
+  `http` 3,019 and 5,265). Lookups by text use it too (8 lookups 1,263 →
+  1,032).
 
 Instructions per request (callgrind, build VM, median of three, against
 `4bac125`; allocations unchanged: 17 plain, 15 tls, 56 h2):
@@ -929,7 +1277,7 @@ per value: ~300), three allocations (the packed values, that shared
 header, the entries), and `KnownHeader::to_header_name` (~23 a field,
 out of line).
 
-Measured, not adopted: short values in place (2026-12-29). A
+**Measured, not adopted: short values in place** (2026-12-29). A
 `HeaderValue` of up to 37 bytes held in the value itself (still 40
 bytes: an enum of in place or `Bytes`), checked a word at a time as it is
 copied, so a response's short values need no packed block, no shared
@@ -950,31 +1298,51 @@ while it loses those two cases; what would be needed is a layout whose
 read is not a branch on the variant (for example a length kept at one
 offset for both forms) and a clone that copies the 40 bytes as one.
 
-Not done: keeping the upstream block and applying the gateway's edits
-(HSTS, nosniff, site header rules, compression) as an overlay,
-materialising a map only when something reads it. Every response is
-edited (security headers are inserted on every one) and read by the WAF's
-response phases where enabled, and the response type's `headers` is a
-`HeaderMap` through `wafi-core` and the three server writers, so the
-overlay would be a second header representation behind the whole
-`HeaderMap` API (or a lazy mode inside it, materialising on every
-method) plus raw-block writers in `server/h1.rs`, `h2.rs` and `h3.rs`.
-The ceiling is the 2.8k left above, about 5% of a plain request.
+**Not done: an overlay instead of a map.** The idea: keep the upstream's
+header block and apply the gateway's edits (HSTS, nosniff, site header
+rules, compression) as an overlay, materialising a map only when
+something reads it. Every response is edited (security headers are
+inserted on every one) and read by the WAF's response phases where
+enabled, and the response type's `headers` is a `HeaderMap` through
+`wafi-core` and the three server writers, so the overlay would be a second
+header representation behind the whole `HeaderMap` API (or a lazy mode
+inside it, materialising on every method) plus raw-block writers in
+`server/h1.rs`, `h2.rs` and `h3.rs`. The ceiling is the 2.8k left above,
+about 5% of a plain request.
 
-## 26. Where the cycles go: cache, branch and atomic costs per request (2026-12-29)
+### 26. Where the cycles go: cache, branch and atomic costs per request (2026-12-29)
+
+> **Question.** Where do a request's cycles go: instruction count,
+> instruction-cache misses, data-cache misses, mispredicted branches or
+> atomic instructions?
+>
+> **Method.** Azure VMs have no PMU, so: callgrind with cache and branch
+> simulation (instructions and simulated misses), native user CPU time
+> per request on a quiet rig at a measured clock (cycles), and callgrind's
+> count of `lock`-prefixed instructions (atomics).
+>
+> **Result** (2026-12-29, branch `security/review` at `f5aa57a`). The
+> HTTP paths are front-end bound: 46–49 instruction-cache misses per 1,000
+> instructions, about half of a plain request's cycles. The WAF is bound
+> next by its walk over the rules' data. Atomics are 5–8% of a plain
+> request's cycles.
+>
+> **Decision.** Work on code layout (PGO and BOLT: §27) and on the rule
+> loop's data layout (done: dense per-phase rule heads). Removing tokio's
+> process driver removed 8–12 atomics a request.
 
 Azure VMs expose no hardware performance counters (no `cpu` PMU under
 `/sys/bus/event_source/devices`), so `perf stat` cannot give instructions
 per cycle, cache misses or branch misses on the rigs or the build VM. What
-was measured instead, on `security/review` at `f5aa57a`, gateway thread only
-(`alloc_per_request`, `UPSTREAM=nginx`, one keep-alive connection):
+was measured instead, gateway thread only (`alloc_per_request`,
+`UPSTREAM=nginx`, one keep-alive connection):
 - **Instructions and simulated misses:** callgrind with cache and branch
   simulation (`scripts/profile/cg-sim.sh`, `cg_costs.py`): Ice Lake's L1I
   32K, L1D 48K and L2 1.25M as the last level, 300 and 900 requests, the
   difference per request. The branch simulator is a simple one (2-bit
   counters, a small target buffer): its misprediction rates are far above
   a real Ice Lake's and are read only as a ranking of functions.
-- **Cycles:** the same binary natively on rig 2's proxy (D4s_v5), the
+- **Cycles:** the same binary natively on a rig's proxy VM (D4s_v5), the
   gateway thread alone on a physical core (`scripts/profile/native-cpu.sh`),
   its user CPU time per request (`CPU_STATS=1`, three rounds of 40,000),
   at the core's clock under load, 3.47 GHz (`scripts/profile/freq.c`).
@@ -1004,9 +1372,9 @@ What it says:
   10. Remedies are code layout, not instructions: PGO and BOLT (hot paths
   together, cold code out of line), fewer copies of the same generic code
   on one path (`serve::<TcpStream, …>` and `serve::<GuardedStream<TlsConn>,
-  …>`), less inlining of cold paths into hot functions. PGO is done since
-  and is the release default (§27: 8–27% less CPU a request on Intel, AMD
-  and Arm; 17–22% fewer instruction-cache misses).
+  …>`), less inlining of cold paths into hot functions. PGO has since
+  been done and is the release default (§27: 8–27% less CPU a request on
+  Intel, AMD and Arm; 17–22% fewer instruction-cache misses).
 - **The WAF is next bound by its data walk, not by memory.** L1D misses
   are 7,200–8,600 a request, a third of them in `run_rules_from` and
   `evaluate_rule` (the rules' plans and gates, read once per rule per
@@ -1026,45 +1394,75 @@ What it says:
 
   On Zen 3 the WAF waits on L3 for 4–5.6k loads a request (the rule loop
   1.6–2.4k of them, `mark` 180–320, `memcpy`): there the layout matters
-  most. A denser layout of what the rule loop reads (hot
-  fields of each rule together, in rule order) is the data-layout step;
-  a SIMD literal prefilter (Teddy) would save instructions in `mark`
-  (8–15k a request, 2–4%), not cache misses. The layout step is done
-  since (`PhaseHeads`: docs/component-results.md, the WAF engine's
-  seventh round).
+  most. A denser layout of what the rule loop reads (hot fields of each
+  rule together, in rule order) is the data-layout step; a SIMD literal
+  prefilter (Teddy) would save instructions in `mark` (8–15k a request,
+  2–4%), not cache misses. The layout step has since been done
+  (`PhaseHeads`: [component-results.md](component-results.md), the WAF
+  engine's seventh round).
 - **Atomics are 110–240 a request**, about 20 cycles each uncontended:
   5–8% of a plain or HTTP/2 request's cycles, 1% of a WAF request's. The
   largest groups: `bytes::Bytes` reference counts (`shared_drop`,
   `shared_clone`, `promotable_even_clone`, `shallow_clone_vec`: 50–80 a
   request), tokio's wakers and timers, the HTTP/2 driver's registration,
   and tokio's child-process reaping (`GlobalOrphanQueue::reap_orphans`,
-  8–12 a request, on every park of every runtime because `wafi-core`
-  enabled tokio's `process` feature for one rarely used ACME DNS hook;
-  gone since `e4a4e25`: the hook runs `std::process` on a blocking thread).
+  8–12 a request, on every park of every runtime, because `wafi-core`
+  enabled tokio's `process` feature for one rarely used ACME DNS hook).
+  The last is gone (commit `e4a4e25`): the hook runs `std::process` on a
+  blocking thread (`acme.rs`).
 - **Branches:** `run_rules_from` has the most mispredictions by far (about
   1,000 a request in the simulator), then `evaluate_rule`, `summary` and
   `memcpy`. On real hardware the rates are lower; the ranking is what to
   use.
 - **Copies:** `memcpy` is 3.2k instructions a plain request and 13.5k a
-  WAF JSON one, with the second-most L1D and L2 misses on the JSON path.
+  WAF JSON one, with the second-most L1D and L2 misses on the JSON path
+  (see §28 for the static build's `memcpy`).
 
-## 27. Code layout from profiles: PGO, then BOLT (2026-12-29)
+### 27. Code layout from profiles: PGO, then BOLT (2026-12-29)
 
-§26 found the gateway front-end bound: 46–49 instruction-cache misses per
-1,000 instructions on the HTTP paths, 18–21 with the WAF. Profile-guided
-optimisation (PGO) lets the compiler inline, lay out blocks and split hot
-from cold code by measured counts; BOLT then rearranges the linked binary's
-functions and blocks by a profile of its own. Both change only layout and
-optimisation decisions, never the instruction set: no `target-cpu`, no
-target features, the binary runs on every CPU the plain build runs on.
-Measured on `security/review` at `5062285`.
+> **Question.** §26 found the gateway front-end bound. Do profile-guided
+> optimisation (PGO) and BOLT pay, on every CPU family?
+>
+> **Method.** PGO and PGO+BOLT builds trained on the real binary; native
+> user CPU per request on Intel, AMD and Arm (`scripts/profile/gw-cpu.sh`);
+> throughput on a rig; callgrind's simulated caches for the mechanism;
+> every CRS corpus request's status compared between builds.
+>
+> **Result** (2026-12-29, `security/review` at `5062285`). PGO: 8–27% less
+> user CPU a request on Intel, AMD and Arm, 7–27% more throughput,
+> identical verdicts. BOLT on top: another 6–14% on the WAF paths on
+> x86-64, nothing measurable on x86-64 HTTP paths.
+>
+> **Decision.** Adopted 2026-12-29: release packages are built with PGO
+> by default ([decisions.md](decisions.md)). BOLT stays opt-in (`BOLT=1`)
+> until the release build has an `llvm-bolt`.
 
-**The build** (`scripts/build/pgo.sh <out> [work dir]`, docs/build-and-rigs.md):
-an instrumented build (`-Cprofile-generate`), the training run
-(`scripts/build/pgo-train.sh`), `llvm-profdata merge` (rustup's
-`llvm-tools`, rustc's own LLVM), the build with `-Cprofile-use`; with
-`BOLT=1` BOLT on top. Builds pass `--target`, so build scripts and proc
-macros are not instrumented (they would write profiles during the build).
+Profile-guided optimisation (PGO) lets the compiler inline, lay out blocks
+and split hot from cold code by measured counts; BOLT then rearranges the
+linked binary's functions and blocks by a profile of its own. Both change
+only layout and optimisation decisions, never the instruction set: no
+`target-cpu`, no target features, the binary runs on every CPU the plain
+build runs on.
+
+**The build** (`scripts/build/pgo.sh <out> [work dir]`,
+[build-and-rigs.md](build-and-rigs.md)): an instrumented build
+(`-Cprofile-generate`), the training run (`scripts/build/pgo-train.sh`),
+`llvm-profdata merge` (rustup's `llvm-tools`, rustc's own LLVM), the build
+with `-Cprofile-use`; with `BOLT=1` BOLT on top. Builds pass `--target`, so
+build scripts and proc macros are not instrumented (they would write
+profiles during the build).
+
+```mermaid
+flowchart LR
+    A["instrumented build<br/>-Cprofile-generate"] --> B["training run<br/>pgo-train.sh"]
+    B --> C["llvm-profdata merge"]
+    C --> D["optimised build<br/>-Cprofile-use"]
+    D -- "BOLT=1" --> E["relink with --emit-relocs,<br/>instrument with llvm-bolt"]
+    E --> F["same training run"]
+    F --> G["merge-fdata, llvm-bolt:<br/>reorder blocks and functions, strip"]
+    D -- "default" --> R["release binary"]
+    G --> R
+```
 
 **The training** is the real binary, not a benchmark: the shipped WAF
 configuration (CRS PL1, blocking) and `scripts/profile/security.toml`,
@@ -1097,7 +1495,7 @@ pinned to one CPU (one per-core runtime: `available_parallelism` follows
 the affinity mask), wrk or h2load and an nginx upstream on two other CPUs;
 the gateway's user CPU time per request (`/proc/<pid>/stat`), median of
 three alternating rounds of 10 s, µs (range). System time (loopback, 10–60
-µs) barely moves and is left out.
+µs) barely moves and is left out. glibc builds:
 
 | Mode | Intel 8370C base → PGO | AMD EPYC 9V74 (Zen 4) | Cobalt 100 (Neoverse N2) |
 | --- | --- | --- | --- |
@@ -1115,7 +1513,7 @@ build (a second run, below, agrees). AMD ran the x86-64 binaries built and
 trained on the Intel build VM (one x86-64 release); Cobalt its own
 aarch64 build, trained there.
 
-**Under load on the rig** (rig 3, 8370C, 4 vCPUs, `scripts/bench/proxies/run.sh`
+**Under load on a rig** (8370C, 4 vCPUs, `scripts/bench/proxies/run.sh`
 plain and waf, 15 s, two alternating rounds, median requests a second):
 
 | Workload | base | PGO | PGO/base | PGO+BOLT | BOLT/PGO |
@@ -1150,10 +1548,10 @@ or 1,000 WAF GET keep-alive requests, every thread):
 | WAF GET, PGO+BOLT | 354,426 | 5,274 | 14.9 | 7,279 |
 
 PGO executes 10–13% fewer instructions and misses the instruction cache
-17–22% less; BOLT keeps
-the instructions and removes another 8–13% of the misses (hot blocks
-packed together, cold blocks out of line). The plain path stays front-end
-bound (42 misses per 1,000): its code still spans far more than 32 KB.
+17–22% less; BOLT keeps the instructions and removes another 8–13% of the
+misses (hot blocks packed together, cold blocks out of line). The plain
+path stays front-end bound (42 misses per 1,000): its code still spans far
+more than 32 KB.
 
 **BOLT on top of PGO** (`BOLT=1`: `llvm-bolt` 20 in instrumentation mode,
 because Azure VMs expose no LBR or hardware counters to sample; the PGO
@@ -1180,40 +1578,54 @@ BOLT keeps the original text beside the rewritten one. It stays opt-in
 (`BOLT=1`): Alpine, where the static release is built, has no `llvm-bolt`
 package.
 
-**The static (musl) release** (`scripts/package-gateway.sh`, PGO by default since 2026-12-29;
-`PGO_TARGET=x86_64-unknown-linux-musl` on the build VM), Intel, user µs per
-request, base → PGO: plain 7.31 → 6.38 (−13%), tls 9.04 → 7.42 (−18%), h2
-9.39 → 8.63 (−8%), WAF GET 70.9 → 58.4 (−18%), form 76.0 → 56.4 (−26%), JSON
-168.5 → 123.8 (−27%). The musl binaries spend 13–27% more user CPU than the
-glibc ones at every point (plain build: plain 7.31 against 5.62, WAF JSON
-168.5 against 132.9), most on the copy-heavy WAF JSON path. The cause was
-musl's `memcpy`, `memset`, `memcmp` and `bcmp`; the release now links
-wafi-mem's instead (§28).
+**The static (musl) release** (`scripts/package-gateway.sh`, PGO by
+default since 2026-12-29; `PGO_TARGET=x86_64-unknown-linux-musl` on the
+build VM), Intel, user µs per request, base → PGO, *before wafi-mem
+(§28), superseded*: plain 7.31 → 6.38 (−13%), tls 9.04 → 7.42 (−18%), h2
+9.39 → 8.63 (−8%), WAF GET 70.9 → 58.4 (−18%), form 76.0 → 56.4 (−26%),
+JSON 168.5 → 123.8 (−27%). The musl binaries then spent 13–27% more user
+CPU than the glibc ones at every point (plain build: plain 7.31 against
+5.62, WAF JSON 168.5 against 132.9), most on the copy-heavy WAF JSON path.
+The cause was musl's `memcpy`, `memset`, `memcmp` and `bcmp`; the release
+now links wafi-mem's instead, which closes the gap (§28).
 
 **Cost:** on the build VM the instrumented build took 3–7 minutes (by
 load), the training 1.5–2.5 minutes, the optimised build 3 minutes; BOLT
 adds a release build with relocations (3 minutes) and a second training
 run; 11 minutes in all for musl PGO, against one release build.
 
-**Not done:** `wafi-edge` (another binary with other features: it needs its
-own training, which `pgo-train.sh` can do once it takes the binary's
-configuration); BOLT for the release (an `llvm-bolt` outside the Alpine
-container); an aarch64 release package (train on an Arm machine).
+**Not done:** PGO for `wafi-edge` (the gateway without the LLM API, a
+binary with other features: it needs its own training, which
+`pgo-train.sh` can do once it takes the binary's configuration; the
+release builds it without PGO); BOLT for the release (an `llvm-bolt`
+outside the Alpine container); an aarch64 release package (train on an Arm
+machine).
 
-**Adopted** (2026-12-29): release packages are built with PGO by default
-(`PGO=0` skips it: a quick build, not a release). The gain is measured on
-every family and mode above, verdicts are identical, and PGO changes no
-instruction set: the binary runs on every CPU the plain one did. BOLT stays
-opt-in until the release build has an `llvm-bolt`.
+### 28. String functions for the static release: wafi-mem (2026-12-29)
 
-## 28. String functions for the static release: wafi-mem (2026-12-29, #168)
+> **Question.** Why did the static (musl) release spend 9–43% more user
+> CPU a request than the glibc build of the same commit on Intel?
+>
+> **Method.** Callgrind per function, musl against glibc; then native CPU
+> per request (`scripts/profile/gw-cpu.sh`) of glibc, musl, and musl with
+> WaFi's own string functions, on Intel, AMD and Arm.
+>
+> **Result** (2026-12-29). All of the gap was in musl's `memcpy`,
+> `memset`, `memcmp` and `bcmp`. With `wafi-mem`'s, the static binary is
+> at glibc's level on Intel: 8–31% less user CPU a request than with
+> musl's (2–24% in the PGO release build); 3–9% less on AMD Zen 4; no
+> confirmed gain on Arm.
+>
+> **Decision.** Adopted for musl x86-64 (issue #168): `crates/wafi-mem`,
+> linked by `wafi-gateway` and `wafi-edge`, checked in every release by
+> `mem-check`. Not adopted on Arm.
 
 The static (musl) release spent 9–43% more user CPU a request than the
 glibc build of the same commit on Intel (§27). Callgrind per function
-(#168) put all of it in five functions: `memcpy` (332 calls a WAF GET,
-11.8k instructions against glibc's 8.4k), `memcmp`/`bcmp` (109 calls,
-9.3k against 1.9k) and `memset` (108 calls, 3.4k against 1.8k). musl's
-x86-64 `memcpy` and `memset` are `rep movsq`/`rep stosq` with byte
+put all of it in five functions: `memcpy` (332 calls a WAF GET, 11.8k
+instructions against glibc's 8.4k), `memcmp`/`bcmp` (109 calls, 9.3k
+against 1.9k) and `memset` (108 calls, 3.4k against 1.8k). musl's x86-64
+`memcpy` and `memset` are `rep movsq`/`rep stosq` with byte
 `movsb`/`stosb` heads and tails, tens of cycles to start for copies that
 are mostly tens to hundreds of bytes, and its `memcmp` is a byte loop in C
 (Rust's slice `==` calls `bcmp`). The CPU gap is larger than the
@@ -1236,21 +1648,21 @@ overlapping regions gets a move, not corruption. The C symbols are defined
 only for `target_env = "musl"` on x86-64; glibc builds keep glibc's.
 `wafi-gateway` and `wafi-edge` link it. With the crate's object in the
 static link, a second definition from `libc.a` would fail the link, and
-the binaries check it themselves: `wafi-gateway mem-check` (not listed)
-compares the addresses `memcpy`, `memmove`, `memset`, `memcmp` and `bcmp`
-resolve to, declared in the binary's own code
+the binaries check it themselves: `wafi-gateway mem-check` (not listed in
+the help) compares the addresses `memcpy`, `memmove`, `memset`, `memcmp`
+and `bcmp` resolve to, declared in the binary's own code
 (`wafi_mem::c_symbols_are_ours!`), with the crate's functions, and prints
-`mem: wafi-mem` (or `mem: libc`, exit 1). `scripts/package-gateway.sh` runs
-it on the stripped release binaries, gateway and edge, after the PGO
+`mem: wafi-mem` (or `mem: libc`, exit 1). `scripts/package-gateway.sh`
+runs it on the stripped release binaries, gateway and edge, after the PGO
 build. An unstripped build shows `T memcpy`, `memmove`, `memset`,
 `memcmp`, `bcmp` from the crate, with no call and no `rep movsq`/`stosq`
-inside them. The PGO build (`scripts/build/pgo.sh`) builds the same binary and so uses them
-too.
+inside them. The PGO build (`scripts/build/pgo.sh`) builds the same binary
+and so uses them too.
 
 **Correctness** (every copy in the process goes through these):
-- `tests/reference.rs`, against byte loops: every size 0–1,024 and
-  sampled sizes to 64 KiB around each power of two and the `rep`
-  threshold, every source and destination alignment mod 64, moves
+- `crates/wafi-mem/tests/reference.rs`, against byte loops: every size
+  0–1,024 and sampled sizes to 64 KiB around each power of two and the
+  `rep` threshold, every source and destination alignment mod 64, moves
   overlapping both ways at every distance to 128 and sampled beyond (with
   fresh bytes per case: repeated moves within one region made it
   repetitive, and a mutation that dropped a store went unseen until then),
