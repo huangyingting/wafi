@@ -1320,9 +1320,9 @@ fn pass5_audit_redaction_invariants() {
         );
     }
 
-    // P5-11: `mask_json_flat_fallback` preserves V1 array indices (`.0`, `.1`)
-    // and masks bare scalar/object elements directly inside arrays without
-    // over-masking non-targeted indices.
+    // P5-11: Malformed JSON (`... trailing`) fails closed to `[REDACTED]`
+    // with zero secret leakage, while valid JSON preserves V1 array indices
+    // (`.0`, `.1`) without over-masking non-targeted siblings.
     {
         let log = dir.join("p511-json-arr-idx.log");
         let rules = format!(
@@ -1348,13 +1348,39 @@ fn pass5_audit_redaction_invariants() {
         for leaked in ["P511_PASS_0", "P511_TOK_0", "987654"] {
             assert!(
                 !text.contains(leaked),
-                "P5-11 JSON fallback array index leaked {leaked}:\n{text}"
+                "P5-11 malformed JSON leaked {leaked}:\n{text}"
+            );
+        }
+        assert!(
+            text.contains("[REDACTED]"),
+            "P5-11 malformed JSON should fail closed to [REDACTED]:\n{text}"
+        );
+
+        truncate_log(&log);
+        let mut tx_ok = waf.new_transaction();
+        tx_ok.process_uri("/j", "POST", "HTTP/1.1").unwrap();
+        tx_ok
+            .add_request_header("Content-Type", "application/json")
+            .unwrap();
+        tx_ok.process_request_headers().unwrap();
+        tx_ok
+            .append_request_body(
+                br#"{"passwords":["P511_PASS_0","KEEP_PASS_1"],"users":[{"token":"P511_TOK_0"},{"token":"KEEP_TOK_1"}],"pins":[987654,111222]}"#,
+            )
+            .unwrap();
+        tx_ok.process_request_body().unwrap();
+        tx_ok.process_logging().unwrap();
+        let text_ok = read(&log);
+        for leaked in ["P511_PASS_0", "P511_TOK_0", "987654"] {
+            assert!(
+                !text_ok.contains(leaked),
+                "P5-11 valid JSON array index leaked {leaked}:\n{text_ok}"
             );
         }
         for kept in ["KEEP_PASS_1", "KEEP_TOK_1", "111222"] {
             assert!(
-                text.contains(kept),
-                "P5-11 JSON fallback over-masked non-targeted sibling {kept}:\n{text}"
+                text_ok.contains(kept),
+                "P5-11 valid JSON over-masked non-targeted sibling {kept}:\n{text_ok}"
             );
         }
     }
@@ -6337,8 +6363,8 @@ SecRule XML:/* "@contains P30_WIDE_MATCHED" "id:30012,phase:2,pass,auditlog,sani
     let raw_m = std::fs::read(&p31_log_m).unwrap();
     let text_m = String::from_utf8_lossy(&raw_m);
     assert!(
-        text_m.contains("{\"s\":\"****************\"}"),
-        "A31-8c: Part C did not redact JSON value with invalid \\u escape:\n{text_m}"
+        text_m.contains("[REDACTED]"),
+        "A31-8c: Part C did not fail closed on JSON with invalid \\u escape:\n{text_m}"
     );
     assert!(
         !raw_m.windows(b"_SECRET".len()).any(|w| w == b"_SECRET"),

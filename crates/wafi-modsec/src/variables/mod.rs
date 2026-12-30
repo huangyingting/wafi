@@ -16,7 +16,6 @@ pub use wafi_inspect::model::uploads;
 pub use collection::{Collection, HashMapCollection, MutableCollection};
 pub(crate) use json::V2Names;
 pub use key_regex::KeyRegex;
-pub(crate) use multipart::extract_boundary as extract_multipart_boundary;
 pub use multipart::{parse as parse_multipart, Multipart, MultipartFlags, Part};
 pub(crate) use request::decode_xml_wide_with_spans;
 pub use request::{BodyLimits, RequestData};
