@@ -43,7 +43,10 @@ flowchart LR
   development machine's own virtual network (`AgentOS-vnet`, 10.0.0.0/16)
   is reached by SSH and rsync on its private address: incremental copies,
   live output.
-- On the 48-core build VM the full gates take about 13 minutes.
+- On the 48-core build VM the full gate (strict tests with every
+  dependency, the suites, the CRS corpus, e2e, clippy, fmt) took about 45
+  minutes on 2026-12-30, with a second gate running beside it; the strict
+  `test` step alone about 23 minutes.
 - Cost (southeastasia Spot prices, 2026-12): the build VM bills about
   $0.53/h and a rig about $0.31/h, only while running. Deallocated VMs
   still pay for disks and public IPs.
