@@ -140,9 +140,10 @@ pub fn decode_variants_with_profile(
         DecodeStep::Hex,
     ];
 
-    // Seed pass from original `input` (depth 0 -> 1), immediately following
-    // homogeneous chains (`s -> s -> ...` up to `max_depth`) so unrelated decoy
-    // encodings cannot starve multi-layer URL or Base64 decoding (#158, #161).
+    // Phase 1: Seed depth-1 across ALL 5 steps from original `input` before
+    // expanding deeper homogeneous chains so a multi-layer decoy encoding
+    // cannot starve unrelated depth-1 encodings (#158, #161).
+    let mut seeded: Vec<(usize, DecodeStep)> = Vec::with_capacity(STEPS.len());
     for step in STEPS {
         if out.len() >= config.max_variants || bytes_left == 0 {
             over_budget = true;
@@ -174,16 +175,20 @@ pub fn decode_variants_with_profile(
             continue;
         }
         bytes_left -= decoded.len();
-        let mut cur_idx = out.len();
+        let cur_idx = out.len();
         out.push(Variant {
             bytes: decoded,
             path: vec![step],
         });
+        seeded.push((cur_idx, step));
         if config.max_depth > 1 {
             queue.push_back(cur_idx);
         }
+    }
 
-        // Follow homogeneous repeated decodings (`Url -> Url -> ...`, `Base64 -> Base64 -> ...`).
+    // Phase 2: Follow homogeneous repeated decodings (`Url -> Url -> ...`,
+    // `Base64 -> Base64 -> ...`) up to `max_depth`.
+    for (mut cur_idx, step) in seeded {
         while out[cur_idx].path.len() < config.max_depth {
             if out.len() >= config.max_variants || bytes_left == 0 {
                 over_budget = true;
@@ -227,26 +232,22 @@ pub fn decode_variants_with_profile(
                 queue.push_back(cur_idx);
             }
         }
-        // Detect depth-limit exhaustion when the deepest homogeneous variant still decodes (#158, #161).
-        if out[cur_idx].path.len() >= config.max_depth && !over_budget {
-            let pprof = ByteProfile::of(&out[cur_idx].bytes);
-            if step_maybe_applicable(step, &pprof, config.min_encoded_run)
-                && out[cur_idx].bytes.len() <= work_left
-                && let Some(more) = apply_step_with_profile(
-                    step,
-                    &out[cur_idx].bytes,
-                    &pprof,
-                    config.min_encoded_run,
-                )
-                && !more.is_empty()
-                && more != out[cur_idx].bytes
-            {
-                over_budget = true;
-            }
+        // Detect depth-limit exhaustion (including cross-step layers like
+        // `url^4(base64(...))`) when the deepest homogeneous variant still decodes (#158, #161).
+        if out[cur_idx].path.len() >= config.max_depth
+            && !over_budget
+            && leaf_has_further_decode(
+                &out[cur_idx].bytes,
+                &STEPS,
+                config.min_encoded_run,
+                &mut work_left,
+            )
+        {
+            over_budget = true;
         }
     }
 
-    // BFS cross-step combinations across layers 1..max_depth.
+    // Phase 3: BFS cross-step combinations across layers 1..max_depth.
     while let Some(idx) = queue.pop_front() {
         let depth = out[idx].path.len();
         if depth >= config.max_depth {
@@ -302,6 +303,15 @@ pub fn decode_variants_with_profile(
             });
             if depth + 1 < config.max_depth {
                 queue.push_back(next_idx);
+            } else if !over_budget
+                && leaf_has_further_decode(
+                    &out[next_idx].bytes,
+                    &STEPS,
+                    config.min_encoded_run,
+                    &mut work_left,
+                )
+            {
+                over_budget = true;
             }
         }
         if over_budget && (out.len() >= config.max_variants || work_left == 0 || bytes_left == 0) {
@@ -313,6 +323,34 @@ pub fn decode_variants_with_profile(
         variants: out,
         over_budget,
     }
+}
+
+/// Probe whether a depth-`max_depth` decoded leaf still decodes under any step
+/// (or hits `work_left` budget while probing), preventing cross-step silent-clean bypasses.
+fn leaf_has_further_decode(
+    leaf: &[u8],
+    steps: &[DecodeStep],
+    min_encoded_run: usize,
+    work_left: &mut usize,
+) -> bool {
+    let lprof = ByteProfile::of(leaf);
+    for &probe_step in steps {
+        if !step_maybe_applicable(probe_step, &lprof, min_encoded_run) {
+            continue;
+        }
+        if leaf.len() > *work_left {
+            *work_left = 0;
+            return true;
+        }
+        *work_left -= leaf.len();
+        if let Some(more) = apply_step_with_profile(probe_step, leaf, &lprof, min_encoded_run)
+            && !more.is_empty()
+            && more != leaf
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn apply_step_with_profile(
@@ -438,6 +476,13 @@ pub(crate) fn decode_html_entities(input: &[u8]) -> Option<Vec<u8>> {
                 (false, i + 2)
             };
             let mut j = start;
+            // Skip unlimited leading zeros (`&#00000000106;` / `&#x0000006a;`)
+            // in O(N) so zero-padding never truncates significant digits.
+            let mut saw_zero = false;
+            while j < input.len() && input[j] == b'0' {
+                saw_zero = true;
+                j += 1;
+            }
             let mut val: u32 = 0;
             let mut digits = 0usize;
             while j < input.len() && digits < 8 {
@@ -459,19 +504,21 @@ pub(crate) fn decode_html_entities(input: &[u8]) -> Option<Vec<u8>> {
                     None => break,
                 }
             }
-            if digits > 0 {
-                // Consume trailing leading-zero overflow digits if any, up to 16.
+            if digits > 0 || saw_zero {
+                // Consume any overflow digits past 8 significant digits and
+                // invalidate out-of-range code points.
+                let mut overflowed = false;
                 while j < input.len()
-                    && j - start < 16
                     && ((is_hex && hex_val(input[j]).is_some())
                         || (!is_hex && input[j].is_ascii_digit()))
                 {
+                    overflowed = true;
                     j += 1;
                 }
                 if j < input.len() && input[j] == b';' {
                     j += 1;
                 }
-                if let Some(ch) = char::from_u32(val) {
+                if !overflowed && let Some(ch) = char::from_u32(val) {
                     let mut buf = [0u8; 4];
                     ensure_out(&mut out, input, i)
                         .extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
@@ -764,6 +811,12 @@ fn decode_unicode_escapes_with_profile(input: &[u8], profile: &ByteProfile) -> O
                 b'u' | b'U' => {
                     if i + 2 < input.len() && input[i + 2] == b'{' {
                         let mut j = i + 3;
+                        // ECMA-262 allows arbitrary leading zeros in `\u{00000061}`.
+                        let mut saw_zero = false;
+                        while j < input.len() && input[j] == b'0' {
+                            saw_zero = true;
+                            j += 1;
+                        }
                         let mut cp: u32 = 0;
                         let mut digits = 0usize;
                         while j < input.len() && digits < 6 {
@@ -775,7 +828,7 @@ fn decode_unicode_escapes_with_profile(input: &[u8], profile: &ByteProfile) -> O
                                 break;
                             }
                         }
-                        if digits > 0
+                        if (digits > 0 || saw_zero)
                             && j < input.len()
                             && input[j] == b'}'
                             && let Some(ch) = char::from_u32(cp)
@@ -882,7 +935,7 @@ fn decode_utf7_segment(input: &[u8], pos: usize) -> Option<(Vec<u8>, usize)> {
     if b64_len < 3 || input.get(j) != Some(&b'-') {
         return None;
     }
-    let raw = decode_base64_slice(&input[pos + 1..j])?;
+    let raw = decode_base64_slice_min(&input[pos + 1..j], 3)?;
     if raw.len() < 2 {
         return None;
     }
@@ -915,12 +968,16 @@ fn decode_utf7_segment(input: &[u8], pos: usize) -> Option<(Vec<u8>, usize)> {
 }
 
 pub(crate) fn decode_base64_slice(src: &[u8]) -> Option<Vec<u8>> {
+    decode_base64_slice_min(src, 4)
+}
+
+fn decode_base64_slice_min(src: &[u8], min_len: usize) -> Option<Vec<u8>> {
     // Strip trailing '=' padding.
     let trimmed = {
         let end = src.iter().rposition(|&b| b != b'=')?;
         &src[..=end]
     };
-    if trimmed.len() < 4 || trimmed.len() % 4 == 1 {
+    if trimmed.len() < min_len || trimmed.len() % 4 == 1 {
         return None;
     }
     let mut out = Vec::with_capacity((trimmed.len() * 3) / 4);
@@ -1100,7 +1157,7 @@ fn decode_base64_text(src: &[u8]) -> Option<Vec<u8>> {
 
 /// Try decoding a maximal Base64 run directly; if that fails and the run
 /// contains path/token delimiters (`/`, `-`, `_`), split on those delimiters
-/// (bounded to <= 8 sub-runs) so `/api/<b64>` and `tok-<b64>` decode (#161).
+/// so `/api/<b64>`, `tok-<b64>`, and multi-segment paths all decode in O(N) (#161).
 fn decode_b64_run_or_subruns(run: &[u8], min_run: usize) -> Option<Vec<u8>> {
     if let Some(dec) = decode_base64_text(run) {
         return Some(dec);
@@ -1110,8 +1167,7 @@ fn decode_b64_run_or_subruns(run: &[u8], min_run: usize) -> Option<Vec<u8>> {
     }
     let mut out: Option<Vec<u8>> = None;
     let mut pos = 0usize;
-    let mut retries = 0usize;
-    while pos < run.len() && retries < 8 {
+    while pos < run.len() {
         if matches!(run[pos], b'/' | b'-' | b'_') {
             if let Some(v) = out.as_mut() {
                 v.push(run[pos]);
@@ -1124,29 +1180,52 @@ fn decode_b64_run_or_subruns(run: &[u8], min_run: usize) -> Option<Vec<u8>> {
             pos += 1;
         }
         let seg = &run[seg_start..pos];
-        if seg.len() >= min_run {
-            retries += 1;
-            if let Some(dec) = decode_base64_text(seg) {
-                ensure_out(&mut out, run, seg_start).extend_from_slice(&dec);
-                continue;
-            }
-        }
-        // Also try the tail from `seg_start` to `run.len()` (handles standard Base64 with `/` inside after `/api/`).
-        if seg_start > 0 && run.len() - seg_start >= min_run && pos < run.len() {
-            retries += 1;
-            if let Some(dec) = decode_base64_text(&run[seg_start..]) {
-                ensure_out(&mut out, run, seg_start).extend_from_slice(&dec);
-                return out;
-            }
+        if seg.len() >= min_run
+            && let Some(dec) = decode_base64_text(seg)
+        {
+            ensure_out(&mut out, run, seg_start).extend_from_slice(&dec);
+            continue;
         }
         if let Some(v) = out.as_mut() {
             v.extend_from_slice(seg);
         }
     }
-    if let Some(v) = out.as_mut()
-        && pos < run.len()
-    {
-        v.extend_from_slice(&run[pos..]);
+    // If per-segment decoding produced nothing, try bounded tails after
+    // `/`, `-`, or `_` delimiters from both front (first 4) and back (last 4)
+    // so `/api/v1/<b64-with-slash>`, `token-<b64-with-slash>`, and
+    // `token_<b64-with-slash>` all decode in O(N).
+    if out.is_none() {
+        let mut delim_positions: [usize; 8] = [0; 8];
+        let mut delim_count = 0usize;
+        for (idx, &b) in run.iter().enumerate() {
+            if matches!(b, b'/' | b'-' | b'_') && delim_count < 4 {
+                delim_positions[delim_count] = idx + 1;
+                delim_count += 1;
+            }
+        }
+        let mut tail_found = 0usize;
+        for idx in (0..run.len()).rev() {
+            if matches!(run[idx], b'/' | b'-' | b'_') {
+                let start = idx + 1;
+                if !delim_positions[..delim_count].contains(&start) && delim_count < 8 {
+                    delim_positions[delim_count] = start;
+                    delim_count += 1;
+                    tail_found += 1;
+                    if tail_found >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+        for &start in &delim_positions[..delim_count] {
+            let tail = &run[start..];
+            if tail.len() >= min_run
+                && let Some(dec) = decode_base64_text(tail)
+            {
+                ensure_out(&mut out, run, start).extend_from_slice(&dec);
+                return out;
+            }
+        }
     }
     out
 }
@@ -1326,6 +1405,21 @@ fn decode_spaced_hex_runs(input: &[u8]) -> Option<Vec<u8>> {
             }
             if !bad && decoded.len() >= 8 && alpha >= 3 && printable * 20 >= decoded.len() * 19 {
                 ensure_out(&mut out, input, run_start).extend_from_slice(&decoded);
+                i = j;
+                continue;
+            }
+            // Advance past the rejected run (and any bad binary hex pair) so
+            // repeated non-matching hex pairs cannot trigger O(N^2) rescanning.
+            if bad && j + 1 < input.len() {
+                j += 2;
+                if j < input.len() && input[j] == b' ' {
+                    j += 1;
+                }
+            }
+            if j > run_start {
+                if let Some(v) = out.as_mut() {
+                    v.extend_from_slice(&input[run_start..j]);
+                }
                 i = j;
                 continue;
             }

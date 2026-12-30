@@ -497,7 +497,12 @@ impl Engine {
         input: &[u8],
         external_variants: &[Variant],
     ) -> InspectionReport {
-        self.inspect_internal(input, self.config.languages, Some(external_variants))
+        self.inspect_internal(
+            input,
+            self.config.languages,
+            self.config.languages,
+            Some(external_variants),
+        )
     }
 
     /// Context-aware detection for a single request field (surface + optional name/content-type/kind).
@@ -549,6 +554,18 @@ impl Engine {
             let decoded = decode::decode_variants_with_profile(input, &raw_profile, dcfg);
             for variant in decoded.variants {
                 if work_left == 0 {
+                    if best.is_none()
+                        && self.config.fail_closed_over_budget
+                        && Tier::Medium >= self.config.min_tier
+                        && let Some(lang) =
+                            DETECT_ORDER.into_iter().find(|&l| languages.contains(l))
+                    {
+                        best = Some(Self::make_engine_over_budget(
+                            lang,
+                            &variant.bytes,
+                            &variant.path,
+                        ));
+                    }
                     break;
                 }
                 let vprofile = ByteProfile::of(&variant.bytes);
@@ -575,16 +592,46 @@ impl Engine {
         input: &[u8],
         languages: LanguageSet,
     ) -> InspectionReport {
-        self.inspect_internal(input, languages, None)
+        self.inspect_internal(input, languages, languages, None)
+    }
+
+    pub(crate) fn inspect_with_raw_and_variant_languages(
+        &self,
+        input: &[u8],
+        raw_languages: LanguageSet,
+        variant_languages: LanguageSet,
+    ) -> InspectionReport {
+        self.inspect_internal(input, raw_languages, variant_languages, None)
+    }
+
+    fn make_engine_over_budget(
+        lang: Language,
+        bytes: &[u8],
+        path: &[DecodeStep],
+    ) -> DetailedFinding {
+        DetailedFinding {
+            language: lang,
+            finding: Finding {
+                tier: Tier::Medium,
+                construct: "engine.over_budget",
+                context: "engine",
+                span: 0..bytes.len(),
+            },
+            decode_path: path.to_vec(),
+            matched_snippet: make_snippet(bytes, 0..bytes.len()),
+            span_is_raw: path.is_empty(),
+            also_matched: LanguageSet::EMPTY,
+        }
     }
 
     fn inspect_internal(
         &self,
         input: &[u8],
-        languages: LanguageSet,
+        raw_languages: LanguageSet,
+        variant_languages: LanguageSet,
         external_variants: Option<&[Variant]>,
     ) -> InspectionReport {
-        if input.is_empty() || languages.is_empty() {
+        if input.is_empty() || (raw_languages.is_empty() && variant_languages.is_empty()) {
             return InspectionReport::default();
         }
         let raw_profile = ByteProfile::of(input);
@@ -597,7 +644,7 @@ impl Engine {
             input,
             &raw_profile,
             &[],
-            languages,
+            raw_languages,
             &mut work_left,
             &mut unused_best,
             Some(&mut per_lang),
@@ -631,6 +678,19 @@ impl Engine {
                     scanned_bytes: self.config.max_work_bytes,
                     input_bytes: input.len(),
                 });
+                if self.config.fail_closed_over_budget
+                    && Tier::Medium >= self.config.min_tier
+                    && per_lang.iter().all(Option::is_none)
+                    && let Some(lang) = DETECT_ORDER
+                        .into_iter()
+                        .find(|&l| variant_languages.contains(l))
+                {
+                    per_lang[lang as usize] = Some(Self::make_engine_over_budget(
+                        lang,
+                        &variant.bytes,
+                        &variant.path,
+                    ));
+                }
                 break;
             }
             let vprofile = ByteProfile::of(&variant.bytes);
@@ -638,7 +698,7 @@ impl Engine {
                 &variant.bytes,
                 &vprofile,
                 &variant.path,
-                languages,
+                variant_languages,
                 &mut work_left,
                 &mut unused_best,
                 Some(&mut per_lang),

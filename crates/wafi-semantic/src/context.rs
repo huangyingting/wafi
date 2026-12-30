@@ -146,14 +146,24 @@ fn is_plain_token(t: &[u8]) -> bool {
             .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'+' | b'*'))
 }
 
-/// `type/subtype` or `*/*` (RFC 9110 media-range without parameters).
+/// `type/subtype` or `*/*` (RFC 9110 media-range without parameters, enforcing
+/// RFC 6838 §4.2 alphanumeric start and rejecting `..` path traversal).
 fn is_media_range(t: &[u8]) -> bool {
     let Some(slash) = t.iter().position(|&b| b == b'/') else {
         return false;
     };
-    is_plain_token(&t[..slash])
-        && is_plain_token(&t[slash + 1..])
-        && !t[slash + 1..].contains(&b'/')
+    let lhs = &t[..slash];
+    let rhs = &t[slash + 1..];
+    if rhs.contains(&b'/') {
+        return false;
+    }
+    let valid_part = |part: &[u8]| {
+        part == b"*"
+            || (is_plain_token(part)
+                && part[0].is_ascii_alphanumeric()
+                && !part.windows(2).any(|w| w == b".."))
+    };
+    valid_part(lhs) && valid_part(rhs)
 }
 
 /// RFC 4647 language-range: `*` or `1*8ALPHA *("-" 1*8alphanum)`.
@@ -185,8 +195,25 @@ fn is_directive(t: &[u8]) -> bool {
     }
 }
 
-/// A `,`-separated list whose elements are `head *( OWS ";" OWS token "=" token )`.
-fn list_conforms(value: &[u8], max_len: usize, head: fn(&[u8]) -> bool, params: bool) -> bool {
+/// RFC 9110 §12.4.2 quality value: `0` [`.` 0..=3 DIGIT] or `1` [`.` 0..=3 `0`].
+fn is_qvalue(v: &[u8]) -> bool {
+    match v {
+        [b'0'] | [b'1'] => true,
+        [b'0', b'.', rest @ ..] => rest.len() <= 3 && rest.iter().all(u8::is_ascii_digit),
+        [b'1', b'.', rest @ ..] => rest.len() <= 3 && rest.iter().all(|&b| b == b'0'),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ParamRule {
+    None,
+    QOnly,
+    Plain,
+}
+
+/// A `,`-separated list whose elements are `head *( OWS ";" OWS param )`.
+fn list_conforms(value: &[u8], max_len: usize, head: fn(&[u8]) -> bool, params: ParamRule) -> bool {
     if value.len() > max_len {
         return false;
     }
@@ -197,15 +224,24 @@ fn list_conforms(value: &[u8], max_len: usize, head: fn(&[u8]) -> bool, params: 
             return false;
         }
         for param in parts {
-            if !params {
-                return false;
-            }
             let param = param.trim_ascii();
             let Some(eq) = param.iter().position(|&b| b == b'=') else {
                 return false;
             };
-            if !is_plain_token(&param[..eq]) || !is_plain_token(&param[eq + 1..]) {
-                return false;
+            let k = &param[..eq];
+            let v = &param[eq + 1..];
+            match params {
+                ParamRule::None => return false,
+                ParamRule::QOnly => {
+                    if !k.eq_ignore_ascii_case(b"q") || !is_qvalue(v) {
+                        return false;
+                    }
+                }
+                ParamRule::Plain => {
+                    if !is_plain_token(k) || !is_plain_token(v) {
+                        return false;
+                    }
+                }
             }
         }
     }
@@ -223,15 +259,15 @@ fn transport_header_conforms_to_rfc(name: &str, value: &[u8]) -> bool {
     }
     let is = |n: &str| name.eq_ignore_ascii_case(n);
     if is("accept") {
-        list_conforms(value, 512, is_media_range, true)
+        list_conforms(value, 512, is_media_range, ParamRule::Plain)
     } else if is("accept-language") {
-        list_conforms(value, 512, is_language_range, true)
+        list_conforms(value, 512, is_language_range, ParamRule::QOnly)
     } else if is("accept-encoding") || is("te") {
-        list_conforms(value, 512, is_plain_token, true)
+        list_conforms(value, 512, is_plain_token, ParamRule::QOnly)
     } else if is("connection") {
-        list_conforms(value, 256, is_plain_token, false)
+        list_conforms(value, 256, is_plain_token, ParamRule::None)
     } else if is("cache-control") || is("pragma") {
-        list_conforms(value, 256, is_directive, false)
+        list_conforms(value, 256, is_directive, ParamRule::None)
     } else if is("sec-fetch-mode") || is("sec-fetch-site") || is("sec-fetch-dest") {
         is_plain_token(value)
     } else if is("sec-fetch-user") {
@@ -241,7 +277,7 @@ fn transport_header_conforms_to_rfc(name: &str, value: &[u8]) -> bool {
     } else if is("content-type") {
         value.len() <= 256
             && !value.contains(&b',')
-            && list_conforms(value, 256, is_media_range, true)
+            && list_conforms(value, 256, is_media_range, ParamRule::Plain)
     } else {
         false
     }
@@ -314,14 +350,54 @@ fn key_has_structural_syntax(nb: &[u8]) -> bool {
             || contains_ci(nb, b"class."))
 }
 
+/// Filter `report.findings` via `apply_content_kind_policy` and recompute
+/// `report.best` (and `also_matched`) from surviving findings so a demoted
+/// finding in one language never shadows a surviving finding in another.
+fn filter_report_by_content_kind(
+    report: &mut InspectionReport,
+    content_kind: ContentKind,
+    min_tier: Tier,
+) {
+    if content_kind == ContentKind::Plain || content_kind == ContentKind::Url {
+        return;
+    }
+    report.findings = std::mem::take(&mut report.findings)
+        .into_iter()
+        .filter_map(|d| apply_content_kind_policy(d, content_kind, min_tier))
+        .collect();
+    let mut best: Option<DetailedFinding> = None;
+    for cand in &report.findings {
+        if best
+            .as_ref()
+            .is_none_or(|cur| cand.finding.tier > cur.finding.tier)
+        {
+            best = Some(cand.clone());
+        }
+    }
+    if let Some(ref mut b) = best {
+        let mut also = LanguageSet::EMPTY;
+        for cand in &report.findings {
+            if cand.language != b.language && cand.finding.tier >= b.finding.tier {
+                also = also.with(cand.language);
+            }
+        }
+        b.also_matched = also;
+    }
+    report.best = best;
+}
+
 /// Run context-aware semantic inspection on a single field (`ctx` + `value`).
 pub(crate) fn inspect_field(
     engine: &Engine,
     ctx: &FieldContext<'_>,
     value: &[u8],
 ) -> InspectionReport {
-    let langs = effective_languages(engine.config().languages, ctx, value);
-    let mut report = engine.inspect_with_languages(value, langs);
+    let base_langs = engine.config().languages;
+    let langs = effective_languages(base_langs, ctx, value);
+    // Keep RFC transport-header language reduction for the raw value, while
+    // re-enabling all configured languages on decoded variants so Base64/Hex
+    // payloads smuggled inside header parameters cannot skip SQL/Path/XML/XPath.
+    let mut report = engine.inspect_with_raw_and_variant_languages(value, langs, base_langs);
     let min_tier = engine.config().min_tier;
 
     // For URL-typed fields, also detect schemeless `localhost:<port>` / `127.0.0.1:<port>` SSRF (#163).
@@ -353,16 +429,7 @@ pub(crate) fn inspect_field(
         report.findings.push(detailed);
     }
 
-    if ctx.content_kind != ContentKind::Plain && ctx.content_kind != ContentKind::Url {
-        report.findings = report
-            .findings
-            .into_iter()
-            .filter_map(|d| apply_content_kind_policy(d, ctx.content_kind, min_tier))
-            .collect();
-        report.best = report
-            .best
-            .and_then(|d| apply_content_kind_policy(d, ctx.content_kind, min_tier));
-    }
+    filter_report_by_content_kind(&mut report, ctx.content_kind, min_tier);
 
     if report
         .best
@@ -388,11 +455,10 @@ pub(crate) fn inspect_field(
         && key_has_structural_syntax(name.as_bytes())
     {
         let nb = name.as_bytes();
-        let key_rep = engine.inspect_with_languages(nb, langs);
+        let mut key_rep = engine.inspect_with_languages(nb, langs);
+        filter_report_by_content_kind(&mut key_rep, ctx.content_kind, min_tier);
         report.incomplete.extend(key_rep.incomplete);
-        if let Some(kf) = key_rep
-            .best
-            .and_then(|d| apply_content_kind_policy(d, ctx.content_kind, min_tier))
+        if let Some(kf) = key_rep.best
             && report
                 .best
                 .as_ref()
@@ -414,11 +480,10 @@ pub(crate) fn inspect_field(
             pair.extend_from_slice(nb);
             pair.push(b'=');
             pair.extend_from_slice(value);
-            let pair_rep = engine.inspect_with_languages(&pair, langs);
+            let mut pair_rep = engine.inspect_with_languages(&pair, langs);
+            filter_report_by_content_kind(&mut pair_rep, ctx.content_kind, min_tier);
             report.incomplete.extend(pair_rep.incomplete);
-            if let Some(pf) = pair_rep
-                .best
-                .and_then(|d| apply_content_kind_policy(d, ctx.content_kind, min_tier))
+            if let Some(pf) = pair_rep.best
                 && report
                     .best
                     .as_ref()
@@ -651,8 +716,17 @@ pub(crate) fn detect_request(engine: &Engine, fields: &[Field<'_>]) -> RequestVe
     //    >= 2 distinct non-HPP fields with distinct field names AND distinct raw values
     //    independently hit the same active injection probe construct (such as multi-field
     //    SSTI probes `a={{7*7}}&b={{9*9}}`), never double-counting HPP or mirrored values.
+    //    O(1)-state per construct (`first_name, first_val, diff_name_same_val, same_name_diff_val`)
+    //    keeps cross-field promotion strictly O(F * L) with zero heap allocations.
     if effective_tier == Some(Tier::Medium) {
-        let mut seen_probes: Vec<(&'static str, Option<&str>, &[u8])> = Vec::new();
+        #[derive(Clone, Copy)]
+        struct ProbeSeen<'a> {
+            first_name: Option<&'a str>,
+            first_val: &'a [u8],
+            diff_name_same_val: bool,
+            same_name_diff_val: bool,
+        }
+        let mut seen: [Option<ProbeSeen<'_>>; 4] = [None; 4];
         let mut promoted = false;
         for f in &findings {
             if f.from_hpp_assembly || f.detail.finding.tier != Tier::Medium {
@@ -661,24 +735,43 @@ pub(crate) fn detect_request(engine: &Engine, fields: &[Field<'_>]) -> RequestVe
             let Some(idx) = f.field_index else {
                 continue;
             };
-            let construct = f.detail.finding.construct;
             // Only promote active probing constructs, not ambiguous standalone syntax/fragments.
-            if !matches!(
-                construct,
-                "template.probe" | "sql.tautology" | "sql.union_select" | "path.traversal"
-            ) {
-                continue;
-            }
+            let slot = match f.detail.finding.construct {
+                "template.probe" => 0,
+                "sql.tautology" => 1,
+                "sql.union_select" => 2,
+                "path.traversal" => 3,
+                _ => continue,
+            };
             let raw_val = fields[idx].value;
             let name = f.field_name.as_deref();
-            let distinct_match = seen_probes.iter().any(|&(c, prev_name, prev_val)| {
-                c == construct && prev_name != name && prev_val != raw_val
-            });
-            if distinct_match {
-                promoted = true;
-                break;
+            match &mut seen[slot] {
+                None => {
+                    seen[slot] = Some(ProbeSeen {
+                        first_name: name,
+                        first_val: raw_val,
+                        diff_name_same_val: false,
+                        same_name_diff_val: false,
+                    });
+                }
+                Some(st) => {
+                    let name_diff = st.first_name != name;
+                    let val_diff = st.first_val != raw_val;
+                    if name_diff && val_diff {
+                        promoted = true;
+                        break;
+                    }
+                    if name_diff {
+                        st.diff_name_same_val = true;
+                    } else if val_diff {
+                        st.same_name_diff_val = true;
+                    }
+                    if st.diff_name_same_val && st.same_name_diff_val {
+                        promoted = true;
+                        break;
+                    }
+                }
             }
-            seen_probes.push((construct, name, raw_val));
         }
         if promoted {
             effective_tier = Some(Tier::High);
