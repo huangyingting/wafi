@@ -2014,14 +2014,19 @@ discovery, positive validation, lifecycle governance and BOLA/IDOR protection.
     `max_aliases`, `max_fields`, `max_directives`, `max_batch_size`, circular
     fragment & DAG-bomb protection, `block_introspection` (with optional
     `allow_typename`), `allow_persisted_only` SHA-256 allowlists, and
-    `wafi-semantic` scanning of projected `GQL_ARG:*` / `GQL_VAR:*` values
-    (returns GraphQL-spec JSON `{"errors":[...]}`).
+    `@detectSemantic` scanning of projected `GQL_ARG:*` / `GQL_VAR:*` values
+    (returns GraphQL-spec JSON `{"errors":[...]}`). Projected names and
+    values past a byte budget (8 x the request, at least 64 KiB) refuse the
+    request (`graphql.too_many_fields`). An incomplete semantic inspection
+    (#158) is recorded as a detect-mode notice (`graphql.semantic_incomplete`)
+    and never blocks alone.
   - gRPC / Protobuf: pure-Rust iterative inspector (`wafi_inspect::protobuf`)
     with method allow/deny lists, optional `.pb` `FileDescriptorSet` schema
     validation (unknown method/field, wire-type mismatch, string & repeated
     limits) or zero-config wire UTF-8 sniffing, bounded `gzip` decompression-bomb
-    guard, and `wafi-semantic` scanning of `GRPC_FIELD:*` values (returns native
-    `grpc-status` headers).
+    guard, and `@detectSemantic` scanning of `GRPC_FIELD:*` values (returns native
+    `grpc-status` headers). An incomplete semantic inspection of a field is a
+    detect-mode notice (`grpc.semantic_incomplete`).
 - **Granular enforcement (`[sites.api.policy]`)**: override any `DeviationKind`
   independently to `ignore`, `detect`, or `block`.
 

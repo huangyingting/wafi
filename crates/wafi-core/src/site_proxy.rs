@@ -1025,7 +1025,7 @@ async fn grpc(
                                 rem = &rem[take..];
                                 if buf.len() == frame_wire {
                                     let frame = buf.split_to(frame_wire).freeze();
-                                    if let Err(refusal) = grpc_guard.inspect_single_frame(
+                                    let (refusal, notice) = match grpc_guard.inspect_single_frame(
                                         &req_path,
                                         enc.as_deref(),
                                         compressed,
@@ -1033,6 +1033,13 @@ async fn grpc(
                                         &mut frames_inspected,
                                         &mut fields_decoded,
                                     ) {
+                                        Ok((_, notice)) => (notice, true),
+                                        Err(refusal) => (Some(refusal), false),
+                                    };
+                                    if let Some(refusal) = refusal {
+                                        // A notice (an incomplete inspection)
+                                        // never blocks alone.
+                                        let block = block && !notice;
                                         let event = SecurityEvent::new(
                                             ctx,
                                             parts.method.as_str(),
@@ -1329,22 +1336,30 @@ async fn grpc(
                                             rem = &rem[take..];
                                             if st.buf.len() == frame_wire {
                                                 let frame = st.buf.split_to(frame_wire).freeze();
-                                                if let Err(refusal) = guard.inspect_single_frame(
-                                                    &st.req_path,
-                                                    st.grpc_encoding.as_deref(),
-                                                    compressed,
-                                                    &frame[5..],
-                                                    &mut st.frames_inspected,
-                                                    &mut st.fields_decoded,
-                                                ) {
+                                                let (refusal, notice) = match guard
+                                                    .inspect_single_frame(
+                                                        &st.req_path,
+                                                        st.grpc_encoding.as_deref(),
+                                                        compressed,
+                                                        &frame[5..],
+                                                        &mut st.frames_inspected,
+                                                        &mut st.fields_decoded,
+                                                    ) {
+                                                    Ok((_, notice)) => (notice, true),
+                                                    Err(refusal) => (Some(refusal), false),
+                                                };
+                                                if let Some(refusal) = refusal {
+                                                    // A notice (an incomplete
+                                                    // inspection) never blocks alone.
+                                                    let block = st.block && !notice;
                                                     let event = SecurityEvent::new(
                                                         &st.ctx,
                                                         &st.method,
                                                         &st.uri,
                                                         &st.headers,
-                                                        if st.block { "block" } else { "detect" },
+                                                        if block { "block" } else { "detect" },
                                                         "api_grpc",
-                                                        if st.block { 403 } else { 0 },
+                                                        if block { 403 } else { 0 },
                                                     )
                                                     .rule(&refusal.rule)
                                                     .detail(refusal.message.clone());
@@ -1352,7 +1367,7 @@ async fn grpc(
                                                         .security
                                                         .refused(event, st.ip, false)
                                                         .await;
-                                                    if st.block {
+                                                    if block {
                                                         let msg = refusal.message.clone();
                                                         *st.streaming_refusal.lock().unwrap() =
                                                             Some(refusal);
@@ -2407,6 +2422,7 @@ async fn handle_inner(
                     status: 400,
                     message: "ambiguous or non-ASCII Content-Type header on GraphQL request".into(),
                     operation: None,
+                    notice: false,
                 });
             } else if let Err(refusal) = gql.inspect(
                 parts.method.as_str(),
@@ -2458,6 +2474,7 @@ async fn handle_inner(
                     status: 400,
                     message: "ambiguous or non-ASCII Content-Type header on GraphQL request".into(),
                     operation: None,
+                    notice: false,
                 });
             } else if let Err(refusal) = gql.inspect(
                 parts.method.as_str(),
@@ -2471,7 +2488,8 @@ async fn handle_inner(
     }
     if let (Some(gql), Some(refusal)) = (graphql_guard, graphql_refusal) {
         crate::guard::ensure_request_id(&mut ctx);
-        let block = gql.config.enforce == crate::api::ApiEnforce::Block;
+        // A notice (an incomplete inspection) never blocks alone.
+        let block = gql.config.enforce == crate::api::ApiEnforce::Block && !refusal.notice;
         let detail = match &refusal.operation {
             Some(op) => format!("op={op} {}", refusal.message),
             None => refusal.message.clone(),

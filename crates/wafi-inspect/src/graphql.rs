@@ -217,6 +217,30 @@ const MAX_GQL_VALUES: usize = 1_024;
 const MAX_GQL_BATCH_VALUES: usize = 2_048;
 const MAX_GQL_VAR_DEPTH: usize = 12;
 
+/// How many bytes of names and values a request of `input` bytes may
+/// project: names repeat their parents' keys (and an argument's name its
+/// field's), so a long key or field name over many children would
+/// otherwise amplify, as JSON argument names did (security-findings.md T4).
+/// Past it the request is refused (fail closed).
+pub fn value_budget(input: usize) -> usize {
+    input.saturating_mul(8).max(64 * 1024)
+}
+
+/// Take `cost` bytes from `room`, or refuse.
+fn spend(room: &mut usize, cost: usize, operation: Option<&str>) -> Result<(), GraphQlViolation> {
+    match room.checked_sub(cost) {
+        Some(left) => {
+            *room = left;
+            Ok(())
+        }
+        None => Err(GraphQlViolation {
+            kind: GraphQlViolationKind::TooManyFields,
+            message: "GraphQL extracted names and values exceed the byte budget".to_string(),
+            operation: operation.map(str::to_string),
+        }),
+    }
+}
+
 fn parse_unique_json_slice(
     bytes: &[u8],
     operation: Option<String>,
@@ -504,9 +528,11 @@ pub fn inspect_http_request(
         values: Vec::new(),
     };
 
+    let mut room = value_budget(body.len().saturating_add(query_string.len()));
     for entry in entries {
         if let Some(op_name) = &entry.operation_name {
             report.operations.push(op_name.clone());
+            spend(&mut room, "GQL_OP".len() + op_name.len(), Some(op_name))?;
             report.values.push(GraphQlValue {
                 name: "GQL_OP".to_string(),
                 value: op_name.clone(),
@@ -518,7 +544,7 @@ pub fn inspect_http_request(
                 vars,
                 "GQL_VAR",
                 0,
-                &mut var_count,
+                (&mut var_count, &mut room),
                 &mut report.values,
                 entry.operation_name.as_deref(),
             )?;
@@ -583,6 +609,16 @@ pub fn inspect_http_request(
                 operation: report.operations.first().cloned(),
             });
         }
+        let cost = doc_rep
+            .values
+            .iter()
+            .map(|v| v.name.len() + v.value.len())
+            .sum();
+        spend(
+            &mut room,
+            cost,
+            report.operations.first().map(String::as_str),
+        )?;
         report.values.extend(doc_rep.values);
     }
 
@@ -734,7 +770,7 @@ fn flatten_variables(
     val: &Value,
     prefix: &str,
     depth: usize,
-    count: &mut usize,
+    (count, room): (&mut usize, &mut usize),
     out: &mut Vec<GraphQlValue>,
     operation: Option<&str>,
 ) -> Result<(), GraphQlViolation> {
@@ -757,6 +793,7 @@ fn flatten_variables(
                     operation: operation.map(str::to_string),
                 });
             }
+            spend(room, prefix.len() + s.len(), operation)?;
             out.push(GraphQlValue {
                 name: prefix.to_string(),
                 value: s.clone(),
@@ -765,13 +802,13 @@ fn flatten_variables(
         Value::Object(map) => {
             for (k, v) in map {
                 let next = format!("{prefix}:{k}");
-                flatten_variables(v, &next, depth + 1, count, out, operation)?;
+                flatten_variables(v, &next, depth + 1, (count, room), out, operation)?;
             }
         }
         Value::Array(arr) => {
             for (i, item) in arr.iter().enumerate() {
                 let next = format!("{prefix}[{i}]");
-                flatten_variables(item, &next, depth + 1, count, out, operation)?;
+                flatten_variables(item, &next, depth + 1, (count, room), out, operation)?;
             }
         }
         _ => {}
@@ -1107,6 +1144,8 @@ struct Parser<'a> {
     fragments: BTreeMap<String, usize>,
     directives_seen: usize,
     values: Vec<GraphQlValue>,
+    /// Bytes of names and values still to project ([`value_budget`]).
+    room: usize,
     max_directives: usize,
 }
 
@@ -1139,6 +1178,7 @@ impl<'a> Parser<'a> {
                 operation: None,
             });
         }
+        spend(&mut self.room, name.len() + value.len(), None)?;
         self.values.push(GraphQlValue { name, value });
         Ok(())
     }
@@ -1522,6 +1562,7 @@ pub fn inspect_document(
         fragments: BTreeMap::new(),
         directives_seen: 0,
         values: Vec::new(),
+        room: value_budget(query.len()),
         max_directives: cfg.max_directives,
     };
     parser.parse_document(parse_cap)?;
