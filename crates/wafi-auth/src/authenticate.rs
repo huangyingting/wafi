@@ -17,6 +17,7 @@ pub struct Authenticated {
     pub entry: Arc<KeyEntry>,
     pub scopes: Vec<String>,
     pub claims: BTreeMap<String, String>,
+    pub method: wafi_core::ext::VerifiedAuthMethod,
 }
 
 impl std::ops::Deref for Authenticated {
@@ -116,13 +117,14 @@ pub async fn authenticate(
     headers: &HeaderMap,
     methods: Methods<'_>,
 ) -> Result<Authenticated, AuthError> {
-    let key_auth = |entry: Arc<KeyEntry>| {
+    let key_auth = |entry: Arc<KeyEntry>, method: wafi_core::ext::VerifiedAuthMethod| {
         let mut claims = BTreeMap::new();
         claims.insert("sub".to_string(), entry.id.clone());
         Authenticated {
             entry,
             scopes: Vec::new(),
             claims,
+            method,
         }
     };
     let mut api_keys = headers.get_all("api-key").iter();
@@ -137,7 +139,7 @@ pub async fn authenticate(
         return auth
             .keys
             .authenticate(key.trim())
-            .map(key_auth)
+            .map(|e| key_auth(e, wafi_core::ext::VerifiedAuthMethod::ApiKeyHeader))
             .ok_or(AuthError::InvalidKey);
     }
     let mut auth_headers = headers.get_all(header::AUTHORIZATION).iter();
@@ -163,7 +165,7 @@ pub async fn authenticate(
         return auth
             .keys
             .authenticate(token)
-            .map(key_auth)
+            .map(|e| key_auth(e, wafi_core::ext::VerifiedAuthMethod::ApiKeyBearer))
             .ok_or(AuthError::InvalidKey);
     }
     let Some(oauth) = &auth.oauth else {
@@ -177,6 +179,7 @@ pub async fn authenticate(
             entry: principal_entry(auth, &principal),
             scopes: principal.scopes,
             claims: principal.claims,
+            method: wafi_core::ext::VerifiedAuthMethod::OAuth2Bearer,
         }),
         // A provider this site does not accept: as unknown.
         Ok(_) => Err(AuthError::InvalidToken(TokenError::Issuer)),

@@ -735,29 +735,25 @@ fn capture_api_request_meta(
     let mut notable_headers = Vec::new();
     let mut headers = Vec::new();
     for (k, v) in req.headers() {
-        if let Ok(vs) = v.to_str() {
-            let kl = k.as_str().to_ascii_lowercase();
-            if crate::api::is_notable_api_header(&kl) && notable_headers.len() < 16 {
-                notable_headers.push(kl.clone());
-            }
-            headers.push((kl, vs.to_string()));
+        let kl = k.as_str().to_ascii_lowercase();
+        let vs = String::from_utf8_lossy(v.as_bytes()).into_owned();
+        if crate::api::is_notable_api_header(&kl) && notable_headers.len() < 16 {
+            notable_headers.push(kl.clone());
         }
+        headers.push((kl, vs));
     }
     let principal_id = req
         .extensions()
         .get::<crate::ext::Principal>()
         .map(|p| p.id.clone());
-    let cookie_hdr = req
-        .headers()
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok());
+    let cookie_hdr = crate::api::collect_cookie_header(req.headers());
     let session_cookies: &[String] = api
         .bola
         .as_ref()
         .map_or(&[], |b| b.config.session_cookies.as_slice());
     let actor = crate::api::ActorIdentity::resolve(
         principal_id.as_deref(),
-        cookie_hdr,
+        cookie_hdr.as_deref(),
         session_cookies,
         ip,
         ja4,
@@ -1294,18 +1290,27 @@ async fn guarded_inner(
     if let (Decision::Pass { .. }, Some(api_ref)) = (&decision, api.as_ref()) {
         let path = normalize_path(req.uri().path());
         let query = req.uri().query().unwrap_or("").to_string();
-        let (principal_id, principal_scopes, principal_claims) = req
+        let (principal_id, principal_scopes, principal_auth, principal_claims) = req
             .extensions()
             .get::<crate::ext::Principal>()
-            .map(|p| (Some(p.id.clone()), p.scopes.clone(), p.claims.clone()))
+            .map(|p| {
+                (
+                    Some(p.id.clone()),
+                    p.scopes.clone(),
+                    p.auth_method,
+                    p.claims.clone(),
+                )
+            })
             .unwrap_or_default();
-        // Never cap below the HTTP server's header framing limit so attackers
-        // cannot hide headers/cookies behind 32 dummy headers.
+        // Never cap below the HTTP server's header framing limit and preserve
+        // non-ASCII (`obs-text`) header values via lossy UTF-8 so attackers
+        // cannot hide headers/cookies behind 32 dummy headers or 0x80..0xFF bytes.
         let mut req_headers: Vec<(String, String)> = Vec::with_capacity(req.headers().len());
         for (k, v) in req.headers() {
-            if let Ok(vs) = v.to_str() {
-                req_headers.push((k.as_str().to_ascii_lowercase(), vs.to_string()));
-            }
+            req_headers.push((
+                k.as_str().to_ascii_lowercase(),
+                String::from_utf8_lossy(v.as_bytes()).into_owned(),
+            ));
         }
         let mut matched_op_for_bola: Option<Arc<crate::api::Operation>> = None;
 
@@ -1317,6 +1322,7 @@ async fn guarded_inner(
                 headers: &req_headers,
                 principal_id: principal_id.as_deref(),
                 principal_scopes: &principal_scopes,
+                principal_auth,
                 claims: &principal_claims,
                 require_verified_principal: api_ref.config.require_verified_principal,
             };
@@ -1396,13 +1402,10 @@ async fn guarded_inner(
 
         // Inline Sequence prerequisite check and active BOLA block check.
         if let Some(bola) = &api_ref.bola {
-            let cookie_hdr = req
-                .headers()
-                .get(header::COOKIE)
-                .and_then(|v| v.to_str().ok());
+            let cookie_hdr = crate::api::collect_cookie_header(req.headers());
             let actor = crate::api::ActorIdentity::resolve(
                 principal_id.as_deref(),
-                cookie_hdr,
+                cookie_hdr.as_deref(),
                 &bola.config.session_cookies,
                 ip,
                 ctx.ja4.as_deref(),

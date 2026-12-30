@@ -337,6 +337,7 @@ impl Authenticator for Authenticate {
                         name: entry.name.clone(),
                         scopes: verified.scopes,
                         claims: verified.claims,
+                        auth_method: Some(verified.method),
                         data: entry,
                     })
                 }

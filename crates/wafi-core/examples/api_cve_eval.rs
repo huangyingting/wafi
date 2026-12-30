@@ -107,6 +107,7 @@ fn main() -> anyhow::Result<()> {
             headers: &[],
             principal_id: pid,
             principal_scopes: &[],
+            principal_auth: None,
             claims: &claims,
             require_verified_principal: true,
         };
@@ -149,6 +150,7 @@ fn main() -> anyhow::Result<()> {
             headers: &rec.headers,
             principal_id: None,
             principal_scopes: &[],
+            principal_auth: None,
             claims: &claims,
             require_verified_principal: true,
         };

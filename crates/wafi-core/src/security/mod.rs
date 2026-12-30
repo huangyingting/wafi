@@ -1773,7 +1773,7 @@ impl Security {
             shared::attempt(
                 shared,
                 "bola_add",
-                shared.bola_add(&rkey, access.id_hash, bola.config.window_secs),
+                shared.bola_add(&rkey, access.cluster_id_hash, bola.config.window_secs),
             )
             .await
         } else {

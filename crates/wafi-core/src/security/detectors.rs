@@ -598,11 +598,15 @@ fn bounded_at(text: &str, start: usize, end: usize) -> bool {
         && !(numeric(matched.chars().next_back()) && grouped(a1, a2))
 }
 
-/// All findings, earliest first, non-overlapping (the first detector to
-/// claim a span keeps it).
+/// All findings, earliest first, non-overlapping.
+///
+/// Candidates are resolved in `O(K log K)` using a `BTreeMap` of accepted
+/// disjoint spans, prioritizing `Class::Secret` over `Class::Pii`, earlier
+/// detector order, and longer spans so a shorter/lower-priority overlap cannot
+/// mask a secret or cause `O(K^2)` overlap checks on large responses.
 pub fn scan(detectors: &[Detector], text: &str) -> Vec<Finding> {
-    let mut found: Vec<Finding> = Vec::new();
-    for d in detectors {
+    let mut candidates: Vec<(bool, usize, usize, Finding)> = Vec::new();
+    for (det_idx, d) in detectors.iter().enumerate() {
         for m in d.regex.find_iter(text) {
             if d.bounded && !bounded_at(text, m.start(), m.end()) {
                 continue;
@@ -610,16 +614,44 @@ pub fn scan(detectors: &[Detector], text: &str) -> Vec<Finding> {
             if d.validate.is_some_and(|v| !v(m.as_str())) {
                 continue;
             }
-            if found.iter().any(|f| m.start() < f.end && f.start < m.end()) {
-                continue;
-            }
-            found.push(Finding {
-                kind: d.name.clone(),
-                class: d.class,
-                start: m.start(),
-                end: m.end(),
-            });
+            let len = m.end() - m.start();
+            candidates.push((
+                d.class != Class::Secret,
+                det_idx,
+                usize::MAX - len,
+                Finding {
+                    kind: d.name.clone(),
+                    class: d.class,
+                    start: m.start(),
+                    end: m.end(),
+                },
+            ));
         }
+    }
+    candidates.sort_by_key(|a| (a.0, a.1, a.2, a.3.start));
+
+    // Accepted intervals are pairwise disjoint, keyed by `start -> end`.
+    // Overlap with `[start, end)` exists iff the predecessor ends after `start`
+    // or the successor starts before `end`.
+    let mut accepted: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    let mut found: Vec<Finding> = Vec::with_capacity(candidates.len());
+    for (_, _, _, f) in candidates {
+        let overlaps_prev = accepted
+            .range(..=f.start)
+            .next_back()
+            .is_some_and(|(_, &prev_end)| prev_end > f.start);
+        if overlaps_prev {
+            continue;
+        }
+        let overlaps_next = accepted
+            .range(f.start..)
+            .next()
+            .is_some_and(|(&next_start, _)| next_start < f.end);
+        if overlaps_next {
+            continue;
+        }
+        accepted.insert(f.start, f.end);
+        found.push(f);
     }
     found.sort_by_key(|f| f.start);
     found

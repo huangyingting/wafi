@@ -2101,7 +2101,7 @@ async fn handle_inner(
             app,
             site.clone(),
             route,
-            &ctx,
+            &mut ctx,
             peer,
             inspect,
             inspection,
@@ -2204,7 +2204,7 @@ async fn handle_inner(
     let keep_waf_decoded = waf.is_some()
         && mode != WafMode::Off
         && inspection.as_ref().is_some_and(|i| i.inspect_responses);
-    let api_violation;
+    let api_violations: Vec<crate::api::ContractDeviation>;
     let mut graphql_refusal: Option<crate::api::GraphQlRefusal> = None;
     if has_body
         && (mode != WafMode::Off
@@ -2394,9 +2394,9 @@ async fn handle_inner(
             body_read: true,
         };
         match Box::pin(checks.run(&mut ctx, log, &inspected)).await {
-            Ok((kept, violation)) => {
+            Ok((kept, violations)) => {
                 log = kept;
-                api_violation = violation;
+                api_violations = violations;
             }
             Err(refused) => return refused,
         }
@@ -2445,9 +2445,9 @@ async fn handle_inner(
             body_read: false,
         };
         match Box::pin(checks.run(&mut ctx, log, &Bytes::new())).await {
-            Ok((kept, violation)) => {
+            Ok((kept, violations)) => {
                 log = kept;
-                api_violation = violation;
+                api_violations = violations;
             }
             Err(refused) => return refused,
         }
@@ -2493,46 +2493,51 @@ async fn handle_inner(
             return refusal.into_response();
         }
     }
-    if let Some(violation) = api_violation {
+    let mut first_blocking_api_violation: Option<crate::api::ContractDeviation> = None;
+    for violation in api_violations {
         let action = site
             .api
             .as_ref()
             .map_or(crate::api::PolicyAction::Detect, |a| {
                 a.config.action_for(violation.kind)
             });
-        if action != crate::api::PolicyAction::Ignore {
-            crate::guard::ensure_request_id(&mut ctx);
-            let block = action == crate::api::PolicyAction::Block;
-            let source = if violation.signal == "bola_suspect" {
-                "api_bola"
-            } else {
-                "api"
-            };
-            let event = SecurityEvent::new(
-                &ctx,
-                parts.method.as_str(),
-                &parts.uri,
-                &parts.headers,
-                if block { "block" } else { "detect" },
-                source,
-                if block { violation.status } else { 0 },
-            )
-            .rule(violation.kind.as_str())
-            .detail(violation.reason.clone());
-            app.security.refused(event, ip, false).await;
-            if block {
-                log.finish(&app, &site, violation.status, None, "rejected:api");
-                return (
-                    StatusCode::from_u16(violation.status).unwrap_or(StatusCode::BAD_REQUEST),
-                    wafi_http::router::Json(wafi_common::json!({
-                        "error": "request body not in the API description",
-                        "kind": violation.kind.as_str(),
-                        "detail": violation.reason,
-                    })),
-                )
-                    .into_response();
-            }
+        if action == crate::api::PolicyAction::Ignore {
+            continue;
         }
+        crate::guard::ensure_request_id(&mut ctx);
+        let block = action == crate::api::PolicyAction::Block;
+        let source = if violation.signal == "bola_suspect" {
+            "api_bola"
+        } else {
+            "api"
+        };
+        let event = SecurityEvent::new(
+            &ctx,
+            parts.method.as_str(),
+            &parts.uri,
+            &parts.headers,
+            if block { "block" } else { "detect" },
+            source,
+            if block { violation.status } else { 0 },
+        )
+        .rule(violation.kind.as_str())
+        .detail(violation.reason.clone());
+        app.security.refused(event, ip, false).await;
+        if block && first_blocking_api_violation.is_none() {
+            first_blocking_api_violation = Some(violation);
+        }
+    }
+    if let Some(violation) = first_blocking_api_violation {
+        log.finish(&app, &site, violation.status, None, "rejected:api");
+        return (
+            StatusCode::from_u16(violation.status).unwrap_or(StatusCode::BAD_REQUEST),
+            wafi_http::router::Json(wafi_common::json!({
+                "error": "request body not in the API description",
+                "kind": violation.kind.as_str(),
+                "detail": violation.reason,
+            })),
+        )
+            .into_response();
     }
     let mut streaming = match (&buffered, body.take()) {
         (None, Some(body)) => Some(Body::new(
@@ -2593,7 +2598,12 @@ async fn handle_inner(
     let inspect_responses = waf.is_some()
         && mode != WafMode::Off
         && inspection.as_ref().is_some_and(|i| i.inspect_responses);
-    let keep_original_headers = inspect_responses || route.balancer.is_cookie();
+    let api_inspect_responses = api_wants_response_inspection(&site, api_matched.as_ref());
+    // Preserve client `parts.headers` whenever API security is enabled so BOLA
+    // response provenance (`Cookie` session identity) and post-upstream
+    // `SecurityEvent` logs see the original headers rather than an emptied map.
+    let keep_original_headers =
+        inspect_responses || route.balancer.is_cookie() || site.api.is_some();
     let mut headers = if keep_original_headers {
         upstream_headers(&app, &parts.headers, ip, &ctx.host, false)
     } else {
@@ -2615,9 +2625,9 @@ async fn handle_inner(
         crate::guard::ensure_request_id(&mut ctx);
     }
     prepare(&app, &site, route, &ctx, &ctx.host, &parts, &mut headers);
-    if inspect_responses {
+    if inspect_responses || api_inspect_responses {
         // Enforce after request header rules so site/route header rules cannot
-        // re-enable upstream compression when response inspection is active.
+        // re-enable upstream compression when WAF or API response inspection is active.
         headers.insert(
             header::ACCEPT_ENCODING,
             HeaderValue::from_static("identity"),
@@ -2912,383 +2922,38 @@ async fn handle_inner(
                     }
                 }
                 let code = resp.status();
-                let (response_parts, mut response_body) = resp.into_parts();
+                let (response_parts, response_body) = resp.into_parts();
+                let mut response_body = response_body;
                 let total_deadline = route.total_timeout.map(|tot| req_start + tot);
                 response_body.apply_stream_timeouts(route.idle_timeout, total_deadline);
                 // Hop-by-hop and Connection-nominated response headers were
                 // already omitted during `send_raw_proxied` parsing.
-                let mut headers = response_parts.headers;
-                // Bounded API response inspection (#82 sensitive data +
-                // excessive data exposure, #149/#169 `writeOnly` BOPLA +
-                // Object Provenance Bloom) on JSON responses (never buffers
-                // SSE or large streaming downloads).
-                let api_resp_ct = headers
-                    .get(header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_string);
-                let api_is_json_resp = api_resp_ct.as_deref().is_some_and(|ct| {
-                    let e = ct.split(';').next().unwrap_or(ct).trim();
-                    e.eq_ignore_ascii_case("application/json")
-                        || e.to_ascii_lowercase().ends_with("+json")
-                });
-                let api_want_sensitive = api_is_json_resp
-                    && site
-                        .api
-                        .as_ref()
-                        .and_then(|a| a.sensitive.as_ref())
-                        .is_some_and(|s| s.should_sample());
-                let api_want_contract_resp = api_is_json_resp
-                    && site.api.as_ref().is_some_and(|a| {
-                        api_matched.as_ref().is_some_and(|m| {
-                            !m.operation.write_only_paths.is_empty()
-                                || (a.bola.as_ref().is_some_and(|b| b.config.provenance)
-                                    && !m.operation.response_id_fields.is_empty()
-                                    && code.is_success())
-                        })
-                    });
-                if (api_want_sensitive || api_want_contract_resp)
-                    && let Some(api) = &site.api
+                let principal_id = parts
+                    .extensions
+                    .get::<crate::ext::Principal>()
+                    .map(|p| p.id.as_str());
+                let (kept_log, inspected_api_body, headers) = match Box::pin(inspect_api_response(
+                    &app,
+                    &site,
+                    &upstream.base,
+                    &mut ctx,
+                    log,
+                    parts.method.as_str(),
+                    &parts.uri,
+                    path,
+                    &parts.headers,
+                    principal_id,
+                    api_matched.as_ref(),
+                    code,
+                    response_parts.headers,
+                    response_body,
+                ))
+                .await
                 {
-                    let max_api_resp_bytes = api
-                        .sensitive
-                        .as_ref()
-                        .map_or(256 * 1024, |s| s.config.max_bytes.min(4 * 1024 * 1024));
-                    let content_len_ok = headers
-                        .get(header::CONTENT_LENGTH)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .is_none_or(|n| n <= max_api_resp_bytes);
-                    let resp_bytes_opt: Option<Bytes> = match response_body {
-                        crate::upstream_pool::ResponseBody::Complete(Some(ref b))
-                            if b.len() <= max_api_resp_bytes =>
-                        {
-                            Some(b.clone())
-                        }
-                        crate::upstream_pool::ResponseBody::Streaming(stream) if content_len_ok => {
-                            use wafi_common::future::StreamExt;
-                            let mut s = crate::upstream_pool::into_axum_body(
-                                crate::upstream_pool::ResponseBody::Streaming(stream),
-                            )
-                            .into_data_stream();
-                            let mut buf = bytes::BytesMut::new();
-                            let mut done = false;
-                            while buf.len() <= max_api_resp_bytes {
-                                match timeout(app.config.timeouts.idle(), s.next()).await {
-                                    Ok(Some(Ok(chunk))) => buf.extend_from_slice(&chunk),
-                                    Ok(None) => {
-                                        done = true;
-                                        break;
-                                    }
-                                    _ => break,
-                                }
-                            }
-                            let frozen = buf.freeze();
-                            if done && frozen.len() <= max_api_resp_bytes {
-                                response_body = crate::upstream_pool::ResponseBody::Complete(Some(
-                                    frozen.clone(),
-                                ));
-                                Some(frozen)
-                            } else {
-                                // Exceeded cap or errored: re-attach buffered prefix + remainder.
-                                let prefix_once = wafi_common::future::stream::once(async move {
-                                    Ok::<Bytes, wafi_http::Error>(frozen)
-                                });
-                                let combined = prefix_once.chain(s);
-                                let body_rebuilt = Body::from_stream(combined);
-                                let (in_f, r_p, u_p) =
-                                    (in_flight, route_permit.take(), upstream_permit);
-                                log.set_attempts(attempt as u32);
-                                log.finish(
-                                    &app,
-                                    &site,
-                                    code.as_u16(),
-                                    Some(&upstream.base),
-                                    "completed",
-                                );
-                                let mut out = Response::new(Body::new(Held {
-                                    inner: body_rebuilt,
-                                    _held: (in_f, r_p, u_p),
-                                }));
-                                *out.status_mut() = code;
-                                *out.headers_mut() = headers;
-                                return out;
-                            }
-                        }
-                        _ => None,
-                    };
-                    if let Some(ref raw_json_bytes) = resp_bytes_opt {
-                        // Decompress `gzip`/`deflate`/`br`/`zstd` upstream JSON responses
-                        // within the configured budget before inspection.
-                        let (_api_resp_permit, decoded_json): (
-                            Option<crate::bulkhead::MemoryPermit>,
-                            std::borrow::Cow<'_, [u8]>,
-                        ) = if !crate::coding::codings(&headers).is_empty() {
-                            match crate::coding::decoded_prefix_with_budget(
-                                &headers,
-                                raw_json_bytes,
-                                max_api_resp_bytes,
-                                true,
-                                Some(&app.body_budget),
-                            ) {
-                                Ok((cow, permit)) => (permit, cow),
-                                Err(_) => {
-                                    (None, std::borrow::Cow::Borrowed(raw_json_bytes.as_ref()))
-                                }
-                            }
-                        } else {
-                            (None, std::borrow::Cow::Borrowed(raw_json_bytes.as_ref()))
-                        };
-                        let json_bytes: &[u8] = decoded_json.as_ref();
-                        let principal_id = parts
-                            .extensions
-                            .get::<crate::ext::Principal>()
-                            .map(|p| p.id.as_str());
-
-                        // 1. Feed per-session Object Provenance Bloom with issued IDs.
-                        if let (Some(matched), Some(bola)) = (&api_matched, &api.bola)
-                            && bola.config.provenance
-                            && code.is_success()
-                            && !matched.operation.response_id_fields.is_empty()
-                        {
-                            let cookie_hdr = parts
-                                .headers
-                                .get(header::COOKIE)
-                                .and_then(|v| v.to_str().ok());
-                            let actor = crate::api::ActorIdentity::resolve(
-                                principal_id,
-                                cookie_hdr,
-                                &bola.config.session_cookies,
-                                ip,
-                                ctx.ja4.as_deref(),
-                            );
-                            bola.record_issued_from_json(
-                                &actor,
-                                &matched.operation.response_id_fields,
-                                json_bytes,
-                                crate::security::state::now(),
-                            );
-                        }
-
-                        // 2. Check BOPLA `writeOnly: true` Excessive Data Exposure.
-                        if let Some(matched) = &api_matched
-                            && !matched.operation.write_only_paths.is_empty()
-                        {
-                            let devs = matched.operation.check_response_contract(
-                                code.as_u16(),
-                                api_resp_ct.as_deref(),
-                                Some(json_bytes),
-                            );
-                            for dev in devs {
-                                if dev.kind != crate::api::DeviationKind::WriteOnlyDataExposure {
-                                    continue;
-                                }
-                                let act = api.config.action_for(dev.kind);
-                                if act == crate::api::PolicyAction::Ignore {
-                                    continue;
-                                }
-                                if act == crate::api::PolicyAction::Block {
-                                    crate::guard::ensure_request_id(&mut ctx);
-                                    let event = SecurityEvent::new(
-                                        &ctx,
-                                        parts.method.as_str(),
-                                        &parts.uri,
-                                        &parts.headers,
-                                        "block",
-                                        "api",
-                                        502,
-                                    )
-                                    .rule(dev.kind.as_str())
-                                    .detail(dev.reason.clone());
-                                    app.security.refused(event, ip, false).await;
-                                    log.finish(
-                                        &app,
-                                        &site,
-                                        502,
-                                        Some(&upstream.base),
-                                        "rejected:api_response",
-                                    );
-                                    return (
-                                        StatusCode::BAD_GATEWAY,
-                                        wafi_http::router::Json(wafi_common::json!({
-                                            "error": "response violates the API contract",
-                                            "kind": dev.kind.as_str(),
-                                        })),
-                                    )
-                                        .into_response();
-                                }
-                                let security = app.security.clone();
-                                let site_owned = site.name.clone();
-                                let method_owned = parts.method.as_str().to_string();
-                                let path_owned = path.to_string();
-                                tokio::spawn(async move {
-                                    security
-                                        .record_api_deviation(
-                                            &site_owned,
-                                            ip,
-                                            &method_owned,
-                                            &path_owned,
-                                            code.as_u16(),
-                                            dev,
-                                        )
-                                        .await;
-                                });
-                            }
-                        }
-
-                        // 3. Issue #82: JSON response sensitive-data scan (`log`/`redact`/`block`)
-                        //    + inventory field-path merge + excessive record-count EWMA baseline.
-                        if api_want_sensitive
-                            && let Some(scanner) = &api.sensitive
-                            && let Some(scan) = scanner.scan_json_bytes(json_bytes)
-                        {
-                            let op_tpl = api_matched
-                                .as_ref()
-                                .map(|m| m.operation.template.clone())
-                                .unwrap_or_else(|| crate::api::template(path));
-                            let actor_label = principal_id
-                                .map(|p| format!("principal:{p}"))
-                                .unwrap_or_else(|| ip.to_string());
-
-                            if let Some(excessive) = scanner.observe_record_count(
-                                parts.method.as_str(),
-                                &op_tpl,
-                                &actor_label,
-                                scan.max_array_len,
-                            ) {
-                                let detail = excessive.detail();
-                                let security = app.security.clone();
-                                let site_owned = site.name.clone();
-                                let method_owned = parts.method.as_str().to_string();
-                                let path_owned = path.to_string();
-                                tokio::spawn(async move {
-                                    tracing::warn!(%ip, site = %site_owned, %detail, "API excessive data exposure");
-                                    security.audit.record(SecurityEvent {
-                                        ts: wafi_common::util::unix_now(),
-                                        action: "detect".into(),
-                                        source: "api".into(),
-                                        rule: Some("api:excessive_data".into()),
-                                        client_ip: ip.to_string(),
-                                        site: Some(site_owned),
-                                        method: method_owned,
-                                        path: path_owned.chars().take(200).collect(),
-                                        status: code.as_u16(),
-                                        detail: Some(detail),
-                                        ..Default::default()
-                                    });
-                                    security.signal(ip, "api:excessive_data").await;
-                                });
-                            }
-
-                            if !scan.hits.is_empty() {
-                                api.inventory.record_sensitive_fields(
-                                    api.config.max_endpoints,
-                                    parts.method.as_str(),
-                                    path,
-                                    &scan.hits,
-                                );
-                                let summary_fields: String = scan
-                                    .hits
-                                    .iter()
-                                    .take(8)
-                                    .map(|h| format!("{}({})", h.path, h.kind))
-                                    .collect::<Vec<_>>()
-                                    .join(", ");
-                                match scanner.config.action {
-                                    crate::api::SensitiveDataAction::Block => {
-                                        crate::guard::ensure_request_id(&mut ctx);
-                                        let event = SecurityEvent::new(
-                                            &ctx,
-                                            parts.method.as_str(),
-                                            &parts.uri,
-                                            &parts.headers,
-                                            "block",
-                                            "api",
-                                            502,
-                                        )
-                                        .rule("sensitive_data")
-                                        .detail(format!(
-                                            "sensitive data blocked in JSON response: {summary_fields}"
-                                        ));
-                                        app.security.refused(event, ip, false).await;
-                                        log.finish(
-                                            &app,
-                                            &site,
-                                            502,
-                                            Some(&upstream.base),
-                                            "rejected:api_sensitive_data",
-                                        );
-                                        return (
-                                            StatusCode::BAD_GATEWAY,
-                                            wafi_http::router::Json(wafi_common::json!({
-                                                "error": "response blocked due to sensitive data policy",
-                                                "kind": "sensitive_data",
-                                            })),
-                                        )
-                                            .into_response();
-                                    }
-                                    crate::api::SensitiveDataAction::Redact => {
-                                        if let Some(redacted) = scan.redacted_body {
-                                            headers.remove(header::CONTENT_ENCODING);
-                                            if let Ok(len_v) =
-                                                HeaderValue::from_str(&redacted.len().to_string())
-                                            {
-                                                headers.insert(header::CONTENT_LENGTH, len_v);
-                                            }
-                                            response_body =
-                                                crate::upstream_pool::ResponseBody::Complete(Some(
-                                                    Bytes::from(redacted),
-                                                ));
-                                        }
-                                        let security = app.security.clone();
-                                        let site_owned = site.name.clone();
-                                        let method_owned = parts.method.as_str().to_string();
-                                        let path_owned = path.to_string();
-                                        tokio::spawn(async move {
-                                            security.audit.record(SecurityEvent {
-                                                ts: wafi_common::util::unix_now(),
-                                                action: "redact".into(),
-                                                source: "api".into(),
-                                                rule: Some("sensitive_data".into()),
-                                                client_ip: ip.to_string(),
-                                                site: Some(site_owned),
-                                                method: method_owned,
-                                                path: path_owned.chars().take(200).collect(),
-                                                status: code.as_u16(),
-                                                detail: Some(format!(
-                                                    "redacted sensitive JSON fields: {summary_fields}"
-                                                )),
-                                                ..Default::default()
-                                            });
-                                        });
-                                    }
-                                    crate::api::SensitiveDataAction::Log => {
-                                        let security = app.security.clone();
-                                        let site_owned = site.name.clone();
-                                        let method_owned = parts.method.as_str().to_string();
-                                        let path_owned = path.to_string();
-                                        tokio::spawn(async move {
-                                            security.audit.record(SecurityEvent {
-                                                ts: wafi_common::util::unix_now(),
-                                                action: "detect".into(),
-                                                source: "api".into(),
-                                                rule: Some("sensitive_data".into()),
-                                                client_ip: ip.to_string(),
-                                                site: Some(site_owned),
-                                                method: method_owned,
-                                                path: path_owned.chars().take(200).collect(),
-                                                status: code.as_u16(),
-                                                detail: Some(format!(
-                                                    "sensitive data observed in JSON response: {summary_fields}"
-                                                )),
-                                                ..Default::default()
-                                            });
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                    Ok(ok) => ok,
+                    Err(refused) => return refused,
+                };
+                log = kept_log;
                 let out_body = match (&waf, &inspection) {
                     (Some(waf), Some(insp))
                         if inspect_responses && insp.inspects_headers(&headers) =>
@@ -3325,7 +2990,7 @@ async fn handle_inner(
                             ),
                             code.as_u16(),
                             &headers,
-                            crate::upstream_pool::into_axum_body(response_body),
+                            inspected_api_body.into_axum_body(),
                             insp.response_limit_bytes,
                         ))
                         .await;
@@ -3350,22 +3015,30 @@ async fn handle_inner(
                             }
                         }
                     }
-                    _ => match response_body {
+                    _ => match inspected_api_body {
                         // Complete fast path: upstream already finished and
                         // returned its connection to the pool; skip both
                         // `StreamingBody` and `Held` boxing!
-                        crate::upstream_pool::ResponseBody::Complete(Some(bytes))
-                            if !bytes.is_empty() =>
-                        {
+                        ApiInspectedBody::Upstream(
+                            crate::upstream_pool::ResponseBody::Complete(Some(bytes)),
+                        ) if !bytes.is_empty() => {
                             drop((in_flight, route_permit.take(), upstream_permit));
                             Body::from(bytes)
                         }
-                        crate::upstream_pool::ResponseBody::Complete(_) => {
+                        ApiInspectedBody::Upstream(
+                            crate::upstream_pool::ResponseBody::Complete(_),
+                        ) => {
                             drop((in_flight, route_permit.take(), upstream_permit));
                             Body::empty()
                         }
-                        crate::upstream_pool::ResponseBody::Streaming(stream) => Body::new(Held {
+                        ApiInspectedBody::Upstream(
+                            crate::upstream_pool::ResponseBody::Streaming(stream),
+                        ) => Body::new(Held {
                             inner: *stream,
+                            _held: (in_flight, route_permit.take(), upstream_permit),
+                        }),
+                        ApiInspectedBody::Reattached(body) => Body::new(Held {
+                            inner: body,
                             _held: (in_flight, route_permit.take(), upstream_permit),
                         }),
                     },
@@ -3622,7 +3295,7 @@ struct BodyChecks<'a> {
 /// rest: refused in block mode, recorded in detect mode).
 enum BodyAnswer {
     Refused(Response),
-    Api(crate::api::ContractDeviation),
+    Api(Vec<crate::api::ContractDeviation>),
 }
 
 /// One request's state as its body checks run: what they read, the request
@@ -3840,19 +3513,19 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
                 );
                 match check
                     .run(owned.len(), move || {
-                        operation
-                            .check_body_contract(
-                                content_type.as_deref(),
-                                &owned,
-                                &path_vals,
-                                &query_vals,
-                            )
-                            .err()
+                        operation.evaluate_body_contract(
+                            content_type.as_deref(),
+                            &owned,
+                            &path_vals,
+                            &query_vals,
+                        )
                     })
                     .await
                 {
-                    Ok(Some(violation)) => Decision::Note(BodyAnswer::Api(violation)),
-                    Ok(None) => Decision::Allow,
+                    Ok(violations) if !violations.is_empty() => {
+                        Decision::Note(BodyAnswer::Api(violations))
+                    }
+                    Ok(_) => Decision::Allow,
                     Err(crate::compute::Busy(_)) => {
                         let log = cx.log.take().expect("one refusal finishes the line");
                         Decision::Refuse(BodyAnswer::Refused(body_checks_busy(app, site, log)))
@@ -3866,15 +3539,15 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
 impl BodyChecks<'_> {
     /// Run the configured checks on `body` through the body-check pipeline
     /// ([`BODY_PIPELINE`]). `Err` is the response of the first that refused
-    /// (logged and audited); `Ok` gives the log back with an API-description
-    /// violation to act on after the others (detect mode records it, block
+    /// (logged and audited); `Ok` gives the log back with all API-description
+    /// deviations to act on after the others (detect mode records them, block
     /// mode refuses).
     async fn run(
         &self,
         ctx: &mut RequestContext,
         log: Logged,
         body: &Bytes,
-    ) -> Result<(Logged, Option<crate::api::ContractDeviation>), Response> {
+    ) -> Result<(Logged, Vec<crate::api::ContractDeviation>), Response> {
         let mut cx = BodyCx {
             checks: self,
             ctx,
@@ -3889,11 +3562,15 @@ impl BodyChecks<'_> {
                 BodyAnswer::Api(_) => unreachable!("the API check notes"),
             });
         }
-        let violation = run.notes.into_iter().find_map(|(_, answer)| match answer {
-            BodyAnswer::Api(violation) => Some(violation),
-            BodyAnswer::Refused(_) => None,
-        });
-        Ok((cx.log.expect("no refusal finished the line"), violation))
+        let violations = run
+            .notes
+            .into_iter()
+            .find_map(|(_, answer)| match answer {
+                BodyAnswer::Api(violations) => Some(violations),
+                BodyAnswer::Refused(_) => None,
+            })
+            .unwrap_or_default();
+        Ok((cx.log.expect("no refusal finished the line"), violations))
     }
 }
 
@@ -3953,6 +3630,947 @@ fn check_schema(
     } else {
         Err(errors)
     }
+}
+
+/// Whether API response inspection (`sensitive`, `writeOnly` BOPLA, or BOLA
+/// provenance) may inspect the upstream response on this request, so we force
+/// `Accept-Encoding: identity` upstream before forwarding.
+fn api_wants_response_inspection(
+    site: &Site,
+    api_matched: Option<&crate::api::ApiOperation>,
+) -> bool {
+    site.api.as_ref().is_some_and(|a| {
+        a.sensitive.is_some()
+            || api_matched.is_some_and(|m| {
+                !m.operation.write_only_paths.is_empty()
+                    || (a.bola.as_ref().is_some_and(|b| b.config.provenance)
+                        && !m.operation.response_id_fields.is_empty())
+            })
+    })
+}
+
+/// Body returned from [`inspect_api_response`]: either the original/redacted
+/// upstream [`ResponseBody`] or a re-attached stream (buffered prefix +
+/// remaining chunks + any stream error) that still flows through WAF Phase 4
+/// and sticky-session cookie handling.
+enum ApiInspectedBody {
+    Upstream(crate::upstream_pool::ResponseBody),
+    Reattached(Body),
+}
+
+impl ApiInspectedBody {
+    fn into_axum_body(self) -> Body {
+        match self {
+            Self::Upstream(rb) => crate::upstream_pool::into_axum_body(rb),
+            Self::Reattached(body) => body,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn api_response_fail_closed(
+    app: &App,
+    site: &Site,
+    upstream_base: &str,
+    ctx: &mut RequestContext,
+    log: Logged,
+    req_method: &str,
+    req_uri: &wafi_http_types::Uri,
+    req_headers: &HeaderMap,
+    status_code: StatusCode,
+    rule: &str,
+    log_reason: &str,
+    detail: String,
+    json_error: &'static str,
+    json_kind: &str,
+) -> Response {
+    crate::guard::ensure_request_id(ctx);
+    let event = SecurityEvent::new(
+        ctx,
+        req_method,
+        req_uri,
+        req_headers,
+        "block",
+        "api",
+        status_code.as_u16(),
+    )
+    .rule(rule)
+    .detail(detail);
+    app.security.refused(event, ctx.ip, false).await;
+    log.finish(
+        app,
+        site,
+        status_code.as_u16(),
+        Some(upstream_base),
+        log_reason,
+    );
+    if status_code == StatusCode::SERVICE_UNAVAILABLE {
+        return shed_503(1, json_error);
+    }
+    (
+        status_code,
+        wafi_http::router::Json(wafi_common::json!({
+            "error": json_error,
+            "kind": json_kind,
+        })),
+    )
+        .into_response()
+}
+
+/// Unified bounded API response inspection (#82 sensitive data + excessive data
+/// exposure, #149/#169 `writeOnly` BOPLA + Object Provenance Bloom) shared by
+/// both regular HTTP proxying (`handle_inner`) and non-101 WebSocket upgrade
+/// rejections (`websocket`).
+///
+/// Guarantees:
+/// - Incremental `app.body_budget` accounting on streaming response buffering
+/// - Fail-closed `502`/`503` in enforcing (`Block`/`Redact`) modes on oversized
+///   bodies, budget exhaustion, decompression failures, malformed JSON,
+///   truncated depth/node walks, or compute pool overload
+/// - CPU offloading of sensitive-data scanning onto `app.compute.check`
+/// - Re-attached non-enforcing streams ALWAYS flow through WAF Phase 4 and
+///   sticky-session cookies (never returning early)
+#[allow(clippy::too_many_arguments)]
+async fn inspect_api_response(
+    app: &Arc<App>,
+    site: &Arc<Site>,
+    upstream_base: &str,
+    ctx: &mut RequestContext,
+    log: Logged,
+    req_method: &str,
+    req_uri: &wafi_http_types::Uri,
+    norm_path: &str,
+    req_headers: &HeaderMap,
+    principal_id: Option<&str>,
+    api_matched: Option<&crate::api::ApiOperation>,
+    code: StatusCode,
+    mut headers: HeaderMap,
+    response_body: crate::upstream_pool::ResponseBody,
+) -> Result<(Logged, ApiInspectedBody, HeaderMap), Response> {
+    let Some(api) = &site.api else {
+        return Ok((log, ApiInspectedBody::Upstream(response_body), headers));
+    };
+
+    // Inspect ALL Content-Type headers lossily so non-ASCII params or duplicate
+    // Content-Type headers cannot mask JSON / NDJSON responses.
+    let mut api_resp_ct: Option<String> = None;
+    for v in headers.get_all(header::CONTENT_TYPE) {
+        let s = String::from_utf8_lossy(v.as_bytes());
+        if crate::api::is_json_content_type(&s) || crate::api::is_ndjson_content_type(&s) {
+            api_resp_ct = Some(s.into_owned());
+            break;
+        }
+    }
+    let api_is_json_resp = api_resp_ct.is_some();
+    if !api_is_json_resp {
+        return Ok((log, ApiInspectedBody::Upstream(response_body), headers));
+    }
+
+    let api_want_sensitive = api.sensitive.as_ref().is_some_and(|s| s.should_sample());
+    let api_want_contract_resp = api_matched.is_some_and(|m| {
+        !m.operation.write_only_paths.is_empty()
+            || (api.bola.as_ref().is_some_and(|b| b.config.provenance)
+                && !m.operation.response_id_fields.is_empty()
+                && code.is_success())
+    });
+    if !api_want_sensitive && !api_want_contract_resp {
+        return Ok((log, ApiInspectedBody::Upstream(response_body), headers));
+    }
+
+    let ip = ctx.ip;
+    let sensitive_enforcing = api_want_sensitive
+        && api.sensitive.as_ref().is_some_and(|s| {
+            matches!(
+                s.config.action,
+                crate::api::SensitiveDataAction::Block | crate::api::SensitiveDataAction::Redact
+            )
+        });
+    let write_only_blocking = api_matched.is_some_and(|m| !m.operation.write_only_paths.is_empty())
+        && api
+            .config
+            .action_for(crate::api::DeviationKind::WriteOnlyDataExposure)
+            == crate::api::PolicyAction::Block;
+    let fail_closed = sensitive_enforcing || write_only_blocking;
+
+    let max_api_resp_bytes = api
+        .sensitive
+        .as_ref()
+        .map_or(256 * 1024, |s| s.config.max_bytes.min(4 * 1024 * 1024));
+    let content_len_too_large = headers.get_all(header::CONTENT_LENGTH).iter().any(|v| {
+        v.to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .is_some_and(|n| n > max_api_resp_bytes)
+    });
+
+    let mut _stream_mem_permit: Option<crate::bulkhead::MemoryPermit> = None;
+    let (raw_json_bytes, mut inspected_body): (Bytes, ApiInspectedBody) = match response_body {
+        crate::upstream_pool::ResponseBody::Complete(None) => {
+            return Ok((
+                log,
+                ApiInspectedBody::Upstream(crate::upstream_pool::ResponseBody::Complete(None)),
+                headers,
+            ));
+        }
+        crate::upstream_pool::ResponseBody::Complete(Some(b)) => {
+            if b.len() > max_api_resp_bytes {
+                if fail_closed {
+                    return Err(api_response_fail_closed(
+                        app,
+                        site,
+                        upstream_base,
+                        ctx,
+                        log,
+                        req_method,
+                        req_uri,
+                        req_headers,
+                        StatusCode::BAD_GATEWAY,
+                        "api_response_too_large",
+                        "rejected:api_response_too_large",
+                        format!(
+                            "JSON response ({} bytes) exceeds API inspection limit ({max_api_resp_bytes} bytes)",
+                            b.len()
+                        ),
+                        "response exceeds API inspection limit",
+                        "sensitive_data",
+                    )
+                    .await);
+                }
+                return Ok((
+                    log,
+                    ApiInspectedBody::Upstream(crate::upstream_pool::ResponseBody::Complete(Some(
+                        b,
+                    ))),
+                    headers,
+                ));
+            }
+            (
+                b.clone(),
+                ApiInspectedBody::Upstream(crate::upstream_pool::ResponseBody::Complete(Some(b))),
+            )
+        }
+        crate::upstream_pool::ResponseBody::Streaming(stream) => {
+            if content_len_too_large {
+                if fail_closed {
+                    return Err(api_response_fail_closed(
+                        app,
+                        site,
+                        upstream_base,
+                        ctx,
+                        log,
+                        req_method,
+                        req_uri,
+                        req_headers,
+                        StatusCode::BAD_GATEWAY,
+                        "api_response_too_large",
+                        "rejected:api_response_too_large",
+                        format!(
+                            "JSON response Content-Length exceeds API inspection limit ({max_api_resp_bytes} bytes)"
+                        ),
+                        "response exceeds API inspection limit",
+                        "sensitive_data",
+                    )
+                    .await);
+                }
+                return Ok((
+                    log,
+                    ApiInspectedBody::Upstream(crate::upstream_pool::ResponseBody::Streaming(
+                        stream,
+                    )),
+                    headers,
+                ));
+            }
+            let Some(mut mem_permit) = app.body_budget.try_reserve(0) else {
+                app.metrics
+                    .bulkhead_rejected
+                    .with_label_values(&[site.name.as_str(), "memory"])
+                    .inc();
+                if fail_closed {
+                    return Err(api_response_fail_closed(
+                        app,
+                        site,
+                        upstream_base,
+                        ctx,
+                        log,
+                        req_method,
+                        req_uri,
+                        req_headers,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "api_response_memory_budget",
+                        "rejected:memory_budget",
+                        "API response inspection memory budget exhausted".to_string(),
+                        "gateway body buffer capacity reached",
+                        "sensitive_data",
+                    )
+                    .await);
+                }
+                return Ok((
+                    log,
+                    ApiInspectedBody::Upstream(crate::upstream_pool::ResponseBody::Streaming(
+                        stream,
+                    )),
+                    headers,
+                ));
+            };
+            use wafi_common::future::StreamExt;
+            let mut s = crate::upstream_pool::into_axum_body(
+                crate::upstream_pool::ResponseBody::Streaming(stream),
+            )
+            .into_data_stream();
+            let mut buf = bytes::BytesMut::new();
+            let mut done = false;
+            let mut too_large = false;
+            let mut budget_hit = false;
+            let mut extra_chunk: Option<Bytes> = None;
+            let mut stream_err: Option<wafi_http::Error> = None;
+            loop {
+                match timeout(app.config.timeouts.idle(), s.next()).await {
+                    Ok(Some(Ok(chunk))) => {
+                        let next_len = buf.len().saturating_add(chunk.len());
+                        if next_len > max_api_resp_bytes {
+                            too_large = true;
+                            extra_chunk = Some(chunk);
+                            break;
+                        }
+                        if next_len > mem_permit.reserved()
+                            && !mem_permit.try_grow(next_len - mem_permit.reserved())
+                        {
+                            budget_hit = true;
+                            extra_chunk = Some(chunk);
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => {
+                        done = true;
+                        break;
+                    }
+                    Ok(Some(Err(err))) => {
+                        stream_err = Some(err);
+                        break;
+                    }
+                    Err(_) => {
+                        stream_err = Some(wafi_http::Error::new(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "upstream response body idle timeout during API inspection",
+                        )));
+                        break;
+                    }
+                }
+            }
+            if done {
+                let frozen = buf.freeze();
+                _stream_mem_permit = Some(mem_permit);
+                (
+                    frozen.clone(),
+                    ApiInspectedBody::Upstream(crate::upstream_pool::ResponseBody::Complete(Some(
+                        frozen,
+                    ))),
+                )
+            } else {
+                if budget_hit {
+                    app.metrics
+                        .bulkhead_rejected
+                        .with_label_values(&[site.name.as_str(), "memory"])
+                        .inc();
+                }
+                if fail_closed {
+                    if budget_hit {
+                        return Err(api_response_fail_closed(
+                            app,
+                            site,
+                            upstream_base,
+                            ctx,
+                            log,
+                            req_method,
+                            req_uri,
+                            req_headers,
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "api_response_memory_budget",
+                            "rejected:memory_budget",
+                            "API response inspection memory budget exhausted".to_string(),
+                            "gateway body buffer capacity reached",
+                            "sensitive_data",
+                        )
+                        .await);
+                    }
+                    if too_large {
+                        return Err(api_response_fail_closed(
+                            app,
+                            site,
+                            upstream_base,
+                            ctx,
+                            log,
+                            req_method,
+                            req_uri,
+                            req_headers,
+                            StatusCode::BAD_GATEWAY,
+                            "api_response_too_large",
+                            "rejected:api_response_too_large",
+                            format!(
+                                "streaming JSON response exceeded API inspection limit ({max_api_resp_bytes} bytes)"
+                            ),
+                            "response exceeds API inspection limit",
+                            "sensitive_data",
+                        )
+                        .await);
+                    }
+                    return Err(api_response_fail_closed(
+                        app,
+                        site,
+                        upstream_base,
+                        ctx,
+                        log,
+                        req_method,
+                        req_uri,
+                        req_headers,
+                        StatusCode::BAD_GATEWAY,
+                        "api_response_stream_error",
+                        "rejected:api_response_stream_error",
+                        "upstream JSON response stream failed during API inspection".to_string(),
+                        "upstream response failed during API inspection",
+                        "sensitive_data",
+                    )
+                    .await);
+                }
+                // Non-enforcing mode: re-attach buffered prefix + overflow chunk
+                // + captured error + remaining stream and return to caller so
+                // WAF Phase 4 and sticky-session cookies still run.
+                let mut prefix_items: Vec<Result<Bytes, wafi_http::Error>> = Vec::with_capacity(3);
+                if !buf.is_empty() {
+                    prefix_items.push(Ok(buf.freeze()));
+                }
+                if let Some(ch) = extra_chunk {
+                    prefix_items.push(Ok(ch));
+                }
+                if let Some(err) = stream_err {
+                    prefix_items.push(Err(err));
+                }
+                let combined = wafi_common::future::stream::iter(prefix_items).chain(s);
+                return Ok((
+                    log,
+                    ApiInspectedBody::Reattached(Body::from_stream(combined)),
+                    headers,
+                ));
+            }
+        }
+    };
+
+    // Decompress `gzip`/`deflate`/`br`/`zstd` upstream JSON responses strictly
+    // (never truncating silently via prefix decode) within `app.body_budget`.
+    let (_api_resp_permit, decoded_json): (
+        Option<crate::bulkhead::MemoryPermit>,
+        std::borrow::Cow<'_, [u8]>,
+    ) = if !crate::coding::codings(&headers).is_empty() {
+        match crate::coding::decoded_with_budget(
+            &headers,
+            &raw_json_bytes,
+            max_api_resp_bytes,
+            20,
+            Some(&app.body_budget),
+        ) {
+            Ok((cow, permit)) => (permit, cow),
+            Err(err) => {
+                tracing::warn!(
+                    %ip,
+                    site = %site.name,
+                    error = ?err,
+                    "upstream compressed JSON response could not be decoded for API inspection"
+                );
+                if fail_closed {
+                    let is_budget = matches!(err, crate::coding::CodingError::BudgetExceeded);
+                    if is_budget {
+                        app.metrics
+                            .bulkhead_rejected
+                            .with_label_values(&[site.name.as_str(), "memory"])
+                            .inc();
+                    }
+                    return Err(api_response_fail_closed(
+                        app,
+                        site,
+                        upstream_base,
+                        ctx,
+                        log,
+                        req_method,
+                        req_uri,
+                        req_headers,
+                        if is_budget {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        } else {
+                            StatusCode::BAD_GATEWAY
+                        },
+                        "api_response_decode",
+                        "rejected:api_response_decode",
+                        format!("compressed JSON response failed decode: {}", err.message()),
+                        if is_budget {
+                            "gateway body buffer capacity reached"
+                        } else {
+                            "compressed response could not be inspected"
+                        },
+                        "sensitive_data",
+                    )
+                    .await);
+                }
+                return Ok((log, inspected_body, headers));
+            }
+        }
+    } else {
+        (None, std::borrow::Cow::Borrowed(raw_json_bytes.as_ref()))
+    };
+    let json_bytes: &[u8] = decoded_json.as_ref();
+
+    // Normalized UTF-8 JSON bytes for BOLA provenance & `writeOnly` BOPLA.
+    let normalized_utf8 = crate::api::sensitive::normalize_json_encoding(
+        api_resp_ct.as_deref(),
+        json_bytes,
+        max_api_resp_bytes,
+    );
+
+    // 1. Feed per-session Object Provenance Bloom with issued IDs.
+    if let (Some(matched), Some(bola), Ok(utf8_json)) = (api_matched, &api.bola, &normalized_utf8)
+        && bola.config.provenance
+        && code.is_success()
+        && !matched.operation.response_id_fields.is_empty()
+    {
+        let cookie_hdr = crate::api::collect_cookie_header(req_headers);
+        let actor = crate::api::ActorIdentity::resolve(
+            principal_id,
+            cookie_hdr.as_deref(),
+            &bola.config.session_cookies,
+            ip,
+            ctx.ja4.as_deref(),
+        );
+        bola.record_issued_from_json(
+            &actor,
+            &matched.operation.response_id_fields,
+            utf8_json.as_ref(),
+            crate::security::state::now(),
+        );
+    }
+
+    // 2. Check BOPLA `writeOnly: true` Excessive Data Exposure.
+    if let Some(matched) = api_matched
+        && !matched.operation.write_only_paths.is_empty()
+    {
+        let utf8_slice = match &normalized_utf8 {
+            Ok(cow) => cow.as_ref(),
+            Err(()) => {
+                if write_only_blocking {
+                    return Err(api_response_fail_closed(
+                        app,
+                        site,
+                        upstream_base,
+                        ctx,
+                        log,
+                        req_method,
+                        req_uri,
+                        req_headers,
+                        StatusCode::BAD_GATEWAY,
+                        crate::api::DeviationKind::WriteOnlyDataExposure.as_str(),
+                        "rejected:api_response",
+                        "unsupported or malformed JSON character encoding on writeOnly-protected endpoint".to_string(),
+                        "response violates the API contract",
+                        crate::api::DeviationKind::WriteOnlyDataExposure.as_str(),
+                    )
+                    .await);
+                }
+                json_bytes
+            }
+        };
+        let devs = matched.operation.check_response_contract(
+            code.as_u16(),
+            api_resp_ct.as_deref(),
+            Some(utf8_slice),
+        );
+        for dev in devs {
+            if dev.kind != crate::api::DeviationKind::WriteOnlyDataExposure {
+                continue;
+            }
+            let act = api.config.action_for(dev.kind);
+            if act == crate::api::PolicyAction::Ignore {
+                continue;
+            }
+            if act == crate::api::PolicyAction::Block {
+                return Err(api_response_fail_closed(
+                    app,
+                    site,
+                    upstream_base,
+                    ctx,
+                    log,
+                    req_method,
+                    req_uri,
+                    req_headers,
+                    StatusCode::BAD_GATEWAY,
+                    dev.kind.as_str(),
+                    "rejected:api_response",
+                    dev.reason.clone(),
+                    "response violates the API contract",
+                    dev.kind.as_str(),
+                )
+                .await);
+            }
+            let security = app.security.clone();
+            let site_owned = site.name.clone();
+            let method_owned = req_method.to_string();
+            let path_owned = norm_path.to_string();
+            tokio::spawn(async move {
+                security
+                    .record_api_deviation(
+                        &site_owned,
+                        ip,
+                        &method_owned,
+                        &path_owned,
+                        code.as_u16(),
+                        dev,
+                    )
+                    .await;
+            });
+        }
+    }
+
+    // 3. Issue #82: JSON/NDJSON response sensitive-data scan (`log`/`redact`/`block`)
+    //    offloaded onto `app.compute.check` + status-gated inventory merge & EWMA baseline.
+    if api_want_sensitive && let Some(scanner) = api.sensitive.as_ref() {
+        let api_arc = Arc::clone(api);
+        let ct_owned = api_resp_ct.clone();
+        let owned_json = Bytes::copy_from_slice(json_bytes);
+        let check = crate::compute::Offload::new(
+            &app.compute.check,
+            app.config.edge.waf_offload_bytes,
+            app.compute.client_key(ip),
+        );
+        let outcome = match check
+            .run(owned_json.len(), move || {
+                api_arc
+                    .sensitive
+                    .as_ref()
+                    .expect("checked Some above")
+                    .scan_response_bytes(ct_owned.as_deref(), &owned_json)
+            })
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(crate::compute::Busy(_)) => {
+                app.metrics
+                    .bulkhead_rejected
+                    .with_label_values(&[site.name.as_str(), "waf_pool"])
+                    .inc();
+                if sensitive_enforcing {
+                    return Err(api_response_fail_closed(
+                        app,
+                        site,
+                        upstream_base,
+                        ctx,
+                        log,
+                        req_method,
+                        req_uri,
+                        req_headers,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "api_sensitive_busy",
+                        "rejected:api_sensitive_busy",
+                        "API response sensitive-data compute pool overloaded".to_string(),
+                        "API response inspection overloaded",
+                        "sensitive_data",
+                    )
+                    .await);
+                }
+                tracing::warn!(%ip, site = %site.name, "API sensitive-data compute pool busy; skipping log-mode scan");
+                return Ok((log, inspected_body, headers));
+            }
+        };
+
+        let summarize_hits = |hits: &[crate::api::SensitiveFieldHit]| -> String {
+            let s: String = hits
+                .iter()
+                .take(8)
+                .map(|h| format!("{}({})", h.path, h.kind))
+                .collect::<Vec<_>>()
+                .join(", ");
+            s.chars().take(512).collect()
+        };
+
+        match outcome {
+            crate::api::ResponseScanOutcome::Empty => {}
+            crate::api::ResponseScanOutcome::TooLarge => {
+                if sensitive_enforcing {
+                    return Err(api_response_fail_closed(
+                        app,
+                        site,
+                        upstream_base,
+                        ctx,
+                        log,
+                        req_method,
+                        req_uri,
+                        req_headers,
+                        StatusCode::BAD_GATEWAY,
+                        "sensitive_data_too_large",
+                        "rejected:api_sensitive_data",
+                        "JSON response exceeded sensitive-data scanner byte limit".to_string(),
+                        "response blocked due to sensitive data policy",
+                        "sensitive_data",
+                    )
+                    .await);
+                }
+            }
+            crate::api::ResponseScanOutcome::MalformedJson { raw_hits } => {
+                if !raw_hits.is_empty() {
+                    api.inventory.record_sensitive_fields_for_status(
+                        api.config.max_endpoints,
+                        req_method,
+                        norm_path,
+                        code.as_u16(),
+                        &raw_hits,
+                    );
+                }
+                let summary_fields = summarize_hits(&raw_hits);
+                if sensitive_enforcing {
+                    return Err(api_response_fail_closed(
+                        app,
+                        site,
+                        upstream_base,
+                        ctx,
+                        log,
+                        req_method,
+                        req_uri,
+                        req_headers,
+                        StatusCode::BAD_GATEWAY,
+                        "sensitive_data_malformed_json",
+                        "rejected:api_sensitive_data",
+                        if summary_fields.is_empty() {
+                            "malformed or unsupported-encoding JSON response blocked by sensitive data policy".to_string()
+                        } else {
+                            format!("malformed JSON response with sensitive patterns blocked: {summary_fields}")
+                        },
+                        "response blocked due to sensitive data policy",
+                        "sensitive_data",
+                    )
+                    .await);
+                } else if !raw_hits.is_empty() {
+                    let security = app.security.clone();
+                    let site_owned = site.name.clone();
+                    let method_owned = req_method.to_string();
+                    let path_owned = norm_path.to_string();
+                    tokio::spawn(async move {
+                        security.audit.record(SecurityEvent {
+                            ts: wafi_common::util::unix_now(),
+                            action: "detect".into(),
+                            source: "api".into(),
+                            rule: Some("sensitive_data".into()),
+                            client_ip: ip.to_string(),
+                            site: Some(site_owned),
+                            method: method_owned,
+                            path: path_owned.chars().take(200).collect(),
+                            status: code.as_u16(),
+                            detail: Some(format!(
+                                "sensitive data observed in malformed JSON response: {summary_fields}"
+                            )),
+                            ..Default::default()
+                        });
+                    });
+                }
+            }
+            crate::api::ResponseScanOutcome::Scanned(scan) => {
+                let op_tpl = api_matched
+                    .as_ref()
+                    .map(|m| m.operation.template.clone())
+                    .unwrap_or_else(|| crate::api::template(norm_path));
+                let actor_label = principal_id
+                    .map(|p| format!("principal:{p}"))
+                    .unwrap_or_else(|| ip.to_string());
+
+                // Only train/trigger excessive record-count baselines on 2xx responses
+                // so unauthenticated 404/4xx JSON error probes cannot poison baselines.
+                if code.is_success()
+                    && let Some(excessive) = scanner.observe_record_count(
+                        req_method,
+                        &op_tpl,
+                        &actor_label,
+                        scan.max_array_len,
+                    )
+                {
+                    let detail = excessive.detail();
+                    let security = app.security.clone();
+                    let site_owned = site.name.clone();
+                    let method_owned = req_method.to_string();
+                    let path_owned = norm_path.to_string();
+                    tokio::spawn(async move {
+                        tracing::warn!(%ip, site = %site_owned, %detail, "API excessive data exposure");
+                        security.audit.record(SecurityEvent {
+                            ts: wafi_common::util::unix_now(),
+                            action: "detect".into(),
+                            source: "api".into(),
+                            rule: Some("api:excessive_data".into()),
+                            client_ip: ip.to_string(),
+                            site: Some(site_owned),
+                            method: method_owned,
+                            path: path_owned.chars().take(200).collect(),
+                            status: code.as_u16(),
+                            detail: Some(detail),
+                            ..Default::default()
+                        });
+                        security.signal(ip, "api:excessive_data").await;
+                    });
+                }
+
+                if !scan.hits.is_empty() {
+                    api.inventory.record_sensitive_fields_for_status(
+                        api.config.max_endpoints,
+                        req_method,
+                        norm_path,
+                        code.as_u16(),
+                        &scan.hits,
+                    );
+                }
+
+                // Fail closed when enforcing (`Block`/`Redact`) if the JSON
+                // traversal hit its depth or node ceiling and could not inspect
+                // the entire payload.
+                if scan.truncated
+                    && sensitive_enforcing
+                    && (scan.hits.is_empty()
+                        || scanner.config.action == crate::api::SensitiveDataAction::Redact)
+                {
+                    return Err(api_response_fail_closed(
+                        app,
+                        site,
+                        upstream_base,
+                        ctx,
+                        log,
+                        req_method,
+                        req_uri,
+                        req_headers,
+                        StatusCode::BAD_GATEWAY,
+                        "sensitive_data_truncated",
+                        "rejected:api_sensitive_data",
+                        "JSON response exceeded sensitive-data inspection depth or node budget"
+                            .to_string(),
+                        "response blocked due to sensitive data policy",
+                        "sensitive_data",
+                    )
+                    .await);
+                }
+
+                if !scan.hits.is_empty() {
+                    let summary_fields = summarize_hits(&scan.hits);
+                    match scanner.config.action {
+                        crate::api::SensitiveDataAction::Block => {
+                            return Err(api_response_fail_closed(
+                                app,
+                                site,
+                                upstream_base,
+                                ctx,
+                                log,
+                                req_method,
+                                req_uri,
+                                req_headers,
+                                StatusCode::BAD_GATEWAY,
+                                "sensitive_data",
+                                "rejected:api_sensitive_data",
+                                format!(
+                                    "sensitive data blocked in JSON response: {summary_fields}"
+                                ),
+                                "response blocked due to sensitive data policy",
+                                "sensitive_data",
+                            )
+                            .await);
+                        }
+                        crate::api::SensitiveDataAction::Redact => {
+                            let Some(redacted) = scan.redacted_body else {
+                                return Err(api_response_fail_closed(
+                                    app,
+                                    site,
+                                    upstream_base,
+                                    ctx,
+                                    log,
+                                    req_method,
+                                    req_uri,
+                                    req_headers,
+                                    StatusCode::BAD_GATEWAY,
+                                    "sensitive_data_redact_failed",
+                                    "rejected:api_sensitive_data",
+                                    format!(
+                                        "sensitive data detected but redaction serialization failed: {summary_fields}"
+                                    ),
+                                    "response blocked due to sensitive data policy",
+                                    "sensitive_data",
+                                )
+                                .await);
+                            };
+                            headers.remove(header::CONTENT_ENCODING);
+                            if let Ok(len_v) = HeaderValue::from_str(&redacted.len().to_string()) {
+                                headers.insert(header::CONTENT_LENGTH, len_v);
+                            }
+                            if let Some(ct) = api_resp_ct.as_deref() {
+                                let ct_low = ct.to_ascii_lowercase();
+                                if ct_low.contains("charset=") && !ct_low.contains("utf-8") {
+                                    let normalized_ct = if crate::api::is_ndjson_content_type(ct) {
+                                        "application/x-ndjson; charset=utf-8"
+                                    } else {
+                                        "application/json; charset=utf-8"
+                                    };
+                                    headers.insert(
+                                        header::CONTENT_TYPE,
+                                        HeaderValue::from_static(normalized_ct),
+                                    );
+                                }
+                            }
+                            inspected_body = ApiInspectedBody::Upstream(
+                                crate::upstream_pool::ResponseBody::Complete(Some(Bytes::from(
+                                    redacted,
+                                ))),
+                            );
+                            let security = app.security.clone();
+                            let site_owned = site.name.clone();
+                            let method_owned = req_method.to_string();
+                            let path_owned = norm_path.to_string();
+                            tokio::spawn(async move {
+                                security.audit.record(SecurityEvent {
+                                    ts: wafi_common::util::unix_now(),
+                                    action: "redact".into(),
+                                    source: "api".into(),
+                                    rule: Some("sensitive_data".into()),
+                                    client_ip: ip.to_string(),
+                                    site: Some(site_owned),
+                                    method: method_owned,
+                                    path: path_owned.chars().take(200).collect(),
+                                    status: code.as_u16(),
+                                    detail: Some(format!(
+                                        "redacted sensitive JSON fields: {summary_fields}"
+                                    )),
+                                    ..Default::default()
+                                });
+                            });
+                        }
+                        crate::api::SensitiveDataAction::Log => {
+                            let security = app.security.clone();
+                            let site_owned = site.name.clone();
+                            let method_owned = req_method.to_string();
+                            let path_owned = norm_path.to_string();
+                            tokio::spawn(async move {
+                                security.audit.record(SecurityEvent {
+                                    ts: wafi_common::util::unix_now(),
+                                    action: "detect".into(),
+                                    source: "api".into(),
+                                    rule: Some("sensitive_data".into()),
+                                    client_ip: ip.to_string(),
+                                    site: Some(site_owned),
+                                    method: method_owned,
+                                    path: path_owned.chars().take(200).collect(),
+                                    status: code.as_u16(),
+                                    detail: Some(format!(
+                                        "sensitive data observed in JSON response: {summary_fields}"
+                                    )),
+                                    ..Default::default()
+                                });
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((log, inspected_body, headers))
 }
 
 /// Buffer up to `limit` bytes of a response and run the CRS response rules
@@ -4109,7 +4727,7 @@ async fn websocket(
     app: Arc<App>,
     site: Arc<Site>,
     route: &ProxyRoute,
-    ctx: &RequestContext,
+    ctx: &mut RequestContext,
     peer: SocketAddr,
     inspect: Option<MessageInspection>,
     site_inspection: Option<Arc<crate::security::policy::SitePolicy>>,
@@ -4117,7 +4735,7 @@ async fn websocket(
     mode: WafMode,
     host: String,
     mut req: Request,
-    log: Logged,
+    mut log: Logged,
 ) -> Response {
     let ip = ctx.ip;
     let route_permit = match &route.bulkhead {
@@ -4212,17 +4830,19 @@ async fn websocket(
     let mut headers = upstream_headers(&app, req.headers(), ip, &host, false);
     headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
     headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    let api_matched = req.extensions().get::<crate::api::ApiOperation>().cloned();
     let inspect_responses = waf.is_some()
         && mode != WafMode::Off
         && site_inspection
             .as_ref()
             .is_some_and(|i| i.inspect_responses);
+    let api_inspect_responses = api_wants_response_inspection(&site, api_matched.as_ref());
     forwarded_prefix(&mut headers, stripped);
     let (parts, body) = req.into_parts();
     prepare(&app, &site, route, ctx, &host, &parts, &mut headers);
-    if inspect_responses {
+    if inspect_responses || api_inspect_responses {
         // Enforce after request header rules so a non-101 rejection response is
-        // uncompressed for WAF inspection.
+        // uncompressed for WAF and API response inspection.
         headers.insert(
             header::ACCEPT_ENCODING,
             HeaderValue::from_static("identity"),
@@ -4284,14 +4904,41 @@ async fn websocket(
         crate::upstream_pool::UpgradeOutcome::Upgraded { headers, stream } => (headers, stream),
         crate::upstream_pool::UpgradeOutcome::Rejected(rejected) => {
             // The upstream refused the upgrade; relay its answer through the
-            // same hop-by-hop stripping, bounded WAF response inspection, and
-            // streaming body path as regular HTTP proxying (never unbounded
-            // `.collect().await`).
+            // same hop-by-hop stripping, API response inspection (#82/#149/#169),
+            // bounded WAF response inspection, and streaming body path as
+            // regular HTTP proxying (never unbounded `.collect().await`).
             let code = rejected.status();
             let (rejected_parts, rejected_body) = rejected.into_parts();
             let mut resp_headers = rejected_parts.headers;
             strip_hop_by_hop(&mut resp_headers);
-            let stream_body = crate::upstream_pool::into_axum_body(rejected_body);
+            let principal_id = req
+                .extensions()
+                .get::<crate::ext::Principal>()
+                .map(|p| p.id.as_str());
+            let norm_path = crate::security::policy::normalize_path(req.uri().path());
+            let (kept_log, inspected_api_body, resp_headers) = match Box::pin(inspect_api_response(
+                &app,
+                &site,
+                &upstream.base,
+                ctx,
+                log,
+                req.method().as_str(),
+                req.uri(),
+                &norm_path,
+                req.headers(),
+                principal_id,
+                api_matched.as_ref(),
+                code,
+                resp_headers,
+                rejected_body,
+            ))
+            .await
+            {
+                Ok(ok) => ok,
+                Err(refused) => return refused,
+            };
+            log = kept_log;
+            let stream_body = inspected_api_body.into_axum_body();
             let out_body = match (&waf, &site_inspection) {
                 (Some(waf), Some(insp))
                     if inspect_responses && insp.inspects_headers(&resp_headers) =>

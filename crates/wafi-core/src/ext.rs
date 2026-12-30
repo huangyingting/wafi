@@ -195,6 +195,23 @@ pub fn render_error(handler: Option<&dyn SiteHandler>, error: &ErrorInfo<'_>) ->
     response
 }
 
+/// Which credential transport an [`Authenticator`] verified for a [`Principal`].
+///
+/// Carried separately from JWT `claims` so callers cannot spoof it and so
+/// OpenAPI `security` branches can verify both scheme kind and scopes on the
+/// same branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifiedAuthMethod {
+    /// API key verified via a request header (e.g. `api-key`).
+    ApiKeyHeader,
+    /// API key verified via `Authorization: Bearer <key>`.
+    ApiKeyBearer,
+    /// OAuth 2.0 / OIDC bearer token verified via `Authorization: Bearer <jwt>`.
+    OAuth2Bearer,
+    /// Other authenticator-verified scheme (e.g. mTLS / forward-auth).
+    Other,
+}
+
 /// Who made a request, set by an [`Authenticator`] as a request extension.
 #[derive(Clone)]
 pub struct Principal {
@@ -208,6 +225,8 @@ pub struct Principal {
     /// Verified scalar identity claims (e.g. `sub`, `tid`, `org`, `tenant_id`)
     /// used by API contract `x-wafi-bind: "claim:<name>"` 1-shot BOLA checks.
     pub claims: BTreeMap<String, String>,
+    /// Credential scheme verified by the authenticator, if known.
+    pub auth_method: Option<VerifiedAuthMethod>,
     /// The authenticator's own record (an API key's quotas, say).
     pub data: Arc<dyn Any + Send + Sync>,
 }

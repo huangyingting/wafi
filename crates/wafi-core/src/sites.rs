@@ -560,6 +560,10 @@ impl SiteRequestCounters {
 pub struct Site {
     /// Name for logs and metrics: the first host, or "default".
     pub name: String,
+    /// All configured hostnames routing to this site (empty for the default
+    /// catch-all site). Used by admin virtual patches so multi-host sites block
+    /// every configured hostname, not only `hosts[0]`.
+    pub hosts: Vec<String>,
     /// Pre-promoted `HeaderValue` for `name` when `name` is an explicit host,
     /// avoiding per-request `HeaderValue::from_str` + `promotable_even_clone`.
     pub(crate) host_header: Option<wafi_http_types::HeaderValue>,
@@ -877,6 +881,7 @@ impl Sites {
             let runtime = Arc::new(Site {
                 origin_auth,
                 name,
+                hosts: site.hosts.clone(),
                 host_header,
                 request_counters,
                 kind: if site.kind.0.is_empty() {

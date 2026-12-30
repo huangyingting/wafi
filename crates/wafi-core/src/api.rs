@@ -41,14 +41,16 @@ pub mod sensitive;
 
 pub use bola::{
     ActorIdentity, BolaAlert, BolaBlock, BolaConfig, BolaEndpointRule, BolaReason, BolaSeverity,
-    BolaTracker, EndpointBaseline, MiniHll, ObjectAccess, ProvenanceBloom, extract_object_access,
+    BolaTracker, EndpointBaseline, MiniHll, ObjectAccess, ProvenanceBloom, collect_cookie_header,
+    extract_object_access,
 };
 pub use protocols::{
     GraphQlGuard, GraphQlRefusal, GraphQlSiteConfig, GrpcGuard, GrpcRefusal, GrpcSiteConfig,
 };
 pub use sensitive::{
-    ExcessiveDataAlert, SensitiveDataAction, SensitiveDataConfig, SensitiveDataScanner,
-    SensitiveFieldHit, SensitiveScanResult,
+    ExcessiveDataAlert, ResponseScanOutcome, SensitiveDataAction, SensitiveDataConfig,
+    SensitiveDataScanner, SensitiveFieldHit, SensitiveScanResult, is_json_content_type,
+    is_ndjson_content_type,
 };
 pub use wafi_inspect::graphql::GraphQlConfig;
 pub use wafi_inspect::protobuf::{DescriptorSet, GrpcConfig};
@@ -975,11 +977,28 @@ impl Inventory {
         path: &str,
         hits: &[SensitiveFieldHit],
     ) {
+        self.record_sensitive_fields_for_status(max, method, path, 200, hits);
+    }
+
+    /// Status-aware variant of [`Self::record_sensitive_fields`]: skips creating
+    /// new inventory entries for `404`/`405`/`501` responses so unauthenticated
+    /// scanner noise cannot fill the inventory cap.
+    pub fn record_sensitive_fields_for_status(
+        &self,
+        max: usize,
+        method: &str,
+        path: &str,
+        status: u16,
+        hits: &[SensitiveFieldHit],
+    ) {
         if hits.is_empty() {
             return;
         }
         let tpl = template(path);
         let key = (method.to_ascii_uppercase(), tpl);
+        if matches!(status, 404 | 405 | 501) && !self.endpoints.contains_key(&key) {
+            return;
+        }
         if !self.endpoints.contains_key(&key) && self.endpoints.len() >= max {
             return;
         }
@@ -1627,10 +1646,10 @@ impl ParamSpec {
     /// `minItems`/`maxItems`, `uniqueItems`, `pattern`).
     fn validate_values(&self, raws: &[&str]) -> Result<(), String> {
         let Some(meta) = self.array else {
-            return match raws.first() {
-                Some(&raw) => self.validate_value(raw),
-                None => Ok(()),
-            };
+            for &raw in raws {
+                self.validate_value(raw)?;
+            }
+            return Ok(());
         };
         let mut items_str: Vec<&str> = Vec::new();
         if meta.explode && meta.style == ArrayStyle::Form {
@@ -1833,6 +1852,7 @@ pub struct ContractRequest<'a> {
     pub headers: &'a [(String, String)],
     pub principal_id: Option<&'a str>,
     pub principal_scopes: &'a [String],
+    pub principal_auth: Option<crate::ext::VerifiedAuthMethod>,
     pub claims: &'a BTreeMap<String, String>,
     pub require_verified_principal: bool,
 }
@@ -2725,6 +2745,7 @@ impl Spec {
             headers: &[],
             principal_id: None,
             principal_scopes: &[],
+            principal_auth: None,
             claims: &empty_claims,
             require_verified_principal: true,
         };
@@ -2796,50 +2817,57 @@ impl Spec {
         let mut deviations: Vec<ContractDeviation> = Vec::new();
 
         // 2. AuthContract & BFLA scope enforcement (API2 & API5).
+        //    Evaluate each OpenAPI `SecurityRequirement` OR-branch atomically so
+        //    a single branch must satisfy BOTH its authenticating scheme(s)
+        //    (AND semantics inside the branch) AND its required scopes.
         if let AuthContract::Required(ref requirements) = op.auth {
-            let authenticated = req.principal_id.is_some()
-                || (!req.require_verified_principal
-                    && requirements
-                        .iter()
-                        .any(|r| self.headers_satisfy_scheme_presence(r, req.headers, req.query)));
-            if !authenticated {
-                deviations.push(ContractDeviation::new(
-                    DeviationKind::AuthViolation,
-                    401,
-                    format!("{} {} requires authentication", op.method, op.template),
-                ));
-            } else {
-                let any_branch_scopes_ok = requirements.iter().any(|branch| {
-                    branch.schemes.iter().all(|(_, needed_scopes)| {
+            let mut matched_any_scheme_branch = false;
+            let mut matched_branch_with_scopes = false;
+            for branch in requirements {
+                if self.branch_schemes_satisfied(branch, req) {
+                    matched_any_scheme_branch = true;
+                    let scopes_ok = branch.schemes.iter().all(|(_, needed_scopes)| {
                         needed_scopes.iter().all(|s| {
                             req.principal_scopes
                                 .iter()
                                 .any(|held| held == s || held == "*")
                         })
-                    })
-                });
-                if !any_branch_scopes_ok {
-                    deviations.push(ContractDeviation::new(
-                        DeviationKind::BflaScopeViolation,
-                        403,
-                        format!(
-                            "{} {}: caller lacks required scope for operation",
-                            op.method, op.template
-                        ),
-                    ));
+                    });
+                    if scopes_ok {
+                        matched_branch_with_scopes = true;
+                        break;
+                    }
                 }
+            }
+            if !matched_any_scheme_branch {
+                deviations.push(ContractDeviation::new(
+                    DeviationKind::AuthViolation,
+                    401,
+                    format!("{} {} requires authentication", op.method, op.template),
+                ));
+            } else if !matched_branch_with_scopes {
+                deviations.push(ContractDeviation::new(
+                    DeviationKind::BflaScopeViolation,
+                    403,
+                    format!(
+                        "{} {}: caller lacks required scope for operation",
+                        op.method, op.template
+                    ),
+                ));
             }
         }
 
         // Pair captured path values with `{param}` names from `op.template`.
+        // `req.path` is already percent-decoded once by `normalize_path`; do NOT
+        // run form decoding (which would truncate at `&`, convert `+` to space,
+        // and double-decode `%XX`).
         let mut path_values: Vec<(String, String)> = Vec::new();
         let mut cap_iter = raw_path_captures.into_iter();
         for seg in op.template.trim_end_matches('/').split('/').skip(1) {
             if let Some(pname) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
                 && let Some(raw_val) = cap_iter.next()
             {
-                let decoded = decode_param_component(raw_val);
-                path_values.push((pname.to_string(), decoded));
+                path_values.push((pname.to_string(), raw_val.to_string()));
             }
         }
 
@@ -2847,8 +2875,8 @@ impl Spec {
         let mut query_values: Vec<(String, String)> = Vec::new();
         for pair in req.query.split('&').filter(|p| !p.is_empty()) {
             let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
-            let k = decode_param_component(raw_k);
-            let v = decode_param_component(raw_v);
+            let k = bola::decode_query_component(raw_k);
+            let v = bola::decode_query_component(raw_v);
             query_values.push((k, v));
         }
 
@@ -2935,51 +2963,50 @@ impl Spec {
                 }
             }
         }
-        //    (c) Declared `query` object-slot parameter conflicting with header or cookie.
+        //    (c) Declared `query` object-slot parameter conflicting with ANY header or cookie.
         if !recorded_conflict {
-            for qp in &op.query_params {
-                if let Some((_, qv)) = query_values
+            'qconf: for qp in &op.query_params {
+                let header_declared = op
+                    .header_params
                     .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(&qp.name))
-                {
-                    if let Some((_, hv)) = req
-                        .headers
-                        .iter()
-                        .find(|(hk, _)| hk.eq_ignore_ascii_case(&qp.name))
-                        && hv.trim() != qv
-                        && !op
-                            .header_params
-                            .iter()
-                            .any(|h| h.name.eq_ignore_ascii_case(&qp.name))
-                    {
-                        deviations.push(ContractDeviation::new(
-                            DeviationKind::ParamLocationConflict,
-                            400,
-                            format!(
-                                "BOLA parameter pollution: query parameter {:?} conflicts with header value",
-                                qp.name
-                            ),
-                        ));
-                        break;
+                    .any(|h| h.name.eq_ignore_ascii_case(&qp.name));
+                let cookie_declared = op
+                    .cookie_params
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case(&qp.name));
+                for (qk, qv) in &query_values {
+                    if !qk.eq_ignore_ascii_case(&qp.name) {
+                        continue;
                     }
-                    if let Some(&(_, cv)) = cookie_pairs
-                        .iter()
-                        .find(|(ck, _)| ck.eq_ignore_ascii_case(&qp.name))
-                        && cv != qv
-                        && !op
-                            .cookie_params
-                            .iter()
-                            .any(|c| c.name.eq_ignore_ascii_case(&qp.name))
-                    {
-                        deviations.push(ContractDeviation::new(
-                            DeviationKind::ParamLocationConflict,
-                            400,
-                            format!(
-                                "BOLA parameter pollution: query parameter {:?} conflicts with cookie value",
-                                qp.name
-                            ),
-                        ));
-                        break;
+                    if !header_declared {
+                        for (hk, hv) in req.headers {
+                            if hk.eq_ignore_ascii_case(&qp.name) && hv.trim() != qv {
+                                deviations.push(ContractDeviation::new(
+                                    DeviationKind::ParamLocationConflict,
+                                    400,
+                                    format!(
+                                        "BOLA parameter pollution: query parameter {:?} conflicts with header value",
+                                        qp.name
+                                    ),
+                                ));
+                                break 'qconf;
+                            }
+                        }
+                    }
+                    if !cookie_declared {
+                        for &(ck, cv) in &cookie_pairs {
+                            if ck.eq_ignore_ascii_case(&qp.name) && cv != qv {
+                                deviations.push(ContractDeviation::new(
+                                    DeviationKind::ParamLocationConflict,
+                                    400,
+                                    format!(
+                                        "BOLA parameter pollution: query parameter {:?} conflicts with cookie value",
+                                        qp.name
+                                    ),
+                                ));
+                                break 'qconf;
+                            }
+                        }
                     }
                 }
             }
@@ -3035,74 +3062,102 @@ impl Spec {
                         msg,
                     ));
                 }
-                if let Some(bind) = &qp.claim_bind
-                    && let Err(d) = check_claim_binding(bind, &qp.name, vals[0], req)
-                {
-                    deviations.push(d);
+                if let Some(bind) = &qp.claim_bind {
+                    for &val in &vals {
+                        if let Err(d) = check_claim_binding(bind, &qp.name, val, req) {
+                            deviations.push(d);
+                            break;
+                        }
+                    }
                 }
             }
         }
 
-        // 6. Declared Header & Cookie parameter validation + ClaimBinding.
+        // 6. Declared Header & Cookie parameter validation + ClaimBinding across
+        //    ALL occurrences (rejecting duplicate scalar headers/cookies).
         for hp in &op.header_params {
-            let found = req
+            let vals: Vec<&str> = req
                 .headers
                 .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(&hp.name));
-            match found {
-                None if hp.required => {
+                .filter(|(k, _)| k.eq_ignore_ascii_case(&hp.name))
+                .map(|(_, v)| v.trim())
+                .collect();
+            if vals.is_empty() {
+                if hp.required {
                     deviations.push(ContractDeviation::new(
                         DeviationKind::ParamValidation,
                         400,
                         format!("header parameter {:?} is required", hp.name),
                     ));
                 }
-                Some((_, val)) => {
-                    let v = val.trim();
-                    if let Err(msg) = hp.validate_values(&[v]) {
-                        deviations.push(ContractDeviation::new(
-                            DeviationKind::ParamValidation,
-                            400,
-                            msg,
-                        ));
-                    }
-                    if let Some(bind) = &hp.claim_bind
-                        && let Err(d) = check_claim_binding(bind, &hp.name, v, req)
-                    {
-                        deviations.push(d);
+            } else {
+                if vals.len() > 1 && hp.array.is_none() {
+                    deviations.push(ContractDeviation::new(
+                        DeviationKind::ParamLocationConflict,
+                        400,
+                        format!(
+                            "parameter pollution: duplicate header parameter {:?}",
+                            hp.name
+                        ),
+                    ));
+                }
+                if let Err(msg) = hp.validate_values(&vals) {
+                    deviations.push(ContractDeviation::new(
+                        DeviationKind::ParamValidation,
+                        400,
+                        msg,
+                    ));
+                }
+                if let Some(bind) = &hp.claim_bind {
+                    for &val in &vals {
+                        if let Err(d) = check_claim_binding(bind, &hp.name, val, req) {
+                            deviations.push(d);
+                            break;
+                        }
                     }
                 }
-                None => {}
             }
         }
         for cp in &op.cookie_params {
-            let found = cookie_pairs
+            let vals: Vec<&str> = cookie_pairs
                 .iter()
-                .find(|(ck, _)| *ck == cp.name)
-                .map(|(_, cv)| *cv);
-            match found {
-                None if cp.required => {
+                .filter(|(ck, _)| *ck == cp.name)
+                .map(|(_, cv)| *cv)
+                .collect();
+            if vals.is_empty() {
+                if cp.required {
                     deviations.push(ContractDeviation::new(
                         DeviationKind::ParamValidation,
                         400,
                         format!("cookie parameter {:?} is required", cp.name),
                     ));
                 }
-                Some(v) => {
-                    if let Err(msg) = cp.validate_values(&[v]) {
-                        deviations.push(ContractDeviation::new(
-                            DeviationKind::ParamValidation,
-                            400,
-                            msg,
-                        ));
-                    }
-                    if let Some(bind) = &cp.claim_bind
-                        && let Err(d) = check_claim_binding(bind, &cp.name, v, req)
-                    {
-                        deviations.push(d);
+            } else {
+                if vals.len() > 1 && cp.array.is_none() {
+                    deviations.push(ContractDeviation::new(
+                        DeviationKind::ParamLocationConflict,
+                        400,
+                        format!(
+                            "parameter pollution: duplicate cookie parameter {:?}",
+                            cp.name
+                        ),
+                    ));
+                }
+                if let Err(msg) = cp.validate_values(&vals) {
+                    deviations.push(ContractDeviation::new(
+                        DeviationKind::ParamValidation,
+                        400,
+                        msg,
+                    ));
+                }
+                if let Some(bind) = &cp.claim_bind {
+                    for &val in &vals {
+                        if let Err(d) = check_claim_binding(bind, &cp.name, val, req) {
+                            deviations.push(d);
+                            break;
+                        }
                     }
                 }
-                None => {}
             }
         }
 
@@ -3131,6 +3186,48 @@ impl Spec {
         }
     }
 
+    fn branch_schemes_satisfied(
+        &self,
+        branch: &SecurityRequirement,
+        req: &ContractRequest<'_>,
+    ) -> bool {
+        if req.principal_id.is_none() {
+            return !req.require_verified_principal
+                && self.headers_satisfy_scheme_presence(branch, req.headers, req.query);
+        }
+        if branch.schemes.is_empty() {
+            return true;
+        }
+        if let Some(method) = req.principal_auth {
+            let mut matched_verified = false;
+            for (name, _) in &branch.schemes {
+                let kind = self.security_schemes.get(name);
+                if scheme_matches_verified_method(kind, method) {
+                    matched_verified = true;
+                } else if branch.schemes.len() == 1
+                    || !single_scheme_present(kind, req.headers, req.query)
+                {
+                    return false;
+                }
+            }
+            return matched_verified;
+        }
+        // Fallback when `principal_auth` is not populated (e.g. direct unit tests
+        // or external authenticators): if request carries credential headers/query
+        // matching at least one branch, restrict matching to branches whose
+        // schemes are present; otherwise allow single-scheme branch matching.
+        let any_hint_present = !req.headers.is_empty() || !req.query.is_empty();
+        if any_hint_present
+            && branch
+                .schemes
+                .iter()
+                .all(|(n, _)| self.security_schemes.contains_key(n))
+        {
+            return self.headers_satisfy_scheme_presence(branch, req.headers, req.query);
+        }
+        true
+    }
+
     fn headers_satisfy_scheme_presence(
         &self,
         req: &SecurityRequirement,
@@ -3139,51 +3236,76 @@ impl Spec {
     ) -> bool {
         req.schemes
             .iter()
-            .all(|(name, _)| match self.security_schemes.get(name) {
-                Some(SecuritySchemeKind::HttpBearer) => headers.iter().any(|(k, v)| {
-                    k.eq_ignore_ascii_case("authorization")
-                        && v.trim()
-                            .get(..7)
-                            .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
-                        && v.trim().len() > 7
-                }),
-                Some(SecuritySchemeKind::HttpBasic) => headers.iter().any(|(k, v)| {
-                    k.eq_ignore_ascii_case("authorization")
-                        && v.trim()
-                            .get(..6)
-                            .is_some_and(|p| p.eq_ignore_ascii_case("basic "))
-                        && v.trim().len() > 6
-                }),
-                Some(SecuritySchemeKind::ApiKeyHeader(hdr)) => headers
-                    .iter()
-                    .any(|(k, v)| k.eq_ignore_ascii_case(hdr) && !v.trim().is_empty()),
-                Some(SecuritySchemeKind::ApiKeyQuery(qp)) => query.split('&').any(|p| {
-                    p.split_once('=')
-                        .is_some_and(|(k, v)| k == qp && !v.is_empty())
-                }),
-                Some(SecuritySchemeKind::ApiKeyCookie(ck)) => headers.iter().any(|(k, v)| {
-                    k.eq_ignore_ascii_case("cookie")
-                        && v.split(';').any(|p| {
-                            p.trim()
-                                .split_once('=')
-                                .is_some_and(|(cn, cv)| cn.trim() == ck && !cv.trim().is_empty())
-                        })
-                }),
-                Some(SecuritySchemeKind::OAuth2OrOidc) | None => headers
-                    .iter()
-                    .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && !v.trim().is_empty()),
-            })
+            .all(|(name, _)| single_scheme_present(self.security_schemes.get(name), headers, query))
     }
 }
 
-fn decode_param_component(raw: &str) -> String {
-    if !raw.contains('%') && !raw.contains('+') {
-        return raw.to_string();
+fn scheme_matches_verified_method(
+    kind: Option<&SecuritySchemeKind>,
+    method: crate::ext::VerifiedAuthMethod,
+) -> bool {
+    use crate::ext::VerifiedAuthMethod;
+    matches!(
+        (method, kind),
+        (VerifiedAuthMethod::Other, _)
+            | (_, None)
+            | (
+                VerifiedAuthMethod::ApiKeyHeader,
+                Some(SecuritySchemeKind::ApiKeyHeader(_))
+            )
+            | (
+                VerifiedAuthMethod::ApiKeyBearer,
+                Some(SecuritySchemeKind::HttpBearer)
+            )
+            | (
+                VerifiedAuthMethod::OAuth2Bearer,
+                Some(SecuritySchemeKind::OAuth2OrOidc | SecuritySchemeKind::HttpBearer)
+            )
+    )
+}
+
+fn single_scheme_present(
+    kind: Option<&SecuritySchemeKind>,
+    headers: &[(String, String)],
+    query: &str,
+) -> bool {
+    match kind {
+        Some(SecuritySchemeKind::HttpBearer) => headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("authorization")
+                && v.trim()
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+                && v.trim().len() > 7
+        }),
+        Some(SecuritySchemeKind::HttpBasic) => headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("authorization")
+                && v.trim()
+                    .get(..6)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("basic "))
+                && v.trim().len() > 6
+        }),
+        Some(SecuritySchemeKind::ApiKeyHeader(hdr)) => headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case(hdr) && !v.trim().is_empty()),
+        Some(SecuritySchemeKind::ApiKeyQuery(qp)) => query.split('&').any(|p| {
+            p.split_once('=').is_some_and(|(raw_k, raw_v)| {
+                let k = bola::decode_query_component(raw_k);
+                let v = bola::decode_query_component(raw_v);
+                k == *qp && !v.is_empty()
+            })
+        }),
+        Some(SecuritySchemeKind::ApiKeyCookie(ck)) => headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("cookie")
+                && v.split(';').any(|p| {
+                    p.trim()
+                        .split_once('=')
+                        .is_some_and(|(cn, cv)| cn.trim() == ck && !cv.trim().is_empty())
+                })
+        }),
+        Some(SecuritySchemeKind::OAuth2OrOidc) | None => headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && !v.trim().is_empty()),
     }
-    wafi_common::percent::parse_form(format!("k={raw}").as_bytes())
-        .into_iter()
-        .next()
-        .map_or_else(|| raw.to_string(), |(_, v)| v)
 }
 
 fn check_claim_binding(
@@ -3246,12 +3368,8 @@ impl Operation {
             .map_err(ContractDeviation::into_violation)
     }
 
-    /// Full Contract-Driven request body check:
-    /// - Required body & declared Content-Type
-    /// - Strict unique-key JSON parsing (rejects duplicate-key smuggling)
-    /// - **Body-vs-Path/Query Parameter Location Conflict** (BOLA pollution)
-    /// - **BOPLA `readOnly: true` Mass Assignment** check
-    /// - Full JSON Schema validation
+    /// Full Contract-Driven request body check returning the first deviation
+    /// (convenience wrapper over [`Self::evaluate_body_contract`]).
     pub fn check_body_contract(
         &self,
         content_type: Option<&str>,
@@ -3259,16 +3377,44 @@ impl Operation {
         path_values: &[(String, String)],
         query_values: &[(String, String)],
     ) -> Result<(), ContractDeviation> {
+        match self
+            .evaluate_body_contract(content_type, body, path_values, query_values)
+            .into_iter()
+            .next()
+        {
+            Some(first) => Err(first),
+            None => Ok(()),
+        }
+    }
+
+    /// Non-short-circuiting Contract-Driven request body evaluation:
+    /// - Required body & declared Content-Type (`SchemaDrift` 415)
+    /// - Strict unique-key JSON parsing (`ParamValidation` 400)
+    /// - **Body-vs-Path/Query Parameter Location Conflict** (`ParamLocationConflict` 400)
+    /// - **BOPLA `readOnly: true` Mass Assignment** (`ReadOnlyMassAssignment` 400)
+    /// - Full JSON Schema validation (`ParamValidation` 400)
+    ///
+    /// Evaluates ALL applicable checks so a `detect`/`ignore`-mode `SchemaDrift`
+    /// (e.g. `Content-Type: text/plain` carrying a JSON payload) or missing body
+    /// schema can never mask a `block`-mode `ReadOnlyMassAssignment`,
+    /// `ParamLocationConflict`, or `ParamValidation` deviation.
+    pub fn evaluate_body_contract(
+        &self,
+        content_type: Option<&str>,
+        body: &[u8],
+        path_values: &[(String, String)],
+        query_values: &[(String, String)],
+    ) -> Vec<ContractDeviation> {
+        let mut deviations: Vec<ContractDeviation> = Vec::new();
         if body.is_empty() {
-            return if self.body_required {
-                Err(ContractDeviation::new(
+            if self.body_required {
+                deviations.push(ContractDeviation::new(
                     DeviationKind::ParamValidation,
                     400,
                     "a request body is required",
-                ))
-            } else {
-                Ok(())
-            };
+                ));
+            }
+            return deviations;
         }
         let ct_essence = content_type.map(|ct| {
             ct.split(';')
@@ -3277,6 +3423,7 @@ impl Operation {
                 .trim()
                 .to_ascii_lowercase()
         });
+        let mut ct_drift_recorded = false;
         if !self.body_content_types.is_empty() {
             let allowed = ct_essence.as_deref().is_some_and(|ct| {
                 self.body_content_types.contains(ct)
@@ -3284,7 +3431,8 @@ impl Operation {
                         && self.body_content_types.contains("application/json"))
             });
             if !allowed {
-                return Err(ContractDeviation::new(
+                ct_drift_recorded = true;
+                deviations.push(ContractDeviation::new(
                     DeviationKind::SchemaDrift,
                     415,
                     if self.body_content_types.contains("application/json")
@@ -3301,31 +3449,57 @@ impl Operation {
                 ));
             }
         }
-        let Some(validator) = &self.body else {
-            return Ok(());
-        };
-        let is_json = ct_essence
+        let is_json_ct = ct_essence
             .as_deref()
-            .is_some_and(|ct| ct == "application/json" || ct.ends_with("+json"));
-        if !is_json {
-            return Err(ContractDeviation::new(
+            .is_some_and(sensitive::is_json_content_type);
+        if self.body.is_some() && !is_json_ct && !ct_drift_recorded {
+            deviations.push(ContractDeviation::new(
                 DeviationKind::SchemaDrift,
                 415,
                 "the API takes application/json",
             ));
         }
 
-        // Validate JSON syntax and unique keys via `json_schema::Validator::errors_json`
-        // (which uses exact decimal numbers and rejects duplicate keys).
-        let schema_errors = validator.errors_json(body, 5).map_err(|e| {
-            ContractDeviation::new(
+        // Attempt JSON parsing whenever the Content-Type is JSON, a body schema
+        // is declared, or the payload looks like a JSON object/array (so sending
+        // `Content-Type: text/plain` with `{"role":"admin"}` cannot bypass
+        // `ReadOnlyMassAssignment` or `ParamLocationConflict` when `SchemaDrift`
+        // is `detect`/`ignore`).
+        let trimmed_body = body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body);
+        let first_non_ws = trimmed_body.iter().find(|b| !b.is_ascii_whitespace());
+        let looks_like_json = matches!(first_non_ws, Some(b'{' | b'['));
+        if !is_json_ct && self.body.is_none() && !looks_like_json {
+            return deviations;
+        }
+
+        let mut schema_errors_out: Option<Vec<String>> = None;
+        if let Some(validator) = &self.body {
+            if is_json_ct || looks_like_json {
+                match validator.errors_json(trimmed_body, 5) {
+                    Ok(errs) => {
+                        if !errs.is_empty() {
+                            schema_errors_out =
+                                Some(errs.iter().map(|e| format!("{}: {e}", e.path)).collect());
+                        }
+                    }
+                    Err(e) => {
+                        deviations.push(ContractDeviation::new(
+                            DeviationKind::ParamValidation,
+                            400,
+                            format!("invalid JSON: {e}"),
+                        ));
+                    }
+                }
+            }
+        } else if is_json_ct && let Err(e) = wafi_common::json::from_slice_unique(trimmed_body) {
+            deviations.push(ContractDeviation::new(
                 DeviationKind::ParamValidation,
                 400,
                 format!("invalid JSON: {e}"),
-            )
-        })?;
+            ));
+        }
 
-        if let Ok(parsed) = wafi_common::json::from_slice::<Value>(body) {
+        if let Ok(parsed) = wafi_common::json::from_slice::<Value>(trimmed_body) {
             // Check Body-vs-Path/Query parameter location conflict case-insensitively.
             if let Some(obj) = parsed.as_object() {
                 for (pname, pval) in path_values.iter().chain(query_values.iter()) {
@@ -3339,13 +3513,14 @@ impl Operation {
                         if let Some(bs) = bstr
                             && bs != *pval
                         {
-                            return Err(ContractDeviation::new(
+                            deviations.push(ContractDeviation::new(
                                 DeviationKind::ParamLocationConflict,
                                 400,
                                 format!(
                                     "BOLA parameter pollution: body field {pname:?} conflicts with URL parameter"
                                 ),
                             ));
+                            break;
                         }
                     }
                 }
@@ -3355,7 +3530,7 @@ impl Operation {
             if !self.read_only_paths.is_empty()
                 && let Some(field) = find_flagged_path_in_json(&parsed, &self.read_only_paths)
             {
-                return Err(ContractDeviation::new(
+                deviations.push(ContractDeviation::new(
                     DeviationKind::ReadOnlyMassAssignment,
                     400,
                     format!(
@@ -3365,19 +3540,14 @@ impl Operation {
             }
         }
 
-        let errors: Vec<String> = schema_errors
-            .iter()
-            .map(|e| format!("{}: {e}", e.path))
-            .collect();
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(ContractDeviation::new(
+        if let Some(errors) = schema_errors_out {
+            deviations.push(ContractDeviation::new(
                 DeviationKind::ParamValidation,
                 400,
                 errors.join("; "),
-            ))
+            ));
         }
+        deviations
     }
 
     /// Check response status, Content-Type, and `writeOnly: true` BOPLA data

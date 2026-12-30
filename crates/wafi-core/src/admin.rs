@@ -1050,7 +1050,9 @@ pub async fn api_inventory_block(
         ));
     }
     let regex = crate::api::template_to_path_regex(path);
-    let host = if site.name != "default" {
+    let host = if !site.hosts.is_empty() {
+        site.hosts.clone()
+    } else if site.name != "default" {
         vec![site.name.clone()]
     } else {
         Vec::new()

@@ -111,6 +111,7 @@ paths:
         headers: &ok_headers,
         principal_id: None,
         principal_scopes: &[],
+        principal_auth: None,
         claims: &claims,
         require_verified_principal: true,
     };
@@ -218,6 +219,7 @@ paths:
             headers: &[],
             principal_id: None,
             principal_scopes: &[],
+            principal_auth: None,
             claims: &claims,
             require_verified_principal: true,
         })
@@ -233,6 +235,7 @@ paths:
             headers: &[],
             principal_id: None,
             principal_scopes: &[],
+            principal_auth: None,
             claims: &claims,
             require_verified_principal: true,
         })
@@ -249,6 +252,7 @@ paths:
             headers: &[],
             principal_id: None,
             principal_scopes: &[],
+            principal_auth: None,
             claims: &claims,
             require_verified_principal: true,
         })
@@ -265,6 +269,7 @@ paths:
             headers: &[],
             principal_id: Some("user-101"),
             principal_scopes: &scopes_user,
+            principal_auth: None,
             claims: &claims,
             require_verified_principal: true,
         })
@@ -281,6 +286,7 @@ paths:
             headers: &[],
             principal_id: Some("admin-1"),
             principal_scopes: &scopes_admin,
+            principal_auth: None,
             claims: &claims,
             require_verified_principal: true,
         })
@@ -340,6 +346,7 @@ paths:
             headers: &[],
             principal_id: Some("101"),
             principal_scopes: &user_scopes,
+            principal_auth: None,
             claims: &claims,
             require_verified_principal: true,
         })
@@ -354,6 +361,7 @@ paths:
             headers: &[],
             principal_id: Some("101"),
             principal_scopes: &user_scopes,
+            principal_auth: None,
             claims: &claims,
             require_verified_principal: true,
         })
@@ -371,6 +379,7 @@ paths:
             headers: &[],
             principal_id: Some("admin-0"),
             principal_scopes: &admin_scopes,
+            principal_auth: None,
             claims: &claims,
             require_verified_principal: true,
         })
@@ -387,6 +396,7 @@ paths:
             headers: &[],
             principal_id: Some("101"),
             principal_scopes: &user_scopes,
+            principal_auth: None,
             claims: &claims,
             require_verified_principal: true,
         })
@@ -403,6 +413,7 @@ paths:
             headers: &[],
             principal_id: Some("101"),
             principal_scopes: &user_scopes,
+            principal_auth: None,
             claims: &claims,
             require_verified_principal: true,
         })
@@ -560,6 +571,7 @@ paths:
         - {name: id, in: path, required: true, schema: {type: string, format: uuid}}
   /v1/products/{id}:
     get:
+      x-wafi-bola: {distinct_ids: 150}
       parameters:
         - {name: id, in: path, required: true, schema: {type: string}}
 "##,
@@ -1220,6 +1232,7 @@ paths:
         headers: &[],
         principal_id: None,
         principal_scopes: &[],
+        principal_auth: None,
         claims: &claims,
         require_verified_principal: true,
     });
@@ -1277,6 +1290,7 @@ paths:
         headers: &[],
         principal_id: None,
         principal_scopes: &[],
+        principal_auth: None,
         claims: &claims,
         require_verified_principal: true,
     });
@@ -1295,6 +1309,7 @@ paths:
         headers: &cookie_hdrs,
         principal_id: None,
         principal_scopes: &[],
+        principal_auth: None,
         claims: &claims,
         require_verified_principal: true,
     });
@@ -1508,6 +1523,7 @@ paths:
         headers: &[],
         principal_id: None,
         principal_scopes: &[],
+        principal_auth: None,
         claims: &claims,
         require_verified_principal: true,
     });
@@ -1634,4 +1650,462 @@ fn issue_82_sensitive_data_field_paths_redact_sampling_inventory_and_excessive_b
         .expect("500-row dump must exceed ~10-row EWMA baseline");
     assert_eq!(alert.signal, "api:excessive_data");
     assert_eq!(alert.records, 500);
+}
+
+#[test]
+fn batch_6a_contract_decoding_body_auth_duplicates_and_bola_hardening() {
+    use wafi_core::api::{
+        ActorIdentity, BolaConfig, BolaTracker, DeviationKind, collect_cookie_header,
+        extract_object_access,
+    };
+    use wafi_core::ext::VerifiedAuthMethod;
+
+    // Alerts 1, 2, 4, 6: OpenAPI contract with path/query/header/cookie params,
+    // `x-wafi-bind`, `readOnly`, and multi-branch `security` (`oauth2` OR `apiKey`).
+    let yaml = r#"
+openapi: 3.0.3
+info: { title: HardeningTest, version: "1.0" }
+components:
+  securitySchemes:
+    oauth2:
+      type: oauth2
+    apiKey:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+paths:
+  /accounts/{acct_id}:
+    post:
+      security:
+        - oauth2: ["admin:write"]
+        - apiKey: []
+      parameters:
+        - name: acct_id
+          in: path
+          required: true
+          x-wafi-bind: "claim:sub"
+          schema: { type: string }
+        - name: owner
+          in: query
+          x-wafi-bind: "claim:sub"
+          schema: { type: string }
+        - name: X-Tenant
+          in: header
+          x-wafi-bind: "claim:tenant"
+          schema: { type: string }
+        - name: tenant_ck
+          in: cookie
+          x-wafi-bind: "claim:tenant"
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                acct_id: { type: string }
+                role: { type: string, readOnly: true }
+      responses:
+        "200": { description: ok }
+  /oauth-only/{id}:
+    get:
+      security:
+        - oauth2: ["read"]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: ok }
+"#;
+    let spec = compile_yaml(yaml);
+    let mut claims = BTreeMap::new();
+    claims.insert("sub".into(), "u-101".into());
+    claims.insert("tenant".into(), "t-1".into());
+
+    // Alert 1: path value containing `&` is NOT truncated by form parser; must fail claim binding!
+    let amp_path = spec.evaluate_request(&ContractRequest {
+        method: "POST",
+        path: "/accounts/u-101&evil=1",
+        query: "",
+        headers: &[],
+        principal_id: Some("u-101"),
+        principal_scopes: &["admin:write".into()],
+        principal_auth: Some(VerifiedAuthMethod::OAuth2Bearer),
+        claims: &claims,
+        require_verified_principal: true,
+    });
+    assert!(
+        amp_path
+            .deviations
+            .iter()
+            .any(|d| d.kind == DeviationKind::ClaimBindingMismatch),
+        "path with '&' must not truncate to 'u-101': {:?}",
+        amp_path.deviations
+    );
+
+    // Alert 1: percent-encoded `%26` in query value decodes to literal `&` without truncation.
+    let amp_query = spec.evaluate_request(&ContractRequest {
+        method: "POST",
+        path: "/accounts/u-101",
+        query: "owner=u-101%26other=2",
+        headers: &[],
+        principal_id: Some("u-101"),
+        principal_scopes: &["admin:write".into()],
+        principal_auth: Some(VerifiedAuthMethod::OAuth2Bearer),
+        claims: &claims,
+        require_verified_principal: true,
+    });
+    assert!(
+        amp_query
+            .deviations
+            .iter()
+            .any(|d| d.kind == DeviationKind::ClaimBindingMismatch),
+        "query with '%26' must not truncate to 'u-101': {:?}",
+        amp_query.deviations
+    );
+
+    // Alert 4: duplicate scalar header & cookie values trigger ParamLocationConflict AND fail claim binding on 2nd value!
+    let dup_headers = vec![
+        ("x-tenant".into(), "t-1".into()),
+        ("x-tenant".into(), "t-2".into()),
+        ("cookie".into(), "tenant_ck=t-1".into()),
+        ("cookie".into(), "tenant_ck=t-2".into()),
+    ];
+    let dup_res = spec.evaluate_request(&ContractRequest {
+        method: "POST",
+        path: "/accounts/u-101",
+        query: "owner=u-101&owner=u-999",
+        headers: &dup_headers,
+        principal_id: Some("u-101"),
+        principal_scopes: &["admin:write".into()],
+        principal_auth: Some(VerifiedAuthMethod::OAuth2Bearer),
+        claims: &claims,
+        require_verified_principal: true,
+    });
+    assert!(
+        dup_res
+            .deviations
+            .iter()
+            .any(|d| d.kind == DeviationKind::ParamLocationConflict)
+    );
+    assert!(
+        dup_res
+            .deviations
+            .iter()
+            .any(|d| d.kind == DeviationKind::ClaimBindingMismatch)
+    );
+
+    // Alert 6: OAuth2 bearer lacking `admin:write` cannot piggyback on `{apiKey: []}` OR-branch!
+    let bfla_res = spec.evaluate_request(&ContractRequest {
+        method: "POST",
+        path: "/accounts/u-101",
+        query: "",
+        headers: &[],
+        principal_id: Some("u-101"),
+        principal_scopes: &["read".into()],
+        principal_auth: Some(VerifiedAuthMethod::OAuth2Bearer),
+        claims: &claims,
+        require_verified_principal: true,
+    });
+    assert!(
+        bfla_res
+            .deviations
+            .iter()
+            .any(|d| d.kind == DeviationKind::BflaScopeViolation),
+        "OAuth2 caller without admin:write must get 403 BflaScopeViolation: {:?}",
+        bfla_res.deviations
+    );
+    // ApiKeyHeader caller on oauth-only endpoint gets 401 AuthViolation.
+    let wrong_scheme = spec.evaluate_request(&ContractRequest {
+        method: "GET",
+        path: "/oauth-only/42",
+        query: "",
+        headers: &[],
+        principal_id: Some("svc-key"),
+        principal_scopes: &["read".into()],
+        principal_auth: Some(VerifiedAuthMethod::ApiKeyHeader),
+        claims: &claims,
+        require_verified_principal: true,
+    });
+    assert!(
+        wrong_scheme
+            .deviations
+            .iter()
+            .any(|d| d.kind == DeviationKind::AuthViolation),
+        "ApiKeyHeader must not satisfy oauth2-only branch: {:?}",
+        wrong_scheme.deviations
+    );
+    // ApiKeyHeader caller on `{oauth2, apiKey}` endpoint satisfies `{apiKey: []}` cleanly.
+    let apikey_ok = spec.evaluate_request(&ContractRequest {
+        method: "POST",
+        path: "/accounts/u-101",
+        query: "",
+        headers: &[],
+        principal_id: Some("u-101"),
+        principal_scopes: &[],
+        principal_auth: Some(VerifiedAuthMethod::ApiKeyHeader),
+        claims: &claims,
+        require_verified_principal: true,
+    });
+    assert!(
+        apikey_ok.deviations.is_empty(),
+        "{:?}",
+        apikey_ok.deviations
+    );
+
+    // Alert 2: `evaluate_body_contract` reports SchemaDrift + ParamLocationConflict + ReadOnlyMassAssignment together
+    // even when Content-Type is `text/plain`!
+    let matched = apikey_ok.matched.unwrap();
+    let body_devs = matched.operation.evaluate_body_contract(
+        Some("text/plain"),
+        br#"{"acct_id":"u-999","role":"admin"}"#,
+        &matched.path_values,
+        &matched.query_values,
+    );
+    assert!(
+        body_devs
+            .iter()
+            .any(|d| d.kind == DeviationKind::SchemaDrift)
+    );
+    assert!(
+        body_devs
+            .iter()
+            .any(|d| d.kind == DeviationKind::ParamLocationConflict)
+    );
+    assert!(
+        body_devs
+            .iter()
+            .any(|d| d.kind == DeviationKind::ReadOnlyMassAssignment)
+    );
+
+    // Alert 5 & 10: HTTP/2 multiple Cookie headers joined by `collect_cookie_header` + deterministic `cluster_hash`.
+    let mut hmap = wafi_http_types::HeaderMap::new();
+    hmap.append(wafi_http_types::header::COOKIE, "a=1".parse().unwrap());
+    hmap.append(
+        wafi_http_types::header::COOKIE,
+        "session_id=tok-xyz".parse().unwrap(),
+    );
+    let joined = collect_cookie_header(&hmap).unwrap();
+    let ip: IpAddr = "198.51.100.7".parse().unwrap();
+    let actor1 = ActorIdentity::resolve(None, Some(&joined), &["session_id".into()], ip, None);
+    let actor2 = ActorIdentity::resolve(
+        None,
+        Some("a=1; session_id=tok-xyz"),
+        &["session_id".into()],
+        ip,
+        None,
+    );
+    assert_eq!(actor1.kind, "session");
+    assert_eq!(actor1.cluster_hash, actor2.cluster_hash);
+
+    // Alert 3: trailing-slash canonicalization + percent-decoded multi-query/multi-cookie BOLA extraction.
+    let trailing = extract_object_access(
+        "GET",
+        "/accounts/u-101/",
+        "owner=u-101&owner=%75%2d%39%39%39",
+        &[],
+        Some(&matched.operation),
+        Some("u-101"),
+        &[],
+    )
+    .expect("object access extracted");
+    assert_eq!(trailing.resource, "/accounts/{acct_id}?owner={owner}");
+    assert!(
+        !trailing.matches_principal,
+        "second query owner=u-999 must clear matches_principal"
+    );
+
+    // Alert 8: BOLA adaptive baseline NEVER raises effective limit above static `distinct_ids`.
+    let bola = BolaTracker::compile(BolaConfig {
+        distinct_ids: 5,
+        adaptive_baseline: true,
+        baseline_min_samples: 5,
+        baseline_sigma: 10.0,
+        window_secs: 60,
+        ..Default::default()
+    })
+    .unwrap();
+    let normal_actor = ActorIdentity::resolve(Some("normal-user"), None, &[], ip, None);
+    // Train baseline with high values (should still be clamped to <= distinct_ids = 5).
+    for step in 0..30u64 {
+        let now = 1_000 + step * 70;
+        for id in 0..4u64 {
+            let acc = extract_object_access(
+                "GET",
+                &format!("/items/{id}"),
+                "",
+                &[],
+                None,
+                Some("normal-user"),
+                &[],
+            )
+            .unwrap();
+            let _ = bola.observe(&normal_actor, &acc, 200, None, now);
+        }
+    }
+    let attacker = ActorIdentity::resolve(Some("attacker"), None, &[], ip, None);
+    let mut fired = false;
+    for id in 1..=7u64 {
+        let acc = extract_object_access(
+            "GET",
+            &format!("/items/{id}"),
+            "",
+            &[],
+            None,
+            Some("attacker"),
+            &[],
+        )
+        .unwrap();
+        if bola.observe(&attacker, &acc, 200, None, 10_000).is_some() {
+            fired = true;
+            break;
+        }
+    }
+    assert!(fired, "BOLA must fire at/before static distinct_ids=5");
+}
+
+#[test]
+fn batch_6b_sensitive_scanner_encoding_dups_depth_keys_and_status_gating() {
+    use wafi_core::api::{
+        ResponseScanOutcome, SensitiveDataAction, SensitiveDataConfig, SensitiveDataScanner,
+        is_json_content_type, is_ndjson_content_type,
+    };
+
+    // Alert 5: Content-Type matching (RFC 9110 types + NDJSON).
+    assert!(is_json_content_type("application/json; charset=utf-16le"));
+    assert!(is_json_content_type("text/json"));
+    assert!(is_json_content_type("application/problem+json"));
+    assert!(is_ndjson_content_type("application/x-ndjson"));
+    assert!(is_ndjson_content_type("application/ndjson; charset=utf-8"));
+
+    let scanner = SensitiveDataScanner::compile(SensitiveDataConfig {
+        sample: 1.0,
+        max_bytes: 262_144,
+        detectors: vec!["default".into()],
+        action: SensitiveDataAction::Redact,
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Alert 5a: UTF-8 BOM + lone surrogate `\uD800` inside JSON string still scanned & redacted.
+    let mut bom_surrogate = vec![0xEF, 0xBB, 0xBF];
+    bom_surrogate.extend_from_slice(br#"{"note":"prefix\uD800 AKIAIOSFODNN7EXAMPLE"}"#);
+    match scanner.scan_response_bytes(Some("application/json"), &bom_surrogate) {
+        ResponseScanOutcome::Scanned(res) => {
+            assert!(res.hits.iter().any(|h| h.kind == "aws_access_key"));
+            let out = String::from_utf8(res.redacted_body.unwrap()).unwrap();
+            assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"));
+        }
+        other => panic!("expected Scanned, got {other:?}"),
+    }
+
+    // Alert 5b: UTF-16LE with BOM scanned & redacted to UTF-8 JSON.
+    let utf16_src = r#"{"secret":"AKIAIOSFODNN7EXAMPLE"}"#;
+    let mut utf16_le = vec![0xFF, 0xFE];
+    for u in utf16_src.encode_utf16() {
+        utf16_le.extend_from_slice(&u.to_le_bytes());
+    }
+    match scanner.scan_response_bytes(Some("application/json; charset=utf-16le"), &utf16_le) {
+        ResponseScanOutcome::Scanned(res) => {
+            assert!(res.hits.iter().any(|h| h.kind == "aws_access_key"));
+            let out = String::from_utf8(res.redacted_body.unwrap()).unwrap();
+            assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"));
+        }
+        other => panic!("expected Scanned for UTF-16LE, got {other:?}"),
+    }
+
+    // Alert 5c: NDJSON multi-line response scanned & redacted line-by-line.
+    let ndjson = b"{\"ok\":1}\n{\"email\":\"leak@example.com\"}\n";
+    match scanner.scan_response_bytes(Some("application/x-ndjson"), ndjson) {
+        ResponseScanOutcome::Scanned(res) => {
+            assert!(res.hits.iter().any(|h| h.kind == "email"));
+            let out = String::from_utf8(res.redacted_body.unwrap()).unwrap();
+            assert!(!out.contains("leak@example.com"));
+            assert_eq!(out.lines().count(), 2);
+        }
+        other => panic!("expected Scanned for NDJSON, got {other:?}"),
+    }
+
+    // Alert 5d: Malformed JSON with trailing garbage returns MalformedJson (fail-closed) with raw hits.
+    let trailing = br#"{"key":"AKIAIOSFODNN7EXAMPLE"} garbage"#;
+    match scanner.scan_response_bytes(Some("application/json"), trailing) {
+        ResponseScanOutcome::MalformedJson { raw_hits } => {
+            assert!(raw_hits.iter().any(|h| h.kind == "aws_access_key"));
+        }
+        other => panic!("expected MalformedJson, got {other:?}"),
+    }
+
+    // Alert 6: Shadowed duplicate JSON keys (`{"k":"secret","k":"benign"}`) detected & deduplicated!
+    let dup_json = br#"{"k":"AKIAIOSFODNN7EXAMPLE","k":"benign"}"#;
+    match scanner.scan_response_bytes(Some("application/json"), dup_json) {
+        ResponseScanOutcome::Scanned(res) => {
+            assert!(res.hits.iter().any(|h| h.kind == "aws_access_key"));
+            let out = String::from_utf8(res.redacted_body.unwrap()).unwrap();
+            assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"));
+        }
+        other => panic!("expected Scanned for duplicate JSON keys, got {other:?}"),
+    }
+
+    // Alert 7: Strings > 16 KiB are NOT skipped, AND nesting depth > 128 marks `truncated = true`.
+    let long_val = format!("{} AKIAIOSFODNN7EXAMPLE", "a".repeat(20_000));
+    let long_json = format!(r#"{{"blob":"{long_val}"}}"#);
+    match scanner.scan_response_bytes(Some("application/json"), long_json.as_bytes()) {
+        ResponseScanOutcome::Scanned(res) => {
+            assert!(res.hits.iter().any(|h| h.kind == "aws_access_key"));
+            let out = String::from_utf8(res.redacted_body.unwrap()).unwrap();
+            assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"));
+        }
+        other => panic!("expected Scanned for >16KiB string, got {other:?}"),
+    }
+    let mut deep = String::new();
+    for _ in 0..135 {
+        deep.push('[');
+    }
+    deep.push('1');
+    for _ in 0..135 {
+        deep.push(']');
+    }
+    match scanner.scan_response_bytes(Some("application/json"), deep.as_bytes()) {
+        ResponseScanOutcome::Scanned(res) => assert!(res.truncated),
+        ResponseScanOutcome::MalformedJson { .. } => {}
+        other => panic!("expected truncated or MalformedJson at depth 135, got {other:?}"),
+    }
+
+    // Alert 8: Secret/PII inside a JSON object KEY is detected, redacted, and sanitized in `hit.path`!
+    let key_secret = br#"{"AKIAIOSFODNN7EXAMPLE\nlog-inject":"ok"}"#;
+    match scanner.scan_response_bytes(Some("application/json"), key_secret) {
+        ResponseScanOutcome::Scanned(res) => {
+            assert!(res.hits.iter().any(|h| h.kind == "aws_access_key"));
+            for h in &res.hits {
+                assert!(
+                    !h.path.contains("AKIAIOSFODNN7EXAMPLE"),
+                    "raw key leaked in path: {}",
+                    h.path
+                );
+                assert!(
+                    !h.path.contains('\n'),
+                    "newline leaked in path: {:?}",
+                    h.path
+                );
+            }
+            let out = String::from_utf8(res.redacted_body.unwrap()).unwrap();
+            assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"));
+        }
+        other => panic!("expected Scanned for key secret, got {other:?}"),
+    }
+
+    // Alert 9: 404/405/501 responses do not create new Inventory entries.
+    let inv = Inventory::default();
+    let hit = wafi_core::api::SensitiveFieldHit {
+        path: "$.err".into(),
+        kind: "email".into(),
+        class: "pii",
+    };
+    inv.record_sensitive_fields_for_status(100, "GET", "/never-existed", 404, &[hit]);
+    let list = inv.list();
+    assert!(list["endpoints"].as_array().unwrap().is_empty());
+    assert_eq!(list["summary"]["sensitive_endpoints"], 0);
 }

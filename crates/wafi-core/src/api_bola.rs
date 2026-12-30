@@ -29,8 +29,24 @@ use wafi_common::sharded::ShardedMap;
 
 use super::{ApiEnforce, Operation, ParamLocation, template, template_segment};
 
+/// Deterministic cross-node 64-bit cryptographic hash (domain-separated SHA-256)
+/// used for distributed Redis BOLA keys and shared HyperLogLog element hashes
+/// so all gateway replicas behind a load balancer aggregate into the same key.
+pub(crate) fn cluster_hash(parts: &[&[u8]]) -> u64 {
+    let mut h = wafi_common::sha256::Sha256::new();
+    h.update(b"wafi-bola-v1\0");
+    for p in parts {
+        h.update((p.len() as u64).to_be_bytes());
+        h.update(p);
+    }
+    let digest = h.finalize();
+    u64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
+}
+
 /// Process-local keyed 64-bit hash so raw object IDs and session tokens are
-/// never stored and cannot be precomputed for hash-collision DoS.
+/// never stored and cannot be precomputed for local hash-collision DoS.
 pub(crate) fn keyed_hash(parts: &[&[u8]]) -> u64 {
     static STATE: OnceLock<RandomState> = OnceLock::new();
     let mut h = STATE.get_or_init(RandomState::new).build_hasher();
@@ -213,9 +229,10 @@ pub struct BolaConfig {
     /// `401/403/404` fraction (`0.0..=1.0`) triggering blind-probing detection.
     #[serde(default = "default_denied_ratio")]
     pub denied_ratio: f64,
-    /// Enable per-endpoint online baseline outlier detection (Cloudflare model:
-    /// tightens thresholds on low-cardinality endpoints like `/users/{id}/cards`
-    /// and avoids false positives on high-cardinality catalog endpoints).
+    /// Enable per-endpoint online baseline outlier detection: tightens
+    /// thresholds below `distinct_ids` on low-cardinality endpoints like
+    /// `/users/{id}/cards` without ever exceeding the configured policy ceiling
+    /// (configure high-cardinality catalog endpoints via `endpoints` or `x-wafi-bola`).
     #[serde(default = "default_true")]
     pub adaptive_baseline: bool,
     /// Minimum completed actor-windows before adaptive baseline activates.
@@ -359,7 +376,10 @@ impl CompiledEndpointRule {
 pub struct ActorIdentity {
     pub kind: &'static str,
     pub label: String,
+    /// Process-local hash for in-memory table indexing.
     pub hash: u64,
+    /// Deterministic cross-node SHA-256 hash for distributed Redis BOLA keys.
+    pub cluster_hash: u64,
     pub principal_id: Option<String>,
     pub ip: IpAddr,
 }
@@ -376,11 +396,14 @@ impl ActorIdentity {
     ) -> Self {
         let canonical = crate::security::ipset::client_key(ip);
         if let Some(pid) = principal_id.filter(|s| !s.is_empty()) {
-            let hash = keyed_hash(&[b"principal:", pid.as_bytes()]);
+            let parts: [&[u8]; 2] = [b"principal:", pid.as_bytes()];
+            let hash = keyed_hash(&parts);
+            let chash = cluster_hash(&parts);
             return Self {
                 kind: "principal",
                 label: format!("principal:{pid}"),
                 hash,
+                cluster_hash: chash,
                 principal_id: Some(pid.to_string()),
                 ip: canonical,
             };
@@ -389,35 +412,66 @@ impl ActorIdentity {
             && !session_cookie_names.is_empty()
             && let Some((name, value)) = find_session_cookie(raw_cookies, session_cookie_names)
         {
-            let hash = keyed_hash(&[b"session:", name.as_bytes(), b"=", value.as_bytes()]);
+            let parts: [&[u8]; 4] = [b"session:", name.as_bytes(), b"=", value.as_bytes()];
+            let hash = keyed_hash(&parts);
+            let chash = cluster_hash(&parts);
             return Self {
                 kind: "session",
                 label: format!("session:{name}:{hash:016x}"),
                 hash,
+                cluster_hash: chash,
                 principal_id: None,
                 ip: canonical,
             };
         }
         let ip_s = canonical.to_string();
         if let Some(fp) = ja4.filter(|s| !s.is_empty()) {
-            let hash = keyed_hash(&[b"ip_ja4:", ip_s.as_bytes(), b"|", fp.as_bytes()]);
+            let parts: [&[u8]; 4] = [b"ip_ja4:", ip_s.as_bytes(), b"|", fp.as_bytes()];
+            let hash = keyed_hash(&parts);
+            let chash = cluster_hash(&parts);
             Self {
                 kind: "ip_ja4",
                 label: format!("{ip_s}|{fp}"),
                 hash,
+                cluster_hash: chash,
                 principal_id: None,
                 ip: canonical,
             }
         } else {
-            let hash = keyed_hash(&[b"ip:", ip_s.as_bytes()]);
+            let parts: [&[u8]; 2] = [b"ip:", ip_s.as_bytes()];
+            let hash = keyed_hash(&parts);
+            let chash = cluster_hash(&parts);
             Self {
                 kind: "ip",
                 label: ip_s,
                 hash,
+                cluster_hash: chash,
                 principal_id: None,
                 ip: canonical,
             }
         }
+    }
+}
+
+/// Join all `Cookie` headers from a `HeaderMap` using `; ` (with lossy UTF-8
+/// so `obs-text` bytes never drop an entire header).
+pub fn collect_cookie_header(headers: &wafi_http_types::HeaderMap) -> Option<String> {
+    let mut joined = String::new();
+    for v in headers.get_all(wafi_http_types::header::COOKIE) {
+        let s = String::from_utf8_lossy(v.as_bytes());
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !joined.is_empty() {
+            joined.push_str("; ");
+        }
+        joined.push_str(trimmed);
+    }
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined)
     }
 }
 
@@ -449,6 +503,8 @@ pub struct ObjectAccess {
     pub id_hash: u64,
     /// Secondary independent hash for Bloom double hashing.
     pub id_hash_alt: u64,
+    /// Deterministic cross-node hash of the object identifier for Redis HLL sync.
+    pub cluster_id_hash: u64,
     /// Parsed numeric ID (pure integer or `prefix_123` / `prefix-123`) for
     /// sequential-stepping detection.
     pub numeric_id: Option<u64>,
@@ -500,59 +556,91 @@ pub fn extract_object_access(
     extra_query_params: &[String],
 ) -> Option<ObjectAccess> {
     let method_up = method.to_ascii_uppercase();
+    // Canonicalize trailing slashes so `/v1/orders/123` and `/v1/orders/123/`
+    // map to the exact same BOLA resource bucket.
+    let trimmed_path = if path.len() > 1 {
+        path.trim_end_matches('/')
+    } else {
+        path
+    };
 
     // 1. Contract-native extraction (zero parameter-name guessing!).
     if let Some(op) = operation {
         if !op.object_slots.is_empty() {
-            let segs: Vec<&str> = path.split('/').skip(1).collect();
+            let segs: Vec<&str> = trimmed_path.split('/').skip(1).collect();
             let mut slot_names: Vec<&str> = Vec::new();
-            let mut hash_parts: Vec<&[u8]> = Vec::new();
+            let mut owned_vals: Vec<(String, String)> = Vec::new();
             let mut last_numeric: Option<u64> = None;
-            let mut matches_principal = false;
+            let mut any_val = false;
+            let mut all_match_principal = principal_id.is_some();
             let mut query_suffix = String::new();
 
             for slot in &op.object_slots {
-                let val_opt: Option<&str> = match slot.location {
-                    ParamLocation::Path => slot.path_index.and_then(|i| segs.get(i).copied()),
-                    ParamLocation::Query => find_query_value(query, &slot.name),
+                let vals: Vec<String> = match slot.location {
+                    ParamLocation::Path => slot
+                        .path_index
+                        .and_then(|i| segs.get(i).copied())
+                        .map(|s| vec![s.to_string()])
+                        .unwrap_or_default(),
+                    ParamLocation::Query => find_query_values(query, &slot.name),
                     ParamLocation::Header => headers
                         .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case(&slot.name))
-                        .map(|(_, v)| v.as_str()),
+                        .filter(|(k, _)| k.eq_ignore_ascii_case(&slot.name))
+                        .map(|(_, v)| v.trim().to_string())
+                        .collect(),
                     ParamLocation::Cookie => headers
                         .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
-                        .and_then(|(_, raw)| {
-                            find_session_cookie(raw, std::slice::from_ref(&slot.name))
-                                .map(|(_, v)| v)
-                        }),
+                        .filter(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                        .flat_map(|(_, raw)| {
+                            raw.split(';').filter_map(|part| {
+                                let (ck, cv) = part.trim().split_once('=')?;
+                                if ck.trim().eq_ignore_ascii_case(&slot.name) {
+                                    Some(cv.trim().to_string())
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                        .collect(),
                 };
-                if let Some(val) = val_opt.filter(|v| !v.is_empty() && v.len() <= 128) {
-                    slot_names.push(&slot.name);
-                    hash_parts.push(slot.name.as_bytes());
-                    hash_parts.push(b"=");
-                    hash_parts.push(val.as_bytes());
-                    if let Some(n) = parse_numeric_object_id(val) {
+                let mut slot_matched = false;
+                for val in vals {
+                    if val.is_empty() || val.len() > 128 {
+                        continue;
+                    }
+                    if !slot_matched {
+                        slot_names.push(&slot.name);
+                        if slot.location == ParamLocation::Query {
+                            if query_suffix.is_empty() {
+                                query_suffix.push('?');
+                            } else {
+                                query_suffix.push('&');
+                            }
+                            query_suffix.push_str(&slot.name);
+                            query_suffix.push_str("={");
+                            query_suffix.push_str(&slot.name);
+                            query_suffix.push('}');
+                        }
+                        slot_matched = true;
+                    }
+                    if let Some(n) = parse_numeric_object_id(&val) {
                         last_numeric = Some(n);
                     }
-                    if principal_id.is_some_and(|pid| pid == val) {
-                        matches_principal = true;
+                    if !principal_id.is_some_and(|pid| pid == val) {
+                        all_match_principal = false;
                     }
-                    if slot.location == ParamLocation::Query {
-                        if query_suffix.is_empty() {
-                            query_suffix.push('?');
-                        } else {
-                            query_suffix.push('&');
-                        }
-                        query_suffix.push_str(&slot.name);
-                        query_suffix.push_str("={");
-                        query_suffix.push_str(&slot.name);
-                        query_suffix.push('}');
-                    }
+                    any_val = true;
+                    owned_vals.push((slot.name.clone(), val));
                 }
             }
 
-            if !hash_parts.is_empty() {
+            if any_val {
+                let mut hash_parts: Vec<&[u8]> = Vec::with_capacity(owned_vals.len() * 3);
+                for (name, val) in &owned_vals {
+                    hash_parts.push(name.as_bytes());
+                    hash_parts.push(b"=");
+                    hash_parts.push(val.as_bytes());
+                }
                 let primary_slot = slot_names.last().copied().unwrap_or("id").to_string();
                 let resource = format!("{}{}", op.template, query_suffix);
                 return Some(ObjectAccess {
@@ -561,8 +649,9 @@ pub fn extract_object_access(
                     slot_name: primary_slot,
                     id_hash: keyed_hash(&hash_parts),
                     id_hash_alt: keyed_hash_alt(&hash_parts),
+                    cluster_id_hash: cluster_hash(&hash_parts),
                     numeric_id: last_numeric,
-                    matches_principal,
+                    matches_principal: all_match_principal,
                 });
             }
         }
@@ -573,11 +662,11 @@ pub fn extract_object_access(
 
     // 2. Zero-spec learning/discovery fallback: structural path segments
     //    (`{id}`, `{uuid}`, `{hex}`, `{token}`, or `prefix_123`).
-    let mut built_template = String::with_capacity(path.len());
+    let mut built_template = String::with_capacity(trimmed_path.len());
     let mut hash_parts: Vec<&[u8]> = Vec::new();
     let mut last_numeric: Option<u64> = None;
-    let mut matches_principal = false;
-    for seg in path.split('/').skip(1) {
+    let mut all_match_principal = principal_id.is_some();
+    for seg in trimmed_path.split('/').skip(1) {
         built_template.push('/');
         let t = template_segment(seg);
         if t != seg || is_prefixed_object_segment(seg) {
@@ -589,8 +678,8 @@ pub fn extract_object_access(
             if let Some(n) = parse_numeric_object_id(seg) {
                 last_numeric = Some(n);
             }
-            if principal_id.is_some_and(|pid| pid == seg) {
-                matches_principal = true;
+            if !principal_id.is_some_and(|pid| pid == seg) {
+                all_match_principal = false;
             }
         } else {
             built_template.push_str(seg);
@@ -606,31 +695,48 @@ pub fn extract_object_access(
             slot_name: "id".to_string(),
             id_hash: keyed_hash(&hash_parts),
             id_hash_alt: keyed_hash_alt(&hash_parts),
+            cluster_id_hash: cluster_hash(&hash_parts),
             numeric_id: last_numeric,
-            matches_principal,
+            matches_principal: all_match_principal,
         });
     }
 
     // 3. Zero-spec fallback for explicitly configured query object IDs.
     if !query.is_empty() && !extra_query_params.is_empty() {
-        let base = template(path);
+        let base = template(trimmed_path);
         for param in extra_query_params {
-            if let Some(val) = find_query_value(query, param)
-                && !val.is_empty()
-                && val.len() <= 128
-            {
+            let vals: Vec<String> = find_query_values(query, param)
+                .into_iter()
+                .filter(|v| !v.is_empty() && v.len() <= 128)
+                .collect();
+            if !vals.is_empty() {
                 let norm = param.to_ascii_lowercase();
-                let parts = [norm.as_bytes(), b"=", val.as_bytes()];
-                let id_hash = keyed_hash(&parts);
-                let id_hash_alt = keyed_hash_alt(&parts);
+                let mut hash_parts: Vec<&[u8]> = Vec::with_capacity(vals.len() * 3);
+                let mut last_num = None;
+                let mut all_match = principal_id.is_some();
+                for val in &vals {
+                    hash_parts.push(norm.as_bytes());
+                    hash_parts.push(b"=");
+                    hash_parts.push(val.as_bytes());
+                    if let Some(n) = parse_numeric_object_id(val) {
+                        last_num = Some(n);
+                    }
+                    if !principal_id.is_some_and(|pid| pid == val) {
+                        all_match = false;
+                    }
+                }
+                let id_hash = keyed_hash(&hash_parts);
+                let id_hash_alt = keyed_hash_alt(&hash_parts);
+                let cluster_id_hash = cluster_hash(&hash_parts);
                 return Some(ObjectAccess {
                     resource: format!("{base}?{norm}={{{norm}}}"),
                     method: method_up,
                     slot_name: norm,
                     id_hash,
                     id_hash_alt,
-                    numeric_id: parse_numeric_object_id(val),
-                    matches_principal: principal_id.is_some_and(|pid| pid == val),
+                    cluster_id_hash,
+                    numeric_id: last_num,
+                    matches_principal: all_match,
                 });
             }
         }
@@ -639,15 +745,58 @@ pub fn extract_object_access(
     None
 }
 
-fn find_query_value<'a>(query: &'a str, name: &str) -> Option<&'a str> {
-    for pair in query.split('&').filter(|p| !p.is_empty()) {
-        if let Some((k, v)) = pair.split_once('=')
-            && k.eq_ignore_ascii_case(name)
-        {
-            return Some(v);
+/// Percent-decode a single query parameter name or value (`%XX` and `+` -> ` `)
+/// without re-splitting on `&`.
+pub(crate) fn decode_query_component(raw: &str) -> String {
+    if !raw.contains('%') && !raw.contains('+') {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = |b: u8| -> Option<u8> {
+                    match b {
+                        b'0'..=b'9' => Some(b - b'0'),
+                        b'a'..=b'f' => Some(b - b'a' + 10),
+                        b'A'..=b'F' => Some(b - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
         }
     }
-    None
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn find_query_values(query: &str, name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        if let Some((raw_k, raw_v)) = pair.split_once('=') {
+            let k = decode_query_component(raw_k);
+            if k.eq_ignore_ascii_case(name) {
+                out.push(decode_query_component(raw_v));
+            }
+        }
+    }
+    out
 }
 
 /// Reason a BOLA alert fired.
@@ -1033,8 +1182,11 @@ impl BolaTracker {
         now: u64,
     ) -> String {
         let bucket = now / self.config.window_secs.max(1);
-        let res_hash = keyed_hash(&[access.method.as_bytes(), b" ", access.resource.as_bytes()]);
-        format!("bola:{site}:{bucket}:{:016x}:{res_hash:016x}", actor.hash)
+        let res_hash = cluster_hash(&[access.method.as_bytes(), b" ", access.resource.as_bytes()]);
+        format!(
+            "bola:{site}:{bucket}:{:016x}:{res_hash:016x}",
+            actor.cluster_hash
+        )
     }
 
     // ---- Sequence Integrity & Object Provenance (per-session)
@@ -1280,12 +1432,18 @@ impl BolaTracker {
         };
 
         // Read adaptive per-endpoint baseline (if enough clean windows observed).
+        // Never allow the adaptive threshold to exceed the configured policy
+        // ceiling `distinct_lim`, preventing attackers from poisoning the
+        // baseline upward to disable high-cardinality BOLA detection.
         let (effective_distinct_lim, baseline_mean) = if self.config.adaptive_baseline {
             if let Some(b) = self.baselines.get(&res_key) {
                 match b
                     .outlier_threshold(self.config.baseline_min_samples, self.config.baseline_sigma)
                 {
-                    Some(adaptive) => (adaptive, Some((b.mean() * 100.0).round() / 100.0)),
+                    Some(adaptive) => (
+                        adaptive.min(distinct_lim),
+                        Some((b.mean() * 100.0).round() / 100.0),
+                    ),
                     None => (distinct_lim, None),
                 }
             } else {
@@ -1366,7 +1524,7 @@ impl BolaTracker {
 
         drop(entry);
         if let Some(sample) = rolled_clean_sample {
-            self.record_baseline_sample(&access.method, &access.resource, sample);
+            self.record_baseline_sample(&access.method, &access.resource, sample.min(distinct_lim));
         }
         alert
     }
@@ -1426,8 +1584,14 @@ impl BolaTracker {
             }
         });
         for (res_key, sample) in clean_samples {
+            let cap = res_key
+                .split_once(' ')
+                .map_or(self.config.distinct_ids, |(m, r)| self.thresholds(m, r).0);
             if self.baselines.len() < 4096 || self.baselines.contains_key(&res_key) {
-                self.baselines.entry(res_key).or_default().record(sample);
+                self.baselines
+                    .entry(res_key)
+                    .or_default()
+                    .record(sample.min(cap));
             }
         }
         self.sessions.retain(|_, s| s.window_end > now);

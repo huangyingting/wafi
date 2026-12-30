@@ -11,16 +11,28 @@
 //!   variance baseline to detect **Excessive Data Exposure** (`api:excessive_data`).
 //! - Leaves streaming responses (SSE, chunked large downloads) untouched.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::ensure;
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use wafi_common::json;
 use wafi_common::json::Value;
 use wafi_common::sharded::ShardedMap;
 
-use crate::security::detectors::{self, Class, Detector};
+use crate::security::detectors::{self, Class, Detector, Finding};
+
+/// Maximum JSON nesting depth traversed by [`SensitiveDataScanner`], matching
+/// `wafi_common::json`'s own parser depth limit so deeply nested payloads
+/// within valid JSON cannot hide sensitive fields past a shallower cap.
+const MAX_JSON_DEPTH: usize = 128;
+/// Maximum byte length of a single sanitized JSONPath segment in hits/logs.
+const MAX_PATH_SEGMENT_CHARS: usize = 64;
+/// Maximum total byte length of a normalized JSONPath stored in hits/inventory.
+const MAX_PATH_BYTES: usize = 256;
 
 /// Action taken when sensitive data is found in a JSON API response.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -134,11 +146,26 @@ pub struct SensitiveFieldHit {
 #[derive(Clone, Debug)]
 pub struct SensitiveScanResult {
     pub hits: Vec<SensitiveFieldHit>,
-    /// Populated when `action == Redact` and at least one hit was redacted.
+    /// Populated when `action == Redact` and at least one hit was redacted
+    /// (or shadowed duplicate keys carrying sensitive data were stripped).
     pub redacted_body: Option<Vec<u8>>,
     /// Largest JSON array length observed in the response (for excessive-data
     /// exposure tracking).
     pub max_array_len: usize,
+    /// `true` if traversal hit the depth or node budget before finishing every
+    /// JSON node; callers in `Block`/`Redact` modes must fail closed.
+    pub truncated: bool,
+}
+
+/// Full outcome of scanning a JSON / NDJSON response body, distinguishing
+/// malformed JSON (so `Block`/`Redact` can fail closed instead of failing open)
+/// from clean or matched scans.
+#[derive(Clone, Debug)]
+pub enum ResponseScanOutcome {
+    Empty,
+    TooLarge,
+    Scanned(SensitiveScanResult),
+    MalformedJson { raw_hits: Vec<SensitiveFieldHit> },
 }
 
 /// Alert emitted when a response returns abnormally many JSON records compared
@@ -175,11 +202,13 @@ struct EwmaBaseline {
     samples: u64,
     mean: f64,
     variance: f64,
+    last_seen: u64,
 }
 
 impl EwmaBaseline {
-    fn update(&mut self, value: f64, alpha: f64) {
+    fn update(&mut self, value: f64, alpha: f64, now: u64) {
         self.samples = self.samples.saturating_add(1);
+        self.last_seen = now;
         if self.samples == 1 {
             self.mean = value;
             self.variance = 0.0;
@@ -269,21 +298,211 @@ impl SensitiveDataScanner {
     }
 
     /// Scan (and optionally redact) a buffered JSON response body.
-    /// Returns `None` if `bytes` exceeds `max_bytes` or is not valid JSON.
+    /// Returns `None` if `bytes` is empty, exceeds `max_bytes`, or is not valid JSON.
     pub fn scan_json_bytes(&self, bytes: &[u8]) -> Option<SensitiveScanResult> {
-        if bytes.is_empty() || bytes.len() > self.config.max_bytes {
-            return None;
+        match self.scan_response_bytes(None, bytes) {
+            ResponseScanOutcome::Scanned(res) => Some(res),
+            _ => None,
         }
-        let mut value: Value = wafi_common::json::from_slice(bytes).ok()?;
-        self.scanned_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Scan (and optionally redact) a buffered JSON or NDJSON response body,
+    /// handling UTF-8 BOM, UTF-16LE/BE transcoding, lone UTF-16 surrogate
+    /// escapes, duplicate JSON keys, and NDJSON streams, while returning
+    /// [`ResponseScanOutcome::MalformedJson`] so `Block`/`Redact` callers fail
+    /// closed rather than silently passing unparsed payloads.
+    pub fn scan_response_bytes(
+        &self,
+        content_type: Option<&str>,
+        bytes: &[u8],
+    ) -> ResponseScanOutcome {
+        if bytes.is_empty() {
+            return ResponseScanOutcome::Empty;
+        }
+        if bytes.len() > self.config.max_bytes {
+            return ResponseScanOutcome::TooLarge;
+        }
+        let max_utf8 = self.config.max_bytes.saturating_mul(4).max(4096);
+        let Ok(normalized) = normalize_json_encoding(content_type, bytes, max_utf8) else {
+            let raw_hits = self.scan_raw_lossy(bytes);
+            return ResponseScanOutcome::MalformedJson { raw_hits };
+        };
+        let slice = normalized.as_ref();
+        if slice.iter().all(|b| b.is_ascii_whitespace()) {
+            return ResponseScanOutcome::Empty;
+        }
+
+        if content_type.is_some_and(is_ndjson_content_type) {
+            return self.scan_ndjson_bytes(slice);
+        }
 
         let want_redact = self.config.action == SensitiveDataAction::Redact;
+        let nodes_budget = (self.config.max_bytes / 2).max(65_536);
+        match self.scan_single_json_doc(slice, want_redact, nodes_budget) {
+            Ok(res) => {
+                self.record_scan_counters(&res);
+                ResponseScanOutcome::Scanned(res)
+            }
+            Err(()) => {
+                let raw_hits = self.scan_raw_lossy(slice);
+                ResponseScanOutcome::MalformedJson { raw_hits }
+            }
+        }
+    }
+
+    fn scan_ndjson_bytes(&self, slice: &[u8]) -> ResponseScanOutcome {
+        let want_redact = self.config.action == SensitiveDataAction::Redact;
+        let mut nodes_left = (self.config.max_bytes / 2).max(65_536);
+        let mut all_hits: Vec<SensitiveFieldHit> = Vec::new();
+        let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut max_array_len = 0usize;
+        let mut line_count = 0usize;
+        let mut any_redacted = false;
+        let mut truncated = false;
+        let mut out_lines: Vec<Vec<u8>> = Vec::new();
+        let ends_with_newline = slice.ends_with(b"\n");
+
+        for raw_line in slice.split(|&b| b == b'\n') {
+            let trimmed = trim_ascii_ws(raw_line);
+            if trimmed.is_empty() {
+                if want_redact {
+                    out_lines.push(Vec::new());
+                }
+                continue;
+            }
+            line_count += 1;
+            let Ok((doc_res, used_nodes)) =
+                self.scan_single_json_doc_inner(trimmed, want_redact, nodes_left)
+            else {
+                let raw_hits = self.scan_raw_lossy(slice);
+                return ResponseScanOutcome::MalformedJson { raw_hits };
+            };
+            nodes_left = nodes_left.saturating_sub(used_nodes);
+            if doc_res.truncated {
+                truncated = true;
+            }
+            if doc_res.max_array_len > max_array_len {
+                max_array_len = doc_res.max_array_len;
+            }
+            for h in doc_res.hits {
+                if seen.insert((h.path.clone(), h.kind.clone())) {
+                    all_hits.push(h);
+                }
+            }
+            if want_redact {
+                if let Some(red) = doc_res.redacted_body {
+                    any_redacted = true;
+                    out_lines.push(red);
+                } else {
+                    out_lines.push(trimmed.to_vec());
+                }
+            }
+        }
+        if line_count > max_array_len {
+            max_array_len = line_count;
+        }
+        let redacted_body = if want_redact && any_redacted {
+            let mut joined = Vec::with_capacity(slice.len());
+            for (i, line) in out_lines.iter().enumerate() {
+                if i > 0 {
+                    joined.push(b'\n');
+                }
+                joined.extend_from_slice(line);
+            }
+            if ends_with_newline && !joined.ends_with(b"\n") {
+                joined.push(b'\n');
+            }
+            Some(joined)
+        } else {
+            None
+        };
+        let res = SensitiveScanResult {
+            hits: all_hits,
+            redacted_body,
+            max_array_len,
+            truncated,
+        };
+        self.record_scan_counters(&res);
+        ResponseScanOutcome::Scanned(res)
+    }
+
+    fn scan_single_json_doc(
+        &self,
+        slice: &[u8],
+        want_redact: bool,
+        nodes_budget: usize,
+    ) -> Result<SensitiveScanResult, ()> {
+        self.scan_single_json_doc_inner(slice, want_redact, nodes_budget)
+            .map(|(res, _)| res)
+    }
+
+    fn scan_single_json_doc_inner(
+        &self,
+        slice: &[u8],
+        want_redact: bool,
+        nodes_budget: usize,
+    ) -> Result<(SensitiveScanResult, usize), ()> {
+        let sanitized_owned: Vec<u8>;
+        let mut active = slice;
+        let mut had_duplicates = false;
+
+        let mut value: Value = match wafi_common::json::from_slice_unique(active) {
+            Ok(v) => v,
+            Err(err) if err.to_string().contains("duplicate object key") => {
+                had_duplicates = true;
+                wafi_common::json::from_slice(active).map_err(|_| ())?
+            }
+            Err(_) => {
+                // Retry once after replacing unpaired UTF-16 surrogate escapes
+                // (`\uD800`..`\uDFFF`) with `\uFFFD` so lenient client parsers
+                // cannot smuggle PII behind a lone surrogate escape.
+                let Some(rewritten) = replace_lone_surrogate_escapes(active) else {
+                    return Err(());
+                };
+                sanitized_owned = rewritten;
+                active = &sanitized_owned;
+                match wafi_common::json::from_slice_unique(active) {
+                    Ok(v) => v,
+                    Err(err) if err.to_string().contains("duplicate object key") => {
+                        had_duplicates = true;
+                        wafi_common::json::from_slice(active).map_err(|_| ())?
+                    }
+                    Err(_) => return Err(()),
+                }
+            }
+        };
+
         let mut hits: Vec<SensitiveFieldHit> = Vec::new();
         let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
         let mut path_buf = String::from("$");
         let mut max_array_len = 0usize;
-        let mut nodes_left = 8_192usize;
+        let mut nodes_left = nodes_budget;
         let mut any_redacted = false;
+        let mut truncated = false;
+
+        if had_duplicates {
+            let mut dup_nodes_left = nodes_budget;
+            let mut dup_path = String::from("$");
+            let mut dup_ctx = DuplicateScanCtx {
+                detectors: &self.detectors,
+                path: &mut dup_path,
+                nodes_left: &mut dup_nodes_left,
+                seen: &mut seen,
+                hits: &mut hits,
+                truncated: &mut truncated,
+            };
+            if wafi_common::json::from_slice_seed(
+                active,
+                DuplicateScanSeed {
+                    ctx: &mut dup_ctx,
+                    depth: 0,
+                },
+            )
+            .is_err()
+            {
+                truncated = true;
+            }
+        }
 
         walk_json(
             &self.detectors,
@@ -296,13 +515,40 @@ impl SensitiveDataScanner {
             &mut seen,
             &mut hits,
             &mut any_redacted,
+            &mut truncated,
         );
 
-        if !hits.is_empty() {
+        // If shadowed duplicate keys carried sensitive data, force re-serialization
+        // of the deduplicated & redacted `Value` under `Redact` so the earlier
+        // sensitive duplicate never remains on the wire.
+        if want_redact && had_duplicates && !hits.is_empty() {
+            any_redacted = true;
+        }
+        // If lone surrogates were sanitized AND hits were redacted, emit clean UTF-8 JSON.
+        let redacted_body = if want_redact && any_redacted {
+            wafi_common::json::to_vec(&value).ok()
+        } else {
+            None
+        };
+        let used = nodes_budget.saturating_sub(nodes_left);
+        Ok((
+            SensitiveScanResult {
+                hits,
+                redacted_body,
+                max_array_len,
+                truncated,
+            },
+            used,
+        ))
+    }
+
+    fn record_scan_counters(&self, res: &SensitiveScanResult) {
+        self.scanned_total.fetch_add(1, Ordering::Relaxed);
+        if !res.hits.is_empty() {
             self.hits_total
-                .fetch_add(hits.len() as u64, Ordering::Relaxed);
+                .fetch_add(res.hits.len() as u64, Ordering::Relaxed);
             match self.config.action {
-                SensitiveDataAction::Redact if any_redacted => {
+                SensitiveDataAction::Redact if res.redacted_body.is_some() => {
                     self.redactions_total.fetch_add(1, Ordering::Relaxed);
                 }
                 SensitiveDataAction::Block => {
@@ -311,18 +557,26 @@ impl SensitiveDataScanner {
                 _ => {}
             }
         }
+    }
 
-        let redacted_body = if want_redact && any_redacted {
-            wafi_common::json::to_vec(&value).ok()
-        } else {
-            None
-        };
-
-        Some(SensitiveScanResult {
-            hits,
-            redacted_body,
-            max_array_len,
-        })
+    fn scan_raw_lossy(&self, bytes: &[u8]) -> Vec<SensitiveFieldHit> {
+        let text = String::from_utf8_lossy(bytes);
+        let findings = detectors::scan(&self.detectors, &text);
+        let mut seen = BTreeSet::new();
+        let mut hits = Vec::new();
+        for f in findings {
+            if seen.insert(f.kind.clone()) {
+                hits.push(SensitiveFieldHit {
+                    path: "$".to_string(),
+                    kind: f.kind,
+                    class: match f.class {
+                        Class::Pii => "pii",
+                        Class::Secret => "secret",
+                    },
+                });
+            }
+        }
+        hits
     }
 
     /// Check `records` (largest JSON array length in a response) against the
@@ -338,9 +592,24 @@ impl SensitiveDataScanner {
         if !self.config.excessive_data {
             return None;
         }
+        let now = wafi_common::util::unix_now() as u64;
         let key = format!("{} {}", method.to_ascii_uppercase(), path_template);
         if !self.baselines.contains_key(&key) && self.baselines.len() >= 4_096 {
-            return None;
+            // Evict the lowest-sample / oldest baseline entry so scanner noise
+            // on random paths cannot permanently lock out real API endpoints.
+            let mut victim: Option<(String, u64, u64)> = None;
+            for entry in self.baselines.iter() {
+                let cand = (entry.samples, entry.last_seen);
+                if victim.as_ref().is_none_or(|(_, s, ts)| cand < (*s, *ts)) {
+                    victim = Some((entry.key().clone(), entry.samples, entry.last_seen));
+                    if entry.samples <= 1 && entry.last_seen.saturating_add(60) <= now {
+                        break;
+                    }
+                }
+            }
+            if let Some((vk, _, _)) = victim {
+                self.baselines.remove(&vk);
+            }
         }
         let mut base = self.baselines.entry(key).or_default();
         if let Some(threshold) = base.threshold(
@@ -362,7 +631,7 @@ impl SensitiveDataScanner {
                 threshold,
             });
         }
-        base.update(records as f64, self.config.ewma_alpha);
+        base.update(records as f64, self.config.ewma_alpha, now);
         None
     }
 
@@ -384,6 +653,414 @@ impl SensitiveDataScanner {
     }
 }
 
+fn trim_ascii_ws(mut b: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = b.split_first() {
+        if first.is_ascii_whitespace() {
+            b = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = b.split_last() {
+        if last.is_ascii_whitespace() {
+            b = rest;
+        } else {
+            break;
+        }
+    }
+    b
+}
+
+/// Whether `content_type` denotes newline-delimited JSON (NDJSON / JSON Lines).
+pub fn is_ndjson_content_type(content_type: &str) -> bool {
+    content_type.split(',').any(|part| {
+        let e = part.split(';').next().unwrap_or(part).trim();
+        e.eq_ignore_ascii_case("application/x-ndjson")
+            || e.eq_ignore_ascii_case("application/ndjson")
+            || e.eq_ignore_ascii_case("application/jsonl")
+    })
+}
+
+/// Whether any `Content-Type` header value denotes a JSON or NDJSON response
+/// that browsers or API clients parse as JSON.
+pub fn is_json_content_type(content_type: &str) -> bool {
+    content_type.split(',').any(|part| {
+        let e = part.split(';').next().unwrap_or(part).trim();
+        e.eq_ignore_ascii_case("application/json")
+            || e.eq_ignore_ascii_case("text/json")
+            || e.eq_ignore_ascii_case("application/x-json")
+            || e.eq_ignore_ascii_case("application/x-ndjson")
+            || e.eq_ignore_ascii_case("application/ndjson")
+            || e.eq_ignore_ascii_case("application/jsonl")
+            || (e.len() > 5 && e[e.len() - 5..].eq_ignore_ascii_case("+json"))
+    })
+}
+
+fn extract_charset(content_type: Option<&str>) -> Option<String> {
+    let ct = content_type?;
+    for part in ct.split(',').flat_map(|h| h.split(';').skip(1)) {
+        if let Some((k, v)) = part.split_once('=')
+            && k.trim().eq_ignore_ascii_case("charset")
+        {
+            let val = v.trim().trim_matches('"').trim_matches('\'');
+            if !val.is_empty() {
+                return Some(val.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+/// Strip UTF-8 BOM and transcode UTF-16LE/BE payloads into UTF-8 bytes so
+/// upstream encoding variations cannot bypass JSON parsing.
+pub(crate) fn normalize_json_encoding<'a>(
+    content_type: Option<&str>,
+    bytes: &'a [u8],
+    max_out: usize,
+) -> Result<Cow<'a, [u8]>, ()> {
+    // Reject UTF-32 BOMs so Block/Redact fail closed rather than misparsing.
+    if bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) || bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00])
+    {
+        return Err(());
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return Ok(Cow::Borrowed(rest));
+    }
+    let charset = extract_charset(content_type);
+    let utf16_order: Option<(bool, &[u8])> = if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        Some((true, rest))
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        Some((false, rest))
+    } else {
+        match charset.as_deref() {
+            Some("utf-16le" | "utf16le") => Some((true, bytes)),
+            Some("utf-16be" | "utf16be" | "utf-16" | "utf16") => Some((false, bytes)),
+            Some("utf-8" | "utf8" | "us-ascii" | "ascii") | None => None,
+            Some(_) => return Err(()),
+        }
+    };
+    if let Some((little_endian, raw)) = utf16_order {
+        if !raw.len().is_multiple_of(2) {
+            return Err(());
+        }
+        let units = raw.as_chunks::<2>().0.iter().map(|c| {
+            if little_endian {
+                u16::from_le_bytes(*c)
+            } else {
+                u16::from_be_bytes(*c)
+            }
+        });
+        let mut out = String::with_capacity(raw.len());
+        for decoded in char::decode_utf16(units) {
+            let ch = decoded.unwrap_or('\u{FFFD}');
+            if out.len() + ch.len_utf8() > max_out {
+                return Err(());
+            }
+            out.push(ch);
+        }
+        return Ok(Cow::Owned(out.into_bytes()));
+    }
+    Ok(Cow::Borrowed(bytes))
+}
+
+/// Replace unpaired UTF-16 surrogate escapes (`\uD800`..`\uDFFF`) inside JSON
+/// string literals with `\uFFFD` so strict UTF-8 JSON parsing succeeds on
+/// payloads that lenient browser/JS JSON parsers accept.
+fn replace_lone_surrogate_escapes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let parse_hex4 = |s: &[u8]| -> Option<u16> {
+        if s.len() < 4 {
+            return None;
+        }
+        let mut v = 0u16;
+        for &b in &s[..4] {
+            let d = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return None,
+            };
+            v = (v << 4) | d;
+        }
+        Some(v)
+    };
+    let mut out: Option<Vec<u8>> = None;
+    let mut in_str = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !in_str {
+            if b == b'"' {
+                in_str = true;
+            }
+            if let Some(buf) = out.as_mut() {
+                buf.push(b);
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = false;
+            if let Some(buf) = out.as_mut() {
+                buf.push(b);
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'u'
+                && i + 6 <= bytes.len()
+                && let Some(code) = parse_hex4(&bytes[i + 2..i + 6])
+                && (0xD800..=0xDFFF).contains(&code)
+            {
+                let valid_pair = (0xD800..=0xDBFF).contains(&code)
+                    && i + 12 <= bytes.len()
+                    && bytes[i + 6] == b'\\'
+                    && bytes[i + 7] == b'u'
+                    && parse_hex4(&bytes[i + 8..i + 12])
+                        .is_some_and(|lo| (0xDC00..=0xDFFF).contains(&lo));
+                if valid_pair {
+                    if let Some(buf) = out.as_mut() {
+                        buf.extend_from_slice(&bytes[i..i + 12]);
+                    }
+                    i += 12;
+                    continue;
+                }
+                let buf = out.get_or_insert_with(|| {
+                    let mut v = Vec::with_capacity(bytes.len());
+                    v.extend_from_slice(&bytes[..i]);
+                    v
+                });
+                buf.extend_from_slice(b"\\uFFFD");
+                i += 6;
+                continue;
+            }
+            if let Some(buf) = out.as_mut() {
+                buf.push(b);
+                buf.push(bytes[i + 1]);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(buf) = out.as_mut() {
+            buf.push(b);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Sanitize an object key before placing it in a JSONPath string stored in
+/// audit logs, inventory, and OpenAPI exports: redact any detected PII/secret
+/// inside the key itself, strip control characters, and bound segment length.
+fn sanitize_path_segment(key: &str, key_findings: &[Finding]) -> String {
+    let source = if key_findings.is_empty() {
+        Cow::Borrowed(key)
+    } else {
+        Cow::Owned(detectors::redact(key, key_findings))
+    };
+    let mut cleaned = String::with_capacity(source.len().min(MAX_PATH_SEGMENT_CHARS));
+    let mut chars = 0usize;
+    for ch in source.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if chars >= MAX_PATH_SEGMENT_CHARS {
+            cleaned.push_str("...");
+            break;
+        }
+        cleaned.push(ch);
+        chars += 1;
+    }
+    if cleaned.is_empty() {
+        cleaned.push('_');
+    }
+    cleaned
+}
+
+fn push_path_segment(path: &mut String, seg: &str) {
+    if path.len() >= MAX_PATH_BYTES {
+        return;
+    }
+    path.push('.');
+    let avail = MAX_PATH_BYTES.saturating_sub(path.len());
+    if seg.len() <= avail {
+        path.push_str(seg);
+    } else {
+        let mut end = avail;
+        while end > 0 && !seg.is_char_boundary(end) {
+            end -= 1;
+        }
+        path.push_str(&seg[..end]);
+    }
+}
+
+fn record_findings(
+    path: &str,
+    findings: &[Finding],
+    seen: &mut BTreeSet<(String, String)>,
+    hits: &mut Vec<SensitiveFieldHit>,
+) {
+    for f in findings {
+        let key = (path.to_string(), f.kind.clone());
+        if seen.insert(key) {
+            hits.push(SensitiveFieldHit {
+                path: path.to_string(),
+                kind: f.kind.clone(),
+                class: match f.class {
+                    Class::Pii => "pii",
+                    Class::Secret => "secret",
+                },
+            });
+        }
+    }
+}
+
+/// Streaming visitor used only when duplicate JSON object keys are detected so
+/// earlier values shadowed in `wafi_common::json::Map` are still scanned.
+struct DuplicateScanCtx<'a> {
+    detectors: &'a [Detector],
+    path: &'a mut String,
+    nodes_left: &'a mut usize,
+    seen: &'a mut BTreeSet<(String, String)>,
+    hits: &'a mut Vec<SensitiveFieldHit>,
+    truncated: &'a mut bool,
+}
+
+struct DuplicateScanSeed<'a, 'b> {
+    ctx: &'a mut DuplicateScanCtx<'b>,
+    depth: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for DuplicateScanSeed<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for DuplicateScanSeed<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, _v: bool) -> Result<(), E> {
+        if *self.ctx.nodes_left == 0 {
+            *self.ctx.truncated = true;
+        } else {
+            *self.ctx.nodes_left -= 1;
+        }
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> {
+        if *self.ctx.nodes_left == 0 {
+            *self.ctx.truncated = true;
+        } else {
+            *self.ctx.nodes_left -= 1;
+        }
+        Ok(())
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<(), E> {
+        self.scan_number_str(&v.to_string());
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<(), E> {
+        self.scan_number_str(&v.to_string());
+        Ok(())
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<(), E> {
+        self.scan_number_str(&v.to_string());
+        Ok(())
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<(), E> {
+        if self.depth >= MAX_JSON_DEPTH || *self.ctx.nodes_left == 0 {
+            *self.ctx.truncated = true;
+            return Ok(());
+        }
+        *self.ctx.nodes_left -= 1;
+        if !v.is_empty() {
+            let findings = detectors::scan(self.ctx.detectors, v);
+            if !findings.is_empty() {
+                record_findings(self.ctx.path, &findings, self.ctx.seen, self.ctx.hits);
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        if self.depth >= MAX_JSON_DEPTH || *self.ctx.nodes_left == 0 {
+            *self.ctx.truncated = true;
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            return Ok(());
+        }
+        *self.ctx.nodes_left -= 1;
+        let base_len = self.ctx.path.len();
+        if self.ctx.path.len() + 3 <= MAX_PATH_BYTES {
+            self.ctx.path.push_str("[*]");
+        }
+        while let Some(()) = seq.next_element_seed(DuplicateScanSeed {
+            ctx: self.ctx,
+            depth: self.depth + 1,
+        })? {}
+        self.ctx.path.truncate(base_len);
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        if self.depth >= MAX_JSON_DEPTH || *self.ctx.nodes_left == 0 {
+            *self.ctx.truncated = true;
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            return Ok(());
+        }
+        *self.ctx.nodes_left -= 1;
+        let base_len = self.ctx.path.len();
+        while let Some(k) = map.next_key::<String>()? {
+            let key_findings = if k.is_empty() {
+                Vec::new()
+            } else {
+                detectors::scan(self.ctx.detectors, &k)
+            };
+            let safe_seg = sanitize_path_segment(&k, &key_findings);
+            push_path_segment(self.ctx.path, &safe_seg);
+            if !key_findings.is_empty() {
+                record_findings(self.ctx.path, &key_findings, self.ctx.seen, self.ctx.hits);
+            }
+            map.next_value_seed(DuplicateScanSeed {
+                ctx: self.ctx,
+                depth: self.depth + 1,
+            })?;
+            self.ctx.path.truncate(base_len);
+        }
+        Ok(())
+    }
+}
+
+impl DuplicateScanSeed<'_, '_> {
+    fn scan_number_str(self, text: &str) {
+        if self.depth >= MAX_JSON_DEPTH || *self.ctx.nodes_left == 0 {
+            *self.ctx.truncated = true;
+            return;
+        }
+        *self.ctx.nodes_left -= 1;
+        if text.len() >= 8 {
+            let findings = detectors::scan(self.ctx.detectors, text);
+            if !findings.is_empty() {
+                record_findings(self.ctx.path, &findings, self.ctx.seen, self.ctx.hits);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn walk_json(
     detectors: &[Detector],
@@ -396,32 +1073,22 @@ fn walk_json(
     seen: &mut BTreeSet<(String, String)>,
     hits: &mut Vec<SensitiveFieldHit>,
     any_redacted: &mut bool,
+    truncated: &mut bool,
 ) {
-    if depth >= 16 || *nodes_left == 0 {
+    if depth >= MAX_JSON_DEPTH || *nodes_left == 0 {
+        *truncated = true;
         return;
     }
     *nodes_left -= 1;
 
     match value {
         Value::String(s) => {
-            if s.is_empty() || s.len() > 16_384 {
+            if s.is_empty() {
                 return;
             }
             let findings = detectors::scan(detectors, s);
             if !findings.is_empty() {
-                for f in &findings {
-                    let key = (path.clone(), f.kind.clone());
-                    if seen.insert(key) {
-                        hits.push(SensitiveFieldHit {
-                            path: path.clone(),
-                            kind: f.kind.clone(),
-                            class: match f.class {
-                                Class::Pii => "pii",
-                                Class::Secret => "secret",
-                            },
-                        });
-                    }
-                }
+                record_findings(path, &findings, seen, hits);
                 if want_redact {
                     *s = detectors::redact(s, &findings);
                     *any_redacted = true;
@@ -434,19 +1101,7 @@ fn walk_json(
             if text.len() >= 8 {
                 let findings = detectors::scan(detectors, &text);
                 if !findings.is_empty() {
-                    for f in &findings {
-                        let key = (path.clone(), f.kind.clone());
-                        if seen.insert(key) {
-                            hits.push(SensitiveFieldHit {
-                                path: path.clone(),
-                                kind: f.kind.clone(),
-                                class: match f.class {
-                                    Class::Pii => "pii",
-                                    Class::Secret => "secret",
-                                },
-                            });
-                        }
-                    }
+                    record_findings(path, &findings, seen, hits);
                     if want_redact {
                         *value = Value::String(detectors::redact(&text, &findings));
                         *any_redacted = true;
@@ -456,12 +1111,25 @@ fn walk_json(
         }
         Value::Object(map) => {
             let base_len = path.len();
+            let mut key_redactions: Vec<(String, String)> = Vec::new();
             for (k, v) in map.iter_mut() {
                 if *nodes_left == 0 {
+                    *truncated = true;
                     break;
                 }
-                path.push('.');
-                path.push_str(k);
+                let key_findings = if k.is_empty() {
+                    Vec::new()
+                } else {
+                    detectors::scan(detectors, k)
+                };
+                let safe_seg = sanitize_path_segment(k, &key_findings);
+                push_path_segment(path, &safe_seg);
+                if !key_findings.is_empty() {
+                    record_findings(path, &key_findings, seen, hits);
+                    if want_redact {
+                        key_redactions.push((k.clone(), detectors::redact(k, &key_findings)));
+                    }
+                }
                 walk_json(
                     detectors,
                     v,
@@ -473,8 +1141,22 @@ fn walk_json(
                     seen,
                     hits,
                     any_redacted,
+                    truncated,
                 );
                 path.truncate(base_len);
+            }
+            if want_redact && !key_redactions.is_empty() {
+                let old = std::mem::take(map);
+                let mut rename_iter = key_redactions.into_iter().peekable();
+                for (orig_k, v) in old {
+                    let new_k = if rename_iter.peek().is_some_and(|(ok, _)| ok == &orig_k) {
+                        rename_iter.next().unwrap().1
+                    } else {
+                        orig_k
+                    };
+                    map.insert(new_k, v);
+                }
+                *any_redacted = true;
             }
         }
         Value::Array(arr) => {
@@ -482,9 +1164,12 @@ fn walk_json(
                 *max_array_len = arr.len();
             }
             let base_len = path.len();
-            path.push_str("[*]");
+            if path.len() + 3 <= MAX_PATH_BYTES {
+                path.push_str("[*]");
+            }
             for item in arr.iter_mut() {
                 if *nodes_left == 0 {
+                    *truncated = true;
                     break;
                 }
                 walk_json(
@@ -498,6 +1183,7 @@ fn walk_json(
                     seen,
                     hits,
                     any_redacted,
+                    truncated,
                 );
             }
             path.truncate(base_len);
