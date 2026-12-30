@@ -3910,7 +3910,7 @@ mod tests {
     }
 
     #[test]
-    fn batch5d_xml_attr_args_post_tail_coalescing_and_wide_json() {
+    fn xml_attr_args_post_tail_coalescing_and_wide_json() {
         // Alert 5: Malformed XML attributes (both in salvage_xml_attributes and
         // after a parse error in salvage_xml_tail) must populate BOTH xml AND args_post.
         let bad_xml = b"<?xml version=\"1.0\" encoding=\"UTF-16\"?><r a=\"' OR 1=1--\">&bad;<t b=\"UNION SELECT 1\"/></r>";
@@ -4014,7 +4014,7 @@ mod tests {
     }
 
     #[test]
-    fn batch7b_sniffed_json_string_without_equals_populates_args_post_value() {
+    fn sniffed_json_string_without_equals_populates_args_post_value() {
         let mut req = RequestData::new();
         req.append_body(br#"{"q":"'; id #"}"#);
         let parsed = req.parse_sniffed_json_body(false);
@@ -4027,7 +4027,7 @@ mod tests {
     }
 
     #[test]
-    fn batch5b_sniffed_json_open_form_value_preserves_subsequent_keys_and_equals() {
+    fn sniffed_json_open_form_value_preserves_subsequent_keys_and_equals() {
         // Case 1: Untyped JSON where an earlier string opens `k=` and a subsequent
         // JSON object key has NO `[&, =, %, +]` delimiters (`$(id)`).
         let mut req = RequestData::new();

@@ -252,7 +252,7 @@ fn hostile_bodies_stay_bounded_and_linear() {
 }
 
 #[test]
-fn issue126_malformed_bodies_flag_error_and_salvage_values() {
+fn malformed_bodies_flag_error_and_salvage_values() {
     // F-E14-1: NUL byte in multipart part header name still exposes field1.
     let mp = b"--real\r\ncontent-disposition: form-data; name=\"_charset_\"\r\n\r\nutf-8\r\n\
                --real\r\ncontent-disposition: form-data; name=\"field1\"\r\n\

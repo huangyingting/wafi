@@ -1473,7 +1473,7 @@ mod tests {
     }
 
     #[test]
-    fn pass38_salvage_pass2_prefix_duplicates_do_not_starve_trailing_nul_colon_key() {
+    fn salvage_pass2_prefix_duplicates_do_not_starve_trailing_nul_colon_key() {
         // Alert #12: A large prefix (~95% of Pass-2 ArgumentBudget) followed by
         // a raw `\0:`-truncated payload must NOT exhaust Pass-2's budget on
         // already-emitted duplicates — both when the prefix precedes the first
@@ -1508,7 +1508,7 @@ mod tests {
     }
 
     #[test]
-    fn pass39_unclosed_nul_colon_key_still_triggers_salvage_pass2() {
+    fn unclosed_nul_colon_key_still_triggers_salvage_pass2() {
         // Alert #7: When Pass 1 (`DetectOnly`) sees `\0:` inside a key whose
         // opening quote never closes before EOF, `parse_lenient_json_string`
         // returns `None`, yet Pass 2 (`Truncate`) must still run to extract
@@ -1524,7 +1524,7 @@ mod tests {
     }
 
     #[test]
-    fn batch5d_json_depth_limit_and_brace_delimiter_salvage() {
+    fn json_depth_limit_and_brace_delimiter_salvage() {
         // Alert 7: Exceeding strict depth_limit must still return the exact v3
         // error string while salvaging both deep strings AND sibling keys after
         // the deep subtree.

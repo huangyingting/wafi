@@ -4951,7 +4951,7 @@ mod tests {
     }
 
     #[test]
-    fn batch5d_multipart_salvage_security_fixes() {
+    fn multipart_salvage_resists_header_floods_decoy_boundaries_and_ambiguous_parts() {
         // Alert 1: Flood of irrelevant X-* headers (>64 headers or >16 KiB)
         // must not starve Content-Disposition during multipart salvage.
         let mut flood_body = b"--XyZ\r\n".to_vec();

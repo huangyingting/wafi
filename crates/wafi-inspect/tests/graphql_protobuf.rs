@@ -392,7 +392,7 @@ fn protobuf_schema_aware_and_schemaless_wire_and_gzip_bomb_protection() {
 }
 
 #[test]
-fn batch6c_graphql_and_protobuf_security_regressions() {
+fn graphql_and_protobuf_guards_resist_compression_limit_and_complexity_evasion() {
     let ds = DescriptorSet::from_bytes(&sample_descriptor_set()).expect("valid .pb");
     let gcfg = GrpcConfig::default();
 

@@ -1441,7 +1441,7 @@ mod tests {
     }
 
     #[test]
-    fn pass38_mp_delim_lwsp_empty_push_and_preamble_non_delim_line_start() {
+    fn multipart_delimiter_lwsp_empty_push_and_preamble_line_start() {
         // Alert #1a: Empty chunk after `--b \r` (`saw_cr == true`) must never
         // panic with an out-of-bounds index on `slice[0]`.
         let mut s = Splitter::new(Framing::Multipart("b".into()), 16);
@@ -1481,7 +1481,7 @@ mod tests {
     }
 
     #[test]
-    fn pass39_multipart_trailing_lwsp_one_byte_pushes_stay_linear() {
+    fn multipart_trailing_lwsp_one_byte_pushes_stay_linear() {
         // Alert #14: Repeated 1-byte LWSP pushes after `--b` below `max_chunk`
         // must resume from the cached LWSP cursor (`O(N)`), never O(N * max_chunk).
         let mut s = Splitter::new(Framing::Multipart("b".into()), 1 << 20);
@@ -1518,7 +1518,7 @@ mod tests {
     }
 
     #[test]
-    fn batch5d_sse_strips_leading_utf8_bom_across_chunk_boundaries() {
+    fn sse_strips_leading_utf8_bom_across_chunk_boundaries() {
         // Alert 9: UTF-8 BOM split across arbitrary chunk boundaries must be
         // stripped before SSE field parsing so `data:` is not ignored.
         let mut stream = b"\xEF\xBB\xBFdata: <script>alert(1)</script>\n\n".to_vec();
