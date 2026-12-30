@@ -26,7 +26,14 @@ LOADER=""
 
 cleanup() {
   [ -n "$LOADER" ] && sudo kill -TERM "$LOADER" 2>/dev/null || true
-  [ -n "${GATEWAY:-}" ] && kill "$GATEWAY" 2>/dev/null || true
+  # The gateway drains its connections (those the floods left half open
+  # too) for up to a minute: stopped for good after 5 s, so the next run
+  # finds the ports free.
+  if [ -n "${GATEWAY:-}" ]; then
+    kill "$GATEWAY" 2>/dev/null
+    for _ in $(seq 50); do kill -0 "$GATEWAY" 2>/dev/null || break; sleep 0.1; done
+    { kill -9 "$GATEWAY" && wait "$GATEWAY"; } 2>/dev/null || true
+  fi
   sudo ip netns del "$NS" 2>/dev/null || true
   sudo ip link del vxdp0 2>/dev/null || true
   rm -rf "$WORK"
@@ -101,9 +108,13 @@ deny_ip_sets = ["blocked"]
 stats_file = "$WORK/xdp-stats.json"
 EOF
 "$GW" check --config "$WORK/gateway.toml" > /dev/null
-"$GW" serve --config "$WORK/gateway.toml" > "$WORK/gateway.log" 2>&1 &
+# On four cores: the public port gets a listening socket per core
+# (SO_REUSEPORT), each with its own SYN queue, and the spoofed flood below
+# must fill them for the kernel to want SYN cookies. On 48 cores, 30,000
+# SYNs spread over 48 queues of 4,096 never did.
+taskset -c 0-3 "$GW" serve --config "$WORK/gateway.toml" > "$WORK/gateway.log" 2>&1 &
 GATEWAY=$!
-sleep 2
+for _ in $(seq 30); do [ "$(fetch 2)" = 200 ] && break; sleep 1; done
 [ "$(fetch 2)" = 200 ] || fail "gateway not reachable"
 
 sudo "$GW" xdp run --config "$WORK/gateway.toml" > "$WORK/xdp.log" 2>&1 &
