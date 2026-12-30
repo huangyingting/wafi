@@ -31,10 +31,11 @@ Related documents:
 6. [Running it](#running-it)
 7. [Semantic engine evaluation](#semantic-engine-evaluation)
 8. [Combining the CRS and the semantic rules](#combining-the-crs-and-the-semantic-rules-2026-12-30)
-9. [The detection regression check](#the-detection-regression-check)
-10. [Results](#results)
-11. [History: superseded results](#history-superseded-results)
-12. [Notes on the tools](#notes-on-the-tools)
+9. [API security: what catches the API CVEs](#api-security-what-catches-the-api-cves-2026-12-30)
+10. [The detection regression check](#the-detection-regression-check)
+11. [Results](#results)
+12. [History: superseded results](#history-superseded-results)
+13. [Notes on the tools](#notes-on-the-tools)
 
 ## Terms
 
@@ -805,31 +806,9 @@ sources). Recall is about the same (86.60% against 86.46% M+). FPR rose on
 sources both snapshots have, it fell on web browsing (0.078% against
 0.120%) and rose on application traffic (1.17% against 0.97%).
 
-**API security.** The API security engine checks requests against an API
-*contract* (the documented endpoints, parameters and schemas;
-docs/security/api-contract.md). `api_cve_eval` (an example of `wafi-core`;
-wafi-datasets' `docs/WAFI_INTEGRATION.md` has the commands) replays the
-`api_security` CVEs against a generic baseline contract, with `--benign
-02_splits/val/benign_full.jsonl.zst` and no limit:
-
-| Set | requests | refused by the baseline contract | in CISA's KEV catalogue, refused | IDOR/BOLA traversal caught |
-| --- | ---: | ---: | ---: | ---: |
-| `cves_api_security` | 1,625 | 1,624 (99.94%) | 169/169 | 10/10 (0/10 single-ID false positives) |
-| `cves_api_security_temporal` | 681 | 680 (99.85%) | 75/75 | 6/6 (0/6) |
-
-The contract holds no CVE pattern, so a CVE request is refused because its
-endpoint is undocumented (`unknown_endpoint`, every refusal); the one
-passed is `GET /health`, which the contract documents as public. By
-category (all CVEs): `auth_bypass_bac` 1,092/1,093, `shadow_exposure`
-436/436, `graphql` 60/60, `idor_bola` 36/36.
-
-With `--benign`, a contract learned per site (Host) from every other
-request of `val/benign_full` refuses 38.08% of the rest (19,925 / 52,329;
-2,758 hosts, about 39 requests each): 15,300 undocumented endpoints, 3,117
-schema drift, 1,147 parameter-location conflicts, 361 parameter values.
-Browsing traffic of a few dozen requests per host is the worst case for a
-learned contract (every new asset path is an unknown endpoint): this is a
-baseline for the learning, not a deployment's FPR.
+**API security.** What WaFi's API protection catches of the
+`api_security` CVEs, per class of flaw and deployment, is in
+[API security: what catches the API CVEs](#api-security-what-catches-the-api-cves-2026-12-30).
 
 ## Combining the CRS and the semantic rules (2026-12-30)
 
@@ -1151,6 +1130,231 @@ python3 scripts/waf/combo.py table out --variant base --verify combo
 
 A run of the three slices takes about 10 s on 46 threads.
 
+## API security: what catches the API CVEs (2026-12-30)
+
+### The question
+
+wafi-datasets' `api_security` split is a set of proofs of concept of
+published API security flaws. The default WAF refuses 12.1% of its
+requests (the [detection regression check](#the-detection-regression-check)
+gates that number), because most of the flaws are about access control:
+the request is well-formed and reaches an operation without the
+authentication or authorization it needs, and nothing in its syntax is an
+attack. WaFi's API protection (the contract engine,
+[security/api-contract.md](../security/api-contract.md)) is meant for
+those. This section measures how much of the set WaFi catches with its
+whole API protection, per class of flaw, in a way that says what a real
+deployment would catch, and records the change that added checks needing
+no contract.
+
+An earlier measurement (in [Baseline on wafi-datasets](#baseline-on-wafi-datasets-2026-12-30)
+until this section replaced it) replayed every request against the
+contract of an unrelated API (orders and users) and reported 99.94%
+refused, all as unknown endpoints. A contract refuses what it does not
+describe, but the contract of the vulnerable product describes the
+vulnerable endpoint (it is one of the product's features), so that number
+is not a detection rate.
+
+### The data, and what was looked at
+
+`02_splits/api_security/cves_api_security.jsonl.zst` (snapshot
+`20261230_v2.1`): 1,625 requests of 965 CVEs or advisories, from Nuclei's
+CVE and vulnerability templates (1,565 requests; a template is often
+several requests: a version check, the exploit, a check of its effect) and
+a GraphQL payload set (60). Each record carries the advisory's title
+(`meta.cve_name`, "Product - Flaw"), the dataset's coarse label
+(`attack_class`: `auth_bypass_bac`, `shadow_exposure`, `idor_bola`,
+`graphql`) and whether the CVE is in CISA's catalogue of known exploited
+vulnerabilities (`is_kev`). `cves_api_security_temporal.jsonl.zst` is its
+2025–2026 part: 681 requests, 398 CVEs.
+
+The records also carry the split the dataset would put them in
+(`eval_split`): 944 say `locked_holdout`, 681 `eval_temporal`. The
+[holdout rule](#holdout-rule) is that `locked_holdout` is not looked at, so
+for this work individual requests were read only from the 2025–2026 part
+and from `train`'s out-of-scope attacks (the GraphQL, JWT, IDOR and
+privilege payloads of the same payload set), and the other 944 only as
+totals. The classes and the checks follow general rules stated below,
+not the records; the set has no part that is neither evaluation nor
+holdout to tune on.
+
+### The method
+
+**1. Each request is classed by the flaw its advisory names**
+(`classify` in `crates/wafi-core/examples/api_cve_eval.rs`): the
+dataset's `graphql` and `idor_bola` labels first; otherwise the first
+class whose phrases the flaw part of the title contains (the product's
+name, before " - ", is not read), in this order:
+
+| Class | The advisory names | What should catch it | Requests | CVEs |
+| --- | --- | --- | ---: | ---: |
+| `graphql` | a GraphQL flaw (introspection, batching, depth) | the GraphQL guard | 66 | 5 |
+| `injection` | SQL injection, XSS, code or command execution, path traversal, file upload | the WAF | 40 | 22 |
+| `routing_desync` | path confusion, a trailing slash or space, middleware bypass, header or host spoofing | the gateway normalising the path and replacing forwarding headers; authentication on the operation | 32 | 17 |
+| `ssrf` | server-side request forgery, an open proxy, DNS rebinding | the WAF's SSRF rules | 9 | 4 |
+| `open_redirect` | an open redirect | the WAF, the application | 9 | 8 |
+| `rate_quantity` | enumeration, brute force, batching, a predictable code | rate limits | 22 | 13 |
+| `forged_credential` | a JWT signed with a hard-coded or default secret, an empty token or key, a forged signature or webhook | the gateway verifying credentials itself | 59 | 39 |
+| `idor_bola` | an IDOR, an object of another user or tenant | object-level checks (`x-wafi-bind`, the BOLA tracker) and authentication | 42 | 22 |
+| `exposed_resource` | a log file, a backup, a debug or actuator endpoint, an installer | a contract (an undescribed path is an unknown endpoint); the CRS's restricted files | 58 | 37 |
+| `privilege_escalation` | privilege escalation, account takeover or creation, settings update | authentication on the operation; a `readOnly` role (mass assignment) | 160 | 68 |
+| `bfla` | missing authorization, broken access control | authentication and the scopes a contract requires | 131 | 92 |
+| `missing_authentication` | unauthenticated access, missing authentication, authentication bypass | a contract requiring authentication, the gateway verifying credentials | 526 | 325 |
+| `data_exposure` | information disclosure, exposure, a leak | the response: `writeOnly` properties, sensitive-data scanning | 404 | 272 |
+| `other` | none of these (or no title) | | 67 | 41 |
+
+**2. Each request is judged as the gateway would, under two
+deployments** (in the gateway's order: the checks of the request's head,
+then of its body; a site in `block` mode):
+- **No contract**: `[sites.<name>.api] mode = "block"` and nothing else.
+  Only the checks that need no contract apply
+  ([security/api-contract.md](../security/api-contract.md), **Checks
+  without a contract**).
+- **The product's contract**: the contract an operator documenting the
+  vulnerable product's API would have, with the gateway verifying
+  credentials (`require_verified_principal`, its own issuer's tokens or
+  API keys). A real contract comes from the product's documentation,
+  which the proofs of concept do not come with, so it is built per CVE by
+  fixed rules (`product_contract` in the example):
+  1. Every endpoint (method and path) the proof of concept calls is
+     documented, identifiers in the path as parameters, with the query
+     parameters and body media types it sends and no body schema. An
+     unknown endpoint or schema drift is therefore never credited (a real
+     contract would not describe a log file or a debug endpoint, so this
+     undercounts `exposed_resource`).
+  2. An operation requires authentication (an OpenAPI `security`
+     requirement) when the advisory's class says the flaw is reaching it
+     without the authentication or authorization it needs
+     (`missing_authentication`, `bfla`, `privilege_escalation`,
+     `idor_bola`, `forged_credential`, `routing_desync`), unless it is
+     - a public entry point: the site's root, the REST API's index, a
+       static file, or a path with a segment for signing in or out,
+       registration, password reset or recovery, OAuth, SSO, a token or
+       session, health or version; or
+     - a shared dispatcher: one endpoint serving many functions chosen by
+       a parameter (WordPress's `admin-ajax.php`, `admin-post.php`,
+       `xmlrpc.php`, `?rest_route=`; a script or `/` with an `action`,
+       `route`, `option`, `task`, `method`, `cmd`, `op`, `controller`,
+       `module`, `function` or `do` parameter; SOAP; JSON-RPC). An
+       OpenAPI operation is a method and a path, so it cannot require
+       authentication for one function of a dispatcher only.
+  3. The proof of concept's credentials are not credentials the gateway
+     verifies: a JWT signed with a product's default secret, an empty
+     token, a session cookie of the application. So a request to an
+     operation requiring authentication has no verified principal.
+  4. A GraphQL CVE's endpoint gets the GraphQL guard with its default
+     limits, on the paths the proof of concept uses.
+
+**3. The WAF's verdicts** come from `waf_verdicts` (the regression check's
+measurement) on the same file, joined by record.
+
+A request counts as caught when the deployment refuses it; a CVE, when
+at least one of its requests is refused. A refused version check is
+counted like a refused exploit, so the CVE count is an upper bound.
+
+### Results
+
+On `cves_api_security` (1,625 requests, 965 CVEs), before and after the
+checks that need no contract were added (`--before` leaves them out),
+share of requests refused:
+
+| Class | Requests | CVEs | WAF | No contract (before → after) | Product contract (before → after) | WAF or product contract (before → after) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `missing_authentication` | 526 | 325 | 12.9% | 0.0% → 0.4% | 59.1% → 59.5% | 64.8% → 65.2% |
+| `data_exposure` | 404 | 272 | 12.9% | 0.0% | 1.2% | 13.9% |
+| `privilege_escalation` | 160 | 68 | 8.1% | 0.0% → 3.1% | 40.0% → 41.9% | 45.6% → 47.5% |
+| `bfla` | 131 | 92 | 8.4% | 0.0% | 64.9% | 66.4% |
+| `other` | 67 | 41 | 16.4% | 0.0% | 0.0% | 16.4% |
+| `graphql` | 66 | 5 | 0.0% | 0.0% | 48.5% | 48.5% |
+| `forged_credential` | 59 | 39 | 3.4% | 0.0% | 78.0% | 78.0% |
+| `exposed_resource` | 58 | 37 | 20.7% | 0.0% | 0.0% | 20.7% |
+| `idor_bola` | 42 | 22 | 0.0% | 0.0% | 73.8% | 73.8% |
+| `injection` | 40 | 22 | 40.0% | 0.0% | 0.0% | 40.0% |
+| `routing_desync` | 32 | 17 | 3.1% | 0.0% → 6.2% | 71.9% | 71.9% |
+| `rate_quantity` | 22 | 13 | 0.0% | 0.0% | 0.0% | 0.0% |
+| `open_redirect` | 9 | 8 | 88.9% | 0.0% | 0.0% | 88.9% |
+| `ssrf` | 9 | 4 | 33.3% | 0.0% → 22.2% | 22.2% | 33.3% |
+| **all** | 1,625 | 965 | 12.1% | 0.0% → 0.7% | 36.9% → 37.2% | 45.5% → 45.8% |
+
+| CVEs with a request refused (of 965) | Before | After |
+| --- | ---: | ---: |
+| WAF | 131 | 131 |
+| No contract | 0 | 10 |
+| Product contract | 395 | 400 |
+| WAF or product contract | 471 | 476 |
+
+On the 2025–2026 part (`cves_api_security_temporal`, 681 requests, 398
+CVEs): WAF 8.7%; no contract 0% → 1.2%; product contract 40.4% → 41.0%;
+together 46.7% → 47.3% of requests, 203 → 207 CVEs.
+
+What refuses them under the product's contract (after):
+`auth_violation` 555 requests, the GraphQL guard 32 (on the payload set's
+generic `/search?q=` endpoint, where its requests are sent),
+`trusted_header_spoofing` 5, `param_location_conflict` 4,
+`anonymous_privilege_write` 3, `param_validation` 3, `unknown_endpoint` 2
+(WebDAV's `PROPFIND`, which OpenAPI cannot describe), `schema_drift` 1,
+`unsigned_token` 1. Of the requests in CISA's catalogue of known
+exploited vulnerabilities, it refuses 88 of 169. Without a contract:
+`anonymous_privilege_write` 5, `trusted_header_spoofing` 5,
+`unsigned_token` 1.
+
+**Where the product's contract passes access-control flaws.** Of the 950
+requests of the six classes whose operations it makes require
+authentication, it refuses 557 as unauthenticated (or by another check);
+it passes 219 (140 CVEs) because they go to a public entry point (the
+flaw is in registration, sign-in or password reset, or the request is the
+template's version check of a public page) and 158 (118 CVEs) because
+they go to a shared dispatcher. 13 requests have a request target that is
+not a path (the HTTP parser's to refuse) and are not judged. Keying a
+contract's operation on a dispatcher's selecting parameter would let an
+operator require authentication per action; it is the largest gap the
+classification shows in the contract engine, and is not built yet.
+
+**What is out of reach of the API protection, and why.** Data exposure
+(404 requests) shows only in responses, which the proofs of concept do
+not have (the response checks, `writeOnly` and sensitive data, are not
+measured here). Exposed files and debug endpoints (58) would be unknown
+endpoints to a real contract, which rule 1 does not credit. Injection,
+open redirect and SSRF are the WAF's; enumeration and brute force are
+rate limits'. Flaws in public operations need the product's real schema
+(a `readOnly` role) or are the application's logic.
+
+**False positives.** On legitimate traffic the checks that need no
+contract refuse nothing: 0 of 106,525 requests of `val/benign_full`, 0 of
+34,217 of `val/benign_hard`, 0 of 11,043 of `val/benign_hard_api`, 0 of
+186 of `eval_temporal/benign_full`. A contract learned per site from
+every other request of `val/benign_full` refuses 38.08% of the rest
+(19,925 of 52,329, over 2,758 sites of about 39 requests each: 15,300
+unknown endpoints, 3,117 schema drift, 1,147 parameter-location
+conflicts, 361 parameter values); browsing traffic of a few dozen
+requests per site is the worst case for a learned contract (every new
+asset path is an unknown endpoint), so this is a baseline for the
+learning, not a deployment's false-positive rate. On
+`val/benign_hard_api` it refuses 1.82% (99 of 5,425).
+
+The IDOR/BOLA traversal replay (each IDOR CVE's endpoint documented, 12
+object IDs requested in turn through the BOLA tracker) is caught for 10
+of 10 endpoints, with no single-ID false positive.
+
+The WAF's number in the regression check does not move: none of this
+changes a WAF rule.
+
+### Reproducing it
+
+```bash
+S=$WAFI_DATASETS_DIR/02_splits
+cargo build --release -p wafi-core --example waf_verdicts --example api_cve_eval
+target/release/examples/waf_verdicts --crs third_party/coreruleset \
+  --eval $S/api_security/cves_api_security.jsonl.zst > waf.jsonl
+target/release/examples/api_cve_eval --cves $S/api_security/cves_api_security.jsonl.zst \
+  --waf waf.jsonl [--before] \
+  [--benign $S/val/benign_full.jsonl.zst --benign $S/val/benign_hard_api.jsonl.zst]
+```
+
+On an 8-vCPU machine the CVE part takes well under a second, and
+`--benign` with `val/benign_full` about 3 s more (one thread). `API_CVE_EVAL_DEBUG=1` prints each refusal
+under the product's contract with its reason.
+
 ## The detection regression check
 
 `scripts/waf/regression.sh` checks that a change does not make the
@@ -1336,10 +1540,12 @@ Commit `9ad67c6`, CRS 4.32.0, snapshot `20261230_v2.1` (salt
 - `eval_temporal/benign_full` is `wafi_hard_benign` only: requests built
   to be hard, so its rate is high; it is a regression signal, not a
   deployment's FPR.
-- The API security CVEs are mostly access-control flaws (undocumented
-  endpoints, missing authorisation, object ids), requests that carry no
-  attack syntax for the WAF to see; the API security engine catches them
-  ([Baseline on wafi-datasets](#baseline-on-wafi-datasets-2026-12-30)).
+- The API security CVEs are mostly access-control flaws (missing
+  authentication or authorization, object IDs of other users), requests
+  that carry no attack syntax for the WAF to see; the API protection with
+  the vulnerable product's contract catches 37% of the requests, and the
+  WAF and it together 46%
+  ([API security: what catches the API CVEs](#api-security-what-catches-the-api-cves-2026-12-30)).
   The WAF's 12% is gated only as a regression signal.
 
 ## Results
@@ -2400,8 +2606,10 @@ wafi-datasets' `docs/WAFI_INTEGRATION.md` has the commands) replays the
 
 The contract holds no CVE pattern, so a CVE request is refused because its
 endpoint is undocumented (`unknown_endpoint`, every refusal); the one
-passed is `GET /health`, which the contract documents as public. By
-category (all CVEs): `auth_bypass_bac` 1,018/1,019, `shadow_exposure`
+passed is `GET /health`, which the contract documents as public. (The
+contract is of an unrelated API, so this is not a detection rate: see
+[API security: what catches the API CVEs](#api-security-what-catches-the-api-cves-2026-12-30).)
+By category (all CVEs): `auth_bypass_bac` 1,018/1,019, `shadow_exposure`
 317/317, `graphql` 60/60, `idor_bola` 34/34.
 
 With `--benign`, a contract learned per site (Host) from every other
