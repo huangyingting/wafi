@@ -273,8 +273,10 @@ What to do with a finding, from either place:
 
 - **A fuzz input**: reproduce it with
   `cd fuzz && cargo +nightly fuzz run <target> <input>`
-  (`crates/wafi-http/fuzz` for the HTTP workspace), fix the bug, and add
-  the input as a regression test or a seed.
+  (`crates/wafi-http/fuzz` for the HTTP workspace). Find which side is
+  wrong (a differential target's assertion can be the harness's mistake),
+  fix it with a regression test in the crate, and add the input to the
+  target's seeds (`fuzz/seeds/<target>/`, named for what it found).
 - **A differential test**: rerun it with the seed and scale it printed,
   `cd tools/compare && COMPARE_SEED=<date> COMPARE_SCALE=20 cargo test --profile compare --test <file>`.
 - **The instruction counts**: a regression is a change that made the code

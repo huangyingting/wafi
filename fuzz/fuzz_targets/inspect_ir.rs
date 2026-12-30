@@ -96,9 +96,13 @@ fuzz_target!(|data: &[u8]| {
     };
     r.set_method("POST");
     r.set_protocol("HTTP/1.1");
-    r.set_uri(&target);
+    // The request's own text, as the transaction (`add_request_header`) and
+    // the IR make it: a code point of the stand-ins' range it sends becomes
+    // the stand-ins of its bytes (wafi_inspect::bytes).
+    let text = wafi_inspect::bytes::text_str;
+    r.set_uri(&text(&target));
     for (n, v) in &headers {
-        r.add_header(n, v);
+        r.add_header(&text(n), &text(v));
     }
     // The IR processes an empty body too, as the transaction does.
     {

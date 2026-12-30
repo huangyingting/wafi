@@ -20,7 +20,10 @@ cargo +nightly fuzz run yaml fuzz/corpus/yaml fuzz/seeds/yaml   # one, by hand
 
 - **Seeds** are in `seeds/<target>` (small, kept in the repository).
   Differential targets use the seeds of the target they compare (`diff_yaml`
-  uses `seeds/yaml`).
+  uses `seeds/yaml`). An input that once failed is kept there too, once
+  its bug (or the target's) is fixed, under a name saying what it found
+  (`seeds/inspect_ir/cookie-stand-in-code-point-1`), so every run tries it
+  again; the fix itself gets a regression test in its crate.
 - **Corpora** grow in `corpus/<target>` (not kept).
 - **Crashes, hangs** (over 10 s) and runs out of memory (4 GiB) land in
   `artifacts/<target>/`. To reproduce one:
@@ -70,7 +73,7 @@ nothing hangs or exhausts memory). Each also checks:
 | `waf_request` | whole requests (request line, headers, body) through the gateway's rules (OWASP CRS, `third_party/coreruleset`, the gateway's tuning) | an intervention's status is a status |
 | `form` | query strings and form bodies through serde (`wafi_common::form`) | pairs written and read back are the same |
 | `xml` | the WAF's XML body reader (`wafi_inspect::xml`, re-exported by wafi-modsec) | each event takes input forward; attribute values normalise or fail cleanly |
-| `inspect_ir` | whole requests through wafi-inspect's IR | every part within its budgets |
+| `inspect_ir` | whole requests through wafi-inspect's IR | every part within its budgets; arguments, body error and cookies as wafi-modsec's request model reads them from the same text |
 | `h3_frame` | HTTP/3 frames as the server reads a stream (`wafi_http::proto::h3::frame`) | a decoded SETTINGS re-encodes to what decodes alike |
 | `h3_qpack` | QPACK field sections (`wafi_http::proto::h3::qpack`) | within the size limit; what decodes re-encodes to the same fields |
 | `websocket` | WebSocket frames, server and client side, with and without permessage-deflate (`wafi_http::ws`) | under small limits, so the limit paths run |
