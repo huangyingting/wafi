@@ -39,10 +39,15 @@
 //!
 //! Usage:
 //!   cargo run --release -p wafi-core --example api_cve_eval -- \
-//!     --cves $WAFI_DATASETS_DIR/02_splits/api_security/cves_api_security.jsonl.zst \
+//!     --cves $WAFI_DATASETS_DIR/02_splits/api_security/cves_api_security_temporal.jsonl.zst \
 //!     [--waf waf_verdicts.jsonl] [--before] \
 //!     [--benign $WAFI_DATASETS_DIR/02_splits/val/benign_full.jsonl.zst]... \
 //!     [--benign-limit 5000]
+//!
+//! A record the dataset assigns to `locked_holdout` (its `eval_split`) is
+//! refused: `cves_api_security` holds 944 of them, so the CVEs to measure
+//! are `cves_api_security_temporal` (docs/benchmarks/evaluation.md,
+//! "Holdout rule").
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
@@ -81,6 +86,8 @@ struct ApiCveRecord {
     body: String,
     #[serde(default)]
     body_b64: Option<String>,
+    #[serde(default)]
+    eval_split: Option<String>,
 }
 
 impl ApiCveRecord {
@@ -109,6 +116,8 @@ struct BenignRecord {
     body: String,
     #[serde(default)]
     body_b64: Option<String>,
+    #[serde(default)]
+    eval_split: Option<String>,
 }
 
 /// The classes of flaw, in the order [`classify`] tries them, with the
@@ -234,7 +243,26 @@ fn zstd_lines(path: &str) -> anyhow::Result<(Child, std::io::Lines<BufReader<Chi
     Ok((child, reader.lines()))
 }
 
-fn read_records<T: serde::de::DeserializeOwned + 'static>(
+/// A record's split, for the holdout rule.
+trait Split {
+    fn split(&self) -> Option<&str>;
+}
+
+impl Split for ApiCveRecord {
+    fn split(&self) -> Option<&str> {
+        self.eval_split.as_deref()
+    }
+}
+
+impl Split for BenignRecord {
+    fn split(&self) -> Option<&str> {
+        self.eval_split.as_deref()
+    }
+}
+
+/// The records of `path` (at most `limit`, 0: all); an error on a
+/// `locked_holdout` one, which is never measured.
+fn read_records<T: serde::de::DeserializeOwned + Split + 'static>(
     path: &str,
     limit: usize,
 ) -> anyhow::Result<Vec<T>> {
@@ -245,7 +273,15 @@ fn read_records<T: serde::de::DeserializeOwned + 'static>(
         if line.trim().is_empty() {
             continue;
         }
-        out.push(wafi_common::json::from_str(&line)?);
+        let rec: T = wafi_common::json::from_str(&line)?;
+        if rec.split() == Some("locked_holdout") {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!(
+                "{path}: a locked_holdout record; it is never measured (use cves_api_security_temporal)"
+            );
+        }
+        out.push(rec);
         if limit != 0 && out.len() >= limit {
             break;
         }

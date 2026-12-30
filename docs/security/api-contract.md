@@ -255,8 +255,8 @@ What they do not do, and why:
 - Not added, because they did not hold for any API: refusing ambiguous
   path encodings (`%2F`, `%5C`, dot segments) refused 3.2% of legitimate
   requests in wafi-datasets' `val/benign_full` (APIs such as GitLab's put
-  `%2F` in path parameters), and caught 6 API CVE requests the WAF did
-  not; URLs to internal addresses in parameters (SSRF) are the WAF's
+  `%2F` in path parameters), and caught 5 of the 2025–2026 API CVE
+  requests the WAF did not; URLs to internal addresses in parameters (SSRF) are the WAF's
   (the CRS's rules 934xxx), and legitimately appear in internal admin
   APIs; a method-override header (`X-HTTP-Method-Override`) is used by
   legitimate clients (9 requests of `val/benign_hard`), and which method
@@ -269,8 +269,8 @@ the three on arbitrary headers, query strings and bodies.
 
 On wafi-datasets' validation traffic (`val/benign_full`, `benign_hard`,
 `benign_hard_api` and `eval_temporal/benign_full`, 152,000 legitimate
-requests) the three checks refuse none; on the API security CVEs they
-refuse 11 requests, 10 CVEs ([section 7](#7-what-the-api-protection-catches-of-the-api-security-cves)).
+requests) the three checks refuse none; on the 2025–2026 API security
+CVEs they refuse 8 requests, 7 CVEs ([section 7](#7-what-the-api-protection-catches-of-the-api-security-cves)).
 
 ## 4. Security and memory invariants
 
@@ -341,10 +341,13 @@ security flaws (Nuclei templates and a GraphQL payload set; three in five
 published 2023–2026):
 `02_splits/api_security/cves_api_security.jsonl.zst`, 1,625 requests of
 965 CVEs or advisories, of which `cves_api_security_temporal.jsonl.zst`
-is the 2025–2026 part (681 requests, 398 CVEs). Most are access-control
-flaws: a well-formed request that reaches an operation without the
-authentication or authorization it needs, with nothing in its syntax for
-a WAF to see. The default WAF refuses 12.1% of the requests.
+is the 2025–2026 part (681 requests, 398 CVEs). The other 944 requests
+are ones the dataset assigns to its locked holdout, which is not
+evaluated on (evaluation.md, **Holdout rule**), so the numbers here are
+on the 2025–2026 part. Most are access-control flaws: a well-formed
+request that reaches an operation without the authentication or
+authorization it needs, with nothing in its syntax for a WAF to see. The
+default WAF refuses 8.7% of the requests.
 
 What the API protection adds depends on what the operator gives it, so it
 is measured under deployments an operator could have, each request
@@ -353,25 +356,25 @@ classed, how the contract an operator would have for the vulnerable
 product is built, what is credited and what is not) and the table per
 class are in [evaluation.md](../benchmarks/evaluation.md#api-security-what-catches-the-api-cves-2026-12-30);
 `cargo run --release -p wafi-core --example api_cve_eval` reproduces them.
-In short, on `cves_api_security` (2026-12-30):
+In short, on `cves_api_security_temporal` (2026-12-30):
 
-| Deployment | Requests refused | CVEs with a request refused (of 965) |
+| Deployment | Requests refused | CVEs with a request refused (of 398) |
 | --- | ---: | ---: |
-| The WAF (CRS and semantic rules, as shipped) | 12.1% | 131 |
-| API protection without a contract (before the checks of [Checks without a contract](#checks-without-a-contract) → after) | 0% → 0.7% | 0 → 10 |
-| API protection with the vulnerable product's contract, the gateway verifying credentials (before → after) | 36.9% → 37.2% | 395 → 400 |
-| The WAF and the product's contract together (before → after) | 45.5% → 45.8% | 471 → 476 |
+| The WAF (CRS and semantic rules, as shipped) | 8.7% | 36 |
+| API protection without a contract (before the checks of [Checks without a contract](#checks-without-a-contract) → after) | 0% → 1.2% | 0 → 7 |
+| API protection with the vulnerable product's contract, the gateway verifying credentials (before → after) | 40.4% → 41.0% | 182 → 186 |
+| The WAF and the product's contract together (before → after) | 46.7% → 47.3% | 203 → 207 |
 
 The contract is what catches access-control flaws: an operation the
 product's documentation says needs authentication refuses a request
 without a credential the gateway verified (`auth_violation`), whatever the
 product's own code forgets, and a forged or default credential (a JWT
 signed with a product's hard-coded secret) is not one the gateway
-verifies. 64.9% of the requests exploiting broken function-level
-authorization, 59.5% of those exploiting missing authentication and 73.8%
+verifies. 63.6% of the requests exploiting broken function-level
+authorization, 51.9% of those exploiting missing authentication and 63.3%
 of the IDOR/BOLA ones are refused this way. What it cannot reach, and
 why:
-- **Shared dispatchers** (158 requests, 118 CVEs, of the
+- **Shared dispatchers** (107 requests, 77 CVEs, of the
   access-control classes): one script serving many functions chosen by a
   parameter (WordPress's `admin-ajax.php?action=...` and
   `?rest_route=...`, `admin-post.php`, front controllers, SOAP and
@@ -380,23 +383,23 @@ why:
   the others. Letting a contract key an operation on the selecting
   parameter (in the query, or in the body once it is read) would close
   this; it is a change to the contract's matching that is not made yet.
-- **Flaws in public operations** (219 requests, 140 CVEs, of the
+- **Flaws in public operations** (108 requests, 68 CVEs, of the
   access-control classes): registration, sign-in, password reset and
   account recovery are public by design, and the flaw is in what they
   accept (a role in the registration form, a reset token not checked).
   The product's real schema (`readOnly` on the role, `additionalProperties:
   false`) and `anonymous_privilege_write` catch some; the rest is the
   application's logic.
-- **Data exposure** (404 requests): an endpoint, public or not, returning
+- **Data exposure** (102 requests): an endpoint, public or not, returning
   more than it should. That is visible only in the response (`writeOnly`
   properties, sensitive-data scanning), and the proofs of concept have no
   responses, so it is not measured here.
-- **Exposed files and debug endpoints** (58 requests): a real contract
+- **Exposed files and debug endpoints** (31 requests): a real contract
   does not describe `/actuator/heapdump` or a log file, so they would be
   `unknown_endpoint`; the evaluation documents every path a proof of
   concept calls, so it does not credit that.
 - **Injection, open redirect, SSRF** are the WAF's; **enumeration and
-  brute force** (22 requests) are rate limits'.
+  brute force** (8 requests) are rate limits'.
 
 An earlier evaluation replayed these requests against the contract of an
 unrelated API (orders and users) and reported 99.9% refused as unknown

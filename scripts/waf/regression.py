@@ -15,6 +15,11 @@ Exit status: 0 every gated metric is within tolerance of the baseline (or
 differ from what the baseline was measured on (or another error).
 
 Stdlib only. Validation and evaluation splits only: never locked_holdout.
+A record carries the split the dataset assigns it (`eval_split`), and a
+slice can mix them: api_security/cves_api_security holds 944
+`locked_holdout` records beside its 681 `eval_temporal` ones, so the check
+reads cves_api_security_temporal (those 681) instead, and refuses (exit 2)
+any line whose `eval_split` is `locked_holdout`.
 """
 
 import argparse
@@ -32,7 +37,8 @@ SLICES = (
     ("val", "benign_full", "fpr"),
     ("eval_temporal", "attacks_in_scope", "tpr"),
     ("eval_temporal", "benign_full", "fpr"),
-    ("api_security", "cves_api_security", "tpr"),
+    # Not cves_api_security: 944 of its records are locked_holdout.
+    ("api_security", "cves_api_security_temporal", "tpr"),
 )
 # Default tolerances, used when the baseline sets none: in percentage
 # points by kind, and a change of at most `min_requests` requests always
@@ -51,6 +57,11 @@ def measure(out):
         path = out / f"{split}__{slc}.jsonl"
         rows = [json.loads(line) for line in path.open()]
         name = f"{split}/{slc}"
+        held = sum(1 for r in rows if r.get("eval_split") == "locked_holdout")
+        if held:
+            raise ValueError(f"{name}: {held} locked_holdout records; the check never reads them")
+        if any("eval_split" not in r for r in rows):
+            raise ValueError(f"{name}: lines without eval_split (an older waf_verdicts)")
         dropped[name] = sum(1 for r in rows if r["dropped_headers"])
 
         def put(key, sub):

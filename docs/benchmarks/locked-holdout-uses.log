@@ -2,3 +2,5 @@
 # "Holdout rule"), appended by scripts/waf/semantic-eval.sh and
 # semantic_ab.py: date (UTC), commit or tool and set, user, reason.
 # Commit the lines with the numbers they produced.
+2026-12-30T14:09:38Z	scripts/waf/regression.sh (b748cc8 to 91c972a) api_security/cves_api_security	regression check	944 locked_holdout records inside the gated api_security slice, measured as totals by every run until the check moved to cves_api_security_temporal
+2026-12-30T17:41:00Z	api_cve_eval (91c972a) api_security/cves_api_security	azadmin@AgentOS	API CVE evaluation by class of flaw; its 944 locked_holdout records read as totals only, before they were noticed; numbers kept in evaluation.md as measured once

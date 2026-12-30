@@ -6,6 +6,12 @@
 # slices and the zero-shot CVE slices, in process, compared with
 # scripts/waf/baseline.json.
 #
+# It never reads a locked_holdout record (the dataset's holdout rule): only
+# val, eval_temporal and api_security slices, and of the API security CVEs
+# cves_api_security_temporal (cves_api_security holds 944 records the
+# dataset assigns to locked_holdout). regression.py refuses any measured
+# line whose eval_split is locked_holdout.
+#
 #   [WAFI_DATASETS_DIR=<artifacts>] scripts/waf/regression.sh [--fetch]
 #       [--revision REV] [--update] [--bin PATH] [--out DIR] [--threads N]
 #       [--crs DIR]

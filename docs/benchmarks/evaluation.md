@@ -1135,9 +1135,9 @@ A run of the three slices takes about 10 s on 46 threads.
 ### The question
 
 wafi-datasets' `api_security` split is a set of proofs of concept of
-published API security flaws. The default WAF refuses 12.1% of its
-requests (the [detection regression check](#the-detection-regression-check)
-gates that number), because most of the flaws are about access control:
+published API security flaws. The default WAF refuses 8.7% of the
+requests of its 2025–2026 part (the [detection regression
+check](#the-detection-regression-check) gates that number), because most of the flaws are about access control:
 the request is well-formed and reaches an operation without the
 authentication or authorization it needs, and nothing in its syntax is an
 attack. WaFi's API protection (the contract engine,
@@ -1254,9 +1254,63 @@ counted like a refused exploit, so the CVE count is an upper bound.
 
 ### Results
 
-On `cves_api_security` (1,625 requests, 965 CVEs), before and after the
-checks that need no contract were added (`--before` leaves them out),
-share of requests refused:
+The numbers to compare against are on `cves_api_security_temporal` (681
+requests, 398 CVEs, all `eval_temporal`), before and after the checks that
+need no contract were added (`--before` leaves them out), as the share of
+requests refused:
+
+| Class | Requests | CVEs | WAF | No contract (before → after) | Product contract (before → after) | WAF or product contract (before → after) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `missing_authentication` | 260 | 148 | 11.9% | 0.0% → 0.4% | 51.5% → 51.9% | 60.0% → 60.4% |
+| `data_exposure` | 102 | 69 | 4.9% | 0.0% | 0.0% | 4.9% |
+| `privilege_escalation` | 82 | 36 | 3.7% | 0.0% → 3.7% | 36.6% → 40.2% | 37.8% → 41.5% |
+| `forged_credential` | 48 | 29 | 4.2% | 0.0% | 77.1% | 77.1% |
+| `bfla` | 44 | 30 | 0.0% | 0.0% | 63.6% | 63.6% |
+| `routing_desync` | 32 | 17 | 3.1% | 0.0% → 6.2% | 71.9% | 71.9% |
+| `exposed_resource` | 31 | 24 | 19.4% | 0.0% | 0.0% | 19.4% |
+| `idor_bola` | 30 | 16 | 0.0% | 0.0% | 63.3% | 63.3% |
+| `injection` | 23 | 12 | 17.4% | 0.0% | 0.0% | 17.4% |
+| `ssrf` | 9 | 4 | 33.3% | 0.0% → 22.2% | 22.2% | 33.3% |
+| `rate_quantity` | 8 | 4 | 0.0% | 0.0% | 0.0% | 0.0% |
+| `graphql` | 5 | 3 | 0.0% | 0.0% | 40.0% | 40.0% |
+| `open_redirect` | 5 | 4 | 80.0% | 0.0% | 0.0% | 80.0% |
+| `other` | 2 | 2 | 0.0% | 0.0% | 0.0% | 0.0% |
+| **all** | 681 | 398 | 8.7% | 0.0% → 1.2% | 40.4% → 41.0% | 46.7% → 47.3% |
+
+| CVEs with a request refused (of 398) | Before | After |
+| --- | ---: | ---: |
+| WAF | 36 | 36 |
+| No contract | 0 | 7 |
+| Product contract | 182 | 186 |
+| WAF or product contract | 203 | 207 |
+
+What refuses them under the product's contract (after): `auth_violation`
+269 requests, `trusted_header_spoofing` 5, `anonymous_privilege_write` 3,
+the GraphQL guard 2. Of the requests in CISA's catalogue of known
+exploited vulnerabilities, it refuses 31 of 75. Without a contract:
+`trusted_header_spoofing` 5, `anonymous_privilege_write` 3.
+
+**Where the product's contract passes access-control flaws.** Of the 496
+requests of the six classes whose operations it makes require
+authentication, it refuses 271 as unauthenticated (or by another check);
+it passes 108 (68 CVEs) because they go to a public entry point (the flaw
+is in registration, sign-in or password reset, or the request is the
+template's version check of a public page) and 107 (77 CVEs) because they
+go to a shared dispatcher. 10 requests have a request target that is not
+a path (the HTTP parser's to refuse) and are not judged. Keying a
+contract's operation on a dispatcher's selecting parameter would let an
+operator require authentication per action; it is the largest gap the
+classification shows in the contract engine, and is not built yet.
+
+**The whole set, holdout records included (measured once, 2026-12-30).**
+These numbers were first measured on all of `cves_api_security` (1,625
+requests, 965 CVEs), before the 944 `locked_holdout` records in it were
+noticed; the run is recorded in
+[`locked-holdout-uses.log`](locked-holdout-uses.log), only totals were
+read, and no check was designed from them. They are kept for the record,
+not to be measured again: WAF 12.1%; no contract 0% → 0.7% (0 → 10
+CVEs); product contract 36.9% → 37.2% (395 → 400 CVEs); WAF or product
+contract 45.5% → 45.8% (471 → 476 CVEs). Per class:
 
 | Class | Requests | CVEs | WAF | No contract (before → after) | Product contract (before → after) | WAF or product contract (before → after) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -1276,44 +1330,10 @@ share of requests refused:
 | `ssrf` | 9 | 4 | 33.3% | 0.0% → 22.2% | 22.2% | 33.3% |
 | **all** | 1,625 | 965 | 12.1% | 0.0% → 0.7% | 36.9% → 37.2% | 45.5% → 45.8% |
 
-| CVEs with a request refused (of 965) | Before | After |
-| --- | ---: | ---: |
-| WAF | 131 | 131 |
-| No contract | 0 | 10 |
-| Product contract | 395 | 400 |
-| WAF or product contract | 471 | 476 |
-
-On the 2025–2026 part (`cves_api_security_temporal`, 681 requests, 398
-CVEs): WAF 8.7%; no contract 0% → 1.2%; product contract 40.4% → 41.0%;
-together 46.7% → 47.3% of requests, 203 → 207 CVEs.
-
-What refuses them under the product's contract (after):
-`auth_violation` 555 requests, the GraphQL guard 32 (on the payload set's
-generic `/search?q=` endpoint, where its requests are sent),
-`trusted_header_spoofing` 5, `param_location_conflict` 4,
-`anonymous_privilege_write` 3, `param_validation` 3, `unknown_endpoint` 2
-(WebDAV's `PROPFIND`, which OpenAPI cannot describe), `schema_drift` 1,
-`unsigned_token` 1. Of the requests in CISA's catalogue of known
-exploited vulnerabilities, it refuses 88 of 169. Without a contract:
-`anonymous_privilege_write` 5, `trusted_header_spoofing` 5,
-`unsigned_token` 1.
-
-**Where the product's contract passes access-control flaws.** Of the 950
-requests of the six classes whose operations it makes require
-authentication, it refuses 557 as unauthenticated (or by another check);
-it passes 219 (140 CVEs) because they go to a public entry point (the
-flaw is in registration, sign-in or password reset, or the request is the
-template's version check of a public page) and 158 (118 CVEs) because
-they go to a shared dispatcher. 13 requests have a request target that is
-not a path (the HTTP parser's to refuse) and are not judged. Keying a
-contract's operation on a dispatcher's selecting parameter would let an
-operator require authentication per action; it is the largest gap the
-classification shows in the contract engine, and is not built yet.
-
 **What is out of reach of the API protection, and why.** Data exposure
-(404 requests) shows only in responses, which the proofs of concept do
+(102 requests) shows only in responses, which the proofs of concept do
 not have (the response checks, `writeOnly` and sensitive data, are not
-measured here). Exposed files and debug endpoints (58) would be unknown
+measured here). Exposed files and debug endpoints (31) would be unknown
 endpoints to a real contract, which rule 1 does not credit. Injection,
 open redirect and SSRF are the WAF's; enumeration and brute force are
 rate limits'. Flaws in public operations need the product's real schema
@@ -1345,8 +1365,8 @@ changes a WAF rule.
 S=$WAFI_DATASETS_DIR/02_splits
 cargo build --release -p wafi-core --example waf_verdicts --example api_cve_eval
 target/release/examples/waf_verdicts --crs third_party/coreruleset \
-  --eval $S/api_security/cves_api_security.jsonl.zst > waf.jsonl
-target/release/examples/api_cve_eval --cves $S/api_security/cves_api_security.jsonl.zst \
+  --eval $S/api_security/cves_api_security_temporal.jsonl.zst > waf.jsonl
+target/release/examples/api_cve_eval --cves $S/api_security/cves_api_security_temporal.jsonl.zst \
   --waf waf.jsonl [--before] \
   [--benign $S/val/benign_full.jsonl.zst --benign $S/val/benign_hard_api.jsonl.zst]
 ```
@@ -1411,12 +1431,23 @@ parser; the run counts such requests (315 attack requests of v2.1's
 | Metric | Slices | Gated |
 | --- | --- | --- |
 | TPR: all, and per construct grade (`strong_construct`, `minimal_probe`) | `val/attacks_in_scope`, `eval_temporal/attacks_in_scope` | yes |
-| TPR | `api_security/cves_api_security` | yes |
+| TPR | `api_security/cves_api_security_temporal` | yes |
 | FPR | `val/benign_hard`, and per subtype (`api`, `cookies`, `prose`); `val/benign_full`; `eval_temporal/benign_full` | yes |
 | TPR or FPR per source (`wamm`, `openappsec_legit`, ...) | every slice | no: printed when it changed, to show where a change comes from |
 
 `locked_holdout` is never read, and `train` is not used (see the
-[holdout rule](#holdout-rule)).
+[holdout rule](#holdout-rule)). A slice can mix splits: each record
+carries the split the dataset assigns it (`eval_split`), and
+`api_security/cves_api_security` holds 944 `locked_holdout` records
+beside 681 `eval_temporal` ones (its 2025–2026 CVEs). So the check reads
+`cves_api_security_temporal`, which is exactly those 681, and never
+downloads or opens `cves_api_security`. As a guard, `waf_verdicts` writes
+each record's `eval_split` on its line and `regression.py` stops (exit
+2) on a `locked_holdout` one, so a slice that gains holdout records in a
+later snapshot cannot be measured by mistake. Until 2026-12-30 the check
+gated `cves_api_security` whole, so those 944 records were measured (as
+totals, by every run); they are recorded in
+[`locked-holdout-uses.log`](locked-holdout-uses.log).
 
 ### Tolerance and determinism
 
@@ -1543,10 +1574,10 @@ Commit `9ad67c6`, CRS 4.32.0, snapshot `20261230_v2.1` (salt
 - The API security CVEs are mostly access-control flaws (missing
   authentication or authorization, object IDs of other users), requests
   that carry no attack syntax for the WAF to see; the API protection with
-  the vulnerable product's contract catches 37% of the requests, and the
-  WAF and it together 46%
+  the vulnerable product's contract catches 41% of the requests, and the
+  WAF and it together 47%
   ([API security: what catches the API CVEs](#api-security-what-catches-the-api-cves-2026-12-30)).
-  The WAF's 12% is gated only as a regression signal.
+  The WAF's rate is gated only as a regression signal.
 
 ## Results
 

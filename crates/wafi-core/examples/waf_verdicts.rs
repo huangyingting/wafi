@@ -12,8 +12,8 @@
 //!     --crs third_party/coreruleset --eval val/benign_hard.jsonl.zst \
 //!     [--policy security.toml] [--threads 48] > out.jsonl
 //!
-//! A line: the record's `id`, `source`, `construct_grade` (`grade`) and
-//! `benign_hard_subtype` (`subtype`);
+//! A line: the record's `id`, `source`, `construct_grade` (`grade`),
+//! `benign_hard_subtype` (`subtype`) and `eval_split`;
 //! `refused`: whether the WAF's verdict refuses the request (what a site
 //! whose `waf.mode` is `block` does; in `detect` it is recorded); `rules`:
 //! the attack rules of the verdict. A header the gateway's HTTP parser
@@ -49,6 +49,8 @@ struct Record {
     construct_grade: String,
     #[serde(default)]
     benign_hard_subtype: Option<String>,
+    #[serde(default)]
+    eval_split: Option<String>,
     method: String,
     uri: String,
     #[serde(default)]
@@ -67,6 +69,10 @@ struct Line<'a> {
     source: &'a str,
     grade: &'a str,
     subtype: Option<&'a str>,
+    /// The split the dataset assigns the record (`val`, `eval_temporal`,
+    /// `locked_holdout`, ...): the regression check refuses to measure a
+    /// `locked_holdout` one.
+    eval_split: Option<&'a str>,
     refused: bool,
     rules: Vec<String>,
     dropped_headers: usize,
@@ -129,6 +135,7 @@ fn run(waf: &Waf, scope: &ScopeKey, rec: &Record) -> String {
         source: &rec.source,
         grade: &rec.construct_grade,
         subtype: rec.benign_hard_subtype.as_deref(),
+        eval_split: rec.eval_split.as_deref(),
         refused: verdict.is_some(),
         rules: verdict.map(|v| v.rules).unwrap_or_default(),
         dropped_headers: dropped,
