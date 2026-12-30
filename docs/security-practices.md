@@ -214,50 +214,40 @@ Companion documents:
    raw request bytes, and maintain a strict 1-to-1 bijection for stand-in
    code points so bytes `>= 0x80` are never lost or conflated (verified by
    `standin_bijection.rs`).
-4. **Prevent SecLang lexer/parser smuggling without breaking v3 rules (#128).**
-   Track directive boundaries (`Lexer::next_top_level_token`) separately from
-   mid-directive continuations so stray `\` + newline between top-level
-   directives is ignored like ModSecurity v3, while quoted values, comments,
-   and chained rules cannot smuggle or detach actions (Pass-17..28, #128).
+4. **Keep SecLang parsing strict and fail-fast on operator configs (#128).**
+   `wafi-modsec/src/parser/` parses trusted operator rule files, not hostile
+   network traffic: track top-level directive boundaries
+   (`Lexer::next_top_level_token`) so stray `\` + newline between top-level
+   directives keeps ModSecurity v3 compatibility (#128) without adding
+   malformed-quote recovery or smuggling heuristics. Malformed quotes and
+   syntax errors fail fast (including under `ignore_errors`,
+   `fail_closed_malformed_quotes_under_ignore_errors`), while API-submitted
+   virtual patches enforce strict inline validation (`parser/inline.rs`).
 
 ## 4. Audit-log redaction invariants (`sanitiseArg`, `sanitiseMatched`)
 
-Audit redaction (`crates/wafi-modsec/src/engine/transaction/audit.rs`) must
-**never leak a targeted secret into the audit log**.
+Audit redaction (`crates/wafi-modsec/src/engine/transaction/audit.rs`,
+`audit/redact.rs`, `audit/structured.rs`) must **never leak a targeted secret
+into the audit log**—enforced **fail-closed**, without maintaining a second
+fault-tolerant protocol parser inside `audit.rs`.
 
-> **Policy update (2026-12-30):** Achieve this invariant **fail-closed**, not
-> by extending a second fault-tolerant parser inside `audit.rs`. On valid
-> parsed bodies, mask the spans already recorded by `wafi-inspect`; on
-> malformed or header/body-ambiguous requests (`REQBODY_ERROR != 0`, duplicate
-> or ambiguous `Content-Type`), redact or truncate the entire body when any
-> `sanitise*` action is active. Items 1–4 below describe the frozen legacy
-> invariants of the current `audit.rs` implementation until its planned
-> simplification—do **not** add new salvage parsers to `audit.rs`.
-
-1. **Non-destructive, length-preserving raw-aligned passes.**
-   Every format redactor (`MULTIPART`, `XML`, `JSON`, `URLENCODED`) runs over
-   the original raw bytes keeping `masked.len() == raw.len()` and merges its
-   mask into the output buffer so overlapping polyglot or multi-header bodies
-   cannot shift byte offsets and expose secrets (Pass-6..35).
-2. **Preserve comma-folded `Content-Type` boundaries in `O(L)` total bytes.**
-   A boundary may contain `,multipart/...` (unquoted, single-quoted, or paired
-   with earlier quotes). `find_all_multipart_content_types` must preserve
-   these spans **without** emitting `O(K^2)` suffix slices on 500-header
-   folded inputs: emit the full suffix `ct[start_off..]` only for the first
-   and last parameterized `multipart/` segments (`<= 2 * L` bytes) plus
-   bounded local joins across up to 4 adjacent `multipart/` segments
-   (`<= 5 * L` bytes total; Pass-35 Alert #4 + `P7-10`).
-3. **Defend against decoy eviction with head + tail pools.**
-   When an attacker sends hundreds of decoy `Content-Type` boundaries before
-   the real boundary (`P7-10`), always retain bounded head **and** tail pools
-   (`head_cap` + `tail_cap`) so the last boundary is never evicted.
-4. **Never let malformed XML declarations mask or skip real elements.**
-   `skip_xml_declaration_bounded` tracks `first_quoted_gt`, bails immediately
-   on invalid internal-subset tokens (`<secret>` inside `<!DOCTYPE r [...]>`),
-   and rescans embedded `<!DOCTYPE` tails in bounded linear passes so secrets
-   hidden inside or after malformed declarations are always redacted (Pass-35
-   Alerts #1–#2).
-5. **Harden log storage and serialization.**
+1. **Clean bodies mask parsed spans or strict structures in `O(N)`.**
+   - Clean, unambiguous `MULTIPART` bodies reuse `RequestData`'s already-parsed
+     `multipart_value_spans`.
+   - Clean `JSON`, `XML`, and `URLENCODED` request/response bodies use strict,
+     bounded (`MAX_REDACT_DEPTH = 128`), length-preserving raw-byte maskers
+     (`audit/structured.rs`).
+2. **Malformed or ambiguous bodies fail closed to whole-body `[REDACTED]`.**
+   Whenever `sanitise*` targets body arguments or matched values and the body
+   has `REQBODY_ERROR != 0`, strict-parser errors, duplicate/ambiguous
+   `Content-Type` headers, syntax errors, or depth overflow, Part C / Part E
+   (and `REQUEST_BODY` / `RESPONSE_BODY` match excerpts) are replaced whole
+   with `[REDACTED]`. Never add malformed-body salvage parsers to `audit/`.
+3. **Consistent header, cookie, and matched-value masking.**
+   Request/response headers, cookies, and `sanitiseMatched` spans (with
+   `(keep_head, keep_tail)` bounds) are masked consistently across both native
+   and JSON audit-log formats.
+4. **Harden log storage and serialization.**
    Escape index entries, validate UTF-8, open log files with `O_NOFOLLOW`
    against symlink attacks, and prevent native audit-log boundary/part-header
    injection (`audit_index_escaping_json_utf8_sanitise_and_symlink_hardening`,
@@ -271,8 +261,8 @@ stack** (`engineering-lessons.md` §1.5–§1.6).
 
 | Anti-pattern that caused a DoS | Fix pattern used in WaFi | Reference |
 | --- | --- | --- |
-| Repeated forward scan for unclosed `<!DOCTYPE [`, `<!--`, `<?` | Precompute `XmlLastDelims`, lazy sorted `>` table (`XmlDeclMemo::next_gt`), dead-state bitmask memoization (`dead: Vec<u32>`), and deep-bracket step budget | `audit.rs` (`P7-10`, Pass-25..35) |
-| Emitting `ct[start_off..]` for every segment of a 500-way comma-folded header (17.76 s in `P7-10`) | Emit full suffix only for first + last parameterized segment plus bounded `<= 4`-segment local joins (`O(L)` total bytes, `< 1.4 s`) | `audit.rs::find_all_multipart_content_types` |
+| Malformed XML declarations or 500-way comma-folded headers triggering `O(N^2)` salvage rescans in audit redaction | Fail closed to whole-body `[REDACTED]` in `O(1)` on malformed/ambiguous bodies under active `sanitise*` instead of maintaining a second salvage parser | `audit/redact.rs` (`P7-10`, P1) |
+| Semantic lexer backtracking, unclosed delimiters, or XML/XXE entity expansion blowup | Strictly monotonic cursor progress per loop iteration plus bounded entity/encoding expansion caps | `wafi-semantic` (`surgical_dos_and_xxe_regressions`) |
 | Nested recursion on hostile syntax (`((((...`) overflowing a 2 MiB stack | Explicit depth caps (e.g., 256) and iterative stacks, tested on a 2 MiB spawned thread | `T1`, `ecma_regex.rs`, `schema_recursion.rs` |
 | Repeated key/path expansion in JSON/XML (`54 KB` -> 9.0 s CPU) | Charge names + values to `ArgumentBudget` (`max(8 * body, 64 KiB)`) | `T4` (`b8e8f65`) |
 | Quadratic Punycode / duplicate-attribute / Aho-Corasick output blowup | Upfront length cap before decode (`T5`), hashed/sorted duplicate checks, dictionary-suffix links (`361eed4`) | `T5`, `361eed4` |
@@ -282,7 +272,7 @@ stack** (`engineering-lessons.md` §1.5–§1.6).
 | Cyclic/DAG MMDB node graph enumerating `2^32` paths | Bound per-node walk depth (64 steps) | `T12` (`mmdb_crafted.rs`) |
 | Unvalidated UTF-8 slicing (`&s[i..]`) on untrusted bytes | Operate on `&[u8]` or use `str::get` / `is_char_boundary` + checked/saturating arithmetic | All parsers & redactors |
 
-## 6. LLM guardrails, auth, Wasm, and crypto/ACME
+## 6. LLM guardrails, semantic/API boundaries, auth, Wasm, and crypto/ACME
 
 1. **LLM guardrails (`wafi-llm`):**
    - Normalize Unicode (NFKC + UTS #39 confusable skeletons) before scanning.
@@ -312,6 +302,33 @@ stack** (`engineering-lessons.md` §1.5–§1.6).
      allow-lists / `ask` checks on issuance and renewal, per-minute issuance
      caps, bounded refusal caches, one-time JWS nonces (`badNonce` retry),
      and strict HTTP-01 key-authorization verification.
+5. **Semantic & grammar engines (`wafi-semantic`, `wafi-grammar`):**
+   - *Limits report `IncompleteInspection`, never findings:* hitting a lexer,
+     decoder, depth, or scan-window cap must surface `IncompleteInspection`
+     (never silently pass via `Engine::detect`, and never fabricate an attack
+     finding); score and enforce uniformly at the policy layer (e.g., rule
+     `210006`, `p0_invariants.rs`, #158, `engineering-lessons.md` §5.1).
+   - *Adversarially test every FP guard:* prose/prefix exemptions are a
+     primary bypass surface; every FP guard must ship with a regression test
+     embedding a real attack payload after benign prose/prefixes
+     (`exemption_prefixes_never_drop_a_high_finding`,
+     `telemetry_soup_is_rejected_by_structure`, #159).
+   - *Single-pass lexers & bounded expansion:* guarantee strictly monotonic
+     cursor advancement and cap entity/encoding expansion (`surgical_dos_and_xxe_regressions`).
+   - *Policy fallback over per-language salvage:* handle malformed request
+     bodies through `REQBODY_ERROR != 0` → raw `REQUEST_BODY @detectSemantic`
+     (rule `210011`) rather than fault-tolerant recovery in each language parser.
+6. **API security, BOLA & scoped-by-default rules (`wafi-core/src/api/`, `waf.rs`):**
+   - *Scope every rule and exemption by default:* never exempt paths globally
+     across sites (LLM `/v1/chat/completions` exclusions apply only to LLM
+     sites, `E11`, `engineering-lessons.md` §5.2), and inspect
+     default-dangerous transports such as WebSocket binary frames (`E9`).
+   - *Bind BOLA & rate-limit state to canonical `(scope, verified principal)`:*
+     never key ownership checks on unverified client headers or unnormalized
+     paths (`unverified_principal_verdict_does_not_depend_on_the_query`),
+     never short-circuit downstream `block` checks on `detect`-only deviations
+     (`engineering-lessons.md` §1.7), and cap projected GraphQL/gRPC names and
+     values (`max(8 * request, 64 KiB)`, `E10`).
 
 ## 7. Security review checklist for new code
 
@@ -325,6 +342,13 @@ driver, codec, redactor, or policy engine:
 - [ ] **Complexity budget:** Does the target production file stay ≤ 2,000
       lines and this fix add ≤ +300 production lines (excluding tests)? If
       not, stop for an architecture review before patching.
+- [ ] **Scoped-by-default & FP-guard tests:** Are new rules/exemptions scoped
+      to the resolved site/route (never global path allow-lists), and does
+      every FP guard / prose exemption have a test wrapping an attack payload
+      behind benign text?
+- [ ] **IncompleteInspection propagation:** Do budget/depth/window caps report
+      `IncompleteInspection` to the policy layer (neither silent clean nor
+      synthetic attack findings)?
 - [ ] **Bug-class sweep:** checked every sibling protocol (H1/H2/H3),
       encoding (UTF-8 / UTF-16 / percent / RFC 2231 / entity), and path
       (strict / salvage / audit redaction / streaming)?
@@ -373,11 +397,12 @@ fuzz/run.sh 60
 | --- | --- | --- | --- |
 | HTTP types & RFC 3986 validation | `wafi-http-types` | `uri_differential`, `header_diff`, `msg_differential` | 250k+ differential cases against `http 1.x`; strict scheme/authority/port rejection (`[::1]evil`, `1://h/`, `host:+80`, `host:65536`); `HeaderName::from_static` NUL rejection |
 | HTTP/1.1, /2, /3 framing & DoS | `wafi-http` | `h1_security`, `h2_server_security`, `h2_client`, `h3_server`, `cross_version`, `router_security`, `client` | Request smuggling, `Host`==`:authority`, HTTP/1.0 & `CONNECT` validation (`pass35_rejects_malformed_http10_absolute_form_and_connect_targets`), `OPTIONS *` authority preservation (`pass35_alert11_*`), H2/H3 Rapid Reset & control floods (`pass35_alert9_*`), `STOP_SENDING` cancellation, H3 `open_uni()` timeout (`pass35_alert7_*`), non-blocking H3 streaming POST (`pass35_alert10_*`), path traversal |
-| WAF body parsing & WAFFLED salvage | `wafi-modsec` | `crs_request_bodies`, `hostile_bodies`, `security_invariants`, `persistent_collections` | WAFFLED #126 malformed body salvage (`waffled_malformed_bodies_are_refused_and_salvaged_for_crs`, `issue126_malformed_body_salvage_is_linear_and_stack_safe`), RFC 2231 behind decoy headers & XML/JSON salvage (`pass35_security_review_regressions`), linear scaling (`bodies_grow_linearly`), `ArgumentBudget`, SecLang #128 & Pass-28 lexer smuggling (`issue128_top_level_stray_backslash_preserves_pass28_invariants`), stand-in bijection |
-| Audit-log redaction & DoS | `wafi-modsec` | `audit_log` | 39 suites covering Pass-2..Pass-35: multi-backend multipart/XML/JSON/URL-encoded redaction, wide UTF-16 XML, embedded `<!DOCTYPE>` & comma-folded headers (`pass35_audit_redaction_and_dos_regressions`), `O(N)` adversarial DoS suite (`pass7_audit_redaction_and_dos_invariants` `P7-10`), symlink `O_NOFOLLOW` & native log injection |
-| Core proxy, routing, SSRF, protocols, decompression | `wafi-core` | `security_invariants`, `dns_validation`, `json_limits`, `mmdb_crafted`, `redis_limits`, `schema_recursion`, `operational_hardening`, lib `sites`/`waf`/`acme` | WAF presets by the router's scope, never the Host header (`waf::tests::scope_presets_keep_crs_initialization_prepared`, `waf_tuning::tests::settings_act_on_their_scopes_alone`), gzip bomb ratio cap (`E3`), SQL/PG/MySQL/Redis protocol barriers, SSRF/DNS validation, X.509 fuzzing, MMDB cycle cap (`T12`), ACME JWS/HTTP-01 fake-CA issuance (`acme::issuance_tests`) |
+| WAF body parsing, SecLang & WAFFLED salvage | `wafi-modsec` | `crs_request_bodies`, `hostile_bodies`, `security_invariants`, `wafi_extensions`, `persistent_collections` | WAFFLED #126 frozen salvage (`waffled_malformed_bodies_are_refused_and_salvaged_for_crs`, `issue126_malformed_body_salvage_is_linear_and_stack_safe`), malformed-body semantic fallback (`210011`), strict fail-fast SecLang parser (`strict_lexer_variable_xpath_regex_and_comment_invariants`, `fail_closed_malformed_quotes_under_ignore_errors`, `lexer_and_parser_linear_dos_bounds`), #128 stray-backslash parity, stand-in bijection |
+| Audit-log redaction & DoS | `wafi-modsec` | `audit_log` | 39 suites covering clean span/JSON/XML/URL-encoded masking, fail-closed whole-body `[REDACTED]` on malformed or Content-Type-ambiguous bodies (`audit/redact.rs`), `O(N)` adversarial DoS suite (`pass7_audit_redaction_and_dos_invariants` `P7-10`), symlink `O_NOFOLLOW` & native log injection |
+| Semantic & grammar detection | `wafi-semantic`, `wafi-grammar` | `p0_invariants`, `robustness`, `linearity`, `response`, `declarative`, `engine` | No silent-clean padding (`padding_never_turns_a_finding_into_a_silent_clean`, #158), FP-guard bypass tests (`exemption_prefixes_never_drop_a_high_finding`, #159), `O(N)` lexer & XXE bounds (`surgical_dos_and_xxe_regressions`), response leak scanning, declarative DFA/token-automata invariants |
+| Core proxy, API/BOLA, routing, SSRF, protocols | `wafi-core` | `security_invariants`, `api_security`, `dns_validation`, `json_limits`, `mmdb_crafted`, `redis_limits`, `schema_recursion`, `operational_hardening`, lib `sites`/`waf`/`acme` | Scoped WAF presets (`waf::tests::scope_presets_keep_crs_initialization_prepared`, `llm_settings_act_on_llm_sites_alone`), BOLA/BOPLA/OpenAPI contract & principal binding (`api_security.rs`), gzip bomb ratio cap (`E3`), SQL/PG/MySQL/Redis protocol barriers, SSRF/DNS validation, X.509 fuzzing, MMDB cycle cap (`T12`), ACME JWS/HTTP-01 issuance (`acme::issuance_tests`) |
 | Common codecs, Unicode, regex, archives | `wafi-common` | `security_invariants`, `limits`, lib `ecma_regex` | 2 MiB stack recursion (`deep_nesting_is_refused_not_a_stack_overflow`), tar/PAX traversal, Punycode/IDNA linear bounds (`T5`), S3-FIFO cache bounds, YAML/regex/codec limits |
 | Auth & credential hygiene | `wafi-auth` | `security_invariants` | JWT algorithm/claim enforcement, `strip_credentials` differential matrix, per-/64 lockout, SSRF/config validation |
 | LLM guardrails & classifier | `wafi-llm`, `wafi-classifier` | `guard_invariants`, `safetensors_crafted`, `tokenizer_limits` | Cross-chunk SSE & Unicode NFKC/UTS #39 split-payload detection, tool-call JSON scanning, per-key fair-share throttling (`E5`), crafted safetensors & tokenizer resource caps |
 | Proxy-Wasm sandbox | `wafi-wasm` | `plugins` | Filesystem/env/socket isolation, named-upstream path confinement, memory/fuel caps, trap recovery |
-| End-to-end gateway integration | `wafi-gateway` | `security`, `edge_security`, `admin_auth`, `upstream_auth`, `crs_update`, `llm_guard` | Full-stack edge limits, auth, mTLS, CRS hot-update, upstream token injection, LLM guardrails |
+| End-to-end gateway integration | `wafi-gateway` | `security`, `scopes`, `edge_security`, `admin_auth`, `upstream_auth`, `crs_update`, `llm_guard` | Full-stack edge limits, scope/route parity (`scopes.rs`), auth, mTLS, CRS hot-update, upstream token injection, LLM guardrails |

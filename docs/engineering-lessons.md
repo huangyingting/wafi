@@ -51,6 +51,17 @@ something that went wrong or nearly did.
    `headers.len() < 32` lets an attacker prepend 32 dummy headers to hide
    `Cookie`, `Authorization`, declared headers, or parameter-pollution
    headers from validation; rely on the HTTP parser's framing cap instead.
+9. **Three consecutive audit rounds patching the same file means the
+   architecture boundary is wrong.** Across `decode.rs` (#172), `audit.rs`,
+   and `wafi-modsec/src/parser/`, iterative security reviews kept discovering
+   new multi-layer bypasses inside fault-tolerant salvage/recovery loops
+   ("patch-begets-patch"). When one module takes three straight security
+   patches, stop adding branches or caches and change the boundary to strict
+   parsing + fail-closed policy enforcement (e.g., whole-body `[REDACTED]` on
+   malformed bodies, rule `210011` raw-body semantic fallback). Removing
+   ~18k lines of salvage code and synthetic tests preserved 5463/5463 CRS,
+   all `ext_*` conformance suites, and every real security invariant while
+   shrinking the attack and DoS surface.
 
 ## 2. Differential tests
 
@@ -192,6 +203,14 @@ something that went wrong or nearly did.
     every long run in a process group of its own (`setsid`), record it, kill
     the group on exit, and check that a machine is idle before measuring on
     it (scripts/eval/parallel.sh does all three).
+18. **Treat built-in rule IDs as a shared registry across machines.** Two
+    branches both claiming `210008` collided on rebase (#175 CRS elevation in
+    `semantic.conf` vs. the `REQBODY_ERROR` raw-body semantic fallback,
+    renumbered to `210011`). Check `crates/wafi-core/src/waf.rs` (`mod
+    builtin` and `DETECT_MARKERS`) and `crates/wafi-core/waf/*.conf` as the
+    single source of truth before allocating an ID, and grep `examples/`
+    (`combo_dump.rs`, `semantic_eval.rs`) and `tests/` (`wafi_extensions.rs`)
+    whenever adding or renumbering a built-in rule.
 
 ## 4. Archive parser differentials and heuristic non-convergence (ZIP/DEFLATE)
 
