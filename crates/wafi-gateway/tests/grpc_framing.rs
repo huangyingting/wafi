@@ -77,13 +77,22 @@ async fn upstream(bodies: Arc<Mutex<Vec<Vec<u8>>>>) -> SocketAddr {
 }
 
 async fn gateway(mode: &str, up: SocketAddr) -> (SocketAddr, wafi_common::scratch::Scratch) {
+    gateway_with(mode, up, "").await
+}
+
+/// [`gateway`] with more `[sites.grpc.api.grpc]` settings (`limits`).
+async fn gateway_with(
+    mode: &str,
+    up: SocketAddr,
+    limits: &str,
+) -> (SocketAddr, wafi_common::scratch::Scratch) {
     wafi_gateway::install();
     let dir = wafi_common::scratch::Scratch::dir("wafi-grpc-framing");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("policy.toml"),
         format!(
-            "[sites.grpc.api.grpc]\nmode = \"{mode}\"\n[defaults]\nwaf = {{ mode = \"{mode}\" }}\n"
+            "[sites.grpc.api.grpc]\nmode = \"{mode}\"\n{limits}\n[defaults]\nwaf = {{ mode = \"{mode}\" }}\n"
         ),
     )
     .unwrap();
@@ -298,4 +307,139 @@ async fn detect_mode_passes_what_block_mode_refuses() {
             "{what}: did not reach the upstream"
         );
     }
+}
+
+/// A clean message of `n` bytes of text (field 1).
+fn filler(n: usize) -> Vec<u8> {
+    message(&vec![b'a'; n])
+}
+
+/// Streams whose first message is clean (so the call reaches the upstream
+/// and the rest is judged as it streams), each with something wrong later.
+/// A late case: what it is, its body chunks, the statuses block mode may answer.
+type LateCase = (&'static str, Vec<Vec<u8>>, &'static [&'static str]);
+
+fn late_cases() -> Vec<LateCase> {
+    let clean = frame(0, &filler(100));
+    let lots = |bad: Vec<u8>| {
+        let mut chunks = vec![clean.clone(); 3];
+        chunks.push(bad);
+        chunks.push(clean.clone());
+        chunks
+    };
+    vec![
+        (
+            "an invalid compressed flag in the fourth message",
+            lots(frame(3, &filler(10))),
+            &["3"],
+        ),
+        (
+            "a declared length past the limit in the fourth message",
+            lots({
+                let mut f = vec![0u8];
+                f.extend_from_slice(&(1u32 << 30).to_be_bytes());
+                f.extend_from_slice(b"xx");
+                f
+            }),
+            &["8"],
+        ),
+        (
+            "an attack in the fourth message",
+            lots(frame(0, &message(SQLI))),
+            &["7"],
+        ),
+        (
+            "a message cut short at the end",
+            {
+                let mut chunks = vec![clean.clone(); 3];
+                let mut cut = frame(0, &filler(50));
+                cut.truncate(20);
+                chunks.push(cut);
+                chunks
+            },
+            &["3"],
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn streamed_messages_are_judged_as_they_come() {
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let up = upstream(bodies.clone()).await;
+    let (gw, _dir) = gateway("block", up).await;
+    let clean = frame(0, &filler(100));
+    // A clean stream of many messages passes whole.
+    let all: Vec<Vec<u8>> = vec![clean.clone(); 6];
+    assert_eq!(call(gw, &all, &[]).await.as_deref(), Some("0"));
+    assert_eq!(bodies.lock().unwrap().last().unwrap(), &all.concat());
+    let mut wrong = Vec::new();
+    for (what, chunks, expected) in late_cases() {
+        let before = bodies.lock().unwrap().len();
+        let status = call(gw, &chunks, &[]).await;
+        if !status.as_deref().is_some_and(|s| expected.contains(&s)) {
+            wrong.push(format!(
+                "{what}: grpc-status {status:?}, expected {expected:?}"
+            ));
+        }
+        // What reached the upstream is whole clean messages only.
+        for body in &bodies.lock().unwrap()[before..] {
+            let mut rest: &[u8] = body;
+            while let Some(r) = rest.strip_prefix(&clean[..]) {
+                rest = r;
+            }
+            if !rest.is_empty() {
+                wrong.push(format!("{what}: the upstream got {} bad bytes", rest.len()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn detect_mode_streams_what_block_mode_refuses() {
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let up = upstream(bodies.clone()).await;
+    let (gw, _dir) = gateway("detect", up).await;
+    for (what, chunks, _) in late_cases() {
+        if what.contains("past the limit") {
+            continue; // a size limit holds in every mode
+        }
+        let before = bodies.lock().unwrap().len();
+        assert_eq!(call(gw, &chunks, &[]).await.as_deref(), Some("0"), "{what}");
+        let reached = bodies.lock().unwrap()[before..].to_vec();
+        assert_eq!(reached, [chunks.concat()], "{what}: not passed on whole");
+    }
+}
+
+#[tokio::test]
+async fn messages_past_the_frame_cap_are_refused() {
+    // With max_frames = 2 a third message cannot be inspected: block mode
+    // refuses the call (RESOURCE_EXHAUSTED) rather than pass it unread.
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let up = upstream(bodies.clone()).await;
+    let (gw, _dir) = gateway_with("block", up, "max_frames = 2").await;
+    let clean = frame(0, &filler(100));
+    let third = vec![clean.clone(), clean.clone(), frame(0, &message(SQLI))];
+    assert_eq!(call(gw, &third, &[]).await.as_deref(), Some("8"));
+    // Within the cap an attack is refused as before.
+    let early = vec![clean.clone(), frame(0, &message(SQLI))];
+    assert_eq!(call(gw, &early, &[]).await.as_deref(), Some("7"));
+    for body in bodies.lock().unwrap().iter() {
+        assert!(
+            !body.windows(SQLI.len()).any(|w| w == SQLI),
+            "an attack reached the upstream"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unreachable_upstream_is_unavailable() {
+    // A port nothing listens on.
+    let dead = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let (gw, _dir) = gateway("block", dead).await;
+    let status = call(gw, &[frame(0, &message(b"hello"))], &[]).await;
+    assert_eq!(status.as_deref(), Some("14"), "UNAVAILABLE");
 }
