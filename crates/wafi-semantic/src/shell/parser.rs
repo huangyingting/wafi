@@ -57,6 +57,8 @@ pub(crate) struct CommandNode<'a> {
 pub(crate) struct ParsedShell<'a> {
     pub commands: Vec<CommandNode<'a>>,
     pub over_budget: bool,
+    /// A lexer lookahead ran out of its byte budget ([`lexer::LexResult::scan_cut`]).
+    pub scan_cut: bool,
 }
 
 /// Check if a word is a shell environment assignment `NAME=VALUE` (POSIX identifier before `=`).
@@ -94,6 +96,7 @@ pub(crate) fn parse<'a>(src: &'a [u8]) -> ParsedShell<'a> {
     if lexed.over_budget {
         out.over_budget = true;
     }
+    out.scan_cut |= lexed.scan_cut;
     parse_tokens(
         src,
         0,
@@ -113,6 +116,7 @@ pub(crate) fn parse<'a>(src: &'a [u8]) -> ParsedShell<'a> {
         if lexed.over_budget {
             out.over_budget = true;
         }
+        out.scan_cut |= lexed.scan_cut;
         parse_tokens(
             slice,
             base_off,

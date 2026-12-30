@@ -457,6 +457,32 @@ sign-in URL nested five URL-encodings deep) that WAMM sends with its
 attacks. The structural budgets at the bottom of the table are the ones
 that match by default.
 
+**A budget is a notice, not a finding** (2026-12-30). Batch 4's hardening
+(7bb815d, d1478b4) turned budgets into Medium findings: the XSS
+quote-breakout probe caps (32 unescaped, 8 escaped) and the `${` close
+search, and the shell and template lexers' lookahead byte budgets (which
+also became `shell_budget`/`template_budget`, structural reasons). Dev
+`benign_hard` went from 0.17% to 6.30% Medium+ per request (33,635 of
+321,128 values; JSON-in-JSON telemetry is full of `\":`, bot-sensor blobs
+of `{`, `$(` and `${`). Now:
+- XSS: past a probe cap, a quote is probed only when the code after it, up
+  to the next quote, has what an executable breakout is made of (`(`, a
+  backtick, an assignment `=`, `name[`, `new`; `may_execute` in `xss.rs`),
+  up to 32 more; only when those run out is it Medium (with the tail
+  probes). An over-budget `${...}` is Medium only while the part parsed is
+  JavaScript, as for a quote breakout.
+- The shell lexer's `$(`/backtick/`{a,b}` lookahead and the template
+  block scan's close search report `shell_scan_budget` and
+  `template_scan_budget`: size limits, not structural. A Medium
+  `shell.over_budget` needs a pipe or subshell `sh` would run (`posix.rs`).
+- Effect, Dev (`semantic_eval`, decode, Medium+ / High): `benign_hard`
+  6.303% / 0.128% → 0.382% / 0.128%; `attacks_in_scope` 87.056% /
+  78.336% → 87.047% / 78.329% (16 requests lost at Medium: attack
+  requests whose benign telemetry bodies hit a cap; the payload is in
+  another field). Per value, `benign_hard` Medium+ 33,635 → 592 (f58316e,
+  before Batch 4C: 643). Regression test: `budgets_are_not_findings`
+  (`tests/review_rows.rs`).
+
 Effect on Dev (`semantic_eval` with decode, Medium+ per request,
 2026-12-29, v2.5 `01deda4` -> this change):
 

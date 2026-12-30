@@ -85,7 +85,12 @@ pub(crate) struct Token<'a> {
 #[derive(Debug)]
 pub(crate) struct LexResult<'a> {
     pub tokens: Vec<Token<'a>>,
+    /// More than [`MAX_TOKENS`] tokens.
     pub over_budget: bool,
+    /// A speculative lookahead (`$(`, a backtick, `{a,b}`) ran out of its
+    /// byte budget: a size limit, not evidence (#158). High-entropy blobs
+    /// full of `$(` and `{` reach it.
+    pub scan_cut: bool,
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -177,7 +182,7 @@ pub(crate) fn lex<'a>(src: &'a [u8]) -> LexResult<'a> {
     let mut tokens = Vec::with_capacity(32);
     let mut i = 0usize;
     let mut pending_ifs = false;
-    let mut over_budget = false;
+    let mut scan_cut = false;
     // Monotonic cache of whether any closing backtick exists past the last unclosed backtick.
     let mut backtick_eof = false;
     // Total byte budget for speculative `$(...)` / `` `...` `` / `{a,b}` lookahead so
@@ -189,6 +194,7 @@ pub(crate) fn lex<'a>(src: &'a [u8]) -> LexResult<'a> {
             return LexResult {
                 tokens,
                 over_budget: true,
+                scan_cut,
             };
         }
 
@@ -307,7 +313,7 @@ pub(crate) fn lex<'a>(src: &'a [u8]) -> LexResult<'a> {
         // Brace expansion `{cmd,arg1,arg2}` vs POSIX compound group `{ ... }`
         if b == b'{' {
             if let Some((brace_words, end_pos)) =
-                try_lex_brace_list(src, i, &mut lookahead_budget, &mut over_budget)
+                try_lex_brace_list(src, i, &mut lookahead_budget, &mut scan_cut)
             {
                 tokens.push(Token {
                     kind: TokKind::BraceList(brace_words),
@@ -364,7 +370,7 @@ pub(crate) fn lex<'a>(src: &'a [u8]) -> LexResult<'a> {
         if b == b'$' && src.get(i + 1) == Some(&b'(') && !is_arith_expansion(src, i) {
             let start = i;
             if let Some((inner, end)) =
-                scan_dollar_subshell(src, i, &mut lookahead_budget, &mut over_budget)
+                scan_dollar_subshell(src, i, &mut lookahead_budget, &mut scan_cut)
             {
                 tokens.push(Token {
                     kind: TokKind::Subshell {
@@ -384,7 +390,7 @@ pub(crate) fn lex<'a>(src: &'a [u8]) -> LexResult<'a> {
                 src,
                 i,
                 &mut lookahead_budget,
-                &mut over_budget,
+                &mut scan_cut,
                 &mut backtick_eof,
             ) {
                 tokens.push(Token {
@@ -407,7 +413,7 @@ pub(crate) fn lex<'a>(src: &'a [u8]) -> LexResult<'a> {
             &mut i,
             pending_ifs,
             &mut lookahead_budget,
-            &mut over_budget,
+            &mut scan_cut,
             &mut backtick_eof,
         );
         pending_ifs = false;
@@ -422,6 +428,7 @@ pub(crate) fn lex<'a>(src: &'a [u8]) -> LexResult<'a> {
                 return LexResult {
                     tokens,
                     over_budget: true,
+                    scan_cut,
                 };
             }
             tokens.push(Token {
@@ -436,7 +443,8 @@ pub(crate) fn lex<'a>(src: &'a [u8]) -> LexResult<'a> {
 
     LexResult {
         tokens,
-        over_budget,
+        over_budget: false,
+        scan_cut,
     }
 }
 

@@ -527,3 +527,60 @@ fn ldap_wildcards_that_widen() {
         );
     }
 }
+
+/// A budget reached is an incomplete inspection, not a finding (#158): the
+/// rule file scores it (rule 210006) and `incomplete=match` can refuse it.
+/// Batch 4 turned the XSS quote and `${` probe caps, and the shell and
+/// template lookahead budgets, into Medium findings; 10.5% of the Dev
+/// `benign_hard` values (JSON-in-JSON telemetry, bot-sensor blobs) became
+/// Medium. Synthetic values of the same shape stay below Medium, and the
+/// padded attacks stay detected.
+#[test]
+fn budgets_are_not_findings() {
+    // JSON telemetry with JSON inside a string: hundreds of `\":` and `":{`.
+    let mut events = String::new();
+    for k in 0..40 {
+        events.push_str(&format!(
+            r#"{{\"key\":\"tag.followed\",\"data\":{{\"slug\":\"t{k}\",\"ok\":true,\"ids\":[\"a{k}\"],\"location\":\"https://example.com/p?a={k}\"}},\"type\":\"e\"}},"#
+        ));
+    }
+    let telemetry = format!(
+        r#"[{{"operationName":"LogClientEventsMutation","variables":{{"payload":"[{events}{{}}]"}},"query":"mutation M($payload: String!) {{ log(input: {{payload: $payload}}) {{ success }} }}"}}]"#
+    );
+    // Bot-sensor data: printable noise full of `${`, `$(`, `{`, `|` and `(`.
+    let mut sensor = String::from(r#"{"sensor_data":"2;0;4337988;3491398;4,67,0,1,1,45;"#);
+    let alphabet = br#"ABCDEFabcdef0123456789{}()[]$|;:,.<>?!~^&*-+=_/`@#%"#;
+    let mut x = 0x2545_f491_u32;
+    for _ in 0..6000 {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        sensor.push(alphabet[(x as usize) % alphabet.len()] as char);
+    }
+    sensor.push_str(r#""}"#);
+    let engine = engine();
+    for (label, input) in [
+        ("telemetry", telemetry.as_bytes()),
+        ("sensor", sensor.as_bytes()),
+    ] {
+        let rep = engine.inspect(input);
+        assert!(
+            rep.best
+                .as_ref()
+                .is_none_or(|b| b.finding.tier < Tier::Medium),
+            "{label}: {:?}",
+            rep.best
+        );
+    }
+    // A breakout after the probe caps is still probed (and found).
+    let mut padded = String::from(r#"{"a":{"#);
+    for k in 0..64 {
+        padded.push_str(&format!(r#""k{k}":{{"v":[{k}]}},"#));
+    }
+    padded.push_str(r#""x":"";alert(document.cookie)//"}}"#);
+    let escaped = format!(r#"{{"payload":"{}"}}"#, padded.replace('"', "\\\""));
+    assert_engine_detects(&[
+        (padded.as_bytes(), Language::Xss, Tier::High),
+        (escaped.as_bytes(), Language::Xss, Tier::High),
+    ]);
+}

@@ -33,7 +33,12 @@ pub(crate) struct TemplateBlock {
 #[derive(Debug, Default)]
 pub(crate) struct BlockScan {
     pub blocks: Vec<TemplateBlock>,
+    /// More than [`MAX_BLOCKS`] blocks.
     pub over_budget: bool,
+    /// The search for closing delimiters ran out of its byte budget: blocks
+    /// later in the value may be missed. A size limit, not evidence (it is
+    /// reached by high-entropy blobs full of `{`, such as bot-sensor data).
+    pub lookahead_exhausted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -702,7 +707,7 @@ pub(crate) fn extract_blocks(input: &[u8]) -> BlockScan {
     }
 
     if lookahead_budget == 0 {
-        out.over_budget = true;
+        out.lookahead_exhausted = true;
     }
 
     out

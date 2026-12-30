@@ -138,18 +138,21 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
     inspect_with_profile(input, profile).finding
 }
 
-fn detect_window(slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, bool) {
+/// The window's finding, whether a structural budget was reached, and
+/// whether the block scan's byte budget was (a size limit).
+fn detect_window(slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, bool, bool) {
     if !maybe_matches(profile) {
-        return (None, false);
+        return (None, false, false);
     }
     let mut best: Option<Finding> = None;
     let mut over_budget = false;
+    let mut scan_cut = false;
 
     if profile.has(ByteClass::Lt)
         && profile.has(ByteClass::Colon)
         && let Some(jelly) = find_jelly_evaluate(slice)
     {
-        return (Some(jelly), false);
+        return (Some(jelly), false, false);
     }
 
     // Classic SSTI polyglot probe (`${{<%[%'"}}%\.`) and XWiki `{{groovy}}...{{/groovy}}` macros.
@@ -167,6 +170,7 @@ fn detect_window(slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, bool)
                     span: 0..slice.len(),
                 }),
                 false,
+                false,
             );
         }
         if contains_ci(slice, b"{{/groovy}}")
@@ -181,12 +185,14 @@ fn detect_window(slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, bool)
                     span: 0..slice.len(),
                 }),
                 false,
+                false,
             );
         }
     }
 
     if has_core_template_chars(profile) {
         let scan = lexer::extract_blocks(slice);
+        scan_cut = scan.lookahead_exhausted;
 
         if scan.over_budget {
             over_budget = true;
@@ -253,7 +259,7 @@ fn detect_window(slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, bool)
         }
     }
 
-    (best, over_budget)
+    (best, over_budget, scan_cut)
 }
 
 pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
@@ -261,7 +267,7 @@ pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutc
         return AnalysisOutcome::default();
     }
     let (head, tail) = head_tail_slices(input, MAX_SCAN_BYTES);
-    let (mut best, mut over_budget) = if tail.is_none() {
+    let (mut best, mut over_budget, mut scan_cut) = if tail.is_none() {
         detect_window(head, profile)
     } else {
         let hp = ByteProfile::of(head);
@@ -273,8 +279,9 @@ pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutc
         scanned += tail_slice.len();
         if best.as_ref().is_none_or(|b| b.tier < Tier::High) {
             let tp = ByteProfile::of(tail_slice);
-            let (tf, tob) = detect_window(tail_slice, &tp);
+            let (tf, tob, tcut) = detect_window(tail_slice, &tp);
             over_budget |= tob;
+            scan_cut |= tcut;
             if let Some(mut tf) = tf {
                 tf.span = (tf.span.start + tail_offset).min(input.len())
                     ..(tf.span.end + tail_offset).min(input.len());
@@ -284,6 +291,14 @@ pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutc
         incomplete = Some(IncompleteInspection {
             language: Some(Language::Template),
             reason: "scan_bytes_truncated",
+            scanned_bytes: scanned,
+            input_bytes: input.len(),
+        });
+    }
+    if scan_cut && !over_budget {
+        incomplete = Some(IncompleteInspection {
+            language: Some(Language::Template),
+            reason: "template_scan_budget",
             scanned_bytes: scanned,
             input_bytes: input.len(),
         });

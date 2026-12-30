@@ -2164,6 +2164,37 @@ fn is_pure_json_scalar_slot(stmt: &[u8]) -> bool {
     saw_scalar
 }
 
+/// Whether the code a breakout just before `start` begins with, up to the
+/// next `quote` byte, has what an executable breakout is made of (`js.rs`:
+/// a call or tagged template, an assignment, a computed member, `new`): a
+/// `(` or `` ` ``, an `=` that is not part of an operator, `name[`, or the
+/// word `new`. Used past the probe caps only, where a statement without
+/// them is not inspected (the inspection is reported incomplete) instead of
+/// counting as a finding. Each byte is read by one probe: the segments of
+/// successive quotes do not overlap.
+fn may_execute(input: &[u8], start: usize, quote: u8) -> bool {
+    let rest = &input[start.min(input.len())..];
+    let seg = &rest[..rest.iter().position(|&b| b == quote).unwrap_or(rest.len())];
+    let word = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || b >= 0x80;
+    seg.iter().enumerate().any(|(k, &b)| {
+        let prev = k.checked_sub(1).map(|p| seg[p]);
+        match b {
+            b'(' | b'`' => true,
+            b'=' => {
+                !matches!(prev, Some(b'=' | b'!' | b'<' | b'>'))
+                    && !matches!(seg.get(k + 1), Some(b'=' | b'>'))
+            }
+            b'[' => prev.is_some_and(word),
+            b'n' => {
+                seg[k..].starts_with(b"new")
+                    && !prev.is_some_and(word)
+                    && !seg.get(k + 3).is_some_and(|&c| word(c))
+            }
+            _ => false,
+        }
+    })
+}
+
 fn try_js_quote_breakout(
     input: &[u8],
     i: usize,
@@ -2228,6 +2259,9 @@ fn scan_js_breakout_text(
     const MAX_ESC_QUOTE_PROBES: usize = 8;
     const MAX_TPL_PROBES: usize = 32;
     const TAIL_PROBES: usize = 8;
+    // Past the caps above, only statements with what an executable breakout
+    // needs ([`may_execute`]) are probed, up to this many more.
+    const MAX_EVIDENCE_PROBES: usize = 32;
 
     for (quote, cls, ctx) in [
         (b'\'', ByteClass::SingleQuote, "js_single"),
@@ -2244,6 +2278,8 @@ fn scan_js_breakout_text(
         let mut matched_high = false;
         let mut hit_cap_at = None;
         let mut esc_hit_cap_at = None;
+        let mut evidence_inspected = 0usize;
+        let mut esc_evidence_inspected = 0usize;
         while i < input.len() {
             if input[i] == quote {
                 if is_odd_backslash_escaped(input, i) {
@@ -2254,8 +2290,29 @@ fn scan_js_breakout_text(
                         if esc_hit_cap_at.is_none()
                             && strip_js_breakout_delimiter(input, i + 1, &mut cache).is_some()
                         {
+                            // Past the cap, a statement that cannot execute is
+                            // not inspected: the inspection is incomplete, and
+                            // nothing more (JSON-in-JSON is full of `\":`).
                             *over_budget = true;
-                            esc_hit_cap_at = Some(i);
+                            if may_execute(input, i + 1, quote) {
+                                if esc_evidence_inspected >= MAX_EVIDENCE_PROBES {
+                                    esc_hit_cap_at = Some(i);
+                                } else if let Some(is_high) = try_js_quote_breakout(
+                                    input,
+                                    i,
+                                    quote,
+                                    ctx,
+                                    &mut cache,
+                                    best,
+                                    over_budget,
+                                ) {
+                                    esc_evidence_inspected += 1;
+                                    if is_high {
+                                        matched_high = true;
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     } else if let Some(is_high) =
                         try_js_quote_breakout(input, i, quote, ctx, &mut cache, best, over_budget)
@@ -2278,8 +2335,27 @@ fn scan_js_breakout_text(
                                 && is_pure_json_scalar_slot(stmt));
                         if !skip_trivial {
                             *over_budget = true;
-                            hit_cap_at = Some(i);
-                            break;
+                            if may_execute(input, i + 1, quote) {
+                                if evidence_inspected >= MAX_EVIDENCE_PROBES {
+                                    hit_cap_at = Some(i);
+                                    break;
+                                }
+                                if let Some(is_high) = try_js_quote_breakout(
+                                    input,
+                                    i,
+                                    quote,
+                                    ctx,
+                                    &mut cache,
+                                    best,
+                                    over_budget,
+                                ) {
+                                    evidence_inspected += 1;
+                                    if is_high {
+                                        matched_high = true;
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                 } else if let Some(is_high) =
@@ -2514,7 +2590,10 @@ fn scan_js_breakout_text(
                     matched_high = true;
                     break;
                 }
-                if close_ob || parsed.over_budget {
+                // An unparsed rest is a finding only while what was parsed is
+                // JavaScript, as for a quote breakout: random text full of
+                // `${` and `{` (bot-sensor blobs) is not (#158).
+                if (close_ob || parsed.over_budget) && parsed.valid_syntax {
                     update_best(
                         best,
                         Finding {
@@ -2527,7 +2606,7 @@ fn scan_js_breakout_text(
                 }
                 search_from = pos + 2 + end + 1;
             } else {
-                if close_ob {
+                if close_ob && crate::js::analyze_breakout(after, None).valid_syntax {
                     update_best(
                         best,
                         Finding {
