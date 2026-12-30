@@ -1,0 +1,95 @@
+# cargo-deny's policy for WaFi's dependencies (docs/development/releases.md,
+# "Dependency policy"): known vulnerabilities and unmaintained crates,
+# licences compatible with shipping proprietary static binaries, one
+# version of each crate, crates.io only. CI runs `cargo deny check` on
+# every push (ci.yml, job deny) and the advisories every night
+# (nightly.yml), for this workspace and, advisories and sources only, for
+# tools/compare, fuzz and crates/wafi-http/fuzz.
+#
+# Every exception below says why it is acceptable; remove it when the
+# reason goes away.
+
+[graph]
+# The platforms WaFi builds for: the release (static musl), the
+# development and CI machines (glibc), and ARM servers.
+targets = [
+  "x86_64-unknown-linux-musl",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+]
+all-features = true
+
+[advisories]
+# Every crate in the graph, dev-dependencies included: test code runs in
+# CI with its secrets and on the developers' machines.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+ignore = [
+  # paste: archived by its author, no vulnerability. Only through gemm, a
+  # dev-dependency of wafi-classifier (the reference matrix products its
+  # tests compare against), and in tools/compare and fuzz; not shipped.
+  { id = "RUSTSEC-2024-0436", reason = "paste is archived, not vulnerable; dev-dependency (gemm) and test tools only, not shipped" },
+  # unsafe-libyaml: unmaintained. serde_yaml's parser, the reference the
+  # in-house YAML reader is compared with in tools/compare and fuzz; not
+  # in this workspace, not shipped.
+  { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml is the YAML reference in tools/compare and fuzz only, not shipped" },
+]
+
+[licenses]
+# Permissive licences only: their duties (keep the copyright and licence
+# text, NOTICE files for Apache-2.0) are met by the release package's
+# THIRD-PARTY-LICENSES file (scripts/release/third-party-licenses.py).
+# Copyleft licences (GPL, LGPL, AGPL, MPL, EPL, CDDL, ...) are not
+# allowed: a static binary links every crate into one work.
+allow = [
+  "0BSD",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "CC0-1.0",
+  "ISC",
+  "MIT",
+  "MIT-0",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+]
+confidence-threshold = 0.93
+# The allow-list names licences WaFi accepts, not only those in today's
+# graph.
+unused-allowed-license = "allow"
+
+# WaFi's own crates are proprietary (LICENSE) and never published.
+[licenses.private]
+ignore = true
+
+[bans]
+# One version of each crate in the binaries: a second copy is more code to
+# audit and to ship. Each exception names the crates that pull in the
+# older version; drop it when they agree.
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+deny = [
+  # The gateway's TLS is rustls (aws-lc-rs); OpenSSL would make the
+  # binaries depend on the system's library and break the static build.
+  { name = "openssl", reason = "TLS is rustls; the release is a static musl binary" },
+  { name = "openssl-sys", reason = "TLS is rustls; the release is a static musl binary" },
+  { name = "native-tls", reason = "TLS is rustls; the release is a static musl binary" },
+]
+skip = [
+  { crate = "cpufeatures@0.2.17", reason = "sha2 0.10 (cranelift, the WebAssembly compiler) is on 0.2; chacha20 (rand 0.10 in quinn-proto) on 0.3" },
+  { crate = "getrandom@0.2.17", reason = "ring (rcgen and x509-parser in tests) is on 0.2" },
+  { crate = "getrandom@0.3.4", reason = "WaFi's crates are on 0.3, rand 0.10 (quinn-proto) on 0.4: moving ours to 0.4 removes it" },
+  { crate = "hashbrown@0.16.1", reason = "gimli (wasmtime) is on 0.16, aya (the XDP loader) on 0.17" },
+  { crate = "syn@2.0.119", reason = "build-time only: proc macros of asn1-rs, enum-as-inner and others are still on syn 2" },
+  { crate = "untrusted@0.7.1", reason = "aws-lc-rs is on 0.7, rustls-webpki and ring on 0.9" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
