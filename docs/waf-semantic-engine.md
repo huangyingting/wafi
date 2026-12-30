@@ -540,7 +540,9 @@ because the value is one piece of a larger command line or document:
 - text before it: after a syntax error the scan restarts as if the value
   began there (`x(y;cat /etc/passwd` is detected);
 - anything left open at the end (a quote, `(`, `{`, `$(`), which the
-  application's suffix may close;
+  application's suffix may close; an unclosed `${` or `$((` is read as
+  plain text and a here-document's body as commands, so neither hides
+  what follows (a `semantic_detect` find behind a `%PDF-1.4` line);
 - a `)` or `}` with no opener, which closes a group the application opened
   (`1;cat /etc/passwd)`); only a separator or redirection may follow it;
 - empty commands (`a; ;cat /etc/passwd`, a CSP list in front);
