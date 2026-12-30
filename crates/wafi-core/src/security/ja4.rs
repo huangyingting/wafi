@@ -619,7 +619,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn pass3_alert7_reassembles_fragmented_client_hello_and_rejects_malformed() {
+    async fn reassembles_fragmented_client_hello_and_rejects_malformed() {
         use tokio::io::AsyncWriteExt;
 
         let single = chrome_hello();

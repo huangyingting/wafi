@@ -1542,7 +1542,7 @@ mod tests {
     }
 
     #[test]
-    fn pass14_check_response_runs_phase3_and_phase4_after_inbound_hit() {
+    fn check_response_runs_phase3_and_phase4_after_inbound_hit() {
         let rules = wafi_common::scratch::Scratch::file("wafi-p14-resp", "conf");
         std::fs::write(
             &rules,

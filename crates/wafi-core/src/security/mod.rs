@@ -1998,7 +1998,7 @@ mod tests {
     }
 
     #[test]
-    fn pass3_alert6_xff_walks_right_to_left_immune_to_attacker_left_poisoning() {
+    fn xff_walks_right_to_left_immune_to_attacker_left_poisoning() {
         let r = resolver(&["10.0.0.0/8", "147.243.0.0/16"], "x-forwarded-for");
         let proxy: SocketAddr = "10.1.2.3:5000".parse().unwrap();
 
@@ -2039,7 +2039,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pass6_alert13_api_policy_provenance_survives_restart() {
+    async fn api_policy_provenance_survives_restart() {
         let dir = wafi_common::scratch::Scratch::dir("wafi-prov");
         std::fs::create_dir_all(&dir).unwrap();
         let policy_path = dir.join("policy.toml");

@@ -1831,7 +1831,7 @@ mod tests {
     }
 
     #[test]
-    fn pass3_alert5_site_route_and_upstream_target_normalize_ambiguous_paths() {
+    fn site_route_and_upstream_target_normalize_ambiguous_paths() {
         let mut cfg = Config::default();
         cfg.sites.push(SiteConfig {
             name: "app".into(),

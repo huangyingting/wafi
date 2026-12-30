@@ -1999,7 +1999,7 @@ mod tests {
     }
 
     #[test]
-    fn pass5_alert4_remote_policy_blocks_arbitrary_files_secret_exfil_and_ssrf() {
+    fn remote_policy_blocks_arbitrary_files_secret_exfil_and_ssrf() {
         // Baseline host-trusted policy loaded from local disk.
         let trusted_file = Policy::parse(
             r#"
@@ -2058,7 +2058,7 @@ mod tests {
     }
 
     #[test]
-    fn pass6_inspects_headers_checks_all_content_type_values() {
+    fn inspects_headers_checks_all_content_type_values() {
         let insp = SitePolicy {
             inspect_responses: true,
             response_types: vec!["text/html".into(), "application/json".into()],
@@ -2087,7 +2087,7 @@ mod tests {
     }
 
     #[test]
-    fn pass6_alert15_trusted_refs_are_role_scoped() {
+    fn trusted_refs_are_role_scoped() {
         let trusted_file = Policy::parse(
             r#"
             [geo]

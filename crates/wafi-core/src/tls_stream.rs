@@ -1580,7 +1580,7 @@ mod tests {
         }
     }
 
-    /// Pass-40 Alert #1: Partial TCP writes under a slow reader must compact
+    /// Partial TCP writes under a slow reader must compact
     /// `outgoing` instead of accumulating already-sent ciphertext without bound.
     #[tokio::test]
     async fn partial_writes_keep_outgoing_buffer_bounded() {
@@ -1621,7 +1621,7 @@ mod tests {
         );
     }
 
-    /// Pass-40 Alert #2: An oversized handshake record appended immediately
+    /// An oversized handshake record appended immediately
     /// after a valid TLS 1.2 ClientHello triggers a rustls deframe error with
     /// no queued alert and active `hs_deframer`; `TlsStream::fail` must return
     /// `Err` cleanly without panicking.

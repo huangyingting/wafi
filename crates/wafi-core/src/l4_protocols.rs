@@ -5952,7 +5952,7 @@ mod tests {
     }
 
     #[test]
-    fn alert1_ssl_upgrade_rejected_for_mysql_and_postgres_under_policy_or_routes() {
+    fn ssl_upgrade_rejected_for_mysql_and_postgres_under_policy_or_routes() {
         // Postgres: must_reject_postgres_ssl automatically engages when any policy or route exists,
         // even if postgres_reject_ssl was left at its default (false).
         let bare = ProtocolPolicy::default();
@@ -6042,7 +6042,7 @@ mod tests {
     }
 
     #[test]
-    fn alert2_mysql_rejects_forbidden_caps_oversized_handshake_change_user_and_admin_opcodes() {
+    fn mysql_rejects_forbidden_caps_oversized_handshake_change_user_and_admin_opcodes() {
         let make_hs = |flags: u32, user: &[u8], db: Option<&[u8]>| {
             let mut hs = Vec::new();
             hs.extend_from_slice(&flags.to_le_bytes());
@@ -6176,7 +6176,7 @@ mod tests {
     }
 
     #[test]
-    fn alert3_redis_subscribe_and_upstream_errors_never_disable_client_enforcement() {
+    fn redis_subscribe_and_upstream_errors_never_disable_client_enforcement() {
         let raw = ProtocolPolicy {
             read_only: true,
             blocked_commands: vec!["FLUSHALL".into()],
@@ -6245,7 +6245,7 @@ mod tests {
     }
 
     #[test]
-    fn alert4_redis_inline_sdssplitargs_and_read_only_allowlist() {
+    fn redis_inline_commands_split_like_sdssplitargs_and_read_only_allowlist() {
         let raw = ProtocolPolicy {
             read_only: true,
             blocked_commands: vec!["FLUSHALL".into()],
@@ -6339,7 +6339,7 @@ mod tests {
     }
 
     #[test]
-    fn alert5_postgres_dollar_in_identifier_and_unterminated_dollar_quote() {
+    fn postgres_dollar_in_identifier_and_unterminated_dollar_quote() {
         // `$` inside an unquoted identifier must NOT open a dollar-quoted literal.
         let cte = sql_statement_verbs_for(
             "WITH a$$ AS (DELETE FROM users RETURNING *) SELECT * FROM a$$",
@@ -6394,7 +6394,7 @@ mod tests {
     }
 
     #[test]
-    fn alert6_mysql_sql_parser_closes_prepare_dash_backslash_mariadb_and_admin_bypasses() {
+    fn mysql_sql_parser_closes_prepare_dash_backslash_mariadb_and_admin_bypasses() {
         // 1. MySQL `--` requires whitespace/control/EOF after `--`; `--0` is unary negation!
         let dash = sql_statement_verbs_for("SELECT 1--0; DROP TABLE users", SqlDialect::Mysql);
         assert!(dash.contains(&"DROP".to_string()), "got {dash:?}");
@@ -6565,7 +6565,7 @@ mod tests {
     }
 
     #[test]
-    fn pass2_alert1_mysql_conditional_comment_quote_desync_caught() {
+    fn mysql_conditional_comment_quote_desync_caught() {
         // High-version MySQL / MariaDB conditional comments containing an
         // unmatched quote are skipped by the server; dual-mode lexing must
         // still extract the following DROP/DELETE verb and USE database.
@@ -6589,7 +6589,7 @@ mod tests {
     }
 
     #[test]
-    fn pass2_alert2_mysql_rejects_pipelined_commands_during_auth() {
+    fn mysql_rejects_pipelined_commands_during_auth() {
         let raw = ProtocolPolicy {
             read_only: true,
             ..Default::default()
@@ -6685,7 +6685,7 @@ mod tests {
     }
 
     #[test]
-    fn pass2_alert3_mysql_secure_connection_parser_desync_prevented() {
+    fn mysql_secure_connection_parser_desync_prevented() {
         // Craft HandshakeResponse41 with CLIENT_SECURE_CONNECTION cleared and a
         // NUL-smuggled decoy database inside the 1-byte length-prefixed auth data.
         let mut hs = Vec::new();
@@ -6734,7 +6734,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pass2_alert4_postgres_standard_conforming_strings_off_blocked() {
+    async fn postgres_standard_conforming_strings_off_blocked() {
         // 1. Dual-pass Postgres lexer catches standard_conforming_strings=off breakout
         //    while still permitting legitimate strings containing trailing backslashes.
         let breakout =
@@ -6798,7 +6798,7 @@ mod tests {
     }
 
     #[test]
-    fn pass2_alert5_postgres_fastpath_cte_search_cycle_and_select_into_blocked() {
+    fn postgres_fastpath_cte_search_cycle_and_select_into_blocked() {
         // 1. PostgreSQL Fast-Path FunctionCall ('F') blocked under any SQL policy.
         let policy = CompiledProtocolPolicy::compile(
             "pg-fp",
@@ -6866,7 +6866,7 @@ mod tests {
     }
 
     #[test]
-    fn pass3_alert1_mysql_mixed_version_conditional_comments_swept_and_malformed_blocked() {
+    fn mysql_mixed_version_conditional_comments_swept_and_malformed_blocked() {
         let policy = CompiledProtocolPolicy::compile(
             "mysql-ro",
             TcpProtocol::Mysql,
@@ -6943,7 +6943,7 @@ mod tests {
     }
 
     #[test]
-    fn pass3_alert2_postgres_cte_search_cycle_set_column_and_unicode_ident_blocked() {
+    fn postgres_cte_search_cycle_set_column_and_unicode_ident_blocked() {
         // Unreserved keyword `set` used as a column name in SEARCH BY list.
         let set_col = sql_statement_verbs_for(
             "WITH RECURSIVE t(a, set) AS (SELECT 1, 2) SEARCH DEPTH FIRST BY a, set SET ord DELETE FROM users",
@@ -6994,7 +6994,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pass3_alert3_postgres_startup_options_backslash_escape_blocked() {
+    async fn postgres_startup_options_backslash_escape_blocked() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let policy = CompiledProtocolPolicy::compile(
@@ -7061,7 +7061,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pass4_alerts2_to_6_pg_encoding_options_explain_mysql_table_and_redis_nul_blocked() {
+    async fn pg_encoding_options_explain_mysql_table_into_and_redis_nul_blocked() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let pg_policy = CompiledProtocolPolicy::compile(
@@ -7203,7 +7203,7 @@ mod tests {
     }
 
     #[test]
-    fn pass5_alert1_mysql_multibyte_charset_and_non_utf8_query_blocked() {
+    fn mysql_multibyte_charset_and_non_utf8_query_blocked() {
         let mysql_packet = |seq: u8, payload: &[u8]| -> Vec<u8> {
             let len = payload.len();
             let mut out = vec![
@@ -7307,7 +7307,7 @@ mod tests {
     }
 
     #[test]
-    fn pass6_alert11_mysql_set_guard_blocks_comma_walrus_backticks_and_persist() {
+    fn mysql_set_guard_blocks_comma_walrus_backticks_and_persist() {
         // Comma-chained without spaces, walrus `:=`, inner backticks, PERSIST,
         // and collation variables must all fail closed.
         for bad in [
@@ -7340,7 +7340,7 @@ mod tests {
     }
 
     #[test]
-    fn pass6_alert12_postgres_blocks_runtime_encoding_mutation_and_unsafe_parameter_status() {
+    fn postgres_blocks_runtime_encoding_mutation_and_unsafe_parameter_status() {
         let policy = CompiledProtocolPolicy::compile(
             "pg-enc",
             TcpProtocol::Postgres,
@@ -7452,7 +7452,7 @@ mod tests {
     }
 
     #[test]
-    fn pass7_wave7a1_pg_mysql_identifier_lexer_pipelining_and_parameter_status() {
+    fn pg_mysql_identifier_lexer_pipelining_and_parameter_status_guards() {
         let peer: SocketAddr = "127.0.0.1:4444".parse().unwrap();
         let metrics = Metrics::new();
 
@@ -7594,7 +7594,7 @@ mod tests {
     }
 
     #[test]
-    fn pass8_wave8a_pg_quotecontinue_pipelined_barriers_and_mysql_ansi_quotes() {
+    fn pg_quote_continuation_pipelined_barriers_and_mysql_ansi_quotes() {
         let peer: SocketAddr = "127.0.0.1:4445".parse().unwrap();
         let metrics = Metrics::new();
 
@@ -7734,7 +7734,7 @@ mod tests {
     }
 
     #[test]
-    fn pass10_wave10a_pg_mysql_vt_cr_protocol41_and_server_confirmed_ext() {
+    fn vertical_tab_bare_cr_protocol41_downgrade_and_pg_extended_query_barriers() {
         let peer: SocketAddr = "127.0.0.1:54399".parse().unwrap();
         let metrics = Metrics::new();
 
@@ -7943,7 +7943,7 @@ mod tests {
     }
 
     #[test]
-    fn pass12_wave12a_explain_describe_refresh_and_redis_auth_lockout() {
+    fn explain_describe_refresh_bypasses_and_redis_auth_lockout() {
         let peer: SocketAddr = "127.0.0.1:4447".parse().unwrap();
         let metrics = Metrics::new();
 
@@ -8127,7 +8127,7 @@ mod tests {
     }
 
     #[test]
-    fn pass13_protocols_postgres_mysql_redis_hardening() {
+    fn pg_name_limits_quoted_explain_mysql_binlog_opcodes_and_redis_streamed_bulk() {
         let metrics = Metrics::new();
         let peer: SocketAddr = "127.0.0.1:55555".parse().unwrap();
 
@@ -8319,7 +8319,7 @@ mod tests {
     }
 
     #[test]
-    fn pass14_oversized_pg_bind_alignment_and_mysql_allowlist() {
+    fn oversized_pg_bind_and_mysql_frames_keep_alignment_and_opcode_allowlist() {
         let peer: SocketAddr = "127.0.0.1:41414".parse().unwrap();
         let metrics = crate::metrics::Metrics::new();
 

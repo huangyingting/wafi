@@ -1178,7 +1178,7 @@ fn bounded_memory_mini_hll_and_provenance_bloom_invariants() {
 }
 
 #[test]
-fn round1_review_regressions_short_circuit_hpp_cookie_oneof_base_and_persistence() {
+fn drift_keeps_operation_match_and_hpp_cookie_oneof_and_base_path_checks_hold() {
     // Regression #1 (P0): Detect-mode `?extra=1` MUST NOT short-circuit `evaluate_request`
     // and lose `MatchedOperation` (which would skip Body `readOnly` BOPLA & BOLA).
     // Regression #5 (P1): Case-insensitive HPP (`?user_id=1&USER_ID=2`), `path` vs `Cookie`
@@ -1406,7 +1406,7 @@ paths:
 }
 
 #[test]
-fn issue_141_typed_scalars_sqli_rejection_and_array_styles() {
+fn typed_scalar_params_reject_sqli_and_array_styles_validate() {
     let spec = compile_yaml(
         r##"
 openapi: 3.0.3
@@ -1538,7 +1538,7 @@ paths:
 }
 
 #[test]
-fn issue_82_sensitive_data_field_paths_redact_sampling_inventory_and_excessive_baseline() {
+fn sensitive_data_field_paths_redact_sampling_inventory_and_excessive_baseline() {
     use wafi_core::api::{SensitiveDataConfig, SensitiveDataMode, SensitiveDataScanner};
 
     // 1. Nested JSON scanning + exact normalized JSONPath (`$.data[*].id_card`) + redaction!
@@ -1650,7 +1650,7 @@ fn issue_82_sensitive_data_field_paths_redact_sampling_inventory_and_excessive_b
 }
 
 #[test]
-fn batch_6a_contract_decoding_body_auth_duplicates_and_bola_hardening() {
+fn contract_decoding_body_auth_duplicates_and_bola_hardening() {
     use wafi_core::api::{
         ActorIdentity, BolaConfig, BolaTracker, DeviationKind, collect_cookie_header,
         extract_object_access,
@@ -1965,7 +1965,7 @@ paths:
 }
 
 #[test]
-fn batch_6a_round2_multischeme_dupcookie_longid_and_json_conflict_regressions() {
+fn multi_scheme_auth_duplicate_cookies_long_ids_and_json_key_conflicts() {
     use wafi_core::api::{ActorIdentity, BolaConfig, BolaTracker, DeviationKind};
     use wafi_core::ext::VerifiedAuthMethod;
 
@@ -2331,7 +2331,7 @@ paths:
 }
 
 #[test]
-fn batch_6b_sensitive_scanner_encoding_dups_depth_keys_and_status_gating() {
+fn sensitive_scanner_encodings_duplicate_keys_depth_key_secrets_and_status_gating() {
     use wafi_core::api::{
         ResponseScanOutcome, SensitiveDataConfig, SensitiveDataMode, SensitiveDataScanner,
         is_json_content_type, is_ndjson_content_type,
@@ -2474,7 +2474,7 @@ fn batch_6b_sensitive_scanner_encoding_dups_depth_keys_and_status_gating() {
 }
 
 #[test]
-fn batch_6b_round2_utf8_ct_detector_span_and_writeonly_regressions() {
+fn non_ascii_content_type_longest_secret_span_and_write_only_checks() {
     use wafi_core::api::{
         DeviationKind, ResponseScanOutcome, SensitiveDataConfig, SensitiveDataMode,
         SensitiveDataScanner, Spec, is_json_content_type,

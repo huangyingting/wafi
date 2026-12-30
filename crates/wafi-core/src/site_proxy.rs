@@ -6218,7 +6218,7 @@ mod tests {
     }
 
     #[test]
-    fn pass2_alert6_connection_header_cannot_strip_injected_or_protected_headers() {
+    fn connection_header_cannot_strip_injected_or_protected_headers() {
         let peer: SocketAddr = "198.51.100.7:54321".parse().unwrap();
         let peer_ip = HeaderValue::from_str(&peer.ip().to_string()).unwrap();
         let site_host = HeaderValue::from_static("example.com");
@@ -6493,9 +6493,9 @@ mod ws_relay_tests {
         out
     }
 
-    /// Issue #129: 4 MiB messages in both directions at once, the upstream
-    /// writing while the client writes. Relayed one direction at a time,
-    /// both sides blocked once the buffers were full.
+    /// 4 MiB messages in both directions at once, the upstream writing while
+    /// the client writes. Relayed one direction at a time, both sides blocked
+    /// once the buffers were full (issue #129).
     #[tokio::test]
     async fn large_messages_flow_both_ways_at_once() {
         let (client_end, upstream_end, task) = relay(None);

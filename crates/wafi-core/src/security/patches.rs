@@ -421,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn pass6_alert14_patch_seclang_rejects_unicode_newlines_continuations_and_fs_operators() {
+    fn patch_seclang_rejects_unicode_newlines_continuations_and_fs_operators() {
         let base = "SecRule ARGS \"@rx evil\" \"id:9100010,phase:2,deny,log\"";
         // Unicode line terminators and control chars rejected.
         for bad in [

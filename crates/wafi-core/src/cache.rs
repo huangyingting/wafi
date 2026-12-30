@@ -1173,7 +1173,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pass7_wave7a2_7a3_cache_key_encoding_purge_and_upgrade_bypass() {
+    async fn cache_keys_keep_encodings_distinct_purge_is_exact_and_upgrades_bypass() {
         let k_encoded_q = Cache::cache_key(
             "example.test",
             &"/a%3Fb".parse::<wafi_http_types::Uri>().unwrap(),
@@ -1344,7 +1344,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pass13_cache_lock_slot_reclaimed_on_waiter_timeout() {
+    async fn cache_lock_slot_reclaimed_on_waiter_timeout() {
         let cfg = crate::config::Cache {
             max_bytes: 1024 * 1024,
             max_entry_bytes: 64 * 1024,

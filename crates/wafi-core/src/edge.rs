@@ -2845,7 +2845,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pass14_redirect_listener_closes_connection_after_308() {
+    async fn redirect_listener_closes_connection_after_308() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
