@@ -1332,6 +1332,7 @@ upstreams = ["10.0.0.5:5432"]
   blocked_commands = ["DROP", "TRUNCATE"]   # SQL verbs, or Redis commands such as FLUSHALL, CONFIG, KEYS
   read_only = false                     # refuse statements or commands that write
   slow_command_ms = 0                   # record statements slower than this (0: off)
+  # allow_scripts = false               # Redis: let Lua scripts and functions through blocked_commands
   # max_auth_failures = 5               # Redis: failed AUTHs before the connection is closed (0: no limit)
   # ssh_require_v2 = true               # SSH: refuse clients that are not SSH-2.0
   # ssh_allowed_clients = []            # SSH: client banners allowed (substrings; empty: any)
@@ -1346,6 +1347,21 @@ upstreams = ["10.0.0.5:5432"]
   request for TLS with "no" (`postgres_reject_ssl` forces this otherwise).
   The client's traffic to the gateway is then unencrypted: use it only
   where that network is trusted.
+* **Redis scripts.** A Lua script or function runs commands inside the
+  server, where the gateway cannot see them: `EVAL "return
+  redis.call('FLUSH'..'ALL')" 0` would run a blocked `FLUSHALL`. So when
+  `blocked_commands` is set, the gateway also refuses the commands that run
+  or load scripts: `EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO`, `FCALL`,
+  `FCALL_RO`, `SCRIPT LOAD`, `FUNCTION LOAD` and `FUNCTION RESTORE`. The
+  other `SCRIPT` and `FUNCTION` subcommands (`SCRIPT FLUSH`,
+  `FUNCTION LIST`, ...) still pass. `allow_scripts = true` lets Lua
+  scripts and functions through; a script can then run any command,
+  including blocked ones. Use it only for clients that need scripts (locks,
+  rate limiters) and are trusted not to abuse them. `read_only` refuses
+  the scripts that may write (`EVAL`, `EVALSHA`, `FCALL`, `SCRIPT`,
+  `FUNCTION`) whatever `allow_scripts` says; on its own it lets the read-only
+  variants (`EVAL_RO`, `EVALSHA_RO`, `FCALL_RO`) through, since the server
+  refuses writes inside them.
 * **Large values** (a `COPY`, a BLOB, a large Redis value) stream through:
   the inspector holds at most 1 MiB of a frame.
 * **SSH** is inspected before any upstream connection is made: the

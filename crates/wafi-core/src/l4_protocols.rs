@@ -45,6 +45,8 @@ pub struct CompiledProtocolPolicy {
     /// Uppercase blocked commands / SQL verbs.
     pub blocked_commands: Vec<String>,
     pub read_only: bool,
+    /// Redis: let scripts and functions through despite `blocked_commands`.
+    pub allow_scripts: bool,
     pub slow_command_ms: u64,
     pub max_auth_failures: u32,
     pub postgres_reject_ssl: bool,
@@ -82,6 +84,7 @@ impl CompiledProtocolPolicy {
                 .filter(|s| !s.is_empty())
                 .collect(),
             read_only: raw.read_only,
+            allow_scripts: raw.allow_scripts,
             slow_command_ms: raw.slow_command_ms,
             max_auth_failures: raw.max_auth_failures,
             postgres_reject_ssl: raw.postgres_reject_ssl,
@@ -164,7 +167,33 @@ impl CompiledProtocolPolicy {
         if self.blocked_commands.iter().any(|b| b == cmd_upper) {
             return true;
         }
-        self.read_only && !is_redis_read_only(cmd_upper)
+        if self.read_only && !is_redis_read_only(cmd_upper) {
+            return true;
+        }
+        // A Lua script or function runs any command server-side, blocked ones
+        // included (`redis.call('FLUSH'..'ALL')`), so a block list cannot hold
+        // while scripts pass, unless the operator opts in.
+        self.redis_scripts_refused()
+            && matches!(
+                cmd_upper,
+                "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO"
+            )
+    }
+
+    /// `SCRIPT LOAD`, `FUNCTION LOAD` and `FUNCTION RESTORE` load code that a
+    /// later call runs; refused with the scripts themselves.
+    #[inline]
+    fn redis_code_load_blocked(&self, cmd_upper: &str, subcmd_upper: Option<&str>) -> bool {
+        self.redis_scripts_refused()
+            && matches!(
+                (cmd_upper, subcmd_upper),
+                ("SCRIPT", Some("LOAD")) | ("FUNCTION", Some("LOAD" | "RESTORE"))
+            )
+    }
+
+    #[inline]
+    fn redis_scripts_refused(&self) -> bool {
+        !self.blocked_commands.is_empty() && !self.allow_scripts
     }
 }
 
@@ -5238,7 +5267,9 @@ impl ProtocolInspector for RedisInspector {
                         forward.put_slice(&frame);
                         continue;
                     };
-                    if self.policy.redis_cmd_blocked(&cmd) {
+                    if self.policy.redis_cmd_blocked(&cmd)
+                        || self.policy.redis_code_load_blocked(&cmd, subcmd.as_deref())
+                    {
                         self.metrics
                             .blocked
                             .with_label_values(&[self.policy.listener.as_str(), "redis", "command"])
@@ -6326,7 +6357,6 @@ mod tests {
             "ZRANGE",
             "BITFIELD_RO",
             "GEORADIUS_RO",
-            "EVAL_RO",
             "PING",
             "SCAN",
             "SUBSCRIBE",
@@ -6335,6 +6365,25 @@ mod tests {
                 !policy.redis_cmd_blocked(allowed),
                 "{allowed} should be allowed under read_only"
             );
+        }
+        // Read-only scripts pass `read_only` alone, but not a block list
+        // (a script could run a blocked read such as KEYS) unless opted in.
+        assert!(policy.redis_cmd_blocked("EVAL_RO"));
+        for raw in [
+            ProtocolPolicy {
+                read_only: true,
+                ..Default::default()
+            },
+            ProtocolPolicy {
+                read_only: true,
+                blocked_commands: vec!["KEYS".into()],
+                allow_scripts: true,
+                ..Default::default()
+            },
+        ] {
+            let policy = CompiledProtocolPolicy::compile("redis-ro", TcpProtocol::Redis, &raw);
+            assert!(!policy.redis_cmd_blocked("EVAL_RO"));
+            assert!(policy.redis_cmd_blocked("EVAL"));
         }
     }
 

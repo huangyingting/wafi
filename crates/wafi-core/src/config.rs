@@ -966,6 +966,14 @@ pub struct ProtocolPolicy {
     /// mutating Redis commands while keeping the client session usable.
     #[serde(default)]
     pub read_only: bool,
+    /// Redis: lets Lua scripts and functions through while `blocked_commands`
+    /// is set; a script can then run any command, including blocked ones.
+    /// Without it, `blocked_commands` also refuses `EVAL`, `EVALSHA`,
+    /// `EVAL_RO`, `EVALSHA_RO`, `FCALL`, `FCALL_RO`, `SCRIPT LOAD`,
+    /// `FUNCTION LOAD` and `FUNCTION RESTORE`. `read_only` refuses the
+    /// writing ones either way.
+    #[serde(default)]
+    pub allow_scripts: bool,
     /// Slow query/command threshold in milliseconds (`0` = disabled).
     #[serde(default)]
     pub slow_command_ms: u64,
@@ -1003,6 +1011,7 @@ impl Default for ProtocolPolicy {
             allowed_databases: Vec::new(),
             blocked_commands: Vec::new(),
             read_only: false,
+            allow_scripts: false,
             slow_command_ms: 0,
             max_auth_failures: 0,
             postgres_reject_ssl: false,

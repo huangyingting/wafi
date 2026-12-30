@@ -291,19 +291,94 @@ async fn a_read_only_session_cannot_write() {
     }
 }
 
+/// The SHA1 of a script (`return 1`).
+const SHA: &str = "e0e1f9fabfc9d4800c877a703b823ac0578ff8db";
+
 #[tokio::test]
-#[ignore = "a script runs any command, blocked ones included: with blocked_commands set, \
-            EVAL/EVALSHA/FCALL still pass (PostgreSQL's DO/PREPARE/EXECUTE are refused \
-            for the same reason). Refusing them would break clients that use Lua (locks, \
-            rate limiters); left to the owner to decide (coverage-gaps.md §4)"]
 async fn scripts_cannot_run_blocked_commands() {
     let p = proxy("blocked_commands = [\"FLUSHALL\"]").await;
     for args in [
         &["EVAL", "return redis.call('FLUSHALL')", "0"][..],
         &["EVAL", "return redis.call('FLUSH'..'ALL')", "0"],
+        &["eval", "return 1", "0"],
+        &["EVALSHA", SHA, "0"],
+        &["EVAL_RO", "return redis.call('KEYS', '*')", "0"],
+        &["EVALSHA_RO", SHA, "0"],
         &["FCALL", "flush_everything", "0"],
+        &["FCALL_RO", "read_everything", "0"],
+        &["SCRIPT", "LOAD", "return redis.call('FLUSHALL')"],
+        &["script", "load", "return 1"],
+        &[
+            "FUNCTION",
+            "LOAD",
+            "#!lua name=lib\nredis.register_function('f', function() end)",
+        ],
+        &["FUNCTION", "RESTORE", "payload"],
+    ] {
+        for step in [usize::MAX, 1] {
+            let answer = p.send(resp(args).as_bytes(), step).await;
+            assert!(answer.starts_with("-ERR"), "{args:?}: {answer:?}");
+        }
+    }
+    assert!(
+        p.seen.lock().unwrap().is_empty(),
+        "{:?}",
+        p.seen.lock().unwrap()
+    );
+    // Inline commands are refused the same way.
+    let answer = p.send(b"EVAL \"return 1\" 0\r\n", usize::MAX).await;
+    assert!(answer.starts_with("-ERR"), "{answer:?}");
+    // The subcommands that load no code still go through.
+    for args in [
+        &["SCRIPT", "FLUSH"][..],
+        &["SCRIPT", "EXISTS", SHA],
+        &["FUNCTION", "LIST"],
+    ] {
+        assert_eq!(p.send(resp(args).as_bytes(), usize::MAX).await, "+OK\r\n");
+    }
+    assert!(!p.reached("EVAL") && !p.reached("LOAD") && !p.reached("FCALL"));
+}
+
+#[tokio::test]
+async fn allow_scripts_lets_scripts_through_a_block_list() {
+    let p = proxy("blocked_commands = [\"FLUSHALL\"]\nallow_scripts = true").await;
+    for args in [
+        &["EVAL", "return 1", "0"][..],
+        &["EVALSHA", SHA, "0"],
+        &["EVAL_RO", "return 1", "0"],
+        &["FCALL", "f", "0"],
+        &["SCRIPT", "LOAD", "return 1"],
+        &["FUNCTION", "LOAD", "#!lua name=lib"],
+    ] {
+        assert_eq!(
+            p.send(resp(args).as_bytes(), usize::MAX).await,
+            "+OK\r\n",
+            "{args:?}"
+        );
+    }
+    assert!(p.reached("EVAL") && p.reached("FCALL") && p.reached("LOAD"));
+    // The block list itself still holds.
+    let answer = p.send(resp(&["FLUSHALL"]).as_bytes(), usize::MAX).await;
+    assert!(answer.starts_with("-ERR"), "{answer:?}");
+    assert!(!p.reached("FLUSHALL"));
+}
+
+#[tokio::test]
+async fn allow_scripts_does_not_lift_read_only() {
+    let p = proxy("read_only = true\nallow_scripts = true").await;
+    for args in [
+        &["EVAL", "return redis.call('SET', 'k', 'v')", "0"][..],
+        &["EVALSHA", SHA, "0"],
+        &["FCALL", "f", "0"],
+        &["SCRIPT", "LOAD", "return 1"],
+        &["FUNCTION", "LOAD", "#!lua name=lib"],
     ] {
         let answer = p.send(resp(args).as_bytes(), usize::MAX).await;
         assert!(answer.starts_with("-ERR"), "{args:?}: {answer:?}");
     }
+    assert!(
+        p.seen.lock().unwrap().is_empty(),
+        "{:?}",
+        p.seen.lock().unwrap()
+    );
 }
