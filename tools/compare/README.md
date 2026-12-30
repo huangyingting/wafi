@@ -288,7 +288,11 @@ them too): `<` or bare `"`/`'` quotes inside a start tag, `<` in an attribute
 value or name, attributes not separated by white space, an attribute or tag
 without a name, a character reference to a character XML does not allow,
 abrupt-closing `<!-->` / `<!--->` comments (`--` before `>`), a PI without a
-valid XML `Name` as its target, `<!DOCTYPE` outside the prolog or without white
+valid XML `Name` as its target, a DOCTYPE keyword in another case
+(`<!doctype`: XML 1.0 §2.8 spells it `<!DOCTYPE` and §6 matches literals
+exactly), a second DOCTYPE (§2.8), an XML declaration anywhere but at the
+very start (§2.8), `]]>` in character data (§2.4), `<!DOCTYPE` outside the
+prolog or without white
 space and a name or with trailing tokens / bare quotes / incomplete
 `SYSTEM`/`PUBLIC` external IDs, and a malformed XML declaration (read as one
 without a version, so the processor refuses the document as quick-xml's reading
