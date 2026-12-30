@@ -587,7 +587,7 @@ async fn injection_model_without_a_verdict_fails_open_or_closed() {
             .contains("injection_model_unavailable")
     }));
 
-    // In log mode an injection is reported and let through.
+    // In detect mode an injection is reported and let through.
     let gw = start(&format!(
         "[defaults.llm.injection_model]\nmodel_dir = \"{model}\"\nmode = \"detect\"\n"
     ))
@@ -600,7 +600,7 @@ async fn injection_model_without_a_verdict_fails_open_or_closed() {
     );
     let audit = gw.audit().await;
     assert!(audit.iter().any(|e| {
-        e["action"] == "log"
+        e["action"] == "detect"
             && e["detail"]
                 .as_str()
                 .unwrap_or("")
