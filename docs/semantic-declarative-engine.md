@@ -517,36 +517,58 @@ window against the analysers' 16 KiB makes no difference on these sets
 
 `spec_cost` under callgrind on the same value sets (local toolchain,
 portable path; about 2% run-to-run spread from the token DFA's hash
-seeds). `new` is both languages through `declarative::inspect_all` (one
-gate and one literal scan per value); `new-ldap` and `new-xpath` each
-alone. Hand-written as in §7.4:
+seeds). "Together" is both languages through `declarative::inspect_all`
+(one gate and one literal scan per value, as the engine would run them);
+"alone" each language with its own gate and scan. Hand-written as in
+§7.4; per request is per value times the set's values per request (2.75,
+11.9 and 4.88):
 
 | Values | hand-written LDAP+XPath | pilot LDAP+XPath | now, together | now, LDAP alone | now, XPath alone |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `req_benign_full` | 681 | 1,790 | **563** | 431 | 618 |
-| `req_benign_hard` | 238 | 1,338 | 469 | 237 | 539 |
-| `req_attacks_in_scope` | 291 | 2,096 | 892 | 304 | 895 |
-| `benign_hard` values (syntax-heavy) | 52,694 | 232,395 | 122,955 | 35,594 | 92,436 |
-| `by_lang` attack values | 2,132 | 12,312 | 6,181 | 731 | 6,133 |
+| `req_benign_full` | 681 | 1,790 | **532** | 434 | 629 |
+| `req_benign_hard` | 238 | 1,338 | 465 | 240 | 557 |
+| `req_attacks_in_scope` | 291 | 2,096 | 855 | 309 | 881 |
+| `benign_hard` values (syntax-heavy) | 52,694 | 232,395 | 128,594 | 38,276 | 95,426 |
+| `by_lang` attack values | 2,132 | 12,312 | 4,082 | 741 | 4,111 |
+| per `benign_full` request | 1,875 | 4,928 | **1,464** | | |
+| per `benign_hard` request | 2,832 | 15,922 | 5,534 | | |
+| per `attacks_in_scope` request | 1,421 | 10,235 | 4,175 | | |
 
 What did it, in order of effect: the lazy token DFA in front of the Pike
 VM (the VM had cost about 800 instructions a token on the `...` rules);
-the flattened gate (eight table lookups instead of a loop over 24 rule
-checks); one literal scan for both languages on a branch-light automaton;
-`whole` rules anchored at the first token; the token-level gate; lexer
-runs found eight bytes at a time. Every finding (tier, construct,
-context, span) is the same as the pilot's on all six value sets, per
-spec and together.
+the flattened gate (eight table lookups for up to 64 checks, one lookup
+per string found); one literal scan for both languages on a
+branch-light automaton; `whole` rules anchored at the first token; the
+per-rule token gate; lexing that stops a few tokens after the escape when
+only escape-anchored bounded rules can match (XPath's `' or ...`); lexer
+runs found eight bytes at a time.
 
-Not reached: the realistic `req_benign_hard` and `req_attacks_in_scope`
-sets are about 2x and 3x the hand-written analysers, the syntax-heavy
-set 2.3x and the attack values 2.9x. On those, lexing whole values in
-every context is now the largest cost (three XPath contexts read the
-value three times), then the literal scan (about 8 instructions a byte)
-and the VM on values the DFA lets through. The remaining plan steps
-address exactly that: lexing in windows around literal hits (step 2),
-per-context escape-byte gating (step 3) and the presence from the IR
-(step 5); and the VM could be told by the DFA where a match ends.
+Verdicts: every finding (tier, construct, context, span) is the same as
+the pilot's on all six value sets, per spec and together, and
+`semantic_spec_parity` on the four Dev slices (now through
+`inspect_all`) gives the §7.2 table exactly, request for request; the
+only change is two fewer incomplete notices without a finding on
+`benign_full` XPath (169 to 167): values whose only possible rules were
+read to their end a few tokens after the escape, so the token budget is
+no longer reached.
+
+Not reached: `req_benign_hard` and `req_attacks_in_scope` are about 2x
+and 3x the hand-written analysers, the syntax-heavy set 2.4x and the
+attack values 1.9x. Where it goes on `req_benign_hard` (465): the gate
+about 90 and the literal scan about 110 (8 instructions a byte on the
+quarter of values whose byte classes pass); lexing and the token DFA
+about 255. On the syntax-heavy set lexing is about half: the three XPath
+contexts each lex most values whole (the unanchored rules pass their
+literal prefilter on most script and JSON values), at 10 to 15
+instructions a byte plus 30 to 60 a token. The hand-written analysers
+reject from the `ByteProfile` and then scan for a two-byte trigger,
+which is cheaper than any lexing. What is left of the plan: lexing in
+windows around literal hits at spec-declared sync points (step 2; the
+XPath contexts need it most, and XPath's quote parity makes a sync point
+hard to declare), a cheaper literal scan (fewer, rarer strings: most of
+XPath's are common words such as `name`, `count`, `true`), a lexer table
+layout with premultiplied states and accept/acceleration by state range,
+and the presence from the IR (step 5).
 
 ### 7.5 Fuzzing
 
@@ -562,6 +584,16 @@ probe `*()|&'`, a rule anchored at the value's start that no padded value
 can be (fixed as in `tests/p0_invariants.rs`: a sample counts only if it
 is still found behind a short padding).
 
+After the CPU work (§7.4.1), locally (8 cores shared with other jobs,
+3 processes a target, 600 s each): on the code before the per-rule gate,
+`grammar_match` 594,000 and `grammar_spec` 530,000 runs; on the final
+code 128,000 and 110,000 runs; no failure. `grammar_match` now also
+checks that both languages together find what each finds alone with the
+VM only (no prefilter, no token DFA). Its first run stopped on two
+values that only differed in an incomplete notice (a depth-budget value
+no rule can match, reported by the VM-alone run and not by the gated
+one): a false alarm of the new check, which now compares findings.
+
 The linear-time check rejected one of the pilot's own token patterns
 while it was written: an extensible-match operator
 `(:dn)?(:[0-9A-Za-z.-]+)?:=` reads `:aaaa...` to the end without a
@@ -573,7 +605,7 @@ match; split into a `:` token and the `:=` operator it loads.
 | --- | --- |
 | Recall | Matches or beats: no attack request lost on any Dev slice, LDAP +7 and XPath +23 requests on `attacks_out_of_scope`, 26 of 27 labelled XPath values alone. |
 | False positives | Better: `benign_hard` LDAP 4 to 3 and XPath 1 to 0 requests, `benign_full` LDAP 4 to 3 and XPath 2 to 1; no benign request is flagged by the pilot alone. |
-| CPU | Not yet: the pilot was 1.4 to 10 times the hand-written analysers' instructions per value; after the CPU work (§7.4.1) both languages together cost less on realistic `benign_full` values (563 against 681) but still 2 to 3 times as much on the other sets. AGENTS.md §2 asks a replacement to be no slower anywhere. |
+| CPU | Not yet: the pilot was 1.4 to 10 times the hand-written analysers' instructions per value; after the CPU work (§7.4.1) both languages together cost less on realistic `benign_full` values (532 against 681, 1,464 against 1,875 a request) but still 1.9 to 3 times as much on the other sets. AGENTS.md §2 asks a replacement to be no slower anywhere. |
 | Cost of a language | About 60 lines of grammar and rules and 25 corpus lines per language, against 470-570 lines of Rust; every rule change was a spec edit, and the linear-time check, the derived prefilters, the incomplete reporting and the evidence spans came with the engine. |
 
 **Recommendation: go for the engine, no-go yet for migrating the next
