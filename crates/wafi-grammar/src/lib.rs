@@ -902,8 +902,12 @@ fn lex(c: &Compiled, ctx: &Context, input: &[u8], s: &mut Scratch) -> LexOut {
                 }
                 i += 1;
                 if let Some(run) = &dfa.accel[st] {
-                    while i < input.len() && run[input[i] as usize] {
-                        i += 1;
+                    if let Some((stops, n)) = &dfa.stops[st] {
+                        i = regex::find_stop(input, i, &stops[..*n as usize]);
+                    } else {
+                        while i < input.len() && run[input[i] as usize] {
+                            i += 1;
+                        }
                     }
                 }
                 let a = dfa.accept[st];
@@ -997,6 +1001,9 @@ fn lex(c: &Compiled, ctx: &Context, input: &[u8], s: &mut Scratch) -> LexOut {
     // Which sets and texts each token is (one lookup a token).
     for t in toks.iter_mut() {
         out.kinds |= compile::kind_bit(t.kind);
+        if !c.kind_words[t.kind as usize] {
+            continue;
+        }
         let text = &input[t.start as usize..t.end as usize];
         for (w, ci, bit) in &c.words[text[0].to_ascii_lowercase() as usize] {
             if w.len() == text.len()

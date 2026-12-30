@@ -528,6 +528,34 @@ pub(crate) struct Dfa {
     /// `ACCEL_MIN` bytes, those bytes (the lexer skips runs of them in a
     /// tight loop). Only accepting states can loop (the linearity check).
     pub accel: Vec<Option<Box<[bool; 256]>>>,
+    /// Per accelerated state that leaves its run on at most four bytes:
+    /// those bytes (the run ends at the first of them, found eight bytes
+    /// at a time).
+    pub stops: Vec<Option<([u8; 4], u8)>>,
+}
+
+/// The first index from `i` on whose byte is in `stops` (`input.len()`
+/// when none): eight bytes a step, a zero-byte test per stop byte.
+pub(crate) fn find_stop(input: &[u8], mut i: usize, stops: &[u8]) -> usize {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    while let Some(c) = input.get(i..).and_then(|r| r.first_chunk::<8>()) {
+        let w = u64::from_le_bytes(*c);
+        let mut hit = 0;
+        for &b in stops {
+            let x = w ^ (LO * b as u64);
+            // The lowest bit set marks the first byte equal to `b`.
+            hit |= x.wrapping_sub(LO) & !x & HI;
+        }
+        if hit != 0 {
+            return i + (hit.trailing_zeros() / 8) as usize;
+        }
+        i += 8;
+    }
+    while i < input.len() && !stops.contains(&input[i]) {
+        i += 1;
+    }
+    i
 }
 
 const ACCEL_MIN: usize = 16;
@@ -694,13 +722,51 @@ pub(crate) fn build_dfa(nfa: &[N], starts: &[u32], mode: &str) -> Result<Dfa, St
             }
             (k >= ACCEL_MIN).then(|| Box::new(t))
         })
+        .collect::<Vec<_>>();
+    let stops = accel
+        .iter()
+        .map(|a| {
+            let a = a.as_ref()?;
+            let out: Vec<u8> = (0..=255u8).filter(|&b| !a[b as usize]).collect();
+            (out.len() <= 4).then(|| {
+                let mut s = [0u8; 4];
+                s[..out.len()].copy_from_slice(&out);
+                (s, out.len() as u8)
+            })
+        })
         .collect();
     Ok(Dfa {
         accel,
+        stops,
         class,
         nclass,
         trans,
         accept,
         overscan,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_stop;
+
+    #[test]
+    fn find_stop_finds_the_first_stop_byte() {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..5000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let len = (x % 40) as usize;
+            let v: Vec<u8> = (0..len)
+                .map(|k| [b'a', b'\'', 0x80, 0x00, 0xff, b'x'][((x >> (k % 60)) % 6) as usize])
+                .collect();
+            for stops in [&b"'"[..], &[0x80, 0][..], &[0xff, b'x', b'a', b'\''][..]] {
+                for i in 0..=len {
+                    let want = (i..len).find(|&j| stops.contains(&v[j])).unwrap_or(len);
+                    assert_eq!(find_stop(&v, i, stops), want, "{v:?} {i} {stops:?}");
+                }
+            }
+        }
+    }
 }

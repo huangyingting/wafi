@@ -157,6 +157,9 @@ pub(crate) struct Compiled {
     pub expects: Vec<spec::Expect>,
     /// Bytes a token of each kind can start with.
     pub kind_first: Vec<Mask>,
+    /// Per kind: whether a token of it can start like some set word or
+    /// pattern text (the others are never looked up in [`Compiled::words`]).
+    pub kind_words: Vec<bool>,
     /// The literal prefilter's strings.
     pub lits: crate::literal::Lits,
     /// Per rule: the strings every match contains (one of each list), and
@@ -964,6 +967,16 @@ pub(crate) fn compile(
         .iter()
         .map(|k| *kind_first.get(k).unwrap_or(&FULL))
         .collect();
+    let kind_words = kind_first_by_id
+        .iter()
+        .map(|m| {
+            words.iter().enumerate().any(|(b, v)| {
+                !v.is_empty()
+                    && (regex::mask_has(m, b as u8)
+                        || regex::mask_has(m, (b as u8).to_ascii_uppercase()))
+            })
+        })
+        .collect();
     let PatCx {
         texts,
         prog,
@@ -987,6 +1000,7 @@ pub(crate) fn compile(
         rules,
         contexts,
         expects: ast.expects.clone(),
+        kind_words,
         kind_first: kind_first_by_id,
         lits,
         rule_lits,
