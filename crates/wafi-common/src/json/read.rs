@@ -146,6 +146,21 @@ pub fn from_slice<T: DeserializeOwned + 'static>(bytes: &[u8]) -> Result<T, Erro
     read_as(bytes, text)
 }
 
+/// Like [`from_str::<Value>`], except duplicate keys in any JSON object at
+/// any nesting depth are rejected as a syntax error (RFC 8259 §4).
+pub fn from_str_unique(text: &str) -> Result<Value, Error> {
+    read_unique(text.as_bytes(), text)
+}
+
+/// Like [`from_slice::<Value>`], except duplicate keys in any JSON object at
+/// any nesting depth are rejected as a syntax error (RFC 8259 §4).
+pub fn from_slice_unique(bytes: &[u8]) -> Result<Value, Error> {
+    let text = scan::Path::chosen()
+        .text(bytes)
+        .map_err(|e| at(bytes, e.valid_up_to(), "invalid UTF-8"))?;
+    read_unique(bytes, text)
+}
+
 /// The values of a text holding several in a row (whitespace between
 /// them, as a JSON stream), in order.
 pub fn from_str_many(text: &str) -> Result<Vec<Value>, Error> {
@@ -244,11 +259,20 @@ thread_local! {
 const KEPT: usize = 1024;
 
 fn read(bytes: &[u8], text: &str) -> Result<Value, Error> {
+    read_with_opts(bytes, text, false)
+}
+
+fn read_unique(bytes: &[u8], text: &str) -> Result<Value, Error> {
+    read_with_opts(bytes, text, true)
+}
+
+fn read_with_opts(bytes: &[u8], text: &str, unique_keys: bool) -> Result<Value, Error> {
     let (items, members, unescaped) = STACKS.take();
     let mut reader = Reader {
         items,
         members,
         unescaped,
+        unique_keys,
         ..Reader::new(bytes, text)
     };
     let value = reader.document();
@@ -273,6 +297,7 @@ pub(super) struct Reader<'a> {
     pub(super) unescaped: String,
     /// Arrays and objects open (typed reads).
     pub(super) depth: usize,
+    unique_keys: bool,
 }
 
 /// A string read: lent from the text, or (escaped) in the reader's buffer.
@@ -292,6 +317,7 @@ impl<'a> Reader<'a> {
             members: Vec::new(),
             unescaped: String::new(),
             depth: 0,
+            unique_keys: false,
         }
     }
 
@@ -405,10 +431,22 @@ impl<'a> Reader<'a> {
                 }
                 Some(b'}') => {
                     self.at += 1;
-                    // A repeated key keeps its last value. Small objects
-                    // (one tree node) by insertion; larger ones sorted, then
-                    // built at once (`BTreeMap`'s `FromIterator`).
-                    let map: BTreeMap<String, Value> = if self.members.len() - start <= 11 {
+                    // A repeated key keeps its last value unless `unique_keys`
+                    // is set. Small objects (one tree node) by insertion; larger
+                    // ones sorted, then built at once (`BTreeMap`'s `FromIterator`).
+                    let map: BTreeMap<String, Value> = if self.unique_keys {
+                        let mut map = BTreeMap::new();
+                        let mut dup = false;
+                        for (k, v) in self.members.drain(start..) {
+                            if map.insert(k, v).is_some() {
+                                dup = true;
+                            }
+                        }
+                        if dup {
+                            return Err(self.error("duplicate object key"));
+                        }
+                        map
+                    } else if self.members.len() - start <= 11 {
                         let mut map = BTreeMap::new();
                         for (k, v) in self.members.drain(start..) {
                             map.insert(k, v);

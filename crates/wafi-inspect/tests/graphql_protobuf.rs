@@ -378,13 +378,490 @@ fn protobuf_schema_aware_and_schemaless_wire_and_gzip_bomb_protection() {
     let h = std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(move || {
-            let _ = inspect_grpc_request(
+            let err = inspect_grpc_request(
                 "/acme.v1.Catalog/Search",
                 &deep_frame,
                 None,
                 &GrpcConfig::default(),
-            );
+            )
+            .unwrap_err();
+            assert_eq!(err.kind, GrpcViolationKind::DepthExceeded);
         })
         .unwrap();
     h.join().unwrap();
+}
+
+#[test]
+fn batch6c_graphql_and_protobuf_security_regressions() {
+    let ds = DescriptorSet::from_bytes(&sample_descriptor_set()).expect("valid .pb");
+    let gcfg = GrpcConfig::default();
+
+    // Alert 2: compressed=1 requires explicit grpc-encoding: gzip; multi-member gzip bomb & trailing garbage rejected.
+    let mut msg = Vec::new();
+    push_bytes(1, b"ok", &mut msg);
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&msg).unwrap();
+    let gz1 = enc.finish().unwrap();
+
+    assert_eq!(
+        inspect_grpc_request_with_encoding(
+            "/acme.v1.Catalog/Search",
+            None,
+            &grpc_frame(1, &gz1),
+            Some(&ds),
+            &gcfg,
+        )
+        .unwrap_err()
+        .kind,
+        GrpcViolationKind::CompressedDisallowed
+    );
+    assert_eq!(
+        inspect_grpc_request_with_encoding(
+            "/acme.v1.Catalog/Search",
+            Some("identity"),
+            &grpc_frame(1, &gz1),
+            Some(&ds),
+            &gcfg,
+        )
+        .unwrap_err()
+        .kind,
+        GrpcViolationKind::CompressedDisallowed
+    );
+    // Multi-member gzip where second member holds SQLi payload is fully decompressed and inspected!
+    let mut m2_msg = Vec::new();
+    push_bytes(1, b"' OR 1=1--", &mut m2_msg);
+    let mut enc2 = GzEncoder::new(Vec::new(), Compression::default());
+    enc2.write_all(&m2_msg).unwrap();
+    let mut multi_gz = gz1.clone();
+    multi_gz.extend_from_slice(&enc2.finish().unwrap());
+    let multi_rep = inspect_grpc_request_with_encoding(
+        "/acme.v1.Catalog/Search",
+        Some("gzip"),
+        &grpc_frame(1, &multi_gz),
+        Some(&ds),
+        &gcfg,
+    )
+    .unwrap();
+    assert!(multi_rep.values.iter().any(|v| v.value == "' OR 1=1--"));
+
+    // Trailing non-gzip garbage after gzip member -> MalformedFrame.
+    let mut bad_gz = gz1.clone();
+    bad_gz.extend_from_slice(b"GARBAGE");
+    assert_eq!(
+        inspect_grpc_request_with_encoding(
+            "/acme.v1.Catalog/Search",
+            Some("gzip"),
+            &grpc_frame(1, &bad_gz),
+            Some(&ds),
+            &gcfg,
+        )
+        .unwrap_err()
+        .kind,
+        GrpcViolationKind::MalformedFrame
+    );
+
+    // Alert 3/4: max_frames fails closed (FrameLimitExceeded, status 8) & truncated frames fail closed (MalformedFrame).
+    let fcfg = GrpcConfig {
+        max_frames: 2,
+        ..Default::default()
+    };
+    let mut three_frames = Vec::new();
+    for _ in 0..3 {
+        three_frames.extend_from_slice(&grpc_frame(0, &msg));
+    }
+    let ferr = inspect_grpc_request("/acme.v1.Catalog/Search", &three_frames, Some(&ds), &fcfg)
+        .unwrap_err();
+    assert_eq!(ferr.kind, GrpcViolationKind::FrameLimitExceeded);
+    assert_eq!(ferr.kind.grpc_status(), 8);
+
+    // Truncated header & truncated payload fail closed.
+    assert_eq!(
+        inspect_grpc_request("/acme.v1.Catalog/Search", &[0, 0, 0], Some(&ds), &gcfg)
+            .unwrap_err()
+            .kind,
+        GrpcViolationKind::MalformedFrame
+    );
+    assert_eq!(
+        inspect_grpc_request(
+            "/acme.v1.Catalog/Search",
+            &[0, 0, 0, 0, 10, b'a', b'b'],
+            Some(&ds),
+            &gcfg,
+        )
+        .unwrap_err()
+        .kind,
+        GrpcViolationKind::MalformedFrame
+    );
+
+    // Alert 8: UTF-8 strings with control bytes (\x0b/\x0c/\x00) and high-field-number submessages (>4096) extracted in schema-less mode.
+    let mut ctrl_msg = Vec::new();
+    push_bytes(1, b"\x0b' OR 1=1--\x0c", &mut ctrl_msg);
+    let ctrl_rep = inspect_grpc_request(
+        "/acme.v1.Catalog/Search",
+        &grpc_frame(0, &ctrl_msg),
+        None,
+        &gcfg,
+    )
+    .unwrap();
+    assert!(
+        ctrl_rep
+            .values
+            .iter()
+            .any(|v| v.value.contains("' OR 1=1--"))
+    );
+
+    let mut inner_hi = Vec::new();
+    push_bytes(5000, b"' UNION SELECT secret--", &mut inner_hi);
+    let mut outer_hi = Vec::new();
+    push_bytes(5001, &inner_hi, &mut outer_hi);
+    let hi_rep = inspect_grpc_request(
+        "/acme.v1.Catalog/Search",
+        &grpc_frame(0, &outer_hi),
+        None,
+        &gcfg,
+    )
+    .unwrap();
+    assert!(
+        hi_rep
+            .values
+            .iter()
+            .any(|v| v.value == "' UNION SELECT secret--")
+    );
+
+    // Alert 9: packed repeated scalar elements counted against max_repeated_items & malformed fixed32 length rejected.
+    // Build a descriptor with a repeated int32 (field 5) and repeated fixed32 (field 6).
+    let mut packed_ds_buf = Vec::new();
+    {
+        let mut req_fields = Vec::new();
+        // repeated int32 nums = 5
+        let mut f5 = Vec::new();
+        push_bytes(1, b"nums", &mut f5);
+        push_varint(3, 5, &mut f5);
+        push_varint(4, 3, &mut f5); // REPEATED
+        push_varint(5, 5, &mut f5); // TYPE_INT32
+        push_bytes(2, &f5, &mut req_fields);
+        // repeated fixed32 fx = 6
+        let mut f6 = Vec::new();
+        push_bytes(1, b"fx", &mut f6);
+        push_varint(3, 6, &mut f6);
+        push_varint(4, 3, &mut f6); // REPEATED
+        push_varint(5, 7, &mut f6); // TYPE_FIXED32
+        push_bytes(2, &f6, &mut req_fields);
+        push_bytes(1, b"PackReq", &mut req_fields);
+
+        let mut method = Vec::new();
+        push_bytes(1, b"Pack", &mut method);
+        push_bytes(2, b".acme.PackReq", &mut method);
+        push_bytes(3, b".acme.PackReq", &mut method);
+        let mut svc = Vec::new();
+        push_bytes(1, b"Svc", &mut svc);
+        push_bytes(2, &method, &mut svc);
+
+        let mut file = Vec::new();
+        push_bytes(1, b"pack.proto", &mut file);
+        push_bytes(2, b"acme", &mut file);
+        push_bytes(4, &req_fields, &mut file);
+        push_bytes(6, &svc, &mut file);
+        push_bytes(1, &file, &mut packed_ds_buf);
+    }
+    let packed_ds = DescriptorSet::from_bytes(&packed_ds_buf).unwrap();
+    let pcfg = GrpcConfig {
+        max_repeated_items: 5,
+        ..Default::default()
+    };
+    let mut packed_6 = Vec::new();
+    push_bytes(5, &[1, 2, 3, 4, 5, 6], &mut packed_6);
+    assert_eq!(
+        inspect_grpc_request(
+            "/acme.Svc/Pack",
+            &grpc_frame(0, &packed_6),
+            Some(&packed_ds),
+            &pcfg,
+        )
+        .unwrap_err()
+        .kind,
+        GrpcViolationKind::RepeatedLimitExceeded
+    );
+    let mut bad_fixed32 = Vec::new();
+    push_bytes(6, &[1, 2, 3], &mut bad_fixed32);
+    assert_eq!(
+        inspect_grpc_request(
+            "/acme.Svc/Pack",
+            &grpc_frame(0, &bad_fixed32),
+            Some(&packed_ds),
+            &pcfg,
+        )
+        .unwrap_err()
+        .kind,
+        GrpcViolationKind::MalformedProtobuf
+    );
+
+    // Alert 10: overlong 10th-byte varint (>0x01), field 0, reserved 19000..=19999, >536_870_911 rejected.
+    let bad_varint_10 = [
+        0x08, // tag field=1 wt=0
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02, // 10th byte = 0x02
+    ];
+    assert_eq!(
+        inspect_grpc_request(
+            "/acme.v1.Catalog/Search",
+            &grpc_frame(0, &bad_varint_10),
+            None,
+            &gcfg,
+        )
+        .unwrap_err()
+        .kind,
+        GrpcViolationKind::MalformedProtobuf
+    );
+    let mut reserved_tag = Vec::new();
+    push_varint(19_000, 1, &mut reserved_tag);
+    assert_eq!(
+        inspect_grpc_request(
+            "/acme.v1.Catalog/Search",
+            &grpc_frame(0, &reserved_tag),
+            None,
+            &gcfg,
+        )
+        .unwrap_err()
+        .kind,
+        GrpcViolationKind::MalformedProtobuf
+    );
+    let mut field_zero = Vec::new();
+    push_varint(0, 1, &mut field_zero);
+    assert_eq!(
+        inspect_grpc_request(
+            "/acme.v1.Catalog/Search",
+            &grpc_frame(0, &field_zero),
+            None,
+            &gcfg,
+        )
+        .unwrap_err()
+        .kind,
+        GrpcViolationKind::MalformedProtobuf
+    );
+
+    // Alert 7 (Protobuf): values >4096 chars are NOT truncated and >256 fields are NOT dropped.
+    let mut long_payload = "A".repeat(4_500);
+    long_payload.push_str("' OR 1=1--");
+    let mut long_pb = Vec::new();
+    push_bytes(1, long_payload.as_bytes(), &mut long_pb);
+    let long_rep = inspect_grpc_request(
+        "/acme.v1.Catalog/Search",
+        &grpc_frame(0, &long_pb),
+        Some(&ds),
+        &gcfg,
+    )
+    .unwrap();
+    assert!(
+        long_rep
+            .values
+            .iter()
+            .any(|v| v.value.ends_with("' OR 1=1--") && v.value.len() > 4_500)
+    );
+
+    let many_cfg = GrpcConfig {
+        max_repeated_items: 400,
+        ..Default::default()
+    };
+    let mut many_pb = Vec::new();
+    for i in 0..300 {
+        push_bytes(3, format!("tag{i}").as_bytes(), &mut many_pb);
+    }
+    push_bytes(3, b"tail_sqli_marker", &mut many_pb);
+    let many_rep = inspect_grpc_request(
+        "/acme.v1.Catalog/Search",
+        &grpc_frame(0, &many_pb),
+        Some(&ds),
+        &many_cfg,
+    )
+    .unwrap();
+    assert!(
+        many_rep
+            .values
+            .iter()
+            .any(|v| v.value == "tail_sqli_marker")
+    );
+
+    // ---- GraphQL Batch 6C regressions ----
+    let qcfg = GraphQlConfig::default();
+
+    // Alert 5: duplicate JSON keys, case-colliding keys, POST query-string fallback & conflicts, GET with body, form-urlencoded, application/graphql + ?variables.
+    assert_eq!(
+        inspect_http_request(
+            "POST",
+            "",
+            Some("application/json"),
+            br#"{"query":"{ ok }","query":"{ __schema { types { name } } }"}"#,
+            &qcfg,
+        )
+        .unwrap_err()
+        .kind,
+        GraphQlViolationKind::MalformedPayload
+    );
+    assert_eq!(
+        inspect_http_request(
+            "POST",
+            "",
+            Some("application/json"),
+            br#"{"Query":"{ ok }"}"#,
+            &qcfg,
+        )
+        .unwrap_err()
+        .kind,
+        GraphQlViolationKind::MalformedPayload
+    );
+    assert_eq!(
+        inspect_http_request(
+            "GET",
+            "query=%7B%20ok%20%7D",
+            Some("application/json"),
+            br#"{"query":"{ __schema { types { name } } }"}"#,
+            &qcfg,
+        )
+        .unwrap_err()
+        .kind,
+        GraphQlViolationKind::MalformedPayload
+    );
+    assert_eq!(
+        inspect_http_request(
+            "POST",
+            "query=%7B%20__schema%20%7B%20types%20%7B%20name%20%7D%20%7D%20%7D",
+            None,
+            b"",
+            &qcfg,
+        )
+        .unwrap_err()
+        .kind,
+        GraphQlViolationKind::IntrospectionBlocked
+    );
+    assert_eq!(
+        inspect_http_request(
+            "POST",
+            "query=%7B%20__schema%20%7B%20types%20%7B%20name%20%7D%20%7D%20%7D",
+            Some("application/json"),
+            br#"{"query":"{ ok }"}"#,
+            &qcfg,
+        )
+        .unwrap_err()
+        .kind,
+        GraphQlViolationKind::MalformedPayload
+    );
+    assert_eq!(
+        inspect_http_request(
+            "POST",
+            "",
+            Some("application/x-www-form-urlencoded"),
+            b"query=%7B%20__schema%20%7B%20types%20%7B%20name%20%7D%20%7D%20%7D",
+            &qcfg,
+        )
+        .unwrap_err()
+        .kind,
+        GraphQlViolationKind::IntrospectionBlocked
+    );
+    let ag_rep = inspect_http_request(
+        "POST",
+        "variables=%7B%22q%22%3A%22%27%20OR%201%3D1--%22%7D",
+        Some("application/graphql"),
+        b"query($q: String) { search(q: $q) { id } }",
+        &qcfg,
+    )
+    .unwrap();
+    assert!(ag_rep.values.iter().any(|v| v.value == "' OR 1=1--"));
+
+    // Alert 6: variable defaults (string extraction + integer complexity sizing), fragment $var multiplier, batch cumulative complexity & directives.
+    let def_rep = inspect_document(
+        r#"query($q: String = "' UNION SELECT 1--") { search(q: $q) { id } }"#,
+        None,
+        None,
+        &qcfg,
+    )
+    .unwrap();
+    assert!(
+        def_rep
+            .values
+            .iter()
+            .any(|v| v.name == "GQL_VAR_DEFAULT:q" && v.value == "' UNION SELECT 1--")
+    );
+    let def_comp = inspect_document(
+        "query($n: Int = 500) { users(first: $n) { posts(first: $n) { id } } }",
+        None,
+        None,
+        &qcfg,
+    )
+    .unwrap_err();
+    assert_eq!(def_comp.kind, GraphQlViolationKind::ComplexityExceeded);
+
+    let frag_vars: wafi_common::json::Value = wafi_common::json::from_str(r#"{"n": 500}"#).unwrap();
+    let frag_comp = inspect_document(
+        "fragment F on Query { users(first: $n) { posts(first: $n) { id } } } query($n: Int) { ...F }",
+        None,
+        Some(&frag_vars),
+        &qcfg,
+    )
+    .unwrap_err();
+    assert_eq!(frag_comp.kind, GraphQlViolationKind::ComplexityExceeded);
+
+    // Batch cumulative complexity & directives enforced across entries.
+    let batch_cfg = GraphQlConfig {
+        max_complexity: 25,
+        max_directives: 3,
+        max_batch_size: 10,
+        ..Default::default()
+    };
+    let batch_comp = inspect_http_request(
+        "POST",
+        "",
+        Some("application/json"),
+        br#"[{"query":"{ users(first: 10) { id } }"},{"query":"{ users(first: 10) { id } }"},{"query":"{ users(first: 10) { id } }"}]"#,
+        &batch_cfg,
+    )
+    .unwrap_err();
+    assert_eq!(batch_comp.kind, GraphQlViolationKind::ComplexityExceeded);
+
+    let batch_dir = inspect_http_request(
+        "POST",
+        "",
+        Some("application/json"),
+        br#"[{"query":"{ a @skip(if: false) @include(if: true) }"},{"query":"{ b @skip(if: false) @include(if: true) }"}]"#,
+        &batch_cfg,
+    )
+    .unwrap_err();
+    assert_eq!(batch_dir.kind, GraphQlViolationKind::TooManyDirectives);
+
+    // Alert 7 (GraphQL): >4096 char variable not truncated; deep variables (>=12) fail closed with DepthExceeded.
+    let long_var_body = format!(
+        r#"{{"query":"query($q: String){{ search(q: $q) }}","variables":{{"q":"{}' OR 1=1--"}}}}"#,
+        "A".repeat(4_500)
+    );
+    let long_gql = inspect_http_request(
+        "POST",
+        "",
+        Some("application/json"),
+        long_var_body.as_bytes(),
+        &qcfg,
+    )
+    .unwrap();
+    assert!(
+        long_gql
+            .values
+            .iter()
+            .any(|v| v.value.ends_with("' OR 1=1--") && v.value.len() > 4_500)
+    );
+
+    let deep_vars = format!(
+        r#"{{"query":"{{ ok }}","variables":{}"' OR 1=1--"{}}}"#,
+        r#"{"a":"#.repeat(13),
+        "}".repeat(13)
+    );
+    assert_eq!(
+        inspect_http_request(
+            "POST",
+            "",
+            Some("application/json"),
+            deep_vars.as_bytes(),
+            &qcfg,
+        )
+        .unwrap_err()
+        .kind,
+        GraphQlViolationKind::DepthExceeded
+    );
 }

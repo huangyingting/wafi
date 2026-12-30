@@ -108,6 +108,7 @@ pub enum GrpcViolationKind {
     MethodDenied,
     UnknownMethod,
     MalformedFrame,
+    FrameLimitExceeded,
     CompressedDisallowed,
     MessageTooLarge,
     MalformedProtobuf,
@@ -126,6 +127,7 @@ impl GrpcViolationKind {
             Self::MethodDenied => "grpc.method_denied",
             Self::UnknownMethod => "grpc.unknown_method",
             Self::MalformedFrame => "grpc.malformed_frame",
+            Self::FrameLimitExceeded => "grpc.frame_limit_exceeded",
             Self::CompressedDisallowed => "grpc.compressed_disallowed",
             Self::MessageTooLarge => "grpc.message_too_large",
             Self::MalformedProtobuf => "grpc.malformed_protobuf",
@@ -141,11 +143,11 @@ impl GrpcViolationKind {
     /// Standard gRPC status code (`grpc-status` trailer/header).
     pub fn grpc_status(self) -> u32 {
         match self {
-            Self::MethodDenied => 7,          // PERMISSION_DENIED
-            Self::UnknownMethod => 12,        // UNIMPLEMENTED
-            Self::MessageTooLarge => 8,       // RESOURCE_EXHAUSTED
-            Self::CompressedDisallowed => 12, // UNIMPLEMENTED
-            _ => 3,                           // INVALID_ARGUMENT
+            Self::MethodDenied => 7,                               // PERMISSION_DENIED
+            Self::UnknownMethod => 12,                             // UNIMPLEMENTED
+            Self::MessageTooLarge | Self::FrameLimitExceeded => 8, // RESOURCE_EXHAUSTED
+            Self::CompressedDisallowed => 12,                      // UNIMPLEMENTED
+            _ => 3,                                                // INVALID_ARGUMENT
         }
     }
 }
@@ -262,15 +264,16 @@ impl FieldType {
         })
     }
 
+    fn is_packable(self) -> bool {
+        !matches!(
+            self,
+            Self::String | Self::Bytes | Self::Message | Self::Group
+        )
+    }
+
     fn allows_wire_type(self, wt: u8, repeated: bool) -> bool {
         // Packed repeated scalar fields use wire type 2 (proto3 default).
-        if repeated
-            && wt == 2
-            && !matches!(
-                self,
-                Self::String | Self::Bytes | Self::Message | Self::Group
-            )
-        {
+        if repeated && wt == 2 && self.is_packable() {
             return true;
         }
         match self {
@@ -529,12 +532,17 @@ fn parse_method_descriptor(bytes: &[u8]) -> Result<(String, String), String> {
 
 // ---- Wire-Format Primitives ----
 
+const MAX_PROTO_FIELD_NUMBER: u32 = 536_870_911; // (1 << 29) - 1
+
 fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, String> {
     let mut val = 0u64;
     let mut shift = 0u32;
-    for _ in 0..10 {
+    for i in 0..10 {
         let &b = buf.get(*pos).ok_or("truncated Protobuf varint")?;
         *pos += 1;
+        if i == 9 && b > 0x01 {
+            return Err("overflowing 10th byte in Protobuf varint".into());
+        }
         val |= u64::from(b & 0x7f) << shift;
         if (b & 0x80) == 0 {
             return Ok(val);
@@ -546,16 +554,19 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, String> {
 
 fn read_tag(buf: &[u8], pos: &mut usize) -> Result<(u32, u8), String> {
     let raw = read_varint(buf, pos)?;
+    if raw > u64::from(u32::MAX) {
+        return Err("Protobuf tag exceeds 32-bit range".into());
+    }
     let wt = (raw & 0x07) as u8;
     let fnum = (raw >> 3) as u32;
-    if fnum == 0 {
-        return Err("invalid Protobuf field number 0".into());
+    if fnum == 0 || fnum > MAX_PROTO_FIELD_NUMBER || (19_000..=19_999).contains(&fnum) {
+        return Err(format!("invalid Protobuf field number {fnum}"));
     }
     Ok((fnum, wt))
 }
 
 fn read_len_delimited<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a [u8], String> {
-    let len = read_varint(buf, pos)? as usize;
+    let len = usize::try_from(read_varint(buf, pos)?).map_err(|_| "Protobuf length overflow")?;
     let end = pos
         .checked_add(len)
         .filter(|&e| e <= buf.len())
@@ -593,24 +604,20 @@ fn skip_wire_field(buf: &[u8], pos: &mut usize, wt: u8) -> Result<(), String> {
     }
 }
 
-/// Heuristic: whether `bytes` looks like readable text (printable UTF-8 without
-/// control characters) vs binary/sub-message bytes.
+/// Extract any non-empty valid UTF-8 byte sequence (including strings with
+/// control bytes such as `\x0b`, `\x0c`, or `\x00`) so control characters
+/// cannot hide SQLi/XSS payloads in schema-less or `bytes` fields.
 fn looks_like_utf8_text(bytes: &[u8]) -> Option<&str> {
     if bytes.is_empty() {
         return None;
     }
-    let s = std::str::from_utf8(bytes).ok()?;
-    if s.chars()
-        .all(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
-    {
-        Some(s)
-    } else {
-        None
-    }
+    std::str::from_utf8(bytes).ok()
 }
 
 /// Quick validation check for schema-less mode: does `bytes` decode cleanly
-/// from byte 0 to EOF as a valid Protobuf message with at least 1 field?
+/// from byte 0 to EOF as a valid Protobuf message with at least 1 field
+/// across the full legal Protobuf field-number range (`1..=536_870_911`,
+/// excluding reserved `19_000..=19_999`)?
 fn is_valid_submessage(bytes: &[u8]) -> bool {
     if bytes.len() < 2 {
         return false;
@@ -618,17 +625,17 @@ fn is_valid_submessage(bytes: &[u8]) -> bool {
     let mut pos = 0usize;
     let mut fields = 0usize;
     while pos < bytes.len() {
-        let Ok((fnum, wt)) = read_tag(bytes, &mut pos) else {
+        let Ok((_fnum, wt)) = read_tag(bytes, &mut pos) else {
             return false;
         };
-        if fnum > 10_000 || !matches!(wt, 0 | 1 | 2 | 5) {
+        if !matches!(wt, 0 | 1 | 2 | 5) {
             return false;
         }
         if skip_wire_field(bytes, &mut pos, wt).is_err() {
             return false;
         }
         fields += 1;
-        if fields > 64 {
+        if fields > 512 {
             return true;
         }
     }
@@ -649,16 +656,149 @@ pub fn inspect_grpc_request(
     inspect_grpc_request_with_encoding(path, None, body, descriptors, cfg)
 }
 
-/// Inspect a gRPC request's `:path`, optional `grpc-encoding` header, and
-/// length-prefixed framing bytes, safely decompressing `gzip` frames within
-/// `cfg.max_message_bytes` (rejecting decompression bombs as `MessageTooLarge`).
-pub fn inspect_grpc_request_with_encoding(
+fn decompress_grpc_gzip(
+    payload: &[u8],
+    grpc_encoding: Option<&str>,
+    cfg: &GrpcConfig,
+    service: &str,
+    method: &str,
+) -> Result<Vec<u8>, GrpcViolation> {
+    let is_gzip = grpc_encoding
+        .map(|e| e.trim().eq_ignore_ascii_case("gzip"))
+        .unwrap_or(false);
+    if !is_gzip {
+        return Err(GrpcViolation {
+            kind: GrpcViolationKind::CompressedDisallowed,
+            message: format!(
+                "compressed gRPC message has unsupported or missing grpc-encoding {:?}",
+                grpc_encoding.unwrap_or("")
+            ),
+            service: Some(service.to_string()),
+            method: Some(method.to_string()),
+        });
+    }
+    use std::io::Read;
+    let limit = cfg.max_message_bytes as u64;
+    let mut dec = flate2::bufread::MultiGzDecoder::new(payload);
+    let mut buf = Vec::new();
+    dec.by_ref()
+        .take(limit + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| GrpcViolation {
+            kind: GrpcViolationKind::MalformedFrame,
+            message: format!("invalid gzip gRPC message: {e}"),
+            service: Some(service.to_string()),
+            method: Some(method.to_string()),
+        })?;
+    if buf.len() > cfg.max_message_bytes {
+        return Err(GrpcViolation {
+            kind: GrpcViolationKind::MessageTooLarge,
+            message: format!(
+                "decompressed gRPC message exceeds limit {} bytes",
+                cfg.max_message_bytes
+            ),
+            service: Some(service.to_string()),
+            method: Some(method.to_string()),
+        });
+    }
+    if !dec.into_inner().is_empty() {
+        return Err(GrpcViolation {
+            kind: GrpcViolationKind::MalformedFrame,
+            message: "trailing unconsumed bytes after gzip gRPC message".into(),
+            service: Some(service.to_string()),
+            method: Some(method.to_string()),
+        });
+    }
+    Ok(buf)
+}
+
+/// Inspect a single complete gRPC frame (`compressed` flag + `payload`) while
+/// updating cumulative stream counters in `report` (`frames_inspected`,
+/// `fields_decoded`, `max_depth`, `values`).
+#[allow(clippy::too_many_arguments)]
+pub fn inspect_grpc_single_frame(
     path: &str,
     grpc_encoding: Option<&str>,
-    body: &[u8],
+    compressed: u8,
+    payload: &[u8],
     descriptors: Option<&DescriptorSet>,
     cfg: &GrpcConfig,
+    frames_inspected: &mut usize,
+    fields_decoded: &mut usize,
 ) -> Result<GrpcReport, GrpcViolation> {
+    let (service, method, root_msg_name) = resolve_grpc_method(path, descriptors, cfg)?;
+    if *frames_inspected >= cfg.max_frames {
+        return Err(GrpcViolation {
+            kind: GrpcViolationKind::FrameLimitExceeded,
+            message: format!("gRPC frame count exceeds limit {}", cfg.max_frames),
+            service: Some(service.to_string()),
+            method: Some(method.to_string()),
+        });
+    }
+    if compressed > 1 {
+        return Err(GrpcViolation {
+            kind: GrpcViolationKind::MalformedFrame,
+            message: format!("invalid gRPC compression flag {compressed}"),
+            service: Some(service.to_string()),
+            method: Some(method.to_string()),
+        });
+    }
+    if compressed == 1 && !cfg.allow_compressed {
+        return Err(GrpcViolation {
+            kind: GrpcViolationKind::CompressedDisallowed,
+            message: "compressed gRPC messages are disallowed by policy".into(),
+            service: Some(service.to_string()),
+            method: Some(method.to_string()),
+        });
+    }
+    if payload.len() > cfg.max_message_bytes {
+        return Err(GrpcViolation {
+            kind: GrpcViolationKind::MessageTooLarge,
+            message: format!(
+                "gRPC message length {} exceeds limit {}",
+                payload.len(),
+                cfg.max_message_bytes
+            ),
+            service: Some(service.to_string()),
+            method: Some(method.to_string()),
+        });
+    }
+
+    *frames_inspected += 1;
+    let decompressed_owned: Vec<u8>;
+    let wire_payload: &[u8] = if compressed == 1 {
+        decompressed_owned = decompress_grpc_gzip(payload, grpc_encoding, cfg, service, method)?;
+        &decompressed_owned
+    } else {
+        payload
+    };
+
+    let mut report = GrpcReport {
+        service: service.to_string(),
+        method: method.to_string(),
+        frames_inspected: *frames_inspected,
+        fields_decoded: *fields_decoded,
+        max_depth: 0,
+        values: Vec::new(),
+    };
+    inspect_protobuf_message(
+        wire_payload,
+        descriptors,
+        root_msg_name,
+        cfg,
+        service,
+        method,
+        &mut report,
+    )?;
+    *fields_decoded = report.fields_decoded;
+    Ok(report)
+}
+
+fn resolve_grpc_method<'a>(
+    path: &'a str,
+    descriptors: Option<&'a DescriptorSet>,
+    cfg: &GrpcConfig,
+) -> Result<(&'a str, &'a str, Option<&'a str>), GrpcViolation> {
     let Some((service, method)) = parse_grpc_path(path) else {
         return Err(GrpcViolation {
             kind: GrpcViolationKind::InvalidPath,
@@ -668,7 +808,6 @@ pub fn inspect_grpc_request_with_encoding(
         });
     };
 
-    // Method deny/allow policy.
     if cfg
         .deny_methods
         .iter()
@@ -713,6 +852,21 @@ pub fn inspect_grpc_request_with_encoding(
         None
     };
 
+    Ok((service, method, root_msg_name))
+}
+
+/// Inspect a gRPC request's `:path`, optional `grpc-encoding` header, and
+/// complete length-prefixed framing bytes, safely decompressing `gzip` frames
+/// (including multi-member gzip streams) within `cfg.max_message_bytes`.
+pub fn inspect_grpc_request_with_encoding(
+    path: &str,
+    grpc_encoding: Option<&str>,
+    body: &[u8],
+    descriptors: Option<&DescriptorSet>,
+    cfg: &GrpcConfig,
+) -> Result<GrpcReport, GrpcViolation> {
+    let (service, method, root_msg_name) = resolve_grpc_method(path, descriptors, cfg)?;
+
     let mut report = GrpcReport {
         service: service.to_string(),
         method: method.to_string(),
@@ -723,20 +877,22 @@ pub fn inspect_grpc_request_with_encoding(
     };
 
     let mut off = 0usize;
-    while off < body.len() && report.frames_inspected < cfg.max_frames {
+    while off < body.len() {
+        if report.frames_inspected >= cfg.max_frames {
+            return Err(GrpcViolation {
+                kind: GrpcViolationKind::FrameLimitExceeded,
+                message: format!("gRPC frame count exceeds limit {}", cfg.max_frames),
+                service: Some(service.to_string()),
+                method: Some(method.to_string()),
+            });
+        }
         if off + 5 > body.len() {
-            // Partial frame at end of prefix buffer: if `body` was a truncated
-            // prefix of a larger stream, stop cleanly; if it's the very first
-            // frame and < 5 bytes, reject as malformed.
-            if report.frames_inspected == 0 {
-                return Err(GrpcViolation {
-                    kind: GrpcViolationKind::MalformedFrame,
-                    message: "truncated gRPC 5-byte frame header".into(),
-                    service: Some(service.to_string()),
-                    method: Some(method.to_string()),
-                });
-            }
-            break;
+            return Err(GrpcViolation {
+                kind: GrpcViolationKind::MalformedFrame,
+                message: "truncated gRPC 5-byte frame header".into(),
+                service: Some(service.to_string()),
+                method: Some(method.to_string()),
+            });
         }
         let compressed = body[off];
         if compressed > 1 {
@@ -779,8 +935,15 @@ pub fn inspect_grpc_request_with_encoding(
             });
         };
         if payload_end > body.len() {
-            // Prefix did not contain the complete message (larger than inspect window).
-            break;
+            return Err(GrpcViolation {
+                kind: GrpcViolationKind::MalformedFrame,
+                message: format!(
+                    "truncated gRPC frame payload (declared {msg_len} bytes, have {})",
+                    body.len() - payload_start
+                ),
+                service: Some(service.to_string()),
+                method: Some(method.to_string()),
+            });
         }
         let payload = &body[payload_start..payload_end];
         off = payload_end;
@@ -788,34 +951,8 @@ pub fn inspect_grpc_request_with_encoding(
 
         let decompressed_owned: Vec<u8>;
         let wire_payload: &[u8] = if compressed == 1 {
-            let is_gzip = grpc_encoding
-                .map(|e| e.trim().eq_ignore_ascii_case("gzip"))
-                .unwrap_or(false);
-            if !is_gzip {
-                continue;
-            }
-            use std::io::Read;
-            let limit = cfg.max_message_bytes as u64;
-            let mut dec = flate2::read::GzDecoder::new(payload).take(limit + 1);
-            let mut buf = Vec::new();
-            dec.read_to_end(&mut buf).map_err(|e| GrpcViolation {
-                kind: GrpcViolationKind::MalformedFrame,
-                message: format!("invalid gzip gRPC message: {e}"),
-                service: Some(service.to_string()),
-                method: Some(method.to_string()),
-            })?;
-            if buf.len() > cfg.max_message_bytes {
-                return Err(GrpcViolation {
-                    kind: GrpcViolationKind::MessageTooLarge,
-                    message: format!(
-                        "decompressed gRPC message exceeds limit {} bytes",
-                        cfg.max_message_bytes
-                    ),
-                    service: Some(service.to_string()),
-                    method: Some(method.to_string()),
-                });
-            }
-            decompressed_owned = buf;
+            decompressed_owned =
+                decompress_grpc_gzip(payload, grpc_encoding, cfg, service, method)?;
             &decompressed_owned
         } else {
             payload
@@ -921,7 +1058,7 @@ pub fn inspect_protobuf_message(
                         ),
                     ));
                 }
-                if fd.repeated {
+                if fd.repeated && !(wt == 2 && fd.field_type.is_packable()) {
                     let cnt = frame.repeated_counts.entry(fnum).or_insert(0);
                     *cnt += 1;
                     if *cnt > cfg.max_repeated_items {
@@ -979,36 +1116,93 @@ pub fn inspect_protobuf_message(
                             format!("Protobuf string field {:?} is not valid UTF-8", fd.name),
                         )
                     })?;
-                    if !s.is_empty() && report.values.len() < 256 {
+                    if !s.is_empty() {
                         let name = format!("{}:{}", frame.prefix, fd.name);
-                        let val: String = s.chars().take(4096).collect();
+                        let val = s.to_string();
                         if seen_values.insert((name.clone(), val.clone())) {
                             report.values.push(ProtoFieldValue { name, value: val });
                         }
                     }
                 }
                 Some(fd) if fd.field_type == FieldType::Bytes => {
-                    if let Some(s) = looks_like_utf8_text(slice)
-                        && report.values.len() < 256
-                    {
+                    if let Some(s) = looks_like_utf8_text(slice) {
                         let name = format!("{}:{}", frame.prefix, fd.name);
-                        let val: String = s.chars().take(4096).collect();
+                        let val = s.to_string();
                         if seen_values.insert((name.clone(), val.clone())) {
                             report.values.push(ProtoFieldValue { name, value: val });
                         }
                     }
                 }
-                Some(_) => {
-                    // Packed repeated scalar (e.g. repeated int32): already bounded by max_string_bytes.
+                Some(fd) if fd.repeated && fd.field_type.is_packable() => {
+                    let cnt = frame.repeated_counts.entry(fnum).or_insert(0);
+                    let added = match fd.field_type {
+                        FieldType::Fixed32 | FieldType::Sfixed32 | FieldType::Float => {
+                            if slice.len() % 4 != 0 {
+                                return Err(make_err(
+                                    GrpcViolationKind::MalformedProtobuf,
+                                    format!(
+                                        "packed 32-bit Protobuf field {:?} length {} is not a multiple of 4",
+                                        fd.name,
+                                        slice.len()
+                                    ),
+                                ));
+                            }
+                            slice.len() / 4
+                        }
+                        FieldType::Fixed64 | FieldType::Sfixed64 | FieldType::Double => {
+                            if slice.len() % 8 != 0 {
+                                return Err(make_err(
+                                    GrpcViolationKind::MalformedProtobuf,
+                                    format!(
+                                        "packed 64-bit Protobuf field {:?} length {} is not a multiple of 8",
+                                        fd.name,
+                                        slice.len()
+                                    ),
+                                ));
+                            }
+                            slice.len() / 8
+                        }
+                        _ => {
+                            let mut p = 0usize;
+                            let mut items = 0usize;
+                            while p < slice.len() {
+                                let _ = read_varint(slice, &mut p).map_err(|e| {
+                                    make_err(GrpcViolationKind::MalformedProtobuf, e)
+                                })?;
+                                items += 1;
+                                if cnt.saturating_add(items) > cfg.max_repeated_items {
+                                    return Err(make_err(
+                                        GrpcViolationKind::RepeatedLimitExceeded,
+                                        format!(
+                                            "packed Protobuf repeated field {:?} exceeds limit {}",
+                                            fd.name, cfg.max_repeated_items
+                                        ),
+                                    ));
+                                }
+                            }
+                            items
+                        }
+                    };
+                    *cnt = cnt.saturating_add(added);
+                    if *cnt > cfg.max_repeated_items {
+                        return Err(make_err(
+                            GrpcViolationKind::RepeatedLimitExceeded,
+                            format!(
+                                "packed Protobuf repeated field {:?} exceeds limit {}",
+                                fd.name, cfg.max_repeated_items
+                            ),
+                        ));
+                    }
                 }
+                Some(_) => {}
                 None => {
-                    // Zero-config schema-less mode: prefer printable UTF-8 text extraction,
-                    // AND also sniff nested sub-messages when valid Protobuf wire bytes.
+                    // Zero-config schema-less mode: extract valid UTF-8 text AND
+                    // sniff nested sub-messages; do NOT suppress recursion at
+                    // `max_depth` so over-deep messages fail closed with
+                    // `DepthExceeded`.
                     let field_label = format!("{}:{fnum}", frame.prefix);
-                    if let Some(s) = looks_like_utf8_text(slice)
-                        && report.values.len() < 256
-                    {
-                        let val: String = s.chars().take(4096).collect();
+                    if let Some(s) = looks_like_utf8_text(slice) {
+                        let val = s.to_string();
                         if seen_values.insert((field_label.clone(), val.clone())) {
                             report.values.push(ProtoFieldValue {
                                 name: field_label.clone(),
@@ -1016,7 +1210,7 @@ pub fn inspect_protobuf_message(
                             });
                         }
                     }
-                    if frame.depth < cfg.max_depth && is_valid_submessage(slice) {
+                    if is_valid_submessage(slice) {
                         let next_depth = frame.depth + 1;
                         stack.push(frame);
                         stack.push(Frame {

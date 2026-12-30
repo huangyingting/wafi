@@ -153,15 +153,18 @@ impl GraphQlGuard {
         Ok(Self { config, semantic })
     }
 
-    /// Whether normalized `path` targets a GraphQL endpoint on this site.
+    /// Whether canonicalized `path` targets a GraphQL endpoint on this site
+    /// (normalizes dot segments, duplicate slashes, percent-encoding, and
+    /// semicolon path parameters, and compares ASCII case-insensitively).
     pub fn matches_path(&self, path: &str) -> bool {
-        let norm = path.trim_end_matches('/');
+        let canonical = crate::security::policy::normalize_path(path);
+        let norm = canonical.trim_end_matches('/');
         self.config.paths.iter().any(|p| {
             let p_norm = p.trim_end_matches('/');
             if let Some(prefix) = p_norm.strip_suffix('*') {
-                norm.starts_with(prefix)
+                norm.len() >= prefix.len() && norm[..prefix.len()].eq_ignore_ascii_case(prefix)
             } else {
-                norm == p_norm
+                norm.eq_ignore_ascii_case(p_norm)
             }
         })
     }
@@ -326,5 +329,129 @@ impl GrpcGuard {
             }
         }
         Ok(report)
+    }
+
+    /// Inspect a single complete gRPC frame (`compressed` flag + `payload`)
+    /// incrementally while maintaining cumulative `frames_inspected` and
+    /// `fields_decoded` counters across the stream.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inspect_single_frame(
+        &self,
+        path: &str,
+        grpc_encoding: Option<&str>,
+        compressed: u8,
+        payload: &[u8],
+        frames_inspected: &mut usize,
+        fields_decoded: &mut usize,
+    ) -> Result<GrpcReport, GrpcRefusal> {
+        let report = protobuf::inspect_grpc_single_frame(
+            path,
+            grpc_encoding,
+            compressed,
+            payload,
+            self.descriptors.as_ref(),
+            &self.config.limits,
+            frames_inspected,
+            fields_decoded,
+        )
+        .map_err(|v| GrpcRefusal {
+            rule: v.kind.as_str().to_string(),
+            grpc_status: v.kind.grpc_status(),
+            message: v.message,
+            service: v.service,
+            method: v.method,
+        })?;
+
+        if let Some(engine) = &self.semantic {
+            for field in &report.values {
+                if let Some(hit) = engine.detect(field.value.as_bytes()) {
+                    return Err(GrpcRefusal {
+                        rule: format!("grpc.semantic.{}", hit.finding.construct),
+                        grpc_status: crate::grpc::code::PERMISSION_DENIED,
+                        message: format!(
+                            "gRPC {} triggered {} ({} tier)",
+                            field.name,
+                            hit.finding.construct,
+                            hit.finding.tier.as_str()
+                        ),
+                        service: Some(report.service.clone()),
+                        method: Some(report.method.clone()),
+                    });
+                }
+            }
+        }
+        Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graphql_matches_path_normalizes_and_is_case_insensitive() {
+        let guard = GraphQlGuard::compile(GraphQlSiteConfig {
+            paths: vec!["/graphql".into(), "/api/v1/gql/*".into()],
+            ..Default::default()
+        })
+        .unwrap();
+
+        for hit in [
+            "/graphql",
+            "/graphql/",
+            "/GraphQL",
+            "/GRAPHQL/",
+            "//graphql",
+            "/foo/../graphql",
+            "/%67raphql",
+            "/graphql;jsessionid=1",
+            "/api/v1/GQL/sub",
+            "/x/../api/v1/gql/query",
+        ] {
+            assert!(guard.matches_path(hit), "expected match for {hit:?}");
+        }
+        for miss in ["/graphql2", "/api/v1/other", "/health"] {
+            assert!(!guard.matches_path(miss), "unexpected match for {miss:?}");
+        }
+    }
+
+    #[test]
+    fn grpc_inspect_single_frame_enforces_cumulative_limits_and_semantic_on_later_frames() {
+        let mut cfg = GrpcSiteConfig {
+            semantic_inspect: true,
+            ..Default::default()
+        };
+        cfg.limits.max_frames = 2;
+        let guard = GrpcGuard::with_descriptors(cfg, None).unwrap();
+
+        let mut frames = 0usize;
+        let mut fields = 0usize;
+        // Frame 1: benign UTF-8 field 1 = "hello"
+        let f1 = [0x0a, 5, b'h', b'e', b'l', b'l', b'o'];
+        guard
+            .inspect_single_frame("/acme.Svc/Stream", None, 0, &f1, &mut frames, &mut fields)
+            .expect("frame 1 should pass");
+        assert_eq!(frames, 1);
+
+        // Frame 2: SQLi payload on streaming frame 2 must be caught!
+        let sqli = b"' UNION SELECT password FROM users--";
+        let mut f2 = vec![0x0a, sqli.len() as u8];
+        f2.extend_from_slice(sqli);
+        let refusal = guard
+            .inspect_single_frame("/acme.Svc/Stream", None, 0, &f2, &mut frames, &mut fields)
+            .unwrap_err();
+        assert!(
+            refusal.rule.starts_with("grpc.semantic."),
+            "unexpected rule: {}",
+            refusal.rule
+        );
+        assert_eq!(refusal.grpc_status, crate::grpc::code::PERMISSION_DENIED);
+
+        // Frame 3: exceeds cumulative max_frames = 2 -> RESOURCE_EXHAUSTED (8)
+        let f3_err = guard
+            .inspect_single_frame("/acme.Svc/Stream", None, 0, &f1, &mut frames, &mut fields)
+            .unwrap_err();
+        assert_eq!(f3_err.rule, "grpc.frame_limit_exceeded");
+        assert_eq!(f3_err.grpc_status, crate::grpc::code::RESOURCE_EXHAUSTED);
     }
 }

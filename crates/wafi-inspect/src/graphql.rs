@@ -213,8 +213,150 @@ pub struct GraphQlReport {
     pub values: Vec<GraphQlValue>,
 }
 
-/// Inspect an HTTP GraphQL request (`POST` JSON / batch JSON / `application/graphql`,
-/// or `GET` query parameters `?query=...&variables=...&operationName=...`).
+const MAX_GQL_VALUES: usize = 1_024;
+const MAX_GQL_BATCH_VALUES: usize = 2_048;
+const MAX_GQL_VAR_DEPTH: usize = 12;
+
+fn parse_unique_json_slice(
+    bytes: &[u8],
+    operation: Option<String>,
+) -> Result<Value, GraphQlViolation> {
+    wafi_common::json::from_slice_unique(bytes).map_err(|e| GraphQlViolation {
+        kind: GraphQlViolationKind::MalformedPayload,
+        message: format!("invalid GraphQL JSON payload: {e}"),
+        operation,
+    })
+}
+
+fn parse_unique_json_str(text: &str, operation: Option<String>) -> Result<Value, GraphQlViolation> {
+    wafi_common::json::from_str_unique(text).map_err(|e| GraphQlViolation {
+        kind: GraphQlViolationKind::MalformedPayload,
+        message: format!("invalid GraphQL JSON value: {e}"),
+        operation,
+    })
+}
+
+#[derive(Default)]
+struct QueryStringParams {
+    query: Option<String>,
+    operation_name: Option<String>,
+    variables: Option<Value>,
+    apq_hash: Option<String>,
+    seen_any: bool,
+}
+
+fn parse_query_string_params(query_string: &str) -> Result<QueryStringParams, GraphQlViolation> {
+    let mut out = QueryStringParams::default();
+    let mut seen_query = false;
+    let mut seen_op = false;
+    let mut seen_vars = false;
+    let mut seen_ext = false;
+
+    for (k, v) in wafi_common::percent::parse_form(query_string.as_bytes()) {
+        if k.eq_ignore_ascii_case("query") {
+            if k != "query" {
+                return Err(GraphQlViolation {
+                    kind: GraphQlViolationKind::MalformedPayload,
+                    message: format!("ambiguous GraphQL parameter casing {k:?}"),
+                    operation: out.operation_name,
+                });
+            }
+            if seen_query {
+                return Err(GraphQlViolation {
+                    kind: GraphQlViolationKind::MalformedPayload,
+                    message: "duplicate GraphQL `query` parameter".into(),
+                    operation: out.operation_name,
+                });
+            }
+            seen_query = true;
+            out.seen_any = true;
+            out.query = Some(v);
+        } else if k.eq_ignore_ascii_case("operationName") {
+            if k != "operationName" {
+                return Err(GraphQlViolation {
+                    kind: GraphQlViolationKind::MalformedPayload,
+                    message: format!("ambiguous GraphQL parameter casing {k:?}"),
+                    operation: out.operation_name,
+                });
+            }
+            if seen_op {
+                return Err(GraphQlViolation {
+                    kind: GraphQlViolationKind::MalformedPayload,
+                    message: "duplicate GraphQL `operationName` parameter".into(),
+                    operation: out.operation_name,
+                });
+            }
+            seen_op = true;
+            out.seen_any = true;
+            if !v.is_empty() {
+                out.operation_name = Some(v);
+            }
+        } else if k.eq_ignore_ascii_case("variables") {
+            if k != "variables" {
+                return Err(GraphQlViolation {
+                    kind: GraphQlViolationKind::MalformedPayload,
+                    message: format!("ambiguous GraphQL parameter casing {k:?}"),
+                    operation: out.operation_name,
+                });
+            }
+            if seen_vars {
+                return Err(GraphQlViolation {
+                    kind: GraphQlViolationKind::MalformedPayload,
+                    message: "duplicate GraphQL `variables` parameter".into(),
+                    operation: out.operation_name,
+                });
+            }
+            seen_vars = true;
+            out.seen_any = true;
+            if !v.is_empty() {
+                let parsed = parse_unique_json_str(&v, out.operation_name.clone())?;
+                match parsed {
+                    Value::Object(_) => out.variables = Some(parsed),
+                    Value::Null => {}
+                    _ => {
+                        return Err(GraphQlViolation {
+                            kind: GraphQlViolationKind::MalformedPayload,
+                            message: "GraphQL `variables` must be a JSON object".into(),
+                            operation: out.operation_name,
+                        });
+                    }
+                }
+            }
+        } else if k.eq_ignore_ascii_case("extensions") {
+            if k != "extensions" {
+                return Err(GraphQlViolation {
+                    kind: GraphQlViolationKind::MalformedPayload,
+                    message: format!("ambiguous GraphQL parameter casing {k:?}"),
+                    operation: out.operation_name,
+                });
+            }
+            if seen_ext {
+                return Err(GraphQlViolation {
+                    kind: GraphQlViolationKind::MalformedPayload,
+                    message: "duplicate GraphQL `extensions` parameter".into(),
+                    operation: out.operation_name,
+                });
+            }
+            seen_ext = true;
+            out.seen_any = true;
+            if !v.is_empty() {
+                let ext = parse_unique_json_str(&v, out.operation_name.clone())?;
+                if !ext.is_object() && !ext.is_null() {
+                    return Err(GraphQlViolation {
+                        kind: GraphQlViolationKind::MalformedPayload,
+                        message: "GraphQL `extensions` must be a JSON object".into(),
+                        operation: out.operation_name,
+                    });
+                }
+                out.apq_hash = extract_apq_hash(&ext);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Inspect an HTTP GraphQL request (`POST` JSON / batch JSON / `application/graphql` /
+/// form-urlencoded, or `GET` query parameters `?query=...&variables=...&operationName=...`).
 pub fn inspect_http_request(
     method: &str,
     query_string: &str,
@@ -230,61 +372,84 @@ pub fn inspect_http_request(
         });
     }
 
+    let qs = parse_query_string_params(query_string)?;
     let mut entries: Vec<RequestEntry> = Vec::new();
     if method.eq_ignore_ascii_case("GET") {
-        let mut q_text: Option<String> = None;
-        let mut op_name: Option<String> = None;
-        let mut vars: Option<Value> = None;
-        let mut ext_hash: Option<String> = None;
-        for (k, v) in wafi_common::percent::parse_form(query_string.as_bytes()) {
-            match k.as_str() {
-                "query" => q_text = Some(v),
-                "operationName" if !v.is_empty() => op_name = Some(v),
-                "variables" if !v.is_empty() => {
-                    vars = Some(
-                        wafi_common::json::from_str(&v).map_err(|e| GraphQlViolation {
-                            kind: GraphQlViolationKind::MalformedPayload,
-                            message: format!("invalid GraphQL variables JSON: {e}"),
-                            operation: op_name.clone(),
-                        })?,
-                    );
-                }
-                "extensions" if !v.is_empty() => {
-                    if let Ok(ext) = wafi_common::json::from_str::<Value>(&v) {
-                        ext_hash = extract_apq_hash(&ext);
-                    }
-                }
-                _ => {}
-            }
+        if !body.is_empty() {
+            return Err(GraphQlViolation {
+                kind: GraphQlViolationKind::MalformedPayload,
+                message: "GraphQL GET request must not contain a request body".into(),
+                operation: qs.operation_name,
+            });
         }
         entries.push(RequestEntry {
-            query: q_text,
-            operation_name: op_name,
-            variables: vars,
-            apq_hash: ext_hash,
+            query: qs.query,
+            operation_name: qs.operation_name,
+            variables: qs.variables,
+            apq_hash: qs.apq_hash,
         });
     } else {
         let ct = content_type
             .map(|c| c.split(';').next().unwrap_or(c).trim().to_ascii_lowercase())
             .unwrap_or_default();
         if ct == "application/graphql" {
+            if qs.query.is_some() {
+                return Err(GraphQlViolation {
+                    kind: GraphQlViolationKind::MalformedPayload,
+                    message:
+                        "conflicting GraphQL `query` parameter in query string and application/graphql body"
+                            .into(),
+                    operation: qs.operation_name,
+                });
+            }
             let text = std::str::from_utf8(body).map_err(|_| GraphQlViolation {
                 kind: GraphQlViolationKind::MalformedPayload,
                 message: "GraphQL body is not valid UTF-8".into(),
-                operation: None,
+                operation: qs.operation_name.clone(),
             })?;
             entries.push(RequestEntry {
                 query: Some(text.to_string()),
-                operation_name: None,
-                variables: None,
-                apq_hash: None,
+                operation_name: qs.operation_name,
+                variables: qs.variables,
+                apq_hash: qs.apq_hash,
             });
-        } else {
-            let val: Value = wafi_common::json::from_slice(body).map_err(|e| GraphQlViolation {
+        } else if ct == "application/x-www-form-urlencoded" {
+            if qs.seen_any {
+                return Err(GraphQlViolation {
+                    kind: GraphQlViolationKind::MalformedPayload,
+                    message: "conflicting GraphQL parameters in query string and form body".into(),
+                    operation: qs.operation_name,
+                });
+            }
+            let form_text = std::str::from_utf8(body).map_err(|_| GraphQlViolation {
                 kind: GraphQlViolationKind::MalformedPayload,
-                message: format!("invalid GraphQL JSON payload: {e}"),
+                message: "GraphQL form body is not valid UTF-8".into(),
                 operation: None,
             })?;
+            let form = parse_query_string_params(form_text)?;
+            entries.push(RequestEntry {
+                query: form.query,
+                operation_name: form.operation_name,
+                variables: form.variables,
+                apq_hash: form.apq_hash,
+            });
+        } else if body.is_empty() && qs.seen_any {
+            entries.push(RequestEntry {
+                query: qs.query,
+                operation_name: qs.operation_name,
+                variables: qs.variables,
+                apq_hash: qs.apq_hash,
+            });
+        } else {
+            if qs.seen_any {
+                return Err(GraphQlViolation {
+                    kind: GraphQlViolationKind::MalformedPayload,
+                    message: "conflicting GraphQL parameters in both query string and JSON body"
+                        .into(),
+                    operation: qs.operation_name,
+                });
+            }
+            let val = parse_unique_json_slice(body, None)?;
             match val {
                 Value::Object(obj) => entries.push(parse_json_entry(&obj)?),
                 Value::Array(arr) => {
@@ -349,7 +514,14 @@ pub fn inspect_http_request(
         }
         if let Some(vars) = &entry.variables {
             let mut var_count = 0usize;
-            flatten_variables(vars, "GQL_VAR", 0, &mut var_count, &mut report.values);
+            flatten_variables(
+                vars,
+                "GQL_VAR",
+                0,
+                &mut var_count,
+                &mut report.values,
+                entry.operation_name.as_deref(),
+            )?;
         }
 
         // Persisted query check (`allow_persisted_only`).
@@ -396,18 +568,34 @@ pub fn inspect_http_request(
             }
         }
         report.max_depth = report.max_depth.max(doc_rep.max_depth);
-        report.max_complexity = report.max_complexity.max(doc_rep.max_complexity);
+        report.max_complexity = report.max_complexity.saturating_add(doc_rep.max_complexity);
         report.total_aliases = report.total_aliases.saturating_add(doc_rep.total_aliases);
         report.total_fields = report.total_fields.saturating_add(doc_rep.total_fields);
         report.total_directives = report
             .total_directives
             .saturating_add(doc_rep.total_directives);
-        if report.values.len() < 512 {
-            let room = 512 - report.values.len();
-            report.values.extend(doc_rep.values.into_iter().take(room));
+        if report.values.len().saturating_add(doc_rep.values.len()) > MAX_GQL_BATCH_VALUES {
+            return Err(GraphQlViolation {
+                kind: GraphQlViolationKind::TooManyFields,
+                message: format!(
+                    "GraphQL extracted value count exceeds limit {MAX_GQL_BATCH_VALUES}"
+                ),
+                operation: report.operations.first().cloned(),
+            });
         }
+        report.values.extend(doc_rep.values);
     }
 
+    if report.max_complexity > cfg.max_complexity {
+        return Err(GraphQlViolation {
+            kind: GraphQlViolationKind::ComplexityExceeded,
+            message: format!(
+                "GraphQL batch complexity {} exceeds limit {}",
+                report.max_complexity, cfg.max_complexity
+            ),
+            operation: report.operations.first().cloned(),
+        });
+    }
     if report.total_aliases > cfg.max_aliases {
         return Err(GraphQlViolation {
             kind: GraphQlViolationKind::TooManyAliases,
@@ -424,6 +612,16 @@ pub fn inspect_http_request(
             message: format!(
                 "GraphQL batch fields {} exceed limit {}",
                 report.total_fields, cfg.max_fields
+            ),
+            operation: report.operations.first().cloned(),
+        });
+    }
+    if report.total_directives > cfg.max_directives {
+        return Err(GraphQlViolation {
+            kind: GraphQlViolationKind::TooManyDirectives,
+            message: format!(
+                "GraphQL batch directives {} exceed limit {}",
+                report.total_directives, cfg.max_directives
             ),
             operation: report.operations.first().cloned(),
         });
@@ -447,6 +645,21 @@ fn extract_apq_hash(ext: &Value) -> Option<String> {
 }
 
 fn parse_json_entry(obj: &wafi_common::json::Map) -> Result<RequestEntry, GraphQlViolation> {
+    // Reject case-colliding GraphQL envelope keys (e.g. `Query`, `Variables`)
+    // that case-insensitive backend deserializers accept while canonical
+    // lookup ignores.
+    for key in obj.keys() {
+        for canonical in ["query", "operationName", "variables", "extensions"] {
+            if key.eq_ignore_ascii_case(canonical) && key != canonical {
+                return Err(GraphQlViolation {
+                    kind: GraphQlViolationKind::MalformedPayload,
+                    message: format!("ambiguous GraphQL JSON key casing {key:?}"),
+                    operation: None,
+                });
+            }
+        }
+    }
+
     let query = match obj.get("query") {
         Some(Value::String(s)) => Some(s.clone()),
         Some(Value::Null) | None => None,
@@ -458,13 +671,53 @@ fn parse_json_entry(obj: &wafi_common::json::Map) -> Result<RequestEntry, GraphQ
             });
         }
     };
-    let operation_name = obj
-        .get("operationName")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let variables = obj.get("variables").filter(|v| !v.is_null()).cloned();
-    let apq_hash = obj.get("extensions").and_then(extract_apq_hash);
+    let operation_name = match obj.get("operationName") {
+        Some(Value::String(s)) => (!s.is_empty()).then(|| s.clone()),
+        Some(Value::Null) | None => None,
+        Some(_) => {
+            return Err(GraphQlViolation {
+                kind: GraphQlViolationKind::MalformedPayload,
+                message: "GraphQL `operationName` must be a string".into(),
+                operation: None,
+            });
+        }
+    };
+    let variables = match obj.get("variables") {
+        Some(Value::Object(_)) => obj.get("variables").cloned(),
+        Some(Value::String(s)) if !s.is_empty() => {
+            let parsed = parse_unique_json_str(s, operation_name.clone())?;
+            match parsed {
+                Value::Object(_) => Some(parsed),
+                Value::Null => None,
+                _ => {
+                    return Err(GraphQlViolation {
+                        kind: GraphQlViolationKind::MalformedPayload,
+                        message: "GraphQL `variables` JSON string must decode to an object".into(),
+                        operation: operation_name,
+                    });
+                }
+            }
+        }
+        Some(Value::String(_)) | Some(Value::Null) | None => None,
+        Some(_) => {
+            return Err(GraphQlViolation {
+                kind: GraphQlViolationKind::MalformedPayload,
+                message: "GraphQL `variables` must be a JSON object".into(),
+                operation: operation_name,
+            });
+        }
+    };
+    let apq_hash = match obj.get("extensions") {
+        Some(ext @ Value::Object(_)) => extract_apq_hash(ext),
+        Some(Value::Null) | None => None,
+        Some(_) => {
+            return Err(GraphQlViolation {
+                kind: GraphQlViolationKind::MalformedPayload,
+                message: "GraphQL `extensions` must be a JSON object".into(),
+                operation: operation_name,
+            });
+        }
+    };
     Ok(RequestEntry {
         query,
         operation_name,
@@ -483,38 +736,47 @@ fn flatten_variables(
     depth: usize,
     count: &mut usize,
     out: &mut Vec<GraphQlValue>,
-) {
-    if depth >= 12 || *count >= 256 || out.len() >= 512 {
-        return;
+    operation: Option<&str>,
+) -> Result<(), GraphQlViolation> {
+    if depth >= MAX_GQL_VAR_DEPTH {
+        return Err(GraphQlViolation {
+            kind: GraphQlViolationKind::DepthExceeded,
+            message: format!("GraphQL variables nesting depth exceeds limit {MAX_GQL_VAR_DEPTH}"),
+            operation: operation.map(str::to_string),
+        });
     }
     match val {
         Value::String(s) if !s.is_empty() => {
             *count += 1;
+            if *count > MAX_GQL_VALUES || out.len() >= MAX_GQL_BATCH_VALUES {
+                return Err(GraphQlViolation {
+                    kind: GraphQlViolationKind::TooManyFields,
+                    message: format!(
+                        "GraphQL variable string count exceeds limit {MAX_GQL_VALUES}"
+                    ),
+                    operation: operation.map(str::to_string),
+                });
+            }
             out.push(GraphQlValue {
                 name: prefix.to_string(),
-                value: s.chars().take(4096).collect(),
+                value: s.clone(),
             });
         }
         Value::Object(map) => {
             for (k, v) in map {
-                if *count >= 256 || out.len() >= 512 {
-                    break;
-                }
                 let next = format!("{prefix}:{k}");
-                flatten_variables(v, &next, depth + 1, count, out);
+                flatten_variables(v, &next, depth + 1, count, out, operation)?;
             }
         }
         Value::Array(arr) => {
             for (i, item) in arr.iter().enumerate() {
-                if *count >= 256 || out.len() >= 512 {
-                    break;
-                }
                 let next = format!("{prefix}[{i}]");
-                flatten_variables(item, &next, depth + 1, count, out);
+                flatten_variables(item, &next, depth + 1, count, out, operation)?;
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 // ---- Lexer ----
@@ -812,6 +1074,7 @@ struct FieldNode {
     name: String,
     aliased: bool,
     list_multiplier: u64,
+    list_multiplier_vars: Vec<String>,
     children: Option<usize>, // SelectionSet index
 }
 
@@ -826,7 +1089,14 @@ enum SelectionItem {
 struct OperationDef {
     kind: OpKind,
     name: Option<String>,
+    var_defaults: BTreeMap<String, u64>,
     root_set: usize,
+}
+
+enum ArgInt {
+    None,
+    Literal(u64),
+    Var(String),
 }
 
 struct Parser<'a> {
@@ -837,7 +1107,6 @@ struct Parser<'a> {
     fragments: BTreeMap<String, usize>,
     directives_seen: usize,
     values: Vec<GraphQlValue>,
-    variables: Option<&'a Value>,
     max_directives: usize,
 }
 
@@ -859,39 +1128,48 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn push_value(&mut self, name: String, value: String) -> Result<(), GraphQlViolation> {
+        if value.is_empty() {
+            return Ok(());
+        }
+        if self.values.len() >= MAX_GQL_VALUES {
+            return Err(GraphQlViolation {
+                kind: GraphQlViolationKind::TooManyFields,
+                message: format!("GraphQL string argument count exceeds limit {MAX_GQL_VALUES}"),
+                operation: None,
+            });
+        }
+        self.values.push(GraphQlValue { name, value });
+        Ok(())
+    }
+
     /// Skip an arbitrary balanced value (`[...]` / `{...}` / literal / `$var`)
-    /// iteratively (zero recursion), collecting string literals into `values`
-    /// and returning an integer value when the value is a single positive int
-    /// (or `$var` bound to a positive int in `variables`).
-    fn parse_arg_value(&mut self, arg_path: &str) -> Result<Option<u64>, GraphQlViolation> {
+    /// iteratively (zero recursion), collecting full string literals into
+    /// `values` and returning an integer literal or `$var` reference for
+    /// complexity sizing.
+    fn parse_arg_value(&mut self, arg_path: &str) -> Result<ArgInt, GraphQlViolation> {
         match self.next() {
-            Some(Tok::Int(n)) => Ok((*n > 0).then_some(*n as u64)),
-            Some(Tok::Float) | Some(Tok::Name(_)) => Ok(None),
+            Some(Tok::Int(n)) => Ok(if *n > 0 {
+                ArgInt::Literal(*n as u64)
+            } else {
+                ArgInt::None
+            }),
+            Some(Tok::Float) | Some(Tok::Name(_)) => Ok(ArgInt::None),
             Some(Tok::Str(s)) => {
-                if !s.is_empty() && self.values.len() < 256 {
-                    self.values.push(GraphQlValue {
-                        name: arg_path.to_string(),
-                        value: s.chars().take(4096).collect(),
-                    });
-                }
-                Ok(None)
+                self.push_value(arg_path.to_string(), s.clone())?;
+                Ok(ArgInt::None)
             }
             Some(Tok::Dollar) => {
                 let vname = self.expect_name()?;
-                let resolved = self
-                    .variables
-                    .and_then(|vars| vars.get(&vname))
-                    .and_then(Value::as_u64)
-                    .filter(|&n| n > 0);
-                Ok(resolved)
+                Ok(ArgInt::Var(vname))
             }
             Some(Tok::LBracket) => {
                 self.skip_balanced(Tok::LBracket, Tok::RBracket, arg_path)?;
-                Ok(None)
+                Ok(ArgInt::None)
             }
             Some(Tok::LBrace) => {
                 self.skip_balanced(Tok::LBrace, Tok::RBrace, arg_path)?;
-                Ok(None)
+                Ok(ArgInt::None)
             }
             _ => Err(syntax_err("expected GraphQL argument value")),
         }
@@ -921,12 +1199,7 @@ impl<'a> Parser<'a> {
                 Some(Tok::LBracket) => stack.push(Tok::RBracket),
                 Some(Tok::LBrace) => stack.push(Tok::RBrace),
                 Some(Tok::Str(s)) => {
-                    if !s.is_empty() && self.values.len() < 256 {
-                        self.values.push(GraphQlValue {
-                            name: arg_path.to_string(),
-                            value: s.chars().take(4096).collect(),
-                        });
-                    }
+                    self.push_value(arg_path.to_string(), s.clone())?;
                 }
                 Some(_) => {}
             }
@@ -935,31 +1208,37 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse optional `(...)` arguments on a field or directive, returning any
-    /// list-sizing multiplier (`first`, `last`, `limit`, `take`, `count`, `pageSize`).
-    fn parse_arguments(&mut self, owner: &str) -> Result<u64, GraphQlViolation> {
+    /// literal list-sizing multiplier and referenced `$var` names (`first`,
+    /// `last`, `limit`, `take`, `count`, `pageSize`, `perPage`).
+    fn parse_arguments(&mut self, owner: &str) -> Result<(u64, Vec<String>), GraphQlViolation> {
         if self.peek() != Some(&Tok::LParen) {
-            return Ok(1);
+            return Ok((1, Vec::new()));
         }
         self.next(); // consume `(`
         let mut mult: u64 = 1;
+        let mut mult_vars: Vec<String> = Vec::new();
         while self.peek() != Some(&Tok::RParen) {
             let arg_name = self.expect_name()?;
             if self.next() != Some(&Tok::Colon) {
                 return Err(syntax_err("expected ':' after GraphQL argument name"));
             }
             let arg_path = format!("GQL_ARG:{owner}.{arg_name}");
-            let int_val = self.parse_arg_value(&arg_path)?;
-            if let Some(n) = int_val
-                && matches!(
-                    arg_name.as_str(),
-                    "first" | "last" | "limit" | "take" | "count" | "pageSize" | "perPage"
-                )
-            {
-                mult = mult.max(n.min(10_000));
+            let is_sizing = matches!(
+                arg_name.as_str(),
+                "first" | "last" | "limit" | "take" | "count" | "pageSize" | "perPage"
+            );
+            match self.parse_arg_value(&arg_path)? {
+                ArgInt::Literal(n) if is_sizing => {
+                    mult = mult.max(n.min(10_000));
+                }
+                ArgInt::Var(vname) if is_sizing => {
+                    mult_vars.push(vname);
+                }
+                _ => {}
             }
         }
         self.next(); // consume `)`
-        Ok(mult)
+        Ok((mult, mult_vars))
     }
 
     /// Parse zero or more `@directive(...)` annotations.
@@ -980,35 +1259,77 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Skip variable definitions `($id: ID! = "1", ...)` iteratively.
-    fn skip_variable_defs(&mut self) -> Result<(), GraphQlViolation> {
-        if self.peek() != Some(&Tok::LParen) {
-            return Ok(());
+    /// Parse a GraphQL type reference (`ID!`, `[String!]!`, etc.) iteratively.
+    fn parse_type(&mut self) -> Result<(), GraphQlViolation> {
+        let mut list_depth = 0usize;
+        while self.peek() == Some(&Tok::LBracket) {
+            self.next();
+            list_depth += 1;
+            if list_depth > 32 {
+                return Err(GraphQlViolation {
+                    kind: GraphQlViolationKind::DepthExceeded,
+                    message: "GraphQL type nesting exceeds limit".into(),
+                    operation: None,
+                });
+            }
         }
-        self.next();
-        let mut depth = 1usize;
-        while depth > 0 {
-            match self.next() {
-                None => return Err(syntax_err("unterminated GraphQL variable definitions")),
-                Some(Tok::LParen) => depth += 1,
-                Some(Tok::RParen) => depth -= 1,
-                Some(Tok::At) => {
-                    self.directives_seen += 1;
-                    if self.directives_seen > self.max_directives {
-                        return Err(GraphQlViolation {
-                            kind: GraphQlViolationKind::TooManyDirectives,
-                            message: format!(
-                                "GraphQL directives exceed limit {}",
-                                self.max_directives
-                            ),
-                            operation: None,
-                        });
-                    }
-                }
-                Some(_) => {}
+        let _ = self.expect_name()?;
+        if self.peek() == Some(&Tok::Bang) {
+            self.next();
+        }
+        while list_depth > 0 {
+            if self.next() != Some(&Tok::RBracket) {
+                return Err(syntax_err("expected ']' closing GraphQL list type"));
+            }
+            list_depth -= 1;
+            if self.peek() == Some(&Tok::Bang) {
+                self.next();
             }
         }
         Ok(())
+    }
+
+    /// Parse variable definitions `($id: ID! = "1" @dir, ...)` iteratively,
+    /// extracting default string values (`GQL_VAR_DEFAULT:<name>`) and
+    /// directive arguments for semantic inspection, and returning positive
+    /// integer defaults for complexity sizing when `variables` omits `$var`.
+    fn parse_variable_defs(&mut self) -> Result<BTreeMap<String, u64>, GraphQlViolation> {
+        let mut int_defaults = BTreeMap::new();
+        if self.peek() != Some(&Tok::LParen) {
+            return Ok(int_defaults);
+        }
+        self.next(); // consume `(`
+        while self.peek() != Some(&Tok::RParen) {
+            if self.peek().is_none() {
+                return Err(syntax_err("unterminated GraphQL variable definitions"));
+            }
+            if self.next() != Some(&Tok::Dollar) {
+                return Err(syntax_err("expected '$' in GraphQL variable definition"));
+            }
+            let vname = self.expect_name()?;
+            if self.next() != Some(&Tok::Colon) {
+                return Err(syntax_err("expected ':' in GraphQL variable definition"));
+            }
+            self.parse_type()?;
+            if self.peek() == Some(&Tok::Equals) {
+                self.next(); // consume `=`
+                let arg_path = format!("GQL_VAR_DEFAULT:{vname}");
+                match self.parse_arg_value(&arg_path)? {
+                    ArgInt::Literal(n) => {
+                        int_defaults.insert(vname, n);
+                    }
+                    ArgInt::Var(_) => {
+                        return Err(syntax_err(
+                            "GraphQL variable default value cannot reference another variable",
+                        ));
+                    }
+                    ArgInt::None => {}
+                }
+            }
+            self.parse_directives()?;
+        }
+        self.next(); // consume `)`
+        Ok(int_defaults)
     }
 
     /// Parse a `{ ... }` SelectionSet iteratively using an explicit frame stack
@@ -1076,7 +1397,7 @@ impl<'a> Parser<'a> {
             } else {
                 (false, first)
             };
-            let list_multiplier = self.parse_arguments(&field_name)?;
+            let (list_multiplier, list_multiplier_vars) = self.parse_arguments(&field_name)?;
             self.parse_directives()?;
 
             let children = if self.peek() == Some(&Tok::LBrace) {
@@ -1099,6 +1420,7 @@ impl<'a> Parser<'a> {
                 name: field_name,
                 aliased,
                 list_multiplier,
+                list_multiplier_vars,
                 children,
             }));
             if let Some(child_id) = children {
@@ -1120,6 +1442,7 @@ impl<'a> Parser<'a> {
                     self.operations.push(OperationDef {
                         kind: OpKind::Query,
                         name: None,
+                        var_defaults: BTreeMap::new(),
                         root_set: root,
                     });
                 }
@@ -1137,12 +1460,13 @@ impl<'a> Parser<'a> {
                     } else {
                         None
                     };
-                    self.skip_variable_defs()?;
+                    let var_defaults = self.parse_variable_defs()?;
                     self.parse_directives()?;
                     let root = self.parse_selection_set(max_parse_depth)?;
                     self.operations.push(OperationDef {
                         kind,
                         name,
+                        var_defaults,
                         root_set: root,
                     });
                 }
@@ -1198,7 +1522,6 @@ pub fn inspect_document(
         fragments: BTreeMap::new(),
         directives_seen: 0,
         values: Vec::new(),
-        variables,
         max_directives: cfg.max_directives,
     };
     parser.parse_document(parse_cap)?;
@@ -1350,7 +1673,18 @@ pub fn inspect_document(
                                 }
                             }
 
-                            let field_mult = mult.saturating_mul(f.list_multiplier.max(1));
+                            let mut resolved_mult = f.list_multiplier.max(1);
+                            for vname in &f.list_multiplier_vars {
+                                let from_vars = variables.and_then(|vars| vars.get(vname));
+                                let n = match from_vars {
+                                    Some(v) if !v.is_null() => v.as_u64().filter(|&x| x > 0),
+                                    _ => op.var_defaults.get(vname).copied().filter(|&x| x > 0),
+                                };
+                                if let Some(n) = n {
+                                    resolved_mult = resolved_mult.max(n.min(10_000));
+                                }
+                            }
+                            let field_mult = mult.saturating_mul(resolved_mult);
                             complexity = complexity.saturating_add(field_mult);
                             if complexity > cfg.max_complexity {
                                 return Err(GraphQlViolation {
