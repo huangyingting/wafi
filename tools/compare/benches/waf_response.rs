@@ -11,7 +11,7 @@ mod harness;
 use std::net::SocketAddr;
 
 use harness::{Criterion, black_box};
-use wafi_core::waf::{Mode, RequestHead, Waf, WafConfig};
+use wafi_core::waf::{RequestHead, Waf, WafConfig};
 use wafi_http_types::header::{HeaderMap, HeaderName, HeaderValue};
 
 fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
