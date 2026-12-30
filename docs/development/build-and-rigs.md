@@ -112,7 +112,7 @@ flowchart LR
 | `test` | `cargo test --workspace --release --no-fail-fast --features wafi-core/test-hooks`, strict and with every dependency (below); then `shared_state` against the Redis server with a password, `wafi-common` and `wafi-modsec` unit tests at `WAFI_SIMD=portable`, and the classifier's reference test at each `WAFI_CLASSIFIER_ISA` (`portable`, `x86-64-v3`, `x86-64-v4`) |
 | `suites` | every crate's `tests/ext_*.rs` conformance runners, one cargo run per crate, with `--nocapture` so the report shows each suite's counts |
 | `crs` | `scripts/test/crs-conformance.sh`: the OWASP CRS regression corpus, exact pass count |
-| `e2e` | a release build of `wafi-gateway`, `wafi-controller`, `wafi-node-agent` and `wafi-mock-llm`, then `scripts/test/proxy-e2e.py`, `scripts/test/console-smoke.sh` (headless Chrome), `scripts/test/acme-pebble-check.sh` (Pebble in Docker), `scripts/test/xdp.sh` (a network namespace, sudo) and `fleet/scripts/local-e2e.py` |
+| `e2e` | a release build of `wafi-gateway`, then `scripts/test/proxy-e2e.py`, `scripts/test/console-smoke.sh` (headless Chrome), `scripts/test/acme-pebble-check.sh` (Pebble in Docker) and `scripts/test/xdp.sh` (a network namespace, sudo) |
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | `fmt` | `cargo fmt --all --check` |
 | `compare:<t1,t2>`, `bench:<name>:<filter>` | not part of the default run: the named `tools/compare` tests, or one `tools/compare` benchmark |
@@ -148,18 +148,16 @@ a unit test says so (and fails under strict mode).
 
 **Tools on the VM.** `scripts/dev/build-vm-provision.sh` installs what the
 steps need besides Rust, all on the OS disk: Redis, libpcre2 and libfuzzy
-headers, Docker (for Pebble), `python3-venv`, Node.js (the challenge
-solver test, V8 as regex oracle), Go (the Coraza profiles), Google Chrome
-(the console test), a Python virtual environment with the Fleet
-actuator's requirements (`~/persist/venv-actuator`), and the kernel `tls`
-module, loaded now and at boot (the kernel TLS tests). It checks each one
+headers, Docker (for Pebble), Node.js (the challenge solver test, V8 as
+regex oracle), Go (the Coraza profiles), Google Chrome (the console test),
+and the kernel `tls` module, loaded now and at boot (the kernel TLS tests). It checks each one
 before installing, so it takes a second when all is there. build-vm-up.sh
 runs it on a new VM, and the gate runs it before `test`, `suites` and
 `e2e` (under a lock), so a VM provisioned by an older version catches up.
 
 **e2e** scripts listen on fixed ports, so only one gate runs them at a
 time on the VM (a lock; the report says when it waited). They use the
-release binaries of the gate's own target directory.
+release gateway of the gate's own target directory.
 
 **The report** (`~/wafi-work/verify/build-sea/<label>/report.txt`) has a
 line per step and sub-step with its exit status and time, the test totals

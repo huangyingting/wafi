@@ -47,8 +47,7 @@ ssh -n azureuser@$IP "mkdir -p ~/persist/testdata/guard-model"
 # What the gate needs besides (Redis, Node.js, Go, Chrome, Docker, ...):
 # build-vm-provision.sh, which gates.sh also runs to catch up.
 rsync -a "$(dirname "$0")/build-vm-provision.sh" azureuser@$IP:persist/
-rsync -a "$(dirname "$0")/../../fleet/actuator/requirements.txt" azureuser@$IP:persist/actuator-requirements.txt
-ssh -n azureuser@$IP 'ACTUATOR_REQUIREMENTS=~/persist/actuator-requirements.txt ~/persist/build-vm-provision.sh'
+ssh -n azureuser@$IP persist/build-vm-provision.sh
 rsync -a ~/wafi-work/testdata/ azureuser@$IP:persist/testdata/
 MODEL=${GUARD_MODEL:-$HOME/models/deberta-v3-base-prompt-injection-v2}
 rsync -a "$MODEL"/{config.json,tokenizer.json,model.safetensors,LICENSE} azureuser@$IP:persist/testdata/guard-model/

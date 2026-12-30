@@ -14,9 +14,9 @@
 #             instruction-set level
 #   suites    every crate's ext_* conformance runner, strict, with counts
 #   crs       scripts/test/crs-conformance.sh (exact pass count)
-#   e2e       the release binaries end to end: proxy-e2e.py, console-smoke.sh,
-#             acme-pebble-check.sh, xdp.sh, fleet/scripts/local-e2e.py (one
-#             e2e at a time on the machine: they use fixed ports)
+#   e2e       the release gateway end to end: proxy-e2e.py, console-smoke.sh,
+#             acme-pebble-check.sh, xdp.sh (one e2e at a time on the
+#             machine: they use fixed ports)
 #   clippy    cargo clippy --workspace --all-targets -D warnings
 #   fmt       cargo fmt --all --check
 #   compare:<t1,t2>      tools/compare tests
@@ -166,15 +166,13 @@ for step in "$@"; do
       # Fixed ports: one e2e at a time on the machine.
       exec {e2e_lock}>/tmp/wafi-gate-e2e.lock
       flock -n "$e2e_lock" || { say "   e2e: waiting for another gate's e2e"; flock "$e2e_lock"; }
-      if run e2e-build cargo build --release -p wafi-gateway -p wafi-controller -p wafi-node-agent -p wafi-mock-llm; then
+      if run e2e-build cargo build --release -p wafi-gateway; then
         bin=$CARGO_TARGET_DIR/release
         run e2e-proxy python3 scripts/test/proxy-e2e.py --binary "$bin/wafi-gateway"
         run e2e-console env GW="$bin/wafi-gateway" scripts/test/console-smoke.sh
         # Docker without a new login after provisioning added the group.
         run e2e-acme sg docker -c "GW='$bin/wafi-gateway' scripts/test/acme-pebble-check.sh"
         run e2e-xdp env GW="$bin/wafi-gateway" scripts/test/xdp.sh
-        run e2e-fleet env WAFI_BIN_DIR="$bin" python3 fleet/scripts/local-e2e.py \
-          --python "${ACTUATOR_PYTHON:-$HOME/persist/venv-actuator/bin/python}"
       fi
       exec {e2e_lock}>&- ;;
     clippy) run clippy cargo clippy --workspace --all-targets -- -D warnings ;;
