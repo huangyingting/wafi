@@ -556,7 +556,9 @@ def cmd_ab(args) -> None:
         ds = ds_slice(s)
         if ds is None and s not in SUPPORTED_SETS:
             sys.exit(f"unknown set {s!r}; choose from {', '.join(SUPPORTED_SETS)}, ds-<split>-<slice>")
-        if ds and ds[0] == "locked_holdout":
+        # api_security/cves_api_security mixes eval_temporal records with
+        # locked_holdout ones (944 of 1,625 in v2.1): it counts as holdout.
+        if ds and (ds[0] == "locked_holdout" or ds == ("api_security", "cves_api_security")):
             if not args.holdout:
                 sys.exit(f"{s}: locked_holdout gives a release's final numbers only; pass --holdout '<reason>'")
             stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
