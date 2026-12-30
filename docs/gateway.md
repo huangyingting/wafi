@@ -2019,7 +2019,8 @@ discovery, positive validation, lifecycle governance and BOLA/IDOR protection.
     request-body phase as `GQL_ARGS` (key `<field>.<argument>`) and
     `GQL_VARS` (key the variable's path, `input:name`, `ids[0]`), which the
     canonical semantic rules (scripts/bench/eval/semantic-rules.conf, rule
-    210002) inspect with `@detectSemantic`: one policy for tiers,
+    210002) inspect with `@detectSemantic` (a bodyless GET's too: the edge
+    guard leaves its WAF body phase to the GraphQL path): one policy for tiers,
     incomplete inspections (#158), audit and anomaly score. A WAF refusal
     of a GraphQL request is a GraphQL-spec error with code `waf`. Projected
     names and values past a byte budget (8 x the request, at least 64 KiB)

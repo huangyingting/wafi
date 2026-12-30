@@ -1574,7 +1574,16 @@ async fn guarded_inner(
         // Requests without a body are evaluated completely here (CRS checks
         // query arguments in phase 2); bodies are inspected after
         // authentication by the handler.
-        let has_body = declares_body(req.headers(), req.body());
+        // A GraphQL request without a body (GET) waits too: its values go to
+        // the body phase (`GQL_ARGS`, `GQL_VARS`, #151) once the site's
+        // GraphQL guard has read them.
+        let has_body = declares_body(req.headers(), req.body())
+            || site.as_ref().is_some_and(|s| {
+                s.api
+                    .as_ref()
+                    .and_then(|a| a.graphql.as_ref())
+                    .is_some_and(|g| g.config.semantic_inspect && g.matches_path(req.uri().path()))
+            });
         let mut pending = None;
         let verdict = if let Some(WafVerdictFromFastPath(verdict)) = fast_verdict {
             // Reached by the fast path on this very request (bodyless).

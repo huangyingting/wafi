@@ -1741,6 +1741,15 @@ async fn api_issue_82_sensitive_data_redact_and_block_live_gateway() {
 
 #[tokio::test]
 async fn api_issue_151_graphql_and_grpc_protocol_protection_live_gateway() {
+    // A probe on GQL_VARS alone: it denies only if the value reached the
+    // WAF through the GraphQL guard.
+    let probe = wafi_common::scratch::Scratch::file("gql-probe", "conf");
+    std::fs::write(
+        probe.path(),
+        "SecRule GQL_VARS:q \"@streq gqlprobe\" \"id:7000151,phase:2,deny,status:403,log\"\n",
+    )
+    .unwrap();
+    let probe_path = probe.path().to_path_buf();
     let edge = Edge2::start_with("", |config| {
         // The guards' values reach the WAF (GQL_ARGS, GQL_VARS,
         // GRPC_FIELDS), which the canonical semantic rules inspect.
@@ -1749,6 +1758,7 @@ async fn api_issue_151_graphql_and_grpc_protocol_protection_live_gateway() {
             rules: vec![
                 repo("deploy/gateway/waf/wafi-engine.conf"),
                 repo("scripts/bench/eval/semantic-rules.conf"),
+                probe_path,
             ],
         });
         config.sites[0].grpc = true;
@@ -1838,6 +1848,50 @@ async fn api_issue_151_graphql_and_grpc_protocol_protection_live_gateway() {
         let sqli_json: Value = sqli.json().await.unwrap();
         assert_eq!(sqli_json["errors"][0]["extensions"]["code"], "waf");
     }
+
+    // A GET request's values reach the WAF too (its body phase waits for
+    // the guard): benign passes, SQLi in a variable is refused.
+    let gql_get = |query: &'static str| {
+        edge.http
+            .get(format!("{}/graphql?{query}", edge.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", ip)
+            .send()
+    };
+    assert_eq!(
+        gql_get("query=%7B%20viewer%20%7B%20id%20%7D%20%7D")
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let get_sqli = gql_get(
+        "query=query%20S(%24q%3A%20String)%20%7B%20users(q%3A%20%24q)%20%7B%20id%20%7D%20%7D&variables=%7B%22q%22%3A%221%27%20UNION%20SELECT%20password%20FROM%20users--%22%7D",
+    )
+    .await
+    .unwrap();
+    assert_eq!(get_sqli.status(), 403);
+    for query in [
+        // GET: no body, so the edge guard leaves phase 2 to the GraphQL path.
+        "query=query%20S(%24q%3A%20String)%20%7B%20a(q%3A%20%24q)%20%7D&variables=%7B%22q%22%3A%22gqlprobe%22%7D",
+        "query=%7B%20a%20%7D",
+    ] {
+        let expected = if query.contains("gqlprobe") { 403 } else { 200 };
+        let response = edge
+            .http
+            .get(format!("{}/graphql?{query}", edge.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", ip)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{query}");
+    }
+    let probe_post =
+        gql_post(r#"{"query":"mutation M($q: String) { a(q: $q) }","variables":{"q":"gqlprobe"}}"#)
+            .await
+            .unwrap();
+    assert_eq!(probe_post.status(), 403);
 
     // 5. Also verify GrpcGuard directly (HTTP/2 live test lives in tests/grpc.rs).
     let site = edge
