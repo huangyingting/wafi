@@ -3225,6 +3225,7 @@ fn salvage_content_disposition(
     let Some(first_semi) = wafi_common::find::byte(b';', v) else {
         return;
     };
+    let header_had_nul = v.contains(&0);
     let disp_raw = &v[..first_semi];
     let disp_strict =
         !disp_raw.contains(&0) && trim_ascii_slice(disp_raw).eq_ignore_ascii_case(b"form-data");
@@ -3327,6 +3328,7 @@ fn salvage_content_disposition(
             } else {
                 *hdr_has_plain_filename = true;
                 if !disp_strict
+                    || header_had_nul
                     || param_had_nul
                     || ws_before_eq
                     || ws_after_eq
@@ -5127,6 +5129,36 @@ mod tests {
                     .iter()
                     .any(|p| p.filenames.iter().any(|f| f == "decoy.txt")),
                 "Turn 1 Alert 2 ({label}): file view dropped: {:?}",
+                mp.parts
+            );
+        }
+
+        // Turn 2 Alert 1: NUL byte placed between parameters (`;\x00 filename=`
+        // or `name="q"\x00; filename=`) must also mark the filename lenient so
+        // Python/PHP form-field interpretations remain covered in ARGS_POST.
+        for (label, body) in [
+            (
+                "nul after semicolon before filename",
+                &b"--XyZ\r\nContent-Disposition: form-data; name=\"q\";\x00 filename=\"decoy.txt\"\r\n\r\n' OR 1=1--\r\n--XyZ--\r\n"[..],
+            ),
+            (
+                "nul after name quote before semicolon",
+                &b"--XyZ\r\nContent-Disposition: form-data; name=\"q\"\x00; filename=\"decoy.txt\"\r\n\r\n' OR 1=1--\r\n--XyZ--\r\n"[..],
+            ),
+        ] {
+            let mp = parse(CT, body);
+            assert!(
+                mp.parts
+                    .iter()
+                    .any(|p| p.filenames.is_empty() && p.value == b"' OR 1=1--"),
+                "Turn 2 Alert 1 ({label}): form-field view dropped: {:?}",
+                mp.parts
+            );
+            assert!(
+                mp.parts
+                    .iter()
+                    .any(|p| p.filenames.iter().any(|f| f == "decoy.txt")),
+                "Turn 2 Alert 1 ({label}): file view dropped: {:?}",
                 mp.parts
             );
         }
