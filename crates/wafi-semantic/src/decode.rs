@@ -895,10 +895,17 @@ fn decode_unicode_escapes_with_profile(
                 out.put(input, i..end, &text);
                 i = end;
             } else {
+                // A run's first unit holds a NUL at its first or second
+                // byte, so the next start to try is the byte before the
+                // next NUL: the bytes up to it are copied as they are.
+                let next = match find_byte(&input[i + 1..], 0) {
+                    Some(k) => (i + k).max(i + 1),
+                    None => input.len(),
+                };
                 if let Some(v) = out.as_mut() {
-                    v.push(input[i]);
+                    v.extend_from_slice(&input[i..next]);
                 }
-                i += 1;
+                i = next;
             }
         }
         if out.buf.is_some() {

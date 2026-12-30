@@ -424,6 +424,21 @@ pub(crate) fn find_byte2(hay: &[u8], a: u8, b: u8) -> Option<usize> {
         .map(|p| i + p)
 }
 
+/// First position of any byte of `set`, eight bytes at a time.
+#[inline]
+pub(crate) fn find_any<const N: usize>(hay: &[u8], set: [u8; N]) -> Option<usize> {
+    let pats = set.map(|b| SWAR_LO * b as u64);
+    let mut i = 0usize;
+    while i + 8 <= hay.len() {
+        let w = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap());
+        if pats.iter().fold(0, |acc, &p| acc | swar_has(w, p)) != 0 {
+            break;
+        }
+        i += 8;
+    }
+    hay[i..].iter().position(|c| set.contains(c)).map(|p| i + p)
+}
+
 /// The first position of each needle in `haystack`, ignoring ASCII case,
 /// as [`find_ci`] per needle would give, in one pass: every needle starts
 /// with the same byte (either case), so only that byte's positions are

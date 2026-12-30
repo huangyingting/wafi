@@ -310,8 +310,12 @@ fn find_bare_code_exec(slice: &[u8], profile: &ByteProfile) -> Option<Finding> {
         return None;
     }
 
-    for (idx, &b) in slice.iter().enumerate() {
-        if b != b'(' || idx < 2 {
+    // Only a `(` starts a call: visit each one.
+    let mut from = 0usize;
+    while let Some(k) = find_byte(&slice[from..], b'(') {
+        let idx = from + k;
+        from = idx + 1;
+        if idx < 2 {
             continue;
         }
 

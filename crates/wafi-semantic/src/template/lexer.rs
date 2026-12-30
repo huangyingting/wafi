@@ -10,6 +10,8 @@
 
 use std::ops::Range;
 
+use crate::profile::find_any;
+
 pub(crate) const MAX_SCAN_BYTES: usize = 128 * 1024;
 pub(crate) const MAX_BLOCKS: usize = 256;
 pub(crate) const MAX_EXPR_TOKENS: usize = 512;
@@ -139,6 +141,21 @@ fn find_close_quote_aware(
     let mut in_quote: Option<(u8, bool)> = None;
     let close0 = close[0];
     while i + close.len() <= src.len() && *budget > 0 {
+        // Bytes that change nothing (outside quotes all but `\`, a quote
+        // and the close's first byte; inside, all but `\` and the quote)
+        // cost one unit of budget each: pass them in one step.
+        let lim = (src.len() + 1 - close.len()).min(i.saturating_add(*budget));
+        let hay = &src[i..lim];
+        let plain = match in_quote {
+            None => find_any(hay, [b'\\', b'\'', b'"', close0]),
+            Some((q, _)) => find_any(hay, [b'\\', q]),
+        }
+        .unwrap_or(hay.len());
+        if plain > 0 {
+            *budget -= plain;
+            i += plain;
+            continue;
+        }
         *budget -= 1;
         let b = src[i];
         if let Some((q, json_escaped)) = in_quote {

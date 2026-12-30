@@ -3,7 +3,7 @@
 //! separators, and NUL truncation, then checks root escapes and sensitive
 //! target paths.
 
-use crate::profile::{ByteClass, ByteProfile, contains_ci, find_ci, head_tail_slices};
+use crate::profile::{ByteClass, ByteProfile, contains_ci, find_byte, find_ci, head_tail_slices};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
@@ -110,6 +110,13 @@ fn normalize(input: &[u8], has_percent: bool) -> Normalized {
             let mut changed = false;
             let mut i = 0;
             while i < cur.len() {
+                // Bytes up to the next `%` are copied as they are.
+                let j = find_byte(&cur[i..], b'%').map_or(cur.len(), |k| i + k);
+                next.extend_from_slice(&cur[i..j]);
+                i = j;
+                if i == cur.len() {
+                    break;
+                }
                 // IIS nibble-overflow encoding `%bg%qf` -> `/`.
                 if cur[i] == b'%'
                     && i + 5 < cur.len()
