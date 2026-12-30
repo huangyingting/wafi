@@ -939,7 +939,7 @@ mod tests {
     /// Against a real server, where at hand (WAFI_TEST_REDIS_URL).
     #[tokio::test]
     async fn talks_to_redis() {
-        let Ok(url) = std::env::var("WAFI_TEST_REDIS_URL") else {
+        let Some(url) = wafi_common::test_env::require("WAFI_TEST_REDIS_URL") else {
             return;
         };
         let target = Target::parse(&url).unwrap();
@@ -1007,7 +1007,7 @@ mod tests {
     async fn authenticates_and_speaks_tls() {
         let timeout = Duration::from_secs(5);
         for var in ["WAFI_TEST_REDIS_AUTH_URL", "WAFI_TEST_REDIS_ACL_URL"] {
-            let Ok(url) = std::env::var(var) else {
+            let Some(url) = wafi_common::test_env::require(var) else {
                 continue;
             };
             let target = Target::parse(&url).unwrap();
@@ -1027,9 +1027,9 @@ mod tests {
                 "{var}"
             );
         }
-        if let (Ok(url), Ok(ca)) = (
-            std::env::var("WAFI_TEST_REDIS_TLS_URL"),
-            std::env::var("WAFI_TEST_REDIS_CA"),
+        if let (Some(url), Some(ca)) = (
+            wafi_common::test_env::require("WAFI_TEST_REDIS_TLS_URL"),
+            wafi_common::test_env::require("WAFI_TEST_REDIS_CA"),
         ) {
             use rustls::pki_types::pem::PemObject;
             let target = Target::parse(&url).unwrap();

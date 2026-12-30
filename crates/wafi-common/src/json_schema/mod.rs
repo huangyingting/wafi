@@ -4817,7 +4817,7 @@ mod tests {
     /// assertions in the drafts that assert them.
     #[test]
     fn json_schema_test_suite() {
-        let Ok(dir) = std::env::var("WAFI_TEST_JSON_SCHEMA") else {
+        let Some(dir) = crate::test_env::require("WAFI_TEST_JSON_SCHEMA") else {
             return;
         };
         let compatible = |rule: Option<&str>, version: u32| -> bool {

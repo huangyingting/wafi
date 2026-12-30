@@ -2791,7 +2791,7 @@ mod tests {
     /// printing PCRE2's match (`ERR`, `NOMATCH`, `LIMIT` or the groups).
     #[test]
     fn same_as_pcre2() {
-        let Some(reference) = std::env::var_os("WAFI_PCRE_REF") else {
+        let Some(reference) = wafi_common::test_env::require("WAFI_PCRE_REF") else {
             return;
         };
         let cases = generated_cases();

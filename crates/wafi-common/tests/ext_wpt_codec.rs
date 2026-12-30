@@ -20,10 +20,7 @@ use std::path::PathBuf;
 use wafi_common::{base64, percent};
 
 fn data_dir() -> Option<PathBuf> {
-    let Some(root) = std::env::var_os("WAFI_TEST_DATA") else {
-        eprintln!("WAFI_TEST_DATA unset: skipping (see scripts/test/testdata/fetch.sh)");
-        return None;
-    };
+    let root = wafi_common::test_env::require("WAFI_TEST_DATA")?;
     let dir = PathBuf::from(root).join("wpt");
     assert!(
         dir.is_dir(),

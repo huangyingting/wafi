@@ -359,10 +359,10 @@ fn run_stage(dir: &Path, rules: &str, stage: &SubStage) -> Outcome {
 
 #[test]
 fn coraza_engine_profiles_v3_9_0() {
-    // Opt-in: the profiles are dumped with Go (scripts/test/testdata/fetch.sh
-    // coraza); unset or empty, the suite is skipped.
-    let Some(root) = std::env::var_os("WAFI_TEST_CORAZA").filter(|v| !v.is_empty()) else {
-        eprintln!("WAFI_TEST_CORAZA unset: skipping (see scripts/test/testdata/fetch.sh coraza)");
+    // The profiles are dumped with Go (scripts/test/testdata/fetch.sh
+    // coraza); unset or empty, the suite is skipped (fails under
+    // WAFI_TEST_STRICT).
+    let Some(root) = wafi_common::test_env::require("WAFI_TEST_CORAZA") else {
         return;
     };
     let root = Path::new(&root).to_path_buf();

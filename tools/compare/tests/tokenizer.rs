@@ -83,7 +83,6 @@ fn text(rng: &mut Rng, i: usize) -> String {
 #[test]
 fn ids_agree() {
     let Some(dir) = compare::data_dir("WAFI_TEST_GUARD_MODEL") else {
-        eprintln!("WAFI_TEST_GUARD_MODEL not set; skipping");
         return;
     };
     let path = dir.join("tokenizer.json");

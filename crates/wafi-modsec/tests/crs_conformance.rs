@@ -191,7 +191,9 @@ fn crs_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("test-rules/crs"));
     if !explicit && !dir.join("crs-setup.conf").is_file() {
-        eprintln!("CRS corpus not present; run scripts/test/crs-conformance.sh for these tests");
+        wafi_common::test_env::missing(
+            "CRS corpus not present (CRS_DIR; scripts/test/crs-conformance.sh fetches it)",
+        );
         return None;
     }
     assert!(

@@ -842,3 +842,14 @@ mod net_guard_tests {
         );
     }
 }
+
+/// Without the `test-hooks` feature, tests/ext_protocols.rs,
+/// tests/redis_limits.rs and the RESP and DNS hook tests compile to
+/// nothing: say so, and fail under WAFI_TEST_STRICT.
+#[cfg(all(test, not(feature = "test-hooks")))]
+#[test]
+fn test_hooks_are_on() {
+    wafi_common::test_env::missing(
+        "wafi-core's test-hooks feature is off (cargo test --features wafi-core/test-hooks)",
+    );
+}

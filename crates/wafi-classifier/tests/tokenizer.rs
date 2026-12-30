@@ -8,8 +8,7 @@ use wafi_common::json::Value;
 
 #[test]
 fn ids_match_hugging_face() {
-    let Ok(dir) = std::env::var("WAFI_TEST_GUARD_MODEL") else {
-        eprintln!("WAFI_TEST_GUARD_MODEL not set; skipping");
+    let Some(dir) = wafi_common::test_env::require("WAFI_TEST_GUARD_MODEL") else {
         return;
     };
     let tokenizer = wafi_classifier::tokenizer::Tokenizer::from_file(

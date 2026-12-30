@@ -25,6 +25,7 @@ pub mod sharded;
 pub mod simd;
 pub mod ssdeep;
 pub mod tar;
+pub mod test_env;
 pub mod tools;
 pub mod unicode;
 #[allow(clippy::unreadable_literal)]

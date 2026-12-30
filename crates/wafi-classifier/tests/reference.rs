@@ -27,8 +27,7 @@ fn relative_position_buckets_match_pytorch() {
 
 #[test]
 fn probabilities_match_pytorch() {
-    let Ok(dir) = std::env::var("WAFI_TEST_GUARD_MODEL") else {
-        eprintln!("WAFI_TEST_GUARD_MODEL not set; skipping");
+    let Some(dir) = wafi_common::test_env::require("WAFI_TEST_GUARD_MODEL") else {
         return;
     };
     let options = wafi_classifier::Options {
@@ -68,7 +67,7 @@ fn probabilities_match_pytorch() {
 /// verdicts and probabilities within 1e-3.
 #[test]
 fn every_precision_keeps_the_reference_verdicts() {
-    let Ok(dir) = std::env::var("WAFI_TEST_GUARD_MODEL") else {
+    let Some(dir) = wafi_common::test_env::require("WAFI_TEST_GUARD_MODEL") else {
         return;
     };
     for precision in [
@@ -98,7 +97,7 @@ fn every_precision_keeps_the_reference_verdicts() {
 
 #[test]
 fn long_texts_are_scored_in_windows() {
-    let Ok(dir) = std::env::var("WAFI_TEST_GUARD_MODEL") else {
+    let Some(dir) = wafi_common::test_env::require("WAFI_TEST_GUARD_MODEL") else {
         return;
     };
     let classifier = wafi_classifier::Classifier::load(
@@ -134,7 +133,7 @@ fn long_texts_are_scored_in_windows() {
 
 #[test]
 fn batches_score_like_single_texts() {
-    let Ok(dir) = std::env::var("WAFI_TEST_GUARD_MODEL") else {
+    let Some(dir) = wafi_common::test_env::require("WAFI_TEST_GUARD_MODEL") else {
         return;
     };
     let classifier = wafi_classifier::Classifier::load(

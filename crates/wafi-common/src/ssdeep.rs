@@ -408,7 +408,7 @@ mod tests {
     /// `fuzzy_compare` of two digests (`compare <a> <b>`).
     #[test]
     fn same_as_libfuzzy() {
-        let Some(reference) = std::env::var_os("WAFI_SSDEEP_REF") else {
+        let Some(reference) = crate::test_env::require("WAFI_SSDEEP_REF") else {
             return;
         };
         let run = |args: &[&std::ffi::OsStr]| {

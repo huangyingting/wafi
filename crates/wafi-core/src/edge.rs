@@ -2723,7 +2723,7 @@ mod tests {
         use std::io::Write;
         use tokio::io::AsyncReadExt;
         if !kernel_tls_available() {
-            eprintln!("no kernel TLS here (modprobe tls): skipped");
+            wafi_common::test_env::missing("no kernel TLS here (modprobe tls)");
             return;
         }
         let (mut conn, client) = ktls_connection(TLS13_ONLY, b"x", |stream| {

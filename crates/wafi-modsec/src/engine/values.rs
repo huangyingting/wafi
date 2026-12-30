@@ -1759,7 +1759,9 @@ mod tests {
             std::path::PathBuf::from,
         );
         if !explicit && !dir.join("rules").is_dir() {
-            eprintln!("CRS corpus not present; run scripts/test/crs-conformance.sh for this test");
+            wafi_common::test_env::missing(
+                "CRS corpus not present (CRS_DIR; scripts/test/crs-conformance.sh fetches it)",
+            );
             return;
         }
         fn files(dir: &std::path::Path, ext: &str, out: &mut Vec<std::path::PathBuf>) {

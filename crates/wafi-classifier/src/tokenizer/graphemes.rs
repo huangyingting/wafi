@@ -199,7 +199,7 @@ mod tests {
     /// at hand (WAFI_TEST_UCD names its directory).
     #[test]
     fn unicode_conformance() {
-        let Ok(dir) = std::env::var("WAFI_TEST_UCD") else {
+        let Some(dir) = wafi_common::test_env::require("WAFI_TEST_UCD") else {
             return;
         };
         let text = std::fs::read_to_string(format!("{dir}/GraphemeBreakTest.txt")).unwrap();

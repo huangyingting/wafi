@@ -16,10 +16,7 @@ use std::path::{Path, PathBuf};
 use wafi_modsec::libinjection::{is_xss, sqli_fingerprint};
 
 fn data_dir() -> Option<PathBuf> {
-    let Some(root) = std::env::var_os("WAFI_TEST_DATA") else {
-        eprintln!("WAFI_TEST_DATA unset: skipping (see scripts/test/testdata/fetch.sh)");
-        return None;
-    };
+    let root = wafi_common::test_env::require("WAFI_TEST_DATA")?;
     let dir = PathBuf::from(root).join("libinjection");
     assert!(
         dir.is_dir(),

@@ -330,7 +330,7 @@ fn ecma_regex_agrees_with_v8() {
         .map(|i| pattern(&mut rng, i))
         .collect();
     let Some(v8) = v8_valid(&patterns) else {
-        eprintln!("node not found; skipping");
+        wafi_common::test_env::missing("node is not installed");
         return;
     };
     let mut disagreements: Vec<(&String, bool, bool)> = patterns

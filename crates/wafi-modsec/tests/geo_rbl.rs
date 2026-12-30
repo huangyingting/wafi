@@ -90,8 +90,7 @@ fn httpbl_needs_its_key() {
 #[test]
 fn geo_lookup_fills_geo() {
     // MaxMind's test database, as v3's suite uses it (WAFI_TEST_DATA).
-    let Some(data) = std::env::var_os("WAFI_TEST_DATA") else {
-        eprintln!("WAFI_TEST_DATA unset: skipping");
+    let Some(data) = wafi_common::test_env::require("WAFI_TEST_DATA") else {
         return;
     };
     let db =

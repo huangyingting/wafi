@@ -52,14 +52,14 @@ fn shipped_policies_compile() {
         // The model the WaFi policy names exists only on gateways: use
         // the test model, or leave the section out.
         let deployed = "/var/lib/wafi/models/prompt-injection";
-        match std::env::var("WAFI_TEST_GUARD_MODEL") {
-            Ok(model) => {
+        match wafi_common::test_env::require("WAFI_TEST_GUARD_MODEL") {
+            Some(model) => {
                 text = text.replace(
                     &format!("model_dir = \"{deployed}\""),
                     &format!("model_dir = \"{model}\""),
                 )
             }
-            Err(_) => {
+            None => {
                 if let Some(at) = text.find("\n[defaults.llm.injection_model]") {
                     let end = text[at + 1..]
                         .find("\n[")

@@ -103,7 +103,7 @@ fn system_date() -> Option<String> {
 #[test]
 fn the_date_is_that_of_the_local_time_zone() {
     let Some(before) = system_date() else {
-        eprintln!("no date command; skipping");
+        wafi_common::test_env::missing("no date command");
         return;
     };
     let ours = format!(

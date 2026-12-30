@@ -875,8 +875,7 @@ fn check(case: &Case, rules: &str, tests: &Path) -> Outcome {
 }
 
 fn run_suite(suite: &str) {
-    let Some(root) = std::env::var_os("WAFI_TEST_DATA").map(PathBuf::from) else {
-        eprintln!("WAFI_TEST_DATA unset: skipping (see scripts/test/testdata/fetch.sh)");
+    let Some(root) = wafi_common::test_env::require("WAFI_TEST_DATA").map(PathBuf::from) else {
         return;
     };
     // The uploads the cases keep, removed once the suite is over (or fails);

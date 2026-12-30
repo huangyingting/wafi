@@ -236,7 +236,6 @@ fn suite() -> Vec<(Value, Vec<Value>, bool)> {
 fn suite_schemas_agree() {
     let cases = suite();
     if cases.is_empty() {
-        eprintln!("WAFI_TEST_JSON_SCHEMA not set; skipping");
         return;
     }
     let (mut compared, mut theirs_wrong, mut not_compiled) = (0, 0, 0);

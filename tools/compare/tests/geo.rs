@@ -144,7 +144,6 @@ fn lookups_agree(
 #[test]
 fn dbip_databases_agree() {
     let Some(dir) = compare::data_dir("WAFI_TEST_MMDB") else {
-        eprintln!("WAFI_TEST_MMDB not set; skipping");
         return;
     };
     let read = |name: &str| std::fs::read(dir.join(name)).ok();

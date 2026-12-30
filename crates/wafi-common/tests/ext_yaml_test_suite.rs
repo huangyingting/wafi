@@ -136,8 +136,7 @@ fn cases(root: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn yaml_test_suite() {
-    let Some(root) = std::env::var_os("WAFI_TEST_DATA").map(PathBuf::from) else {
-        eprintln!("WAFI_TEST_DATA unset: skipping (see scripts/test/testdata/fetch.sh)");
+    let Some(root) = wafi_common::test_env::require("WAFI_TEST_DATA").map(PathBuf::from) else {
         return;
     };
     let root = root.join("yaml-test-suite");

@@ -269,8 +269,7 @@ fn js_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn test262_regexp_syntax() {
-    let Some(root) = std::env::var_os("WAFI_TEST_DATA").map(PathBuf::from) else {
-        eprintln!("WAFI_TEST_DATA unset: skipping (see scripts/test/testdata/fetch.sh)");
+    let Some(root) = wafi_common::test_env::require("WAFI_TEST_DATA").map(PathBuf::from) else {
         return;
     };
     let root = root.join("test262");

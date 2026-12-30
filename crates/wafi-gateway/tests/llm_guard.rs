@@ -491,11 +491,7 @@ async fn streamed_completions_are_checked_by_content_safety() {
 /// The prompt-injection model, from WAFI_TEST_GUARD_MODEL
 /// (`wafi-gateway guard fetch-model --dir ...`); the tests skip without it.
 fn guard_model() -> Option<String> {
-    let dir = std::env::var("WAFI_TEST_GUARD_MODEL").ok();
-    if dir.is_none() {
-        eprintln!("WAFI_TEST_GUARD_MODEL not set; skipping");
-    }
-    dir
+    wafi_common::test_env::require("WAFI_TEST_GUARD_MODEL")
 }
 
 fn guard_count(result: &str) -> u64 {

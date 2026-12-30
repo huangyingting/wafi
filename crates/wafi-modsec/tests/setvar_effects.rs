@@ -177,6 +177,9 @@ fn stock_crs_xss_scores_are_increments_of_the_anomaly_score_variable() {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("test-rules/crs"));
     if !explicit && !dir.join("crs-setup.conf").is_file() {
+        wafi_common::test_env::missing(
+            "CRS corpus not present (CRS_DIR; scripts/test/crs-conformance.sh fetches it)",
+        );
         return;
     }
     assert!(

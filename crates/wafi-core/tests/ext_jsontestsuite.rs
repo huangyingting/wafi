@@ -15,10 +15,7 @@ use std::path::PathBuf;
 use wafi_core::json_schema::Value;
 
 fn data_dir(suite: &str) -> Option<PathBuf> {
-    let Some(root) = std::env::var_os("WAFI_TEST_DATA") else {
-        eprintln!("WAFI_TEST_DATA unset: skipping {suite} (see scripts/test/testdata/fetch.sh)");
-        return None;
-    };
+    let root = wafi_common::test_env::require("WAFI_TEST_DATA")?;
     let dir = PathBuf::from(root).join(suite);
     assert!(
         dir.is_dir(),

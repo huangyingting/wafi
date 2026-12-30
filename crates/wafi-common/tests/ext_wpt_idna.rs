@@ -32,10 +32,7 @@ const DEVIATIONS: &[(&str, &str)] = &[
 const URL_ASCII: &str = "URL Standard: ASCII domains are not checked (UTS #46 checks xn-- labels)";
 
 fn data_dir() -> Option<PathBuf> {
-    let Some(root) = std::env::var_os("WAFI_TEST_DATA") else {
-        eprintln!("WAFI_TEST_DATA unset: skipping (see scripts/test/testdata/fetch.sh)");
-        return None;
-    };
+    let root = wafi_common::test_env::require("WAFI_TEST_DATA")?;
     Some(PathBuf::from(root))
 }
 

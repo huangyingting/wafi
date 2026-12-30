@@ -317,7 +317,6 @@ fn damaged_files_agree() {
 #[test]
 fn model_file_agrees() {
     let Some(dir) = compare::data_dir("WAFI_TEST_GUARD_MODEL") else {
-        eprintln!("WAFI_TEST_GUARD_MODEL not set; skipping");
         return;
     };
     let f = std::fs::read(dir.join("model.safetensors")).unwrap();
