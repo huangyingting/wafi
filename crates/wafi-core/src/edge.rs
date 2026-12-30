@@ -561,6 +561,32 @@ impl Connections {
         self.0.is_empty()
     }
 
+    /// Connections upgraded to WebSocket and still open: once upgraded, a
+    /// connection is relayed by a task of its own, outside its listener's.
+    fn upgraded(&self) -> usize {
+        self.0
+            .iter()
+            .filter(|e| {
+                let a = e.value();
+                a.upgraded.load(Ordering::Acquire) && !a.closed.load(Ordering::Acquire)
+            })
+            .count()
+    }
+
+    /// Close every upgraded connection (the end of a drain): it reads as
+    /// ended, and its relay stops.
+    fn close_upgraded(&self) -> usize {
+        let mut closed = 0;
+        for entry in self.0.iter() {
+            let a = entry.value();
+            if a.upgraded.load(Ordering::Acquire) && !a.closed.load(Ordering::Acquire) {
+                a.close();
+                closed += 1;
+            }
+        }
+        closed
+    }
+
     /// Close the connections that only hold a slot; returns how many, by
     /// reason.
     fn sweep(&self, limits: &Sweep, load: f64) -> [usize; 3] {
@@ -761,11 +787,14 @@ pub(crate) fn edge_limits(edge: &Edge, loaded: bool) -> wafi_http::limits::Limit
     }
 }
 
-fn h2_server_config(edge: &Edge) -> wafi_http::server::h2::H2ServerConfig {
+/// `drain`: how long streams in flight may go on once the listener stops
+/// (`[timeouts] shutdown_drain_ms`); a connection without any closes after
+/// the GOAWAY round trip (at most a second).
+fn h2_server_config(edge: &Edge, drain: Duration) -> wafi_http::server::h2::H2ServerConfig {
     wafi_http::server::h2::H2ServerConfig {
         keepalive_interval: Some(Duration::from_secs(30)),
         keepalive_timeout: Duration::from_secs(20),
-        drain_grace: DRAIN,
+        drain_grace: drain,
         ..wafi_http::server::h2::H2ServerConfig::from_limits(&edge_limits(edge, false))
     }
 }
@@ -777,7 +806,10 @@ fn h1_server_config(edge: &Edge) -> wafi_http::server::h1::ServerConfig {
         // Keep the per-read timer only for sub-2s timeouts (typically tests).
         idle_timeout: (edge.idle_timeout_ms < 2000)
             .then(|| Duration::from_millis(edge.idle_timeout_ms)),
-        drain_grace: DRAIN_GRACE,
+        // Draining, a connection waiting for a request closes at once (a
+        // request already sent is read and answered first, with
+        // `Connection: close`), as nginx closes its idle connections.
+        drain_grace: Duration::ZERO,
         ..wafi_http::server::h1::ServerConfig::from_limits(&edge_limits(edge, false))
     }
 }
@@ -1591,10 +1623,11 @@ impl<S: Send + 'static> Accept<TcpStream, S> for TlsAcceptor {
 }
 
 /// Serve the public service on `listener` until `stop` turns true, then
-/// drain: no new connections; a connection still waiting for its first
-/// request gets it served (it may have been accepted an instant before a
-/// successor took over); every connection finishes its requests, for up to
-/// 60 s.
+/// drain: no new connections; connections with no request in flight (idle
+/// keep-alive, unfinished TLS handshakes, silent ones) close at once (a
+/// request already received is answered first); requests and streams in
+/// flight get `[timeouts] shutdown_drain_ms` (30 s) to finish, then their
+/// connections are closed.
 pub async fn serve_public(
     app: Arc<App>,
     service: impl Into<crate::PublicService>,
@@ -1668,7 +1701,7 @@ pub async fn serve_public_group(
         let security = app.security.clone();
         Arc::new(move |ja4, ip| security.refuse_ja4(ja4, ip))
     };
-    let h2 = h2_server_config(&edge);
+    let h2 = h2_server_config(&edge, app.config.timeouts.shutdown_drain());
     let h1 = h1_server_config(&edge);
     let listen = listeners[0].local_addr()?;
     let counters = EdgeCounters::new(&app.metrics);
@@ -1776,6 +1809,7 @@ where
     let mut listeners = listeners.into_iter();
     let first = listeners.next().expect("serve_public_group checks");
     let mut own: Vec<std::net::TcpListener> = listeners.collect();
+    let drain = app.config.timeouts.shutdown_drain();
     if !app.config.edge.per_core_runtime || cores <= 1 {
         // (The others, if any, close: one loop takes every connection.)
         drop(own);
@@ -1789,6 +1823,7 @@ where
             h2,
             counters,
             header_timeout,
+            drain,
             stop,
         )
         .await;
@@ -1831,6 +1866,7 @@ where
                                 h2,
                                 counters,
                                 header_timeout,
+                                drain,
                                 stop,
                             )
                             .await
@@ -1846,15 +1882,6 @@ where
     }
     Ok(())
 }
-
-/// How long connections may take to finish once the listener stops.
-const DRAIN: Duration = Duration::from_secs(60);
-/// When draining: how long HTTP/1 connections are told to close (each
-/// response carries `Connection: close`, and the client reconnects to the
-/// successor) before idle ones are closed. Closing an idle keep-alive
-/// connection at once races with a request the client is sending on it
-/// (Envoy and HAProxy drain the same way).
-const DRAIN_GRACE: Duration = Duration::from_secs(3);
 
 /// Resolves once the flag is true (never, if its sender is gone).
 pub(crate) async fn until_set(mut flag: tokio::sync::watch::Receiver<bool>) {
@@ -2023,17 +2050,17 @@ async fn sniff_h2_or_h1<S: AsyncRead + Unpin>(
                 Ok(r) => r,
                 Err(_) => return None,
             },
+            // Nothing read yet: draining closes the connection, unless its
+            // first bytes are already there.
             None => {
-                if *drain.borrow_and_update() {
-                    deadline = Some(tokio::time::Instant::now() + DRAIN_GRACE + header_timeout);
-                    continue;
-                }
+                let draining = *drain.borrow_and_update();
                 tokio::select! {
                     biased;
                     r = buf.read_more(stream, 4096) => r,
-                    changed = drain.changed() => {
-                        if changed.is_ok() && *drain.borrow() {
-                            deadline = Some(tokio::time::Instant::now() + DRAIN_GRACE + header_timeout);
+                    () = std::future::ready(()), if draining => return None,
+                    changed = drain.changed(), if !draining => {
+                        if changed.is_err() || *drain.borrow() {
+                            return None;
                         }
                         continue;
                     }
@@ -2171,6 +2198,7 @@ async fn accept_loop<A>(
     h2: wafi_http::server::h2::H2ServerConfig,
     counters: EdgeCounters,
     header_timeout: Duration,
+    drain_time: Duration,
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()>
 where
@@ -2212,7 +2240,12 @@ where
                     // awaits here: a binding of the stream would keep room
                     // for it in the task as long as the connection lasts,
                     // besides the stream in the serving future.
-                    let next = match setup.acceptor.accept(tcp, ()).await {
+                    // A handshake unfinished when draining starts ends there.
+                    let next = match tokio::select! {
+                        biased;
+                        accepted = setup.acceptor.accept(tcp, ()) => accepted,
+                        () = until_set(drain.clone()) => return,
+                    } {
                         Ok((stream, _)) => setup.next(stream, peer, drain),
                         Err(e) => {
                             tracing::debug!(%peer, error = %e, "connection refused or handshake failed");
@@ -2237,7 +2270,8 @@ where
     let _ = drain_tx.send(true);
     let open = connections.len();
     tracing::info!(open, "listener stopped; draining connections");
-    if tokio::time::timeout(DRAIN, async {
+    let deadline = tokio::time::Instant::now() + drain_time;
+    if tokio::time::timeout_at(deadline, async {
         while connections.join_next().await.is_some() {}
     })
     .await
@@ -2248,6 +2282,21 @@ where
             "drain time over; closing the remaining connections"
         );
         connections.abort_all();
+    }
+    // WebSocket connections, relayed by tasks of their own, get the same
+    // time (on a runtime of its own per core, they would end with it).
+    let registry = &setup.acceptor.connections;
+    while registry.upgraded() > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let left = registry.close_upgraded();
+    if left > 0 {
+        tracing::warn!(
+            left,
+            "drain time over; closing the remaining WebSocket connections"
+        );
+        // Their relays see the end and stop.
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     Ok(())
 }

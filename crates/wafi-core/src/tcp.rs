@@ -442,7 +442,8 @@ impl UpstreamPool {
 }
 
 /// Serve one `[[tcp]]` listener until `stop` turns true, then let open
-/// connections go on for `drain_secs`.
+/// connections go on for `drain_secs` (by default `[timeouts]
+/// shutdown_drain_ms`).
 pub async fn serve(
     gw: Arc<Gateway>,
     proxy: TcpProxy,
@@ -617,7 +618,10 @@ pub async fn serve(
     }
     app.tcp_registry.unregister(&state);
     drop(listener);
-    let drain = Duration::from_secs(state.proxy.drain_secs);
+    let drain = state
+        .proxy
+        .drain_secs
+        .map_or_else(|| app.config.timeouts.shutdown_drain(), Duration::from_secs);
     tracing::info!(tcp = %name, open = connections.len(), "TCP listener stopped; draining");
     if tokio::time::timeout(drain, async {
         while connections.join_next().await.is_some() {}

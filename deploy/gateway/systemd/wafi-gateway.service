@@ -52,7 +52,9 @@ ReadWritePaths=/var/lib/wafi/gateway /var/log/wafi
 LimitNOFILE=1048576
 Restart=always
 RestartSec=2
-# In-flight generations get 60 s to finish on shutdown.
+# Requests in flight (streamed generations too) get [timeouts]
+# shutdown_drain_ms (30 s) to finish on shutdown; the gateway ends within
+# that plus 5 s. Keep this above both if you raise the bound.
 TimeoutStopSec=75
 
 [Install]

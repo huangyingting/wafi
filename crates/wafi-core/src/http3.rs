@@ -27,6 +27,9 @@ use wafi_http::server::h3;
 use crate::App;
 use crate::edge::ConnectionLimiter;
 
+/// The longest HTTP/3 requests may go on once draining starts.
+const H3_DRAIN: Duration = Duration::from_secs(5);
+
 /// Serve HTTP/3 on `socket` until `stop` turns true.
 pub async fn serve(
     app: Arc<App>,
@@ -118,9 +121,14 @@ pub async fn serve(
             }
         }
     }
-    // Ask clients to go away (GOAWAY), give requests time, then close.
+    // Ask clients to go away (GOAWAY): connections with no request in
+    // flight close at once (within a second), handshakes end, requests get
+    // 5 s at most (`[timeouts] shutdown_drain_ms` if shorter): the UDP
+    // socket is shared with a successor, whose packets this process would
+    // otherwise keep reading. Then the rest are closed.
     let _ = drain_tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+    let drain = H3_DRAIN.min(app.config.timeouts.shutdown_drain());
+    let _ = tokio::time::timeout(drain, async {
         while connections.join_next().await.is_some() {}
     })
     .await;
@@ -139,12 +147,16 @@ async fn connection(
     refused: h3::RefusedFn,
 ) -> anyhow::Result<()> {
     let edge = &app.config.edge;
-    let conn = tokio::time::timeout(
+    let handshake = tokio::time::timeout(
         Duration::from_millis(edge.tls_handshake_timeout_ms),
         incoming.accept()?,
-    )
-    .await
-    .context("QUIC handshake timed out")??;
+    );
+    // A handshake unfinished when draining starts ends there.
+    let conn = tokio::select! {
+        biased;
+        conn = handshake => conn.context("QUIC handshake timed out")??,
+        () = crate::edge::until_set(drain.clone()) => return Ok(()),
+    };
     // Read for each request: when the listener is nearly full, idle reads
     // and idle connections get 5 s at most, as on TCP. The numbers are the
     // ones HTTP/1.1 and HTTP/2 use (crate::edge::edge_limits).

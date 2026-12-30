@@ -782,8 +782,20 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
         let stop_tx = stop_tx.clone();
         tokio::spawn(async move {
             shutdown().await;
-            // In-flight requests get 60 s to finish (serve_public).
+            // Requests in flight get `[timeouts] shutdown_drain_ms` to
+            // finish (serve_public).
             let _ = stop_tx.send(true);
+        });
+    }
+    // However it stops (SIGTERM, or a successor taking over), the process
+    // ends within the drain bound (HAProxy's `hard-stop-after`).
+    {
+        let mut stopping = public_stop.clone();
+        let bound = hard_stop_after(&config);
+        tokio::spawn(async move {
+            if stopping.wait_for(|stop| *stop).await.is_ok() {
+                hard_stop(bound);
+            }
         });
     }
     if let (Some(socket), Some(tls)) = (http3, tls.clone()) {
@@ -834,6 +846,34 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
         let _ = task.await;
     }
     Ok(())
+}
+
+/// How long the process may live once it stops serving: the longest drain
+/// (`[timeouts] shutdown_drain_ms`, or a TCP listener's `drain_secs`), and
+/// a few seconds for the connections to close.
+fn hard_stop_after(config: &Config) -> std::time::Duration {
+    let http = config.timeouts.shutdown_drain();
+    let tcp = config
+        .tcp
+        .iter()
+        .filter_map(|t| t.drain_secs.map(std::time::Duration::from_secs));
+    tcp.fold(http, std::cmp::max) + std::time::Duration::from_secs(5)
+}
+
+/// End the process `after` from now unless it ended by itself: on a thread
+/// of its own, so neither a busy runtime nor a blocking task at its
+/// shutdown holds it up.
+fn hard_stop(after: std::time::Duration) {
+    let _ = std::thread::Builder::new()
+        .name("wafi-hard-stop".into())
+        .spawn(move || {
+            std::thread::sleep(after);
+            tracing::warn!(
+                secs = after.as_secs(),
+                "drain time over; ending the process with connections still open"
+            );
+            std::process::exit(0);
+        });
 }
 
 async fn shutdown() {

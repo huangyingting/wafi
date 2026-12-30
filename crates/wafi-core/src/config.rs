@@ -915,9 +915,10 @@ pub struct TcpProxy {
     /// Per-direction relay buffer size in bytes (clamped to 4 KiB..256 KiB).
     #[serde(default = "default_tcp_relay_buffer")]
     pub relay_buffer_bytes: usize,
-    /// After a reload or stop, how long open connections may go on.
-    #[serde(default = "default_tcp_drain")]
-    pub drain_secs: u64,
+    /// After a reload or stop, how long open connections may go on
+    /// (default: `[timeouts] shutdown_drain_ms`).
+    #[serde(default)]
+    pub drain_secs: Option<u64>,
     /// Protocol-aware L4.5 engine (`raw`, `postgres`, `mysql`, `redis`, `ssh`).
     /// `raw` (default) adds zero inspection overhead.
     #[serde(default)]
@@ -1087,9 +1088,6 @@ fn default_tcp_circuit_failures() -> u32 {
 }
 fn default_tcp_relay_buffer() -> usize {
     32 * 1024
-}
-fn default_tcp_drain() -> u64 {
-    60
 }
 
 /// `host:port` (IPv6 hosts in brackets) with a port.
@@ -1519,6 +1517,11 @@ pub struct Timeouts {
     pub total_ms: u64,
     /// Maximum time to write a request body to an upstream (`0` = disabled).
     pub write_ms: u64,
+    /// At shutdown or reload: how long the requests and streams in flight
+    /// may go on before their connections are closed. Connections with no
+    /// request in flight (idle keep-alive, unfinished TLS handshakes,
+    /// silent ones) close at once. Global only.
+    pub shutdown_drain_ms: u64,
 }
 
 impl Default for Timeouts {
@@ -1529,6 +1532,7 @@ impl Default for Timeouts {
             idle_ms: 60_000,
             total_ms: 1_800_000,
             write_ms: 0,
+            shutdown_drain_ms: 30_000,
         }
     }
 }
@@ -1554,6 +1558,9 @@ impl Timeouts {
     }
     pub fn write_opt(&self) -> Option<Duration> {
         (self.write_ms > 0).then(|| Duration::from_millis(self.write_ms))
+    }
+    pub fn shutdown_drain(&self) -> Duration {
+        Duration::from_millis(self.shutdown_drain_ms)
     }
 }
 

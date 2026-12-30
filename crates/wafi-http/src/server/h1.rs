@@ -615,20 +615,41 @@ where
             }
         }
 
-        // If draining and we have already served at least one request and the
-        // drain grace period has elapsed while idle, close immediately.
-        if read_buf.is_empty()
-            && requests_served > 0
-            && let Some(dl) = *drain_deadline
-            && tokio::time::Instant::now() >= dl
-        {
-            return Ok(ReadHeadOutcome::Closed);
-        }
+        // Draining, a connection waiting for a request (no byte of one read:
+        // idle between requests, or not sent its first) closes once the
+        // drain grace is over. Bytes already received are read first: the
+        // timeouts below poll the read before their deadline.
+        let waiting = read_buf.is_empty();
 
         // Compute the earliest active timeout (header timeout, idle timeout, or drain grace).
         let read_res = match (header_deadline, *drain_deadline, idle_deadline) {
-            (Some(hdl), _, idl) => {
+            // Waiting for a first request, not draining yet: the drain
+            // signal ends the wait too.
+            (Some(hdl), None, idl) if waiting => {
                 let effective = idl.map_or(hdl, |i| i.min(hdl));
+                tokio::select! {
+                    biased;
+                    res = tokio::time::timeout_at(effective, read_buf.read_more_lazy(io, 4096)) => {
+                        match res {
+                            Ok(r) => r,
+                            Err(_) => return Ok(ReadHeadOutcome::Closed),
+                        }
+                    }
+                    draining = drain_wait.as_mut() => {
+                        if draining.is_ok() {
+                            *drain_deadline = Some(tokio::time::Instant::now() + cfg.drain_grace);
+                        } else {
+                            return Ok(ReadHeadOutcome::Closed);
+                        }
+                        continue;
+                    }
+                }
+            }
+            (Some(hdl), ddl, idl) => {
+                let mut effective = idl.map_or(hdl, |i| i.min(hdl));
+                if waiting && let Some(ddl) = ddl {
+                    effective = effective.min(ddl);
+                }
                 match tokio::time::timeout_at(effective, read_buf.read_more_lazy(io, 4096)).await {
                     Ok(res) => res,
                     Err(_) => {
@@ -647,15 +668,8 @@ where
                 let effective = idl.map_or(ddl, |i| i.min(ddl));
                 match tokio::time::timeout_at(effective, read_buf.read_more_lazy(io, 4096)).await {
                     Ok(res) => res,
-                    Err(_) => {
-                        if idl.is_some_and(|i| i <= ddl) || requests_served > 0 {
-                            return Ok(ReadHeadOutcome::Closed);
-                        }
-                        // First request grace after drain: arm header_read_timeout.
-                        header_deadline =
-                            Some(tokio::time::Instant::now() + cfg.header_read_timeout);
-                        continue;
-                    }
+                    // Idle past the drain grace or the idle timeout.
+                    Err(_) => return Ok(ReadHeadOutcome::Closed),
                 }
             }
             (None, None, Some(idl)) => {

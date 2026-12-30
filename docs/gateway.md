@@ -470,6 +470,7 @@ first_byte_ms = 60000                  # until the response headers (and a strea
 idle_ms = 60000                        # longest silence between response chunks; 0: none
 total_ms = 1800000                     # the whole exchange; 0: none
 write_ms = 0                           # writing the request body upstream; 0: none
+shutdown_drain_ms = 30000              # at shutdown or reload: how long requests in flight may go on (global only)
 
 [circuit]                              # failing upstreams taken out of rotation
 open_ms = 10000                        # how long an upstream stays out
@@ -486,6 +487,26 @@ tcp_keepalive_ms = 60000               # 0: the system's
 tcp_user_timeout_ms = 30000            # 0: the system's
 connect_patience_ms = 5000             # waiting for a restarting upstream (Sites, below)
 ```
+
+**Draining at shutdown and reload.** When the gateway stops (SIGTERM, or
+`systemctl reload` handing its sockets to a new process), it stops
+accepting connections and drains the ones it has, within one bound,
+`[timeouts] shutdown_drain_ms` (30 s), like Envoy's `--drain-time-s`,
+nginx's `worker_shutdown_timeout` and HAProxy's `hard-stop-after`:
+
+| Connection | When draining starts |
+| --- | --- |
+| No request in flight: idle keep-alive (HTTP/1.1), a TLS handshake not finished, a connection that has sent nothing (such as one a flood left half-open) | Closed at once. Bytes of a request already received are read and answered first. HTTP/2 and HTTP/3 connections get a GOAWAY and close once the client has seen it (within a second). |
+| A request in flight (its head being read, the upstream answering, a body or an SSE stream being sent) | Goes on; HTTP/1.1 responses carry `Connection: close`, HTTP/2 and HTTP/3 take no new streams. Cut when the bound is over. |
+| A WebSocket | Relayed until the bound is over, then closed. |
+| HTTP/3 requests | 5 s at most (or the bound, if shorter): the old process shares the UDP socket with its successor and must stop reading it. |
+| `[[tcp]]` proxy connections | Their listener's `drain_secs`, by default the same bound. |
+
+The process ends at the latest 5 s after the longest of these bounds, even
+if something still holds it (HAProxy's `hard-stop-after`). An LLM API
+whose streamed answers take longer than 30 s may want a longer bound;
+systemd's `TimeoutStopSec` (75 s in the shipped unit) must stay above it
+plus those 5 s. `0` closes everything at once.
 
 The other top-level keys belong to their own sections: `[tls]`, `[edge]`,
 `[waf]`, `[security]`, `[[sites]]`, `[[tcp]]`, `[[udp]]`, `[xdp]`,
@@ -1329,7 +1350,7 @@ allow = ["10.20.0.0/16"]       # only these clients (bans apply anyway)
 # max_connections = 10000
 # max_connections_per_ip = 100
 # idle_timeout_secs = 600
-# drain_secs = 60              # after a reload, how long open connections go on
+# drain_secs = 30              # after a reload or stop, how long open connections go on (default: [timeouts] shutdown_drain_ms)
 
 [[tcp]]
 name = "mqtts"
@@ -1365,7 +1386,8 @@ upstreams = ["10.0.0.9:443"]   # for names without a route
   `circuit_open_ms` (10 s).
 * **Reloads.** Listeners are handed over to the new process without
   refusing a connection. Open connections go on in the old process for up
-  to `drain_secs`.
+  to `drain_secs` (by default `[timeouts] shutdown_drain_ms`, 30 s; set
+  it longer for long database sessions), then are closed.
 * **Metrics.** `wafi_gateway_tcp_connections_total{listener,outcome}`,
   `wafi_gateway_tcp_active_connections`,
   `wafi_gateway_tcp_bytes_total{listener,direction}`.
@@ -3326,8 +3348,8 @@ accept_incoming = true                      # continue the client's traceparent
 | Task | Command |
 | --- | --- |
 | Validate a change | `wafi-gateway check --config /etc/wafi/gateway.toml` |
-| Apply a configuration change or a new binary | `systemctl reload wafi-gateway`: checks the configuration, then a new process takes over the listening sockets; the old one finishes its requests (up to 60 s). No connection is refused, and a configuration that fails to start leaves the old process serving. HTTP/3 clients reconnect. |
-| Restart | `systemctl restart wafi-gateway` (in-flight requests get 60 s to finish, but new connections are refused while it restarts) |
+| Apply a configuration change or a new binary | `systemctl reload wafi-gateway`: checks the configuration, then a new process takes over the listening sockets; the old one closes its idle connections at once and finishes the requests in flight (up to `[timeouts] shutdown_drain_ms`, 30 s; see [Draining at shutdown and reload](#global-settings)). No connection is refused, and a configuration that fails to start leaves the old process serving. HTTP/3 clients reconnect. |
+| Restart | `systemctl restart wafi-gateway` (requests in flight get `[timeouts] shutdown_drain_ms`, 30 s, to finish, but new connections are refused while it restarts) |
 | Logs | `journalctl -u wafi-gateway` (text, or one JSON object a line with `WAFI_LOG_FORMAT=json`; `RUST_LOG` takes `level`, `target` and `target=level` directives, e.g. `info,rustls=warn`); requests in `/var/log/wafi/requests.jsonl`; security decisions in `/var/log/wafi/security.jsonl` |
 | Reload policy and WAF only | automatic on file change; `kill -HUP $(systemctl show -p MainPID --value wafi-gateway)` |
 | Update the CRS | `sudo wafi-gateway waf update-crs` (verify, test, switch, reload); `waf rollback`; weekly: `systemctl enable --now wafi-crs-update.timer` |
