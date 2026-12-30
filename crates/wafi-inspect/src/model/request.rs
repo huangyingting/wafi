@@ -115,6 +115,11 @@ pub struct RequestData {
     /// error (v3 builds one unless SecParseXmlIntoArgs is OnlyArgs):
     /// `@validateDTD` has a document to validate.
     pub xml_document: bool,
+    /// Document-order concatenated text across all elements in an XML body
+    /// whenever text spans multiple elements (e.g. mixed content like
+    /// `<q>1' <b>U</b>NION <b>S</b>ELECT</q>`), matching ModSecurity v3's
+    /// `xmlNodeGetContent(/*)` so `XML:/*` cannot be bypassed by inline markup.
+    pub xml_root_text: Option<String>,
     /// Request body.
     pub body: Vec<u8>,
     /// Phase 2 has begun: `Some(whether the body is part of FULL_REQUEST)`
@@ -938,10 +943,15 @@ impl RequestData {
         // and quoted-semicolon `charset` smuggling). Record the refusal and
         // still extract body text/attributes below for defense in depth.
         let mut ct_values: Vec<String> = Vec::new();
+        let mut ct_single_byte = false;
         for ct in self.headers.values("content-type") {
             ct_values.push(ct.to_string());
-            if ct_values.len() > 1 || validate_content_type_charset(ct, false).is_err() {
-                record_refusal(&mut refusal, XML_ENCODING_REFUSED);
+            match validate_content_type_charset(ct, false) {
+                Ok(Some(cs)) if ct_values.len() == 1 => {
+                    ct_single_byte = is_xml_non_utf8_ascii_encoding(cs.as_bytes());
+                }
+                Ok(_) if ct_values.len() == 1 => {}
+                _ => record_refusal(&mut refusal, XML_ENCODING_REFUSED),
             }
         }
 
@@ -952,10 +962,7 @@ impl RequestData {
             0
         };
 
-        if self.body[bom_offset..]
-            .iter()
-            .all(|b| b.is_ascii_whitespace())
-        {
+        if self.body[bom_offset..].iter().all(|&b| is_xml_space(b)) {
             if let Some(r) = refusal {
                 refuse!(r);
             }
@@ -990,11 +997,20 @@ impl RequestData {
         // salvages the remaining bytes so backend-readable content stays
         // visible to rules while `REQBODY_ERROR` is still set to 1.
         let mut first_error: Option<String> = None;
-        if wafi_common::find::byte(0, body).is_some() {
+        if let Some(&bad) = body
+            .iter()
+            .find(|&&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
+        {
+            let detail = if bad == 0 {
+                "NUL byte in XML body"
+            } else {
+                "illegal XML 1.0 control character in XML body"
+            };
             first_error.get_or_insert_with(|| {
-                "XML parsing error: XML: Failed to parse document (NUL byte in XML body).".into()
+                format!("XML parsing error: XML: Failed to parse document ({detail}).")
             });
         }
+        let mut decl_single_byte: Option<bool> = None;
 
         // `<item/>` arrives as an opening and a closing tag, so that it is
         // closed like any other element; end tags are checked against it.
@@ -1008,6 +1024,17 @@ impl RequestData {
         let mut local_path: Vec<String> = Vec::new();
         // Whether each open element has a child element so far.
         let mut has_child: Vec<bool> = Vec::new();
+        // Unique ID per opened element to detect text spanning multiple elements.
+        let mut next_elem_id: usize = 0;
+        let mut elem_ids: Vec<usize> = Vec::new();
+        let mut doc_text = String::new();
+        let mut doc_text_last_elem: Option<usize> = None;
+        let mut doc_text_multi = false;
+        let mut doc_text_truncated = false;
+        // Post-wide-decode `body.len() * 3` covers worst-case 3x stand-in
+        // expansion (U+F780..=U+F7FF or declared single-byte 0x80..=0xFF)
+        // so valid XML text is never silently truncated.
+        let doc_text_cap = body.len().saturating_mul(3).max(65_536);
         // Whether the single XML 1.0 document root element has been opened.
         let mut seen_root = false;
         // Text arrives in fragments, split around entity references. Buffering
@@ -1023,6 +1050,37 @@ impl RequestData {
         let mut args_budget = ArgumentBudget::new(self.body.len());
         let mut unresolved_entity: Option<String> = None;
         let mut stopped_on_error = false;
+
+        macro_rules! push_doc_text {
+            ($chunk:expr) => {{
+                let chunk: &str = $chunk;
+                if into_xml && !chunk.is_empty() {
+                    if let Some(&cur_id) = elem_ids.last() {
+                        if let Some(prev_id) = doc_text_last_elem {
+                            if prev_id != cur_id {
+                                doc_text_multi = true;
+                            }
+                        }
+                        doc_text_last_elem = Some(cur_id);
+                        let avail = doc_text_cap.saturating_sub(doc_text.len());
+                        if avail > 0 {
+                            if chunk.len() <= avail {
+                                doc_text.push_str(chunk);
+                            } else {
+                                let mut end = avail;
+                                while end > 0 && !chunk.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                doc_text.push_str(&chunk[..end]);
+                                doc_text_truncated = true;
+                            }
+                        } else {
+                            doc_text_truncated = true;
+                        }
+                    }
+                }
+            }};
+        }
 
         macro_rules! cap {
             ($into:ident, $budget:ident, $name:expr, $value:expr) => {{
@@ -1051,8 +1109,12 @@ impl RequestData {
             let event = reader.next_event();
             match event {
                 Ok(Event::Decl { version, encoding }) => {
-                    if encoding.is_some_and(|e| xml_encoding_name(e) != XmlEncoding::Ascii) {
-                        record_refusal(&mut refusal, XML_ENCODING_REFUSED);
+                    if let Some(e) = encoding {
+                        if xml_encoding_name(e) != XmlEncoding::Ascii {
+                            record_refusal(&mut refusal, XML_ENCODING_REFUSED);
+                        } else {
+                            decl_single_byte = Some(is_xml_non_utf8_ascii_encoding(e));
+                        }
                     }
                     if version != Some(b"1.0") {
                         record_refusal(&mut refusal, XML_VERSION_REFUSED);
@@ -1107,6 +1169,8 @@ impl RequestData {
                     }
                     has_child.push(false);
                     text.push(String::new());
+                    elem_ids.push(next_elem_id);
+                    next_elem_id += 1;
 
                     // An attribute that is not well-formed (a value without
                     // quotes, no value, a repeated name, or `&#0;`) sets
@@ -1250,18 +1314,27 @@ impl RequestData {
                     path.pop();
                     local_path.pop();
                     has_child.pop();
+                    elem_ids.pop();
                 }
                 Ok(Event::Text(e)) => {
                     if let Some(current) = text.last_mut() {
                         match std::str::from_utf8(e) {
-                            Ok(t) => current.push_str(&crate::bytes::text_str(t)),
+                            Ok(t) => {
+                                let piece = crate::bytes::text_str(t);
+                                current.push_str(&piece);
+                                push_doc_text!(&piece);
+                            }
                             // Preserve non-UTF-8 bytes (e.g. ISO-8859-1 /
                             // Windows-1252 declared in the XML prolog) using
                             // stand-in characters rather than silently dropping
                             // the text node from XML:/* and ARGS.
-                            Err(_) => current.push_str(&crate::bytes::text_cow(e)),
+                            Err(_) => {
+                                let piece = crate::bytes::text_cow(e);
+                                current.push_str(&piece);
+                                push_doc_text!(&piece);
+                            }
                         }
-                    } else if !e.iter().all(u8::is_ascii_whitespace) {
+                    } else if !e.iter().all(|&b| is_xml_space(b)) {
                         record_parse_error!("character data outside root element");
                         let val = crate::bytes::text(e);
                         let trimmed = val.trim();
@@ -1291,7 +1364,9 @@ impl RequestData {
                     // CDATA is text that is deliberately not markup, and a
                     // classic place to hide a payload.
                     if let Some(current) = text.last_mut() {
-                        current.push_str(&crate::bytes::text_cow(e));
+                        let piece = crate::bytes::text_cow(e);
+                        current.push_str(&piece);
+                        push_doc_text!(&piece);
                     } else {
                         record_parse_error!("CDATA section outside root element");
                         let val = crate::bytes::text(e);
@@ -1327,7 +1402,9 @@ impl RequestData {
                     match resolve_entity(&name) {
                         Some(resolved) => {
                             if let Some(current) = text.last_mut() {
-                                current.push_str(&crate::bytes::text_str(&resolved));
+                                let piece = crate::bytes::text_str(&resolved);
+                                current.push_str(&piece);
+                                push_doc_text!(&piece);
                             }
                         }
                         None => {
@@ -1398,6 +1475,30 @@ impl RequestData {
                 &mut room,
             );
             record_parse_error!(format!("it ends with {open_count} element(s) still open"));
+        }
+
+        if doc_text_truncated {
+            record_parse_error!("XML document text exceeded buffer limit");
+        }
+        if into_xml && doc_text_multi {
+            let trimmed = doc_text.trim();
+            if !trimmed.is_empty() {
+                self.xml_root_text = Some(trimmed.to_string());
+            }
+        }
+
+        // XML 1.0 §4.3.3: without a declared single-byte encoding (ISO-8859-*,
+        // Windows-125*, etc.) the document must be valid UTF-8, and §2.2
+        // forbids the non-characters U+FFFE and U+FFFF.
+        let allow_non_utf8 = decl_single_byte.unwrap_or(ct_single_byte);
+        if !allow_non_utf8 {
+            match std::str::from_utf8(body) {
+                Err(_) => record_parse_error!("invalid UTF-8 in XML body"),
+                Ok(s) if s.chars().any(|c| matches!(c, '\u{FFFE}' | '\u{FFFF}')) => {
+                    record_parse_error!("illegal XML 1.0 character");
+                }
+                Ok(_) => {}
+            }
         }
 
         if !seen_root {
@@ -1542,7 +1643,10 @@ fn is_json_utf8_charset(name: &str) -> bool {
 /// - empty or non-token `charset` values,
 /// - any `charset` outside the allowlist (UTF-8/ASCII for JSON; ASCII-compatible
 ///   XML encodings for XML).
-fn validate_content_type_charset(content_type: &str, json_only: bool) -> Result<(), ()> {
+fn validate_content_type_charset(
+    content_type: &str,
+    json_only: bool,
+) -> Result<Option<String>, ()> {
     let bytes = content_type.as_bytes();
     let mut segments: Vec<&str> = Vec::new();
     let mut in_quotes = false;
@@ -1589,6 +1693,7 @@ fn validate_content_type_charset(content_type: &str, json_only: bool) -> Result<
     }
 
     let mut seen_charset = false;
+    let mut found_charset: Option<String> = None;
     for raw_param in segments.into_iter().skip(1) {
         let param = raw_param.trim();
         if param.is_empty() {
@@ -1649,8 +1754,30 @@ fn validate_content_type_charset(content_type: &str, json_only: bool) -> Result<
         if !allowed {
             return Err(());
         }
+        found_charset = Some(charset.to_string());
     }
-    Ok(())
+    Ok(found_charset)
+}
+
+/// XML 1.0 §2.3 white space (`S ::= (#x20 | #x9 | #xD | #xA)+`).
+fn is_xml_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+/// Whether `name` is one of the allowed ASCII-compatible encodings other than
+/// UTF-8 / US-ASCII (e.g. `ISO-8859-1`, `Windows-1252`), where raw bytes
+/// `0x80..=0xFF` are legal single-byte / EUC characters rather than invalid
+/// UTF-8.
+fn is_xml_non_utf8_ascii_encoding(name: &[u8]) -> bool {
+    if xml_encoding_name(name) != XmlEncoding::Ascii {
+        return false;
+    }
+    let norm: String = name
+        .iter()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase() as char)
+        .collect();
+    !matches!(norm.as_str(), "UTF8" | "USASCII" | "ASCII")
 }
 
 /// The encoding families v3.0.19 tells apart (`EncodingFamily`).

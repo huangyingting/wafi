@@ -59,6 +59,9 @@ pub struct CompiledRule {
     /// Collected at load time: once a `ctl:ruleRemoveTargetByTag` has fired,
     /// every rule evaluated after it is asked for its tags.
     pub tags: Vec<String>,
+    /// The `xmlns:prefix=uri` bindings declared on this rule for XPath
+    /// namespace resolution.
+    pub xmlns: Vec<(String, String)>,
     /// The tags hashed into one word ([`tag_bloom`]): a transaction whose
     /// `ctl:` removed rules or targets by tag compares the strings only of a
     /// rule whose word shares a bit with the removed tags'.
@@ -779,6 +782,7 @@ impl CompiledRuleset {
                     };
 
                     let tags = extract_tags(&rule.actions);
+                    let xmlns = extract_xmlns(&rule.actions);
                     let compiled = CompiledRule {
                         source: source_of(&rule.location),
                         id_number: id.as_deref().and_then(|id| id.trim().parse().ok()),
@@ -794,6 +798,7 @@ impl CompiledRuleset {
                         transformations,
                         tag_bloom: tags.iter().map(|tag| tag_bloom(tag)).fold(0, |a, b| a | b),
                         tags,
+                        xmlns,
                         multi_match: has_multi_match(&rule.actions),
                         skip_after_index: None,
                         on_match: execute_actions_without_metadata(&rule.actions, None),
@@ -874,6 +879,7 @@ impl CompiledRuleset {
                     let operator = compile_operator(&operator_spec)?;
 
                     let tags = extract_tags(&sec_action.actions);
+                    let xmlns = extract_xmlns(&sec_action.actions);
                     let compiled = CompiledRule {
                         source: source_of(&sec_action.location),
                         id_number: id.as_deref().and_then(|id| id.trim().parse().ok()),
@@ -889,6 +895,7 @@ impl CompiledRuleset {
                         transformations,
                         tag_bloom: tags.iter().map(|tag| tag_bloom(tag)).fold(0, |a, b| a | b),
                         tags,
+                        xmlns,
                         multi_match: has_multi_match(&sec_action.actions),
                         skip_after_index: None,
                         on_match: execute_actions_without_metadata(&sec_action.actions, None),
@@ -1182,6 +1189,16 @@ fn extract_tags(actions: &[Action]) -> Vec<String> {
         .iter()
         .filter_map(|action| match action {
             Action::Metadata(MetadataAction::Tag(tag)) => Some(tag.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn extract_xmlns(actions: &[Action]) -> Vec<(String, String)> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Data(DataAction::Xmlns { prefix, uri }) => Some((prefix.clone(), uri.clone())),
             _ => None,
         })
         .collect()
@@ -1654,6 +1671,7 @@ fn apply_action_update(
     rule.metadata = rule_metadata_after_defaults(inherited, &actions);
     rule.metadata.tags.extend(tags);
     rule.full_match_setvars = execute_actions_without_metadata(&setvars, None).setvar_ops;
+    rule.xmlns = extract_xmlns(&actions);
     rule.actions = actions;
     Ok(())
 }

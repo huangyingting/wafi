@@ -202,3 +202,75 @@ fn xml_target_selection_is_classified() {
         None
     );
 }
+
+#[test]
+fn xml_root_elements_catches_mixed_content_sqli_split_across_tags() {
+    let rule = "SecRuleEngine On\nSecRule XML:/* \"@detectSQLi\" \"id:1,phase:2,deny\"";
+    let split = br#"<q>1' <b>U</b>NION <b>S</b>ELECT 1,2--</q>"#;
+    assert!(blocks(rule, split));
+}
+
+#[test]
+fn xmlns_action_resolves_prefixed_and_default_namespaces_end_to_end() {
+    let rule = "SecRuleEngine On\n\
+        SecRule XML:/s:Envelope/s:Body/s:q \"@detectSQLi\" \
+        \"id:1,phase:2,deny,xmlns:s=http://schemas.xmlsoap.org/soap/envelope/\"";
+    let renamed = format!(
+        "<x:Envelope xmlns:x=\"http://schemas.xmlsoap.org/soap/envelope/\">\
+         <x:Body><x:q>{SQLI}</x:q></x:Body></x:Envelope>"
+    );
+    assert!(blocks(rule, renamed.as_bytes()));
+
+    let default_ns = format!(
+        "<Envelope xmlns=\"http://schemas.xmlsoap.org/soap/envelope/\">\
+         <Body><q>{SQLI}</q></Body></Envelope>"
+    );
+    assert!(blocks(rule, default_ns.as_bytes()));
+}
+
+#[test]
+fn xpath_target_inspects_utf16_and_truncated_xml_end_to_end() {
+    let rule = "SecRuleEngine On\nSecRule XML:/order/item \"@detectSQLi\" \"id:1,phase:2,deny\"";
+    // Truncated XML without closing tags must still be inspected by XPath.
+    let truncated = format!("<order><item>{SQLI}");
+    assert!(blocks(rule, truncated.as_bytes()));
+
+    // UTF-16LE with BOM must be decoded and inspected by XPath.
+    let xml = format!("<order><item>{SQLI}</item></order>");
+    let mut utf16le = vec![0xFFu8, 0xFE];
+    for u in xml.encode_utf16() {
+        utf16le.extend_from_slice(&u.to_le_bytes());
+    }
+    assert!(blocks(rule, &utf16le));
+}
+
+#[test]
+fn xml_root_text_survives_standin_expansion_and_empty_doc_runs_xpath() {
+    // 25,000 U+F780 chars expand 3x via PUA stand-in encoding; mixed-content
+    // SQLi at the tail must still be caught by XML:/*.
+    let pad = "\u{F780}".repeat(25_000);
+    let body = format!("<r><p>{pad}</p><q>1' <b>U</b>NION <b>S</b>ELECT 1,2--</q></r>");
+    assert!(blocks(
+        "SecRuleEngine On\nSecRule XML:/* \"@detectSQLi\" \"id:1,phase:2,deny\"",
+        body.as_bytes()
+    ));
+
+    // Empty/xmlns-only XML document (request.xml is empty, xml_document=true)
+    // must still execute XPath rules including namespace-uri() and xmlns:.
+    let empty_ns = br#"<x:DeleteAll xmlns:x="http://evil.example/ns"/>"#;
+    assert!(blocks(
+        "SecRuleEngine On\nSecRule XML:namespace-uri(/*) \"@streq http://evil.example/ns\" \"id:2,phase:2,deny\"",
+        empty_ns
+    ));
+    // Outer-quoted xmlns action and SecRuleUpdateActionById xmlns update.
+    assert!(blocks(
+        "SecRuleEngine On\nSecRule XML:count(//s:DeleteAll) \"@eq 1\" \"id:3,phase:2,deny,xmlns:'s=http://evil.example/ns'\"",
+        empty_ns
+    ));
+    assert!(blocks(
+        "SecRuleEngine On\n\
+         SecRule XML:count(//s:DeleteAll) \"@eq 1\" \"id:4,phase:2,deny\"\n\
+         SecRuleUpdateActionById 4 \"xmlns:s=http://evil.example/ns\"",
+        empty_ns
+    ));
+}

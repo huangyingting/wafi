@@ -74,6 +74,9 @@ pub struct Transaction {
     /// once it is over (the rule reads the request, so it cannot store
     /// into it).
     pending_effects: std::cell::RefCell<Vec<Effect>>,
+    /// Lazily parsed XML document tree for XPath rules, parsed at most once
+    /// per transaction instead of once per XPath rule.
+    xml_doc: std::cell::OnceCell<crate::variables::xpath::Document>,
     /// The headers as sent, names in their case and in order, kept only
     /// for an audit log (whose records list them so).
     audit_headers: Option<Box<audit::AuditHeaders>>,
@@ -348,6 +351,7 @@ impl Transaction {
             messages: Records::default(),
             captures: Vec::new(),
             pending_effects: Default::default(),
+            xml_doc: std::cell::OnceCell::new(),
             audit_headers: None,
             sanitise: None,
             vars: TransactionVars::default(),
@@ -1865,6 +1869,8 @@ impl Transaction {
             rule: Some(&rule.metadata),
             web_app: self.ruleset.web_app_id(),
             document_tree: rule.operator_spec.name == crate::parser::OperatorName::ValidateDtd,
+            xml_doc: Some(&self.xml_doc),
+            xmlns: &rule.xmlns,
         };
         let resolver = VariableResolver::new(
             &self.request,
@@ -2428,6 +2434,8 @@ impl Transaction {
                 rule: Some(&rule.metadata),
                 web_app: self.ruleset.web_app_id(),
                 document_tree: rule.operator_spec.name == crate::parser::OperatorName::ValidateDtd,
+                xml_doc: Some(&self.xml_doc),
+                xmlns: &rule.xmlns,
             };
             VariableResolver::new(
                 &self.request,
@@ -2587,6 +2595,8 @@ impl Transaction {
             rule: self.running_metadata(),
             web_app: self.ruleset.web_app_id(),
             document_tree: false,
+            xml_doc: Some(&self.xml_doc),
+            xmlns: &[],
         };
         let resolver = VariableResolver::new(
             &self.request,

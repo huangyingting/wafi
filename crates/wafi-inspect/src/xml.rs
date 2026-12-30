@@ -324,6 +324,9 @@ pub struct Reader<'a> {
     /// Whether any start element has been seen (used to confine `<!DOCTYPE`
     /// to the XML 1.0 §2.8 prolog).
     seen_element: bool,
+    /// Whether a `<!DOCTYPE` declaration has already been seen (XML 1.0 §2.8
+    /// permits at most one `doctypedecl` in the prolog).
+    seen_doctype: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -335,6 +338,7 @@ impl<'a> Reader<'a> {
             open: Vec::new(),
             pending_end: None,
             seen_element: false,
+            seen_doctype: false,
         }
     }
 
@@ -390,8 +394,13 @@ impl<'a> Reader<'a> {
             _ => {
                 let end = wafi_common::find::byte2(b'<', b'&', &input[start..])
                     .map_or(input.len(), |i| start + i);
+                let text = &input[start..end];
+                // XML 1.0 §2.4 forbids `]]>` in CharData outside CDATA sections.
+                if text.windows(3).any(|w| w == b"]]>") {
+                    return Err(self.error(start, "`]]>` in character data"));
+                }
                 self.pos = end;
-                Ok(Event::Text(&input[start..end]))
+                Ok(Event::Text(text))
             }
         }
     }
@@ -410,6 +419,11 @@ impl<'a> Reader<'a> {
             let end = self
                 .find(start + 4, b"-->")
                 .ok_or(self.error(start, "a comment never closed"))?;
+            let comment_body = &input[start + 4..end];
+            // XML 1.0 §2.5 forbids `--` inside comments and `--->` endings.
+            if comment_body.windows(2).any(|w| w == b"--") || comment_body.ends_with(b"-") {
+                return Err(self.error(start, "a comment with invalid `--`"));
+            }
             self.pos = end + 3;
             return Ok(Event::Comment);
         }
@@ -421,9 +435,12 @@ impl<'a> Reader<'a> {
             self.pos = end + 3;
             return Ok(Event::CData(&input[body..end]));
         }
-        if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case(b"!DOCTYPE") {
+        if rest.starts_with(b"!DOCTYPE") {
             if !self.open.is_empty() || self.seen_element {
                 return Err(self.error(start, "a DOCTYPE outside the prolog"));
+            }
+            if self.seen_doctype {
+                return Err(self.error(start, "a duplicate DOCTYPE in the prolog"));
             }
             let body = start + 9;
             // White space, then the root element's name (XML 1.0 §2.8).
@@ -463,6 +480,7 @@ impl<'a> Reader<'a> {
                     if allowed_quotes > 0 {
                         return Err(self.error(i, "incomplete external ID in DOCTYPE"));
                     }
+                    self.seen_doctype = true;
                     self.pos = i + 1;
                     return Ok(Event::DocType(&input[body..i]));
                 }
@@ -629,8 +647,17 @@ impl<'a> Reader<'a> {
             if wafi_common::find::byte(b'>', body).is_some() {
                 return Err(self.error(start, "a processing instruction containing `>`"));
             }
-            self.pos = end + 2;
-            if &body[..target_end] == b"xml" {
+            let target = &body[..target_end];
+            // XML 1.0 §2.6 reserves every case variation of `xml` as a PI
+            // target, and §2.8 permits `<?xml ...?>` only at byte offset 0.
+            if target.eq_ignore_ascii_case(b"xml") {
+                if target != b"xml" || start != 0 {
+                    return Err(self.error(
+                        start,
+                        "an XML declaration outside the start of the document",
+                    ));
+                }
+                self.pos = end + 2;
                 let attrs = Tag {
                     name: b"xml",
                     attributes: &body[target_end..],
@@ -669,6 +696,7 @@ impl<'a> Reader<'a> {
                     encoding,
                 });
             }
+            self.pos = end + 2;
             return Ok(Event::Pi);
         }
         if rest.starts_with(b"/") {

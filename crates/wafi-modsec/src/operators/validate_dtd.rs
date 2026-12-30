@@ -24,8 +24,27 @@ use crate::xml::{Event, Reader};
 /// Nesting deeper than this in a content model fails the DTD's load.
 const MAX_MODEL_DEPTH: usize = 64;
 
+/// Total particles across one content model; bounds NFA states to O(1) KB.
+const MAX_MODEL_PARTICLES: usize = 1024;
+
 /// Nesting deeper than this in the document is not validated (a match).
 const MAX_DOCUMENT_DEPTH: usize = 1024;
+
+/// XML 1.0 §2.3 white space (`S ::= (#x20 | #x9 | #xD | #xA)+`).
+fn is_xml_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+/// Whether `name` is an ASCII-compatible non-UTF-8 encoding (e.g. ISO-8859-1,
+/// Windows-1252) allowed by `parse_xml_body`.
+fn is_non_utf8_single_byte_encoding(name: &[u8]) -> bool {
+    let norm: String = name
+        .iter()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase() as char)
+        .collect();
+    !norm.is_empty() && !matches!(norm.as_str(), "UTF8" | "USASCII" | "ASCII")
+}
 
 /// The `@validateDTD` operator.
 pub struct ValidateDtdOperator {
@@ -130,8 +149,8 @@ struct Dtd {
 struct Nfa {
     /// Per state, the symbol it reads and the state that follows.
     step: Vec<Option<(u32, usize)>>,
-    /// Per state, the states its epsilon closure holds (itself included).
-    closure: Vec<Vec<usize>>,
+    /// Per state, its outgoing epsilon transitions (O(S) total edges).
+    eps: Vec<Vec<usize>>,
     start: usize,
     accept: usize,
 }
@@ -148,23 +167,9 @@ impl Nfa {
         let mut step = Vec::new();
         let mut eps: Vec<Vec<usize>> = Vec::new();
         let (start, accept) = Self::fragment(particle, &mut step, &mut eps);
-        let closure = (0..step.len())
-            .map(|s| {
-                let mut seen = vec![false; step.len()];
-                let mut stack = vec![s];
-                let mut out = Vec::new();
-                while let Some(state) = stack.pop() {
-                    if !std::mem::replace(&mut seen[state], true) {
-                        out.push(state);
-                        stack.extend(&eps[state]);
-                    }
-                }
-                out
-            })
-            .collect();
         Self {
             step,
-            closure,
+            eps,
             start,
             accept,
         }
@@ -224,30 +229,51 @@ impl Nfa {
         (os, oe)
     }
 
-    /// The states before any child.
-    fn initial(&self) -> Vec<bool> {
-        let mut set = vec![false; self.step.len()];
-        for &s in &self.closure[self.start] {
-            set[s] = true;
-        }
-        set
-    }
-
-    /// The states after `symbol`; false when none is left.
-    fn advance(&self, set: &mut Vec<bool>, symbol: Option<u32>) -> bool {
-        let mut next = vec![false; set.len()];
-        let mut any = false;
-        for (state, on) in set.iter().enumerate() {
-            if let (true, Some((want, to))) = (*on, self.step[state]) {
-                if Some(want) == symbol {
-                    for &s in &self.closure[to] {
-                        next[s] = true;
-                        any = true;
-                    }
+    /// Expand `stack` over outgoing epsilon transitions into `set` in O(S).
+    fn expand_eps(&self, set: &mut [bool], stack: &mut Vec<usize>) {
+        while let Some(state) = stack.pop() {
+            for &next in &self.eps[state] {
+                if !std::mem::replace(&mut set[next], true) {
+                    stack.push(next);
                 }
             }
         }
-        *set = next;
+    }
+
+    /// The states before any child.
+    fn initial(&self, dfs_stack: &mut Vec<usize>) -> Vec<bool> {
+        let mut set = vec![false; self.step.len()];
+        dfs_stack.clear();
+        set[self.start] = true;
+        dfs_stack.push(self.start);
+        self.expand_eps(&mut set, dfs_stack);
+        set
+    }
+
+    /// The states after `symbol` in O(S) using reusable scratch buffers;
+    /// returns false when no state remains.
+    fn advance(
+        &self,
+        set: &mut Vec<bool>,
+        next: &mut Vec<bool>,
+        dfs_stack: &mut Vec<usize>,
+        symbol: Option<u32>,
+    ) -> bool {
+        next.clear();
+        next.resize(self.step.len(), false);
+        dfs_stack.clear();
+        for (state, &on) in set.iter().enumerate() {
+            if let (true, Some((want, to))) = (on, self.step[state]) {
+                if Some(want) == symbol && !std::mem::replace(&mut next[to], true) {
+                    dfs_stack.push(to);
+                }
+            }
+        }
+        let any = !dfs_stack.is_empty();
+        if any {
+            self.expand_eps(next, dfs_stack);
+        }
+        std::mem::swap(set, next);
         any
     }
 }
@@ -263,7 +289,7 @@ type Parsed<T> = std::result::Result<T, String>;
 impl<'a> Scanner<'a> {
     fn blanks(&mut self) -> bool {
         let start = self.pos;
-        while self.text.get(self.pos).is_some_and(u8::is_ascii_whitespace) {
+        while self.text.get(self.pos).is_some_and(|&b| is_xml_space(b)) {
             self.pos += 1;
         }
         self.pos > start
@@ -465,22 +491,32 @@ impl Dtd {
             }
             return Ok(Content::Mixed(names));
         }
-        let group = self.group(s, 0)?;
+        let mut particles = 0usize;
+        let group = self.group(s, 0, &mut particles)?;
         let occurrence = s.occurrence();
         Ok(Content::Children(Nfa::new(&(group, occurrence))))
     }
 
     /// A choice or sequence, its `(` read.
-    fn group(&mut self, s: &mut Scanner<'_>, depth: usize) -> Parsed<Particle> {
+    fn group(
+        &mut self,
+        s: &mut Scanner<'_>,
+        depth: usize,
+        particles: &mut usize,
+    ) -> Parsed<Particle> {
         if depth > MAX_MODEL_DEPTH {
             return Err("a content model nested too deep".into());
         }
         let mut items = Vec::new();
         let mut separator = None;
         loop {
+            *particles += 1;
+            if *particles > MAX_MODEL_PARTICLES {
+                return Err("a content model with too many particles".into());
+            }
             let particle = if s.peek() == Some(b'(') {
                 s.pos += 1;
-                self.group(s, depth + 1)?
+                self.group(s, depth + 1, particles)?
             } else {
                 let name = s.name()?;
                 Particle::Name(self.symbol(&name))
@@ -549,11 +585,23 @@ impl Dtd {
             /// The automaton's states (element content).
             states: Vec<bool>,
         }
+        let document = document.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(document);
+        // XML 1.0 §2.2 forbids C0 controls other than TAB, LF, and CR.
+        if document
+            .iter()
+            .any(|&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
+        {
+            return false;
+        }
         let mut reader = Reader::new(document);
         let mut stack: Vec<Open<'_>> = Vec::new();
         let mut ids: HashSet<String> = HashSet::new();
         let mut refs: Vec<String> = Vec::new();
         let mut seen_root = false;
+        let mut single_byte_encoding = false;
+        // Reusable NFA scratch buffers: O(S) per child tag, zero per-tag allocs.
+        let mut nfa_next: Vec<bool> = Vec::new();
+        let mut nfa_dfs: Vec<usize> = Vec::new();
         loop {
             let Ok(event) = reader.next_event() else {
                 return false;
@@ -569,7 +617,9 @@ impl Dtd {
                             Content::Empty => false,
                             Content::Any => true,
                             Content::Mixed(names) => symbol.is_some_and(|s| names.contains(&s)),
-                            Content::Children(nfa) => nfa.advance(&mut parent.states, symbol),
+                            Content::Children(nfa) => {
+                                nfa.advance(&mut parent.states, &mut nfa_next, &mut nfa_dfs, symbol)
+                            }
                         };
                         if !allowed {
                             return false;
@@ -588,7 +638,7 @@ impl Dtd {
                         return false;
                     }
                     let states = match content {
-                        Content::Children(nfa) => nfa.initial(),
+                        Content::Children(nfa) => nfa.initial(&mut nfa_dfs),
                         _ => Vec::new(),
                     };
                     stack.push(Open { content, states });
@@ -604,23 +654,50 @@ impl Dtd {
                     }
                 }
                 Event::Text(text) => {
-                    let blank = text.iter().all(u8::is_ascii_whitespace);
+                    let blank = text.iter().all(|&b| is_xml_space(b));
                     match stack.last().map(|open| open.content) {
                         Some(Content::Empty) => return false,
-                        Some(Content::Children(_)) if !blank => return false,
+                        Some(Content::Children(_)) | None if !blank => return false,
                         _ => {}
                     }
                 }
                 Event::CData(_) | Event::Ref(_) => {
                     if matches!(
                         stack.last().map(|open| open.content),
-                        Some(Content::Empty | Content::Children(_))
+                        Some(Content::Empty | Content::Children(_)) | None
                     ) {
                         return false;
                     }
                 }
+                Event::Decl { version, encoding } => {
+                    if !stack.is_empty() || seen_root || version != Some(b"1.0") {
+                        return false;
+                    }
+                    if let Some(enc) = encoding {
+                        single_byte_encoding = is_non_utf8_single_byte_encoding(enc);
+                    }
+                }
+                Event::DocType(_) => {
+                    if !stack.is_empty() || seen_root {
+                        return false;
+                    }
+                }
+                Event::Comment | Event::Pi => {
+                    // XML 1.0 §3.2: an EMPTY element must have no content at
+                    // all (not even comments or processing instructions).
+                    if matches!(stack.last().map(|open| open.content), Some(Content::Empty)) {
+                        return false;
+                    }
+                }
                 Event::Eof => break,
-                Event::Decl { .. } | Event::DocType(_) | Event::Comment | Event::Pi => {}
+            }
+        }
+        if !single_byte_encoding {
+            let Ok(text) = std::str::from_utf8(document) else {
+                return false;
+            };
+            if text.chars().any(|c| matches!(c, '\u{FFFE}' | '\u{FFFF}')) {
+                return false;
             }
         }
         seen_root && stack.is_empty() && refs.iter().all(|r| ids.contains(r))
@@ -648,37 +725,43 @@ impl Dtd {
                 return false;
             };
             given.push(name);
-            // Values of a type other than CDATA are normalized further:
-            // blanks trimmed, runs of them one space.
-            let tokens: Vec<&str> = value.split(' ').filter(|t| !t.is_empty()).collect();
-            let normalized = tokens.join(" ");
+            let raw = value.as_ref();
+            // Match libxml2 `xmlValidateDtd` post-parse validation: non-CDATA
+            // single-value types and `#FIXED` must not carry leading, trailing,
+            // or internal padding spaces, and list types must be single-space
+            // separated non-empty tokens without leading/trailing/double spaces.
             let valid = match &decl.kind {
                 AttrType::Cdata => true,
-                AttrType::Id => is_name(&normalized) && ids.insert(normalized.clone()),
+                AttrType::Id => is_name(raw) && ids.insert(raw.to_string()),
                 AttrType::IdRef => {
-                    refs.push(normalized.clone());
-                    is_name(&normalized)
+                    refs.push(raw.to_string());
+                    is_name(raw)
                 }
                 AttrType::IdRefs => {
-                    refs.extend(tokens.iter().map(|t| t.to_string()));
-                    !tokens.is_empty() && tokens.iter().all(|t| is_name(t))
+                    if raw.is_empty() {
+                        false
+                    } else {
+                        let mut ok = true;
+                        for tok in raw.split(' ') {
+                            if !is_name(tok) {
+                                ok = false;
+                                break;
+                            }
+                            refs.push(tok.to_string());
+                        }
+                        ok
+                    }
                 }
-                AttrType::Entity => self.unparsed.contains(&normalized),
+                AttrType::Entity => self.unparsed.contains(raw),
                 AttrType::Entities => {
-                    !tokens.is_empty() && tokens.iter().all(|t| self.unparsed.contains(*t))
+                    !raw.is_empty() && raw.split(' ').all(|t| self.unparsed.contains(t))
                 }
-                AttrType::NmToken => is_nmtoken(&normalized),
-                AttrType::NmTokens => !tokens.is_empty() && tokens.iter().all(|t| is_nmtoken(t)),
-                AttrType::OneOf(values) => values.contains(&normalized),
+                AttrType::NmToken => is_nmtoken(raw),
+                AttrType::NmTokens => !raw.is_empty() && raw.split(' ').all(is_nmtoken),
+                AttrType::OneOf(values) => values.contains(&raw.to_string()),
             };
             let fixed = match &decl.default {
-                AttrDefault::Fixed(fixed) => {
-                    let wanted = match decl.kind {
-                        AttrType::Cdata => value.as_ref(),
-                        _ => normalized.as_str(),
-                    };
-                    *fixed == wanted
-                }
+                AttrDefault::Fixed(fixed) => *fixed == raw,
                 _ => true,
             };
             if !valid || !fixed {

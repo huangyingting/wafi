@@ -121,6 +121,13 @@ pub enum DataAction {
     /// `setenv:name=value`: set `ENV:name` for this transaction (macros in
     /// the text expanded when the rule matches).
     SetEnv(String),
+    /// `xmlns:prefix=uri`: bind an XML namespace prefix for XPath rules.
+    Xmlns {
+        /// Namespace prefix used in the rule's XPath expression.
+        prefix: String,
+        /// Namespace URI the prefix maps to.
+        uri: String,
+    },
 }
 
 /// SetVar specification.
@@ -761,8 +768,8 @@ fn parse_single_action(input: &str) -> Result<Option<Action>> {
         .to_ascii_lowercase();
     let action = match name.as_str() {
         "xmlns" => {
-            check_xmlns(input.split_once(':').map_or("", |(_, v)| v))?;
-            None
+            let (prefix, uri) = check_xmlns(input.split_once(':').map_or("", |(_, v)| v))?;
+            Some(Action::Data(DataAction::Xmlns { prefix, uri }))
         }
         "proxy" | "pause" => None,
         _ => Some(parse_action(input)?),
@@ -785,8 +792,9 @@ fn parse_single_action(input: &str) -> Result<Option<Action>> {
 
 /// An `xmlns:prefix=href` value as v3 checks it at load (`XmlNS::init`): a
 /// name, `=`, and an `http://` href, quoted or not.
-fn check_xmlns(value: &str) -> Result<()> {
+fn check_xmlns(value: &str) -> Result<(String, String)> {
     let error = |message: &str| Err(Error::parse(message.to_string(), "1:1"));
+    let value = single_quoted(value.trim());
     let Some((scope, href)) = value.split_once('=') else {
         return error("XMLS: Bad format, missing equals sign.");
     };
@@ -806,7 +814,7 @@ fn check_xmlns(value: &str) -> Result<()> {
             "1:1",
         ));
     }
-    Ok(())
+    Ok((scope.to_string(), href.to_string()))
 }
 
 /// `s` without one pair of single quotes around it.

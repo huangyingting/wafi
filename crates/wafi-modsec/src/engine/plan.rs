@@ -1050,6 +1050,9 @@ impl Widths {
                 present |= bit;
             }
         }
+        if request.xml_document {
+            present |= XML;
+        }
         let mut get_names = Width::of_names(request.args_get.entries().map(|(name, _)| name), true);
         for (name, _) in request.args_path.entries() {
             get_names.extend(name);

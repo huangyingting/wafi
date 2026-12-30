@@ -585,3 +585,26 @@ fn pass17_content_type_charset_smuggling_sets_reqbody_error() {
         "reverse-order comma-folded multipart Content-Type must trigger MULTIPART_STRICT_ERROR"
     );
 }
+
+#[test]
+fn xml_1_0_strict_prolog_comment_cdata_and_control_bytes_set_reqbody_error() {
+    for bad in [
+        b"<r>\x0c<a>ok</a></r>".as_slice(),
+        b"<r><a>\x01</a></r>".as_slice(),
+        b"<r><a>caf\xe9</a></r>".as_slice(),
+        "<r><a>\u{fffe}</a></r>".as_bytes(),
+        b"<r><!--a--b--></r>".as_slice(),
+        b"<r><!--a---></r>".as_slice(),
+        b"<r>a]]>b</r>".as_slice(),
+        b" <?xml version=\"1.0\"?><r/>".as_slice(),
+        b"<?XML version=\"1.0\"?><r/>".as_slice(),
+        b"<!DOCTYPE r><!DOCTYPE r><r/>".as_slice(),
+        b"<!doctype r><r/>".as_slice(),
+    ] {
+        assert!(
+            run(BODY_ERROR_RULE, "application/xml", bad),
+            "expected REQBODY_ERROR for {:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+}

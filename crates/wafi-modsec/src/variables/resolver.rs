@@ -57,6 +57,10 @@ pub struct RuleContext<'a> {
     /// The rule's operator reads the XML document tree (`@validateDTD`):
     /// a bare `XML` is v3's one value for it, the tree, document or not.
     pub document_tree: bool,
+    /// Per-transaction lazily parsed XML document tree for XPath rules.
+    pub xml_doc: Option<&'a std::cell::OnceCell<super::xpath::Document>>,
+    /// The running rule's `xmlns:prefix=uri` namespace bindings for XPath.
+    pub xmlns: &'a [(String, String)],
 }
 
 impl TransactionVars {
@@ -1092,8 +1096,21 @@ impl<'a> VariableResolver<'a> {
             let Some(xpath) = super::xpath::XPath::parse(expression) else {
                 return;
             };
-            let document = super::xpath::Document::parse(&request.body);
-            for value in xpath.select(&document) {
+            let xmlns = self.context.map_or(&[][..], |c| c.xmlns);
+            let build_doc = || {
+                super::xpath::Document::parse_with_content_types(
+                    &request.body,
+                    request.headers.values("content-type"),
+                )
+            };
+            let values = if let Some(cell) = self.context.and_then(|c| c.xml_doc) {
+                let document = cell.get_or_init(build_doc);
+                xpath.select_with_namespaces(document, xmlns)
+            } else {
+                let document = build_doc();
+                xpath.select_with_namespaces(&document, xmlns)
+            };
+            for value in values {
                 visit(
                     ResolvedName::member(variable, expression.clone()),
                     Cow::Owned(value),
@@ -1119,6 +1136,17 @@ impl<'a> VariableResolver<'a> {
                 visit(
                     ResolvedName::member(variable, format!("/{}", path.replace('.', "/"))),
                     Cow::Borrowed(value),
+                );
+            }
+        }
+        // Mixed-content / multi-element document-order text (`xmlNodeGetContent(/*)`):
+        // ensures inline markup like `<q>1' <b>U</b>NION <b>S</b>ELECT</q>`
+        // cannot split a payload across elements to evade `XML:/*`.
+        if matches!(target, XmlTarget::Elements | XmlTarget::All) {
+            if let Some(root_text) = request.xml_root_text.as_deref() {
+                visit(
+                    ResolvedName::member(variable, "/*"),
+                    Cow::Borrowed(root_text),
                 );
             }
         }
