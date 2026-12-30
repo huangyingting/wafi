@@ -168,6 +168,16 @@ mod tests {
         }
         values.push(b"x' or count(//user)>0 or 'a'='b)(uid=*))".to_vec());
         values.push(b"*)(&".repeat(3000));
+        // Every corpus line behind and before other lines' bytes.
+        let n = values.len();
+        for i in 0..n {
+            for j in 0..n {
+                let mut v = values[i].clone();
+                v.extend_from_slice(b" ");
+                v.extend_from_slice(&values[j]);
+                values.push(v);
+            }
+        }
         for v in &values {
             let p = Presence::of(v);
             let mut together = Vec::new();
@@ -193,6 +203,14 @@ mod tests {
                 "{:?}",
                 String::from_utf8_lossy(&v[..v.len().min(80)])
             );
+            // The prefilters and the token DFA never change a finding.
+            for a in [&LDAP, &XPATH] {
+                let mut s = Scratch::default();
+                assert_eq!(
+                    a.spec().inspect(v, &p, &mut s).best,
+                    a.spec().inspect_unfiltered(v, &mut s).best
+                );
+            }
         }
     }
 

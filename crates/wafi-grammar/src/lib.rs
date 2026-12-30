@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 mod compile;
+mod dfa;
 mod gate;
 mod literal;
 mod regex;
@@ -201,6 +202,10 @@ pub struct Scratch {
     toks: Vec<Tok>,
     stack: Vec<(u8, u32)>,
     vm: Vm,
+    /// Token DFAs by (spec id, context).
+    dfas: Vec<((usize, usize), dfa::Dfa)>,
+    /// Judge with the VM alone (no prefilter, no token DFA).
+    unfiltered: bool,
 }
 
 #[derive(Default)]
@@ -229,6 +234,8 @@ impl Vm {
 /// A compiled language spec.
 pub struct Spec {
     c: Compiled,
+    /// Tells this spec's token DFAs apart in a [`Scratch`].
+    id: usize,
     /// Per context: kinds a match can start with (`true` for all when any).
     first_kinds: Vec<Vec<bool>>,
     /// Per context, when every unanchored rule starts with a token or a
@@ -290,8 +297,10 @@ impl Spec {
                 })
             })
             .collect();
+        static IDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         Ok(Spec {
             c,
+            id: IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             first_kinds,
             first_steps,
             gates,
@@ -388,11 +397,14 @@ impl Spec {
         self.inspect_inner(input, presence, scratch, true)
     }
 
-    /// [`Spec::inspect`] without the derived prefilter, for the fuzz targets
-    /// that check the prefilter never changes a verdict.
+    /// [`Spec::inspect`] without the derived prefilters and the token DFA,
+    /// for the fuzz targets that check they never change a verdict.
     #[doc(hidden)]
     pub fn inspect_unfiltered<'s>(&'s self, input: &[u8], scratch: &mut Scratch) -> Outcome<'s> {
-        self.inspect_inner(input, &Presence::of(input), scratch, false)
+        scratch.unfiltered = true;
+        let out = self.inspect_inner(input, &Presence::of(input), scratch, false);
+        scratch.unfiltered = false;
+        out
     }
 
     fn inspect_inner<'s>(
@@ -512,10 +524,12 @@ impl Spec {
                 continue;
             }
             // Some rule's tokens all occur.
-            if !ctx.treqs.iter().any(|rq| {
-                rq.iter()
-                    .all(|&(k, w)| lx.kinds & k != 0 || lx.words & w != 0)
-            }) {
+            if !s.unfiltered
+                && !ctx.treqs.iter().any(|rq| {
+                    rq.iter()
+                        .all(|&(k, w)| lx.kinds & k != 0 || lx.words & w != 0)
+                })
+            {
                 continue;
             }
             let Some((r, st, en)) = self.judge(ci, ctx, input, &lx, s) else {
@@ -551,7 +565,24 @@ impl Spec {
         s: &mut Scratch,
     ) -> Option<(u32, u32, u32)> {
         let c = &self.c;
-        let Scratch { toks, vm, .. } = s;
+        let Scratch {
+            toks,
+            vm,
+            dfas,
+            unfiltered,
+            ..
+        } = s;
+        let key = (self.id, ci);
+        let d = match dfas.iter().position(|(k, _)| *k == key) {
+            Some(i) => &mut dfas[i].1,
+            None => {
+                dfas.push((key, dfa::Dfa::default()));
+                &mut dfas.last_mut()?.1
+            }
+        };
+        if !*unfiltered && !dfa::may_match(c, ctx, toks, lx.escape, d) {
+            return None;
+        }
         let t = toks.len();
         if vm.mark.len() < c.prog.len() {
             vm.mark.resize(c.prog.len(), 0);

@@ -199,7 +199,12 @@ At load, per spec (`crates/wafi-grammar/src/compile.rs`):
    texts their text is in (looked up once a token), and, for open tokens,
    where their group ends. The first token that pops a group the context
    opened is the escape. Contexts with a prefix and no escape stop here.
-3. A Pike VM runs all rules of the context in one pass over the tokens:
+3. A lazy token DFA (`dfa.rs`, built per thread and context, one table
+   lookup a token; the first token, the escape and the end have tables of
+   their own) reads a superset of the rules' language (`{kind}` as
+   `kind ...`; `whole`, `balanced` and `bytes` left out) and tells whether
+   any rule may match. Only then:
+   a Pike VM runs all rules of the context in one pass over the tokens:
    threads are NFA states, deduplicated per token, so the cost is
    `O(tokens x pattern states)`. `{kind}` jumps to after the group's close
    (a pending-thread queue ordered by token index); `{kind P}` is decided
