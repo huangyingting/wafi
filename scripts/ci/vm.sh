@@ -30,6 +30,11 @@ while :; do
   waited=1; sleep 20
 done
 [ $waited = 1 ] && echo "vm.sh $LABEL: slot $i ($(date +%T))"
+# One gate at a time per tree: two runs of the same tree share
+# /mnt/build/src-<name>, and the second rsync changed the first's sources
+# under its build (2026-12-30: suites/crs/clippy of one run compiled a mix).
+exec {tree_lock}>"$STATE/vm-tree-$NAME.lock"
+flock -n "$tree_lock" || { echo "vm.sh $LABEL: another gate of $NAME is running, waiting"; flock "$tree_lock"; }
 "$CI/vm-ensure.sh" || exit 1
 rsync -a --delete --exclude /target --exclude /tools/compare/target --exclude /fuzz/target \
   "$TREE"/ "$VM:/mnt/build/src-$NAME/"
