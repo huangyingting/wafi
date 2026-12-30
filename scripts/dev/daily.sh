@@ -18,23 +18,23 @@
 # 4. Brings the results back to ~/wafi-work/reports/daily/<date>/:
 #    summary.txt (one line per part), logs/, fuzz/ (failing inputs).
 # Exit 0 when every part is ok, 1 when one regressed or could not run, 2
-# when the run itself failed (VM, sync). Marked active in
-# $WAFI_CI_STATE/active/ while it runs, so vm-idle.sh leaves the VM up;
-# one run at a time.
+# when the run itself failed (VM, sync). Marked active in the VM's
+# active/ (vm-select.sh) while it runs, so vm-idle.sh leaves the VM up;
+# one run at a time per VM.
 #   DAILY_FUZZ_SECONDS (1800) seconds per fuzz target, all targets at once
 #   DAILY_COMPARE_SCALE (20) times the differential tests' inputs
 #   DAILY_REF (origin/security/review) the commit to test
+#   BUILD_VM_N (1) the build VM (vm-select.sh)
 set -uo pipefail
-STATE=${WAFI_CI_STATE:-$HOME/wafi-work/ci} # leases, activity marks, logs (not in the repo)
+source "$(dirname "$0")/vm-select.sh"
+export BUILD_VM_N # vm-ensure.sh's VM
 REPO=${WAFI_REPO:-$HOME/Fleet}
 REF=${DAILY_REF:-origin/security/review}
 TREE=${DAILY_TREE:-$HOME/wafi-work/wt-daily}
-VM=${BUILD_VM:-azureuser@10.0.0.5}
 GUARD_MODEL=${DAILY_GUARD_MODEL:-$HOME/models/deberta-v3-base-prompt-injection-v2}
-mkdir -p "$STATE/active"
 
 # One run at a time; the tree lock is vm.sh's, so a gate of this tree waits too.
-exec {lock}>"$STATE/vm-tree-daily.lock"
+exec {lock}>"$VM_STATE/vm-tree-daily.lock"
 flock -n "$lock" || { echo "daily.sh: a run is in progress"; exit 0; }
 START=$(date -u +%FT%TZ)
 case $REF in
@@ -45,8 +45,8 @@ if [ ! -d "$TREE" ]; then
 fi
 git -C "$TREE" checkout -q --detach --force "$REF" && git -C "$TREE" clean -q -ffdx || exit 2
 # vm-idle.sh keeps the VM while this process lives.
-touch "$STATE/active/daily.$$"
-trap 'rm -f "$STATE/active/daily.$$"; date +%s >"$STATE/last-active"' EXIT
+touch "$VM_STATE/active/daily.$$"
+trap 'rm -f "$VM_STATE/active/daily.$$"; date +%s >"$VM_STATE/last-active"' EXIT
 
 DATE=$(date -u +%F)
 REPORT=${DAILY_REPORT:-$HOME/wafi-work/reports/daily/$DATE}

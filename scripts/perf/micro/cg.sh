@@ -1,15 +1,13 @@
 #!/bin/bash
 # Callgrind instructions per iteration of tools/compare benchmarks of a
-# worktree, on the build VM (portable path, --features soft, as
-# scripts/perf/micro/callgrind-check.sh):
+# worktree, on a build VM (BUILD_VM_N, vm-select.sh; default 1; portable
+# path, --features soft, as scripts/perf/micro/callgrind-check.sh):
 #   cg.sh <label> <worktree> <bench> "<group/fn>|<iters>" ...
 set -euo pipefail
-VM=${BUILD_VM:-azureuser@10.0.0.5}
 CI=$(cd "$(dirname "$0")/../../dev" && pwd) # vm-ensure.sh
-STATE=${WAFI_CI_STATE:-$HOME/wafi-work/ci} # leases, activity marks, logs (not in the repo)
-mkdir -p "$STATE"
+source "$CI/vm-select.sh"
 LABEL=$1 TREE=$2 BENCH=$3; shift 3
-mkdir -p "$STATE/active"; touch "$STATE/active/cg-$LABEL.$$"; trap 'rm -f "$STATE/active/cg-$LABEL.$$"; date +%s > "$STATE/last-active"' EXIT
+touch "$VM_STATE/active/cg-$LABEL.$$"; trap 'rm -f "$VM_STATE/active/cg-$LABEL.$$"; date +%s > "$VM_STATE/last-active"' EXIT
 "$CI/vm-ensure.sh" >/dev/null
 rsync -a --delete --exclude /target --exclude /tools/compare/target --exclude /fuzz/target \
   "$TREE"/ "$VM:/mnt/build/src-cg-$LABEL/"
