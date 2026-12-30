@@ -1,0 +1,55 @@
+# The check every pull request to main must pass (docs/development/releases.md):
+# main changes only by a release, so a pull request to it is one. It
+# comes from dev (or, in an emergency, a hotfix/* branch) of this
+# repository, carries a new version (Cargo.toml's [workspace.package]
+# version, no tag for it yet, above the latest release) and that
+# version's CHANGELOG.md section (scripts/release/check.sh). Branch
+# protection requires this job, `release-pr`, beside ci.yml's `ci-ok`.
+name: release-pr
+
+on:
+  pull_request:
+    branches: [main]
+    # "edited" covers a pull request whose base was changed to main.
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release-pr:
+    name: release-pr
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The tags: the latest release and the new version's tag.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
+      - name: The pull request is a release
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          # A fork's branch named dev is not this repository's dev.
+          if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+            echo "::error::a release comes from this repository, not from $HEAD_REPO"
+            exit 1
+          fi
+          version=$(scripts/release/check.sh --head "$HEAD_REF")
+          {
+            echo "## Release $version from $HEAD_REF"
+            echo
+            python3 -I scripts/release/changelog.py section "$version"
+          } >> "$GITHUB_STEP_SUMMARY"

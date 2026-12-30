@@ -9,6 +9,10 @@
 #       measured gains only); needs the CRS regression corpus
 #       (scripts/test/crs-conformance.sh fetches it)
 #   PGO=0 scripts/release/package-gateway.sh  ->  without it (a quicker build, not a release)
+# The package also holds LICENSE, NOTICE and THIRD-PARTY-LICENSES (the
+# crates linked into the binaries and their licence texts,
+# scripts/release/third-party-licenses.py). .github/workflows/release.yml
+# runs this script for a release.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -24,6 +28,10 @@ case "$PGO" in
 esac
 
 mkdir -p "$TARGET"
+# Before the build: the container writes to the cargo registry as root.
+LICENSES=$(mktemp)
+trap 'rm -f "$LICENSES"' EXIT
+python3 -I "$ROOT/scripts/release/third-party-licenses.py" --out "$LICENSES"
 docker run --rm \
   -v "$ROOT":/src:ro -v "$TARGET":/target -v "$HOME/.cargo/registry":/usr/local/cargo/registry \
   -w /src -e CARGO_TARGET_DIR=/target -e PGO="$PGO" \
@@ -53,6 +61,8 @@ cp "$ROOT/deploy/gateway/logrotate-hourly.conf" "$STAGE/logrotate/hourly.conf"
 cp "$ROOT"/deploy/standalone/{gateway.example.toml,security.example.toml} "$STAGE/"
 install -m 0755 "$ROOT/deploy/standalone/install.sh" "$STAGE/install.sh"
 cp "$ROOT/docs/gateway.md" "$STAGE/README.md"
+cp "$ROOT/LICENSE" "$ROOT/NOTICE" "$STAGE/"
+install -m 0644 "$LICENSES" "$STAGE/THIRD-PARTY-LICENSES"
 
 tar -C "$ROOT/dist" -czf "$ROOT/dist/$NAME.tar.gz" "$NAME"
 (cd "$ROOT/dist" && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
