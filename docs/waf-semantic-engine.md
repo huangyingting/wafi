@@ -571,6 +571,25 @@ Dev (`semantic_eval` with decode, Medium+ per request, against the
 Tests: `tests/review_rows.rs` `shell_commands_must_be_runnable` (one
 synthetic blob per rule, and the attacks each rule must keep).
 
+CPU (callgrind instructions, whole evaluator including request parsing,
+1 thread, `a20ac36` against all the changes of this section and the next
+three): `benign_hard` 2,000 requests 470.4 M -> 469.5 M (-0.2%),
+`attacks_in_scope` 3,000 requests 412.3 M -> 414.3 M (+0.5%). The
+POSIX reading runs only once a value holds a dangerous command word.
+
+Against v2.4 (`300af96`, same evaluator, request for request), after this
+section and the next three: `benign_hard` Medium+ 396 -> 415, 23 new and
+4 gone. 18 of the 23 are values of exactly 65,536 bytes (page HTML and
+JavaScript captured by session-replay and analytics scripts, cut at
+64 KiB by the client) holding real `<script>`, `<iframe>` and
+`javascript:` content, where v2.4 found nothing at any tier: its scans
+stopped at budgets that #158 removed. A field that carries page HTML is
+excluded, or declared (`kind=richtext` demotes the embeds). The other
+five: two connect-src `wss://127.0.0.1:*` in CSP reports whose policy is
+not strict W3C syntax (`.ucweb.com`), so the #159 CSP check does not
+apply; one XPath and one shell hit in `sensor_data`; one template budget
+on a 20 KB value.
+
 The other analysers' Akamai `sensor_data` hits since v2.4 include four
 LDAP breakouts (`)(M=nB*sSzj+NVX3bmj)`): a single injected assertion
 narrows an AND filter unless its wildcard widens it, as a presence test
@@ -665,6 +684,15 @@ the default rules; `tests/review_rows.rs` `business_context_rows_expected_tiers`
 `echo` as a probe also gave detection: Dev attacks gained 2,059 requests
 (`;echo <random> <random>` canaries, nuclei and WAMM), which v2.5 did not
 detect at any tier because their arguments are not paths or flags.
+
+False positives by traffic type (Dev `benign_hard`, Medium+ per request,
+after these changes): `openappsec-legit` web browsing 0.135% (361 of
+267,069); WAMM application traffic 1.02% (54 of 5,271), every one of them
+an attack payload under WAMM's benign label (`sleep(15)`,
+`${304322+796623}`, `<script>alert(1)`), so WAMM's rate measures its
+labels. Dev has no UGC, query-API or CMS corpus yet (the `benign_ugc`,
+`benign_api`, `benign_cms` sets of #166); until it has, the rates above
+say nothing about those fields, which is what `kind=` is for.
 
 ## How it is measured
 
