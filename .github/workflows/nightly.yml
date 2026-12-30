@@ -10,7 +10,11 @@
 # - waf: the WAF detection regression (scripts/waf/regression.sh) on
 #   wafi-datasets' validation slices;
 # - ct-eq-timing: the timing test of constant-time comparison, which needs
-#   a machine of its own.
+#   a machine of its own;
+# - advisories: cargo-deny's advisory check of every workspace
+#   (scripts/test/deny.sh advisories), so that a vulnerability published
+#   for a dependency shows the next morning, not at the next push.
+# Scheduled workflows run on the default branch, dev.
 # scripts/dev/daily.sh runs the same checks on the build VM, by hand, with
 # longer fuzzing.
 name: nightly
@@ -26,6 +30,11 @@ on:
 
 permissions:
   contents: read
+
+# One nightly run at a time per branch; a run in progress is not cancelled.
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: never
@@ -58,13 +67,13 @@ jobs:
     name: fuzz (${{ matrix.name }} ${{ matrix.shard }}/${{ matrix.shards }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: nightly
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ${{ matrix.dir }}
-          key: ${{ matrix.name }}
+          key: fuzz-${{ matrix.name }}
           cache-all-crates: true
       - run: cargo install cargo-fuzz --locked --version 0.13.2
       - name: The targets of this shard
@@ -122,12 +131,13 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: tools/compare
+          key: nightly-compare
       # V8, the oracle for ECMA-262 pattern syntax (RegExp modifiers and
       # duplicate group names need a recent one).
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -139,7 +149,7 @@ jobs:
           path: |
             /home/runner/wafi-testdata
             !/home/runner/wafi-testdata/guard-model
-          key: compare-testdata-${{ hashFiles('scripts/test/testdata/fetch.sh') }}
+          key: testdata-compare-full-${{ hashFiles('scripts/test/testdata/fetch.sh') }}
       - name: JSON-Schema-Test-Suite, the CRS tests (YAML), zstd's files
         run: WAFI_TEST_DATA=$HOME/wafi-testdata scripts/test/testdata/fetch.sh jsts crs_tests zstd
       # DB-IP's free country and ASN databases (CC BY 4.0), this month's.
@@ -190,20 +200,26 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: tools/compare
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
+          key: nightly-callgrind
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind >/dev/null
       # The YAML benchmark reads the CRS regression tests where
       # scripts/test/crs-conformance.sh checks the CRS out.
+      - name: The test data (the CRS tests)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/runner/wafi-testdata
+          key: testdata-crs-tests-${{ hashFiles('scripts/test/testdata/fetch.sh') }}
       - name: The CRS tests (YAML)
         run: |
           WAFI_TEST_DATA=$HOME/wafi-testdata scripts/test/testdata/fetch.sh crs_tests
           mkdir -p crates/wafi-modsec/test-rules/crs
-          ln -s "$HOME/wafi-testdata/crs-tests/tests" crates/wafi-modsec/test-rules/crs/tests
+          ln -sfn "$HOME/wafi-testdata/crs-tests/tests" crates/wafi-modsec/test-rules/crs/tests
       - name: Instruction counts against the baseline
         run: scripts/perf/micro/callgrind-check.sh | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -219,10 +235,12 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: nightly-waf
       - id: dataset
         run: echo "revision=$(python3 -c 'import json; print(json.load(open("scripts/waf/baseline.json"))["dataset"]["hf_revision"])')" >>"$GITHUB_OUTPUT"
       - name: Cache the dataset slices
@@ -246,9 +264,26 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: nightly-ct-eq
       - name: ct_eq takes the same time whatever its inputs (dudect)
         run: cargo test --release -p wafi-common --test ct_eq_timing -- --ignored --nocapture
+
+  # Advisories published since the last push: RustSec's database is
+  # fetched afresh, every workspace checked (deny.toml).
+  advisories:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+        with:
+          tool: cargo-deny@0.22.0
+      - run: scripts/test/deny.sh advisories 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
