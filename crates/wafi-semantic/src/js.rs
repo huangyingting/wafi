@@ -1180,9 +1180,26 @@ impl<'a> JsParser<'a> {
             stmts += 1;
             let before = self.pos;
             self.parse_stmt();
-            // Consume optional statement terminators.
-            while matches!(self.peek_kind(), Some(TokKind::Semicolon)) {
-                self.bump();
+            // Consume optional statement terminators (and in breakout mode, host
+            // closing delimiters `)` / `]` / `}` closing the enclosing host call,
+            // array, or object literal, e.g. `",1,alert(1))//` or `",1];alert(1)//`).
+            let mut consumed_host_closer = false;
+            loop {
+                match self.peek_kind() {
+                    Some(TokKind::Semicolon) => {
+                        self.bump();
+                    }
+                    Some(TokKind::RParen | TokKind::RBrace | TokKind::RBracket)
+                        if self.strict_breakout =>
+                    {
+                        consumed_host_closer = true;
+                        self.bump();
+                    }
+                    Some(TokKind::Comma) if self.strict_breakout && consumed_host_closer => {
+                        self.bump();
+                    }
+                    _ => break,
+                }
             }
             if self.pos == before {
                 self.saw_syntax_error = true;

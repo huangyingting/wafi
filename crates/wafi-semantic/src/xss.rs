@@ -1822,19 +1822,24 @@ fn scan_js_breakout(
 /// pathological `"//`×32k or `"/*`×32k floods remain strictly O(N) (#157).
 #[derive(Default)]
 struct BreakoutCommentCache {
+    lt_scan_from: usize,
     next_lt: usize,
+    lt_valid: bool,
     lt_eof: bool,
     lt_eof_from: usize,
+    block_scan_from: usize,
     next_block_end: usize,
-    next_block_had_lt: bool,
+    next_block_last_lt: Option<usize>,
+    block_valid: bool,
     block_eof: bool,
     block_eof_from: usize,
     comment_steps: usize,
+    comment_bytes_scanned: usize,
     budget_hit: bool,
 }
 
 /// Strip a JS binary/statement/member delimiter right after a closing host quote
-/// (`;`, `)`, `}`, `]`, `[`, `.`, `+`, `-`, `*`, `/`, `%`, `^`, `,`, `|`, `&`, `?`,
+/// (`;`, `)`, `}`, `]`, `[`, `.`, `?.`, `+`, `-`, `*`, `/`, `%`, `^`, `,`, `|`, `&`, `?`,
 /// `=`, `!`, `<`, `>`, `:`, `in`, `of`, `instanceof`, or ECMAScript LineTerminator
 /// ASI). Skips ECMAScript whitespace (including `\x0b`, NBSP, BOM, U+2028/U+2029)
 /// and leading `//` / `/*...*/` comments in strictly O(N) amortized time via `cache`.
@@ -1844,6 +1849,7 @@ fn strip_js_breakout_delimiter<'a>(
     cache: &mut BreakoutCommentCache,
 ) -> Option<(u8, &'a [u8])> {
     const MAX_COMMENT_STEPS: usize = 16_384;
+    let max_comment_bytes = input.len().saturating_mul(4).max(65_536);
     let after = &input[start..];
     let mut pos = 0usize;
     let mut had_newline = false;
@@ -1864,17 +1870,27 @@ fn strip_js_breakout_delimiter<'a>(
             if cache.lt_eof && abs >= cache.lt_eof_from {
                 return None;
             }
-            if cache.next_lt >= abs && !cache.lt_eof {
+            if cache.lt_valid && abs >= cache.lt_scan_from && abs <= cache.next_lt {
                 pos = cache.next_lt - start;
                 continue;
             }
-            if cache.comment_steps >= MAX_COMMENT_STEPS {
+            if cache.comment_steps >= MAX_COMMENT_STEPS
+                || cache.comment_bytes_scanned >= max_comment_bytes
+            {
                 cache.budget_hit = true;
                 return None;
             }
             let mut k = abs;
             let mut found = None;
             while k < input.len() {
+                if cache.lt_eof && k >= cache.lt_eof_from {
+                    break;
+                }
+                if cache.comment_bytes_scanned >= max_comment_bytes {
+                    cache.budget_hit = true;
+                    return None;
+                }
+                cache.comment_bytes_scanned += 1;
                 if crate::js::js_line_terminator_len(input, k) > 0 {
                     found = Some(k);
                     break;
@@ -1883,7 +1899,9 @@ fn strip_js_breakout_delimiter<'a>(
             }
             cache.comment_steps += 1;
             if let Some(lt_pos) = found {
+                cache.lt_scan_from = abs;
                 cache.next_lt = lt_pos;
+                cache.lt_valid = true;
                 pos = lt_pos - start;
                 continue;
             } else {
@@ -1897,28 +1915,39 @@ fn strip_js_breakout_delimiter<'a>(
             if cache.block_eof && abs >= cache.block_eof_from {
                 return None;
             }
-            if cache.next_block_end >= abs && !cache.block_eof {
-                had_newline |= cache.next_block_had_lt;
+            if cache.block_valid && abs >= cache.block_scan_from && abs <= cache.next_block_end {
+                had_newline |= cache.next_block_last_lt.is_some_and(|p| p >= abs);
                 pos = cache.next_block_end + 2 - start;
                 continue;
             }
-            if cache.comment_steps >= MAX_COMMENT_STEPS {
+            if cache.comment_steps >= MAX_COMMENT_STEPS
+                || cache.comment_bytes_scanned >= max_comment_bytes
+            {
                 cache.budget_hit = true;
                 return None;
             }
             let mut k = abs;
             let mut closed = false;
-            let mut block_lt = false;
+            let mut last_lt = None;
             while k + 1 < input.len() {
+                if cache.block_eof && k >= cache.block_eof_from {
+                    break;
+                }
+                if cache.comment_bytes_scanned >= max_comment_bytes {
+                    cache.budget_hit = true;
+                    return None;
+                }
                 if input[k] == b'*' && input[k + 1] == b'/' {
                     closed = true;
                     break;
                 }
                 let clt = crate::js::js_line_terminator_len(input, k);
                 if clt > 0 {
-                    block_lt = true;
+                    last_lt = Some(k);
+                    cache.comment_bytes_scanned += clt;
                     k += clt;
                 } else {
+                    cache.comment_bytes_scanned += 1;
                     k += 1;
                 }
             }
@@ -1928,9 +1957,11 @@ fn strip_js_breakout_delimiter<'a>(
                 cache.block_eof_from = abs;
                 return None;
             }
+            cache.block_scan_from = abs;
             cache.next_block_end = k;
-            cache.next_block_had_lt = block_lt;
-            had_newline |= block_lt;
+            cache.next_block_last_lt = last_lt;
+            cache.block_valid = true;
+            had_newline |= last_lt.is_some();
             pos = k + 2 - start;
             continue;
         }
@@ -1958,20 +1989,34 @@ fn strip_js_breakout_delimiter<'a>(
             return Some((first, &trimmed[op.len()..]));
         }
     }
+    let is_member_rhs = |s: &[u8], off: usize| -> bool {
+        s.get(off).is_some_and(|&b| {
+            b.is_ascii_alphabetic()
+                || matches!(b, b'_' | b'$')
+                || crate::js::js_ws_len(s, off) > 0
+                || crate::js::js_line_terminator_len(s, off) > 0
+                || s[off..].starts_with(b"/*")
+                || s[off..].starts_with(b"//")
+        })
+    };
+    // Optional chaining (`'?.[alert(1)]//` and `'?.match(alert(1))//`) before
+    // single-char `?` so the leading `.` is not left behind.
+    if trimmed.starts_with(b"?.") {
+        if trimmed.get(2) == Some(&b'[') {
+            return Some((b'[', &trimmed[2..]));
+        }
+        if is_member_rhs(trimmed, 2) {
+            return Some((b'.', &trimmed[2..]));
+        }
+    }
     // Computed member access `'[alert(1)]//`: keep `[` so `analyze_breakout`
     // parses `[alert(1)]` as a valid ArrayExpression containing the call.
     if first == b'[' {
         return Some((b'[', trimmed));
     }
-    // Property/method access `'.match(alert(1))//`: require an identifier start
-    // (or JS whitespace) after `.` so sentence-ending prose `"foo". ` is skipped.
-    if first == b'.'
-        && trimmed.get(1).is_some_and(|&b| {
-            b.is_ascii_alphabetic()
-                || matches!(b, b'_' | b'$')
-                || crate::js::js_ws_len(trimmed, 1) > 0
-        })
-    {
+    // Property/method access `'.match(alert(1))//` or `'./**/match(alert(1))//`:
+    // require an identifier start, JS whitespace/LineTerminator, or comment after `.`.
+    if first == b'.' && is_member_rhs(trimmed, 1) {
         return Some((b'.', &trimmed[1..]));
     }
     if matches!(
@@ -1999,10 +2044,9 @@ fn strip_js_breakout_delimiter<'a>(
     }
     let is_kw_delim = |s: &[u8], off: usize| -> bool {
         s.get(off).is_some_and(|&b| {
-            crate::js::js_ws_len(s, off) > 0
-                || matches!(b, b'(' | b'[')
-                || s[off..].starts_with(b"/*")
-                || s[off..].starts_with(b"//")
+            (!b.is_ascii_alphanumeric() && b != b'_' && b != b'$' && b < 0x80)
+                || crate::js::js_ws_len(s, off) > 0
+                || crate::js::js_line_terminator_len(s, off) > 0
         })
     };
     if trimmed.len() > 10 && &trimmed[..10] == b"instanceof" && is_kw_delim(trimmed, 10) {
@@ -2032,35 +2076,89 @@ fn is_odd_backslash_escaped(input: &[u8], idx: usize) -> bool {
     bs % 2 == 1
 }
 
-/// Returns true if `stmt` begins with a pure JSON scalar (`true`, `false`, `null`,
-/// or a JSON number) immediately terminated by `,`, `}`, or `]`. Because `lex`
-/// with `stop_at_quote = Some(b'"')` stops before the next `"`, such JSON value
-/// slots can never execute JS and must not consume breakout probe budget.
+/// Returns true ONLY when every byte of `stmt` up to the next `"` (or EOF)
+/// consists exclusively of pure JSON scalars (`true`, `false`, `null`, strict
+/// JSON numbers) and JSON structural punctuation (`,`, `{`, `}`, `[`, `]`,
+/// ASCII whitespace), with at least one scalar present. Because
+/// `analyze_breakout` with `stop_at_quote = Some(b'"')` stops before the next
+/// `"`, such slots contain no identifiers, operators, or calls and can never
+/// execute JS (`",1,alert(1))//` and `",1];alert(1)//` return `false`).
 fn is_pure_json_scalar_slot(stmt: &[u8]) -> bool {
-    let rest = if let Some(r) = stmt.strip_prefix(b"true") {
-        r
-    } else if let Some(r) = stmt.strip_prefix(b"false") {
-        r
-    } else if let Some(r) = stmt.strip_prefix(b"null") {
-        r
-    } else {
-        let mut k = 0usize;
-        if stmt.first() == Some(&b'-') {
-            k += 1;
-        }
-        let digit_start = k;
-        while k < stmt.len()
-            && (stmt[k].is_ascii_digit() || matches!(stmt[k], b'.' | b'e' | b'E' | b'+' | b'-'))
-        {
-            k += 1;
-        }
-        if k == digit_start {
+    const MAX_SCALAR_SCAN: usize = 256;
+    let mut pos = 0usize;
+    let mut saw_scalar = false;
+    while pos < stmt.len() {
+        if pos >= MAX_SCALAR_SCAN {
             return false;
         }
-        &stmt[k..]
-    };
-    let t = rest.trim_ascii_start();
-    t.is_empty() || matches!(t.first(), Some(b',' | b'}' | b']'))
+        while pos < stmt.len() && stmt[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= stmt.len() || stmt[pos] == b'"' {
+            return saw_scalar;
+        }
+        if matches!(stmt[pos], b',' | b'{' | b'}' | b'[' | b']') {
+            if !saw_scalar {
+                return false;
+            }
+            pos += 1;
+            continue;
+        }
+        let rem = &stmt[pos..];
+        let next = if rem.starts_with(b"true") {
+            pos + 4
+        } else if rem.starts_with(b"false") {
+            pos + 5
+        } else if rem.starts_with(b"null") {
+            pos + 4
+        } else {
+            let mut k = pos;
+            if stmt[k] == b'-' {
+                k += 1;
+            }
+            let dstart = k;
+            while k < stmt.len() && stmt[k].is_ascii_digit() {
+                k += 1;
+            }
+            if k == dstart {
+                return false;
+            }
+            if k < stmt.len() && stmt[k] == b'.' {
+                k += 1;
+                let fstart = k;
+                while k < stmt.len() && stmt[k].is_ascii_digit() {
+                    k += 1;
+                }
+                if k == fstart {
+                    return false;
+                }
+            }
+            if k < stmt.len() && matches!(stmt[k], b'e' | b'E') {
+                k += 1;
+                if k < stmt.len() && matches!(stmt[k], b'+' | b'-') {
+                    k += 1;
+                }
+                let estart = k;
+                while k < stmt.len() && stmt[k].is_ascii_digit() {
+                    k += 1;
+                }
+                if k == estart {
+                    return false;
+                }
+            }
+            k
+        };
+        // Require a JSON delimiter, `"`, whitespace, or EOF right after the scalar.
+        if next < stmt.len()
+            && !stmt[next].is_ascii_whitespace()
+            && !matches!(stmt[next], b',' | b'{' | b'}' | b'[' | b']' | b'"')
+        {
+            return false;
+        }
+        saw_scalar = true;
+        pos = next;
+    }
+    saw_scalar
 }
 
 fn try_js_quote_breakout(
@@ -2204,14 +2302,56 @@ fn scan_js_breakout_text(
             }
         }
         if !matched_high && let Some(cap_pos) = hit_cap_at {
-            // Probe up to `TAIL_PROBES` trailing unescaped quote candidates so
-            // prefix padding cannot hide a trailing breakout payload.
+            // Probe up to `TAIL_PROBES` trailing unescaped quote candidates in
+            // strictly O(N) time by tracking nearest `LineTerminator` and `*/`
+            // to the right of `j` as `j` walks backward.
             let mut tail_inspected = 0usize;
+            let mut tail_cache = BreakoutCommentCache::default();
+            let mut nearest_lt: Option<usize> = None;
+            let mut nearest_block_end: Option<usize> = None;
+            let mut last_lt_before_block: Option<usize> = None;
             let mut j = input.len();
             while j > cap_pos && tail_inspected < TAIL_PROBES {
                 j -= 1;
+                if j + 1 < input.len() && input[j] == b'*' && input[j + 1] == b'/' {
+                    nearest_block_end = Some(j);
+                    last_lt_before_block = None;
+                } else if crate::js::js_line_terminator_len(input, j) > 0 {
+                    nearest_lt = Some(j);
+                    if nearest_block_end.is_some() && last_lt_before_block.is_none() {
+                        last_lt_before_block = Some(j);
+                    }
+                }
                 if input[j] == quote && !is_odd_backslash_escaped(input, j) {
-                    let mut tail_cache = BreakoutCommentCache::default();
+                    let seed = j + 1;
+                    match nearest_lt {
+                        Some(p) if p >= seed => {
+                            tail_cache.lt_valid = true;
+                            tail_cache.lt_scan_from = seed;
+                            tail_cache.next_lt = p;
+                            tail_cache.lt_eof = false;
+                        }
+                        _ => {
+                            tail_cache.lt_valid = false;
+                            tail_cache.lt_eof = true;
+                            tail_cache.lt_eof_from = seed;
+                        }
+                    }
+                    match nearest_block_end {
+                        Some(p) if p >= seed => {
+                            tail_cache.block_valid = true;
+                            tail_cache.block_scan_from = seed;
+                            tail_cache.next_block_end = p;
+                            tail_cache.next_block_last_lt =
+                                last_lt_before_block.filter(|&l| l >= seed);
+                            tail_cache.block_eof = false;
+                        }
+                        _ => {
+                            tail_cache.block_valid = false;
+                            tail_cache.block_eof = true;
+                            tail_cache.block_eof_from = seed;
+                        }
+                    }
                     if let Some(is_high) = try_js_quote_breakout(
                         input,
                         j,
@@ -2226,6 +2366,10 @@ fn scan_js_breakout_text(
                             matched_high = true;
                             break;
                         }
+                    }
+                    if tail_cache.budget_hit {
+                        *over_budget = true;
+                        break;
                     }
                 }
             }
@@ -2242,14 +2386,56 @@ fn scan_js_breakout_text(
             }
         }
         if !matched_high && let Some(cap_pos) = esc_hit_cap_at {
-            // Probe up to `TAIL_PROBES` trailing escaped-quote candidates so
-            // `\";a`×8 prefix floods cannot hide `\\\";alert(1)//`.
+            // Probe up to `TAIL_PROBES` trailing escaped-quote candidates in
+            // strictly O(N) time so `\";a`×8 prefix floods cannot hide
+            // `\\\";alert(1)//` or cause quadratic comment rescans.
             let mut tail_inspected = 0usize;
+            let mut tail_cache = BreakoutCommentCache::default();
+            let mut nearest_lt: Option<usize> = None;
+            let mut nearest_block_end: Option<usize> = None;
+            let mut last_lt_before_block: Option<usize> = None;
             let mut j = input.len();
             while j > cap_pos && tail_inspected < TAIL_PROBES {
                 j -= 1;
+                if j + 1 < input.len() && input[j] == b'*' && input[j + 1] == b'/' {
+                    nearest_block_end = Some(j);
+                    last_lt_before_block = None;
+                } else if crate::js::js_line_terminator_len(input, j) > 0 {
+                    nearest_lt = Some(j);
+                    if nearest_block_end.is_some() && last_lt_before_block.is_none() {
+                        last_lt_before_block = Some(j);
+                    }
+                }
                 if input[j] == quote && is_odd_backslash_escaped(input, j) {
-                    let mut tail_cache = BreakoutCommentCache::default();
+                    let seed = j + 1;
+                    match nearest_lt {
+                        Some(p) if p >= seed => {
+                            tail_cache.lt_valid = true;
+                            tail_cache.lt_scan_from = seed;
+                            tail_cache.next_lt = p;
+                            tail_cache.lt_eof = false;
+                        }
+                        _ => {
+                            tail_cache.lt_valid = false;
+                            tail_cache.lt_eof = true;
+                            tail_cache.lt_eof_from = seed;
+                        }
+                    }
+                    match nearest_block_end {
+                        Some(p) if p >= seed => {
+                            tail_cache.block_valid = true;
+                            tail_cache.block_scan_from = seed;
+                            tail_cache.next_block_end = p;
+                            tail_cache.next_block_last_lt =
+                                last_lt_before_block.filter(|&l| l >= seed);
+                            tail_cache.block_eof = false;
+                        }
+                        _ => {
+                            tail_cache.block_valid = false;
+                            tail_cache.block_eof = true;
+                            tail_cache.block_eof_from = seed;
+                        }
+                    }
                     if let Some(is_high) = try_js_quote_breakout(
                         input,
                         j,
@@ -2264,6 +2450,10 @@ fn scan_js_breakout_text(
                             matched_high = true;
                             break;
                         }
+                    }
+                    if tail_cache.budget_hit {
+                        *over_budget = true;
+                        break;
                     }
                 }
             }

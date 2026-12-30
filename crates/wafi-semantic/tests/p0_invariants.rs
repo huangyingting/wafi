@@ -1075,6 +1075,80 @@ fn batch_4c_xss_js_security_regressions() {
     ] {
         assert_high(payload, label);
     }
+
+    // 8. Batch 4C Round 2: JSON scalar slot bypasses must not drop trailing JS
+    for (payload, label) in [
+        (&b"\",1,alert(1))//"[..], "json scalar bypass comma+call"),
+        (b"\",true,alert(1))//", "json scalar bypass true+call"),
+        (b"\",1];alert(1)//", "json scalar bypass bracket+semi+call"),
+        (b"\"}1,alert(1)//", "json scalar bypass brace+call"),
+        (b"\":1,alert(1)//", "json scalar bypass colon+call"),
+        (b"\",1+alert(1)//", "json scalar bypass plus+call"),
+    ] {
+        assert_high(payload, label);
+    }
+    // Verify benign JSON scalar objects still produce no false positive
+    let benign_json = format!(
+        "{{{}}}",
+        (0..40)
+            .map(|i| format!("\"k{i}\":{i}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    assert!(
+        silent_clean(&eng.inspect(benign_json.as_bytes())),
+        "benign JSON object must stay silent_clean"
+    );
+
+    // 9. Batch 4C Round 2: escaped-quote comment cannot poison BreakoutCommentCache
+    for (payload, label) in [
+        (
+            &b"\\\"/* \"/**/;alert(1)// */"[..],
+            "escaped quote block comment before real quote breakout",
+        ),
+        (
+            b"\\\"// \"//\ralert(1)//",
+            "escaped quote line comment before real quote ASI breakout",
+        ),
+    ] {
+        assert_high(payload, label);
+    }
+
+    // 10. Batch 4C Round 2: optional chaining, dot+comment, and in/instanceof before { / !
+    for (payload, label) in [
+        (&b"'?.[alert(1)]//"[..], "optional chaining computed member"),
+        (b"'?.match(alert(1))//", "optional chaining method call"),
+        (
+            b"'./**/match(alert(1))//",
+            "dot + block comment method call",
+        ),
+        (b"'in{a:alert(1)}//", "in before object literal"),
+        (b"'in!alert(1)//", "in before unary !"),
+        (b"'instanceof!alert(1)//", "instanceof before unary !"),
+    ] {
+        assert_high(payload, label);
+    }
+
+    // 11. Batch 4C Round 2: O(N) tail-probe linearity on unescaped/escaped comment floods
+    let mut unesc_tail_dos = b"\";for(;0;){};".repeat(33);
+    unesc_tail_dos.extend_from_slice(&b"\"//".repeat(32_000));
+    let t0 = std::time::Instant::now();
+    let _ = eng.inspect(&unesc_tail_dos);
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(200),
+        "unescaped tail comment flood took {:?}",
+        t0.elapsed()
+    );
+
+    let mut esc_tail_dos = b"\\\";a".repeat(9);
+    esc_tail_dos.extend_from_slice(&b"\\\"/*".repeat(32_000));
+    let t1 = std::time::Instant::now();
+    let _ = eng.inspect(&esc_tail_dos);
+    assert!(
+        t1.elapsed() < std::time::Duration::from_millis(200),
+        "escaped tail comment flood took {:?}",
+        t1.elapsed()
+    );
 }
 
 /// Security-audit regressions for Batch 4D (`shell/*` and `template/*`, Alerts 1-16).
