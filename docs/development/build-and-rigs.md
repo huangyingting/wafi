@@ -94,11 +94,32 @@ made an A/B comparison compare a binary with itself
 
 ## The gate
 
-`scripts/dev/vm.sh <label> <worktree>` with no step runs the whole gate,
-the check before every push: `test suites crs e2e clippy fmt`, in that
-order. Steps can also be named one by one. vm.sh exits 0 only when every
-step passed, and the report says the same on its last line
-(`== done: 0 failed`).
+The gate is the check every change passes: `test suites crs e2e clippy
+fmt`. Its steps are defined once, in `scripts/test/gate.sh`, and run in two
+places:
+
+- **GitHub Actions**, on every push to `main` and `security/review`, on
+  pull requests and by hand (`workflow_dispatch`): `.github/workflows/ci.yml`
+  runs `lint` (fmt, clippy), `test` in four jobs side by side (one per
+  group of crates, below) and `e2e`; `.github/workflows/conformance.yml`
+  runs `suites` and `crs`. Each job runs `scripts/test/gate.sh <step>` on a
+  4-vCPU runner, caches its target directory, the test data (keyed by the
+  fetch scripts) and the guard model (keyed by the file that pins it), and
+  uploads its logs when it fails. The jobs build the release profile
+  without thin LTO and with 16 code-generation units
+  (`CARGO_PROFILE_RELEASE_LTO`, `..._CODEGEN_UNITS`): the same code at the
+  same optimisation level, built much faster. The report is also in the
+  job's summary page.
+- **The build VM**, the fast check before a push: `scripts/dev/vm.sh
+  <label> <worktree>` with no step runs the whole gate there through
+  `scripts/dev/gates.sh`, which provisions the VM, keeps a target directory
+  per worktree and the fetched data on the OS disk, and adds the
+  `compare:` and `bench:` steps. Steps can also be named one by one.
+
+Both exit 0 only when every step passed, and the report says the same on
+its last line (`== done: 0 failed`). `scripts/test/gate.sh` also runs on any
+machine with the tools (listed in its header): `OUT` names the report
+directory (default `target/gate`), `TESTDATA` the data directory.
 
 ```mermaid
 flowchart LR
@@ -110,12 +131,13 @@ flowchart LR
 | Step | What runs |
 | --- | --- |
 | `test` | `cargo test --workspace --release --no-fail-fast --features wafi-core/test-hooks`, strict and with every dependency (below); then `shared_state` against the Redis server with a password, `wafi-common` and `wafi-modsec` unit tests at `WAFI_SIMD=portable`, and the classifier's reference test at each `WAFI_CLASSIFIER_ISA` (`portable`, `x86-64-v3`, `x86-64-v4`) |
+| `test:<group>` | the same for one group of crates, as CI splits it: `base` (wafi-common, wafi-http-types, wafi-http, wafi-mem, wafi-classifier), `waf` (wafi-modsec, wafi-semantic, wafi-inspect, wafi-grammar, wafi-runtime), `core` (wafi-core, wafi-auth, wafi-llm, wafi-wasm) and `rest` (every other crate, so a new crate is never left out); the extra runs go with the group of their crate |
 | `suites` | every crate's `tests/ext_*.rs` conformance runners, one cargo run per crate, with `--nocapture` so the report shows each suite's counts |
 | `crs` | `scripts/test/crs-conformance.sh`: the OWASP CRS regression corpus, exact pass count |
 | `e2e` | a release build of `wafi-gateway`, then `scripts/test/proxy-e2e.py`, `scripts/test/console-smoke.sh` (headless Chrome), `scripts/test/acme-pebble-check.sh` (Pebble in Docker) and `scripts/test/xdp.sh` (a network namespace, sudo) |
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
 | `fmt` | `cargo fmt --all --check` |
-| `compare:<t1,t2>`, `bench:<name>:<filter>` | not part of the default run: the named `tools/compare` tests, or one `tools/compare` benchmark |
+| `compare:<t1,t2>`, `bench:<name>:<filter>` | build VM only, not part of the default run: the named `tools/compare` tests, or one `tools/compare` benchmark |
 
 **Strict mode.** A test that needs something from outside the repository
 (test data, a model, a service, a program, a kernel module) asks for it
@@ -132,16 +154,16 @@ variables that name them:
 
 | Variable | What | Where it comes from |
 | --- | --- | --- |
-| `WAFI_TEST_DATA` | the conformance suites | `scripts/test/testdata/fetch.sh` into `/mnt/build/testdata` (idempotent: a suite already at its pin is skipped) |
+| `WAFI_TEST_DATA` | the conformance suites | `scripts/test/testdata/fetch.sh` into `TESTDATA` (`/mnt/build/testdata` on the build VM; idempotent: a suite already at its pin is skipped) |
 | `WAFI_TEST_UCD`, `WAFI_TEST_JSON_SCHEMA` | Unicode 18 test files, JSON-Schema-Test-Suite | the same, `ucd18/` and `json-schema-test-suite/validation/` |
 | `WAFI_TEST_CORAZA` | Coraza's engine test profiles | `fetch.sh coraza`, dumped with Go |
 | `CRS_DIR` | the CRS release the corpus tests use, with `crs-setup.conf` | `fetch.sh crs` |
-| `WAFI_TEST_GUARD_MODEL` | the prompt-injection model | `wafi-gateway guard fetch-model` (pinned revision, every file's SHA-256 checked), when a file is missing |
+| `WAFI_TEST_GUARD_MODEL` | the prompt-injection model, about 740 MB | `fetch.sh guard_model`, at the revision and SHA-256s `crates/wafi-llm/src/guard/injection_model.rs` pins (`wafi-gateway guard fetch-model` fetches the same) |
 | `WAFI_PCRE_REF`, `WAFI_SSDEEP_REF` | libpcre2 and libfuzzy behind small programs, the references of the regex matcher and ssdeep | `scripts/test/testdata/pcre-ref.sh`, `ssdeep-ref.sh`, built each run |
-| `WAFI_TEST_REDIS_*` | Redis plain, with a password, with an ACL user and over TLS | `scripts/test/redis-servers.sh`, started for the run on ports of its own (from 16400, by the label) and stopped at its end |
+| `WAFI_TEST_REDIS_*` | Redis plain, with a password, with an ACL user and over TLS | `scripts/test/redis-servers.sh`, started for the run on ports of its own (from 16400, by the report directory, or `REDIS_BASE_PORT`) and stopped at its end |
 
-What was fetched is copied to `~/persist/testdata` on the OS disk, so a
-deallocated VM gets it back from there. wafi-core's `test-hooks` feature
+On the build VM, what was fetched is copied to `~/persist/testdata` on the
+OS disk, so a deallocated VM gets it back from there. wafi-core's `test-hooks` feature
 is on in `test` and `suites`: without it `ext_protocols.rs`,
 `redis_limits.rs` and the RESP and DNS hook tests compile to nothing, and
 a unit test says so (and fails under strict mode).
@@ -152,8 +174,9 @@ headers, Docker (for Pebble), Node.js (the challenge solver test, V8 as
 regex oracle), Go (the Coraza profiles), Google Chrome (the console test),
 and the kernel `tls` module, loaded now and at boot (the kernel TLS tests). It checks each one
 before installing, so it takes a second when all is there. build-vm-up.sh
-runs it on a new VM, and the gate runs it before `test`, `suites` and
-`e2e` (under a lock), so a VM provisioned by an older version catches up.
+runs it on a new VM, and gates.sh before every run (under a lock), so a VM
+provisioned by an older version catches up. GitHub's runners have most of
+it already; the workflows add libpcre2, Redis and the `tls` module.
 
 **e2e** scripts listen on fixed ports, so only one gate runs them at a
 time on the VM (a lock; the report says when it waited). They use the

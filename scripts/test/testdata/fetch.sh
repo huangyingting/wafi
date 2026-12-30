@@ -8,6 +8,7 @@
 #   scripts/test/testdata/fetch.sh            # every suite
 #   scripts/test/testdata/fetch.sh json yaml  # only the named suites
 #   scripts/test/testdata/fetch.sh guard      # the guard evaluation set (opt-in)
+#   scripts/test/testdata/fetch.sh guard_model  # the guard model, ~740 MB (opt-in)
 #
 # GitHub archive tarballs (codeload) are byte-stable for a commit, so they are
 # pinned by commit and checksum. Only the parts the runners read are kept.
@@ -294,6 +295,23 @@ suite_coraza() { # corazawaf/coraza v3.9.0 (Apache-2.0): its engine test profile
 	check "$DEST/coraza/profiles.json" "$dump"
 	cp "$src/LICENSE" "$DEST/coraza/"
 	stamp coraza "$pin"
+}
+
+suite_guard_model() { # the guard's prompt-injection model (Apache-2.0) at the
+	# revision and SHA-256s `wafi-gateway guard fetch-model` pins
+	# (crates/wafi-llm/src/guard/injection_model.rs, read from there):
+	# WAFI_TEST_GUARD_MODEL is $DEST/guard-model. About 740 MB; not in the
+	# default list (fetch.sh guard_model).
+	local src repo rev name sum
+	src=$(dirname "$0")/../../../crates/wafi-llm/src/guard/injection_model.rs
+	repo=$(sed -nE 's/^pub const DEFAULT_REPO: &str = "(.*)";/\1/p' "$src")
+	rev=$(sed -nE 's/^pub const DEFAULT_REVISION: &str = "(.*)";/\1/p' "$src")
+	[[ -n $repo && -n $rev ]] || { echo "fetch.sh: no model pin in $src" >&2; exit 1; }
+	# DEFAULT_FILES: ("name", "sha256") pairs, one string per line.
+	sed -n '/^pub const DEFAULT_FILES/,/^];/p' "$src" | grep -oE '"[^"]+"' | tr -d '"' | paste - - |
+		while read -r name sum; do
+			url guard-model "$name" "https://huggingface.co/$repo/resolve/$rev/$name" "$sum"
+		done
 }
 
 ALL=(json modsecurity libinjection test262 maxmind yaml html wpt rfc cavp hiredis safetensors jsts ucd crs_tests crs zstd coraza)
