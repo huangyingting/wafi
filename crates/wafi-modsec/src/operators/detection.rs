@@ -29,12 +29,15 @@ enum IncompletePolicy {
 /// requests (no Medium finding) and never seen in attacks without a finding
 /// (docs/waf-semantic-engine.md). Under the default policy they match like
 /// a fail-closed over-budget finding (tier `medium`). A reason belongs here
-/// when its Dev benign rate is below 0.001%.
+/// when its Dev benign rate is below 0.001%, measured through the shipped
+/// rule file and not only per field. The XML scan window was here and is
+/// not: it is a size limit, and through rule 210003 on REQUEST_BODY it was
+/// reached by 185 Dev `benign_hard` requests (0.068%); it scores like the
+/// other reasons.
 fn is_structural_budget(inc: &wafi_semantic::IncompleteInspection) -> bool {
     matches!(
         (inc.language, inc.reason),
-        (Some(Language::Xml), "scan_bytes_truncated")
-            | (Some(Language::Path), "segment_budget")
+        (Some(Language::Path), "segment_budget")
             | (Some(Language::Shell), "shell_budget")
             | (Some(Language::Template), "template_budget")
             | (Some(Language::Sql), "token_budget")
@@ -763,5 +766,27 @@ mod tests {
         assert!(!semantic("langs=path incomplete=pass").matched);
         assert!(!semantic("langs=path fail_open_budget").matched);
         assert!(DetectSqli2Operator::new("incomplete=no").is_err());
+
+        // The XML scan window is a size limit, not a structural budget (it
+        // was one, and through rule 210003 refused 185 Dev benign_hard
+        // bodies); the four structural budgets stay.
+        let notice = |language, reason| wafi_semantic::IncompleteInspection {
+            language: Some(language),
+            reason,
+            scanned_bytes: 0,
+            input_bytes: 0,
+        };
+        assert!(!is_structural_budget(&notice(
+            Language::Xml,
+            "scan_bytes_truncated"
+        )));
+        for (language, reason) in [
+            (Language::Path, "segment_budget"),
+            (Language::Shell, "shell_budget"),
+            (Language::Template, "template_budget"),
+            (Language::Sql, "token_budget"),
+        ] {
+            assert!(is_structural_budget(&notice(language, reason)), "{reason}");
+        }
     }
 }

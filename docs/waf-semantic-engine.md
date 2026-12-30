@@ -121,10 +121,11 @@ benign traffic. Of the 1,368 `benign_hard` requests it refused before
   two more attacks refused and none fewer. What is left of them: the 285
   without a Content-Type are binary bodies, not JSON, and some
   `sensor_data` values are refused as one JSON string as well.
-- 185 are rule 210003's structural budget `scan_bytes_truncated` (xml) on
-  a large `REQUEST_BODY`, which matches as Medium by default since #158.
-  The rule for a structural budget is below 0.001% of Dev benign traffic;
-  through the rule file it is 0.068% of `benign_hard`.
+- 185 were rule 210003's `scan_bytes_truncated` (xml) on a large
+  `REQUEST_BODY`, which matched as Medium by default since #158 although
+  through the rule file it is 0.068% of `benign_hard` (the rule for a
+  structural budget is below 0.001%). The XML window is a size limit, not a
+  structural budget, and is no longer one: it scores like the other reasons.
 
 Quote the rule file's row for what a deployment sees, and the engine's
 for the analysers.
@@ -401,9 +402,12 @@ inspection does. `TX.0` is the reason and `TX.1` the language.
   (`TX.2`) `medium`, like a fail-closed over-budget finding; every other
   reason does not match. **A reason defaults to match when its benign rate
   is below 0.001% of Dev requests** (`benign_full`, no Medium finding) and
-  it is not seen in attacks without a finding: `xml` 256 KiB window,
-  `path:segment_budget`, `shell:shell_budget`, `template:template_budget`,
-  `sql:token_budget` (table below; `is_structural_budget` in
+  it is not seen in attacks without a finding, per field and through the
+  shipped rule file: `path:segment_budget`, `shell:shell_budget`,
+  `template:template_budget`, `sql:token_budget` (table below; the `xml`
+  256 KiB window is a size limit and was dropped from the list: through
+  rule 210003 on `REQUEST_BODY` it is 0.068% of `benign_hard`;
+  `is_structural_budget` in
   `wafi-modsec/src/operators/detection.rs`). Not under `fail_open_budget`,
   and not when the minimum tier is `high`.
 - `incomplete=match`: every other reason matches too, as tier
@@ -442,7 +446,7 @@ finding): `benign_full` / `benign_hard` / `attacks_in_scope`
 | `ssrf:url_probe_budget` | 0.035% | 0.096% | 0 |
 | `xss:xss_or_js_budget` | 0.025% | 0.080% | 0 |
 | `sql:embedded_probe_budget` | 0.007% | 0.020% | 0 |
-| `xml` 256 KiB window | 0.0009% | 0.003% | 0 |
+| `xml` 256 KiB window (per field; 0.068% of `benign_hard` through rule 210003, not structural) | 0.0009% | 0.003% | 0 |
 | `path:segment_budget` | 0.0008% | 0.003% | 0 |
 | `shell:shell_budget` | 0.0006% | 0.0007% | 0 |
 | `template:template_budget`, `sql:token_budget` | 0 | 0 | 0 (35 `token_budget`, all with a finding) |
