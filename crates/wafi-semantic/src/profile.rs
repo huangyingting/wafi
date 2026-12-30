@@ -574,6 +574,18 @@ pub(crate) fn find_each_ci<const N: usize>(
     found
 }
 
+/// Last position of `needle` in `haystack` (exact bytes), as
+/// `windows(n).rposition(..)` would give it.
+pub(crate) fn rfind(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let mut last = None;
+    let mut from = 0usize;
+    while let Some(k) = find(&haystack[from..], needle) {
+        last = Some(from + k);
+        from += k + 1;
+    }
+    last
+}
+
 /// Exact substring search ([`find_ci`] without case folding); `None` for
 /// an empty needle.
 pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {

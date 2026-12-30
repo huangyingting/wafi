@@ -10,6 +10,8 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
+use crate::profile::{find, rfind};
+
 const MAX_JS_BYTES: usize = 16 * 1024;
 const MAX_JS_TOKENS: usize = 1024;
 const MAX_DEPTH: usize = 32;
@@ -2179,7 +2181,7 @@ fn decode_ascii_base64(input: &[u8], max_out: usize) -> Option<Vec<u8>> {
 /// handles `1;1;...520x...alert(1)`).
 fn js_tail_window(src: &[u8]) -> &[u8] {
     let tail4k = &src[src.len().saturating_sub(4096)..];
-    if let Some(end_cmt) = tail4k.windows(2).rposition(|w| w == b"*/") {
+    if let Some(end_cmt) = rfind(tail4k, b"*/") {
         let after = &tail4k[end_cmt + 2..];
         if !after.trim_ascii().is_empty() {
             return after;
@@ -2209,7 +2211,7 @@ fn js_middle_comment_window(src: &[u8]) -> Option<&[u8]> {
     }
     let search_start = MAX_JS_BYTES.saturating_sub(1);
     let mid = &src[search_start..src.len() - 4096];
-    let rel = mid.windows(2).position(|w| w == b"*/")?;
+    let rel = find(mid, b"*/")?;
     let start = search_start + rel + 2;
     let end = (start + 4096).min(src.len());
     let slice = &src[start..end];

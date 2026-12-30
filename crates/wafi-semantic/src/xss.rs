@@ -3,7 +3,7 @@
 //! text, attribute-breakout, URL-attribute, and script-body contexts.
 
 use crate::profile::{
-    ByteClass, ByteProfile, binary_policy, contains_ci, find_ci, head_tail_slices,
+    ByteClass, ByteProfile, binary_policy, contains_ci, find, find_ci, head_tail_slices,
     is_verified_binary,
 };
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
@@ -2561,7 +2561,7 @@ fn scan_js_breakout_text(
         let mut matched_high = false;
         let mut hit_cap_at = None;
         while search_from + 2 < input.len() {
-            let Some(rel) = input[search_from..].windows(2).position(|w| w == b"${") else {
+            let Some(rel) = find(&input[search_from..], b"${") else {
                 break;
             };
             let pos = search_from + rel;
