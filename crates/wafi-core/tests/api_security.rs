@@ -1119,8 +1119,12 @@ fn bounded_memory_mini_hll_and_provenance_bloom_invariants() {
     for i in 0u64..15 {
         h1.insert_bytes(format!("id-{i}").as_bytes());
     }
+    // The hash is keyed per process, so 15 ids collide in the 64 registers
+    // by chance: 12..=18 failed in 0.6% of runs (simulated, and seen in a
+    // gate). 9..=21 fails only with 7 or more collisions (none in 200,000
+    // simulated runs); 15 ids can never estimate above 17.
     assert!(
-        (12..=18).contains(&h1.estimate()),
+        (9..=21).contains(&h1.estimate()),
         "small-range LinearCounting estimate: {}",
         h1.estimate()
     );
