@@ -197,7 +197,7 @@ and the reputation `signal` it feeds to the client's score):
 | `ClaimBindingMismatch` (one-request BOLA) | the site's `mode` | `bola_suspect` |
 | `ParamLocationConflict` (parameter pollution) | the site's `mode` | `bola_suspect` |
 | `ParamValidation` (missing, wrong type, format, enum, range) | the site's `mode` | `api_violation` |
-| `SchemaDrift` (an undeclared query parameter, header, body field, status or Content-Type) | the site's `mode` | `api_violation` |
+| `SchemaDrift` (an undeclared query parameter, header, body field, status or Content-Type; the query parameter of an `apiKey` security scheme `in: query` counts as declared) | the site's `mode` | `api_violation` |
 | `ReadOnlyMassAssignment` (BOPLA, request) | the site's `mode` | `api_violation` |
 | `WriteOnlyDataExposure` (BOPLA, response) | `detect` | `api_violation` |
 | `SequenceViolation` | `detect` | `api_violation` |
