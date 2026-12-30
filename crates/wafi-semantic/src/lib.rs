@@ -10,6 +10,7 @@
 
 pub mod code;
 pub mod context;
+pub mod declarative;
 pub mod decode;
 pub mod deser;
 pub(crate) mod js;

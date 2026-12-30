@@ -1,0 +1,107 @@
+# XPath 1.0 / 2.0 expressions, for wafi-grammar
+# (docs/semantic-declarative-engine.md).
+#
+# A value lands inside a quoted string of a predicate (`[@name='` VALUE `']`,
+# contexts `squote`/`dquote`), as a number in a predicate (`[` VALUE `]`,
+# context `predicate`), or is a whole expression (context `bare`).
+
+language xpath
+limit scan 262144
+limit tokens 65536
+limit depth 32
+
+set dfunc string-length normalize-space local-name namespace-uri starts-with
+set dfunc0 position last node text
+set gfunc substring count contains name
+set gfunc0 true false
+set andf ci count string-length substring starts-with contains local-name
+
+mode code
+token ws       /[ \t\r\n]+/          skip
+# A URL is one token, so `http://host/` holds no `//` step.
+token url      /[A-Za-z][A-Za-z0-9\-]*:\/\/[^ \t\r\n'"]*/
+token axis     /(ancestor|ancestor-or-self|descendant|descendant-or-self|following|following-sibling|preceding|preceding-sibling|parent|child|attribute)::/i
+token name     /[A-Za-z_][A-Za-z0-9_\-]*/
+# `.name` is a member access in the languages XPath is embedded in
+# (`x.contains(`), not a step.
+token member   /\.[A-Za-z_][A-Za-z0-9_\-]*/
+token num      /[0-9]+(\.[0-9]*)?|\.[0-9]+/
+token sq_str   /'[^']*'/
+token sq_open  /'[^']*/              open strq
+token dq_str   /"[^"]*"/
+token dq_open  /"[^"]*/              open strq
+token dslash   "//"
+token slash    "/"
+token pipe     "|"
+token lbracket "["                   open bracket
+token rbracket "]"                   close bracket
+token lparen   "("                   open paren
+token rparen   ")"                   close paren
+token at       "@"
+token star     "*"
+token dotdot   ".."
+token dot      "."
+token comma    ","
+token eq       "="
+token cmp      /!=|<=?|>=?/
+
+# Inside a quoted string: everything up to the closing quote.
+mode sq
+token sq_body  /[^']+/
+token sq_end   "'"                   close squote -> code
+mode dq
+token dq_body  /[^"]+/
+token dq_end   "\""                  close dquote -> code
+
+context bare      mode code
+context squote    mode sq   stack bracket squote
+context dquote    mode dq   stack bracket dquote
+
+
+def dcall  = name:dfunc lparen | name:dfunc0 lparen rparen
+def call   = <dcall> | name:gfunc lparen | name:gfunc0 lparen rparen
+def quote  = sq_str | sq_open | dq_str | dq_open
+# `//name` or `//*` followed by what can follow a step.
+def desc   = dslash (star | name) (slash | dslash | lbracket | rbracket | pipe | <quote> | rparen | lparen | eq | cmp | $)
+def wcard  = slash star (slash | dslash | lbracket | pipe | <quote> | $)
+def step   = (dslash | slash) at? (star | name (lparen rparen)? | dot | dotdot) {lbracket}*
+# A union operand that is a location path and ends where an injected union
+# can end (`'] | //user/password | a['`).
+def locpath = (dslash at? (star | name (lparen rparen)?) | slash star) {lbracket}* <step>*
+def uend   = $ | pipe | <quote> | "and" | "or"
+def trig   = <dcall> ... <call> | <call> ... <dcall> | <call> ... (<desc> | <wcard>) | (<desc> | <wcard>) ... <call>
+
+# A boolean tautology built from XPath functions: `' or count(//user)>0 or 'a'='b`.
+rule high xpath.injection in bare, squote, dquote where bytes "'\"[]" = "or" ("true" lparen rparen | "count" lparen | "name" lparen rparen eq) | "and" name:andf lparen
+# An axis step: `ancestor::*/password`.
+rule high xpath.injection in bare, squote, dquote = axis star
+rule high xpath.injection in bare, squote, dquote where bytes "'\"[]/|" = axis name
+# A union with a location path.
+rule high xpath.injection in bare, squote, dquote = pipe <locpath> <uend>
+# Breaking out of a predicate's string into a path: `']//*`, `"]/*`.
+rule high xpath.injection in squote, dquote = @ (sq_end | dq_end) rbracket (dslash | slash star)
+rule high xpath.injection in squote, dquote = @ (sq_end | dq_end) rbracket ... <call>
+# A whole, balanced query that starts at the root: a search for elements.
+rule medium xpath.query_standalone in bare where whole, balanced = (slash | dslash) ... <call> ...
+# XPath functions combined with paths anywhere else.
+rule high xpath.injection in bare, squote, dquote where bytes "'\"[]" = <dcall> ... <call> | <call> ... <dcall>
+rule high xpath.injection in bare, squote, dquote = <call> ... (<desc> | <wcard>) | (<desc> | <wcard>) ... <call>
+
+expect high xpath.injection "' or count(//user)>0 or 'a'='b"
+expect high xpath.injection "'] | //user/password | a['"
+expect high xpath.injection "admin' and string-length(//password)>5 and '1'='1"
+expect high xpath.injection "ancestor::*/password"
+expect high xpath.injection "x'] | //password | //a['"
+expect high xpath.injection "x'] | //user/password"
+expect high xpath.injection "x'] | /* or '1'='1"
+expect medium xpath.query_standalone "//div[@class='item']/a[contains(@href,'x')]"
+expect none "https://example.com/a/b"
+expect none "foo | bar"
+expect none "std::vector<int>"
+expect none "div[class=\"pt_product-search-result\"][id=\"wrapper\"]:nth-child(3)"
+expect none "google_tag_manager[\"rm\"][\"13306464\"](32)"
+expect none "Qe7;Lm+v|//Kd]((4&1zPq~Rt,9Xc"
+expect none "pR2@w!Lz|/*[Hq]<tWn#Ys5^Ue"
+expect none "Vb8?xT:Gs|/* Q[2`[,-k]!(%y:1/+mv"
+expect none "Zh4&kN=Pq|//Rm<IJ+QC88*7-"
+expect none "list.contains(item) || //cdn.example.com/x.js"

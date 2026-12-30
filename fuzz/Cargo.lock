@@ -3152,6 +3152,7 @@ dependencies = [
  "wafi-common",
  "wafi-compare",
  "wafi-core",
+ "wafi-grammar",
  "wafi-guard",
  "wafi-http",
  "wafi-http-types",
@@ -3160,6 +3161,10 @@ dependencies = [
  "wafi-modsec",
  "wafi-semantic",
 ]
+
+[[package]]
+name = "wafi-grammar"
+version = "0.1.0"
 
 [[package]]
 name = "wafi-guard"
@@ -3240,6 +3245,9 @@ dependencies = [
 [[package]]
 name = "wafi-semantic"
 version = "0.1.0"
+dependencies = [
+ "wafi-grammar",
+]
 
 [[package]]
 name = "want"

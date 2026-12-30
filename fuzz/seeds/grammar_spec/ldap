@@ -1,0 +1,114 @@
+# LDAP search filters (RFC 4515, RFC 4526 absolute filters), for
+# wafi-grammar (docs/semantic-declarative-engine.md).
+#
+# A value lands either inside an assertion value, `(attr=` VALUE `)`
+# (context `value`), or is a whole filter (context `bare`). In `value` the
+# value escapes when it closes the item's `(`; the rules then say what it
+# builds after the escape.
+
+language ldap
+limit scan 262144
+limit tokens 65536
+limit depth 32
+
+set known_attr ci uid cn sn ou dc dn o c mail email objectclass userpassword
+set known_attr ci password pass pwd samaccountname userprincipalname
+set known_attr ci distinguishedname member memberof givenname displayname
+set known_attr ci description telephonenumber employeenumber entrydn userid
+set known_attr ci username user login account role group admin
+
+# Inside an assertion value, up to the `)` that ends the item. RFC 4515
+# escapes `(`, `)`, `*`, `\` and NUL inside values, and values are UTF-8: a
+# byte outside a well-formed UTF-8 sequence is no value byte (binary data is
+# no filter; an LDAP server rejects or never matches such an assertion).
+mode value
+token rparen ")"                    close paren -> filter
+token vbad   "("
+token star   "*"
+token nul    /\x00|%00|\\x00|\\00/
+token hex    /\\[0-9A-Fa-f][0-9A-Fa-f]/
+token space  /[ \t]+/
+token vword  /([\x01-\x08\x0a-\x1f!-$&-'+-\[\]-\x7f]|[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf][\x80-\xbf]|[\xf0-\xf4][\x80-\xbf][\x80-\xbf][\x80-\xbf])+|%|\\/
+
+# Filter syntax: `(`, `)`, `&`, `|`, `!`, attribute, filter type.
+mode filter
+token lparen "("                    open paren
+token rparen ")"                    close paren
+token and    "&"
+token or     "|"
+token not    "!"
+token star   "*"
+token op     /[~<>:]?=/             -> value
+token oid    /[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)*/
+token num    /[0-9]+(\.[0-9]+)*/
+token attr   /[A-Za-z][A-Za-z0-9;.\-]*/
+token nul    /\x00|%00|\\x00|\\00/
+token space  /[ \t]+/
+
+# On a tie the earlier context names the finding: a whole filter reads as one.
+context bare  mode filter
+context value mode value stack paren
+
+def vtok   = vword | star | hex
+# A value as an application writes one: at most one run of spaces.
+def val    = <vtok>+ (space <vtok>*)? | space <vtok>*
+def cval   = vword+ (space vword*)? | space vword*
+def wval   = (<vtok> | space)* star (<vtok> | space)*
+def attrx  = attr | oid
+def item   = lparen <attrx> op <val> (rparen | $) | lparen attr:known_attr op rparen
+def comp   = lparen (and | or | not) (lparen <attrx> op | <attrx> op)
+
+# -- After breaking out of the assertion value -------------------------------
+
+# The value, a well-formed assertion value up to the escape, closes the item
+# (and the filters around it) and truncates the rest of the host filter:
+# `*))%00`, `admin))\0`.
+rule high ldap.filter_injection in value = ^ (<vtok> | space)* @ rparen+ nul
+# An RFC 4526 absolute true/false filter: `admin)(&)`, `*)(&`, `)(|)`.
+rule high ldap.filter_injection in value = @ ... rparen lparen (and | or) (rparen | $)
+# A compound filter: `admin)(&(password=*))`, `)(|(cn=*))`, `admin*)((|userpassword=*)`.
+rule high ldap.filter_injection in value = @ ... rparen lparen? <comp>
+# A wildcard item: `*)(uid=*))(|(uid=*`, `*)(objectClass=*`.
+rule high ldap.filter_injection in value = @ ... rparen lparen <attrx> op <wval> (rparen | $)
+# Two items, or an item and a NUL truncation: `x)(uid=a)(cn=b)`, `)(cn=))\0`.
+rule high ldap.filter_injection in value = @ ... rparen <item> <item>
+rule high ldap.filter_injection in value = @ ... rparen <item> rparen* nul
+# One item on a directory attribute: `x)(uid=admin)`.
+rule medium ldap.filter_injection in value = @ ... rparen lparen attr:known_attr op <val> (rparen | $)
+
+# -- The value as a whole filter ----------------------------------------------
+
+# A complete, plain directory query (no `|`, wildcard, escape, NUL or empty
+# value): what a search box or an API that takes filters sends.
+rule medium ldap.filter_standalone in bare where whole, balanced = lparen (and | not) lparen (lparen | rparen | and | not | <attrx> op <cval>)*
+# Any other compound filter.
+rule high ldap.filter_injection in bare = lparen (and | or | not) lparen <attrx> op <wval> (rparen | $)
+rule high ldap.filter_injection in bare = lparen (and | or | not) <item> <item>
+rule high ldap.filter_injection in bare = lparen (and | or | not) lparen attr:known_attr op
+rule medium ldap.filter_injection in bare = lparen (and | or | not) <item>
+# The PayloadsAllTheThings probe.
+rule medium ldap.filter_injection in bare = ^ star lparen rparen or (and "'" | "%26'") $
+
+# -- Corpus ------------------------------------------------------------------
+
+expect high ldap.filter_injection "*)(uid=*))(|(uid=*"
+expect high ldap.filter_injection "admin)(&(password=*))"
+expect high ldap.filter_injection "*)(objectClass=*"
+expect high ldap.filter_injection ")(|(cn=*))"
+expect high ldap.filter_injection "(|(uid=admin)(uid=root))"
+expect high ldap.filter_injection "admin)(&)"
+expect high ldap.filter_injection "*)(&"
+expect high ldap.filter_injection "*))%00"
+expect high ldap.filter_injection ")(cn=))\0"
+expect high ldap.filter_injection "admin*)((|userpassword=*)"
+expect medium ldap.filter_injection "*()|&'"
+expect medium ldap.filter_standalone "(&(objectClass=user)(cn=John))"
+expect none "(foo) (bar)"
+expect none "func(a=1)"
+expect none "(2024)"
+expect none "hello (world)"
+expect none "I like this (a lot)(really)"
+expect none "price (USD)"
+
+===
+*)(uid=*))(|(uid=*

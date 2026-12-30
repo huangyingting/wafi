@@ -21,6 +21,7 @@ wafi-core = { path = "../crates/wafi-core", features = ["test-hooks"] }
 wafi-guard = { path = "../crates/wafi-guard" }
 wafi-modsec = { path = "../crates/wafi-modsec" }
 wafi-semantic = { path = "../crates/wafi-semantic" }
+wafi-grammar = { path = "../crates/wafi-grammar" }
 wafi-http = { path = "../crates/wafi-http" }
 wafi-http-types = { path = "../crates/wafi-http-types" }
 wafi-inspect = { path = "../crates/wafi-inspect" }
@@ -338,6 +339,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "grammar_spec"
+path = "fuzz_targets/grammar_spec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "graphql_parse"
 path = "fuzz_targets/graphql_parse.rs"
 test = false
@@ -347,6 +355,13 @@ bench = false
 [[bin]]
 name = "protobuf_inspect"
 path = "fuzz_targets/protobuf_inspect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "grammar_match"
+path = "fuzz_targets/grammar_match.rs"
 test = false
 doc = false
 bench = false
