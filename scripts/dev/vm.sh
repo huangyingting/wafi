@@ -49,7 +49,12 @@ ssh "$VM" "source ~/.cargo/env; ulimit -n 1048576 2>/dev/null; \
   cd /mnt/build/out-$LABEL && OUT=/mnt/build/out-$LABEL TREE=/mnt/build/src-$NAME TARGET_NAME=$NAME \
   TARGET_ROOT=/mnt/build TESTDATA=/mnt/build/testdata ./gates.sh $LABEL $*"
 code=$?
-mkdir -p ~/wafi-work/verify/build-sea/$LABEL
-rsync -a --delete --exclude /gates.sh --exclude /redis/ "$VM:/mnt/build/out-$LABEL/" ~/wafi-work/verify/build-sea/$LABEL/
+# A run cut short (a Spot eviction wipes /mnt) must not leave an earlier
+# run's report looking like this one's.
+rm -rf ~/wafi-work/verify/build-sea/$LABEL && mkdir -p ~/wafi-work/verify/build-sea/$LABEL
+if ! rsync -a --exclude /gates.sh --exclude /redis/ "$VM:/mnt/build/out-$LABEL/" ~/wafi-work/verify/build-sea/$LABEL/; then
+  echo "vm.sh $LABEL: no report (the VM went away?): run it again" >&2
+  exit 1
+fi
 cat ~/wafi-work/verify/build-sea/$LABEL/report.txt
 exit $code
