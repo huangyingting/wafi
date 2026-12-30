@@ -1194,7 +1194,7 @@ still caught):
 | `val/benign_full` FPR | 1.498% (1,596) | 1.402% (1,494) |
 | `eval_temporal/attacks_in_scope` TPR | 77.259% | 77.259% |
 | `eval_temporal/benign_full` FPR | 60.215% (112) | 24.731% (46) |
-| `api_security/cves_api_security` TPR | 12.123% | 12.123% |
+| `api_security/cves_api_security` TPR (as then measured; now gated as `cves_api_security_temporal`, 8.664% before and after) | 12.123% | 12.123% |
 
 (Every source counted, as the regression check counts. Without
 `crs_regression`, as in the table above: 93.40 / 96.38 / 44.59% TPR,
@@ -1689,26 +1689,29 @@ the CRS version and the check prints a note when it differs).
 
 ### The current baseline (2026-12-30)
 
-Commit `22f6588` (the rates of `val` and `eval_temporal` as first
-measured at `9ad67c6`; the API security CVEs became their non-holdout
-part there), CRS 4.32.0, snapshot `20261230_v2.1` (salt `wafi-split-v2`).
-Every source is counted (`crs_regression` too).
+Commit `2533584f`, CRS 4.32.0, snapshot `20261230_v2.1` (salt
+`wafi-split-v2`). Every source is counted (`crs_regression` too). The
+rates of the first baseline on v2.1 (`9ad67c6`; the API security CVEs as
+their non-holdout part, `22f6588`) are in brackets; the changes are the
+false-positive fixes and the shell analyser's reading of command
+substitutions after a quote breakout, both described in
+[Where the default's false positives on v2.1 came from](#where-the-defaults-false-positives-on-v21-came-from-and-what-was-fixed).
 
 | Slice | `n` | Metric | Rate |
 | --- | ---: | --- | ---: |
-| `val/attacks_in_scope` | 30,889 | TPR | 92.816% |
-| | 28,861 | `strong_construct` | 96.282% |
-| | 2,028 | `minimal_probe` | 43.491% |
-| `val/benign_hard` | 34,217 | FPR | 1.017% |
-| | 11,043 | `api` | 0.688% |
-| | 18,957 | `cookies` | 0.554% |
-| | 4,217 | `prose` | 3.960% |
-| `val/benign_full` | 106,525 | FPR | 1.498% |
-| `eval_temporal/attacks_in_scope` | 1,007 | TPR | 77.259% |
-| | 735 | `strong_construct` | 93.333% |
-| | 272 | `minimal_probe` | 33.824% |
-| `eval_temporal/benign_full` | 186 | FPR | 60.215% |
-| `api_security/cves_api_security_temporal` | 681 | TPR | 8.664% |
+| `val/attacks_in_scope` | 30,889 | TPR | 92.868% (92.816%) |
+| | 28,861 | `strong_construct` | 96.338% (96.282%) |
+| | 2,028 | `minimal_probe` | 43.491% (43.491%) |
+| `val/benign_hard` | 34,217 | FPR | 0.821% (1.017%) |
+| | 11,043 | `api` | 0.688% (0.688%) |
+| | 18,957 | `cookies` | 0.554% (0.554%) |
+| | 4,217 | `prose` | 2.371% (3.960%) |
+| `val/benign_full` | 106,525 | FPR | 1.402% (1.498%) |
+| `eval_temporal/attacks_in_scope` | 1,007 | TPR | 77.259% (77.259%) |
+| | 735 | `strong_construct` | 93.333% (93.333%) |
+| | 272 | `minimal_probe` | 33.824% (33.824%) |
+| `eval_temporal/benign_full` | 186 | FPR | 24.731% (60.215%) |
+| `api_security/cves_api_security_temporal` | 681 | TPR | 8.664% (8.664%) |
 
 - These are the combination's default (above) measured through the
   gateway's code. At `9ad67c6`, `combo_dump` with `combo.py conf` gave
