@@ -2,7 +2,7 @@
 
 How the two non-CRS WAFs of the evaluation detect attacks, why their
 numbers came out as they did (docs/evaluation.md, comparators;
-docs/proxy-comparison.md), and the ideas WaFi takes from them. Analysis of
+docs/proxy-benchmark-results.md), and the ideas WaFi takes from them. Analysis of
 2026-12-28.
 
 **Sources and limits.**

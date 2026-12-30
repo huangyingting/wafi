@@ -14,7 +14,7 @@ Spot GPU LLM service for Asia (README.md).
 | Crate | What it holds |
 | --- | --- |
 | `wafi-common` | in-house replacements: codecs, a bounded cache (S3-FIFO), per-request arenas (`arena`), metrics, YAML, Unicode (NFC/NFD/NFKC/UTS #39 skeletons/IDNA), ECMA-262 regex checker, SIMD level selection (`simd`), httpdate/glob/rand/ct_eq |
-| `wafi-core` | gateway core: proxy, static files, WAF glue, TLS/ACME, edge security, JSON + JSON Schema, Redis/DNS clients, MaxMind reader, L4 protocol inspectors (PostgreSQL, MySQL, Redis, SSH) |
+| `wafi-core` | gateway core: proxy, static files, WAF glue and its built-in rule files (`waf/`: engine settings, CRS settings for the LLM API, semantic rules), API protection (`api/`), TLS/ACME, edge security, JSON + JSON Schema, Redis/DNS clients, MaxMind reader, L4 protocol inspectors (PostgreSQL, MySQL, Redis, SSH) |
 | `wafi-http-types` | the HTTP message model (Request, Response, Uri, headers, Method, StatusCode, Version, Extensions) and the body traits |
 | `wafi-http` | HTTP/1.1, HTTP/2 and HTTP/3 codecs and server/client drivers on shared semantics and limits, router, WHATWG URL parser, SSE, WebSocket (docs/http-architecture.md) |
 | `wafi-modsec` | the WAF engine: SecLang parser, ModSecurity v3.0.19 semantics, operators, transformations, libinjection port |
@@ -29,6 +29,12 @@ Spot GPU LLM service for Asia (README.md).
 | `wafi-controller`, `wafi-node-agent`, `wafi-mock-llm` | Fleet control-plane controller, GPU node agent, local mock LLM server |
 | `tools/compare` | differential tests and benchmarks against the crates we replaced (own workspace) |
 | `fuzz/` | cargo-fuzz targets (own workspace) |
+
+Every protection takes one switch, `mode = "off" | "detect" | "block"`
+(`wafi_core::mode::Mode`; sensitive data adds `redact`): `[waf]`, a site's
+`waf`, `[sites.api]` and each of its parts. The gateway assembles the WAF's
+rules itself from `[waf] crs` (the CRS directory), `semantic` (on by
+default) and `rules` (extra files) (docs/gateway.md).
 
 ## 2. Goals
 
@@ -64,7 +70,7 @@ Spot GPU LLM service for Asia (README.md).
    Caffeine/quick_cache (caches). Borrow techniques freely; verbatim code
    needs a licence check and a NOTICE.
 4. **Gateway throughput vs nginx**, both plain serving and full-CRS WAF CPU
-   cost (docs/proxy-comparison.md, docs/performance-architecture.md).
+   cost (docs/proxy-benchmark-results.md, docs/performance-architecture.md).
 
 ### Optimisation policy
 
@@ -134,13 +140,16 @@ FUZZ_DIR=crates/wafi-http/fuzz fuzz/run.sh 60   # the HTTP/1.1 and HTTP/2 codecs
 
 | Topic | Document |
 | --- | --- |
+| configuration and features | docs/gateway.md |
+| threat model and controls; every finding and its fix | docs/security-model.md, docs/security-findings.md |
 | security rules, review checklist, test catalog | docs/security-practices.md |
 | unified contract-driven API security architecture | docs/api-security-contract.md |
 | performance rules and pitfalls | docs/performance-practices.md, docs/performance-tuning.md |
 | workflow and differential-testing lessons | docs/engineering-lessons.md |
 | testing | docs/testing.md |
 | results per component vs replaced crate and best in class | docs/component-results.md |
-| WAF vs libmodsecurity/Coraza, feature parity | docs/waf-comparison.md, docs/waf-feature-parity.md |
+| gateway vs nginx, HAProxy, Envoy, Caddy: results, test cases | docs/proxy-benchmark-results.md, docs/proxy-benchmark-cases.md, docs/evaluation.md |
+| WAF engine vs libmodsecurity/Coraza, feature parity; non-CRS WAFs | docs/waf-engine-benchmark.md, docs/waf-feature-parity.md, docs/waf-beyond-crs.md |
 | semantic engine; languages as declarative specs | docs/waf-semantic-engine.md, docs/semantic-declarative-engine.md |
 | test machines, build VM, rigs, CPU families | docs/agent-workloads.md, docs/build-and-rigs.md, docs/azure-vm-sizes.md |
 | dated owner decisions | docs/decisions.md |

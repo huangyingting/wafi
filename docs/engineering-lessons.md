@@ -172,7 +172,7 @@ something that went wrong or nearly did.
     changed 1.6% of its verdicts between two fresh deployments and learned
     to pass 340 more payloads from a replayed set. Measure such an engine
     from a fresh deployment every time, report the spread, and keep
-    WaFi's own scoring frozen (docs/waf-competitors.md).
+    WaFi's own scoring frozen (docs/waf-beyond-crs.md).
 16. **The same rules give the same detection.** WaFi, nginx + ModSecurity
     and Caddy + Coraza with CRS 4.32 tie within a point on every detection
     set; the engine shows in throughput, evasions and body coverage. To

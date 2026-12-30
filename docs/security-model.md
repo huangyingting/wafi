@@ -1,4 +1,4 @@
-# Security
+# Security model: threats and controls
 
 Every security finding so far, its fix and its regression test: [security-findings.md](security-findings.md).
 Distilled security rules, invariants, review checklist, and test-case catalog: [security-practices.md](security-practices.md).
@@ -27,14 +27,14 @@ Distilled security rules, invariants, review checklist, and test-case catalog: [
 | Cross-origin abuse (CORS) | Allowed origins only (exact or `*.domain`); `*` with credentials refused; preflights answered without passing upstream; `Vary: Origin` |
 | Cache poisoning or leaks between users | RFC 9111: nothing `private`, `no-store` or with `Set-Cookie`; authenticated requests share only `public` responses; `Vary` respected (encoded bodies vary on `Accept-Encoding`); clients' `Cache-Control` ignored by default (no cache busting); bounded memory |
 | Duplicate side effects from retries | POST/PATCH sent again only when nothing reached the upstream (unless allowed), as nginx |
-| Attacks over gRPC | Calls pass the same bans, policy rules, rate limits, authentication and WAF (headers and path) as other requests, refused in gRPC's form; only on sites that enable it; each message limited to `max_body_bytes`; an oversized message is not counted against the upstream |
+| Attacks over gRPC | Calls pass the same bans, policy rules, rate limits, authentication and WAF (headers and path) as other requests, refused in gRPC's form; only on sites that enable it (`grpc = true`); with `[sites.api.grpc]`, method lists, descriptor-set validation and the messages' text fields inspected by the semantic rules; each message limited to `max_body_bytes`; an oversized message is not counted against the upstream |
 | Abuse of TCP (layer 4) listeners | Bans and the XDP filter as for HTTP; allow lists; connection caps per client (IPv6 per /64); idle connections closed; TLS passthrough routed by name without decrypting |
 | A faulty or hostile plugin | proxy-wasm plugins run in WebAssembly: no files, environment or sockets; HTTP calls only to upstreams the configuration names, on paths it cannot turn into other hosts; memory cap; per-callback time limit; a trapped instance is replaced and its request refused (unless `fail_open`); the module's SHA-256 can be pinned |
 | Certificate abuse (on-demand TLS) | Names issued only if allowed (patterns or an `ask` service); per-minute issuance cap; refusals cached (bounded memory); renewals re-checked |
 | Outage during changes | Reloads and upgrades hand the listening sockets to a new process (no refused connection); a configuration that fails to start leaves the running gateway serving |
 | WAF denial of service | Linear-time regex engine (no catastrophic backtracking); no request decompression (no zip bombs) |
 | Log flooding | Bounded log queues (dropped and counted, never blocking requests); logs rotated at 512 MB, checked hourly |
-| Injection / scanners / known exploits in headers, URI, query | Embedded OWASP CRS 4.32 (zentinel-modsec), anomaly scoring, early blocking; per-site tuning |
+| Injection / scanners / known exploits in headers, URI, query | OWASP CRS 4.32 on the in-house engine (wafi-modsec) with the semantic engine's rules, anomaly scoring, early blocking; per-site tuning |
 | Known-bad networks, unwanted regions, abusive sources | Policy rules on IP sets (inline, files, refreshed feeds such as Spamhaus DROP), country and ASN, DNS blocklists; automatic bans after repeated blocks; operator bans |
 | Bots, credential stuffing, scraping | Per-route rate limits (by IP, header, JA4, ...), browser proof-of-work challenge, crawler verification by reverse+forward DNS, JA4 TLS fingerprints |
 | Data leakage in responses (proxied apps) | CRS response rules (SQL/stack-trace errors, directory listings, web shells), opt-in per site |
@@ -52,31 +52,45 @@ Distilled security rules, invariants, review checklist, and test-case catalog: [
 
 ## WAF
 
-The gateway embeds [zentinel-modsec](https://github.com/zentinelproxy/zentinel-modsec),
-a pure-Rust ModSecurity engine, with the OWASP Core Rule Set vendored in
-`third_party/coreruleset` (v4.32.0). Rules load in this order:
+The gateway runs its own ModSecurity v3 engine (`wafi-modsec`, begun as a
+copy of zentinel-modsec) with the OWASP Core Rule Set vendored in
+`third_party/coreruleset` (v4.32.0; installed at
+`/usr/share/wafi/coreruleset`). `[waf]` names the CRS directory (`crs`),
+switches the semantic engine's rules (`semantic`, on by default) and adds
+the operator's rule files (`rules`); the gateway assembles the rest itself
+(`crates/wafi-core/src/waf.rs`), in this order:
 
-1. `crates/wafi-core/waf/engine.conf` — engine settings, JSON body parsing.
-2. `crs-setup.conf.example` — CRS defaults (paranoia level 1, threshold 5).
-3. `crates/wafi-core/waf/crs-llm.conf` — WaFi tuning.
+1. `crates/wafi-core/waf/engine.conf` (built in): engine settings, body
+   processors, the body-error rules of `modsecurity.conf-recommended`;
+   then `SecRequestBodyLimit`, the largest `max_body_bytes` of any site.
+2. The CRS's `crs-setup.conf.example`: CRS defaults (paranoia level 1,
+   threshold 5).
+3. `crates/wafi-core/waf/crs-llm.conf` (built in): WaFi tuning for the LLM
+   API.
 4. Tuning generated from the security policy (paranoia, thresholds,
    disabled rules, exclusions, methods and content types, globally and per
-   site, scoped by Host in phase 1 as CRS documents).
-5. CRS rules.
+   site, scoped by Host in phase 1 as CRS documents), response inspection
+   and virtual patches.
+5. The CRS rules, with `crates/wafi-core/waf/semantic.conf` (built in, the
+   `@detectSemantic` rules 210001–210007) before the CRS's blocking
+   evaluation (REQUEST-949), so their anomaly score counts in it.
+6. The operator's `rules`.
 
-WaFi tuning:
+WaFi tuning (`crs-llm.conf`):
 
 * Methods `GET POST`; content type `application/json` only, for the LLM API.
   Reverse-proxy sites get the CRS defaults (forms, uploads, XML) instead.
 * Early blocking, so phase-1 rules stop a request before authentication.
-* Prompt bodies of `/v1/chat/completions` and `/v1/completions` are excluded
+* Body arguments of the completion and embedding endpoints are excluded
   from injection rule families (SQLi, XSS, RCE, PHP, LFI/RFI, Java, generic,
   protocol). Prompts legitimately contain code, SQL and markup that the
   backend never executes; inspecting them would block normal use. Headers,
   URI and query strings are still inspected, and the gateway validates the
   body's structure itself. Prompt risks are handled by LLM protection below.
 
-`[waf] mode` is `block` (reject with 403), `detect` (record only) or `off`.
+`[waf] mode` is `block` (reject with 403), `detect` (record only) or `off`,
+the switch every protection takes (a site's `waf`, `[sites.api]` and each
+of its parts).
 Matches are logged with the rule IDs that detected something, counted in
 `wafi_gateway_waf_matches_total{mode}` and
 `wafi_gateway_waf_rule_matches_total{rule}`, and recorded in the request log
@@ -90,10 +104,10 @@ switched, and the gateway is reloaded (and switched back if it refuses). The
 smoke test is what caught CRS 4.31's change to `allowed_methods`, which would
 otherwise have blocked every request.
 
-The engine is young; the CRS regression suite passes 97.7% of runnable cases
-upstream. A managed WAF/DDoS layer in front of the gateway is tracked in
-issue #25; when one is used, configure `[edge] trusted_proxies` and
-`require_header`.
+The engine passes every case of the CRS 4.32 regression corpus
+(`scripts/crs-conformance.sh`, an exact count gate). A managed WAF/DDoS
+layer in front of the gateway is tracked in issue #25; when one is used,
+configure `[edge] trusted_proxies` and `require_header`.
 
 ## Security policy
 

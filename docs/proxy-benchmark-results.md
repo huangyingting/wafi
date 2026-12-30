@@ -1,11 +1,11 @@
-# WaFi against nginx, HAProxy, Envoy and Caddy
+# Proxy benchmark results: WaFi against nginx, HAProxy, Envoy and Caddy
 
 Results of the full evaluations of 2026-12-29 (latest) and 2026-12-28,
 and of the proxy and WAF comparison of 2026-12-27, and why the numbers come
 out as they do. The evaluation's design and every scenario:
 [evaluation.md](evaluation.md). How to repeat every test:
-[proxy-benchmark.md](proxy-benchmark.md). The WAF engine on its own,
-against libmodsecurity and Coraza: [waf-comparison.md](waf-comparison.md).
+[proxy-benchmark-cases.md](proxy-benchmark-cases.md). The WAF engine on its own,
+against libmodsecurity and Coraza: [waf-engine-benchmark.md](waf-engine-benchmark.md).
 
 ## The evaluation of 2026-12-29 (security/review `53cf06c`)
 
@@ -192,7 +192,7 @@ the most and blocks the most legitimate traffic; it also learns from what it
 sees, so its verdicts move with traffic (two fresh deployments differ on 1.6%
 of verdicts). SafeLine (semantic analysis) almost never blocks legitimate
 traffic and misses much, including every Log4Shell variant. How each works
-and what WaFi takes from them: [waf-competitors.md](waf-competitors.md).
+and what WaFi takes from them: [waf-beyond-crs.md](waf-beyond-crs.md).
 
 **Azure Application Gateway WAF_v2** (DRS 2.1, one paid test on rig 4;
 details in [evaluation.md](evaluation.md), "Azure Application Gateway WAF"):
@@ -354,7 +354,7 @@ measured during each attack. Requests/s served and p99:
 
 The engine runs the same rules with the same verdicts (CRS corpus
 5,463/5,463, the ModSecurity v3 suites). It avoids most of the work the
-others repeat for every request ([waf-comparison.md](waf-comparison.md#where-the-difference-comes-from)):
+others repeat for every request ([waf-engine-benchmark.md](waf-engine-benchmark.md#where-the-difference-comes-from)):
 
 - **A literal prefilter.** The strings each rule's regex needs are found for
   all rules in one pass over a value. A rule whose strings are absent never

@@ -6,7 +6,7 @@ commit c87a00b (merged to `main` as 9170159;
 `2487e5c6…`).
 
 A snapshot of that build, when the gateway still used hyper; current
-results: docs/proxy-comparison.md.
+results: docs/proxy-benchmark-results.md.
 
 * Raw data: `proxies.json` (every run, with its `round`) and `xdp.json`
   (floods).

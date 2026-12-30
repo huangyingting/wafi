@@ -1,4 +1,4 @@
-# Operations
+# Operating the Fleet deployment
 
 ## Prerequisites
 

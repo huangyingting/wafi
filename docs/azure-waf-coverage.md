@@ -35,7 +35,7 @@ this repository ships (`third_party/coreruleset`, 4.32), and writes
   920220, 920341; OWASP 3.2 also 913101–913120) were merged or renumbered
   in CRS 4; loading CRS 3.3.2 runs them as Azure does. WaFi and
   nginx + ModSecurity let through the same 2 of 2,139 CRS 3.3.2 attack
-  tests at the strictest setting (docs/proxy-comparison.md).
+  tests at the strictest setting (docs/proxy-benchmark-results.md).
 - **Azure-only, with WaFi equivalents**: 200002 (failed to parse the body),
   200003 (multipart strict validation), 200004 (unmatched boundary): the
   same ids in `crates/wafi-core/waf/engine.conf`
@@ -54,8 +54,8 @@ this repository ships (`third_party/coreruleset`, 4.32), and writes
   evaluation saw from the other side (CRS PL1 misses Drupalgeddon2,
   ProxyShell and F5 iControl; docs/evaluation.md), and the reason for a
   product/CVE detector pack among the ideas in
-  [waf-competitors.md](waf-competitors.md). The bot manager's role is
-  covered by WaFi's own bot and reputation features (docs/security.md).
+  [waf-beyond-crs.md](waf-beyond-crs.md). The bot manager's role is
+  covered by WaFi's own bot and reputation features (docs/security-model.md).
 - CRS 3.0.2 and 2.2.9 do not load: two syntax forms the parser refused at
   the time. Both rule sets are old (Azure keeps them for existing
   gateways).

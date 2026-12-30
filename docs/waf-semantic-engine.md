@@ -3,7 +3,7 @@
 How WaFi can detect attacks by understanding the payload's language instead
 of matching patterns, built on the libinjection port it already has
 (`crates/wafi-modsec/src/libinjection`, 4.0.3). Motivation and the
-comparison with SafeLine and open-appsec: [waf-competitors.md](waf-competitors.md);
+comparison with SafeLine and open-appsec: [waf-beyond-crs.md](waf-beyond-crs.md);
 issues #112 (headers), #113 (grammar confirmation), #114 (risk tiers), #115
 (decoder chain), #116 (frozen scorer), #118 (shadow mode).
 
@@ -534,7 +534,8 @@ characters: a padded argument was a silent pass (security-findings.md E10).
 A gRPC stream is forwarded as it arrives: the WAF takes the fields of the
 frames read before forwarding, and the guard judges the frames that follow
 (and every frame when the WAF does not take them) with the same
-`@detectSemantic` operator (`incomplete=match`: a finding refuses, any
+`@detectSemantic` operator, when `[waf] semantic` is on
+(`incomplete=match`: a finding refuses, any
 other incomplete inspection is a detect-mode notice).
 
 Each value is inspected once. GraphQL variables in a JSON body that the
@@ -993,7 +994,7 @@ Key takeaways:
 ### Reproducible A/B evaluation & FTW regression export
 
 The canonical blocking SecLang ruleset (`crates/wafi-core/waf/semantic.conf`,
-IDs `210001–210003`, using `@detectSemantic medium decode` with `TX.0..=TX.5`
+IDs `210001–210007`, using `@detectSemantic medium decode` with `TX.0..=TX.5`
 captures) is wired into WaFi's evaluation suite for both local
 in-process and 3-VM Azure rig A/B runs (`crs` vs `semantic` vs `crs+semantic`):
 

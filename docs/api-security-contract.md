@@ -1,8 +1,8 @@
 # Unified Contract-Driven API Security Architecture
 
 Design and industry research for WaFi's contract-driven API security engine
-(`crates/wafi-core/src/api.rs`, `crates/wafi-core/src/api/bola.rs`,
-`crates/wafi-core/src/api_contract.rs` / `edge_guard.rs` / `admin.rs`).
+(`crates/wafi-core/src/api/`: `mod.rs`, `bola.rs`, `sensitive.rs`,
+`protocols.rs`; wired in `edge_guard.rs`, `site_proxy.rs` and `admin.rs`).
 Tracks issues #169, #149, #141, #82, and #57.
 
 ## 1. Core thesis: Security = Contract Diff
@@ -83,7 +83,7 @@ ContractLearner (traffic) ┘       ├─ PathTrie (O(depth) segment trie)
 
 Every deviation emits a typed `ContractDeviation` (`kind`, `status`, `reason`, `severity`, `signal`, `points`):
 
-| `DeviationKind` | Default action (`PolicyMode`) | Reputation signal |
+| `DeviationKind` | Default action (`Mode`) | Reputation signal |
 | --- | --- | --- |
 | `UnknownEndpoint` (Shadow path/method) | follows site `mode` | `api_violation` |
 | `DeprecatedOrZombie` | `detect` | `api_violation` |
@@ -215,9 +215,10 @@ with 0 failures).
   for zero breakage and usable by `wafi-edge` without the LLM crate).
 - Implemented `wafi_core::api::sensitive` (`[sites.api.sensitive_data]`):
   probabilistic sampling, `max_bytes` cap (SSE & large streams untouched),
-  bounded recursive JSONPath field scanning (`$.data[*].id_card`), `log` /
-  `redact` / `block` (502), inventory + OpenAPI `x-wafi-sensitive-data`
-  aggregation, and per-operation JSON array EWMA baseline (`api:excessive_data`).
+  bounded recursive JSONPath field scanning (`$.data[*].id_card`), `mode`
+  `off` / `detect` / `redact` / `block` (502), inventory + OpenAPI
+  `x-wafi-sensitive-data` aggregation, and per-operation JSON array EWMA
+  baseline (`api:excessive_data`).
 
 ### Issue #151 — GraphQL & gRPC (Protobuf) deep protocol security
 

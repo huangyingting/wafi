@@ -221,4 +221,4 @@ Behaviour that changed when h1 and h2 moved onto the shared rules
   the same 19 downgrade probes over HTTP/2 and HTTP/3), smuggler, HTTP
   Garden (docs/evaluation.md C1–C8), and the gateway tests.
 - Performance: instructions per request on the build VM and the rig
-  scenarios (docs/proxy-comparison.md) before and after.
+  scenarios (docs/proxy-benchmark-results.md) before and after.

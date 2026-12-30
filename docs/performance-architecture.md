@@ -3,7 +3,7 @@
 Where WaFi's performance comes from today, what breaks when CPU-heavy
 modules arrive (API gateway, LLM gateway, the semantic engine, an AI WAF),
 and the two framework layers that make every module fast in the same way.
-Measured basis: docs/proxy-comparison.md (2026-12-28) and
+Measured basis: docs/proxy-benchmark-results.md (2026-12-28) and
 docs/flamegraphs/README.md. Tracking: #138 (steps 1–4 of §7, done and closed 2026-12-28) and #140
 (the platform follow-ups).
 

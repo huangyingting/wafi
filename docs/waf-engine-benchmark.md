@@ -1,4 +1,4 @@
-# The WAF against libmodsecurity and Coraza
+# WAF engine benchmark: wafi-modsec against libmodsecurity and Coraza
 
 How wafi-modsec compares with the two other ModSecurity-compatible engines:
 libmodsecurity v3 (C++, the reference implementation) and Coraza v3 (Go).
@@ -72,7 +72,7 @@ on both CPUs, SIMD and `WAFI_SIMD=portable` (133 test binaries each).
 Cold, every request is faster than on 2026-12-26 on both CPUs: GET by 25%
 (AMD) and 20% (Arm); 2 KB JSON by 11% and 8%. Warm, by 40–50%, and 2 KB JSON
 2.2–2.4×. Ice Lake was not re-run here; the rig measurements
-(docs/proxy-comparison.md) cover it end to end.
+(docs/proxy-benchmark-results.md) cover it end to end.
 
 ### 2026-12-26, after the multi-literal matcher (`4a7178e`)
 

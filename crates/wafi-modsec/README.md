@@ -23,7 +23,7 @@ CRS release needs engine work; then check the release in the gateway with
 `wafi-gateway waf update-crs --file ...` or the smoke test in
 `crates/wafi-gateway/tests/crs_update.rs`.
 
-This copy ports libinjection 4.0.3. Its measurements: docs/waf-comparison.md
+This copy ports libinjection 4.0.3. Its measurements: docs/waf-engine-benchmark.md
 and docs/component-results.md. What it supports against ModSecurity v3 and
 Coraza: `docs/v3-compatibility.md`, docs/waf-feature-parity.md. How a rule
 file becomes a decision: `docs/architecture.md`. Upstream's README,

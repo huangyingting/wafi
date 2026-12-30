@@ -6,7 +6,7 @@ security-review passes, the WAFFLED parsing-discrepancy evaluation (#126),
 official conformance suites, differential testing, and fuzzing.
 
 Companion documents:
-- [security.md](security.md): gateway threat model and active controls.
+- [security-model.md](security-model.md): gateway threat model and active controls.
 - [security-findings.md](security-findings.md): full findings register and
   audit-pass log.
 - [engineering-lessons.md](engineering-lessons.md): workflow, differential

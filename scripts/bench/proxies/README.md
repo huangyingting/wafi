@@ -1,6 +1,6 @@
 # Proxy comparison rig
 
-The test cases, and how to repeat them: docs/proxy-benchmark.md. Everything
+The test cases, and how to repeat them: docs/proxy-benchmark-cases.md. Everything
 in one go: `all.sh <wafi-gateway binary> <out dir>`.
 
 wafi-gateway against other reverse proxies, end to end, on Azure Spot VMs

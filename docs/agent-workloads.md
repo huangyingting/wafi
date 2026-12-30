@@ -11,7 +11,7 @@ Why things are the way they are: [decisions.md](decisions.md).
 missing is recreated by the scripts below in about 30 minutes (§3). The
 Fleet deployment (gateway VM, GPU node, actuator function) is recreated
 from `infra/*.bicep` by `scripts/deploy.py <environment file> up`
-(docs/operations.md); environment files and `.secrets/` are not in the
+(docs/fleet-operations.md); environment files and `.secrets/` are not in the
 repository. Open work is in the GitHub issues labelled `follow-up`
 (platform: #140; evaluation and gateway: #108, #120–#122, #130–#134).
 
@@ -169,7 +169,7 @@ Rules of thumb:
 4. When a worker finishes: check its claims (numbers, commit, gates), remove
    its worktree (`git worktree remove`, only if clean), release its rig.
 5. Measure the whole with `parallel.sh`; update
-   [proxy-comparison.md](proxy-comparison.md) and [evaluation.md](evaluation.md).
+   [proxy-benchmark-results.md](proxy-benchmark-results.md) and [evaluation.md](evaluation.md).
 6. Write lessons as they happen ([engineering-lessons.md](engineering-lessons.md),
    [performance-practices.md](performance-practices.md),
    [security-practices.md](security-practices.md), issues indexed by #97).

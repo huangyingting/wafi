@@ -13,7 +13,7 @@ Results and raw data: `bench-results/`. Scripts: `scripts/bench/`.
 Written 2026-12-24, when the gateway still used hyper, h2, reqwest and the
 `http` crate; the lessons name the code as it was then. The HTTP stack has
 since been replaced by WaFi's own (docs/http-architecture.md), and the
-current measurements are in docs/proxy-comparison.md.
+current measurements are in docs/proxy-benchmark-results.md.
 
 ## 0. The bench
 
@@ -544,7 +544,7 @@ Rust `async fn` trap:
 | `server::h1::serve` | **19,704 B** | **5** | ~32 KB | Embedded `Fut` twice across `match stream_pump` arms |
 | `sites::dispatch_direct` | **9,464 B** | **2** | ~18 KB | Embedded both `site_proxy` and unboxed cold cache/filter/handler closure |
 | `site_proxy::handle_inner` | **9,240 B** | **2** | **62 KB** | Unboxed files, gRPC, WebSocket, retries, body buffering, WAF, tracing |
-| `guard::guarded_inner` | **8,264 B** | **2** | **44 KB** | Unboxed rules, auth, API spec, challenge, WAF — despite **never yielding** on the hot path |
+| `edge_guard::guarded_inner` | **8,264 B** | **2** | **44 KB** | Unboxed rules, auth, API spec, challenge, WAF — despite **never yielding** on the hot path |
 | `client::h1::send_inner` | (inlined) | — | — | Unboxed `UpstreamConn::connect` (DNS + TCP + rustls handshake) + 2× `send_on_conn` + streaming write |
 
 Every keep-alive request pushed **~49 KB of stack frames** (larger than the

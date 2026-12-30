@@ -156,4 +156,4 @@ Owner: the security machine.
   it from 941100/941160 (docs/evaluation.md, E11 follow-up). Not yet
   reported upstream.
 - **open-appsec**: its online learning can be taught to pass payloads
-  (docs/waf-competitors.md).
+  (docs/waf-beyond-crs.md).

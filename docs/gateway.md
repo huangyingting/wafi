@@ -75,8 +75,10 @@ sudo wafi-gateway check --config /etc/wafi/gateway.toml
 sudo systemctl enable --now wafi-gateway
 ```
 
-Running `install.sh` again upgrades in place: it replaces the binary and WAF
-rules, validates the existing configuration and restarts the service.
+Running `install.sh` again upgrades in place: it replaces the binaries (the
+WAF's own rule files are built in) and the bundled CRS (unless a newer one
+was installed with `waf update-crs`), validates the existing configuration
+and restarts the service.
 
 Requirements: x86_64 Linux with systemd; ports 443 (and 80 for the redirect)
 reachable; DNS for every site host pointing at the VM before enabling ACME.
@@ -1272,7 +1274,7 @@ refused at load).
   (permessage-deflate) first.
 
 The Autobahn failures in block mode in the 2026-12-29 evaluation
-(docs/proxy-comparison.md, C5) are text messages (cases 12.1, 12.4, 13.*
+(docs/proxy-benchmark-results.md, C5) are text messages (cases 12.1, 12.4, 13.*
 and 9.1 send JSON and HTML files and long text with the text opcode) and are
 not changed by `binary`. The binary cases (12.2 a bitmap, 12.3 German text,
 12.5 a PDF) passed then, when binary messages were not judged; they are
@@ -1527,7 +1529,7 @@ Connections are protected in layers, cheapest first.
 [edge]
 max_connections = 20000            # whole listener
 max_connections_per_ip = 256       # per client (IPv6: per /64)
-requests_per_minute_per_ip = 1200  # before authentication
+requests_per_minute_per_ip = 1200  # before authentication (0: no per-IP budget)
 tls_handshake_timeout_ms = 10000
 header_read_timeout_ms = 10000     # slowloris
 body_read_timeout_ms = 30000       # slow uploads (408)
@@ -2044,8 +2046,9 @@ discovery, positive validation, lifecycle governance and BOLA/IDOR protection.
     of a GraphQL request is a GraphQL-spec error with code `waf`. Projected
     names and values past a byte budget (8 x the request, at least 64 KiB)
     refuse the request (`graphql.too_many_fields`).
-  - gRPC / Protobuf: pure-Rust iterative inspector (`wafi_inspect::protobuf`)
-    with method allow/deny lists, optional `.pb` `FileDescriptorSet` schema
+  - gRPC / Protobuf (`[sites.api.grpc]` needs the site's `grpc = true`):
+    pure-Rust iterative inspector (`wafi_inspect::protobuf`) with method
+    allow/deny lists, optional `.pb` `FileDescriptorSet` schema
     validation (unknown method/field, wire-type mismatch, string & repeated
     limits) or zero-config wire UTF-8 sniffing, bounded `gzip` decompression-bomb
     guard (returns native `grpc-status` headers). The text fields of the

@@ -442,7 +442,7 @@ literal slots for every multiMatch stage (+15%), literal sets capped at 64,
 ranking literal sets before reduction. Costs: ruleset load 0.15 → 0.45 s,
 about 25 MB of literal DFAs per ruleset. Later rounds (prepared TX-only
 initialisation, per-site presets) and the comparison with libmodsecurity
-and Coraza: docs/waf-comparison.md.
+and Coraza: docs/waf-engine-benchmark.md.
 
 The value cache (#134; `engine/values.rs`, `engine/literals.rs`). On a
 2 KB JSON body a phase made 903 cache entries for 75 values and 17 chains,
