@@ -660,7 +660,7 @@ test, `a_waf_flood_on_the_shared_pool_does_not_time_prompts_out`, fills
 every shared thread of the pool with 1.5 s WAF jobs; six prompts are all
 scored within 1 s.
 
-Scheduling before (dedicated threads, commits `a1bcf4`/`af100e9`) and
+Scheduling before (dedicated threads, commits `aa1bcf4`/`af100e9`) and
 after (lane), with a fake scorer of fixed cost (1 ms a batch plus 0.25 ms a
 text): 32 clients send 40 prompts each, `max_concurrency` 2, `max_batch`
 16, on the 48-core build VM. Three runs of three rounds each; there is no
