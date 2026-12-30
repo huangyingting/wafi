@@ -4,7 +4,7 @@
 //!
 //! Usage:
 //!   cargo run --release -p wafi-modsec --example crs_vs_semantic -- \
-//!     --eval $WAFI_DATASETS_DIR/02_splits/train/attacks_in_scope.jsonl.zst \
+//!     --eval $WAFI_DATASETS_DIR/02_splits/val/attacks_in_scope.jsonl.zst \
 //!     [--crs-dir third_party/coreruleset] [--threads 40] [--json-out report.json]
 
 #[path = "common/semantic_rules.rs"]

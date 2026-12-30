@@ -78,7 +78,7 @@ and rich evidence (`matched_snippet`, `also_matched`, `TX.0..=TX.5` captures):
 ### v2.5 hardened evaluation (2026-12-29)
 
 These figures were measured on the retired Dev/Holdout slices; the current baseline,
-on wafi-datasets `train` and `val`, is in docs/evaluation.md ("Baseline on wafi-datasets").
+on wafi-datasets `val`, is in docs/evaluation.md ("Baseline on wafi-datasets").
 
 Two kinds of rows. The E7, E9, E10 and E5 rows are the shipped rule file
 (`crates/wafi-core/waf/semantic.conf`) through `wafi-modsec`
@@ -105,7 +105,7 @@ under the Holdout rule.
 ### Reproducing the numbers (Dev, 2026-12-29)
 
 These figures were measured on the retired Dev/Holdout slices; the current baseline,
-on wafi-datasets `train` and `val`, is in docs/evaluation.md ("Baseline on wafi-datasets").
+on wafi-datasets `val`, is in docs/evaluation.md ("Baseline on wafi-datasets").
 
 `scripts/eval/semantic-eval.sh --slices attacks_in_scope,benign_hard,benign_full`:
 the build VM (Xeon 8370C, 48 vCPU, 24 threads), engine at `a20ac36`, decode on.
@@ -220,7 +220,7 @@ splits the same way.
 ### Compiler-frontend parser evaluation (v1 → v2)
 
 These figures were measured on the retired Dev/Holdout slices; the current baseline,
-on wafi-datasets `train` and `val`, is in docs/evaluation.md ("Baseline on wafi-datasets").
+on wafi-datasets `val`, is in docs/evaluation.md ("Baseline on wafi-datasets").
 
 Measured with `wafi-modsec`'s `semantic_eval` (`decode=true`) against the
 multi-source evaluation corpus (`modsec30d`, `nuclei-cves`, `waftester`,
@@ -857,7 +857,7 @@ and needs the Dev and #158 padding checks before it can be adopted.
 | BlazeHTTP (E7), GoTestWAF false-positive texts, CSIC normal | false positives, the main gain expected |
 | PayloadsAllTheThings/SecLists (E9), nemesida (E13), HttpParams (E16), CVE PoCs (E10) | detection, per language and per position |
 | AutoSpear and WAF-A-MoLE (E15) | adversarial robustness: bypasses found per query budget |
-| wafi-datasets `train` and `val` (and, once per release, `locked_holdout`): `scripts/eval/semantic-eval.sh` | recall per language with intervals, micro and macro; FPR per traffic type; the rule file against the engine; `detect_request`; mutation retention (docs/evaluation.md) |
+| wafi-datasets `val` (and, at a release gate, `locked_holdout`): `scripts/eval/semantic-eval.sh` | recall per language with intervals, micro and macro; FPR per traffic type; the rule file against the engine; `detect_request`; mutation retention (docs/evaluation.md) |
 | CRS regression corpus | confirmation mode's cost in CRS detections, counted and listed |
 | shadow mode (#118) | disagreements on live traffic before switching on |
 
@@ -933,7 +933,7 @@ additional attack languages, and maintains **0.09% FP on BlazeHTTP**
 Evaluated on the stratified multi-source corpus (the retired `semantic-eval` slices: `wamm`, `modsec30d`, `waftester`, `nuclei-cves`, `openappsec-legit`) with strict Dev/Holdout separation (Holdout raw samples never inspected during tuning).
 
 These figures were measured on the retired Dev/Holdout slices; the current baseline,
-on wafi-datasets `train` and `val`, is in docs/evaluation.md ("Baseline on wafi-datasets").
+on wafi-datasets `val`, is in docs/evaluation.md ("Baseline on wafi-datasets").
 
 #### v1 → v2 → v2.1 → v2.2 → v2.3 → v2.4 progression (with bounded decode)
 
@@ -1019,7 +1019,7 @@ LOCAL=1 scripts/eval/semantic-ab.sh \
 
 # The rule file on the wafi-datasets slices (semantic-eval.sh runs this too):
 WAFI_DATASETS_DIR=<artifacts> LOCAL=1 scripts/eval/semantic-ab.sh --profiles semantic \
-  --sets ds-train-attacks_in_scope,ds-train-benign_hard
+  --sets ds-val-attacks_in_scope,ds-val-benign_hard
 
 # Inspect per-class and per-rule verdict deltas between two profiles:
 python3 -I scripts/eval/semantic_ab.py diff \

@@ -9,15 +9,16 @@
 # against CRS, is semantic-ab.sh.
 #
 #   WAFI_DATASETS_DIR=<artifacts> scripts/eval/semantic-eval.sh
-#       [--splits train[,val,eval_temporal]] [--out DIR] [--threads N]
+#       [--splits val[,eval_temporal,train]] [--out DIR] [--threads N]
 #       [--slices attacks_in_scope,benign_hard[,benign_full]]
 #       [--holdout "<reason>"] [--no-decode] [--no-rules]
 #
 #   WAFI_DATASETS_DIR  wafi-datasets' artifacts directory, holding
 #              02_splits/<split>/<slice>.jsonl.zst and 02_splits/manifest.json
 #              (`wafi-ds pull-hf --what splits`); required
-#   --splits   default train (tuning: inspect any record); val is for
-#              calibrating thresholds, eval_temporal holds unseen CVEs
+#   --splits   default val, the baseline (and threshold calibration);
+#              eval_temporal holds unseen CVEs; train is for model training
+#              and diagnosing misses only, never a baseline
 #   --out      where the JSON reports and report.md go;
 #              default ~/wafi-work/reports/semantic-eval/<date>-<commit>
 #   --holdout  also run locked_holdout. Only for a release's final numbers,
@@ -29,7 +30,7 @@ set -euo pipefail
 EVAL=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$EVAL/../.." && pwd)
 DS=${WAFI_DATASETS_DIR:?set WAFI_DATASETS_DIR to the wafi-datasets artifacts directory}
-OUT='' THREADS=$(nproc) SPLITS=train SLICES=attacks_in_scope,benign_hard HOLDOUT=''
+OUT='' THREADS=$(nproc) SPLITS=val SLICES=attacks_in_scope,benign_hard HOLDOUT=''
 DECODE=--decode RULES=1
 while [ $# -gt 0 ]; do
   case $1 in

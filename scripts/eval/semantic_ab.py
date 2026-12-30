@@ -10,7 +10,7 @@ with a fast local feedback loop (no VM required) covering:
               `payloads`, `csic` (--csic-sample 0 = all 61,065 requests),
               `httpparams`, `blazehttp`, and the wafi-datasets slices
               `ds-<split>-<slice>` ($WAFI_DATASETS_DIR/02_splits/<split>/
-              <slice>.jsonl.zst, e.g. `ds-train-attacks_in_scope`;
+              <slice>.jsonl.zst, e.g. `ds-val-attacks_in_scope`;
               locked_holdout only with --holdout, under docs/evaluation.md's
               rule).
               Reports recall %, benign FP %, deltas, req/s, and peak RSS.
@@ -41,7 +41,7 @@ import time
 
 EVAL_DIR = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = EVAL_DIR.parents[1]
-SEMANTIC_RULES = REPO_ROOT / "scripts/bench/eval/semantic-rules.conf"
+SEMANTIC_RULES = REPO_ROOT / "crates/wafi-core/waf/semantic.conf"
 HOLDOUT_USES = REPO_ROOT / "docs/locked-holdout-uses.log"
 DEFAULT_CRS_DIR = REPO_ROOT / "crates/wafi-modsec/test-rules/crs"
 DEFAULT_UNICODE_MAP = REPO_ROOT / "crates/wafi-modsec/tests/data/unicode.mapping"
@@ -107,12 +107,22 @@ def build_profile_conf(
     lines = [f"Include {base_conf}"]
     if profile in ("crs", "crs+semantic"):
         setup = crs_dir / "crs-setup.conf"
+        if not setup.exists():
+            setup = crs_dir / "crs-setup.conf.example"
         rules_glob = crs_dir / "rules" / "*.conf"
         if not setup.exists():
             sys.exit(f"CRS setup not found at {setup}; pass --crs-dir")
         lines.append(f"Include {setup}")
-        lines.append(f"Include {rules_glob}")
-    if profile in ("semantic", "crs+semantic"):
+        if profile == "crs":
+            lines.append(f"Include {rules_glob}")
+        else:
+            # As the gateway does: the semantic rules before CRS's REQUEST-949.
+            rules = sorted(rules_glob.parent.glob("*.conf"))
+            before = [f for f in rules if f.name < "REQUEST-949"]
+            lines += [f"Include {f}" for f in before]
+            lines.append(f"Include {SEMANTIC_RULES}")
+            lines += [f"Include {f}" for f in rules[len(before):]]
+    if profile == "semantic":
         lines.append(f"Include {SEMANTIC_RULES}")
     elif profile == "semantic-decode":
         lines.append(
@@ -145,7 +155,7 @@ def build_profile_conf(
             'REQUEST_HEADERS:User-Agent|REQUEST_HEADERS:Referer "@detectXSS" '
             '"id:210202,phase:2,deny,status:403,log,t:none,t:utf8toUnicode,t:urlDecodeUni,t:removeNulls"'
         )
-    elif profile not in ("crs",):
+    elif profile not in ("crs", "crs+semantic"):
         sys.exit(f"unknown profile: {profile} (supported: {', '.join(SUPPORTED_PROFILES)})")
     out.write_text("\n".join(lines) + "\n")
     return out

@@ -128,9 +128,9 @@ there); the evaluation reads `$WAFI_DATASETS_DIR/02_splits/<split>/<slice>.jsonl
 
 | Split | Use |
 | --- | --- |
-| `train` | tuning: look at any record, miss or false positive |
-| `val` | calibrating thresholds; quote it next to `train` |
-| `locked_holdout` | a release's final numbers only (the rule below) |
+| `train` | model training (wafi-guard); diagnosing misses (`--splits train`); never a baseline |
+| `val` | the baseline and threshold calibration: the numbers we quote |
+| `locked_holdout` | a release's final numbers only, at the release gate (the rule below) |
 | `eval_temporal` | CVEs newer than everything else (zero-shot) |
 | `api_security` | API security CVEs (`api_cve_eval`) |
 
@@ -142,8 +142,8 @@ One command checks the slices against `02_splits/manifest.json`, runs
 
 ```bash
 export WAFI_DATASETS_DIR=<wafi-datasets artifacts>
-scripts/eval/semantic-eval.sh                       # train: attacks_in_scope, benign_hard
-scripts/eval/semantic-eval.sh --splits train,val --slices attacks_in_scope,benign_hard,benign_full
+scripts/eval/semantic-eval.sh --slices attacks_in_scope,benign_hard,benign_full   # val: the baseline
+scripts/eval/semantic-eval.sh --splits train        # diagnosing misses on train (not a baseline)
 scripts/eval/semantic-eval.sh --holdout "v2.6 release numbers"   # adds locked_holdout; see the rule below
 ```
 
@@ -206,8 +206,9 @@ not counted; the report gives how many requests each applies to.
 complements E15, which searches for bypasses of SQL injection adaptively.
 
 **Holdout rule.**
-1. `train` is for development: look at any record, miss or false
-   positive, and tune on them. `val` calibrates thresholds.
+1. `train` is for model training, and for diagnosing misses: look at
+   any record there. `val` gives the baseline and calibrates thresholds
+   (owner, 2026-12-30). Neither is a release's final number.
 2. `locked_holdout` gives a release's final numbers, once, after tuning has
    stopped: `semantic-eval.sh --holdout "<release and why>"`, from a clean,
    committed tree. The scripts append each use (date, commit, user, reason)
@@ -234,61 +235,58 @@ until a new holdout is cut.
 
 ### Baseline on wafi-datasets (2026-12-30)
 
-The first numbers on wafi-datasets, replacing the retired Dev/Holdout
-figures as the reference (those stay in docs/waf-semantic-engine.md and
-docs/semantic-declarative-engine.md, labelled). Engine at `b5a67f1`
-(tooling `2c23d55`), release build, decode on, 8 threads on this
-machine's Xeon Platinum 8370C (8 vCPU); snapshot `20261230_v1.0` (splits
-built 2026-12-30T02:17Z, salt `wafi-semantic-eval-v1`). Run:
-`scripts/eval/semantic-eval.sh --splits train,val --slices
-attacks_in_scope,benign_hard,benign_full` (20 minutes, most of it the
-rule file's replay of the benign slices). `locked_holdout` and
+The first numbers on wafi-datasets, on `val` (the baseline split),
+replacing the retired Dev/Holdout figures as the reference (those stay in
+docs/waf-semantic-engine.md and docs/semantic-declarative-engine.md,
+labelled). Engine and rule file at `b5a67f1` (the rule file then at
+`scripts/bench/eval/semantic-rules.conf`, now
+`crates/wafi-core/waf/semantic.conf`), tooling `2c23d55`, release build,
+decode on, 8 threads on a Xeon Platinum 8370C (8 vCPU); snapshot
+`20261230_v1.0` (splits built 2026-12-30T02:17Z, salt
+`wafi-semantic-eval-v1`). Run: `scripts/eval/semantic-eval.sh --slices
+attacks_in_scope,benign_hard,benign_full`. `locked_holdout` and
 `eval_temporal` were not run.
 
-| Split | Slice | `n` | engine M+ / H | rule file refused (M+) |
-| --- | --- | ---: | ---: | ---: |
-| train | `attacks_in_scope` (recall) | 217,939 | 82.357% / 75.297% | 83.940% (182,937) |
-| train | `benign_hard` (FPR) | 230,468 | 0.488% / 0.165% | 0.339% (781) |
-| train | `benign_full` (FPR) | 779,819 | 0.294% / 0.073% | 0.288% (2,242) |
-| val | `attacks_in_scope` (recall) | 28,727 | 86.459% / 78.790% | 88.102% (25,309) |
-| val | `benign_hard` (FPR) | 31,166 | 0.244% / 0.087% | 0.234% (73) |
-| val | `benign_full` (FPR) | 104,468 | 0.236% / 0.040% | 0.255% (266) |
+| Slice | `n` | engine M+ / H | rule file refused (M+) |
+| --- | ---: | ---: | ---: |
+| `attacks_in_scope` (recall) | 28,727 | 86.459% / 78.790% | 88.102% (25,309) |
+| `benign_hard` (FPR) | 31,166 | 0.244% / 0.087% | 0.234% (73) |
+| `benign_full` (FPR) | 104,468 | 0.236% / 0.040% | 0.255% (266) |
 
 Attack recall counts every in-scope request, `minimal_probe` ones too
-(train: 22,572 requests, 13.8% M+); `strong_construct` alone is 90.28% /
-82.60% M+ / H on train. Per language, strict single-language
-`strong_construct` attacks (M+ / H recall):
+(1,932 requests, 19.1% M+); `strong_construct` alone is 91.32% / 83.24%
+M+ / H. Per language, strict single-language `strong_construct` attacks
+(the small classes have wide intervals: `semantic_report.py` prints them):
 
-| Language | train `n` | train | val `n` | val |
-| --- | ---: | ---: | ---: | ---: |
-| `sql` | 97,663 | 98.09% / 91.21% | 13,143 | 98.56% / 91.73% |
-| `path` | 46,543 | 72.18% / 59.15% | 6,776 | 73.07% / 58.07% |
-| `xss` | 30,920 | 97.35% / 97.04% | 4,474 | 97.83% / 97.54% |
-| `shell` | 2,832 | 68.75% / 64.37% | 749 | 80.64% / 77.44% |
-| `ssrf` | 1,633 | 97.49% / 93.20% | 85 | 100.00% / 98.82% |
-| `template` | 614 | 73.62% / 62.70% | 50 | 88.00% / 76.00% |
-| `xml` | 351 | 94.02% / 92.31% | 42 | 92.86% / 88.10% |
-| `lookup` | 172 | 93.60% / 77.33% | 108 | 99.07% / 98.15% |
-| `nosql` | 151 | 96.03% / 94.70% | 21 | 95.24% / 95.24% |
-| `deser` | 149 | 63.76% / 63.76% | 20 | 65.00% / 65.00% |
-| `code` | 111 | 82.88% / 82.88% | 92 | 85.87% / 85.87% |
-| `ldap` | 100 | 66.00% / 60.00% | 17 | 82.35% / 76.47% |
-| `xpath` | 33 | 75.76% / 69.70% | 5 | 80.00% / 80.00% |
-| micro | 181,272 | 90.69% / 83.42% | 25,582 | 91.04% / 83.38% |
-| macro (mean of 13) | | 83.04% / 77.57% | | 87.58% / 83.73% |
+| Language | `n` | M+ / H recall |
+| --- | ---: | ---: |
+| `sql` | 13,143 | 98.56% / 91.73% |
+| `path` | 6,776 | 73.07% / 58.07% |
+| `xss` | 4,474 | 97.83% / 97.54% |
+| `shell` | 749 | 80.64% / 77.44% |
+| `lookup` | 108 | 99.07% / 98.15% |
+| `code` | 92 | 85.87% / 85.87% |
+| `ssrf` | 85 | 100.00% / 98.82% |
+| `template` | 50 | 88.00% / 76.00% |
+| `xml` | 42 | 92.86% / 88.10% |
+| `nosql` | 21 | 95.24% / 95.24% |
+| `deser` | 20 | 65.00% / 65.00% |
+| `ldap` | 17 | 82.35% / 76.47% |
+| `xpath` | 5 | 80.00% / 80.00% |
+| micro | 25,582 | 91.04% / 83.38% |
+| macro (mean of 13) | | 87.58% / 83.73% |
 
-Benign FPR (engine, M+) by source, train / val `benign_full`:
-`openappsec_legit` (web browsing) 0.186% / 0.120%; `wamm` (application
-traffic) 1.069% / 0.969%; `hf_aiwaf` (synthetic hard benign) 0.234% /
-0.115%; `crs_regression` (CRS's own false-positive cases, 665 / 96
-requests) 5.41% / 3.13%. WAMM's rate is six to eight times browsing's.
-Mutation retention
-on train attacks is 98.2–100% per transform (`sql_inline_comment` the
-lowest); `detect_request` adds +24 / +25 attacks (M+ / H) over the
-per-field verdict on train and no benign request.
+Benign FPR (engine, M+) by source on `benign_full`: `openappsec_legit`
+(web browsing, 89,459) 0.120%; `wamm` (application traffic, 14,041)
+0.969%, eight times browsing's; `hf_aiwaf` (synthetic hard benign, 872)
+0.115%; `crs_regression` (CRS's own false-positive cases, 96) 3.13%.
+Mutation retention on the attacks is 99.26–100% per transform
+(`sql_inline_comment` the lowest; 99.964% over all); `detect_request`
+adds +1 / +7 attacks (M+ / H) over the per-field verdict and no benign
+request.
 
 **API security** (`api_cve_eval`, docs/WAFI_INTEGRATION.md's commands,
-`--benign 02_splits/val/benign_full.jsonl.zst` with no limit):
+`--benign 02_splits/val/benign_full.jsonl.zst`, no limit):
 
 | Set | requests | refused by the baseline contract | KEV | IDOR/BOLA traversal caught |
 | --- | ---: | ---: | ---: | ---: |

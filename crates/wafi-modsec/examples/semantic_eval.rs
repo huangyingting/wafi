@@ -14,12 +14,12 @@
 //! raw-body check of a structured body runs the languages rule 210003 of
 //! `scripts/bench/eval/semantic-rules.conf` runs (read from that file).
 //! `scripts/eval/semantic-eval.sh` runs it, and the rule file, over the
-//! train (or val) slices and prints the tables docs/evaluation.md quotes.
+//! val slices and prints the tables docs/evaluation.md quotes.
 //!
 //! Usage:
 //!   # Evaluate one JSONL / .jsonl.zst slice (multi-threaded):
 //!   cargo run --release -p wafi-modsec --example semantic_eval -- \
-//!     --eval $WAFI_DATASETS_DIR/02_splits/train/attacks_in_scope.jsonl.zst \
+//!     --eval $WAFI_DATASETS_DIR/02_splits/val/attacks_in_scope.jsonl.zst \
 //!     [--no-decode] [--threads 8] [--json-out report.json] \
 //!     [--detect-request] [--mutations [--mutations-out mutated.jsonl.zst]] \
 //!     [--no-samples]

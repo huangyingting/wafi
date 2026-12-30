@@ -7,7 +7,7 @@
 //!
 //! Usage:
 //!   cargo run --release -p wafi-modsec --example semantic_profile -- \
-//!     --eval $WAFI_DATASETS_DIR/02_splits/train/benign_hard.jsonl.zst --limit 20000
+//!     --eval $WAFI_DATASETS_DIR/02_splits/val/benign_hard.jsonl.zst --limit 20000
 
 use serde::Deserialize;
 use std::fs::File;

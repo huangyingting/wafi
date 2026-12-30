@@ -166,7 +166,7 @@ def rule_file(d: pathlib.Path, reports) -> None:
     summary = d / "rules" / "summary.jsonl"
     if not summary.exists():
         return
-    print("## Shipped rule file (`semantic-rules.conf` through `wafi-modsec`) against the engine\n")
+    print("## Shipped rule file (`crates/wafi-core/waf/semantic.conf` through `wafi-modsec`) against the engine\n")
     print("A request counts when the rule file refuses it (rules 210004/210005: Medium+). "
           "Engine: `semantic_eval` Medium+, on its own fields.\n")
     print("| Split | Slice | n | rule file | engine (`semantic_eval`) | Metric |")
