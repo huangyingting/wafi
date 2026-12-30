@@ -147,6 +147,8 @@ fn with_modes(mut config: Config, modes: &[(&str, Mode)]) -> Config {
     }
     let path = dir.join("policy.toml");
     std::fs::write(&path, policy).unwrap();
+    // Kept for the test process's life: the gateway reads it as it starts.
+    std::mem::forget(dir);
     config.security.policy_file = Some(path);
     config
 }

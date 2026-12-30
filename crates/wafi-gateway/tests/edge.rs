@@ -40,6 +40,8 @@ fn blocking_policy() -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("policy.toml");
     std::fs::write(&path, "[defaults]\nwaf = { mode = \"block\" }\n").unwrap();
+    // Kept for the test process's life: the gateway reads it as it starts.
+    std::mem::forget(dir);
     path
 }
 
