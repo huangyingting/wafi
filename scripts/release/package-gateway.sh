@@ -16,7 +16,9 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-VERSION=$(grep -m1 '^version' "$ROOT/Cargo.toml" | cut -d'"' -f2)
+# PACKAGE_VERSION names another version in the package's name (nightly's
+# dev-latest: <version>-dev.<date>.<commit>).
+VERSION=${PACKAGE_VERSION:-$(grep -m1 '^version' "$ROOT/Cargo.toml" | cut -d'"' -f2)}
 NAME="wafi-gateway-$VERSION-linux-x86_64"
 STAGE="$ROOT/dist/$NAME"
 TARGET="$ROOT/target/musl"

@@ -1,0 +1,45 @@
+# dev's state as an issue (docs/development/releases.md, "When dev is
+# red"): when ci.yml fails on dev, one issue labelled dev-red opens (or
+# gets a comment, never a second issue) with the run, the failing jobs and
+# the commits since the last green run; when ci.yml passes on dev again,
+# the issue closes with the green run's link (scripts/dev/dev-red.sh). The
+# rule it makes visible: fix forward within minutes or revert.
+name: dev-red
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [dev]
+
+permissions:
+  contents: read
+
+# One update at a time, in the order the runs finish.
+concurrency:
+  group: dev-red
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  issue:
+    # A cancelled run (superseded by a newer push) says nothing.
+    if: github.event.workflow_run.conclusion != 'cancelled' && github.event.workflow_run.conclusion != 'skipped'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts/dev/dev-red.sh
+          sparse-checkout-cone-mode: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: scripts/dev/dev-red.sh "$RUN_ID"

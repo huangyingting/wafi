@@ -5,15 +5,19 @@
 #   nights and minimised weekly; failing inputs are uploaded as artifacts;
 # - compare: tools/compare's differential tests with all their data, twenty
 #   times the inputs, the date as seed (rerun a failure with it);
-# - callgrind: instruction counts of key benchmarks against the committed
-#   baseline (scripts/perf/micro/callgrind-check.sh);
+# - callgrind: every comparison benchmark runs once, and key benchmarks'
+#   instruction counts stay within 15% of the committed baseline
+#   (scripts/perf/micro/callgrind-check.sh);
 # - waf: the WAF detection regression (scripts/waf/regression.sh) on
 #   wafi-datasets' validation slices;
 # - ct-eq-timing: the timing test of constant-time comparison, which needs
 #   a machine of its own;
 # - advisories: cargo-deny's advisory check of every workspace
 #   (scripts/test/deny.sh advisories), so that a vulnerability published
-#   for a dependency shows the next morning, not at the next push.
+#   for a dependency shows the next morning, not at the next push;
+# - dev-latest: the static package of the commit tested (without PGO),
+#   published as the pre-release dev-latest, replaced every night: a build
+#   of dev to try without a release. Never a v* tag.
 # Scheduled workflows run on the default branch, dev.
 # scripts/dev/daily.sh runs the same checks on the build VM, by hand, with
 # longer fuzzing.
@@ -197,7 +201,7 @@ jobs:
   # (portable code on both sides).
   callgrind:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
@@ -220,6 +224,9 @@ jobs:
           WAFI_TEST_DATA=$HOME/wafi-testdata scripts/test/testdata/fetch.sh crs_tests
           mkdir -p crates/wafi-modsec/test-rules/crs
           ln -sfn "$HOME/wafi-testdata/crs-tests/tests" crates/wafi-modsec/test-rules/crs/tests
+      - name: Every comparison benchmark runs
+        working-directory: tools/compare
+        run: WAFI_BENCH_QUICK=1 cargo bench
       - name: Instruction counts against the baseline
         run: scripts/perf/micro/callgrind-check.sh | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -287,3 +294,43 @@ jobs:
         with:
           tool: cargo-deny@0.22.0
       - run: scripts/test/deny.sh advisories 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # The rolling build of dev: the package of the commit this run tests,
+  # static musl binaries without PGO (scripts/release/package-gateway.sh),
+  # as the pre-release dev-latest, replaced every night. Run on another
+  # branch it only builds (the package is the run's artifact).
+  dev-latest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: stable
+      - name: The package (static musl binaries, no PGO)
+        run: |
+          # A pre-release version: <version>-dev.<date>.<commit>.
+          base=$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          version="$base-dev.$(date -u +%Y%m%d).${GITHUB_SHA::8}"
+          PACKAGE_VERSION=$version PGO=0 scripts/release/package-gateway.sh
+          cd dist && rm -f ./*.sha256 && sha256sum ./*.tar.gz | sed 's| \./| |' > SHA256SUMS
+          tee -a "$GITHUB_STEP_SUMMARY" < SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dev-latest
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          retention-days: 7
+      - name: The pre-release dev-latest
+        if: github.ref == 'refs/heads/dev'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete dev-latest --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create dev-latest dist/*.tar.gz dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" \
+            --prerelease --latest=false --target "$GITHUB_SHA" \
+            --title "dev-latest (dev at ${GITHUB_SHA::8}, $(date -u +%Y-%m-%d))" \
+            --notes "The nightly build of dev at $GITHUB_SHA: static musl binaries, without profile-guided optimisation; replaced every night. Not a release: for trying what is on dev. Releases are tagged vX.Y.Z (docs/development/releases.md)."

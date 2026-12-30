@@ -1,21 +1,25 @@
-# The gate (layer 1, docs/development/testing.md) on every push to dev and
-# every pull request to dev or main: scripts/test/gate.sh's steps, as the
-# build VM runs them (scripts/dev/vm.sh), split into jobs that fit a
-# 4-vCPU runner, plus the differential tests against the crates WaFi
-# replaced, a benchmark smoke run and the dependency policy (cargo-deny).
-# The tests are strict (WAFI_TEST_STRICT=1, set by gate.sh): a missing test
-# dependency fails, so a green run means every test ran.
+# The gate (layer 1, docs/development/testing.md) on every push to dev, to
+# a hotfix/* branch and to a ci/* scratch branch, and on every pull request
+# to dev: scripts/test/gate.sh's steps, as the build VM runs them
+# (scripts/dev/vm.sh), split into jobs that fit a 4-vCPU runner, plus the
+# differential tests against the crates WaFi replaced, a build of the
+# benchmarks and the dependency policy (cargo-deny). The tests are strict
+# (WAFI_TEST_STRICT=1, set by gate.sh): a missing test dependency fails, so
+# a green run means every test ran.
 #
 # One job, ci-ok, sums up the others: it is the check that branch
-# protection requires (docs/development/releases.md). The release workflow
-# (release.yml) runs this workflow again on the commit it releases.
+# protection requires (docs/development/releases.md). A release pull
+# request (dev to main) is not tested again: its head is dev's head, whose
+# push already ran this workflow, and required checks are matched by
+# commit. release.yml calls this workflow only when the released tree is
+# not one that passed here.
 name: ci
 
 on:
   push:
-    branches: [dev]
+    branches: [dev, "hotfix/**", "ci/**"]
   pull_request:
-    branches: [dev, main]
+    branches: [dev]
   workflow_dispatch:
   workflow_call:
 
@@ -249,13 +253,16 @@ jobs:
             WAFI_TEST_YAML_CORPUS=$TESTDATA/crs-tests
           cargo test --profile compare
 
-  # The benchmarks: every one runs (briefly), and key ones' instructions
-  # per iteration, ours and the replaced crate's, stay within 15% of
-  # tools/compare/benches/callgrind-baseline.tsv
-  # (scripts/perf/micro/callgrind-check.sh; portable code on both sides).
-  bench-smoke:
+  # The benchmarks still build: wafi-modsec's and tools/compare's (the
+  # crates replaced), without LTO. Running them and their instruction
+  # counts against the baseline is the nightly run's (nightly.yml,
+  # callgrind).
+  bench-build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_BENCH_LTO: "false"
+      CARGO_PROFILE_BENCH_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
@@ -266,29 +273,13 @@ jobs:
           workspaces: |
             .
             tools/compare
-          key: bench-smoke
+          key: bench-build
           save-if: ${{ github.ref == 'refs/heads/dev' }}
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind >/dev/null
-      - name: wafi-modsec's benchmarks compile
+      - name: wafi-modsec's benchmarks
         run: cargo bench -p wafi-modsec --no-run
-      # The YAML benchmark reads the CRS regression tests where
-      # scripts/test/crs-conformance.sh checks the CRS out; without them
-      # it measures nothing and callgrind-check.sh fails (NOT MEASURED).
-      - name: The test data (the CRS tests)
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: /home/runner/wafi-testdata
-          key: testdata-crs-tests-${{ hashFiles('scripts/test/testdata/fetch.sh') }}
-      - name: The CRS tests (YAML)
-        run: |
-          WAFI_TEST_DATA=$TESTDATA scripts/test/testdata/fetch.sh crs_tests
-          mkdir -p crates/wafi-modsec/test-rules/crs
-          ln -sfn "$TESTDATA/crs-tests/tests" crates/wafi-modsec/test-rules/crs/tests
-      - name: Every comparison benchmark runs
+      - name: The comparison benchmarks (tools/compare)
         working-directory: tools/compare
-        run: WAFI_BENCH_QUICK=1 cargo bench
-      - name: Instruction counts against the baseline
-        run: scripts/perf/micro/callgrind-check.sh
+        run: cargo bench --no-run
 
   # The dependency policy (deny.toml): known vulnerabilities, unmaintained
   # and yanked crates, licences, duplicate and banned crates, sources.
@@ -309,7 +300,7 @@ jobs:
   # A failed, cancelled or skipped job fails it.
   ci-ok:
     if: always()
-    needs: [lint, test, conformance, e2e, differential, bench-smoke, deny]
+    needs: [lint, test, conformance, e2e, differential, bench-build, deny]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

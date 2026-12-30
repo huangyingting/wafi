@@ -3,8 +3,12 @@
 # push to main is a release:
 #   1. version: the version (Cargo.toml's [workspace.package] version);
 #      refuses if its tag exists (scripts/release/check.sh); the release
-#      notes from CHANGELOG.md;
-#   2. gate: ci.yml on this very commit;
+#      notes from CHANGELOG.md; and whether the gate must run: not when
+#      the merge commit's tree is the tree of the pull request's head (its
+#      second parent) and that commit passed ci-ok, which is the case for
+#      every release from dev (merge commits; main never diverges);
+#   2. gate: ci.yml, only when that does not hold (a hotfix whose tree
+#      differs, a commit that never passed);
 #   3. package: scripts/release/package-gateway.sh, static musl binaries
 #      with profile-guided optimisation, and SHA256SUMS;
 #   4. holdout: the WAF's detection on wafi-datasets' locked_holdout split,
@@ -13,9 +17,11 @@
 #   5. publish: a build provenance attestation of the package, the tag
 #      vX.Y.Z on this commit, and a GitHub Release with the notes, the
 #      holdout totals and the files.
-# Run by hand (workflow_dispatch) it is a rehearsal on any branch: the same
-# jobs, the holdout step on the val split instead of locked_holdout, and
-# no attestation, tag or release.
+# Run by hand on main it is the same release (prepare-release.yml starts it
+# so when the merge was made with a workflow's token, which starts no
+# workflow). Run by hand on any other branch it is a rehearsal: the same
+# jobs, the holdout step on the val split instead of locked_holdout, and no
+# attestation, tag or release.
 name: release
 
 on:
@@ -42,9 +48,13 @@ jobs:
   version:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
+      checks: read
     outputs:
       version: ${{ steps.check.outputs.version }}
       rehearsal: ${{ steps.check.outputs.rehearsal }}
+      gate: ${{ steps.tested.outputs.gate }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,7 +66,7 @@ jobs:
         name: The version, untagged, with its CHANGELOG section
         run: |
           rehearsal=false
-          [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" = refs/heads/main ] || rehearsal=true
+          [ "$GITHUB_REF" = refs/heads/main ] || rehearsal=true
           if version=$(scripts/release/check.sh); then
             :
           elif [ $rehearsal = true ]; then
@@ -68,6 +78,29 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "rehearsal=$rehearsal" >> "$GITHUB_OUTPUT"
           echo "## Release $version$([ $rehearsal = true ] && echo ' (rehearsal: no tag, no release)')" >> "$GITHUB_STEP_SUMMARY"
+      - id: tested
+        name: The tree was tested (ci-ok on the pull request's head)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gate=true
+          if head=$(git rev-parse -q --verify 'HEAD^2'); then
+            if [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "$head^{tree}")" ]; then
+              passed=$(gh api "repos/$GITHUB_REPOSITORY/commits/$head/check-runs?check_name=ci-ok" \
+                --jq '[.check_runs[] | select(.conclusion == "success" and .app.slug == "github-actions")] | length')
+              if [ "$passed" -gt 0 ]; then
+                gate=false
+                echo "The tree of $GITHUB_SHA is the tree of ${head::8}, which passed ci-ok: no new gate." | tee -a "$GITHUB_STEP_SUMMARY"
+              else
+                echo "${head::8} has the same tree but no successful ci-ok: the gate runs." | tee -a "$GITHUB_STEP_SUMMARY"
+              fi
+            else
+              echo "The tree differs from the merged head ${head::8}: the gate runs." | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            echo "Not a merge commit: the gate runs." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "gate=$gate" >> "$GITHUB_OUTPUT"
       - name: The release notes from CHANGELOG.md
         env:
           VERSION: ${{ steps.check.outputs.version }}
@@ -81,15 +114,18 @@ jobs:
           path: notes/changelog.md
           retention-days: 90
 
-  # The whole gate again, on the commit being released.
+  # The whole gate, only when the released tree was not tested (above).
   gate:
     needs: version
+    if: needs.version.outputs.gate == 'true'
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read
 
   package:
     needs: [version, gate]
+    # After the gate, or without it when it was not needed.
+    if: ${{ !cancelled() && needs.version.result == 'success' && (needs.gate.result == 'success' || needs.gate.result == 'skipped') }}
     runs-on: ubuntu-24.04
     # The musl build, the instrumented build, the training run and the
     # optimised build, one after another on four cores.
@@ -142,6 +178,7 @@ jobs:
   # A rehearsal measures val instead and spends nothing.
   holdout:
     needs: [version, package]
+    if: ${{ !cancelled() && needs.package.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -174,7 +211,7 @@ jobs:
 
   publish:
     needs: [version, package, holdout]
-    if: needs.version.outputs.rehearsal == 'false'
+    if: ${{ !cancelled() && needs.holdout.result == 'success' && needs.version.outputs.rehearsal == 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
