@@ -228,6 +228,38 @@ fn attack_rule(id: &str) -> bool {
     })
 }
 
+/// The rule a verdict names when the engine could not evaluate the
+/// request ([`engine_error`]). Not a SecLang rule (their ids are numbers),
+/// so it is no attack rule ([`attack_rule`]), no exclusion or
+/// `disable_rules` entry can name it, and it has no matched variable (no
+/// exclusion is suggested for it); it appears as itself in the logs, the
+/// security events and the `waf_rules` metric. Only the scope's `waf.mode`
+/// (`detect`: recorded, not refused) lets such a request through.
+pub const ENGINE_ERROR: &str = "engine-error";
+
+/// The verdict of a request phase the engine could not evaluate (an `Err`
+/// from the transaction): refused, failing closed as an unreadable body
+/// does (200002), rather than letting an uninspected request through. The
+/// caller applies the scope's `waf.mode` as for any verdict.
+///
+/// What can fail: in `wafi-modsec` the request calls (`process_uri`,
+/// `add_request_header_bytes`, `append_request_body`) return `Ok`, and
+/// `process_request_headers`/`process_request_body` fail only if rule
+/// evaluation does, which turns a regex error into `MSC_PCRE_ERROR` and a
+/// body it cannot parse into `REQBODY_ERROR` rather than an `Err`. The
+/// reachable error is a protocol value with an unknown name
+/// (`add_protocol_value`: a guard's bug); this keeps the others closed
+/// should they start failing.
+fn engine_error(error: &str) -> Verdict {
+    tracing::warn!(error = %error, "WAF could not evaluate the request: refused");
+    Verdict {
+        detect_only: false,
+        status: 403,
+        rules: vec![ENGINE_ERROR.to_string()],
+        variables: Vec::new(),
+    }
+}
+
 impl Waf {
     /// Load the rules, in this order: the built-in engine settings, the
     /// request body limit (`body_limit`: the largest a site accepts), the
@@ -554,14 +586,12 @@ impl Waf {
         Self::verdict(tx)
     }
 
-    /// Phase 1 only: request line and headers (a body follows later).
+    /// Phase 1 only: request line and headers (a body follows later). An
+    /// engine error refuses the request ([`engine_error`]).
     pub fn check_head(&self, head: &RequestHead<'_>) -> Option<Verdict> {
         match self.transaction(head) {
             Ok(tx) => Self::intervened(&tx),
-            Err(e) => {
-                tracing::warn!(error = %e, "WAF could not evaluate request headers");
-                None
-            }
+            Err(e) => Some(engine_error(&e)),
         }
     }
 
@@ -574,10 +604,7 @@ impl Waf {
                 let kept = (head_fingerprint(head), tx, false);
                 (verdict, PendingHead(Arc::new(Mutex::new(Some(kept)))))
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "WAF could not evaluate request headers");
-                (None, PendingHead(Arc::default()))
-            }
+            Err(e) => (Some(engine_error(&e)), PendingHead(Arc::default())),
         }
     }
 
@@ -636,10 +663,7 @@ impl Waf {
                 }
                 verdict
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "WAF could not evaluate request body");
-                None
-            }
+            Err(e) => Some(engine_error(&e.to_string())),
         }
     }
 
@@ -717,6 +741,10 @@ impl Waf {
         });
         match result {
             Ok(verdict) => verdict,
+            // Unlike the request phases, a response the engine could not
+            // evaluate is passed: the request was admitted and served, and
+            // refusing its response for the engine's failure trades
+            // availability for no inspection gained.
             Err(e) => {
                 tracing::warn!(error = %e, "WAF could not evaluate a response");
                 None
@@ -748,10 +776,7 @@ impl Waf {
         });
         match result {
             Ok(verdict) => verdict,
-            Err(e) => {
-                tracing::warn!(error = %e, "WAF could not evaluate request body");
-                None
-            }
+            Err(e) => Some(engine_error(&e)),
         }
     }
 
@@ -1639,5 +1664,79 @@ mod tests {
             );
         }
         assert!(seen.contains(&None));
+    }
+
+    /// A request phase the engine could not evaluate is refused, not let
+    /// through uninspected: a protocol value with a name `wafi-modsec` does
+    /// not know (a guard's bug) makes `add_protocol_value` fail, in the
+    /// whole-request and the kept-transaction paths alike.
+    #[test]
+    fn request_phases_fail_closed_on_engine_errors() {
+        let waf = Waf::load(&WafConfig::bare(vec![]), 1 << 20, "").unwrap();
+        let h = headers(&[("content-type", "application/json")]);
+        let req = head("POST", "/graphql", &h);
+        let body = br#"{"query":"{ user(id: 1) { name } }"}"#;
+        let known = [("GQL_ARG:user.id".to_string(), "1".to_string())];
+        let unknown = [("NOT_A_COLLECTION:x".to_string(), "1".to_string())];
+        let refused = Some(Verdict {
+            detect_only: false,
+            status: 403,
+            rules: vec![ENGINE_ERROR.to_string()],
+            variables: Vec::new(),
+        });
+        assert_eq!(waf.check_body_with(&req, body, &known), None);
+        assert_eq!(waf.check_body_with(&req, body, &unknown), refused);
+        let (first, pending) = waf.check_head_keeping(&req);
+        assert_eq!(first, None);
+        assert_eq!(
+            waf.check_body_after_with(&req, body, Some(&pending), &unknown),
+            refused
+        );
+        // Not an attack rule: no CRS bookkeeping filter drops it.
+        assert!(!attack_rule(ENGINE_ERROR));
+    }
+
+    /// The engine-error verdict goes through the scope's mode like any
+    /// other: refused in `block`, recorded only in `detect`.
+    #[tokio::test]
+    async fn engine_error_verdicts_follow_the_scope_mode() {
+        let app = crate::App::new(crate::config::Config::default(), "admin".into()).unwrap();
+        let ctx = crate::security::RequestContext {
+            ip: "198.51.100.7".parse().unwrap(),
+            ..Default::default()
+        };
+        let verdict = engine_error("unknown variable");
+        let uri: wafi_http_types::Uri = "/graphql".parse().unwrap();
+        let h = HeaderMap::new();
+        let request = ("POST", &uri, &h);
+        let (tag, denial) = crate::edge_guard::waf_verdict(
+            &app,
+            &ctx,
+            (Mode::Block, None),
+            &verdict,
+            request,
+            "test",
+        )
+        .await;
+        assert_eq!(tag, "block:engine-error");
+        assert_eq!(denial.map(|d| d.status), Some(403));
+        let (tag, denial) = crate::edge_guard::waf_verdict(
+            &app,
+            &ctx,
+            (Mode::Detect, None),
+            &verdict,
+            request,
+            "test",
+        )
+        .await;
+        assert_eq!(tag, "detect:engine-error");
+        assert_eq!(denial, None);
+        assert_eq!(
+            app.metrics
+                .waf_rules
+                .with_label_values(&[ENGINE_ERROR])
+                .get(),
+            2
+        );
     }
 }

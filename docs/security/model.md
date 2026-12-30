@@ -401,6 +401,15 @@ Matches are logged with the IDs of the rules that matched, counted in
 log (`waf` field) and the security audit log, with the site, route and
 profile that decided.
 
+A request the WAF engine could not evaluate (the engine returned an
+error in a request phase) is refused rather than let through
+uninspected: its verdict names the pseudo-rule `engine-error` (not a
+SecLang rule, so no exclusion or `disable_rules` entry can name it) and
+follows the scope's mode like any other, so `detect` only records it. A
+response the engine could not evaluate is passed, with a warning in the
+log: the request was already admitted and served (`ENGINE_ERROR` in
+crates/wafi-core/src/waf.rs).
+
 ### Updating the CRS
 
 `wafi-gateway waf update-crs` downloads a CRS release and verifies its
