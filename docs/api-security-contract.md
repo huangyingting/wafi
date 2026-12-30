@@ -1,268 +1,370 @@
-# Unified Contract-Driven API Security Architecture
+# API security: the contract-driven design
 
-Design and industry research for WaFi's contract-driven API security engine
+This document explains how WaFi protects APIs beyond what the WAF's rules
+do: the design of its contract-driven API security engine
 (`crates/wafi-core/src/api/`: `mod.rs`, `bola.rs`, `sensitive.rs`,
-`protocols.rs`; wired in `edge_guard.rs`, `site_proxy.rs` and `admin.rs`).
-Tracks issues #169, #149, #141, #82, and #57.
+`protocols.rs`; wired in `edge_guard.rs`, `site_proxy.rs` and `admin.rs`),
+the industry practice it follows, its memory bounds, its OpenAPI
+extensions and admin API, and the reviews it has had. It is for operators
+deciding what to turn on and for anyone changing the engine. The
+configuration keys are documented in [gateway.md](gateway.md) under
+**APIs**. Design issues: #57, #82, #141, #149, #169.
 
-A site's API protection is configured in the security policy as the
-`api` key of the site's attachment, `[sites.<name>.api]`, keyed by the
-site's `name` in gateway.toml (or in a profile that attachment names;
-docs/gateway.md, **Configuration model** and **APIs**; #175). It is per
-site, not per route or global: a route attachment or `[defaults]` setting
-`api` is refused, because the protection's state is the site's. Its
-contract is matched in the edge guard against the request's path after
-the site's rewrites and before a route's `strip_prefix` (normalized:
-percent-decoded, dot segments and `;` parameters resolved). The policy
-compiles it into `SitePolicy::api` and hot-reloads it (a changed policy
-file, a version published over the admin API, the `openapi` or
-`descriptor_set` file changing on disk). It is the gateway's only check of
-request bodies against JSON Schemas (the policy's earlier per-route
-`schemas` were removed 2026-12-30).
+## Terms
 
-What survives, by site name:
+The engine is organised around the OWASP API Security Top 10 (2023):
 
-| Change | The site's `SiteApi` (inventory, BOLA trackers and baselines, sensitive-data baselines, runtime contract edits) |
+| Term | Meaning |
 | --- | --- |
-| a policy reload, the site's `api` and its files unchanged | kept, whatever else changed |
-| the site's `api` or a file it names changed | built anew (`SiteApi::reuse_or_build`): empty inventory, trackers and baselines; the contract from the runtime edits persisted in `state_dir/api-contracts/<name>.json`, else `openapi` and `endpoints`; with Redis, the contract its peers share |
-| a gateway.toml reload or restart (a new process) | as a change: the in-memory state starts empty, the persisted edits and Redis's contract are applied |
-| the site renamed | as a new site: its persisted edits stay in the old name's file |
+| BOLA / IDOR (API1) | Broken object-level authorization: a client reads or changes an object that is not theirs by changing its ID in the request (`/users/42/cards` → `/users/43/cards`). |
+| Broken authentication (API2) | Calling an endpoint without the credentials its contract requires. |
+| BOPLA (API3) | Broken object-property-level authorization: *mass assignment* (the client sets a property it should not, such as `is_admin`, marked `readOnly` in the contract) and *excessive data exposure* (the response carries a property the client should not see, marked `writeOnly`). |
+| BFLA (API5) | Broken function-level authorization: calling an operation without the scope or role it needs. |
+| Business-flow skipping (API6) | Calling a step of a flow without its prerequisite (`POST /checkout` without a prior `POST /cart`). |
+| Shadow, zombie, drifted APIs (API9) | Endpoints in use that the contract does not describe (shadow), described but deprecated or long unused (zombie), or used differently from their description (drifted). |
+| Contract | The description of a site's API the engine holds requests to: an OpenAPI 3.x document, endpoints declared inline in the policy, or a draft learned from traffic. |
+| Deviation | One way a request or response differs from the contract; each has a kind, an HTTP status and a mode. |
+
+## Where it is configured, and where it runs
+
+A site's API protection is configured in the security policy as the `api`
+key of the site's attachment, `[sites.<name>.api]` (or in a profile that
+attachment names), keyed by the site's `name` in gateway.toml
+([gateway.md](gateway.md), **Configuration model** and **APIs**). It is
+per site, not per route or global: a route attachment or `[defaults]`
+setting `api` is refused, because the protection's learned state belongs to
+the site.
+
+```toml
+# security.toml
+[sites.shop.api]
+mode = "block"                          # off | detect (default) | block
+openapi = "/etc/wafi/shop-openapi.yaml"
+discover = true                         # learn the endpoints clients call
+
+[sites.shop.api.bola]
+mode = "detect"
+
+[sites.shop.api.policy]                 # per-deviation overrides
+schema_drift = "detect"
+```
+
+The contract is matched in the edge guard, after authentication and before
+the WAF ([security-model.md](security-model.md) §2), against the request's
+path after the site's rewrites and before a route's `strip_prefix`,
+normalized (percent-decoded, dot segments and `;` parameters resolved), so
+its templates are written as clients send the paths. The policy compiles
+it per site (`SitePolicy::api`) and hot-reloads it when the policy file
+changes, when a version is published over the admin API, or when the
+`openapi` or gRPC `descriptor_set` file changes on disk. It is the
+gateway's only check of request bodies against JSON Schemas (the policy's
+earlier per-route `schemas` were removed on 2026-12-30).
+
+**What survives a change.** A site's runtime API state (`SiteApi` in
+`api/mod.rs`: the endpoint inventory, BOLA trackers and baselines,
+sensitive-data baselines, contract edits made over the admin API) is kept
+by site name:
+
+| Change | The site's runtime API state |
+| --- | --- |
+| a policy reload with the site's `api` and its files unchanged | kept, whatever else changed |
+| the site's `api` or a file it names changed | built anew (`SiteApi::reuse_or_build`): empty inventory, trackers and baselines; the contract from the runtime edits persisted in `<state_dir>/api-contracts/<name>.json`, else from `openapi` and `endpoints`; with Redis, the contract the site's peers share |
+| a gateway.toml reload or a restart (a new process) | as a change: the in-memory state starts empty; the persisted edits and Redis's contract are applied |
+| the site renamed | as a new site: its persisted edits stay in the old name's file (a warning at load names it) |
 
 The admin API's `?site=` is the site's `name`. Below, `[sites.api.X]`
 stands for `[sites.<name>.api.X]`.
 
-## 1. Core thesis: Security = Contract Diff
+## 1. Core thesis: security as a contract diff
 
-Signature WAFs and semantic injection engines (`wafi-semantic`) catch malformed
-syntax (SQLi, XSS, SSTI, RCE, XXE). API attacks — **BOLA/IDOR (OWASP API1)**,
-**Broken Authentication (API2)**, **BOPLA / Mass Assignment & Excessive Data
-Exposure (API3)**, **BFLA (API5)**, **Business-Flow Skipping (API6)**, and
-**Shadow / Zombie / Drifted APIs (API9)** — are syntactically valid HTTP
-requests carrying well-formed JSON and often valid tokens.
+Signature rules (the CRS) and the semantic engine (`wafi-semantic`) catch
+malformed syntax: SQL injection, XSS, template injection, command
+injection, XXE. API attacks are different: BOLA, broken authentication,
+BOPLA, BFLA, business-flow skipping and shadow APIs arrive as
+syntactically valid HTTP requests carrying well-formed JSON, often with
+valid tokens. Nothing in their syntax is wrong; what is wrong is what they
+do relative to what the API allows.
 
-Rather than piling up heuristic keyword lists or app-specific rules, WaFi treats
-every API security check as a **structured diff against a single compiled
-`ApiContract` IR**:
+So rather than keyword lists or application-specific rules, WaFi treats
+every API check as a **structured diff against one compiled contract**
+(the `ApiContract` representation, `Spec` in the code):
 
-- **Isomorphic dual sources (Cloudflare Schema Profile model)**: both explicit
-  **OpenAPI 3.x** specs and the **traffic-learned `ContractLearner`** compile
-  into the **same `ApiContract` representation**. Every downstream control
-  (validation, reconciliation, auth posture, BOPLA, BOLA, sequence integrity)
-  consumes one IR regardless of whether the contract was authored or learned.
-- **Zero-rule generality**: object ID slots (`ObjectSlot`), auth requirements,
-  expected parameter types, `readOnly`/`writeOnly` property boundaries,
-  deprecation status, and prerequisite flows derive from the contract rather
-  than hardcoded parameter-name or path-keyword tables.
+- **Two sources, one form** (as Cloudflare's schema profiles do): an
+  OpenAPI 3.x document and the traffic-learned draft (`ContractLearner`)
+  compile into the same representation, so every check (validation,
+  reconciliation, authentication posture, BOPLA, BOLA, sequence) reads one
+  structure, whether the contract was written or learned.
+- **No rules to fit**: object-ID slots, authentication requirements,
+  parameter types, `readOnly`/`writeOnly` properties, deprecation and
+  prerequisite flows come from the contract, not from tables of parameter
+  names or path keywords.
 
-## 2. Industry comparison & five key architectural lessons
+## 2. Industry comparison
 
-Comparison against **Cloudflare API Shield**, **Salt Security**, **Akamai API
-Security (Noname)**, **Traceable**, and **Wallarm**:
+Compared with Cloudflare API Shield, Salt Security, Akamai API Security
+(formerly Noname), Traceable and Wallarm:
 
-| Capability | Industry pattern | How WaFi implements it cleanly in-process |
+| Capability | Industry pattern | How WaFi implements it in-process |
 | --- | --- | --- |
-| Unified Schema Profile | Cloudflare: Schema Learning and OpenAPI Validation emit the same profile type | `ContractLearner` and `Spec::compile` share the same `ApiContract` / `EndpointContract` IR |
-| Fast routing | Radix/segment trie instead of linear regex scan | `PathTrie` (literal segments beat `{param}` segments; O(path depth), zero regex backtracking; a path matching no template exactly is matched again with literals compared without regard to ASCII case, so case-blind applications cannot be reached around an operation's contract) |
-| 1-shot BOLA (API1) | Kong/OPA/Envoy claim binding; Cloudflare parameter-location pollution | OpenAPI `x-wafi-bind` claim binding (`principal.id` / claim match) + **Parameter Location Conflict** check (same parameter name with conflicting values across path/query/header/cookie/body) |
-| Low-and-slow BOLA (API1) | Traceable/Salt object lineage | Per-session **128-byte Object Provenance Bloom Filter** recording hashes of response-issued object IDs (zero raw IDs stored); flags requests touching unissued IDs |
-| Volumetric / Enumeration BOLA (API1) | Cloudflare per-endpoint outlier vs session baseline; Wallarm BOLA trigger | Bounded **64-byte `MiniHll`** per `(actor, endpoint, slot)` + **per-endpoint online EWMA/variance baseline** (e.g. P99=1 on `/users/{id}/cards` vs P99=80 on `/products/{id}`) + adjacent numeric stepping (`1 <= |Δ| <= 2`) + `401/403/404` probing ratio + Redis native HLL (`PFADD`/`PFCOUNT`) cross-instance sync |
-| BOPLA (API3) | Salt/Noname/OpenAPI strict schema | Request-side OpenAPI `readOnly: true` & `additionalProperties: false` enforcement (blocks Mass Assignment); response-side `writeOnly: true` & undeclared field checks (bridges #82/#147) |
-| Auth Posture & BFLA (API2/API5) | Cloudflare Authentication Posture + OpenAPI `security` scopes | Enforces OpenAPI `security` & required scopes/roles; tracks per-endpoint historical auth ratio so an endpoint that is normally authenticated returning unauthenticated `200 OK` triggers an **Auth Posture Regression** alert even with no OpenAPI spec |
-| Sequence Integrity (API6) | Cloudflare Sequence Mitigation | Compact per-session **64-bit visited-endpoint bitmask** checking contract-declared (`x-wafi-requires`) or learned prerequisite endpoints (e.g. `POST /checkout` requires prior `POST /cart`) |
-| Shadow / Zombie / Drift (API9) | All major WAAPs | Four-state lifecycle reconciliation (`documented_active`, `drifted`, `shadow`, `zombie` via `deprecated: true`, inactivity TTL, or `/v1` vs active `/v2` coexistence), 404 scanner-noise filtering, OpenAPI Patch export, and one-click reload-free virtual patch blocking |
+| Unified schema profile | Cloudflare: schema learning and OpenAPI validation emit the same profile type | `ContractLearner` and `Spec::compile` produce the same `ApiContract` / `EndpointContract` |
+| Fast routing | A radix or segment trie instead of a linear regex scan | `PathTrie`: literal segments win over `{param}` segments, `O(path depth)`, no regex backtracking. A path matching no template exactly is matched again comparing literals without regard to ASCII case, so a case-blind application cannot be reached around an operation's contract |
+| One-request BOLA (API1) | Kong, OPA and Envoy bind claims to parameters; Cloudflare checks parameter-location pollution | OpenAPI `x-wafi-bind` binds a parameter to the caller's identity (`principal.id` or a token claim); the **parameter location conflict** check refuses one parameter name given different values in the path, query, headers, cookies or body |
+| Slow BOLA (API1) | Traceable and Salt track object lineage | A 128-byte Bloom filter per session records hashes of the object IDs responses gave out (no raw IDs stored) and flags requests for IDs the session was never given |
+| Enumeration BOLA (API1) | Cloudflare compares an endpoint against its session baseline; Wallarm's BOLA trigger | A 64-byte HyperLogLog (`MiniHll`) counts distinct IDs per (actor, endpoint, slot), against an online per-endpoint mean and variance (e.g. 1 card per user on `/users/{id}/cards`, 80 products on `/products/{id}`); plus adjacent numeric stepping (`1 <= |Δ| <= 2`), the share of `401/403/404` answers, and Redis's native HyperLogLog (`PFADD`/`PFCOUNT`) to combine gateways |
+| BOPLA (API3) | Salt, Noname and strict OpenAPI schemas | Requests: `readOnly: true` and `additionalProperties: false` enforced (mass assignment). Responses: `writeOnly: true` and undeclared fields checked (excessive data exposure), with sensitive-data scanning (issue #82) |
+| Authentication posture and BFLA (API2, API5) | Cloudflare's authentication posture; OpenAPI `security` scopes | OpenAPI `security` requirements and required scopes or roles enforced; each endpoint's history of authenticated calls tracked, so an endpoint normally called with credentials that answers an unauthenticated `200 OK` raises an **authentication posture regression**, even without an OpenAPI document |
+| Sequence integrity (API6) | Cloudflare's sequence mitigation | A 64-bit bitmask per session of the endpoints visited, checked against prerequisites the contract declares (`x-wafi-requires`) or the engine learned |
+| Shadow, zombie and drifted APIs (API9) | All major API security products | Lifecycle reconciliation into `documented_active`, `documented_idle`, `drifted`, `shadow` and `zombie` (`deprecated: true`, an inactivity period, or `/v1` in use beside an active `/v2`); 404 scanner noise filtered; an OpenAPI patch export; one-click blocking by a virtual patch, without a reload |
 
-## 3. Unified `ApiContract` IR & two-plane execution
+## 3. One compiled contract, two planes of execution
 
 ```text
 OpenAPI 3.x (YAML/JSON) ──┐
-                          ├──► ApiContract (immutable, Arc-shared)
+                          ├──► ApiContract (immutable, shared)
 ContractLearner (traffic) ┘       ├─ PathTrie (O(depth) segment trie)
-                                  └─ EndpointContract (indexed by ID & method)
-                                       ├─ AuthContract      (Public | Required(schemes, scopes))
-                                       ├─ ClaimBindings     (slot -> principal.id / header claim)
+                                  └─ EndpointContract (by ID and method)
+                                       ├─ AuthContract      (public, or required schemes and scopes)
+                                       ├─ ClaimBindings     (parameter -> principal.id or token claim)
                                        ├─ ParamContracts    (path/query/header/cookie + JSON Schema)
                                        ├─ BodyContracts     (per Content-Type + JSON Schema + readOnly paths)
                                        ├─ ResponseContracts (status codes + Content-Type + writeOnly paths)
-                                       ├─ ObjectSlots       (contract-derived ID slots for BOLA & Provenance)
+                                       ├─ ObjectSlots       (where object IDs are, for BOLA and provenance)
                                        ├─ SequenceRequires  (prerequisite endpoint bitmask)
                                        └─ LifecycleMeta     (deprecated, api_version, x-wafi-bola overrides)
 ```
 
-### Inline fast-path vs post-response async split
+Checks that can refuse a request run inline, before the request goes
+upstream; checks that only learn or report run after the response, off
+the request's critical path:
 
-1. **Inline ingress check (< 5 µs, request headers + optional body)**:
-   - `PathTrie::match_request(method, path)` → exact `EndpointContract` + extracted path parameters.
-   - `AuthContract` / BFLA scope check & `ClaimBinding` (`x-wafi-bind`) 1-shot BOLA check.
-   - **Parameter Location Conflict** check (path vs query vs header vs cookie vs body value conflict on any contract parameter name).
-   - Typed `path`, `query`, `header`, and `cookie` parameter validation via `wafi_common::json_schema` (#141).
-   - `BodyContract`: Content-Type check, JSON Schema validation (rejecting duplicate JSON keys), and **`readOnly` Mass Assignment** check.
-   - `SequenceContract` prerequisite bitmask check for authenticated/tracked sessions.
-   - Active BOLA block-window lookup (`check_blocked`, O(1) sharded map read).
-2. **Post-response async observer (zero added TTFB)**:
-   - `Inventory` & `ContractLearner` update (404/405/501 filtered so scanners cannot pollute Shadow APIs; distinct source IP cardinality via `MiniHll`, top-5 sources, notable headers, exact statuses, auth ratio).
-   - **Auth Posture Regression** check (normally-authenticated endpoint returning unauthenticated `2xx`).
-   - `ResponseContract` status/Content-Type check (and optional `writeOnly` field check when response body is inspected).
-   - **Object Provenance Bloom** update for response-issued IDs on contract `ObjectSlot`s.
-   - **BOLA** update (`MiniHll` + per-endpoint baseline + stepping + `401/403/404` probing ratio + Redis HLL sync).
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant G as Edge guard
+    participant P as Proxy handler
+    participant U as Upstream
+    C->>G: request
+    G->>G: route by PathTrie, authentication and scopes, claim binding
+    G->>G: parameter location conflicts, typed parameters
+    G->>G: sequence prerequisites, active BOLA block
+    G->>P: passes, with the matched operation attached
+    P->>P: request body against Content-Type, JSON Schema, readOnly
+    P->>U: request
+    U->>P: response
+    P->>P: writeOnly and sensitive data in bounded JSON
+    P->>C: response
+    P-->>G: after the response, inventory, learning, posture, provenance, BOLA counters
+```
 
-### Unified `ContractDeviation` & granular enforcement
+1. **Inline, on the request** (request headers, then the body in the
+   proxy handler):
+   - `PathTrie::match_request(method, path)`: the operation and its path
+     parameters.
+   - Authentication and BFLA scope checks, and the `x-wafi-bind` claim
+     binding (one-request BOLA).
+   - The parameter location conflict check (one contract parameter name
+     with different values across path, query, headers, cookies and body).
+   - Typed `path`, `query`, `header` and `cookie` parameters, validated
+     with `wafi_common::json_schema` (issue #141).
+   - The body: Content-Type, JSON Schema (duplicate JSON keys refused) and
+     `readOnly` mass assignment.
+   - The sequence prerequisites of tracked sessions.
+   - An active BOLA block for this actor (`check_blocked`, one read of a
+     sharded map).
+2. **After the response** (adds no time to the first byte):
+   - The inventory and `ContractLearner` updated (404, 405 and 501 ignored
+     so scanners cannot invent shadow APIs; distinct sources counted with
+     `MiniHll`; the top 5 sources, notable headers, exact statuses, the
+     share of authenticated calls).
+   - The authentication posture regression check.
+   - The response's status and Content-Type against the contract (and
+     `writeOnly` fields when the response body is inspected).
+   - The provenance Bloom filter fed with the object IDs the response gave
+     out.
+   - The BOLA counters (`MiniHll`, the per-endpoint baseline, stepping, the
+     `401/403/404` ratio, Redis synchronisation).
 
-Every deviation emits a typed `ContractDeviation` (`kind`, `status`, `reason`, `severity`, `signal`, `points`):
+### Deviations and their modes
 
-| `DeviationKind` | Default action (`Mode`) | Reputation signal |
+Every deviation is a typed `ContractDeviation` (`kind`, `status`, `reason`,
+and the reputation `signal` it feeds to the client's score):
+
+| Kind (`DeviationKind`) | Default mode | Reputation signal |
 | --- | --- | --- |
-| `UnknownEndpoint` (Shadow path/method) | follows site `mode` | `api_violation` |
+| `UnknownEndpoint` (a shadow path or method) | the site's `mode` | `api_violation` |
 | `DeprecatedOrZombie` | `detect` | `api_violation` |
-| `AuthViolation` / `BflaScopeViolation` | follows site `mode` | `auth_failure` / `api_violation` |
-| `ClaimBindingMismatch` (1-shot BOLA) | follows site `mode` | `bola_suspect` |
-| `ParamLocationConflict` (BOLA pollution) | follows site `mode` | `bola_suspect` |
-| `ParamValidation` (missing / bad type / format / enum / range) | follows site `mode` | `api_violation` |
-| `SchemaDrift` (undeclared query/header/body/status/CT) | follows site `mode` | `api_violation` |
-| `ReadOnlyMassAssignment` (BOPLA request) | follows site `mode` | `api_violation` |
-| `WriteOnlyDataExposure` (BOPLA response) | `detect` | `api_violation` |
+| `AuthViolation` / `BflaScopeViolation` | the site's `mode` | `auth_failure` / `api_violation` |
+| `ClaimBindingMismatch` (one-request BOLA) | the site's `mode` | `bola_suspect` |
+| `ParamLocationConflict` (parameter pollution) | the site's `mode` | `bola_suspect` |
+| `ParamValidation` (missing, wrong type, format, enum, range) | the site's `mode` | `api_violation` |
+| `SchemaDrift` (an undeclared query parameter, header, body field, status or Content-Type) | the site's `mode` | `api_violation` |
+| `ReadOnlyMassAssignment` (BOPLA, request) | the site's `mode` | `api_violation` |
+| `WriteOnlyDataExposure` (BOPLA, response) | `detect` | `api_violation` |
 | `SequenceViolation` | `detect` | `api_violation` |
 | `AuthPostureRegression` | `detect` | `api_violation` |
-| `BolaAnomaly` (enumeration / stepping / probing / unissued object) | follows `bola.mode` | `bola_suspect` |
+| `BolaAnomaly` (enumeration, stepping, probing, an unissued object) | `bola.mode` (off without `[sites.api.bola]`) | `bola_suspect` |
 
-Operators can override any individual deviation kind via `[sites.api.policy]`
-(`off | detect | block`) without turning off the rest of the contract.
+The site's `mode` defaults to `detect`. An operator can override any kind
+in `[sites.api.policy]` (`off | detect | block`, by the kind's snake-case
+name, e.g. `schema_drift`) without turning off the rest of the contract
+(`ApiConfig::action_for` in `crates/wafi-core/src/api/mod.rs`).
 
-## 4. Security & memory invariants
+## 4. Security and memory invariants
 
-- **Zero raw object IDs or raw session cookies persisted**: object IDs and
-  session cookies are hashed immediately with a process-local keyed `RandomState`
-  before insertion into `MiniHll`, Bloom filters, or Redis HLL keys.
-- **Strictly bounded state**:
-  - `Inventory`: capped at `max_endpoints` (default 1,000), ignores `404/405/501`,
-    evicts single-hit catch-all noise first, caps `params` (32), `headers` (16),
-    `content_types` (8), `exact_statuses` (16), `top_sources` (5).
-  - `BolaTracker`: capped at `max_entries` (default 50,000); ~160 bytes per entry
-    (64B `MiniHll` + fixed counters); evicts expired windows first, then
-    lowest-activity unalerted entries so attackers cannot evict their own active
-    alert state by flooding noise.
-  - `SessionState` (Object Provenance Bloom + Sequence Bitmask): capped at
-    `max_sessions` (default 50,000); ~160 bytes per session (128B Bloom + 64-bit
-    sequence mask + expiry).
-- **Zero regex DoS on routing**: `PathTrie` matches in O(path segments) without
-  regex evaluation on the request path.
+- **No raw object IDs or session cookies are stored**: they are hashed at
+  once with a process-local keyed hash before they enter `MiniHll`, Bloom
+  filters or Redis HyperLogLog keys.
+- **Every structure is bounded**:
+  - The inventory: at most `max_endpoints` (default 1,000); 404, 405 and
+    501 ignored; single-hit catch-all noise evicted first; at most 32
+    `params`, 16 `headers`, 8 `content_types`, 16 `exact_statuses` and 5
+    `top_sources` per endpoint.
+  - The BOLA tracker: at most `max_entries` (default 50,000), about 160
+    bytes each (a 64-byte `MiniHll` and fixed counters); expired windows
+    evicted first, then the least active entries that have not alerted, so
+    an attacker cannot flood noise to evict their own alert state.
+  - Session state (the provenance Bloom filter and sequence bitmask): at
+    most `max_sessions` (default 50,000), about 160 bytes each (a 128-byte
+    Bloom filter, a 64-bit mask, an expiry).
+- **No regex on the routing path**: `PathTrie` matches in `O(path
+  segments)`.
 
-## 5. OpenAPI extensions supported
+## 5. OpenAPI extensions
 
-All extensions are optional; standard OpenAPI 3.0 / 3.1 specs work out of the box:
+All are optional; standard OpenAPI 3.0 and 3.1 documents work as they are:
 
-- `x-wafi-object-id: true` on a parameter schema: explicitly mark a query/header
-  parameter as a BOLA/Provenance `ObjectSlot`.
-- `x-wafi-pagination: true` on a parameter schema: explicitly exclude a numeric
-  parameter (e.g. `page`, `limit`, `offset`) from BOLA `ObjectSlot` inference.
-- `x-wafi-bind: "principal.id"` (or `"header:<name>"`) on a parameter: enforce
-  1-shot identity-to-object claim binding (`x-wafi-bind-bypass-scopes: ["admin"]`
-  allows admin principals to access arbitrary IDs).
-- `x-wafi-requires: ["POST /v1/cart"]` on an operation: require prerequisite
-  endpoint(s) in the session's sequence mask before this operation.
+- `x-wafi-object-id: true` on a parameter's schema: mark a query or header
+  parameter as an object-ID slot for BOLA and provenance.
+- `x-wafi-pagination: true` on a parameter's schema: keep a numeric
+  parameter (`page`, `limit`, `offset`) out of object-ID inference.
+- `x-wafi-bind: "principal.id"` (or `"principal.sub"`, or
+  `"claim:<name>"` for a claim of the verified token) on a parameter: the
+  parameter must equal the caller's identity, or the request is refused
+  (403). `x-wafi-bind-bypass-scopes: ["admin"]` lets principals holding
+  those scopes access any ID.
+- `x-wafi-requires: ["POST /v1/cart"]` on an operation: the session must
+  have called those endpoints first.
 - `x-wafi-bola: { distinct_ids: 10, sequential_hits: 5, mode: "block" }` on
-  an operation: per-endpoint BOLA threshold override directly in the contract.
+  an operation: per-endpoint BOLA thresholds (also `probe_min_distinct`,
+  `denied_ratio`, `points`).
 
-## 6. Governance Admin API
+## 6. Governance admin API
 
-- `GET /admin/v1/api/inventory?site=<name>`: four-state reconciled asset view
+- `GET /admin/v1/api/inventory?site=<name>`: the reconciled asset view
   (`documented_active`, `drifted`, `shadow`, `zombie`, `documented_idle`),
-  drift diffs, auth posture, distinct/top sources, BOLA tracker summary, and
-  backward-compatible `endpoints` + `not_recorded` fields.
-- `GET /admin/v1/api/openapi?site=<name>`: full discovered OpenAPI 3.0.3 draft
-  (with inferred parameter types and `x-wafi-object-id` annotations).
-- `GET /admin/v1/api/openapi/patch?site=<name>`: minimal OpenAPI 3.0.3 diff
-  covering only discovered `shadow` endpoints and `drifted` additions.
-- `POST /admin/v1/api/inventory/block?site=<name>`: installs a live, reload-free
-  virtual `Patch` (`Conditions { host, method, path_regex }`) blocking a chosen
-  shadow or zombie endpoint (`Role::SecurityAdmin`).
-- `GET / PUT /admin/v1/api/contract?site=<name>`: inspect or atomically hot-swap
-  the site's complete OpenAPI 3.x contract (JSON or YAML) via lock-free `CurrentOption`.
-- `POST / DELETE /admin/v1/api/endpoints?site=<name>`: dynamically add, update,
-  promote (from Shadow API), or retire individual custom API endpoints at
-  runtime without restarting (also supported statically via `[[sites.api.endpoints]]`).
+  drift diffs, authentication posture, distinct and top sources, a BOLA
+  tracker summary, and the older `endpoints` and `not_recorded` fields.
+- `GET /admin/v1/api/openapi?site=<name>`: the full discovered OpenAPI
+  3.0.3 draft (inferred parameter types, `x-wafi-object-id` annotations).
+- `GET /admin/v1/api/openapi/patch?site=<name>`: a minimal OpenAPI 3.0.3
+  diff of the discovered `shadow` endpoints and `drifted` additions.
+- `POST /admin/v1/api/inventory/block?site=<name>`: installs a virtual
+  patch (by host, method and path regex) blocking a chosen shadow or zombie
+  endpoint, live, without a reload (role `SecurityAdmin`).
+- `GET` / `PUT /admin/v1/api/contract?site=<name>`: read, or atomically
+  replace, the site's whole OpenAPI 3.x contract (JSON or YAML, at most
+  4 MiB).
+- `POST` / `DELETE /admin/v1/api/endpoints?site=<name>`: add, update,
+  promote (from a shadow API) or retire single endpoints at run time (also
+  declarable statically as `[[sites.api.endpoints]]`).
 
-## 7. Zero-rule-fitting validation against 2020–2026 CVEs
+Runtime contract edits are persisted per site and, with Redis, replicated
+to every gateway.
 
-The 2020–2026 API Security CVEs come from wafi-datasets' `api_security`
+## 7. Validation against 2020–2026 CVEs, without fitting rules to them
+
+The API security CVEs of 2020–2026 come from wafi-datasets' `api_security`
 split (`02_splits/api_security/cves_api_security.jsonl.zst`, and
 `cves_api_security_temporal.jsonl.zst` for 2025–2026: IDOR/BOLA,
-Auth-Bypass/BAC, Shadow/Sensitive Exposure, and Parameter-Abuse/Drift),
-scored by `cargo run --release -p wafi-core --example api_cve_eval -- --cves <file>`
-(docs/evaluation.md). Integration tests in
-`crates/wafi-core/tests/api_security.rs` validate the engine by declaring only
-clean, normal application OpenAPI contracts (zero CVE signatures) and verifying
-that benign traffic passes with 0% FPR while real CVE traces are caught purely
-by `UnknownEndpoint`, `AuthViolation`, `SchemaDrift`, `ReadOnlyMassAssignment`,
-`ParamLocationConflict`, `ClaimBindingMismatch`, `SequenceViolation`, and
-`BolaAnomaly`.
+authentication bypass and broken access control, shadow and sensitive data
+exposure, parameter abuse and drift), scored by `cargo run --release -p
+wafi-core --example api_cve_eval -- --cves <file>`
+([evaluation.md](evaluation.md)). The integration tests in
+`crates/wafi-core/tests/api_security.rs` declare only clean, ordinary
+OpenAPI contracts for the applications (no CVE signatures) and check that
+benign traffic passes with no false positives while the CVE traces are
+caught purely as `UnknownEndpoint`, `AuthViolation`, `SchemaDrift`,
+`ReadOnlyMassAssignment`, `ParamLocationConflict`, `ClaimBindingMismatch`,
+`SequenceViolation` and `BolaAnomaly` deviations.
 
-## 8. Review & hardening log
+## 8. Review and hardening log
 
-### Round 1 adversarial review (PR #170, commit `572c6e7`, 2026-12-29)
+### First adversarial review (2026-12-29, PR #170, fixed in `fded957`)
 
-| # | Severity | Finding | Root-cause lesson & fix |
+Severity here: P0, a bypass or a check that did not work at all; P1, a
+check weaker than designed; P2, a gap in coverage or tooling.
+
+| # | Severity | Finding | Fix |
 | --- | --- | --- | --- |
-| 1 | **P0** | Detect-mode short-circuit (`?extra=1` caused `check_request` to return `Err` before attaching `ApiOperation`, skipping Body `readOnly`, ClaimBinding, Sequence & BOLA) | Added `Spec::evaluate_request -> CheckOutcome { matched, deviations }`; `edge_guard.rs` evaluates every deviation by `action_for` and always attaches `ApiOperation` unless a `Block` fires |
-| 2 | **P0** | 32-header cap in `edge_guard.rs` let 32 `X-Pad-*` headers hide `Cookie`, declared headers, or BOLA pollution headers | Removed the ad-hoc 32-header cap; collect all UTF-8 headers bounded by the HTTP server framing limit |
-| 3 | **P0** | `edge_guard.rs` passed empty `principal_scopes` / `claims`, breaking live BFLA scope checks and `x-wafi-bind: "claim:*"` | Extended `wafi_core::ext::Principal` with `scopes` and `claims`, populated in `wafi-auth` from verified OAuth tokens, and forwarded in `edge_guard.rs` |
-| 4 | **P0** | `check_response_contract` (`writeOnly` BOPLA + response status/CT drift) and `ProvenanceBloom` feeding were not wired on proxied responses | Wired zero-buffer status/CT contract checks in `edge_guard.rs::record_post_response` and bounded (`<= 256 KiB`) JSON body inspection for `writeOnly` & `ProvenanceBloom` in `site_proxy.rs` |
-| 5 | **P1** | `ParamLocationConflict` missed case-insensitive duplicate query params (`?id=1&ID=2`), `path`/`query` vs `Cookie`/`Header`, case-insensitive JSON body key conflicts, and `application/*+json` request body schemas | Hardened all cross-location conflict pairs case-insensitively and compiled `*+json` body schemas |
-| 6 | **P1** | `AuthPosture` unconditionally treated raw `Authorization` headers as authenticated regardless of `require_verified_principal` | Unified `authenticated` definition with `api.config.require_verified_principal` |
-| 7 | **P1** | Admin contract writes lacked operator audit logs, 4 MiB body cap, collision-free `api_inventory_block` patch IDs, OpenAPI `servers` base-path stripping on `DELETE /endpoints`, and restart persistence | Added `admin::record` audit trails, 4 MiB cap on `PUT /contract`, 8-hex SHA-256 suffix on block patch IDs, base-path stripping in `remove_endpoint`, and atomic `<state_dir>/api-contracts/<site>.json` persistence |
-| 8 | **P1** | `ContractLearner` threshold `>= 5` could misclassify small `page=1..6` pagination as `x-wafi-object-id`; `Operation.id` `saturating_add` could collide with `u16::MAX` sentinel | Raised non-UUID inferred slot gate (`>= 12`, excluding small `0..=20` integer ranges) and enforced `< u16::MAX` operation limit in `Spec::compile` |
-| 9 | **P2** | `collect_flagged_paths` traversed `allOf` but not OpenAPI 3.1 `oneOf` / `anyOf` | Added `oneOf` and `anyOf` traversal for `readOnly` / `writeOnly` |
-| 10 | **P2** | No ASan + libFuzzer target covering `ApiContract` / `PathTrie` / `BolaTracker` | Added `fuzz/fuzz_targets/api_contract.rs` + seeds and verified 60s ASan fuzz clean (40,079 runs, 4 workers, 0 crashes/hangs) |
+| 1 | P0 | A `detect`-mode deviation ended the evaluation: an undeclared query parameter (`?extra=1`) made `check_request` return before it attached the matched operation, so the body's `readOnly` check, claim binding, sequence and BOLA checks were all skipped | `Spec::evaluate_request` returns every deviation (`CheckOutcome { matched, deviations }`); the edge guard applies each one's mode (`action_for`) and always attaches the operation unless a `block` fires ([engineering-lessons.md](engineering-lessons.md) §1.7) |
+| 2 | P0 | The edge guard passed only the first 32 headers to the check, so 32 padding headers hid `Cookie`, declared headers or duplicate-parameter evidence | The cap removed; every header is passed, bounded by the HTTP server's own framing limit ([engineering-lessons.md](engineering-lessons.md) §1.8) |
+| 3 | P0 | The edge guard passed empty scopes and claims, so BFLA scope checks and `x-wafi-bind: "claim:..."` never worked on live traffic | The verified principal (`wafi_core::ext::Principal`) carries `scopes` and `claims`, filled by `wafi-auth` from verified OAuth tokens and passed on |
+| 4 | P0 | Response checks (`writeOnly` BOPLA, response status and Content-Type drift) and the provenance Bloom filter were not wired to proxied responses | Status and Content-Type checked without buffering after the response (`record_post_response` in `edge_guard.rs`); JSON bodies up to 256 KiB inspected in `site_proxy.rs` for `writeOnly` fields and provenance |
+| 5 | P1 | The parameter location conflict check missed duplicates differing in case (`?id=1&ID=2`), path or query against cookie or header, case-variant JSON body keys, and `application/*+json` body schemas | Every pair of locations compared case-insensitively; `*+json` body schemas compiled |
+| 6 | P1 | The authentication posture check counted any raw `Authorization` header as authenticated, whatever `require_verified_principal` said | One definition of "authenticated", following `require_verified_principal` (on by default: unverified client headers are never trusted) |
+| 7 | P1 | Admin contract writes lacked audit logging, a body cap, collision-free IDs for block patches, stripping of the OpenAPI `servers` base path on `DELETE /endpoints`, and persistence across restarts | Admin audit records; a 4 MiB cap on `PUT /contract`; an 8-hex-digit SHA-256 suffix on block patch IDs; base-path stripping in `remove_endpoint`; atomic persistence to `<state_dir>/api-contracts/<site>.json` |
+| 8 | P1 | The learner's threshold (5 distinct values) could take small pagination ranges (`page=1..6`) for object IDs; an operation ID could reach the `u16::MAX` sentinel | Inferred non-UUID slots need 12 distinct values and exclude small integer ranges (0–20); `Spec::compile` refuses `u16::MAX` operations or more |
+| 9 | P2 | `readOnly` / `writeOnly` collection followed `allOf` but not OpenAPI 3.1's `oneOf` / `anyOf` | `oneOf` and `anyOf` followed too |
+| 10 | P2 | No fuzz target covered the contract, the trie or the BOLA tracker | `fuzz/fuzz_targets/api_contract.rs`, with seeds; 60 s under AddressSanitizer clean (40,079 runs, 4 workers) |
 
-**Round 1 closure verification (2026-12-29):** all 10 items fixed and covered by
-regression tests (`wafi-core` `api::tests` 5/5, `tests/api_security.rs` 11/11 on
-both SIMD and `WAFI_SIMD=portable`, `wafi-auth` 17/17, `wafi-gateway`
-`edge_security` `api_*` 4/4, `api_cve_eval` 2,153/2,157 positive contract & 8/8
-IDOR traversal at 0.00% FPR, and `api_contract` 60s ASan libFuzzer 40,079 runs
-with 0 failures).
+**Verification (2026-12-29):** all ten fixed with regression tests
+(`wafi-core`'s `api::tests` and `tests/api_security.rs`, on the SIMD and
+the `WAFI_SIMD=portable` paths; `wafi-auth`; `wafi-gateway`'s
+`edge_security` `api_*` tests); `api_cve_eval` caught 2,153 of 2,157
+positive contract cases and 8 of 8 IDOR traversals at 0.00% false
+positives; the `api_contract` fuzz target ran 40,079 times without
+failure.
 
-### Round 2 production polish & #141 closure (PR #170, 2026-12-29)
+### Second round: array parameters, compressed responses, multi-gateway sync (2026-12-29, PR #170)
 
-- **#141 array parameters & HPP compatibility**: added OpenAPI `type: array`
-  coercion & schema validation (`style`: `form`, `simple`, `spaceDelimited`,
-  `pipeDelimited`; `explode: true/false`), exempted declared exploded array
-  parameters (`?tag=vip&tag=beta`) from `ParamLocationConflict` while keeping
-  strict HPP checks on scalar parameters, added load-time `tracing::warn!` for
-  unsupported `type: object` / `content:` parameters, and updated
-  `docs/gateway.md`.
-- **Compressed JSON response inspection**: decompressed `gzip`/`deflate`/`br`/
-  `zstd` JSON responses (`<= 256 KiB` via `coding::decoded_prefix_with_budget`)
-  before `writeOnly` BOPLA checks and `ProvenanceBloom` feeding in `site_proxy.rs`.
-- **Multi-node Redis contract sync**: added `shared::Message::ApiContract` and
-  `api_contracts` Redis hash (`put_api_contract` / `get_api_contract` /
-  `all_api_contracts`) so runtime `PUT /admin/v1/api/contract` and
-  `POST/DELETE /admin/v1/api/endpoints` replicate across every gateway instance.
+- **Array parameters and HTTP parameter pollution** (issue #141): OpenAPI
+  `type: array` parameters are coerced and validated (`style` `form`,
+  `simple`, `spaceDelimited`, `pipeDelimited`; `explode` true or false).
+  A declared exploded array (`?tag=vip&tag=beta`) is exempt from the
+  parameter location conflict check, while scalar parameters keep the
+  strict duplicate check. Unsupported `type: object` and `content:`
+  parameters produce a warning at load instead of being ignored silently.
+- **Compressed JSON responses**: `gzip`, `deflate`, `br` and `zstd`
+  responses are decoded (at most 256 KiB, `coding::decoded_prefix_with_budget`)
+  before the `writeOnly` check and the provenance filter in `site_proxy.rs`.
+- **Contract sync across gateways**: runtime contract edits
+  (`PUT /admin/v1/api/contract`, `POST`/`DELETE /admin/v1/api/endpoints`)
+  replicate to every gateway through Redis (a `shared::Message::ApiContract`
+  message and the `api_contracts` hash).
 
-### Issue #82 — Response sensitive-data scanning & excessive data exposure
+Later review rounds of the engine (2026-12-30: duplicate values, atomic
+OpenAPI security requirements, response scanning that fails closed) are
+in [security-findings.md](security-findings.md) §3.4.
 
-- Moved PII (including Asian national IDs) and credential detectors from
-  `wafi-llm` into `wafi_core::security::detectors` (re-exported by `wafi-llm`
-  for zero breakage and usable by `wafi-edge` without the LLM crate).
-- Implemented `wafi_core::api::sensitive` (`[sites.api.sensitive_data]`):
-  probabilistic sampling, `max_bytes` cap (SSE & large streams untouched),
-  bounded recursive JSONPath field scanning (`$.data[*].id_card`), `mode`
-  `off` / `detect` / `redact` / `block` (502), inventory + OpenAPI
-  `x-wafi-sensitive-data` aggregation, and per-operation JSON array EWMA
-  baseline (`api:excessive_data`).
+### Response sensitive-data scanning and excessive data exposure (issue #82)
 
-### Issue #151 — GraphQL & gRPC (Protobuf) deep protocol security
+- The personal-data (including Asian national IDs) and credential
+  detectors moved from `wafi-llm` to `wafi_core::security::detectors`
+  (re-exported by `wafi-llm`), so `wafi-edge`, the build without the LLM
+  API, has them too.
+- `wafi_core::api::sensitive` (`[sites.api.sensitive_data]`): sampled
+  scanning of buffered JSON responses up to `max_bytes` (SSE and large
+  streams untouched), bounded recursive JSONPath field matching
+  (`$.data[*].id_card`), `mode` `off` / `detect` / `redact` / `block`
+  (502), hits aggregated in the inventory and the OpenAPI export
+  (`x-wafi-sensitive-data`), and a per-operation baseline of JSON array
+  lengths (`api:excessive_data`) to flag responses far larger than usual.
 
-- `wafi_inspect::graphql`: zero-dependency, explicit-stack (2 MiB stack safe)
-  GraphQL lexer & AST analyzer enforcing depth, complexity (list multipliers),
-  aliases, fields, directives, batching, circular-fragment & DAG-bomb budgets,
-  introspection blocking, persisted-query allowlists, and `GQL_ARG:*`/`GQL_VAR:*`
-  projection into the WAF's `GQL_ARGS` / `GQL_VARS` (inspected by the
-  `@detectSemantic` rules).
-- `wafi_inspect::protobuf`: zero-dependency, explicit-stack gRPC & Protobuf
-  inspector with both `.pb` `FileDescriptorSet` schema validation and zero-
-  config UTF-8 wire sniffing, bounded `gzip` decompression-bomb guard, method
-  allow/deny lists, and `GRPC_FIELD:*` projection into the WAF's
-  `GRPC_FIELDS`.
-- Wired into `wafi-core` (`[sites.api.graphql]` / `[sites.api.grpc]`) with
-  GraphQL-spec JSON errors, native `grpc-status` responses, and ASan fuzz
-  targets `graphql_parse` & `protobuf_inspect`.
+### GraphQL and gRPC (issue #151)
+
+- `wafi_inspect::graphql`: a dependency-free GraphQL lexer and analyser
+  with an explicit stack (safe on a 2 MiB thread stack), enforcing depth,
+  complexity (with list multipliers), aliases, fields, directives,
+  batching, circular fragments and fragment "DAG bombs", introspection
+  blocking and persisted-query allow-lists. Argument and variable values
+  are projected into the WAF's `GQL_ARGS` / `GQL_VARS` (named
+  `GQL_ARG:<path>` / `GQL_VAR:<path>`), which the `@detectSemantic` rules
+  inspect.
+- `wafi_inspect::protobuf`: a dependency-free gRPC and Protobuf inspector
+  with an explicit stack: validation against a `FileDescriptorSet`
+  (`.pb`) where one is given, sniffing of UTF-8 strings on the wire where
+  none is, a bounded `gzip` decompression guard, method allow and deny
+  lists, and projection of text fields into the WAF's `GRPC_FIELDS`.
+- Wired into `wafi-core` (`[sites.api.graphql]`, `[sites.api.grpc]`), with
+  GraphQL-spec JSON errors, native `grpc-status` answers, and fuzz targets
+  under AddressSanitizer (`graphql_parse`, `protobuf_inspect`).

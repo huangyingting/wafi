@@ -68,10 +68,10 @@ flowchart TD
     H --> RW["Site rules: rewrites"]
     RW --> G1
     subgraph EG ["Edge guard"]
-        G1["One Host; site by host; route resolved once: the scope"] --> G2["Security policy: origin header, rules, IP sets, geography, bans, rate limits"]
+        G1["One Host, site by host, route resolved once: the scope"] --> G2["Security policy: origin header, rules, IP sets, geography, bans, rate limits"]
         G2 --> G3["Enforcement: throttles, reputation, under-attack mode, per-IP budget"]
         G3 --> G4["Client certificate required for this site"]
-        G4 --> G5["CORS preflight answered; gRPC only where enabled"]
+        G4 --> G5["CORS preflight answered, gRPC only where enabled"]
         G5 --> G6["Authentication: API keys, OAuth, Entra"]
         G6 --> G7["API contract: endpoint, parameters, BOLA"]
         G7 --> G8["WAF phase 1, and phase 2 when there is no body"]
@@ -114,7 +114,7 @@ configured separately, at the same scopes ([gateway.md](gateway.md),
 
 ```mermaid
 flowchart LR
-    Q["Request: Host and path"] --> RT["Router, once: site by host; route by the longest prefix of the normalized path"]
+    Q["Request: Host and path"] --> RT["Router, once: site by host, route by the longest prefix of the normalized path"]
     RT --> SK["Scope: site name, route path"]
     SK --> W["WAF preset and mode"]
     SK --> A["Profile attachments: defaults, site, route"]
@@ -305,11 +305,11 @@ assembles the rest itself (`Waf::directives` in
 
 ```mermaid
 flowchart TD
-    E["1 engine.conf: engine settings, body processors, body-error rules; SecRequestBodyLimit"] --> S["2 CRS crs-setup.conf.example"]
+    E["1 engine.conf: engine settings, body processors, body-error rules, SecRequestBodyLimit"] --> S["2 CRS crs-setup.conf.example"]
     S --> T["3 Generated tuning: one preset per effective WAF profile, response inspection, virtual patches"]
     T --> BC["4 Operator's before_crs files"]
     BC --> CS["5 crs-semantic.conf: how the CRS and the semantic rules decide together"]
-    CS --> CRS["6 CRS rule files; semantic.conf just before REQUEST-949; detect-mode markers after"]
+    CS --> CRS["6 CRS rule files, semantic.conf just before REQUEST-949, detect-mode markers after"]
     CRS --> OR["7 Operator's rules files"]
 ```
 
