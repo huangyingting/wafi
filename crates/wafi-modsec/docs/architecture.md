@@ -1,31 +1,55 @@
 # Architecture
 
-How a rule file becomes a decision about a request. The request model and
-body parsers the transaction uses live in `crates/wafi-inspect` (re-exported
-here at their old paths). The engine follows
-ModSecurity v3's model (phases, collections, actions); where it differs on
-purpose, `v3-compatibility.md` says so.
+How a rule file becomes a decision about a request in `wafi-modsec`, the
+WAF engine. This is for developers changing the engine: the parser, the
+compiled rule set, the transaction, or adding an operator, transformation,
+action or variable. The engine follows ModSecurity v3's model; where it
+differs on purpose, [v3-compatibility.md](v3-compatibility.md) says so.
+
+Terms used below, as ModSecurity defines them:
+
+- **SecLang**: ModSecurity's rule language. A rule (`SecRule`) names
+  **variables** (the request's parts to inspect, such as `ARGS` or
+  `REQUEST_HEADERS:User-Agent`), an **operator** that tests each value
+  (`@rx` for a regular expression, `@pm` for a phrase list, ...), a
+  pipeline of **transformations** applied to each value first
+  (`t:lowercase`, `t:urlDecodeUni`, ...), and **actions** (an `id`, `deny`,
+  `setvar`, `chain`, ...).
+- **Phases**: a request is inspected in five steps: 1 request headers,
+  2 request body, 3 response headers, 4 response body, 5 logging.
+- **Collections**: named sets of values (`ARGS`, `TX`, ...). `TX` is the
+  transaction's own variables, which rules write (`setvar`), e.g. the
+  anomaly score the OWASP CRS rules add to and rule 949110 compares with a
+  threshold.
+
+The request model and body parsers the transaction uses live in
+`crates/wafi-inspect` (re-exported here at their old paths).
 
 ## Pipeline
 
+```mermaid
+flowchart LR
+    files["rule files: .conf, Include"] --> parser["Parser: lexer, includes, SecDefaultAction"]
+    parser --> dirs["Vec of Directive: SecRule, SecAction, removals ..."]
+    dirs --> compiled["CompiledRuleset: rules per phase, chains, markers, load-time warnings, plans"]
+    compiled --> engine["ModSecurity: Arc, shared, Send + Sync"]
+    engine -- "new_transaction()" --> tx["Transaction, one per request"]
+    req["request and response"] --> tx
+    tx --> out["intervention(), matched_rules(), matched_data(), anomaly_score()"]
 ```
- rule files ──► Parser ──► Vec<Directive> ──► CompiledRuleset ──► ModSecurity
- (.conf,        lexer,      SecRule,           rules per phase,     (Arc, shared,
-  Include)      includes,   SecAction,         chains, markers,      Send + Sync)
-                defaults    removals, ...      load-time warnings        │
-                                                                         │ new_transaction()
-                                                                         ▼
- request ──► process_uri / add_request_header ──► Transaction (one per request)
-             process_request_headers   phase 1        │
-             append_request_body                      │ for each rule in the phase:
-             process_request_body      phase 2        │   resolve variables
-             process_response_headers  phase 3        │   apply t: pipeline
-             process_response_body     phase 4        │   run operator per value
-             process_logging           phase 5        │   run actions per match
-                                                      ▼
-                                       intervention(), matched_rules(),
-                                       matched_data(), anomaly_score()
-```
+
+A transaction is fed the request and response in order, one call per phase:
+
+| Call | Phase |
+| --- | --- |
+| `process_uri`, `add_request_header`, `process_request_headers` | 1 |
+| `append_request_body`, `process_request_body` | 2 |
+| `process_response_headers` | 3 |
+| `process_response_body` | 4 |
+| `process_logging` | 5 |
+
+For each rule in a phase it resolves the variables, applies the `t:`
+pipeline, runs the operator per value and runs the actions per match.
 
 Load once, evaluate many times: everything expensive (parsing, operator
 construction, regex validation, transformation lookup) happens before the
@@ -49,7 +73,7 @@ name (case-insensitive) and produces `Directive` values. It also:
 become `CompiledRule`s grouped by phase, in declaration order:
 
 - `SecRuleRemoveById`, `SecRuleRemoveByTag` and `SecRuleRemoveByMsg` are
-  resolved against the whole ruleset wherever they appear; removed rules are
+  resolved against the whole rule set wherever they appear; removed rules are
   never compiled. `SecRuleUpdateTargetById`, `SecRuleUpdateTargetByTag`,
   `SecRuleUpdateTargetByMsg` and `SecRuleUpdateActionById` are applied after
   every rule exists.
@@ -60,14 +84,28 @@ become `CompiledRule`s grouped by phase, in declaration order:
   builds the automaton on first use; an invalid pattern turns the rule into one
   that never matches, with a warning, and drops a `!` so it cannot match
   everything.
-- Things the engine cannot honor are reported once per ruleset, with counts:
-  unsupported `ctl:` values, `setvar` into collections other than TX (removed
-  from the rule), numeric-operator arguments using macros it cannot resolve
-  (those rules never match), unimplemented variables.
+- Things the engine cannot honor are reported once per rule set, with counts:
+  unsupported `ctl:` values, `setvar` into a collection that is neither TX
+  nor a persistent collection (removed from the rule), numeric-operator
+  arguments using macros it cannot resolve (those rules never match),
+  unimplemented variables.
 - The rules phase 1 starts with are run once, for as long as they read only
   TX (CRS opens with `SecAction`s and `SecRule &TX:x "@eq 0"` defaults), by
   the interpreter that runs them for a request, and the state they leave
   behind is kept (`src/engine/transaction/initial.rs`).
+
+**What load prepares for speed.** None of these may change a verdict; the
+plans and the transformed-value cache have tests that compare evaluation
+with and without them (`same_with_and_without_plans`,
+`chains_sharing_steps_transform_the_crs_corpus_as_each_alone`), and the CRS
+corpus gate runs with all of them:
+
+| File | What it prepares |
+| --- | --- |
+| `src/engine/plan.rs` | per rule, what can be worked out about its targets at load |
+| `src/engine/literals.rs` | one automaton per phase over the strings each rule's regex needs (`union` for `union.*?select`), so a value is scanned once to find which rules can match it at all |
+| `src/engine/values.rs` | (per phase, at run time) each value's transformed text, kept so that rules sharing a transformation chain do not run it again |
+| `src/engine/cross.rs` | (per thread, across requests) for values seen before, the rules known not to match them, for rules whose verdict depends on the value alone |
 
 ## Evaluate
 
@@ -116,18 +154,26 @@ only the rest of its own. The logging phase also runs after an intervention.
 
 ## Collections
 
-- **TX** (`src/variables/tx.rs`) is the only writable collection. Keys are
-  case-insensitive (stored lowercased), values are strings, and arithmetic in
-  `setvar` saturates at the 64-bit bounds. The engine does not write scores of
-  its own; `anomaly_score()` reads `TX:anomaly_score`.
+- **TX** (`src/variables/tx.rs`) is the transaction's writable collection.
+  Keys are case-insensitive (stored lowercased), values are strings, and
+  arithmetic in `setvar` saturates at the 64-bit bounds. The engine does not
+  write scores of its own; `anomaly_score()` reads `TX:anomaly_score`.
+- **Persistent collections** IP, SESSION, USER, GLOBAL and RESOURCE
+  (`src/engine/persistent.rs`) keep variables across transactions (rate
+  counters, a session's state). A transaction reaches one record per
+  collection, the one `initcol`, `setsid`, `setuid` or `setrsc` named, under
+  the rule set's `SecWebAppId`; `expirevar` expires a variable. Because a
+  request chooses the keys (an address, a cookie), the store is bounded:
+  100,000 records by default, least recently used first out, each expiring
+  `SecCollectionTimeout` after its last write (an hour without the
+  directive), with at most 256 variables of at most 64 KiB each.
 - **Request and response collections** (`ARGS`, `REQUEST_HEADERS`, `FILES`,
   `XML`, ...) are built from what the application passed in and from the body
   processors. Header names are looked up case-insensitively, argument names are
   case-sensitive.
-- All collections iterate in insertion order (`indexmap`). Which value matches
-  first decides `MATCHED_VAR` and captures, so order is part of the result and
-  the CRS gate depends on it.
-- IP, SESSION, USER, GLOBAL and RESOURCE are not implemented.
+- All collections iterate in insertion order (`wafi_common::ordered`). Which
+  value matches first decides `MATCHED_VAR` and captures, so order is part
+  of the result and the CRS gate depends on it.
 
 ## Extension points
 
@@ -135,12 +181,14 @@ Each kind of rule element is a name-to-implementation table:
 
 | Element | Trait | Registry | Parsed in |
 |---|---|---|---|
-| Operator | `operators::Operator` (`execute(&str) -> OperatorResult`) | `compile_operator` in `src/operators/mod.rs` | `src/parser/operator.rs` (`OperatorName`) |
+| Operator | `operators::Operator` (`src/operators/traits.rs`) | `compile_operator` in `src/operators/mod.rs` | `src/parser/operator.rs` (`OperatorName`) |
 | Transformation | `transformations::Transformation` | `create_transformation` in `src/transformations/mod.rs` | `t:` in `src/parser/action.rs` |
-| Action | `parser::Action` enum | `execute_actions` in `src/actions/mod.rs`; `setvar`, `capture`, flow and disruptive outcomes are applied in `transaction.rs` | `src/parser/action.rs` |
+| Action | `parser::Action` enum | `execute_actions` in `src/actions/mod.rs`; `setvar`, `capture`, flow and disruptive outcomes are applied in `src/engine/transaction.rs` | `src/parser/action.rs` |
 | `ctl:` | `CtlDirective` | `CtlDirective::parse` in `src/engine/control.rs` | as an action |
 | Variable | `parser::VariableName` | `VariableResolver` in `src/variables/resolver.rs` | `src/parser/variable.rs` |
 
 Adding one means: the name in the parser, the implementation, the registry
-entry, a test in `tests/`, and its row in docs/waf-feature-parity.md. If it
-changes the CRS count, set `MIN_PASSING` (see the crate's README).
+entry, a test in `tests/`, and its row in
+[waf-feature-parity.md](../../../docs/waf-feature-parity.md). If it changes
+the CRS count, set `MIN_PASSING` (see the crate's
+[README](../README.md#conformance)).
