@@ -725,3 +725,75 @@ async fn pass6_rejects_non_post_http1_and_duplicate_ct_grpc_requests() {
     assert_eq!(r.status(), 400);
     assert!(seen.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn grpc_issue_151_protobuf_method_policy_and_semantic_blocking() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let up = grpc_server(seen.clone()).await;
+    let gw = gateway(
+        r#"
+[[sites]]
+hosts = ["grpc.test"]
+kind = "proxy"
+upstreams = ["http://{up}"]
+grpc = true
+[sites.api.grpc]
+enforce = "block"
+semantic_inspect = true
+deny_methods = ["test.Echo/Fail"]
+"#,
+        up,
+    )
+    .await;
+
+    // 1. Clean Protobuf message (field #1 = "hello") passes over real HTTP/2 h2c!
+    let mut ok_pb = vec![(1u8 << 3) | 2, 5];
+    ok_pb.extend_from_slice(b"hello");
+    let ok = call(
+        gw.addr,
+        "grpc.test",
+        "/test.Echo/Unary",
+        &[&ok_pb],
+        Duration::ZERO,
+        &[],
+    )
+    .await;
+    assert_eq!(ok.http, 200);
+    assert_eq!(ok.status.as_deref(), Some("0"), "{ok:?}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+
+    // 2. Denied method `/test.Echo/Fail` blocked with `grpc-status: 7` (never hits upstream).
+    let denied = call(
+        gw.addr,
+        "grpc.test",
+        "/test.Echo/Fail",
+        &[&ok_pb],
+        Duration::ZERO,
+        &[],
+    )
+    .await;
+    assert_eq!(denied.http, 200);
+    assert_eq!(denied.status.as_deref(), Some("7"), "{denied:?}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+
+    // 3. Protobuf field #1 containing SQLi blocked by `wafi-semantic` with `grpc-status: 7`!
+    let sqli = b"' UNION SELECT password FROM users--";
+    let mut sqli_pb = vec![(1u8 << 3) | 2, sqli.len() as u8];
+    sqli_pb.extend_from_slice(sqli);
+    let blocked = call(
+        gw.addr,
+        "grpc.test",
+        "/test.Echo/Unary",
+        &[&sqli_pb],
+        Duration::ZERO,
+        &[],
+    )
+    .await;
+    assert_eq!(blocked.http, 200);
+    assert_eq!(blocked.status.as_deref(), Some("7"), "{blocked:?}");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "SQLi Protobuf payload must never reach upstream gRPC server"
+    );
+}

@@ -34,6 +34,8 @@ use wafi_common::sharded::ShardedMap;
 
 #[path = "api_bola.rs"]
 pub mod bola;
+#[path = "api_protocols.rs"]
+pub mod protocols;
 #[path = "api_sensitive.rs"]
 pub mod sensitive;
 
@@ -41,10 +43,15 @@ pub use bola::{
     ActorIdentity, BolaAlert, BolaBlock, BolaConfig, BolaEndpointRule, BolaReason, BolaSeverity,
     BolaTracker, EndpointBaseline, MiniHll, ObjectAccess, ProvenanceBloom, extract_object_access,
 };
+pub use protocols::{
+    GraphQlGuard, GraphQlRefusal, GraphQlSiteConfig, GrpcGuard, GrpcRefusal, GrpcSiteConfig,
+};
 pub use sensitive::{
     ExcessiveDataAlert, SensitiveDataAction, SensitiveDataConfig, SensitiveDataScanner,
     SensitiveFieldHit, SensitiveScanResult,
 };
+pub use wafi_inspect::graphql::GraphQlConfig;
+pub use wafi_inspect::protobuf::{DescriptorSet, GrpcConfig};
 
 /// Site-wide default enforcement mode for API contract deviations.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -184,6 +191,12 @@ pub struct ApiConfig {
     /// exposure detection (`[sites.api.sensitive_data]`, Issue #82).
     #[serde(default)]
     pub sensitive_data: Option<SensitiveDataConfig>,
+    /// GraphQL deep protocol protection (`[sites.api.graphql]`, Issue #151).
+    #[serde(default)]
+    pub graphql: Option<GraphQlSiteConfig>,
+    /// gRPC / Protobuf deep protocol protection (`[sites.api.grpc]`, Issue #151).
+    #[serde(default)]
+    pub grpc: Option<GrpcSiteConfig>,
 }
 
 impl Default for ApiConfig {
@@ -201,6 +214,8 @@ impl Default for ApiConfig {
             endpoints: Vec::new(),
             bola: None,
             sensitive_data: None,
+            graphql: None,
+            grpc: None,
         }
     }
 }
@@ -3536,6 +3551,8 @@ pub struct SiteApi {
     persist_path: Option<PathBuf>,
     pub bola: Option<BolaTracker>,
     pub sensitive: Option<SensitiveDataScanner>,
+    pub graphql: Option<GraphQlGuard>,
+    pub grpc: Option<GrpcGuard>,
 }
 
 impl SiteApi {
@@ -3581,6 +3598,12 @@ impl SiteApi {
             .clone()
             .map(SensitiveDataScanner::compile)
             .transpose()?;
+        let graphql = config
+            .graphql
+            .clone()
+            .map(GraphQlGuard::compile)
+            .transpose()?;
+        let grpc = config.grpc.clone().map(GrpcGuard::compile).transpose()?;
         Ok(Self {
             config,
             inventory: Inventory::default(),
@@ -3589,6 +3612,8 @@ impl SiteApi {
             persist_path,
             bola,
             sensitive,
+            graphql,
+            grpc,
         })
     }
 
@@ -3610,6 +3635,12 @@ impl SiteApi {
             .clone()
             .map(SensitiveDataScanner::compile)
             .transpose()?;
+        let graphql = config
+            .graphql
+            .clone()
+            .map(GraphQlGuard::compile)
+            .transpose()?;
+        let grpc = config.grpc.clone().map(GrpcGuard::compile).transpose()?;
         Ok(Self {
             config,
             inventory: Inventory::default(),
@@ -3618,6 +3649,8 @@ impl SiteApi {
             persist_path: None,
             bola,
             sensitive,
+            graphql,
+            grpc,
         })
     }
 
@@ -3640,6 +3673,12 @@ impl SiteApi {
             .clone()
             .map(SensitiveDataScanner::compile)
             .transpose()?;
+        let graphql = config
+            .graphql
+            .clone()
+            .map(GraphQlGuard::compile)
+            .transpose()?;
+        let grpc = config.grpc.clone().map(GrpcGuard::compile).transpose()?;
         Ok(Self {
             config,
             inventory: Inventory::default(),
@@ -3648,6 +3687,8 @@ impl SiteApi {
             persist_path: None,
             bola,
             sensitive,
+            graphql,
+            grpc,
         })
     }
 

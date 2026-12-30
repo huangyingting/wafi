@@ -12,6 +12,7 @@ publish.workspace = true
 wafi-common.workspace = true
 wafi-runtime = { path = "../wafi-runtime" }
 wafi-inspect = { path = "../wafi-inspect" }
+wafi-semantic = { path = "../wafi-semantic" }
 wafi-http.workspace = true
 wafi-http-types.workspace = true
 anyhow.workspace = true

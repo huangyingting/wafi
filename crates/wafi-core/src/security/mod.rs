@@ -1277,7 +1277,7 @@ fn signal_of(source: &str, action: &str) -> Option<&'static str> {
         ("challenge", _) => "challenge_failed",
         ("antivirus", "block") => "antivirus",
         ("schema", "block") => "schema",
-        ("api", "block" | "detect") => "api_violation",
+        ("api" | "api_graphql" | "api_grpc", "block" | "detect") => "api_violation",
         ("api_bola", "block" | "detect") => "bola_suspect",
         ("behavior", _) => return None,
         _ => return None,

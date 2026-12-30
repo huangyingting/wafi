@@ -218,3 +218,18 @@ with 0 failures).
   bounded recursive JSONPath field scanning (`$.data[*].id_card`), `log` /
   `redact` / `block` (502), inventory + OpenAPI `x-wafi-sensitive-data`
   aggregation, and per-operation JSON array EWMA baseline (`api:excessive_data`).
+
+### Issue #151 — GraphQL & gRPC (Protobuf) deep protocol security
+
+- `wafi_inspect::graphql`: zero-dependency, explicit-stack (2 MiB stack safe)
+  GraphQL lexer & AST analyzer enforcing depth, complexity (list multipliers),
+  aliases, fields, directives, batching, circular-fragment & DAG-bomb budgets,
+  introspection blocking, persisted-query allowlists, and `GQL_ARG:*`/`GQL_VAR:*`
+  projection into `wafi-semantic`.
+- `wafi_inspect::protobuf`: zero-dependency, explicit-stack gRPC & Protobuf
+  inspector with both `.pb` `FileDescriptorSet` schema validation and zero-
+  config UTF-8 wire sniffing, bounded `gzip` decompression-bomb guard, method
+  allow/deny lists, and `GRPC_FIELD:*` projection into `wafi-semantic`.
+- Wired into `wafi-core` (`[sites.api.graphql]` / `[sites.api.grpc]`) with
+  GraphQL-spec JSON errors, native `grpc-status` responses, and ASan fuzz
+  targets `graphql_parse` & `protobuf_inspect`.

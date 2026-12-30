@@ -1,0 +1,1 @@
+query { ...A } fragment A on Q { ...B } fragment B on Q { ...A }

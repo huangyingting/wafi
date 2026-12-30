@@ -336,3 +336,17 @@ path = "fuzz_targets/api_contract.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "graphql_parse"
+path = "fuzz_targets/graphql_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "protobuf_inspect"
+path = "fuzz_targets/protobuf_inspect.rs"
+test = false
+doc = false
+bench = false
