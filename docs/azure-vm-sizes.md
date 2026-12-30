@@ -1,12 +1,15 @@
 # Choosing Azure VM sizes
 
-WaFi picks CPU-specific code at start-up: AVX-512 or AVX2 on x86, NEON on
-Arm, plus special instructions where the CPU has them, such as SHA-NI,
-AVX-512 VNNI and BF16, AMX, and Arm's BF16 and I8MM. Which Azure size the
-gateway runs on therefore decides which of these paths it gets. This page
-maps the Azure VM series to their CPUs and instruction sets, gives the
-classifier's measured speed per CPU family, and recommends sizes for the
-gateway and the model nodes.
+This page is for whoever picks the Azure VM size for a WaFi gateway (or a
+Fleet model node, or a test VM of a given CPU family). WaFi picks
+CPU-specific code at start-up: AVX-512 or AVX2 on x86, NEON on Arm, plus
+special instructions where the CPU has them, such as SHA-NI (SHA hashing),
+AVX-512 VNNI and BF16 (int8 and bfloat16 dot products), AMX (Intel's matrix
+units), and Arm's BF16 and I8MM. Every path has a portable fallback, so any
+size runs WaFi correctly; the size decides how fast. This page maps the
+Azure VM series to their CPUs and instruction sets, gives the
+prompt-injection classifier's measured speed per CPU family, and recommends
+sizes for the gateway and the model nodes.
 
 ## Series share CPUs within a generation
 
@@ -99,8 +102,10 @@ Avoid:
 
 ### Model nodes
 
-Model nodes are meant to run vLLM on Spot GPU sizes (N series). Today the
-nodes run `wafi-mock-llm` on small CPU sizes. The following aren't built
+Model nodes belong to the Fleet deployment
+([fleet-architecture.md](fleet-architecture.md)). They are meant to run
+vLLM on Spot GPU sizes (N series). Today the nodes run `wafi-mock-llm`, an
+OpenAI-compatible simulator, on small CPU sizes. The following aren't built
 yet:
 
 * the NVIDIA driver and vLLM in the node image;
@@ -114,7 +119,8 @@ short texts to a GPU and back would cost more than the GPU saves.
 
 The prompt-injection classifier
 ([LLM protection](gateway.md#llm-protection)) measured on 4-vCPU Spot VMs
-in japaneast, 2026-12-25:
+in japaneast, 2026-12-25 (later classifier changes are not reflected;
+re-measure before relying on small differences):
 - **Texts:** short (15 tokens), mid (97) and long (512).
 - **Threads:** 1 and 4 per classification (`threads`).
 - **Method:** each configuration ran as a fresh process in each of three
@@ -122,7 +128,8 @@ in japaneast, 2026-12-25:
 - **Kernels:** level, tiles and paths chosen by WaFi's own calibration at
   start-up.
 
-`f16` is the gateway's default precision, `f32` the library's. `bf16` and
+Precision is the number format of the model's weights and arithmetic:
+`f16` is the gateway's default, `f32` the library's. `bf16` and
 `int8` are opt-in, because they change some verdicts (see
 [Precision](gateway.md#llm-protection)).
 
@@ -169,8 +176,8 @@ Start-up, including the calibration that picks these paths (model load,
 | Altra | 1.05 s |
 
 The extra calibration for these paths made start-up slower on Arm (from
-0.42 s on Cobalt and 0.62 s on Altra) and on Emerald Rapids (from 1.42 s).
-Start-up time is open in #120.
+0.42 s on Cobalt and 0.62 s on Altra) and on Emerald Rapids (from 1.42 s);
+shortening it is an open follow-up (issue #120).
 
 Still to measure: Granite Rapids (Dsv7), Cobalt 200 (Dpsv7), Ice Lake on a
 quiet VM, and throughput per dollar from these figures and current Spot and
