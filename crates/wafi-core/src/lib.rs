@@ -44,6 +44,7 @@ pub mod proxy_proto;
 pub mod ratelimit;
 pub mod redis;
 pub mod reqlog;
+pub mod scope;
 pub mod security;
 pub mod site_proxy;
 pub mod site_rules;
