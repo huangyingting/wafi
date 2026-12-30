@@ -1,0 +1,211 @@
+#!/bin/bash
+# The parts of the daily run on the build VM (docs/development/build-and-rigs.md,
+# "The daily run"), started by scripts/dev/daily.sh over SSH in the tree it
+# synced (/mnt/build/src-daily). Run from the tree's root:
+#   scripts/dev/daily-vm.sh <out dir> [part...]
+# Parts (default all four):
+#   fuzz       every target of fuzz/ and crates/wafi-http/fuzz for
+#              DAILY_FUZZ_SECONDS (1800) each, all at once at nice 19, from the
+#              corpora kept in ~/persist/fuzz-corpus (the OS disk: /mnt is
+#              wiped on deallocation); each input that failed is run again
+#              alone and saved under <out>/fuzz/
+#   compare    tools/compare's differential tests (cargo test --release) with
+#              the test data, DAILY_COMPARE_SCALE (20) times the inputs and
+#              the date as seed (COMPARE_SEED=YYYYMMDD reruns a failure)
+#   callgrind  scripts/perf/micro/callgrind-check.sh: instructions per
+#              iteration against tools/compare/benches/callgrind-baseline.tsv
+#   waf        scripts/waf/regression.sh (detection rates against
+#              scripts/waf/baseline.json), when the tree has it
+# The fuzzers run in the background while the other parts run one after
+# another. Each part writes one line, "<part>: <verdict> - <detail>", to
+# <out>/status.txt; verdicts: ok, REGRESSION, ERROR (could not run),
+# "not available". Exit 1 when any part is REGRESSION or ERROR. Full output
+# goes to <out>/logs/. Build directories are /mnt/build/target-daily-*,
+# apart from every gate's.
+set -uo pipefail
+OUT=${1:?usage: daily-vm.sh <out dir> [part...]}
+shift
+PARTS=("$@")
+[ ${#PARTS[@]} -gt 0 ] || PARTS=(fuzz compare callgrind waf)
+ROOT=${DAILY_TARGET_ROOT:-/mnt/build}
+TESTDATA=${TESTDATA:-/mnt/build/testdata}
+PERSIST=${DAILY_PERSIST:-$HOME/persist}
+FUZZ_SECONDS=${DAILY_FUZZ_SECONDS:-1800}
+SCALE=${DAILY_COMPARE_SCALE:-20}
+SEED=${DAILY_COMPARE_SEED:-$(date -u +%Y%m%d)}
+export CARGO_TERM_COLOR=never
+source ~/.cargo/env
+ulimit -n 1048576 2>/dev/null
+rm -rf "$OUT"
+mkdir -p "$OUT/logs"
+
+status() { # part, verdict, detail
+  printf '%-10s %s%s\n' "$1:" "$2" "${3:+ - $3}" >"$OUT/status.$1"
+}
+
+# --- fuzz ---------------------------------------------------------------
+# The two cargo-fuzz workspaces: directory and short name.
+FUZZ_WS=("fuzz fuzz" "crates/wafi-http/fuzz wafi-http")
+
+fuzz() {
+  local ws name pids=()
+  for w in "${FUZZ_WS[@]}"; do
+    read -r ws name <<<"$w"
+    # The corpus lives on the OS disk; the tree's corpus/ points there.
+    # Artifacts and logs are this run's only.
+    mkdir -p "$PERSIST/fuzz-corpus/$name"
+    if [ -d "$ws/corpus" ] && [ ! -L "$ws/corpus" ]; then
+      cp -a "$ws/corpus/." "$PERSIST/fuzz-corpus/$name/"
+    fi
+    rm -rf "${ws:?}/corpus" "$ws/artifacts" "$ws/logs"
+    ln -s "$PERSIST/fuzz-corpus/$name" "$ws/corpus"
+    # Every target at once (run.sh's AT_ONCE), one process each, at the
+    # lowest priority: the gates of other worktrees on the VM come first.
+    (FUZZ_DIR=$ws CARGO_TARGET_DIR=$ROOT/target-daily-fuzz-$name JOBS=1 \
+      AT_ONCE=${DAILY_FUZZ_AT_ONCE:-1000} nice -n 19 fuzz/run.sh "$FUZZ_SECONDS" \
+      >"$OUT/logs/fuzz-$name.log" 2>&1
+     echo $? >"$OUT/logs/fuzz-$name.exit") &
+    pids+=($!)
+  done
+  wait "${pids[@]}"
+
+  local failing=() flaky=() errors=() runs=0 execs=0
+  for w in "${FUZZ_WS[@]}"; do
+    read -r ws name <<<"$w"
+    local bin=$ROOT/target-daily-fuzz-$name/$(rustc +nightly -vV | sed -n 's/^host: //p')/release
+    runs=$((runs + $(grep -c '^== ' "$OUT/logs/fuzz-$name.log")))
+    execs=$((execs + $(cat "$ws"/logs/*/run.log 2>/dev/null |
+      awk -F': *' '/^stat::number_of_executed_units/ {s += $2} END {print s + 0}')))
+    mkdir -p "$OUT/logs/fuzz/$name"
+    cp -a "$ws"/logs/. "$OUT/logs/fuzz/$name/" 2>/dev/null
+    local found=0 f t kind
+    while IFS= read -r f; do
+      found=1
+      t=$(basename "$(dirname "$f")")
+      kind=$(basename "$f" | sed -E 's/-[0-9a-f]+$//')
+      mkdir -p "$OUT/fuzz/$name/$t"
+      cp "$f" "$OUT/fuzz/$name/$t/"
+      # Again, alone: a hang under load may be the load's. The codec
+      # targets also run at WAFI_SIMD=portable, so try both.
+      local again=no simd
+      for simd in "" portable; do
+        [ -z "$simd" ] || case $t in codecs | diff_codecs) ;; *) continue ;; esac
+        if ! env ${simd:+WAFI_SIMD=$simd} timeout 120 "$bin/$t" "$f" -timeout=10 -rss_limit_mb=4096 \
+          >>"$OUT/fuzz/$name/$t/$(basename "$f").txt" 2>&1; then
+          again=yes
+        fi
+      done
+      local line="$name/$t $(basename "$f") (fails again alone: $again)"
+      echo "$line; reproduce: cd $ws && cargo +nightly fuzz run $t <report>/fuzz/$name/$t/$(basename "$f")" \
+        >>"$OUT/fuzz/inputs.txt"
+      if [ "$again" = yes ] || [ "$kind" = crash ] || [ "$kind" = oom ] || [ "$kind" = leak ]; then
+        failing+=("$line")
+      elif [ "$kind" != slow-unit ]; then
+        flaky+=("$line")
+      fi
+    done < <(find "$ws/artifacts" -type f 2>/dev/null | sort)
+    if [ "$(cat "$OUT/logs/fuzz-$name.exit")" != 0 ] && [ $found = 0 ]; then
+      errors+=("$name: fuzz/run.sh failed without a failing input (see logs/fuzz-$name.log)")
+    fi
+  done
+  local corpus
+  corpus=$(du -sh "$PERSIST/fuzz-corpus" | cut -f1)
+  local detail="$runs runs x $FUZZ_SECONDS s, $execs inputs executed, corpora $corpus"
+  if [ ${#errors[@]} -gt 0 ]; then
+    status fuzz ERROR "$(printf '%s; ' "${errors[@]}")$detail"
+  elif [ ${#failing[@]} -gt 0 ]; then
+    status fuzz REGRESSION "${#failing[@]} failing input(s): $(printf '%s; ' "${failing[@]}")saved in fuzz/ (fuzz/inputs.txt); $detail"
+  elif [ ${#flaky[@]} -gt 0 ]; then
+    status fuzz ok "$detail; ${#flaky[@]} hang(s) under load that pass alone (fuzz/inputs.txt)"
+  else
+    status fuzz ok "$detail, no failing input"
+  fi
+}
+
+# --- compare ------------------------------------------------------------
+compare() {
+  local env=("CARGO_TARGET_DIR=$ROOT/target-daily-compare" "COMPARE_SCALE=$SCALE" "COMPARE_SEED=$SEED")
+  local missing=() var dir
+  # Data the tests read; without it they skip and pass, so say which.
+  for v in "WAFI_TEST_DATA $TESTDATA" \
+    "WAFI_TEST_JSON_SCHEMA $TESTDATA/json-schema-test-suite/validation" \
+    "WAFI_TEST_YAML_CORPUS $TESTDATA/yamlcorpus" \
+    "WAFI_TEST_MMDB $TESTDATA/mmdb" \
+    "WAFI_TEST_GUARD_MODEL $PERSIST/guard-model"; do
+    read -r var dir <<<"$v"
+    if [ -d "$dir" ]; then env+=("$var=$dir"); else missing+=("$var"); fi
+  done
+  (cd tools/compare && env "${env[@]}" nice -n 10 cargo test --release --no-fail-fast -- --nocapture) \
+    >"$OUT/logs/compare.log" 2>&1
+  local code=$? passed failed skipped
+  passed=$(awk '/^test result:/ {s += $4} END {print s + 0}' "$OUT/logs/compare.log")
+  failed=$(awk '/^test result:/ {s += $6} END {print s + 0}' "$OUT/logs/compare.log")
+  skipped=$(grep -c 'skipping' "$OUT/logs/compare.log")
+  local detail="$passed passed, $failed failed, $skipped skipped (COMPARE_SCALE=$SCALE COMPARE_SEED=$SEED)"
+  [ ${#missing[@]} -eq 0 ] || detail+="; no data for ${missing[*]}"
+  if [ $code = 0 ]; then
+    status compare ok "$detail"
+  elif [ "$failed" -gt 0 ]; then
+    status compare REGRESSION "$detail: $(grep -E '^    [a-z_:]+$' "$OUT/logs/compare.log" | sort -u | paste -sd' ')"
+  else
+    status compare ERROR "exit $code, no test failed (build?): see logs/compare.log"
+  fi
+}
+
+# --- callgrind ----------------------------------------------------------
+callgrind() {
+  CARGO_TARGET_DIR=$ROOT/target-daily-compare nice -n 10 scripts/perf/micro/callgrind-check.sh \
+    >"$OUT/logs/callgrind.log" 2>&1
+  local code=$? total regressions faster missing
+  total=$(grep -cE ' (ok|REGRESSION|faster \(update the baseline\)) \(ours ' "$OUT/logs/callgrind.log")
+  regressions=$(sed -n -E 's/ +REGRESSION \(ours .*//p' "$OUT/logs/callgrind.log" | paste -sd',')
+  faster=$(grep -c ' faster (update the baseline)' "$OUT/logs/callgrind.log")
+  missing=$(grep -c '^no baseline for' "$OUT/logs/callgrind.log")
+  local detail="$total benchmarks, tolerance ${TOLERANCE:-0.15}"
+  [ "$faster" = 0 ] || detail+="; $faster faster than the baseline (callgrind-check.sh --update)"
+  [ "$missing" = 0 ] || detail+="; $missing without a baseline"
+  if [ $code = 0 ]; then
+    status callgrind ok "$detail"
+  elif [ -n "$regressions" ] || [ "$missing" != 0 ]; then
+    status callgrind REGRESSION "${regressions:+more instructions: $regressions; }$detail"
+  else
+    status callgrind ERROR "exit $code (build?): see logs/callgrind.log"
+  fi
+}
+
+# --- waf ----------------------------------------------------------------
+waf() {
+  if [ ! -x scripts/waf/regression.sh ]; then
+    status waf "not available" "scripts/waf/regression.sh is not in this tree"
+    return
+  fi
+  CARGO_TARGET_DIR=$ROOT/target-daily WAFI_TEST_DATA=$TESTDATA nice -n 10 scripts/waf/regression.sh \
+    >"$OUT/logs/waf.log" 2>&1
+  local code=$? last
+  last=$(grep -v '^[[:space:]]*$' "$OUT/logs/waf.log" | tail -1)
+  case $code in
+    0) status waf ok "$last" ;;
+    1) status waf REGRESSION "$last" ;;
+    *) status waf ERROR "exit $code: $last" ;;
+  esac
+}
+
+fuzz_pid=
+for p in "${PARTS[@]}"; do
+  case $p in
+    fuzz) fuzz & fuzz_pid=$! ;;
+    compare | callgrind | waf) "$p" ;;
+    *) status "$p" ERROR "unknown part" ;;
+  esac
+done
+[ -z "$fuzz_pid" ] || wait "$fuzz_pid"
+
+code=0
+for p in "${PARTS[@]}"; do
+  [ -f "$OUT/status.$p" ] || status "$p" ERROR "wrote no status"
+  grep -qE '^[a-z]+: +(REGRESSION|ERROR)' "$OUT/status.$p" && code=1
+  cat "$OUT/status.$p"
+  rm -f "$OUT/status.$p"
+done | tee "$OUT/status.txt"
+grep -qE '^[a-z]+: +(REGRESSION|ERROR)' "$OUT/status.txt" && exit 1
+exit 0
