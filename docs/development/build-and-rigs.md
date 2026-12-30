@@ -221,7 +221,12 @@ How `daily.sh` runs:
   input is therefore run again alone; a hang that passes alone is listed
   but does not fail the run. Crashes, out-of-memory and leaks always fail
   it.
-- **Duration.** DURATION_TBD
+- **Duration.** About an hour (measured 2026-12-30, on a VM shared with
+  other gates). The differential tests at 20 times the inputs are the
+  longest part (about 45 minutes); the fuzz part (building both
+  workspaces with AddressSanitizer, 5 to 15 minutes, then 30 minutes of
+  fuzzing) runs beside them; the instruction counts take about 6 minutes
+  and the WAF regression about 2.
 
 The report goes to `~/wafi-work/reports/daily/<date>/` (a second run on
 the same day adds the time to the name; `latest` links to the newest):
@@ -232,7 +237,20 @@ the same day adds the time to the name; `latest` links to the newest):
 | `logs/` | each part's full output; `logs/fuzz/<workspace>/<target>/run.log` per fuzz target |
 | `fuzz/<workspace>/<target>/<input>` | each failing input, with the output of running it again (`<input>.txt`); `fuzz/inputs.txt` lists them with the command that reproduces each |
 
-SUMMARY_TBD
+A summary of a run with 60 seconds per fuzz target (2026-12-30; the
+findings were real and were reported):
+
+```text
+WaFi daily run, 2026-12-30T14:10:59Z
+tree: 1db54b1 at 1db54b1 Merge branch 'test/detect' into HEAD
+tools: valgrind 3.22.0, 1.103.0-nightly (69d1f356e 2026-12-27), cargo-fuzz 0.13.2, node v24.24.0
+fuzz:      REGRESSION - 1 failing input(s): fuzz/inspect_ir crash-f5ee3c1bbf76539e3809edad7723694d46a8dc29 (fails again alone: yes); saved in fuzz/ (fuzz/inputs.txt); 58 runs x 60 s, 11199323 inputs executed, corpora 231M
+compare:   REGRESSION - 78 passed, 3 failed, 0 skipped (COMPARE_SCALE=20 COMPARE_SEED=20261230): command_lines_agree documents_agree_with_quick_xml edited_documents_agree
+callgrind: ok - 24 benchmarks, tolerance 0.15; 3 faster than the baseline (callgrind-check.sh --update)
+waf:       ok - result: within tolerance
+result: REGRESSION
+finished: 2026-12-30T15:08:47Z; report: /home/azadmin/wafi-work/reports/daily/2026-12-30-141059
+```
 
 `daily.sh` exits 0 when every part is ok, 1 when a part regressed or could
 not run (`ERROR`, for example a build failure), and 2 when the run itself
