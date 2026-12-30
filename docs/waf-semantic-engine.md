@@ -23,11 +23,22 @@ and rich evidence (`matched_snippet`, `also_matched`, `TX.0..=TX.5` captures):
   decoy-resistant homogeneous chains (`max_depth = 4`, `max_variants = 16`,
   URL, expanded WHATWG HTML5 named/numeric entities, `\uXXXX`/`\xXX`/octal/RFC 2152 UTF-7,
   boundary-aware & MIME-wrapped & UTF-16LE Base64, contiguous & space-separated Hex)
-  plus `Engine::inspect_with_variants` for pre-decoded variants.
+  plus `Engine::inspect_with_variants` for pre-decoded variants. Each variant's
+  `ByteProfile` is computed once, by the decoder (`DecodeResult.profiles`), and
+  reused by the engine (#167). A finding on a decoded variant carries
+  `raw_span`, its span in the raw value: `decode::span_map` replays the
+  variant's decode path with each step's splices recorded (input range ->
+  output range, the bytes between copied) and maps the span back through
+  them; a bound inside a decoded region widens to the region. The replay
+  runs only for findings, so the variant search pays nothing for it.
 - **Step 2 (`profile.rs`)**: single-pass 32-bit `ByteProfile` prefilter,
   verified structural binary detection (`is_verified_binary`), localized
   two-sided telemetry noise checks (`has_local_telemetry_noise`), and head+tail
   windowed scanning (`head_tail_slices`) so prefix padding never hides attacks.
+  `ByteProfile::of` also computes the head and tail window masks of each
+  `SCAN_WINDOWS` size (16, 128, 256 KiB) shorter than the value, so an
+  analyser takes its windows' profiles from the value's (`head_profile`,
+  `tail_profile`) instead of profiling them again (#167).
 - **Step 3 (analysers)** and **`wafi-modsec` operators** (each accepts an
   optional `[low|medium|high]` tier, defaulting to `medium`, and supports
   `capture` populating `TX.0 = construct`, `TX.1 = language`, `TX.2 = tier`,
@@ -788,6 +799,47 @@ an attack payload under WAMM's benign label (`sleep(15)`,
 labels. Dev has no UGC, query-API or CMS corpus yet (the `benign_ugc`,
 `benign_api`, `benign_cms` sets of #166); until it has, the rates above
 say nothing about those fields, which is what `kind=` is for.
+
+#### Exact scans (2026-12-30, #171)
+
+Verdict-identical changes (per-value fingerprints of `inspect` at Medium
+and Low and of `detect` identical on all 250,000 Dev `benign_hard` and
+84,283 Dev attack values; Dev `semantic_eval --decode` reports identical
+on `attacks_in_scope`, `benign_hard` and `benign_full`):
+
+- Byte-at-a-time anchor scans jump to the next candidate byte with exact
+  SWAR finders in `profile.rs` (`find_byte`, `find_byte2`, `find_any`,
+  `find`, the case-sensitive siblings of `find_ci`): Java/PHP/pickle/
+  Ruby/Jackson anchors in `deser`, `.`/`:`/metadata IP in `ssrf`, `${`
+  and gadget anchors in `lookup`, `<` and `(` in `code`, `%` in `path`,
+  `)`/`w`/`u` in `sql`'s embedded-probe scan, `%`/`+`/`&` in the decoder (plain bytes copied whole), NULs in the
+  UTF-16 scan, and quotes/close in the template lookahead (skipped bytes
+  still charged to its budget one by one).
+- Needle lists that share a lead byte are one pass (`find_each_ci`: the
+  19 YAML tags, the 10 pickle protocol-0 patterns), each needle's first
+  position as `find_ci` would give it.
+- The Base64 pre-check stops as soon as its rejection is certain.
+
+| Callgrind | a20ac36 | After |
+| --- | ---: | ---: |
+| 100 KiB random value, per `inspect` with decode | 469 M | 247 M |
+| same, raw value only (no decode) | | 45 M |
+| Dev `benign_hard`, engine only, first 5,000 requests | 3.73 G | 2.94 G |
+| Dev `benign_full`, engine only, first 5,000 requests | 645 M | 521 M |
+
+v2.4 (`300af96`) on the same runs: `benign_hard` 2.89 G, `benign_full`
+664 M. What remains of the `benign_hard` gap is the v2.5 decoder (depth 4,
+16 variants, homogeneous chains, Base64 subruns: about 600 M against
+357 M); `sql`'s embedded-probe scan now jumps between its trigger bytes.
+
+The 50 M target for the binary value is not met: the raw pass alone is
+45 M, the decoder 29 M, and each of the four decoded near-copies another
+full pass (about 45 M). Meeting it needs variants that cost only around
+their decoded spans, which no exact change gives: an analyser's state
+(quotes, comments, tokens) crosses the splices. Analysing each variant
+only within a context window around its splices (findings in unchanged
+bytes are the raw pass's already) is the candidate; it changes verdicts
+and needs the Dev and #158 padding checks before it can be adopted.
 
 ## How it is measured
 
