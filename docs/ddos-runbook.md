@@ -1,7 +1,23 @@
 # DDoS runbook
 
-What WaFi absorbs on its own, how to tell when an attack is beyond it, and
-how to escalate.
+This runbook is for whoever operates a WaFi gateway during a
+denial-of-service attack. It says what WaFi absorbs on its own, how to tell
+when an attack is beyond it, and how to escalate. The controls themselves
+are described in [security-model.md](security-model.md); the decision not
+to pay for Azure DDoS IP Protection by default is in
+[decisions.md](decisions.md) (2026-12-23).
+
+```mermaid
+flowchart TD
+    S["Traffic rising"] --> Q1{"Is the network link full? nic_utilization_percent near 100"}
+    Q1 -->|"no"| OK["XDP and the edge guard are absorbing it: watch, ban the sources"]
+    Q1 -->|"yes"| Q2{"Is it HTTP?"}
+    Q2 -->|"yes"| UA["Turn on the under-attack mode"]
+    Q2 -->|"no, or still full"| DP["Azure DDoS IP Protection, after a cost decision"]
+    UA --> Q3{"Still full?"}
+    Q3 -->|"yes"| DP
+    DP --> FR["A scrubbing front: Front Door or a CDN"]
+```
 
 ## What the gateway handles
 
@@ -11,7 +27,7 @@ how to escalate.
 | SYN floods, spoofed ones included | per-source SYN rates; SYN cookies answered in the driver | XDP |
 | QUIC and UDP floods to the gateway's ports | per-source rates | XDP (`quic_per_second`, `udp_per_second`) |
 | TLS handshake floods | banned sources and refused JA4 fingerprints get no handshake | before TLS |
-| Application floods (HTTP) | rate limits, reputation ladder, throttles, the under-attack mode | edge guard |
+| Application floods (HTTP) | rate limits; the reputation ladder (each client's score, raised by its blocks and failures, maps to a challenge, a rate limit, a throttle in the driver, then a ban); the under-attack mode (browsers must pass a challenge, other clients get a tight rate limit, budgets and SYN rates shrink) | edge guard |
 
 All of these work only on traffic that reaches the VM. A flood larger than
 the VM's network link (a D4s_v5 has about 12.5 Gbit/s) fills the link
@@ -78,7 +94,9 @@ Prometheus alert:
    - the gateway's NSG lets only the front in.
 5. **Afterwards.** Turn paid protection off if it was only for the
    incident. The audit log and the reputation scores show who attacked:
-   ban their networks, or share them (`/.wafi/intel`).
+   ban their networks, or share them with other WaFi deployments (the
+   threat-intelligence list at `/.wafi/intel`, `[intel]` in the security
+   policy).
 
 ## Testing the path
 
