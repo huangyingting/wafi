@@ -616,6 +616,31 @@ Test: `review_rows.rs` `ldap_wildcards_that_widen`.
   Dev: attacks +92 (Medium+ 151,613 -> 151,705), no new benign finding.
   Tests: `framework_directive_rows`, `php_complex_syntax_call`.
 
+### E9 misses, labelled (#163)
+
+E9 (`semantic_ab.py ab --profiles semantic-decode --sets payloads`, 5,548
+requests: 1,387 payloads in four positions) after these changes: 3,468
+detected (62.51%), against 3,464 at `133cdf0` and 3,366 in v2.4; the four
+gained are `%20{${sleep(20)}}`, none lost. A payload missed in every
+position, 15 sampled per class (seed 7), labelled by hand:
+
+| Class | Missed payloads | Of the sample: real misses | Not an attack alone, or not this class |
+| --- | ---: | --- | --- |
+| LDAP | 19 of 32 | 0 | 15 one-token wordlist entries (`(`, `*`, `!`, `//*`, `admin*`) |
+| LFI | 117 of 300 | 8: absolute files outside the sensitive list (`/etc/vsftpd/vsftpd.conf`, `/var/adm/sulog`, `/proc/net/dev`, `c:\apache\logs\error.log`, Apache and FTP logs) | 4 `..2f` with no `%` (no decoder makes it a separator), 3 application files (`pass.dat`, `../_config.php`) |
+| RCE | 141 of 300 | 1: `& sysinfo` (not in the command dictionary) | 11 punctuation and entity fragments (`&& `, `%0a`, `&#X003C`), `&id` (query-string `&`), a printf format string, a NUL path |
+| SQLi | 52 of 300 | 5: MSSQL `declare @s ... exec(@s)` (2), `HAVING 1=1#`, `or isNULL(1/0) /*`, `"a"" or 3=3--"` | 6 fragments (`order by`, `'*'`, `tz_offset`), 4 malformed sqlmap output (`UNION ALL SELECTCHAR(`) |
+| SSTI | 2 of 105 | 1: FreeMarker square-bracket syntax (`[#assign ex=...?new()]`) | `{{ request }}` (a probe) |
+| NoSQL | 3 of 26 | 2: a JavaScript busy-wait (`do{...}while(pt-it<5000)`), `$comment` | `{"&exists":false}` (not an operator) |
+| XSS | 124 of 300 | 2: `<<scr\0ipt/src=...>`, a `<script>` inside an `href` query | 11 bare event names (`onerror`), an IE-only `<XML SRC>` island |
+| XXE | 29 (body only) | 0 | 9 XML with no DTD, 3 entity references without their declaration, 3 XSS inside XML |
+
+About 19 of the 109 sampled misses (17%) are attacks the engine should
+see; the rest are wordlist fragments, malformed output or another class.
+The real ones point at the sensitive-file list (LFI), MSSQL
+`declare`/`exec`, `HAVING`, FreeMarker's alternative syntax and a few
+commands; they are the next coverage step, not done here.
+
 ### `'-'`: the implicit-cast fragment stays Low (#162)
 
 `'-'`, `'+'`, `'*'` and the like close the application's string, apply
