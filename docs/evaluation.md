@@ -398,12 +398,14 @@ DRY=1 NRIGS=4 DRY_ACTUAL=<run> scripts/eval/parallel.sh -   # ... with a past ru
 python3 scripts/eval/report.py <run> --compare <older run>   # <run>/compare-<older>.md: what changed beyond the rigs' noise
 ```
 
-`all.sh`'s default list is every scenario of the tables above except the
-soak (O4), the comparators (WAFs without the CRS), the HTTP Garden (C7),
-the prompt-injection sets (L3) and the classifier latency (L2,
-`classifier.sh`): those are asked for by name (`all.sh comparators`,
-`all.sh garden`, `all.sh guardsets`) or run directly. The LLM scenarios
-need the `wafi-mock-llm` binary (`MOCK`).
+`all.sh`'s default list is every scenario whose script is in
+`scripts/eval/`, except the soak (O4), the comparators (WAFs without the
+CRS), the HTTP Garden (C7), the prompt-injection sets (L3) and the
+classifier latency (L2, `classifier.sh`): those are asked for by name
+(`all.sh soak`, `all.sh comparators`, `all.sh garden`, `all.sh
+guardsets`) or run directly. The scenarios the proxy kit measures (E1, P8,
+R1, R3) run with `scripts/bench/proxies/` (proxy-benchmark-cases.md). The
+LLM scenarios need the `wafi-mock-llm` binary (`MOCK`).
 
 ### Several rigs at once (`parallel.sh`)
 
