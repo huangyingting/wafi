@@ -66,11 +66,14 @@ fn forbidden_domain(c: char) -> bool {
 fn wpt_toascii() {
     let Some(root) = data_dir() else { return };
     let path = root.join("wpt/toascii.json");
-    let cases: Vec<wafi_common::json::Value> = wafi_common::json::from_slice(
-        &std::fs::read(&path)
-            .unwrap_or_else(|e| panic!("{}: {e}: run scripts/test/testdata/fetch.sh", path.display())),
-    )
-    .unwrap();
+    let cases: Vec<wafi_common::json::Value> =
+        wafi_common::json::from_slice(&std::fs::read(&path).unwrap_or_else(|e| {
+            panic!(
+                "{}: {e}: run scripts/test/testdata/fetch.sh",
+                path.display()
+            )
+        }))
+        .unwrap();
     let options = Options {
         check_hyphens: false,
         check_bidi: true,
