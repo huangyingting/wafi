@@ -252,7 +252,8 @@ impl App {
                 };
                 app.ip_limiter.sweep();
                 let now = crate::security::state::now();
-                for site in app.sites.all() {
+                let policy = app.security.policy.load_full();
+                for site in policy.sites.values() {
                     if let Some(bola) = site.api.as_ref().and_then(|a| a.bola.as_ref()) {
                         bola.sweep(now);
                     }
@@ -284,10 +285,9 @@ impl App {
                     )
                     .await
                 {
+                    let policy = app.security.policy.load_full();
                     for (site_name, raw_doc) in all {
-                        if let Some(site) =
-                            app.sites.all().into_iter().find(|s| s.name == site_name)
-                            && let Some(api) = &site.api
+                        if let Some(api) = policy.api(&site_name)
                             && let Ok(doc) = crate::api::parse_openapi_text(&raw_doc)
                             && let Err(e) = api.replace_contract(doc)
                         {
@@ -310,9 +310,7 @@ impl App {
                         shared.get_api_contract(&site_name),
                     )
                     .await
-                        && let Some(site) =
-                            app.sites.all().into_iter().find(|s| s.name == site_name)
-                        && let Some(api) = &site.api
+                        && let Some(api) = app.security.policy.load_full().api(&site_name).cloned()
                         && let Ok(doc) = crate::api::parse_openapi_text(&raw_doc)
                         && let Err(e) = api.replace_contract(doc)
                     {

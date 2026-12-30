@@ -27,7 +27,7 @@ Distilled security rules, invariants, review checklist, and test-case catalog: [
 | Cross-origin abuse (CORS) | Allowed origins only (exact or `*.domain`); `*` with credentials refused; preflights answered without passing upstream; `Vary: Origin` |
 | Cache poisoning or leaks between users | RFC 9111: nothing `private`, `no-store` or with `Set-Cookie`; authenticated requests share only `public` responses; `Vary` respected (encoded bodies vary on `Accept-Encoding`); clients' `Cache-Control` ignored by default (no cache busting); bounded memory |
 | Duplicate side effects from retries | POST/PATCH sent again only when nothing reached the upstream (unless allowed), as nginx |
-| Attacks over gRPC | Calls pass the same bans, policy rules, rate limits, authentication and WAF (headers and path) as other requests, refused in gRPC's form; only on sites that enable it (`grpc = true`); with `[sites.api.grpc]`, method lists, descriptor-set validation and the messages' text fields inspected by the semantic rules; each message limited to `max_body_bytes`; an oversized message is not counted against the upstream |
+| Attacks over gRPC | Calls pass the same bans, policy rules, rate limits, authentication and WAF (headers and path) as other requests, refused in gRPC's form; only on sites that enable it (`grpc = true`); with the policy's `[sites."<host>".api.grpc]`, method lists, descriptor-set validation and the messages' text fields inspected by the semantic rules; each message limited to `max_body_bytes`; an oversized message is not counted against the upstream |
 | Abuse of TCP (layer 4) listeners | Bans and the XDP filter as for HTTP; allow lists; connection caps per client (IPv6 per /64); idle connections closed; TLS passthrough routed by name without decrypting |
 | A faulty or hostile plugin | proxy-wasm plugins run in WebAssembly: no files, environment or sockets; HTTP calls only to upstreams the configuration names, on paths it cannot turn into other hosts; memory cap; per-callback time limit; a trapped instance is replaced and its request refused (unless `fail_open`); the module's SHA-256 can be pinned |
 | Certificate abuse (on-demand TLS) | Names issued only if allowed (patterns or an `ask` service); per-minute issuance cap; refusals cached (bounded memory); renewals re-checked |
@@ -38,7 +38,7 @@ Distilled security rules, invariants, review checklist, and test-case catalog: [
 | Known-bad networks, unwanted regions, abusive sources | Policy rules on IP sets (inline, files, refreshed feeds such as Spamhaus DROP), country and ASN, DNS blocklists; automatic bans after repeated blocks; operator bans |
 | Bots, credential stuffing, scraping | Per-route rate limits (by IP, header, JA4, ...), browser proof-of-work challenge, crawler verification by reverse+forward DNS, JA4 TLS fingerprints |
 | Data leakage in responses (proxied apps) | CRS response rules (SQL/stack-trace errors, directory listings, web shells), opt-in per site |
-| Malicious uploads, malformed API bodies | ClamAV scanning of uploads; JSON Schema validation per route |
+| Malicious uploads, malformed API bodies | ClamAV scanning of uploads; request bodies held to the site's API contract (OpenAPI or inline endpoints: JSON Schema, Content-Type, required bodies, `readOnly` properties), also on case and encoding variants of a declared path |
 | Abuse over WebSockets | Message size and rate limits, binary policy, WAF on client messages |
 | Sensitive data or credentials sent to or returned by models; prompt injection | LLM protection: PII and credential detectors (block, redact, detect), injection heuristics, an in-process prompt-injection classifier on prompts and tool results (blocking in the WaFi policy), Azure AI Content Safety Prompt Shields and harm categories, streamed output filtering |
 | Origin reached around a CDN | `require_header` (e.g. X-Azure-FDID) and trusted-proxy client addresses |
@@ -92,8 +92,8 @@ rule on its arguments:
   body's structure itself. Prompt risks are handled by LLM protection below.
 
 `[waf] mode` is `block` (reject with 403), `detect` (record only) or `off`,
-the switch every protection takes (a site's `waf`, `[sites.api]` and each
-of its parts).
+the switch every protection takes (a site's `waf`, the policy's
+`[sites."<host>".api]` and each of its parts).
 Matches are logged with the rule IDs that detected something, counted in
 `wafi_gateway_waf_matches_total{mode}` and
 `wafi_gateway_waf_rule_matches_total{rule}`, and recorded in the request log
@@ -118,8 +118,8 @@ configure `[edge] trusted_proxies` and `require_header`.
 admin API; a broken file is refused and the previous policy stays) holds
 everything above the CRS: IP sets and feeds, geography, ordered rules with
 allow, block, log, rate-limit, ban and challenge actions, automatic bans,
-bot verification, CRS tuning, deep inspection for proxied sites and LLM
-protection. Every decision is written to the security audit log
+bot verification, CRS tuning, deep inspection and API protection for
+proxied sites, and LLM protection. Every decision is written to the security audit log
 (`/var/log/wafi/security.jsonl`) with credentials redacted, and can be sent
 to Azure Monitor / Microsoft Sentinel, Splunk or an HTTP collector. With
 `[security.redis]`, several gateways share rate-limit counters and bans;

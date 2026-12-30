@@ -781,16 +781,17 @@ fn site_with_api(
     gw: &Gateway,
     name: &str,
 ) -> Result<(Arc<crate::sites::Site>, Arc<crate::api::SiteApi>), Response> {
+    let api = gw.app.security.policy.load().api(name).cloned();
     gw.app
         .sites
         .all()
         .into_iter()
         .find(|s| s.name == name)
-        .and_then(|s| s.api.clone().map(|a| (s, a)))
+        .zip(api)
         .ok_or_else(|| {
             (
                 StatusCode::NOT_FOUND,
-                Json(json!({"error": "no such site with [sites.api]"})),
+                Json(json!({"error": "no such site with API protection"})),
             )
                 .into_response()
         })
@@ -801,7 +802,7 @@ fn site_api(gw: &Gateway, name: &str) -> Result<Arc<crate::api::SiteApi>, Respon
 }
 
 /// Reconciled four-state API inventory (`documented_active`, `drifted`,
-/// `shadow`, `zombie`) plus BOLA tracker summary (`[sites.api]`).
+/// `shadow`, `zombie`) plus BOLA tracker summary (`[sites."<host>".api]`).
 pub async fn api_inventory(
     State(gw): State<Arc<Gateway>>,
     wafi_http::router::Query(q): wafi_http::router::Query<SiteQuery>,

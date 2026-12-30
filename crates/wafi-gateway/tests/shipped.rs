@@ -63,3 +63,20 @@ fn shipped_policies_compile() {
         assert_eq!(policy.feed_urls.len(), 2, "{file}");
     }
 }
+
+/// The example policy's commented API protection parses as it reads.
+#[test]
+fn shipped_api_example_parses() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let text =
+        std::fs::read_to_string(root.join("deploy/standalone/security.example.toml")).unwrap();
+    let example: String = text
+        .lines()
+        .skip_while(|l| !l.starts_with("# [sites.\"app.example.com\".api]"))
+        .take_while(|l| *l != "#")
+        .map(|l| format!("{}\n", l.trim_start_matches("# ")))
+        .collect();
+    let file = Policy::parse(&example).unwrap_or_else(|e| panic!("{example}: {e:#}"));
+    let api = file.sites["app.example.com"].api.as_ref().unwrap();
+    assert!(api.openapi.is_some() && api.bola.is_some() && !api.policy.is_empty());
+}

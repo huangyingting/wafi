@@ -585,8 +585,6 @@ pub struct Site {
     pub cache: Option<Arc<crate::cache::Cache>>,
     pub client_certs: Option<crate::config::ClientCertMode>,
     pub forward_client_cert: bool,
-    /// API discovery and validation (`[sites.api]`).
-    pub api: Option<Arc<crate::api::SiteApi>>,
     /// Proof of origin on upstream requests (`origin_auth`).
     pub origin_auth: Option<Arc<crate::origin::OriginAuth>>,
 }
@@ -841,28 +839,6 @@ impl Sites {
                 };
                 Arc::new(crate::cache::Cache::new(c, &name, lookups, bytes))
             });
-            let api = site
-                .api
-                .clone()
-                .filter(|api| api.mode.is_on())
-                .map(|api| {
-                    let persist_path = config.security.state_dir.as_ref().map(|dir| {
-                        let safe_name: String = name
-                            .chars()
-                            .map(|c| {
-                                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                                    c
-                                } else {
-                                    '_'
-                                }
-                            })
-                            .collect();
-                        dir.join("api-contracts").join(format!("{safe_name}.json"))
-                    });
-                    crate::api::SiteApi::with_persist_path(api, persist_path).map(Arc::new)
-                })
-                .transpose()
-                .map_err(|e| e.context(format!("site {name}: api")))?;
             let origin_auth = site
                 .origin_auth
                 .as_ref()
@@ -906,7 +882,6 @@ impl Sites {
                 cache,
                 client_certs: site.client_certs,
                 forward_client_cert: site.forward_client_cert,
-                api,
             });
             if site.hosts.is_empty() {
                 default = Some(runtime.clone());

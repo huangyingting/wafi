@@ -35,7 +35,7 @@ const MAX_PATH_SEGMENT_CHARS: usize = 64;
 const MAX_PATH_BYTES: usize = 256;
 
 /// What finding sensitive data in a JSON API response does
-/// (`[sites.api.sensitive_data] mode`): the protections' `off | detect |
+/// (`[sites."<host>".api.sensitive_data] mode`): the protections' `off | detect |
 /// block`, and `redact` (masked in the response).
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -58,8 +58,8 @@ impl SensitiveDataMode {
     }
 }
 
-/// Configuration for `[sites.api.sensitive_data]` (Issue #82).
-#[derive(Clone, Debug, Deserialize)]
+/// Configuration for `[sites."<host>".api.sensitive_data]` (Issue #82).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SensitiveDataConfig {
     /// Fraction of eligible JSON responses inspected (`0.0..=1.0`, default `1.0`).

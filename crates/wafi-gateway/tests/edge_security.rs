@@ -1283,19 +1283,12 @@ async fn start_api(mode: &str) -> Edge2 {
     let dir = wafi_common::scratch::Scratch::dir("wafi-api");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("shop.yaml"), SHOP_API).unwrap();
-    let mode = match mode {
-        "block" => wafi_core::api::Mode::Block,
-        _ => wafi_core::api::Mode::Detect,
-    };
-    let mut edge = Edge2::start_with("[reputation.signals]\napi_violation = 3\n", |config| {
-        config.sites[0].api = Some(wafi_core::api::ApiConfig {
-            discover: true,
-            openapi: Some(dir.join("shop.yaml")),
-            mode,
-            max_endpoints: 100,
-            ..Default::default()
-        });
-    })
+    let mut edge = Edge2::start(&format!(
+        "[reputation.signals]\napi_violation = 3\n\n\
+         [sites.\"app.test\".api]\ndiscover = true\nopenapi = \"{}\"\n\
+         mode = \"{mode}\"\nmax_endpoints = 100\n",
+        dir.join("shop.yaml").display()
+    ))
     .await;
     edge.files = Some(dir);
     edge
@@ -1429,32 +1422,144 @@ async fn api_violations_are_only_recorded_in_detect_mode() {
     );
 }
 
+/// The endpoints the site's API inventory has seen (`METHOD /template`),
+/// sorted.
+async fn api_inventory(edge: &Edge2) -> Vec<String> {
+    let (status, inventory) = edge
+        .admin(
+            reqwest::Method::GET,
+            "/admin/v1/api/inventory?site=app.test",
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{inventory}");
+    inventory["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["calls"].as_u64().unwrap_or(0) > 0)
+        .map(|e| {
+            format!(
+                "{} {}",
+                e["method"].as_str().unwrap(),
+                e["path"].as_str().unwrap()
+            )
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// API protection is the security policy's (`[sites."<host>".api]`) and
+/// is hot-reloaded with it. A policy published over the admin API that
+/// keeps a site's `api` keeps its state (the inventory, runtime contract
+/// edits); one that changes it builds it anew, from the contract edits
+/// persisted under `state_dir`; one naming a new file (an OpenAPI
+/// description, a gRPC descriptor set) is refused, as other filesystem
+/// paths are.
+#[tokio::test]
+async fn api_protection_is_hot_reloaded_with_the_policy() {
+    let dir = wafi_common::scratch::Scratch::dir("wafi-api-reload");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("shop.yaml"), SHOP_API).unwrap();
+    std::fs::write(dir.join("other.yaml"), SHOP_API).unwrap();
+    let api = |mode: &str, extra: &str| {
+        format!(
+            "[sites.\"app.test\".api]\ndiscover = true\nopenapi = \"{}\"\nmode = \"{mode}\"\n{extra}",
+            dir.join("shop.yaml").display()
+        )
+    };
+    let other = dir.join("other.yaml").display().to_string();
+    let descriptors = dir.join("api.pb").display().to_string();
+    let mut edge = Edge2::start(&api("block", "")).await;
+    let ip = "198.51.100.64";
+    assert_eq!(edge.get(ip, "/v1/orders/17", false).await.status(), 200);
+    assert_eq!(edge.get(ip, "/v1/users", false).await.status(), 404);
+    let (status, added) = edge
+        .admin(
+            reqwest::Method::POST,
+            "/admin/v1/api/endpoints?site=app.test",
+            Some(json!({"method": "GET", "path": "/v2/invoices"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{added}");
+    assert_eq!(edge.get(ip, "/v2/invoices", false).await.status(), 200);
+    let seen = api_inventory(&edge).await;
+    assert!(
+        seen.contains(&"GET /v1/orders/{id}".to_string()),
+        "{seen:?}"
+    );
+
+    // Unchanged `api`, another rule: the same protection, its state kept.
+    let rule = "[[rules]]\nname = \"no-x\"\naction = \"block\"\nwhen = { path = [\"/x\"] }\n";
+    let (status, published) = publish(&edge, "", &api("block", rule)).await;
+    assert_eq!(status, 200, "{published}");
+    assert_eq!(edge.get(ip, "/x", false).await.status(), 403);
+    assert_eq!(api_inventory(&edge).await, seen);
+    assert_eq!(edge.get(ip, "/v2/invoices", false).await.status(), 200);
+    assert_eq!(edge.get(ip, "/v1/users", false).await.status(), 404);
+
+    // A changed `api`: built anew (a fresh inventory), the contract edit
+    // kept from `state_dir`, the new mode in force.
+    let (status, published) = publish(&edge, "", &api("detect", rule)).await;
+    assert_eq!(status, 200, "{published}");
+    assert!(api_inventory(&edge).await.is_empty());
+    assert_eq!(edge.get(ip, "/v1/users", false).await.status(), 200);
+    let (_, contract) = edge
+        .admin(
+            reqwest::Method::GET,
+            "/admin/v1/api/contract?site=app.test",
+            None,
+        )
+        .await;
+    assert!(
+        contract["paths"]["/v2/invoices"]["get"].is_object(),
+        "{contract}"
+    );
+
+    // New files are the host's to name, not the admin API's.
+    for (text, key) in [
+        (
+            format!("[sites.\"app.test\".api]\nopenapi = \"{other}\"\n"),
+            "api.openapi",
+        ),
+        (
+            format!("[sites.\"app.test\".api.grpc]\ndescriptor_set = \"{descriptors}\"\n"),
+            "api.grpc.descriptor_set",
+        ),
+    ] {
+        let (status, error) = publish(&edge, "", &text).await;
+        assert_eq!(status, 422, "{text}: {error}");
+        assert!(error.to_string().contains(key), "{error}");
+    }
+    // Removed: no API protection.
+    let (status, _) = publish(&edge, "", rule).await;
+    assert_eq!(status, 200);
+    let (status, _) = edge
+        .admin(
+            reqwest::Method::GET,
+            "/admin/v1/api/inventory?site=app.test",
+            None,
+        )
+        .await;
+    assert_eq!(status, 404);
+    edge.files = Some(dir);
+}
+
 #[tokio::test]
 async fn api_runtime_custom_endpoints_governance_and_bola_blocking() {
     let dir = wafi_common::scratch::Scratch::dir("wafi-api-149");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("shop.yaml"), SHOP_API).unwrap();
 
-    let mut edge = Edge2::start_with(
-        "[reputation.signals]\napi_violation = 3\nbola_suspect = 8\n",
-        |config| {
-            config.sites[0].api = Some(wafi_core::api::ApiConfig {
-                discover: true,
-                openapi: Some(dir.join("shop.yaml")),
-                mode: wafi_core::api::Mode::Detect,
-                max_endpoints: 100,
-                bola: Some(wafi_core::api::BolaConfig {
-                    mode: wafi_core::api::Mode::Block,
-                    window_secs: 300,
-                    distinct_ids: 20,
-                    sequential_hits: 5,
-                    adaptive_baseline: false,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            });
-        },
-    )
+    let mut edge = Edge2::start(&format!(
+        "[reputation.signals]\napi_violation = 3\nbola_suspect = 8\n\n\
+         [sites.\"app.test\".api]\ndiscover = true\nopenapi = \"{}\"\n\
+         mode = \"detect\"\nmax_endpoints = 100\n\
+         [sites.\"app.test\".api.bola]\nmode = \"block\"\nwindow_secs = 300\n\
+         distinct_ids = 20\nsequential_hits = 5\nadaptive_baseline = false\n",
+        dir.join("shop.yaml").display()
+    ))
     .await;
     edge.files = Some(dir);
 
@@ -1592,29 +1697,12 @@ paths:
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("p0.yaml"), spec_yaml).unwrap();
 
-    let mut policy = std::collections::BTreeMap::new();
-    policy.insert(
-        wafi_core::api::DeviationKind::SchemaDrift,
-        wafi_core::api::Mode::Detect,
-    );
-    policy.insert(
-        wafi_core::api::DeviationKind::ReadOnlyMassAssignment,
-        wafi_core::api::Mode::Block,
-    );
-    policy.insert(
-        wafi_core::api::DeviationKind::ParamLocationConflict,
-        wafi_core::api::Mode::Block,
-    );
-
-    let mut edge = Edge2::start_with("", |config| {
-        config.sites[0].api = Some(wafi_core::api::ApiConfig {
-            discover: true,
-            openapi: Some(dir.join("p0.yaml")),
-            mode: wafi_core::api::Mode::Detect,
-            policy: policy.clone(),
-            ..Default::default()
-        });
-    })
+    let mut edge = Edge2::start(&format!(
+        "[sites.\"app.test\".api]\ndiscover = true\nopenapi = \"{}\"\nmode = \"detect\"\n\
+         [sites.\"app.test\".api.policy]\nschema_drift = \"detect\"\n\
+         read_only_mass_assignment = \"block\"\nparam_location_conflict = \"block\"\n",
+        dir.join("p0.yaml").display()
+    ))
     .await;
     edge.files = Some(dir);
 
@@ -1677,19 +1765,15 @@ async fn api_issue_82_sensitive_data_redact_and_block_live_gateway() {
     .await;
 
     // 1. Redact mode.
-    let edge_redact = Edge2::start_with("", |config| {
+    let sensitive = |mode: &str| {
+        format!(
+            "[sites.\"app.test\".api]\ndiscover = true\n\
+             [sites.\"app.test\".api.sensitive_data]\nsample = 1.0\nmax_bytes = 262144\n\
+             detectors = [\"default\"]\nmode = \"{mode}\"\n"
+        )
+    };
+    let edge_redact = Edge2::start_with(&sensitive("redact"), |config| {
         config.sites[0].upstreams = vec![format!("http://{up_addr}")];
-        config.sites[0].api = Some(wafi_core::api::ApiConfig {
-            discover: true,
-            sensitive_data: Some(wafi_core::api::SensitiveDataConfig {
-                sample: 1.0,
-                max_bytes: 262_144,
-                detectors: vec!["default".into()],
-                mode: wafi_core::api::SensitiveDataMode::Redact,
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
     })
     .await;
     let resp = edge_redact
@@ -1717,19 +1801,8 @@ async fn api_issue_82_sensitive_data_redact_and_block_live_gateway() {
     assert_eq!(inv["sensitive_data"]["redactions_total"], 1);
 
     // 2. Block mode -> 502 Bad Gateway.
-    let edge_block = Edge2::start_with("", |config| {
+    let edge_block = Edge2::start_with(&sensitive("block"), |config| {
         config.sites[0].upstreams = vec![format!("http://{up_addr}")];
-        config.sites[0].api = Some(wafi_core::api::ApiConfig {
-            discover: true,
-            sensitive_data: Some(wafi_core::api::SensitiveDataConfig {
-                sample: 1.0,
-                max_bytes: 262_144,
-                detectors: vec!["default".into()],
-                mode: wafi_core::api::SensitiveDataMode::Block,
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
     })
     .await;
     let resp_blk = edge_block
@@ -1749,7 +1822,19 @@ async fn api_issue_151_graphql_and_grpc_protocol_protection_live_gateway() {
     )
     .unwrap();
     let probe_path = probe.path().to_path_buf();
-    let edge = Edge2::start_with("", |config| {
+    let policy = r#"
+[sites."app.test".api.graphql]
+paths = ["/graphql"]
+mode = "block"
+max_depth = 3
+max_aliases = 2
+block_introspection = true
+
+[sites."app.test".api.grpc]
+mode = "block"
+deny_methods = ["acme.v1.Admin/*"]
+"#;
+    let edge = Edge2::start_with(policy, |config| {
         // The guards' values reach the WAF (GQL_ARGS, GQL_VARS,
         // GRPC_FIELDS), which the canonical semantic rules inspect.
         config.waf = Some(wafi_core::waf::WafConfig {
@@ -1760,27 +1845,6 @@ async fn api_issue_151_graphql_and_grpc_protocol_protection_live_gateway() {
             rules: vec![probe_path],
         });
         config.sites[0].grpc = true;
-        config.sites[0].api = Some(wafi_core::api::ApiConfig {
-            graphql: Some(wafi_core::api::GraphQlSiteConfig {
-                paths: vec!["/graphql".into()],
-                mode: wafi_core::api::Mode::Block,
-                limits: wafi_core::api::GraphQlConfig {
-                    max_depth: 3,
-                    max_aliases: 2,
-                    block_introspection: true,
-                    ..Default::default()
-                },
-            }),
-            grpc: Some(wafi_core::api::GrpcSiteConfig {
-                mode: wafi_core::api::Mode::Block,
-                limits: wafi_core::api::GrpcConfig {
-                    deny_methods: vec!["acme.v1.Admin/*".into()],
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
     })
     .await;
 
@@ -1889,14 +1953,15 @@ async fn api_issue_151_graphql_and_grpc_protocol_protection_live_gateway() {
     assert_eq!(probe_post.status(), 403);
 
     // 5. Also verify GrpcGuard directly (HTTP/2 live test lives in tests/grpc.rs).
-    let site = edge
+    let api = edge
         .app
-        .sites
-        .all()
-        .into_iter()
-        .find(|s| s.name == "app.test")
-        .unwrap();
-    let grpc_guard = site.api.as_ref().unwrap().grpc.as_ref().unwrap();
+        .security
+        .policy
+        .load()
+        .api("app.test")
+        .unwrap()
+        .clone();
+    let grpc_guard = api.grpc.as_ref().unwrap();
     let denied = grpc_guard
         .inspect_path("/acme.v1.Admin/DropAll")
         .unwrap_err();

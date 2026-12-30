@@ -259,9 +259,9 @@ fn waf_phase4_crs950020_and_content_type_smuggling_matrix() {
             "text/html".into(),
             "application/json".into(),
         ],
-        schemas: Vec::new(),
         scan_uploads: false,
         websocket: None,
+        api: None,
     };
 
     let inspectable_header_cases: Vec<(&str, HeaderMap)> = vec![

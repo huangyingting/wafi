@@ -29,8 +29,8 @@ use wafi_modsec::operators::{DetectSemanticOperator, Operator};
 use super::Mode;
 use crate::waf::ProtocolValues;
 
-/// Site configuration for GraphQL protection (`[sites.api.graphql]`).
-#[derive(Clone, Debug, Deserialize)]
+/// Site configuration for GraphQL protection (`[sites."<host>".api.graphql]`).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct GraphQlSiteConfig {
     /// Request paths served as GraphQL endpoints (default `["/graphql"]`).
@@ -55,8 +55,8 @@ impl Default for GraphQlSiteConfig {
     }
 }
 
-/// Site configuration for gRPC / Protobuf protection (`[sites.api.grpc]`).
-#[derive(Clone, Debug, Deserialize)]
+/// Site configuration for gRPC / Protobuf protection (`[sites."<host>".api.grpc]`).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct GrpcSiteConfig {
     /// Optional compiled `google.protobuf.FileDescriptorSet` (`.pb` file).

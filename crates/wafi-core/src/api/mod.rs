@@ -1,4 +1,4 @@
-//! Unified Contract-Driven API Security Engine (`[sites.api]`, Issues #57,
+//! Unified Contract-Driven API Security Engine (`[sites."<host>".api]`, Issues #57,
 //! #82, #141, #149, #169; see `docs/api-security-contract.md`).
 //!
 //! Compiles an OpenAPI 3.x specification (or a traffic-learned draft from
@@ -131,7 +131,7 @@ impl ContractDeviation {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ApiConfig {
     /// Record and learn the endpoints clients call.
@@ -164,23 +164,66 @@ pub struct ApiConfig {
     /// Fine-grained per-deviation enforcement overrides (`ignore | detect | block`).
     #[serde(default)]
     pub policy: BTreeMap<DeviationKind, Mode>,
-    /// Inline custom API endpoints (`[[sites.api.endpoints]]`) merged into the
+    /// Inline custom API endpoints (`[[sites."<host>".api.endpoints]]`) merged into the
     /// site's OpenAPI contract (works standalone or alongside `schema`).
     #[serde(default)]
     pub endpoints: Vec<CustomEndpointSpec>,
-    /// Contract-native BOLA / Provenance / Sequence tracker (`[sites.api.bola]`).
+    /// Contract-native BOLA / Provenance / Sequence tracker (`[sites."<host>".api.bola]`).
     #[serde(default)]
     pub bola: Option<BolaConfig>,
     /// JSON response sensitive-data (PII/secrets) scanning & excessive data
-    /// exposure detection (`[sites.api.sensitive_data]`, Issue #82).
+    /// exposure detection (`[sites."<host>".api.sensitive_data]`, Issue #82).
     #[serde(default)]
     pub sensitive_data: Option<SensitiveDataConfig>,
-    /// GraphQL deep protocol protection (`[sites.api.graphql]`, Issue #151).
+    /// GraphQL deep protocol protection (`[sites."<host>".api.graphql]`, Issue #151).
     #[serde(default)]
     pub graphql: Option<GraphQlSiteConfig>,
-    /// gRPC / Protobuf deep protocol protection (`[sites.api.grpc]`, Issue #151).
+    /// gRPC / Protobuf deep protocol protection (`[sites."<host>".api.grpc]`, Issue #151).
     #[serde(default)]
     pub grpc: Option<GrpcSiteConfig>,
+}
+
+impl ApiConfig {
+    /// The files it names (the OpenAPI description, the gRPC descriptor
+    /// set).
+    pub fn files(&self) -> impl Iterator<Item = &Path> {
+        self.openapi
+            .as_deref()
+            .into_iter()
+            .chain(self.grpc.as_ref().and_then(|g| g.descriptor_set.as_deref()))
+    }
+
+    /// A digest of the files it names as they are now (a missing file
+    /// counts as one state).
+    fn files_digest(&self) -> [u8; 32] {
+        let mut all = Vec::new();
+        for file in self.files() {
+            match std::fs::read(file) {
+                Ok(bytes) => {
+                    all.push(1);
+                    all.extend_from_slice(&wafi_common::sha256::Sha256::digest(&bytes));
+                }
+                Err(_) => all.push(0),
+            }
+        }
+        wafi_common::sha256::Sha256::digest(&all)
+    }
+}
+
+/// Where a site's runtime contract edits are kept
+/// (`<state_dir>/api-contracts/<site>.json`).
+pub fn persist_path(state_dir: Option<&Path>, site: &str) -> Option<PathBuf> {
+    let safe_name: String = site
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    state_dir.map(|dir| dir.join("api-contracts").join(format!("{safe_name}.json")))
 }
 
 impl Default for ApiConfig {
@@ -204,9 +247,9 @@ impl Default for ApiConfig {
     }
 }
 
-/// Custom parameter definition for inline `[[sites.api.endpoints]]` or runtime
+/// Custom parameter definition for inline `[[sites."<host>".api.endpoints]]` or runtime
 /// `POST /admin/v1/api/endpoints`.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CustomParamSpec {
     pub name: String,
@@ -236,7 +279,7 @@ fn default_query_loc() -> String {
 }
 
 /// Per-endpoint BOLA override for [`CustomEndpointSpec`].
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CustomBolaSpec {
     #[serde(default)]
@@ -255,7 +298,7 @@ pub struct CustomBolaSpec {
 
 /// Declarative custom API endpoint compiled into standard OpenAPI 3.0.3 so it
 /// flows through the exact same `Spec` / `PathTrie` / BOLA pipeline.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CustomEndpointSpec {
     pub method: String,
@@ -419,7 +462,7 @@ impl CustomEndpointSpec {
 
 impl ApiConfig {
     /// Effective action for a given [`DeviationKind`], honoring explicit
-    /// `[sites.api.policy]` overrides before falling back to site defaults.
+    /// `[sites."<host>".api.policy]` overrides before falling back to site defaults.
     pub fn action_for(&self, kind: DeviationKind) -> Mode {
         if let Some(&override_act) = self.policy.get(&kind) {
             return override_act;
@@ -1857,6 +1900,9 @@ pub struct CheckOutcome {
 #[derive(Default)]
 struct TrieNode {
     literals: BTreeMap<String, usize>,
+    /// `literals` by their ASCII lowercase (literals differing only in case
+    /// share an entry).
+    folded: BTreeMap<String, Vec<usize>>,
     param_child: Option<usize>,
     /// Operations anchored at this path node (ordered by method).
     operations: Vec<Arc<Operation>>,
@@ -1894,6 +1940,11 @@ impl PathTrie {
                     let next = self.nodes.len();
                     self.nodes.push(TrieNode::default());
                     self.nodes[cur].literals.insert(seg.to_string(), next);
+                    self.nodes[cur]
+                        .folded
+                        .entry(seg.to_ascii_lowercase())
+                        .or_default()
+                        .push(next);
                     next
                 };
             }
@@ -1903,8 +1954,21 @@ impl PathTrie {
 
     /// Iterative literal-first lookup (bounded stack depth, zero recursion).
     /// Returns the matching operations at the most specific matching node plus
-    /// the raw values captured by `{param}` segments along that path.
+    /// the raw values captured by `{param}` segments along that path. A path
+    /// matching no template exactly is looked up again with literal segments
+    /// compared without regard to ASCII case: many applications route
+    /// `/API/Orders` to the handler of `/api/orders`, and the contract (its
+    /// request body, say) must not be sidestepped that way.
     fn lookup<'a>(&self, path: &'a str) -> Option<(&[Arc<Operation>], Vec<&'a str>)> {
+        self.lookup_with(path, false)
+            .or_else(|| self.lookup_with(path, true))
+    }
+
+    fn lookup_with<'a>(
+        &self,
+        path: &'a str,
+        fold: bool,
+    ) -> Option<(&[Arc<Operation>], Vec<&'a str>)> {
         let trimmed = path.trim_end_matches('/');
         let segs: Vec<&'a str> = if trimmed.is_empty() || trimmed == "/" {
             Vec::new()
@@ -1933,7 +1997,16 @@ impl PathTrie {
                 next_cap.push(seg);
                 stack.push((pchild, depth + 1, next_cap));
             }
-            if let Some(&lchild) = node.literals.get(seg) {
+            if fold {
+                for &lchild in node
+                    .folded
+                    .get(&seg.to_ascii_lowercase())
+                    .into_iter()
+                    .flatten()
+                {
+                    stack.push((lchild, depth + 1, captured.clone()));
+                }
+            } else if let Some(&lchild) = node.literals.get(seg) {
                 stack.push((lchild, depth + 1, captured));
             }
         }
@@ -3947,9 +4020,35 @@ pub struct SiteApi {
     pub sensitive: Option<SensitiveDataScanner>,
     pub graphql: Option<GraphQlGuard>,
     pub grpc: Option<GrpcGuard>,
+    /// [`ApiConfig::files_digest`] when built by [`SiteApi::reuse_or_build`].
+    sources: [u8; 32],
 }
 
 impl SiteApi {
+    /// `previous` (the site's API protection in force) when `config` and
+    /// the files it names are what it was built from, keeping its state
+    /// (inventory, BOLA trackers, runtime contract edits, the sensitive
+    /// data baselines); otherwise a new one, which starts with only the
+    /// contract edits persisted at `persist_path` (taking precedence over
+    /// `openapi` and `endpoints`, as after a restart).
+    pub fn reuse_or_build(
+        config: &ApiConfig,
+        persist_path: Option<PathBuf>,
+        previous: Option<&Arc<SiteApi>>,
+    ) -> anyhow::Result<Arc<Self>> {
+        let sources = config.files_digest();
+        if let Some(previous) = previous
+            && previous.config == *config
+            && previous.sources == sources
+            && previous.persist_path == persist_path
+        {
+            return Ok(previous.clone());
+        }
+        let mut built = Self::with_persist_path(config.clone(), persist_path)?;
+        built.sources = sources;
+        Ok(Arc::new(built))
+    }
+
     pub fn new(config: ApiConfig) -> anyhow::Result<Self> {
         Self::with_persist_path(config, None)
     }
@@ -4044,6 +4143,7 @@ impl SiteApi {
             sensitive,
             graphql,
             grpc,
+            sources: [0; 32],
         })
     }
 
@@ -4211,6 +4311,41 @@ components:
 
     fn spec() -> Spec {
         Spec::compile(&wafi_common::yaml::to_json(SPEC).unwrap()).unwrap()
+    }
+
+    /// A path matching no template exactly is held to the one it matches
+    /// without regard to ASCII case (applications that route case-blind
+    /// would otherwise take an unvalidated body); an exact match, literal
+    /// or parameter, wins.
+    #[test]
+    fn case_variants_are_held_to_the_operation() {
+        let s = spec();
+        for path in ["/V1/Orders", "/v1/ORDERS/", "/v1/Orders/MINE"] {
+            let op = s
+                .find_operation("POST", path)
+                .or_else(|| s.find_operation("GET", path));
+            assert!(op.is_some(), "{path}");
+        }
+        assert_eq!(
+            s.find_operation("POST", "/V1/Orders").unwrap().template,
+            "/v1/orders"
+        );
+        assert!(
+            s.find_operation("POST", "/V1/Orders")
+                .unwrap()
+                .body
+                .is_some()
+        );
+        // `mine` in another case is an `{id}` (exact, as a parameter).
+        assert_eq!(
+            s.find_operation("GET", "/v1/orders/MINE").unwrap().template,
+            "/v1/orders/{id}"
+        );
+        assert_eq!(
+            s.find_operation("GET", "/v1/orders/mine").unwrap().template,
+            "/v1/orders/mine"
+        );
+        assert!(s.find_operation("GET", "/v2/orders").is_none());
     }
 
     #[test]

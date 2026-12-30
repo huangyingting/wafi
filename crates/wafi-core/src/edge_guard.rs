@@ -548,7 +548,7 @@ fn try_guard_fast(gw: &Arc<Gateway>, peer: SocketAddr, mut req: Request) -> Fast
         return FastGuard::Slow(req);
     };
     if site.client_certs.is_some()
-        || site.api.is_some()
+        || policy.api(&site.name).is_some()
         || gw.handler(&site).is_some()
         || gw.authenticator().is_some_and(|auth| auth.covers(&site))
         || site.rules.has_redirects()
@@ -1283,10 +1283,11 @@ async fn guarded_inner(
         }
     }
 
-    // Unified Contract-Driven API evaluation (`[sites.api]`): PathTrie routing,
+    // Unified Contract-Driven API evaluation (the policy's
+    // `[sites."<host>".api]`): PathTrie routing,
     // Auth/BFLA/ClaimBinding, Parameter Location Conflict, typed params (#141),
     // Sequence prerequisites, and active BOLA block-window check.
-    let api = site.as_ref().and_then(|s| s.api.clone());
+    let api = site.as_ref().and_then(|s| policy.api(&s.name).cloned());
     if let (Decision::Pass { .. }, Some(api_ref)) = (&decision, api.as_ref()) {
         let path = normalize_path(req.uri().path());
         let query = req.uri().query().unwrap_or("").to_string();
@@ -1578,12 +1579,10 @@ async fn guarded_inner(
         // the body phase (`GQL_ARGS`, `GQL_VARS`, #151) once the site's
         // GraphQL guard has read them.
         let has_body = declares_body(req.headers(), req.body())
-            || site.as_ref().is_some_and(|s| {
-                s.api
-                    .as_ref()
-                    .and_then(|a| a.graphql.as_ref())
-                    .is_some_and(|g| g.matches_path(req.uri().path()))
-            });
+            || api
+                .as_ref()
+                .and_then(|a| a.graphql.as_ref())
+                .is_some_and(|g| g.matches_path(req.uri().path()));
         let mut pending = None;
         let verdict = if let Some(WafVerdictFromFastPath(verdict)) = fast_verdict {
             // Reached by the fast path on this very request (bodyless).

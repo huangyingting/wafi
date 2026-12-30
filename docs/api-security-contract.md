@@ -5,6 +5,19 @@ Design and industry research for WaFi's contract-driven API security engine
 `protocols.rs`; wired in `edge_guard.rs`, `site_proxy.rs` and `admin.rs`).
 Tracks issues #169, #149, #141, #82, and #57.
 
+A site's API protection is configured in the security policy as
+`[sites."<host>".api]` (beside the site's other protection settings,
+compiled into `SitePolicy::api` and hot-reloaded with the policy;
+docs/gateway.md, **APIs**). It is the gateway's only check of request
+bodies against JSON Schemas (the policy's earlier per-route `schemas`
+were removed 2026-12-30). A reload that leaves a site's `api` and the
+files it names unchanged keeps its `SiteApi` (inventory, BOLA trackers,
+baselines, runtime contract edits); any change builds a new one
+(`SiteApi::reuse_or_build`), which starts from the contract edits
+persisted in `state_dir/api-contracts/` and, with Redis, the contract
+its peers share. Below, `[sites.api.X]` stands for
+`[sites."<host>".api.X]`.
+
 ## 1. Core thesis: Security = Contract Diff
 
 Signature WAFs and semantic injection engines (`wafi-semantic`) catch malformed
@@ -36,7 +49,7 @@ Security (Noname)**, **Traceable**, and **Wallarm**:
 | Capability | Industry pattern | How WaFi implements it cleanly in-process |
 | --- | --- | --- |
 | Unified Schema Profile | Cloudflare: Schema Learning and OpenAPI Validation emit the same profile type | `ContractLearner` and `Spec::compile` share the same `ApiContract` / `EndpointContract` IR |
-| Fast routing | Radix/segment trie instead of linear regex scan | `PathTrie` (literal segments beat `{param}` segments; O(path depth), zero regex backtracking) |
+| Fast routing | Radix/segment trie instead of linear regex scan | `PathTrie` (literal segments beat `{param}` segments; O(path depth), zero regex backtracking; a path matching no template exactly is matched again with literals compared without regard to ASCII case, so case-blind applications cannot be reached around an operation's contract) |
 | 1-shot BOLA (API1) | Kong/OPA/Envoy claim binding; Cloudflare parameter-location pollution | OpenAPI `x-wafi-bind` claim binding (`principal.id` / claim match) + **Parameter Location Conflict** check (same parameter name with conflicting values across path/query/header/cookie/body) |
 | Low-and-slow BOLA (API1) | Traceable/Salt object lineage | Per-session **128-byte Object Provenance Bloom Filter** recording hashes of response-issued object IDs (zero raw IDs stored); flags requests touching unissued IDs |
 | Volumetric / Enumeration BOLA (API1) | Cloudflare per-endpoint outlier vs session baseline; Wallarm BOLA trigger | Bounded **64-byte `MiniHll`** per `(actor, endpoint, slot)` + **per-endpoint online EWMA/variance baseline** (e.g. P99=1 on `/users/{id}/cards` vs P99=80 on `/products/{id}`) + adjacent numeric stepping (`1 <= |Δ| <= 2`) + `401/403/404` probing ratio + Redis native HLL (`PFADD`/`PFCOUNT`) cross-instance sync |

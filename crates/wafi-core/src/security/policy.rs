@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, bail, ensure};
@@ -80,26 +80,15 @@ pub struct SiteInspection {
     /// Response content types inspected.
     #[serde(default = "default_response_types")]
     pub response_types: Vec<String>,
-    /// JSON Schema validation of request bodies.
-    #[serde(default)]
-    pub schemas: Vec<SchemaRoute>,
     /// Scan multipart uploads and binary bodies with ClamAV.
     #[serde(default)]
     pub scan_uploads: bool,
     /// Inspect WebSocket messages.
     pub websocket: Option<WebSocketInspection>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SchemaRoute {
-    /// Exact path, or a prefix ending in `*` (`/api/orders/*`).
-    pub path: String,
-    #[serde(default = "default_schema_methods")]
-    pub methods: Vec<String>,
-    /// JSON Schema file (draft 4 to 2020-12); local `$ref`s resolve
-    /// relative to it.
-    pub schema_file: PathBuf,
+    /// API protection (`[sites."<host>".api]`): the contract (OpenAPI and
+    /// inline endpoints, request bodies against their JSON Schemas),
+    /// discovery, BOLA, sensitive data, GraphQL and gRPC.
+    pub api: Option<crate::api::ApiConfig>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -392,9 +381,6 @@ fn default_response_types() -> Vec<String> {
     ]
     .map(String::from)
     .to_vec()
-}
-fn default_schema_methods() -> Vec<String> {
-    ["POST", "PUT", "PATCH"].map(String::from).to_vec()
 }
 fn default_ws_message() -> usize {
     1024 * 1024
@@ -729,48 +715,20 @@ pub struct Policy {
     pub parts: std::collections::HashMap<String, crate::ext::PolicyPart>,
 }
 
-pub struct SchemaCheck {
-    path: String,
-    prefix: bool,
-    methods: Vec<String>,
-    pub file: PathBuf,
-    pub validator: crate::json_schema::Validator,
-}
-
 pub struct SitePolicy {
     pub inspect_responses: bool,
     pub response_limit_bytes: usize,
     pub response_types: Vec<String>,
-    pub schemas: Vec<SchemaCheck>,
     pub scan_uploads: bool,
     pub websocket: Option<WebSocketInspection>,
+    /// API protection (`api`, its mode not `off`). Kept across reloads
+    /// that leave the site's `api` and the files it names unchanged
+    /// (inventory, BOLA trackers, runtime contract edits); rebuilt
+    /// otherwise ([`Policy::compile_with_trusted_feeds`]).
+    pub api: Option<Arc<crate::api::SiteApi>>,
 }
 
 impl SitePolicy {
-    /// The schema for a request, if one applies. Paths are compared as
-    /// the policy rules see them (percent-decoded, `.`/`..` resolved), and
-    /// also without regard to case or a trailing slash: many applications
-    /// route `/api/Orders/` to the handler of `/api/orders`, and the schema
-    /// must not be sidestepped that way.
-    pub fn schema_for(&self, method: &str, path: &str) -> Option<&SchemaCheck> {
-        fn canonical(path: &str) -> String {
-            let path = normalize_path(path).to_ascii_lowercase();
-            match path.trim_end_matches('/') {
-                "" => "/".into(),
-                trimmed => trimmed.into(),
-            }
-        }
-        let path = canonical(path);
-        self.schemas.iter().find(|s| {
-            s.methods.iter().any(|m| m.eq_ignore_ascii_case(method))
-                && if s.prefix {
-                    path.starts_with(&canonical(&s.path))
-                } else {
-                    path == canonical(&s.path)
-                }
-        })
-    }
-
     /// Whether responses of this content type are inspected.
     pub fn inspects(&self, content_type: Option<&str>) -> bool {
         if !self.inspect_responses {
@@ -858,8 +816,12 @@ pub struct TrustedPolicyRefs {
     pub geo_country_db: Option<PathBuf>,
     #[serde(default)]
     pub geo_asn_db: Option<PathBuf>,
+    /// `sites.*.api.openapi`.
     #[serde(default)]
-    pub schema_files: HashSet<PathBuf>,
+    pub api_openapi_files: HashSet<PathBuf>,
+    /// `sites.*.api.grpc.descriptor_set`.
+    #[serde(default)]
+    pub api_descriptor_sets: HashSet<PathBuf>,
     #[serde(default)]
     pub intel_export_token_file: Option<PathBuf>,
     #[serde(default)]
@@ -926,10 +888,10 @@ impl PolicyFile {
         }
         refs.geo_country_db = self.geo.country_database.clone();
         refs.geo_asn_db = self.geo.asn_database.clone();
-        for site in self.sites.values() {
-            for route in &site.schemas {
-                refs.schema_files.insert(route.schema_file.clone());
-            }
+        for api in self.sites.values().filter_map(|s| s.api.as_ref()) {
+            refs.api_openapi_files.extend(api.openapi.iter().cloned());
+            refs.api_descriptor_sets
+                .extend(api.grpc.as_ref().and_then(|g| g.descriptor_set.clone()));
         }
         refs.intel_export_token_file = self.intel.as_ref().map(|i| i.export_token_file.clone());
         if let Some(av) = &self.antivirus {
@@ -983,11 +945,21 @@ impl PolicyFile {
                 "geo.asn_database cannot introduce or change local filesystem paths via HTTP policy API"
             );
         }
-        for (host, site) in &self.sites {
-            for route in &site.schemas {
+        for (host, api) in self
+            .sites
+            .iter()
+            .filter_map(|(host, s)| Some((host, s.api.as_ref()?)))
+        {
+            if let Some(path) = &api.openapi {
                 ensure!(
-                    trusted.schema_files.contains(&route.schema_file),
-                    "sites.\"{host}\".schemas.schema_file cannot introduce or change local filesystem paths via HTTP policy API"
+                    trusted.api_openapi_files.contains(path),
+                    "sites.\"{host}\".api.openapi cannot introduce or change local filesystem paths via HTTP policy API"
+                );
+            }
+            if let Some(path) = api.grpc.as_ref().and_then(|g| g.descriptor_set.as_ref()) {
+                ensure!(
+                    trusted.api_descriptor_sets.contains(path),
+                    "sites.\"{host}\".api.grpc.descriptor_set cannot introduce or change local filesystem paths via HTTP policy API"
                 );
             }
         }
@@ -1021,6 +993,15 @@ impl Policy {
     /// Whether the site's responses are inspected (`inspect_responses`).
     pub fn inspects_responses(&self, site: &str) -> bool {
         self.sites.get(site).is_some_and(|s| s.inspect_responses)
+    }
+
+    /// The site's API protection (`[sites."<host>".api]`), by site name.
+    #[inline]
+    pub fn api(&self, site: &str) -> Option<&Arc<crate::api::SiteApi>> {
+        if self.sites.is_empty() {
+            return None;
+        }
+        self.sites.get(site)?.api.as_ref()
     }
 
     /// Parse a policy file. Sections of installed modules are set aside
@@ -1062,16 +1043,19 @@ impl Policy {
         feeds: &Feeds,
         config: &crate::config::Config,
     ) -> anyhow::Result<Self> {
-        Self::compile_with_trusted_feeds(file, feeds, config, None)
+        Self::compile_with_trusted_feeds(file, feeds, config, None, None)
     }
 
     /// Compile a policy while enforcing SSRF-hardened `public_only` fetching on
-    /// any feed URL not listed in `trusted_feed_urls`.
+    /// any feed URL not listed in `trusted_feed_urls`. A site's API protection
+    /// is taken over from `previous` (the policy in force) when its `api` and
+    /// the files it names are unchanged, so its runtime state survives.
     pub fn compile_with_trusted_feeds(
         file: PolicyFile,
         feeds: &Feeds,
         config: &crate::config::Config,
         trusted_feed_urls: Option<&HashSet<String>>,
+        previous: Option<&Policy>,
     ) -> anyhow::Result<Self> {
         let mut watched = Vec::new();
         // The export token file is watched: a rotated token reloads.
@@ -1372,48 +1356,39 @@ impl Policy {
                     "sites.\"{key}\".websocket.binary = \"limits\" needs waf = true and allow_binary = true"
                 );
             }
-            let mut schemas = Vec::new();
-            for route in &inspection.schemas {
-                ensure!(
-                    route.path.starts_with('/'),
-                    "schema path {} must start with /",
-                    route.path
-                );
-                let text = std::fs::read_to_string(&route.schema_file)
-                    .with_context(|| format!("reading {}", route.schema_file.display()))?;
-                let base = std::fs::canonicalize(&route.schema_file)?;
-                // Relative references are files beside it; numbers are
-                // read exactly.
-                let validator = crate::json_schema::Validator::from_text(
-                    &text,
-                    &format!("file://{}", base.display()),
-                    &crate::json_schema::file_loader,
-                )
-                .map_err(|e| {
-                    anyhow::anyhow!("{}: invalid schema: {e:#}", route.schema_file.display())
-                })?;
-                watched.push(route.schema_file.clone());
-                let (path, prefix) = match route.path.strip_suffix('*') {
-                    Some(p) => (p.to_string(), true),
-                    None => (route.path.clone(), false),
-                };
-                schemas.push(SchemaCheck {
-                    path,
-                    prefix,
-                    methods: route.methods.clone(),
-                    file: route.schema_file.clone(),
-                    validator,
-                });
-            }
+            let api = match &inspection.api {
+                Some(api) => {
+                    ensure!(
+                        site.grpc || api.grpc.is_none(),
+                        "sites.\"{key}\".api.grpc needs the site's grpc = true (it forwards no gRPC calls)"
+                    );
+                    watched.extend(api.files().map(Path::to_path_buf));
+                    api.mode
+                        .is_on()
+                        .then(|| {
+                            crate::api::SiteApi::reuse_or_build(
+                                api,
+                                crate::api::persist_path(
+                                    config.security.state_dir.as_deref(),
+                                    &name,
+                                ),
+                                previous.and_then(|p| p.api(&name)),
+                            )
+                        })
+                        .transpose()
+                        .with_context(|| format!("sites.\"{key}\".api"))?
+                }
+                None => None,
+            };
             sites.insert(
                 name,
                 Arc::new(SitePolicy {
                     inspect_responses: inspection.inspect_responses,
                     response_limit_bytes: inspection.response_limit_bytes,
                     response_types: inspection.response_types.clone(),
-                    schemas,
                     scan_uploads: inspection.scan_uploads,
                     websocket: inspection.websocket,
+                    api,
                 }),
             );
         }
@@ -1806,9 +1781,9 @@ mod tests {
             inspect_responses: true,
             response_types: vec!["text/html".into(), "application/json".into()],
             response_limit_bytes: 1024,
-            schemas: Vec::new(),
             scan_uploads: false,
             websocket: None,
+            api: None,
         };
         let mut single_safe = wafi_http_types::HeaderMap::new();
         single_safe.insert(
@@ -1837,22 +1812,37 @@ mod tests {
             country_database = "/var/lib/wafi/geo.mmdb"
             [intel]
             export_token_file = "/etc/wafi/intel-export.token"
-            [[sites.api.schemas]]
-            path = "/v1"
-            schema_file = "/etc/wafi/api-schema.json"
+            [sites."app.test".api]
+            openapi = "/etc/wafi/api.yaml"
+            [sites."app.test".api.grpc]
+            descriptor_set = "/etc/wafi/api.pb"
             "#,
         )
         .unwrap();
         let trusted = trusted_file.extract_trusted_refs();
 
+        // The trusted API files, kept in their roles, pass (on any site).
+        for ok_toml in [
+            "[sites.\"app.test\".api]\nopenapi = \"/etc/wafi/api.yaml\"\nmode = \"block\"",
+            "[sites.\"other.test\".api.grpc]\ndescriptor_set = \"/etc/wafi/api.pb\"",
+        ] {
+            let parsed = Policy::parse(ok_toml).unwrap();
+            parsed.validate_remote_submission(&trusted).unwrap();
+        }
         // Cross-role file reuse must fail: none of the non-ip_set files may be
-        // referenced as an `ip_sets.*.file` (nor may a schema be swapped into geo).
+        // referenced as an `ip_sets.*.file` (nor may an API file be swapped
+        // into geo, or one API role's file into the other).
         for bad_toml in [
             "[ip_sets.leak1]\nfile = \"/etc/wafi/intel-export.token\"",
-            "[ip_sets.leak2]\nfile = \"/etc/wafi/api-schema.json\"",
+            "[ip_sets.leak2]\nfile = \"/etc/wafi/api.yaml\"",
             "[ip_sets.leak3]\nfile = \"/var/lib/wafi/geo.mmdb\"",
             "[geo]\nasn_database = \"/var/lib/wafi/geo.mmdb\"",
-            "[[sites.api.schemas]]\npath = \"/v1\"\nschema_file = \"/etc/wafi/intel-export.token\"",
+            "[geo]\ncountry_database = \"/etc/wafi/api.pb\"",
+            "[sites.\"app.test\".api]\nopenapi = \"/etc/wafi/intel-export.token\"",
+            "[sites.\"app.test\".api]\nopenapi = \"/etc/wafi/api.pb\"",
+            "[sites.\"app.test\".api.grpc]\ndescriptor_set = \"/etc/wafi/api.yaml\"",
+            "[sites.\"app.test\".api.grpc]\ndescriptor_set = \"/etc/shadow\"",
+            "[sites.\"app.test\".api]\nopenapi = \"/etc/passwd\"",
         ] {
             let parsed = Policy::parse(bad_toml).unwrap();
             assert!(
@@ -1889,6 +1879,119 @@ mod tests {
             "binary = \"limits\", waf = false",
         ] {
             assert!(load(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// `[sites."<host>".api]`: its parts' switches, a gRPC guard only on a
+    /// site that forwards gRPC, no old or removed keys. A reload keeps a
+    /// site's API protection (and its state) while its settings and the
+    /// files they name are unchanged, and builds it anew otherwise, from
+    /// the runtime contract edits persisted under `state_dir`.
+    #[test]
+    fn site_api_is_compiled_and_kept_across_reloads() {
+        let dir = wafi_common::scratch::Scratch::dir("wafi-policy-api");
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = dir.join("shop.yaml");
+        let shop = |path: &str| {
+            format!(
+                "openapi: 3.0.3\ninfo: {{title: shop, version: \"1\"}}\npaths:\n  {path}:\n    get: {{}}\n"
+            )
+        };
+        std::fs::write(&spec, shop("/v1/orders")).unwrap();
+        let config = crate::config::Config::parse(&format!(
+            "admin_token_file = \"/unused\"\n\
+             [security]\nstate_dir = \"{}\"\n\
+             [[sites]]\nhosts = [\"a.test\", \"www.a.test\"]\nkind = \"proxy\"\n\
+             upstreams = [\"http://u\"]\ngrpc = true\n\
+             [[sites]]\nhosts = [\"b.test\"]\nkind = \"proxy\"\nupstreams = [\"http://u\"]\n",
+            dir.join("state").display()
+        ))
+        .unwrap();
+        let compile = |text: &str, previous: Option<&Policy>| {
+            Policy::compile_with_trusted_feeds(
+                Policy::parse(text)?,
+                &Feeds::new(None),
+                &config,
+                None,
+                previous,
+            )
+        };
+        let text = |mode: &str| {
+            format!(
+                "[sites.\"www.a.test\".api]\nmode = \"{mode}\"\nopenapi = \"{}\"\n\
+                 [sites.\"www.a.test\".api.bola]\nmode = \"off\"\n\
+                 [sites.\"www.a.test\".api.grpc]\nmode = \"detect\"\n\
+                 [sites.\"www.a.test\".api.sensitive_data]\nmode = \"redact\"\n",
+                spec.display()
+            )
+        };
+        let first = compile(&text("block"), None).unwrap();
+        let api = first.api("a.test").expect("by the site's name").clone();
+        assert!(api.bola.is_none() && api.grpc.is_some() && api.sensitive.is_some());
+        assert!(first.watched.contains(&spec));
+        assert!(first.api("b.test").is_none());
+
+        // Unchanged: the same one.
+        let same = compile(&text("block"), Some(&first)).unwrap();
+        assert!(Arc::ptr_eq(&api, same.api("a.test").unwrap()));
+        // A runtime contract edit (persisted), then the settings change: a
+        // new one, which starts from the edit.
+        let edited = wafi_common::json!({
+            "openapi": "3.0.3",
+            "info": {"title": "edited", "version": "2"},
+            "paths": {"/v2/invoices": {"get": {}}},
+        });
+        api.replace_contract(edited).unwrap();
+        let changed = compile(&text("detect"), Some(&same)).unwrap();
+        let rebuilt = changed.api("a.test").unwrap();
+        assert!(!Arc::ptr_eq(&api, rebuilt));
+        assert!(rebuilt.current_doc().unwrap()["paths"]["/v2/invoices"].is_object());
+        // The description changing on disk builds it anew too.
+        let again = compile(&text("detect"), Some(&changed)).unwrap();
+        assert!(Arc::ptr_eq(rebuilt, again.api("a.test").unwrap()));
+        std::fs::write(&spec, shop("/v1/carts")).unwrap();
+        let reread = compile(&text("detect"), Some(&again)).unwrap();
+        assert!(!Arc::ptr_eq(rebuilt, reread.api("a.test").unwrap()));
+        // Off: none.
+        assert!(
+            compile(&text("off"), Some(&reread))
+                .unwrap()
+                .api("a.test")
+                .is_none()
+        );
+
+        for (bad, needle) in [
+            (
+                "[sites.\"b.test\".api.grpc]\nmode = \"block\"\n",
+                "grpc = true",
+            ),
+            (
+                "[sites.\"nope.test\".api]\nmode = \"block\"\n",
+                "not a hostname",
+            ),
+            (
+                "[sites.\"b.test\".api]\nenforce = \"block\"\n",
+                "unknown field",
+            ),
+            (
+                "[sites.\"b.test\".api]\nschema = \"/x.yaml\"\n",
+                "unknown field",
+            ),
+            (
+                "[sites.\"b.test\".api.bola]\nenabled = true\n",
+                "unknown field",
+            ),
+            (
+                "[sites.\"b.test\"]\nschemas = [{ path = \"/x\", schema_file = \"/x.json\" }]\n",
+                "unknown field",
+            ),
+            (
+                "[sites.\"b.test\".api]\nopenapi = \"/nonexistent/x.yaml\"\n",
+                "nonexistent",
+            ),
+        ] {
+            let err = format!("{:#}", compile(bad, None).err().expect(bad));
+            assert!(err.contains(needle), "{bad}: {err}");
         }
     }
 }

@@ -1021,7 +1021,7 @@ paths:
 
 #[test]
 fn runtime_custom_endpoints_inline_upsert_delete_and_hot_swap() {
-    // Inline `[[sites.api.endpoints]]` + runtime upsert/delete/replace_contract.
+    // Inline `[[sites."<host>".api.endpoints]]` + runtime upsert/delete/replace_contract.
     let mut cfg = ApiConfig {
         mode: Mode::Block,
         ..Default::default()

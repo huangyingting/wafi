@@ -204,8 +204,8 @@ impl ProvenanceBloom {
 }
 
 /// Configuration for contract-native BOLA / IDOR, Provenance, and Sequence
-/// tracking (`[sites.api.bola]`).
-#[derive(Clone, Debug, Deserialize)]
+/// tracking (`[sites."<host>".api.bola]`).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct BolaConfig {
     /// `off`, `detect` (default) or `block`.
@@ -263,7 +263,7 @@ pub struct BolaConfig {
     /// Allowlisted principal IDs, client IPs, or CIDRs (e.g. batch ETL jobs).
     #[serde(default)]
     pub allow_actors: Vec<String>,
-    /// Optional per-endpoint overrides (`[[sites.api.bola.endpoints]]`).
+    /// Optional per-endpoint overrides (`[[sites."<host>".api.bola.endpoints]]`).
     #[serde(default)]
     pub endpoints: Vec<BolaEndpointRule>,
 }
@@ -292,9 +292,9 @@ impl Default for BolaConfig {
     }
 }
 
-/// Per-endpoint BOLA override (from TOML `[[sites.api.bola.endpoints]]` or
+/// Per-endpoint BOLA override (from TOML `[[sites."<host>".api.bola.endpoints]]` or
 /// OpenAPI `x-wafi-bola` extension).
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct BolaEndpointRule {
     pub path: String,

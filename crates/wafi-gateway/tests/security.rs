@@ -893,25 +893,48 @@ async fn responses_are_inspected_on_opted_in_sites() {
     );
 }
 
+/// Request bodies held to the JSON Schemas of the site's API contract
+/// (`[sites."<host>".api]`, the only body-schema mechanism): a body that
+/// does not match, is not JSON or is missing (an empty POST, no
+/// Content-Length, chunked framing) is refused, also on spellings of the
+/// path an application may route to the same handler.
 #[tokio::test]
-async fn request_bodies_are_validated_against_schemas() {
+async fn request_bodies_are_validated_against_the_api_contract() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let gw = Gateway::start("", |_| {}).await;
     std::fs::write(
-        gw.dir.join("order.json"),
-        r#"{"type":"object","required":["item","qty"],"additionalProperties":false,
-            "properties":{"item":{"type":"string","maxLength":40},"qty":{"$ref":"common.json#/$defs/positive"}}}"#,
+        gw.dir.join("orders.yaml"),
+        r##"
+openapi: 3.0.3
+info: {title: orders, version: "1"}
+paths:
+  /api/orders:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/Order"}
+components:
+  schemas:
+    Order:
+      type: object
+      required: [item, qty]
+      additionalProperties: false
+      properties:
+        item: {type: string, maxLength: 40}
+        qty: {$ref: "#/components/schemas/Positive"}
+    Positive: {type: integer, minimum: 1}
+"##,
     )
     .unwrap();
-    std::fs::write(
-        gw.dir.join("common.json"),
-        r#"{"$defs":{"positive":{"type":"integer","minimum":1}}}"#,
-    )
-    .unwrap();
+    // Block, but let routes outside the description through unvalidated.
     std::fs::write(
         gw.dir.join("policy.toml"),
         format!(
-            "[sites.\"app.test\"]\nschemas = [{{ path = \"/api/orders\", schema_file = \"{}\" }}]\n",
-            gw.dir.join("order.json").display()
+            "[sites.\"app.test\".api]\nmode = \"block\"\nopenapi = \"{}\"\n\
+             [sites.\"app.test\".api.policy]\nunknown_endpoint = \"off\"\n",
+            gw.dir.join("orders.yaml").display()
         ),
     )
     .unwrap();
@@ -938,12 +961,11 @@ async fn request_bodies_are_validated_against_schemas() {
         .await
         .unwrap();
     assert_eq!(bad.status(), 400);
-    let details: Value = bad.json().await.unwrap();
-    let text = details["details"].to_string();
-    assert!(text.contains("/qty") && text.contains("admin"), "{text}");
+    let text = bad.text().await.unwrap();
+    assert!(text.contains("qty") && text.contains("admin"), "{text}");
     assert_eq!(post("/api/orders", "not json").await.unwrap().status(), 400);
     // Empty POST (no Content-Length / Content-Length: 0, no Content-Type)
-    // must still enforce `[sites.schemas]`.
+    // must still meet `requestBody.required`.
     assert_eq!(
         gw.http
             .post(format!("{}/api/orders", gw.url))
@@ -956,20 +978,50 @@ async fn request_bodies_are_validated_against_schemas() {
             .unwrap()
             .status(),
         400,
-        "empty POST must not bypass [sites.schemas]"
+        "empty POST must not bypass the contract's request body"
     );
+    // Framings without a Content-Length: none (no body), and chunked.
+    let addr = gw.url.trim_start_matches("http://").to_string();
+    for (label, framing) in [
+        ("no-content-length", "\r\n".to_string()),
+        ("chunked", {
+            let body = r#"{"item":"book","qty":0,"admin":true}"#;
+            format!(
+                "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                body.len()
+            )
+        }),
+    ] {
+        let mut conn = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let request = format!(
+            "POST /api/orders HTTP/1.1\r\nHost: app.test\r\nX-Forwarded-For: 198.51.100.1\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: close\r\n{framing}"
+        );
+        conn.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), conn.read_to_end(&mut response)).await;
+        let status = String::from_utf8_lossy(&response)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            status.contains(" 400 "),
+            "{label} skipped the contract: {status}"
+        );
+    }
     // Spellings an application may route to the same handler do not get
-    // around the schema.
+    // around the contract.
     for path in [
         "/api/orders/",
         "/API/Orders",
         "/api/%6frders",
         "//api/./orders",
+        "/api/orders;x",
     ] {
         let resp = post(path, r#"{"item":"book","qty":0,"admin":true}"#)
             .await
             .unwrap();
-        assert_eq!(resp.status(), 400, "{path} skipped the schema");
+        assert_eq!(resp.status(), 400, "{path} skipped the contract");
     }
     // Other routes are not validated.
     assert_eq!(
@@ -979,7 +1031,7 @@ async fn request_bodies_are_validated_against_schemas() {
             .status(),
         200
     );
-    assert!(gw.audit().await.iter().any(|e| e["source"] == "schema"));
+    assert!(gw.audit().await.iter().any(|e| e["source"] == "api"));
 }
 
 #[tokio::test]

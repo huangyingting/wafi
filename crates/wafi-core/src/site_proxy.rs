@@ -817,6 +817,7 @@ impl Logged {
 async fn grpc(
     app: &Arc<App>,
     site: &Arc<Site>,
+    api: Option<&Arc<crate::api::SiteApi>>,
     route: &ProxyRoute,
     (ip, peer): (IpAddr, SocketAddr),
     host: &str,
@@ -843,7 +844,7 @@ async fn grpc(
     // Values are judged semantically only with the WAF's semantic rules on.
     let semantic = waf.is_some_and(|(w, _)| w.semantic);
     let mut waf_values: Vec<(String, String)> = Vec::new();
-    if let Some(grpc_guard) = site.api.as_ref().and_then(|a| a.grpc.as_ref()) {
+    if let Some(grpc_guard) = api.and_then(|a| a.grpc.as_ref()) {
         let req_path = req.uri().path().to_string();
         let block = grpc_guard.config.mode == crate::api::Mode::Block;
         let path_or_enc_err: Result<Option<String>, crate::api::GrpcRefusal> =
@@ -1158,7 +1159,7 @@ async fn grpc(
                 } else {
                     struct GrpcStreamState<S> {
                         app: Arc<App>,
-                        site: Arc<Site>,
+                        api: Option<Arc<crate::api::SiteApi>>,
                         ctx: RequestContext,
                         method: String,
                         uri: wafi_http_types::Uri,
@@ -1180,7 +1181,7 @@ async fn grpc(
                     }
                     let state = GrpcStreamState {
                         app: Arc::clone(app),
-                        site: Arc::clone(site),
+                        api: api.cloned(),
                         ctx: ctx.clone(),
                         method: parts.method.as_str().to_string(),
                         uri: parts.uri.clone(),
@@ -1225,7 +1226,7 @@ async fn grpc(
                                 match st.stream.next().await {
                                     Some(Ok(chunk)) => {
                                         let Some(guard) =
-                                            st.site.api.as_ref().and_then(|a| a.grpc.as_ref())
+                                            st.api.as_ref().and_then(|a| a.grpc.as_ref())
                                         else {
                                             st.passthrough = true;
                                             st.pending.push_back(chunk);
@@ -2096,6 +2097,8 @@ async fn handle_inner(
         }
         return Box::pin(serve_files(&app, &site, files, &route.prefix, req, log)).await;
     }
+    let policy = policy.unwrap_or_else(|| app.security.policy.load_full());
+    let api = policy.api(&site.name).cloned();
     if crate::grpc::is_grpc(req.headers()) {
         if !site.grpc {
             log.finish(&app, &site, 200, None, "rejected:grpc_not_enabled");
@@ -2121,6 +2124,7 @@ async fn handle_inner(
         return Box::pin(grpc(
             &app,
             &site,
+            api.as_ref(),
             route,
             (ip, peer),
             &host,
@@ -2131,7 +2135,6 @@ async fn handle_inner(
         ))
         .await;
     }
-    let policy = policy.unwrap_or_else(|| app.security.policy.load_full());
     let inspection = if policy.sites.is_empty() {
         None
     } else {
@@ -2228,17 +2231,15 @@ async fn handle_inner(
     // HTTP/2 bodies need neither Content-Length nor Transfer-Encoding; the
     // body stream itself knows whether anything follows the headers.
     let has_body = crate::edge_guard::declares_body(req.headers(), req.body());
-    // Resolve API operation, standalone JSON schema, and Content-Type even when
-    // `!has_body` so required request bodies (`requestBody.required = true` or
-    // `[sites.schemas]`) cannot be bypassed by omitting Content-Length or
-    // sending Content-Length: 0.
+    // Resolve the API operation and Content-Type even when `!has_body` so
+    // required request bodies (`requestBody.required = true`) cannot be
+    // bypassed by omitting Content-Length or sending Content-Length: 0.
     let api_matched = req.extensions().get::<crate::api::ApiOperation>().cloned();
     let api_operation = api_matched
         .as_ref()
         .filter(|o| o.operation.body.is_some() || !o.operation.body_content_types.is_empty())
         .cloned();
-    let graphql_guard = site
-        .api
+    let graphql_guard = api
         .as_ref()
         .and_then(|a| a.graphql.as_ref())
         .filter(|g| g.matches_path(path));
@@ -2251,9 +2252,6 @@ async fn handle_inner(
     } else {
         None
     };
-    let schema = inspection
-        .as_ref()
-        .and_then(|i| i.schema_for(req.method().as_str(), path));
     let multiple_content_types = req.headers().get_all(header::CONTENT_TYPE).iter().count() > 1;
     let invalid_content_type = req
         .headers()
@@ -2286,7 +2284,6 @@ async fn handle_inner(
     let mut graphql_refusal: Option<crate::api::GraphQlRefusal> = None;
     if has_body
         && (mode != Mode::Off
-            || schema.is_some()
             || antivirus.is_some()
             || api_operation.is_some()
             || graphql_guard.is_some())
@@ -2487,8 +2484,6 @@ async fn handle_inner(
             ip,
             waf: waf.as_ref(),
             mode,
-            inspection: &inspection,
-            schema,
             content_type: content_type.as_deref(),
             multiple_content_types,
             antivirus,
@@ -2547,8 +2542,6 @@ async fn handle_inner(
             ip,
             waf: waf.as_ref(),
             mode,
-            inspection: &inspection,
-            schema,
             content_type: content_type.as_deref(),
             multiple_content_types,
             antivirus: None,
@@ -2591,7 +2584,7 @@ async fn handle_inner(
     }
     let mut first_blocking_api_violation: Option<crate::api::ContractDeviation> = None;
     for violation in api_violations {
-        let action = site.api.as_ref().map_or(crate::api::Mode::Detect, |a| {
+        let action = api.as_ref().map_or(crate::api::Mode::Detect, |a| {
             a.config.action_for(violation.kind)
         });
         if action == crate::api::Mode::Off {
@@ -2691,12 +2684,11 @@ async fn handle_inner(
     let inspect_responses = waf.is_some()
         && mode != Mode::Off
         && inspection.as_ref().is_some_and(|i| i.inspect_responses);
-    let api_inspect_responses = api_wants_response_inspection(&site, api_matched.as_ref());
+    let api_inspect_responses = api_wants_response_inspection(api.as_deref(), api_matched.as_ref());
     // Preserve client `parts.headers` whenever API security is enabled so BOLA
     // response provenance (`Cookie` session identity) and post-upstream
     // `SecurityEvent` logs see the original headers rather than an emptied map.
-    let keep_original_headers =
-        inspect_responses || route.balancer.is_cookie() || site.api.is_some();
+    let keep_original_headers = inspect_responses || route.balancer.is_cookie() || api.is_some();
     let mut headers = if keep_original_headers {
         upstream_headers(&app, &parts.headers, ip, &ctx.host, false)
     } else {
@@ -3028,6 +3020,7 @@ async fn handle_inner(
                 let (kept_log, inspected_api_body, headers) = match Box::pin(inspect_api_response(
                     &app,
                     &site,
+                    api.as_ref(),
                     &upstream.base,
                     &mut ctx,
                     log,
@@ -3198,7 +3191,6 @@ async fn handle_inner(
     status(StatusCode::BAD_GATEWAY, "upstream unavailable")
 }
 
-/// Validate a JSON body against a schema; up to five readable errors.
 /// A request for files: GET and HEAD only; the route's prefix is taken
 /// off the path (a route for /static/ with root /srv/static serves
 /// /static/app.js from /srv/static/app.js).
@@ -3334,7 +3326,7 @@ pub fn waf_offload(app: &App, ip: std::net::IpAddr) -> crate::compute::Offload {
     )
 }
 
-/// The compute pool refused a body's schema or API-description check
+/// The compute pool refused a body's API-description check, which
 /// did not run: the request is shed, as one whose body could not be decoded.
 fn body_checks_busy(app: &App, site: &Site, log: Logged) -> Response {
     app.metrics
@@ -3352,8 +3344,6 @@ fn body_checks_busy(app: &App, site: &Site, log: Logged) -> Response {
 enum BodyCheck {
     /// The WAF's body phase (CRS's argument rules).
     Waf,
-    /// `[sites.schemas]`: the body against its JSON Schema.
-    Schema,
     /// `scan_uploads`: the body through the antivirus.
     Antivirus,
     /// The site's API description: the body against its operation.
@@ -3371,8 +3361,6 @@ struct BodyChecks<'a> {
     ip: std::net::IpAddr,
     waf: Option<&'a Arc<crate::waf::Waf>>,
     mode: Mode,
-    inspection: &'a Option<Arc<crate::security::policy::SitePolicy>>,
-    schema: Option<&'a crate::security::policy::SchemaCheck>,
     content_type: Option<&'a str>,
     multiple_content_types: bool,
     antivirus: Option<&'a crate::security::antivirus::AntivirusConfig>,
@@ -3411,12 +3399,7 @@ struct BodyCx<'a> {
 static BODY_PIPELINE: std::sync::LazyLock<wafi_inspect::Pipeline<BodyCheck>> =
     std::sync::LazyLock::new(|| {
         wafi_inspect::Pipeline::new(
-            vec![
-                BodyCheck::Waf,
-                BodyCheck::Schema,
-                BodyCheck::Antivirus,
-                BodyCheck::Api,
-            ],
+            vec![BodyCheck::Waf, BodyCheck::Antivirus, BodyCheck::Api],
             wafi_inspect::VerdictPolicy::default(),
         )
     });
@@ -3427,7 +3410,6 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
     fn id(&self) -> &'static str {
         match self {
             BodyCheck::Waf => "waf",
-            BodyCheck::Schema => "schema",
             BodyCheck::Antivirus => "antivirus",
             BodyCheck::Api => "api",
         }
@@ -3438,9 +3420,8 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
     fn precedence(&self) -> wafi_inspect::Precedence {
         wafi_inspect::Precedence(match self {
             BodyCheck::Waf => 0,
-            BodyCheck::Schema => 1,
-            BodyCheck::Antivirus => 2,
-            BodyCheck::Api => 3,
+            BodyCheck::Antivirus => 1,
+            BodyCheck::Api => 2,
         })
     }
 
@@ -3458,7 +3439,6 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
                             .get::<crate::edge_guard::WafBodyPending>()
                             .is_some())
             }
-            BodyCheck::Schema => c.schema.is_some(),
             BodyCheck::Antivirus => c.body_read && c.antivirus.is_some(),
             BodyCheck::Api => c.api_operation.is_some(),
         }
@@ -3494,70 +3474,6 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
                     return Decision::Refuse(BodyAnswer::Refused(response));
                 }
                 Decision::Allow
-            }
-            BodyCheck::Schema => {
-                // The JSON Schema and API-description checks parse and walk
-                // the whole body: a long one on the compute pool, as its WAF
-                // inspection (an empty one inline).
-                let schema = c.schema.expect("configured");
-                let (inspection, method, path) = (
-                    c.inspection.clone(),
-                    parts.method.as_str().to_owned(),
-                    parts.uri.path().to_owned(),
-                );
-                let (content_type, owned) = (c.content_type.map(str::to_owned), body.clone());
-                let check = crate::compute::Offload::new(
-                    &app.compute.check,
-                    app.config.edge.waf_offload_bytes,
-                    app.compute.client_key(ip),
-                );
-                let errors = match check
-                    .run(owned.len(), move || {
-                        let schema = inspection
-                            .as_ref()
-                            .and_then(|i| i.schema_for(&method, &path))?;
-                        check_schema(schema, content_type.as_deref(), &owned).err()
-                    })
-                    .await
-                {
-                    Ok(errors) => errors,
-                    Err(crate::compute::Busy(_)) => {
-                        let log = cx.log.take().expect("one refusal finishes the line");
-                        return Decision::Refuse(BodyAnswer::Refused(body_checks_busy(
-                            app, site, log,
-                        )));
-                    }
-                };
-                let Some(errors) = errors else {
-                    return Decision::Allow;
-                };
-                crate::edge_guard::ensure_request_id(cx.ctx);
-                let event = SecurityEvent::new(
-                    cx.ctx,
-                    parts.method.as_str(),
-                    &parts.uri,
-                    &parts.headers,
-                    "block",
-                    "schema",
-                    400,
-                );
-                app.security.audit.record(event.detail(format!(
-                    "{}: {}",
-                    schema.file.display(),
-                    errors.join("; ")
-                )));
-                let log = cx.log.take().expect("one refusal finishes the line");
-                log.finish(app, site, 400, None, "rejected:schema");
-                Decision::Refuse(BodyAnswer::Refused(
-                    (
-                        StatusCode::BAD_REQUEST,
-                        wafi_http::router::Json(wafi_common::json!({
-                            "error": "request body does not match the schema",
-                            "details": errors,
-                        })),
-                    )
-                        .into_response(),
-                ))
             }
             BodyCheck::Antivirus => {
                 let av = c.antivirus.expect("configured");
@@ -3606,6 +3522,9 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
                 }
             }
             BodyCheck::Api => {
+                // The API-description check parses and walks the whole body:
+                // a long one on the compute pool, as its WAF inspection (an
+                // empty one inline).
                 let api_op = c.api_operation.expect("configured");
                 let (operation, path_vals, query_vals, content_type, owned) = (
                     Arc::clone(&api_op.operation),
@@ -3723,49 +3642,14 @@ fn waf_busy(app: &App, mode: Mode) -> Option<(String, crate::security::Denial)> 
     })
 }
 
-fn check_schema(
-    schema: &crate::security::policy::SchemaCheck,
-    content_type: Option<&str>,
-    body: &[u8],
-) -> Result<(), Vec<String>> {
-    let json = content_type
-        .and_then(|c| c.split(';').next())
-        .is_some_and(|t| {
-            let t = t.trim().to_ascii_lowercase();
-            t == "application/json" || t.ends_with("+json")
-        });
-    if !json {
-        return Err(vec!["Content-Type must be application/json".into()]);
-    }
-    // Numbers read exactly (the validator's own JSON reader).
-    let errors: Vec<String> = schema
-        .validator
-        .errors_json(body, 5)
-        .map_err(|e| vec![format!("body is not valid JSON: {e}")])?
-        .iter()
-        .map(|e| {
-            if e.path.is_empty() {
-                e.to_string()
-            } else {
-                format!("{}: {e}", e.path)
-            }
-        })
-        .collect();
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors)
-    }
-}
-
 /// Whether API response inspection (`sensitive`, `writeOnly` BOPLA, or BOLA
 /// provenance) may inspect the upstream response on this request, so we force
 /// `Accept-Encoding: identity` upstream before forwarding.
 fn api_wants_response_inspection(
-    site: &Site,
+    api: Option<&crate::api::SiteApi>,
     api_matched: Option<&crate::api::ApiOperation>,
 ) -> bool {
-    site.api.as_ref().is_some_and(|a| {
+    api.is_some_and(|a| {
         a.sensitive.is_some()
             || api_matched.is_some_and(|m| {
                 !m.operation.write_only_paths.is_empty()
@@ -3860,6 +3744,7 @@ async fn api_response_fail_closed(
 async fn inspect_api_response(
     app: &Arc<App>,
     site: &Arc<Site>,
+    api: Option<&Arc<crate::api::SiteApi>>,
     upstream_base: &str,
     ctx: &mut RequestContext,
     log: Logged,
@@ -3873,7 +3758,7 @@ async fn inspect_api_response(
     mut headers: HeaderMap,
     response_body: crate::upstream_pool::ResponseBody,
 ) -> Result<(Logged, ApiInspectedBody, HeaderMap), Response> {
-    let Some(api) = &site.api else {
+    let Some(api) = api else {
         return Ok((log, ApiInspectedBody::Upstream(response_body), headers));
     };
 
@@ -4963,7 +4848,8 @@ async fn websocket(
         && site_inspection
             .as_ref()
             .is_some_and(|i| i.inspect_responses);
-    let api_inspect_responses = api_wants_response_inspection(&site, api_matched.as_ref());
+    let api = site_inspection.as_ref().and_then(|i| i.api.clone());
+    let api_inspect_responses = api_wants_response_inspection(api.as_deref(), api_matched.as_ref());
     forwarded_prefix(&mut headers, stripped);
     let (parts, body) = req.into_parts();
     prepare(&app, &site, route, ctx, &host, &parts, &mut headers);
@@ -5046,6 +4932,7 @@ async fn websocket(
             let (kept_log, inspected_api_body, resp_headers) = match Box::pin(inspect_api_response(
                 &app,
                 &site,
+                api.as_ref(),
                 &upstream.base,
                 ctx,
                 log,

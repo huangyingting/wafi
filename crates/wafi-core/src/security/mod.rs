@@ -376,6 +376,7 @@ impl Security {
             &config,
             &feeds,
             None,
+            None,
             true,
             &patch_set.seclang,
             saved_prov.as_ref().map(|p| &p.trusted_refs),
@@ -458,10 +459,13 @@ impl Security {
     }
 
     /// Read and compile the policy; load the WAF when its tuning changed
-    /// (`previous` is the tuning in use) or when forced.
+    /// (`previous` is the tuning in use) or when forced. `in_force` is the
+    /// policy in force, whose unchanged API protections are kept.
+    #[allow(clippy::too_many_arguments)]
     fn load(
         config: &Config,
         feeds: &Feeds,
+        in_force: Option<&Policy>,
         previous: Option<&str>,
         force_waf: bool,
         patches: &str,
@@ -492,7 +496,8 @@ impl Security {
         } else {
             None
         };
-        let policy = Policy::compile_with_trusted_feeds(file, feeds, config, trusted_feed_urls)?;
+        let policy =
+            Policy::compile_with_trusted_feeds(file, feeds, config, trusted_feed_urls, in_force)?;
         let tuning = waf_tuning::render(config, &policy, patches)?;
         let waf = match &config.waf {
             Some(waf_config) if force_waf || previous != Some(tuning.as_str()) => Some(
@@ -516,7 +521,7 @@ impl Security {
     /// (`wafi-gateway check`).
     pub fn check(config: &Config) -> anyhow::Result<(Policy, Option<Waf>)> {
         let feeds = Feeds::new(None);
-        let loaded = Self::load(config, &feeds, None, true, "", None, None)?;
+        let loaded = Self::load(config, &feeds, None, None, true, "", None, None)?;
         Ok((loaded.policy, loaded.waf.flatten()))
     }
 
@@ -535,9 +540,11 @@ impl Security {
         let last_api_hash = *self.last_api_policy_hash.lock().unwrap();
         let result = tokio::task::spawn_blocking(move || {
             let patches = this.patches.load().seclang.clone();
+            let in_force = this.policy.load_full();
             Self::load(
                 &this.config,
                 &this.feeds,
+                Some(&in_force),
                 Some(&previous),
                 force_waf,
                 &patches,
@@ -552,7 +559,26 @@ impl Security {
                 let rules = loaded.policy.rules.len();
                 *self.state.syn_factor.lock().unwrap() = loaded.policy.under_attack.syn_factor;
                 self.feeds.retain(&loaded.policy.feed_urls);
+                // A site's API protection built anew takes the contract its
+                // peers share (Redis), as at startup.
+                let rebuilt: Vec<String> = {
+                    let old = self.policy.load();
+                    loaded
+                        .policy
+                        .sites
+                        .iter()
+                        .filter(|(name, site)| {
+                            site.api.as_ref().is_some_and(|api| {
+                                old.api(name).is_none_or(|old| !Arc::ptr_eq(old, api))
+                            })
+                        })
+                        .map(|(name, _)| name.clone())
+                        .collect()
+                };
                 self.policy.store(Arc::new(loaded.policy));
+                for site in rebuilt {
+                    let _ = self.api_contract_tx.send(site);
+                }
                 if let Some(waf) = loaded.waf {
                     self.waf.store(waf.map(Arc::new));
                     tracing::info!("WAF rules reloaded");
@@ -727,6 +753,7 @@ impl Security {
                 &Feeds::new(None),
                 &config,
                 Some(&trusted.feed_urls),
+                None,
             )?;
             let tuning = waf_tuning::render(&config, &policy, "")?;
             if let Some(waf) = &config.waf {

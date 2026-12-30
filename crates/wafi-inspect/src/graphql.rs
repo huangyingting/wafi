@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use wafi_common::json::Value;
 
 /// Policy and resource limits for GraphQL inspection.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct GraphQlConfig {
     /// Maximum HTTP body bytes accepted for GraphQL parsing (default 256 KiB).

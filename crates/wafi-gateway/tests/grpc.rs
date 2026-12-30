@@ -224,17 +224,20 @@ struct Gw {
 /// A gateway with the WAF (blocking), a policy refusing `/test.Echo/Admin`,
 /// and the given sites (`{up}`: the gRPC server).
 async fn gateway(sites: &str, up: SocketAddr) -> Gw {
-    gateway_with(sites, up, false).await
+    gateway_with(sites, "", up, false).await
 }
 
 /// [`gateway`] with more WAF rule files (`, "<path>"...`) after CRS.
-async fn gateway_with(sites: &str, up: SocketAddr, semantic: bool) -> Gw {
+/// `policy`: added to the security policy (its `[sites."<host>"]`).
+async fn gateway_with(sites: &str, policy: &str, up: SocketAddr, semantic: bool) -> Gw {
     wafi_gateway::install();
     let dir = wafi_common::scratch::Scratch::dir("wafi-grpc");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("policy.toml"),
-        "[[rules]]\nname = \"no-admin\"\naction = \"block\"\nwhen = { path = [\"/test.Echo/Admin\"] }\n",
+        format!(
+            "[[rules]]\nname = \"no-admin\"\naction = \"block\"\nwhen = {{ path = [\"/test.Echo/Admin\"] }}\n{policy}"
+        ),
     )
     .unwrap();
     let text = format!(
@@ -743,7 +746,9 @@ hosts = ["grpc.test"]
 kind = "proxy"
 upstreams = ["http://{up}"]
 grpc = true
-[sites.api.grpc]
+"#,
+        r#"
+[sites."grpc.test".api.grpc]
 mode = "block"
 deny_methods = ["test.Echo/Fail"]
 "#,

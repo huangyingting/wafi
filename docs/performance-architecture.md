@@ -238,7 +238,7 @@ by `[edge] compute_threads`, `compute_max_jobs` and
   - `waf`: request and response bodies, WebSocket messages, and the LLM
     proxy's prompts;
   - `decode`: Content-Encoding;
-  - `check`: JSON Schema and API-description checks.
+  - `check`: the API-description checks (their JSON Schemas).
 - **Placement is unchanged:** `edge.waf_offload_bytes`, and decoding always
   runs off the core.
 - **Fairness:** jobs are interactive and keyed by the client address. A
@@ -449,7 +449,7 @@ wafi-inspect stays free of the gateway:
 
 ### The request-body checks as a pipeline (final state)
 
-`site_proxy.rs`'s four request-body checks run as a
+`site_proxy.rs`'s three request-body checks run as a
 [`wafi_inspect::Pipeline`](../crates/wafi-inspect/src/pipeline.rs): each is
 a `Check` (`BodyCheck`) that says whether it is configured for the request,
 its precedence, and decides with a typed answer.
@@ -457,9 +457,11 @@ its precedence, and decides with a typed answer.
 | Precedence | Check | Configured when | Decides |
 | --- | --- | --- | --- |
 | 0 | WAF body phase | the site's WAF is on (with no body read: only if the edge guard left the body phase pending) | `Refuse`: the WAF's denial, `rejected:waf` |
-| 1 | JSON Schema (`[sites.schemas]`) | a schema matches the operation | `Refuse`: 400, `rejected:schema` |
-| 2 | antivirus (`scan_uploads`) | a body was read and is scannable | `Refuse`: 403 `rejected:malware`, or 503 when unavailable and not failing open |
-| 3 | API description | the operation has a body description | `Note`: acted on after the rest (refused in block mode, recorded in detect mode) |
+| 1 | antivirus (`scan_uploads`) | a body was read and is scannable | `Refuse`: 403 `rejected:malware`, or 503 when unavailable and not failing open |
+| 2 | API description (`[sites."<host>".api]`, its JSON Schemas) | the operation has a body description | `Note`: acted on after the rest (refused in block mode, recorded in detect mode) |
+
+(A fourth, the policy's per-route `schemas`, at precedence 1, was removed
+2026-12-30: the API description covers it.)
 
 **What wafi-inspect gained for it** (§4 refined):
 - **Precedence classes.** `Stage::precedence()` and `Check::precedence()`.
@@ -502,7 +504,7 @@ its precedence, and decides with a typed answer.
   (and pays nothing). The first check that does (the semantic engine,
   docs/waf-semantic-engine.md) takes the WAF transaction's model at the WAF
   check.
-- The JSON Schema and API-description checks stay on their own readers.
+- The API-description checks (their JSON Schemas) stay on their own readers.
   The IR holds ModSecurity's flattened arguments, not a JSON document;
   the schema validator reads numbers exactly from the document itself.
   Feeding them from the IR would change results.

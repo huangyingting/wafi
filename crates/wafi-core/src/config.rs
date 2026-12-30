@@ -161,9 +161,9 @@ pub struct Site {
     /// Proxy sites: probe every upstream; failing ones get no traffic.
     pub health_check: Option<HealthCheck>,
     /// Proxy sites: forward gRPC (HTTP/2 to upstreams, streaming both
-    /// ways, trailers). Messages are read only by `[sites.api.grpc]`'s
-    /// guard, which gives their text fields to the WAF; each is limited to
-    /// `max_body_bytes`.
+    /// ways, trailers). Messages are read only by the security policy's
+    /// `[sites."<host>".api.grpc]` guard, which gives their text fields to
+    /// the WAF; each is limited to `max_body_bytes`.
     #[serde(default)]
     pub grpc: bool,
     /// Proxy and static sites: an external service authorizes every
@@ -204,8 +204,6 @@ pub struct Site {
     /// `Client-Cert` and `Client-Cert-Chain` (RFC 9440).
     #[serde(default)]
     pub forward_client_cert: bool,
-    /// API discovery and validation against an OpenAPI description.
-    pub api: Option<crate::api::ApiConfig>,
     /// Prove to the upstream that requests came through WaFi.
     pub origin_auth: Option<crate::origin::OriginAuthConfig>,
     /// Settings of extension modules in this site (`auth`, `plugins`, ...);
@@ -1863,11 +1861,6 @@ impl Config {
                 "site {:?}: grpc is for proxy sites",
                 site.hosts
             );
-            ensure!(
-                site.grpc || site.api.as_ref().is_none_or(|a| a.grpc.is_none()),
-                "site {:?}: [sites.api.grpc] needs grpc = true (the site forwards no gRPC calls)",
-                site.hosts
-            );
             if let Some(check) = &site.health_check {
                 ensure!(kind == SiteKind::PROXY, "health_check is for proxy sites");
                 ensure!(
@@ -2622,10 +2615,10 @@ mod tests {
     use super::*;
 
     /// The integrated settings parse as documented, and what cannot work is
-    /// refused at load: a site turning on a WAF that is off, a gRPC guard on
-    /// a site that forwards no gRPC.
+    /// refused at load: a site turning on a WAF that is off. API protection
+    /// is the security policy's (`[sites."<host>".api]`), not a site's here.
     #[test]
-    fn waf_and_api_switches() {
+    fn waf_switches() {
         let parse = |text: &str| -> Result<Config, String> {
             let text = format!("admin_token_file = \"/dev/null\"\n{text}");
             let config = Config::parse(&text).map_err(|e| e.to_string())?;
@@ -2635,10 +2628,7 @@ mod tests {
         let config = parse(
             "[waf]\nmode = \"block\"\nsemantic = false\n\
              [[sites]]\nhosts = [\"a.test\"]\nupstreams = [\"http://127.0.0.1:1\"]\n\
-             grpc = true\nmax_body_bytes = 4194304\n\
-             [sites.api]\nmode = \"block\"\n[sites.api.bola]\nmode = \"off\"\n\
-             [sites.api.grpc]\nmode = \"detect\"\n\
-             [sites.api.sensitive_data]\nmode = \"redact\"\n",
+             grpc = true\nmax_body_bytes = 4194304\n",
         )
         .unwrap();
         let waf = config.waf.as_ref().unwrap();
@@ -2653,17 +2643,11 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("mode is off"), "{err}");
-        let err = parse(
-            "[[sites]]\nhosts = [\"a.test\"]\nupstreams = [\"http://127.0.0.1:1\"]\n\
-             [sites.api.grpc]\nmode = \"block\"\n",
-        )
-        .unwrap_err();
-        assert!(err.contains("needs grpc = true"), "{err}");
-        // No old names (no compatibility).
+        // No old names (no compatibility), and no `[sites.api]` here.
         for old in [
             "[waf]\nrules = []\nenforce = \"block\"\n",
-            "[[sites]]\nhosts = [\"a.test\"]\nupstreams = [\"http://127.0.0.1:1\"]\n[sites.api]\nenforce = \"block\"\n",
-            "[[sites]]\nhosts = [\"a.test\"]\nupstreams = [\"http://127.0.0.1:1\"]\n[sites.api]\nschema = \"/x.yaml\"\n",
+            "[[sites]]\nhosts = [\"a.test\"]\nupstreams = [\"http://127.0.0.1:1\"]\n[sites.api]\nmode = \"block\"\n",
+            "[[sites]]\nhosts = [\"a.test\"]\nupstreams = [\"http://127.0.0.1:1\"]\ngrpc = true\n[sites.api.grpc]\nmode = \"block\"\n",
         ] {
             assert!(parse(old).is_err(), "{old}");
         }

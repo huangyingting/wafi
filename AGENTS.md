@@ -32,7 +32,7 @@ Spot GPU LLM service for Asia (README.md).
 
 Every protection takes one switch, `mode = "off" | "detect" | "block"`
 (`wafi_core::mode::Mode`; sensitive data adds `redact`): `[waf]`, a site's
-`waf`, `[sites.api]` and each of its parts. The gateway assembles the WAF's
+`waf`, the security policy's `[sites."<host>".api]` and each of its parts. The gateway assembles the WAF's
 rules itself from `[waf] crs` (the CRS directory), `semantic` (on by
 default) and `rules` (extra files) (docs/gateway.md).
 

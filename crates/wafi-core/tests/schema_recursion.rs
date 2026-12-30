@@ -1,8 +1,9 @@
 //! Recursion in JSON Schema on what a client controls (instances nested
 //! as deep as the reader allows, against recursive schemas) and on what
 //! loading a schema meets (cyclic `$ref`s, schemas nested to the reader's
-//! limit): all on a 2 MiB stack (tokio's) in release builds, none
-//! overflowing it, none looping.
+//! limit), directly and through an API contract's request bodies: all on
+//! a 2 MiB stack (tokio's) in release builds, none overflowing it, none
+//! looping.
 
 use std::time::{Duration, Instant};
 
@@ -100,5 +101,53 @@ fn deep_schemas_compile_on_a_small_stack() {
                 }
             });
         }
+    }
+}
+
+/// The same through an API contract (`[sites."<host>".api]`, the gateway's
+/// request-body schemas): recursive and cyclic component schemas of an
+/// OpenAPI description against bodies nested to the reader's limit and
+/// past it. Refused when compiled, or validated in bounded time and stack.
+#[test]
+fn api_contract_bodies_against_recursive_schemas() {
+    for schema in [
+        json!({"$ref": "#/components/schemas/Node"}),
+        json!({"$ref": "#/components/schemas/A"}),
+        json!({"$ref": "#/components/schemas/Loop"}),
+        json!({"anyOf": [{"type": "integer"}, {"type": "array", "items": {"$ref": "#/components/schemas/Node"}}]}),
+        json!({"allOf": [{"$ref": "#/components/schemas/Node"}, {"not": {"$ref": "#/components/schemas/A"}}]}),
+    ] {
+        let doc = json!({
+            "openapi": "3.0.3",
+            "info": {"title": "recursion", "version": "1"},
+            "paths": {"/n": {"post": {"requestBody": {
+                "required": true,
+                "content": {"application/json": {"schema": schema}},
+            }}}},
+            "components": {"schemas": {
+                "Node": {
+                    "type": "object",
+                    "properties": {"children": {"type": "array", "items": {"$ref": "#/components/schemas/Node"}}},
+                    "additionalProperties": {"$ref": "#/components/schemas/Node"},
+                },
+                "A": {"$ref": "#/components/schemas/B"},
+                "B": {"$ref": "#/components/schemas/A"},
+                "Loop": {"$ref": "#/components/schemas/Loop"},
+            }},
+        });
+        on_small_stack(move || {
+            let Ok(spec) = wafi_core::api::Spec::compile(&doc) else {
+                return;
+            };
+            let op = spec.find_operation("POST", "/n").expect("the operation");
+            for depth in [127usize, 128, 1_000, 100_000] {
+                let arrays = "[".repeat(depth) + &"]".repeat(depth);
+                let objects = "{\"a\":".repeat(depth) + "1" + &"}".repeat(depth);
+                let children = "{\"children\":[".repeat(depth) + "{}" + &"]}".repeat(depth);
+                for body in [arrays, objects, children] {
+                    op.evaluate_body_contract(Some("application/json"), body.as_bytes(), &[], &[]);
+                }
+            }
+        });
     }
 }

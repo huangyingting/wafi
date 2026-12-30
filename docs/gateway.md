@@ -12,7 +12,7 @@ in place of Caddy.
 | WAF | OWASP CRS 4.32 in-process; `block`, `detect` or `off` per site; per-site paranoia, thresholds and exclusions; verified, tested, hot-swapped CRS updates |
 | Security policy | Rules on IP sets and feeds, country/ASN, paths, headers, JA4, verified crawlers, DNS blocklists; allow / block / rate-limit / ban / challenge; automatic bans; reloaded live |
 | Bot defence | Browser proof-of-work challenge, crawler verification (reverse + forward DNS), JA4 TLS fingerprints |
-| Deep inspection | Response inspection, JSON Schema validation, ClamAV upload scanning, WebSocket message inspection |
+| Deep inspection | Response inspection, ClamAV upload scanning, WebSocket message inspection; API protection (OpenAPI contracts with JSON Schema request bodies, discovery, BOLA, sensitive data, GraphQL, gRPC) |
 | LLM protection | PII (incl. Asian national IDs) and credential detection with block / redact / log, prompt-injection heuristics and an in-process prompt-injection classifier (DeBERTa, pure Rust), Azure AI Content Safety, streamed output filtering |
 | Audit and SIEM | Security audit log; export to Azure Monitor / Sentinel, Splunk, HTTP; shared bans and limits across instances via Redis |
 | Edge protection | Connection caps (global, per IP), TLS/header/body timeouts, idle and slow-read cut-offs (sooner when nearly full), bans enforced before the TLS handshake, IPv6 clients counted per /64, per-IP request budget, HTTP/2 stream limits, size limits, trusted proxies / CDN origin lock |
@@ -287,8 +287,8 @@ with `content-type: application/grpc`):
   forwarded.
 * The edge guard checks a call as any request: bans, policy rules, rate
   limits, authentication (`auth`, `forward_auth`), the WAF on its headers
-  and path. Messages are binary (protobuf): with `[sites.api.grpc]` the
-  gRPC guard reads them (methods, descriptor set, wire limits) and gives
+  and path. Messages are binary (protobuf): with the security policy's
+  `[sites."<host>".api.grpc]` the gRPC guard reads them (methods, descriptor set, wire limits) and gives
   their text fields to the WAF (`GRPC_FIELDS`, below under APIs); without
   it the WAF does not read them. Each is limited to `max_body_bytes`: a
   larger one ends the call with `RESOURCE_EXHAUSTED`.
@@ -1207,7 +1207,6 @@ preset's requests take over.
 [sites."app.example.com"]
 inspect_responses = true      # CRS data-leakage, error-page and web-shell rules; asks upstreams for identity encoding
 scan_uploads = true           # multipart files and binary bodies to ClamAV
-schemas = [{ path = "/api/orders", methods = ["POST"], schema_file = "/etc/wafi/schemas/order.json" }]
 websocket = { max_message_bytes = 65536, max_messages_per_minute = 600, allow_binary = false }
 # a site whose clients send protobuf, MessagePack or images:
 # websocket = { max_message_bytes = 1048576, binary = "limits" }
@@ -1217,7 +1216,9 @@ clamd = "unix:/run/clamav/clamd.ctl"   # the wafi user must be allowed to use th
 fail_open = false                      # uploads are refused (503) while clamd is down
 ```
 
-Schema failures return 400 with the first errors; WebSocket violations
+A site's API protection (its contract, request bodies against their JSON
+Schemas, BOLA, sensitive data, GraphQL, gRPC) is in the same table,
+`[sites."<host>".api]` (below, under **APIs**). WebSocket violations
 close the connection with 1008 (policy), 1003 (binary), 1009 (size,
 inflated size included), 1007 (a compressed message that does not inflate
 or is not UTF-8 text) or 1013 (the compute threads are full); a protocol
@@ -1641,8 +1642,8 @@ tls_prefer_aes128 = true           # AES-128-GCM over AES-256-GCM unless the cli
       these threads, its JSON parse included; a full queue closes the
       connection with 1013 (try again later) in block mode, and lets the
       message pass in detect mode;
-    - a site's JSON Schema check (`schemas`) and its API description's body
-      check run there too for a long body; a full queue sheds the request
+    - a site's API description's body check (its JSON Schemas) runs there
+      too for a long body; a full queue sheds the request
       (503, `rejected:check_busy`), since its body could not be checked.
   * Not offloaded: gRPC messages, which the WAF does not inspect; streamed
     LLM output filtering, which works on bounded windows
@@ -1989,9 +1990,13 @@ refresh_secs = 300
 seed_ip_sets = { partner = 30 }                # clients in it start at 30
 ```
 
-**APIs** (`[sites.api]`, per site — full design in
-[api-security-contract.md](api-security-contract.md)): unified contract-driven
-discovery, positive validation, lifecycle governance and BOLA/IDOR protection.
+**APIs** (`[sites."<host>".api]` in the security policy, keyed by any
+hostname of a proxy or static site, beside its other protection settings —
+full design in [api-security-contract.md](api-security-contract.md)):
+unified contract-driven discovery, positive validation, lifecycle governance
+and BOLA/IDOR protection. It is the only check of request bodies against a
+JSON Schema. Below, `api.bola` and the like stand for
+`[sites."<host>".api.bola]`.
 
 - **Discovery & reconciliation (`discover = true`)**: records endpoints clients
   call as method and path templates (`{id}`, `{uuid}`, `{hex}`, `{token}`),
@@ -2006,8 +2011,11 @@ discovery, positive validation, lifecycle governance and BOLA/IDOR protection.
   protection and its contract deviations (default `detect`); BOLA, sensitive
   data, GraphQL and gRPC each take their own `mode` too, `off` leaving that
   part out.
-- **Contract validation (`openapi` and/or inline `[[sites.api.endpoints]]`)**:
-  O(path depth) `PathTrie` routing; OpenAPI `security` and scopes (API2/BFLA,
+- **Contract validation (`openapi` and/or inline `[[sites."<host>".api.endpoints]]`)**:
+  O(path depth) `PathTrie` routing (a path matching no template exactly is
+  matched again without regard to ASCII case, so `/API/Orders` is held to
+  `/api/orders`'s contract; paths are percent-decoded, `.`/`..` and `;`
+  parameters resolved, and a trailing slash ignored); OpenAPI `security` and scopes (API2/BFLA,
   401/403); `x-wafi-bind` 1-shot identity-to-object claim binding (403);
   cross-location **Parameter Location Conflict** / HPP BOLA pollution (400);
   **typed `path`, `query`, `header`, and `cookie` parameter validation** (#141,
@@ -2020,12 +2028,12 @@ discovery, positive validation, lifecycle governance and BOLA/IDOR protection.
   `gzip`/`deflate`/`br`/`zstd` decoded JSON responses). Unsupported OpenAPI
   parameter encodings (`type: object` query/path parameters and `content:`
   parameter maps) emit a load-time warning rather than failing silently.
-- **BOLA / IDOR (`[sites.api.bola]`)**: bounded 64-byte `MiniHll` cardinality,
+- **BOLA / IDOR (`api.bola`)**: bounded 64-byte `MiniHll` cardinality,
   per-endpoint online Welford baseline outlier detection, sequential numeric
   stepping (`1 <= |Δ| <= 2`), `401/403/404` probing ratio, optional per-session
   128-byte `ProvenanceBloom` and `x-wafi-requires` sequence bitmask, service-
   account allowlists, and Redis HLL cross-instance sync (`bola_suspect`).
-- **Response sensitive data & excessive exposure (`[sites.api.sensitive_data]`, #82)**:
+- **Response sensitive data & excessive exposure (`api.sensitive_data`, #82)**:
   shares WaFi's PII (contact details, payment cards, IBANs, Asian national IDs)
   and credential detectors (`wafi_core::security::detectors`), scans sampled
   buffered JSON responses up to `max_bytes` (leaving SSE/streaming responses
@@ -2033,7 +2041,7 @@ discovery, positive validation, lifecycle governance and BOLA/IDOR protection.
   the API inventory and OpenAPI export (`x-wafi-sensitive-data`), supports
   `mode = "off" | "detect" | "redact" | "block"` (502), and tracks per-operation JSON
   array lengths with an EWMA baseline (`api:excessive_data`).
-- **GraphQL & gRPC / Protobuf (`[sites.api.graphql]`, `[sites.api.grpc]`, #151)**:
+- **GraphQL & gRPC / Protobuf (`api.graphql`, `api.grpc`, #151)**:
   - GraphQL: pure-Rust iterative parser (`wafi_inspect::graphql`) enforcing
     `max_depth`, `max_complexity` (with list-argument multipliers),
     `max_aliases`, `max_fields`, `max_directives`, `max_batch_size`, circular
@@ -2050,7 +2058,8 @@ discovery, positive validation, lifecycle governance and BOLA/IDOR protection.
     of a GraphQL request is a GraphQL-spec error with code `waf`. Projected
     names and values past a byte budget (8 x the request, at least 64 KiB)
     refuse the request (`graphql.too_many_fields`).
-  - gRPC / Protobuf (`[sites.api.grpc]` needs the site's `grpc = true`):
+  - gRPC / Protobuf (`api.grpc` needs the site's `grpc = true` in
+    gateway.toml, checked when the policy loads):
     pure-Rust iterative inspector (`wafi_inspect::protobuf`) with method
     allow/deny lists, optional `.pb` `FileDescriptorSet` schema
     validation (unknown method/field, wire-type mismatch, string & repeated
@@ -2064,25 +2073,42 @@ discovery, positive validation, lifecycle governance and BOLA/IDOR protection.
     the semantic rules' operator, when `[waf] semantic` is on: a finding is
     refused per the guard's `mode`, an incomplete inspection is a
     detect-mode notice (`grpc.semantic_incomplete`).
-- **Granular enforcement (`[sites.api.policy]`)**: override any `DeviationKind`
+- **Granular enforcement (`api.policy`)**: override any `DeviationKind`
   independently to `off`, `detect`, or `block`.
 
 ```toml
-[[sites]]
-hosts = ["api.example.com"]
-upstreams = ["http://10.0.0.5:8080"]
-[sites.api]
+# security.toml (the site itself, api.example.com, is in gateway.toml)
+[sites."api.example.com".api]
 discover = true
 openapi = "/etc/wafi/shop-openapi.yaml"
 mode = "block"
-[sites.api.bola]
+[sites."api.example.com".api.bola]
 mode = "detect"
-[sites.api.sensitive_data]
+[sites."api.example.com".api.sensitive_data]
 sample = 0.1
 max_bytes = 262144
 detectors = ["default"]
 mode = "detect"
+[sites."api.example.com".api.policy]
+unknown_endpoint = "detect"
 ```
+
+**Reloads.** A site's API protection reloads with the policy (a changed
+file, a version published over the admin API, the `openapi` file or
+`descriptor_set` changing on disk, both watched). A reload that leaves the
+site's `api` and the files it names as they were keeps it as it is: its
+inventory, BOLA trackers and baselines, sensitive-data baselines and
+runtime contract edits. Any change builds it anew: the inventory, the
+trackers and the baselines start empty, and the contract is the runtime
+edits persisted in `state_dir/api-contracts/<site>.json` when there are
+any (they take precedence over `openapi` and `endpoints`, as after a
+restart; delete the file, or `PUT` a contract, to go back to the
+description), otherwise `openapi` and `endpoints`. With Redis, the
+contract its peers share is applied to the new one, as at startup. A
+contract edit made while a reload rebuilds the site is kept on disk but
+may be missing from the new one until the next restart or edit. A policy
+submitted over the admin API cannot name an `openapi` or `descriptor_set`
+the policy on disk does not (below).
 
 Admin API governance (writes audited and persisted to `state_dir/api-contracts/`
 and synced across Redis-connected instances):
@@ -2148,6 +2174,14 @@ in the state directory. `stage=canary` reaches instances with
 | `POST /admin/v1/security/policy/rollback/{n}` | publish version n's text again |
 | `POST /admin/v1/security/policy/promote` | the canary version to all |
 | `GET /admin/v1/security/policy/status` | each instance's version, and errors |
+
+A policy submitted over the admin API (validated, published or rolled
+back to) cannot name a file the policy file on disk does not name in the
+same role (`ip_sets.*.file`, the geo databases, `intel.export_token_file`,
+a site's `api.openapi` and `api.grpc.descriptor_set`), send a
+`bearer_token_file` to another URL, fetch a feed from a private address,
+or change `antivirus.clamd` or an extension's endpoints and files: those
+are the host's to set, in the file.
 
 **False positives.** Every WAF and policy rule that matches is counted:
 blocked or detected, sites, paths, the variables CRS rules matched, sample

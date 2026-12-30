@@ -131,8 +131,21 @@ unless = { verified_bot = true }
 # [sites."app.example.com"]
 # inspect_responses = true              # CRS data-leakage / error-page / web-shell rules
 # scan_uploads = true                   # needs [antivirus]
-# schemas = [{ path = "/api/orders", methods = ["POST"], schema_file = "/etc/wafi/schemas/order.json" }]
 # websocket = { max_message_bytes = 65536, max_messages_per_minute = 600, allow_binary = false }
+#
+# API protection: requests (and their JSON bodies) held to an OpenAPI
+# description, discovery, BOLA, sensitive data, GraphQL, gRPC (gRPC needs the
+# site's grpc = true in gateway.toml). Reloaded with this file; a site's state
+# (inventory, BOLA trackers, runtime contract edits) is kept while its api
+# settings and files are unchanged.
+# [sites."app.example.com".api]
+# mode = "block"                        # off | detect | block
+# discover = true
+# openapi = "/etc/wafi/openapi/shop.yaml"
+# [sites."app.example.com".api.bola]
+# mode = "detect"
+# [sites."app.example.com".api.policy]
+# unknown_endpoint = "detect"           # per deviation kind: off | detect | block
 #
 # [antivirus]
 # clamd = "unix:/run/clamav/clamd.ctl"  # or "tcp:127.0.0.1:3310"
