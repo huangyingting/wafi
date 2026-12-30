@@ -1,13 +1,70 @@
 # In-house components: results against the crates they replaced and the best in class
 
-What each replacement of AGENTS.md §2 measured, why the reference was
-faster where it was, and what was taken from it. The stories with every
-step are GitHub issues #84–#100 (index #97); the reproducible benchmarks
-are in `tools/compare` (instruction gate: `scripts/bench/callgrind-check.sh`).
-Numbers are from 2026-12-25 to 28, interleaved runs on quiet Azure Spot VMs
-unless noted (method: performance-practices.md §2).
+WaFi replaces third-party crates on the request path and on untrusted
+input with code of its own, and keeps a replacement only if it is
+conformant, fuzzed, and faster than the crate it replaced in every
+measured case, including the portable path (AGENTS.md §2; the procedure is
+[performance-practices.md](performance-practices.md) §6). This document is
+the record of those comparisons: for each in-house component, the crate it
+replaced, what was measured against it and against the best
+implementation of its class, where the other side was faster and why, and
+what was taken from it. It is for anyone changing one of these components
+or deciding whether a replacement may stay.
 
-## wafi-common: codecs, LRU cache, metrics, tools
+**How to read the numbers.**
+- *Ratios* such as 1.24× are the other side's time over ours: above 1 we
+  are faster. "0.62× its time" means we take 62% of its time.
+- *Instructions* are counted with callgrind (valgrind's instruction-level
+  profiler), which is stable on a shared machine; *times* come from
+  interleaved runs on quiet Azure Spot VMs, pinned to one core (method:
+  [performance-practices.md](performance-practices.md) §2).
+- The **portable path** is the code a CPU runs with no run-time-selected
+  instructions, only its architecture's baseline (SSE2 on x86-64, NEON on
+  aarch64); `WAFI_SIMD=portable` forces it.
+- CPU families: Ice Lake (Intel Xeon 8370C), Emerald and Granite Rapids
+  (newer Xeons), Zen 3 and Zen 4 (AMD EPYC 7763 and 9V74), Neoverse N1
+  (Ampere Altra) and N2 (Azure Cobalt 100), Cobalt 200. The **build VM** is
+  the Xeon 8370C machine builds and callgrind runs happen on; **rigs** are
+  leased benchmark VMs ([build-and-rigs.md](build-and-rigs.md)).
+- Each section gives the date of its numbers. Unless noted they are from
+  2026-12-25 to 2026-12-28; later sections and rounds say when they were
+  measured, and older figures in a section are the "before" of a change,
+  not the current state.
+
+The reproducible benchmarks and differential tests are in `tools/compare`
+(its README lists every replacement, the crate compared and the tests;
+this document records the ones with a written comparison); the
+instruction gate against a stored baseline is
+`scripts/bench/callgrind-check.sh`. The step-by-step stories are GitHub
+issues #84–#100 (index: issue #97).
+
+| Component | Replaced | Section |
+| --- | --- | --- |
+| codecs (hex, Base64, percent-encoding, forms), metrics, the bounded cache, `httpdate`, `glob`, random numbers, constant-time compare | hex, base64, percent-encoding, form_urlencoded, prometheus, moka, httpdate, glob, fastrand, subtle | [wafi-common](#wafi-common-codecs-the-bounded-cache-metrics-tools) |
+| classifier kernels and tokenizer (`wafi-classifier`) | gemm, HF `tokenizers` | [wafi-classifier](#wafi-classifier-classifier-kernels-and-tokenizer) |
+| YAML, Unicode normalisation, IDNA, safetensors header | serde_yaml, icu_normalizer, idna, jsonschema's hostname checks, safetensors | [Text formats](#text-formats-yaml-unicode-idna-safetensors) |
+| digests, `t:htmlEntityDecode`, `@ipMatch`, name lookups, Redis and DNS clients | md-5, sha1, html-escape, ipnetwork, phf, redis, hickory-proto | [wafi-core and wafi-modsec](#wafi-core-and-wafi-modsec-io-clients-and-waf-primitives) |
+| byte search (`wafi_common::find`) | memchr | [Byte search](#byte-search-wafi_commonfind-replacing-memchr) |
+| zstd decoding (not used by the gateway) | zstd (libzstd) | [zstd decoding](#zstd-decoding-wafi_commonzstd) |
+| JSON Schema | jsonschema | [JSON Schema](#json-schema-json_schema) |
+| HTTP types (`wafi-http-types`) | http | [HTTP types](#http-types-wafi-http-types) |
+| the WAF engine's per-request cost | (against its own earlier versions; against libmodsecurity and Coraza: [waf-engine-benchmark.md](waf-engine-benchmark.md)) | [The WAF engine](#the-waf-engine-per-request) |
+| `memcpy` and friends for the static release (`wafi-mem`) | musl's | [String functions](#string-functions-for-the-static-release-wafi-mem-replacing-musls) |
+
+## Contents
+
+- [wafi-common: codecs, the bounded cache, metrics, tools](#wafi-common-codecs-the-bounded-cache-metrics-tools)
+- [wafi-classifier: classifier kernels and tokenizer](#wafi-classifier-classifier-kernels-and-tokenizer)
+- [Text formats: YAML, Unicode, IDNA, safetensors](#text-formats-yaml-unicode-idna-safetensors)
+- [wafi-core and wafi-modsec: I/O clients and WAF primitives](#wafi-core-and-wafi-modsec-io-clients-and-waf-primitives)
+  - [Byte search](#byte-search-wafi_commonfind-replacing-memchr)
+- [zstd decoding](#zstd-decoding-wafi_commonzstd)
+- [JSON Schema](#json-schema-json_schema)
+- [HTTP types](#http-types-wafi-http-types)
+- [The WAF engine (per request)](#the-waf-engine-per-request)
+- [String functions for the static release](#string-functions-for-the-static-release-wafi-mem-replacing-musls)
+
+## wafi-common: codecs, the bounded cache, metrics, tools
 
 Against the replaced crates (hex, base64, percent-encoding,
 form_urlencoded, moka, prometheus, httpdate, glob, fastrand, subtle): every
@@ -23,7 +80,7 @@ Where a crate beat us first, without CPU instructions, and the fix:
 
 | Case | Why the crate won | Fix |
 | --- | --- | --- |
-| moka, 8 threads, 90% get / 10% evicting insert (0.89× on a quiet VM, hidden by load) | our insert drained every thread's use buffer under the policy lock; moka drains by `try_lock`, amortised | then: drain only the inserting thread's buffer; now: the S3-FIFO redesign below |
+| moka, 8 threads, 90% get / 10% evicting insert (0.89× on a quiet VM, hidden by load) | our insert drained every thread's use buffer under the policy lock; moka drains by `try_lock`, amortised | then: drain only the inserting thread's buffer; now: the S3-FIFO redesign below (the bounded cache) |
 | base64, portable, 1 KB+ | the same one-table loop as ours | modp_b64-style four pre-shifted tables, four groups a round; encode by a 4096-entry pair table (1.21–1.40×). A 512 KiB two-character table was faster only while cached: not used |
 | base64 16 B | `vec![0; n]` is `calloc` (+4–5 ns); encoders re-validated their UTF-8 output | append to unzeroed capacity; one `unsafe` String build with a debug assertion |
 | prometheus `with_label_values`, 1 thread (36 vs 70 ns) | one FNV hash, no value comparison (so `("ab","c")` and `("a","bc")` are one child there, a prometheus bug) | thread-local recall of children, a wyhash-style hash, packed key beside the child |
@@ -56,8 +113,10 @@ and hex-simd 0.8; our best path: AVX2/AVX-512 VBMI on x86, NEON on Arm):
 - With no SIMD of their own, UTF-8 validation is std's: 9–15× behind
   simdutf on non-ASCII text (backlog).
 
-**LRU** (`lru.rs`, the HTTP response cache): exact LRU was 2.5–6× behind
-quick_cache 0.8. Redesigned: S3-FIFO per shard (Yang et al., SOSP 2023), a
+**The bounded cache** (`crates/wafi-common/src/cache.rs`: the HTTP
+response cache and the WAF's persistent collections), against moka, which
+it replaced, and quick_cache 0.8, the fastest we found: the first version,
+an exact LRU, was 2.5–6× behind quick_cache. Redesigned: S3-FIFO per shard (Yang et al., SOSP 2023), a
 keyed fold-multiply hash (four random 64-bit keys per map; the length folded
 in by a multiply, after a draft that xor-ed it in let `"xy"` and `"xyx"`
 collide under any keys), a 2 ms clock thread (a clock read per lookup cost
@@ -77,7 +136,11 @@ Prometheus buckets the API exposes and an exact `_sum`.
 
 ## wafi-classifier: classifier kernels and tokenizer
 
-- **Kernels** (#84, #85): per-CPU paths chosen at start-up. Gateway default
+`crates/wafi-classifier` is the DeBERTa prompt-injection classifier the
+LLM API's guard runs (formerly named wafi-guard), with its own matrix
+kernels and tokenizer.
+
+- **Kernels** (issues #84, #85): per-CPU paths chosen at start-up. Gateway default
   (f16): −62…−74% on Arm, −14…−35% on mid/long texts on Emerald and Granite
   Rapids; opt-in bf16/int8 −26…−90% where the instructions exist. The
   portable build beats gemm's scalar path on every product on 10 CPUs, and
@@ -89,13 +152,13 @@ Prometheus buckets the API exposes and an exact `_sum`.
   accumulators; the gateway never scores one row) and, at 4 threads and
   ≤16 rows on Emerald Rapids, by its atomic-counter chunking against our
   static rayon split.
-- **Precision** (#98): no layer or layer range is safe in bf16; rounding
+- **Precision** (issue #98): no layer or layer range is safe in bf16; rounding
   activations to 8 significant bits is what flips verdicts. 16-bit
   activations with exact f16 weights (bf16x3) is as accurate as f16, so it
   is the only reduced path on by default. int8 flips 43 of the 779-text set
   (42 of them among 250 texts chosen to score near the threshold); a
   q8_0-style grouping would halve that, not remove it.
-- **Tokenizer** (#86): 5.7–14× HF `tokenizers` (word cache warm or cold),
+- **Tokenizer** (issue #86): 5.7–14× HF `tokenizers` (word cache warm or cold),
   loading 2.0× faster; ids identical on 104k texts. Viterbi was 60% of the
   time: the `HashMap<(node, byte)>` trie became a double array (1.3–1.9×
   over a sorted-children trie). Against sentencepiece's C++ encoder:
@@ -154,7 +217,7 @@ Prometheus buckets the API exposes and an exact `_sum`.
   stall; redis-rs hit its own timeout the same way under the same load.
 - **Rejected**: a caller-driven connection (lost write batching: much
   slower at 16 tasks); SIMD CRLF search (lines are a few bytes).
-- **Portable SHA-1 (#127): the schedule on the vector unit.** Until
+- **Portable SHA-1: the schedule on the vector unit** (issue #127). Until
   2026-12-29 the portable rounds were 1–2% behind the `sha1` crate from
   1 KiB on Neoverse N1 and Ice Lake. The generated code (rustc 1.101)
   showed why nothing in the rounds could close it: the crate's schedule is
@@ -204,8 +267,10 @@ The portable path (`WAFI_SIMD=portable`; every CPU without SSE2/AVX2/NEON
 kernels) searched a word at a time with a branch a word: about 1.4
 instructions a byte. From 40 bytes it now does four words a round with
 one branch for 32 bytes, checking the first word alone so a match near the
-start costs nothing more. Needles with the top bit set (the stand-in
-check's 0xEF) skip words with no top bit on one OR and one AND a word.
+start costs nothing more. Needles with the top bit set skip words with no
+top bit on one OR and one AND a word: the WAF searches for 0xEF, the lead
+byte of the stand-in characters that keep a request's invalid UTF-8 bytes
+in its text (U+F780..U+F7FF, `crates/wafi-inspect/src/bytes.rs`).
 
 | Portable path, ns (old → new) | Neoverse N1 | Ice Lake | Zen 4 |
 | --- | --- | --- | --- |
@@ -222,9 +287,10 @@ compare that chooses the path (66 → 69 instructions). The SIMD paths are
 unchanged; against memchr they still trail on 16–64 B absent searches and
 on `byte_iter` counting spaces (pre-existing).
 
-## zstd decoding (`wafi_common::zstd`, #137)
+## zstd decoding (`wafi_common::zstd`)
 
-**Not used by the gateway** (owner, 2026-12-29, docs/decisions.md): it was
+**Not used by the gateway** (decided 2026-12-29, [decisions.md](decisions.md);
+issue #137): it was
 slower than libzstd 1.5.7 (the `zstd` crate 0.14.4, C through `zstd-sys`),
 which decodes `Content-Encoding: zstd` request bodies again and encodes
 responses. The decoder stays in the repository with its tests, and would
@@ -261,8 +327,8 @@ the next steps:
   checks.
 - Per block: ours rebuilds the predefined tables and clones repeated ones.
 
-Second round (2026-12-29, worker Z's technique redone on the code after
-the security review's fixes, which all stay):
+Second round (2026-12-29, on the code after the security review's fixes,
+which all stay):
 - Huffman: blocks of 8192+ literals use a 4096-cell double-symbol table
   (one or two symbols a lookup at 12 bits, built once a tree and charged
   to the table-churn budget). The four-stream loop runs bounded rounds
@@ -293,15 +359,15 @@ four-stream interleaved Huffman loop, code values baked into the sequence
 tables, unchecked reads far from the stream start, chunked copies): from
 up to 5× slower (Huffman literals) and 2.3× (sequences) to 1.1–2.1×.
 It was first kept on safety grounds (no C on the untrusted path) while
-the gap was worked on; the owner withdrew that exception on 2026-12-29:
-libzstd is mature and continuously fuzzed, and a slower replacement is not
-kept.
+the gap was worked on; that exception was withdrawn on 2026-12-29
+([decisions.md](decisions.md)): libzstd is mature and continuously fuzzed,
+and a slower replacement is not kept.
 
 ## JSON Schema (`json_schema`)
 
 Against jsonschema 0.67 with serde_json: faster in all 126 measured cases,
 best and portable path (ratio at most 0.89): compile 0.57–0.59 (GitHub's
-OpenAPI description 25.7 → 14.6 ms; it was 49.5 s at first, #88), validate
+OpenAPI description 25.7 → 14.6 ms; it was 49.5 s at first, issue #88), validate
 0.61–0.86. JSON Schema Test Suite: 7,500 passed, 0 failed. Taken from
 jsonschema (ideas, no code): a separate lean `is_valid` path (we built error
 messages eagerly, serialising every failing `oneOf` branch: validate-only
@@ -415,13 +481,38 @@ Where the last losses came from, and what closed them (2026-12-28):
   optimised away; it now reads a digit.
 - **Tried and dropped:** skipping the 8-byte chunked scan for runs under
   16 bytes (origin-form +6%), and an iterator skip in the authority
-  validator's inner loop (absolute-form +1.5%). Worker H1's earlier tries
-  for names (a perfect hash, a first/last-letter filter, inline short
-  names, a per-thread cache) each lost elsewhere.
+  validator's inner loop (absolute-form +1.5%). Earlier attempts for
+  names (a perfect hash, a first/last-letter filter, inline short names, a
+  per-thread cache) each lost elsewhere.
 
 ## The WAF engine (per request)
 
-First round (#91; engine only, CRS 4.32 as the gateway loads it): GET
+The WAF engine (`wafi-modsec`) replaced no crate; it is measured against
+its own earlier versions here, and against libmodsecurity and Coraza in
+[waf-engine-benchmark.md](waf-engine-benchmark.md). The unit is
+instructions per transaction (one request through the rules) in the
+`crs_transaction` bench (`crates/wafi-modsec/benches/crs_transaction`):
+OWASP CRS 4.32 as the gateway loads it, with a site's **preset** (the
+rules and `TX` settings a site's security profile selects, prepared once
+when the rules load: `crates/wafi-core/src/security/waf_tuning.rs`), on
+the portable path. The fixtures are a GET with a query, a 1.8 KB JSON
+POST, a form POST and a blocked SQL injection ("profile"), and the
+`wc_*` requests of `scripts/bench/waf-compare/fixtures.json`. "Through the
+gateway" is `crates/wafi-gateway/examples/alloc_per_request.rs` (the whole
+gateway per request, mimalloc, CRS 4.32 PL1). Allocations are counted
+with DHAT (valgrind's heap profiler).
+
+The work went in rounds, each measured on the code of the round before
+(re-measured where a commit is named, so figures chain only
+approximately). Where it stands after the eighth round (2026-12-29): a
+GET with a query 362,573 instructions a transaction and 93 allocations,
+against 617,632 before the value cache; the 1.8 KB JSON POST 733,916
+against 2,415,949. Each round below says what it changed, what it saved
+and what was tried and dropped.
+
+### First round: caches, prefilters and skips
+
+First round (issue #91; engine only, CRS 4.32 as the gateway loads it): GET
 1,154k → 996k instructions (−13.7%), 1.8 KB JSON POST 10.56M → 5.80M
 (−45%), form −16%, blocked SQLi −12%; end to end on a quiet VM +4.4% GET,
 +58% JSON, +12% blocked. What each step bought:
@@ -444,7 +535,9 @@ about 25 MB of literal DFAs per ruleset. Later rounds (prepared TX-only
 initialisation, per-site presets) and the comparison with libmodsecurity
 and Coraza: docs/waf-engine-benchmark.md.
 
-The value cache (#134; `engine/values.rs`, `engine/literals.rs`). On a
+### The value cache
+
+The value cache (issue #134; `engine/values.rs`, `engine/literals.rs`). On a
 2 KB JSON body a phase made 903 cache entries for 75 values and 17 chains,
 826 of them the value unchanged, and searched 896 texts for the rules'
 strings, only 99 of them different: each chain had its own literal
@@ -494,7 +587,7 @@ chains and so share little, costs 0.6% more with the cache alone and
 chain of the ruleset (47 for the CRS; the 4,000 token ids went +15% from
 filling them), dense marks per text (25 words each; the token ids +11%).
 
-Allocations per transaction (#134; the same bench counts them). A GET
+Allocations per transaction (issue #134; the same bench counts them). A GET
 made 297, of which the records of the rules a site's preset prepared made
 119 more than the transaction needs:
 - a run of prepared rules after the first (the preset's rules stop at a
@@ -530,7 +623,7 @@ made 297, of which the records of the rules a site's preset prepared made
 | `wc_multipart` | 409 → 290 → 270 | 621,740 → 578,991 (−6.9%) |
 | `wc_xss` | 372 → 258 → 238 | 572,021 → 534,302 (−6.6%) |
 
-Through the gateway, the changes of #134 together
+Through the gateway, the value cache and these allocation changes together
 (`crates/wafi-gateway/examples/alloc_per_request.rs`, mimalloc, CRS 4.32
 PL1): `waf-get` 329 → 190 allocations and 536,118 → 498,520 instructions
 per request (−7.0%, callgrind), `waf-json` 382 → 235 and 622,020 →
@@ -545,7 +638,9 @@ about 200 in the JSON reader (`wafi_inspect::model::json`), and a few in
 the transformations that do not write into the cache's buffers yet
 (`t:urlDecodeUni` and the other decoders, `t:lowercase`).
 
-Second round (#134's follow-ups): what a rule pays for each target and
+### Second round: what a rule pays for each target and value
+
+Second round (follow-ups of the value cache): what a rule pays for each target and
 value it passes over.
 - Before transforming a target's values a rule asked the cache across
   requests (`engine/cross.rs`) whether every value was known not to match
@@ -604,6 +699,8 @@ Allocations per transaction (same bench): get_query 157 → 152, attack
   with the same strings and made of the values' own entries: the 1.8 KB
   JSON POST −1.9%, every other fixture +0.2% to +1.3% (the added look at
   each variable's values, and code moved out of `evaluate_rule`).
+
+### Third round: what a rule pays before it reaches a value
 
 Third round: what a rule pays for each target before it reaches a value.
 On a GET, 331 rules a transaction reaches, 73 answered by a shared TX
@@ -681,6 +778,8 @@ first look at each variable (transforming and marking every value), and
 `setvar` macros (`%{tx.critical_anomaly_score}`, a dozen a transaction,
 read through `TxCollection::values`).
 
+### Fourth round: rules that cannot match, and `setvar`
+
 Fourth round: what a rule that cannot match and a `setvar` cost. On a GET
 (callgrind, as above) `run_rules_from` was 48.6k instructions of its own
 per transaction, `evaluate_rule` 51k (about 21k of it the loop over the
@@ -730,7 +829,7 @@ gateway's counts vary more from run to run than the bench's (the hash
 seeds).
 
 Allocations per transaction are unchanged (134 on the GET). Measured and
-dropped: the next step round 3 suggested, a loop over a run of rules
+dropped: the next step the third round suggested, a loop over a run of rules
 none of which can match, before a rule is set up, decided by each rule's
 gates (and a shared comparison's verdict) and ending at the first rule
 that may match: −0.6% to +0.4% on top of the `setvar` plans. The run's
@@ -757,6 +856,8 @@ GET), the summaries' first look at each variable (`rules_out_by_values`,
 about 140k with the transforming and marking it starts), and
 `CtlDirective::parse` of a `ctl:` text each time its rule matches (about
 600 each).
+
+### Fifth round: a JSON body's values
 
 Fifth round (measured apart from the fourth, on its base): what a JSON
 body's values cost. After the third round the
@@ -804,7 +905,7 @@ as a rule makes them and half as a summary does;
 `ascii_paths_make_what_the_character_paths_make` checks the byte paths.
 
 Instructions per transaction (callgrind, `crs_transaction`,
-`CRS_TX_ITERS=20`, preset, portable; before is 402bfd0):
+`CRS_TX_ITERS=20`, preset, portable; before is commit 402bfd0):
 
 | Request | before | shared steps | + step triggers, ASCII paths | + summary columns | + step keys, cmdLine runs | |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -835,6 +936,8 @@ from its source's (`t:lowercase` moves the upper-case bits,
 `t:removeWhitespace` drops the whitespace bits) instead of `Profile::of`,
 which needs a constructor in `wafi_inspect::bytes`; `new_text`, copy and
 profile of the 65 new texts together, is 1.1% of the JSON POST.
+
+### Sixth round: the summaries' (value, chain) pairs
 
 Sixth round (on the fifth's base): the summaries' pairs. Instruction by
 instruction (callgrind `--dump-instr`), the 160 of a (value, chain) pair
@@ -893,7 +996,7 @@ new chain after it; it fails if the lists outlive `@restpath`.
 
 Instructions per transaction (callgrind, `crs_transaction`,
 `CRS_TX_ITERS=20`, preset, portable, median of three; before is
-e39a495, measured again):
+commit e39a495, measured again):
 
 | Request | before | stages | + values not held | |
 | --- | ---: | ---: | ---: | ---: |
@@ -918,7 +1021,9 @@ listing, rather than by every summary and miss that asked. What is left of the J
 lists' loops over the values, about 180 calls), `stage_step` (7%), the
 literal search (`mark`, 6%) and the JSON body's parsing.
 
-Seventh round (on the sixth's base, 8648e2d): the rule loop's data
+### Seventh round: the rule loop's data layout
+
+Seventh round (on the sixth's base, commit 8648e2d): the rule loop's data
 layout. Simulated caches (callgrind `--cache-sim`, per instruction with
 `--dump-instr` and `objdump --inlines`) showed what the loop over a
 phase's rules read of every rule, whether or not it evaluated it: the
@@ -977,7 +1082,7 @@ new alternating, 40,000 requests a round; medians):
 
 | Machine | WAF GET | WAF JSON |
 | --- | ---: | ---: |
-| Xeon 8370C (Ice Lake, rig 2), 13 rounds | 85.75 → 82.75 µs (−3.5%) | 99.75 → 98.00 µs (−1.8%) |
+| Xeon 8370C (Ice Lake), 13 rounds | 85.75 → 82.75 µs (−3.5%) | 99.75 → 98.00 µs (−1.8%) |
 | EPYC 9V74 (Zen 4, D4as_v5), 5 rounds | 95.50 → 92.25 µs (−3.4%) | 107.25 → 105.25 µs (−1.9%) |
 | EPYC 7763 (Zen 3, D4as_v4), 12 rounds | 106.00 → 105.88 µs (−0.1%) | 117.38 → 115.12 µs (−1.9%) |
 
@@ -996,7 +1101,9 @@ rules' own fields (`evaluate_rule` reads `rule.variables`, the
 transformations and the plan's targets and slots), and `memcpy` of
 values on the JSON path.
 
-Eighth round (on the seventh's base, 8d2dd5d): a match's texts in a
+### Eighth round: a match's texts in a per-request arena
+
+Eighth round (on the seventh's base, commit 8d2dd5d): a match's texts in a
 per-request arena. Where a request's allocations were (DHAT; the gateway
 through `alloc_per_request` built with `--cfg alloc_system`, 162 a WAF
 GET and 202 a WAF JSON POST; the bench's `wc_get` 143, the 1.8 KB JSON
@@ -1106,7 +1213,8 @@ transaction's arena, with the API change and fixed addresses above.
 ## String functions for the static release (`wafi-mem`, replacing musl's)
 
 `memcpy`, `memmove`, `memset`, `memcmp` and `bcmp` in Rust with SSE2 for
-the x86-64 musl release (docs/performance-tuning.md §28, #168). musl's
+the x86-64 musl release (the statically linked gateway build;
+[performance-tuning.md](performance-tuning.md) §28, issue #168). musl's
 `rep movsq`/`rep stosq` with byte heads and tails, and its byte-loop
 `memcmp`, cost the static gateway 8–43% more user CPU a request than glibc
 on Intel 8370C; with wafi-mem it is at glibc's level (−2.7% to +0.5%,
