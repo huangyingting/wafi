@@ -44,8 +44,8 @@ Two products are built from them, from the same configuration format:
   sites; without any `[[sites]]`, one LLM site answers every host. WaFi uses
   this one.
 * **`wafi-edge`**: core, auth and plugins. A reverse proxy and WAF for any web
-  application. Sites default to `proxy`, LLM settings are refused, and there
-  is no prompt-injection model in the binary.
+  application. Sites default to `proxy`, LLM settings and `llm` sites and
+  routes are refused, and there is no prompt-injection model in the binary.
 
 Each module owns its configuration keys (`keys_file`, `[[models]]`, ...),
 `[[sites]]` keys (`auth`) and security policy sections (`[llm]`). A key no
@@ -177,10 +177,12 @@ issuance and the certificate cache against Pebble, Let's Encrypt's test CA.
 
 ```toml
 [[sites]]
+name = "llm"
 hosts = ["llm.example.com"]
 kind = "llm"
 
 [[sites]]
+name = "app"
 hosts = ["app.example.com"]
 kind = "proxy"
 upstreams = ["http://127.0.0.1:3000"]
@@ -199,11 +201,17 @@ health_check = { path = "/healthz", interval_secs = 10, timeout_ms = 2000, fails
   path = "/v1/"
   upstreams = ["http://10.0.0.7:8080/legacy"]   # /v1/x -> /legacy/v1/x
 
-    [[sites.routes]]             # files next to proxied paths
+  [[sites.routes]]             # files next to proxied paths
   path = "/assets/"            # /assets/app.js -> /srv/assets/app.js
   root = "/srv/assets"
 
+  [[sites.routes]]             # the LLM API on this site's hosts
+  path = "/ai/"
+  kind = "llm"
+  strip_prefix = true          # /ai/v1/chat/completions -> /v1/chat/completions
+
 [[sites]]
+name = "api"
 hosts = ["api.example.com"]
 kind = "proxy"
 upstreams = ["http://127.0.0.1:50051"]   # h2c; https:// upstreams over TLS
@@ -211,6 +219,7 @@ grpc = true                    # gRPC calls (HTTP/2 to the upstream)
 max_body_bytes = 4194304       # per gRPC message
 
 [[sites]]
+name = "www"
 hosts = ["www.example.com"]
 kind = "static"                # files only
 root = "/srv/www"
@@ -219,7 +228,45 @@ compress = true
 ```
 
 Requests for hosts that match no site get `421 Misdirected Request` (a site
-without `hosts` is the catch-all). Proxy behaviour:
+without `hosts` is the catch-all).
+
+**Names.** Every site has a `name`: lower-case letters, digits and `-`, at
+most 63, unique. The security policy, logs, metrics (the `site` label), the
+audit log and the admin API (`?site=`) know a site by its name, which stays
+when its hosts change. Without any `[[sites]]`, wafi-gateway's one LLM site
+is named `default`.
+
+**Routes.** A site's `[[sites.routes]]` take path prefixes: the longest
+prefix that a request's path is, or is below, serves it; the site's own
+`upstreams` or `root` serve the rest. A prefix ending in `/` takes the paths
+below it (`/api/` takes `/api/x`, not `/api`); one without takes itself and
+the paths below (`/api` takes `/api` and `/api/x`, not `/apix`). Paths are
+compared normalized, as upstreams get them: percent-decoded once (`%2f` is a
+slash, `%2e%2e` a `..`), `.` and `..` segments, empty segments (`//`) and
+`;` parameters (`..;`) resolved, backslashes as slashes; overlong UTF-8 is
+not decoded. Prefixes are compared as written (`/API/` is not `/api/`).
+
+Each route is served by its `kind`: `proxy` (its `upstreams`), `static`
+(its `root`), or a module's (`llm`: the LLM API, in wafi-gateway only;
+wafi-edge refuses it). Without `kind`, a route with `upstreams` proxies,
+one with `root` serves files, and one with neither has its site's kind. A
+module's route has no `upstreams`, `root`, `upstream_auth`, `upstream_tls`,
+`lb`, `retries`, `timeouts`, `bulkhead` or `headers.request`; with
+`strip_prefix` its handler gets the path without the prefix, as a proxy
+route's upstream does (`/ai/v1/chat/completions` reaches the LLM API as
+`/v1/chat/completions`). It authenticates, refuses and logs as a site of
+its kind would (an `llm` route: API keys or tokens whatever the site's own
+`auth`, except its public `/healthz`; refusals in OpenAI's JSON form), and
+the site's `forward_auth` and `compress` are not applied to it. The routes
+of an `llm` site are `llm` routes.
+
+The edge guard resolves the site and the route of each request once, after
+the site's rewrites and before the WAF or anything else looks at it, and
+the request carries that resolution (its scope: site name and route path)
+to the end: the WAF, API protection, authentication, the handler and the
+upstream all use the same route, however the path is spelled.
+
+Proxy behaviour:
 
 * The original `Host` is kept; `X-Forwarded-For`, `X-Real-IP`,
   `X-Forwarded-Proto` and `X-Forwarded-Host` are set by the gateway (client
@@ -320,6 +367,7 @@ nginx's `add_header`, `proxy_set_header`, `return` and `rewrite`.
 
 ```toml
 [[sites]]
+name = "www"
 hosts = ["www.example.com"]
 kind = "proxy"
 upstreams = ["http://127.0.0.1:3000"]
@@ -481,7 +529,7 @@ in place of nginx's `proxy_cache` or Varnish.
   happened. Metrics: `wafi_gateway_cache_lookups_total{site,result}` and
   `wafi_gateway_cache_bytes{site}`.
 * **Purge:** `curl -X DELETE -H "Authorization: Bearer $TOKEN"
-  '127.0.0.1:9101/admin/v1/cache?site=www.example.com&prefix=/assets/'`
+  '127.0.0.1:9101/admin/v1/cache?site=app&prefix=/assets/'`
   (both parameters optional).
 
 **Client certificates (mutual TLS).** Sites can require (or accept)
@@ -493,6 +541,7 @@ ca_file = "/etc/wafi/tls/clients-ca.pem"
 crl_files = ["/etc/wafi/tls/clients.crl"]    # revoked certificates
 
 [[sites]]
+name = "partners"
 hosts = ["partners.example.com"]
 kind = "proxy"
 upstreams = ["http://127.0.0.1:7000"]
@@ -559,6 +608,7 @@ own; routes without one use the site's.
 
 ```toml
 [[sites]]
+name = "orders"
 hosts = ["orders.example.com"]
 kind = "proxy"
 upstreams = ["https://orders.internal:8443"]
@@ -689,14 +739,18 @@ request_body = true              # show it request bodies (buffered up to max_bo
 # fail_open = false              # on failure: refuse the request (default) or let it through
 
 [[sites]]
+name = "app"
 hosts = ["app.example.com"]
+kind = "proxy"
 upstreams = ["http://127.0.0.1:3000"]
 plugins = ["coraza"]             # in order; responses pass them in reverse
 ```
 
 * **Where plugins run.** After the edge guard, authentication, the WAF on
   headers and `forward_auth`; before the site. A plugin can:
-  * rewrite the request (headers, `:path`, `:method`, body);
+  * rewrite the request (headers, `:path`, `:method`, body); a new path
+    goes to the upstream of the route the edge guard resolved (routes are
+    not resolved again);
   * answer it itself (`send_http_response`);
     * pause it while it calls an upstream: HTTP (`dispatch_http_call`), or
     gRPC (`dispatch_grpc_call`, `open_grpc_stream`), for services such as
@@ -906,6 +960,7 @@ LLM sites always authenticate. Proxy and static sites do with
 
 ```toml
 [[sites]]
+name = "api"
 hosts = ["api.example.com"]
 kind = "proxy"
 upstreams = ["http://127.0.0.1:8000"]
@@ -2354,7 +2409,7 @@ banned, h2_flood), `..._upstream_healthy{site,upstream}`,
 
 | Caddyfile | wafi-gateway |
 | --- | --- |
-| `example.com { ... }` | `[[sites]] hosts = ["example.com"]` |
+| `example.com { ... }` | `[[sites]] name = "example" hosts = ["example.com"]` |
 | automatic HTTPS | `[tls] mode = "acme"` (certificates per site) |
 | `tls { dns azure ... }` / `*.example.com` | `challenge = "dns-01"`, `dns = { provider = "azure" \| "cloudflare" \| "exec" }` |
 | `on_demand_tls { ask ... }` | `on_demand = { ask = "...", allow = [...] }` |

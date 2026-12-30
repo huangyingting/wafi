@@ -37,6 +37,14 @@ Companion documents:
    - `wafi-http/src/semantics.rs` and `wafi-http/src/limits.rs` are shared by
      `server/{h1,h2,h3}.rs` so every HTTP version accepts and refuses the same
      requests.
+   - A request's site and route are resolved once, by the edge guard before
+     WAF phase 1 (`Site::resolve`, the path normalized as upstreams get it);
+     the request carries the result (`ScopeKey`, `RouteMatch`) to the WAF,
+     API protection, authentication, the handler and the upstream, which
+     never match the path again (#175). `wafi-gateway/tests/scopes.rs`
+     asserts the scope equals the serving route for `..;`, `%2e%2e`, `%2f`,
+     case, trailing slash, `//`, `/./`, `;params`, overlong UTF-8 and prefix
+     boundaries.
    - Match media types by prefix/essence case-insensitively everywhere
      (`media_type_essence`), never exact string equality on `Content-Type`
      (`engineering-lessons.md` §1.4).

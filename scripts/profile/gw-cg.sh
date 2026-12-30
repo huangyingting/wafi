@@ -36,7 +36,7 @@ NPID=$!
   printf 'listen = "127.0.0.1:%s"\nadmin_listen = "127.0.0.1:%s"\n' $PORT $((PORT + 1))
   printf 'admin_token_file = "%s"\nkeys_file = "%s"\n' "$W/admin.token" "$W/keys.json"
   printf '[edge]\nrequests_per_minute_per_ip = 1000000000\n'
-  printf '[[sites]]\nkind = "proxy"\nupstreams = ["http://127.0.0.1:%s"]\n' $UP
+  printf '[[sites]]\nname = "default"\nkind = "proxy"\nupstreams = ["http://127.0.0.1:%s"]\n' $UP
   if [ "$MODE" = waf-get ]; then
     # The CRS alone, as the nginx comparison runs it.
     printf '[waf]\nmode = "block"\ncrs = "%s"\nsemantic = false\n' "$REPO/third_party/coreruleset"

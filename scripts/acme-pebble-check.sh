@@ -89,6 +89,7 @@ wait_for() { # port SNI expected-SAN
 # --- tls-alpn-01 (on the HTTPS port; Pebble validates on 5001)
 gateway alpn 127.0.0.1:5001 'challenge = "tls-alpn-01"' '
 [[sites]]
+name = "alpn"
 hosts = ["alpn.wafi.test"]
 kind = "llm"'
 wait_for 5001 alpn.wafi.test "DNS:alpn.wafi.test"
@@ -98,6 +99,7 @@ echo "ok: tls-alpn-01"
 # Restart: the cached certificate serves at once, nothing is reissued.
 gateway alpn 127.0.0.1:5001 'challenge = "tls-alpn-01"' '
 [[sites]]
+name = "alpn"
 hosts = ["alpn.wafi.test"]
 kind = "llm"'
 wait_for 5001 alpn.wafi.test "DNS:alpn.wafi.test"
@@ -109,6 +111,7 @@ echo "ok: certificate cache"
 gateway http 127.0.0.1:18443 'challenge = "http-01"' '
 http_redirect_listen = "127.0.0.1:5002"
 [[sites]]
+name = "http"
 hosts = ["http.wafi.test"]
 kind = "llm"'
 wait_for 18443 http.wafi.test "DNS:http.wafi.test"
@@ -148,6 +151,7 @@ ASK_PID=$!
 gateway ondemand 127.0.0.1:5001 'challenge = "tls-alpn-01"
 on_demand = { allow = ["*.customers.wafi.test"], ask = "http://127.0.0.1:18099/check" }' '
 [[sites]]
+name = "default"
 kind = "llm"'
 sleep 1
 wait_for 5001 shop1.customers.wafi.test "DNS:shop1.customers.wafi.test"

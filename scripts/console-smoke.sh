@@ -33,6 +33,7 @@ keys_file = "$W/keys.json"
 policy_file = "$W/policy.toml"
 state_dir = "$W/state"
 [[sites]]
+name = "shop"
 hosts = ["shop.test"]
 kind = "proxy"
 upstreams = ["http://127.0.0.1:1"]

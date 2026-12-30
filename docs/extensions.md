@@ -18,17 +18,17 @@ The core fixes the order, so a module cannot skip a security stage:
 | # | Stage | Who |
 | --- | --- | --- |
 | 1 | Connection limits, bans in the kernel (XDP) and before TLS, TLS | core |
-| 2 | Host checks, policy rules and bans, per-address budget | core |
+| 2 | Host checks, the site and route (resolved once: the request carries its `ScopeKey` and `RouteMatch` from here), policy rules and bans, per-address budget | core |
 | 3 | Authentication | an [`Authenticator`](../crates/wafi-core/src/ext.rs) (wafi-auth) |
 | 4 | WAF on the request line and headers | core |
 | 5 | `forward_auth` (an external service, so after the WAF) | core |
 | 6 | Request filters, in order | [`Filter`](../crates/wafi-core/src/ext.rs)s (plugins) |
-| 7 | The site: proxy or files (the body checks: WAF, JSON Schema, antivirus, API description), or a module's [`SiteHandler`](../crates/wafi-core/src/ext.rs) | core or module |
+| 7 | The route: proxy or files (the body checks: WAF, JSON Schema, antivirus, API description), or a module's [`SiteHandler`](../crates/wafi-core/src/ext.rs) | core or module |
 | 8 | Response filters, in reverse order | `Filter`s |
 
 Refusals at stages 2–3 are audited, counted toward automatic bans when they
-are the client's fault, logged, and rendered by the site's handler (JSON for
-the LLM API, text for web sites).
+are the client's fault, logged, and rendered by the handler of the
+request's route (JSON for the LLM API, text for web sites).
 
 ## A module
 
@@ -46,7 +46,7 @@ impl Module for MyModule {
     fn name(&self) -> &'static str { "mine" }
     fn config_keys(&self) -> &'static [&'static str] { &["mine"] }     // top-level keys it owns
     fn site_keys(&self) -> &'static [&'static str] { &["mine"] }       // keys in [[sites]]
-    fn site_kinds(&self) -> &'static [&'static str] { &["grpc"] }      // kind = "grpc"
+    fn site_kinds(&self) -> &'static [&'static str] { &["grpc"] }      // kind = "grpc" (sites or routes)
     fn policy_sections(&self) -> &'static [&'static str] { &["mine"] } // [mine] in the policy file
     fn compile_policy(&self, section: &str, value: toml::Value) -> anyhow::Result<PolicyPart> { ... }
     fn validate(&self, config: &Config) -> anyhow::Result<()> { ... }  // when loading, and for `check`
@@ -71,9 +71,13 @@ The site handler finds the compiled section with `policy.part::<T>("mine")`.
 
 **The running extension** may provide:
 
-* `site_handler(kind)`: serves requests to sites of its kinds.
-  `requires_auth` makes the core authenticate every request except
-  `public_paths`. `error_response` renders refusals. `refused` sees the
+* `site_handler(kind)`: serves requests to sites and routes of its kinds
+  (a route of a proxy site with `kind = "<its kind>"`). On a route with
+  `strip_prefix` it gets the path without the route's prefix; the URI the
+  edge guard saw is the request's `RoutedUri`, and its scope the request's
+  `ScopeKey`. `requires_auth` makes the core authenticate every request
+  except `public_paths` (compared without the prefix), whatever the site's
+  own `auth`. `error_response` renders refusals. `refused` sees the
   requests refused before they reached it, for metrics.
 * `authenticator()`: at most one per product. It answers `Skip`,
   `Allow(Principal)` or `Deny`. The principal reaches the site as a request

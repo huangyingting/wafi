@@ -61,6 +61,7 @@ policy_file = "$REPO/scripts/profile/security.toml"
 audit_log = "$WORK/logs/security-$1.jsonl"
 state_dir = "$WORK/state"
 [[sites]]
+name = "default"
 kind = "proxy"
 upstreams = ["http://127.0.0.1:$UP"]
 CONF

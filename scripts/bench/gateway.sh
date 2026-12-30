@@ -41,6 +41,7 @@ CONF
 CRS=$(find /opt/wafi -path '*coreruleset/rules' -type d | head -1)
 { base; cat <<CONF
 [[sites]]
+name = "default"
 kind = "proxy"
 upstreams = ["http://10.80.1.30:8080"]
 waf = "off"
@@ -52,12 +53,14 @@ mode = "block"
 crs = "$(dirname "$CRS")"
 semantic = false
 [[sites]]
+name = "default"
 kind = "proxy"
 upstreams = ["http://10.80.1.30:8080"]
 CONF
 } > /etc/bench/wafi-waf.toml
 { base; cat <<CONF
 [[sites]]
+name = "default"
 kind = "proxy"
 upstreams = ["http://10.80.1.30:8080"]
 waf = "off"

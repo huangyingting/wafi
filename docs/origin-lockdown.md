@@ -29,7 +29,9 @@ address: give that with `--source`.
 
 ```toml
 [[sites]]
+name = "shop"
 hosts = ["shop.example.com"]
+kind = "proxy"
 upstreams = ["https://10.0.2.5"]
 origin_auth = { secret_file = "/etc/wafi/origin.secret" }   # 32+ characters
 # mode = "hmac"            # default; or "static"

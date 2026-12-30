@@ -29,11 +29,13 @@ audit_log = "@WORK@/logs/security.jsonl"
 state_dir = "@WORK@/state"
 
 [[sites]]
+name = "app"
 hosts = ["app.test", "localhost"]
 kind = "proxy"
 upstreams = ["http://127.0.0.1:3900"]
 
 [[sites]]
+name = "llm"
 hosts = ["llm.test"]
 kind = "llm"
 

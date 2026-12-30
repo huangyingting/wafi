@@ -220,6 +220,7 @@ endpoint = "http://127.0.0.1:18104/v1/traces"
 requests_per_minute_per_ip = 1000000
 
 [[sites]]
+name = "app"
 hosts = ["app.test"]
 kind = "proxy"
 upstreams = ["http://127.0.0.1:18101", "http://127.0.0.1:18102", "http://127.0.0.1:18103"]
@@ -236,12 +237,14 @@ cache = {{}}
   allow_origins = ["https://web.test"]
 
 [[sites]]
+name = "old"
 hosts = ["old.test"]
 kind = "static"
 root = "{WORK}"
 redirects = [{{ path = "/*", to = "https://app.test{{path}}", status = 301 }}]
 
 [[sites]]
+name = "mtls"
 hosts = ["mtls.test"]
 kind = "proxy"
 upstreams = ["http://127.0.0.1:18101"]

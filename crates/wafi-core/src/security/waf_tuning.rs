@@ -850,6 +850,7 @@ mod tests {
             headers: &headers,
             authority: None,
             peer: "203.0.113.7:5000".parse().unwrap(),
+            scope: None,
         };
         assert!(waf.check_body(&head, b"").is_some());
     }

@@ -25,6 +25,7 @@ key_file = "$W/key.pem"
 requests_per_minute_per_ip = 1000000000
 max_connections_per_ip = 1000000
 [[sites]]
+name = "default"
 kind = "proxy"
 upstreams = ["http://127.0.0.1:18081"]
 waf = "off"
