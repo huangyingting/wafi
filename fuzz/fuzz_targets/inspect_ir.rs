@@ -122,9 +122,11 @@ fuzz_target!(|data: &[u8]| {
                     wafi_modsec::parser::XmlArgsMode::Off
                 });
             }
+            // A type no processor takes: JSON if the body is one strict
+            // JSON document, else a form, as the transaction reads it.
             Processor::Auto => {
                 if config.unknown_body_args {
-                    r.parse_form_body();
+                    r.parse_unknown_body(config.json_v2_names);
                 }
             }
             Processor::Ndjson | Processor::None => unreachable!(),
