@@ -197,5 +197,7 @@ failed=$(grep -cE "^== .*: exit [1-9]|^== .* failed|^unknown step" "$OUT/report.
 say "== done: $failed failed"
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   { echo '```'; cat "$OUT/report.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+  # The counts and failures in the job's log too (gh run view --log).
+  echo "::group::report.txt"; cat "$OUT/report.txt"; echo "::endgroup::"
 fi
 [ "$failed" = 0 ]
