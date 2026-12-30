@@ -138,26 +138,47 @@ At load, per spec (`crates/wafi-grammar/src/compile.rs`):
 3. **Patterns.** Every rule (and every `{kind P}` interior) becomes a
    Thompson NFA over token predicates, all rules of a language in one
    automaton with one accepting state per rule.
-4. **Prefilter, derived.** For each rule the compiler computes the token
-   kinds every match must contain, maps each to the bytes that can start it
-   in the lexer, and keeps, per rule, the list of byte sets that must be
-   present. A value passes when some rule's byte sets are all present.
-   Nothing is written by hand, so the prefilter cannot drop a value a rule
-   would match (the fuzz target checks this).
-5. **Checks.** Unknown kinds, sets, defs, modes or groups, recursive defs,
-   patterns that can match nothing but must (`...` alone), DFA state caps
+4. **Prefilters, derived.** Two, both computed from the rules, never
+   written by hand, so neither can drop a value a rule would match (the
+   fuzz targets compare every verdict with and without them):
+   - *Byte classes.* For each rule, the token kinds every match must
+     contain, mapped to the bytes that can start them; a rule needs one
+     byte of each set. Checked against a 64-bit presence of byte classes
+     (NUL, controls, `\t`, `\n`, `\r`, space, each ASCII punctuation
+     byte, digits, non-ASCII, letters in case pairs), one table lookup a
+     byte, shared by every spec. A rule in a context that opens groups
+     also needs a byte that can start the escape.
+   - *Literals.* For each rule, the strings every match must contain: a
+     kind whose tokens are all literals or a finite regular expression
+     (`(`, `//`, the axis names), a set's words, a pattern text, and, in
+     a spec with no skipped tokens (consecutive tokens are consecutive
+     bytes), the concatenation of consecutive such elements (`)(&`,
+     `))`). At most 64 strings a spec; one Aho-Corasick pass
+     (case-insensitive, which only finds more) tells which occur.
+5. **Search plan.** Rules are split by where a match can start: anywhere,
+   at the escape (`@ x`), at the first token (`^ x`), or at any token from
+   the escape on (`@ ... x`, rewritten so no thread carries the `...`).
+   For the unanchored ones the compiler lists, per token kind, the first
+   automaton states that can take a token of that kind and the set words
+   such a token needs (dispatch); a token no rule can start at is skipped
+   with one table lookup.
+6. **Lexer acceleration.** A DFA state that loops on itself for 16 or more
+   byte values (identifier bodies, string bodies, value words) scans its
+   run in a tight loop.
+7. **Checks.** Unknown kinds, sets, defs, modes or groups, recursive defs,
+   rules that can match without a token (`...` alone, `a?`), DFA state caps
    and pattern size caps are load errors. Every `expect` line is run by the
    generic test.
 
 ### 1.5 Matching, per value
 
-1. Prefilter: a 256-bit presence set of the value's bytes (one pass,
-   shared by every spec language) against the derived byte sets.
+1. Prefilters: the byte-class presence (shared by all specs), then the
+   literal scan when some rule's byte classes are present.
 2. Per context whose rules can still match: lex from the context's mode and
-   group stack. Tokens carry kind, byte span, group depth and, for open
-   tokens, the index of the matching close. The first token that pops a
-   group the context opened is the escape. Contexts with a prefix and no
-   escape stop here.
+   group stack. Tokens carry kind, byte span, the bits of the sets and
+   texts their text is in (looked up once a token), and, for open tokens,
+   where their group ends. The first token that pops a group the context
+   opened is the escape. Contexts with a prefix and no escape stop here.
 3. A Pike VM runs all rules of the context in one pass over the tokens:
    threads are NFA states, deduplicated per token, so the cost is
    `O(tokens x pattern states)`. `{kind}` jumps to after the group's close
@@ -212,8 +233,8 @@ XPath need none.
   entry; the operators, `TX.0..TX.5` captures and `incomplete=` policy do
   not change.
 - **`wafi-inspect` stages.** The semantic stage reads values and their
-  decoded variants from the IR (one decoding, #161/#167). The presence set
-  joins the IR's per-value profile, computed once and shared by every spec
+  decoded variants from the IR (one decoding, #161/#167). The byte-class
+  presence joins the IR's per-value profile, computed once and shared by every spec
   language; `Stage::cost` can use the derived prefilter (a value that no
   rule's bytes allow costs nothing). Findings map one-to-one: kind =
   construct, tier, evidence span and decode path.

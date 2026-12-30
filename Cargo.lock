@@ -2919,6 +2919,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "wafi-grammar"
+version = "0.1.0"
+
+[[package]]
 name = "wafi-guard"
 version = "0.1.0"
 dependencies = [
@@ -3055,6 +3059,9 @@ dependencies = [
 [[package]]
 name = "wafi-semantic"
 version = "0.1.0"
+dependencies = [
+ "wafi-grammar",
+]
 
 [[package]]
 name = "wafi-wasm"
