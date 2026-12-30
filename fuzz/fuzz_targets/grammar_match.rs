@@ -33,10 +33,10 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(filtered, all, "the derived prefilters changed a verdict");
         let Some(m) = filtered else { continue };
         assert!(m.span.start < m.span.end && m.span.end <= data.len());
-        // As in wafi-semantic's tests/p0_invariants.rs: a value still found
-        // behind a short run of padding stays found (or incomplete) behind a
-        // long one. (A rule anchored at the value's start, a scanner probe,
-        // is no longer that probe behind any padding.)
+        // As in wafi-semantic's tests/budget_and_exemption_invariants.rs: a
+        // value still found behind a short run of padding stays found (or
+        // incomplete) behind a long one. (A rule anchored at the value's
+        // start, a scanner probe, is no longer that probe behind any padding.)
         let pad = b"lorem ipsum ";
         let mut short = pad.repeat(2);
         short.extend_from_slice(data);

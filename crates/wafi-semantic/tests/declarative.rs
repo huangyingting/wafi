@@ -58,7 +58,7 @@ fn hand_written_analysers_test_rows() {
         "std::vector<int>",
         r#"div[class="pt_product-search-result"][id="wrapper"]:nth-child(3)"#,
         r#"google_tag_manager["rm"]["13306464"](32)"#,
-        // `tests/p0_invariants.rs` telemetry soup.
+        // `tests/budget_and_exemption_invariants.rs` telemetry soup.
         "Qe7;Lm+v|//Kd]((4&1zPq~Rt,9Xc",
         "pR2@w!Lz|/*[Hq]<tWn#Ys5^Ue",
         "Vb8?xT:Gs|/* Q[2`[,-k]!(%y:1/+mv",
@@ -107,8 +107,8 @@ const SAMPLES: &[(&SpecAnalyser, &str)] = &[
     (&XPATH, "ancestor::*/password"),
 ];
 
-/// #158: padding in front of a detected sample never gives "no finding and
-/// complete".
+/// Padding in front of a detected sample never gives "no finding and
+/// complete" (issue #158).
 #[test]
 fn padding_never_turns_a_finding_into_a_silent_clean() {
     let mut failures = Vec::new();
@@ -116,8 +116,9 @@ fn padding_never_turns_a_finding_into_a_silent_clean() {
         let a: &'static SpecAnalyser = a;
         assert!(run(a, sample.as_bytes()).finding.is_some(), "{sample:?}");
         for &unit in PADDINGS {
-            // As in `tests/p0_invariants.rs`: a padding that changes the
-            // sample when glued to it (`aancestor::*` is no axis) is skipped.
+            // As in `tests/budget_and_exemption_invariants.rs`: a padding that
+            // changes the sample when glued to it (`aancestor::*` is no axis)
+            // is skipped.
             let mut two = unit.repeat(2).into_bytes();
             two.extend_from_slice(sample.as_bytes());
             if run(a, &two).finding.is_none() {
@@ -146,7 +147,7 @@ fn paddings_alone_are_clean() {
     }
 }
 
-/// #159: no wrapper an exemption could look at drops a High finding.
+/// No wrapper an exemption could look at drops a High finding (issue #159).
 #[test]
 fn wrappers_never_drop_a_high_finding() {
     let soup = "!@#%^*~[]{}?:".repeat(5);
@@ -178,7 +179,8 @@ fn wrappers_never_drop_a_high_finding() {
         for (i, (pre, post)) in wrappers.iter().enumerate() {
             // An LDAP value is UTF-8: behind bytes that are not, the item
             // matches nothing, so the NUL truncation bypasses nothing (as a
-            // path behind a NUL is no traversal in `tests/p0_invariants.rs`).
+            // path behind a NUL is no traversal in
+            // `tests/budget_and_exemption_invariants.rs`).
             if sample == "*))%00" && std::str::from_utf8(pre).is_err() {
                 continue;
             }

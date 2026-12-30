@@ -1,6 +1,7 @@
-//! The payload rows of the v2.4 review issues (#161–#164, #166) that had no
-//! regression test of their own, run the way the issues measured them: the
-//! engine at `medium` with bounded decoding.
+//! The payload rows reported against semantic engine v2.4 (issues #161–#164,
+//! #166: decoder gaps, SQL grammar gaps, coverage gaps, new languages,
+//! business context) that had no regression test of their own, run the way
+//! the issues measured them: the engine at `medium` with bounded decoding.
 
 use wafi_semantic::context::{ContentKind, FieldContext, Surface};
 use wafi_semantic::{Config, Engine, Language, Tier};
@@ -53,8 +54,9 @@ fn assert_engine_detects(cases: &[(&[u8], Language, Tier)]) {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// #161: the issue's table uses both an XSS and a SQL payload; the XSS rows
-/// are in `robustness.rs`, these are the SQL ones (and LF-only MIME wrapping).
+/// The decoder-gap report (issue #161) lists both XSS and SQL payloads; the
+/// XSS rows are in `robustness.rs`, these are the SQL ones (and LF-only MIME
+/// wrapping).
 #[test]
 fn decoder_gap_rows_with_the_sql_payload() {
     let sql = b"' UNION SELECT password FROM users-- ";
@@ -130,9 +132,10 @@ fn decoder_gap_rows_with_the_sql_payload() {
     }
 }
 
-/// #162: the 17 rows of the issue's table, verbatim, through the engine.
+/// The 17 SQL grammar-gap rows reported in issue #162, verbatim, through the
+/// engine.
 #[test]
-fn sql_review_table_rows() {
+fn sql_grammar_gap_rows_are_detected() {
     let high: &[&str] = &[
         r#"1 OR '{"a":2}'::jsonb @> '{"a":2}'::jsonb"#,
         "1 OR rand()",
@@ -160,11 +163,12 @@ fn sql_review_table_rows() {
     assert!(engine().detect(b"'-'").is_none());
 }
 
-/// #162: every SQL construct the v2.4 notes (Wave 1) claim is read. The
+/// Every dangerous SQL function the engine documentation claims to read
+/// (listed in issue #162). The
 /// functions are tested as `1 AND f(...)`, which is not a finding for a
 /// function the grammar does not know.
 #[test]
-fn sql_v2_4_documented_constructs() {
+fn sql_documented_dangerous_functions_are_detected() {
     assert!(engine().detect(b"1 AND foo_bar('x')").is_none());
     let functions: &[&str] = &[
         "1 AND load_extension('/tmp/x.so')",
@@ -210,9 +214,10 @@ fn sql_v2_4_documented_constructs() {
     ]);
 }
 
-/// #163: the listed rows not already in `robustness.rs`.
+/// The shell, code-injection, XSS, path and SSRF coverage rows of issue #163
+/// not already in `robustness.rs`.
 #[test]
-fn coverage_review_rows() {
+fn shell_code_xss_path_and_ssrf_coverage_rows_are_detected() {
     assert_engine_detects(&[
         (b";xterm -display e:1", Language::Shell, Tier::High),
         (b";vim -c '!sh'", Language::Shell, Tier::High),
@@ -236,8 +241,9 @@ fn coverage_review_rows() {
     ]);
 }
 
-/// #164: the formats of the issue's table as written there, and an ordinary
-/// business value of each format, which must not be a finding at any tier.
+/// The formats of the new-language report (issue #164) as written there, and
+/// an ordinary business value of each format, which must not be a finding at
+/// any tier.
 #[test]
 fn deserialization_rows_and_benign_samples() {
     assert_engine_detects(&[
@@ -298,7 +304,8 @@ fn deserialization_rows_and_benign_samples() {
     }
 }
 
-/// #166: the `$regex` query-API row, which `robustness.rs` does not cover.
+/// The `$regex` query-API row of the business-context report (issue #166),
+/// which `robustness.rs` does not cover.
 #[test]
 fn query_dsl_regex_row() {
     let ctx = FieldContext::new(Surface::JsonField).with_content_kind(ContentKind::QueryDsl);
@@ -393,8 +400,8 @@ fn shell_commands_must_be_runnable() {
     ]);
 }
 
-/// #163: framework directives run their value like an `on*` handler, in a
-/// tag and as an attribute breakout; a call with no dangerous sink stays
+/// Framework directives (issue #163) run their value like an `on*` handler,
+/// in a tag and as an attribute breakout; a call with no dangerous sink stays
 /// below High only for the `@` shorthand, which random text also forms.
 #[test]
 fn framework_directive_rows() {
@@ -427,8 +434,8 @@ fn framework_directive_rows() {
     }
 }
 
-/// #163: PHP's complex syntax `{${expr}}` evaluates `expr`, so any call in
-/// it runs (E9 lost `%20{${sleep(20)}}` in v2.5).
+/// PHP's complex syntax `{${expr}}` evaluates `expr`, so any call in it runs
+/// (issue #163; finding E9 lost `%20{${sleep(20)}}` in engine v2.5).
 #[test]
 fn php_complex_syntax_call() {
     assert_engine_detects(&[
@@ -447,9 +454,9 @@ fn php_complex_syntax_call() {
     }
 }
 
-/// #166: the business-context rows that had no stated tier, in a form
-/// field, by `ContentKind` (`None`: no finding at any tier). `Plain` keeps
-/// the injection-shaped verdict the engine can justify from the value
+/// The business-context rows (issue #166) that had no stated tier, in a
+/// form field, by `ContentKind` (`None`: no finding at any tier). `Plain`
+/// keeps the injection-shaped verdict the engine can justify from the value
 /// alone; the field's declared kind does the rest.
 #[test]
 fn business_context_rows_expected_tiers() {
@@ -530,9 +537,9 @@ fn ldap_wildcards_that_widen() {
 
 /// A budget reached is an incomplete inspection, not a finding (#158): the
 /// rule file scores it (rule 210006) and `incomplete=match` can refuse it.
-/// Batch 4 turned the XSS quote and `${` probe caps, and the shell and
-/// template lookahead budgets, into Medium findings; 10.5% of the Dev
-/// `benign_hard` values (JSON-in-JSON telemetry, bot-sensor blobs) became
+/// A hardening change turned the XSS quote and `${` probe caps, and the
+/// shell and template lookahead budgets, into Medium findings; 10.5% of the
+/// Dev `benign_hard` values (JSON-in-JSON telemetry, bot-sensor blobs) became
 /// Medium. Synthetic values of the same shape stay below Medium, and the
 /// padded attacks stay detected.
 #[test]

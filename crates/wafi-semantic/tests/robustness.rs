@@ -28,8 +28,9 @@ fn encode_url(input: &[u8]) -> String {
     input.iter().map(|b| format!("%{b:02x}")).collect()
 }
 
-/// #158: Every previously silent budget cap must either detect the payload OR
-/// explicitly report `IncompleteInspection` (`!rep.is_complete()`).
+/// Every previously silent budget cap must either detect the payload OR
+/// explicitly report `IncompleteInspection` (`!rep.is_complete()`) (issue
+/// #158).
 #[test]
 fn budgets_never_silently_drop_payloads() {
     let engine = Engine::new(Config::default().with_decode());
@@ -221,7 +222,8 @@ fn forgeable_exemptions_and_mutation_retention_invariant() {
     assert_eq!(hdr_sqli.finding.tier, Tier::High);
 }
 
-/// #161: All 10 verified decoder gaps + pre-decoded variant API (`inspect_with_variants`).
+/// All 10 verified decoder gaps (issue #161) + pre-decoded variant API
+/// (`inspect_with_variants`).
 #[test]
 fn decoder_gaps_and_external_variants_api() {
     let engine = Engine::new(Config::default().with_decode());
@@ -328,8 +330,8 @@ fn decoder_gaps_and_external_variants_api() {
     );
 }
 
-/// #167: a finding on a decoded variant carries its span in the raw value,
-/// mapped back through each decoding step's splices.
+/// A finding on a decoded variant carries its span in the raw value, mapped
+/// back through each decoding step's splices (issue #167).
 #[test]
 fn decoded_finding_spans_map_to_the_raw_value() {
     let engine = Engine::new(Config::default().with_decode());
@@ -386,7 +388,8 @@ fn decoded_finding_spans_map_to_the_raw_value() {
     assert_eq!(rep.best.expect("detected").raw_span, None);
 }
 
-/// #162: SQL doc-vs-code alignment and all 17 verified SQL grammar misses.
+/// SQL doc-vs-code alignment and all 17 verified SQL grammar misses (issue
+/// #162).
 #[test]
 fn sql_grammar_deepening_and_doc_parity() {
     let cases = [
@@ -677,8 +680,9 @@ fn taxonomy_deserialization_and_multilang_coverage() {
     assert!(!legacy_d && deser_only == LanguageSet::single(Language::Deser));
 }
 
-/// #165: `detect_request` fixes — no evidence double-counting, deterministic
-/// ordering, cross-surface Query+Form HPP, >8-value HPP tail inspection.
+/// `detect_request` fixes (issue #165) — no evidence double-counting,
+/// deterministic ordering, cross-surface Query+Form HPP, >8-value HPP tail
+/// inspection.
 #[test]
 fn detect_request_fixes_and_determinism() {
     let engine = Engine::new(Config::default().with_decode());

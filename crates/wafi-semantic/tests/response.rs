@@ -399,7 +399,7 @@ fn prefix_scan_budget_stops_at_max_scan_bytes() {
 }
 
 #[test]
-fn batch_5c_response_security_regressions() {
+fn response_leak_scanning_stays_linear_and_reads_escaped_leaks() {
     let cfg = ResponseConfig::default();
 
     // Alert 1: O(N) on repeated `\tat ` without newlines (was O(N^2)).

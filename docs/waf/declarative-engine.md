@@ -423,7 +423,7 @@ Gate per language, on tuning data only (never a locked holdout): recall on
 the language's attack rows at least the hand-written analyser's; requests
 flagged on `benign_hard` and `benign_full` at most the hand-written's;
 instructions per value at most; the analyser's existing tests and the
-padding and exemption invariants (`tests/p0_invariants.rs`) pass against
+padding and exemption invariants (`tests/budget_and_exemption_invariants.rs`) pass against
 the spec; 10 minutes of fuzzing clean; disagreements listed and read.
 Then detect mode (shadow, waf/semantic-engine.md §6.3) before the
 hand-written code is deleted.
@@ -542,11 +542,11 @@ What the differences are:
 
 - every LDAP and XPath row of `tests/framework.rs` and
   `tests/robustness.rs` (detected and benign), and the soup rows of
-  `telemetry_soup_is_rejected_by_structure` (`tests/p0_invariants.rs`):
+  `telemetry_soup_is_rejected_by_structure` (`tests/budget_and_exemption_invariants.rs`):
   all pass;
 - padding: six samples x 15 paddings x 17 lengths (0 to 300 KB) are never
   a silent clean pass (padding glued to a word that changes the sample, as
-  `aancestor::*`, is skipped as in `tests/p0_invariants.rs`);
+  `aancestor::*`, is skipped as in `tests/budget_and_exemption_invariants.rs`);
 - forged exemptions: PDF/ZIP/PNG/GZIP headers, control bytes, symbol soup
   on one or both sides, CSP text in front of a High sample leave it High.
   The one skip: `*))%00` behind bytes that are not UTF-8, where the
@@ -668,7 +668,7 @@ every verdict with and without the derived prefilters and check spans;
 `grammar_match` also checks the padding invariant. The one failure found
 was in the target: it applied the padding invariant to the
 PayloadsAllTheThings probe `*()|&'`, a rule anchored at the value's start
-that no padded value can match (fixed as in `tests/p0_invariants.rs`: a
+that no padded value can match (fixed as in `tests/budget_and_exemption_invariants.rs`: a
 sample counts only if it is still found behind a short padding).
 
 After the CPU work (§7.4.1), on a shared 8-core machine (3 processes a

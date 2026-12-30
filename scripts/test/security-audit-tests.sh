@@ -46,7 +46,7 @@ echo "==> [10/12] wafi-wasm: WASM plugin sandbox isolation & resource limits"
 cargo test -p wafi-wasm --test plugins
 
 echo "==> [11/12] wafi-semantic, wafi-grammar: no silent clean, FP guards that cannot drop an attack, linear lexers, response leaks (timing bounds need --release)"
-cargo test --release -p wafi-semantic --test p0_invariants --test robustness --test linearity --test response --test declarative
+cargo test --release -p wafi-semantic --test budget_and_exemption_invariants --test robustness --test linearity --test response --test declarative
 cargo test --release -p wafi-grammar --test engine
 
 echo "==> [12/12] wafi-gateway: end-to-end edge, auth, CRS updater, LLM guard & security integration"

@@ -1035,7 +1035,7 @@ fn compiler_frontend_parser_regressions() {
 }
 
 #[test]
-fn v2_2_precision_attribution_oast_and_jelly_regressions() {
+fn precision_attribution_oast_and_jelly_regressions() {
     // P1.1 XSS: benign `javascript:void(null)` and plain `<link rel="stylesheet">`.
     assert_benign(
         Language::Xss,
@@ -1191,7 +1191,7 @@ fn v2_2_precision_attribution_oast_and_jelly_regressions() {
 }
 
 #[test]
-fn v2_3_precision_and_recall_regressions() {
+fn benign_fp_cleanup_and_decoder_xss_shell_ssrf_recall() {
     // Group 1: BlazeHTTP & real-world benign FP elimination.
     assert_benign(
         Language::Sql,
@@ -1460,7 +1460,7 @@ fn v2_3_precision_and_recall_regressions() {
 }
 
 #[test]
-fn v2_4_semantic_deepening_and_context_regressions() {
+fn deeper_decoding_new_languages_and_field_context_regressions() {
     use wafi_semantic::context::{Field, FieldContext, Surface};
 
     // Wave 1: 4-byte overlong UTF-8, U+2044/U+FE12 confusables, PG dollar quotes,

@@ -1,11 +1,13 @@
-//! Budget and exemption invariants for issues #158 and #159.
+//! Budget and exemption invariants: no inspection budget and no
+//! false-positive exemption may turn a detected attack into a clean pass.
 //!
-//! - #158: no budget may turn a detected payload into "no finding, inspection
-//!   complete". Every row of the issue's table is a regression case, and any
-//!   length of harmless padding in front of a detected sample must leave it
-//!   detected or reported as incomplete.
-//! - #159: no attacker-supplied prefix (file header, control bytes, telemetry
-//!   noise, CSP text) may turn a `High` finding into no finding.
+//! - Budgets (issue #158): no budget may turn a detected payload into "no
+//!   finding, inspection complete". Every row of the issue's table is a
+//!   regression case, and any length of harmless padding in front of a
+//!   detected sample must leave it detected or reported as incomplete.
+//! - Exemptions (issue #159): no attacker-supplied prefix (file header,
+//!   control bytes, telemetry noise, CSP text) may turn a `High` finding into
+//!   no finding.
 
 use wafi_semantic::context::{Field, FieldContext, Surface};
 use wafi_semantic::{Config, Engine, InspectionReport, Tier};
@@ -151,9 +153,11 @@ fn paddings_alone_are_clean() {
     }
 }
 
-/// Every row of the #158 table, through `Engine::inspect` (`medium` + decode).
+/// Every payload row of the budget-exhaustion bypass report (issue #158),
+/// through `Engine::inspect` (`medium` + decode): each is detected or the
+/// inspection reports itself incomplete.
 #[test]
-fn issue_158_table_rows_are_detected_or_incomplete() {
+fn padded_budget_rows_are_detected_or_incomplete() {
     let engine = engine();
     let oast = Engine::new(
         Config::default()
@@ -422,9 +426,10 @@ fn exemption_prefixes_never_drop_a_high_finding() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Every row of the #159 table.
+/// Every payload row of the forged-exemption report (issue #159): a file
+/// header, control bytes or noise in front of an attack never drops it.
 #[test]
-fn issue_159_table_rows_are_detected() {
+fn forged_exemption_prefix_rows_are_detected() {
     let engine = engine();
     let high = |input: &[u8], label: &str| {
         let rep = engine.inspect(input);
@@ -500,8 +505,8 @@ fn issue_159_table_rows_are_detected() {
     }
 }
 
-/// #159: with the noise exemptions gone, telemetry symbol soup is told apart
-/// from an attack by structure. Synthetic soup shaped like the Dev
+/// With the noise exemptions gone (issue #159), telemetry symbol soup is
+/// told apart from an attack by structure. Synthetic soup shaped like the Dev
 /// `benign_hard` false positives the old exemptions used to hide.
 #[test]
 fn telemetry_soup_is_rejected_by_structure() {
@@ -545,8 +550,9 @@ fn telemetry_soup_is_rejected_by_structure() {
     }
 }
 
-/// #158: UTF-16/UTF-32 NUL-interleaved text is decoded per segment, so ASCII
-/// padding that lowers the share of NULs in the whole value cannot hide it.
+/// UTF-16/UTF-32 NUL-interleaved text is decoded per segment, so ASCII
+/// padding that lowers the share of NULs in the whole value cannot hide it
+/// (issue #158).
 #[test]
 fn nul_interleaved_segment_is_decoded_after_any_padding() {
     let engine = engine();
@@ -573,8 +579,9 @@ fn nul_interleaved_segment_is_decoded_after_any_padding() {
     }
 }
 
-/// #158: every NUL run is a candidate for a NUL-smuggled JS sink, so a NUL
-/// earlier in the value (a file header) does not hide a later one.
+/// Every NUL run is a candidate for a NUL-smuggled JS sink, so a NUL
+/// earlier in the value (a file header) does not hide a later one (issue
+/// #158).
 #[test]
 fn nul_smuggled_sink_after_an_earlier_nul() {
     let engine = engine();
@@ -597,9 +604,10 @@ fn nul_smuggled_sink_after_an_earlier_nul() {
     }
 }
 
-/// Security-audit regressions for Batch 4A (decode, context, engine work budget).
+/// Decoding, transport-header context and the engine work budget never hide
+/// a payload.
 #[test]
-fn batch_4a_decode_context_engine_security_regressions() {
+fn decode_context_and_work_budget_cannot_hide_payloads() {
     let eng = engine();
 
     // 1. Deep path prefix cannot hide a trailing standard-Base64 segment containing `/`.
@@ -651,9 +659,10 @@ fn batch_4a_decode_context_engine_security_regressions() {
     );
 }
 
-/// Security-audit regressions for Batch 4C (XSS HTML/URI/breakout & JS parser).
+/// XSS evasions (HTML, URI, breakout) and JavaScript parser evasions are
+/// detected, and the scans stay linear.
 #[test]
-fn batch_4c_xss_js_security_regressions() {
+fn xss_html_uri_breakout_and_js_parser_evasions_detected() {
     let eng = engine();
     let assert_high = |input: &[u8], label: &str| {
         let rep = eng.inspect(input);
@@ -1158,9 +1167,10 @@ fn batch_4c_xss_js_security_regressions() {
     );
 }
 
-/// Security-audit regressions for Batch 4D (`shell/*` and `template/*`, Alerts 1-16).
+/// Shell (`shell/*`) and template (`template/*`) evasions are detected, and
+/// their parsers stay linear.
 #[test]
-fn batch_4d_shell_template_security_regressions() {
+fn shell_and_template_evasions_detected_and_parsers_stay_linear() {
     let eng = engine();
     let assert_high = |input: &[u8], label: &str| {
         let rep = eng.inspect(input);

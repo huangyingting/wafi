@@ -228,7 +228,7 @@ Hostile input must not make the WAF spend unbounded CPU or memory
 (AGENTS.md §2), so every analyser is linear in its input and every loop
 that could repeat has a cap. A cap is a risk of its own: an attacker who
 pads a payload past it must not get a clean pass. Two rules govern this,
-each with invariant tests (`crates/wafi-semantic/tests/p0_invariants.rs`)
+each with invariant tests (`crates/wafi-semantic/tests/budget_and_exemption_invariants.rs`)
 and checks in the `semantic_detect` fuzz target.
 
 **Rule 1: no budget ends silently.** Every cap either still inspects the
@@ -312,7 +312,7 @@ version turned several lookahead budgets into Medium findings and the
 false-positive rate on benign traffic rose from 0.17% to 6.3% of requests
 (JSON-in-JSON telemetry is full of `\":`, `{`, `$(` and `${`); they are
 notices now, and the test `budgets_are_not_findings`
-(`tests/review_rows.rs`) keeps them so (§11.6).
+(`tests/reported_payload_rows.rs`) keeps them so (§11.6).
 
 ## 4. Field context: `kind=` and request-level analysis
 
@@ -653,9 +653,9 @@ Tests (`crates/wafi-semantic/tests`):
 | --- | --- |
 | `framework.rs` | per-language detection and benign rows, the engine's report and captures |
 | `sql.rs` | the SQL analyser's contexts and grammar |
-| `p0_invariants.rs` | rule 1 and rule 2 of §3: padding never yields a silent clean pass, forged headers and noise never drop a High finding |
+| `budget_and_exemption_invariants.rs` | rule 1 and rule 2 of §3: padding never yields a silent clean pass, forged headers and noise never drop a High finding |
 | `robustness.rs` | budgets, exemptions, mutation retention, business-content benign rows |
-| `review_rows.rs` | the payload rows of past security reviews at Medium with decoding, and the rules each design change must keep (`budgets_are_not_findings`, `shell_commands_must_be_runnable`, `business_context_rows_expected_tiers`, ...) |
+| `reported_payload_rows.rs` | the payload rows of past security reviews at Medium with decoding, and the rules each design change must keep (`budgets_are_not_findings`, `shell_commands_must_be_runnable`, `business_context_rows_expected_tiers`, ...) |
 | `linearity.rs` | every analyser, the decoder and `detect_request` grow linearly on pathological inputs (2 MiB stack); a 100 KiB random binary value stays cheap |
 | `response.rs` | the response scanner: chunk boundaries do not change findings, redaction, opt-in PII |
 | `declarative.rs` | the declarative pilot (see its document) |

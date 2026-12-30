@@ -232,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_7a_engine_and_spec_security_regressions() {
+    fn xpath_ldap_scans_stay_linear_and_tail_padding_cannot_evade() {
         // Alert 1: O(N) on 256 KiB + 1 B `where bytes` XPath payload (was 11.6s).
         let mut dos = Vec::with_capacity(262_200);
         dos.extend_from_slice(b" node() ");
