@@ -14,12 +14,14 @@
 //! - anything before it: after a syntax error the scan restarts as if the
 //!   value began there, so only errors *after* a command (on its line) count;
 //! - anything still open at the end (a quote, `(`, `{`, `$(`, a backtick),
-//!   which the application's suffix may close;
+//!   which the application's suffix may close; an unclosed `${` or `$((`
+//!   is read as plain text, and a here-document's body as commands;
 //! - a `)` or `}` with no opener (`(ping 1;id)`), which closes a group the
 //!   application opened (only a separator or redirection may follow it);
 //! - empty commands (`a; ;b`), common in values spliced into a list;
 //! - the text around a command substitution: `` `...` `` and `$(...)` also
-//!   run inside PHP, Ruby or Perl code, so each body is read on its own.
+//!   run inside PHP, Ruby or Perl code, so each body is read on its own
+//!   (and so is the text of `${...}` and `$((...))`, which may hold one).
 //!
 //! One linear pass per body with an explicit stack (no recursion); bodies are
 //! queued and scanned once each, up to [`MAX_DEPTH`] levels.
@@ -226,6 +228,7 @@ fn skip_substitution(
     end: usize,
     depth: usize,
     queue: &mut Vec<(Range<usize>, usize)>,
+    unclosed: &mut Unclosed,
 ) -> Option<usize> {
     let mut body = |range: Range<usize>| {
         if depth < MAX_DEPTH && !range.is_empty() {
@@ -237,16 +240,48 @@ fn skip_substitution(
         body(i + 1..e.map_or(end, |e| e - 1));
         return e;
     }
+    // An unclosed `$((` or `${` is read as plain text (a closer may come
+    // from the application), and so is every later one: once a scan to the
+    // end has failed, another would only repeat it (quadratic).
     match src.get(i + 1) {
-        Some(b'(') if src.get(i + 2) == Some(&b'(') => skip_nested(src, i + 3, end, b'(', b')', 2),
+        Some(b'(') if src.get(i + 2) == Some(&b'(') => {
+            if unclosed.arith {
+                return Some(i + 3);
+            }
+            let e = skip_nested(src, i + 3, end, b'(', b')', 2);
+            unclosed.arith = e.is_none();
+            // Substitutions inside an expansion run too (`$((1+$(id)))`):
+            // its text is read as a body of its own.
+            if let Some(e) = e {
+                body(i + 3..e - 2);
+            }
+            Some(e.unwrap_or(i + 3))
+        }
         Some(b'(') => {
             let e = skip_dollar(src, i + 2, end);
             body(i + 2..e.map_or(end, |e| e - 1));
             e
         }
-        Some(b'{') => skip_nested(src, i + 2, end, b'{', b'}', 1),
+        Some(b'{') => {
+            if unclosed.param {
+                return Some(i + 2);
+            }
+            let e = skip_nested(src, i + 2, end, b'{', b'}', 1);
+            unclosed.param = e.is_none();
+            if let Some(e) = e {
+                body(i + 2..e - 1);
+            }
+            Some(e.unwrap_or(i + 2))
+        }
         _ => Some(i + 1),
     }
+}
+
+/// `$((` and `${` openers found unclosed in a body.
+#[derive(Default)]
+struct Unclosed {
+    arith: bool,
+    param: bool,
 }
 
 fn scan_body(
@@ -269,6 +304,7 @@ fn scan_body(
     let mut after_redir = State::InSimple;
     // Commands from here to an error are on the error's line.
     let mut seg_start = i;
+    let mut unclosed = Unclosed::default();
 
     // A syntax error at `i`: the commands of its line before it never run.
     // Restart after it as if the value began there.
@@ -320,7 +356,7 @@ fn scan_body(
                     i += 1;
                 }
                 b'\\' => i += 2,
-                b'`' | b'$' => match skip_substitution(src, i, end, depth, queue) {
+                b'`' | b'$' => match skip_substitution(src, i, end, depth, queue, &mut unclosed) {
                     Some(e) => i = e,
                     None => return,
                 },
@@ -474,10 +510,12 @@ fn scan_body(
                 let rest = &src[i..end];
                 if rest.starts_with(b"<<<") {
                     i += 3;
-                } else if rest.starts_with(b"<<") {
-                    // A here-document: the next lines are its body, not commands.
-                    return;
-                } else if rest.starts_with(b"<>")
+                } else if rest.starts_with(b"<<-") {
+                    // A here-document's body lines are read as commands too:
+                    // where it ends is not checked (lenient).
+                    i += 3;
+                } else if rest.starts_with(b"<<")
+                    || rest.starts_with(b"<>")
                     || rest.starts_with(b"<&")
                     || rest.starts_with(b">>")
                     || rest.starts_with(b">&")
@@ -551,7 +589,7 @@ fn scan_body(
             }
             b'`' | b'$' => {
                 word_start!();
-                match skip_substitution(src, i, end, depth, queue) {
+                match skip_substitution(src, i, end, depth, queue, &mut unclosed) {
                     Some(e) => i = e,
                     None => return,
                 }

