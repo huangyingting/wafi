@@ -110,6 +110,11 @@ pub struct Splitter {
     /// SSE: true when the previous flush ended immediately after a line break
     /// (so a leading line break in `pending` is the event-terminating blank line).
     sse_line_ended: bool,
+    /// SSE: WHATWG HTML §9.2.5 strips one leading UTF-8 BOM (`\xEF\xBB\xBF`)
+    /// before parsing fields, even when split across `push()` calls.
+    sse_bom_done: bool,
+    sse_bom_buf: [u8; 3],
+    sse_bom_len: u8,
 }
 
 impl Splitter {
@@ -137,6 +142,9 @@ impl Splitter {
             sse_mid_line: false,
             sse_in_data: false,
             sse_line_ended: false,
+            sse_bom_done: false,
+            sse_bom_buf: [0; 3],
+            sse_bom_len: 0,
         }
     }
 
@@ -152,6 +160,36 @@ impl Splitter {
             return Vec::new();
         }
         let mut slice = bytes;
+        if self.framing == Framing::Sse && !self.sse_bom_done {
+            const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+            let mut consumed = 0usize;
+            while consumed < slice.len() && (self.sse_bom_len as usize) < UTF8_BOM.len() {
+                let b = slice[consumed];
+                if b == UTF8_BOM[self.sse_bom_len as usize] {
+                    self.sse_bom_buf[self.sse_bom_len as usize] = b;
+                    self.sse_bom_len += 1;
+                    consumed += 1;
+                    if self.sse_bom_len as usize == UTF8_BOM.len() {
+                        self.sse_bom_len = 0;
+                        self.sse_bom_done = true;
+                        break;
+                    }
+                } else {
+                    if self.sse_bom_len > 0 {
+                        self.pending
+                            .extend_from_slice(&self.sse_bom_buf[..self.sse_bom_len as usize]);
+                        self.sse_bom_len = 0;
+                    }
+                    self.sse_bom_done = true;
+                    break;
+                }
+            }
+            slice = &slice[consumed..];
+            if !self.sse_bom_done {
+                // Still holding a 1- or 2-byte prefix of a possible leading BOM.
+                return Vec::new();
+            }
+        }
         if let Some(mut state) = self.mp_delim_lwsp.take() {
             if slice.is_empty() {
                 self.mp_delim_lwsp = Some(state);
@@ -377,6 +415,14 @@ impl Splitter {
                     .collect();
             }
             return Vec::new();
+        }
+        if self.framing == Framing::Sse && !self.sse_bom_done {
+            if self.sse_bom_len > 0 {
+                self.pending
+                    .extend_from_slice(&self.sse_bom_buf[..self.sse_bom_len as usize]);
+                self.sse_bom_len = 0;
+            }
+            self.sse_bom_done = true;
         }
         let mut rest = std::mem::take(&mut self.pending).freeze();
         if let Framing::Multipart(boundary) = &self.framing {
@@ -1469,5 +1515,47 @@ mod tests {
             })
             .collect();
         assert_eq!(joined, "OK");
+    }
+
+    #[test]
+    fn batch5d_sse_strips_leading_utf8_bom_across_chunk_boundaries() {
+        // Alert 9: UTF-8 BOM split across arbitrary chunk boundaries must be
+        // stripped before SSE field parsing so `data:` is not ignored.
+        let mut stream = b"\xEF\xBB\xBFdata: <script>alert(1)</script>\n\n".to_vec();
+        // A second BOM at the start of event #2 must NOT be stripped (only stream start).
+        stream.extend_from_slice(b"\xEF\xBB\xBFdata: ignored_by_spec\n\n");
+        let mut s = Splitter::new(Framing::Sse, 1024);
+        let mut got = Vec::new();
+        for b in stream.chunks(1) {
+            got.extend(s.push(b));
+        }
+        got.extend(s.finish());
+        assert!(
+            !got.is_empty(),
+            "expected first BOM-prefixed event: {got:?}"
+        );
+        match &got[0] {
+            Chunk::Event { data, .. } => assert_eq!(&data[..], b"<script>alert(1)</script>"),
+            other => panic!("expected Chunk::Event, got {other:?}"),
+        }
+        assert!(
+            !got.iter()
+                .any(|c| matches!(c, Chunk::Event { data, .. } if data == &b"ignored_by_spec"[..])),
+            "second stream-interior BOM must NOT be stripped: {got:?}"
+        );
+
+        // Partial non-BOM prefix (`\xEF\xBB` followed by `data:...`) must be
+        // flushed untouched rather than dropped.
+        let mut s = Splitter::new(Framing::Sse, 1024);
+        let mut got = Vec::new();
+        got.extend(s.push(b"\xEF"));
+        got.extend(s.push(b"\xBB"));
+        got.extend(s.push(b"\ndata: AFTER\n\n"));
+        got.extend(s.finish());
+        assert_eq!(got.len(), 1);
+        match &got[0] {
+            Chunk::Event { data, .. } => assert_eq!(&data[..], b"AFTER"),
+            other => panic!("expected Chunk::Event, got {other:?}"),
+        }
     }
 }

@@ -123,12 +123,23 @@ pub(crate) fn flatten_json_body_with_budget(
             "JSON parsing error: {}",
             flattener.budget.message()
         )),
-        // v3's message ends so (`json_depth_limit_exceeded_msg`)
-        Err(_) if flattener.depth_hit => Err(format!(
-            "JSON parsing error: more than {} nested arrays and objects. Parsing depth \
-             limit exceeded",
-            flattener.max_depth
-        )),
+        // v3's message ends so (`json_depth_limit_exceeded_msg`). Still
+        // salvage scalars inside and after the over-deep subtree for defense
+        // in depth while preserving the exact strict error so `REQBODY_ERROR`
+        // stays 1.
+        Err(_) if flattener.depth_hit => {
+            salvage_json_body(
+                body,
+                &mut flattener,
+                salvage_pass2_budget,
+                budget_before_doc,
+            );
+            Err(format!(
+                "JSON parsing error: more than {} nested arrays and objects. Parsing depth \
+                 limit exceeded",
+                flattener.max_depth
+            ))
+        }
         Err(e) => {
             // Leniently salvage scalars that permissive backend JSON parsers
             // accept (e.g. NUL/control bytes around or inside keys, BOM,
@@ -751,12 +762,55 @@ fn salvage_json_body_pass(
         None => {}
     };
 
+    let mut overflow_depth = 0usize;
+
     loop {
         skip_json_trivia(body, &mut pos);
         if pos >= body.len() {
             break;
         }
         let b = body[pos];
+
+        // Inside an over-deep container (`depth > max_depth`): track nesting
+        // in O(1) stack space without growing `stack` or `flattener.path`,
+        // extract string values within `room`/`budget`, and resume normal
+        // parent parsing once the over-deep subtree closes.
+        if overflow_depth > 0 {
+            match b {
+                b'{' | b'[' => {
+                    overflow_depth += 1;
+                    pos += 1;
+                }
+                b'}' | b']' => {
+                    overflow_depth -= 1;
+                    pos += 1;
+                    if overflow_depth == 0 {
+                        finish_value(&mut stack, flattener);
+                    }
+                }
+                b'"' | b'\'' => {
+                    let mut ignored = false;
+                    let Some(val) = parse_lenient_json_string(
+                        body,
+                        &mut pos,
+                        NulColonMode::Disabled,
+                        &mut ignored,
+                    ) else {
+                        break;
+                    };
+                    skip_json_trivia(body, &mut pos);
+                    if body.get(pos) == Some(&b':') {
+                        pos += 1;
+                    } else if !emit_scalar(flattener, &mut seen, val) {
+                        break;
+                    }
+                }
+                _ => {
+                    pos += 1;
+                }
+            }
+            continue;
+        }
 
         // Object key / colon / comma handling before reading a value.
         if let Some(Frame::Obj {
@@ -805,6 +859,12 @@ fn salvage_json_body_pass(
                             Some(k) => k,
                             None => break,
                         }
+                    } else if b == b'{' || b == b'[' {
+                        let restore = flattener.path.len();
+                        flattener.path.push('.');
+                        *key_restore = Some(restore);
+                        *expect = ObjState::Value;
+                        continue;
                     } else if b == b']' || b == b':' {
                         pos += 1;
                         continue;
@@ -812,7 +872,10 @@ fn salvage_json_body_pass(
                         let start = pos;
                         while pos < body.len()
                             && body[pos] > 0x20
-                            && !matches!(body[pos], b':' | b',' | b'}' | b']' | b'"' | b'\'')
+                            && !matches!(
+                                body[pos],
+                                b':' | b',' | b'}' | b']' | b'{' | b'[' | b'"' | b'\''
+                            )
                         {
                             pos += 1;
                         }
@@ -831,6 +894,8 @@ fn salvage_json_body_pass(
                 ObjState::Colon => {
                     if b == b':' {
                         pos += 1;
+                        *expect = ObjState::Value;
+                    } else if b == b'{' || b == b'[' {
                         *expect = ObjState::Value;
                     } else if b == b',' {
                         pos += 1;
@@ -869,6 +934,8 @@ fn salvage_json_body_pass(
                         || b == b'$'
                     {
                         *expect = ObjState::KeyOrEnd;
+                    } else if b == b'{' || b == b'[' {
+                        *expect = ObjState::Value;
                     } else {
                         pos += 1;
                     }
@@ -948,7 +1015,9 @@ fn salvage_json_body_pass(
         match b {
             b'{' => {
                 if stack.len() >= flattener.max_depth {
-                    break;
+                    overflow_depth = 1;
+                    pos += 1;
+                    continue;
                 }
                 pos += 1;
                 let v2_pushed = flattener.v2.as_mut().is_some_and(V2Path::start_map);
@@ -960,7 +1029,9 @@ fn salvage_json_body_pass(
             }
             b'[' => {
                 if stack.len() >= flattener.max_depth {
-                    break;
+                    overflow_depth = 1;
+                    pos += 1;
+                    continue;
                 }
                 pos += 1;
                 if let Some(v2) = flattener.v2.as_mut() {
@@ -991,7 +1062,10 @@ fn salvage_json_body_pass(
                 let start = pos;
                 while pos < body.len()
                     && body[pos] > 0x20
-                    && !matches!(body[pos], b',' | b'}' | b']' | b':' | b'"' | b'\'')
+                    && !matches!(
+                        body[pos],
+                        b',' | b'}' | b']' | b':' | b'{' | b'[' | b'"' | b'\''
+                    )
                 {
                     if body[pos] == b'/' && matches!(body.get(pos + 1), Some(b'/') | Some(b'*')) {
                         break;
@@ -1451,5 +1525,53 @@ mod tests {
                 .any(|(k, v)| k == "json.a.x" && v == "<script>alert(1)</script>"),
             "Pass 2 failed to run on unclosed \\0: key; got {args:?}"
         );
+    }
+
+    #[test]
+    fn batch5d_json_depth_limit_and_brace_delimiter_salvage() {
+        // Alert 7: Exceeding strict depth_limit must still return the exact v3
+        // error string while salvaging both deep strings AND sibling keys after
+        // the deep subtree.
+        let depth = 20;
+        let deep = format!(
+            r#"{{"deep":{}"DEEP_SQLI"{},"after":"SIBLING_SQLI"}}"#,
+            "[".repeat(depth),
+            "]".repeat(depth),
+        );
+        let mut args = HashMapCollection::new();
+        let res = flatten_json_body(deep.as_bytes(), &mut args, false, usize::MAX, Some(8));
+        let args: Vec<(String, String)> = args
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        assert_eq!(
+            res,
+            Err("JSON parsing error: more than 8 nested arrays and objects. Parsing depth limit exceeded".to_string())
+        );
+        assert!(
+            args.iter().any(|(_, v)| v == "DEEP_SQLI"),
+            "Alert 7: deep string value not salvaged past depth limit: {args:?}"
+        );
+        assert!(
+            args.iter()
+                .any(|(k, v)| k == "json.after" && v == "SIBLING_SQLI"),
+            "Alert 7: sibling key after deep subtree not salvaged: {args:?}"
+        );
+
+        // Alert 6B: Unquoted keys/primitives abutting `{` or `[` without colon
+        // or whitespace must not swallow the nested object/array payload.
+        for body in [
+            r#"{foo{"k":"' OR 1=1--"}}"#,
+            r#"[true{"k":"' OR 1=1--"}]"#,
+            r#"{"a":1{"k":"' OR 1=1--"}}"#,
+            r#"{"a":foo["' OR 1=1--"]}"#,
+        ] {
+            let (args, res) = flatten(body);
+            assert!(res.is_err(), "{body}");
+            assert!(
+                args.iter().any(|(_, v)| v == "' OR 1=1--"),
+                "Alert 6B: `{body}` failed to salvage nested payload; got {args:?}"
+            );
+        }
     }
 }

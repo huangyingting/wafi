@@ -744,11 +744,10 @@ impl RequestData {
         // headers, duplicate headers, and parameter smuggling fail closed via
         // `REQBODY_ERROR` while still populating `ARGS_POST` for defense in
         // depth.
-        let mut ct_count = 0usize;
+        let content_types: Vec<String> = self.headers.values("content-type").to_vec();
         let mut ct_err: Option<String> = None;
-        for ct in self.headers.values("content-type") {
-            ct_count += 1;
-            if ct_count > 1 || validate_content_type_charset(ct, true).is_err() {
+        for (idx, ct) in content_types.iter().enumerate() {
+            if idx > 0 || validate_content_type_charset(ct, true).is_err() {
                 let msg = format!("JSON parsing error: {}", JSON_ENCODING_REFUSED);
                 self.body_error = Some(msg.clone());
                 ct_err = Some(msg);
@@ -770,15 +769,27 @@ impl RequestData {
             return Err(NO_FILES_LIMIT_EXCEEDED.into());
         }
 
+        // RFC 4627 / permissive JSON backends (Java Jackson, .NET, Python) can
+        // decode UTF-16/UTF-32 JSON bodies even though RFC 8259 mandates UTF-8.
+        // Decode wide bodies into UTF-8 for defense-in-depth inspection while
+        // always keeping `REQBODY_ERROR` set.
+        let wide_decoded = decode_json_utf16_or_utf32(&self.body, &content_types);
+        if wide_decoded.is_some() && ct_err.is_none() {
+            let msg = format!("JSON parsing error: {}", JSON_ENCODING_REFUSED);
+            self.body_error = Some(msg.clone());
+            ct_err = Some(msg);
+        }
+        let parse_body: &[u8] = wide_decoded.as_deref().unwrap_or(&self.body);
+
         // Arguments are added while the body is parsed, so a body that turns
         // out to be malformed, such as one cut short by `ProcessPartial`,
         // keeps what came before the error (see `super::json`).
         let room = self.argument_room();
-        let mut budget = ArgumentBudget::new(self.body.len());
-        let mut pass2_budget = ArgumentBudget::new(self.body.len());
+        let mut budget = ArgumentBudget::new(parse_body.len().max(self.body.len()));
+        let mut pass2_budget = ArgumentBudget::new(parse_body.len().max(self.body.len()));
         let mut over_room = false;
         if let Err(msg) = flatten_json_body_with_budget(
-            &self.body,
+            parse_body,
             &mut self.args_post,
             "json",
             v2_names,
@@ -806,11 +817,10 @@ impl RequestData {
     pub fn parse_ndjson_body(&mut self, v2_names: bool) -> Result<(), String> {
         self.body_processor = "NDJSON".to_string();
 
-        let mut ct_count = 0usize;
+        let content_types: Vec<String> = self.headers.values("content-type").to_vec();
         let mut ct_err: Option<String> = None;
-        for ct in self.headers.values("content-type") {
-            ct_count += 1;
-            if ct_count > 1 || validate_content_type_charset(ct, true).is_err() {
+        for (idx, ct) in content_types.iter().enumerate() {
+            if idx > 0 || validate_content_type_charset(ct, true).is_err() {
                 let msg = format!("JSON parsing error: {}", JSON_ENCODING_REFUSED);
                 self.body_error = Some(msg.clone());
                 ct_err = Some(msg);
@@ -829,9 +839,14 @@ impl RequestData {
         }
 
         let body = std::mem::take(&mut self.body);
-        let mut budget = ArgumentBudget::new(body.len());
-        let mut pass2_budget = ArgumentBudget::new(body.len());
-        for (line_no, line) in body
+        let wide_decoded = decode_json_utf16_or_utf32(&body, &content_types);
+        if wide_decoded.is_some() && self.body_error.is_none() {
+            self.body_error = Some(format!("JSON parsing error: {}", JSON_ENCODING_REFUSED));
+        }
+        let parse_body: &[u8] = wide_decoded.as_deref().unwrap_or(&body);
+        let mut budget = ArgumentBudget::new(parse_body.len().max(body.len()));
+        let mut pass2_budget = ArgumentBudget::new(parse_body.len().max(body.len()));
+        for (line_no, line) in parse_body
             .split(|&b| b == b'\n')
             .filter(|l| !l.iter().all(u8::is_ascii_whitespace))
             .enumerate()
@@ -1144,6 +1159,10 @@ impl RequestData {
                             &mut xml_budget,
                             &mut args_budget,
                             &mut room,
+                            &mut doc_text,
+                            doc_text_cap,
+                            &mut doc_text_multi,
+                            &mut doc_text_truncated,
                         );
                     }
                 }
@@ -1275,14 +1294,21 @@ impl RequestData {
                             cap!(xml, xml_budget, name, value);
                         }
                     }
-                    if attr_error && into_xml {
-                        let prefix = format!("xml.{}", path.join("."));
+                    if attr_error && (into_xml || into_args) {
+                        let xml_prefix = format!("xml.{}", path.join("."));
+                        let args_prefix = format!("xml.{}", local_path.join("."));
                         salvage_xml_attributes(
                             e.raw_attributes(),
-                            &prefix,
+                            &xml_prefix,
+                            &args_prefix,
                             parsed_keys.len(),
+                            into_xml,
+                            into_args,
                             &mut self.xml,
+                            &mut self.args_post,
                             &mut xml_budget,
+                            &mut args_budget,
+                            &mut room,
                         );
                     }
                 }
@@ -1451,6 +1477,10 @@ impl RequestData {
                         &mut xml_budget,
                         &mut args_budget,
                         &mut room,
+                        &mut doc_text,
+                        doc_text_cap,
+                        &mut doc_text_multi,
+                        &mut doc_text_truncated,
                     );
                     break;
                 }
@@ -2241,12 +2271,9 @@ fn detect_xml_wide_encoding(body: &[u8], content_types: &[String]) -> Option<Xml
 /// Decoded UTF-8 bytes of a UTF-16/UTF-32 XML body plus per-byte raw spans.
 pub type WideXmlDecoded = (Vec<u8>, Vec<(usize, usize)>);
 
-/// Decode a UTF-16 or UCS-4/UTF-32 XML body into UTF-8 along with the raw byte
-/// range `(start, end)` for every output UTF-8 byte so both `parse_xml_body`
-/// and audit redaction (`mask_xml_args` / `sanitiseMatched`) share the exact
-/// same wide-encoding detection and decoding logic. Single-pass `O(N)`.
-pub fn decode_xml_wide_with_spans(body: &[u8], content_types: &[String]) -> Option<WideXmlDecoded> {
-    let mode = detect_xml_wide_encoding(body, content_types)?;
+/// Decode a wide UTF-16/UTF-32 body into UTF-8 along with the raw byte range
+/// `(start, end)` for every output UTF-8 byte. Single-pass `O(N)`.
+fn decode_wide_bytes(body: &[u8], mode: XmlWide) -> WideXmlDecoded {
     let mut decoded = Vec::with_capacity(body.len());
     let mut spans = Vec::with_capacity(body.len());
     let mut push_char = |ch: char, start: usize, end: usize| {
@@ -2314,7 +2341,145 @@ pub fn decode_xml_wide_with_spans(body: &[u8], content_types: &[String]) -> Opti
             }
         }
     }
-    Some((decoded, spans))
+    (decoded, spans)
+}
+
+/// Decode a UTF-16 or UCS-4/UTF-32 XML body into UTF-8 along with the raw byte
+/// range `(start, end)` for every output UTF-8 byte so both `parse_xml_body`
+/// and audit redaction (`mask_xml_args` / `sanitiseMatched`) share the exact
+/// same wide-encoding detection and decoding logic. Single-pass `O(N)`.
+pub fn decode_xml_wide_with_spans(body: &[u8], content_types: &[String]) -> Option<WideXmlDecoded> {
+    let mode = detect_xml_wide_encoding(body, content_types)?;
+    Some(decode_wide_bytes(body, mode))
+}
+
+fn is_json_wide_first_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'{' | b'[' | b'"' | b'\'' | b' ' | b'\t' | b'\r' | b'\n' | b'-' | b'0'
+            ..=b'9' | b't' | b'f' | b'n' | b'/'
+    )
+}
+
+fn is_json_wide_ascii(b: u8) -> bool {
+    matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7E)
+}
+
+fn json_wide_matches_body(body: &[u8], wide: XmlWide) -> bool {
+    match wide {
+        XmlWide::Utf16Le(_) => {
+            let mut i = 0;
+            while i + 2 <= body.len() {
+                let u = u16::from_le_bytes([body[i], body[i + 1]]);
+                if matches!(u, 0x20 | 0x09 | 0x0A | 0x0D) {
+                    i += 2;
+                    continue;
+                }
+                return (u < 0x80 && is_json_wide_first_byte(u as u8))
+                    || (body.len() >= 4
+                        && body[..body.len().min(16)]
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .all(|c| c[0] != 0 && c[1] == 0));
+            }
+            false
+        }
+        XmlWide::Utf16Be(_) => {
+            let mut i = 0;
+            while i + 2 <= body.len() {
+                let u = u16::from_be_bytes([body[i], body[i + 1]]);
+                if matches!(u, 0x20 | 0x09 | 0x0A | 0x0D) {
+                    i += 2;
+                    continue;
+                }
+                return (u < 0x80 && is_json_wide_first_byte(u as u8))
+                    || (body.len() >= 4
+                        && body[..body.len().min(16)]
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .all(|c| c[0] == 0 && c[1] != 0));
+            }
+            false
+        }
+        XmlWide::Utf32Le(_) => {
+            let mut i = 0;
+            while i + 4 <= body.len() {
+                let u = u32::from_le_bytes([body[i], body[i + 1], body[i + 2], body[i + 3]]);
+                if matches!(u, 0x20 | 0x09 | 0x0A | 0x0D) {
+                    i += 4;
+                    continue;
+                }
+                return (u < 0x80 && is_json_wide_first_byte(u as u8))
+                    || (body.len() >= 8
+                        && body[..body.len().min(32)]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .all(|c| c[0] != 0 && c[1] == 0 && c[2] == 0 && c[3] == 0));
+            }
+            false
+        }
+        XmlWide::Utf32Be(_) => {
+            let mut i = 0;
+            while i + 4 <= body.len() {
+                let u = u32::from_be_bytes([body[i], body[i + 1], body[i + 2], body[i + 3]]);
+                if matches!(u, 0x20 | 0x09 | 0x0A | 0x0D) {
+                    i += 4;
+                    continue;
+                }
+                return (u < 0x80 && is_json_wide_first_byte(u as u8))
+                    || (body.len() >= 8
+                        && body[..body.len().min(32)]
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .all(|c| c[0] == 0 && c[1] == 0 && c[2] == 0 && c[3] != 0));
+            }
+            false
+        }
+        XmlWide::Utf32Order2143 | XmlWide::Utf32Order3412 => false,
+    }
+}
+
+fn detect_json_wide_encoding(body: &[u8], content_types: &[String]) -> Option<XmlWide> {
+    match body {
+        [0xFF, 0xFE, 0x00, 0x00, ..] => Some(XmlWide::Utf32Le(4)),
+        [0x00, 0x00, 0xFE, 0xFF, ..] => Some(XmlWide::Utf32Be(4)),
+        [0xFE, 0xFF, ..] => Some(XmlWide::Utf16Be(2)),
+        [0xFF, 0xFE, ..] => Some(XmlWide::Utf16Le(2)),
+        [0, 0, 0, b, ..] if is_json_wide_first_byte(*b) => Some(XmlWide::Utf32Be(0)),
+        [b, 0, 0, 0, ..] if is_json_wide_first_byte(*b) => Some(XmlWide::Utf32Le(0)),
+        [0, b1, 0, b2, ..] if is_json_wide_first_byte(*b1) && is_json_wide_ascii(*b2) => {
+            Some(XmlWide::Utf16Be(0))
+        }
+        [b1, 0, b2, 0, ..] if is_json_wide_first_byte(*b1) && is_json_wide_ascii(*b2) => {
+            Some(XmlWide::Utf16Le(0))
+        }
+        _ => {
+            let candidates = collect_wide_charsets_from_content_types(content_types);
+            candidates
+                .iter()
+                .copied()
+                .find(|w| {
+                    matches!(w, XmlWide::Utf32Le(_) | XmlWide::Utf32Be(_))
+                        && json_wide_matches_body(body, *w)
+                })
+                .or_else(|| {
+                    candidates
+                        .into_iter()
+                        .find(|&w| json_wide_matches_body(body, w))
+                })
+        }
+    }
+}
+
+/// Decode a UTF-16 or UTF-32 JSON/NDJSON body into UTF-8 for defense-in-depth
+/// inspection while callers still keep `REQBODY_ERROR` set. Single-pass `O(N)`.
+fn decode_json_utf16_or_utf32(body: &[u8], content_types: &[String]) -> Option<Vec<u8>> {
+    let mode = detect_json_wide_encoding(body, content_types)?;
+    Some(decode_wide_bytes(body, mode).0)
 }
 
 /// Decode a UTF-16 or UCS-4/UTF-32 XML body into UTF-8 so content rules can
@@ -2413,13 +2578,21 @@ fn flush_open_xml_elements(
 /// Leniently extract attributes from a tag's raw attribute slice after a strict
 /// attribute error (unquoted value, duplicate attribute, malformed entity, etc.),
 /// skipping the first `skip_count` attributes already extracted by the strict
-/// loop and skipping `xmlns` / `xmlns:*` declarations. Single-pass `O(N)`.
+/// loop and skipping `xmlns` / `xmlns:*` declarations. Populates both `xml`
+/// (when `into_xml`) and `args_post` (when `into_args`). Single-pass `O(N)`.
+#[allow(clippy::too_many_arguments)]
 fn salvage_xml_attributes(
     raw: &[u8],
-    element_prefix: &str,
+    xml_prefix: &str,
+    args_prefix: &str,
     skip_count: usize,
+    into_xml: bool,
+    into_args: bool,
     xml: &mut HashMapCollection,
+    args_post: &mut HashMapCollection,
     xml_budget: &mut ArgumentBudget,
+    args_budget: &mut ArgumentBudget,
+    room: &mut usize,
 ) {
     let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0);
     let mut pos = 0;
@@ -2484,9 +2657,27 @@ fn salvage_xml_attributes(
             continue;
         }
         let raw_val = crate::bytes::text_cow(val_bytes);
-        let value = normalize_xml_text_lenient(&raw_val);
-        let name = format!("{element_prefix}.@{key}");
-        if !salvage_add(xml, xml_budget, name, value) {
+        let mut value = normalize_xml_text_lenient(&raw_val);
+        let mut kept_any = false;
+        if into_xml {
+            let name = format!("{xml_prefix}.@{key}");
+            let v = if into_args {
+                value.clone()
+            } else {
+                std::mem::take(&mut value)
+            };
+            if salvage_add(xml, xml_budget, name, v) {
+                kept_any = true;
+            }
+        }
+        if into_args && *room > 0 {
+            let name = format!("{args_prefix}.@{key}");
+            if salvage_add(args_post, args_budget, name, value) {
+                *room -= 1;
+                kept_any = true;
+            }
+        }
+        if !kept_any {
             break;
         }
     }
@@ -2527,8 +2718,9 @@ fn skip_xml_pe_ref(bytes: &[u8], i: usize) -> Option<usize> {
 
 /// Single-pass `O(N)` lenient XML tail scanner invoked only after
 /// `crate::xml::Reader` stops on a mid-document syntax error. Extracts
-/// remaining CDATA, element text, and tag attributes within `xml_budget`,
-/// `args_budget`, and `room` without ever expanding custom DTD entities.
+/// remaining CDATA, element text (coalesced across comments and PIs), and tag
+/// attributes within `xml_budget`, `args_budget`, and `room` without ever
+/// expanding custom DTD entities.
 #[allow(clippy::too_many_arguments)]
 fn salvage_xml_tail(
     tail: &[u8],
@@ -2540,6 +2732,10 @@ fn salvage_xml_tail(
     xml_budget: &mut ArgumentBudget,
     args_budget: &mut ArgumentBudget,
     room: &mut usize,
+    doc_text: &mut String,
+    doc_text_cap: usize,
+    doc_text_multi: &mut bool,
+    doc_text_truncated: &mut bool,
 ) {
     let mut pos = 0usize;
     let mut no_more_gt = false;
@@ -2548,6 +2744,67 @@ fn salvage_xml_tail(
     let mut cached_pi_gt: Option<usize> = None;
     let mut no_more_decl_gt = false;
     let mut doctype_scanned_up_to = 0usize;
+    let pending_cap = tail.len().saturating_mul(3).max(65_536);
+    let mut pending_text = String::new();
+    let flush_pending = |pending_text: &mut String,
+                         xml: &mut HashMapCollection,
+                         args_post: &mut HashMapCollection,
+                         xml_budget: &mut ArgumentBudget,
+                         args_budget: &mut ArgumentBudget,
+                         room: &mut usize,
+                         doc_text: &mut String,
+                         doc_text_multi: &mut bool,
+                         doc_text_truncated: &mut bool| {
+        if pending_text.is_empty() {
+            return;
+        }
+        let val = std::mem::take(pending_text);
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if into_xml {
+            let _ = salvage_add(xml, xml_budget, "xml.#salvage".into(), trimmed.to_string());
+            if !doc_text.is_empty() {
+                *doc_text_multi = true;
+            }
+            let avail = doc_text_cap.saturating_sub(doc_text.len());
+            if avail > 0 {
+                if val.len() <= avail {
+                    doc_text.push_str(&val);
+                } else {
+                    let mut end = avail;
+                    while end > 0 && !val.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    doc_text.push_str(&val[..end]);
+                    *doc_text_truncated = true;
+                }
+            } else {
+                *doc_text_truncated = true;
+            }
+        }
+        if into_args && *room > 0 && salvage_add(args_post, args_budget, "xml.#salvage".into(), val)
+        {
+            *room -= 1;
+        }
+    };
+    let append_pending = |pending_text: &mut String, chunk: &str| {
+        let avail = pending_cap.saturating_sub(pending_text.len());
+        if avail == 0 || chunk.is_empty() {
+            return;
+        }
+        if chunk.len() <= avail {
+            pending_text.push_str(chunk);
+        } else {
+            let mut end = avail;
+            while end > 0 && !chunk.is_char_boundary(end) {
+                end -= 1;
+            }
+            pending_text.push_str(&chunk[..end]);
+        }
+    };
+
     while pos < tail.len() {
         if tail[pos] == b'<' && !no_more_gt {
             if tail[pos..].starts_with(b"<![CDATA[") {
@@ -2564,29 +2821,15 @@ fn salvage_xml_tail(
                     }
                 };
                 let val = crate::bytes::text(&tail[start..end]);
-                let trimmed = val.trim();
-                if !trimmed.is_empty() {
-                    if into_xml {
-                        let _ = salvage_add(
-                            xml,
-                            xml_budget,
-                            "xml.#salvage".into(),
-                            trimmed.to_string(),
-                        );
-                    }
-                    if into_args
-                        && *room > 0
-                        && salvage_add(args_post, args_budget, "xml.#salvage".into(), val)
-                    {
-                        *room -= 1;
-                    }
-                }
+                append_pending(&mut pending_text, &val);
                 continue;
             }
             if tail[pos..].starts_with(b"<!--") {
                 pos += 4;
                 // HTML5 abrupt-closing empty comments (`<!-->` and `<!--->`)
                 // close immediately rather than swallowing up to a later `-->`.
+                // Keep `pending_text` open across comments so comment-split
+                // payloads (`a<!--c-->lert(1)`) reassemble into one value.
                 if tail[pos..].starts_with(b">") {
                     pos += 1;
                 } else if tail[pos..].starts_with(b"->") {
@@ -2628,6 +2871,17 @@ fn salvage_xml_tail(
                 continue;
             }
             if tail[pos..].starts_with(b"<!") {
+                flush_pending(
+                    &mut pending_text,
+                    xml,
+                    args_post,
+                    xml_budget,
+                    args_budget,
+                    room,
+                    doc_text,
+                    doc_text_multi,
+                    doc_text_truncated,
+                );
                 if no_more_decl_gt {
                     pos += 2;
                     continue;
@@ -2839,6 +3093,10 @@ fn salvage_xml_tail(
                                         xml_budget,
                                         args_budget,
                                         room,
+                                        doc_text,
+                                        doc_text_cap,
+                                        doc_text_multi,
+                                        doc_text_truncated,
                                     );
                                 }
                             }
@@ -2917,11 +3175,22 @@ fn salvage_xml_tail(
                 continue;
             };
             let inside = &tail[pos + 1..gt];
+            flush_pending(
+                &mut pending_text,
+                xml,
+                args_post,
+                xml_budget,
+                args_budget,
+                room,
+                doc_text,
+                doc_text_multi,
+                doc_text_truncated,
+            );
             pos = gt + 1;
             if !inside.starts_with(b"/") {
                 in_prolog = false;
             }
-            if into_xml && !inside.starts_with(b"/") {
+            if (into_xml || into_args) && !inside.starts_with(b"/") {
                 let trimmed = inside.strip_suffix(b"/").unwrap_or(inside);
                 let name_end = trimmed
                     .iter()
@@ -2929,8 +3198,22 @@ fn salvage_xml_tail(
                     .unwrap_or(trimmed.len());
                 if name_end > 0 && name_end < trimmed.len() {
                     let tag = decode_name(&trimmed[..name_end]);
-                    let prefix = format!("xml.{tag}");
-                    salvage_xml_attributes(&trimmed[name_end..], &prefix, 0, xml, xml_budget);
+                    let local_tag = tag.rsplit_once(':').map_or(tag.as_str(), |(_, l)| l);
+                    let xml_prefix = format!("xml.{tag}");
+                    let args_prefix = format!("xml.{local_tag}");
+                    salvage_xml_attributes(
+                        &trimmed[name_end..],
+                        &xml_prefix,
+                        &args_prefix,
+                        0,
+                        into_xml,
+                        into_args,
+                        xml,
+                        args_post,
+                        xml_budget,
+                        args_budget,
+                        room,
+                    );
                 }
             }
             continue;
@@ -2948,19 +3231,19 @@ fn salvage_xml_tail(
         }
         let raw = crate::bytes::text_cow(&tail[start..pos]);
         let val = normalize_xml_text_lenient(&raw);
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            if into_xml {
-                let _ = salvage_add(xml, xml_budget, "xml.#salvage".into(), trimmed.to_string());
-            }
-            if into_args
-                && *room > 0
-                && salvage_add(args_post, args_budget, "xml.#salvage".into(), val)
-            {
-                *room -= 1;
-            }
-        }
+        append_pending(&mut pending_text, &val);
     }
+    flush_pending(
+        &mut pending_text,
+        xml,
+        args_post,
+        xml_budget,
+        args_budget,
+        room,
+        doc_text,
+        doc_text_multi,
+        doc_text_truncated,
+    );
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -3453,6 +3736,110 @@ mod tests {
                 .iter()
                 .any(|v| v.contains("UNION SELECT password FROM users")),
             "ARGS_POST must preserve non-UTF-8 Event::Text payload; got {arg_vals:?}"
+        );
+    }
+
+    #[test]
+    fn batch5d_xml_attr_args_post_tail_coalescing_and_wide_json() {
+        // Alert 5: Malformed XML attributes (both in salvage_xml_attributes and
+        // after a parse error in salvage_xml_tail) must populate BOTH xml AND args_post.
+        let bad_xml = b"<?xml version=\"1.0\" encoding=\"UTF-16\"?><r a=\"' OR 1=1--\">&bad;<t b=\"UNION SELECT 1\"/></r>";
+        let (res, req) = xml(bad_xml);
+        assert!(res.is_err());
+        let xml_vals: Vec<&str> = req.xml.all().into_iter().map(|(_, v)| v).collect();
+        let arg_vals: Vec<&str> = req.args_post.all().into_iter().map(|(_, v)| v).collect();
+        assert!(
+            xml_vals.contains(&"' OR 1=1--") && arg_vals.contains(&"' OR 1=1--"),
+            "Alert 5: malformed XML attr missing from xml/args_post: xml={xml_vals:?} args={arg_vals:?}"
+        );
+        assert!(
+            xml_vals.contains(&"UNION SELECT 1") && arg_vals.contains(&"UNION SELECT 1"),
+            "Alert 5: tail XML attr missing from xml/args_post: xml={xml_vals:?} args={arg_vals:?}"
+        );
+
+        // Alert 8: salvage_xml_tail must coalesce text/CDATA split by comments
+        // and PIs into XML, ARGS_POST, and xml_root_text.
+        let split_xml =
+            b"<r><bad>&</bad><q>' OR <!--c-->1=1<?pi x?><![CDATA[ UNION SELECT 1]]></q></r>";
+        let (res, req) = xml(split_xml);
+        assert!(res.is_err());
+        let xml_vals: Vec<&str> = req.xml.all().into_iter().map(|(_, v)| v).collect();
+        let arg_vals: Vec<&str> = req.args_post.all().into_iter().map(|(_, v)| v).collect();
+        assert!(
+            xml_vals
+                .iter()
+                .any(|v| v.contains("' OR 1=1 UNION SELECT 1")),
+            "Alert 8: XML comment-split text not coalesced: {xml_vals:?}"
+        );
+        assert!(
+            arg_vals
+                .iter()
+                .any(|v| v.contains("' OR 1=1 UNION SELECT 1")),
+            "Alert 8: ARGS_POST comment-split text not coalesced: {arg_vals:?}"
+        );
+        assert!(
+            req.xml_root_text
+                .as_deref()
+                .is_some_and(|t| t.contains("' OR 1=1 UNION SELECT 1")),
+            "Alert 8: xml_root_text missing coalesced tail text: {:?}",
+            req.xml_root_text
+        );
+
+        // Alert 6A: UTF-16LE/BE and UTF-32LE/BE JSON and NDJSON bodies must keep
+        // REQBODY_ERROR set while salvaging values into ARGS_POST.
+        let plain_json = r#"{"q":"' OR 1=1--"}"#;
+        let utf16le_bom: Vec<u8> = std::iter::once(0xFFu8)
+            .chain(std::iter::once(0xFEu8))
+            .chain(plain_json.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        let utf16be_nobom: Vec<u8> = plain_json
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let utf32le_nobom: Vec<u8> = plain_json
+            .chars()
+            .flat_map(|c| (c as u32).to_le_bytes())
+            .collect();
+
+        for (label, ct, body) in [
+            ("utf16le_bom", "application/json", utf16le_bom.as_slice()),
+            (
+                "utf16be_nobom",
+                "application/json; charset=utf-16be",
+                utf16be_nobom.as_slice(),
+            ),
+            (
+                "utf32le_nobom",
+                "application/json",
+                utf32le_nobom.as_slice(),
+            ),
+        ] {
+            let mut req = RequestData::new();
+            req.add_header("Content-Type", ct);
+            req.append_body(body);
+            let r = req.parse_json_body(false);
+            assert!(r.is_err(), "Alert 6A ({label}): expected REQBODY_ERROR");
+            assert!(
+                req.args_post.all().iter().any(|(_, v)| *v == "' OR 1=1--"),
+                "Alert 6A ({label}): failed to salvage wide JSON into ARGS_POST: {:?}",
+                req.args_post.all()
+            );
+        }
+
+        let plain_ndjson = "{\"a\":1}\n{\"q\":\"' OR 9=9--\"}\n";
+        let ndjson_utf16le: Vec<u8> = plain_ndjson
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut req = RequestData::new();
+        req.add_header("Content-Type", "application/x-ndjson; charset=utf-16le");
+        req.append_body(&ndjson_utf16le);
+        let r = req.parse_ndjson_body(false);
+        assert!(r.is_err(), "Alert 6A (ndjson): expected REQBODY_ERROR");
+        assert!(
+            req.args_post.all().iter().any(|(_, v)| *v == "' OR 9=9--"),
+            "Alert 6A (ndjson): failed to salvage wide NDJSON: {:?}",
+            req.args_post.all()
         );
     }
 }

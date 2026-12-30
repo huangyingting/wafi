@@ -2557,9 +2557,19 @@ impl SalvageBudget {
 const MAX_SALVAGE_HEADERS: usize = 64;
 const MAX_SALVAGE_HEADER_BYTES: usize = 16 * 1024;
 
+/// Only headers consumed by `SalvagePart::finish` (`Content-Disposition` for
+/// field/file names and `Content-Transfer-Encoding` for payload decoding) need
+/// to be stored during salvage; ignoring unrelated `X-*` headers prevents
+/// header-flood starvation of `MAX_SALVAGE_HEADERS` / `MAX_SALVAGE_HEADER_BYTES`.
+fn is_salvage_relevant_header(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"content-disposition")
+        || name.eq_ignore_ascii_case(b"content-transfer-encoding")
+}
+
 struct SalvagePart {
     headers: Vec<(Vec<u8>, Vec<u8>)>,
     header_bytes: usize,
+    last_header_kept: bool,
     name: String,
     given_filenames: Vec<Vec<u8>>,
     value: Vec<u8>,
@@ -2574,6 +2584,7 @@ impl SalvagePart {
         Self {
             headers: Vec::new(),
             header_bytes: 0,
+            last_header_kept: false,
             name: String::new(),
             given_filenames: Vec::new(),
             value: Vec::new(),
@@ -2587,20 +2598,29 @@ impl SalvagePart {
     fn from_current(c: Current, held: Ending) -> Self {
         let mut header_bytes = 0usize;
         let mut headers = Vec::new();
+        let mut last_header_kept = false;
         for (k, v) in c.headers {
+            if !is_salvage_relevant_header(&k) {
+                last_header_kept = false;
+                continue;
+            }
             if headers.len() >= MAX_SALVAGE_HEADERS {
-                break;
+                last_header_kept = false;
+                continue;
             }
             let add = k.len().saturating_add(v.len());
             if header_bytes.saturating_add(add) > MAX_SALVAGE_HEADER_BYTES {
-                break;
+                last_header_kept = false;
+                continue;
             }
             header_bytes += add;
             headers.push((k, v));
+            last_header_kept = true;
         }
         Self {
             headers,
             header_bytes,
+            last_header_kept,
             name: c.name,
             given_filenames: c.given_filenames,
             value: c.value,
@@ -2612,12 +2632,12 @@ impl SalvagePart {
     }
 
     fn push_header_line(&mut self, line: &[u8]) {
-        if self.header_bytes >= MAX_SALVAGE_HEADER_BYTES {
-            return;
-        }
         // Folded header continuation (leading whitespace).
         if line.first().is_some_and(|&c| is_space(c)) {
-            if let Some((_, val)) = self.headers.last_mut() {
+            if self.last_header_kept
+                && self.header_bytes < MAX_SALVAGE_HEADER_BYTES
+                && let Some((_, val)) = self.headers.last_mut()
+            {
                 let rest = chomp(trim_start(line));
                 let room = MAX_SALVAGE_HEADER_BYTES.saturating_sub(self.header_bytes);
                 if room > 1 && !rest.is_empty() {
@@ -2629,28 +2649,35 @@ impl SalvagePart {
             }
             return;
         }
-        if self.headers.len() >= MAX_SALVAGE_HEADERS {
-            return;
-        }
         let Some(colon) = wafi_common::find::byte(b':', line) else {
+            self.last_header_kept = false;
             return;
         };
         // Strip NULs from the header name so `Content-Disposition` is
         // recognized even when a NUL precedes `:` or sits on the line.
         let name: Vec<u8> = line[..colon].iter().copied().filter(|&b| b != 0).collect();
         let name = trim_ascii_slice(&name);
-        if name.is_empty() {
+        if name.is_empty() || !is_salvage_relevant_header(name) {
+            self.last_header_kept = false;
+            return;
+        }
+        if self.headers.len() >= MAX_SALVAGE_HEADERS
+            || self.header_bytes >= MAX_SALVAGE_HEADER_BYTES
+        {
+            self.last_header_kept = false;
             return;
         }
         let value = chomp(trim_start(&line[colon + 1..]));
         let room = MAX_SALVAGE_HEADER_BYTES.saturating_sub(self.header_bytes);
         if name.len() >= room {
+            self.last_header_kept = false;
             return;
         }
         let val_take = value.len().min(room - name.len());
         self.header_bytes += name.len() + val_take;
         self.headers
             .push((name.to_vec(), value[..val_take].to_vec()));
+        self.last_header_kept = true;
     }
 
     fn push_data_line(
@@ -2683,11 +2710,24 @@ impl SalvagePart {
         }
         let mut plain_filenames: Vec<String> = Vec::new();
         let mut star_filenames: Vec<String> = Vec::new();
+        let mut cd_without_plain_filename = 0usize;
+        let mut saw_empty_filename = false;
         for (hdr, val) in &self.headers {
             if !hdr.eq_ignore_ascii_case(b"content-disposition") {
                 continue;
             }
-            salvage_content_disposition(val, &mut names, &mut plain_filenames, &mut star_filenames);
+            let mut hdr_has_plain_filename = false;
+            salvage_content_disposition(
+                val,
+                &mut names,
+                &mut plain_filenames,
+                &mut star_filenames,
+                &mut hdr_has_plain_filename,
+                &mut saw_empty_filename,
+            );
+            if !hdr_has_plain_filename {
+                cd_without_plain_filename += 1;
+            }
         }
         for f in &self.given_filenames {
             if !f.is_empty() {
@@ -2733,20 +2773,32 @@ impl SalvagePart {
         }
 
         // File upload with a non-empty `filename`: expose in `FILES` (matching
-        // `close_part` and legacy `salvage`).
+        // `close_part` and legacy `salvage`). When the part is ambiguous
+        // (duplicate `Content-Disposition` headers, explicit `filename=""`, or
+        // duplicate `name=`), first-wins vs last-wins backends disagree on
+        // whether it is a file or a form field, so emit BOTH views.
         if !plain_filenames.is_empty() {
+            let ambiguous_file =
+                saw_empty_filename || cd_without_plain_filename > 0 || names.len() > 1;
+            if !ambiguous_file {
+                mp.parts.push(Part {
+                    name: primary_name,
+                    filenames: all_filenames,
+                    value: self.value,
+                    raw_value_span,
+                });
+                return;
+            }
             mp.parts.push(Part {
-                name: primary_name,
+                name: primary_name.clone(),
                 filenames: all_filenames,
-                value: self.value,
-                raw_value_span,
+                value: self.value.clone(),
+                raw_value_span: raw_value_span.clone(),
             });
-            return;
-        }
-
-        // `filename*` without `filename`: expose filename in `FILES` for RFC
-        // 2231 backends AND keep the part value as a form field for PHP/v3.
-        if !star_filenames.is_empty() {
+        } else if !star_filenames.is_empty() {
+            // `filename*` / RFC 2231 `filename*0..` without `filename`: expose
+            // filename in `FILES` for RFC 2231 backends AND keep the part value
+            // as a form field for PHP/v3.
             mp.parts.push(Part {
                 name: primary_name.clone(),
                 filenames: star_filenames,
@@ -2913,19 +2965,92 @@ fn salvage_lines(
     }
 }
 
-/// Leniently extract `name`, `filename`, and `filename*` parameters from a
-/// `Content-Disposition` value, ignoring whatever disposition token precedes
-/// the first `;` and tolerating NUL bytes, whitespace around `=`, single or
-/// double quotes, unquoted tokens, unknown parameters, and repeated parameters.
+/// Parse an RFC 2231 continuation parameter name `<base>*<0..63>[*]`.
+fn parse_rfc2231_section(param: &[u8], base: &[u8]) -> Option<(usize, bool)> {
+    if param.len() <= base.len() + 1 || !param[..base.len()].eq_ignore_ascii_case(base) {
+        return None;
+    }
+    if param[base.len()] != b'*' {
+        return None;
+    }
+    let rest = &param[base.len() + 1..];
+    let (digits, is_ext) = match rest.strip_suffix(b"*") {
+        Some(d) => (d, true),
+        None => (rest, false),
+    };
+    if digits.is_empty() || digits.len() > 2 || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let idx: usize = std::str::from_utf8(digits).ok()?.parse().ok()?;
+    (idx < 64).then_some((idx, is_ext))
+}
+
+/// Assemble contiguous RFC 2231 `<param>*0`, `<param>*1`, ... sections.
+fn assemble_rfc2231_sections(
+    plain_sections: &[Option<Vec<u8>>; 64],
+    ext_sections: &[Option<Vec<u8>>; 64],
+    out: &mut Vec<String>,
+) {
+    for prefer_plain in [true, false] {
+        let mut assembled = Vec::new();
+        for idx in 0..64 {
+            let chosen = if prefer_plain {
+                plain_sections[idx]
+                    .as_deref()
+                    .map(|raw| (false, raw))
+                    .or_else(|| ext_sections[idx].as_deref().map(|raw| (true, raw)))
+            } else {
+                ext_sections[idx]
+                    .as_deref()
+                    .map(|raw| (true, raw))
+                    .or_else(|| plain_sections[idx].as_deref().map(|raw| (false, raw)))
+            };
+            let Some((is_ext, raw)) = chosen else {
+                break;
+            };
+            if is_ext {
+                if idx == 0 {
+                    assembled.extend_from_slice(&decode_lenient_ext_value(raw));
+                } else {
+                    assembled.extend_from_slice(&wafi_common::percent::decode(raw));
+                }
+            } else {
+                assembled.extend_from_slice(raw);
+            }
+            if assembled.len() > 256 {
+                break;
+            }
+        }
+        let clean = trim_ascii_slice(&assembled);
+        if !clean.is_empty() && clean.len() <= 256 {
+            let s = crate::bytes::text(clean);
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+}
+
+/// Leniently extract `name`, `filename`, `filename*`, and RFC 2231 `name*` /
+/// `name*0..63` / `filename*0..63` parameters from a `Content-Disposition`
+/// value, ignoring whatever disposition token precedes the first `;` and
+/// tolerating NUL bytes, whitespace around `=`, single or double quotes,
+/// unquoted tokens, unknown parameters, and repeated parameters.
 fn salvage_content_disposition(
     v: &[u8],
     names: &mut Vec<String>,
     plain_filenames: &mut Vec<String>,
     star_filenames: &mut Vec<String>,
+    hdr_has_plain_filename: &mut bool,
+    saw_empty_filename: &mut bool,
 ) {
     let Some(first_semi) = wafi_common::find::byte(b';', v) else {
         return;
     };
+    let mut name_plain: [Option<Vec<u8>>; 64] = std::array::from_fn(|_| None);
+    let mut name_ext: [Option<Vec<u8>>; 64] = std::array::from_fn(|_| None);
+    let mut file_plain: [Option<Vec<u8>>; 64] = std::array::from_fn(|_| None);
+    let mut file_ext: [Option<Vec<u8>>; 64] = std::array::from_fn(|_| None);
     let mut p = first_semi + 1;
     while p < v.len() {
         while p < v.len() && matches!(v[p], b' ' | b'\t' | b'\r' | b'\n' | b';' | 0) {
@@ -2994,10 +3119,32 @@ fn salvage_content_disposition(
             if !s.is_empty() && !names.contains(&s) {
                 names.push(s);
             }
+        } else if param.eq_ignore_ascii_case(b"name*") {
+            let decoded = decode_lenient_ext_value(&value);
+            let s = crate::bytes::text(&decoded);
+            if !s.is_empty() && !names.contains(&s) {
+                names.push(s);
+            }
+        } else if let Some((idx, is_ext)) = parse_rfc2231_section(param, b"name") {
+            if value.len() <= 256 {
+                let slot = if is_ext {
+                    &mut name_ext[idx]
+                } else {
+                    &mut name_plain[idx]
+                };
+                if slot.is_none() {
+                    *slot = Some(value);
+                }
+            }
         } else if param.eq_ignore_ascii_case(b"filename") {
             let s = crate::bytes::text(&value);
-            if !s.is_empty() && !plain_filenames.contains(&s) {
-                plain_filenames.push(s);
+            if s.is_empty() {
+                *saw_empty_filename = true;
+            } else {
+                *hdr_has_plain_filename = true;
+                if !plain_filenames.contains(&s) {
+                    plain_filenames.push(s);
+                }
             }
         } else if param.eq_ignore_ascii_case(b"filename*") {
             let decoded = decode_lenient_ext_value(&value);
@@ -3005,8 +3152,21 @@ fn salvage_content_disposition(
             if !s.is_empty() && !star_filenames.contains(&s) {
                 star_filenames.push(s);
             }
+        } else if let Some((idx, is_ext)) = parse_rfc2231_section(param, b"filename") {
+            if value.len() <= 256 {
+                let slot = if is_ext {
+                    &mut file_ext[idx]
+                } else {
+                    &mut file_plain[idx]
+                };
+                if slot.is_none() {
+                    *slot = Some(value);
+                }
+            }
         }
     }
+    assemble_rfc2231_sections(&name_plain, &name_ext, names);
+    assemble_rfc2231_sections(&file_plain, &file_ext, star_filenames);
 }
 
 /// Lenient RFC 8187 / RFC 2231 `charset'lang'percent-encoded` decoder.
@@ -3048,10 +3208,11 @@ fn salvage_on_ct_headers<S: AsRef<str>>(
     }
 }
 
-/// True iff `body` contains a line-level boundary delimiter `--<boundary>`
-/// (start-of-body or immediately after `\n`, optional trailing `--` and
-/// whitespace). Used to filter candidate boundaries so short prefix tokens
-/// (`a`, `ab`, `abc`) cannot match inside `--abcd` and evict real boundaries.
+/// True iff `body` contains a line-level non-closing part delimiter
+/// `--<boundary>` (start-of-body or immediately after `\n`, optional trailing
+/// LWSP, NOT closing `--<boundary>--`). Used to filter candidate boundaries so
+/// short prefix tokens and closing-only preamble decoys (`--d--`) cannot evict
+/// real boundaries.
 fn body_has_delimiter(body: &[u8], boundary: &[u8]) -> bool {
     let delimiter = [b"--", boundary].concat();
     let finder = wafi_common::find::Finder::new(&delimiter);
@@ -3065,7 +3226,7 @@ fn body_has_delimiter(body: &[u8], boundary: &[u8]) -> bool {
             let content = body[idx..line_end]
                 .strip_suffix(b"\r")
                 .unwrap_or(&body[idx..line_end]);
-            if is_lenient_delimiter(content, boundary, false).is_some() {
+            if is_lenient_delimiter(content, boundary, false) == Some(false) {
                 return true;
             }
         }
@@ -3195,39 +3356,38 @@ fn salvage_boundaries_from_headers<S: AsRef<str>>(
         qb_comma: BoundaryPass,
     }
 
+    const MAX_CT_SCAN_BYTES: usize = 64 * 1024;
+    const CT_HEAD_TAIL_BYTES: usize = 32 * 1024;
+
     let mut passes: Vec<HeaderBoundaryPasses> = Vec::with_capacity(header_indices.len());
     for idx in header_indices {
         let ct = content_types[idx].as_ref();
         let is_multipart = is_multipart_ct_prefix(ct);
-        let bytes = &ct.as_bytes()[..ct.len().min(8192)];
+        let raw_bytes = ct.as_bytes();
+        // Scan up to 64 KiB directly (covering HTTP/1.1 16 KiB and HTTP/2 64 KiB
+        // header limits); if a header exceeds 64 KiB, scan both the leading
+        // 32 KiB (first-wins) and trailing 32 KiB (last-wins) so large earlier
+        // padding parameters can never truncate away a trailing `boundary=`.
+        let slices: [&[u8]; 2] = if raw_bytes.len() <= MAX_CT_SCAN_BYTES {
+            [raw_bytes, &[]]
+        } else {
+            let tail_start = raw_bytes.len() - CT_HEAD_TAIL_BYTES;
+            [&raw_bytes[..CT_HEAD_TAIL_BYTES], &raw_bytes[tail_start..]]
+        };
 
         let mut semi_pass = BoundaryPass::new();
-        collect_boundary_params(
-            bytes,
-            false,
-            false,
-            &mut semi_pass.direct,
-            &mut semi_pass.lowercase,
-            &mut semi_pass.plain_sections,
-            &mut semi_pass.ext_sections,
-        );
-
         let mut comma_pass = BoundaryPass::new();
-        collect_boundary_params(
-            bytes,
-            true,
-            false,
-            &mut comma_pass.direct,
-            &mut comma_pass.lowercase,
-            &mut comma_pass.plain_sections,
-            &mut comma_pass.ext_sections,
-        );
+        let mut qb_semi = BoundaryPass::new();
+        let mut qb_comma = BoundaryPass::new();
 
-        if bytes.contains(&b'\'') {
+        for bytes in slices {
+            if bytes.is_empty() {
+                continue;
+            }
             collect_boundary_params(
                 bytes,
                 false,
-                true,
+                false,
                 &mut semi_pass.direct,
                 &mut semi_pass.lowercase,
                 &mut semi_pass.plain_sections,
@@ -3236,39 +3396,52 @@ fn salvage_boundaries_from_headers<S: AsRef<str>>(
             collect_boundary_params(
                 bytes,
                 true,
-                true,
+                false,
                 &mut comma_pass.direct,
                 &mut comma_pass.lowercase,
                 &mut comma_pass.plain_sections,
                 &mut comma_pass.ext_sections,
             );
-        }
-
-        // Dedicated quote-blind passes when quotes appear: kept separate from
-        // `semi_pass`/`comma_pass` so decoy `boundary=` params can never evict
-        // first/last quote-blind, shadowed-only, lowercase, or cross-separator
-        // quoted boundaries from `MAX_PROBES`.
-        let mut qb_semi = BoundaryPass::new();
-        let mut qb_comma = BoundaryPass::new();
-        if bytes.contains(&b'"') || bytes.contains(&b'\'') {
-            collect_boundary_params_quote_blind(
-                bytes,
-                false,
-                &mut qb_semi.direct,
-                &mut qb_semi.quoted,
-                &mut qb_semi.lowercase,
-                &mut qb_semi.plain_sections,
-                &mut qb_semi.ext_sections,
-            );
-            collect_boundary_params_quote_blind(
-                bytes,
-                true,
-                &mut qb_comma.direct,
-                &mut qb_comma.quoted,
-                &mut qb_comma.lowercase,
-                &mut qb_comma.plain_sections,
-                &mut qb_comma.ext_sections,
-            );
+            if bytes.contains(&b'\'') {
+                collect_boundary_params(
+                    bytes,
+                    false,
+                    true,
+                    &mut semi_pass.direct,
+                    &mut semi_pass.lowercase,
+                    &mut semi_pass.plain_sections,
+                    &mut semi_pass.ext_sections,
+                );
+                collect_boundary_params(
+                    bytes,
+                    true,
+                    true,
+                    &mut comma_pass.direct,
+                    &mut comma_pass.lowercase,
+                    &mut comma_pass.plain_sections,
+                    &mut comma_pass.ext_sections,
+                );
+            }
+            if bytes.contains(&b'"') || bytes.contains(&b'\'') {
+                collect_boundary_params_quote_blind(
+                    bytes,
+                    false,
+                    &mut qb_semi.direct,
+                    &mut qb_semi.quoted,
+                    &mut qb_semi.lowercase,
+                    &mut qb_semi.plain_sections,
+                    &mut qb_semi.ext_sections,
+                );
+                collect_boundary_params_quote_blind(
+                    bytes,
+                    true,
+                    &mut qb_comma.direct,
+                    &mut qb_comma.quoted,
+                    &mut qb_comma.lowercase,
+                    &mut qb_comma.plain_sections,
+                    &mut qb_comma.ext_sections,
+                );
+            }
         }
 
         passes.push(HeaderBoundaryPasses {
@@ -3280,49 +3453,62 @@ fn salvage_boundaries_from_headers<S: AsRef<str>>(
         });
     }
 
-    const MAX_PROBES: usize = 64;
-    let mut probes: Vec<String> = Vec::new();
-    let push_probe = |probes: &mut Vec<String>, cand: &str| {
+    const MAX_PROBES_PER_BUCKET: usize = 32;
+    struct ProbeBuckets {
+        first: Vec<String>,
+        last: Vec<String>,
+        lowercase: Vec<String>,
+        rfc2231: Vec<String>,
+        other: Vec<String>,
+    }
+    let mut buckets = ProbeBuckets {
+        first: Vec::new(),
+        last: Vec::new(),
+        lowercase: Vec::new(),
+        rfc2231: Vec::new(),
+        other: Vec::new(),
+    };
+    let push_bucket = |bucket: &mut Vec<String>, cand: &str| {
         if skip == Some(cand) {
             return;
         }
-        if probes.len() < MAX_PROBES && !probes.iter().any(|existing| existing == cand) {
-            probes.push(cand.to_string());
+        if bucket.len() < MAX_PROBES_PER_BUCKET && !bucket.iter().any(|existing| existing == cand) {
+            bucket.push(cand.to_string());
         }
     };
 
     let (mp_passes, other_passes): (Vec<&HeaderBoundaryPasses>, Vec<&HeaderBoundaryPasses>) =
         passes.iter().partition(|p| p.is_multipart);
 
-    let collect_group = |group: &[&HeaderBoundaryPasses], probes: &mut Vec<String>| {
+    let collect_group = |group: &[&HeaderBoundaryPasses], buckets: &mut ProbeBuckets| {
         if group.is_empty() {
             return;
         }
         // 1. First-wins across headers (quote-aware, quote-blind, shadowed-only
-        //    direct & quoted, and exact-lowercase `boundary=` for PHP parity).
+        //    direct & quoted) and exact-lowercase `boundary=` for PHP parity.
         if let Some(first) = group.iter().find_map(|p| p.semi.direct.first()) {
-            push_probe(probes, first);
+            push_bucket(&mut buckets.first, first);
         }
         if let Some(first) = group.iter().find_map(|p| p.comma.direct.first()) {
-            push_probe(probes, first);
+            push_bucket(&mut buckets.first, first);
         }
         if let Some(first) = group.iter().find_map(|p| p.qb_semi.direct.first()) {
-            push_probe(probes, first);
+            push_bucket(&mut buckets.first, first);
         }
         if let Some(first) = group.iter().find_map(|p| p.qb_comma.direct.first()) {
-            push_probe(probes, first);
+            push_bucket(&mut buckets.first, first);
         }
         if let Some(first) = group.iter().find_map(|p| p.qb_semi.quoted.first()) {
-            push_probe(probes, first);
+            push_bucket(&mut buckets.first, first);
         }
         if let Some(first) = group.iter().find_map(|p| p.qb_comma.quoted.first()) {
-            push_probe(probes, first);
+            push_bucket(&mut buckets.first, first);
         }
         if let Some(first) = group
             .iter()
             .find_map(|p| p.qb_semi.direct.iter().find(|c| !p.semi.direct.contains(c)))
         {
-            push_probe(probes, first);
+            push_bucket(&mut buckets.first, first);
         }
         if let Some(first) = group.iter().find_map(|p| {
             p.qb_comma
@@ -3330,13 +3516,13 @@ fn salvage_boundaries_from_headers<S: AsRef<str>>(
                 .iter()
                 .find(|c| !p.comma.direct.contains(c))
         }) {
-            push_probe(probes, first);
+            push_bucket(&mut buckets.first, first);
         }
         if let Some(first) = group
             .iter()
             .find_map(|p| p.qb_semi.quoted.iter().find(|c| !p.semi.direct.contains(c)))
         {
-            push_probe(probes, first);
+            push_bucket(&mut buckets.first, first);
         }
         if let Some(first) = group.iter().find_map(|p| {
             p.qb_comma
@@ -3344,7 +3530,7 @@ fn salvage_boundaries_from_headers<S: AsRef<str>>(
                 .iter()
                 .find(|c| !p.comma.direct.contains(c))
         }) {
-            push_probe(probes, first);
+            push_bucket(&mut buckets.first, first);
         }
         for first in [
             group.iter().find_map(|p| p.semi.lowercase.first()),
@@ -3355,28 +3541,28 @@ fn salvage_boundaries_from_headers<S: AsRef<str>>(
         .into_iter()
         .flatten()
         {
-            push_probe(probes, first);
+            push_bucket(&mut buckets.lowercase, first);
         }
 
         // 2. Last-wins across headers (quote-aware, quote-blind, shadowed-only
         //    direct & quoted, and exact-lowercase `boundary=`).
         if let Some(last) = group.iter().rev().find_map(|p| p.semi.direct.last()) {
-            push_probe(probes, last);
+            push_bucket(&mut buckets.last, last);
         }
         if let Some(last) = group.iter().rev().find_map(|p| p.comma.direct.last()) {
-            push_probe(probes, last);
+            push_bucket(&mut buckets.last, last);
         }
         if let Some(last) = group.iter().rev().find_map(|p| p.qb_semi.direct.last()) {
-            push_probe(probes, last);
+            push_bucket(&mut buckets.last, last);
         }
         if let Some(last) = group.iter().rev().find_map(|p| p.qb_comma.direct.last()) {
-            push_probe(probes, last);
+            push_bucket(&mut buckets.last, last);
         }
         if let Some(last) = group.iter().rev().find_map(|p| p.qb_semi.quoted.last()) {
-            push_probe(probes, last);
+            push_bucket(&mut buckets.last, last);
         }
         if let Some(last) = group.iter().rev().find_map(|p| p.qb_comma.quoted.last()) {
-            push_probe(probes, last);
+            push_bucket(&mut buckets.last, last);
         }
         if let Some(last) = group.iter().rev().find_map(|p| {
             p.qb_semi
@@ -3385,7 +3571,7 @@ fn salvage_boundaries_from_headers<S: AsRef<str>>(
                 .rev()
                 .find(|c| !p.semi.direct.contains(c))
         }) {
-            push_probe(probes, last);
+            push_bucket(&mut buckets.last, last);
         }
         if let Some(last) = group.iter().rev().find_map(|p| {
             p.qb_comma
@@ -3394,7 +3580,7 @@ fn salvage_boundaries_from_headers<S: AsRef<str>>(
                 .rev()
                 .find(|c| !p.comma.direct.contains(c))
         }) {
-            push_probe(probes, last);
+            push_bucket(&mut buckets.last, last);
         }
         if let Some(last) = group.iter().rev().find_map(|p| {
             p.qb_semi
@@ -3403,7 +3589,7 @@ fn salvage_boundaries_from_headers<S: AsRef<str>>(
                 .rev()
                 .find(|c| !p.semi.direct.contains(c))
         }) {
-            push_probe(probes, last);
+            push_bucket(&mut buckets.last, last);
         }
         if let Some(last) = group.iter().rev().find_map(|p| {
             p.qb_comma
@@ -3412,7 +3598,7 @@ fn salvage_boundaries_from_headers<S: AsRef<str>>(
                 .rev()
                 .find(|c| !p.comma.direct.contains(c))
         }) {
-            push_probe(probes, last);
+            push_bucket(&mut buckets.last, last);
         }
         for last in [
             group.iter().rev().find_map(|p| p.semi.lowercase.last()),
@@ -3423,7 +3609,7 @@ fn salvage_boundaries_from_headers<S: AsRef<str>>(
         .into_iter()
         .flatten()
         {
-            push_probe(probes, last);
+            push_bucket(&mut buckets.lowercase, last);
         }
 
         // 3. RFC 2231 assembled boundaries (first and last headers prioritized
@@ -3447,7 +3633,7 @@ fn salvage_boundaries_from_headers<S: AsRef<str>>(
             assemble_all(p, &mut rfc2231);
         }
         for cand in &rfc2231 {
-            push_probe(probes, cand);
+            push_bucket(&mut buckets.rfc2231, cand);
         }
 
         // 4. Per-header first/last slots so an earlier header full of decoys
@@ -3464,29 +3650,29 @@ fn salvage_boundaries_from_headers<S: AsRef<str>>(
             .into_iter()
             .flatten()
             {
-                push_probe(probes, cand);
+                push_bucket(&mut buckets.other, cand);
             }
         }
 
         // 5. Remaining candidates from headers in this group.
         for p in group {
             for cand in &p.qb_comma.quoted {
-                push_probe(probes, cand);
+                push_bucket(&mut buckets.other, cand);
             }
             for cand in &p.qb_semi.quoted {
-                push_probe(probes, cand);
+                push_bucket(&mut buckets.other, cand);
             }
             for cand in &p.comma.direct {
-                push_probe(probes, cand);
+                push_bucket(&mut buckets.other, cand);
             }
             for cand in &p.semi.direct {
-                push_probe(probes, cand);
+                push_bucket(&mut buckets.other, cand);
             }
             for cand in &p.qb_comma.direct {
-                push_probe(probes, cand);
+                push_bucket(&mut buckets.other, cand);
             }
             for cand in &p.qb_semi.direct {
-                push_probe(probes, cand);
+                push_bucket(&mut buckets.other, cand);
             }
         }
     };
@@ -3494,19 +3680,63 @@ fn salvage_boundaries_from_headers<S: AsRef<str>>(
     // Always prioritize `multipart/...` declarations before non-multipart
     // headers so decoys in `text/plain` headers/parts can never evict a real
     // multipart boundary.
-    collect_group(&mp_passes, &mut probes);
-    collect_group(&other_passes, &mut probes);
+    collect_group(&mp_passes, &mut buckets);
+    collect_group(&other_passes, &mut buckets);
 
-    // Filter against `body` at line-delimiter granularity BEFORE applying the
-    // 4-candidate salvage cap so non-matching decoy, prefix, or unsplit tokens
-    // never evict real body boundaries.
-    let mut out: Vec<String> = Vec::new();
-    for candidate in probes {
-        if body_has_delimiter(body, candidate.as_bytes()) {
-            out.push(candidate);
-            if out.len() >= 4 {
+    // Filter against `body` at non-closing line-delimiter granularity while
+    // reserving dedicated slots for first-wins, last-wins, exact-lowercase
+    // (`boundary=` for PHP parity), and RFC 2231 assembled candidates so
+    // preamble decoys under one parser dialect can never evict another.
+    const MAX_SALVAGE_BOUNDARIES: usize = 6;
+    let mut out: Vec<String> = Vec::with_capacity(MAX_SALVAGE_BOUNDARIES);
+    let mut checked_misses: Vec<String> = Vec::new();
+    let mut try_push = |cand: &str, out: &mut Vec<String>| -> bool {
+        if out.iter().any(|existing| existing == cand) {
+            return true;
+        }
+        if checked_misses.iter().any(|miss| miss == cand) {
+            return false;
+        }
+        if body_has_delimiter(body, cand.as_bytes()) {
+            out.push(cand.to_string());
+            true
+        } else {
+            checked_misses.push(cand.to_string());
+            false
+        }
+    };
+
+    for bucket in [
+        &buckets.first,
+        &buckets.last,
+        &buckets.lowercase,
+        &buckets.rfc2231,
+    ] {
+        if out.len() >= MAX_SALVAGE_BOUNDARIES {
+            break;
+        }
+        for cand in bucket {
+            if try_push(cand, &mut out) {
                 break;
             }
+        }
+    }
+
+    for bucket in [
+        &buckets.first,
+        &buckets.last,
+        &buckets.lowercase,
+        &buckets.rfc2231,
+        &buckets.other,
+    ] {
+        for cand in bucket {
+            if out.len() >= MAX_SALVAGE_BOUNDARIES {
+                break;
+            }
+            let _ = try_push(cand, &mut out);
+        }
+        if out.len() >= MAX_SALVAGE_BOUNDARIES {
+            break;
         }
     }
     out
@@ -4529,5 +4759,130 @@ mod tests {
         assert!(mp.part_headers_limit_exceeded);
         assert!(mp.part_headers.len() * name.len() <= PART_HEADERS_NAME_LIMIT);
         assert_eq!(mp.error, None);
+    }
+
+    #[test]
+    fn batch5d_multipart_salvage_security_fixes() {
+        // Alert 1: Flood of irrelevant X-* headers (>64 headers or >16 KiB)
+        // must not starve Content-Disposition during multipart salvage.
+        let mut flood_body = b"--XyZ\r\n".to_vec();
+        for i in 0..70 {
+            flood_body.extend_from_slice(format!("X-Pad-{i}: {}\r\n", "a".repeat(300)).as_bytes());
+        }
+        // Duplicate Content-Disposition triggers strict parser error -> salvage path.
+        flood_body.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"q\"\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' OR 1=1--\r\n--XyZ--\r\n",
+        );
+        let mp = parse(CT, &flood_body);
+        assert!(mp.error.is_some());
+        assert!(
+            mp.parts
+                .iter()
+                .any(|p| p.filenames.is_empty() && p.name == "q" && p.value == b"' OR 1=1--"),
+            "Alert 1: header flood starved Content-Disposition: {:?}",
+            mp.parts
+        );
+
+        // Alert 2a: Decoy closing delimiter `--A--` must not win over real `--B`.
+        let body_decoy = b"--A--\r\n--B\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' OR 1=1--\r\n--B--\r\n";
+        let mp = super::parse_with_extra_cts(
+            "multipart/form-data; boundary=A",
+            &["multipart/form-data; boundary=B"],
+            body_decoy,
+            None,
+        );
+        assert!(
+            mp.parts
+                .iter()
+                .any(|p| p.filenames.is_empty() && p.name == "q" && p.value == b"' OR 1=1--"),
+            "Alert 2a: decoy closing delimiter prevented real boundary salvage: {:?}",
+            mp.parts
+        );
+
+        // Alert 2b: >4 boundary parameters + >8 KiB Content-Type padding must
+        // still retain the last boundary, lowercase (PHP), and RFC 2231 boundary*.
+        let mut ct_many = "multipart/form-data; boundary=b0; ".to_string();
+        for i in 1..=8 {
+            ct_many.push_str(&format!("boundary=d{i}; "));
+        }
+        ct_many.push_str(&format!("x={}; ", "p".repeat(10_000)));
+        ct_many.push_str("boundary=REAL_LAST");
+        let body_last =
+            b"--REAL_LAST\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nTAIL_SQLI\r\n--REAL_LAST--\r\n";
+        let mp = parse(&ct_many, body_last);
+        assert!(
+            mp.parts
+                .iter()
+                .any(|p| p.filenames.is_empty() && p.name == "q" && p.value == b"TAIL_SQLI"),
+            "Alert 2b: tail boundary lost behind >4 params / >8 KiB padding: {:?}",
+            mp.parts
+        );
+
+        // Alert 2c: RFC 2231 boundary* kept even after 6 decoy boundaries.
+        let ct_star = "multipart/form-data; boundary=d0; boundary=d1; boundary=d2; boundary=d3; boundary=d4; boundary=d5; boundary*=UTF-8''STAR_B";
+        let body_star =
+            b"--STAR_B\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nSTAR_SQLI\r\n--STAR_B--\r\n";
+        let mp = parse(ct_star, body_star);
+        assert!(
+            mp.parts
+                .iter()
+                .any(|p| p.filenames.is_empty() && p.name == "q" && p.value == b"STAR_SQLI"),
+            "Alert 2c: RFC 2231 boundary* evicted by decoys: {:?}",
+            mp.parts
+        );
+
+        // Alert 3: Ambiguous Content-Disposition (one with filename, one without;
+        // or filename="x"; filename="") must emit BOTH file and form-field parts.
+        let body_ambig_1 = b"--XyZ\r\nContent-Disposition: form-data; name=\"q\"\r\nContent-Disposition: form-data; name=\"q\"; filename=\"decoy.txt\"\r\n\r\n' OR 1=1--\r\n--XyZ--\r\n";
+        let mp = parse(CT, body_ambig_1);
+        assert!(
+            mp.parts
+                .iter()
+                .any(|p| p.filenames.iter().any(|f| f == "decoy.txt")),
+            "Alert 3: missing file part: {:?}",
+            mp.parts
+        );
+        assert!(
+            mp.parts
+                .iter()
+                .any(|p| p.filenames.is_empty() && p.name == "q" && p.value == b"' OR 1=1--"),
+            "Alert 3: missing form-field part for ambiguous duplicate CD: {:?}",
+            mp.parts
+        );
+
+        let body_ambig_2 = b"--XyZ\r\nContent-Disposition: form-data; name=\"q\"; filename=\"decoy.txt\"; filename=\"\"\r\n\r\n' OR 2=2--\r\n--XyZ--\r\n";
+        let mp = parse(CT, body_ambig_2);
+        assert!(
+            mp.parts
+                .iter()
+                .any(|p| p.filenames.is_empty() && p.name == "q" && p.value == b"' OR 2=2--"),
+            "Alert 3: empty secondary filename= did not emit form-field part: {:?}",
+            mp.parts
+        );
+
+        // Alert 4: RFC 2231 name*, name*0..N, and filename*0..N decoded during salvage.
+        let body_2231 = b"--XyZ\r\nContent-Disposition: form-data; name*=UTF-8''q%31; name*0=p; name*1=a; name*2=y; filename*0*=UTF-8''sh%65; filename*1=ll.php\r\n\r\n' OR 3=3--\r\n--XyZ--\r\n";
+        let mp = parse(CT, body_2231);
+        assert!(
+            mp.parts
+                .iter()
+                .any(|p| p.filenames.is_empty() && p.name == "q1" && p.value == b"' OR 3=3--"),
+            "Alert 4: name*=UTF-8''q%31 not salvaged: {:?}",
+            mp.parts
+        );
+        assert!(
+            mp.parts
+                .iter()
+                .any(|p| p.filenames.is_empty() && p.name == "pay" && p.value == b"' OR 3=3--"),
+            "Alert 4: name*0..2 not assembled: {:?}",
+            mp.parts
+        );
+        assert!(
+            mp.parts
+                .iter()
+                .any(|p| p.filenames.iter().any(|f| f == "shell.php")),
+            "Alert 4: filename*0*..1 not assembled: {:?}",
+            mp.parts
+        );
     }
 }
