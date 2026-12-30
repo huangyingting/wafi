@@ -1,30 +1,64 @@
 # Performance practices: what optimising WaFi taught
 
 The rules this project optimises by, each with the measurement that taught
-it. They come from replacing about thirty crates and from tuning the
-gateway against nginx. The details are elsewhere:
+it. They come from replacing about thirty third-party crates with in-house
+code and from tuning the gateway against nginx. Read this page before
+optimising anything: it says how to choose what to work on, how to measure
+so that a number means something, and how to find the cause before
+changing code.
 
+Where to find more:
+
+- [performance-architecture.md](performance-architecture.md): how the
+  gateway is built for speed (threads, the request path, the WAF's
+  pipeline, the release build), and the measuring tools in one table
+  (its §1.7).
 - [performance-tuning.md](performance-tuning.md): the gateway's serving path
-  lesson by lesson (TLS, syscalls, allocations, futures, thread per core,
-  replacing hyper). Its §16 checklist is the network-side companion to this
-  page.
+  measured section by section (TLS, syscalls, allocations, futures, a
+  runtime per core, replacing hyper, PGO). Its §16 checklist is the
+  network-side companion to this page.
+- [component-results.md](component-results.md): each replaced component
+  against the crate it replaced and the best in its class.
 - [testing.md](testing.md): how every gate runs.
-- The issues indexed by #97: one per area. #84–#86 cover the classifier,
-  kernels and tokenizer; #87 YAML/NFC/IDNA; #88 JSON Schema; #89 Redis; #90
-  codecs/LRU/metrics; #91 the WAF; #92 measuring; #93 profiling; #94
-  replacing crates; #95 the policy; #96 Azure CPUs; #98 precision. Final
-  numbers are in #100.
+- Sources: one GitHub issue per area, indexed by issue #97. The classifier,
+  its kernels and tokenizer (#84–#86); YAML, NFC and IDNA (#87); JSON
+  Schema (#88); Redis (#89); codecs, the LRU cache and metrics (#90); the
+  WAF (#91); measuring (#92); profiling (#93); replacing crates (#94); the
+  optimisation policy (#95); Azure CPU families (#96); classifier
+  precision (#98); final numbers (#100). Issue numbers below name the
+  source of a lesson, not the lesson.
+
+Terms used below: **callgrind** is valgrind's tool that counts the
+instructions a program executes, exactly and independently of machine
+load; the **build VM** is the 48-core Azure VM where builds, tests and
+callgrind runs happen, and a **rig** is a set of three Azure VMs (proxy,
+client, backend) for end-to-end load tests ([build-and-rigs.md](build-and-rigs.md));
+the **portable path** is code that uses only the architecture's baseline
+instructions (§5).
+
+## Contents
+
+1. [Decide what to work on](#1-decide-what-to-work-on)
+2. [Measure so the number means something](#2-measure-so-the-number-means-something)
+3. [Find the cause before fixing](#3-find-the-cause-before-fixing)
+4. [Fix: algorithm and data layout first](#4-fix-algorithm-and-data-layout-first)
+5. [CPU instructions second](#5-cpu-instructions-second)
+6. [Replacing a crate: the procedure](#6-replacing-a-crate-the-procedure)
+7. [Security and speed together](#7-security-and-speed-together)
+8. [Precision (the classifier)](#8-precision-the-classifier)
+9. [Keep the results reproducible](#9-keep-the-results-reproducible)
 
 ## 1. Decide what to work on
 
 1. **Profile with the feature on and off before choosing.** With the WAF off
    (#83) and on (#91), the gateway's profiles point at different work; the
-   full CRS is 50–80% of the gateway's CPU with it on. The profile, not
-   intuition, sets the order.
+   full OWASP Core Rule Set (CRS) is 50–80% of the gateway's CPU with it
+   on. The profile, not intuition, sets the order.
 2. **Rank replacements twice: by packages that leave the tree, and by time
    on the request path.** Intuition picked `sha2`, `thiserror`, `arc-swap`
-   and `indexmap` as easy wins for the supply chain; each removes 0
-   packages, because hyper, rustls or wasmtime keep them (#94).
+   and `indexmap` as easy wins for the supply chain; each removed 0
+   packages, because hyper, rustls or wasmtime (then dependencies) kept
+   them (#94).
 3. **Test real inputs, not only the suite.** JSON Schema passed its whole
    conformance suite while one real OpenAPI description took 49.5 s to
    compile (now 151 ms). A corpus of 13 public files found it in one run
@@ -35,26 +69,34 @@ gateway against nginx. The details are elsewhere:
 
 ## 2. Measure so the number means something
 
-The development machine is shared (8 cores, other builds running), and its
-timings lie.
+The development machine (8 cores, shared with other builds and agents)
+gives timings that lie.
 
-1. **Run a null A/B first.** Identical binaries differed by up to 13.5% in
-   wall time there (#91). If a null A/B isn't flat, switch to a measure the
-   load does not move:
+1. **Run a null A/B first**: measure two identical binaries against each
+   other. Identical binaries differed by up to 13.5% in wall time on the
+   development machine (#91). If a null A/B isn't flat, switch to a
+   measure the load does not move:
    - **instructions** from callgrind (±0.1%, catches 4% changes): see
      `scripts/bench/callgrind-check.sh`;
    - **CPU time per operation** for concurrent work (#89).
-   Azure VMs expose no hardware counters (`perf stat` gives no cycles,
-   cache or branch misses there). Simulate them instead: callgrind with
-   cache and branch simulation per CPU family, and cycles from the CPU
-   time of the real binary pinned to one core of a leased rig's idle
-   proxy VM at a measured clock (`scripts/profile/`: `cg-sim.sh`,
-   `cg_costs.py`, `gw-cpu.sh`, `native-cpu.sh`, `freq.c`;
-   docs/performance-tuning.md §26). Native timing there resolves about 3%
-   and more; smaller changes are judged on exact counts (instructions,
-   locked instructions, allocations), and microbenchmarks on the quiet
-   rig, alternating builds: code placement alone moves a 20 ns case by
-   up to 25% between builds (docs/component-results.md, HTTP types).
+
+   **Without hardware counters.** Azure VMs expose no hardware
+   performance counters (`perf stat` gives no cycles, cache or branch
+   misses there). Simulate them instead:
+   - callgrind with cache and branch simulation, configured with each CPU
+     family's cache sizes (`scripts/profile/cg-sim.sh`, `cg_costs.py`,
+     `gw-cg.sh`);
+   - cycles from the CPU time of the real binary pinned to one core of a
+     leased rig's otherwise idle proxy VM, at the core's measured clock
+     (`scripts/profile/gw-cpu.sh`, `native-cpu.sh`, `freq.c`).
+
+   What these showed: [performance-tuning.md](performance-tuning.md) §26
+   and §27. Native timing there resolves changes of about 3% and more;
+   smaller changes are judged on exact counts (instructions, locked
+   instructions, allocations), and microbenchmarks on a quiet rig,
+   alternating builds: code placement alone moves a 20 ns case by up to
+   25% between builds ([component-results.md](component-results.md), HTTP
+   types).
 2. **Instructions can mislead when an allocator is in the loop.** Measured
    by difference (n vs 2n iterations), the same benchmark moved by ±20%
    between runs because glibc's malloc took different paths
@@ -81,8 +123,9 @@ timings lie.
    `Mutex` was fastest at 1 thread and collapsed at 8 (#90).
 5. **Confirm on a quiet VM of each CPU family** before claiming a result,
    above all contended ones. The LRU's 8-thread case was a 1.62× win on the
-   busy machine and a 0.89× loss on a quiet one (#90). Use
-   `scripts/bench/verify-vm.sh` and the families in
+   busy development machine and a 0.89× loss on a quiet VM (#90). Use
+   `scripts/bench/verify-vm.sh` (a Spot VM created on demand) or a leased
+   rig (`scripts/ci/rig-lease.sh`), and the families in
    [azure-vm-sizes.md](azure-vm-sizes.md).
 6. **Use the shipping build profile and the real shapes.** Kernels tuned on
    large square products, in a scratch crate with default settings, or on
@@ -104,7 +147,7 @@ timings lie.
     own baseline, and "faster than the crate replaced" rests on time
     measured on a quiet machine. Two such cases:
     - MD5 from 1 KiB up: about 12% more instructions than md-5, 22% less
-      time (the constants loaded off the round's critical path; §4);
+      time (the constants loaded off the round's critical path; §3);
     - a metrics `counter_vec` lookup with 3 labels: 275 instructions
       against prometheus's 250, but 27.3 ns against 36.0 ns (build VM,
       2026-12-28; 2 labels: 207 against 220). A variant hashing and
@@ -119,7 +162,7 @@ timings lie.
    and name the technique. "Use SIMD to cover it" is not an answer. The
    cases so far:
 
-   | Reference | Why it won | Issue |
+   | Reference | Why it won | Source |
    | --- | --- | --- |
    | ICU4X (NFC, IDNA) | code-point tries and quick-check tables | #87 |
    | RustCrypto SHA-1, portable | a fully unrolled round, rolling schedule (#91); passed by moving the schedule to SSE2/NEON, interleaved with the rounds, the words through memory | #127 |
@@ -128,7 +171,7 @@ timings lie.
    | HF tokenizers | nothing of theirs: our hash-map trie, hashed per byte | #86 |
    | gemm, AVX-512 | k unrolled by 4; our panels only 4-byte aligned | #85 |
    | jsonschema, validate-only | specialised validators, no error bookkeeping | #88 |
-   | foldhash | the length folded in by rotating a secret (1 cycle), one multiply up to 16 bytes | this page, §4 |
+   | foldhash | the length folded in by rotating a secret (1 cycle), one multiply up to 16 bytes | this page, §7 |
    | nginx, HTTP/1.1 | no per-request allocations, small state | performance-tuning.md §18–20 |
 
 2. **"Level with the reference" needs a reason.** "The same instructions"
@@ -150,7 +193,7 @@ timings lie.
 6. **A slowdown in code nobody changed is a lead, not noise.** With LTO
    and one codegen unit, a change elsewhere can move inlining decisions:
    libinjection's `parse_word`, untouched, cost 735 more instructions per
-   call after the WAF's variables batch. Diff instructions per function
+   call after an unrelated change to how the WAF reads its variables. Diff instructions per function
    (callgrind, symbols on, paths normalised) and check the call counts
    match; if they do, the work is the same and the code generation moved.
    There the cause was a `contains()` over a 33-byte set for every input
@@ -202,7 +245,7 @@ timings lie.
    setvar, a per-transaction `Arc` clone, bookkeeping before every rule.
    Moving the rare work into one `#[inline(never)]` function called only
    on a match, a byte compare for the common case (`tx`), borrowing instead
-   of cloning, and recording state only where it is read brought the batch
+   of cloning, and recording state only where it is read brought the cost
    back below where it started.
 9. **Watch what a hot closure captures.** Adding `ctl:` removals by
    message to the WAF cost 1–2% per request though no request used them.
@@ -311,6 +354,10 @@ crate it replaced in every measured case (AGENTS.md §2).
 
 ## 8. Precision (the classifier)
 
+The classifier is the gateway's prompt-injection model (a DeBERTa network,
+`crates/wafi-classifier`), run on the CPU. It computes in `f16` by default;
+`bf16` and `int8` are opt-in ([gateway.md](gateway.md)).
+
 1. **Judge a reduced precision by the verdicts it changes,** on a set built
    to change them (near-threshold texts), not by average error (#98).
 2. **Emulate a numeric scheme in the existing code before writing kernels
@@ -326,9 +373,11 @@ crate it replaced in every measured case (AGENTS.md §2).
 | --- | --- | --- |
 | each replaced component | `cd tools/compare && cargo bench --bench <name>` | the replaced crate |
 | instruction gate (CI) | `scripts/bench/callgrind-check.sh` | stored baseline |
-| WAF engine | `cargo bench -p wafi-modsec` (`libmodsec-compare` feature) | libmodsecurity v3 |
-| whole gateway | `scripts/bench/rig.sh up`, `scripts/bench/run.py proxies` | nginx, Caddy |
-| profiles | `scripts/profile/profile.sh [scenario]` | before/after |
+| WAF engine | `scripts/bench/waf-compare/run.sh` on a quiet VM ([waf-engine-benchmark.md](waf-engine-benchmark.md)); `cargo bench -p wafi-modsec --features libmodsec-compare --bench libmodsec_compare` where libmodsecurity is installed | libmodsecurity v3, Coraza |
+| instructions and allocations per request, whole gateway | `alloc_per_request` under callgrind (`crates/wafi-gateway/examples/alloc_per_request.rs`) | before/after |
+| native CPU per request, A/B of builds | `scripts/profile/gw-cpu.sh` on a leased rig's proxy VM | before/after |
+| whole gateway under load | `RIG=n scripts/bench/proxies/run.sh <out> <category>` ([scripts/bench/proxies/README.md](../scripts/bench/proxies/README.md)) | nginx, HAProxy, Envoy, Caddy |
+| profiles | `scripts/profile/profile.sh [scenario]` (locally), `scripts/bench/proxies/profile.sh` (on a rig) | before/after |
 
 - Scripts go in the repository; results, profiles and test data in
   `~/wafi-work/`; `/tmp` holds build caches only.
