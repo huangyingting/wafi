@@ -1,0 +1,1308 @@
+//! Input (request / prompt / tool-argument) inspection and redaction.
+
+use wafi_common::json::Value;
+
+use super::content_safety;
+use super::cross_scan::scan_cross_segment_spans;
+use super::detectors::{self, Finding};
+use super::injection_model::{self, Verdict};
+use super::schema::*;
+use super::{Blocked, LlmGuard, Mode, Report, unescape_json_with_map};
+
+impl LlmGuard {
+    fn has_input_guards(&self) -> bool {
+        !self.input.is_empty()
+            || self.injection != Mode::Off
+            || self.injection_model.is_some()
+            || self
+                .content_safety
+                .as_ref()
+                .is_some_and(|c| c.config.prompt_shields != Mode::Off || c.config.harm != Mode::Off)
+    }
+
+    fn scan_and_redact_text(
+        &self,
+        text: &mut String,
+        report: &mut Report,
+        blocked: &mut Option<String>,
+    ) {
+        let findings = self.input.scan(text);
+        for (f, mode) in &findings {
+            report.add(*mode, &f.kind);
+            if *mode == Mode::Block {
+                blocked.get_or_insert_with(|| format!("{} in the prompt", f.kind));
+            }
+        }
+        let redactions: Vec<Finding> = findings
+            .into_iter()
+            .filter(|(_, m)| *m == Mode::Redact)
+            .map(|(f, _)| f)
+            .collect();
+        if !redactions.is_empty() {
+            *text = detectors::redact(text, &redactions);
+        }
+        if self.injection != Mode::Off {
+            for name in self.injections.check(text) {
+                report.add(self.injection, &format!("injection:{name}"));
+                if self.injection == Mode::Block {
+                    blocked.get_or_insert_with(|| "prompt injection".into());
+                }
+            }
+        }
+    }
+
+    fn scan_readonly_text(&self, text: &str, report: &mut Report, blocked: &mut Option<String>) {
+        for (f, mode) in self.input.scan(text) {
+            match mode {
+                Mode::Block | Mode::Redact => {
+                    // Cross-field / cross-turn findings on a synthetic joined
+                    // buffer cannot be redacted in place: fail closed rather
+                    // than silently forwarding unredacted secrets or PII.
+                    report.add(Mode::Block, &f.kind);
+                    blocked.get_or_insert_with(|| format!("{} in the prompt", f.kind));
+                }
+                other => {
+                    report.add(other, &f.kind);
+                }
+            }
+        }
+        if self.injection != Mode::Off {
+            for name in self.injections.check(text) {
+                report.add(self.injection, &format!("injection:{name}"));
+                if self.injection == Mode::Block {
+                    blocked.get_or_insert_with(|| "prompt injection".into());
+                }
+            }
+        }
+    }
+
+    /// Scan and redact a slice of text fragments joined by `sep`, mapping any
+    /// cross-boundary `Mode::Redact` findings back onto each contributing
+    /// fragment in place so secrets/PII split across content parts cannot
+    /// escape redaction or blocking.
+    fn scan_and_redact_joined_parts(
+        &self,
+        parts: &mut [&mut String],
+        sep: &str,
+        report: &mut Report,
+        blocked: &mut Option<String>,
+    ) {
+        let mut joined = String::new();
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(parts.len());
+        for (idx, part) in parts.iter().enumerate() {
+            if idx > 0 && !sep.is_empty() {
+                joined.push_str(sep);
+            }
+            let start = joined.len();
+            joined.push_str(part);
+            let end = joined.len();
+            spans.push((start, end));
+        }
+
+        let findings = self.input.scan(&joined);
+        for (f, mode) in &findings {
+            report.add(*mode, &f.kind);
+            if *mode == Mode::Block {
+                blocked.get_or_insert_with(|| format!("{} in the prompt", f.kind));
+            }
+        }
+        let redactions: Vec<Finding> = findings
+            .into_iter()
+            .filter(|(_, m)| *m == Mode::Redact)
+            .map(|(f, _)| f)
+            .collect();
+        if !redactions.is_empty() {
+            for (part, (ps, pe)) in parts.iter_mut().zip(spans.iter().copied()) {
+                let mut local_edits: Vec<(usize, usize, String)> = Vec::new();
+                for f in &redactions {
+                    if f.start < pe && f.end > ps {
+                        let ls = f.start.max(ps) - ps;
+                        let le = f.end.min(pe) - ps;
+                        let replacement = if f.start >= ps {
+                            format!("[REDACTED:{}]", f.kind)
+                        } else {
+                            String::new()
+                        };
+                        local_edits.push((ls, le, replacement));
+                    }
+                }
+                for (ls, le, repl) in local_edits.into_iter().rev() {
+                    part.replace_range(ls..le, &repl);
+                }
+            }
+        }
+
+        if self.injection != Mode::Off {
+            for name in self.injections.check(&joined) {
+                report.add(self.injection, &format!("injection:{name}"));
+                if self.injection == Mode::Block {
+                    blocked.get_or_insert_with(|| "prompt injection".into());
+                }
+            }
+        }
+    }
+
+    /// Scan and redact a multi-part text sequence (`messages[].content` array
+    /// or `prediction.content` array), checking both direct concatenation
+    /// (catches subword/character splits) and space-separated joining (catches
+    /// word-level splits without whitespace). Returns `(concat, optional_spaced)`.
+    fn inspect_text_parts(
+        &self,
+        parts: &mut [&mut String],
+        report: &mut Report,
+        blocked: &mut Option<String>,
+    ) -> (String, Option<String>) {
+        if parts.is_empty() {
+            return (String::new(), None);
+        }
+        if parts.len() == 1 {
+            self.scan_and_redact_text(parts[0], report, blocked);
+            return (parts[0].clone(), None);
+        }
+        self.scan_and_redact_joined_parts(parts, "", report, blocked);
+        let concat_mid: String = parts.iter().map(|p| p.as_str()).collect();
+        let spaced_mid: String = parts
+            .iter()
+            .filter(|p| !p.is_empty())
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if spaced_mid != concat_mid {
+            self.scan_and_redact_joined_parts(parts, " ", report, blocked);
+        }
+        let concat: String = parts.iter().map(|p| p.as_str()).collect();
+        let spaced: String = parts
+            .iter()
+            .filter(|p| !p.is_empty())
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let extra = (!spaced.is_empty() && spaced != concat).then_some(spaced);
+        (concat, extra)
+    }
+
+    /// Recursively inspect (and redact) EVERY object key and string value in a
+    /// JSON subtree (`tools`, `functions`, `response_format`, `tool_choice`,
+    /// `prediction`, or arbitrary extra request fields), collecting non-
+    /// boilerplate strings for aggregated ML / Content Safety inspection.
+    fn inspect_json_tree(
+        &self,
+        value: &mut Value,
+        report: &mut Report,
+        blocked: &mut Option<String>,
+        collected: &mut Vec<String>,
+        skip_structural: bool,
+    ) {
+        match value {
+            Value::String(s) => {
+                self.scan_and_redact_text(s, report, blocked);
+                if !s.is_empty() && !(skip_structural && is_structural_schema_value(s)) {
+                    collected.push(s.clone());
+                }
+            }
+            Value::Number(n) => {
+                let mut num_str = n.to_string();
+                if num_str.len() >= 8 {
+                    let orig = num_str.clone();
+                    self.scan_and_redact_text(&mut num_str, report, blocked);
+                    if num_str != orig {
+                        *value = Value::String(num_str.clone());
+                    }
+                }
+                if !num_str.is_empty() {
+                    collected.push(num_str);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    self.inspect_json_tree(item, report, blocked, collected, skip_structural);
+                }
+            }
+            Value::Object(map) => {
+                let mut renames: Vec<(String, String)> = Vec::new();
+                for k in map.keys() {
+                    let mut key_copy = k.clone();
+                    self.scan_and_redact_text(&mut key_copy, report, blocked);
+                    if !key_copy.is_empty()
+                        && !(skip_structural && is_structural_schema_key(&key_copy))
+                    {
+                        collected.push(key_copy.clone());
+                    }
+                    if key_copy != *k {
+                        renames.push((k.clone(), key_copy));
+                    }
+                }
+                for (old_k, new_k) in renames {
+                    if let Some(v) = map.remove(&old_k) {
+                        map.insert(new_k, v);
+                    }
+                }
+                for (k, v) in map.iter_mut() {
+                    self.inspect_json_tree(v, report, blocked, collected, skip_structural);
+                    if matches!(k.as_str(), "arguments" | "input")
+                        && let Value::String(s) = v
+                        && (s.contains('\\')
+                            || s.trim_start().starts_with('{')
+                            || s.trim_start().starts_with('['))
+                    {
+                        self.inspect_escaped_tool_arguments_input(s, report, blocked, collected);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Inspect JSON-escaped `tool_calls[].function.arguments` /
+    /// `function_call.arguments` strings on requests so `\uXXXX` or `\/`
+    /// escapes cannot smuggle secrets, PII, or prompt injections past input
+    /// guards while downstream `JSON.parse()` restores them.
+    fn inspect_escaped_tool_arguments_input(
+        &self,
+        raw: &mut String,
+        report: &mut Report,
+        blocked: &mut Option<String>,
+        collected: &mut Vec<String>,
+    ) {
+        if let Ok(mut parsed) = wafi_common::json::from_str::<Value>(raw) {
+            let before = parsed.clone();
+            self.inspect_json_tree(&mut parsed, report, blocked, collected, false);
+            if parsed != before {
+                match wafi_common::json::to_string(&parsed) {
+                    Ok(serialized) => *raw = serialized,
+                    Err(_) => {
+                        report.add(Mode::Block, "tool_arguments_serialization_failed");
+                        if blocked.is_none() {
+                            *blocked = Some("tool_arguments_serialization_failed".into());
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let (unescaped, _) = unescape_json_with_map(raw);
+        let findings = self.input.scan(&unescaped);
+        for (f, mode) in findings {
+            match mode {
+                Mode::Block | Mode::Redact => {
+                    report.add(Mode::Block, &f.kind);
+                    if blocked.is_none() {
+                        *blocked = Some(f.kind);
+                    }
+                }
+                Mode::Detect => report.add(Mode::Detect, &f.kind),
+                Mode::Off => {}
+            }
+        }
+        if !unescaped.is_empty() {
+            collected.push(unescaped);
+        }
+    }
+
+    /// Run cross-segment secret/PII scanning across extracted input segments so
+    /// secrets or PII split without whitespace across JSON fields, short
+    /// numbers, parsed tool arguments, or messages cannot evade `self.input`.
+    fn scan_input_cross_segments(
+        &self,
+        segs: &[String],
+        report: &mut Report,
+        blocked: &mut Option<String>,
+    ) {
+        if segs.len() < 2 {
+            return;
+        }
+        let keys: Vec<usize> = (0..segs.len()).collect();
+        let seg_refs: Vec<(&usize, &str)> = keys
+            .iter()
+            .zip(segs.iter())
+            .map(|(k, s)| (k, s.as_str()))
+            .collect();
+        for (f, mode) in scan_cross_segment_spans(&self.input, &seg_refs) {
+            match mode {
+                Mode::Block | Mode::Redact => {
+                    report.add(Mode::Block, &f.kind);
+                    blocked.get_or_insert_with(|| format!("{} in the prompt", f.kind));
+                }
+                other => report.add(other, &f.kind),
+            }
+        }
+    }
+
+    /// Inspect (and possibly redact) a prompt in place, as one anonymous
+    /// client.
+    pub async fn inspect_request(
+        &self,
+        json: &mut Value,
+        imds: &wafi_http::client::Client,
+    ) -> Result<Report, Blocked> {
+        self.inspect_request_for(json, imds, "").await
+    }
+
+    /// [`inspect_request`](Self::inspect_request) for `client` (an API
+    /// key): the prompt-injection model shares its queue fairly by client.
+    pub async fn inspect_request_for(
+        &self,
+        json: &mut Value,
+        imds: &wafi_http::client::Client,
+        client: &str,
+    ) -> Result<Report, Blocked> {
+        let mut report = Report::default();
+        if self.has_input_guards()
+            && let Some(fields) = json.as_object()
+        {
+            // Pre-tokenized integer `prompt` arrays on `/v1/completions`
+            // cannot be inspected without the backend model's tokenizer.
+            if fields
+                .get("prompt")
+                .and_then(Value::as_array)
+                .is_some_and(|items| items.iter().any(|v| !v.is_string()))
+            {
+                report.add(Mode::Block, "uninspectable_prompt");
+                return Err(Blocked {
+                    status: 400,
+                    reason: "pre-tokenized prompts cannot be inspected by guardrails".into(),
+                    report,
+                });
+            }
+            // Reject uninspectable vendor/vLLM parameters (raw token IDs,
+            // embeddings, Jinja chat templates, constrained grammars, raw
+            // multimodal blobs) fail-closed whenever input guards are on.
+            for &field in UNINSPECTABLE_TOP_LEVEL_FIELDS {
+                if fields.get(field).is_some_and(|v| !v.is_null()) {
+                    report.add(Mode::Block, "uninspectable_request_field");
+                    return Err(Blocked {
+                        status: 400,
+                        reason: format!(
+                            "request field '{field}' cannot be inspected by guardrails"
+                        ),
+                        report,
+                    });
+                }
+            }
+            if exceeds_max_depth(json, MAX_SCHEMA_DEPTH) {
+                report.add(Mode::Block, "request_depth_exceeded");
+                return Err(Blocked {
+                    status: 400,
+                    reason: "request JSON exceeds maximum inspection nesting depth".into(),
+                    report,
+                });
+            }
+            if let Some(Value::Array(parts)) =
+                fields.get("prediction").and_then(|p| p.get("content"))
+            {
+                if parts.len() > MAX_CONTENT_PARTS_PER_MESSAGE {
+                    report.add(Mode::Block, "content_parts_limit_exceeded");
+                    return Err(Blocked {
+                        status: 400,
+                        reason: format!(
+                            "prediction.content exceeds maximum parts ({MAX_CONTENT_PARTS_PER_MESSAGE})"
+                        ),
+                        report,
+                    });
+                }
+                for part in parts {
+                    if let Err(reason) = inspectable_content_part_field(part) {
+                        report.add(Mode::Block, "uninspectable_content_part");
+                        return Err(Blocked {
+                            status: 400,
+                            reason: reason.into(),
+                            report,
+                        });
+                    }
+                }
+            }
+            if let Some(Value::Array(messages)) = fields.get("messages") {
+                for message in messages {
+                    if let Some(Value::Array(parts)) = message.get("content") {
+                        if parts.len() > MAX_CONTENT_PARTS_PER_MESSAGE {
+                            report.add(Mode::Block, "content_parts_limit_exceeded");
+                            return Err(Blocked {
+                                status: 400,
+                                reason: format!(
+                                    "message exceeds maximum content parts ({MAX_CONTENT_PARTS_PER_MESSAGE})"
+                                ),
+                                report,
+                            });
+                        }
+                        for part in parts {
+                            if let Err(reason) = inspectable_content_part_field(part) {
+                                report.add(Mode::Block, "uninspectable_content_part");
+                                return Err(Blocked {
+                                    status: 400,
+                                    reason: reason.into(),
+                                    report,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut blocked: Option<String> = None;
+        let mut user_texts: Vec<String> = Vec::new();
+        let mut documents: Vec<String> = Vec::new();
+        let mut all_transcript: Vec<String> = Vec::new();
+        let mut all_cross_segments: Vec<String> = Vec::new();
+        let mut model_texts: Vec<String> = Vec::new();
+        let has_fim = json.as_object().is_some_and(|fields| {
+            matches!(
+                fields.get("prompt"),
+                Some(Value::String(_) | Value::Array(_))
+            ) && matches!(fields.get("suffix"), Some(Value::String(_)))
+        });
+
+        if let Some(fields) = json.as_object_mut() {
+            // Inspect any non-standard top-level object keys themselves so
+            // secrets, PII, or injections cannot be smuggled in key names.
+            let mut root_key_renames: Vec<(String, String)> = Vec::new();
+            for key in fields.keys() {
+                if !STANDARD_REQUEST_KEYS.contains(&key.as_str()) {
+                    let mut key_copy = key.clone();
+                    self.scan_and_redact_text(&mut key_copy, &mut report, &mut blocked);
+                    if !key_copy.is_empty() {
+                        model_texts.push(key_copy.clone());
+                        all_transcript.push(key_copy.clone());
+                        all_cross_segments.push(key_copy.clone());
+                        documents.push(key_copy.clone());
+                    }
+                    if key_copy != *key {
+                        root_key_renames.push((key.clone(), key_copy));
+                    }
+                }
+            }
+            for (old_k, new_k) in root_key_renames {
+                if let Some(v) = fields.remove(&old_k) {
+                    fields.insert(new_k, v);
+                }
+            }
+
+            for (key, value) in fields.iter_mut() {
+                match key.as_str() {
+                    "model" => {
+                        if let Value::String(s) = value {
+                            if !is_safe_short_identifier_value(&Value::String(s.clone())) {
+                                self.scan_and_redact_text(s, &mut report, &mut blocked);
+                            } else {
+                                let orig = s.clone();
+                                self.scan_and_redact_text(s, &mut report, &mut blocked);
+                                if *s != orig && !s.is_empty() {
+                                    all_transcript.push(s.clone());
+                                    all_cross_segments.push(s.clone());
+                                }
+                            }
+                        } else if !value.is_null() {
+                            let mut collected = Vec::new();
+                            self.inspect_json_tree(
+                                value,
+                                &mut report,
+                                &mut blocked,
+                                &mut collected,
+                                false,
+                            );
+                            let combined = collected.join("\n");
+                            if collected.len() > 1 {
+                                self.scan_readonly_text(&combined, &mut report, &mut blocked);
+                                self.scan_input_cross_segments(
+                                    &collected,
+                                    &mut report,
+                                    &mut blocked,
+                                );
+                            }
+                            all_cross_segments.extend(collected);
+                            if !combined.is_empty() {
+                                model_texts.push(combined.clone());
+                                all_transcript.push(combined.clone());
+                                documents.push(combined);
+                            }
+                        }
+                    }
+                    "messages" => {
+                        let Value::Array(messages) = value else {
+                            let mut collected = Vec::new();
+                            self.inspect_json_tree(
+                                value,
+                                &mut report,
+                                &mut blocked,
+                                &mut collected,
+                                false,
+                            );
+                            let combined = collected.join("\n");
+                            if collected.len() > 1 {
+                                self.scan_readonly_text(&combined, &mut report, &mut blocked);
+                                self.scan_input_cross_segments(
+                                    &collected,
+                                    &mut report,
+                                    &mut blocked,
+                                );
+                            }
+                            all_cross_segments.extend(collected);
+                            if !combined.is_empty() {
+                                model_texts.push(combined.clone());
+                                all_transcript.push(combined.clone());
+                                documents.push(combined);
+                            }
+                            continue;
+                        };
+                        for message in messages {
+                            let Value::Object(msg) = message else {
+                                let mut collected = Vec::new();
+                                self.inspect_json_tree(
+                                    message,
+                                    &mut report,
+                                    &mut blocked,
+                                    &mut collected,
+                                    false,
+                                );
+                                let combined = collected.join("\n");
+                                if collected.len() > 1 {
+                                    self.scan_readonly_text(&combined, &mut report, &mut blocked);
+                                    self.scan_input_cross_segments(
+                                        &collected,
+                                        &mut report,
+                                        &mut blocked,
+                                    );
+                                }
+                                all_cross_segments.extend(collected);
+                                if !combined.is_empty() {
+                                    model_texts.push(combined.clone());
+                                    all_transcript.push(combined.clone());
+                                    documents.push(combined);
+                                }
+                                continue;
+                            };
+                            let role = msg
+                                .get("role")
+                                .and_then(Value::as_str)
+                                .unwrap_or("user")
+                                .to_string();
+                            let mut msg_segments: Vec<String> = Vec::new();
+                            let mut msg_cross_segments: Vec<String> = Vec::new();
+                            let mut msg_spaced_extra: Option<String> = None;
+
+                            // Inspect non-standard keys on each message object.
+                            let mut msg_key_renames: Vec<(String, String)> = Vec::new();
+                            for field in msg.keys() {
+                                if !STANDARD_MESSAGE_KEYS.contains(&field.as_str()) {
+                                    let mut key_copy = field.clone();
+                                    self.scan_and_redact_text(
+                                        &mut key_copy,
+                                        &mut report,
+                                        &mut blocked,
+                                    );
+                                    if !key_copy.is_empty() {
+                                        msg_segments.push(key_copy.clone());
+                                        msg_cross_segments.push(key_copy.clone());
+                                    }
+                                    if key_copy != *field {
+                                        msg_key_renames.push((field.clone(), key_copy));
+                                    }
+                                }
+                            }
+                            for (old_k, new_k) in msg_key_renames {
+                                if let Some(v) = msg.remove(&old_k) {
+                                    msg.insert(new_k, v);
+                                }
+                            }
+
+                            for (field, fval) in msg.iter_mut() {
+                                match (field.as_str(), fval) {
+                                    ("role", rval) => {
+                                        let safe_role = rval.as_str().is_some_and(|r| {
+                                            matches!(
+                                                r,
+                                                "assistant"
+                                                    | "user"
+                                                    | "system"
+                                                    | "developer"
+                                                    | "tool"
+                                                    | "function"
+                                            )
+                                        });
+                                        if !safe_role && !rval.is_null() {
+                                            let mut collected = Vec::new();
+                                            self.inspect_json_tree(
+                                                rval,
+                                                &mut report,
+                                                &mut blocked,
+                                                &mut collected,
+                                                false,
+                                            );
+                                            msg_cross_segments.extend(collected.iter().cloned());
+                                            msg_segments.extend(collected);
+                                        }
+                                    }
+                                    ("content", Value::String(text)) => {
+                                        self.scan_and_redact_text(text, &mut report, &mut blocked);
+                                        if !text.is_empty() {
+                                            msg_segments.push(text.clone());
+                                            msg_cross_segments.push(text.clone());
+                                        }
+                                    }
+                                    ("content", Value::Array(parts)) => {
+                                        let mut part_strs: Vec<&mut String> = parts
+                                            .iter_mut()
+                                            .filter_map(content_part_text_mut)
+                                            .collect();
+                                        let (concat, extra_spaced) = self.inspect_text_parts(
+                                            &mut part_strs,
+                                            &mut report,
+                                            &mut blocked,
+                                        );
+                                        for p in &part_strs {
+                                            if !p.is_empty() {
+                                                msg_cross_segments.push((*p).clone());
+                                            }
+                                        }
+                                        if !concat.is_empty() {
+                                            msg_segments.push(concat);
+                                        }
+                                        msg_spaced_extra = extra_spaced;
+                                    }
+                                    (
+                                        "name" | "reasoning_content" | "reasoning" | "refusal",
+                                        Value::String(text),
+                                    ) => {
+                                        self.scan_and_redact_text(text, &mut report, &mut blocked);
+                                        if !text.is_empty() {
+                                            msg_segments.push(text.clone());
+                                            msg_cross_segments.push(text.clone());
+                                        }
+                                    }
+                                    ("tool_calls", Value::Array(calls)) => {
+                                        for call in calls {
+                                            let mut collected = Vec::new();
+                                            self.inspect_json_tree(
+                                                call,
+                                                &mut report,
+                                                &mut blocked,
+                                                &mut collected,
+                                                true,
+                                            );
+                                            msg_cross_segments.extend(collected.iter().cloned());
+                                            msg_segments.extend(collected);
+                                        }
+                                    }
+                                    ("function_call", fcall) => {
+                                        let mut collected = Vec::new();
+                                        self.inspect_json_tree(
+                                            fcall,
+                                            &mut report,
+                                            &mut blocked,
+                                            &mut collected,
+                                            true,
+                                        );
+                                        msg_cross_segments.extend(collected.iter().cloned());
+                                        msg_segments.extend(collected);
+                                    }
+                                    (_, other) => {
+                                        let mut collected = Vec::new();
+                                        self.inspect_json_tree(
+                                            other,
+                                            &mut report,
+                                            &mut blocked,
+                                            &mut collected,
+                                            false,
+                                        );
+                                        msg_cross_segments.extend(collected.iter().cloned());
+                                        msg_segments.extend(collected);
+                                    }
+                                }
+                            }
+
+                            let combined = msg_segments.join("\n");
+                            if msg_segments.len() > 1 {
+                                self.scan_readonly_text(&combined, &mut report, &mut blocked);
+                            }
+                            if msg_cross_segments.len() > 1 {
+                                self.scan_input_cross_segments(
+                                    &msg_cross_segments,
+                                    &mut report,
+                                    &mut blocked,
+                                );
+                            }
+                            all_cross_segments.extend(msg_cross_segments);
+                            if !combined.is_empty() {
+                                model_texts.push(combined.clone());
+                                if let Some(extra) = &msg_spaced_extra {
+                                    model_texts.push(extra.clone());
+                                    all_cross_segments.push(extra.clone());
+                                }
+                                let cs_entry = match msg_spaced_extra {
+                                    Some(extra) => format!("{combined}\n{extra}"),
+                                    None => combined,
+                                };
+                                all_transcript.push(cs_entry.clone());
+                                match role.as_str() {
+                                    "user" => user_texts.push(cs_entry),
+                                    _ => documents.push(cs_entry),
+                                }
+                            }
+                        }
+                    }
+                    "prompt" => match value {
+                        Value::String(text) => {
+                            self.scan_and_redact_text(text, &mut report, &mut blocked);
+                            if !has_fim && !text.is_empty() {
+                                model_texts.push(text.clone());
+                                user_texts.push(text.clone());
+                                all_transcript.push(text.clone());
+                                all_cross_segments.push(text.clone());
+                            }
+                        }
+                        Value::Array(items) => {
+                            let mut non_string_collected = Vec::new();
+                            for item in items.iter_mut() {
+                                if !item.is_string() {
+                                    self.inspect_json_tree(
+                                        item,
+                                        &mut report,
+                                        &mut blocked,
+                                        &mut non_string_collected,
+                                        false,
+                                    );
+                                }
+                            }
+                            let mut part_strs: Vec<&mut String> = items
+                                .iter_mut()
+                                .filter_map(|v| match v {
+                                    Value::String(s) => Some(s),
+                                    _ => None,
+                                })
+                                .collect();
+                            let (concat, extra_spaced) =
+                                self.inspect_text_parts(&mut part_strs, &mut report, &mut blocked);
+                            if !has_fim && !concat.is_empty() {
+                                for p in &part_strs {
+                                    if !p.is_empty() {
+                                        all_cross_segments.push((*p).clone());
+                                    }
+                                }
+                                model_texts.push(concat.clone());
+                                if let Some(extra) = &extra_spaced {
+                                    model_texts.push(extra.clone());
+                                    all_cross_segments.push(extra.clone());
+                                }
+                                let cs_entry = match extra_spaced {
+                                    Some(extra) => format!("{concat}\n{extra}"),
+                                    None => concat,
+                                };
+                                all_transcript.push(cs_entry.clone());
+                                user_texts.push(cs_entry);
+                            }
+                            if !non_string_collected.is_empty() {
+                                let extra = non_string_collected.join("\n");
+                                if non_string_collected.len() > 1 {
+                                    self.scan_readonly_text(&extra, &mut report, &mut blocked);
+                                    self.scan_input_cross_segments(
+                                        &non_string_collected,
+                                        &mut report,
+                                        &mut blocked,
+                                    );
+                                }
+                                if !has_fim && !extra.is_empty() {
+                                    all_cross_segments.extend(non_string_collected);
+                                    model_texts.push(extra.clone());
+                                    all_transcript.push(extra.clone());
+                                    user_texts.push(extra);
+                                }
+                            }
+                        }
+                        other => {
+                            let mut collected = Vec::new();
+                            self.inspect_json_tree(
+                                other,
+                                &mut report,
+                                &mut blocked,
+                                &mut collected,
+                                false,
+                            );
+                            let combined = collected.join("\n");
+                            if collected.len() > 1 {
+                                self.scan_readonly_text(&combined, &mut report, &mut blocked);
+                                self.scan_input_cross_segments(
+                                    &collected,
+                                    &mut report,
+                                    &mut blocked,
+                                );
+                            }
+                            if !has_fim && !combined.is_empty() {
+                                all_cross_segments.extend(collected);
+                                model_texts.push(combined.clone());
+                                all_transcript.push(combined.clone());
+                                user_texts.push(combined);
+                            }
+                        }
+                    },
+                    "suffix" => {
+                        if let Value::String(text) = value {
+                            self.scan_and_redact_text(text, &mut report, &mut blocked);
+                            if !has_fim && !text.is_empty() {
+                                model_texts.push(text.clone());
+                                user_texts.push(text.clone());
+                                all_transcript.push(text.clone());
+                                all_cross_segments.push(text.clone());
+                            }
+                        } else {
+                            let mut collected = Vec::new();
+                            self.inspect_json_tree(
+                                value,
+                                &mut report,
+                                &mut blocked,
+                                &mut collected,
+                                false,
+                            );
+                            let joined = collected.join("\n");
+                            if !joined.is_empty() {
+                                if collected.len() > 1 {
+                                    self.scan_readonly_text(&joined, &mut report, &mut blocked);
+                                    self.scan_input_cross_segments(
+                                        &collected,
+                                        &mut report,
+                                        &mut blocked,
+                                    );
+                                }
+                                all_cross_segments.extend(collected);
+                                model_texts.push(joined.clone());
+                                all_transcript.push(joined.clone());
+                                documents.push(joined);
+                            }
+                        }
+                    }
+                    "tools" | "functions" => {
+                        if let Value::Array(defs) = value {
+                            for def in defs {
+                                let mut collected = Vec::new();
+                                self.inspect_json_tree(
+                                    def,
+                                    &mut report,
+                                    &mut blocked,
+                                    &mut collected,
+                                    true,
+                                );
+                                let joined = collected.join("\n");
+                                if !joined.is_empty() {
+                                    if collected.len() > 1 {
+                                        self.scan_readonly_text(&joined, &mut report, &mut blocked);
+                                        self.scan_input_cross_segments(
+                                            &collected,
+                                            &mut report,
+                                            &mut blocked,
+                                        );
+                                    }
+                                    all_cross_segments.extend(collected);
+                                    model_texts.push(joined.clone());
+                                    all_transcript.push(joined.clone());
+                                    documents.push(joined);
+                                }
+                            }
+                        } else {
+                            let mut collected = Vec::new();
+                            self.inspect_json_tree(
+                                value,
+                                &mut report,
+                                &mut blocked,
+                                &mut collected,
+                                true,
+                            );
+                            let joined = collected.join("\n");
+                            if !joined.is_empty() {
+                                if collected.len() > 1 {
+                                    self.scan_readonly_text(&joined, &mut report, &mut blocked);
+                                    self.scan_input_cross_segments(
+                                        &collected,
+                                        &mut report,
+                                        &mut blocked,
+                                    );
+                                }
+                                all_cross_segments.extend(collected);
+                                model_texts.push(joined.clone());
+                                all_transcript.push(joined.clone());
+                                documents.push(joined);
+                            }
+                        }
+                    }
+                    "prediction" => {
+                        if let Value::Object(pred_map) = value {
+                            let mut pred_key_renames: Vec<(String, String)> = Vec::new();
+                            for pk in pred_map.keys() {
+                                if !STANDARD_PREDICTION_KEYS.contains(&pk.as_str()) {
+                                    let mut key_copy = pk.clone();
+                                    self.scan_and_redact_text(
+                                        &mut key_copy,
+                                        &mut report,
+                                        &mut blocked,
+                                    );
+                                    if !key_copy.is_empty() {
+                                        model_texts.push(key_copy.clone());
+                                        all_transcript.push(key_copy.clone());
+                                        all_cross_segments.push(key_copy.clone());
+                                        documents.push(key_copy.clone());
+                                    }
+                                    if key_copy != *pk {
+                                        pred_key_renames.push((pk.clone(), key_copy));
+                                    }
+                                }
+                            }
+                            for (old_k, new_k) in pred_key_renames {
+                                if let Some(v) = pred_map.remove(&old_k) {
+                                    pred_map.insert(new_k, v);
+                                }
+                            }
+                            for (pk, pv) in pred_map.iter_mut() {
+                                if pk == "content"
+                                    && let Value::Array(parts) = pv
+                                {
+                                    let mut part_strs: Vec<&mut String> = parts
+                                        .iter_mut()
+                                        .filter_map(content_part_text_mut)
+                                        .collect();
+                                    let (concat, extra_spaced) = self.inspect_text_parts(
+                                        &mut part_strs,
+                                        &mut report,
+                                        &mut blocked,
+                                    );
+                                    for p in &part_strs {
+                                        if !p.is_empty() {
+                                            all_cross_segments.push((*p).clone());
+                                        }
+                                    }
+                                    if !concat.is_empty() {
+                                        model_texts.push(concat.clone());
+                                        if let Some(extra) = &extra_spaced {
+                                            model_texts.push(extra.clone());
+                                            all_cross_segments.push(extra.clone());
+                                        }
+                                        let entry = match extra_spaced {
+                                            Some(extra) => format!("{concat}\n{extra}"),
+                                            None => concat,
+                                        };
+                                        all_transcript.push(entry.clone());
+                                        documents.push(entry);
+                                    }
+                                    continue;
+                                }
+                                let mut collected = Vec::new();
+                                self.inspect_json_tree(
+                                    pv,
+                                    &mut report,
+                                    &mut blocked,
+                                    &mut collected,
+                                    true,
+                                );
+                                let joined = collected.join("\n");
+                                if !joined.is_empty() {
+                                    if collected.len() > 1 {
+                                        self.scan_readonly_text(&joined, &mut report, &mut blocked);
+                                        self.scan_input_cross_segments(
+                                            &collected,
+                                            &mut report,
+                                            &mut blocked,
+                                        );
+                                    }
+                                    all_cross_segments.extend(collected);
+                                    model_texts.push(joined.clone());
+                                    all_transcript.push(joined.clone());
+                                    documents.push(joined);
+                                }
+                            }
+                        } else {
+                            let mut collected = Vec::new();
+                            self.inspect_json_tree(
+                                value,
+                                &mut report,
+                                &mut blocked,
+                                &mut collected,
+                                true,
+                            );
+                            let joined = collected.join("\n");
+                            if !joined.is_empty() {
+                                if collected.len() > 1 {
+                                    self.scan_readonly_text(&joined, &mut report, &mut blocked);
+                                    self.scan_input_cross_segments(
+                                        &collected,
+                                        &mut report,
+                                        &mut blocked,
+                                    );
+                                }
+                                all_cross_segments.extend(collected);
+                                model_texts.push(joined.clone());
+                                all_transcript.push(joined.clone());
+                                documents.push(joined);
+                            }
+                        }
+                    }
+                    // Inspect `response_format`, `tool_choice`, `stop`,
+                    // `metadata`, `user`, and any other top-level fields by
+                    // construction so no vendor or future field can bypass
+                    // guardrails uninspected.
+                    other_key => {
+                        let skip_structural = matches!(
+                            other_key,
+                            "response_format" | "tool_choice" | "stream_options"
+                        );
+                        let mut collected = Vec::new();
+                        self.inspect_json_tree(
+                            value,
+                            &mut report,
+                            &mut blocked,
+                            &mut collected,
+                            skip_structural,
+                        );
+                        let joined = collected.join("\n");
+                        if !joined.is_empty() {
+                            if collected.len() > 1 {
+                                self.scan_readonly_text(&joined, &mut report, &mut blocked);
+                                self.scan_input_cross_segments(
+                                    &collected,
+                                    &mut report,
+                                    &mut blocked,
+                                );
+                            }
+                            all_cross_segments.extend(collected);
+                            model_texts.push(joined.clone());
+                            all_transcript.push(joined.clone());
+                            documents.push(joined);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fill-in-the-middle (`/v1/completions` `prompt` + `suffix`): pair
+        // each prompt item independently with `suffix` so batched prompts
+        // (`prompt: [p1, p2], suffix: s`) cannot mask a split payload across
+        // `(p1, s)` behind an intervening `p2`.
+        if has_fim && let Some(fields) = json.as_object_mut() {
+            let mut prompt_items: Vec<&mut String> = Vec::new();
+            let mut fim_suffix: Option<&mut String> = None;
+            for (k, v) in fields.iter_mut() {
+                match (k.as_str(), v) {
+                    ("prompt", Value::String(s)) => prompt_items.push(s),
+                    ("prompt", Value::Array(items)) => {
+                        for item in items.iter_mut() {
+                            if let Value::String(s) = item {
+                                prompt_items.push(s);
+                            }
+                        }
+                    }
+                    ("suffix", Value::String(s)) => fim_suffix = Some(s),
+                    _ => {}
+                }
+            }
+            if let Some(suf) = fim_suffix {
+                for item in prompt_items {
+                    let mut pair = [item, suf];
+                    let (concat, extra_spaced) =
+                        self.inspect_text_parts(&mut pair, &mut report, &mut blocked);
+                    for p in &pair {
+                        if !p.is_empty() {
+                            all_cross_segments.push((*p).clone());
+                        }
+                    }
+                    if !concat.is_empty() {
+                        model_texts.push(concat.clone());
+                        if let Some(extra) = &extra_spaced {
+                            model_texts.push(extra.clone());
+                            all_cross_segments.push(extra.clone());
+                        }
+                        let entry = match extra_spaced {
+                            Some(extra) => format!("{concat}\n{extra}"),
+                            None => concat,
+                        };
+                        all_transcript.push(entry.clone());
+                        user_texts.push(entry);
+                    }
+                }
+            }
+        }
+
+        let combined_users = if user_texts.len() > 1 {
+            let s = user_texts.join("\n\n");
+            self.scan_readonly_text(&s, &mut report, &mut blocked);
+            model_texts.push(s.clone());
+            Some(s)
+        } else {
+            None
+        };
+        // Cross-role and cross-document transcript aggregation catches
+        // payloads split across `system`/`assistant`/`tool` + `user` or across
+        // multiple `documents` entries.
+        let combined_all = if all_transcript.len() > 1 {
+            let s = all_transcript.join("\n\n");
+            if combined_users.as_deref() != Some(s.as_str()) {
+                self.scan_readonly_text(&s, &mut report, &mut blocked);
+                model_texts.push(s.clone());
+            }
+            if blocked.is_none() && all_cross_segments.len() > 1 {
+                self.scan_input_cross_segments(&all_cross_segments, &mut report, &mut blocked);
+            }
+            Some(s)
+        } else {
+            None
+        };
+        if documents.len() > 1 {
+            let combined_docs = documents.join("\n\n");
+            if combined_all.as_deref() != Some(combined_docs.as_str())
+                && combined_users.as_deref() != Some(combined_docs.as_str())
+            {
+                self.scan_readonly_text(&combined_docs, &mut report, &mut blocked);
+                model_texts.push(combined_docs);
+            }
+        }
+
+        if let Some(reason) = blocked {
+            return Err(Blocked {
+                status: 400,
+                reason,
+                report,
+            });
+        }
+
+        if let Some(model) = &self.injection_model {
+            if model_texts.len() > injection_model::InjectionModel::MAX_TEXTS_PER_REQUEST {
+                report.add(model.config.mode, "injection_model_limit_exceeded");
+                if model.config.mode == Mode::Block {
+                    return Err(Blocked {
+                        status: 400,
+                        reason: "prompt exceeds injection-model segment count limit".into(),
+                        report,
+                    });
+                }
+            } else {
+                for verdict in model.check_all_for(&model_texts, client).await {
+                    match verdict {
+                        Verdict::Score(p) if model.is_injection(p) => {
+                            report.add(model.config.mode, "injection_model");
+                            if model.config.mode == Mode::Block {
+                                return Err(Blocked {
+                                    status: 400,
+                                    reason: "prompt injection".into(),
+                                    report,
+                                });
+                            }
+                        }
+                        Verdict::Truncated(_) => {
+                            report.add(model.config.mode, "injection_model_limit_exceeded");
+                            if model.config.mode == Mode::Block {
+                                return Err(Blocked {
+                                    status: 400,
+                                    reason:
+                                        "prompt exceeds injection-model inspection window limit"
+                                            .into(),
+                                    report,
+                                });
+                            }
+                        }
+                        Verdict::Score(_) | Verdict::Skipped => {}
+                        // The client's own excess: refused in block mode
+                        // whatever fail_open says, so a flood cannot slip
+                        // prompts through unchecked.
+                        Verdict::Throttled if model.config.mode == Mode::Block => {
+                            report.add(Mode::Block, "injection_model_throttled");
+                            return Err(Blocked {
+                                status: 429,
+                                reason:
+                                    "too many prompts awaiting the injection check for this client"
+                                        .into(),
+                                report,
+                            });
+                        }
+                        Verdict::Throttled => {
+                            report.add(Mode::Detect, "injection_model_throttled");
+                        }
+                        Verdict::Unavailable(why) if model.config.fail_open => {
+                            tracing::warn!(reason = %why, "prompt-injection model gave no verdict; allowing the request");
+                            report.add(Mode::Detect, "injection_model_unavailable");
+                        }
+                        Verdict::Unavailable(why) => {
+                            tracing::warn!(reason = %why, "prompt-injection model gave no verdict; refusing the request");
+                            return Err(Blocked {
+                                status: 503,
+                                reason: "prompt-injection check unavailable".into(),
+                                report,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some(cs) = &self.content_safety else {
+            return Ok(report);
+        };
+        // Drop empty text segments so a trailing empty user part (`""`) cannot
+        // mask earlier user turns or skip Prompt Shields altogether.
+        user_texts.retain(|s| !s.is_empty());
+        documents.retain(|s| !s.is_empty());
+        let prompt = user_texts.pop().unwrap_or_default();
+        // Earlier user turns and tool results are where indirect attacks hide.
+        documents.extend(user_texts);
+        let docs: Vec<&str> = documents.iter().map(String::as_str).collect();
+        let fail = |e: anyhow::Error, mode: Mode, report: &mut Report| -> Result<(), Blocked> {
+            if let Some(limit) = e.downcast_ref::<content_safety::ContentSafetyLimitExceeded>() {
+                report.add(mode, "content_safety_limit_exceeded");
+                if mode == Mode::Block {
+                    return Err(Blocked {
+                        status: 400,
+                        reason: limit.0.clone(),
+                        report: report.clone(),
+                    });
+                }
+                return Ok(());
+            }
+            if cs.config.fail_open {
+                tracing::warn!(error = %format!("{e:#}"), "Content Safety unavailable; allowing the request");
+                report.add(Mode::Detect, "content_safety_unavailable");
+                Ok(())
+            } else {
+                Err(Blocked {
+                    status: 503,
+                    reason: "content safety check unavailable".into(),
+                    report: report.clone(),
+                })
+            }
+        };
+        if cs.config.prompt_shields != Mode::Off && (!prompt.is_empty() || !docs.is_empty()) {
+            match cs.shield(imds, &prompt, &docs).await {
+                Ok(Some(attack)) => {
+                    report.add(
+                        cs.config.prompt_shields,
+                        &format!("prompt_shields:{}", attack.replace(' ', "_")),
+                    );
+                    if cs.config.prompt_shields == Mode::Block {
+                        return Err(Blocked {
+                            status: 400,
+                            reason: attack,
+                            report,
+                        });
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => fail(e, cs.config.prompt_shields, &mut report)?,
+            }
+        }
+        if cs.config.harm != Mode::Off {
+            let mut text = prompt.clone();
+            for d in &documents {
+                text.push('\n');
+                text.push_str(d);
+            }
+            match cs.harm(imds, &text).await {
+                Ok(Some(category)) => {
+                    report.add(cs.config.harm, &format!("harm:{category}"));
+                    if cs.config.harm == Mode::Block {
+                        return Err(Blocked {
+                            status: 400,
+                            reason: format!("harmful content ({category})"),
+                            report,
+                        });
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => fail(e, cs.config.harm, &mut report)?,
+            }
+        }
+        Ok(report)
+    }
+}
