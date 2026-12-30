@@ -381,6 +381,8 @@ fn zero_and_extreme_quotas_refuse_without_panicking() {
 
 #[test]
 fn a_burst_from_many_threads_gets_exactly_the_quota() {
+    // The key's first requests, all at once: they race to create its quota
+    // state (each creating its own once gave each the whole quota).
     let k = Arc::new(key(50, 1_000_000_000, 10_000));
     let limiter = Arc::new(Limiter::new(100_000));
     let threads = 16;
