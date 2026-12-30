@@ -1322,7 +1322,7 @@ about 5% of a plain request.
 > per request on a quiet rig at a measured clock (cycles), and callgrind's
 > count of `lock`-prefixed instructions (atomics).
 >
-> **Result** (2026-12-29, branch `security/review` at `f5aa57a`). The
+> **Result** (2026-12-29, branch `dev` at `f5aa57a`). The
 > HTTP paths are front-end bound: 46–49 instruction-cache misses per 1,000
 > instructions, about half of a plain request's cycles. The WAF is bound
 > next by its walk over the rules' data. Atomics are 5–8% of a plain
@@ -1429,7 +1429,7 @@ What it says:
 > throughput on a rig; callgrind's simulated caches for the mechanism;
 > every CRS corpus request's status compared between builds.
 >
-> **Result** (2026-12-29, `security/review` at `5062285`). PGO: 8–27% less
+> **Result** (2026-12-29, `dev` at `5062285`). PGO: 8–27% less
 > user CPU a request on Intel, AMD and Arm, 7–27% more throughput,
 > identical verdicts. BOLT on top: another 6–14% on the WAF paths on
 > x86-64, nothing measurable on x86-64 HTTP paths.

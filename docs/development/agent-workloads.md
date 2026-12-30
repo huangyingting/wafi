@@ -40,7 +40,8 @@ labelled `follow-up`.
   their own git worktree and branch, touching only the files the brief
   names.
 - **Two development machines, one branch.** Since 2026-12-29 both machines
-  that work on WaFi commit to the shared branch `security/review`: each
+  that work on WaFi commit to the shared branch `dev` (named
+  `security/review` until 2026-12-30): each
   fetches and rebases before every push and never force-pushes. One
   concentrates on performance and architecture, the other on security
   fixes ([decisions.md](decisions.md), 2026-12-27 and 2026-12-29). A

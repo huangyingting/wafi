@@ -29,7 +29,7 @@ COMMIT=1
 
 # 1. The tag is free and the version moves forward.
 if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null ||
-  { git remote get-url origin >/dev/null 2>&1 && git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null; }; then
+  { git remote get-url origin >/dev/null 2>&1 && git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null 2>&1; }; then
   echo "tag v$VERSION exists: that version is released" >&2
   exit 1
 fi

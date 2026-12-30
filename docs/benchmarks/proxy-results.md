@@ -31,7 +31,7 @@ level 1 (Envoy's Coraza WebAssembly filter carries its own CRS 4.14).
 
 ## Current: the evaluation of 2026-12-29
 
-wafi-gateway built from `security/review` at `53cf06c`. That is the
+wafi-gateway built from `dev` at `53cf06c`. That is the
 2026-12-28 build plus:
 - WaFi's own HTTP message types and HTTP/3 implementation in place of the
   third-party crates;

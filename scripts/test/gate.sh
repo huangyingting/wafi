@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The gate (layer 1, docs/development/testing.md): every step a change must
 # pass before it is pushed, the same on any machine. GitHub Actions
-# (.github/workflows/ci.yml, conformance.yml) and the build VM
+# (.github/workflows/ci.yml) and the build VM
 # (scripts/dev/gates.sh, through scripts/dev/vm.sh) both run this.
 #
 #   scripts/test/gate.sh [step]...   (in order; no step: test suites crs e2e clippy fmt)
@@ -139,6 +139,7 @@ test_step() {
   run "$name" cargo test --release --no-fail-fast "${packages[@]}" "${features[@]}"
   # The shared state through Redis with a password (URL and password apart).
   if has wafi-gateway && [ -f "$REDIS/auth.env" ]; then
+    # shellcheck disable=SC1091 # written by redis-servers.sh
     (set -a; source "$REDIS/auth.env"; set +a
       run "$name-redis-auth" cargo test --release -p wafi-gateway "${features[@]}" --test shared_state)
   fi

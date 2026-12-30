@@ -301,7 +301,7 @@ def chart_waf_dumbbell(out):
     ax.set_ylim(-0.6, len(data) - 0.4)
     handles = [
         plt.Line2D([], [], marker="o", ls="", color=GRAY_DARK, markersize=8, label="before #134"),
-        plt.Line2D([], [], marker="o", ls="", color=BLUE, markersize=8, label="after (on security/review)"),
+        plt.Line2D([], [], marker="o", ls="", color=BLUE, markersize=8, label="after (on dev)"),
     ]
     fig.legend(handles=handles, loc="upper right", bbox_to_anchor=(0.9, 0.86), ncol=2, frameon=False,
                fontsize=9.5, labelcolor=INK2)

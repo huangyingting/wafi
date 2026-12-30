@@ -8,7 +8,7 @@
 #   --vm          clippy and the tests on the build VM (scripts/dev/vm-cargo.sh)
 #   --dependants  also the crates that depend on the changed ones
 #   --base        what "changed" is measured against (default
-#                 origin/security/review): committed and uncommitted changes
+#                 origin/dev): committed and uncommitted changes
 #                 since the merge base, and untracked files
 #
 # A change to the workspace's Cargo.toml or Cargo.lock tests the whole
@@ -17,7 +17,7 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
-VM='' DEPENDANTS='' BASE=origin/security/review
+VM='' DEPENDANTS='' BASE=origin/dev
 while [ $# -gt 0 ]; do
   case $1 in
     --vm) VM=1 ;;
@@ -36,6 +36,7 @@ packages=()
 if grep -qxE 'Cargo\.(toml|lock)' <<<"$files"; then
   packages=(--workspace)
 else
+  # shellcheck disable=SC2013 # crate directories: one word each
   for dir in $(grep -oE '^crates/[^/]+' <<<"$files" | sort -u); do
     [ -f "$dir/Cargo.toml" ] || continue
     packages+=(-p "$(sed -nE 's/^name = "(.*)"/\1/p' "$dir/Cargo.toml" | head -1)")

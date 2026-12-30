@@ -17,7 +17,7 @@ is its share of the samples, including what it calls.
   with symbols>` ([scripts/perf/proxies/profile.sh](../../../scripts/perf/proxies/profile.sh)):
   per workload, `perf record -F 1999 -g --call-graph dwarf` over 8 s of
   the gateway process, folded and drawn with FlameGraph's scripts.
-- **Build:** branch `security/review` at commit `be04323` (2026-12-29), a
+- **Build:** branch `dev` at commit `be04323` (2026-12-29), a
   glibc release build with symbols kept (`--config
   profile.release.strip=false --config
   'profile.release.debug="line-tables-only"'`), **without PGO** and before

@@ -160,12 +160,15 @@ The gate is the check every change passes: `test suites crs e2e clippy
 fmt`. Its steps are defined once, in `scripts/test/gate.sh`, and run in two
 places:
 
-- **GitHub Actions**, on every push to `main` and `security/review`, on
-  pull requests and by hand (`workflow_dispatch`): `.github/workflows/ci.yml`
+- **GitHub Actions**, on every push to `dev`, on pull requests to `dev`
+  and `main`, and by hand (`workflow_dispatch`): `.github/workflows/ci.yml`
   runs `lint` (fmt, clippy), `test` in four jobs side by side (one per
-  group of crates, below) and `e2e`; `.github/workflows/conformance.yml`
-  runs `suites` and `crs`. Each job runs `scripts/test/gate.sh <step>` on a
-  4-vCPU runner, caches its target directory, the test data (keyed by the
+  group of crates, below), `suites`, `crs` and `e2e`, plus the
+  differential tests, a benchmark smoke run and the dependency policy
+  (`deny`); its last job, `ci-ok`, passes only when all of them did
+  ([releases.md](releases.md)). Each gate job runs
+  `scripts/test/gate.sh <step>` on a 4-vCPU runner, caches its target
+  directory (saved by runs on `dev` only), the test data (keyed by the
   fetch scripts) and the guard model (keyed by the file that pins it), and
   uploads its logs when it fails. The jobs build the release profile
   without thin LTO and with 16 code-generation units
@@ -254,7 +257,7 @@ suite's counts. The full output of each is in `logs/<step>.log`.
 
 `scripts/test/quick.sh` is the quick check before a commit: `cargo fmt
 --all --check`, then clippy and `cargo test --release` of the crates the
-branch changes, measured from its merge base with `origin/security/review`
+branch changes, measured from its merge base with `origin/dev`
 (committed and uncommitted changes and untracked files). A change to the
 workspace's `Cargo.toml` or `Cargo.lock` takes the whole workspace.
 
@@ -352,7 +355,7 @@ sequenceDiagram
     participant daily as daily.sh
     participant vm as build VM
     you->>daily: scripts/dev/daily.sh [part...]
-    daily->>daily: fetch, check out origin/security/review in ~/wafi-work/wt-daily
+    daily->>daily: fetch, check out origin/dev in ~/wafi-work/wt-daily
     daily->>vm: vm-ensure.sh (start), provisioning, guard model, datasets
     daily->>vm: rsync the tree to /mnt/build/src-daily
     daily->>vm: daily-vm.sh
@@ -369,7 +372,7 @@ sequenceDiagram
 
 How `daily.sh` runs:
 
-- **The code it tests.** It fetches `origin/security/review` and checks it
+- **The code it tests.** It fetches `origin/dev` and checks it
   out (detached) in a worktree of its own, `~/wafi-work/wt-daily`, which no
   one edits; `DAILY_REF` names another commit or branch (a local branch
   needs no push). The scripts it runs on the VM come from that tree.

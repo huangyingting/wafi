@@ -6,7 +6,7 @@
 # The nightly workflow (.github/workflows/nightly.yml) runs the same parts
 # on GitHub every night; this is the run by hand, with 48 cores (every fuzz
 # target at once, 30 minutes each).
-# 1. Checks out DAILY_REF (origin/security/review, fetched) in its own
+# 1. Checks out DAILY_REF (origin/dev, fetched) in its own
 #    worktree, ~/wafi-work/wt-daily; the scripts it runs come from there.
 # 2. Starts the build VM (vm-ensure.sh), copies the tree to
 #    /mnt/build/src-daily (build directories /mnt/build/target-daily-*),
@@ -23,13 +23,13 @@
 # one run at a time per VM.
 #   DAILY_FUZZ_SECONDS (1800) seconds per fuzz target, all targets at once
 #   DAILY_COMPARE_SCALE (20) times the differential tests' inputs
-#   DAILY_REF (origin/security/review) the commit to test
+#   DAILY_REF (origin/dev) the commit to test
 #   BUILD_VM_N (1) the build VM (vm-select.sh)
 set -uo pipefail
 source "$(dirname "$0")/vm-select.sh"
 export BUILD_VM_N # vm-ensure.sh's VM
 REPO=${WAFI_REPO:-$HOME/Fleet}
-REF=${DAILY_REF:-origin/security/review}
+REF=${DAILY_REF:-origin/dev}
 TREE=${DAILY_TREE:-$HOME/wafi-work/wt-daily}
 GUARD_MODEL=${DAILY_GUARD_MODEL:-$HOME/models/deberta-v3-base-prompt-injection-v2}
 
@@ -82,6 +82,7 @@ echo "tools: $(tail -1 "$REPORT/logs/vm.log")" >>"$SUMMARY"
 # the OS disk, and in /mnt's copy).
 if [ -d "$GUARD_MODEL" ]; then
   for d in persist/testdata/guard-model /mnt/build/testdata/guard-model; do
+    # shellcheck disable=SC2015 # fail when either command fails
     ssh -n "$VM" mkdir -p "$d" &&
       rsync -a "$GUARD_MODEL"/{config.json,tokenizer.json,model.safetensors,LICENSE} "$VM:$d/" ||
       fail "copying the guard model failed"
