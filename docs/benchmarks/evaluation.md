@@ -1189,7 +1189,8 @@ The per-request lines and `metrics.json` go to
 `~/wafi-work/reports/waf-regression/<date>-<commit>/` (`--out` changes
 it); comparing two runs' lines shows which requests changed. A run takes
 about 25 s on the build VM (48 threads; 11 s with the data in the page
-cache) and about 32 s on an 8-vCPU development machine.
+cache) and 30 s to a minute on an 8-vCPU development machine, depending
+on what else runs there.
 
 **Changing detection on purpose.** Make the change, run the check, and
 read what moved (the per-source lines say where). If the change is
