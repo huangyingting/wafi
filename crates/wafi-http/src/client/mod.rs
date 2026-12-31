@@ -182,7 +182,7 @@ impl ClientBuilder {
         self
     }
 
-    /// Resolve host names (not IP literals) with `resolver`.
+    /// Resolve hosts with `resolver`, IP literals among them.
     pub fn dns_resolver(mut self, resolver: Arc<dyn Resolve>) -> Self {
         self.resolver = Some(resolver);
         self

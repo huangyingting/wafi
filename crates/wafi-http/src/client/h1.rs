@@ -128,7 +128,7 @@ pub struct ClientConfig {
     resolve: Arc<Vec<(String, Vec<IpAddr>)>>,
     /// The local address connections are made from.
     local_address: Option<IpAddr>,
-    /// Resolves host names (not IP literals) instead of the system
+    /// Resolves hosts, IP literals among them, instead of the system
     /// resolver, e.g. to refuse addresses an outbound call must not reach.
     resolver: Option<Arc<dyn Resolve>>,
 }
@@ -138,7 +138,7 @@ pub type Resolving = Pin<Box<dyn Future<Output = io::Result<Vec<IpAddr>>> + Send
 
 /// A resolver of host names for [`ClientConfig::with_resolver`].
 pub trait Resolve: Send + Sync + 'static {
-    /// The addresses of `host` (a name, never an IP literal); an error
+    /// The addresses of `host` (a name or an IP literal); an error
     /// refuses the connection.
     fn resolve(&self, host: &str) -> Resolving;
 }

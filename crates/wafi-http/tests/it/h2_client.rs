@@ -25,6 +25,7 @@ use wafi_http_types::{HeaderMap, HeaderValue, Method, Request, StatusCode, Versi
 
 use wafi_http::body::{Body, Error as BodyError};
 use wafi_http::client::h2::{H2Client, H2ClientBody, H2ClientConfig, H2ClientError, connect_io};
+use wafi_http::client::{Resolve, Resolving};
 use wafi_http::proto::h2::frame::{
     self, CONNECTION_PREFACE, DEFAULT_MAX_FRAME_SIZE, ErrorCode, FRAME_HEADER_LEN, Frame,
     FrameHeader, Setting, flags, frame_type, parse_frame, write_continuation_frame,
@@ -2849,4 +2850,346 @@ async fn an_answer_before_the_body_is_sent_reaches_the_caller() {
             server.await.unwrap();
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Dialling: the resolver, failed and cancelled dials, the connect timeout
+// ---------------------------------------------------------------------------
+
+type Answer = dyn Fn(usize, &str) -> Resolving + Send + Sync;
+
+/// A resolver that records each host asked for and answers by call number.
+struct Scripted {
+    asked: std::sync::Mutex<Vec<String>>,
+    answer: Box<Answer>,
+}
+
+impl Scripted {
+    fn new(answer: impl Fn(usize, &str) -> Resolving + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            asked: std::sync::Mutex::new(Vec::new()),
+            answer: Box::new(answer),
+        })
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl Resolve for Scripted {
+    fn resolve(&self, host: &str) -> Resolving {
+        let call = {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(host.to_string());
+            asked.len() - 1
+        };
+        (self.answer)(call, host)
+    }
+}
+
+fn addresses(list: &[&str]) -> Resolving {
+    let ips = list.iter().map(|ip| ip.parse().unwrap()).collect();
+    Box::pin(std::future::ready(Ok(ips)))
+}
+
+fn refusal(kind: io::ErrorKind, why: &'static str) -> Resolving {
+    Box::pin(std::future::ready(Err(io::Error::new(kind, why))))
+}
+
+/// An h2c upstream answering every request `200`.
+async fn answering_200(listener: TcpListener, accepted: Arc<AtomicUsize>) {
+    loop {
+        let (socket, _) = listener.accept().await.unwrap();
+        accepted.fetch_add(1, Ordering::SeqCst);
+        tokio::spawn(async move {
+            let mut peer = MockH2Peer::new(socket);
+            peer.handshake(&[]).await.unwrap();
+            while let Ok(Some(frame)) = peer.read_non_control_frame().await {
+                if let Frame::Headers { stream_id, .. } = frame {
+                    peer.send_headers(stream_id, &[(b":status", b"200")], true)
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+    }
+}
+
+fn resolving_client(resolver: Arc<Scripted>) -> H2Client {
+    let (_, tls) = generate_self_signed_tls(vec![b"h2".to_vec()]);
+    H2Client::with_dns_resolver(tls, H2ClientConfig::default(), resolver)
+}
+
+fn get(uri: String) -> Request<Body> {
+    Request::get(uri).body(Body::empty()).unwrap()
+}
+
+/// Every target goes through the resolver, IP literals too, so a resolver
+/// that refuses addresses (SSRF) sees them all; no connection is made to one
+/// it refused.
+#[tokio::test]
+async fn the_resolver_vets_every_target_ip_literals_included() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let server = tokio::spawn(answering_200(listener, accepted.clone()));
+    let resolver = Scripted::new(|_, host| match host {
+        "127.0.0.1" => refusal(io::ErrorKind::PermissionDenied, "refused address"),
+        "empty.test" => addresses(&[]),
+        // The first address has no listener: the next is tried.
+        _ => addresses(&["127.0.0.2", "127.0.0.1"]),
+    });
+    let client = resolving_client(resolver.clone());
+
+    let refused = client
+        .request(get(format!("http://127.0.0.1:{port}/")))
+        .await;
+    assert!(
+        matches!(&refused, Err(H2ClientError::Connect(e)) if e.kind() == io::ErrorKind::PermissionDenied),
+        "{refused:?}"
+    );
+    let none = client
+        .request(get(format!("http://empty.test:{port}/")))
+        .await;
+    assert!(
+        matches!(&none, Err(H2ClientError::Connect(e)) if e.to_string().contains("no addresses")),
+        "{none:?}"
+    );
+    assert_eq!(accepted.load(Ordering::SeqCst), 0);
+
+    let answered = client
+        .request(get(format!("http://app.test:{port}/")))
+        .await
+        .unwrap();
+    assert_eq!(answered.status(), StatusCode::OK);
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(resolver.asked(), ["127.0.0.1", "empty.test", "app.test"]);
+    server.abort();
+}
+
+/// Requests waiting on one dial all get its failure, and the next request
+/// dials again.
+#[tokio::test]
+async fn a_failed_dial_fails_every_waiter_and_the_next_request_dials_again() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (s, g) = (started.clone(), gate.clone());
+    let resolver = Scripted::new(move |call, _| {
+        let (s, g) = (s.clone(), g.clone());
+        Box::pin(async move {
+            if call == 0 {
+                s.notify_one();
+                g.notified().await;
+            }
+            Err(io::Error::other("no route"))
+        })
+    });
+    let client = resolving_client(resolver.clone());
+    let request = || {
+        let client = client.clone();
+        tokio::spawn(async move { client.request(get("http://app.test:9/".into())).await })
+    };
+    let first = request();
+    started.notified().await;
+    let second = request();
+    // On the test's one thread the second runs until it waits for the dial.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    gate.notify_one();
+    for waiter in [first, second] {
+        let result = waiter.await.unwrap();
+        assert!(
+            matches!(&result, Err(H2ClientError::Connect(e)) if e.to_string().contains("no route")),
+            "{result:?}"
+        );
+    }
+    assert_eq!(resolver.asked().len(), 1, "one dial for both");
+    assert!(request().await.unwrap().is_err());
+    assert_eq!(resolver.asked().len(), 2);
+}
+
+/// A request dropped while it dials does not strand the ones waiting for
+/// that dial.
+#[tokio::test]
+async fn a_cancelled_dial_does_not_strand_the_waiters() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(answering_200(listener, Arc::new(AtomicUsize::new(0))));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let s = started.clone();
+    let resolver = Scripted::new(move |call, _| {
+        if call > 0 {
+            return addresses(&["127.0.0.1"]);
+        }
+        let s = s.clone();
+        Box::pin(async move {
+            s.notify_one();
+            std::future::pending().await
+        })
+    });
+    let client = resolving_client(resolver);
+    let request = || {
+        let client = client.clone();
+        tokio::spawn(async move {
+            client
+                .request(get(format!("http://app.test:{port}/")))
+                .await
+        })
+    };
+    let first = request();
+    started.notified().await;
+    let second = request();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    first.abort();
+    let waited = tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .expect("the waiter is woken")
+        .unwrap();
+    assert!(
+        matches!(&waited, Err(H2ClientError::Connect(e)) if e.to_string().contains("cancelled")),
+        "{waited:?}"
+    );
+    assert_eq!(request().await.unwrap().unwrap().status(), StatusCode::OK);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_tls_handshake_that_never_answers_times_out() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = accepted.clone();
+    let server = tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            held.push(listener.accept().await.unwrap());
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let (_, tls) = generate_self_signed_tls(vec![b"h2".to_vec()]);
+    let client = H2Client::new(
+        tls,
+        H2ClientConfig {
+            connect_timeout: Duration::from_millis(200),
+            ..Default::default()
+        },
+    );
+    for attempt in 1..=2 {
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.request(get(format!("https://127.0.0.1:{port}/"))),
+        )
+        .await
+        .expect("bounded by connect_timeout");
+        assert!(matches!(result, Err(H2ClientError::Timeout)), "{result:?}");
+        assert_eq!(accepted.load(Ordering::SeqCst), attempt, "dialled anew");
+    }
+    server.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Request framing and flow control
+// ---------------------------------------------------------------------------
+
+/// A `content-length` that disagrees with the body is not forwarded
+/// (RFC 9113 §8.1.1); a right one is.
+#[tokio::test]
+async fn a_wrong_request_content_length_is_not_forwarded() {
+    for (declared, forwarded) in [("100", None), ("3", Some(&b"3"[..]))] {
+        let (client_io, server_io) = tokio::io::duplex(65_536);
+        let server = tokio::spawn(async move {
+            let mut peer = MockH2Peer::new(server_io);
+            peer.handshake(&[]).await.unwrap();
+            let Some(Frame::Headers {
+                stream_id,
+                header_block,
+                ..
+            }) = peer.read_non_control_frame().await.unwrap()
+            else {
+                panic!("expected HEADERS");
+            };
+            let headers = peer.decode_headers(&header_block);
+            peer.send_headers(stream_id, &[(b":status", b"200")], true)
+                .await
+                .unwrap();
+            // Keep the connection open until the client is done.
+            let _ = peer.read_non_control_frame().await;
+            headers
+        });
+        let conn = connect_io(client_io, H2ClientConfig::default());
+        let req = Request::post("/upload")
+            .header("content-length", declared)
+            .body(Body::from(Bytes::from_static(b"abc")))
+            .unwrap();
+        let response = conn.request(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        drop((response, conn));
+        let headers = server.await.unwrap();
+        assert_eq!(
+            header_value(&headers, b"content-length"),
+            forwarded,
+            "declared {declared}"
+        );
+    }
+}
+
+/// A response body dropped unread gives its bytes back to the connection's
+/// window: later responses are not starved.
+#[tokio::test]
+async fn dropped_response_bodies_give_back_the_connection_window() {
+    const ROUNDS: usize = 8;
+    const PER_RESPONSE: i64 = 40_000;
+    let (client_io, server_io) = tokio::io::duplex(1 << 20);
+    let server = tokio::spawn(async move {
+        let mut peer = MockH2Peer::new(server_io);
+        peer.handshake(&[]).await.unwrap();
+        let mut window = 65_535i64;
+        for _ in 0..ROUNDS {
+            let mut stream = None;
+            while stream.is_none() || window < PER_RESPONSE {
+                match peer.read_frame().await.unwrap().expect("connection open") {
+                    Frame::Headers { stream_id, .. } => stream = Some(stream_id),
+                    Frame::WindowUpdate {
+                        stream_id: 0,
+                        increment,
+                    } => window += i64::from(increment),
+                    _ => {}
+                }
+            }
+            let stream = stream.unwrap();
+            peer.send_headers(stream, &[(b":status", b"200")], false)
+                .await
+                .unwrap();
+            for _ in 0..4 {
+                peer.send_data(stream, &[b'x'; 10_000], false)
+                    .await
+                    .unwrap();
+            }
+            window -= PER_RESPONSE;
+        }
+        while peer.read_frame().await.ok().flatten().is_some() {}
+    });
+    let conn = connect_io(
+        client_io,
+        H2ClientConfig {
+            initial_window_size: 65_535,
+            conn_window_size: 65_535,
+            ..Default::default()
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for round in 0..ROUNDS {
+            let response = conn
+                .request(get(format!("http://app.test/{round}")))
+                .await
+                .unwrap();
+            // Let the data arrive and queue, then drop it unread.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(response);
+        }
+    })
+    .await
+    .expect("the window is returned");
+    drop(conn);
+    server.await.unwrap();
 }
