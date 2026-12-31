@@ -630,13 +630,15 @@ fn has_script_ext_ci(target: &[u8], ext: &[u8]) -> bool {
 
 /// Bash's network pseudo-devices (`/dev/tcp/host/port`).
 fn is_net_device(word: &[u8]) -> bool {
-    word.contains(&b'/') && (contains_ci(word, b"/dev/tcp/") || contains_ci(word, b"/dev/udp/"))
+    word.len() >= b"/dev/tcp/".len()
+        && word.contains(&b'/')
+        && (contains_ci(word, b"/dev/tcp/") || contains_ci(word, b"/dev/udp/"))
 }
 
 /// Sensitive local file/device targets valid for both command args and shell redirections.
 fn is_sensitive_file_target(arg: &[u8]) -> bool {
     // Every target below has one of these bytes: most words have none.
-    if !arg.iter().any(|&b| matches!(b, b'/' | b'.' | b':')) {
+    if arg.len() < b"win.ini".len() || !arg.iter().any(|&b| matches!(b, b'/' | b'.' | b':')) {
         return false;
     }
     contains_ci(arg, b"/etc/passwd")

@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 
-use crate::profile::{ByteClass, ByteProfile, find_byte, find_byte2};
+use crate::profile::{ByteClass, ByteProfile, find_byte, find_byte2, position_in};
 
 /// One decoding transformation applied to produce a variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1090,10 +1090,7 @@ fn decode_unicode_escapes_with_profile(
 
     let mut i = 0;
     while i < input.len() {
-        let j = input[i..]
-            .iter()
-            .position(|&b| ESCAPE_LEADS[usize::from(b)])
-            .map_or(input.len(), |k| i + k);
+        let j = position_in(&ESCAPE_LEADS, &input[i..]).map_or(input.len(), |k| i + k);
         if let Some(v) = out.as_mut() {
             v.extend_from_slice(&input[i..j]);
         }

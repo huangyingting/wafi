@@ -5,7 +5,7 @@
 mod grammar;
 mod lexer;
 
-use crate::profile::{ByteClass, ByteProfile, find_any};
+use crate::profile::{ByteClass, ByteProfile, find_any, position_in};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 use grammar::{Before, Seen};
 
@@ -163,6 +163,18 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
     inspect_with_profile(input, profile).finding
 }
 
+/// SQL white space, which ends a prose word.
+const SQL_SPACE: [bool; 256] = {
+    let mut table = [false; 256];
+    let bytes = *b" \t\n\x0b\x0c\r";
+    let mut k = 0;
+    while k < bytes.len() {
+        table[bytes[k] as usize] = true;
+        k += 1;
+    }
+    table
+};
+
 pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
     let mut best: Option<Finding> = None;
     let mut saw_over_budget = false;
@@ -284,7 +296,9 @@ pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutc
             };
             let j = next.map_or(scan_len, |k| i + k);
             if prose_words < 2 {
-                for &c in &bytes[i..j] {
+                let mut k = i;
+                while k < j {
+                    let c = bytes[k];
                     if space(c) {
                         if in_word && word_all_alpha {
                             prose_words += 1;
@@ -293,9 +307,14 @@ pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutc
                     } else if !in_word {
                         in_word = true;
                         word_all_alpha = c.is_ascii_alphabetic();
+                    } else if word_all_alpha {
+                        word_all_alpha = c.is_ascii_alphabetic();
                     } else {
-                        word_all_alpha &= c.is_ascii_alphabetic();
+                        // The word is no prose word whatever follows in it.
+                        k += position_in(&SQL_SPACE, &bytes[k..j]).unwrap_or(j - k);
+                        continue;
                     }
+                    k += 1;
                 }
             }
             i = j;

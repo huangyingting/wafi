@@ -8,6 +8,7 @@
 //! member names like `'\x5f\x5fclass\x5f\x5f'` and `'__cla'+'ss__'` resolve
 //! cleanly during parsing.
 
+use crate::profile::position_in;
 use std::ops::Range;
 
 use crate::profile::find_any;
@@ -233,6 +234,18 @@ fn find_balanced_delim(
     None
 }
 
+/// The first bytes of the blocks [`extract_blocks`] reads.
+const OPENERS: [bool; 256] = {
+    let mut table = [false; 256];
+    let bytes = *b"{$*#[<@";
+    let mut k = 0;
+    while k < bytes.len() {
+        table[bytes[k] as usize] = true;
+        k += 1;
+    }
+    table
+};
+
 /// Stage 1: Scan `input` for template expression and directive blocks.
 pub(crate) fn extract_blocks(input: &[u8]) -> BlockScan {
     let input = &input[..input.len().min(MAX_SCAN_BYTES)];
@@ -247,10 +260,7 @@ pub(crate) fn extract_blocks(input: &[u8]) -> BlockScan {
         }
 
         // Only these bytes open a block: skip to the next before the last byte.
-        match input[i..input.len() - 1]
-            .iter()
-            .position(|&b| matches!(b, b'{' | b'$' | b'*' | b'#' | b'[' | b'<' | b'@'))
-        {
+        match position_in(&OPENERS, &input[i..input.len() - 1]) {
             Some(k) => i += k,
             None => break,
         }

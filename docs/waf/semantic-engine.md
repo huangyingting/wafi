@@ -815,17 +815,17 @@ The A/B script writes its per-request verdicts under
 
 ## 10. Known gaps and next steps
 
-- **The cost of a random value.** A 100 KiB random binary value costs
-  about 92 M instructions per inspect with decoding (with a PNG header;
-  111 M without one): the raw value about 50 M, the decoder 30 M, and its
-  decoded variants, read around their changes (§2.1), 12 M. Most of the
-  rest is the shell analyser (about 19 M a pass on random bytes: its
-  parse and the judgement of every command it finds) and whole-value
-  case-insensitive scans in several analysers. A random printable text
-  value costs about 290 M: text has no control bytes, so its decoded
-  near-copies (incidental `+`, `%xx` and `&...;` in random text) are each
-  read whole, about 69 M a pass. The target is under 50 M for either
-  (issue #171).
+- **The cost of a random value.** With decoding, a 100 KiB random binary
+  value costs 49.5 to 49.7 M instructions per inspect (with a PNG, a gzip
+  or no header), from 116 M on 2026-12-31 and under the 50 M target of
+  issue #171; random printable text 197 M (from 339 M), about 11 KB of
+  prose 37 M, the short values of an ordinary request 17 K each. Of the
+  49.5 M: the shell analyser 24 M (lexing and parsing 13 M, judging the
+  commands 6 M, substitutions inside double quotes 2 M), the decoder 5 M,
+  `deser` 3.3 M, `sql` 3 M, `template`, `nosql` and `xss` 2.3 to 2.6 M
+  each, the others under 1.2 M each. With `WAFI_SIMD=portable` the binary
+  value costs 60 M and text 241 M. Text stays above the target: it has no
+  control bytes, so its decoded near-copies are each read whole.
 - **Coverage.** A hand-labelled sample of PayloadsAllTheThings misses
   (§11.7) points at the sensitive-file list (LFI), MSSQL
   `declare`/`exec`, `HAVING`, FreeMarker's square-bracket syntax and a few

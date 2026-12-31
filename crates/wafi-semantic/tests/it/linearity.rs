@@ -181,16 +181,18 @@ fn random_text(len: usize) -> Vec<u8> {
 /// inspect before the shared `find_ci`, 0.47 G after, 0.40 G with the exact
 /// scans of 2026-12-30 (#157 follow-up), 0.42 G on 05f5cd78 and 93 M once
 /// strict JavaScript probes stop at their first syntax error and decoded
-/// variants of binary values are read around their changes (#171). Random
-/// text has no control bytes, so its variants are read whole: 630 M, then
-/// 293 M.
+/// variants of binary values are read around their changes, then under 50 M
+/// once every scan jumps to the bytes it acts on (#171). Random text has no
+/// control bytes, so its variants are read whole: 630 M, then 293 M, then
+/// 197 M.
 ///
 /// It is a ratio, not seconds: each inspect is timed against the same
 /// calibration work over the same bytes, interleaved, best of seven each,
 /// so a loaded machine slows both sides. On the dev machine a binary
-/// inspect is about 1.6x the calibration (6.6x on 05f5cd78) and a text one
-/// about 4x (up to about 1.3x more under heavy contention); the bounds
-/// leave that headroom and still fail a return to whole-variant reads.
+/// inspect is about 1.2x the calibration (6.6x on 05f5cd78) and a text one
+/// about 3.8x (up to about 3x those under heavy contention, so the bounds
+/// stay well above and catch only large regressions; instruction counts
+/// are the measure).
 #[test]
 fn random_binary_value_is_cheap() {
     const CALIBRATION_PASSES: usize = 64;

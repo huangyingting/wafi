@@ -140,7 +140,11 @@ pub struct ByteProfile {
 fn mask_of(bytes: &[u8]) -> u32 {
     let mut mask = 0u32;
     for chunk in bytes.chunks(64) {
-        for &b in chunk {
+        let (eights, rest) = chunk.as_chunks::<8>();
+        for e in eights {
+            mask |= e.iter().fold(0, |m, &b| m | TABLE[b as usize]);
+        }
+        for &b in rest {
             mask |= TABLE[b as usize];
         }
         if mask == ALL_BITS {
@@ -354,6 +358,26 @@ fn swar_has(w: u64, p: u64) -> u64 {
     x.wrapping_sub(SWAR_LO) & !x & SWAR_HI
 }
 
+/// First position of a byte `table` holds, the table read eight bytes a
+/// round.
+#[inline]
+pub(crate) fn position_in(table: &[bool; 256], hay: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while let Some(chunk) = hay.get(i..i + 8) {
+        if chunk
+            .iter()
+            .fold(false, |any, &b| any | table[usize::from(b)])
+        {
+            break;
+        }
+        i += 8;
+    }
+    hay[i..]
+        .iter()
+        .position(|&b| table[usize::from(b)])
+        .map(|k| i + k)
+}
+
 /// First position of `b`.
 #[inline]
 pub(crate) fn find_byte(hay: &[u8], b: u8) -> Option<usize> {
@@ -369,6 +393,9 @@ pub(crate) fn find_byte2(hay: &[u8], a: u8, b: u8) -> Option<usize> {
 /// First position of any byte of `set`, eight bytes at a time.
 #[inline]
 pub(crate) fn find_any<const N: usize>(hay: &[u8], set: [u8; N]) -> Option<usize> {
+    if N == 3 {
+        return find::byte3(set[0], set[1], set[2], hay);
+    }
     let pats = set.map(|b| SWAR_LO * b as u64);
     let mut i = 0usize;
     while i + 8 <= hay.len() {
