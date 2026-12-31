@@ -170,6 +170,7 @@ profile = "web"                         # the built-in profile of proxy sites
 # response_leaks = "detect"             # off | detect | block: errors, source and secrets in responses
 # response_leak_bytes = 65536           # how much of each body it reads (4096 to 1048576)
 # client_scripts = { mode = "detect", pages = ["/checkout/*"] }   # browsers report scripts and connections
+# client_scripts = { mode = "detect", pages = ["/pay/*"], fetch_interval_secs = 3600 }  # also audit changed scripts
 # scan_uploads = true                   # needs [antivirus]
 # websocket = { max_message_bytes = 65536, max_messages_per_minute = 600, allow_binary = false }
 

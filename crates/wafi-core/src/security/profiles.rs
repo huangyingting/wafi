@@ -1443,6 +1443,13 @@ pub fn explain(resolved: &Resolved, config: &Config, floor: &Floor) -> String {
         && c.mode.is_some_and(Mode::is_on)
     {
         line(&mut out, "client_scripts.mode", "detect".into());
+        if let Some(secs) = c.fetch_interval_secs {
+            line(
+                &mut out,
+                "client_scripts.fetch_interval_secs",
+                secs.to_string(),
+            );
+        }
     }
     if let Some(i) = &resolved.inspection {
         for (key, on) in [

@@ -455,9 +455,15 @@ async function scripts(main) {
   const rows = (items) => items.map((i) => [
     i.kind, mono(i.value || "(no sample)"), mono(i.pages.join(", ")), i.reports,
     el("td", {}, String(i.reporters) + " ", i.few_reporters ? tag("few reporters", "detect") : null),
-    when(i.first_seen), when(i.last_seen),
+    when(i.first_seen), when(i.last_seen), content(i.content),
   ]);
-  const head = ["Kind", "Value", "Pages", "Reports", "Addresses", "First seen", "Last seen"];
+  // A watched script's content (fetch_interval_secs).
+  const content = (c) => el("td", {}, !c ? null : [
+    c.volatile ? tag("volatile", "detect") : null,
+    c.error ? el("span", { class: "muted" }, c.error) : el("span", { class: "mono" }, c.current.slice(0, 23)),
+    el("span", { class: "muted" }, " " + c.versions.length + " seen, checked " + when(c.checked)),
+  ]);
+  const head = ["Kind", "Value", "Pages", "Reports", "Addresses", "First seen", "Last seen", "Content"];
   const load = async () => {
     state.scriptSite = site.value;
     const inv = await api("GET", "/admin/v1/security/client_scripts?site=" + encodeURIComponent(site.value));

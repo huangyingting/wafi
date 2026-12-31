@@ -395,7 +395,9 @@ pub fn validate_public_feed_url(url: &str) -> anyhow::Result<(String, Vec<Socket
     Ok((host, addrs))
 }
 
-fn validate_public_feed_target(url: &str) -> anyhow::Result<(String, String, Vec<SocketAddr>)> {
+pub(crate) fn validate_public_feed_target(
+    url: &str,
+) -> anyhow::Result<(String, String, Vec<SocketAddr>)> {
     let parsed = wafi_http::url::Url::parse(url)
         .map_err(|e| anyhow::anyhow!("remote feed url is invalid: {e}"))?;
     anyhow::ensure!(

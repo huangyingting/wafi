@@ -2469,7 +2469,7 @@ rules = ["200002-200016"]               # the default
 | `api` | API protection (below, under [APIs](#behaviour-client-checks-threat-intelligence-apis)): per site, its state being the site's; refused on routes and `[defaults]` |
 | `llm` | [LLM protection](#llm-protection), for the scopes the LLM API serves |
 | `inspect_responses`, `response_leaks`, `response_leak_bytes`, `response_limit_bytes`, `response_types`, `scan_uploads`, `websocket` | [deep inspection](#deep-inspection-proxy-and-static-sites-and-routes), proxy and static scopes |
-| `client_scripts` | `{ mode, sample, pages }`: the [script inventory](#client-side-scripts), proxy and static scopes |
+| `client_scripts` | `{ mode, sample, pages, fetch_interval_secs }`: the [script inventory](#client-side-scripts), proxy and static scopes |
 
 Built-in profiles, precedence, the floor, the LLM relaxation and the
 validation against gateway.toml are in [Configuration model](#configuration-model),
@@ -2762,6 +2762,7 @@ client_scripts = { mode = "detect", pages = ["/checkout/*", "/pay/*"], sample = 
 | `mode` | `off` | `detect`: report only. `block` (enforcement) is not available yet and is refused |
 | `sample` | 1.0 | The share of HTML responses that get the policy (above 0, at most 1) |
 | `pages` | every page | Exact paths, or prefixes ending in `*`, of the normalized path |
+| `fetch_interval_secs` | unset | Fetch the scripts reported and [watch their content](#watching-script-content) this often (60 to 604800) |
 
 An HTML response (`text/html`, `application/xhtml+xml`) of such a page gets,
 beside any policy the upstream sent:
@@ -2806,6 +2807,41 @@ The inventory is in memory. With `[security.redis]` the instances share it
 (each writes its own entries every 30 seconds, readers merge them, and an
 instance's entries are kept for 30 days after its last report). Metric:
 `wafi_gateway_csp_reports_total{result}` (`recorded`, `ignored`).
+
+#### Watching script content
+
+With `fetch_interval_secs` set on any scope of a site, the gateway fetches the
+site's inventoried `https` scripts and audits what changes (PCI DSS 4.0
+11.6.1 asks payment pages to detect that at least weekly):
+
+```toml
+[sites.shop]
+client_scripts = { mode = "detect", pages = ["/pay/*"], fetch_interval_secs = 3600 }
+```
+
+- Only scripts at least 3 addresses reported are fetched, since anyone can
+  forge a report; at most 512 per site, 32 per site each minute, the longest
+  unchecked first.
+- A fetch goes only to public addresses, checked after name resolution and
+  again for every redirect (at most 3), over `https`, without cookies or
+  credentials, with a 10-second limit and at most 5 MB.
+- A URL is fetched without its query string, which the inventory does not
+  keep. A script that needs one may fail or answer with another version.
+- Each content is kept as its SHA-384 (as an `integrity` attribute takes it),
+  the last 8 per script.
+- Audit events (action `detect`, source `client_scripts`): `client_script_new`
+  when a script is first fetched or tried (`new_host`: the first from its
+  host), `client_script_changed` when its content was not seen before. A
+  content seen before (A/B versions) is not a change.
+- A script that differs between two fetches in a row is built per request:
+  it is marked `volatile` and its changes are not audited until it stays the
+  same for 3 checks.
+- The inventory's admin API and console show each script's content, when it
+  was checked and why a fetch failed.
+
+The history is kept in `<state_dir>/client_scripts.json`, or, with
+`[security.redis]`, shared: one instance checks each script per interval
+(each on its own while Redis is unreachable).
 
 ### LLM protection
 

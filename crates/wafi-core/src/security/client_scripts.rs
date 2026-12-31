@@ -9,10 +9,15 @@
 //! stands out, and a full inventory drops those first.
 //!
 //! With `[security.redis]`, each instance writes its own hash
-//! (`csp:<site>:<instance>`) and readers merge them.
+//! (`csp:<site>:<instance>`) and readers merge them. With
+//! `fetch_interval_secs`, the scripts are fetched and their content watched
+//! ([`monitor`]).
+
+pub mod monitor;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
+use std::path::Path;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -76,6 +81,10 @@ pub struct ClientScripts {
     /// page.
     #[serde(default)]
     pub pages: Vec<String>,
+    /// Fetch the https scripts reported and audit new and changed contents
+    /// this often (60 to 604800); unset: never.
+    #[serde(default)]
+    pub fetch_interval_secs: Option<u64>,
 }
 
 fn default_sample() -> f64 {
@@ -112,9 +121,16 @@ impl ClientScripts {
             );
             pages.push((text.to_string(), prefix));
         }
+        if let Some(secs) = self.fetch_interval_secs {
+            anyhow::ensure!(
+                (60..=604_800).contains(&secs),
+                "client_scripts.fetch_interval_secs must be between 60 and 604800"
+            );
+        }
         Ok(Some(Compiled {
             sample: (self.sample * f64::from(SAMPLE_SCALE)).ceil() as u32,
             pages,
+            fetch_secs: self.fetch_interval_secs,
         }))
     }
 }
@@ -126,6 +142,7 @@ const SAMPLE_SCALE: u32 = 1_000_000;
 pub struct Compiled {
     sample: u32,
     pages: Vec<(String, bool)>,
+    pub(crate) fetch_secs: Option<u64>,
 }
 
 impl Compiled {
@@ -465,6 +482,9 @@ pub struct Item {
     pub reporters: usize,
     /// Fewer than [`FEW_REPORTERS`] addresses reported it.
     pub few_reporters: bool,
+    /// The content of a watched script.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<monitor::Record>,
 }
 
 /// The inventory of every site.
@@ -474,6 +494,7 @@ pub struct Inventory {
     instance: String,
     /// Held while writing to Redis, so that a clear is not written over.
     writing: tokio::sync::Mutex<()>,
+    pub monitor: monitor::Monitor,
 }
 
 impl Default for Inventory {
@@ -483,11 +504,20 @@ impl Default for Inventory {
             limiter: IpRateLimiter::new(REPORTS_PER_MINUTE),
             instance: format!("{:016x}", wafi_common::rand::u64(..)),
             writing: tokio::sync::Mutex::default(),
+            monitor: monitor::Monitor::default(),
         }
     }
 }
 
 impl Inventory {
+    /// With the watched scripts' history kept in `state_dir`, when given.
+    pub fn open(state_dir: Option<&Path>) -> Self {
+        Self {
+            monitor: monitor::Monitor::open(state_dir),
+            ..Self::default()
+        }
+    }
+
     /// Take one report request from `ip`'s budget.
     pub fn admit(&self, ip: IpAddr) -> Result<(), u64> {
         self.limiter.check(ip)
@@ -510,6 +540,7 @@ impl Inventory {
     /// Forget `site`'s entries held here (another instance cleared them).
     pub fn forget(&self, site: &str) {
         self.sites.lock().unwrap().remove(site);
+        self.monitor.forget(site);
     }
 
     /// Forget `site`'s entries on every instance: here, the others told to,
@@ -541,7 +572,8 @@ impl Inventory {
             conn.del(&shared.key_for(&format!("csp:{site}:{instance}")))
                 .await?;
         }
-        conn.del(&index).await
+        conn.del(&index).await?;
+        self.monitor.clear_shared(site, shared).await
     }
 
     /// The site's inventory, merged with the other instances' when shared.
@@ -570,6 +602,7 @@ impl Inventory {
                 reports: e.count,
                 reporters: e.reporters.len(),
                 few_reporters: e.reporters.len() < FEW_REPORTERS,
+                content: None,
             })
             .collect();
         items.sort_by(|a, b| {
@@ -700,6 +733,7 @@ mod tests {
             mode: Some(Mode::Detect),
             sample: 1.0,
             pages: pages.iter().map(|s| s.to_string()).collect(),
+            fetch_interval_secs: None,
         }
         .compile()
         .unwrap()
@@ -720,6 +754,8 @@ mod tests {
             "sample = 1.5",
             "pages = [\"checkout\"]",
             "pages = [\"/a*b\"]",
+            "fetch_interval_secs = 59",
+            "fetch_interval_secs = 604801",
         ] {
             assert!(
                 parse(&format!("mode = \"detect\"\n{bad}")).is_err(),
@@ -747,6 +783,7 @@ mod tests {
             mode: Some(Mode::Detect),
             sample: 0.001,
             pages: Vec::new(),
+            fetch_interval_secs: None,
         }
         .compile()
         .unwrap()

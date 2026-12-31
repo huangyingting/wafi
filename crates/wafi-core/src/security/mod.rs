@@ -452,7 +452,7 @@ impl Security {
             distinct: behavior::DistinctPaths::default(),
             distribution,
             rule_stats: rule_stats::RuleStats::default(),
-            client_scripts: client_scripts::Inventory::default(),
+            client_scripts: client_scripts::Inventory::open(state_dir.as_deref()),
             patches: Current::from_pointee(patch_set),
             patch_store: match &shared {
                 Some(shared) => patches::PatchStore::Redis(shared.clone()),
@@ -721,6 +721,15 @@ impl Security {
                 if let Some(shared) = &this.state.shared {
                     this.client_scripts.flush(shared).await;
                 }
+            }
+        });
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                client_scripts::monitor::run(&this, state::now()).await;
             }
         });
         let this = self.clone();

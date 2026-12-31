@@ -1527,7 +1527,13 @@ pub async fn client_scripts(
     if let Some(shared) = shared {
         security.client_scripts.flush(shared).await;
     }
-    let (items, dropped) = security.client_scripts.list(site, shared).await;
+    let (mut items, dropped) = security.client_scripts.list(site, shared).await;
+    let mut watched = security.client_scripts.monitor.records(site, shared).await;
+    for item in &mut items {
+        if item.kind == crate::security::client_scripts::Kind::Script {
+            item.content = watched.remove(&item.value);
+        }
+    }
     let (destinations, scripts): (Vec<_>, Vec<_>) = items
         .into_iter()
         .partition(|i| i.kind == crate::security::client_scripts::Kind::Connect);
