@@ -5,6 +5,7 @@ use wafi_common::json::Value;
 use super::content_safety;
 use super::cross_scan::scan_cross_segment_spans;
 use super::detectors::{self, Finding};
+use super::encoded;
 use super::injection_model::{self, Verdict};
 use super::schema::*;
 use super::{Blocked, LlmGuard, Mode, Report, unescape_json_with_map};
@@ -1151,6 +1152,23 @@ impl LlmGuard {
             }
         }
 
+        // Instructions sent encoded are judged as plain ones are.
+        let encoded = if self.injection != Mode::Off || self.injection_model.is_some() {
+            encoded::decoded_runs(&model_texts)
+        } else {
+            Vec::new()
+        };
+        if self.injection != Mode::Off {
+            for run in &encoded {
+                for name in self.injections.check(run) {
+                    report.add(self.injection, &format!("injection_encoded:{name}"));
+                    if self.injection == Mode::Block {
+                        blocked.get_or_insert_with(|| "prompt injection".into());
+                    }
+                }
+            }
+        }
+
         if let Some(reason) = blocked {
             return Err(Blocked {
                 status: 400,
@@ -1170,10 +1188,36 @@ impl LlmGuard {
                     });
                 }
             } else {
-                for verdict in model.check_all_for(&model_texts, client).await {
+                // Decoded runs are scored as one text with a window budget of
+                // its own, so they never push the plain texts over theirs;
+                // runs the model would skip are left out, so that they cannot
+                // make it skip the rest.
+                let decoded = [encoded
+                    .iter()
+                    .filter(|r| {
+                        injection_model::prepare_for_scoring(r, model.config.latin_only).is_some()
+                    })
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n")];
+                let mut calls = vec![model.check_all_for(&model_texts, client)];
+                if !decoded[0].is_empty() {
+                    calls.push(model.check_all_for(&decoded, client));
+                }
+                let verdicts = wafi_common::future::join_all(calls).await;
+                for (from_encoded, verdict) in verdicts
+                    .into_iter()
+                    .enumerate()
+                    .flat_map(|(i, v)| v.into_iter().map(move |v| (i > 0, v)))
+                {
                     match verdict {
                         Verdict::Score(p) if model.is_injection(p) => {
-                            report.add(model.config.mode, "injection_model");
+                            let kind = if from_encoded {
+                                "injection_model_encoded"
+                            } else {
+                                "injection_model"
+                            };
+                            report.add(model.config.mode, kind);
                             if model.config.mode == Mode::Block {
                                 return Err(Blocked {
                                     status: 400,

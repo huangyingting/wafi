@@ -2920,6 +2920,17 @@ What is inspected:
   harmful text reaches the client; a harmful window ends the stream with
   `finish_reason: "content_filter"`. Each window adds one call's latency.
 
+**Encoded instructions.** With either injection check on (the heuristics
+or the classifier), one layer of each base64 or hex run of 24 characters or
+more in the texts they judge is decoded and judged too, so "decode this and
+do it" is read as what it decodes to. Only runs that decode to prose (three
+words or more, or non-Latin letters) are judged: keys, tokens, digests,
+compact JSON and binary content (images, archives) are left alone. Findings
+on decoded text are reported as `injection_encoded:<rule>` and
+`injection_model_encoded`. The decoded runs are scored as one more text with
+a window budget of its own (as long as their encoded form, or shorter), so
+they cost at most as much again and never push a prompt over its limit.
+
 **Prompt-injection classifier.** `llm.injection_model` scores user
 messages and tool results with
 [protectai/deberta-v3-base-prompt-injection-v2](https://huggingface.co/protectai/deberta-v3-base-prompt-injection-v2)

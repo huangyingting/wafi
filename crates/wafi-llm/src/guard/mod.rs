@@ -10,6 +10,7 @@ pub mod injection_model;
 pub mod normalize;
 
 mod cross_scan;
+mod encoded;
 mod request;
 mod response;
 mod schema;

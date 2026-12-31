@@ -15,6 +15,7 @@ wafi-core = { path = "../wafi-core" }
 wafi-runtime = { path = "../wafi-runtime" }
 wafi-auth = { path = "../wafi-auth" }
 wafi-classifier = { path = "../wafi-classifier" }
+wafi-semantic = { path = "../wafi-semantic" }
 wafi-http.workspace = true
 wafi-http-types.workspace = true
 anyhow.workspace = true

@@ -2980,6 +2980,7 @@ dependencies = [
  "wafi-http",
  "wafi-http-types",
  "wafi-runtime",
+ "wafi-semantic",
 ]
 
 [[package]]
