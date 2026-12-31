@@ -1778,6 +1778,12 @@ line recorded as a header) is left out rather than refused by the HTTP
 parser; the run counts such requests (315 attack requests of v2.1's
 `val`).
 
+The benign slices also hold OWASP ZAP's external-redirect probes (a
+quoted `Refresh` redirect to a numbered host under owasp.org), which are
+attacks: `regression.py` leaves them out of the false-positive rates and
+prints how many (its `RELABELLED`). wafi-datasets v3.3 removed them from
+its benign values; the v2.1 request splits still carry them.
+
 | Metric | Slices | Gated |
 | --- | --- | --- |
 | TPR: all, and per construct grade (`strong_construct`, `minimal_probe`) | `val/attacks_in_scope`, `eval_temporal/attacks_in_scope` | yes |
@@ -1919,8 +1925,8 @@ CRS 4.32.0, snapshot `20261230_v2.1` (salt `wafi-split-v2`). Every source
 is counted (`crs_regression` too). The dataset's v3.x releases publish values
 only: the request slices at its `v3.4-r2` tag are these v2.1 files, so the
 baseline stays on them. They still label as benign the ZAP refresh-redirect
-probes that v3.3 removed from the values, so a rule that refuses the probes
-fails the check ([#198](https://github.com/huangyingting/wafi/issues/198)).
+probes that v3.3 removed from the values; the check leaves them out
+([What it runs](#what-it-runs), #198).
 
 The rates of the first baseline on v2.1 (`9ad67c6`; the API security CVEs
 as their non-holdout part, `22f6588`) are in brackets; the changes are
@@ -1929,21 +1935,23 @@ shell analyser's reading of command substitutions after a quote breakout,
 both described in
 [Where the default's false positives on v2.1 came from](#where-the-defaults-false-positives-on-v21-came-from-and-what-was-fixed),
 and the SQL analyser's reading of a delay subquery glued to a quote (the
-same section, the scanner's probe).
+same section, the scanner's probe); the last changes
+are the unparsed-body and white space fixes (`1f1dc317`) and the 705
+ZAP probes left out of the benign rates.
 
 | Slice | `n` | Metric | Rate |
 | --- | ---: | --- | ---: |
-| `val/attacks_in_scope` | 30,889 | TPR | 93.056% (92.816%) |
-| | 28,861 | `strong_construct` | 96.539% (96.282%) |
-| | 2,028 | `minimal_probe` | 43.491% (43.491%) |
-| `val/benign_hard` | 34,217 | FPR | 0.821% (1.017%) |
-| | 11,043 | `api` | 0.688% (0.688%) |
-| | 18,957 | `cookies` | 0.554% (0.554%) |
-| | 4,217 | `prose` | 2.371% (3.960%) |
-| `val/benign_full` | 106,525 | FPR | 1.402% (1.498%) |
-| `eval_temporal/attacks_in_scope` | 1,007 | TPR | 77.756% (77.259%) |
+| `val/attacks_in_scope` | 30,889 | TPR | 93.104% (92.816%) |
+| | 28,861 | `strong_construct` | 96.580% (96.282%) |
+| | 2,028 | `minimal_probe` | 43.639% (43.491%) |
+| `val/benign_hard` | 33,869 | FPR | 0.841% (1.017%) |
+| | 11,043 | `api` | 0.706% (0.688%) |
+| | 18,956 | `cookies` | 0.564% (0.554%) |
+| | 3,870 | `prose` | 2.584% (3.960%) |
+| `val/benign_full` | 106,168 | FPR | 1.412% (1.498%) |
+| `eval_temporal/attacks_in_scope` | 1,007 | TPR | 77.855% (77.259%) |
 | | 735 | `strong_construct` | 94.014% (93.333%) |
-| | 272 | `minimal_probe` | 33.824% (33.824%) |
+| | 272 | `minimal_probe` | 34.191% (33.824%) |
 | `eval_temporal/benign_full` | 186 | FPR | 24.731% (60.215%) |
 | `api_security/cves_api_security_temporal` | 681 | TPR | 8.664% (8.664%) |
 
