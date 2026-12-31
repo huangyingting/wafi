@@ -549,11 +549,30 @@ def fail_jobs(az, record, reason):
             log(f"job {job}: failed ({reason})")
 
 
+def stamp_usage(az, name, record):
+    """The usage ledger's last_seen (scripts/dev/machinelib/cost.py) moved
+    to now: the machine's hours end here."""
+    created = (record or {}).get("created") or ""
+    if not created:
+        return
+    blob_name = f"{created[:7]}/{name}"
+    try:
+        props = az.blobs.properties("usage", blob_name)
+        if props is None:
+            return
+        md = {k[len("x-ms-meta-"):].lower(): v for k, v in props.items() if k.startswith("x-ms-meta-")}
+        md["last_seen"] = now()
+        az.blobs.set_metadata("usage", blob_name, md)
+    except blob.HttpError as e:
+        log(f"usage ledger of {name}: {e}")
+
+
 def delete_machine(az, name, vms, record, reason, dry=False):
     log(f"{'would delete' if dry else 'deleting'} machine {name}: {reason}")
     if dry:
         return
     fail_jobs(az, record, f"machine deleted: {reason}")
+    stamp_usage(az, name, record)
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         list(pool.map(lambda v: az.delete(v["id"], COMPUTE_API), vms))
     for slot in az.blobs.list("slots", name + "/"):

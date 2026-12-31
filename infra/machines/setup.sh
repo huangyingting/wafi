@@ -159,7 +159,7 @@ if [ "$got" = "$subject" ]; then have "federated credential $subject"; else
 fi
 role "$reaper_pid" ServicePrincipal "Virtual Machine Contributor" "$RGID"
 role "$reaper_pid" ServicePrincipal "Network Contributor" "$RGID"
-for c in machines slots jobs; do
+for c in machines slots jobs usage; do
   role "$reaper_pid" ServicePrincipal "Storage Blob Data Contributor" "$SAID/blobServices/default/containers/$c"
 done
 

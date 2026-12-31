@@ -205,7 +205,7 @@ the machine's managed identity) or a user-delegation SAS. Containers:
 | `jobs/<job-id>/log` | the job's output, appended as it runs (append blob) | supervisor | 30 days |
 | `jobs/<job-id>/results.tar.zst` | the paths the job named as results (`report.txt`, `logs/`, a built binary) | supervisor | 30 days |
 | `cache/deps/<profile>-<key>.tar.zst` | a dependency bundle (see [build caches](#build-caches)) | supervisor | 14 days after last use |
-| `usage/<YYYY-MM>/<machine>` | the usage ledger: one empty blob per machine under the month it was created; metadata `class`, `size`, `region`, `owner`, `created`, `last_seen` (the cost guard and `machine cost`) | the CLI on create; `last_seen` moved on while the machine lives | kept |
+| `usage/<YYYY-MM>/<machine>` | the usage ledger: one empty blob per machine under the month it was created; metadata `class`, `size`, `region`, `owner`, `created`, `last_seen` (the cost guard and `machine cost`) | the CLI on create; `last_seen` moved on by the supervisor while the machine lives, and by `vms.py` when it deletes the machine | kept |
 
 A lifecycle rule in the account deletes `jobs/` after 30 days and `cache/`
 blobs not read for 14 days. Job ids sort by time: `20261231-101500-3f9a`
@@ -911,7 +911,7 @@ Roles, as `infra/machines/setup.sh` and `vms.py create` assign them:
 | | `wafi-machine-self-delete` (custom: read and delete a VM, NIC, public IP, disk) | its own VM, NIC and public IP (a rig's client: all three VMs') | deleting itself when idle |
 | the reaper (managed identity `wafi-machines-reaper`; GitHub OIDC, environment `machines`, from `dev`) | Virtual Machine Contributor | resource group `wafi-machines` | deleting VMs and disks |
 | | Network Contributor | resource group `wafi-machines` | deleting orphaned NICs and IPs |
-| | Storage Blob Data Contributor | the containers `machines`, `slots` and `jobs` only | reading records, deleting stale ones, marking lost jobs failed |
+| | Storage Blob Data Contributor | the containers `machines`, `slots`, `jobs` and `usage` only | reading records, deleting stale ones, marking lost jobs failed, ending deleted machines' hours in the usage ledger |
 
 - **Jobs are trusted.** Only people with the roles above can submit jobs,
   and a job runs repository code. A job in a container on Docker's bridge
