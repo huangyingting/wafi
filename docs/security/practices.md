@@ -250,7 +250,7 @@ parsed; rule 200002 refuses such bodies.
        parameters cannot evict the real boundary;
      - bare CR or LF line endings, RFC 2045 comments, quoted and unquoted
        boundaries, and self-overlapping boundaries are handled.
-   - **XML (`crates/wafi-inspect/src/xml.rs`, `model/request.rs`):**
+   - **XML (`crates/wafi-inspect/src/xml.rs`, `model/request/body.rs`, `wide.rs` and `xml_salvage.rs` there):**
      - UTF-16 LE/BE bodies (with or without a byte-order mark), XML 1.1,
        leading-zero numeric entities and DTD internal subsets
        (`<!DOCTYPE ... [...]>`) set `REQBODY_ERROR` but their text is still
@@ -263,7 +263,7 @@ parsed; rule 200002 refuses such bodies.
      - unclosed comments (`<!--`), processing instructions (`<?`) and deep
        bracket nesting are bounded, so an unclosed delimiter cannot starve
        the real elements after it.
-   - **JSON and NDJSON (`crates/wafi-inspect/src/model/json.rs`, `model/request.rs`):**
+   - **JSON and NDJSON (`crates/wafi-inspect/src/model/json.rs`, `model/request/body.rs`):**
      - salvage continues past NUL bytes, broken quotes and truncation while
        keeping literal types (`true`, `false`, `null`, numbers) and valid
        `\uXXXX` and surrogate-pair decoding;
