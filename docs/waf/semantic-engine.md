@@ -294,9 +294,9 @@ The invariant test: High samples behind forged file headers, control
 bytes, noise and CSP wrappers stay High.
 
 **Rule 3: no gate on the length of the whole value.** Such a cap is one
-that padding controls. A check that could match anywhere in prose keeps one,
-measured without the blanks around the value, unless the value starts with
-the attack (the Pug code line, the `.constructor(` sink).
+that padding controls. Two checks that could match anywhere in prose keep
+one, measured without the blanks around the value: Pug code (lifted when the
+value starts with a `- var` line) and the `.constructor(` sink.
 
 The engine's request-context API (§4) can also skip languages on a
 transport header, but only when the value parses completely in the
