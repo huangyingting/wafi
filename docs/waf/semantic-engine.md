@@ -692,7 +692,12 @@ The CRS rules that block alone (§6.4) match fixed names and signatures and
 block at either setting; where the CRS decides alone (semantic rules off
 or in `detect`), its anomaly threshold and paranoia level are the
 confidence settings. The floor keeps `block_at` at `medium` where
-`[floor] mode = "block"`, unless `[floor] block_at = "high"`.
+`[floor] mode = "block"`, unless `[floor] block_at = "high"`. On
+wafi-datasets `val` (2026-12-31, gateway defaults otherwise), `high`
+refused 88.21% of attacks against 93.06% at `medium`, 1.28% against 1.40%
+of `benign_full` requests and 0.80% against 0.83% of `benign_hard`: it
+gives up much detection for little, so use it where a route's own traffic
+needs it.
 
 ### 6.4 With the CRS: `crs-semantic.conf`
 
