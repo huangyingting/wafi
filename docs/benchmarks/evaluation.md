@@ -2045,6 +2045,10 @@ PL4 does not fit that application untuned.
   (CVE-2018-7600), ProxyShell (CVE-2021-34473) and F5 iControl
   (CVE-2022-1388). Azure's DRS covers them with dedicated rules; no CRS
   rule matched them at PL1.
+- WaFi's CVE pack and native detectors (#117, 2026-12-31) stop those three
+  too: 35 of 35, 0 of 6 look-alikes (in process, `waf_verdicts`; 32 of 35
+  just before). Its rules 210030-210033 were written for these three CVEs, so
+  E10 no longer measures them independently.
 
 #### E11 the CRS as shipped against tuned for APIs (2026-12-28)
 
