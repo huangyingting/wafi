@@ -116,6 +116,7 @@ rig_ready() {
 # Switch the proxy machine to one proxy (bench-proxy: wafi, nginx-waf, ...).
 use_proxy() {
   validate_name "${1:-}" proxy
+  case $1 in wafi-default | wafi-high) make_default_variants || exit 1 ;; esac
   local cmd
   printf -v cmd 'sudo bench-proxy %q < /dev/null' "$1"
   ssh -n "$PROXY" "$cmd" | tail -1
@@ -205,11 +206,18 @@ EOF
 }
 
 # wafi-default: the gateway as it ships, the CRS and the semantic rules
-# blocking (wafi-waf is the CRS alone, as the other engines run it).
-make_default_variant() {
-  ssh -n "$PROXY" "sudo sh -c 'sed \"s/^semantic = false\$/semantic = true/\" /etc/bench/wafi-waf.toml > /etc/bench/wafi-default.toml \
-    && grep -qx \"semantic = true\" /etc/bench/wafi-default.toml && wafi-gateway check --config /etc/bench/wafi-default.toml > /dev/null'" \
-    || { echo "could not make the wafi-default variant" >&2; return 1; }
+# blocking (wafi-waf is the CRS alone, as the other engines run it);
+# wafi-high the same with semantic block_at = "high" (Medium findings are
+# logged, not refused). use_proxy makes them from wafi-waf.
+make_default_variants() {
+  ssh -n "$PROXY" "sudo sh -c 'cd /etc/bench \
+    && sed \"s/^semantic = false\$/semantic = true/\" wafi-waf.toml > wafi-default.toml \
+    && grep -qx \"semantic = true\" wafi-default.toml \
+    && printf \"[defaults]\\nwaf = { mode = \\\"block\\\", semantic = { block_at = \\\"high\\\" } }\\n\" > security-high.toml \
+    && sed s/security-block.toml/security-high.toml/ wafi-default.toml > wafi-high.toml \
+    && grep -q security-high.toml wafi-high.toml \
+    && wafi-gateway check --config wafi-default.toml > /dev/null && wafi-gateway check --config wafi-high.toml > /dev/null'" \
+    || { echo "could not make the wafi-default and wafi-high variants" >&2; return 1; }
 }
 
 # The engines with a WAF, and without.

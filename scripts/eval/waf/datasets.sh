@@ -48,7 +48,6 @@ for set in "${SETS[@]}"; do
 done
 rig_ready
 [[ " $* " == *"-rec "* ]] && { make_rec_variants || exit 1; }
-[[ " $* " == *" wafi-default "* ]] && { make_default_variant || exit 1; }
 ssh -n "$CLIENT" 'mkdir -p ~/eval/sets'
 scp -q "$EVAL/lib/attackset.py" "${CLIENT}:eval/"
 for set in "${SETS[@]}"; do scp -q "$OUT/datasets/set-$set.jsonl" "${CLIENT}:eval/sets/"; done

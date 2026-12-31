@@ -22,7 +22,6 @@ f=$OUT/wafbypass/src.tar.gz
 tar -C "$EVAL_TOOLS/wafbypass/" -czf "$f" .
 rig_ready
 [[ " $* " == *"-rec "* ]] && { make_rec_variants || exit 1; }
-[[ " $* " == *" wafi-default "* ]] && { make_default_variant || exit 1; }
 ssh -n "$CLIENT" 'rm -rf ~/eval/wafbypass && mkdir -p ~/eval/wafbypass/src'
 scp -q "$f" "${CLIENT}:eval/wafbypass/src.tar.gz"
 scp -q "$EVAL/waf/wafbypass.py" "${CLIENT}:eval/wafbypass/summary.py"
