@@ -480,8 +480,8 @@ sequenceDiagram
     S->>B: register: machines/NAME (ready), slots/NAME/0..n-1
     C->>S: sudo wafi-job ping (idle clock)
     C->>S: sudo wafi-job start ID N
-    S->>B: read jobs/ID/spec.json; acquire slots/NAME/N (the spec's lease id)
-    S->>B: status starting; create jobs/ID/log
+    S->>B: read jobs/ID/spec.json, acquire slots/NAME/N (the spec's lease id)
+    S->>B: status starting, create jobs/ID/log
     S->>B: restore the dependency bundle (a cold target)
     S->>U: systemd-run as wafi, CPUs and memory of slot N
     S->>B: status running
