@@ -411,7 +411,7 @@ impl AuditSanitise {
                     self.mask_matched_slices_in_place(raw, &mut out);
                     return (out, empty_positions);
                 }
-                "REQUEST_BODY" => {
+                "REQUEST_BODY" | "WAFI_PARSED_BODY" => {
                     return self.mask_request_body_in_place(req, raw, content_types, separator);
                 }
                 "RESPONSE_BODY" => {

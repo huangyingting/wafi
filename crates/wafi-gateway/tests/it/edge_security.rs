@@ -2698,6 +2698,7 @@ paths:
                 content: {type: string, contentMediaType: "text/markdown; charset=utf-8"}
                 plain: {type: string, contentMediaType: text/markdown, x-wafi-kind: plain}
                 html: {type: string, contentMediaType: text/html}
+                filter: {type: object, x-wafi-kind: querydsl}
                 sections:
                   type: array
                   items:
@@ -2790,6 +2791,10 @@ async fn api_contract_kinds_judge_the_declared_fields() {
     );
     // Another operation has its own fields.
     assert_eq!(post(&edge, "/v1/notes", attack("content")).await, 403);
+    // A query document's operators pass; the same ones elsewhere do not.
+    let query = |key: &str| json!({ key: {"price": {"$gt": 10}} });
+    assert_eq!(post(&edge, "/v1/pages", query("filter")).await, 200);
+    assert_eq!(post(&edge, "/v1/pages", query("title")).await, 403);
 
     let ip = "198.51.100.62";
     assert_eq!(
@@ -2837,6 +2842,8 @@ async fn api_contract_kinds_judge_the_declared_fields() {
     // a kind adds still applies.
     let edge = start("[floor]\nmode = \"block\"\n\n").await;
     assert_eq!(post(&edge, "/v1/pages", attack("content")).await, 403);
+    let query = json!({"filter": {"price": {"$gt": 10}}});
+    assert_eq!(post(&edge, "/v1/pages", query).await, 403);
     assert_eq!(
         edge.get(ip, &format!("/v1/search?q={q}"), false)
             .await

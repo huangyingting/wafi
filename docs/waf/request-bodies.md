@@ -41,7 +41,8 @@ an attack in a field while a WAF sees nothing. WaFi answers in two layers:
 2. **Judge what an operator lets through anyway.** A body with
    `REQBODY_ERROR` keeps its salvaged fields in `ARGS_POST`, `FILES` and
    `XML:/*` (issue #126), and rule 210011 runs the semantic engine over the
-   raw `REQUEST_BODY` in every language
+   raw body (`REQUEST_BODY`, or `WAFI_PARSED_BODY` for JSON and XML, whose
+   `REQUEST_BODY` is hidden) in every language
    ([security/model.md](../security/model.md) §5).
 
 The salvage is a frozen baseline: new malformed-body gaps are closed by

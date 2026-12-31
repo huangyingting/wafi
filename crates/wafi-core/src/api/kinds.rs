@@ -389,8 +389,14 @@ pub(crate) fn seclang<'a>(
             let conditions = conditions(in_body, &part);
             let ctls: Vec<String> = part
                 .iter()
-                .flat_map(|f| &f.targets)
-                .map(|t| format!("ctl:ruleRemoveTargetById=210002;ARGS:{t}"))
+                .flat_map(|f| f.targets.iter().map(|t| (f.kind, t)))
+                .flat_map(|(kind, t)| {
+                    // A query document's operator keys are its own (210018).
+                    let operators = (kind == Kind::QueryDsl)
+                        .then(|| format!("ctl:ruleRemoveTargetById=210018;ARGS_NAMES:{t}"));
+                    std::iter::once(format!("ctl:ruleRemoveTargetById=210002;ARGS:{t}"))
+                        .chain(operators)
+                })
                 .collect();
             // `ctl:` on the last link, so only once every condition holds.
             chain(

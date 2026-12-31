@@ -184,6 +184,9 @@ pub enum VariableName {
     RequestCookiesNames,
     /// `REQUEST_BODY`
     RequestBody,
+    /// `WAFI_PARSED_BODY` (WaFi): the request body a JSON, NDJSON or XML
+    /// processor read, where `REQUEST_BODY` is hidden.
+    ParsedBody,
     /// `REQUEST_BODY_LENGTH`
     RequestBodyLength,
     /// `JSON` (Coraza): kept for compatibility; it holds nothing, in Coraza
@@ -509,6 +512,7 @@ impl VariableName {
             | VariableName::RequestCookies
             | VariableName::RequestCookiesNames
             | VariableName::RequestBody
+            | VariableName::ParsedBody
             | VariableName::InboundDataError
             | VariableName::ArgumentsLimitReached
             | VariableName::UriParseError
@@ -665,6 +669,7 @@ variable_names! {
     "REQUEST_COOKIES" => VariableName::RequestCookies,
     "REQUEST_COOKIES_NAMES" => VariableName::RequestCookiesNames,
     "REQUEST_BODY" => VariableName::RequestBody,
+    "WAFI_PARSED_BODY" => VariableName::ParsedBody,
     "INBOUND_DATA_ERROR" => VariableName::InboundDataError,
     "ARGUMENTS_LIMIT_REACHED" => VariableName::ArgumentsLimitReached,
     "RESPONSE_ARGS" => VariableName::ResponseArgs,

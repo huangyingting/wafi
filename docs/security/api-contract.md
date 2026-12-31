@@ -364,8 +364,10 @@ kind, and a request that names a body value's argument name in its query
 Argument names are ModSecurity v2's (`sections.sections.text` for
 `{"sections":[{"text":…}]}`), so a body shaped to give the same name is
 read the same way. The CRS rules that block alone (such as 930120 on
-`/etc/passwd`), the whole-body rule 210003 and an operator's own rules are
-not changed: a hand-written `kind=` rule or exclusion still applies.
+`/etc/passwd`), the whole-body rules 210003 and 210017 and an operator's own
+rules are not changed: a hand-written `kind=` rule or exclusion still applies.
+`querydsl` also takes the fields' keys out of rule 210018, which reads
+operator names.
 
 **The floor.** A kind that lowers findings (`code`, `richtext`, `querydsl`)
 applies only if the floor lets it (`[floor] api_kinds`; unset, only while

@@ -74,6 +74,7 @@ const LLM_INPUT_TAGS: &[&str] = &[
 const LLM_SEMANTIC: &[&str] = &[
     "ctl:ruleRemoveTargetByTag=wafi-semantic;ARGS",
     "ctl:ruleRemoveTargetByTag=wafi-semantic;REQUEST_BODY",
+    "ctl:ruleRemoveTargetByTag=wafi-semantic;WAFI_PARSED_BODY",
 ];
 /// The defaults of reverse-proxy and file scopes: the CRS's, widened with
 /// what browsers and APIs send as a matter of course, which the CRS's lists

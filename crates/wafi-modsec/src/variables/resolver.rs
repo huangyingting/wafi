@@ -568,6 +568,12 @@ impl<'a> VariableResolver<'a> {
             VariableName::RequestBody if !request.body_variable_hidden => {
                 scalar(visit, "REQUEST_BODY", request.body_str())
             }
+            VariableName::ParsedBody
+                if request.body_variable_hidden
+                    && matches!(request.body_processor.as_str(), "JSON" | "NDJSON" | "XML") =>
+            {
+                scalar(visit, "WAFI_PARSED_BODY", request.body_str())
+            }
             VariableName::RequestBodyLength => scalar(
                 visit,
                 "REQUEST_BODY_LENGTH",
