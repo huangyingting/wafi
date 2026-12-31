@@ -3,6 +3,8 @@
 //! Computed once per value (or decoded variant) so each language analyser can
 //! rule out non-plausible inputs in a few bitwise instructions.
 
+use wafi_common::find;
+
 /// Bit flags for byte classes relevant to semantic prefiltering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -322,48 +324,23 @@ pub(crate) fn has_local_telemetry_noise(slice: &[u8], span: std::ops::Range<usiz
 }
 
 /// Case-insensitive (ASCII) substring search; `None` for an empty needle.
-/// Candidates are found by the needle's first byte in either case, eight
-/// bytes at a time (SWAR), so the full compare runs only where it can
-/// match. Shared by every analyser: one implementation, one cost.
+/// Candidates are found by the needle's first byte in either case, a vector
+/// at a time (`wafi_common::find`), so the full compare runs only where it
+/// can match. Shared by every analyser: one implementation, one cost.
 pub(crate) fn find_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let n = needle.len();
     if n == 0 || haystack.len() < n {
         return None;
     }
     let rest = &needle[1..];
-    let last = haystack.len() - n;
-    let mut from = 0usize;
-    while let Some(i) = find_byte_ci(&haystack[from..=last], needle[0]) {
-        let at = from + i;
-        if haystack[at + 1..at + n].eq_ignore_ascii_case(rest) {
-            return Some(at);
-        }
-        from = at + 1;
-        if from > last {
-            break;
-        }
-    }
-    None
+    either_case(needle[0], &haystack[..=haystack.len() - n])
+        .find(|&at| haystack[at + 1..at + n].eq_ignore_ascii_case(rest))
 }
 
-/// First position of `b` in either ASCII case.
+/// The positions of `b` in either ASCII case.
 #[inline]
-fn find_byte_ci(hay: &[u8], b: u8) -> Option<usize> {
-    let lower = b.to_ascii_lowercase();
-    let upper = b.to_ascii_uppercase();
-    let (pl, pu) = (SWAR_LO * lower as u64, SWAR_LO * upper as u64);
-    let mut i = 0usize;
-    while i + 8 <= hay.len() {
-        let w = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap());
-        if swar_has(w, pl) | swar_has(w, pu) != 0 {
-            break;
-        }
-        i += 8;
-    }
-    hay[i..]
-        .iter()
-        .position(|&c| c == lower || c == upper)
-        .map(|p| i + p)
+fn either_case(b: u8, hay: &[u8]) -> find::Positions<'_, 2> {
+    find::byte2_iter(b.to_ascii_lowercase(), b.to_ascii_uppercase(), hay)
 }
 
 const SWAR_LO: u64 = 0x0101_0101_0101_0101;
@@ -377,37 +354,16 @@ fn swar_has(w: u64, p: u64) -> u64 {
     x.wrapping_sub(SWAR_LO) & !x & SWAR_HI
 }
 
-/// First position of `b`, eight bytes at a time.
+/// First position of `b`.
 #[inline]
 pub(crate) fn find_byte(hay: &[u8], b: u8) -> Option<usize> {
-    let p = SWAR_LO * b as u64;
-    let mut i = 0usize;
-    while i + 8 <= hay.len() {
-        let w = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap());
-        if swar_has(w, p) != 0 {
-            break;
-        }
-        i += 8;
-    }
-    hay[i..].iter().position(|&c| c == b).map(|p| i + p)
+    find::byte(b, hay)
 }
 
-/// First position of `a` or `b`, eight bytes at a time.
+/// First position of `a` or `b`.
 #[inline]
 pub(crate) fn find_byte2(hay: &[u8], a: u8, b: u8) -> Option<usize> {
-    let (pa, pb) = (SWAR_LO * a as u64, SWAR_LO * b as u64);
-    let mut i = 0usize;
-    while i + 8 <= hay.len() {
-        let w = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap());
-        if swar_has(w, pa) | swar_has(w, pb) != 0 {
-            break;
-        }
-        i += 8;
-    }
-    hay[i..]
-        .iter()
-        .position(|&c| c == a || c == b)
-        .map(|p| i + p)
+    find::byte2(a, b, hay)
 }
 
 /// First position of any byte of `set`, eight bytes at a time.
@@ -443,12 +399,7 @@ pub(crate) fn find_each_ci<const N: usize>(
             .all(|n| n.first().is_some_and(|b| b.eq_ignore_ascii_case(lead)))
     );
     let mut left = N;
-    let mut from = 0usize;
-    while left > 0
-        && from < haystack.len()
-        && let Some(k) = find_byte_ci(&haystack[from..], *lead)
-    {
-        let at = from + k;
+    for at in either_case(*lead, haystack) {
         let rest = &haystack[at..];
         for (slot, needle) in found.iter_mut().zip(needles) {
             if slot.is_none()
@@ -459,7 +410,9 @@ pub(crate) fn find_each_ci<const N: usize>(
                 left -= 1;
             }
         }
-        from = at + 1;
+        if left == 0 {
+            break;
+        }
     }
     found
 }
@@ -483,20 +436,7 @@ pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if n == 0 || haystack.len() < n {
         return None;
     }
-    let rest = &needle[1..];
-    let last = haystack.len() - n;
-    let mut from = 0usize;
-    while let Some(i) = find_byte(&haystack[from..=last], needle[0]) {
-        let at = from + i;
-        if &haystack[at + 1..at + n] == rest {
-            return Some(at);
-        }
-        from = at + 1;
-        if from > last {
-            break;
-        }
-    }
-    None
+    find::sub(haystack, needle)
 }
 
 /// Whether `haystack` contains `needle`, ignoring ASCII case ([`find_ci`]).

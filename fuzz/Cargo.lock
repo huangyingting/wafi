@@ -3245,6 +3245,7 @@ dependencies = [
 name = "wafi-semantic"
 version = "0.1.0"
 dependencies = [
+ "wafi-common",
  "wafi-grammar",
 ]
 
