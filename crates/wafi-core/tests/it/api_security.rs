@@ -2648,3 +2648,196 @@ paths:
         );
     }
 }
+
+/// What the inventory tells an operator to act on: why an endpoint is a
+/// zombie, and how risky a shadow one is.
+#[test]
+fn reconciliation_gives_each_endpoint_its_reason_and_risk() {
+    let spec = compile_yaml(
+        r#"
+openapi: 3.0.3
+info: {title: shop, version: "2"}
+paths:
+  /api/v1/items:
+    get: {responses: {"200": {description: ok}}}
+  /api/v2/items:
+    get: {responses: {"200": {description: ok}}}
+  /api/v2/export:
+    delete: {deprecated: true, responses: {"200": {description: ok}}}
+  /api/v2/import:
+    post: {deprecated: true, responses: {"200": {description: ok}}}
+  /api/v2/yearly-report:
+    get: {responses: {"200": {description: ok}}}
+  /api/v2/never-called:
+    get: {responses: {"200": {description: ok}}}
+"#,
+    );
+    let start = 1_700_000_000u64;
+    let cfg = ApiConfig {
+        zombie_after_secs: 30 * 86_400,
+        shadow_min_calls: 2,
+        shadow_min_sources: 2,
+        ..Default::default()
+    };
+    let inventory = Inventory::new_at(start);
+    let call = |method, path, status, authenticated, at, source: u8| {
+        let ip = IpAddr::from([198, 51, 100, source]);
+        inventory.record_detailed(
+            100,
+            method,
+            path,
+            "",
+            None,
+            &[],
+            Some(ip),
+            authenticated,
+            status,
+            at,
+        );
+    };
+    let now = start + 40 * 86_400;
+    call("GET", "/api/v2/yearly-report", 200, true, start, 1);
+    call("GET", "/api/v2/items", 200, true, now, 1);
+    call("DELETE", "/api/v2/export", 200, true, now, 1);
+    for n in 0..12 {
+        // Shadow: anyone, writing, from several places.
+        call("POST", "/api/internal/reset", 200, false, now, 1 + n % 4);
+    }
+    for n in 0..2 {
+        // Shadow: answers nobody.
+        call("GET", "/beta/things", 403, true, now, 1 + n);
+        // Seen once from one place: noise.
+    }
+    call("GET", "/probe", 200, false, now, 9);
+
+    let report = inventory.reconcile_at(Some(&spec), &cfg, now);
+    let find = |list: &str, method: &str, path: &str| {
+        report[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["method"] == method && e["path"] == path)
+            .unwrap_or_else(|| panic!("{method} {path} in {list}: {report}"))
+            .clone()
+    };
+    for (list, method, path, reason) in [
+        (
+            "endpoints",
+            "GET",
+            "/api/v2/yearly-report",
+            "inactive_timeout",
+        ),
+        (
+            "endpoints",
+            "DELETE",
+            "/api/v2/export",
+            "deprecated_in_contract",
+        ),
+        (
+            "zombies",
+            "POST",
+            "/api/v2/import",
+            "deprecated_in_contract",
+        ),
+        (
+            "zombies",
+            "GET",
+            "/api/v1/items",
+            "legacy_version_coexistence",
+        ),
+        (
+            "zombies",
+            "GET",
+            "/api/v2/never-called",
+            "no_traffic_within_ttl",
+        ),
+    ] {
+        let entry = find(list, method, path);
+        assert_eq!(entry["lifecycle"], "zombie", "{method} {path}");
+        assert_eq!(entry["zombie_reason"], reason, "{method} {path}");
+    }
+    let open = find("endpoints", "POST", "/api/internal/reset");
+    assert_eq!(
+        (open["lifecycle"].as_str(), open["risk"].as_str()),
+        (Some("shadow"), Some("high"))
+    );
+    assert_eq!(
+        open["risk_reasons"],
+        json!([
+            "serves_2xx_data",
+            "unauthenticated_2xx",
+            "mutating_method",
+            "sustained_traffic"
+        ])
+    );
+    let closed = find("endpoints", "GET", "/beta/things");
+    assert_eq!(closed["risk"], "low");
+    assert_eq!(report["summary"]["shadow_high_risk"], 1);
+    assert_eq!(report["summary"]["filtered_noise"], 1);
+
+    // Before the time to live has passed, never called is only idle.
+    let early = inventory.reconcile_at(Some(&spec), &cfg, start + 86_400);
+    assert!(early["summary"]["documented_idle"].as_u64().unwrap() >= 1);
+}
+
+/// What a session was given counts only for its window, and remembering it
+/// takes bounded memory.
+#[test]
+fn provenance_lasts_one_window_and_the_session_table_is_bounded() {
+    let spec = compile_yaml(
+        r#"
+openapi: 3.0.3
+info: {title: orders, version: "1"}
+paths:
+  /v1/orders/{orderId}:
+    get:
+      parameters:
+        - {name: orderId, in: path, required: true, schema: {type: string}}
+"#,
+    );
+    let cfg = ApiConfig {
+        bola: Some(BolaConfig {
+            provenance: true,
+            window_secs: 60,
+            max_sessions: 2,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let api = SiteApi::with_spec(cfg, Some(spec)).unwrap();
+    let spec = api.current_spec().unwrap();
+    let bola = api.bola.as_ref().unwrap();
+    let op = spec.find_operation("GET", "/v1/orders/1").unwrap();
+    let access = |id: &str| {
+        let path = format!("/v1/orders/{id}");
+        extract_object_access("GET", &path, "", &[], Some(&op), None, &[]).unwrap()
+    };
+    let actor = |name: &str| {
+        let ip: IpAddr = "198.51.100.20".parse().unwrap();
+        ActorIdentity::resolve(Some(name), None, &[], ip, None)
+    };
+    let issue = |who: &ActorIdentity, now| {
+        bola.record_issued_from_json(who, &op.response_id_fields, br#"{"orderId":"1042"}"#, now);
+    };
+    let now = 1_700_000_000u64;
+
+    let first = actor("first");
+    issue(&first, now);
+    assert!(bola.is_unissued_object(&first, &access("9999"), now));
+    assert!(!bola.is_unissued_object(&first, &access("1042"), now));
+    // Four windows on, the session is forgotten, not held against it.
+    assert!(!bola.is_unissued_object(&first, &access("9999"), now + 240));
+
+    // Far more sessions than the table holds: the newest is still tracked,
+    // and only as many as the table takes.
+    let actors: Vec<_> = (0..50).map(|n| actor(&format!("user-{n}"))).collect();
+    for who in &actors {
+        issue(who, now);
+    }
+    assert!(bola.is_unissued_object(&actors[49], &access("9999"), now));
+    let held = actors
+        .iter()
+        .filter(|who| bola.is_unissued_object(who, &access("9999"), now))
+        .count();
+    assert!(held <= 2, "{held} sessions held");
+}

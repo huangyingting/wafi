@@ -18,6 +18,7 @@ mod redis_limits;
 mod redis_policy;
 mod schema_recursion;
 mod security_invariants;
+mod shared_bola;
 mod slow_upstream_resilience;
 mod tcp;
 mod udp;
