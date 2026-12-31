@@ -830,6 +830,28 @@ impl State {
         self.generation.load(Ordering::Acquire)
     }
 
+    /// The shared lists from Redis (`fetch`), fetched while no change
+    /// reached this state. A change that arrived meanwhile (a ban announced
+    /// over pub/sub while the snapshot was in flight) is missing from that
+    /// snapshot, and `replace` would drop it until the next sync, up to 30
+    /// seconds unenforced; such a snapshot is fetched again. Up to three
+    /// tries; `None` when the fetch fails or changes kept arriving (the
+    /// next sync tries again).
+    pub async fn settled<F, Fut>(&self, mut fetch: F) -> Option<super::shared::Snapshot>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Option<super::shared::Snapshot>>,
+    {
+        for _ in 0..3 {
+            let before = self.generation();
+            let snapshot = fetch().await?;
+            if self.generation() == before {
+                return Some(snapshot);
+            }
+        }
+        None
+    }
+
     /// Adopt the shared lists.
     pub fn replace(&self, shared: super::shared::Snapshot) {
         let keep: std::collections::HashSet<IpNet> = shared.bans.iter().map(Ban::network).collect();
@@ -1059,6 +1081,72 @@ mod tests {
         let _ = state.snapshot();
         assert!(state.banned(ip).is_none());
         assert_eq!(state.generation(), before_read, "reading is no change");
+    }
+
+    /// The race the generation closes, step by step: a sync fetches the
+    /// shared lists; before the answer arrives, a ban comes in over pub/sub
+    /// (written to Redis after the fetch read it); the stale answer must not
+    /// be adopted, or the ban is gone until the next sync.
+    #[tokio::test]
+    async fn a_ban_arriving_during_a_sync_survives_it() {
+        let state = State::new(None);
+        let ip: IpAddr = "198.51.100.8".parse().unwrap();
+        let ban = Ban {
+            ip,
+            until: now() + 600,
+            created: now(),
+            reason: "shared".into(),
+            prefix_len: None,
+        };
+        let empty = || super::super::shared::Snapshot {
+            bans: vec![],
+            throttles: vec![],
+            ja4_bans: vec![],
+            asn_flags: vec![],
+            under_attack: None,
+        };
+        // Without the check: the stale snapshot drops the ban.
+        state.apply(super::super::shared::Message::Ban { ban: ban.clone() });
+        state.replace(empty());
+        assert!(state.banned(ip).is_none(), "the race this test is about");
+
+        let fetches = std::cell::Cell::new(0);
+        let snapshot = state
+            .settled(|| {
+                fetches.set(fetches.get() + 1);
+                let first = fetches.get() == 1;
+                if first {
+                    // The ban arrives while the first fetch is in flight.
+                    state.apply(super::super::shared::Message::Ban { ban: ban.clone() });
+                }
+                let mut snapshot = empty();
+                if !first {
+                    snapshot.bans.push(ban.clone());
+                }
+                std::future::ready(Some(snapshot))
+            })
+            .await
+            .expect("settles on the second fetch");
+        assert_eq!(fetches.get(), 2, "the stale snapshot is fetched again");
+        state.replace(snapshot);
+        assert_eq!(state.banned(ip).unwrap().reason, "shared");
+
+        // Changes that never stop: no snapshot is adopted.
+        let mut n = 0u8;
+        let none = state
+            .settled(|| {
+                n += 1;
+                state.apply(super::super::shared::Message::Unban {
+                    ip,
+                    prefix_len: None,
+                });
+                state.apply(super::super::shared::Message::Ban { ban: ban.clone() });
+                std::future::ready(Some(empty()))
+            })
+            .await;
+        assert!(none.is_none());
+        assert_eq!(n, 3);
+        assert!(state.banned(ip).is_some());
     }
 
     #[tokio::test]
