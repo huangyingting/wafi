@@ -97,7 +97,7 @@ hand the router a `Request`; the router's `Response` goes back the same way.
 3. **One limits struct.** Header bytes, field-section size, number of
    fields, body size, streams per connection, frame sizes, timeouts:
    `limits::Limits`, filled once from the gateway's `[edge]` configuration
-   (`edge_limits` in `crates/wafi-core/src/edge.rs`) and passed to every
+   (`edge_limits` in `crates/wafi-core/src/edge/limits.rs`) and passed to every
    driver. A limit means the same thing in every version.
 4. **One error taxonomy.** A malformed message, a limit exceeded or a
    timeout is one `error::Kind`. Each driver maps it to its wire: a 4xx and
@@ -150,7 +150,7 @@ All in `crates/wafi-http/src/` unless named otherwise.
 | `router.rs`, `body.rs`, `buf.rs`, `headers.rs`, `ws.rs`, `sse.rs`, `url.rs` | the router, bodies, connection buffers, zero-copy field slicing, WebSocket, SSE, WHATWG URLs |
 | `simd.rs` | byte-scanning kernels (control bytes, field values, HTTP/2 field names, JSON log escapes), with a portable fallback (`WAFI_SIMD=portable`) |
 | `verifier.rs` | the platform certificate verifier, built once and shared by every TLS client |
-| `crates/wafi-core/src/edge.rs` | accepts TCP connections, terminates TLS (rustls, or kernel TLS after the handshake: `ktls.rs`), picks h1 or h2 by ALPN or the HTTP/2 preface |
+| `crates/wafi-core/src/edge.rs`, `edge/` | accepts TCP connections, terminates TLS (rustls, or kernel TLS after the handshake: `ktls.rs`), picks h1 or h2 by ALPN or the HTTP/2 preface |
 | `crates/wafi-core/src/http3.rs` | binds the UDP socket and quinn; serves through `server::h3` |
 
 ## What stays version-specific, on purpose

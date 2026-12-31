@@ -156,7 +156,7 @@ thread holding everything up. Something made every handshake wait (§2).
 > groups clients send shares for: 1,482 → 7,675 new connections/s.
 >
 > **Decision.** Adopted: the server offers X25519MLKEM768, X25519 and
-> P-256 (`edge::server_provider` in `crates/wafi-core/src/edge.rs`),
+> P-256 (`edge::server_provider` in `crates/wafi-core/src/edge/tls.rs`),
 > pinned by a unit test.
 
 **Finding it.**

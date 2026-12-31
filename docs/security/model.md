@@ -56,7 +56,7 @@ Related documents:
 Each protection runs at the lowest layer that can decide it, and the
 cheapest checks run first, so most attack traffic is refused before it
 costs a TLS handshake, a key lookup or a WAF evaluation. The order below is
-the code's (`crates/wafi-core/src/edge.rs` for connections,
+the code's (`crates/wafi-core/src/edge.rs` and `edge/` for connections,
 `site_rules.rs` for rewrites, `edge_guard.rs::guarded_inner` for the edge
 guard, `sites.rs` and `site_proxy.rs` for dispatch and the handler).
 

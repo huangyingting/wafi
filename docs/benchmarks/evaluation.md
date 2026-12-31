@@ -3038,7 +3038,7 @@ docs/performance/tuning.md §23); R5 changed as in [R1–R5](#r1r5).
 The 11.8% resumption at 512 clients came from rustls's default in-memory
 session cache of 256 entries: more returning clients than that evicted
 each other, where nginx issues stateless tickets. The gateway now sets a
-ticketer (`crates/wafi-core/src/edge.rs`).
+ticketer (`crates/wafi-core/src/edge/tls.rs`).
 
 ### L1 streamed completions (2026-12-27)
 
