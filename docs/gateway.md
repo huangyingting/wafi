@@ -57,7 +57,7 @@ reference: look up the section you need.
 - [Security policy](#security-policy)
   - [Rules](#rules), [Bots](#bots)
   - [Profiles: how each site and route is protected](#profiles-how-each-site-and-route-is-protected)
-  - [Uploads](#uploads): accepted file types
+  - [Uploads and raw bodies](#uploads-and-raw-bodies): accepted file types, bodies that are files
   - [Deep inspection](#deep-inspection-proxy-and-static-sites-and-routes): responses, uploads, WebSocket messages
   - [LLM protection](#llm-protection): personal data, credentials, prompt injection, Content Safety
   - [Edge protection and DDoS](#edge-protection-and-ddos): connection limits, TLS, the compute pool, XDP
@@ -412,6 +412,7 @@ mode = "detect"                 # the least waf.mode (and waf.crs.mode, where th
 crs_classes = ["protocol"]      # CRS classes every scope where the WAF runs keeps (911, 920, 921); default none
 rules = ["200002-200016"]       # rules no such scope turns off or excludes a target from (the default)
 max_body_bytes = 10485760       # no site in gateway.toml accepts larger bodies; default unset
+# raw_body = false             # no attachment reads bodies as raw files (Uploads and raw bodies)
 ```
 
 The floor classes' rules are protected like `rules`: with `crs_classes =
@@ -2143,7 +2144,8 @@ rules = ["200002-200016"]               # the default
 | `waf.disable_rules` | rule IDs or ranges turned off (`"942100"`, `"942100-942199"`) |
 | `waf.exclusions` | `{ rules or tags, target }`: a variable (`ARGS:search`, `REQUEST_COOKIES:session`) the listed rules (single IDs) or the rules with the listed CRS tags (`attack-xss`) do not read. No `path`: an exclusion for some paths is set on the route that serves them, so it covers exactly the requests that route serves (add a route, with the site's upstreams, where the paths have none) |
 | `waf.allowed_methods`, `waf.allowed_content_types` | replace the scope's default lists ([WAF](#waf); gRPC sites keep gRPC's content types) |
-| `waf.uploads` | `{ mode, extensions }`: the file types uploads may have; absent, any ([Uploads](#uploads)) |
+| `waf.uploads` | `{ mode, extensions }`: the file types uploads may have; absent, any ([Uploads and raw bodies](#uploads-and-raw-bodies)) |
+| `waf.raw_body` | `true`: the request body is a file's bytes, not read as fields ([Uploads and raw bodies](#uploads-and-raw-bodies)) |
 | `api` | API protection (below, under [APIs](#behaviour-client-checks-threat-intelligence-apis)): per site, its state being the site's; refused on routes and `[defaults]` |
 | `llm` | [LLM protection](#llm-protection), for the scopes the LLM API serves |
 | `inspect_responses`, `response_limit_bytes`, `response_types`, `scan_uploads`, `websocket` | [deep inspection](#deep-inspection-proxy-and-static-sites-and-routes), proxy and static scopes |
@@ -2196,17 +2198,18 @@ floor: waf.mode >= detect, CRS classes [protocol], rules ["200002-200016"]
 The audit log records the site, route and profile of each WAF decision
 (`site`, `route`, `profile`).
 
-### Uploads
+### Uploads and raw bodies
 
 For a route that takes files:
 
 ```toml
 [sites.app.routes."/upload/".waf]
 uploads = { extensions = ["jpg", "jpeg", "png", "pdf"] }  # mode = "block" by default
+raw_body = true                                           # a body that is a file's bytes
 allowed_content_types = ["multipart/form-data", "image/jpeg", "image/png", "application/pdf"]
 ```
 
-Off unless set; needs `[waf]`; `waf.mode = "off"` turns it off
+Both are off unless set, and need `[waf]`; `waf.mode = "off"` turns them off
 with the rest of the WAF.
 
 **Accepted file types (`waf.uploads`).** `mode` is `block` (the default:
@@ -2234,6 +2237,29 @@ An empty name (a file input left empty) passes. Not judged: a name the
 application takes from elsewhere (the path of a `PUT`, a JSON field), and
 the content, which may be anything whatever its name: scan it
 (`scan_uploads`) and keep uploads where nothing runs them.
+
+**Raw bodies (`waf.raw_body`).** Binary bytes read as form fields set off
+rules on a large share of real files, and no file header can exempt them
+(one can be written before any payload), so the operator says where a body
+is a file (of 903 PNG, JPEG, PDF, ZIP and gzip files of a Linux image sent
+as raw bodies, the default rules refused 170; with `raw_body`, none). On such a scope, a body sent with no `Content-Type` or with one
+that names no structured type is not read: the CRS and semantic rules see no
+`REQUEST_BODY`, arguments or files of it, and neither do virtual patches on
+them. The request line, path, query, headers and size limits are checked as
+everywhere, and `scan_uploads` still sends the body to ClamAV. A body whose
+`Content-Type` names a structured type anywhere in its value (form,
+multipart, JSON, XML, GraphQL, gRPC, YAML), or a request with two
+`Content-Type` headers, is read as usual, so an application that parses it
+by its type gets nothing the WAF did not read. `curl --data-binary` sends
+`application/x-www-form-urlencoded` unless given another type
+(`-H 'Content-Type: image/png'`). The types must be allowed
+(`allowed_content_types`; rule 920420 refuses others). Set it only where the
+application stores the body without parsing it: one that parses any body,
+whatever its type, parses what the WAF did not read.
+
+The floor: `[floor] raw_body = true` or `false`. Unset, an attachment may set
+`raw_body` only while the floor keeps no CRS classes and no rules beyond
+200002–200016.
 
 ### Deep inspection (proxy and static sites and routes)
 

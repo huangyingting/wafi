@@ -215,3 +215,10 @@ Refused on purpose, because readers disagree:
 Azure Application Gateway's Default Rule Set carries the same checks as
 200002–200004 (under its own ids); see
 [waf/azure-coverage.md](azure-coverage.md).
+
+## Bodies that are files
+
+An operator can declare a scope's body a file's bytes (`waf.raw_body`): a
+body with no structured `Content-Type` is then not read at all, while the
+request line, headers and limits are checked, and `waf.uploads` limits the
+file types a scope accepts ([gateway.md](../gateway.md#uploads-and-raw-bodies)).

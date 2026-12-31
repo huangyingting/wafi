@@ -233,6 +233,9 @@ pub struct WafLayer {
     pub allowed_content_types: Option<Vec<String>>,
     /// The file types uploads may have.
     pub uploads: Option<UploadsLayer>,
+    /// The request body here is a file's bytes: a body whose declared type
+    /// the WAF does not parse (or none declared) is not read.
+    pub raw_body: Option<bool>,
 }
 
 /// `waf.uploads`: absent, any file type is accepted.
@@ -430,6 +433,10 @@ pub struct Floor {
     /// The largest request body any site accepts (gateway.toml's
     /// `max_body_bytes`, its sites' included).
     pub max_body_bytes: Option<usize>,
+    /// Whether an attachment may set `waf.raw_body`. By default it may only
+    /// while the floor keeps no CRS classes and no rules beyond the default
+    /// ones, which a raw body is not read by.
+    pub raw_body: Option<bool>,
 }
 
 impl Default for Floor {
@@ -439,6 +446,7 @@ impl Default for Floor {
             crs_classes: Vec::new(),
             rules: floor_rules(),
             max_body_bytes: None,
+            raw_body: None,
         }
     }
 }
@@ -496,6 +504,7 @@ pub struct WafProfile {
     pub allowed_content_types: Option<Vec<String>>,
     /// `None`: any file type is accepted.
     pub uploads: Option<Uploads>,
+    pub raw_body: bool,
 }
 
 /// The effective `waf.uploads` of a scope, when it refuses or records.
@@ -545,6 +554,7 @@ impl WafProfile {
                     extensions: extensions.into_iter().collect(),
                 })
             }),
+            raw_body: layer.raw_body.unwrap_or(false),
         }
     }
 
@@ -1066,6 +1076,15 @@ fn check_floor(floor: &Floor, config: &Config, scopes: &[Resolved]) -> anyhow::R
         if p.mode == Mode::Off {
             continue;
         }
+        ensure!(
+            !p.raw_body
+                || floor.raw_body.unwrap_or_else(|| {
+                    floor.crs_classes.is_empty() && floor.rules == floor_rules()
+                }),
+            "{at}: waf.raw_body ({}) leaves bodies unread by rules the floor keeps \
+             (allow it with [floor] raw_body = true)",
+            r.source("waf.raw_body")
+        );
         if crs {
             ensure!(
                 p.crs >= floor.mode,
@@ -1204,6 +1223,9 @@ pub fn explain(resolved: &Resolved, config: &Config, floor: &Floor) -> String {
                 if let Some(value) = value {
                     line(&mut out, key, value);
                 }
+            }
+            if p.raw_body {
+                line(&mut out, "waf.raw_body", "true".into());
             }
             if let Some(u) = &p.uploads {
                 line(

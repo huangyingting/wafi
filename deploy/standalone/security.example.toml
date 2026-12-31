@@ -179,9 +179,11 @@ profile = "admin-strict"
 waf = { disable_rules = ["942440"] }    # appended to the profile's
 
 # A route that takes files: only these types (every multipart file name and
-# X-Filename header, judged by the last extension).
+# X-Filename header, judged by the last extension), and a body that is a
+# file's bytes (a binary Content-Type, or none) not read as fields.
 # [sites.app.routes."/upload/".waf]
 # uploads = { mode = "block", extensions = ["jpg", "jpeg", "png", "pdf"] }
+# raw_body = true
 # allowed_content_types = ["multipart/form-data", "image/jpeg", "image/png", "application/pdf"]
 
 # The route "/ai/v1/" of site app is served by the LLM API (kind = "llm"):
