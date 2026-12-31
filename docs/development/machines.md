@@ -29,7 +29,6 @@ Contents:
 - [Machine lifecycle](#machine-lifecycle)
 - [Build caches](#build-caches)
 - [Setting up (once)](#setting-up-once)
-- [Images](#images)
 - [The job image](#the-job-image)
 - [How to add a tool](#how-to-add-a-tool)
 - [Creating and deleting machines: infra/machines/vms.py](#creating-and-deleting-machines-inframachinesvmspy)
@@ -482,29 +481,6 @@ machines run, is a follow-up (a new account name in the inventory, then
 
 ## The job image
 
-Jobs run in a container image from GitHub's registry, pinned by digest in
-the inventory's `[images]` table; each class names its image (`image =
-"build"`). The image holds the tools every job needs: Rust (stable and
-nightly, with cargo-nextest, cargo-fuzz, cargo-llvm-cov, cargo-deny), Go,
-Node.js, the Docker client, Chrome for Testing (x64), valgrind, Redis,
-clang and lld, and the libraries of the reference programs; its user is
-`wafi` (uid 1500), its working directory `/work/src`. One multi-arch
-manifest serves x64 and Arm machines. `install-tools.sh --versions` in the
-image lists every tool and version.
-
-The image is built and published by `.github/workflows/images.yml`, which
-also rewrites the digest in `infra/machines.toml` on `dev`; `machine image`
-shows the pinned digests. A job can try another image before it is pinned:
-`machine run --image ghcr.io/huangyingting/<name>:<tag> ...` (only
-`ghcr.io/huangyingting/` images are accepted, by the CLI and again by the
-supervisor).
-
-What the image leaves to the machine: the kernel TLS module (loaded at
-boot), Docker's daemon (a privileged job uses the host's), the test data
-(fetched per job, below) and the dependency bundles.
-
-## The job image
-
 Jobs run in a container image, `ghcr.io/huangyingting/wafi-build`
 (public), built from [docker/build/Dockerfile](../../docker/build/Dockerfile)
 for linux/amd64 and linux/arm64. It holds the tools and nothing else: no
@@ -522,11 +498,22 @@ test data, no model, no source tree.
 `install-tools.sh --versions` inside the image prints every tool's version
 and fails when one is missing.
 
+The image is built and published by `.github/workflows/images.yml`, which
+also rewrites the digest in `infra/machines.toml` on `dev`; `machine image`
+shows the pinned digests. A job can try another image before it is pinned:
+`machine run --image ghcr.io/huangyingting/<name>:<tag> ...` (only
+`ghcr.io/huangyingting/` images are accepted, by the CLI and again by the
+supervisor).
+
+What the image leaves to the machine: the kernel TLS module (loaded at
+boot), Docker's daemon (a privileged job uses the host's), the test data
+(fetched per job by the supervisor, see [the supervisor](#the-supervisor)) and the dependency bundles.
+
 ```mermaid
 flowchart LR
     change["a change to docker/build/ or<br/>install-tools.sh on dev; weekly; by hand"] --> build["images.yml: build amd64 and arm64<br/>natively, push by digest"]
     build --> manifest["one multi-architecture manifest,<br/>tags sha-commit, date, latest;<br/>build provenance attestation"]
-    manifest --> smoke["smoke test on both: every tool's version,<br/>cargo test --release -p wafi-common --lib,<br/>headless Chrome"]
+    manifest --> smoke["smoke test on both: every tool's version,<br/>a cargo-fuzz build, cargo test --release<br/>-p wafi-common --lib, headless Chrome"]
     smoke --> pin["commit on dev (fast-forward):<br/>infra/machines.toml names the new digest;<br/>ci.yml started on dev"]
 ```
 
