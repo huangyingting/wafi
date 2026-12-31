@@ -122,8 +122,8 @@ unless = { verified_bot = true }
 #   3. [sites.<name>], the site;
 #   4. [sites.<name>.routes."<path>"], the route.
 # Each names a profile (profile = "...") and may override its keys: waf, api
-# (sites only), llm, inspect_responses, scan_uploads, websocket. Tables merge
-# key by key; scalars and lists replace, except waf.disable_rules,
+# (sites only), llm, inspect_responses, response_leaks, scan_uploads,
+# websocket. Tables merge key by key; scalars and lists replace, except waf.disable_rules,
 # waf.exclusions, llm.patterns and api.endpoints, which append.
 # A request's effective protection, and where each setting comes from:
 #   wafi-gateway check --config /etc/wafi/gateway.toml --explain app.example.com /admin/
@@ -161,6 +161,7 @@ waf = { paranoia = 3, allowed_methods = ["GET", "POST"] }
 profile = "web"                         # the built-in profile of proxy sites
 # Deep inspection (proxy and static sites and routes):
 # inspect_responses = true              # CRS data-leakage / error-page / web-shell rules
+# response_leaks = "detect"             # off | detect | block: errors, source and secrets in responses
 # scan_uploads = true                   # needs [antivirus]
 # websocket = { max_message_bytes = 65536, max_messages_per_minute = 600, allow_binary = false }
 

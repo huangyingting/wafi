@@ -94,6 +94,7 @@ pub struct Layer {
     /// LLM protection, for the scopes the LLM API serves.
     pub llm: Option<toml::Table>,
     pub inspect_responses: Option<bool>,
+    pub response_leaks: Option<Mode>,
     pub response_limit_bytes: Option<usize>,
     pub response_types: Option<Vec<String>>,
     pub scan_uploads: Option<bool>,
@@ -109,6 +110,7 @@ pub struct SiteAttachment {
     pub api: Option<toml::Table>,
     pub llm: Option<toml::Table>,
     pub inspect_responses: Option<bool>,
+    pub response_leaks: Option<Mode>,
     pub response_limit_bytes: Option<usize>,
     pub response_types: Option<Vec<String>>,
     pub scan_uploads: Option<bool>,
@@ -126,6 +128,7 @@ impl SiteAttachment {
             api: self.api.clone(),
             llm: self.llm.clone(),
             inspect_responses: self.inspect_responses,
+            response_leaks: self.response_leaks,
             response_limit_bytes: self.response_limit_bytes,
             response_types: self.response_types.clone(),
             scan_uploads: self.scan_uploads,
@@ -137,6 +140,7 @@ impl SiteAttachment {
 /// The keys of deep inspection.
 const INSPECTION: &[&str] = &[
     "inspect_responses",
+    "response_leaks",
     "response_limit_bytes",
     "response_types",
     "scan_uploads",
@@ -160,6 +164,11 @@ impl Layer {
             self.inspect_responses.map(toml::Value::Boolean),
         );
         put(
+            "response_leaks",
+            self.response_leaks
+                .map(|m| toml::Value::String(m.as_str().into())),
+        );
+        put(
             "response_limit_bytes",
             self.response_limit_bytes
                 .map(|n| toml::Value::Integer(n as i64)),
@@ -177,6 +186,7 @@ impl Layer {
 
     fn sets_inspection(&self) -> bool {
         self.inspect_responses.is_some()
+            || self.response_leaks.is_some()
             || self.response_limit_bytes.is_some()
             || self.response_types.is_some()
             || self.scan_uploads.is_some()
@@ -1347,6 +1357,9 @@ pub fn explain(resolved: &Resolved, config: &Config, floor: &Floor) -> String {
             if on {
                 line(&mut out, key, "true".into());
             }
+        }
+        if let Some(mode) = i.response_leaks.filter(|m| m.is_on()) {
+            line(&mut out, "response_leaks", mode.as_str().into());
         }
     }
     let _ = writeln!(

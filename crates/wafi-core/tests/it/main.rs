@@ -17,6 +17,7 @@ mod protocols;
 mod proxy_refusals;
 mod redis_limits;
 mod redis_policy;
+mod response_leaks;
 mod schema_recursion;
 mod security_invariants;
 mod shared_bola;

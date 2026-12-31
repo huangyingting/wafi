@@ -2205,7 +2205,7 @@ rules = ["200002-200016"]               # the default
 | `waf.raw_body` | `true`: the request body is a file's bytes, not read as fields ([Uploads and raw bodies](#uploads-and-raw-bodies)) |
 | `api` | API protection (below, under [APIs](#behaviour-client-checks-threat-intelligence-apis)): per site, its state being the site's; refused on routes and `[defaults]` |
 | `llm` | [LLM protection](#llm-protection), for the scopes the LLM API serves |
-| `inspect_responses`, `response_limit_bytes`, `response_types`, `scan_uploads`, `websocket` | [deep inspection](#deep-inspection-proxy-and-static-sites-and-routes), proxy and static scopes |
+| `inspect_responses`, `response_leaks`, `response_limit_bytes`, `response_types`, `scan_uploads`, `websocket` | [deep inspection](#deep-inspection-proxy-and-static-sites-and-routes), proxy and static scopes |
 
 Built-in profiles, precedence, the floor, the LLM relaxation and the
 validation against gateway.toml are in [Configuration model](#configuration-model),
@@ -2323,6 +2323,7 @@ The floor: `[floor] raw_body = true` or `false`. Unset, an attachment may set
 ```toml
 [sites.app]                   # or a route of it, or a profile
 inspect_responses = true      # CRS data-leakage, error-page and web-shell rules; asks upstreams for identity encoding
+response_leaks = "block"      # scan upstream responses for errors, source and secrets (below)
 scan_uploads = true           # multipart files and binary bodies to ClamAV
 websocket = { max_message_bytes = 65536, max_messages_per_minute = 600, allow_binary = false }
 # a site whose clients send protobuf, MessagePack or images:
@@ -2340,10 +2341,41 @@ defaults:
 | Key | Default | What |
 | --- | --- | --- |
 | `inspect_responses` | `false` | Run the CRS response rules (data leakage, SQL error pages, web shells) over upstream responses; upstreams are asked for uncompressed responses |
+| `response_leaks` | `off` | `off`, `detect` or `block`: the leak scan (below) |
 | `response_limit_bytes` | 1 MiB | Responses are buffered and inspected up to this size; beyond it only the first part is |
 | `response_types` | `text/html`, `text/plain`, `application/json`, `application/xml`, `text/xml` | Response content types inspected |
 | `scan_uploads` | `false` | Multipart files and binary bodies go to ClamAV (`[antivirus]`) |
 | `websocket` | none (messages not inspected) | WebSocket message inspection; its keys: `waf` (`true`: the WAF judges messages), `max_message_bytes` (1 MiB), `max_messages_per_minute` (0: no limit), `allow_binary` (`true`), `binary` (`"waf"`, below), `compression` (`true`: permessage-deflate accepted) |
+
+**The leak scan** (`response_leaks`) reads upstream responses for what a
+server should not send: database error messages, stack traces, raw server
+source and `.env` files, system files, cloud metadata, private keys and
+cloud or database credentials
+([the scanner](waf/semantic-engine.md#7-response-side-leak-detection); card
+numbers and national IDs are not looked for). It needs neither the CRS nor
+the WAF's mode. Binary, media, font, PDF and event-stream types pass unread;
+the first 64 KiB of any other body are scanned, whatever its status, and the
+rest passes. Upstreams are asked for uncompressed responses. The scan costs
+CPU on the connection's thread: about 1.7 ms for 64 KiB of HTML and 1.1 ms
+of JSON, in proportion for shorter bodies, so set it on the routes that can
+leak. Off, it costs nothing.
+
+- `detect`: the body is forwarded as it arrives, scanned on the way, and a
+  finding is audited (source `response_leak`, the rule such as
+  `resp.stack_trace`; the matched bytes are never written).
+- `block`: the response's first bytes are held for up to 50 ms; a leak in
+  them is answered `403`. A leak that comes later (a slow or streamed body)
+  cuts the response before the chunk it is in, so the client gets an
+  incomplete response rather than the rest; what of a match split across two
+  chunks went in the first is already out.
+- A compressed response (an upstream that ignores the request) is held and
+  decoded as the WAF's response check does, only that part is scanned, and
+  one that cannot be decoded is refused `502` in `block`.
+
+A leak is not the client's attack: it counts no strike and no reputation.
+Documentation and log-viewing routes, which serve such text on purpose, set
+`response_leaks = "off"`. WebSocket messages and responses served from files
+are not scanned.
 
 A site's API protection (its contract, request bodies against their JSON
 Schemas, BOLA, sensitive data, GraphQL, gRPC) is in the same table,

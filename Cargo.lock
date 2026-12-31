@@ -2857,6 +2857,7 @@ dependencies = [
  "wafi-inspect",
  "wafi-modsec",
  "wafi-runtime",
+ "wafi-semantic",
  "zstd",
 ]
 

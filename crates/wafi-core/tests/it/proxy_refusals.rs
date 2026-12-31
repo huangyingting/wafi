@@ -15,7 +15,7 @@ use wafi_common::scratch::Scratch;
 use wafi_core::config::Config;
 use wafi_core::{App, public_router};
 
-async fn start(toml_cfg: &str) -> (SocketAddr, Arc<App>) {
+pub(crate) async fn start(toml_cfg: &str) -> (SocketAddr, Arc<App>) {
     let config: Config = toml::from_str(toml_cfg).expect("valid config");
     config.validate().expect("config validates");
     let app = App::new(config, "test-admin".into()).expect("app builds");
@@ -31,7 +31,7 @@ async fn start(toml_cfg: &str) -> (SocketAddr, Arc<App>) {
 
 /// What an upstream does with one connection, after reading the request head.
 #[derive(Clone)]
-struct Script {
+pub(crate) struct Script {
     delay: Duration,
     reply: Vec<u8>,
     /// Keep the connection open after the reply, sending nothing more.
@@ -39,7 +39,7 @@ struct Script {
 }
 
 impl Script {
-    fn reply(reply: impl Into<Vec<u8>>) -> Self {
+    pub(crate) fn reply(reply: impl Into<Vec<u8>>) -> Self {
         Script {
             delay: Duration::ZERO,
             reply: reply.into(),
@@ -47,7 +47,7 @@ impl Script {
         }
     }
 
-    fn ok(body: &str) -> Self {
+    pub(crate) fn ok(body: &str) -> Self {
         Self::reply(response("text/plain", "", body.len(), body.as_bytes()))
     }
 
@@ -62,7 +62,7 @@ impl Script {
     }
 }
 
-fn response(content_type: &str, extra: &str, length: usize, body: &[u8]) -> Vec<u8> {
+pub(crate) fn response(content_type: &str, extra: &str, length: usize, body: &[u8]) -> Vec<u8> {
     let mut out = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\n{extra}content-length: {length}\r\nconnection: close\r\n\r\n"
     )
@@ -86,7 +86,7 @@ fn chunked(content_type: &str, body: &[u8]) -> Vec<u8> {
 }
 
 /// A raw upstream: connection `n` asking for `path` gets `script(n, path)`.
-async fn upstream(
+pub(crate) async fn upstream(
     script: impl Fn(usize, &str) -> Script + Send + Sync + 'static,
 ) -> (SocketAddr, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -121,21 +121,21 @@ async fn upstream(
     (addr, hits)
 }
 
-struct Answer {
-    status: u16,
-    head: String,
-    body: Vec<u8>,
+pub(crate) struct Answer {
+    pub(crate) status: u16,
+    pub(crate) head: String,
+    pub(crate) body: Vec<u8>,
 }
 
 impl Answer {
-    fn contains(&self, needle: &str) -> bool {
+    pub(crate) fn contains(&self, needle: &str) -> bool {
         self.body
             .windows(needle.len())
             .any(|w| w == needle.as_bytes())
     }
 
     /// Whether the body's framing says it is all there.
-    fn complete(&self) -> bool {
+    pub(crate) fn complete(&self) -> bool {
         if self.head.contains("transfer-encoding: chunked") {
             return self.body.ends_with(b"0\r\n\r\n");
         }
@@ -146,7 +146,7 @@ impl Answer {
     }
 }
 
-async fn get(gw: SocketAddr, path: &str) -> Answer {
+pub(crate) async fn get(gw: SocketAddr, path: &str) -> Answer {
     let mut stream = TcpStream::connect(gw).await.unwrap();
     let req = format!("GET {path} HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).await.unwrap();
@@ -169,7 +169,7 @@ async fn get(gw: SocketAddr, path: &str) -> Answer {
 }
 
 /// A site over `upstreams`, with `extra` under `[[sites]]`.
-fn site(upstreams: &[SocketAddr], extra: &str) -> String {
+pub(crate) fn site(upstreams: &[SocketAddr], extra: &str) -> String {
     let upstreams: Vec<String> = upstreams
         .iter()
         .map(|a| format!("\"http://{a}\""))

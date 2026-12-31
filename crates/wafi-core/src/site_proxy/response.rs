@@ -1,13 +1,21 @@
 //! Inspection of an upstream's response: the API's checks (sensitive data,
-//! `writeOnly` fields, object provenance) and the WAF's response phases.
+//! `writeOnly` fields, object provenance), the WAF's response phases and the
+//! leak scan (`response_leaks`).
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
-use bytes::Bytes;
-use tokio::time::timeout;
+use bytes::{Bytes, BytesMut};
+use tokio::time::{Instant, timeout};
 use wafi_http::Body;
 use wafi_http::router::{IntoResponse, Response};
-use wafi_http_types::{HeaderMap, HeaderValue, StatusCode, header};
+use wafi_http_types::body::util::BodyExt;
+use wafi_http_types::body::{Body as HttpBody, Frame, SizeHint};
+use wafi_http_types::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use wafi_semantic::Tier;
+use wafi_semantic::response::{ResponseConfig, ResponseFinding, ResponseScanner};
 
 use super::body_checks::{waf_busy, waf_offload};
 use super::{Logged, shed_503};
@@ -1106,4 +1114,291 @@ pub(super) async fn inspect_response(
     }
     let first = wafi_common::future::stream::once(async move { Ok::<_, wafi_http::Error>(prefix) });
     Ok(Body::from_stream(first.chain(stream)))
+}
+
+/// What `response_leaks` scans (#147): the first 64 KiB of a body, for
+/// server errors, source code, system files and secrets (no personal data).
+static LEAK_SCAN: ResponseConfig = ResponseConfig {
+    max_scan_bytes: 64 * 1024,
+    enable_error_leak: true,
+    enable_dlp_secrets: true,
+    enable_dlp_pii: false,
+    enable_correlation: false,
+    min_tier: Tier::Medium,
+};
+
+/// How long a blocking scope holds a response's first bytes back, to refuse
+/// a leak in them; a slower body is scanned as it passes.
+const LEAK_HOLD: Duration = Duration::from_millis(50);
+
+/// Chunks already waiting are scanned together up to this size, so that a
+/// body sent in tiny chunks costs no more to scan than one sent whole.
+const LEAK_COALESCE: usize = 4096;
+
+/// The request a response's leaks are reported for.
+pub(super) struct LeakCheck {
+    pub app: Arc<App>,
+    pub ctx: RequestContext,
+    pub method: Method,
+    pub uri: Uri,
+    pub headers: HeaderMap,
+    pub block: bool,
+}
+
+impl LeakCheck {
+    /// Audit each finding. The matched bytes are the leak, so they are
+    /// written nowhere. Not an attack by the client: no strike, no
+    /// reputation signal.
+    fn report(&self, findings: &[ResponseFinding], status: u16) {
+        let action = if self.block { "block" } else { "detect" };
+        for finding in findings {
+            let event = SecurityEvent::new(
+                &self.ctx,
+                self.method.as_str(),
+                &self.uri,
+                &self.headers,
+                action,
+                "response_leak",
+                status,
+            )
+            .rule(finding.construct)
+            .detail(finding.category.as_str());
+            self.app.security.audit.record(event);
+            tracing::warn!(
+                site = ?self.ctx.site,
+                rule = finding.construct,
+                action,
+                request_id = %self.ctx.request_id,
+                "response leak"
+            );
+        }
+    }
+}
+
+fn leak_denial(status: StatusCode, rule: &str) -> crate::security::Denial {
+    crate::security::Denial {
+        status: status.as_u16(),
+        source: "response_leak",
+        rule: Some(rule.into()),
+        action: "block",
+        retry_after: None,
+    }
+}
+
+/// Scan an upstream's response for leaks. Binary, media and event-stream
+/// types pass unread. In `detect` the body is scanned as it is forwarded; in
+/// `block` its first bytes are held up to [`LEAK_HOLD`] to answer a leak with
+/// a refusal, and a later one cuts the response before the chunk it is in.
+/// A compressed body (asked not to be) is held and decoded as the WAF's
+/// response check does, and only that part is scanned.
+pub(super) async fn check_response_leaks(
+    check: LeakCheck,
+    status: u16,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<Body, crate::security::Denial> {
+    // Without exactly one Content-Type the scanner reads the body.
+    let mut types = headers.get_all(header::CONTENT_TYPE).iter();
+    let content_type = match (types.next(), types.next()) {
+        (Some(value), None) => value.as_bytes(),
+        _ => b"",
+    };
+    let Some(mut scanner) = ResponseScanner::new(&LEAK_SCAN, status, content_type, None) else {
+        return Ok(body);
+    };
+    if body.is_end_stream() {
+        return Ok(body);
+    }
+    let encoded = !crate::coding::codings(headers).is_empty();
+    let mut inner = body;
+    let mut head = BytesMut::new();
+    let mut stash = None;
+    if check.block || encoded {
+        let started = Instant::now();
+        while head.len() < LEAK_SCAN.max_scan_bytes {
+            let wait = if encoded {
+                check.app.config.timeouts.idle()
+            } else {
+                LEAK_HOLD.saturating_sub(started.elapsed())
+            };
+            let frame = match timeout(wait, inner.frame()).await {
+                Ok(frame) => frame,
+                Err(_) if encoded => Some(Err(wafi_http::Error::new(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "upstream response body idle timeout during inspection",
+                )))),
+                Err(_) => break,
+            };
+            match frame.map(|f| f.map(Frame::into_data)) {
+                Some(Ok(Ok(data))) => head.extend_from_slice(&data),
+                Some(Ok(Err(trailers))) => stash = Some(Some(Ok(trailers))),
+                Some(Err(err)) => stash = Some(Some(Err(err))),
+                None => stash = Some(None),
+            }
+            if stash.is_some() {
+                break;
+            }
+        }
+    }
+    let mut findings = Vec::new();
+    if !encoded {
+        scanner.feed(&head, &mut findings);
+    } else if !head.is_empty() {
+        match crate::coding::decoded_prefix_with_budget(
+            headers,
+            &head,
+            LEAK_SCAN.max_scan_bytes,
+            matches!(stash, Some(None) | Some(Some(Ok(_)))),
+            Some(&check.app.body_budget),
+        ) {
+            Ok((decoded, _permit)) => scanner.feed(&decoded, &mut findings),
+            Err(err) => {
+                tracing::warn!(
+                    site = ?check.ctx.site,
+                    error = ?err,
+                    request_id = %check.ctx.request_id,
+                    "upstream compressed response could not be decoded for the leak scan"
+                );
+                if check.block {
+                    let status = if matches!(err, crate::coding::CodingError::BudgetExceeded) {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    };
+                    return Err(leak_denial(status, "uninspectable_response_encoding"));
+                }
+            }
+        }
+    }
+    if let Some(first) = findings.first() {
+        if check.block {
+            check.report(&findings, StatusCode::FORBIDDEN.as_u16());
+            return Err(leak_denial(StatusCode::FORBIDDEN, first.construct));
+        }
+        check.report(&findings, status);
+    }
+    let scanner =
+        (!encoded && scanner.scanned_bytes() < LEAK_SCAN.max_scan_bytes).then_some(scanner);
+    Ok(Body::new(LeakScan {
+        check,
+        status,
+        scanner,
+        head: head.freeze(),
+        stash,
+        inner,
+        done: false,
+    }))
+}
+
+/// A response body scanned for leaks as it is forwarded.
+struct LeakScan {
+    check: LeakCheck,
+    status: u16,
+    /// `None` once the scanned part is past.
+    scanner: Option<ResponseScanner<'static>>,
+    /// Bytes held back and already scanned, sent first.
+    head: Bytes,
+    /// What was read after the last data sent; `Some(None)`: the end.
+    stash: Option<Option<Result<Frame<Bytes>, wafi_http::Error>>>,
+    inner: Body,
+    done: bool,
+}
+
+impl HttpBody for LeakScan {
+    type Data = Bytes;
+    type Error = wafi_http::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, wafi_http::Error>>> {
+        let this = &mut *self;
+        if this.done {
+            return Poll::Ready(None);
+        }
+        if !this.head.is_empty() {
+            return Poll::Ready(Some(Ok(Frame::data(std::mem::take(&mut this.head)))));
+        }
+        if let Some(next) = this.stash.take() {
+            this.done = next.is_none();
+            return Poll::Ready(next);
+        }
+        let frame = match ready!(Pin::new(&mut this.inner).poll_frame(cx)) {
+            Some(Ok(frame)) => frame,
+            end => {
+                this.done = end.is_none();
+                return Poll::Ready(end);
+            }
+        };
+        let mut data = match frame.into_data() {
+            Ok(data) => data,
+            Err(trailers) => return Poll::Ready(Some(Ok(trailers))),
+        };
+        let Some(scanner) = this.scanner.as_mut() else {
+            return Poll::Ready(Some(Ok(Frame::data(data))));
+        };
+        if data.len() < LEAK_COALESCE {
+            let mut joined: Option<BytesMut> = None;
+            while joined.as_ref().map_or(data.len(), BytesMut::len) < LEAK_COALESCE {
+                match Pin::new(&mut this.inner).poll_frame(cx) {
+                    Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                        Ok(more) => joined
+                            .get_or_insert_with(|| BytesMut::from(&data[..]))
+                            .extend_from_slice(&more),
+                        Err(trailers) => {
+                            this.stash = Some(Some(Ok(trailers)));
+                            break;
+                        }
+                    },
+                    Poll::Ready(end) => {
+                        this.stash = Some(end);
+                        break;
+                    }
+                    Poll::Pending => break,
+                }
+            }
+            if let Some(joined) = joined {
+                data = joined.freeze();
+            }
+        }
+        let mut findings = Vec::new();
+        scanner.feed(&data, &mut findings);
+        if scanner.scanned_bytes() >= LEAK_SCAN.max_scan_bytes {
+            this.scanner = None;
+        }
+        if !findings.is_empty() {
+            this.check.report(&findings, this.status);
+            if this.check.block {
+                // The status is out: cut the response before these bytes.
+                this.done = true;
+                return Poll::Ready(Some(Err(wafi_http::Error::new(std::io::Error::other(
+                    "response blocked by security policy",
+                )))));
+            }
+        }
+        Poll::Ready(Some(Ok(Frame::data(data))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.done
+            || self.head.is_empty()
+                && match &self.stash {
+                    Some(next) => next.is_none(),
+                    None => self.inner.is_end_stream(),
+                }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let mut hint = if self.done {
+            SizeHint::with_exact(0)
+        } else {
+            self.inner.size_hint()
+        };
+        let held = self.head.len() as u64;
+        if let Some(upper) = hint.upper() {
+            hint.set_upper(upper + held);
+        }
+        hint.set_lower(hint.lower() + held);
+        hint
+    }
 }

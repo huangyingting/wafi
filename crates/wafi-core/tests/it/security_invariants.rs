@@ -248,6 +248,7 @@ fn waf_phase4_crs950020_and_content_type_smuggling_matrix() {
     //    or non-UTF-8 bytes are present.
     let policy = SitePolicy {
         inspect_responses: true,
+        response_leaks: wafi_core::mode::Mode::Off,
         response_limit_bytes: 512 * 1024,
         response_types: vec![
             "text/plain".into(),

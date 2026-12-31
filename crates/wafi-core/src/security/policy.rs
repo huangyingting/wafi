@@ -93,6 +93,10 @@ pub struct SiteInspection {
     /// shells) over upstream responses.
     #[serde(default)]
     pub inspect_responses: bool,
+    /// Scan upstream responses for server errors, source code, system
+    /// files and secrets (`wafi_semantic::response`, #147): `off` (the
+    /// default), `detect` (recorded, forwarded unchanged) or `block`.
+    pub response_leaks: Option<Mode>,
     /// Responses are buffered and inspected up to this size; beyond it only
     /// the first part is inspected.
     #[serde(default = "default_response_limit")]
@@ -110,7 +114,10 @@ pub struct SiteInspection {
 impl SiteInspection {
     /// Whether it inspects anything.
     pub fn is_on(&self) -> bool {
-        self.inspect_responses || self.scan_uploads || self.websocket.is_some()
+        self.inspect_responses
+            || self.response_leaks.is_some_and(Mode::is_on)
+            || self.scan_uploads
+            || self.websocket.is_some()
     }
 }
 
@@ -729,6 +736,8 @@ struct ScopedParts {
 
 pub struct SitePolicy {
     pub inspect_responses: bool,
+    /// `response_leaks`; `off` costs nothing.
+    pub response_leaks: Mode,
     pub response_limit_bytes: usize,
     pub response_types: Vec<String>,
     pub scan_uploads: bool,
@@ -1540,6 +1549,7 @@ impl Policy {
             let i = r.inspection.clone().unwrap_or_default();
             SitePolicy {
                 inspect_responses: i.inspect_responses,
+                response_leaks: i.response_leaks.unwrap_or(Mode::Off),
                 response_limit_bytes: i.response_limit_bytes,
                 response_types: i.response_types,
                 scan_uploads: i.scan_uploads,
@@ -2061,6 +2071,7 @@ mod tests {
     fn inspects_headers_checks_all_content_type_values() {
         let insp = SitePolicy {
             inspect_responses: true,
+            response_leaks: Mode::Off,
             response_types: vec!["text/html".into(), "application/json".into()],
             response_limit_bytes: 1024,
             scan_uploads: false,

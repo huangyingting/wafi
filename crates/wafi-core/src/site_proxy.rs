@@ -41,7 +41,8 @@ use headers::{
     prepare_upstream_headers_in_place, sign_origin,
 };
 use response::{
-    ApiInspectedBody, api_wants_response_inspection, inspect_api_response, inspect_response,
+    ApiInspectedBody, LeakCheck, api_wants_response_inspection, check_response_leaks,
+    inspect_api_response, inspect_response,
 };
 use websocket::{MessageInspection, decode_offload_cost, websocket};
 
@@ -627,9 +628,12 @@ async fn handle_inner(
     } else {
         Logged::disabled()
     };
-    // The WAF's later phases (bodies, responses, messages) name the scope
-    // too; a request from the fast path does not carry it yet.
-    if app.waf().is_some() && req.extensions().get::<ScopeKey>().is_none() {
+    // The WAF's later phases (bodies, responses, messages) and deep
+    // inspection name the scope too; a request from the fast path does not
+    // carry it yet.
+    if req.extensions().get::<ScopeKey>().is_none()
+        && (app.waf().is_some() || policy.as_ref().is_none_or(|p| p.inspects_any()))
+    {
         req.extensions_mut().insert(site.scope_of(route).clone());
     }
     let Some(route) = site.route_at(route) else {
@@ -1284,10 +1288,12 @@ async fn handle_inner(
         && mode != Mode::Off
         && inspection.as_ref().is_some_and(|i| i.inspect_responses);
     let api_inspect_responses = api_wants_response_inspection(api.as_deref(), api_matched.as_ref());
+    let leaks = inspection.as_ref().map_or(Mode::Off, |i| i.response_leaks);
     // Preserve client `parts.headers` whenever API security is enabled so BOLA
     // response provenance (`Cookie` session identity) and post-upstream
     // `SecurityEvent` logs see the original headers rather than an emptied map.
-    let keep_original_headers = inspect_responses || route.balancer.is_cookie() || api.is_some();
+    let keep_original_headers =
+        inspect_responses || leaks.is_on() || route.balancer.is_cookie() || api.is_some();
     let mut headers = if keep_original_headers {
         upstream_headers(&app, &parts.headers, ip, &ctx.host, false)
     } else {
@@ -1309,9 +1315,9 @@ async fn handle_inner(
         crate::edge_guard::ensure_request_id(&mut ctx);
     }
     prepare(&app, &site, route, &ctx, &ctx.host, &parts, &mut headers);
-    if inspect_responses || api_inspect_responses {
+    if inspect_responses || api_inspect_responses || leaks.is_on() {
         // Enforce after request header rules so site/route header rules cannot
-        // re-enable upstream compression when WAF or API response inspection is active.
+        // re-enable upstream compression when a response inspection is active.
         headers.insert(
             header::ACCEPT_ENCODING,
             HeaderValue::from_static("identity"),
@@ -1728,6 +1734,47 @@ async fn handle_inner(
                             _held: (in_flight, route_permit.take(), upstream_permit),
                         }),
                     },
+                };
+                let out_body = if leaks.is_on() {
+                    crate::edge_guard::ensure_request_id(&mut ctx);
+                    let check = LeakCheck {
+                        app: app.clone(),
+                        ctx: ctx.clone(),
+                        method: parts.method.clone(),
+                        uri: parts.uri.clone(),
+                        headers: parts
+                            .extensions
+                            .get::<WafWireHeaders>()
+                            .map_or(&parts.headers, |h| &h.0)
+                            .clone(),
+                        block: leaks.blocks(),
+                    };
+                    match Box::pin(check_response_leaks(
+                        check,
+                        code.as_u16(),
+                        &headers,
+                        out_body,
+                    ))
+                    .await
+                    {
+                        Ok(body) => body,
+                        Err(denial) => {
+                            log.finish(
+                                &app,
+                                &site,
+                                denial.status,
+                                Some(&upstream.base),
+                                "rejected:response_leak",
+                            );
+                            return status(
+                                StatusCode::from_u16(denial.status)
+                                    .unwrap_or(StatusCode::FORBIDDEN),
+                                "response blocked by security policy",
+                            );
+                        }
+                    }
+                } else {
+                    out_body
                 };
                 log.set_attempts(attempt as u32);
                 log.finish(

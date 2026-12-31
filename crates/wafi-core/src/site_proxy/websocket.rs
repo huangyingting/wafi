@@ -18,7 +18,10 @@ use super::headers::{
     is_strict_websocket_upgrade, origin_form, prepare, sign_origin, strip_hop_by_hop,
     upstream_headers,
 };
-use super::response::{api_wants_response_inspection, inspect_api_response, inspect_response};
+use super::response::{
+    LeakCheck, api_wants_response_inspection, check_response_leaks, inspect_api_response,
+    inspect_response,
+};
 use super::{Logged, WafWireHeaders, shed_503, status};
 use crate::App;
 use crate::scope::ScopeKey;
@@ -144,12 +147,15 @@ pub(super) async fn websocket(
             .is_some_and(|i| i.inspect_responses);
     let api = site_inspection.as_ref().and_then(|i| i.api.clone());
     let api_inspect_responses = api_wants_response_inspection(api.as_deref(), api_matched.as_ref());
+    let leaks = site_inspection
+        .as_ref()
+        .map_or(Mode::Off, |i| i.response_leaks);
     forwarded_prefix(&mut headers, stripped);
     let (parts, body) = req.into_parts();
     prepare(&app, &site, route, ctx, &host, &parts, &mut headers);
-    if inspect_responses || api_inspect_responses {
+    if inspect_responses || api_inspect_responses || leaks.is_on() {
         // Enforce after request header rules so a non-101 rejection response is
-        // uncompressed for WAF and API response inspection.
+        // uncompressed for response inspection.
         headers.insert(
             header::ACCEPT_ENCODING,
             HeaderValue::from_static("identity"),
@@ -302,6 +308,46 @@ pub(super) async fn websocket(
                     }
                 }
                 _ => stream_body,
+            };
+            let out_body = if leaks.is_on() {
+                crate::edge_guard::ensure_request_id(ctx);
+                let check = LeakCheck {
+                    app: app.clone(),
+                    ctx: ctx.clone(),
+                    method: req.method().clone(),
+                    uri: req.uri().clone(),
+                    headers: req
+                        .extensions()
+                        .get::<WafWireHeaders>()
+                        .map_or_else(|| req.headers(), |h| &h.0)
+                        .clone(),
+                    block: leaks.blocks(),
+                };
+                match Box::pin(check_response_leaks(
+                    check,
+                    code.as_u16(),
+                    &resp_headers,
+                    out_body,
+                ))
+                .await
+                {
+                    Ok(body) => body,
+                    Err(denial) => {
+                        log.finish(
+                            &app,
+                            &site,
+                            denial.status,
+                            Some(&upstream.base),
+                            "rejected:response_leak",
+                        );
+                        return status(
+                            StatusCode::from_u16(denial.status).unwrap_or(StatusCode::FORBIDDEN),
+                            "response blocked by security policy",
+                        );
+                    }
+                }
+            } else {
+                out_body
             };
             log.finish(
                 &app,
