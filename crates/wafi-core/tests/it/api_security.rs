@@ -2841,3 +2841,85 @@ paths:
         .count();
     assert!(held <= 2, "{held} sessions held");
 }
+
+/// Provenance as APIs hand out IDs: a plain `id`, another spelling of the
+/// parameter's name, a listing with no object in its path, and several IDs in
+/// one request, each looked up on its own (#210).
+#[test]
+fn provenance_knows_ids_however_a_response_names_them() {
+    let spec = compile_yaml(
+        r#"
+openapi: 3.0.3
+info: {title: shop, version: "1"}
+paths:
+  /v1/orders:
+    get:
+      responses: {"200": {description: ok}}
+  /v1/orders/{id}:
+    get:
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+  /v1/users/{userId}/invoices/{invoice_id}:
+    get:
+      parameters:
+        - {name: userId, in: path, required: true, schema: {type: string}}
+        - {name: invoice_id, in: path, required: true, schema: {type: string}}
+"#,
+    );
+    let cfg = ApiConfig {
+        bola: Some(BolaConfig {
+            provenance: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let api = SiteApi::with_spec(cfg, Some(spec)).unwrap();
+    let spec = api.current_spec().unwrap();
+    let bola = api.bola.as_ref().unwrap();
+    let listing = spec.find_operation("GET", "/v1/orders").unwrap();
+    let ip: IpAddr = "198.51.100.21".parse().unwrap();
+    let who = ActorIdentity::resolve(Some("u7"), None, &[], ip, None);
+    let now = 1_700_000_000u64;
+    // The listing has no object of its own; what it lists is still issued,
+    // under `id`, the contract's names in any spelling, and `order_id`.
+    bola.record_issued_from_json(
+        &who,
+        &listing.response_id_fields,
+        br#"{"items":[{"id":11},{"order_id":"12"},{"InvoiceID":"900","user-id":42}]}"#,
+        now,
+    );
+    let unissued = |path: &str, principal: Option<&str>| {
+        let op = spec.find_operation("GET", path).unwrap();
+        let access =
+            extract_object_access("GET", path, "", &[], Some(&op), principal, &[]).unwrap();
+        bola.is_unissued_object(&who, &access, now)
+    };
+    for issued in [
+        "/v1/orders/11",
+        "/v1/orders/12",
+        "/v1/users/42/invoices/900",
+        "/v1/users/42/invoices/0011",
+    ] {
+        assert!(!unissued(issued, None), "{issued}");
+    }
+    // One unissued ID among several is enough.
+    for other in [
+        "/v1/orders/13",
+        "/v1/users/42/invoices/901",
+        "/v1/users/43/invoices/900",
+    ] {
+        assert!(unissued(other, None), "{other}");
+    }
+    // The caller's own ID need not have been issued to them; the rest must.
+    assert!(!unissued("/v1/users/7/invoices/900", Some("7")));
+    assert!(unissued("/v1/users/7/invoices/901", Some("7")));
+    // A name issued for one thing does not stand for another.
+    bola.record_issued_from_json(
+        &who,
+        &listing.response_id_fields,
+        br#"{"invoiceId":55}"#,
+        now,
+    );
+    assert!(!unissued("/v1/users/42/invoices/55", None));
+    assert!(unissued("/v1/orders/55", None));
+}

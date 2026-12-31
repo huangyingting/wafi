@@ -147,6 +147,75 @@ impl MiniHll {
     }
 }
 
+/// An ID's name as provenance compares it: `order_id`, `orderId` and
+/// `Order-ID` are one.
+pub(crate) fn fold_id_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !matches!(c, '_' | '-'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// What a parameter called just `id` may be named in a response, from the
+/// path segment before it: `/orders/{id}` takes an `order_id`.
+pub(crate) fn id_name_after(segment: &str) -> Option<String> {
+    let folded = fold_id_name(segment);
+    if folded.is_empty() || folded.starts_with('{') {
+        return None;
+    }
+    let one = if let Some(stem) = folded.strip_suffix("ies") {
+        format!("{stem}y")
+    } else if let Some(stem) = folded.strip_suffix("es")
+        && ["ss", "x", "ch", "sh"].iter().any(|e| stem.ends_with(e))
+    {
+        stem.to_string()
+    } else if folded.ends_with("ss") {
+        folded
+    } else {
+        folded.strip_suffix('s').unwrap_or(&folded).to_string()
+    };
+    Some(format!("{one}id"))
+}
+
+fn issued_pair(folded_name: &str, value: &[u8]) -> (u64, u64) {
+    let parts: [&[u8]; 3] = [folded_name.as_bytes(), b"=", value];
+    (keyed_hash(&parts), keyed_hash_alt(&parts))
+}
+
+/// The hashes one requested ID may have been issued under; any one will do.
+pub(crate) type IssuedKeys = [Option<(u64, u64)>; 3];
+
+/// More IDs in one request than are looked up one by one: the request counts
+/// as naming an unissued one.
+const MAX_REQUIRED_IDS: usize = 256;
+
+/// The IDs a request names that the session must have been issued.
+#[derive(Default)]
+struct Required {
+    keys: Vec<IssuedKeys>,
+    overflow: bool,
+}
+
+impl Required {
+    /// `name` is the parameter's, `after` the literal path segment before a
+    /// path parameter. A response's plain `id` names any of them.
+    fn push(&mut self, name: &str, after: Option<&str>, value: &str) {
+        if self.keys.len() >= MAX_REQUIRED_IDS {
+            self.overflow = true;
+            return;
+        }
+        let name = fold_id_name(name);
+        let value = value.as_bytes();
+        let mut keys: IssuedKeys = [Some(issued_pair("id", value)), None, None];
+        if name != "id" {
+            keys[1] = Some(issued_pair(&name, value));
+        } else if let Some(typed) = after.and_then(id_name_after) {
+            keys[2] = Some(issued_pair(&typed, value));
+        }
+        self.keys.push(keys);
+    }
+}
+
 /// Compact 128-byte (1024-bit, `k = 4`) Bloom filter tracking object IDs
 /// issued to a single session in prior responses.
 ///
@@ -185,15 +254,13 @@ impl ProvenanceBloom {
 
     #[inline]
     pub fn insert_object(&mut self, slot_name: &str, value: &[u8]) {
-        let h1 = keyed_hash(&[slot_name.as_bytes(), b"=", value]);
-        let h2 = keyed_hash_alt(&[slot_name.as_bytes(), b"=", value]);
+        let (h1, h2) = issued_pair(&fold_id_name(slot_name), value);
         self.insert_pair(h1, h2);
     }
 
     #[inline]
     pub fn contains_object(&self, slot_name: &str, value: &[u8]) -> bool {
-        let h1 = keyed_hash(&[slot_name.as_bytes(), b"=", value]);
-        let h2 = keyed_hash_alt(&[slot_name.as_bytes(), b"=", value]);
+        let (h1, h2) = issued_pair(&fold_id_name(slot_name), value);
         self.contains_pair(h1, h2)
     }
 
@@ -620,6 +687,10 @@ pub struct ObjectAccess {
     pub numeric_id: Option<u64>,
     /// True when the extracted object ID equals the caller's own `principal.id`.
     pub matches_principal: bool,
+    /// Each ID the request names, the caller's own aside, for provenance.
+    pub(crate) required: Vec<IssuedKeys>,
+    /// More IDs than provenance looks up one by one.
+    pub(crate) too_many_ids: bool,
     /// Whether the session had not been issued the ID when the request
     /// arrived. The response usually names the object asked for, so this is
     /// judged before it is read; `None`: judged when observed.
@@ -716,6 +787,7 @@ pub fn extract_object_access(
             let mut any_val = false;
             let mut all_match_principal = principal_id.is_some();
             let mut query_suffix = String::new();
+            let mut required = Required::default();
 
             for slot in &op.object_slots {
                 let vals: Vec<String> = match slot.location {
@@ -771,6 +843,11 @@ pub fn extract_object_access(
                     }
                     if !object_id_matches_principal(principal_id, &val, canon) {
                         all_match_principal = false;
+                        let after = slot
+                            .path_index
+                            .and_then(|i| i.checked_sub(1))
+                            .and_then(|i| segs.get(i).copied());
+                        required.push(&slot.name, after, canon);
                     }
                     any_val = true;
                     owned_vals.push((slot.name.clone(), canon.to_string()));
@@ -795,6 +872,8 @@ pub fn extract_object_access(
                     cluster_id_hash: cluster_hash(&hash_parts),
                     numeric_id: last_numeric,
                     matches_principal: all_match_principal,
+                    required: required.keys,
+                    too_many_ids: required.overflow,
                     unissued: None,
                 });
             }
@@ -810,6 +889,8 @@ pub fn extract_object_access(
     let mut hash_parts: Vec<&[u8]> = Vec::new();
     let mut last_numeric: Option<u64> = None;
     let mut all_match_principal = principal_id.is_some();
+    let mut required = Required::default();
+    let mut previous = None;
     for seg in trimmed_path.split('/').skip(1) {
         built_template.push('/');
         let t = template_segment(seg);
@@ -825,9 +906,12 @@ pub fn extract_object_access(
             }
             if !object_id_matches_principal(principal_id, seg, canon) {
                 all_match_principal = false;
+                required.push("id", previous, canon);
             }
+            previous = None;
         } else {
             built_template.push_str(seg);
+            previous = Some(seg);
         }
     }
     if built_template.is_empty() {
@@ -843,6 +927,8 @@ pub fn extract_object_access(
             cluster_id_hash: cluster_hash(&hash_parts),
             numeric_id: last_numeric,
             matches_principal: all_match_principal,
+            required: required.keys,
+            too_many_ids: required.overflow,
             unissued: None,
         });
     }
@@ -860,6 +946,7 @@ pub fn extract_object_access(
                 let mut hash_parts: Vec<&[u8]> = Vec::with_capacity(vals.len() * 3);
                 let mut last_num = None;
                 let mut all_match = principal_id.is_some();
+                let mut required = Required::default();
                 for val in &vals {
                     let canon = canonicalize_object_id(val);
                     hash_parts.push(norm.as_bytes());
@@ -870,6 +957,7 @@ pub fn extract_object_access(
                     }
                     if !object_id_matches_principal(principal_id, val, canon) {
                         all_match = false;
+                        required.push(&norm, None, canon);
                     }
                 }
                 let id_hash = keyed_hash(&hash_parts);
@@ -884,6 +972,8 @@ pub fn extract_object_access(
                     cluster_id_hash,
                     numeric_id: last_num,
                     matches_principal: all_match,
+                    required: required.keys,
+                    too_many_ids: required.overflow,
                     unissued: None,
                 });
             }
@@ -1422,8 +1512,10 @@ impl BolaTracker {
         let Ok(val) = wafi_common::json::from_slice::<Value>(json_body) else {
             return;
         };
+        let names: std::collections::BTreeSet<String> =
+            field_names.iter().map(|f| fold_id_name(f)).collect();
         let mut extracted: Vec<(String, String)> = Vec::new();
-        collect_json_id_values(&val, field_names, 0, &mut extracted, 256);
+        collect_json_id_values(&val, &names, 0, &mut extracted, 256);
         if extracted.is_empty() {
             return;
         }
@@ -1451,15 +1543,18 @@ impl BolaTracker {
     }
 
     /// Returns `true` if provenance is enabled, this session has previously
-    /// received issued object IDs, the requested ID is not the caller's own
-    /// `principal.id`, and the requested ID is absent from the session Bloom.
+    /// received issued object IDs, and one of the requested IDs, the caller's
+    /// own `principal.id` aside, is absent from the session Bloom.
     pub fn is_unissued_object(
         &self,
         actor: &ActorIdentity,
         access: &ObjectAccess,
         now: u64,
     ) -> bool {
-        if !self.config.provenance || access.matches_principal || self.is_allowlisted(actor) {
+        if !self.config.provenance
+            || (access.required.is_empty() && !access.too_many_ids)
+            || self.is_allowlisted(actor)
+        {
             return false;
         }
         for hash in std::iter::once(actor.hash).chain(actor.alt_hashes.iter().copied()) {
@@ -1469,10 +1564,12 @@ impl BolaTracker {
             if sess.window_end <= now || sess.issued_count == 0 {
                 continue;
             }
-            if !sess
-                .provenance
-                .contains_pair(access.id_hash, access.id_hash_alt)
-            {
+            let issued = |keys: &IssuedKeys| {
+                keys.iter()
+                    .flatten()
+                    .any(|&(h1, h2)| sess.provenance.contains_pair(h1, h2))
+            };
+            if access.too_many_ids || !access.required.iter().all(issued) {
                 return true;
             }
         }
@@ -1844,7 +1941,7 @@ fn compile_endpoint_rule(
 /// from a JSON response body (capped at depth 8 and `limit` values).
 fn collect_json_id_values(
     value: &Value,
-    field_names: &[String],
+    field_names: &std::collections::BTreeSet<String>,
     depth: usize,
     out: &mut Vec<(String, String)>,
     limit: usize,
@@ -1858,7 +1955,7 @@ fn collect_json_id_values(
                 if out.len() >= limit {
                     return;
                 }
-                if field_names.iter().any(|f| f.eq_ignore_ascii_case(k)) {
+                if k.len() <= 128 && field_names.contains(&fold_id_name(k)) {
                     match v {
                         Value::String(s) if !s.is_empty() && s.len() <= 128 => {
                             out.push((k.clone(), s.clone()));

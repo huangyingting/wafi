@@ -8,6 +8,7 @@ use anyhow::{Context, bail};
 use wafi_common::json;
 use wafi_common::json::Value;
 
+use super::bola::{fold_id_name, id_name_after};
 use super::config::CustomEndpointSpec;
 use super::contract::{
     ArrayMeta, ArrayStyle, AuthContract, ClaimBinding, METHODS, ObjectSlot, Operation,
@@ -569,17 +570,6 @@ impl<'a> Endpoint<'a> {
             }
         }
 
-        // Provenance ID fields: object slot names + `"id"` if any slot exists.
-        let mut response_id_fields: Vec<String> =
-            object_slots.iter().map(|s| s.name.clone()).collect();
-        if !response_id_fields.is_empty()
-            && !response_id_fields
-                .iter()
-                .any(|f| f.eq_ignore_ascii_case("id"))
-        {
-            response_id_fields.push("id".to_string());
-        }
-
         let requires_names: Vec<String> = field("x-wafi-requires")
             .0
             .as_array()
@@ -608,7 +598,8 @@ impl<'a> Endpoint<'a> {
             response_statuses,
             response_content_types,
             write_only_paths,
-            response_id_fields,
+            // The whole contract's, filled once every slot is known.
+            response_id_fields: Vec::new(),
             requires_ops: Vec::new(),
             bola_override,
             selector: None,
@@ -862,7 +853,9 @@ impl Spec {
                 p.op.op.id,
             );
         }
+        let id_fields = response_id_fields(&pending);
         let finish = |mut item: PendingOp| -> Operation {
+            item.op.response_id_fields.clone_from(&id_fields);
             item.op.body = item.body_root.map(&validator_fn);
             for (loc, idx, root) in item.param_roots {
                 let target = match loc {
@@ -917,6 +910,39 @@ impl Spec {
             security_schemes,
         })
     }
+}
+
+/// The response fields that hand a client object IDs (provenance): every
+/// object slot's name in the contract and `id`. Any operation may issue
+/// them, a listing as much as the object itself.
+fn response_id_fields(pending: &[PendingEndpoint]) -> Vec<String> {
+    let ops = pending.iter().flat_map(|p| {
+        let actions = p.selector.iter().flat_map(|sel| {
+            sel.operations
+                .values()
+                .chain(sel.default.as_ref())
+                .map(|p| &p.op)
+        });
+        std::iter::once(&p.op.op).chain(actions)
+    });
+    let mut names = BTreeSet::new();
+    for op in ops {
+        let segments: Vec<&str> = op.template.split('/').skip(1).collect();
+        for slot in &op.object_slots {
+            let name = fold_id_name(&slot.name);
+            if name == "id"
+                && let Some(before) = slot.path_index.and_then(|i| i.checked_sub(1))
+                && let Some(typed) = segments.get(before).and_then(|s| id_name_after(s))
+            {
+                names.insert(typed);
+            }
+            names.insert(name);
+        }
+    }
+    if !names.is_empty() {
+        names.insert("id".to_string());
+    }
+    names.into_iter().collect()
 }
 
 /// Load an OpenAPI 3.x document (JSON or YAML) from disk without compiling it yet.

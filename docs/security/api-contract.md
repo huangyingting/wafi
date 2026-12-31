@@ -190,8 +190,16 @@ sequenceDiagram
    - The response's status and Content-Type against the contract (and
      `writeOnly` fields when the response body is inspected).
    - The provenance Bloom filter fed with the object IDs the response gave
-     out. Whether the request's own ID had been issued is judged as the
-     request arrives, since its response usually names it.
+     out: any operation's successful JSON answer, a listing included, in a
+     field called `id` or named after any object slot of the contract
+     (`order_id`, `orderId` and `OrderID` are one; `/orders/{id}` also
+     takes `order_id`), at most 256 values per response. Whether the
+     request's own ID had been issued is judged as the request arrives,
+     since its response usually names it; each ID a request names is looked
+     up on its own, the caller's own principal ID aside, and one that was
+     not issued is enough. A plain `id` answers for a slot of any name, so
+     an ID issued for one kind of object is not told apart from the same
+     number for another.
    - The BOLA counters (`MiniHll`, the per-endpoint baseline, stepping, the
      `401/403/404` ratio, Redis synchronisation).
 
