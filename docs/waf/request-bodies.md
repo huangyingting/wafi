@@ -193,6 +193,25 @@ and `-- ` signature lines; LLM chat completions with tools; embeddings
 with strings and with 8,191-id arrays; an empty JSON body; XML with an
 external DTD identifier.
 
+Also accepted, because no reader of the request can take them another way
+(`crates/wafi-gateway/tests/it/waf_reencode.rs` holds each of them, and an
+attack inside it, to the same verdict as the plain spelling):
+- a `charset` before `boundary` in the multipart `Content-Type` (Apache
+  HttpClient writes it so), its value a token;
+- one UTF-8 byte-order mark before a JSON document: a reader skips it or
+  refuses the body;
+- a quoted boundary starting with dashes, which the semantic rules once read
+  as SQL in the header (rule 210013, [semantic-engine.md](semantic-engine.md)).
+
+Refused on purpose, because readers disagree:
+- white space after a boundary line (the "transport padding" of RFC 2046):
+  some parsers take such a line for a delimiter, PHP's compares the line
+  exactly and reads on into the same part;
+- `FORM-DATA`, `NAME=` or `FILENAME=` in another case than lower (the header
+  name `Content-Disposition` may be in any case): a case-sensitive reader
+  would take a part the rules call a file for a form field, or see no name.
+  No common client writes them so.
+
 Azure Application Gateway's Default Rule Set carries the same checks as
 200002–200004 (under its own ids); see
 [waf/azure-coverage.md](azure-coverage.md).

@@ -418,6 +418,11 @@ impl RequestData {
             ct_err = Some(msg);
         }
         let parse_body: &[u8] = wide_decoded.as_deref().unwrap_or(&self.body);
+        // One UTF-8 byte-order mark is ignored (RFC 8259 §8.1): a reader either
+        // skips it too or refuses the body, so none reads another document.
+        let parse_body = parse_body
+            .strip_prefix(b"\xEF\xBB\xBF")
+            .unwrap_or(parse_body);
 
         // Arguments are added while the body is parsed, so a body that turns
         // out to be malformed, such as one cut short by `ProcessPartial`,

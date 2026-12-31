@@ -285,6 +285,47 @@ async fn an_attack_is_refused_in_every_encoding() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A quoted boundary is left out of the header inspection (210013) only when
+/// the one `Content-Type` header is nothing else.
+#[tokio::test]
+async fn an_attack_beside_a_quoted_boundary_is_refused() {
+    const ATTACK: &str = "1' UNION SELECT password FROM users--";
+    const QUOTED: &str = "multipart/form-data; boundary=\"----=_Part_1\"";
+    let running = start().await;
+    let waf = running.app.waf().expect("the WAF is loaded");
+    let found_in_header = |content_types: &[&str]| {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "app.example".parse().unwrap());
+        headers.insert("accept", "*/*".parse().unwrap());
+        headers.insert("user-agent", "Mozilla/5.0".parse().unwrap());
+        for content_type in content_types {
+            headers.append("content-type", content_type.parse().unwrap());
+        }
+        let scope = ScopeKey::site("app");
+        let head = RequestHead {
+            method: "POST",
+            uri: "/search",
+            version: "HTTP/1.1",
+            headers: &headers,
+            authority: None,
+            peer: "203.0.113.7:5000".parse().unwrap(),
+            scope: Some(&scope),
+        };
+        waf.check_head(&head)
+            .is_some_and(|v| v.rules.iter().any(|r| r == "210004"))
+    };
+    assert!(!found_in_header(&[QUOTED]));
+    assert!(!found_in_header(&[&format!("{QUOTED}; charset=utf-8")]));
+    for content_types in [
+        &[&*format!("{QUOTED}; q={ATTACK}")][..],
+        &[QUOTED, ATTACK],
+        &[&format!("multipart/form-data; boundary=\"{ATTACK}\"")],
+        &[&format!("text/plain; boundary=\"{ATTACK}\"")],
+    ] {
+        assert!(found_in_header(content_types), "{content_types:?}");
+    }
+}
+
 // Transport: the same request over each HTTP version and framing.
 
 fn tls(cert: &rustls::pki_types::CertificateDer<'static>, alpn: &[u8]) -> rustls::ClientConfig {

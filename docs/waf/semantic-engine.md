@@ -566,7 +566,7 @@ loads it when `[waf] semantic = true`, the default
 policy's tuning; with the CRS it is inserted just before the CRS's
 blocking evaluation (`REQUEST-949`), so its anomaly score counts there
 (`Waf::load` in `crates/wafi-core/src/waf.rs`). Its rule ids
-(210001–210012; 210010 is in crs-semantic.conf) avoid those of the
+(210001–210013; 210010 is in crs-semantic.conf) avoid those of the
 built-in engine settings (`engine.conf`, 200002–200016, the ids of
 modsecurity.conf-recommended) and the CRS's (900000–999999), so it can be
 loaded with or without the CRS.
@@ -577,6 +577,7 @@ variables, and leaves the verdict to separate rules:
 | Rule | Phase | What it does |
 | --- | --- | --- |
 | 210001 | 1 | `@detectSemantic medium decode incomplete=match` on `REQUEST_FILENAME` (the URL path) and every request header except `Cookie` |
+| 210013 | 1 | before 210001: leaves the `Content-Type` header out of it when the one such header is `multipart/form-data` with a quoted boundary (and at most a `charset`); dashes and a quote read as SQL there (`boundary="----=_Part_1"`, as Java writes it) |
 | 210004 | 1 | denies (403) when `tx.semantic_high` or `tx.semantic_medium` is set: an attack in the path or a header is refused before the body is read |
 | 210007 | 2 | when the body was read as JSON without error and without reaching the argument limit, removes `GQL_VARS` from 210002 for this request (GraphQL variables are then already `ARGS`, so each value is inspected once) |
 | 210002 | 2 | the same operator with `markdown` (§5.1.1) on argument values (`ARGS`), XML nodes, and the GraphQL and gRPC values (`GQL_ARGS`, `GQL_VARS`, `GRPC_FIELDS`) |

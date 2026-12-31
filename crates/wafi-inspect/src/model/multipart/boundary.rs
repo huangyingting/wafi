@@ -27,6 +27,18 @@ fn boundary_characters_valid(b: &str) -> bool {
     })
 }
 
+/// `gap` past a leading `; charset=token` parameter.
+fn after_charset(gap: &str) -> Option<&str> {
+    let rest = gap.trim_start_matches([' ', '\t']).strip_prefix(';')?;
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let (name, value) = rest.split_at_checked("charset=".len())?;
+    if !name.eq_ignore_ascii_case("charset=") {
+        return None;
+    }
+    let end = value.find(|c: char| !(c.is_ascii_alphanumeric() || "-_.:".contains(c)))?;
+    (end > 0).then(|| &value[end..])
+}
+
 /// The boundary, from the Content-Type, with v3's checks and flags.
 pub(super) fn boundary(ct: &str, flags: &mut MultipartFlags) -> Result<String, String> {
     const MIME: &str = "multipart/form-data";
@@ -53,9 +65,13 @@ pub(super) fn boundary(ct: &str, flags: &mut MultipartFlags) -> Result<String, S
     if at < MIME.len() {
         return Err("Multipart: Invalid boundary in C-T (malformed).".into());
     }
-    // Only whitespace and one `;` between the media type and the parameter
+    // Only whitespace and one `;` between the media type and the parameter,
+    // after at most one `charset` with a token value (Apache HttpClient writes
+    // it first): every reader takes the same boundary from such a header, and
+    // a `boundary` inside the value is refused above.
+    let gap = &ct[MIME.len()..at];
     let mut semicolon = false;
-    for c in ct[MIME.len()..at].bytes() {
+    for c in after_charset(gap).unwrap_or(gap).bytes() {
         match c {
             b';' if !semicolon => semicolon = true,
             c if is_space(c) => {}

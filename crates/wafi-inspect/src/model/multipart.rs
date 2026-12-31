@@ -371,8 +371,24 @@ mod tests {
             "b1"
         );
         assert!(!f.boundary_quoted && !f.boundary_whitespace && !f.missing_semicolon);
+        for ct in [
+            "multipart/form-data; charset=utf-8; boundary=b1",
+            "multipart/form-data;Charset=ISO-8859-1;boundary=b1",
+        ] {
+            let mut f = MultipartFlags::default();
+            assert_eq!(boundary(ct, &mut f).unwrap(), "b1", "{ct}");
+            assert!(!f.strict_error(), "{ct}");
+        }
         for bad in [
             "multipart/form-data",
+            // Only a `charset` with a token value may come first
+            "multipart/form-data; x=y; boundary=b1",
+            "multipart/form-data; charset=\"utf-8\"; boundary=b1",
+            "multipart/form-data; charset=; boundary=b1",
+            "multipart/form-data; charset=utf-8; charset=utf-8; boundary=b1",
+            "multipart/form-data; charset=utf-8, x/y; boundary=b1",
+            "multipart/form-data; charset=boundary; boundary=b1",
+            "multipart/form-data; charset=utf-8boundary=b1",
             "multipart/form-data; boundary=",
             "multipart/form-data; boundary=a; boundary=b",
             "multipart/form-data; BOUNDARY=a",

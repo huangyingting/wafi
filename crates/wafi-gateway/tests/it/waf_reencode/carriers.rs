@@ -261,6 +261,20 @@ pub const CARRIERS: &[Carrier] = &[
             &[(FIELD, v)],
         )
     }),
+    ("multipart, charset before the boundary", |v| {
+        parts(
+            format!("multipart/form-data; charset=UTF-8; boundary={BOUNDARY}"),
+            &[(FIELD, v)],
+        )
+    }),
+    ("multipart, Java's quoted boundary", |v| {
+        const JAVA: &str = "----=_Part_1_123.456";
+        (!v.contains(JAVA)).then_some(())?;
+        post(
+            format!("multipart/form-data; boundary=\"{JAVA}\""),
+            format!("--{JAVA}\r\n{FIELD}\r\n\r\n{v}\r\n--{JAVA}--\r\n"),
+        )
+    }),
     ("multipart, no space before the boundary", |v| {
         parts(
             format!("multipart/form-data;boundary={BOUNDARY}"),
@@ -275,6 +289,9 @@ pub const CARRIERS: &[Carrier] = &[
     }),
     ("multipart, header name in lower case", |v| {
         field("content-disposition: form-data; name=\"q\"", v)
+    }),
+    ("multipart, header name in upper case", |v| {
+        field("CONTENT-DISPOSITION: form-data; name=\"q\"", v)
     }),
     ("multipart, header without spaces", |v| {
         field("Content-Disposition:form-data;name=\"q\"", v)
@@ -346,6 +363,9 @@ pub const CARRIERS: &[Carrier] = &[
         ))
     }),
     ("json, a string alone", |v| json(string(v, Escapes::All))),
+    ("json, with a byte-order mark", |v| {
+        json(format!("\u{feff}{}", object(v, Escapes::Needed)))
+    }),
     ("json, with a charset", |v| {
         json_as("application/json; charset=utf-8", v)
     }),
