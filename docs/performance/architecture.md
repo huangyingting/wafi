@@ -707,7 +707,8 @@ parses nothing until asked.
 
 **What a content classifier reads** (`fields`): `classifier_fields(&ir)`
 selects the values a model judges: the path, arguments, cookies, content
-headers, names that hold an operator (`json.user.$ne`), and the whole body
+headers, names that hold an operator (`json.user.$ne`, but not `$ref` or
+`ctl00$txtName`, which ordinary APIs use), and the whole body
 where its values do not tell all (XML, uploads, an unknown type, a body
 error). It is the only definition: wafi-datasets builds its training and
 evaluation values with it (`examples/classifier_fields.rs`), so a model is

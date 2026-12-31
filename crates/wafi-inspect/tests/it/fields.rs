@@ -54,6 +54,32 @@ fn values_come_decoded_and_only_names_that_say_something() {
 }
 
 #[test]
+fn a_dollar_in_a_name_is_read_only_as_a_query_operator() {
+    for name in [
+        "user[$ne]",
+        "$WHERE",
+        "a.$or.0.b",
+        "filter[$gte]",
+        "a[$$not]",
+    ] {
+        let f = fields(&format!("/?{name}=1"), &[], b"");
+        assert!(has(&f, "query", name), "{name}: {f:?}");
+    }
+    for name in [
+        "$schema",
+        "a.$ref",
+        "$filter",
+        "ctl00$Main$txtName",
+        "ctl00$Where",
+        "$network",
+        "$",
+    ] {
+        let f = fields(&format!("/?{name}=1"), &[], b"");
+        assert!(!has(&f, "query", name), "{name}: {f:?}");
+    }
+}
+
+#[test]
 fn what_stands_behind_a_raw_hash_is_read() {
     let f = fields("/a?b=1#<script>", &[], b"");
     assert!(has(&f, "uri_path", "/a") && has(&f, "query", "1"));
@@ -67,7 +93,7 @@ fn headers_that_carry_content_are_read_and_transport_headers_are_not() {
         &[
             ("Host", "a' or 1=1"),
             ("Accept-Language", "${jndi:ldap://x}"),
-            ("Cookie", "s=1' or 1; b$c=2"),
+            ("Cookie", "s=1' or 1; b<c=2"),
             ("Authorization", "Bearer x"),
             ("sec-ch-ua", "\"Chromium\";v=\"138\""),
             ("If-None-Match", "\"etag\""),
@@ -75,7 +101,7 @@ fn headers_that_carry_content_are_read_and_transport_headers_are_not() {
         b"",
     );
     assert!(has(&f, "header", "a' or 1=1") && has(&f, "header", "${jndi:ldap://x}"));
-    assert!(has(&f, "cookie", "1' or 1") && has(&f, "cookie", "b$c"));
+    assert!(has(&f, "cookie", "1' or 1") && has(&f, "cookie", "b<c"));
     assert_eq!(f.iter().filter(|(s, _, _)| s == "header").count(), 2);
 }
 

@@ -137,11 +137,60 @@ fn text(text: &str) -> Cow<'_, [u8]> {
 /// A name of letters, digits and the separators of paths and arrays says
 /// nothing; one with an operator (`json.user.$ne`, `id' or 1=1`) does, and so
 /// does one that reaches for a JavaScript object's prototype.
+///
+/// A `$` alone says nothing either: JSON Schema and OpenAPI (`$ref`), Json.NET
+/// (`$type`), OData (`$filter`) and ASP.NET (`ctl00$Main$txtName`) use it.
 fn is_plain_name(name: &str) -> bool {
-    name.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'[' | b']' | b':'))
+    name.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'[' | b']' | b':' | b'$')
+    }) && !has_query_operator(name)
         && !contains_ignore_case(name, "__proto__")
         && !contains_ignore_case(name, "constructor")
+}
+
+/// Whether a part of `name` is a MongoDB query operator. Operators that share
+/// their name with an ordinary field (`$type`, `$search`, `$comment`, `$set`)
+/// are left to the rule engine.
+fn has_query_operator(name: &str) -> bool {
+    const OPERATORS: &[&str] = &[
+        "accumulator",
+        "all",
+        "and",
+        "elemMatch",
+        "eq",
+        "exists",
+        "expr",
+        "function",
+        "gt",
+        "gte",
+        "in",
+        "jsonSchema",
+        "lt",
+        "lte",
+        "mod",
+        "ne",
+        "nin",
+        "nor",
+        "not",
+        "options",
+        "or",
+        "regex",
+        "size",
+        "where",
+    ];
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = name.as_bytes();
+    bytes.iter().enumerate().any(|(at, &b)| {
+        // `ctl00$where` is one name; an operator begins a part of the path.
+        if b != b'$' || at.checked_sub(1).is_some_and(|before| word(bytes[before])) {
+            return false;
+        }
+        let rest = &bytes[at + 1..];
+        let end = rest.iter().position(|&b| !word(b)).unwrap_or(rest.len());
+        OPERATORS
+            .iter()
+            .any(|op| rest[..end].eq_ignore_ascii_case(op.as_bytes()))
+    })
 }
 
 fn contains_ignore_case(text: &str, word: &str) -> bool {
