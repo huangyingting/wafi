@@ -81,6 +81,7 @@ pub(crate) fn holds_request_data(variable: VariableName) -> bool {
             | RequestCookiesNames
             | RequestBody
             | ParsedBody
+            | UnparsedBody
             | QueryString
             | ResponseHeaders
             | ResponseHeadersNames

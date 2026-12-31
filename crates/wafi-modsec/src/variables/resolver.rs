@@ -574,6 +574,11 @@ impl<'a> VariableResolver<'a> {
             {
                 scalar(visit, "WAFI_PARSED_BODY", request.body_str())
             }
+            VariableName::UnparsedBody
+                if request.body_processor.is_empty() && !request.body_sniffed_json =>
+            {
+                scalar(visit, "WAFI_UNPARSED_BODY", request.body_str())
+            }
             VariableName::RequestBodyLength => scalar(
                 visit,
                 "REQUEST_BODY_LENGTH",

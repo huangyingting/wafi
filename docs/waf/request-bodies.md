@@ -45,6 +45,11 @@ an attack in a field while a WAF sees nothing. WaFi answers in two layers:
    `REQUEST_BODY` is hidden) in every language
    ([security/model.md](../security/model.md) §5).
 
+A body no processor takes (no `Content-Type`, or a type none reads) is
+read as JSON when it is one document; otherwise it is split into form
+arguments and also judged whole (rule 210019), as an application may read
+it raw.
+
 The salvage is a frozen baseline: new malformed-body gaps are closed by
 the policy (the two rules above), not by more recovery code
 ([security/practices.md](../security/practices.md) §3).
