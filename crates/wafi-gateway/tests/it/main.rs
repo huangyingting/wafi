@@ -25,6 +25,7 @@ mod modules;
 mod plugins;
 mod proxy;
 mod proxying;
+mod redis_replica;
 mod routing;
 mod scopes;
 mod security;

@@ -419,7 +419,10 @@ impl Security {
             .security
             .redis
             .clone()
-            .map(|r| shared::Shared::new(r, metrics.redis_errors.clone()).map(Arc::new))
+            .map(|r| {
+                let errors = metrics.redis_errors.clone();
+                shared::Shared::new(r, errors, metrics.redis_unshared.clone()).map(Arc::new)
+            })
             .transpose()?;
         let distribution = config.security.policy_file.clone().and_then(|file| {
             distribution::Distribution::new(
@@ -702,8 +705,13 @@ impl Security {
         }
         if self.distribution.is_some() {
             let this = self.clone();
+            let every = self
+                .state
+                .shared
+                .as_ref()
+                .map_or(Duration::from_secs(30), |s| s.resync());
             tokio::spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_secs(30));
+                let mut tick = tokio::time::interval(every);
                 loop {
                     tick.tick().await;
                     this.sync_policy().await;
@@ -1010,23 +1018,27 @@ impl Security {
 
     /// Keep the local state in step with Redis: an initial sync (which also
     /// uploads what only this instance knew), pub/sub updates, and a full
-    /// refresh every 30 seconds in case a message was missed.
+    /// refresh every `resync_secs` in case a message was missed. Changes
+    /// Redis did not take are written again meanwhile.
     fn spawn_sync(self: &Arc<Self>) {
         let this = self.clone();
         tokio::spawn(async move {
             let shared = this.state.shared.clone().expect("checked");
             let local = this.state.snapshot();
             shared::attempt(&shared, "seed", shared.seed(&local)).await;
-            let mut tick = tokio::time::interval(Duration::from_secs(30));
+            // Waiting changes are tried again sooner than a full refresh.
+            let step = shared.resync().min(Duration::from_secs(5));
+            let every = shared.resync().as_secs().div_ceil(step.as_secs());
+            let mut tick = tokio::time::interval(step);
+            let mut n: u64 = 0;
             loop {
                 tick.tick().await;
-                if let Some(snapshot) = this
-                    .state
-                    .settled(|| shared::attempt(&shared, "sync", shared.snapshot(state::now())))
-                    .await
-                {
-                    this.state.replace(snapshot);
+                shared.flush().await;
+                if n.is_multiple_of(every) {
+                    this.resync(&shared).await;
+                    this.sync_patches().await;
                 }
+                n += 1;
             }
         });
         let this = self.clone();
@@ -1036,15 +1048,7 @@ impl Security {
                 match shared.subscribe().await {
                     Ok(mut pubsub) => {
                         // Catch up on anything missed while disconnected.
-                        if let Some(snapshot) = this
-                            .state
-                            .settled(|| {
-                                shared::attempt(&shared, "sync", shared.snapshot(state::now()))
-                            })
-                            .await
-                        {
-                            this.state.replace(snapshot);
-                        }
+                        this.resync(&shared).await;
                         let renew = tokio::time::Instant::now() + Duration::from_secs(45 * 60);
                         loop {
                             let next = if shared.renews() {
@@ -1073,7 +1077,10 @@ impl Security {
                                 Ok(shared::Message::ApiContract { site }) => {
                                     let _ = this.api_contract_tx.send(site);
                                 }
-                                Ok(change) => this.state.apply(change),
+                                Ok(change) => {
+                                    shared.superseded(&change);
+                                    this.state.apply(change);
+                                }
                                 Err(e) => {
                                     tracing::warn!(error = %e, "ignoring a malformed state message")
                                 }
@@ -1088,6 +1095,33 @@ impl Security {
                 }
             }
         });
+    }
+
+    /// Replace the local state with Redis's, with the changes it has not
+    /// taken yet.
+    async fn resync(&self, shared: &shared::Shared) {
+        if let Some(mut snapshot) = self
+            .state
+            .settled(|| shared::attempt(shared, "sync", shared.snapshot(state::now())))
+            .await
+        {
+            shared.overlay(&mut snapshot);
+            self.state.replace(snapshot);
+        }
+    }
+
+    /// Put the shared virtual patches in force when they differ from those
+    /// here: at startup, and after a missed announcement.
+    async fn sync_patches(self: &Arc<Self>) {
+        let now = state::now();
+        let Ok(mut all) = self.patch_store.load().await else {
+            return;
+        };
+        all.retain(|p| p.live(now));
+        let held = wafi_common::json::to_string(&self.patches.load().patches).ok();
+        if wafi_common::json::to_string(&all).ok() != held {
+            self.refresh_patches().await;
+        }
     }
 
     fn deny(&self, denial: Denial) -> Decision {

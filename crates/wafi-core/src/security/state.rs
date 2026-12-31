@@ -459,7 +459,9 @@ impl State {
         self.changed();
         self.announce(Change::Ban { cidr });
         if let Some(shared) = &self.shared {
-            super::shared::attempt(shared, "ban", shared.ban(&ban)).await;
+            shared
+                .share(super::shared::Message::Ban { ban: ban.clone() })
+                .await;
         }
         ban
     }
@@ -476,9 +478,10 @@ impl State {
         let mut removed = self.remove_ban(net, prefix_len.is_some()).is_some();
         if let Some(shared) = &self.shared {
             // Another instance may hold the ban even if this one does not.
-            removed |= super::shared::attempt(shared, "unban", shared.unban(net, prefix_len))
-                .await
-                .is_some();
+            let ip = net.addr();
+            removed |= shared
+                .share(super::shared::Message::Unban { ip, prefix_len })
+                .await;
         }
         if removed {
             self.changed();
@@ -550,7 +553,10 @@ impl State {
             connections_per_second: throttle.connections_per_second,
         });
         if let Some(shared) = &self.shared {
-            super::shared::attempt(shared, "throttle", shared.throttle(&throttle)).await;
+            let change = super::shared::Message::Throttle {
+                throttle: throttle.clone(),
+            };
+            shared.share(change).await;
         }
         throttle
     }
@@ -561,9 +567,9 @@ impl State {
             self.throttle_count.fetch_sub(1, Ordering::Relaxed);
         }
         if let Some(shared) = &self.shared {
-            removed |= super::shared::attempt(shared, "unthrottle", shared.unthrottle(ip))
-                .await
-                .is_some();
+            removed |= shared
+                .share(super::shared::Message::Unthrottle { ip })
+                .await;
         }
         if removed {
             self.changed();
@@ -606,7 +612,9 @@ impl State {
         self.ja4_bans.insert(ban.ja4.clone(), ban.clone());
         self.changed();
         if let Some(shared) = &self.shared {
-            super::shared::attempt(shared, "ja4 ban", shared.ban_ja4(&ban)).await;
+            shared
+                .share(super::shared::Message::Ja4Ban { ban: ban.clone() })
+                .await;
         }
         ban
     }
@@ -614,9 +622,8 @@ impl State {
     pub async fn unban_ja4(&self, ja4: &str) -> bool {
         let mut removed = self.ja4_bans.remove(ja4).is_some();
         if let Some(shared) = &self.shared {
-            removed |= super::shared::attempt(shared, "ja4 unban", shared.unban_ja4(ja4))
-                .await
-                .is_some();
+            let change = super::shared::Message::Ja4Unban { ja4: ja4.into() };
+            removed |= shared.share(change).await;
         }
         if removed {
             self.changed();
@@ -671,7 +678,9 @@ impl State {
         }
         self.changed();
         if let Some(shared) = &self.shared {
-            super::shared::attempt(shared, "asn flag", shared.flag_asn(&flag)).await;
+            shared
+                .share(super::shared::Message::Asn { flag: flag.clone() })
+                .await;
         }
         flag
     }
@@ -682,9 +691,7 @@ impl State {
             self.asn_flag_count.fetch_sub(1, Ordering::Relaxed);
         }
         if let Some(shared) = &self.shared {
-            removed |= super::shared::attempt(shared, "asn clear", shared.clear_asn(asn))
-                .await
-                .is_some();
+            removed |= shared.share(super::shared::Message::AsnClear { asn }).await;
         }
         if removed {
             self.changed();
@@ -717,12 +724,9 @@ impl State {
     pub async fn set_under_attack(&self, mode: Option<UnderAttack>) {
         self.store_under_attack(mode.clone());
         if let Some(shared) = &self.shared {
-            super::shared::attempt(
-                shared,
-                "under attack",
-                shared.set_under_attack(mode.as_ref()),
-            )
-            .await;
+            shared
+                .share(super::shared::Message::UnderAttack { mode })
+                .await;
         }
     }
 

@@ -897,12 +897,7 @@ async fn sync_api_contract_to_redis(app: &crate::App, site: &str, api: &crate::a
     if let (Some(shared), Some(doc)) = (&app.security.state.shared, api.current_doc())
         && let Ok(raw) = wafi_common::json::to_string(&doc)
     {
-        let _ = crate::security::shared::attempt(
-            shared,
-            "api_contract_put",
-            shared.put_api_contract(site, &raw),
-        )
-        .await;
+        shared.share_contract(site, raw).await;
     }
 }
 

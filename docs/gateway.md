@@ -3734,6 +3734,7 @@ in [high-availability.md](architecture/high-availability.md).
 [security.redis]                        # shared rate limits and bans
 url = "rediss://my-redis.japaneast.redis.azure.net:10000"   # Azure Managed Redis (Enterprise clustering policy)
 managed_identity_object_id = "<the VM identity's principal id>"  # or password_file = "/etc/wafi/secrets/redis.key"
+resync_secs = 30                        # everything shared is read again this often
 
 [[security.exporters]]                  # Azure Monitor Logs Ingestion (Sentinel)
 kind = "azure_monitor"
@@ -3872,6 +3873,7 @@ banned, h2_flood), `wafi_gateway_upstream_healthy{site,upstream}`,
 `wafi_gateway_security_decisions_total{source,action}`,
 `wafi_gateway_security_rule_matches_total{rule,action}`, `wafi_gateway_security_reloads_total`,
 `wafi_gateway_security_exported_total{exporter,result}`, `wafi_gateway_security_redis_errors_total`,
+`wafi_gateway_security_redis_unshared_changes`,
 `wafi_gateway_response_leak_scans_total{result}`,
 `wafi_gateway_response_leak_findings_total{rule,action}`,
 `wafi_gateway_upstream_retries_total{site,reason}`, `wafi_gateway_cache_lookups_total{site,result}`,

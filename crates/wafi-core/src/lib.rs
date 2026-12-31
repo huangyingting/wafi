@@ -288,45 +288,60 @@ impl App {
             let sync_app = Arc::downgrade(self);
             let mut rx = self.security.subscribe_api_contracts();
             tokio::spawn(async move {
-                // Startup catch-up from Redis shared `api_contracts` hash.
-                if let Some(app) = sync_app.upgrade()
-                    && let Some(all) = crate::security::shared::attempt(
-                        &shared,
-                        "api_contracts_sync",
-                        shared.all_api_contracts(),
-                    )
-                    .await
-                {
-                    let policy = app.security.policy.load_full();
-                    for (site_name, raw_doc) in all {
-                        if let Some(api) = policy.api(&site_name)
-                            && let Ok(doc) = crate::api::parse_openapi_text(&raw_doc)
-                            && let Err(e) = api.replace_contract(doc)
-                        {
-                            tracing::warn!(site = %site_name, error = %format!("{e:#}"), "failed applying synced API contract");
-                        }
-                    }
-                }
+                use tokio::sync::broadcast::error::RecvError;
+                // The contracts in the shared `api_contracts` hash: at
+                // startup and every `resync_secs` (a missed announcement)
+                // those that changed since last applied, and each announced
+                // one.
+                let mut applied = std::collections::HashMap::<String, String>::new();
+                let mut next = tokio::time::Instant::now();
                 loop {
-                    let site_name = match rx.recv().await {
-                        Ok(s) => s,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    let announced = match tokio::time::timeout_at(next, rx.recv()).await {
+                        Ok(Ok(site)) => Some(site),
+                        Ok(Err(RecvError::Lagged(_))) => continue,
+                        Ok(Err(RecvError::Closed)) => break,
+                        Err(_) => None,
                     };
                     let Some(app) = sync_app.upgrade() else {
                         break;
                     };
-                    if let Some(Some(raw_doc)) = crate::security::shared::attempt(
-                        &shared,
-                        "api_contract_fetch",
-                        shared.get_api_contract(&site_name),
-                    )
-                    .await
-                        && let Some(api) = app.security.policy.load_full().api(&site_name).cloned()
-                        && let Ok(doc) = crate::api::parse_openapi_text(&raw_doc)
-                        && let Err(e) = api.replace_contract(doc)
-                    {
-                        tracing::warn!(site = %site_name, error = %format!("{e:#}"), "failed applying peer API contract update");
+                    let contracts = match announced {
+                        Some(site) => crate::security::shared::attempt(
+                            &shared,
+                            "api_contract_fetch",
+                            shared.get_api_contract(&site),
+                        )
+                        .await
+                        .flatten()
+                        .map(|doc| (site, doc))
+                        .into_iter()
+                        .collect::<Vec<_>>(),
+                        None => {
+                            next = tokio::time::Instant::now() + shared.resync();
+                            let all = crate::security::shared::attempt(
+                                &shared,
+                                "api_contracts_sync",
+                                shared.all_api_contracts(),
+                            )
+                            .await
+                            .unwrap_or_default();
+                            all.into_iter()
+                                .filter(|(site, doc)| applied.get(site) != Some(doc))
+                                .collect()
+                        }
+                    };
+                    for (site, raw) in contracts {
+                        // A newer change made here waits for Redis.
+                        if shared.contract_waiting(&site).await {
+                            continue;
+                        }
+                        if let Some(api) = app.security.policy.load_full().api(&site)
+                            && let Ok(doc) = crate::api::parse_openapi_text(&raw)
+                            && let Err(e) = api.replace_contract(doc)
+                        {
+                            tracing::warn!(site = %site, error = %format!("{e:#}"), "failed applying shared API contract");
+                        }
+                        applied.insert(site, raw);
                     }
                 }
             });

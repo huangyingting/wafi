@@ -39,9 +39,12 @@ request's fate (`crates/wafi-core/src/security/shared.rs`):
 | The under-attack mode | a Redis key, announced |
 | Policy versions (canary, then all) | Redis, announced; each instance reports its version |
 | Virtual patches | Redis, announced |
+| API contracts replaced through the admin API | Redis, announced |
 
-Each instance keeps a local copy of the bans, refreshed periodically in
-case an announcement was missed, so ban checks never wait for the network.
+Each instance keeps a local copy of the bans, so ban checks never wait for
+the network. Every `resync_secs` (30 by default) it reads everything shared
+again, virtual patches and API contracts included, so a missed announcement
+stays missed no longer than that.
 Each XDP packet filter follows its own gateway's enforcement stream, so a
 ban made on one instance reaches every instance's network driver within
 moments.
@@ -55,10 +58,16 @@ the console's recent events (the audit log and SIEM export have them all).
 url = "rediss://wafi-state.japaneast.redis.azure.net:10000"   # Azure Managed Redis
 managed_identity_object_id = "<the gateway VM's principal id>"  # Entra auth, no keys
 key_prefix = "wafi:"
+# resync_secs = 30    # how often everything shared is read again
 ```
 
 When Redis is unavailable each instance falls back to local state and
-keeps serving.
+keeps serving. A ban, unban, throttle, under-attack switch or contract that
+Redis does not take (it is unreachable, or a read-only replica) stays in
+force on that instance, is not undone by a resync, and is written again
+until Redis takes it (`wafi_gateway_security_redis_unshared_changes` counts those
+waiting; they are lost if the process restarts first). Publishing a virtual
+patch or a policy version is refused with 503 instead.
 
 ## Deploying several gateways
 
@@ -162,15 +171,41 @@ points at. With a Redis per region, bans, counters, reputation, the
 under-attack mode, policy versions and virtual patches stay within their
 region: a ban, patch or policy published through one region's admin API
 must also be published to the other, and a client limited or banned in A
-starts afresh in B. Nothing replicates one Redis's state to another. Pointing
-both regions at one Redis works too, but then every shared counter crosses
-the regions, and while the link is down each region counts on its own.
+starts afresh in B. Nothing in WaFi replicates one Redis's state to another
+(Redis replication can, see below). Pointing both regions at one Redis works
+too, but then every shared counter crosses the regions, and while the link
+is down each region counts on its own.
 
 **Keys and files.** Give every gateway, in both regions, the same
 `challenge.key` (in `[security] state_dir`), so that a browser that passed a
 challenge in one region is not challenged again in the other; the same API
 keys file, policy and rules; and `[security.redis]` pointing at its own
 region's server.
+
+**A replica as the second region's Redis.** Region B's Redis can instead
+replicate region A's (`replicaof`), as a warm standby that already holds
+A's bans when A is lost. Measured with two gateways and two `redis-server`
+7.0 processes on one machine (`crates/wafi-gateway/tests/it/redis_replica.rs`,
+`resync_secs = 2`):
+
+| | What region B does |
+| --- | --- |
+| A bans, patches, publishes a policy or a contract, turns on under-attack | applies it within a second: pub/sub messages reach a replica |
+| B's rate limits and auto-ban counts | counted per instance: a replica refuses writes |
+| B bans, unbans, auto-bans, takes a contract | applies it locally; written once B's Redis takes writes |
+| B publishes a virtual patch or a policy | 503 |
+| The replication link is cut | keeps what it had; after it returns, the changes made meanwhile arrive, at the latest with the next resync when Redis needed a full resync (which replays no announcement) |
+| Region A is lost | keeps serving with A's bans; once its Redis is promoted (`REPLICAOF NO ONE`) its waiting changes are written, within `resync_secs` or 5 s |
+| A returns, its Redis replicating B's | A gets every ban, B's included; a ban B lifted stays lifted |
+
+The promotion is an operator's step: nothing does it automatically. Never
+start the returned Redis as a primary while B's also is one (two sets of
+bans that do not merge): make it a replica of B's first. To fail back, once
+it has synced, `REPLICAOF NO ONE` on A's Redis and `REPLICAOF` A on B's.
+Replication is asynchronous, so a change made on A in the moments before it
+died may be missing on B. With a replica, region B's rate limits are per
+instance while region A lives, where with a Redis of its own they are
+shared within the region.
 
 **Certificates.** Each gateway with `[tls] mode = "acme"` obtains its own.
 The CA checks `tls-alpn-01` and `http-01` on whichever gateway the DNS
