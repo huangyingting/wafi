@@ -641,6 +641,10 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
     };
     let public = handoff::listener_group("public", config.listen, loops)?;
     let admin = handoff::listener("admin", config.admin_listen)?;
+    let health = config
+        .health_listen
+        .map(|addr| handoff::listener("health", addr))
+        .transpose()?;
     let redirect = config
         .http_redirect_listen
         .map(|addr| handoff::listener("redirect", addr))
@@ -667,6 +671,9 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
         ));
     }
     sockets.push(("admin".into(), admin.try_clone()?.into()));
+    if let Some(h) = &health {
+        sockets.push(("health".into(), h.try_clone()?.into()));
+    }
     if let Some(r) = &redirect {
         sockets.push(("redirect".into(), r.try_clone()?.into()));
     }
@@ -697,6 +704,25 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
     let admin_task = tokio::spawn(async move {
         wafi_http::router::serve_with_graceful_shutdown(admin_listener, admin_app, admin_stop).await
     });
+    // The health endpoint answers through a drain (unhealthy), but stops
+    // once a successor serves it.
+    let (retired_tx, mut retired_rx) = tokio::sync::watch::channel(false);
+    if let Some(health) = health {
+        let listener = tokio::net::TcpListener::from_std(health)?;
+        let router = crate::health::router(app.clone());
+        let retired = async move {
+            if retired_rx.wait_for(|retired| *retired).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::spawn(async move {
+            if let Err(e) =
+                wafi_http::router::serve_with_graceful_shutdown(listener, router, retired).await
+            {
+                tracing::error!(error = %e, "health listener failed");
+            }
+        });
+    }
     let tls = crate::edge::tls_config(&app)?;
     if let Some(redirect) = redirect {
         let https_port = config.listen.port();
@@ -759,6 +785,7 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
                         handoff::notify(&format!("MAINPID={pid}"));
                         handoff::record(&format!("ok: process {pid} took over"));
                         app.security.state.retire();
+                        let _ = retired_tx.send(true);
                         // Stop accepting and drain (serve_public).
                         let _ = stop_tx.send(true);
                         break;

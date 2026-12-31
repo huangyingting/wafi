@@ -102,6 +102,13 @@ tens of US dollars a month). A Redis on one of the gateways is cheaper but
 is again a single point of failure for the shared state; the gateways still
 serve without it.
 
+**Health probes.** Set `health_listen` and point a traffic manager's HTTP
+probe at `GET /health` on it: it answers 503 while the gateway drains or a
+site has no usable upstream, which a probe of TCP 443 does not see
+([gateway.md](../gateway.md#operations)). Allow the probes' source addresses
+only. Two regions (state sharing, certificates, failover times) are not yet
+documented here.
+
 ## Checking a layout without deploying
 
 In a spotkeeper checkout:

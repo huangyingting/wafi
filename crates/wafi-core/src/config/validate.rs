@@ -109,6 +109,13 @@ impl Config {
         let mut tcp_names = HashSet::new();
         let mut taken = vec![self.listen, self.admin_listen];
         taken.extend(self.http_redirect_listen);
+        if let Some(health) = self.health_listen {
+            ensure!(
+                !taken.contains(&health),
+                "health_listen needs an address of its own"
+            );
+            taken.push(health);
+        }
         if let Some(v) = &self.volumetric {
             v.validate()?;
         }

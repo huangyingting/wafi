@@ -419,6 +419,7 @@ fn applied(config: &Config) -> anyhow::Result<Applied> {
     let mut open_ports: HashSet<u16> = xdp.open_ports.iter().copied().collect();
     open_ports.insert(config.listen.port());
     open_ports.extend(config.http_redirect_listen.map(|a| a.port()));
+    open_ports.extend(config.health_listen.map(|a| a.port()));
     open_ports.extend(config.tcp.iter().map(|t| t.listen.port()));
     Ok(Applied {
         allowed: set_prefixes(&allow),

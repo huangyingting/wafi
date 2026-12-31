@@ -6,6 +6,7 @@ mod api_auth_schemes;
 mod api_contract_responses;
 mod api_security;
 mod dns_validation;
+mod health;
 mod http_redirect;
 mod json_limits;
 mod mmdb_crafted;

@@ -459,6 +459,7 @@ listen = "0.0.0.0:443"                 # the public listener (default 127.0.0.1:
 http_redirect_listen = "0.0.0.0:80"    # optional: plain HTTP redirected to HTTPS (and ACME http-01)
 admin_listen = "127.0.0.1:9101"        # admin API, console and /metrics (the default); keep it private
 admin_token_file = "/etc/wafi/secrets/gateway-admin.token"   # required: the admin API's bearer token
+health_listen = "0.0.0.0:9102"         # optional: GET /health for DNS failover probes (Operations)
 request_log = "/var/log/wafi/requests.jsonl"   # one JSON line per request; none when absent
 max_body_bytes = 1048576               # request body limit (1 MiB); a site may set its own
 http3 = false                          # also HTTP/3 on UDP at `listen` (needs [tls])
@@ -2777,7 +2778,7 @@ syn_per_second = 50                # new connections per second per source; 0: o
 syn_burst = 100
 syn_cookies = true                 # answer SYN floods in the driver (default)
 drop_closed_ports = true           # off by default
-open_ports = [22]                  # beyond listen, http_redirect_listen and [[tcp]]
+open_ports = [22]                  # beyond listen, http_redirect_listen, health_listen and [[tcp]]
 quic_per_second = 50               # with http3; 0: off
 quic_burst = 100
 deny_ip_sets = ["spamhaus_drop", "spamhaus_drop_v6"]   # names from the security policy
@@ -3432,6 +3433,18 @@ accept_incoming = true                      # continue the client's traceparent
 | Reload policy and WAF only | automatic on file change; `kill -HUP $(systemctl show -p MainPID --value wafi-gateway)` |
 | Update the CRS | `sudo wafi-gateway waf update-crs` (verify, test, switch, reload); `waf rollback`; weekly: `systemctl enable --now wafi-crs-update.timer` |
 | Metrics | `curl -H "Authorization: Bearer $(cat /etc/wafi/secrets/gateway-admin.token)" 127.0.0.1:9101/metrics` |
+
+**Health endpoint.** With `health_listen`, `GET /health` on that address
+answers 200 `healthy` or 503 `unhealthy`, for a DNS-based traffic manager or
+load balancer to probe (a TCP probe cannot tell a draining gateway from a
+working one). It says no more than that. It is unhealthy while the gateway
+drains at shutdown, and while a proxy site with upstreams has none usable
+(down by its `health_check`, or its circuit open). A policy or WAF reload
+that fails does not count: what was loaded before still serves, and one bad
+change would otherwise take every gateway out at once. LLM model pools and
+`[[tcp]]`/`[[udp]]` upstreams do not count. After `systemctl reload`, the
+new process answers. Open the port to the probes' addresses only, in a
+firewall or security group: it has no authentication.
 
 **Commands.** Every command takes `--config` (default
 `/etc/wafi/gateway.toml`) where it reads the configuration;

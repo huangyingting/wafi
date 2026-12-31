@@ -28,6 +28,7 @@ pub mod forward_auth;
 pub mod grpc;
 #[cfg(unix)]
 pub mod handoff;
+pub mod health;
 pub mod http3;
 pub mod identity_headers;
 pub mod inspect_runtime;

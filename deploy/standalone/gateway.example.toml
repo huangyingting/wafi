@@ -10,6 +10,8 @@ listen = "0.0.0.0:443"
 # http3 = true                 # also HTTP/3 on UDP 443 (open it in the firewall)
 # Plain HTTP listener that redirects every request to HTTPS (optional).
 http_redirect_listen = "0.0.0.0:80"
+# GET /health for a traffic manager's probes; open it to them only.
+# health_listen = "0.0.0.0:9102"
 
 # Loopback-only admin API and Prometheus metrics (/metrics), bearer token.
 admin_listen = "127.0.0.1:9101"
