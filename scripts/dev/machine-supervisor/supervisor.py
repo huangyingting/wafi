@@ -509,6 +509,11 @@ class Job:
             cmd += ["--privileged", "--network", "host", "-v", "/var/run/docker.sock:/var/run/docker.sock",
                     "-v", "/lib/modules:/lib/modules:ro", "-v", "/sys/fs/bpf:/sys/fs/bpf:rshared",
                     "--group-add", str(os.stat("/var/run/docker.sock").st_gid)]
+        elif rig:
+            # A rig job drives its hosts (SSH, the load it measures): the
+            # host's network, not Docker's NAT, which a restart of Docker
+            # would cut under it.
+            cmd += ["--network", "host"]
         else:
             cmd += ["--network", "bridge"]
         for k, v in env.items():

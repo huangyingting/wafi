@@ -740,7 +740,11 @@ infra/machines/vms.py reap --dry-run
      (Azure requires one);
    - the cloud-init file of [the first boot](#machine-lifecycle): Docker
      (`docker.io`, data root `/mnt/docker`), `git`, `zstd`; the kernel TLS
-     module (`modprobe tls`, and at every boot); an `iptables` rule in
+     module (`modprobe tls`, and at every boot); needrestart set to list
+     only and the container runtime's packages held (`apt-mark hold
+     docker.io containerd runc`), so that a job's own `apt-get` on the host
+     (a rig's roles install there) cannot restart Docker or the supervisor
+     under running jobs; an `iptables` rule in
      Docker's `DOCKER-USER` chain that drops traffic from containers on the
      bridge to 169.254.169.254; the supervisor and its unit; the class's
      image pulled. The supervisor's files travel in the cloud-init file
@@ -924,7 +928,8 @@ PID 1 (signals reach the command, so a cancel stops it at once), and:
   `client.sh`, `backend.sh`), and it all goes with the rig. No rig image
   is needed;
 - the network: Docker's bridge, which cannot reach the instance metadata
-  service; a **privileged** job instead gets the host's network,
+  service; a rig's job gets the host's network (it drives its hosts over
+  SSH and measures their traffic); a **privileged** job gets the host's network,
   `--privileged` (XDP programs, network namespaces, kTLS), the host's
   Docker socket and `/lib/modules`;
 - its output (stdout and stderr) appended to a log file on the host,

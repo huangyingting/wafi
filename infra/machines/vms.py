@@ -258,6 +258,10 @@ def cloud_init(c, rig_key=None):
          "[Unit]\nRequiresMountsFor=/mnt\n[Service]\nExecStartPost=/bin/sh -c 'iptables -C DOCKER-USER -d "
          "169.254.169.254/32 -j DROP 2>/dev/null || iptables -I DOCKER-USER -d 169.254.169.254/32 -j DROP'\n", None),
         ("/etc/modules-load.d/wafi-tls.conf", "tls\n", None),
+        # A job's own apt-get on the host (a rig's roles install there) must
+        # not restart what runs the jobs: needrestart only lists, and the
+        # container runtime's packages are held.
+        ("/etc/needrestart/conf.d/90-wafi.conf", "$nrconf{restart} = 'l';\n", None),
         ("/opt/wafi-machine/supervisor.py", gz64(sup / "supervisor.py"), "gz+b64"),
         ("/opt/wafi-machine/blob.py", gz64(sup / "blob.py"), "gz+b64"),
         ("/etc/systemd/system/wafi-machine-supervisor.service", gz64(sup / "wafi-machine-supervisor.service"),
@@ -279,7 +283,8 @@ def cloud_init(c, rig_key=None):
         else:
             out.append("    content: |")
             out += ["      " + line for line in content.rstrip("\n").split("\n")]
-    run = ["  - [modprobe, tls]", "  - [systemctl, daemon-reload]", "  - [systemctl, restart, docker]"]
+    run = ["  - [modprobe, tls]", "  - [apt-mark, hold, docker.io, containerd, runc]",
+           "  - [systemctl, daemon-reload]", "  - [systemctl, restart, docker]"]
     if rig_key:
         run = ["  - [chmod, '0600', /opt/wafi-machine/rig/id_ed25519]",
                "  - [sh, -c, 'cat /opt/wafi-machine/rig/id_ed25519.pub >> /home/wafiadmin/.ssh/authorized_keys']"] + run
