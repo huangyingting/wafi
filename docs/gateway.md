@@ -1590,6 +1590,40 @@ inspected (parsed into arguments, as JSON if it is one document, else as
 a form). `allowed_methods` and `allowed_content_types` replace the
 methods and content types.
 
+Some legitimate traffic is refused by these defaults on purpose, because
+the WAF cannot tell it from an attack without knowing the site
+([evaluation.md](benchmarks/evaluation.md#where-the-defaults-false-positives-on-v21-came-from-and-what-was-fixed)
+measures each kind; [decisions.md](development/decisions.md), "The WAF").
+A site that receives it says so on the scope that serves it:
+
+```toml
+# A site that receives Chrome's usage statistics, Oblivious HTTP and
+# protobuf: bodies the rules cannot read, so they are refused unless listed.
+# allowed_content_types replaces the list: repeat the defaults it keeps.
+[sites.telemetry]
+waf = { allowed_content_types = [
+  "application/x-www-form-urlencoded", "multipart/form-data", "application/json",
+  "text/plain", "application/vnd.chrome.uma", "message/ohttp-req",
+  "application/x-protobuf",
+] }
+
+# A Content-Security-Policy report endpoint: browsers report blocked
+# loopback URLs (`wss://127.0.0.1:...` of a local tool), which the semantic
+# rules read as server-side request forgery. Exclude the report's URL fields
+# (a JSON body's arguments are its keys joined by dots) from rule 210002 on
+# the route that receives the reports only.
+[sites.app.routes."/csp-report"]
+waf = { exclusions = [
+  { rules = ["210002"], target = "ARGS:csp-report.blocked-uri" },
+  { rules = ["210002"], target = "ARGS:csp-report.document-uri" },
+] }
+```
+
+An odd charset of one client (`charset=gzip+enc`) is accepted by
+disabling rule 920480 on that scope; `TRACE` and `X-HTTP-Method-Override`
+stay refused unless a scope's `allowed_methods` or `disable_rules`
+(920450) says otherwise.
+
 Requests without a body are inspected before routing to the handler (the
 edge guard resolves the route first); bodies are inspected after
 authentication (LLM) or after being read (proxy). LLM prompt fields are
