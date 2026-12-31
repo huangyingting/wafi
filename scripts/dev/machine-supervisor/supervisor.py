@@ -50,7 +50,7 @@ import blob  # noqa: E402
 # The supervisor's version, in the machine record: scripts/dev/machine
 # sends a job that needs a newer one (alloc.FEATURES) only to machines that
 # have it (a machine runs the supervisor of the tree that created it).
-VERSION = "3"
+VERSION = "4"
 STATE_DIR = os.environ.get("WAFI_MACHINE_STATE", "/var/lib/wafi-machine")
 LOG_DIR = "/var/log/wafi-jobs"
 SRC, TARGET, CACHE = "/mnt/src", "/mnt/target", "/mnt/cache"

@@ -315,16 +315,24 @@ class AllocateTest(unittest.TestCase):
         self.assertIsInstance(alloc.allocate(INV, req(owner="a", label="l2"), snap), Use)
 
     def test_new_features_need_a_new_supervisor(self):
-        old = dataclasses.replace(machine("m-old"), supervisor=2)
-        new = dataclasses.replace(machine("m-new"), supervisor=3)
-        snap = Snapshot(machines=(old,), slots=tuple(slots("m-old")), quota=everywhere(240))
+        # A feature newer than the minimum (persist is 3, below today's
+        # minimum) never lowers what a job needs.
+        old = dataclasses.replace(machine("m-old"), supervisor=alloc.MIN_SUPERVISOR - 1)
+        new = dataclasses.replace(machine("m-new"), supervisor=alloc.MIN_SUPERVISOR)
         r = dataclasses.replace(req(), min_supervisor=alloc.needed_supervisor({"persist": [{"name": "c"}]}))
-        self.assertEqual(r.min_supervisor, 3)
-        self.assertEqual(allocate(INV, r, snap), create())  # the old machine cannot run it
-        snap = dataclasses.replace(snap, machines=(old, new), slots=tuple(slots("m-old") + slots("m-new")))
+        self.assertEqual(r.min_supervisor, max(alloc.MIN_SUPERVISOR, alloc.FEATURES["persist"]))
+        snap = Snapshot(machines=(old, new), slots=tuple(slots("m-old") + slots("m-new")), quota=everywhere(240))
         self.assertEqual(alloc.allocate(INV, r, snap).machine, "m-new")
-        self.assertEqual(alloc.needed_supervisor({"persist": []}), 0)
-        self.assertEqual(alloc.allocate(INV, req(), snap).machine, "m-new")  # busiest first: both empty, name
+        self.assertEqual(alloc.needed_supervisor({"persist": []}), alloc.MIN_SUPERVISOR)
+
+    def test_machines_below_the_minimum_supervisor_get_no_jobs(self):
+        # Before 4, a job's apt-get on the host could restart Docker and the
+        # supervisor under running jobs: such machines only wait to delete
+        # themselves.
+        old = dataclasses.replace(machine("m-old"), supervisor=alloc.MIN_SUPERVISOR - 1)
+        snap = Snapshot(machines=(old,), slots=tuple(slots("m-old")), quota=everywhere(240))
+        r = dataclasses.replace(req(), min_supervisor=alloc.needed_supervisor({}))
+        self.assertEqual(allocate(INV, r, snap), create())
 
     # Races: the decision is advice; the lease decides (tests/test_jobs.py
     # runs the race through the lease).

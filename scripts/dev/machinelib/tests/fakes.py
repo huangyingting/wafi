@@ -133,13 +133,17 @@ class FakeStore:
 
 
 def add_machine(store: FakeStore, name: str, klass: str = "build", slots: int = 2, state: str = "ready",
-                labels: str = "", cpu: str = "", ip: str = "10.0.0.50", region: str = "centralindia"):
-    """A machine as its supervisor registers it: the record and its slots."""
-    from machinelib import records
+                labels: str = "", cpu: str = "", ip: str = "10.0.0.50", region: str = "centralindia",
+                supervisor: int | None = None):
+    """A machine as its supervisor registers it: the record and its slots
+    (a current supervisor unless `supervisor` says otherwise)."""
+    from machinelib import alloc, records
     now = store.clock.now
+    version = alloc.MIN_SUPERVISOR if supervisor is None else supervisor
     store.put("machines", name, b"", {"class": klass, "state": state, "slots": str(slots), "labels": labels,
                                       "cpu": cpu, "private_ip": ip, "region": region, "size": "Standard_D48ds_v5",
-                                      "created": records.iso(now), "heartbeat": records.iso(now)})
+                                      "created": records.iso(now), "heartbeat": records.iso(now),
+                                      "supervisor": str(version)})
     for n in range(slots):
         store.put("slots", f"{name}/{n}", b"", {})
 
@@ -176,7 +180,8 @@ class FakeCloud:
         md.update(size=size, region=region, private_ip=f"10.0.1.{len(self.created)}")
         self.store.set_metadata("machines", machine, md)
         if self.register:
-            md["state"] = "ready"
+            from machinelib import alloc
+            md["state"], md["supervisor"] = "ready", str(alloc.MIN_SUPERVISOR)
             self.store.set_metadata("machines", machine, md)
             for n in range(slots):
                 self.store.put("slots", f"{machine}/{n}", b"", {})

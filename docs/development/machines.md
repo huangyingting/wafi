@@ -966,10 +966,12 @@ the last complete one.
 
 **Versions.** A machine runs the supervisor of the tree that created it,
 so machines of different ages can run side by side. The supervisor writes
-its version in the machine record (`supervisor`, 3 since `--persist`);
-a job that uses a newer field (`alloc.FEATURES`) is allocated only to
-machines whose supervisor knows it, and a new machine is created when none
-does.
+its version in the machine record (`supervisor`: 3 added `--persist`, 4
+the host setup that keeps a job's `apt-get` from restarting Docker and the
+supervisor). Every job needs at least `alloc.MIN_SUPERVISOR` (4): an older
+machine gets no more work and deletes itself when idle. A job that uses a
+newer field (`alloc.FEATURES`) is allocated only to machines whose
+supervisor knows it, and a new machine is created when none does.
 
 **Dependency bundles** ([build caches](#build-caches)). For each profile in
 the spec's `cache` (the CLI's default: the class's `cache`): when the label's target
@@ -1194,7 +1196,7 @@ Options of `run` and `submit`:
 | `--image REF` | the class's image, pinned by digest in `infra/machines.toml` | run in another container image, to try one before pinning it: a tag or a digest, and only from `ghcr.io/huangyingting/` (anything else is a usage error; the supervisor checks it again) |
 | `--testdata SUITE[,SUITE...]` | none | the test data suites the job needs, by their names in `scripts/test/testdata/fetch.sh` (`json`, `crs`, `guard_model`, ...); the machine fetches only those (`testdata` in `spec.json`) |
 | `--cache PROFILE` (repeatable) | the class's `cache`: `gate` for `build` (gate.sh and quick.sh build with Cargo's `[profile.gate]`), `release` for the others | Cargo profiles whose dependency bundle the supervisor restores and saves |
-| `--persist NAME=PATH` (repeatable) | none | a directory of the tree kept in storage across machines and jobs (`persist/NAME.tar.zst`, a container without a lifecycle rule): restored into `PATH` before the job, saved back when its command ran to its end, whatever its exit code (not when cancelled, timed out or evicted); for what must outlive a machine, such as fuzz corpora (`--persist fuzz-corpus=fuzz/corpus`). Needs a machine whose supervisor is version 3 or later (allocation picks one) |
+| `--persist NAME=PATH` (repeatable) | none | a directory of the tree kept in storage across machines and jobs (`persist/NAME.tar.zst`, a container without a lifecycle rule): restored into `PATH` before the job, saved back when its command ran to its end, whatever its exit code (not when cancelled, timed out or evicted); for what must outlive a machine, such as fuzz corpora (`--persist fuzz-corpus=fuzz/corpus`). Needs a machine whose supervisor is version 3 or later; every job needs 4 or later anyway (allocation picks one) |
 | `--tree DIR` | the git worktree around the current directory | the worktree whose state the job runs (see [the source](#jobs)) |
 | `--fallback github` | off | for a gate job (`--priority gate` or `scripts/test/gate.sh`): when the machines are unavailable, push the worktree's `HEAD` to its own branch `ci/<label>` (replacing it), run `gh workflow run ci.yml --ref ci/<label>` and follow that run instead. It says so, and says that uncommitted changes are not in that run; the whole gate runs, not the given command |
 | `--cancel-on-exit` (`run` only) | off | Ctrl-C cancels the job instead of detaching |

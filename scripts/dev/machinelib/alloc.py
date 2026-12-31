@@ -141,11 +141,17 @@ def owner_jobs(snap: Snapshot, owner: str) -> int:
 
 # Spec fields a supervisor of at least this version understands: a machine
 # made by an older tree would ignore them, so such a job goes elsewhere.
+# The oldest supervisor any job may run on: before 4, a job's apt-get on
+# the host could make Ubuntu's needrestart restart Docker and the supervisor
+# under running jobs (a rig job hung that way), so such machines get no work
+# and delete themselves when idle.
+MIN_SUPERVISOR = 4
+# Spec fields that need a newer supervisor than the minimum.
 FEATURES = {"persist": 3}
 
 
 def needed_supervisor(spec_fields: dict) -> int:
-    return max([v for k, v in FEATURES.items() if spec_fields.get(k)] or [0])
+    return max([MIN_SUPERVISOR] + [v for k, v in FEATURES.items() if spec_fields.get(k)])
 
 
 def machine_name(klass: str, token: str | None = None) -> str:

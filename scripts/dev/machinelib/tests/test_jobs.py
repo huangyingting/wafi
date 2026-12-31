@@ -7,7 +7,7 @@ import io
 import json
 import unittest
 
-from machinelib import cli, config, jobs, records
+from machinelib import alloc, cli, config, jobs, records
 from machinelib.azcli import Unavailable
 from machinelib.tests.fakes import Clock, FakeCloud, FakeStore, FakeSupervisors, add_machine
 
@@ -294,7 +294,8 @@ class CreateTest(unittest.TestCase):
                     "created": records.iso(w.clock.now - 1)}, create_only=True)
 
                 def comes_up():
-                    md = dict(w.store.show("machines", "build-000000").metadata, state="ready")
+                    md = dict(w.store.show("machines", "build-000000").metadata, state="ready",
+                              supervisor=str(alloc.MIN_SUPERVISOR))
                     w.store.set_metadata("machines", "build-000000", md)
                     for n in range(2):
                         real_put("slots", f"build-000000/{n}", b"", {})
