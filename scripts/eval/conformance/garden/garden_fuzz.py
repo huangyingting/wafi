@@ -138,7 +138,10 @@ def confirm(paths):
     found = {}
     for path in paths:
         for line in open(path):
-            r = json.loads(line)
+            try:
+                r = json.loads(line)
+            except ValueError:  # cut short (a fuzzer that died)
+                continue
             if r.get("kind") == "garden-finding":
                 found.setdefault((r["transducer"], tuple(r["input_b64"])), r)
     totals = {}
