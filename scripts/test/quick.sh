@@ -93,7 +93,11 @@ if [ -n "$MACHINE" ]; then
   printf -v p '%q ' "${packages[@]}"
   d=true
   [ ${#doc[@]} -eq 0 ] || { printf -v d '%q ' "${doc[@]}"; d="cargo test --profile gate --doc $d"; }
-  exec "$ROOT/scripts/dev/machine" run --class build -- bash -c \
+  # A job always names the guard model's path, so the tests that load it
+  # fail there unless the job fetches it.
+  data=()
+  [[ " ${packages[*]} " =~ \ (--workspace|wafi-(classifier|llm|gateway))\  ]] && data=(--testdata guard_model)
+  exec "$ROOT/scripts/dev/machine" run --class build "${data[@]}" -- bash -c \
     "set -e; cargo clippy $p--all-targets -- -D warnings; cargo nextest run --cargo-profile gate $p; $d"
 fi
 echo "== clippy"
