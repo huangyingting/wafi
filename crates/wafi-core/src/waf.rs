@@ -220,7 +220,7 @@ pub struct RequestHead<'a> {
 /// `block_at = "high"`, 210015/210016 for a budget hit and 210103/210104
 /// recording a Medium finding; their inspection rules 210001–210003 also log incomplete inspections, which
 /// are not detections) and a refused upload (`waf.uploads`, 210120, or
-/// 210110 in `detect`) are detections too.
+/// 210110 in `detect`) are detections too, as is any virtual patch's match.
 fn attack_rule(id: &str) -> bool {
     id.parse::<u32>().is_ok_and(|n| {
         (((911_000..945_000).contains(&n) || (950_000..957_000).contains(&n)) && n % 1000 >= 100)
@@ -230,7 +230,15 @@ fn attack_rule(id: &str) -> bool {
             || (210_101..=210_104).contains(&n)
             || n == 210_110
             || n == 210_120
-    })
+    }) || patch_rule(id)
+}
+
+/// A virtual patch's SecLang rule (their ids have a range of their own). One
+/// in `detect` passes, so its match alone makes a verdict that does not
+/// refuse, as a [`DETECT_MARKERS`] rule does.
+fn patch_rule(id: &str) -> bool {
+    id.parse::<u64>()
+        .is_ok_and(|n| crate::security::patches::VIRTUAL_PATCH_RULE_ID_RANGE.contains(&n))
 }
 
 /// The rule a verdict names when the engine could not evaluate the
@@ -543,10 +551,11 @@ impl Waf {
         matched_start: usize,
     ) -> Option<Verdict> {
         let detect_only = tx.intervention().is_none();
+        let matched = &tx.matched_rules()[matched_start..];
         if detect_only
-            && !tx.matched_rules()[matched_start..]
-                .iter()
-                .any(|id| id.parse::<u32>().is_ok_and(|n| DETECT_MARKERS.contains(&n)))
+            && !matched.iter().any(|id| {
+                id.parse::<u32>().is_ok_and(|n| DETECT_MARKERS.contains(&n)) || patch_rule(id)
+            })
         {
             return None;
         }
@@ -570,11 +579,17 @@ impl Waf {
             }
         }
         if rules.is_empty() {
-            rules = tx.matched_rules()[matched_start..]
+            rules = matched
                 .iter()
                 .filter(|id| attack_rule(id))
                 .cloned()
                 .collect();
+        }
+        // A patch without a severity logs no message that counts above.
+        for id in matched.iter().filter(|id| patch_rule(id)) {
+            if !rules.contains(id) {
+                rules.push(id.clone());
+            }
         }
         Some(Verdict {
             detect_only,

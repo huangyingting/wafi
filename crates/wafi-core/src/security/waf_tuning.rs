@@ -1928,6 +1928,56 @@ mod tests {
         .unwrap();
     }
 
+    /// A virtual patch's match is in the verdict and so in rule statistics
+    /// (#148), in `block` and in `detect`, whatever it declares.
+    #[test]
+    fn virtual_patch_matches_are_in_verdicts() {
+        use crate::security::patches::{Patch, PatchMode, PatchSet};
+        let config = config(true);
+        let patch = |id: &str, mode, rule: &str| Patch {
+            id: id.into(),
+            description: String::new(),
+            mode,
+            status: 403,
+            when: None,
+            seclang: Some(rule.into()),
+            created: 0,
+            until: None,
+            author: String::new(),
+        };
+        let patches = PatchSet::compile(
+            vec![
+                patch(
+                    "stop",
+                    PatchMode::Block,
+                    r#"SecRule ARGS:x "@streq stopme" "id:9100001,phase:2,deny,status:403""#,
+                ),
+                patch(
+                    "watch",
+                    PatchMode::Detect,
+                    r#"SecRule ARGS:x "@streq watchme" "id:9100002,phase:2,deny,status:403""#,
+                ),
+            ],
+            &config,
+            1,
+        )
+        .unwrap();
+        let policy = compile(&config, "[defaults]\nwaf = { mode = \"block\" }\n").unwrap();
+        let text = render(&policy, &patches.seclang).unwrap();
+        let waf = Waf::load(config.waf.as_ref().unwrap(), 1 << 20, &text).unwrap();
+        let app = scope("app", None);
+        let get = |uri: &str| verdict(&waf, Some(&app), "GET", uri, None, b"");
+        let has = |v: &Verdict, id: &str| v.rules.iter().any(|r| r == id);
+
+        let v = get("/?x=stopme").unwrap();
+        assert!(!v.detect_only && has(&v, "9100001"), "{v:?}");
+        let v = get("/?x=watchme").unwrap();
+        assert!(v.detect_only && has(&v, "9100002"), "{v:?}");
+        let v = get("/?x=watchme&q=1%27%20UNION%20SELECT%20password%20FROM%20users--").unwrap();
+        assert!(!v.detect_only && has(&v, "9100002"), "{v:?}");
+        assert_eq!(get("/?x=other"), None);
+    }
+
     #[test]
     fn invalid_settings_are_refused() {
         let config = config(false);
