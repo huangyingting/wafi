@@ -1,6 +1,6 @@
-# The gate (layer 1, docs/development/testing.md) on every push to dev, to
-# a hotfix/* branch and to a ci/* scratch branch, and on every pull request
-# to dev: scripts/test/gate.sh's steps, as the build VM runs them
+# The gate (layer 1, docs/development/testing.md) on every push to dev and
+# to a hotfix/* branch, on every pull request to dev, and by hand on any
+# branch (gh workflow run ci.yml --ref <branch>): scripts/test/gate.sh's steps, as the build VM runs them
 # (scripts/dev/vm.sh), split into jobs that fit a 4-vCPU runner, plus the
 # differential tests against the crates WaFi replaced, a build of the
 # benchmarks and the dependency policy (cargo-deny). The tests are strict
@@ -17,7 +17,7 @@ name: ci
 
 on:
   push:
-    branches: [dev, "hotfix/**", "ci/**"]
+    branches: [dev, "hotfix/**"]
   pull_request:
     branches: [dev]
   workflow_dispatch:
@@ -27,7 +27,7 @@ permissions:
   contents: read
 
 # One run per pull request or branch. A newer push to a pull request (or a
-# scratch branch) cancels the run in progress; on dev and main the run in
+# run by hand on a branch) cancels the run in progress; on dev and main the run in
 # progress finishes and only the newest waiting run follows it, so that a
 # busy dev still gets a verdict. (github.workflow is the caller's name when
 # release.yml calls this workflow: its run is a group of its own.)

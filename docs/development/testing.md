@@ -120,8 +120,8 @@ groups in parallel, `suites`, `crs` and `e2e`, plus the `tools/compare`
 differential tests at their normal size, `bench-build` (the benchmarks
 compile; the nightly run runs them) and `deny`, the dependency policy
 (`scripts/test/deny.sh`: known vulnerabilities, licences, duplicate
-crates, sources). It starts on every push to `dev` (and to `hotfix/*` and
-`ci/*` branches), on every pull request to `dev`, and by hand; its last
+crates, sources). It starts on every push to `dev` (and to `hotfix/*`
+branches), on every pull request to `dev`, and by hand on any branch; its last
 job, `ci-ok`, passes only when every other job did, and is the check
 branch protection requires. The test data and build artefacts are cached
 between runs. [releases.md](releases.md#continuous-integration) describes

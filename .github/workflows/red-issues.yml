@@ -1,14 +1,16 @@
-# dev's state as an issue (docs/development/releases.md, "When dev is
-# red"): when ci.yml fails on dev, one issue labelled dev-red opens (or
-# gets a comment, never a second issue) with the run, the failing jobs and
-# the commits since the last green run; when ci.yml passes on dev again,
-# the issue closes with the green run's link (scripts/dev/dev-red.sh). The
-# rule it makes visible: fix forward within minutes or revert.
-name: dev-red
+# Red workflows on dev as issues (docs/development/releases.md, "When dev
+# or the nightly run is red"): when ci.yml or nightly.yml fails on dev, one
+# issue per workflow, labelled dev-red or nightly-red, opens (or gets a
+# comment, never a second issue) with the run, the failing jobs, the
+# commits since the last green run, and for the nightly run its artefacts
+# and the differential tests' seed; when the workflow passes on dev again,
+# the issue closes with the green run's link (scripts/dev/red-issue.sh).
+# The rule it makes visible: fix forward or revert.
+name: red-issues
 
 on:
   workflow_run:
-    workflows: [ci]
+    workflows: [ci, nightly]
     types: [completed]
     branches: [dev]
 
@@ -17,7 +19,7 @@ permissions:
 
 # One update at a time, in the order the runs finish.
 concurrency:
-  group: dev-red
+  group: red-issues
   cancel-in-progress: false
 
 defaults:
@@ -37,9 +39,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: scripts/dev/dev-red.sh
+          sparse-checkout: scripts/dev/red-issue.sh
           sparse-checkout-cone-mode: false
       - env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
-        run: scripts/dev/dev-red.sh "$RUN_ID"
+        run: scripts/dev/red-issue.sh "$RUN_ID"

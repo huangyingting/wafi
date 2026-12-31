@@ -160,8 +160,8 @@ The gate is the check every change passes: `test suites crs e2e clippy
 fmt`. Its steps are defined once, in `scripts/test/gate.sh`, and run in two
 places:
 
-- **GitHub Actions**, on every push to `dev` (and to `hotfix/*` and
-  `ci/*` branches), on pull requests to `dev`, and by hand
+- **GitHub Actions**, on every push to `dev` (and to `hotfix/*`
+  branches), on pull requests to `dev`, and by hand on any branch
   (`workflow_dispatch`): `.github/workflows/ci.yml` runs `lint` (fmt,
   clippy), `test` in four jobs side by side (one per group of crates,
   below), `suites`, `crs` and `e2e`, plus the differential tests, a build

@@ -13,7 +13,7 @@ Contents:
 
 - [The two branches](#the-two-branches)
 - [Continuous integration](#continuous-integration)
-- [When dev is red](#when-dev-is-red)
+- [When dev or the nightly run is red](#when-dev-or-the-nightly-run-is-red)
 - [Versions and the changelog](#versions-and-the-changelog)
 - [Making a release](#making-a-release)
 - [What the release workflow does](#what-the-release-workflow-does)
@@ -55,9 +55,9 @@ flowchart LR
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on every push to `dev`, to a `hotfix/*`
-branch and to a `ci/*` scratch branch, on every pull request to `dev`
-(Dependabot's), by hand (`workflow_dispatch`), and when the release
-workflow calls it. Its jobs run side by side on GitHub's 4-core runners:
+branch, on every pull request to `dev` (Dependabot's), by hand on any
+branch (`gh workflow run ci.yml --ref <branch>`, for a branch you want
+tested before it lands), and when the release workflow calls it. Its jobs run side by side on GitHub's 4-core runners:
 
 | Job | What it runs |
 | --- | --- |
@@ -113,22 +113,29 @@ dependencies against RustSec's advisories fetched that night
 ([testing.md](testing.md#layer-2-every-night)), and publishes
 [`dev-latest`](#the-nightly-build-dev-latest).
 
-## When dev is red
+## When dev or the nightly run is red
 
 `dev` is shared: a red `dev` stops everyone's next verdict. The rule is to
-fix forward within minutes, or revert the commit that broke it.
+fix forward within minutes, or revert the commit that broke it. A red
+nightly run (a fuzzing crash, a differential test that disagrees, a slower
+benchmark, a fall in detection, a new advisory) is a bug found, fixed like
+any other.
 
-`.github/workflows/dev-red.yml` makes the state visible. When `ci` fails on
-`dev`, it opens an issue labelled `dev-red` (or, if one is open, adds a
-comment to it: there is never a second one) with the run's link, the
-failing jobs, and the commits since the last green run, newest first. When
-`ci` passes on `dev` again, it closes the issue with the green run's link.
-A cancelled run (superseded by a newer push) changes nothing. The logic is
-`scripts/dev/dev-red.sh <run id> [--dry-run]`, which can be tried on any
-run:
+`.github/workflows/red-issues.yml` makes both visible. When `ci` or
+`nightly` fails on `dev`, it opens an issue labelled `dev-red` or
+`nightly-red` (or, if one is open, adds a comment to it: there is never a
+second one) with the run's link, the failing jobs, and the commits since
+that workflow's last green run, newest first. For the nightly run it adds
+links to the run's artefacts (the inputs that crashed a fuzz target are
+`fuzz-failures-*`) and, when the differential tests failed, the seed to
+rerun them with (`COMPARE_SEED=<date of the run> COMPARE_SCALE=20`). When
+the workflow passes on `dev` again, it closes its issue with the green
+run's link. A cancelled run (superseded by a newer push) changes nothing.
+The logic is `scripts/dev/red-issue.sh <run id> [--dry-run]`, which can be
+tried on any run of either workflow:
 
 ```bash
-scripts/dev/dev-red.sh 52404746953 --dry-run   # prints the issue it would open
+scripts/dev/red-issue.sh 52868395813 --dry-run   # prints the issue it would open
 ```
 
 ## Versions and the changelog
@@ -217,7 +224,7 @@ flowchart LR
 | --- | --- | --- |
 | `version` | reads the version, runs `scripts/release/check.sh` again, takes the version's `CHANGELOG.md` section as the release notes, and decides whether the gate must run: not when the merge commit's tree (`git rev-parse HEAD^{tree}`) is the tree of the pull request's head (the merge's second parent) and that commit has a successful `ci-ok` from GitHub Actions | the tag `vX.Y.Z` exists (a version is never released twice), or a check fails |
 | `gate` | `ci.yml`, only when the tree was not tested: a hotfix whose tree differs, or a head without `ci-ok` | any CI job fails |
-| `package` | `scripts/release/package-gateway.sh`: `wafi-gateway` and `wafi-edge` as fully static musl binaries, `wafi-gateway` with profile-guided optimisation (PGO: an instrumented build replays the CRS regression corpus and other traffic, and the final build is optimised for the paths that traffic took, [performance/tuning.md](../performance/tuning.md) §27), packed with the CRS, systemd units, the installer, example configuration, `LICENSE`, `NOTICE` and `THIRD-PARTY-LICENSES`; then `SHA256SUMS` | the build fails, a binary is not static, or its `memcpy` family is not WaFi's own |
+| `package` | `scripts/release/package-gateway.sh`: `wafi-gateway` and `wafi-edge` as fully static musl binaries, built in a container of the `rust:1-alpine` image pinned by digest in `scripts/release/Dockerfile` (so a release build does not change under it; Dependabot proposes new digests), `wafi-gateway` with profile-guided optimisation (PGO: an instrumented build replays the CRS regression corpus and other traffic, and the final build is optimised for the paths that traffic took, [performance/tuning.md](../performance/tuning.md) §27), packed with the CRS, systemd units, the installer, example configuration, `LICENSE`, `NOTICE` and `THIRD-PARTY-LICENSES`; then `SHA256SUMS` | the build fails, a binary is not static, or its `memcpy` family is not WaFi's own |
 | `holdout` | the WAF's detection on wafi-datasets' `locked_holdout` split (below) | the measurement cannot run |
 | `publish` | a build provenance attestation of the package (`actions/attest-build-provenance`: a signed statement, recorded by GitHub and Sigstore, that this workflow built these files from this commit), the tag `vX.Y.Z` on the commit, and the GitHub Release "WaFi X.Y.Z" with the notes, the holdout totals and the files | the tag appeared meanwhile |
 
@@ -229,6 +236,11 @@ Without the gate (the usual case) a release takes about 40 minutes from
 the merge: `version` under a minute, `package` 32, `holdout` 4, `publish`
 about a minute. The release runs on `main`'s runners and blocks nobody's
 work on `dev`.
+
+The first release, v0.1.0 (run 52864014417, 2026-12-30, still with the
+gate in the workflow), took 51 minutes from the merge to the published
+release: `version` 24 seconds, the gate 16 minutes, `package` 29 (PGO
+included), `holdout` 4, `publish` 11 seconds.
 
 **When a job fails**, fix the cause if it is a defect (on `dev`, then a new
 release pull request: the version is not tagged, so the same version can
@@ -338,6 +350,7 @@ Monday:
 | cargo | `/` (the product) | minor and patch updates in one pull request; each major update alone |
 | cargo | `/tools/compare`, `/fuzz`, `/crates/wafi-http/fuzz` | lock files only: those workspaces pin the crates WaFi replaced at the versions it replaced (`=x.y.z`, the differential tests' reference), so the pins stay and everything else moves |
 | github-actions | `/` | minor and patch in one pull request |
+| docker | `/scripts/release` | the image the release binaries are built in (`scripts/release/Dockerfile`, `rust:1-alpine` pinned by digest): a pull request with the new digest when the tag moves |
 | gomod | the Go helpers of the benchmarks and evaluation (`scripts/perf/waf-engine/coraza`, `scripts/perf/proxies/h2attack`, `scripts/eval/perf/connhold`) | minor and patch in one pull request |
 
 Each pull request is labelled `dependencies` and its ecosystem, and checked
@@ -389,7 +402,7 @@ scripts/dev/github-settings.sh --apply     # makes them
 | ruleset `release tags` | `v*` tags are never deleted or moved | a release stays what was published |
 | ruleset `retired branch names` | `security/review` cannot be created | the development branch's old name; an old clone's push would bring it back |
 | bypass | repository administrators may bypass `dev`, `main` and the tags | the owner can recover, as "enforce for admins: off" allowed |
-| labels | `dependencies`, `rust`, `github-actions`, `go`, `dev-red` | applied by Dependabot and dev-red.yml |
+| labels | `dependencies`, `rust`, `github-actions`, `go`, `docker`, `dev-red`, `nightly-red` | applied by Dependabot and red-issues.yml |
 
 Optionally, the secret `RELEASE_TOKEN` (see
 [Making a release](#making-a-release)) makes every release step start its

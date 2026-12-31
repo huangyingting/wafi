@@ -23,6 +23,10 @@ NAME="wafi-gateway-$VERSION-linux-x86_64"
 STAGE="$ROOT/dist/$NAME"
 TARGET="$ROOT/target/musl"
 
+# The build image, pinned by digest in scripts/release/Dockerfile.
+IMAGE=$(sed -n 's/^FROM //p' "$ROOT/scripts/release/Dockerfile" | head -1)
+[ -n "$IMAGE" ] || { echo "no FROM line in scripts/release/Dockerfile" >&2; exit 1; }
+
 PGO="${PGO:-1}"
 case "$PGO" in
   0|1) ;;
@@ -37,7 +41,7 @@ python3 -I "$ROOT/scripts/release/third-party-licenses.py" --out "$LICENSES"
 docker run --rm \
   -v "$ROOT":/src:ro -v "$TARGET":/target -v "$HOME/.cargo/registry":/usr/local/cargo/registry \
   -w /src -e CARGO_TARGET_DIR=/target -e PGO="$PGO" \
-  -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" rust:1-alpine \
+  -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" "$IMAGE" \
   sh -c 'apk add --no-cache musl-dev cmake make perl g++ clang >/dev/null \
          && cargo build --release --locked -p wafi-gateway -p wafi-edge \
          && if [ "$PGO" = 1 ]; then apk add --no-cache bash python3 py3-yaml curl openssl >/dev/null \

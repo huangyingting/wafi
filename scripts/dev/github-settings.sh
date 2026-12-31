@@ -28,7 +28,7 @@
 #                    clone's push would bring the old name back)
 #   Repository administrators may bypass dev, main and the tags (to
 #   recover), as "enforce for admins: off" did in branch protection;
-# - the labels Dependabot and dev-red.yml apply.
+# - the labels Dependabot and red-issues.yml apply.
 set -euo pipefail
 REPO=${REPO:-huangyingting/wafi}
 case ${1:-} in
@@ -90,11 +90,13 @@ ruleset "release tags" tag '["refs/tags/v*"]' "$ADMINS" \
 ruleset "retired branch names" branch '["refs/heads/security/review"]' '[]' \
   '[{"type":"creation"}]'
 
-# Labels: Dependabot's and dev-red.yml's.
+# Labels: Dependabot's and red-issues.yml's.
 existing=$(gh label list --repo "$REPO" --limit 200 --json name --jq '.[].name')
 for label in "dependencies:0366d6:Dependency updates" "rust:dea584:Rust (cargo) dependencies" \
   "github-actions:000000:GitHub Actions dependencies" "go:00add8:Go dependencies" \
-  "dev-red:b60205:CI is failing on dev (opened and closed by dev-red.yml)"; do
+  "docker:0db7ed:Docker image dependencies" \
+  "dev-red:b60205:ci.yml is failing on dev (opened and closed by red-issues.yml)" \
+  "nightly-red:d93f0b:nightly.yml is failing on dev (opened and closed by red-issues.yml)"; do
   IFS=: read -r name color description <<<"$label"
   grep -qxF "$name" <<<"$existing" && continue
   call POST "/labels" "$(printf '{"name":"%s","color":"%s","description":"%s"}' "$name" "$color" "$description")"
