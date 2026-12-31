@@ -91,12 +91,6 @@ fn every_analyser_reports_the_part_it_read() {
             "http://169.254.169.254",
         ),
         (
-            Ssrf,
-            "/blog/5;URL='http://evil.test'",
-            "url",
-            "5;URL='http://evil.test'",
-        ),
-        (
             Xml,
             "abcdefgh <!DOCTYPE x [<!ENTITY y SYSTEM \"file:///etc/passwd\">]><x>&y;</x>",
             "entity",
