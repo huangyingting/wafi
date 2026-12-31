@@ -47,17 +47,23 @@ fn refused(
 
 const FORM: &str = "application/x-www-form-urlencoded";
 
+/// A rule id or none, the URI, extra headers, and a body with its type.
+type Case<'a> = (
+    &'a str,
+    &'a str,
+    &'a [(&'static str, &'a str)],
+    Option<(&'a str, &'a str)>,
+);
+
 #[test]
 fn product_cve_shapes_are_refused_and_look_alikes_pass() {
     let (gateway, without_pack) = (
         waf(""),
         // What a site's `disable_rules` does.
-        waf(
-            "SecAction \"id:9000200,phase:1,pass,nolog,t:none,\
-             ctl:ruleRemoveById=210030-210033\"\n",
-        ),
+        waf("SecAction \"id:9000200,phase:1,pass,nolog,t:none,\
+             ctl:ruleRemoveById=210030-210033\"\n"),
     );
-    let attacks: [(&str, &str, &[(&'static str, &str)], Option<(&str, &str)>); 6] = [
+    let attacks: [Case; 6] = [
         (
             "210030",
             "/user/register?element_parents=account%2Fmail&ajax_form=1",
@@ -68,7 +74,10 @@ fn product_cve_shapes_are_refused_and_look_alikes_pass() {
             "210030",
             "/api/render",
             &[],
-            Some(("application/json", r##"{"block":{"#lazy_builder":["x",[]]}}"##)),
+            Some((
+                "application/json",
+                r##"{"block":{"#lazy_builder":["x",[]]}}"##,
+            )),
         ),
         (
             "210031",
@@ -91,7 +100,10 @@ fn product_cve_shapes_are_refused_and_look_alikes_pass() {
         (
             "210033",
             "/mgmt/tm/util/bash",
-            &[("connection", "keep-alive, X-F5-Auth-Token"), ("x-f5-auth-token", "a")],
+            &[
+                ("connection", "keep-alive, X-F5-Auth-Token"),
+                ("x-f5-auth-token", "a"),
+            ],
             Some(("application/json", r#"{"command":"run"}"#)),
         ),
     ];
@@ -100,39 +112,43 @@ fn product_cve_shapes_are_refused_and_look_alikes_pass() {
         // No other rule catches it: the pack closes this gap.
         assert!(!refused(&without_pack, uri, headers, body), "{rule} {uri}");
     }
-    let benign: [(&str, &[(&'static str, &str)], Option<(&str, &str)>); 6] = [
+    let benign: [Case; 6] = [
         (
+            "",
             "/user/register?element_parents=account%2Fmail&ajax_form=1",
             &[],
             Some((FORM, "mail[value]=a%40example.com&tags[%23]=1&color=%23fff")),
         ),
         (
+            "",
             "/autodiscover/autodiscover.json?Protocol=ActiveSync&Email=alex%40contoso.com",
             &[],
             None,
         ),
         (
+            "",
             "/autodiscover/autodiscover.json/v1.0/alex@contoso.com?Protocol=Autodiscoverv1",
             &[],
             None,
         ),
         (
+            "",
             "/mgmt/tm/sys/version",
-            &[("connection", "keep-alive"), ("x-f5-auth-token", "ABCDEF123456")],
+            &[
+                ("connection", "keep-alive"),
+                ("x-f5-auth-token", "ABCDEF123456"),
+            ],
             None,
         ),
         (
+            "",
             "/api",
             &[("access-control-request-headers", "x-f5-auth-token")],
             None,
         ),
-        (
-            "/search?q=%23post_render+hook+documentation",
-            &[],
-            None,
-        ),
+        ("", "/search?q=%23post_render+hook+documentation", &[], None),
     ];
-    for (uri, headers, body) in benign {
+    for (_, uri, headers, body) in benign {
         assert!(!refused(&gateway, uri, headers, body), "{uri}");
     }
 }
