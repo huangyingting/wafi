@@ -58,7 +58,7 @@ for engine in "$@"; do
     ssh -n "$CLIENT" "python3 -I eval/attackset.py send eval/sets/set-$set.jsonl $TARGET:443 eval/sets/out.jsonl --conc $CONC $SEND_FLAGS" \
       || echo "send failed: $engine $set" >&2
     scp -q "${CLIENT}:eval/sets/out.jsonl" "$OUT/datasets/$engine$SUFFIX-$set.jsonl"
-    secs=$(echo "$(date +%s.%N) - $start" | bc)
+    secs=$(awk -v a="$start" -v b="$(date +%s.%N)" 'BEGIN { printf "%.3f", b - a }')
     python3 -I "$EVAL/lib/attackset.py" summarize "$OUT/datasets/set-$set.jsonl" "$OUT/datasets/$engine$SUFFIX-$set.jsonl" "$engine$SUFFIX" \
       | jq -c --argjson s "$secs" '. + {seconds: $s}' >> "$OUT/datasets.jsonl"
     printf '%s %s: %d requests in %.0f s\n' "$engine$SUFFIX" "$set" "$(wc -l < "$OUT/datasets/$engine$SUFFIX-$set.jsonl")" "$secs"
