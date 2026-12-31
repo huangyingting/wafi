@@ -305,12 +305,11 @@ async fn the_circuit_trips_at_its_configured_thresholds() {
 async fn a_request_without_upstream_credentials_is_not_sent() {
     let secret = Scratch::file("wafi-refusal-secret", "txt");
     std::fs::write(&secret, "s3cret").unwrap();
-    // A port nothing listens on.
-    let dead = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    // A port that refuses: bound and never listening, so that no upstream
+    // here is given it (a token request would then count as a hit).
+    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let dead = reserved.local_addr().unwrap();
     for extra in ["", "[sites.bulkhead]\nmax_in_flight = 64\n"] {
         let (up, hits) = upstream(|_, _| Script::ok("unauthenticated")).await;
         let auth = format!(
