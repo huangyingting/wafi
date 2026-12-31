@@ -126,7 +126,7 @@ deduplicated, each variant keeping the list of decodings that made it
 | `html_entity` | HTML character references, named (the WHATWG list) and numeric |
 | `unicode_escape` | `\uXXXX`, `\u{...}`, `\xXX`, three-digit octal escapes (only when there are at least three), RFC 2152 UTF-7 shift sequences (`+ADw-`), UTF-16/UTF-32 text interleaved with NULs, overlong UTF-8 and IDNA/fullwidth confusables mapped to their ASCII |
 | `base64` | runs of Base64 (also inside `data=...`, `/api/<b64>`, `tok-<b64>`, MIME-wrapped, UTF-16LE) that decode to mostly printable text |
-| `hex` | runs of hex (`0x...`, contiguous or space-separated) that decode to printable text |
+| `hex` | runs of hex (`0x...`, contiguous or space-separated) that decode to printable text with letters, or to text that is itself encoded (`&#`, `\<digit>`, `%XX`); a decimal number is not |
 
 Budgets (`DecodeConfig::default`): depth 4 decodings, 16 variants, 32 KiB
 plus four times the value's length of variant bytes, and 128 KiB plus 16
@@ -186,8 +186,11 @@ holds control bytes only around those changes:
   (`crates/wafi-semantic/tests/it/linearity.rs`).
 
 A caller that already has decoded variants (the `wafi-inspect` request
-model has its own decoder, `crates/wafi-inspect/src/decode.rs`) can pass
-them to `Engine::inspect_with_variants` instead; those are read whole.
+model has its own decoder, `crates/wafi-inspect/src/decode.rs`, not on the
+request path) can pass them to `Engine::inspect_with_variants` instead;
+those are read whole. For the encodings both decoders know, one and two
+layers deep, `crates/wafi-inspect/tests/it/decoder_differential.rs` checks
+that they read the same payloads.
 
 ### 2.2 Step 2: guess (the byte profile)
 

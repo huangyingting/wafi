@@ -1770,11 +1770,25 @@ fn decode_hex_text(run: &[u8], has_prefix: bool) -> Option<Vec<u8>> {
         out.push(byte);
         k += 2;
     }
-    if (has_prefix || alpha >= 3) && !out.is_empty() && printable * 20 >= out.len() * 19 {
+    if !out.is_empty()
+        && printable * 20 >= out.len() * 19
+        && (has_prefix || alpha >= 3 || holds_encoding(&out))
+    {
         Some(out)
     } else {
         None
     }
+}
+
+/// Whether `text` is itself encoded: a character reference, a numeric escape
+/// or a percent triplet, which need hold no letter of their own (#161).
+/// Plain digits are not, so a decimal number is not read as hex.
+fn holds_encoding(text: &[u8]) -> bool {
+    text.windows(2)
+        .any(|w| w == b"&#" || (w[0] == b'\\' && w[1].is_ascii_digit()))
+        || text
+            .windows(3)
+            .any(|w| w[0] == b'%' && is_hex(w[1]) && is_hex(w[2]))
 }
 
 #[inline]
@@ -1853,7 +1867,11 @@ fn decode_spaced_hex_runs(input: &[u8], mut out: Out) -> Option<Decoded> {
                     j += 1;
                 }
             }
-            if !bad && decoded.len() >= 8 && alpha >= 3 && printable * 20 >= decoded.len() * 19 {
+            if !bad
+                && decoded.len() >= 8
+                && printable * 20 >= decoded.len() * 19
+                && (alpha >= 3 || holds_encoding(&decoded))
+            {
                 out.put(input, run_start..j, &decoded);
                 i = j;
                 continue;

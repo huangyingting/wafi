@@ -763,3 +763,34 @@ fn query_strings_prose_and_lists_are_no_probes() {
         assert!(got.is_none(), "{benign:?}: {got:?}");
     }
 }
+/// Hex over an encoding that holds no letters (decimal references, octal
+/// escapes) is still read, run together or spaced (#161).
+#[test]
+fn hex_over_letterless_encodings_is_read() {
+    let hex = |s: &str| -> String { s.bytes().map(|b| format!("{b:02x}")).collect() };
+    let spaced = |s: &str| -> String {
+        s.bytes()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let xss = "<script>alert(1)</script>";
+    let sql = "' UNION SELECT password FROM users-- ";
+    let decimal = |s: &str| -> String { s.bytes().map(|b| format!("&#{b};")).collect() };
+    let octal = |s: &str| -> String { s.bytes().map(|b| format!("\\{b:03o}")).collect() };
+    let cases = [
+        (hex(&decimal(xss)), Language::Xss),
+        (hex(&decimal(sql)), Language::Sql),
+        (hex(&octal(xss)), Language::Xss),
+        (spaced(&decimal(xss)), Language::Xss),
+    ];
+    let cases: Vec<(&[u8], Language, Tier)> = cases
+        .iter()
+        .map(|(v, lang)| (v.as_bytes(), *lang, Tier::Medium))
+        .collect();
+    assert_engine_detects(&cases);
+    // A run of decimal digits is a number, not hex text.
+    let number = hex("2024123100000001234567890");
+    let decoded = wafi_semantic::decode::decode_variants(number.as_bytes(), &Default::default());
+    assert!(decoded.variants.is_empty(), "{decoded:?}");
+}
