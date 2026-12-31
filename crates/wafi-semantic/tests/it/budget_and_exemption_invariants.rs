@@ -1820,13 +1820,17 @@ fn duplicating_a_non_descriptor_is_no_redirection() {
 #[test]
 fn a_leading_backtick_escape_survives_blank_padding() {
     let engine = engine();
-    for n in [0, 62, 600, 10_000] {
-        let blanks = vec![b' '; n];
-        for input in [
-            [&blanks, &b"`xargs"[..]].concat(),
-            [&b"`xargs"[..], &blanks].concat(),
-        ] {
-            assert_eq!(shell_tier(&engine, &input), Some(Tier::High), "{n}");
+    // The second is a nightly fuzz input.
+    for value in [&b"`xargs"[..], b"`id> 0\"\xfe\xff\xff\xdc"] {
+        for n in [0, 62, 600, 10_000] {
+            let blanks = vec![b' '; n];
+            for input in [[&blanks, value].concat(), [value, &blanks].concat()] {
+                assert_eq!(
+                    shell_tier(&engine, &input),
+                    Some(Tier::High),
+                    "{value:?} {n}"
+                );
+            }
         }
     }
 }
