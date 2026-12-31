@@ -1013,6 +1013,37 @@ fn is_leading_line_command(slice: &[u8], span: &std::ops::Range<usize>) -> bool 
             || (slice.trim_ascii().len() <= 32 && !slice.contains(&b'{')))
 }
 
+/// The commands a probe sends to see whether it runs: identity, listing,
+/// processes, disks, network and environment.
+fn is_probe_command(cmd: &[u8]) -> bool {
+    matches!(
+        cmd,
+        b"id"
+            | b"whoami"
+            | b"uname"
+            | b"ls"
+            | b"ps"
+            | b"df"
+            | b"pwd"
+            | b"hostname"
+            | b"ifconfig"
+            | b"ipconfig"
+            | b"netstat"
+            | b"env"
+            | b"printenv"
+    )
+}
+
+/// Whether the value ends with what is before `end`: only separators, blanks
+/// or a comment follow.
+fn ends_value(slice: &[u8], end: usize) -> bool {
+    let rest = slice.get(end..).unwrap_or_default().trim_ascii_start();
+    rest.first() == Some(&b'#')
+        || rest
+            .iter()
+            .all(|&b| b.is_ascii_whitespace() || matches!(b, b';' | b'&' | b'|'))
+}
+
 /// Whether `<&` can take `word`: a descriptor, `-` or a variable. Any other
 /// word is an error to the shell, so the command does not run.
 fn is_dup_source(word: &[u8]) -> bool {
@@ -1220,7 +1251,9 @@ fn judge_command(
     let cmd = &cmd_buf[..base_raw.len()];
 
     let primary = is_dangerous_command(cmd);
-    let secondary = is_secondary_command(cmd);
+    // `df` only as a chained command: a backticked `df` in a text is no attack.
+    let secondary = is_secondary_command(cmd)
+        || (cmd == b"df" && matches!(node.relation, CmdRelation::Chained(_)));
     if !primary && !secondary {
         return;
     }
@@ -1501,12 +1534,15 @@ fn judge_command(
         }
 
         CmdRelation::Chained(sep) => {
+            let ends_as_probe = is_probe_command(cmd) && ends_value(slice, node.span.end);
             // Single `&` is very common in URL query strings (`a=1&id=2`); require
-            // clean args/redir, absolute path, obfuscation, or trailing separator (`&whoami&`).
+            // clean args/redir, absolute path, obfuscation, a trailing separator
+            // (`&whoami&`) or a probe that ends the value (`x&id`, #194).
             if sep == SepKind::Amp
                 && !is_abs_bin
                 && !has_args
                 && !has_redir
+                && !ends_as_probe
                 && !cmd_word.obfuscated
                 && !(node.has_trailing_sep && matches!(cmd, b"whoami" | b"uname" | b"id"))
             {
@@ -1537,7 +1573,21 @@ fn judge_command(
                 );
                 return;
             }
-            if !has_args && !has_redir && requires_args_or_redir(cmd) && !is_abs_bin && !is_rel_bin
+            // A probe that ends the value (#194): after `&` or a line break, or
+            // touching its separator (`;ps`, `|df`).
+            let touches_separator = node
+                .span
+                .start
+                .checked_sub(1)
+                .is_some_and(|i| matches!(slice[i], b';' | b'|' | b'&'));
+            let probe_at_end = ends_as_probe
+                && (matches!(sep, SepKind::Amp | SepKind::Newline) || touches_separator);
+            if !has_args
+                && !has_redir
+                && requires_args_or_redir(cmd)
+                && !probe_at_end
+                && !is_abs_bin
+                && !is_rel_bin
             {
                 return;
             }
@@ -1545,16 +1595,18 @@ fn judge_command(
             // in chained context:
             if secondary && !primary {
                 if !has_args && !has_redir && !is_abs_bin && !is_rel_bin {
-                    // `; id`, `| id`, `&& id`, or leading `\nid` (`%0aid`) with no GraphQL `{` context.
-                    let leading_newline_id = sep == SepKind::Newline
-                        && cmd == b"id"
-                        && is_leading_line_command(slice, &node.span);
-                    if (sep != SepKind::Newline || leading_newline_id)
+                    // `; id`, `| id`, `&& id` and the like anywhere, leading
+                    // `\nid` (`%0aid`) with no GraphQL `{` context, and probes
+                    // that end the value.
+                    let anywhere = sep != SepKind::Newline
                         && matches!(
                             cmd,
                             b"id" | b"pwd" | b"hostname" | b"ifconfig" | b"ipconfig"
-                        )
-                    {
+                        );
+                    let leading_newline_id = sep == SepKind::Newline
+                        && cmd == b"id"
+                        && is_leading_line_command(slice, &node.span);
+                    if anywhere || leading_newline_id || probe_at_end {
                         let (mut tier, construct) = if cmd_word.obfuscated {
                             (Tier::High, "shell.command_chain")
                         } else {

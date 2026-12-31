@@ -704,3 +704,62 @@ fn prose_with_apostrophes_and_no_command_stays_clean() {
         assert!(got.is_none(), "{benign:?}: {got:?}");
     }
 }
+
+/// #194: short probes, where the value ends with them.
+#[test]
+fn short_command_probes_are_detected() {
+    let cases: Vec<(&[u8], Language, Tier)> = [
+        &b"&id"[..],
+        b"x&id",
+        b"& id",
+        b"&whoami",
+        b";ps",
+        b"|ps",
+        b";df",
+        b"|df",
+        b"&df",
+        b"&ls",
+        b"x|netstat",
+        b";env",
+        b"&&printenv",
+        b"\nls",
+        b"x\nls",
+        b"x\nid",
+        b"x\nps",
+        b"127.0.0.1\ndf",
+        b"';ps",
+        b"&id;",
+        b"x&id #",
+    ]
+    .iter()
+    .map(|&v| (v, Language::Shell, Tier::Medium))
+    .collect();
+    assert_engine_detects(&cases);
+}
+
+/// The same words where they are data.
+#[test]
+fn query_strings_prose_and_lists_are_no_probes() {
+    let engine = engine();
+    for benign in [
+        "a=1&id=2",
+        "page=2&ps=50&df=1",
+        "/search?q=x&id=",
+        "R&D",
+        "AT&T",
+        "x & y",
+        "Q&A about our ids",
+        "Tom & Jerry",
+        "; ps",
+        "| df |",
+        "width: 10px; df: none",
+        "name: x\nitems:\n  id: 5",
+        "query {\n  user {\n    id\n  }\n}",
+        "id\nname\nemail",
+        "first line\nid of the record",
+        "see the list\nls and friends are commands",
+    ] {
+        let got = engine.detect(benign.as_bytes());
+        assert!(got.is_none(), "{benign:?}: {got:?}");
+    }
+}
