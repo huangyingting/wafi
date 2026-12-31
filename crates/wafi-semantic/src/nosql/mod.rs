@@ -38,7 +38,8 @@ pub fn maybe_matches(profile: &ByteProfile) -> bool {
     }
     // Redis inline commands (uppercase) or RESP frames (`*<n>\r\n$<len>\r\n`).
     (profile.has(ByteClass::Upper)
-        && (profile.has(ByteClass::Space) || profile.len == 7 || profile.len == 8))
+        && (profile.has_any(ByteClass::Space as u32 | ByteClass::Newline as u32)
+            || matches!(profile.len, 7 | 8)))
         || (profile.has(ByteClass::Newline) && profile.has(ByteClass::OpPunct))
 }
 
@@ -229,7 +230,8 @@ fn detect_window(slice: &[u8], profile: &ByteProfile) -> Option<Finding> {
 
     // 3. Redis RESP frames & inline admin/exfil commands.
     if (profile.has(ByteClass::Upper)
-        && (profile.has(ByteClass::Space) || profile.len == 7 || profile.len == 8))
+        && (profile.has_any(ByteClass::Space as u32 | ByteClass::Newline as u32)
+            || matches!(profile.len, 7 | 8)))
         || (profile.has(ByteClass::Newline) && profile.has(ByteClass::OpPunct))
     {
         redis::detect_redis(slice, &mut best);

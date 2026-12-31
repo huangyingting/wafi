@@ -811,15 +811,12 @@ fn find_bare_metadata_ip(slice: &[u8]) -> Option<Finding> {
 /// also detects schemeless `localhost:<port>`, `127.0.0.1:<port>`, `[::1]:<port>` (#163).
 pub(crate) fn detect_schemeless_url_host(input: &[u8]) -> Option<Finding> {
     let trimmed = input.trim_ascii();
-    if trimmed.is_empty() || trimmed.len() > 512 {
-        return None;
-    }
     let host_end = trimmed
         .iter()
         .position(|&b| matches!(b, b'/' | b'?' | b'#' | b' ' | b'\t' | b'\r' | b'\n'))
         .unwrap_or(trimmed.len());
     let authority = &trimmed[..host_end];
-    if !authority.contains(&b':') {
+    if authority.len() > 512 || !authority.contains(&b':') {
         return None;
     }
     let host = extract_host(authority);

@@ -236,8 +236,14 @@ fn detect_window(slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, bool,
     }
 
     // Pug / Jade unbuffered code lines (`- var r = global.process.mainModule.require\n= r('child_process')...`)
+    // The words may be anywhere, so prose is kept out by length (blanks
+    // around the value aside) unless it starts as a Pug code line.
+    let text = slice.trim_ascii();
     if best.as_ref().is_none_or(|b| b.tier < Tier::High)
-        && slice.len() <= 2048
+        && (text.len() <= 2048
+            || [&b"- var "[..], b"- const ", b"- let "]
+                .iter()
+                .any(|p| text.starts_with(p)))
         && profile.has_alpha()
         && ((profile.has(ByteClass::Dot) && contains_ci(slice, b"process.mainmodule"))
             || contains_ci(slice, b"child_process"))

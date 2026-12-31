@@ -10,8 +10,8 @@ mod parser;
 mod posix;
 
 use crate::profile::{
-    ByteClass, ByteProfile, binary_policy, contains_ci, find_byte, find_byte2, find_ci,
-    has_local_telemetry_noise, head_tail_slices, is_verified_binary,
+    ByteClass, ByteProfile, contains_ci, find_byte, find_byte2, find_ci, has_local_telemetry_noise,
+    head_tail_slices,
 };
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 use lexer::{MAX_SCAN_BYTES, RedirKind, SepKind, Word};
@@ -868,10 +868,11 @@ fn check_powershell_obfuscated_cradle(slice: &[u8], best: &mut Option<Finding>) 
     // Always inspect a bounded head window (and tail when long) so padding past 2 KiB
     // cannot disable backtick-stripping.
     if slice.contains(&b'`') {
-        let windows: &[&[u8]] = if slice.len() <= 4096 {
-            &[slice]
+        let text = slice.trim_ascii();
+        let windows: &[&[u8]] = if text.len() <= 4096 {
+            &[text]
         } else {
-            &[&slice[..4096], &slice[slice.len() - 2048..]]
+            &[&text[..4096], &text[text.len() - 2048..]]
         };
         for win in windows {
             if !win
@@ -999,6 +1000,19 @@ fn check_powershell_node(node: &CommandNode, context: &'static str, best: &mut O
     }
 }
 
+/// Whether only blanks precede the command at `span` and it ends the value:
+/// nothing but a separator or a comment follows it, or the value is short
+/// (and no GraphQL `{` follows). Blanks around the value change neither.
+fn is_leading_line_command(slice: &[u8], span: &std::ops::Range<usize>) -> bool {
+    let blank_before = slice
+        .get(..span.start)
+        .is_some_and(|before| before.trim_ascii().is_empty());
+    let rest = slice.get(span.end..).unwrap_or_default().trim_ascii_start();
+    blank_before
+        && (matches!(rest.first(), None | Some(b';' | b'|' | b'&' | b'#'))
+            || (slice.trim_ascii().len() <= 32 && !slice.contains(&b'{')))
+}
+
 /// Structurally judge one parsed [`CommandNode`].
 fn judge_command(
     node: &CommandNode<'_>,
@@ -1092,7 +1106,9 @@ fn judge_command(
         for r in &node.redirects {
             let is_leading_standalone = matches!(node.relation, CmdRelation::Start)
                 && node.argv.is_empty()
-                && node.span.start <= 2;
+                && slice
+                    .get(..node.span.start)
+                    .is_some_and(|before| before.trim_ascii().len() <= 2);
             let sensitive_file = is_sensitive_file_target(&r.target.norm);
             if (sensitive_file
                 || (matches!(r.kind, RedirKind::Out | RedirKind::Append)
@@ -1497,14 +1513,12 @@ fn judge_command(
                 && matches!(
                     sep,
                     SepKind::Semi | SepKind::Pipe | SepKind::And | SepKind::Or
-                )
-                && slice.len() <= 64
-                && !local_noise;
+                );
             if bare_dir_listing {
                 update_best(
                     best,
                     Finding {
-                        tier: Tier::Medium,
+                        tier: if local_noise { Tier::Low } else { Tier::Medium },
                         construct: "shell.command_fragment",
                         context,
                         span: node.span.clone(),
@@ -1523,9 +1537,7 @@ fn judge_command(
                     // `; id`, `| id`, `&& id`, or leading `\nid` (`%0aid`) with no GraphQL `{` context.
                     let leading_newline_id = sep == SepKind::Newline
                         && cmd == b"id"
-                        && matches!(slice.first(), Some(b'\n' | b'\r'))
-                        && !slice.contains(&b'{')
-                        && slice.len() <= 32;
+                        && is_leading_line_command(slice, &node.span);
                     if (sep != SepKind::Newline || leading_newline_id)
                         && matches!(
                             cmd,
@@ -2067,16 +2079,6 @@ fn detect_window(slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, Budge
     if !maybe_matches(profile) {
         return (None, Budgets::NONE);
     }
-    let is_binary = is_verified_binary(slice, profile);
-    let (best, over_budget) = detect_window_text(slice, profile, is_binary);
-    (binary_policy(best, is_binary), over_budget)
-}
-
-fn detect_window_text(
-    slice: &[u8],
-    profile: &ByteProfile,
-    is_binary: bool,
-) -> (Option<Finding>, Budgets) {
     let mut best: Option<Finding> = None;
     let mut over_budget = Budgets::NONE;
 
@@ -2232,11 +2234,10 @@ fn detect_window_text(
                     found
                 };
                 if let Some(cand) = candidate {
-                    // First breakout probe inspects the full slice on text inputs;
-                    // subsequent probes (and verified binary uploads) inspect a
-                    // bounded 2 KiB window so random binary/text with many quotes
-                    // stays O(n) with low constant factor.
-                    let probe_slice = if probes == 0 && !is_binary {
+                    // The first breakout probe inspects the rest of the slice;
+                    // later ones a bounded 2 KiB window, so text with many
+                    // quotes stays O(n) with a low constant factor.
+                    let probe_slice = if probes == 0 {
                         cand
                     } else {
                         &cand[..cand.len().min(2048)]

@@ -2,10 +2,7 @@
 //! attribute tokenizer paired with a bounded JavaScript analyser across HTML
 //! text, attribute-breakout, URL-attribute, and script-body contexts.
 
-use crate::profile::{
-    ByteClass, ByteProfile, binary_policy, contains_ci, find, find_ci, head_tail_slices,
-    is_verified_binary,
-};
+use crate::profile::{ByteClass, ByteProfile, contains_ci, find, find_ci, head_tail_slices};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
@@ -1793,31 +1790,6 @@ fn scan_attr_breakout(input: &[u8], best: &mut Option<Finding>) {
     }
 }
 
-/// Script-body string breakout context: e.g. `';alert(1)//`, `"-alert(1)-"`,
-/// `\";alert('XSS');//`, `` `${alert(1)}` ``, and bracket-indexed DOM sinks
-/// (`window['alert'](...)`, `parent['eval'](...)`, `window['al'+'ert'](1)`).
-/// Uses the real ECMAScript parser in `crate::js` in strict breakout mode so
-/// random punctuation noise is rejected by grammar rather than heuristics.
-fn scan_js_breakout(
-    input: &[u8],
-    profile: &ByteProfile,
-    best: &mut Option<Finding>,
-    over_budget: &mut bool,
-) {
-    let mut found = None;
-    scan_js_breakout_text(input, profile, &mut found, over_budget);
-    // Preserve `xss.over_budget` through `binary_policy` so forged binary headers
-    // cannot suppress JS breakout budget exhaustion; real binary uploads never
-    // contain 32+ valid JS breakout candidates or `${...}` interpolations.
-    let keep = match found {
-        Some(f) if f.construct == "xss.over_budget" => Some(f),
-        other => binary_policy(other, is_verified_binary(input, profile)),
-    };
-    if let Some(f) = keep {
-        update_best(best, f);
-    }
-}
-
 /// Monotonic comment-delimiter cache for `strip_js_breakout_delimiter` so
 /// pathological `"//`×32k or `"/*`×32k floods remain strictly O(N) (#157).
 #[derive(Default)]
@@ -2255,7 +2227,12 @@ fn try_js_quote_breakout(
     Some(false)
 }
 
-fn scan_js_breakout_text(
+/// Script-body string breakout context: e.g. `';alert(1)//`, `"-alert(1)-"`,
+/// `\";alert('XSS');//`, `` `${alert(1)}` ``, and bracket-indexed DOM sinks
+/// (`window['alert'](...)`, `parent['eval'](...)`, `window['al'+'ert'](1)`).
+/// Uses the real ECMAScript parser in `crate::js` in strict breakout mode so
+/// random punctuation noise is rejected by grammar rather than heuristics.
+fn scan_js_breakout(
     input: &[u8],
     profile: &ByteProfile,
     best: &mut Option<Finding>,
@@ -2738,9 +2715,9 @@ fn scan_js_breakout_text(
     // Standalone high-confidence JS XSS payloads:
     // 1. `eval(...)` / `Function(...)` / `new Function(...)` / `new Function`...`` /
     //    `setTimeout('...')` / `setInterval('...')` / `[n].map(alert)` / `Set.constructor`...``
-    //    at the start of a compact value.
-    let trimmed = input.trim_ascii_start();
-    if trimmed.len() >= 6 && trimmed.len() <= 512 {
+    //    at the start of the value, however long it is.
+    let trimmed = input.trim_ascii();
+    if trimmed.len() >= 6 {
         let starts_with_exec_sink = (trimmed.len() >= 6
             && trimmed[..4].eq_ignore_ascii_case(b"eval")
             && matches!(trimmed[4], b'(' | b'`'))
@@ -2781,7 +2758,10 @@ fn scan_js_breakout_text(
                     || contains_ci(trimmed, b"(confirm)")
                     || contains_ci(trimmed, b"(prompt)")
                     || contains_ci(trimmed, b"(eval)")))
-            || (profile.has(ByteClass::Dot)
+            // This one matches anywhere, so only in a short value: minified
+            // scripts hold it too.
+            || (trimmed.len() <= 512
+                && profile.has(ByteClass::Dot)
                 && ((profile.has(ByteClass::Backtick) && contains_ci(trimmed, b".constructor`"))
                     || (profile.has(ByteClass::Paren)
                         && contains_ci(trimmed, b".constructor(")

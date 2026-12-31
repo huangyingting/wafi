@@ -27,6 +27,14 @@ use wafi_semantic::decode::{
 use wafi_semantic::profile::ByteProfile;
 use wafi_semantic::{Config, Engine, Language, analyser};
 
+/// A value whose only backtick is its first byte. No POSIX shell runs it (the
+/// substitution is not closed); PowerShell reads the backtick as an escape, so
+/// the next word is the command only at the start of the value (#199). What is
+/// glued in front joins that word, or takes it as its argument.
+fn is_lone_leading_backtick(data: &[u8]) -> bool {
+    data.first() == Some(&b'`') && !data[1..].contains(&b'`')
+}
+
 fuzz_target!(|data: &[u8]| {
     let profile = ByteProfile::of(data);
     for &lang in &Language::ALL {
@@ -216,6 +224,7 @@ fuzz_target!(|data: &[u8]| {
         && data.len() <= 2048
         && matches!(data.first(), Some(b'\'' | b'"' | b';' | b'<' | b'|' | b'`'))
         && !(b.language == Language::Shell && data[0] == b'<' && b.finding.span.start == 0)
+        && !(b.language == Language::Shell && is_lone_leading_backtick(data))
     {
         const PREFIXES: &[&[u8]] = &[
             b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\x01\0\0\0\x01\0\x08\x06\0\0\0\x1f\x15\xc4\x89",

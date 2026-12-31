@@ -5,7 +5,7 @@
 mod grammar;
 mod lexer;
 
-use crate::profile::{ByteClass, ByteProfile, binary_policy, find_any, is_verified_binary};
+use crate::profile::{ByteClass, ByteProfile, find_any};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 use grammar::{Before, Seen};
 
@@ -164,7 +164,6 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
 }
 
 pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
-    let is_binary = is_verified_binary(input, profile);
     let mut best: Option<Finding> = None;
     let mut saw_over_budget = false;
     let mut consider =
@@ -267,7 +266,10 @@ pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutc
         // Incrementally count ASCII-alphabetic whitespace-delimited words before `i`
         // so embedded `union` probing stays strictly O(N) (#157).
         let mut prose_words = 0usize;
-        let mut in_word = bytes[0] > 0x20;
+        // Only SQL white space ends a prose word: control bytes would let
+        // padding switch the `union` probe off.
+        let space = |c: u8| matches!(c, b' ' | 0x09..=0x0d);
+        let mut in_word = !space(bytes[0]);
         let mut word_all_alpha = bytes[0].is_ascii_alphabetic();
 
         while i < scan_len {
@@ -283,7 +285,7 @@ pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutc
             let j = next.map_or(scan_len, |k| i + k);
             if prose_words < 2 {
                 for &c in &bytes[i..j] {
-                    if c <= 0x20 {
+                    if space(c) {
                         if in_word && word_all_alpha {
                             prose_words += 1;
                         }
@@ -357,7 +359,7 @@ pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutc
                     }
                     // Advance `i` to `k` while updating incremental word state.
                     for &c in &bytes[i..k] {
-                        if c <= 0x20 {
+                        if space(c) {
                             if in_word && word_all_alpha {
                                 prose_words += 1;
                             }
@@ -440,7 +442,7 @@ pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutc
                 }
             }
 
-            if b <= 0x20 {
+            if space(b) {
                 if in_word && word_all_alpha {
                     prose_words += 1;
                 }
@@ -481,7 +483,7 @@ pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutc
     };
 
     AnalysisOutcome {
-        finding: binary_policy(best, is_binary),
+        finding: best,
         incomplete,
     }
 }

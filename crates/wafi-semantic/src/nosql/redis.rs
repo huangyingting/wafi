@@ -11,7 +11,6 @@
 use crate::{Finding, Tier};
 
 const MAX_RESP_ARGS: usize = 32;
-const MAX_INLINE_LINES: usize = 16;
 
 fn update_best(best: &mut Option<Finding>, candidate: Finding) {
     if best.as_ref().is_none_or(|b| candidate.tier > b.tier) {
@@ -334,7 +333,7 @@ pub(crate) fn detect_redis(input: &[u8], best: &mut Option<Finding>) {
     }
 
     // 2. Inline Redis command lines (single line, real CRLF, or literal `\r\n` escaped CRLF smuggling).
-    if input.len() <= 512 {
+    {
         let unescaped_owned;
         let effective: &[u8] = if input.windows(2).any(|w| w == b"\\r" || w == b"\\n") {
             let mut buf = Vec::with_capacity(input.len());
@@ -364,11 +363,7 @@ pub(crate) fn detect_redis(input: &[u8], best: &mut Option<Finding>) {
             input
         };
 
-        for (idx, line) in effective
-            .split(|&b| b == b'\n')
-            .take(MAX_INLINE_LINES)
-            .enumerate()
-        {
+        for line in effective.split(|&b| b == b'\n') {
             let mut line = line.strip_suffix(b"\r").unwrap_or(line).trim_ascii();
             if line.len() >= 2
                 && ((line[0] == b'"' && line[line.len() - 1] == b'"')
@@ -382,7 +377,7 @@ pub(crate) fn detect_redis(input: &[u8], best: &mut Option<Finding>) {
             if let Some(argv) = lex_inline_line(line) {
                 judge_redis_argv(&argv, false, 0..input.len(), best);
             }
-            if idx == 0 && best.as_ref().is_some_and(|b| b.tier == Tier::High) {
+            if best.as_ref().is_some_and(|b| b.tier == Tier::High) {
                 break;
             }
         }

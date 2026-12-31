@@ -282,14 +282,21 @@ stable reason, the bytes read and the length) to the report.
   language leaves it detected or reported incomplete.
 
 **Rule 2: an exemption may demote, never drop High.** Some benign content
-looks like an attack: binary uploads, bot-telemetry "symbol soup", CSP
-reports, transport headers. But an attacker writes every byte an
-exemption looks at, including a valid PNG/PDF/ZIP/GZIP/JPEG header in
-front of the payload. So the binary check (`is_verified_binary`,
-`binary_policy`) and the telemetry-noise check
-(`has_local_telemetry_noise`) only drop or demote findings below High.
+looks like an attack: bot-telemetry "symbol soup", CSP reports, transport
+headers. But an attacker writes every byte an exemption looks at. So the
+telemetry-noise check (`has_local_telemetry_noise`) only demotes findings
+below High, and a file header exempts nothing: until 2026-12-31 a value that
+began like a PNG, JPEG, gzip, ZIP or PDF file lost its Medium findings, so
+33 forged bytes let `;id` through (issue #193). That exemption suppressed 2
+Medium findings in 10,680 gzip files read as raw values, and the gateway
+does not run the shell, SQL or XSS analysers on raw bodies.
 The invariant test: High samples behind forged file headers, control
 bytes, noise and CSP wrappers stay High.
+
+**Rule 3: no gate on the length of the whole value.** Such a cap is one
+that padding controls. A check that could match anywhere in prose keeps one,
+measured without the blanks around the value, unless the value starts with
+the attack (the Pug code line, the `.constructor(` sink).
 
 The engine's request-context API (§4) can also skip languages on a
 transport header, but only when the value parses completely in the
@@ -933,9 +940,8 @@ forgeable exemptions and coverage gaps; v2.5 fixed them:
    (`<style>`), 1.24 s to 8.9 ms (`<!-- `), 0.61 s to 6.8 ms (`union `).
    The engine-wide `max_work_bytes` and `tests/it/linearity.rs` came with it.
 2. **No silent budget, no forgeable exemption** (§3): `InspectionReport`
-   and incomplete notices, head and tail windows, verified binary and
-   local noise checks, per-directive CSP checks, RFC transport-header
-   checks.
+   and incomplete notices, head and tail windows, local noise checks,
+   per-directive CSP checks, RFC transport-header checks.
 3. **Coverage**: ten decoder gaps (Base64 inside `data=`, paths and
    tokens, MIME-wrapped and UTF-16LE Base64, depth 4, octal, spaced hex,
    full UTF-7, named entities); SQL JSON operators and more statements;
