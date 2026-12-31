@@ -1,0 +1,215 @@
+# The machines' job image (docs/development/machines.md, "The job image"):
+# docker/build/Dockerfile with the tools of scripts/dev/install-tools.sh,
+# built natively for linux/amd64 and linux/arm64, pushed to
+# ghcr.io/huangyingting/wafi-build as one multi-architecture manifest with
+# a build provenance attestation, smoke-tested on both architectures (the
+# tools' versions, a release build and test of wafi-common, headless
+# Chrome), and only then pinned by digest in infra/machines.toml on dev,
+# with a commit pushed as a fast-forward.
+#
+# Runs when a push changes the image's files (on any branch), weekly (the
+# base image's and Ubuntu's updates), and by hand:
+#
+#   gh workflow run images.yml --ref <branch> [-f pin=false]
+#
+# A run on another branch builds, pushes (tag sha-<commit> only) and tests,
+# and never pins: only dev's runs move the pin (and the date and latest
+# tags).
+name: images
+
+on:
+  push:
+    paths:
+      - docker/build/**
+      - scripts/dev/install-tools.sh
+      - .github/workflows/images.yml
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      pin:
+        description: on dev, pin the new image in infra/machines.toml
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# One build per branch at a time; a newer one waits.
+concurrency:
+  group: images-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/huangyingting/wafi-build
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Each architecture on a runner of its own (no emulation), pushed by
+  # digest; the manifest below names both.
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    name: build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/build/Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.description=WaFi's build and test image (docs/development/machines.md)
+          provenance: false
+          # The weekly run starts from scratch, so that the apt packages
+          # take Ubuntu's updates; other runs reuse the layers, kept in the
+          # registry (tag buildcache-<arch>) rather than GitHub's cache,
+          # whose 10 GB the Rust builds of ci.yml need.
+          no-cache: ${{ github.event_name == 'schedule' }}
+          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.arch }}
+          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.arch }},mode=max
+      - name: The digest
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          echo "${{ steps.build.outputs.digest }}" > "$RUNNER_TEMP/digests/${{ matrix.arch }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/${{ matrix.arch }}
+          retention-days: 1
+
+  # The multi-architecture manifest, its tags and the attestation.
+  manifest:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.manifest.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: manifest
+        name: The manifest (tags sha-<commit>; on dev also the date and latest)
+        run: |
+          tags=(-t "$IMAGE:sha-${GITHUB_SHA::12}")
+          if [ "$GITHUB_REF" = refs/heads/dev ]; then
+            tags+=(-t "$IMAGE:$(date -u +%Y%m%d)" -t "$IMAGE:latest")
+          fi
+          docker buildx imagetools create "${tags[@]}" "$IMAGE@$(cat digests/amd64)" "$IMAGE@$(cat digests/arm64)"
+          digest=$(docker buildx imagetools inspect "$IMAGE:sha-${GITHUB_SHA::12}" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "$IMAGE@$digest" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
+
+  # The new image on each architecture: every tool there at its version, a
+  # release build and test of wafi-common, headless Chrome (amd64).
+  smoke:
+    needs: manifest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    name: smoke (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      REF: ghcr.io/huangyingting/wafi-build@${{ needs.manifest.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Pull (the size, unpacked)
+        run: |
+          docker pull -q "$REF"
+          echo "$REF: $(( $(docker image inspect -f '{{.Size}}' "$REF") / 1000000 )) MB" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: The tools
+        run: docker run --rm "$REF" install-tools.sh --versions
+      - name: Headless Chrome
+        if: matrix.arch == 'amd64'
+        run: |
+          docker run --rm "$REF" google-chrome --headless=new --no-sandbox --disable-gpu \
+            --dump-dom 'data:text/html,<p>chrome-ok</p>' | grep -q chrome-ok
+      - name: cargo test --release -p wafi-common --lib
+        run: |
+          docker run --rm -v "$PWD:/work/src:ro" -e CARGO_TARGET_DIR=/work/target "$REF" \
+            cargo test --release --locked -p wafi-common --lib
+
+  # The pin: infra/machines.toml names the new digest, in a commit on dev
+  # pushed as a fast-forward (rebased onto a dev that moved meanwhile). A
+  # push with this workflow's token starts no workflow, so ci.yml is then
+  # started on dev by hand: dev's head always gets its check.
+  pin:
+    needs: [manifest, smoke]
+    if: github.ref == 'refs/heads/dev' && (github.event_name != 'workflow_dispatch' || inputs.pin)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
+    env:
+      DIGEST: ${{ needs.manifest.outputs.digest }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: dev
+      - name: Pin the digest
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for _ in 1 2 3; do
+            git fetch -q origin dev && git reset -q --hard origin/dev
+            grep -qE "$IMAGE@sha256:[0-9a-f]{64}" infra/machines.toml \
+              || { echo "::error::infra/machines.toml names no $IMAGE@sha256:..."; exit 1; }
+            sed -Ei "s|$IMAGE@sha256:[0-9a-f]{64}|$IMAGE@$DIGEST|g" infra/machines.toml
+            if git diff --quiet; then echo "already pinned: $DIGEST"; exit 0; fi
+            git commit -qam "machines: pin the job image wafi-build $(date -u +%Y-%m-%d) (${DIGEST:7:12})" \
+              -m "Built, attested and smoke-tested by images.yml run $GITHUB_RUN_ID from ${GITHUB_SHA::12}."
+            if git push -q origin HEAD:dev; then
+              gh workflow run ci.yml --ref dev
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::dev kept moving: not pinned"
+          exit 1

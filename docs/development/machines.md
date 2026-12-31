@@ -30,6 +30,8 @@ Contents:
 - [Build caches](#build-caches)
 - [Setting up (once)](#setting-up-once)
 - [Images](#images)
+- [The job image](#the-job-image)
+- [How to add a tool](#how-to-add-a-tool)
 - [Creating and deleting machines: infra/machines/vms.py](#creating-and-deleting-machines-inframachinesvmspy)
 - [The supervisor](#the-supervisor)
 - [The reaper](#the-reaper)
@@ -492,6 +494,90 @@ What the images hold ([provision.sh](../../scripts/dev/machine-image/provision.s
 | every image | Ubuntu 24.04 with the updates of the build day; the job user `wafi` (uid 1500, passwordless sudo: the gate's XDP and Redis steps need it, and jobs are trusted, see [security](#security-and-permissions)); open files 1,048,576; `curl jq rsync zstd git python3 sysstat`; the supervisor in `/opt/wafi-machine/` with its unit `wafi-machine-supervisor.service` and `/usr/local/bin/wafi-job`; `/work/src` and `/work/target` (the jobs' fixed paths) |
 | `build`, `build-arm64` | build-essential, clang, lld, cmake, pkg-config, valgrind, Redis (the service off: tests start their own), libpcre2 and libfuzzy (the regex and ssdeep reference programs), libssl, Docker (`wafi` in its group); Node.js 24 and Go 1.26 (pinned, checksums checked); Chrome (x64 only: the console smoke test); the kernel TLS module loaded at boot; for `wafi`: Rust stable (clippy, rustfmt, llvm-tools, wasm32-wasip1) and nightly, cargo-fuzz, cargo-llvm-cov, cargo-nextest, cargo-deny 0.22.0; in `/opt/wafi/testdata`: every suite of [fetch.sh](../../scripts/test/testdata/fetch.sh), the guard model (`fetch.sh guard_model`), and the PCRE2 and ssdeep reference programs (`pcre-ref.sh`, `ssdeep-ref.sh`) |
 | `rig` | what [scripts/perf/proxies/](../../scripts/perf/proxies/) installs on each role, installed once for all of them: nginx with ModSecurity, HAProxy, Envoy and coraza-proxy-wasm (their latest releases on the build day), Caddy built with coraza-caddy, wrk, wrk2, h2load, the backend's slow upstream (`slow.go`), Go; the roles' scripts in `/opt/wafi-machine/rig/`; `wafi-rig-role.service`, which applies the VM's role at boot from its `wafi-role` tag ([rig-role.sh](../../scripts/dev/machine-image/rig-role.sh)): the kernel limits on every role, the nginx upstream on the backend; the proxy's servers are configured by the job (`proxy.sh` needs the gateway binary under test and the backend's address) |
+
+## The job image
+
+Jobs run in a container image, `ghcr.io/huangyingting/wafi-build`
+(public), built from [docker/build/Dockerfile](../../docker/build/Dockerfile)
+for linux/amd64 and linux/arm64. It holds the tools and nothing else: no
+test data, no model, no source tree.
+
+| What | Where in the image |
+| --- | --- |
+| Ubuntu 24.04 (the base pinned by digest) with the apt packages of [install-tools.sh](../../scripts/dev/install-tools.sh): build-essential, pkg-config, cmake, libssl-dev, clang, lld, valgrind, Redis, libpcre2-dev, libfuzzy-dev, curl, git, jq, python3, zstd, sudo, iproute2 | the system |
+| Rust stable (clippy, rustfmt, llvm-tools, wasm32-wasip1) as the default toolchain, a nightly of a fixed date as the toolchain `nightly` | `/opt/rust/rustup` (`RUSTUP_HOME`, read-only); the commands in `/opt/rust/cargo/bin`, on `PATH` |
+| cargo-nextest, cargo-fuzz, cargo-llvm-cov, cargo-deny | `/opt/rust/cargo/bin` |
+| Node.js, Go, the Docker CLI (the daemon is the host's) | `/opt/node`, `/usr/local/go`, `/usr/local/bin/docker` |
+| Chrome for Testing (amd64 only) | `/opt/chrome`, as `google-chrome` |
+| the job user `wafi` (uid 1500, passwordless sudo), the default user; the jobs' fixed paths | `/home/wafi` (`CARGO_HOME` is unset: each user's Cargo registry is its own `~/.cargo`); `/work/src` (the working directory), `/work/target` |
+
+`install-tools.sh --versions` inside the image prints every tool's version
+and fails when one is missing.
+
+```mermaid
+flowchart LR
+    change["a change to docker/build/ or<br/>install-tools.sh on dev; weekly; by hand"] --> build["images.yml: build amd64 and arm64<br/>natively, push by digest"]
+    build --> manifest["one multi-architecture manifest,<br/>tags sha-commit, date, latest;<br/>build provenance attestation"]
+    manifest --> smoke["smoke test on both: every tool's version,<br/>cargo test --release -p wafi-common --lib,<br/>headless Chrome"]
+    smoke --> pin["commit on dev (fast-forward):<br/>infra/machines.toml names the new digest;<br/>ci.yml started on dev"]
+```
+
+[.github/workflows/images.yml](../../.github/workflows/images.yml) builds
+each architecture on a GitHub runner of that architecture (no emulation),
+reusing the previous build's layers (kept in the registry as
+`buildcache-amd64` and `buildcache-arm64`, not in GitHub's cache, whose 10
+GB the Rust builds of CI need) except on the weekly run, which starts from
+scratch so that the apt packages take Ubuntu's updates. A build from
+scratch takes about 3 minutes per architecture, a whole run with the smoke
+test about 6. It pushes the two images by digest, joins them in one
+manifest, attests its provenance (`gh attestation verify
+oci://ghcr.io/huangyingting/wafi-build@sha256:<digest> -R
+huangyingting/wafi`), and runs the smoke test in the new image on both
+architectures. Only when that passes does it pin the image: it replaces the
+digest in `infra/machines.toml` (every
+`ghcr.io/huangyingting/wafi-build@sha256:...` in `[images]`) and pushes the
+commit to `dev` as a fast-forward (rebasing onto a `dev` that moved
+meanwhile, up to three tries). Its token's push starts no workflow, so it
+then starts `ci.yml` on `dev` itself, so that `dev`'s head has its check.
+Machines use the pinned digest, never a tag, so a new image reaches them
+only through that commit.
+
+A run on another branch (a push there that changes the image's files, or
+`gh workflow run images.yml --ref <branch>`) builds, pushes with the tag
+`sha-<commit>` only and smoke-tests, but never pins: try a change to the
+image there, use its digest by hand (`docker run --rm
+ghcr.io/huangyingting/wafi-build@sha256:<digest> cargo --version`), then
+push to `dev`. Running it on `dev` with `-f pin=false` builds and tests
+without pinning.
+
+GitHub CI does not pull the image: its jobs run the same `install-tools.sh`
+(`scripts/dev/install-tools.sh rust pcre2 redis` and so on, only the tools
+each job needs) on GitHub's runner, so CI and the machines use the same
+versions without CI paying for the image's pull (1.3 GB compressed on
+amd64, 0.9 GB on arm64; 3.7 and 2.7 GB unpacked).
+
+## How to add a tool
+
+1. Add it to [scripts/dev/install-tools.sh](../../scripts/dev/install-tools.sh):
+   an apt package to the `APT` group it belongs to (or a new group, added
+   to `ALL`); a download as a function with its version and its SHA-256
+   for each architecture in `SHA` (`curl -fsSL <url> | sha256sum`), called
+   from the `case` at the end and added to `ALL`; and a line in
+   `versions` so that the smoke test checks it. A new tool that is only a
+   new version is a change of its version and checksums.
+2. Try it: `scripts/dev/install-tools.sh <tool>` on your machine or a
+   runner, and `docker build -f docker/build/Dockerfile -t wafi-build .`
+   then `docker run --rm wafi-build install-tools.sh --versions`.
+3. If a CI job needs it, add it to that job's `install-tools.sh` step in
+   `.github/workflows/ci.yml`.
+4. Push to `dev`. `images.yml` rebuilds the image, smoke-tests it on both
+   architectures and pins the new digest in `infra/machines.toml` with a
+   commit of its own; machines created after that commit use it.
+
+Rust's versions are pinned in the same script (`RUST`, `NIGHTLY`): moving
+to a new stable release is a change of `RUST`, which CI and the image then
+both use. The base image's digest is updated by Dependabot
+(`.github/dependabot.yml`, docker, `/docker/build`).
 
 ## Creating and deleting machines: infra/machines/vms.py
 

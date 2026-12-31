@@ -79,6 +79,22 @@ updates:
     commit-message:
       prefix: deps
 
+  # The machines' job image (docker/build/Dockerfile, its ubuntu:24.04 base
+  # pinned by digest): a new digest when the tag moves. images.yml then
+  # rebuilds, tests and pins the image (docs/development/machines.md).
+  - package-ecosystem: docker
+    directory: /docker/build
+    target-branch: dev
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 2
+    labels: [dependencies, docker]
+    commit-message:
+      prefix: deps
+
   # The Go helpers of the benchmarks and evaluation: the Coraza harness,
   # the HTTP/2 attack client, the connection-holding client.
   - package-ecosystem: gomod
