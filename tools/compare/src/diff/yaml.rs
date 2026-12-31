@@ -64,9 +64,8 @@
 //! (an alias is the latest node with its anchor before it, YAML 1.2
 //! §3.2.2.2; ours reads that):
 //! documents where the two values differ and the anchors collide so are
-//! left out. Reported 2026-12-25 and left out until fixed: ours takes,
-//! without reading them, tags on flow keys that libyaml cannot scan
-//! (`{!d": 1}`).
+//! left out. A tag on a flow key other than a standard scalar one ours
+//! refuses; libyaml reads past it.
 //!
 //! Fixed since (reported 2026-12-25; crates/wafi-common/tests/
 //! yaml_conformance.rs has a regression test for each): Unicode white
@@ -499,8 +498,6 @@ fn compare_as(doc: &str, refusals: bool) -> Result<(), String> {
         (Ok(_), Err(_)) if colon_starts_flow_scalar(doc) => Ok(()),
         // An alias of an anchor defined again (above).
         (Ok(a), Ok(b)) if normal(&a) != normal(&b) && anchors_collide(doc) => Ok(()),
-        // Tags on flow keys (above): reported.
-        (Ok(_), Err(e)) if e.contains("a tag at") => Ok(()),
         // A stream of `...` (above).
         (Ok(Value::Null), Err(e))
             if e.contains("did not find expected node content")

@@ -20,7 +20,8 @@
 //! Deliberately, where YAML 1.2 and libyaml (YAML 1.1, what `serde_yaml`
 //! read with) differ or allow what is not read here:
 //! - An anchor or a tag on an implicit mapping key (`&a k: v`) is refused
-//!   (cleanly: not supported), as are complex keys.
+//!   (cleanly: not supported), as are complex keys. A flow mapping's key
+//!   may carry a standard scalar tag only.
 //! - Only line feeds and carriage returns break lines: U+0085, U+2028 and
 //!   U+2029 are text (YAML 1.2); white space is spaces and tabs only, so
 //!   NBSP and other Unicode spaces are text too.
@@ -631,28 +632,49 @@ impl<'a> Reader<'a> {
         loop {
             // (Neither tags nor anchor names hold white space or flow
             // indicators.)
-            let word_end = |s: &str| {
-                s.find([' ', '\t', '\n', ',', '[', ']', '{', '}'])
-                    .unwrap_or(s.len())
-            };
+            let end = rest
+                .find([' ', '\t', '\n', ',', '[', ']', '{', '}'])
+                .unwrap_or(rest.len());
             if anchor.is_none() && rest.starts_with('&') {
-                let end = word_end(rest);
                 if end == 1 {
                     return self.error("an anchor without a name");
                 }
                 self.no_bom(&rest[..end])?;
                 anchor = Some(rest[1..end].to_string());
-                rest = rest[end..].trim_white_start();
             } else if tag.is_none() && rest.starts_with('!') {
-                let end = word_end(rest);
                 tag = Some(rest[..end].to_string());
-                rest = rest[end..].trim_white_start();
             } else if rest.starts_with(['&', '!']) {
                 // (Neither starts a plain scalar.)
                 return self.error("a node has at most one anchor and one tag");
             } else {
                 return Ok((anchor, tag, rest));
             }
+            rest = &rest[end..];
+            // (`![]`: white space separates a node from its properties.)
+            if rest.starts_with(['[', '{']) {
+                return self.error("no space between a collection and its anchor or tag");
+            }
+            rest = rest.trim_white_start();
+        }
+    }
+
+    /// The anchor and tag in front of a flow node, which may be on several
+    /// lines.
+    fn flow_properties(&self, flow: &mut Flow) -> Result<(Option<String>, Option<String>)> {
+        let (mut anchor, mut tag) = (None, None);
+        loop {
+            let rest = &flow.source[flow.at..];
+            let (more_anchor, more_tag, bare) =
+                self.properties(rest).map_err(|e| flow.relabel(e))?;
+            if bare.len() == rest.len() {
+                return Ok((anchor, tag));
+            }
+            if anchor.is_some() && more_anchor.is_some() || tag.is_some() && more_tag.is_some() {
+                return flow.error("a node has at most one anchor and one tag");
+            }
+            (anchor, tag) = (anchor.or(more_anchor), tag.or(more_tag));
+            flow.at += rest.len() - bare.len();
+            flow.skip_space();
         }
     }
 
@@ -707,11 +729,11 @@ impl<'a> Reader<'a> {
         seq_indent: Option<usize>,
     ) -> Result<Value> {
         let (mut anchor, mut tag, mut rest) = self.properties(rest)?;
-        // Properties may go on after a line break (s-separate): the next
-        // line's are this node's too, and a scalar or flow collection there
-        // is the node, as if on this line. (A block collection is read
-        // below.)
-        while (anchor.is_some() || tag.is_some()) && only_comment(rest) {
+        // Properties may be on lines of their own, or go on after a line
+        // break (s-separate): the next line's are this node's too, and a
+        // scalar or flow collection there is the node, as if on this line.
+        // (A block collection is read below.)
+        while only_comment(rest) {
             self.skip_blank();
             let Some(&Line { indent, text, .. }) = self.lines.get(self.pos) else {
                 break;
@@ -720,7 +742,10 @@ impl<'a> Reader<'a> {
                 break;
             }
             if !text.starts_with(['&', '!']) {
-                if !is_seq_entry(text) && !is_explicit_key(text) && self.split_key(text)?.is_none()
+                if (anchor.is_some() || tag.is_some())
+                    && !is_seq_entry(text)
+                    && !is_explicit_key(text)
+                    && self.split_key(text)?.is_none()
                 {
                     rest = text;
                     self.pos += 1;
@@ -1044,12 +1069,7 @@ impl<'a> Reader<'a> {
 
     fn flow_value(&mut self, flow: &mut Flow) -> Result<Value> {
         flow.skip_space();
-        let rest = &flow.source[flow.at..];
-        let (anchor, tag, bare) = self.properties(rest).map_err(|e| flow.relabel(e))?;
-        flow.at += rest.len() - bare.len();
-        if bare.len() < rest.len() {
-            flow.skip_space();
-        }
+        let (anchor, tag) = self.flow_properties(flow)?;
         let start = self.nodes;
         let start_bytes = self.bytes;
         let value = match flow.peek() {
@@ -1108,14 +1128,19 @@ impl<'a> Reader<'a> {
                         flow.at += 1;
                         flow.skip_space();
                     }
-                    let rest = &flow.source[flow.at..];
-                    let (anchor, tag, bare) = self.properties(rest).map_err(|e| flow.relabel(e))?;
+                    let (anchor, tag) = self.flow_properties(flow)?;
                     if anchor.is_some() {
                         return flow.error("anchors on mapping keys are not supported");
                     }
-                    flow.at += rest.len() - bare.len();
-                    if bare.len() < rest.len() {
-                        flow.skip_space();
+                    // A key is text: a standard scalar tag adds nothing, and
+                    // any other is not read.
+                    if let Some(tag) = tag.as_deref()
+                        && !matches!(
+                            tag,
+                            "!" | "!!str" | "!!null" | "!!bool" | "!!int" | "!!float"
+                        )
+                    {
+                        return flow.error(format!("unsupported tag {tag} on a key"));
                     }
                     let key = match flow.peek() {
                         // An empty key: text when tagged, else no text.

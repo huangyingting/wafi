@@ -325,3 +325,82 @@ fn an_anchor_inside_a_node_of_the_same_name_wins() {
     assert_eq!(read("a: &x\n  k: &x v\nb: *x\n")["b"], json!("v"));
     assert_eq!(read("a: &x 1\nb: &x [*x]\nc: *x\n")["c"], json!([1]));
 }
+
+/// White space separates a node from its anchor and tag, so `![]` is no
+/// tagged sequence (YAML 1.2 §6.9, s-separate; libyaml refuses it too).
+#[test]
+fn a_collection_needs_white_space_after_its_properties() {
+    for doc in [
+        "![]",
+        "k: ![]",
+        "k: &a[1]",
+        "- !!str{a: 1}",
+        "[![]]",
+        "{k: &a{}}",
+        "- &a[]",
+    ] {
+        assert!(to_json(doc).is_err(), "{doc:?}");
+    }
+    assert_eq!(read("k: ! []"), json!({"k": []}));
+    assert_eq!(read("[&a , !!str, *a]"), json!([null, "", null]));
+}
+
+/// A second tag on the next line was read as part of the key or value
+/// (`"!!str a"`); a key takes a standard scalar tag only, so an undefined
+/// `!F!` handle is refused there as on a value.
+#[test]
+fn a_flow_node_s_properties_may_run_over_lines() {
+    for doc in [
+        "{!!str\n !!str a: 1}",
+        "{!\n!a: 1}",
+        "{? !!str\n !!str a: 1}",
+        "{k: !!str\n !!str v}",
+        "[&a\n &b v]",
+        "{!F!x a: 1}",
+        "{!foo a: 1}",
+        "{!!binary a: 1}",
+        "{!!map a: 1}",
+        "{!e!% a: 1}",
+        "{!<> a: 1}",
+        "{!!\n a: 1}",
+    ] {
+        assert!(to_json(doc).is_err(), "{doc:?}");
+    }
+    assert_eq!(read("{!!str\n a: 1}"), json!({"a": 1}));
+    assert_eq!(
+        read("{! a: 1, !!str b: 2, !!int 3: 4}"),
+        json!({"a": 1, "b": 2, "3": 4})
+    );
+    assert_eq!(read("[!!str\n # c\n &x 1, *x]"), json!(["1", "1"]));
+}
+
+/// A block sequence under a key may stand at the key's indentation with its
+/// anchor or tag on a line of its own, further in (§8.2.3: seq-space). The
+/// reader took the sequence for the next entry of the mapping.
+#[test]
+fn properties_on_their_own_line_before_a_sequence_at_the_key_s_indentation() {
+    assert_eq!(
+        read("key:\n  &a\n- x\nb: *a\n"),
+        json!({"key": ["x"], "b": ["x"]})
+    );
+    assert_eq!(
+        read("key:\n  &a\n  !!seq\n- x\nz: 1\n"),
+        json!({"key": ["x"], "z": 1})
+    );
+    assert_eq!(
+        read("a:\n  b:\n    &s\n  - 1\n  c: *s\n"),
+        json!({"a": {"b": [1], "c": [1]}})
+    );
+    assert_eq!(read("- k:\n    &a\n  - x\n"), json!([{"k": ["x"]}]));
+    assert_eq!(read("key:\n  &a\nb: 2\n"), json!({"key": null, "b": 2}));
+    assert_eq!(read("key:\n  &a\n  x: 1\n"), json!({"key": {"x": 1}}));
+    assert_eq!(read("-\n  &a\n- x\n"), json!([null, "x"]));
+    for doc in [
+        "key:\n&a\n- x\n",
+        "key:\n  &a b: 1\n",
+        "key:\n  &a\n  &b\n- x\n",
+        "key:\n  &a *a\n",
+    ] {
+        assert!(to_json(doc).is_err(), "{doc:?}");
+    }
+}

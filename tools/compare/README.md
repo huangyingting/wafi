@@ -235,9 +235,8 @@ compared by `yaml.rs` on documents near well-formed ones.
   `l-yaml-stream`); libyaml reads it into the scalar (`f\n\u{feff}` is
   `"f \u{feff}"` to it, `"f"` to ours).
 - Ours refuses empty explicit keys (`{? , a: 1}`) and tags it does not read
-  (`!!binary`, `!!!`).
-- Reported 2026-12-25, excluded until fixed: ours takes tags libyaml cannot
-  scan on flow keys (`{!d": 1}`).
+  (`!!binary`, `!!!`), on a flow key too, where libyaml reads past them
+  (`{!foo a: 1}`).
 - libyaml refuses some long multi-line scalars, tabs before comments, and
   `!!null` without a value.
 
