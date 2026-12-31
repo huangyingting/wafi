@@ -11,6 +11,8 @@
 //!   headers, cookies, or JSON bodies.
 //! - Bounded `BolaTracker` entry/session caps are strictly upheld.
 //! - `shadow_high_risk <= shadow` reconciliation invariant always holds.
+//! - A dispatcher (`x-wafi-selector`) passes an anonymous request only as
+//!   its public action, whatever the query, headers and body say.
 #![no_main]
 
 use std::collections::BTreeMap;
@@ -67,10 +69,80 @@ const FIXED_CONTRACT: &str = r##"{
   }
 }"##;
 
+/// Every selector location; `pub` is the only action without authentication.
+const DISPATCH_CONTRACT: &str = r##"
+openapi: 3.1.0
+components:
+  securitySchemes:
+    s: {type: apiKey, in: cookie, name: s}
+security: [{s: []}]
+paths:
+  /qf: {post: {x-wafi-selector: {in: query-or-form, name: a, operations: {pub: {security: []}, priv: {}}}}}
+  /q: {post: {x-wafi-selector: {in: query, name: a, operations: {pub: {security: []}, priv: {}}, default: {}}}}
+  /f: {post: {x-wafi-selector: {in: form, name: a, operations: {pub: {security: []}, priv: {}}}}}
+  /h: {post: {x-wafi-selector: {in: header, name: x-a, operations: {pub: {security: []}, priv: {}}}}}
+  /j: {post: {x-wafi-selector: {in: json, name: /a, operations: {pub: {security: []}, priv: {}}}}}
+  /x: {post: {x-wafi-selector: {in: xml-rpc, operations: {pub: {security: []}, priv: {}}}}}
+  /s: {post: {x-wafi-selector: {in: soap, operations: {pub: {security: []}, priv: {}}}}}
+"##;
+
+fn dispatch(data: &[u8]) {
+    static SPEC: std::sync::OnceLock<Spec> = std::sync::OnceLock::new();
+    let spec = SPEC.get_or_init(|| {
+        Spec::compile(&parse_openapi_text(DISPATCH_CONTRACT).unwrap()).unwrap()
+    });
+    let [pick, rest @ ..] = data else {
+        return;
+    };
+    let mut parts = rest.splitn(3, |&b| b == 0);
+    let query = String::from_utf8_lossy(parts.next().unwrap_or(b"")).into_owned();
+    let header = String::from_utf8_lossy(parts.next().unwrap_or(b"")).into_owned();
+    let body = parts.next().unwrap_or(b"");
+    let path = ["/qf", "/q", "/f", "/h", "/j", "/x", "/s"][usize::from(pick & 7) % 7];
+    let content_type = [
+        "application/x-www-form-urlencoded",
+        "multipart/form-data; boundary=X",
+        "application/json",
+        "text/xml",
+        "text/plain",
+    ]
+    .get(usize::from(pick >> 3) % 6);
+    let mut headers = vec![("x-a".to_string(), header.clone())];
+    if let Some(ct) = content_type {
+        headers.push(("content-type".to_string(), ct.to_string()));
+    }
+    if pick & 0x80 != 0 {
+        headers.push(("x_a".to_string(), header));
+    }
+    let claims = BTreeMap::new();
+    let creq = ContractRequest {
+        method: "POST",
+        path,
+        query: &query,
+        headers: &headers,
+        principal_id: None,
+        principal_scopes: &[],
+        principal_auth: None,
+        claims: &claims,
+        require_verified_principal: true,
+    };
+    let selector = spec.selector("POST", path).expect("a dispatcher");
+    let reading = selector.read(&query, &headers, body);
+    let outcome = spec.evaluate_request_read(&creq, Some(&reading));
+    if outcome.deviations.is_empty() {
+        let matched = outcome.matched.expect("passed means matched");
+        assert_eq!(matched.operation.action.as_deref(), Some("pub"));
+        let _ = matched
+            .operation
+            .check_body_contract(content_type.copied(), body, &[], &[]);
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     if data.is_empty() || data.len() > 16 * 1024 {
         return;
     }
+    dispatch(data);
 
     // 1. Fuzz OpenAPI text parsing & Spec::compile on arbitrary bytes.
     if let Ok(text) = std::str::from_utf8(data)

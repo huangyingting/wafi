@@ -316,6 +316,108 @@ All are optional; standard OpenAPI 3.0 and 3.1 documents work as they are:
 - `x-wafi-bola: { distinct_ids: 10, sequential_hits: 5, mode: "block" }` on
   an operation: per-endpoint BOLA thresholds (also `probe_min_distinct`,
   `denied_ratio`, `points`).
+- `x-wafi-selector` on an operation: one method and path serving many
+  actions, below.
+
+### Shared dispatchers: `x-wafi-selector`
+
+`admin-ajax.php`, a JSON-RPC endpoint or an XML-RPC endpoint is one path
+serving many actions chosen by a parameter. Without this extension they are
+one operation, so authentication can be required for all of them or for
+none. With it, each action is an operation of its own:
+
+```yaml
+paths:
+  /wp-admin/admin-ajax.php:
+    post:
+      security: [{cookieAuth: []}]
+      x-wafi-selector:
+        in: query-or-form
+        name: action
+        operations:
+          heartbeat:      {security: []}                      # public
+          my_plugin_save: {security: [{cookieAuth: [admin]}]} # a role, as a scope
+        default: {}     # an action not listed: the endpoint's own rules
+
+  /rpc:                 # JSON-RPC
+    post:
+      x-wafi-selector:
+        in: json
+        name: /method   # a JSON pointer
+        operations:
+          eth_blockNumber: {security: []}
+          admin_peers:     {security: [{bearerAuth: []}]}
+
+  /xmlrpc.php:
+    post:
+      x-wafi-selector:
+        in: xml-rpc     # <methodCall><methodName>
+        operations:
+          demo.sayHello: {security: []}
+
+  /soap:                # a SOAP backend that dispatches on SOAPAction
+    post:
+      x-wafi-selector:
+        in: header
+        name: SOAPAction
+        operations:
+          "urn:shop#GetOrder": {security: [{bearerAuth: []}]}
+
+  /service.asmx:        # one that dispatches on the body's element
+    post:
+      x-wafi-selector:
+        in: soap        # the local name of the one element in Body
+        operations:
+          GetOrder: {security: [{bearerAuth: []}]}
+```
+
+| `in` | The action is | `name` |
+| --- | --- | --- |
+| `query` | a query parameter | the parameter |
+| `form` | a field of an `application/x-www-form-urlencoded` or multipart body | the field |
+| `query-or-form` | either, once (PHP's `$_REQUEST`) | the parameter |
+| `header` | a request header, quotes removed | the header |
+| `json` | the string at a JSON pointer in the body; a top-level array is a JSON-RPC batch | the pointer |
+| `xml-rpc` | `methodName` | none |
+| `soap` | the local name of the one element in the SOAP `Body` | none |
+
+- **Inheritance.** An action takes the endpoint's `security`, `requestBody`,
+  `responses` and `deprecated` unless it sets them; its `parameters` are
+  added to the endpoint's. It may also set `x-wafi-requires`. Other fields
+  (`x-wafi-bola` among them) are refused when the description is loaded, as
+  are two actions that differ only by case. A query selector's parameter
+  need not be listed in `parameters`.
+- **Unlisted actions** take `default`. Without one they are an
+  `unknown_endpoint` (404), so a new privileged action is closed until it is
+  described.
+- **One value, in one place.** The action is read as the application reads
+  it (percent-decoded). It is a `param_location_conflict` to name it twice;
+  in a place the selector does not declare (query and form, or a JSON body
+  beside a query selector); in a spelling a backend folds into the name
+  (`Action`, ` action`, `action[]`, `rest.route` for `rest_route`); after a
+  `;`; in a form without a `Content-Type`; or in another case of a JSON key.
+  A batch must call one action throughout; each call is checked against its
+  `requestBody` schema. A request in conflict is held to the authentication
+  and scopes of every action it names, so relaxing
+  `param_location_conflict` to `detect` does not open a protected action. A
+  value that differs from a listed action only by case or surrounding space
+  is held to that action and to `default`.
+- **Unreadable requests** (bad JSON or XML, duplicate keys, a document type,
+  another charset or encoding, a content coding that cannot be removed, a
+  multipart body with anomalies, a body of the wrong type) are a
+  `param_validation` deviation and are held to the authentication of every
+  action.
+- **The body** of a dispatcher is read before authentication is decided,
+  within the site's body limit, the gateway's body budget and the body read
+  timeout, and passed on unchanged. Other endpoints are not affected. The
+  GraphQL, gRPC and WAF checks are unaffected.
+- **SOAP.** `header` and `soap` read different places, and a backend uses one
+  of them; choose the one yours dispatches on. A `Content-Type` `action`
+  parameter that differs from `SOAPAction` is a conflict.
+- **Per endpoint, not per action:** the inventory, BOLA baselines and
+  `x-wafi-requires` targets (`"POST /rpc"` means any of its actions).
+  `system.multicall` wraps other calls, which are not looked into; leave it
+  unlisted.
 
 ## 6. Governance admin API
 
