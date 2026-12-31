@@ -566,7 +566,7 @@ loads it when `[waf] semantic = true`, the default
 policy's tuning; with the CRS it is inserted just before the CRS's
 blocking evaluation (`REQUEST-949`), so its anomaly score counts there
 (`Waf::load` in `crates/wafi-core/src/waf.rs`). Its rule ids
-(210001–210013; 210010 is in crs-semantic.conf) avoid those of the
+(210001–210014; 210010 is in crs-semantic.conf) avoid those of the
 built-in engine settings (`engine.conf`, 200002–200016, the ids of
 modsecurity.conf-recommended) and the CRS's (900000–999999), so it can be
 loaded with or without the CRS.
@@ -584,6 +584,7 @@ variables, and leaves the verdict to separate rules:
 | 210012 | 2 | the same operator, without `markdown`, on cookies and their names, argument names (`ARGS_NAMES`) and XML attributes |
 | 210003 | 2 | the raw `REQUEST_BODY` with `langs=xml,xpath,nosql,deser,code`: document-level structure (DOCTYPE, JSON operator objects, serialized streams, code tags) that is lost once a body is flattened into arguments |
 | 210011 | 2 | when a body processor failed (`REQBODY_ERROR` not 0: malformed JSON, XML or multipart), the raw `REQUEST_BODY` with every language |
+| 210014 | 2 | records a finding for an upload named as a web server's configuration file (`.htaccess`, `.htpasswd`, `.user.ini`, `web.config`, `php.ini`; the whole name, with what Windows drops from its end). The CRS's 932180 also matches ordinary names (`version.txt`, `config.json`), so it only scores. Where such uploads are wanted: `disable_rules = ["210014"]` |
 | 210005 | 2 | denies (403) on `tx.semantic_high` or `tx.semantic_medium` |
 | 210006 | 2 | on `tx.semantic_incomplete`: logs the reason, adds 3 to `tx.semantic_incomplete_score` and 3 (a CRS "warning") to `tx.inbound_anomaly_score_pl1` |
 | 210008, 210009 | 1, 2 | under the CRS only: when a CRS rule marked to block alone matched (`tx.crs_blocks_alone`, §6.4), raise the inbound anomaly score to the threshold |

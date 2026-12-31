@@ -104,6 +104,12 @@ const BENIGN_FILENAMES: &[&str] = &[
     "graph.ph.d.pdf",
     "about-php.txt",
     "sess_report.pdf",
+    "version.txt",
+    "config.json",
+    "modules.zip",
+    "htaccess.txt",
+    "my.web.config.bak",
+    "php.ini.md",
 ];
 
 /// File names every multipart spelling must refuse.
@@ -114,6 +120,13 @@ const FILENAMES: &[&str] = &[
     "shell.phtml",
     "index.php5",
     "sess_0123456789abcdefghij",
+    ".htaccess",
+    ".HtPasswd",
+    ".user.ini",
+    "web.config",
+    "Web.Config. ",
+    "web.config::$DATA",
+    "php.ini",
     "../../../etc/passwd",
     "..\\..\\..\\windows\\win.ini",
     "${jndi:ldap://evil.example/a}",
