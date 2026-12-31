@@ -377,12 +377,14 @@ fn edited_documents_agree() {
     );
 }
 
-/// Documents the daily run of 2026-12-30 and diff_yaml found ours and
-/// serde_yaml reading apart, each a deliberate difference (src/diff/yaml.rs):
-/// a lone `-` in flow, a signed octal integer, a block scalar indicator on
-/// the line after its key where a lone CR ends the key's line, and what
-/// follows a starting byte order mark; and one reported, left out until
-/// fixed (a byte order mark after blank lines).
+/// Documents the daily run of 2026-12-30, the nightly run of 2026-12-31 and
+/// diff_yaml found ours and serde_yaml reading apart, each a deliberate
+/// difference (src/diff/yaml.rs): a lone `-` in flow, a signed octal
+/// integer, a block scalar indicator on the line after its key where a
+/// lone CR ends the key's line, what follows byte order marks in the
+/// document's prefix, an alias of an anchor defined again (serde_yaml's
+/// numbering), and a double-quoted flow mapping key over lines; and byte
+/// order marks inside a document, which both refuse since 2026-12-31.
 #[test]
 fn found_differences_stay_deliberate() {
     for doc in [
@@ -392,11 +394,16 @@ fn found_differences_stay_deliberate() {
         "a: +0x1F\nb: 0b101\n",
         "in'fo: \r|-\n\n",
         "m'eta:\r|-\n\n",
-        // (diff_yaml, after: what follows a starting byte order mark.)
+        // (diff_yaml, after: what follows byte order marks in the prefix.)
         "\u{feff}078",
         "\u{feff}---",
         " \n\n\n\n\u{feff}:",
         "\n\u{feff}\n",
+        "\n\u{feff}a: 1\nb: 2\n",
+        "\u{ceff}:\n\u{feff}:",
+        "\n base: &b {b: [x, y]}\noth?\t\u{feff}:\n\n\u{feff}:",
+        "base: &b {a: 1, b: [x, y]}\n...er: *b\nlist:\n  -sp?\t: &b {a: 1, b: [x, y]}\nother: *b\nrist:\n  -sp?\tisqqqqqqqqqqqqqqqqqqqqqqqkqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqt:\n  -sp?\tt:\n  -s...lmst:\n  - &i\n",
+        "            {\"b\n\nody\":\"[match sql-''errors.data]the used select statements have different number of columns[/match]: [Microsoft][ODBC Microsoft Access Driver] Syntax error (missing operator) in query expression\"}\n",
     ] {
         if let Err(e) = compare_doc(doc) {
             panic!("{doc:?}: {e}");

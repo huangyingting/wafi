@@ -190,7 +190,18 @@ describes its own. All of them:
 - `[:x]` is a plain scalar, and `{a:}` is `a` with an empty value.
 - In flow, `#` right after an indicator (`{a,#x}`) starts no comment (ours
   refuses it), `{?x}` is the plain scalar `?x`, and keys may run over lines
-  (`{a\n b: c}`, yaml-test-suite NJ66).
+  (`{a\n b: c}`, yaml-test-suite NJ66), double-quoted ones too with their
+  value right after the `:` (`{"a\n\nb":"c"}` is `{"a\nb": "c"}`; YAML 1.2.2
+  §7.4.2, `c-ns-flow-map-json-key-entry`: only implicit keys of block
+  mappings and of pairs in flow sequences are limited to one line). libyaml
+  refuses all of them.
+- An alias is the latest node with its anchor (YAML 1.2.2 §3.2.2.2, §7.1),
+  also after the anchor was defined again. serde_yaml 0.9.34 numbers anchors
+  by how many names it has seen (`anchors.len()` in its loader), so after a
+  name is defined again, the next new anchor takes the latest number, and
+  aliases of the redefined name read the new anchor's node
+  (`a: &b 1\nb: &b 2\nc: &i\nd: *b` gives `d: null`). Documents whose values
+  differ where anchors collide so are left out.
 - Ours refuses things it does not read: several documents, complex keys, tags
   other than the standard ones, merge keys, anchors or tags on implicit keys,
   repeated keys, single-pair mappings in flow sequences.
@@ -200,19 +211,21 @@ describes its own. All of them:
 - Ours keeps integers past 64 bits and `.inf`/`.nan` as text.
 - Ours accepts control characters YAML does not allow in a stream (NUL among
   them).
-- A stream of only `...` is empty to ours (libyaml refuses it); a byte order
-  mark inside a document is refused by ours (libyaml takes it). libyaml
-  reads what follows a byte order mark starting the stream otherwise than
-  without it (`\u{feff}---` is the string `---`); ours reads the same with
-  and without the mark, and the rest is compared. Ours refuses
-  empty explicit keys (`{? , a: 1}`) and tags it does not read (`!!binary`,
-  `!!!`).
+- A stream of only `...` is empty to ours (libyaml refuses it).
+- Byte order marks (YAML 1.2.2 §5.2, §9.1.1): one may start any line of a
+  document's prefix (the blank and comment lines before its content, the
+  stream's start among them) or of what follows its end, and is no content
+  there; inside a document only quoted scalars may hold one. Ours refuses
+  one anywhere else (a key, a plain or block scalar, an anchor); libyaml
+  skips one at the start of any line and takes one inside a line as text.
+  libyaml also reads what follows a mark in the prefix otherwise than
+  without it (`\u{feff}---` is the string `---`, and the line after a mark
+  past the stream's start is indented by one); ours reads the same with
+  and without the marks, and the rest is compared without them.
+- Ours refuses empty explicit keys (`{? , a: 1}`) and tags it does not read
+  (`!!binary`, `!!!`).
 - Reported 2026-12-25, excluded until fixed: ours takes tags libyaml cannot
   scan on flow keys (`{!d": 1}`).
-- Reported 2026-12-30, excluded until fixed: ours reads a byte order mark
-  after blank lines at the start as text (`\n\u{feff}:` is the key U+FEFF,
-  `\n\u{feff}\n` the string U+FEFF); YAML 1.2 takes it as a document
-  prefix.
 - libyaml refuses some long multi-line scalars, tabs before comments, and
   `!!null` without a value.
 
