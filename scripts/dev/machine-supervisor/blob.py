@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 
 API_VERSION = "2023-11-03"
 IMDS = "http://169.254.169.254/metadata"
@@ -183,6 +184,22 @@ class Blobs:
             marker = (_between_all(body, "<NextMarker>", "</NextMarker>") or [""])[0]
             if not marker:
                 return names
+
+    def list_detail(self, container, prefix=""):
+        """Blobs under a prefix with their metadata and lease state:
+        [(name, {metadata, lower-case names}, "leased" | "available" | ...)]."""
+        out, marker = [], ""
+        while True:
+            q = "restype=container&comp=list&include=metadata&prefix=" + urllib.parse.quote(prefix)
+            if marker:
+                q += "&marker=" + urllib.parse.quote(marker)
+            root = ET.fromstring(self.request("GET", container, query=q)[1])
+            for b in root.iter("Blob"):
+                md = {m.tag.lower(): m.text or "" for m in (b.find("Metadata") or [])}
+                out.append((b.findtext("Name"), md, (b.findtext("Properties/LeaseState") or "available").lower()))
+            marker = root.findtext("NextMarker") or ""
+            if not marker:
+                return out
 
     # Leases ---------------------------------------------------------------
 

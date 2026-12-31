@@ -199,12 +199,16 @@ class CreateTest(unittest.TestCase):
         attempts = [s for s in seen if s["state"] == "queued"][-1]["attempts"]
         self.assertEqual([(a["region"], a["outcome"]) for a in attempts],
                          [(REGIONS[0], "capacity"), (REGIONS[1], "quota"), (REGIONS[2], "created")])
+        # Kept in the spec, after the status has moved on.
+        self.assertEqual(jobs.read_spec(w.svc, spec.id).attempts, attempts)
         self.assertTrue(w.said(f"{REGIONS[0]}: capacity"))
 
     def test_quota_skips_regions(self):
         w = World(quota={REGIONS[0]: 8, REGIONS[1]: 240})
-        w.submit(w.spec())
+        spec = w.spec()
+        w.submit(spec)
         self.assertEqual([c[3] for c in w.cloud.created], [REGIONS[1]])
+        self.assertTrue(w.said(f"skipping {REGIONS[0]}: 8 Spot vCPUs of quota free, 32 needed"))
 
     def test_no_capacity_anywhere_is_unavailable(self):
         w = World(outcomes={r: "capacity" for r in REGIONS})

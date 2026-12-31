@@ -1,21 +1,18 @@
-# The WaFi machine supervisor (docs/development/machines.md): installed in
-# the machine images by scripts/dev/machine-image/build.sh.
+# The WaFi machine supervisor (docs/development/machines.md): installed and
+# started by cloud-init when infra/machines/vms.py creates the machine.
 [Unit]
 Description=WaFi machine supervisor
-# After cloud-init's last stage: the local disk is mounted on /mnt and the
-# VM's users exist. (cloud-final runs after multi-user.target, hence
-# cloud-init.target below: ordered after both, no cycle.)
-Wants=network-online.target
-After=network-online.target cloud-final.service
+Wants=network-online.target docker.service
+After=network-online.target docker.service
 RequiresMountsFor=/mnt
 
 [Service]
 ExecStart=/usr/bin/python3 /opt/wafi-machine/supervisor.py
 Restart=always
 RestartSec=5
-# The jobs are transient units of their own: a restart of the supervisor
-# leaves them running, and it follows them again.
+# The jobs are containers of their own: a restart of the supervisor leaves
+# them running, and it follows them again.
 KillMode=process
 
 [Install]
-WantedBy=cloud-init.target
+WantedBy=multi-user.target

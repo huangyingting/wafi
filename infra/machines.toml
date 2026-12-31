@@ -1,20 +1,16 @@
 # The machine inventory (docs/development/machines.md): every class of
 # Azure Spot machine, its sizes and limits. Read by scripts/dev/machine
-# (allocation), infra/machines/setup.sh, infra/machines/vms.py (creation),
-# scripts/dev/machine-image/build.sh and the reaper (vms.py reap).
+# (allocation), infra/machines/setup.sh, infra/machines/vms.py (creation)
+# and the reaper (vms.py reap).
 
 [defaults]
 subscription = "b99b5b7c-8c21-4203-863a-84cce54de7c0"
-location = "southeastasia"               # the storage account (and, until the move, the gallery)
+location = "southeastasia"               # the storage account
 # Where machines may run, cheapest Spot price first: tried in this order
 # (a region without quota or capacity is skipped).
 regions = ["centralindia", "indonesiacentral", "malaysiawest", "koreasouth", "southeastasia"]
 resource_group = "wafi-machines"        # machines, images, storage, identities
-vnet = "/subscriptions/b99b5b7c-8c21-4203-863a-84cce54de7c0/resourceGroups/agentos/providers/Microsoft.Network/virtualNetworks/AgentOS-vnet"
-subnet = "default"
 storage_account = "wafimachines"         # Entra auth only, no keys
-gallery = "wafi_machines"
-nsg = "wafi-machines-nsg"                # no inbound rules of its own (Azure's defaults: the VNet only)
 idle_minutes = 20                        # a machine with no job for this long deletes itself
 lease_seconds = 60                       # slot lease length; renewed every 20 s
 heartbeat_seconds = 60                   # the supervisor rewrites the machine record this often

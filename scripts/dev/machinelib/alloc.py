@@ -93,6 +93,8 @@ class Create:
     regions: tuple[str, ...]
     sizes: tuple[str, ...]
     cpu: str | None = None
+    # The regions left out, with why: ("centralindia: 4 Spot vCPUs of quota free, 32 needed", ...).
+    skipped: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -257,7 +259,8 @@ def creation(inv: Inventory, klass: str, cpu: str | None, snap: Snapshot,
             regions.append(r)
     if not regions:
         return Unavailable(f"no region can take a {klass} machine ({'; '.join(skipped)})")
-    return Create(klass, machine_name(klass, token), tuple(regions), sizes, cpu if spec.sizes_by_cpu else None)
+    return Create(klass, machine_name(klass, token), tuple(regions), sizes, cpu if spec.sizes_by_cpu else None,
+                  tuple(skipped))
 
 
 def stale_tickets(tickets, now: float, lease_seconds: int) -> list[Ticket]:

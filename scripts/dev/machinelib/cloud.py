@@ -64,6 +64,10 @@ class AzCloud:
         """vms.py create: adopts the record the CLI wrote, tries the class's
         sizes in order in the region, and returns once the VMs run; the
         supervisor marks the record ready a minute or two later."""
+        # A test of the region fallback: these regions answer "no capacity"
+        # without asking Azure.
+        if region in os.environ.get("WAFI_MACHINES_FAIL_REGIONS", "").split(","):
+            return CreateResult(False, "capacity", f"no capacity (forced by WAFI_MACHINES_FAIL_REGIONS={region})")
         args = ["create", klass, "--name", machine, "--region", region]
         if cpu:
             args += ["--cpu", cpu]

@@ -79,65 +79,76 @@ to tier A; a gate run falls back to GitHub by itself (`--fallback github`).
 
 ```mermaid
 flowchart LR
-    subgraph agent["agent or person (inside the VNet)"]
+    subgraph agent["agent or person (anywhere, with an Azure login)"]
         cli["scripts/dev/machine"]
     end
     subgraph storage["storage account (Entra auth only)"]
         leases["slots/: one blob per slot, leased"]
         tickets["tickets/: waiting requests"]
-        jobs["jobs/: spec, status, log, results"]
+        jobs["jobs/: spec, source, status, log, results"]
         cache["cache/: dependency bundles"]
     end
-    subgraph azure["Azure (resource group wafi-machines)"]
-        gallery["image gallery: one image per class"]
-        vm1["build VM (Spot)"]
+    subgraph azure["Azure (resource group wafi-machines; any region of the inventory)"]
+        vm1["build VM (Spot, stock Ubuntu)"]
         vmq["quiet VM (Spot)"]
         rig["rig: proxy, client, backend VMs"]
     end
+    ghcr["ghcr.io: the job images"]
+    github["GitHub: the base commit"]
     subgraph gh["GitHub Actions"]
         reaper["machines-reaper.yml (schedule, OIDC)"]
     end
-    cli -- "allocate: read leases and tickets" --> leases
-    cli -- "create from image when no machine is free" --> gallery
-    gallery --> vm1
-    cli -- "az ssh vm (Entra login): sync the tree, start the job" --> vm1
-    vm1 -- "supervisor: holds the slot lease, writes log and status" --> jobs
+    cli -- "spec, source archive; allocate; lease the slot" --> leases
+    cli -- "vms.py create, when no machine is free" --> azure
+    vm1 -- "supervisor: polls its slots, takes the job" --> leases
+    vm1 -- "log, status, results" --> jobs
     vm1 -- "dependency bundle: download, upload" --> cache
+    vm1 -- "docker pull" --> ghcr
+    vm1 -- "git fetch" --> github
     cli -- "status, logs, fetch" --> jobs
     vm1 -- "idle: deletes itself" --> azure
-    reaper -- "deletes machines whose leases expired long ago, and orphans" --> azure
+    reaper -- "deletes dead machines and orphans" --> azure
 ```
 
-The agent's CLI talks to three things: the storage account (leases,
-tickets, job records), Azure (to create a machine from its image, and to
-look up machines), and the machine itself over SSH with an Entra login
-(to copy the source tree and start the job). On the machine, a small
-supervisor (a systemd service installed in the image) runs jobs, holds
-their slot leases, writes logs and status to storage, watches for Spot
-eviction notices, and deletes the machine when it has been idle.
+The agent's CLI talks to two things: the storage account (leases,
+tickets, job records, the job's source) and Azure (to create a machine,
+through `infra/machines/vms.py`). It never connects to a machine: each
+machine runs a small supervisor (a systemd service cloud-init installs at
+the first boot) that watches its slots in storage, takes the jobs assigned
+to it, fetches their source, runs each in a container of the job's image,
+writes logs and status to storage, watches for Spot eviction notices, and
+deletes the machine when it has been idle. So an agent needs no network
+path to the machines, and the machines accept no inbound connection.
 
 ## The inventory: infra/machines.toml
 
 Every class, size and limit is in one file in the repository,
 [infra/machines.toml](../../infra/machines.toml), read by the CLI, the
-setup, the image build, `vms.py` (machine creation) and the reaper. As of
+setup, `vms.py` (machine creation) and the reaper. As of
 2026-12-31:
 
 ```toml
 [defaults]
 subscription = "b99b5b7c-8c21-4203-863a-84cce54de7c0"
-location = "southeastasia"
+location = "southeastasia"               # the storage account
+# Where machines may run, cheapest Spot price first: tried in this order
+# (a region without quota or capacity is skipped).
+regions = ["centralindia", "indonesiacentral", "malaysiawest", "koreasouth", "southeastasia"]
 resource_group = "wafi-machines"        # machines, images, storage, identities
-vnet = "/subscriptions/b99b5b7c-8c21-4203-863a-84cce54de7c0/resourceGroups/agentos/providers/Microsoft.Network/virtualNetworks/AgentOS-vnet"
-subnet = "default"
 storage_account = "wafimachines"         # Entra auth only, no keys
-gallery = "wafi_machines"
-nsg = "wafi-machines-nsg"                # no inbound rules of its own (Azure's defaults: the VNet only)
 idle_minutes = 20                        # a machine with no job for this long deletes itself
 lease_seconds = 60                       # slot lease length; renewed every 20 s
 heartbeat_seconds = 60                   # the supervisor rewrites the machine record this often
 stale_minutes = 15                       # the reaper deletes a machine whose record is older than this
 max_jobs_per_owner = 2
+monthly_machine_hours = 400              # no new machine once this month's machine-hours pass this (cost guard)
+
+# The container images jobs run in, pinned by digest (multi-arch: amd64 and
+# arm64). The image workflow (images.yml) bumps the digest; a class names
+# its image here.
+[images]
+build = "ghcr.io/huangyingting/wafi-build@sha256:d7956d1b99ae5a426c2e72f20a4d389b9211f19a76d081ba3c331ea07ff0fbb3"
+rig = "ghcr.io/huangyingting/wafi-build@sha256:d7956d1b99ae5a426c2e72f20a4d389b9211f19a76d081ba3c331ea07ff0fbb3"
 
 # Sizes are tried in order (Spot capacity, quota). Every size listed has a
 # local disk, so the OS disk is ephemeral (on that disk) and /mnt is fast;
@@ -153,10 +164,10 @@ max_hours = 24
 [class.quiet]
 sizes_by_cpu = { icelake = "Standard_D8ds_v5", zen4 = "Standard_D8ads_v6", cobalt = "Standard_D8pds_v6" }
 default_cpu = "icelake"
-images_by_cpu = { cobalt = "build-arm64" }
 max = 3
 slots = 1                                # exclusive: nothing else runs on a measuring machine
 image = "build"
+region = "centralindia"                  # one region: measurements compare on one platform
 max_hours = 12
 
 [class.rig]
@@ -172,6 +183,8 @@ max = 1
 slots = 1
 image = "build"
 max_hours = 12
+
+[prices]  # Spot prices by size and region, for `machine cost`: see the file
 ```
 
 ## Storage layout
@@ -186,7 +199,7 @@ the machine's managed identity) or a user-delegation SAS. Containers:
 | `slots/<machine>/<n>` | one empty blob per slot, `n` from 0; its **lease** is the slot's lock; metadata: `job`, `owner`, `label`, `since` | the CLI takes the lease, the machine's supervisor holds it while the job runs | while the machine exists |
 | `machines/<machine>` | the machine record, as JSON: class, size, VMs with their ids and private IPs, state (`creating`, `ready`, `draining`, `evicted`, `deleting`), heartbeat, last job end, the worktree labels whose build output it holds; the fields allocation needs are repeated in the blob's metadata (`class`, `state`, `slots`, `size`, `labels`, `private_ip`, `created`, `heartbeat`) so that one listing reads every machine | CLI on create (create-only: the record is the lock on the name), supervisor afterwards | deleted with the machine |
 | `tickets/<class>/<rank>-<time>-<job-id>` | a waiting request (`rank` is the priority's position, 0 for `gate`, so names sort by priority, then arrival); metadata: `owner`, `label`, `priority`, `cpu`, `created`, `job`, `exclusive` (a whole-machine request); **leased** by the waiting CLI, so an abandoned ticket expires | the waiting CLI | until served or expired |
-| `jobs/<job-id>/spec.json` | the job: `id`, `class`, `label`, `owner`, `priority`, `command` (a list), `env`, `workdir`, `results`, `cache` (Cargo profiles whose dependency bundle to restore and save), `image` (the container image), `privileged`, `testdata` (suites to fetch), `source` (`repo`, `base`, `archive`, `sha256`), `timeout_seconds`, `commit`, `dirty`, `cpu`, `lease_id`, `machine`, `slot`, `slots` (every slot it holds), `created`, `resubmit_of`; metadata `owner`, `label`, `class`, `priority`, `created` | CLI on submit | 30 days |
+| `jobs/<job-id>/spec.json` | the job: `id`, `class`, `label`, `owner`, `priority`, `command` (a list), `env`, `workdir`, `results`, `cache` (Cargo profiles whose dependency bundle to restore and save), `image` (the container image), `privileged`, `testdata` (suites to fetch), `source` (`repo`, `base`, `archive`, `sha256`), `timeout_seconds`, `commit`, `dirty`, `cpu`, `lease_id`, `machine`, `slot`, `slots` (every slot it holds), `created`, `resubmit_of`, `attempts` (the machine creations tried for it); metadata `owner`, `label`, `class`, `priority`, `created` | CLI on submit | 30 days |
 | `jobs/<job-id>/status.json` | `queued`, `starting`, `running`, `succeeded`, `failed`, `cancelled`, `evicted`, with times, exit code, reason and machine; metadata `state` | the CLI writes `queued` (and `failed` or `cancelled` for a job that never reached a machine), the supervisor everything else | 30 days |
 | `jobs/<job-id>/cancel` | present when someone asked to stop the job | `machine cancel` | 30 days |
 | `jobs/<job-id>/log` | the job's output, appended as it runs (append blob) | supervisor | 30 days |
@@ -286,7 +299,11 @@ flowchart TD
   found no capacity or quota; the rest are tried in order, each by `infra/machines/vms.py create --region`
   (which tries the class's sizes in order there). Every attempt is printed
   and kept in the job's `status.json` (`attempts`: region, outcome,
-  message, time) while it waits.
+  message, time) while it waits, and in its `spec.json` once assigned. A
+  region whose free quota is too small is printed and recorded as
+  `skipped`. To test the fallback, `WAFI_MACHINES_FAIL_REGIONS=<region>[,...]`
+  makes the CLI treat those regions as out of capacity without asking
+  Azure.
 - **Tickets**: a request that has to wait writes a ticket and leases it;
   the waiting CLI renews the lease. A waiter that gives up or dies stops
   renewing; its ticket no longer counts once the lease runs out, and the
@@ -373,7 +390,7 @@ sequenceDiagram
 ```mermaid
 stateDiagram-v2
     [*] --> creating: no free slot and room in the class
-    creating --> ready: image booted, supervisor registered
+    creating --> ready: VM booted, cloud-init done, supervisor registered
     ready --> ready: jobs come and go
     ready --> deleting: no job for idle_minutes (the supervisor deletes its own VM)
     ready --> evicted: Spot eviction notice (30 s)
@@ -382,17 +399,19 @@ stateDiagram-v2
 ```
 
 - **Created** by [`vms.py create`](#creating-and-deleting-machines-inframachinesvmspy)
-  from the class's image in the gallery: a Spot VM (eviction policy
-  **Delete**) with an **ephemeral OS disk** on the VM's local disk (no
-  managed disk to pay for), and a NIC and public IP whose delete option is
-  set, so deleting the VM deletes them. The public IP admits nothing (the
-  network security group admits only the VNet); it gives the VM outbound
-  internet (apt, crates.io, GitHub). Creating a machine takes a few
-  minutes.
-- **The image** holds what every job needs (see [images](#images)); it is
-  rebuilt with `machine image build <class>` when its files change, and the
-  Rust toolchains are updated when a machine boots, so an older image does
-  not drift.
+  in a region of the inventory: a Spot VM (eviction policy **Delete**) of
+  stock Ubuntu 24.04 from Canonical's marketplace image, with an
+  **ephemeral OS disk** on the VM's local disk (no managed disk to pay
+  for), and a NIC and public IP whose delete option is set, so deleting the
+  VM deletes them. The network security group admits nothing from outside
+  the region's VNet; the public IP gives the VM outbound internet (GitHub,
+  ghcr.io, crates.io, the test data mirror). A machine is ready about three
+  minutes after it is asked for.
+- **The first boot** (cloud-init): Docker with its data on the local disk
+  (`/mnt/docker`), the kernel TLS module, a firewall rule that keeps
+  containers on Docker's bridge away from the instance metadata service
+  (and so from the VM's identity), the supervisor, and the class's
+  [job image](#the-job-image) pulled ahead of the first job.
 - **Ready**: the [supervisor](#the-supervisor) registers the machine (state
   `ready`) and rewrites its record every minute (the heartbeat).
 - **Idle**: the supervisor deletes its own VM after `idle_minutes` with no
@@ -414,6 +433,7 @@ stateDiagram-v2
 | Layer | Holds | Where | Size |
 | --- | --- | --- | --- |
 | target directory | a worktree's build output, by label | the machine's local disk `/mnt/target/<label>`, which the job sees as `/work/target` (fastest; gone with the machine) | 15–25 GB per label; when `/mnt` is more than 60% full at a job's start, the least recently used labels not in use are removed |
+| Cargo home | the crates' sources (registry, git checkouts), shared by the machine's jobs | `/mnt/cargo-home`, which jobs see as `~wafi/.cargo` | grows with the lock files built |
 | dependency bundle | the compiled third-party crates and the Cargo registry, for one `Cargo.lock`, toolchain and profile | `cache/deps/<profile>-<key>.tar.zst` in storage, key = the first 32 hexadecimal digits of the SHA-256 of `Cargo.lock`, `rustc -vV` and the profile | 3–8 GB each; deleted 14 days after last use |
 | GitHub CI | `Swatinem/rust-cache` | GitHub's Actions cache (10 GB per repository; saved from `dev` only) | ≤ 10 GB |
 
@@ -423,7 +443,8 @@ are compiled. After a job on a new key succeeds, the supervisor uploads a
 bundle for it ([the supervisor](#the-supervisor) has the details). A bundle
 made under one label is valid under every other because every job sees its
 target directory at the same path, `/work/target`: build scripts write
-absolute paths into the target directory. A shared compiler cache (sccache) would also cache WaFi's
+absolute paths into the target directory. A shared compiler cache
+(sccache) would also cache WaFi's
 own crates, but its Azure backend authenticates with an account key, which
 the tenant forbids; it is not used unless that changes.
 
@@ -444,56 +465,43 @@ infra/machines/setup.sh --github                # also the reaper's GitHub envir
 | What | Name | Settings |
 | --- | --- | --- |
 | resource group | `wafi-machines` (southeastasia) | everything below, and the machines |
-| storage account | `wafimachines` | Standard_LRS, StorageV2; shared-key access **off** (the tenant forbids account keys), anonymous blob access off, HTTPS only, TLS 1.2; last-access tracking on |
-| containers | `slots`, `machines`, `tickets`, `jobs`, `cache` | private ([storage layout](#storage-layout)) |
-| lifecycle rules | `jobs-30-days`, `cache-14-days-unread`, `tickets-1-day` | `jobs/` deleted 30 days after the last write; `cache/` 14 days after the last read; `tickets/` 1 day after the last write ([infra/machines/lifecycle.json](../../infra/machines/lifecycle.json)) |
-| image gallery | `wafi_machines` | image definitions `build` (x64), `rig` (x64), `build-arm64` (Arm64): Linux, generalized, Hyper-V generation 2, Trusted Launch supported, accelerated networking |
-| network security group | `wafi-machines-nsg` | no rules of its own: Azure's defaults admit traffic from inside the VNet only; setup.sh fails if someone added an inbound rule |
+| storage account | `wafimachines` (southeastasia) | Standard_LRS, StorageV2; shared-key access **off** (the tenant forbids account keys), anonymous blob access off, HTTPS only, TLS 1.2; last-access tracking on |
+| containers | `slots`, `machines`, `tickets`, `jobs`, `cache`, `usage` | private ([storage layout](#storage-layout)) |
+| lifecycle rules | `jobs-30-days`, `cache-14-days-unread`, `tickets-1-day` | `jobs/` deleted 30 days after the last write; `cache/` 14 days after the last read; `tickets/` 1 day after the last write ([infra/machines/lifecycle.json](../../infra/machines/lifecycle.json)); `usage/` is kept |
+| per region of the inventory | `wafi-machines-<region>-vnet` (10.100.0.0/16 for the first region, 10.101.0.0/16 for the second, ...; subnet `default`, a /20) and `wafi-machines-<region>-nsg` | the security group has no rule of its own: Azure's defaults admit traffic from inside the VNet only; setup.sh fails if someone added an inbound rule. `vms.py network <region>` makes them; `vms.py create` too, for a region added later |
 | custom role | `wafi-machine-self-delete` | read and delete a VM, a NIC, a public IP and a disk, nothing else ([infra/machines/self-delete-role.json](../../infra/machines/self-delete-role.json)); assignable only in `wafi-machines`, assigned per machine on its own resources |
 | managed identity | `wafi-machines-reaper` | the reaper's Azure identity, with a federated credential that trusts GitHub's OIDC tokens for this repository's environment `machines` only ([the reaper](#the-reaper)) |
 | role assignments | see [security and permissions](#security-and-permissions) | for the reaper's identity and each user |
 | GitHub environment (`--github`) | `machines` in `huangyingting/wafi` | deployments from `dev` only; variables `AZURE_CLIENT_ID` (the reaper identity's), `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` (not secrets: identifiers) |
 
-After setup, build the images once (next section); a machine of a class
-can only be created when its image has a version.
+The storage account stays in southeastasia for now, while machines run in
+any region: storage traffic between regions is small (specs, logs,
+results, bundles of a few GB). Moving it to centralindia, where most
+machines run, is a follow-up (a new account name in the inventory, then
+`setup.sh`).
 
-## Images
+## The job image
 
-A machine boots from its class's image in the gallery, so a new machine is
-ready in a few minutes with nothing to install. There are three image
-definitions: `build` (used by the `build`, `quiet` and `fuzz` classes),
-`build-arm64` (the `quiet` class's `cobalt` CPU, an Arm VM) and `rig`.
+Jobs run in a container image from GitHub's registry, pinned by digest in
+the inventory's `[images]` table; each class names its image (`image =
+"build"`). The image holds the tools every job needs: Rust (stable and
+nightly, with cargo-nextest, cargo-fuzz, cargo-llvm-cov, cargo-deny), Go,
+Node.js, the Docker client, Chrome for Testing (x64), valgrind, Redis,
+clang and lld, and the libraries of the reference programs; its user is
+`wafi` (uid 1500), its working directory `/work/src`. One multi-arch
+manifest serves x64 and Arm machines. `install-tools.sh --versions` in the
+image lists every tool and version.
 
-```bash
-scripts/dev/machine-image/build.sh build        # or rig, build-arm64; about 30 minutes
-```
+The image is built and published by `.github/workflows/images.yml`, which
+also rewrites the digest in `infra/machines.toml` on `dev`; `machine image`
+shows the pinned digests. A job can try another image before it is pinned:
+`machine run --image ghcr.io/huangyingting/<name>:<tag> ...` (only
+`ghcr.io/huangyingting/` images are accepted, by the CLI and again by the
+supervisor).
 
-```mermaid
-flowchart LR
-    tmp["temporary Spot VM<br/>Ubuntu 24.04, managed OS disk,<br/>SSH key made for this build"] --> prov["provision.sh as root:<br/>packages, user wafi, Rust,<br/>test data, the supervisor"]
-    prov --> gen["deprovision (waagent, cloud-init clean),<br/>deallocate, generalize"]
-    gen --> cap["capture: gallery version<br/>year.monthday.hourminute"]
-    cap --> prune["delete the older versions,<br/>the temporary VM and the key"]
-```
-
-`build.sh` copies the working tree (tracked and new files, not ignored
-ones) to the temporary VM, so an image can be built from uncommitted
-changes. Every machine has the image's name, version and the commit it
-was built from in `/opt/wafi-machine/image`; the supervisor puts it in the
-machine record (`image`). A build that is interrupted leaves its temporary VM (tag
-`wafi-image-build`), which the reaper deletes after 6 hours. Only the
-newest version of each definition is kept (images are billed by size).
-Rebuild an image when [provision.sh](../../scripts/dev/machine-image/provision.sh)
-or the supervisor changes, and about monthly for the operating system's
-updates; the Rust toolchains are updated when a machine boots.
-
-What the images hold ([provision.sh](../../scripts/dev/machine-image/provision.sh)):
-
-| Image | Contents |
-| --- | --- |
-| every image | Ubuntu 24.04 with the updates of the build day; the job user `wafi` (uid 1500, passwordless sudo: the gate's XDP and Redis steps need it, and jobs are trusted, see [security](#security-and-permissions)); open files 1,048,576; `curl jq rsync zstd git python3 sysstat`; the supervisor in `/opt/wafi-machine/` with its unit `wafi-machine-supervisor.service` and `/usr/local/bin/wafi-job`; `/work/src` and `/work/target` (the jobs' fixed paths) |
-| `build`, `build-arm64` | build-essential, clang, lld, cmake, pkg-config, valgrind, Redis (the service off: tests start their own), libpcre2 and libfuzzy (the regex and ssdeep reference programs), libssl, Docker (`wafi` in its group); Node.js 24 and Go 1.26 (pinned, checksums checked); Chrome (x64 only: the console smoke test); the kernel TLS module loaded at boot; for `wafi`: Rust stable (clippy, rustfmt, llvm-tools, wasm32-wasip1) and nightly, cargo-fuzz, cargo-llvm-cov, cargo-nextest, cargo-deny 0.22.0; in `/opt/wafi/testdata`: every suite of [fetch.sh](../../scripts/test/testdata/fetch.sh), the guard model (`fetch.sh guard_model`), and the PCRE2 and ssdeep reference programs (`pcre-ref.sh`, `ssdeep-ref.sh`) |
-| `rig` | what [scripts/perf/proxies/](../../scripts/perf/proxies/) installs on each role, installed once for all of them: nginx with ModSecurity, HAProxy, Envoy and coraza-proxy-wasm (their latest releases on the build day), Caddy built with coraza-caddy, wrk, wrk2, h2load, the backend's slow upstream (`slow.go`), Go; the roles' scripts in `/opt/wafi-machine/rig/`; `wafi-rig-role.service`, which applies the VM's role at boot from its `wafi-role` tag ([rig-role.sh](../../scripts/dev/machine-image/rig-role.sh)): the kernel limits on every role, the nginx upstream on the backend; the proxy's servers are configured by the job (`proxy.sh` needs the gateway binary under test and the backend's address) |
+What the image leaves to the machine: the kernel TLS module (loaded at
+boot), Docker's daemon (a privileged job uses the host's), the test data
+(fetched per job, below) and the dependency bundles.
 
 ## The job image
 
@@ -588,9 +596,10 @@ it needs a machine; `machine down`; `machine gc`), and the reaper runs its
 `az login` token.
 
 ```bash
-infra/machines/vms.py create build [--name build-1] [--size Standard_D48ds_v5] [--idle-minutes 5]
+infra/machines/vms.py create build --region centralindia [--name build-1] [--size Standard_D48ds_v5] [--idle-minutes 5] [--ssh]
 infra/machines/vms.py create quiet --cpu zen4
 infra/machines/vms.py create rig [--size proxy=Standard_D4ds_v5+client=Standard_D16ds_v5+backend=Standard_D8ds_v5]
+infra/machines/vms.py network indonesiacentral
 infra/machines/vms.py delete build-1
 infra/machines/vms.py reap --dry-run
 ```
@@ -600,48 +609,58 @@ infra/machines/vms.py reap --dry-run
 1. **The record.** `machines/<name>` is the lock on the name: the CLI
    writes it (state `creating`, create-only) before calling `create`,
    which adopts it; called alone, `create` writes it create-only itself.
-2. **The VMs**, in parallel for a rig, each tried on the class's sizes in
-   order: a size Azure has no Spot capacity or quota for is skipped. Each
-   VM is a Spot VM (eviction policy **Delete**, no maximum price) from the
-   class's image, with:
+2. **The region's network** (`network`): its VNet, subnet and security
+   group, made when missing.
+3. **The VMs**, in parallel for a rig, each tried on the class's sizes in
+   order in that one region (the CLI tries the regions): a size Azure has
+   no Spot capacity or quota for is skipped. Each VM is a Spot VM
+   (eviction policy **Delete**, no maximum price) of Canonical's Ubuntu
+   24.04 (`server`, or `server-arm64` for an Arm size), with:
    - an **ephemeral OS disk** on the size's local disk (`ResourceDisk`,
      or `NvmeDisk` for the v6 sizes), so there is no managed disk to pay
      for; a size without a local disk gets a Premium SSD that is deleted
      with the VM;
-   - one NIC in `AgentOS-vnet`/`default` with the security group
-     `wafi-machines-nsg` and a Standard public IP (outbound internet only:
-     the subnet has no default outbound access), both with delete option
+   - one NIC in the region's subnet with its security group and a
+     Standard public IP (outbound internet only), both with delete option
      **Delete**, so deleting the VM deletes them;
    - Trusted Launch (secure boot, virtual TPM);
    - a system-assigned managed identity;
    - an admin account `wafiadmin` whose only key is thrown away at once
-     (Azure requires one; logins are Entra ID's);
+     (Azure requires one);
+   - the cloud-init file of [the first boot](#machine-lifecycle): Docker
+     (`docker.io`, data root `/mnt/docker`), `git`, `zstd`; the kernel TLS
+     module (`modprobe tls`, and at every boot); an `iptables` rule in
+     Docker's `DOCKER-USER` chain that drops traffic from containers on the
+     bridge to 169.254.169.254; the supervisor and its unit; the class's
+     image pulled. The supervisor's files travel in the cloud-init file
+     (gzip and base64), so a machine runs the supervisor of the tree that
+     created it;
    - tags, which configure the supervisor: `wafi-machine`, `wafi-class`,
      `wafi-role` (`main`, or `proxy`, `client`, `backend`), `wafi-slots`,
      `wafi-idle-minutes`, `wafi-max-hours`, `wafi-storage`,
      `wafi-lease-seconds`, `wafi-stale-minutes`, `wafi-instance` (the
      record's creation time, which tells one machine of a name from the
      next), `wafi-size`;
-   - for a rig, a cloud-init file that gives the user `wafi` on all three
-     VMs an SSH key made for this rig, so that the job on the client drives
-     the proxy and the backend (`ssh $WAFI_RIG_PROXY ...`); the key exists
-     nowhere else.
-3. **The record again**, with the VMs (role, name, resource id, private
-   IP) and the size, written before the identities can reach storage, so
-   the supervisor finds it complete.
-4. **The identities' roles**: Storage Blob Data Contributor on the storage
+   - for a rig, an SSH key pair made for this rig in the cloud-init file
+     (`/opt/wafi-machine/rig/`), so that the job on the client drives the
+     proxy and the backend; the key exists nowhere else.
+4. **The record again**, with the VMs (role, name, resource id, private
+   IP), the size and the region, written before the identities can reach
+   storage, so the supervisor finds it complete.
+5. **The identities' roles**: Storage Blob Data Contributor on the storage
    account, and `wafi-machine-self-delete` on the VM, its NIC and its
    public IP (for a rig, the client's identity on all three VMs'). Each
    assignment's description is `wafi machine <vm>`, which lets a later
    `reap` by a user remove the assignments of deleted machines.
-5. **The Entra SSH extension** (`AADSSHLoginForLinux`), and waits until it
-   is installed: `az ssh` works from then on.
+6. With `--ssh` only: **the Entra SSH extension** (`AADSSHLoginForLinux`),
+   for debugging with `az ssh vm`; nothing needs it. Without it, `az vm
+   run-command invoke` reaches a machine for debugging.
 
-It prints one JSON line, `{"name", "class", "size", "vms": [{"role", "vm",
-"id", "ip"}]}`, and exits 0; the supervisor marks the record `ready` a
-minute or two later. On failure it deletes the VMs it made, prints
-`{"error": "capacity" | "quota" | "error", "message": ...}` and exits 3
-(capacity, quota) or 1.
+It prints one JSON line, `{"name", "class", "size", "region", "vms":
+[{"role", "vm", "id", "ip"}]}`, and exits 0; the supervisor marks the
+record `ready` a minute or two later. On failure it deletes the VMs it
+made, prints `{"error": "capacity" | "quota" | "error", "message": ...}`
+and exits 3 (capacity, quota) or 1.
 
 `delete <name>` deletes the machine's VMs (with their NICs, IPs and disks),
 its record and its slot blobs, and marks the jobs its record lists as
@@ -654,135 +673,167 @@ Python 3, standard library only) is a systemd service on every machine,
 `wafi-machine-supervisor.service`, running as root. It reads its settings
 from the VM's tags (the instance metadata service) and reaches storage and
 Azure with the VM's managed identity (tokens from the instance metadata
-service; no key, no `az`).
+service; no key, no `az`). Nothing connects to it: it polls storage.
 
 ```mermaid
 sequenceDiagram
-    participant C as CLI (over SSH)
-    participant S as supervisor
-    participant U as job unit (systemd)
     participant B as storage
+    participant S as supervisor
+    participant G as GitHub, ghcr.io
+    participant C as job container
     S->>B: register: machines/NAME (ready), slots/NAME/0..n-1
-    C->>S: sudo wafi-job ping (idle clock)
-    C->>S: sudo wafi-job start ID N
-    S->>B: read jobs/ID/spec.json, acquire slots/NAME/N (the spec's lease id)
+    loop every 5 s
+        S->>B: list slots/NAME/ (metadata, leases)
+    end
+    S->>B: a slot leased, naming queued job ID: read spec.json, status.json
+    S->>B: acquire the slot(s) with the spec's lease id (take-over)
     S->>B: status starting, create jobs/ID/log
-    S->>B: restore the dependency bundle (a cold target)
-    S->>U: systemd-run as wafi, CPUs and memory of slot N
+    S->>G: docker pull (when missing), git fetch the base
+    S->>B: source.tar.gz: apply; the test data suites; the dependency bundle
+    S->>C: docker run: the slot's CPUs and memory, /work/src, /work/target
     S->>B: status running
-    loop until the unit ends
+    loop until the container exits
         S->>B: append the log (2 s, after 10 minutes 10 s)
-        S->>B: renew the lease (20 s), check jobs/ID/cancel (10 s)
+        S->>B: renew the leases (20 s), check jobs/ID/cancel (10 s)
         S->>B: rewrite the record: heartbeat (60 s)
     end
     S->>B: results.tar.zst, then status succeeded or failed
     S->>B: save the dependency bundle (new key, success only)
-    S->>B: release the lease
+    S->>B: release the leases
 ```
 
-**Registering.** It starts after cloud-init's last stage (the local disk
-is mounted on `/mnt` then; the unit is wanted by `cloud-init.target`,
-because cloud-init's last stage runs after `multi-user.target`). At boot it
-updates the Rust toolchains (`rustup update`,
-at most 10 minutes; a failure is only logged), then reads its record,
-creates its slot blobs and rewrites the record with state `ready`. A new
-identity's storage role can take a few minutes to apply; it retries for up
-to ten. From then on it rewrites the record every 60 seconds (the
-`heartbeat`), and on every change of its jobs.
+**Registering.** It starts once cloud-init has installed Docker (after
+`docker.service`, with `/mnt` mounted), reads its record, creates its slot
+blobs and rewrites the record with state `ready`. A new identity's storage
+role can take a few minutes to apply; it retries for up to ten. From then
+on it rewrites the record every 60 seconds (the `heartbeat`), and on every
+change of its jobs; every 10 minutes it moves the usage ledger's
+`last_seen` on.
 
 **The machine record** (`machines/<name>`, JSON; the fields allocation
 reads are mirrored in the blob's metadata: `class`, `state`, `slots`,
-`size`, `labels` comma-separated, `private_ip`, `created`, `heartbeat`):
+`size`, `region`, `labels` comma-separated, `private_ip`, `created`,
+`heartbeat`):
 
 | Field | Meaning |
 | --- | --- |
-| `name`, `class`, `size` | the machine; a rig's size is per role (`{"proxy": ..., "client": ..., "backend": ...}`; in metadata `proxy=...+client=...+backend=...`) |
+| `name`, `class`, `size`, `region` | the machine; a rig's size is per role (`{"proxy": ..., "client": ..., "backend": ...}`; in metadata `proxy=...+client=...+backend=...`) |
 | `vms` | `[{"role", "vm", "id", "ip"}]`: role `main`, or a rig's `proxy`, `client`, `backend`; Azure name, resource id, private IP |
-| `state` | `creating` (vms.py), `ready`, `deleting` (idle: deleting itself), `evicted` (a Spot eviction notice) |
+| `state` | `creating` (the CLI or vms.py), `ready`, `deleting` (idle: deleting itself), `evicted` (a Spot eviction notice) |
 | `created`, `heartbeat`, `last_job_end` | times, RFC 3339 UTC (`2026-12-31T10:00:00Z`) |
 | `slots`, `cpus_per_slot`, `memory_mb_per_slot` | the slots and each one's share |
 | `jobs` | `{"0": "<job id>" or null, ...}`: what each slot runs |
 | `labels` | the labels whose build output (`/mnt/target/<label>`) the machine holds |
 | `idle_minutes`, `max_hours` | the class's limits, as the machine was created with them |
-| `image`, `supervisor` | the image's name, version and commit (`build 2026.1231.233 <commit>`); the supervisor's version |
+| `supervisor` | the supervisor's version |
 
 **Slots.** The cores are split evenly in contiguous ranges (a 48-core
 machine with 2 slots: CPUs 0–23 and 24–47), the memory less a reserve for
-the system (2 GiB and 5%) likewise.
+the system (2 GiB and 5%) likewise. A whole-machine job holds every slot
+and gets all of them.
 
-**Starting a job** (`sudo wafi-job start <id> <slot>`). The supervisor
-reads `jobs/<id>/spec.json` from storage (the spec is the only source of
-the command) and checks it: the class is the machine's; the label matches
-`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; the command is a non-empty list of
-strings (run directly, no shell); `env` maps names to strings; `workdir`
-and `results` are relative paths that stay inside the tree; `cache` lists
-profile names; `timeout_seconds` is positive (at most the class's
-`max_hours`, which is also the default); `lease_id` is a UUID. The job's
-status must still be `queued`, and the tree `/mnt/src/<label>` must exist
-(the CLI copied it). It then acquires the slot's lease with the spec's
-`lease_id` (the CLI holds that lease while it copies the tree; acquiring
-with the same id takes it over) and sets the slot's metadata (`job`,
-`owner`, `label`, `since`). `wafi-job` exits 0 when the job started
-(printing `{"job", "slot", "unit", "machine"}`), 75 when the slot is busy
-or leased by someone else, 2 on a bad request, 1 otherwise.
+**Taking a job.** Every 5 seconds the supervisor lists its slot blobs. A
+slot that is leased, with metadata naming a job it does not run, whose
+`status.json` is still `queued` and whose `spec.json` names this machine,
+is an assignment. It checks the spec (anyone who may write to storage can
+write one, so nothing in it is trusted): the class is the machine's; the
+label matches `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; the command is a non-empty
+list of strings (run directly, no shell); `env` maps names to strings;
+`workdir` and `results` are relative paths that stay inside the tree;
+`cache` lists profile names and `testdata` suite names; `image` is a
+`ghcr.io/huangyingting/` image with a tag or digest (the same rule as the
+CLI's `--image`); `timeout_seconds` is positive (at most the class's
+`max_hours`, which is also the default); `lease_id` is a UUID; the slots
+are this machine's; `source.base` is a commit id and `source.archive` a
+job's `source.tar.gz`. A spec that fails is marked `failed` ("refused:
+..."), and its slots are released. Otherwise it acquires each slot's lease
+with the spec's `lease_id` (the CLI holds them with that id; acquiring with
+the same id takes them over), writes `starting` and starts the job's
+thread. A machine that is deleting itself declines instead: it leaves the
+job `queued` and sets `declined` with the reason, and the CLI allocates
+again.
 
-**How a job runs.** As a transient systemd service, `wafi-job-<id>`, user
-`wafi`, with:
+**Preparing a job.**
 
-- `AllowedCPUs=` the slot's CPUs and `MemoryMax=` its memory (no swap);
-  `CARGO_BUILD_JOBS` = its CPUs;
-- **fixed paths**: the tree `/mnt/src/<label>` is bind-mounted at
-  `/work/src` and the target directory `/mnt/target/<label>` at
-  `/work/target`; the job starts in `/work/src/<workdir>` with
-  `CARGO_TARGET_DIR=/work/target`. Build scripts write absolute paths into
-  the target directory (a native library's `-L` path, for example), so a
-  target directory, or a dependency bundle made from one, is only valid at
-  the path it was built at; with fixed paths, a bundle built for one label
-  is valid for every label;
-- the environment: `HOME=/home/wafi`, `TMPDIR=/mnt/tmp/<id>`, `PATH` with
-  Rust and Go, `WAFI_TEST_DATA=/opt/wafi/testdata`,
-  `WAFI_TEST_GUARD_MODEL=/opt/wafi/testdata/guard-model`, `WAFI_JOB_ID`,
+- **The image**, pulled when the machine does not have it (cloud-init
+  pulled the class's).
+- **The source**: `/mnt/src/<label>` is a git repository whose `origin` is
+  GitHub; the base commit is fetched shallowly (that one commit) when
+  missing, checked out (`checkout --force --detach`, then `clean -fd`:
+  ignored files such as the CRS checkout stay), and the job's archive is
+  applied (`git apply --binary` of `patch.diff`, then the untracked files,
+  with tarfile's `data` filter); the archive's SHA-256 must match the
+  spec's. The tree belongs to uid 1500 (`wafi` in the image).
+- **The test data**: the suites the spec names (`--testdata`) are fetched
+  into `/mnt/testdata` by the tree's `scripts/test/testdata/fetch.sh`, run
+  in the job's image, one fetch at a time on the machine (`flock`);
+  fetch.sh skips a suite that is there at its pin. The directory is shared
+  by the machine's jobs, and a job may fetch more itself (`gate.sh` does).
+- **The dependency bundle** (below).
+
+**How a job runs.** As a container of the spec's image, named
+`wafi-job-<id>`, user `wafi` (the image's), with Docker's init process as
+PID 1 (signals reach the command, so a cancel stops it at once), and:
+
+- `--cpuset-cpus` the slots' CPUs and `--memory` their memory (no swap);
+  `CARGO_BUILD_JOBS` = their CPUs; open files 1,048,576;
+- **fixed paths**: the tree `/mnt/src/<label>` at `/work/src`, the target
+  directory `/mnt/target/<label>` at `/work/target`, the test data
+  `/mnt/testdata` at `/work/testdata`, the machine's Cargo home
+  `/mnt/cargo-home` at `~wafi/.cargo`; the job starts in
+  `/work/src/<workdir>` with `CARGO_TARGET_DIR=/work/target`. Build
+  scripts write absolute paths into the target directory (a native
+  library's `-L` path, for example), so a target directory, or a dependency
+  bundle made from one, is only valid at the path it was built at; with
+  fixed paths, a bundle built for one label is valid for every label;
+- the environment: `WAFI_TEST_DATA=/work/testdata` (and `TESTDATA`),
+  `WAFI_TEST_GUARD_MODEL=/work/testdata/guard-model`, `WAFI_JOB_ID`,
   `WAFI_JOB_SLOT`, `WAFI_MACHINE`, on a rig `WAFI_RIG_PROXY`,
   `WAFI_RIG_CLIENT`, `WAFI_RIG_BACKEND` (the private IPs), then the spec's
   `env`;
-- `RuntimeMaxSec=` the timeout; output (stdout and stderr) appended to
-  `/var/log/wafi-jobs/<id>.log`, which the supervisor appends to
-  `jobs/<id>/log` (lines of its own start with `[machine <time>]`; the log
-  in storage stops at 4 GiB).
+- the network: Docker's bridge, which cannot reach the instance metadata
+  service; a **privileged** job instead gets the host's network,
+  `--privileged` (XDP programs, network namespaces, kTLS), the host's
+  Docker socket and `/lib/modules`;
+- its output (stdout and stderr) appended to a log file on the host,
+  which the supervisor appends to `jobs/<id>/log` (lines of its own start
+  with `[machine <time>]`; the log in storage stops at 4 GiB).
 
-The end: `succeeded` (exit 0), `failed` with the exit code, or `failed`
-with a reason (`timeout`, a signal, `oom-kill`); `cancelled` when
-`jobs/<id>/cancel` appeared or `sudo wafi-job cancel <id>` was run (the
-unit is stopped: SIGTERM, SIGKILL after 30 seconds). The supervisor then
-uploads the results (`tar` of the spec's `results` paths that exist,
-relative to the tree, zstd), writes the final status, saves the dependency
-bundle (below), stops what the job left running, and releases the slot.
-The status blob (`jobs/<id>/status.json`): `id`, `state`, `machine`, `vm`,
-`slot`, `started`, `ended`, `exit_code`, `reason`, `updated`; metadata
-`state`, `owner`, `label`, `class`.
+The end: `succeeded` (exit 0), `failed` with the exit code (and `out of
+memory` when the container was killed for it), `failed` with reason
+`timeout` (the container is stopped when it outlives `timeout_seconds`),
+or `cancelled` when `jobs/<id>/cancel` appeared (the container is stopped:
+SIGTERM, SIGKILL after 30 seconds). The supervisor then uploads the
+results (`tar` of the spec's `results` paths that exist, relative to the
+tree, zstd), writes the final status, saves the dependency bundle (below),
+removes the container and releases the slots. The status blob
+(`jobs/<id>/status.json`): `id`, `state`, `machine`, `vm`, `region`,
+`slot`, `slots`, `started`, `ended`, `exit_code`, `reason`, `updated`;
+metadata `state`, `owner`, `label`, `class`.
 
-**Restarts.** The jobs are units of their own: when the supervisor
+**Restarts.** The jobs are containers of their own: when the supervisor
 restarts (a crash; systemd restarts it after 5 seconds), they go on, and it
 follows them again from its state in `/var/lib/wafi-machine/jobs/`
-(re-acquiring each slot's lease with the same id).
+(re-acquiring each slot's lease with the same id); a job it had taken but
+not started yet is prepared and started again.
 
 **Dependency bundles** ([build caches](#build-caches)). For each profile in
 the spec's `cache` (the CLI's default: `release`): when the label's target
 directory has no `<profile>/` yet (a cold start), the supervisor downloads
 `cache/deps/<profile>-<key>.tar.zst`, where the key is the first 32
 hexadecimal digits of the SHA-256 of `Cargo.lock`, the compiler's `rustc
--vV` and the profile, and extracts it: `cargo-home/` into `~wafi/.cargo`
-(registry files that exist already are kept) and `target/` into the
-label's target directory. After a job that succeeded, when no bundle has
-that key yet, it makes one: the Cargo registry and git checkouts, and
-`target/<profile>/{deps,build,.fingerprint}` without the workspace's own
-crates (named by `cargo metadata --no-deps`), and uploads it. Both of
-Cargo's layouts of a profile directory are handled: before Cargo 1.101,
-`deps/lib<crate>-<hash>.rlib`, `build/<package>-<hash>/` and
-`.fingerprint/<package>-<hash>/`; from 1.101 on, `build/<package>/<hash>/`
-for everything. Extraction
-uses Python's tarfile `data` filter (no absolute paths, no `..`, no links
-out of the directory, no device or set-user-id files).
+-vV` (run in the job's image) and the profile, and extracts it:
+`cargo-home/` into the machine's Cargo home (registry files that exist
+already are kept) and `target/` into the label's target directory. After a
+job that succeeded, when no bundle has that key yet, it makes one: the
+Cargo registry and git checkouts, and `target/<profile>/{deps,build,.fingerprint}`
+without the workspace's own crates (named by `cargo metadata --no-deps`, in
+the image), and uploads it. Both of Cargo's layouts of a profile directory
+are handled: before Cargo 1.101, `deps/lib<crate>-<hash>.rlib`,
+`build/<package>-<hash>/` and `.fingerprint/<package>-<hash>/`; from 1.101
+on, `build/<package>/<hash>/` for everything. Extraction uses Python's
+tarfile `data` filter (no absolute paths, no `..`, no links out of the
+directory, no device or set-user-id files).
 
 **Spot eviction.** Every 5 seconds the supervisor reads the instance
 metadata service's scheduled events. On a `Preempt` event for its VM
@@ -790,9 +841,11 @@ metadata service's scheduled events. On a `Preempt` event for its VM
 running job `evicted` with its log so far; `machine run` resubmits it
 elsewhere.
 
-**Idle.** When no job has run, and no `wafi-job` request came, for the
-machine's `idle_minutes`, the supervisor sets the record's state to
-`deleting`, deletes its slot blobs and the record, and deletes its VM
+**Idle.** When no job has run for the machine's `idle_minutes` (an
+assignment counts as activity), the supervisor sets the record's state to
+`deleting`, lists its slots once more (an assignment that arrived meanwhile
+keeps the machine: it goes back to `ready`), moves the usage ledger's
+`last_seen` on, deletes its slot blobs and the record, and deletes its VM
 through Azure Resource Manager with its identity's
 `wafi-machine-self-delete` role (a rig's client deletes all three VMs).
 If the deletion fails, it marks itself `ready` again and retries 5 minutes
@@ -850,30 +903,34 @@ Roles, as `infra/machines/setup.sh` and `vms.py create` assign them:
 | --- | --- | --- | --- |
 | a person or agent using machines (`setup.sh --user`) | Virtual Machine Contributor | resource group `wafi-machines` | creating, listing and deleting VMs |
 | | Network Contributor | resource group `wafi-machines` | the VMs' NICs and public IPs |
-| | Virtual Machine Administrator Login | resource group `wafi-machines` | `az ssh` to a machine, with sudo (Entra ID login) |
+| | Virtual Machine Administrator Login | resource group `wafi-machines` | `az ssh` to a machine made with `vms.py create --ssh` (debugging only) |
 | | Storage Blob Data Contributor | resource group `wafi-machines` (the storage account) | records, leases, jobs, bundles |
-| | Reader | resource group `wafi-machines` | the gallery's images, the role definitions |
+| | Reader | resource group `wafi-machines` | the role definitions |
 | | Role Based Access Control Administrator, **conditioned**: it may only assign or delete the roles Storage Blob Data Contributor and `wafi-machine-self-delete` | resource group `wafi-machines` | giving each new machine's identity its two roles |
-| | Virtual Machine Contributor | the subnet `AgentOS-vnet/default` (resource group `agentos`) | joining the machines' NICs to the shared subnet |
 | a machine's managed identity (system-assigned) | Storage Blob Data Contributor | the storage account | registering, leases, logs, results, bundles |
 | | `wafi-machine-self-delete` (custom: read and delete a VM, NIC, public IP, disk) | its own VM, NIC and public IP (a rig's client: all three VMs') | deleting itself when idle |
 | the reaper (managed identity `wafi-machines-reaper`; GitHub OIDC, environment `machines`, from `dev`) | Virtual Machine Contributor | resource group `wafi-machines` | deleting VMs and disks |
 | | Network Contributor | resource group `wafi-machines` | deleting orphaned NICs and IPs |
 | | Storage Blob Data Contributor | the containers `machines`, `slots` and `jobs` only | reading records, deleting stale ones, marking lost jobs failed |
-| building an image (`build.sh`) | Contributor (or Owner) | resource group `wafi-machines` | the temporary VM and the gallery's image versions |
 
 - **Jobs are trusted.** Only people with the roles above can submit jobs,
-  and a job runs repository code as `wafi`, who has sudo on its machine
-  (the gate needs it). A job can therefore use its machine's identity (any
-  process on a VM can ask the instance metadata service for a token): write
-  to storage and delete its own machine, nothing else. Two jobs on one
-  machine are separated by cgroups for resources, not for security.
-- SSH uses Entra ID login (`az ssh vm` / `az ssh config`), so no SSH key is
-  handed out or stored: a VM's admin account's key is thrown away when the
-  VM is created. The network security group admits nothing from outside
-  the VNet, and the CLI reaches a machine's private IP from inside it. A
-  rig's three VMs share an SSH key of their own for the job user, made at
-  creation and existing only on them.
+  and a job runs repository code. A job in a container on Docker's bridge
+  cannot reach the instance metadata service (an `iptables` rule in
+  `DOCKER-USER`), so it cannot get the machine's identity's token; a
+  **privileged** job (host network, `--privileged`, the host's Docker) can:
+  it could then write to storage and delete its own machine, nothing else.
+  Two jobs on one machine are separated by containers and cgroups for
+  resources, not for a hostile job.
+- **The spec is checked on the machine**: the supervisor runs only
+  `ghcr.io/huangyingting/` images, paths that stay in the tree, and a
+  commit id plus an archive in storage as the source; a job's command runs
+  in its container, never in a shell of the host.
+- **Nothing connects to a machine.** The network security group admits
+  nothing from outside the region's VNet; the machines poll storage. A
+  VM's admin account's key is thrown away when the VM is created; `az ssh`
+  works only on a machine made with `vms.py create --ssh`. A rig's three
+  VMs share an SSH key of their own, made at creation and existing only on
+  them.
 - The storage account has shared-key access off and anonymous access off;
   every access is an Entra identity's.
 - GitHub-hosted runners never reach these machines, and there are no
@@ -892,7 +949,6 @@ Roles, as `infra/machines/setup.sh` and `vms.py create` assign them:
 | the supervisor restarts (a crash; systemd restarts it) | the jobs go on in their own units; it follows them again and takes their leases back with the same ids |
 | a new machine's identity cannot reach storage yet (role assignments take a few minutes to apply) | the supervisor retries for up to 10 minutes; the record stays `creating`; a machine still `creating` after 30 minutes is deleted by the reaper |
 | the idle deletion fails | the supervisor marks itself `ready` again and retries 5 minutes later; the reaper deletes a machine idle for `idle_minutes` + 30 minutes |
-| an image build is interrupted | its exit trap deletes the temporary VM; if that did not run, the reaper deletes it after 6 hours |
 | no Spot capacity for any size of the class, or no quota | with no machine of the class to wait for, `machine run` says so and exits 3; with `--fallback github` a gate job runs on GitHub instead (`gh workflow run ci.yml --ref ci/<label>`); with machines of the class busy, it waits for them |
 | two agents race for one slot | the slot's lease decides, right after allocation and before anything is copied; the loser allocates again. Two agents that choose the same new machine name: the create-only write of its record decides |
 | a machine does not take an assigned job (its supervisor is dead or declines) | after 3 minutes (at once when it declines) the CLI releases the slot, avoids that machine for this request and allocates again; after three such machines it exits 3 |
@@ -902,18 +958,18 @@ Roles, as `infra/machines/setup.sh` and `vms.py create` assign them:
 
 ## Cost
 
-Nothing runs or is billed while no job runs, except the storage and the
-images (southeastasia list prices, 2026-12-31):
+Nothing runs or is billed while no job runs, except the storage
+(Spot prices of 2026-12-31, `[prices]` in the inventory):
 
 | Item | Cost |
 | --- | --- |
-| Spot VMs | while a job runs, and `idle_minutes` after it: a `build` machine (D48ds_v5) US$0.63 an hour, a rig (three VMs) US$0.37, a `quiet` machine US$0.08–0.11 |
+| Spot VMs | while a job runs, and `idle_minutes` after it: a `build` machine (D48ds_v5) US$0.54 an hour in centralindia (US$0.63 in southeastasia), a rig (three VMs) about US$0.32, a `quiet` machine US$0.05–0.09; at most `monthly_machine_hours` (400) machine-hours a month are started (the cost guard); `machine cost` reports the month |
 | public IP, NIC | with their VM only (deleted with it); a Standard public IP is US$0.005 an hour |
 | OS disk | none (ephemeral, on the VM's local disk); a size without a local disk gets a Premium SSD deleted with the VM |
 | storage account `wafimachines` (leases, records, jobs for 30 days, dependency bundles for 14 days after their last use) | about US$1–5 a month, mostly the bundles |
-| image gallery `wafi_machines` (one version each of `build`, `rig`, `build-arm64`, about 30 GB each, one replica, Standard_LRS) | about US$1.50 a month per image |
+| the job image | none (ghcr.io, public) |
 | the reaper | none (GitHub Actions minutes of a public repository; a managed identity) |
-| building an image | a D16ds_v5 Spot VM (US$0.21 an hour) and a 64 GB Premium SSD for about 30 minutes |
+| VNets, network security groups | none |
 
 ## Command reference: the contract for agents
 

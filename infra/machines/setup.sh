@@ -12,8 +12,8 @@
 #
 # What it makes, in resource group wafi-machines (infra/machines.toml):
 #   the storage account (shared key off, public blob access off), its
-#   containers and lifecycle rules; the image gallery and its image
-#   definitions; the network security group; the custom role
+#   containers and lifecycle rules; a VNet, subnet and network security
+#   group per region of the inventory (vms.py network); the custom role
 #   wafi-machine-self-delete; the reaper's identity (a user-assigned managed
 #   identity with a federated credential for GitHub's OIDC tokens) and its
 #   roles; the users' roles.
@@ -24,14 +24,12 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 REPO_SLUG=huangyingting/wafi
 inv() { python3 "$HERE/inventory.py" get "$@"; }
 SUB=$(inv defaults.subscription) LOC=$(inv defaults.location) RG=$(inv defaults.resource_group)
-SA=$(inv defaults.storage_account) GALLERY=$(inv defaults.gallery) NSG=$(inv defaults.nsg)
-VNET=$(inv defaults.vnet) SUBNET_NAME=$(inv defaults.subnet)
-SUBNET=$VNET/subnets/$SUBNET_NAME
+SA=$(inv defaults.storage_account)
 RGID=/subscriptions/$SUB/resourceGroups/$RG
 SAID=$RGID/providers/Microsoft.Storage/storageAccounts/$SA
 REAPER=wafi-machines-reaper
 SELF_DELETE=wafi-machine-self-delete
-CONTAINERS=(slots machines tickets jobs cache)
+CONTAINERS=(slots machines tickets jobs cache usage)
 
 users=() github=0
 while [ $# -gt 0 ]; do
@@ -85,38 +83,20 @@ if [ "$got" = "$policy" ]; then have "lifecycle rules"; else
   made "lifecycle rules (jobs/ 30 days, cache/ 14 days unread, tickets/ 1 day)"
 fi
 
-echo "image gallery $GALLERY"
-if az sig show -g "$RG" -r "$GALLERY" -o none 2>/dev/null; then have "$GALLERY"; else
-  az sig create -g "$RG" -r "$GALLERY" -l "$LOC" --description "WaFi machine images (docs/development/machines.md)" -o none
-  made "$GALLERY"
-fi
-# Trusted Launch (secure boot, virtual TPM): the images are captured from
-# Trusted Launch VMs, and the machines run as such.
-for def in build:x64 rig:x64 build-arm64:Arm64; do
-  name=${def%%:*} arch=${def#*:}
-  sec=$(az sig image-definition show -g "$RG" -r "$GALLERY" -i "$name" \
-    --query "features[?name=='SecurityType'].value | [0]" -o tsv 2>/dev/null || echo missing)
-  if [ "$sec" = TrustedLaunch ]; then have "image definition $name"; continue; fi
-  if [ "$sec" != missing ]; then # features cannot change: recreate a definition without versions
-    if [ -n "$(az sig image-version list -g "$RG" -r "$GALLERY" -i "$name" --query '[].name' -o tsv)" ]; then
-      echo "setup.sh: image definition $name has security type $sec and versions; delete them first" >&2; exit 1
-    fi
-    az sig image-definition delete -g "$RG" -r "$GALLERY" -i "$name" -o none
+# One VNet, subnet and network security group (no inbound rule) per region
+# machines run in; vms.py makes them the same way when a region is new.
+for region in $(inv defaults.regions); do
+  echo "network $region"
+  if az network vnet show -g "$RG" -n "wafi-machines-$region-vnet" -o none 2>/dev/null &&
+      az network nsg show -g "$RG" -n "wafi-machines-$region-nsg" -o none 2>/dev/null; then
+    rules=$(az network nsg rule list -g "$RG" --nsg-name "wafi-machines-$region-nsg" \
+      --query "length([?direction=='Inbound'])" -o tsv)
+    [ "$rules" = 0 ] || { echo "setup.sh: wafi-machines-$region-nsg has $rules inbound rules; remove them" >&2; exit 1; }
+    have "wafi-machines-$region-vnet, -nsg (no inbound rules)"
+  else
+    python3 "$HERE/vms.py" network "$region" >/dev/null; made "wafi-machines-$region-vnet, -nsg"
   fi
-  az sig image-definition create -g "$RG" -r "$GALLERY" -i "$name" -l "$LOC" --os-type Linux --os-state Generalized \
-    --hyper-v-generation V2 --architecture "$arch" --publisher WaFi --offer machines --sku "$name" \
-    --features "SecurityType=TrustedLaunch IsAcceleratedNetworkSupported=true" -o none
-  made "image definition $name ($arch, Trusted Launch)"
 done
-
-echo "network security group $NSG"
-if az network nsg show -g "$RG" -n "$NSG" -o none 2>/dev/null; then
-  rules=$(az network nsg rule list -g "$RG" --nsg-name "$NSG" --query "length([?direction=='Inbound'])" -o tsv)
-  [ "$rules" = 0 ] || { echo "setup.sh: $NSG has $rules inbound rules of its own; remove them" >&2; exit 1; }
-  have "$NSG (no inbound rules)"
-else
-  az network nsg create -g "$RG" -n "$NSG" -l "$LOC" -o none; made "$NSG"
-fi
 
 echo "custom role $SELF_DELETE"
 role_json=$(jq --arg scope "$RGID" '.AssignableScopes = [$scope]' "$HERE/self-delete-role.json")
@@ -196,8 +176,6 @@ for u in "${users[@]}"; do
     role "$uid" User "$r" "$RGID"
   done
   role "$uid" User "Role Based Access Control Administrator" "$RGID" "$cond"
-  # Joining the machines' NICs to the shared subnet.
-  role "$uid" User "Virtual Machine Contributor" "$SUBNET"
 done
 
 if [ $github = 1 ]; then

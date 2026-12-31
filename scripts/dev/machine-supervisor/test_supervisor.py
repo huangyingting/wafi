@@ -15,6 +15,11 @@ import supervisor as s  # noqa: E402
 class FakeMachine:
     cls = "build"
     max_hours = 24
+    slots = 2
+
+
+IMAGE = "ghcr.io/huangyingting/wafi-build@sha256:" + "d" * 64
+LEASE = "11111111-2222-3333-4444-555555555555"
 
 
 class Tests(unittest.TestCase):
@@ -33,25 +38,77 @@ class Tests(unittest.TestCase):
         self.assertEqual(r[0][1], 24)
         self.assertTrue(80_000 < r[0][2] < 96 * 1024)
         self.assertEqual(s.slot_resources(1, cpus=8, mem_kib=32 << 20)[0][:2], ("0-7", 8))
+        self.assertEqual(s.cpu_list(["0-23", "24-47"]), "0-47")
+        self.assertEqual(s.cpu_list(["24-47"]), "24-47")
 
     def spec(self, **kw):
-        base = {"id": "j1", "class": "build", "label": "wt-a", "command": ["cargo", "test"]}
+        base = {"id": "j1", "class": "build", "label": "wt-a", "command": ["cargo", "test"], "image": IMAGE,
+                "lease_id": LEASE, "slot": 1, "source": {"base": "a" * 40, "archive": "jobs/j1/source.tar.gz",
+                                                          "sha256": "f" * 64}}
         base.update(kw)
         return base
 
     def test_validate(self):
-        v = s.validate(self.spec(results=["report.txt", "logs/"], cache=["release"]), "j1", FakeMachine)
+        v = s.validate(self.spec(results=["report.txt", "logs/"], cache=["release"], testdata=["json", "crs"]),
+                       "j1", FakeMachine)
         self.assertEqual(v["workdir"], ".")
         self.assertEqual(v["results"], ["report.txt", "logs"])
         self.assertEqual(v["timeout"], 24 * 3600)
+        self.assertEqual((v["slots"], v["privileged"], v["testdata"]), ([1], False, ["json", "crs"]))
+        self.assertEqual(s.validate(self.spec(slots=[1, 0], privileged=True), "j1", FakeMachine)["slots"], [0, 1])
         self.assertEqual(s.validate(self.spec(timeout_seconds=10**9), "j1", FakeMachine)["timeout"], 24 * 3600)
+        # A resubmission runs the first job's archive.
+        s.validate(self.spec(source={"base": "a" * 40, "archive": "jobs/j0/source.tar.gz"}), "j1", FakeMachine)
         bad = [self.spec(id="j2"), self.spec(label="../x"), self.spec(label=".."), self.spec(command="ls"),
                self.spec(command=[]), self.spec(workdir="/etc"), self.spec(workdir="a/../../b"),
                self.spec(results=["../../etc/shadow"]), self.spec(env={"A B": "x"}), self.spec(cache=["../x"]),
-               self.spec(**{"class": "rig"}), self.spec(timeout_seconds=-1)]
+               self.spec(**{"class": "rig"}), self.spec(timeout_seconds=-1), self.spec(lease_id="x"),
+               self.spec(slot=2), self.spec(slots=[0, 0]), self.spec(testdata=["../x"]),
+               self.spec(source={"base": "main", "archive": "jobs/j1/source.tar.gz"}),
+               self.spec(source={"base": "a" * 40, "archive": "cache/x.tar.gz"}),
+               self.spec(source={"base": "a" * 40, "archive": "jobs/../x/source.tar.gz"})]
         for b in bad:
             with self.assertRaises(s.Refused, msg=b):
                 s.validate(b, "j1", FakeMachine)
+
+    def test_image_allow_list(self):
+        for ok in (IMAGE, "ghcr.io/huangyingting/wafi-build:20270101", "ghcr.io/huangyingting/x/y:sha-abc"):
+            s.validate(self.spec(image=ok), "j1", FakeMachine)
+        for bad in ("docker.io/library/ubuntu:24.04", "ghcr.io/evil/wafi-build:1",
+                    "ghcr.io/huangyingting.evil.example/x:1", "ghcr.io/huangyingting/x", None,
+                    "ghcr.io/huangyingting/x:1 --privileged"):
+            with self.assertRaises(s.Refused, msg=bad):
+                s.validate(self.spec(image=bad), "j1", FakeMachine)
+
+    def test_the_same_allow_list_as_the_cli(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+        from machinelib import config
+        self.assertEqual(s.IMAGE_RE.pattern, config._TRIAL_IMAGE.pattern)
+
+    def test_apply_source_matches_the_cli(self):
+        """An archive made by scripts/dev/machinelib/source.py, applied by the
+        supervisor on a checkout of its base, gives the worktree back."""
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+        from machinelib import source
+
+        def git(cwd, *a):
+            subprocess.run(["git", "-c", "user.email=t@e", "-c", "user.name=t", *a], cwd=cwd, check=True,
+                           capture_output=True)
+        with tempfile.TemporaryDirectory() as d:
+            origin, tree, out = (os.path.join(d, x) for x in ("o.git", "tree", "out"))
+            git(d, "init", "-q", "--bare", "-b", "dev", origin)
+            git(d, "clone", "-q", origin, tree)
+            pathlib.Path(tree, "a.txt").write_text("one\n")
+            git(tree, "add", "-A")
+            git(tree, "commit", "-q", "-m", "base")
+            git(tree, "push", "-q", "origin", "HEAD:dev")
+            pathlib.Path(tree, "a.txt").write_text("two\n")
+            pathlib.Path(tree, "new.txt").write_text("untracked\n")
+            src = source.pack(tree)
+            git(d, "clone", "-q", origin, out)
+            s.apply_source(src.archive, out)
+            self.assertEqual(pathlib.Path(out, "a.txt").read_text(), "two\n")
+            self.assertEqual(pathlib.Path(out, "new.txt").read_text(), "untracked\n")
 
     def test_bundle_round_trip(self):
         if subprocess.run(["which", "zstd"], capture_output=True).returncode:

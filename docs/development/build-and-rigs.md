@@ -7,10 +7,10 @@ and backend VMs), driven by scripts on one development machine
 `rig-lease.sh`, `rig-idle.sh`, `scripts/perf/proxies/up.sh` and others).
 Those VMs were deleted, and one scheduler replaces the scripts:
 **[machines.md](machines.md)** describes it, from the inventory of machine
-classes to the image build, the supervisor on each machine and the
-reaper. Machines are now created from an image when a job needs one and
-delete themselves when idle; any agent or person with the Azure roles can
-use them, from any machine in the VNet, through `scripts/dev/machine`.
+classes to the job image, the supervisor on each machine and the reaper.
+Machines are now created when a job needs one and delete themselves when
+idle; any agent or person with the Azure roles can use them, from
+anywhere, through `scripts/dev/machine`.
 
 The old scripts stay in the repository until each use has moved
 ([machines.md, migration](machines.md#migration-from-the-old-scripts));

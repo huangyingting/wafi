@@ -18,8 +18,8 @@ def everywhere(n):
     return {r: n for r in REGIONS}
 
 
-def create(klass="build", regions=REGIONS, sizes=BUILD, cpu=None):
-    return Create(klass, f"{klass}-tok", tuple(regions), tuple(sizes), cpu)
+def create(klass="build", regions=REGIONS, sizes=BUILD, cpu=None, skipped=()):
+    return Create(klass, f"{klass}-tok", tuple(regions), tuple(sizes), cpu, tuple(skipped))
 
 
 def allocate(inv, r, snap):
@@ -212,7 +212,8 @@ class AllocateTest(unittest.TestCase):
 
     def test_region_order_and_capacity_fallback(self):
         snap = Snapshot(quota=everywhere(240), no_capacity=frozenset({REGIONS[0]}))
-        self.assertEqual(allocate(INV, req(), snap), create(regions=REGIONS[1:]))
+        self.assertEqual(allocate(INV, req(), snap),
+                         create(regions=REGIONS[1:], skipped=(f"{REGIONS[0]}: no Spot capacity or quota",)))
 
     def test_no_capacity_anywhere(self):
         snap = Snapshot(quota=everywhere(240), no_capacity=frozenset(REGIONS))
@@ -230,6 +231,8 @@ class AllocateTest(unittest.TestCase):
         quota = {REGIONS[0]: 16, REGIONS[1]: 32, REGIONS[2]: 0}
         d = allocate(INV, req(), Snapshot(quota=quota))
         self.assertEqual(d.regions, (REGIONS[1],) + REGIONS[3:])
+        self.assertEqual(d.skipped, (f"{REGIONS[0]}: 16 Spot vCPUs of quota free, 32 needed",
+                                     f"{REGIONS[2]}: 0 Spot vCPUs of quota free, 32 needed"))
 
     def test_quota_exhausted(self):
         d = alloc.allocate(INV, req(), Snapshot(quota=everywhere(16)))

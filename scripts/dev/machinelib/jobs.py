@@ -81,6 +81,8 @@ class JobSpec:
     slots: list[int] = field(default_factory=list)
     created: str = field(default_factory=records.iso)
     resubmit_of: str = ""
+    # The machine creations tried for the job: {region, outcome, message, at}.
+    attempts: list[dict] = field(default_factory=list)
 
     def to_json(self) -> bytes:
         d = dataclasses.asdict(self)
@@ -328,6 +330,7 @@ class Submitter:
             held.append(slot)
             self.keeper.add("slots", slot, spec.lease_id)
         spec.machine, spec.slot, spec.slots = d.machine, d.all_slots()[0], list(d.all_slots())
+        spec.attempts = list(self.attempts)
         write_spec(svc, spec)
         for slot in names:
             svc.store.set_metadata("slots", slot, {"job": spec.id, "owner": spec.owner, "label": spec.label,
@@ -425,6 +428,11 @@ def make_machine(svc: Services, d: alloc.Create, owner: str, who: str, attempted
         return Made(False)
     cost.record(svc.store, d.machine, d.klass, d.sizes[0], "", owner, svc.clock())
     made = Made(False)
+    for why in d.skipped:
+        region, _, reason = why.partition(": ")
+        svc.say(f"{who}: skipping {region}: {reason}")
+        if attempted:
+            attempted({"region": region, "outcome": "skipped", "message": reason, "at": records.iso(svc.clock())})
     try:
         for region in d.regions:
             svc.say(f"{who}: creating {d.machine} in {region} ({', '.join(d.sizes)}, Spot); "

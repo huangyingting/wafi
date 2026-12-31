@@ -1,59 +1,74 @@
 #!/usr/bin/env python3
 """The WaFi machine supervisor (docs/development/machines.md, "The supervisor").
 
-A systemd service on every machine (wafi-machine-supervisor.service). It
-registers the machine in storage, runs jobs in slots (transient systemd
-units with the slot's CPUs and memory), holds and renews their slot leases,
-appends their logs to storage, uploads their results, restores and saves
-the dependency bundles, watches for Spot eviction, and deletes its own VM
-after the class's idle time with no job. Storage and Azure are reached with
-the VM's managed identity; there are no keys.
+A systemd service on every machine (wafi-machine-supervisor.service,
+installed by cloud-init when infra/machines/vms.py creates the machine).
+Machines pull their work: nothing connects to a machine. The supervisor
 
-The machine's settings come from its tags (create-vm.sh writes them):
+- registers the machine in storage (its record and one blob per slot) and
+  rewrites the record every minute (the heartbeat);
+- polls its slots: a slot leased with metadata naming a queued job is an
+  assignment (scripts/dev/machine leased it with the job's lease id); it
+  takes the lease(s) over with the same id, or declines the job;
+- checks the job's spec (the image allow-list included), fetches the base
+  commit from GitHub and applies the job's source archive, fetches the test
+  data suites the job names, restores the dependency bundle;
+- runs the job as a container of the job's image, in the slot's CPUs and
+  memory (a privileged job: the whole machine, host network, Docker), and
+  appends its log to storage as it grows;
+- uploads the results, writes the final status, saves the dependency
+  bundle, releases the slots;
+- follows its containers again after a restart, watches for Spot eviction,
+  moves the usage ledger's last_seen on, and deletes its own VM after the
+  class's idle time.
+
+The machine's settings come from its tags (vms.py writes them):
 wafi-machine, wafi-class, wafi-role, wafi-slots, wafi-idle-minutes,
-wafi-max-hours, wafi-storage, wafi-lease-seconds.
-
-Requests arrive on a Unix socket, root only, from `wafi-job` (run with sudo
-over SSH by scripts/dev/machine): start, cancel, ping, status.
+wafi-max-hours, wafi-storage, wafi-lease-seconds, wafi-stale-minutes,
+wafi-instance. Storage and Azure are reached with the VM's managed
+identity; there are no keys.
 """
 
 import datetime
 import hashlib
+import io
 import json
 import os
-import pwd
 import re
 import shutil
 import signal
-import socket
-import socketserver
 import subprocess
 import sys
 import tarfile
 import threading
 import time
 import traceback
-import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import blob  # noqa: E402
 
-VERSION = "1"
+VERSION = "2"
 STATE_DIR = os.environ.get("WAFI_MACHINE_STATE", "/var/lib/wafi-machine")
-SOCKET = os.environ.get("WAFI_MACHINE_SOCKET", "/run/wafi-machine/control.sock")
 LOG_DIR = "/var/log/wafi-jobs"
-SRC, TARGET, CACHE, TMP = "/mnt/src", "/mnt/target", "/mnt/cache", "/mnt/tmp"
-WORK_SRC, WORK_TARGET = "/work/src", "/work/target"  # what a job sees (bind mounts)
-JOB_USER = "wafi"
-RUNUSER = "/usr/sbin/runuser"
-TESTDATA = "/opt/wafi/testdata"
+SRC, TARGET, CACHE = "/mnt/src", "/mnt/target", "/mnt/cache"
+TESTDATA, CARGO_HOME = "/mnt/testdata", "/mnt/cargo-home"
+# What a job sees (bind mounts into its container).
+WORK_SRC, WORK_TARGET, WORK_TESTDATA, WORK_LOG = "/work/src", "/work/target", "/work/testdata", "/work/.log"
+JOB_HOME = "/home/wafi"
+# The job image's user (ghcr.io/huangyingting/wafi-build: wafi, uid 1500).
+JOB_UID = 1500
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 PROFILE_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+SUITE_RE = re.compile(r"^[a-z0-9_]{1,40}$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+# The images a job may run in: scripts/dev/machinelib/config.trial_image's rule.
+IMAGE_RE = re.compile(r"^ghcr\.io/huangyingting/[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*"
+                      r"(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127}|@sha256:[0-9a-f]{64})$")
+REPO_URL = "https://github.com/huangyingting/wafi.git"
 LOG_CAP = 4 << 30
-EXIT_BUSY = 75
 TERMINAL = ("succeeded", "failed", "cancelled", "evicted")
 
 
@@ -70,11 +85,7 @@ def say(msg):
 
 
 class Refused(Exception):
-    """A request the supervisor does not carry out; code is wafi-job's exit code."""
-
-    def __init__(self, code, msg):
-        super().__init__(msg)
-        self.code = code
+    """A job the supervisor does not run: its spec is wrong."""
 
 
 def run(cmd, **kw):
@@ -84,44 +95,65 @@ def run(cmd, **kw):
 def relative(path, what):
     """A path inside the tree: relative, normalised, not leaving it."""
     if not isinstance(path, str) or not path or path.startswith("/") or "\0" in path:
-        raise Refused(2, f"{what}: not a relative path: {path!r}")
+        raise Refused(f"{what}: not a relative path: {path!r}")
     norm = os.path.normpath(path)
     if norm == ".." or norm.startswith("../"):
-        raise Refused(2, f"{what}: leaves the tree: {path!r}")
+        raise Refused(f"{what}: leaves the tree: {path!r}")
     return norm
 
 
 def validate(spec, job_id, machine):
-    """Checks a job spec (jobs/ID/spec.json, written by scripts/dev/machine)."""
+    """Checks a job spec (jobs/ID/spec.json, written by scripts/dev/machine).
+    Anyone who may write to storage can write one, so nothing in it is
+    trusted: the image must come from ghcr.io/huangyingting/."""
     if not isinstance(spec, dict) or spec.get("id") != job_id:
-        raise Refused(2, "spec.json: id does not match the job")
+        raise Refused("spec.json: id does not match the job")
     if spec.get("class") not in (None, machine.cls):
-        raise Refused(2, f"spec.json: class {spec.get('class')!r}, this machine is {machine.cls}")
+        raise Refused(f"spec.json: class {spec.get('class')!r}, this machine is {machine.cls}")
     label = spec.get("label")
     if not isinstance(label, str) or not LABEL_RE.match(label) or label in (".", ".."):
-        raise Refused(2, f"spec.json: bad label {label!r}")
+        raise Refused(f"spec.json: bad label {label!r}")
     cmd = spec.get("command")
     if not isinstance(cmd, list) or not cmd or not all(isinstance(a, str) and "\0" not in a for a in cmd):
-        raise Refused(2, "spec.json: command must be a non-empty list of strings")
+        raise Refused("spec.json: command must be a non-empty list of strings")
     env = spec.get("env") or {}
     if not isinstance(env, dict) or not all(
             isinstance(k, str) and ENV_RE.match(k) and isinstance(v, str) and "\0" not in v for k, v in env.items()):
-        raise Refused(2, "spec.json: env must map names to strings")
+        raise Refused("spec.json: env must map names to strings")
     workdir = relative(spec.get("workdir") or ".", "workdir")
     results = [relative(p, "results") for p in spec.get("results") or []]
     cache = spec.get("cache") or []
     if not isinstance(cache, list) or not all(isinstance(p, str) and PROFILE_RE.match(p) for p in cache):
-        raise Refused(2, "spec.json: cache must list profile names")
+        raise Refused("spec.json: cache must list profile names")
+    testdata = spec.get("testdata") or []
+    if not isinstance(testdata, list) or not all(isinstance(p, str) and SUITE_RE.match(p) for p in testdata):
+        raise Refused("spec.json: testdata must list suite names")
+    image = spec.get("image")
+    if not isinstance(image, str) or not IMAGE_RE.match(image):
+        raise Refused(f"spec.json: image {image!r} is not allowed (ghcr.io/huangyingting/ only)")
     limit = int((machine.max_hours or 24) * 3600)
     timeout = spec.get("timeout_seconds") or limit
     if not isinstance(timeout, int) or timeout <= 0:
-        raise Refused(2, "spec.json: timeout_seconds must be a positive integer")
+        raise Refused("spec.json: timeout_seconds must be a positive integer")
     lease = spec.get("lease_id")
-    if lease is not None and not (isinstance(lease, str) and UUID_RE.match(lease)):
-        raise Refused(2, "spec.json: lease_id must be a UUID")
+    if not (isinstance(lease, str) and UUID_RE.match(lease)):
+        raise Refused("spec.json: lease_id must be a UUID")
+    slots = spec.get("slots") or [spec.get("slot")]
+    if not all(isinstance(n, int) and 0 <= n < machine.slots for n in slots) or len(set(slots)) != len(slots):
+        raise Refused(f"spec.json: slots {slots!r} (this machine has 0..{machine.slots - 1})")
+    src = spec.get("source") or {}
+    base, archive = src.get("base"), src.get("archive")
+    if not (isinstance(base, str) and SHA_RE.match(base)):
+        raise Refused(f"spec.json: source.base {base!r} is not a commit id")
+    # The job's own archive, or an earlier job's (a resubmission).
+    if not (isinstance(archive, str) and re.fullmatch(r"jobs/[A-Za-z0-9][A-Za-z0-9._-]{0,79}/source\.tar\.gz",
+                                                       archive)):
+        raise Refused(f"spec.json: source.archive {archive!r}")
     return {"label": label, "command": cmd, "env": env, "workdir": workdir, "results": results, "cache": cache,
-            "timeout": min(timeout, limit), "owner": str(spec.get("owner", "")), "priority": str(spec.get("priority", "")),
-            "class": machine.cls, "lease_id": lease}
+            "testdata": testdata, "image": image, "privileged": spec.get("privileged") is True,
+            "timeout": min(timeout, limit), "owner": str(spec.get("owner", "")),
+            "priority": str(spec.get("priority", "")), "class": machine.cls, "lease_id": lease,
+            "slots": sorted(slots), "base": base, "archive": archive, "sha256": str(src.get("sha256") or "")}
 
 
 def ascii_meta(meta):
@@ -138,8 +170,9 @@ def record_metadata(rec):
     if isinstance(size, dict):
         size = "+".join(f"{k}={v}" for k, v in size.items())
     return ascii_meta({"class": rec.get("class"), "state": rec.get("state"), "slots": rec.get("slots", 1),
-                       "size": size, "labels": ",".join(rec.get("labels") or []), "private_ip": main.get("ip"),
-                       "created": rec.get("created"), "heartbeat": rec.get("heartbeat")})
+                       "size": size, "region": rec.get("region"), "labels": ",".join(rec.get("labels") or []),
+                       "private_ip": main.get("ip"), "created": rec.get("created"),
+                       "heartbeat": rec.get("heartbeat")})
 
 
 def workspace_entry(entry, workspace):
@@ -170,11 +203,7 @@ class Machine:
         self.vm = compute["name"]
         self.vm_id = compute["resourceId"]
         self.size = compute["vmSize"]
-        try:  # "<image> <version> <commit>", written by scripts/dev/machine-image/build.sh
-            with open("/opt/wafi-machine/image") as f:
-                self.image = f.read().strip()
-        except OSError:
-            self.image = (compute.get("storageProfile", {}).get("imageReference", {}) or {}).get("id", "")
+        self.region = compute.get("location", "").lower()
         self.ip = meta["network"]["interface"][0]["ipv4"]["ipAddress"][0]["privateIpAddress"]
         self.name = tags.get("wafi-machine", self.vm)
         self.cls = tags.get("wafi-class", "build")
@@ -185,6 +214,7 @@ class Machine:
         self.storage = tags.get("wafi-storage", "wafimachines")
         self.lease_seconds = int(tags.get("wafi-lease-seconds", "60"))
         self.stale_minutes = float(tags.get("wafi-stale-minutes", "15"))
+        self.instance = tags.get("wafi-instance", "")
         # A rig's job runs on its client; the proxy and backend only follow.
         self.member = self.role in ("proxy", "backend")
 
@@ -203,11 +233,43 @@ def slot_resources(slots, cpus=None, mem_kib=None):
     return [(f"{n * per}-{(n + 1) * per - 1}", per, mem_mb) for n in range(slots)]
 
 
+def cpu_list(ranges):
+    """"0-23","24-47" -> "0-47" when contiguous, else a comma list."""
+    lo = [int(r.split("-")[0]) for r in ranges]
+    hi = [int(r.split("-")[1]) for r in ranges]
+    if all(hi[i] + 1 == lo[i + 1] for i in range(len(lo) - 1)):
+        return f"{lo[0]}-{hi[-1]}"
+    return ",".join(ranges)
+
+
+def chown_tree(path):
+    subprocess.run(["chown", "-R", f"{JOB_UID}:{JOB_UID}", path], check=True)
+
+
+def apply_source(archive: bytes, tree: str) -> None:
+    """The job's archive on top of the base checkout: patch.diff, then the
+    untracked files (scripts/dev/machinelib/source.py makes it)."""
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
+        patch = tar.extractfile("patch.diff").read()
+        if patch:
+            p = subprocess.run(["git", "-c", "safe.directory=*", "-C", tree, "apply", "--binary",
+                                "--whitespace=nowarn", "-"], input=patch, capture_output=True)
+            if p.returncode != 0:
+                raise RuntimeError(f"git apply: {p.stderr.decode(errors='replace').strip()}")
+        members = [m for m in tar.getmembers() if m.name.startswith("files/")]
+        for m in members:
+            m.name = m.name[len("files/"):]
+        tar.extractall(tree, members=members, filter="data")
+
+
 class Job:
-    def __init__(self, sup, job_id, slot, spec, lease, unit=None, log_offset=0, started=None):
-        self.sup, self.id, self.slot, self.spec, self.lease = sup, job_id, slot, spec, lease
-        self.unit = unit or f"wafi-job-{job_id}"
-        self.log_path = os.path.join(LOG_DIR, job_id + ".log")
+    def __init__(self, sup, job_id, spec, log_offset=0, started=None):
+        self.sup, self.id, self.spec = sup, job_id, spec
+        self.slots = spec["slots"]
+        self.lease = spec["lease_id"]
+        self.container = f"wafi-job-{job_id}"
+        self.log_dir = os.path.join(LOG_DIR, job_id)
+        self.log_path = os.path.join(self.log_dir, "log")
         self.log_offset = log_offset
         self.started = started or now()
         self.cancel = None  # the reason, once asked to stop
@@ -218,9 +280,12 @@ class Job:
     def tree(self):
         return os.path.join(SRC, self.spec["label"])
 
+    @property
+    def target(self):
+        return os.path.join(TARGET, self.spec["label"])
+
     def save(self):
-        state = {"id": self.id, "slot": self.slot, "spec": self.spec, "lease": self.lease, "unit": self.unit,
-                 "log_offset": self.log_offset, "started": self.started}
+        state = {"id": self.id, "spec": self.spec, "log_offset": self.log_offset, "started": self.started}
         tmp = os.path.join(STATE_DIR, "jobs", self.id + ".tmp")
         with open(tmp, "w") as f:
             json.dump(state, f)
@@ -228,12 +293,14 @@ class Job:
 
     def note(self, msg):
         """A line of the supervisor's own in the job's log."""
+        os.makedirs(self.log_dir, exist_ok=True)
         with open(self.log_path, "a") as f:
             f.write(f"[machine {now()}] {msg}\n")
 
     def status(self, state, **extra):
-        doc = {"id": self.id, "state": state, "machine": self.sup.m.name, "vm": self.sup.m.vm, "slot": self.slot,
-               "started": self.started, "ended": None, "exit_code": None, "reason": None, "updated": now()}
+        doc = {"id": self.id, "state": state, "machine": self.sup.m.name, "vm": self.sup.m.vm,
+               "region": self.sup.m.region, "slot": self.slots[0], "slots": self.slots, "started": self.started,
+               "ended": None, "exit_code": None, "reason": None, "updated": now()}
         doc.update(extra)
         # Mirrored in metadata: a listing shows every job's state.
         meta = {"state": state, "owner": self.spec["owner"], "label": self.spec["label"], "class": self.spec["class"]}
@@ -262,49 +329,119 @@ class Job:
                 self.log_offset += len(data)
         self.save()
 
-    def unit_state(self):
-        out = run(["systemctl", "show", self.unit, "-p", "LoadState,ActiveState,SubState,Result,ExecMainCode,"
-                   "ExecMainStatus"])
-        return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    # Preparing ---------------------------------------------------------
 
-    def start_unit(self):
+    def checkout(self):
+        """The base commit from GitHub (shallow: only that commit), the tree
+        reset to it (ignored files stay: build caches, the CRS checkout),
+        then the job's archive applied."""
+        tree, base = self.tree, self.spec["base"]
+        git = ["git", "-c", "safe.directory=*", "-C", tree]
+        if not os.path.isdir(os.path.join(tree, ".git")):
+            os.makedirs(tree, exist_ok=True)
+            run(git + ["init", "-q"])
+            run(git + ["remote", "add", "origin", REPO_URL])
+        t = time.time()
+        have = subprocess.run(git + ["cat-file", "-e", f"{base}^{{commit}}"], capture_output=True).returncode == 0
+        if not have:
+            run(git + ["fetch", "-q", "--depth", "1", "origin", base], timeout=900)
+        run(git + ["checkout", "-q", "--force", "--detach", base])
+        run(git + ["clean", "-q", "-fd"])
+        # "jobs/<id>/source.tar.gz": the container, then the blob.
+        data = self.sup.blobs.get("jobs", self.spec["archive"].split("/", 1)[1])
+        if data is None:
+            raise RuntimeError(f"no {self.spec['archive']} in storage")
+        if self.spec["sha256"] and hashlib.sha256(data).hexdigest() != self.spec["sha256"]:
+            raise RuntimeError("the source archive's SHA-256 does not match the spec")
+        apply_source(data, tree)
+        chown_tree(tree)
+        self.note(f"source: {base[:12]} (fetched in {time.time() - t:.0f} s) + {len(data) >> 10} KiB archive")
+
+    def testdata(self):
+        """The suites the job names, fetched into /mnt/testdata with the
+        tree's scripts/test/testdata/fetch.sh, in the job's image, one
+        fetch at a time on the machine (fetch.sh skips what is there)."""
+        suites = self.spec["testdata"]
+        if not suites:
+            return
+        t = time.time()
+        cmd = ["flock", os.path.join(TESTDATA, ".lock"), "docker", "run", "--rm", "--network", "bridge",
+               "-e", f"WAFI_TEST_DATA={WORK_TESTDATA}", "-v", f"{TESTDATA}:{WORK_TESTDATA}",
+               "-v", f"{self.tree}:{WORK_SRC}:ro", "-w", WORK_SRC, self.spec["image"],
+               "scripts/test/testdata/fetch.sh", *suites]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+        if p.returncode != 0:
+            raise RuntimeError(f"test data {', '.join(suites)}: {(p.stderr or p.stdout).strip()[-2000:]}")
+        self.note(f"test data: {', '.join(suites)} ({time.time() - t:.0f} s)")
+
+    def pull(self):
+        if subprocess.run(["docker", "image", "inspect", self.spec["image"]], capture_output=True).returncode == 0:
+            return
+        t = time.time()
+        p = subprocess.run(["docker", "pull", "-q", self.spec["image"]], capture_output=True, text=True,
+                           timeout=1800)
+        if p.returncode != 0:
+            raise RuntimeError(f"docker pull {self.spec['image']}: {p.stderr.strip()}")
+        self.note(f"image {self.spec['image']} pulled ({time.time() - t:.0f} s)")
+
+    def docker_run(self):
         sup, spec = self.sup, self.spec
-        cpus, ncpu, mem_mb = sup.resources[self.slot]
-        label = spec["label"]
-        target = os.path.join(TARGET, label)
-        tmp = os.path.join(TMP, self.id)
-        for d in (target, tmp):
+        ranges = [sup.resources[n][0] for n in self.slots]
+        ncpu = sum(sup.resources[n][1] for n in self.slots)
+        mem_mb = sum(sup.resources[n][2] for n in self.slots)
+        for d in (self.target, CARGO_HOME):
             os.makedirs(d, exist_ok=True)
-            shutil.chown(d, JOB_USER, JOB_USER)
-        home = pwd.getpwnam(JOB_USER).pw_dir
+            os.chown(d, JOB_UID, JOB_UID)
+        os.makedirs(self.log_dir, exist_ok=True)
+        os.chown(self.log_dir, JOB_UID, JOB_UID)
+        if os.path.exists(self.log_path):
+            os.chown(self.log_path, JOB_UID, JOB_UID)
         env = {
-            "HOME": home, "USER": JOB_USER, "LOGNAME": JOB_USER, "TMPDIR": tmp,
-            "PATH": f"{home}/.cargo/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
             "CARGO_TARGET_DIR": WORK_TARGET, "CARGO_BUILD_JOBS": str(ncpu),
-            "WAFI_TEST_DATA": TESTDATA, "WAFI_TEST_GUARD_MODEL": f"{TESTDATA}/guard-model",
-            "WAFI_JOB_ID": self.id, "WAFI_JOB_SLOT": str(self.slot), "WAFI_MACHINE": sup.m.name,
+            "WAFI_TEST_DATA": WORK_TESTDATA, "WAFI_TEST_GUARD_MODEL": f"{WORK_TESTDATA}/guard-model",
+            "TESTDATA": WORK_TESTDATA,
+            "WAFI_JOB_ID": self.id, "WAFI_JOB_SLOT": ",".join(map(str, self.slots)), "WAFI_MACHINE": sup.m.name,
         }
         # A rig's job (on the client) reaches the proxy and the backend at these.
         for vm in sup.record_base.get("vms", []):
             if vm.get("role") in ("proxy", "client", "backend"):
                 env[f"WAFI_RIG_{vm['role'].upper()}"] = vm["ip"]
         env.update(spec["env"])
-        cmd = ["systemd-run", "--quiet", f"--unit={self.unit}", f"--description=wafi job {self.id}",
-               f"--uid={JOB_USER}", f"--gid={JOB_USER}", "--working-directory=" + os.path.join(WORK_SRC,
-                                                                                                 spec["workdir"]),
-               "-p", "RemainAfterExit=yes", "-p", f"AllowedCPUs={cpus}", "-p", f"MemoryMax={mem_mb}M",
-               "-p", "MemorySwapMax=0", "-p", "LimitNOFILE=1048576", "-p", "TasksMax=infinity",
-               "-p", "TimeoutStopSec=30", "-p", f"RuntimeMaxSec={spec['timeout']}",
-               "-p", f"BindPaths={self.tree}:{WORK_SRC}", "-p", f"BindPaths={target}:{WORK_TARGET}",
-               "-p", f"StandardOutput=append:{self.log_path}", "-p", f"StandardError=append:{self.log_path}",
-               "-p", "StandardInput=null"]
-        cmd += [f"--setenv={k}={v}" for k, v in env.items()]
-        cmd += ["--", *spec["command"]]
+        # --init: a PID 1 that passes signals on, so a cancel stops the job at once.
+        cmd = ["docker", "run", "-d", "--init", "--name", self.container, "--label", f"wafi-job={self.id}",
+               "--cpuset-cpus", cpu_list(ranges), "--memory", f"{mem_mb}m", "--memory-swap", f"{mem_mb}m",
+               "--ulimit", "nofile=1048576:1048576", "--pids-limit", "-1", "--stop-timeout", "30",
+               "-v", f"{self.tree}:{WORK_SRC}", "-v", f"{self.target}:{WORK_TARGET}",
+               "-v", f"{TESTDATA}:{WORK_TESTDATA}", "-v", f"{CARGO_HOME}:{JOB_HOME}/.cargo",
+               "-v", f"{self.log_dir}:{WORK_LOG}", "-w", os.path.join(WORK_SRC, spec["workdir"])]
+        if spec["privileged"]:
+            # The end-to-end tests: XDP, network namespaces, kTLS, Docker
+            # (the host's daemon), pinned BPF maps (the host's bpffs); the
+            # whole machine is the job's.
+            cmd += ["--privileged", "--network", "host", "-v", "/var/run/docker.sock:/var/run/docker.sock",
+                    "-v", "/lib/modules:/lib/modules:ro", "-v", "/sys/fs/bpf:/sys/fs/bpf:rshared",
+                    "--group-add", str(os.stat("/var/run/docker.sock").st_gid)]
+        else:
+            cmd += ["--network", "bridge"]
+        for k, v in env.items():
+            cmd += ["-e", f"{k}={v}"]
+        # The output into the log file on the host, which outlives the
+        # supervisor; the shell only redirects, then is the command.
+        cmd += [spec["image"], "sh", "-c", f'exec "$@" >>{WORK_LOG}/log 2>&1', "sh", *spec["command"]]
         run(cmd)
+
+    def container_state(self):
+        p = subprocess.run(["docker", "inspect", "-f", "{{json .State}}", self.container], capture_output=True,
+                           text=True)
+        if p.returncode != 0:
+            return None
+        return json.loads(p.stdout)
+
+    # The job's life ----------------------------------------------------
 
     def finish(self, state, exit_code=None, reason=None):
         """The job's end: log, results, status, then the bundle, then the
-        slot. Called once, from the job's thread."""
+        slots. Called once, from the job's thread."""
         sup = self.sup
         ended = now()
         self.note(f"job {state}" + (f", exit code {exit_code}" if exit_code is not None else "")
@@ -330,10 +467,9 @@ class Job:
             self.flush_log()  # the lines written since the status
         except Exception as e:  # noqa: BLE001
             say(f"{self.id}: log: {e}")
-        subprocess.run(["systemctl", "stop", self.unit], capture_output=True)
-        subprocess.run(["systemctl", "reset-failed", self.unit], capture_output=True)
+        subprocess.run(["docker", "rm", "-f", self.container], capture_output=True)
         sup.release(self)
-        shutil.rmtree(os.path.join(TMP, self.id), ignore_errors=True)
+        shutil.rmtree(self.log_dir, ignore_errors=True)
         self.done.set()
 
     def upload_results(self):
@@ -353,16 +489,21 @@ class Job:
             if os.path.exists(out):
                 os.unlink(out)
 
-    def run(self, prepared):
-        """The job's thread: start (unless reattached after a restart), then
-        follow it to its end."""
+    def run(self, adopted):
+        """The job's thread: prepare and start (unless adopted after a
+        restart), then follow it to its end."""
         sup = self.sup
         try:
-            if not prepared:
-                cpus, ncpu, mem_mb = sup.resources[self.slot]
-                self.note(f"job {self.id} on {sup.m.name} ({sup.m.vm}, {sup.m.size}), slot {self.slot}: "
-                          f"CPUs {cpus}, {mem_mb} MiB; label {self.spec['label']}; "
+            if not adopted:
+                cpus = cpu_list([sup.resources[n][0] for n in self.slots])
+                self.note(f"job {self.id} on {sup.m.name} ({sup.m.vm}, {sup.m.size}, {sup.m.region}), "
+                          f"slots {self.slots}: CPUs {cpus}; label {self.spec['label']}; image {self.spec['image']}"
+                          f"{'; privileged' if self.spec['privileged'] else ''}; "
                           f"command {json.dumps(self.spec['command'])}")
+                self.flush_log()
+                self.pull()
+                self.checkout()
+                self.testdata()
                 sup.trim_targets(self)
                 for profile in self.spec["cache"]:
                     try:
@@ -371,7 +512,7 @@ class Job:
                         self.note(f"dependency bundle {profile}: not restored: {e}")
                 if self.cancel:
                     return self.finish("cancelled", reason=self.cancel)
-                self.start_unit()
+                self.docker_run()
                 self.status("running")
                 self.save()
             self.follow()
@@ -381,30 +522,30 @@ class Job:
                 self.finish("failed", reason=f"start failed: {e}")
 
     def follow(self):
-        start = time.time()
+        start = parse_time(self.started)
         last_flush = last_cancel_check = 0.0
         while True:
             time.sleep(1)
             t = time.time()
             if self.sup.evicted:
                 return self.finish("evicted", reason="evicted")
-            st = self.unit_state()
-            ended = st.get("SubState") == "exited" or st.get("ActiveState") == "failed" or (
-                st.get("LoadState") == "not-found" or (st.get("ActiveState") == "inactive"))
-            if ended:
+            st = self.container_state()
+            if st is None:
+                return self.finish("failed", reason="the job's container disappeared")
+            if st.get("Status") in ("exited", "dead"):
+                code = st.get("ExitCode")
                 if self.cancel:
-                    return self.finish("cancelled", reason=self.cancel)
-                result = st.get("Result", "")
-                code = int(st.get("ExecMainStatus") or 0) if st.get("ExecMainCode") == "1" else None
-                if st.get("LoadState") == "not-found":
-                    return self.finish("failed", reason="the job's unit disappeared")
-                if result == "success" and code == 0:
+                    return self.finish("cancelled", exit_code=code, reason=self.cancel)
+                if code == 0:
                     return self.finish("succeeded", exit_code=0)
-                if result == "timeout":
-                    return self.finish("failed", exit_code=code, reason="timeout")
-                if code is None:
-                    return self.finish("failed", reason=f"{result}: signal {st.get('ExecMainStatus')}")
-                return self.finish("failed", exit_code=code, reason=None if result == "exit-code" else result)
+                if st.get("OOMKilled"):
+                    return self.finish("failed", exit_code=code, reason="out of memory")
+                return self.finish("failed", exit_code=code)
+            if t - start > self.spec["timeout"] and not self.cancel:
+                self.note(f"the job ran longer than its timeout ({self.spec['timeout']} s): stopping it")
+                self.cancel = "timeout"
+                subprocess.Popen(["docker", "stop", self.container], stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
             if t - last_flush >= (2 if t - start < 600 else 10):
                 last_flush = t
                 try:
@@ -424,14 +565,14 @@ class Job:
             return
         self.cancel = reason
         self.note(f"stopping: {reason}")
-        subprocess.run(["systemctl", "stop", "--no-block", self.unit], capture_output=True)
+        subprocess.Popen(["docker", "stop", self.container], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 class Supervisor:
     def __init__(self, machine, blobs, tokens):
         self.m, self.blobs, self.tokens = machine, blobs, tokens
         self.resources = slot_resources(machine.slots)
-        self.jobs = {}  # slot -> Job
+        self.jobs = {}  # slot -> Job (a whole-machine job: in every slot)
         self.lock = threading.Lock()
         self.bundle_lock = threading.Lock()
         self.state = "ready"
@@ -440,6 +581,9 @@ class Supervisor:
         self.last_activity = time.time()
         self.last_job_end = None
         self.record_base = {}
+
+    def running(self):
+        return {j.id: j for j in self.jobs.values()}
 
     # The machine record --------------------------------------------------
 
@@ -450,14 +594,14 @@ class Supervisor:
         rec = dict(self.record_base)
         rec.update({
             "name": self.m.name, "class": self.m.cls, "size": self.record_base.get("size") or self.m.size,
-            "state": self.state,
+            "region": self.m.region, "state": self.state,
             "heartbeat": now(), "slots": self.m.slots, "cpus_per_slot": ncpu, "memory_mb_per_slot": mem_mb,
             "idle_minutes": self.m.idle_minutes, "max_hours": self.m.max_hours,
             "jobs": {str(n): (self.jobs[n].id if n in self.jobs else None) for n in range(self.m.slots)},
             "labels": sorted(os.listdir(TARGET)) if os.path.isdir(TARGET) else [],
-            "last_job_end": self.last_job_end, "image": self.m.image, "supervisor": VERSION,
+            "last_job_end": self.last_job_end, "supervisor": VERSION,
         })
-        rec.setdefault("created", now())
+        rec.setdefault("created", self.m.instance or now())
         rec.setdefault("vms", [{"role": self.m.role, "vm": self.m.vm, "id": self.m.vm_id, "ip": self.m.ip}])
         self.blobs.put_json("machines", self.m.name, rec, metadata=record_metadata(rec))
         return rec
@@ -472,50 +616,90 @@ class Supervisor:
                 time.sleep(10)
         else:
             raise SystemExit("register: storage unreachable for 10 minutes")
-        self.record_base = {k: existing[k] for k in ("created", "vms", "size") if existing.get(k)}
+        self.record_base = {k: existing[k] for k in ("created", "vms", "size", "creator") if existing.get(k)}
         for n in range(self.m.slots):
             self.blobs.put("slots", f"{self.m.name}/{n}", b"", if_none_match=True)
         self.record("ready")
-        say(f"registered {self.m.name} ({self.m.cls}, {self.m.size}, {self.m.slots} slots: "
+        say(f"registered {self.m.name} ({self.m.cls}, {self.m.size}, {self.m.region}, {self.m.slots} slots: "
             f"{self.resources})")
+
+    def ledger(self):
+        """Moves the usage ledger's last_seen on (scripts/dev/machinelib/cost.py)."""
+        created = self.record_base.get("created") or self.m.instance
+        if not created:
+            return
+        name = f"{created[:7]}/{self.m.name}"
+        props = self.blobs.properties("usage", name)
+        if props is None:
+            return
+        md = {k[len("x-ms-meta-"):].lower(): v for k, v in props.items() if k.startswith("x-ms-meta-")}
+        md["last_seen"] = now()
+        self.blobs.set_metadata("usage", name, md)
 
     # Jobs ----------------------------------------------------------------
 
-    def start(self, job_id, slot):
-        if self.m.member:
-            raise Refused(2, f"this is the rig's {self.m.role}; jobs run on its client")
-        if not isinstance(job_id, str) or not NAME_RE.match(job_id):
-            raise Refused(2, f"bad job id {job_id!r}")
-        if not isinstance(slot, int) or not 0 <= slot < self.m.slots:
-            raise Refused(2, f"no slot {slot!r} (slots 0..{self.m.slots - 1})")
+    def poll(self):
+        """Assignments: this machine's slots leased with metadata naming a
+        job this supervisor does not run yet."""
+        if self.m.member or self.evicted:
+            return
+        mine = self.running()
+        seen = set()
+        for name, md, lease in self.blobs.list_detail("slots", f"{self.m.name}/"):
+            job_id = md.get("job", "")
+            if lease != "leased" or not job_id or job_id in mine or job_id in seen or not NAME_RE.match(job_id):
+                continue
+            seen.add(job_id)
+            try:
+                self.take(job_id)
+            except Exception as e:  # noqa: BLE001 (one bad assignment must not stop the others)
+                say(f"{job_id}: {traceback.format_exc()}")
+                try:
+                    self.blobs.put_json("jobs", f"{job_id}/status.json", {
+                        "id": job_id, "state": "failed", "machine": self.m.name, "updated": now(),
+                        "reason": f"the machine could not take the job: {e}"}, metadata={"state": "failed"})
+                except blob.HttpError:
+                    pass
+
+    def take(self, job_id):
+        status = self.blobs.get_json("jobs", f"{job_id}/status.json") or {}
+        if status.get("state") != "queued" or status.get("declined"):
+            return  # taken, cancelled, or already declined
+        raw = self.blobs.get_json("jobs", f"{job_id}/spec.json")
+        if (raw or {}).get("machine") != self.m.name:
+            return  # the CLI has not written the assignment into the spec yet
         if self.state != "ready":
-            raise Refused(EXIT_BUSY, f"machine is {self.state}")
-        spec = validate(self.blobs.get_json("jobs", f"{job_id}/spec.json"), job_id, self.m)
-        status = self.blobs.get_json("jobs", f"{job_id}/status.json")
-        if status and status.get("state") != "queued":
-            raise Refused(2, f"job {job_id} is {status.get('state')} already")
-        tree = os.path.join(SRC, spec["label"])
-        if not os.path.isdir(os.path.join(tree, spec["workdir"])):
-            raise Refused(2, f"no {os.path.join(tree, spec['workdir'])}: sync the tree first")
-        with self.lock:
-            if slot in self.jobs:
-                raise Refused(EXIT_BUSY, f"slot {slot} runs {self.jobs[slot].id}")
-            if self.state != "ready":
-                raise Refused(EXIT_BUSY, f"machine is {self.state}")
-            # The CLI holds the slot with the job's lease id while it copies
-            # the tree; acquiring with the same id takes the lease over.
-            lease = spec["lease_id"] or str(uuid.uuid4())
-            name = f"{self.m.name}/{slot}"
-            self.blobs.put("slots", name, b"", if_none_match=True)
-            if not self.blobs.lease_acquire("slots", name, self.m.lease_seconds, lease):
-                raise Refused(EXIT_BUSY, f"slot {slot} is leased")
-            job = Job(self, job_id, slot, spec, lease)
-            self.jobs[slot] = job
+            status.update({"declined": f"{self.m.name} is {self.state}", "updated": now()})
+            self.blobs.put_json("jobs", f"{job_id}/status.json", status, metadata={"state": "queued"})
+            return
         try:
-            self.blobs.set_metadata("slots", name, {"job": job_id, "owner": spec["owner"], "label": spec["label"],
-                                                    "since": job.started}, lease=lease)
-            open(job.log_path, "ab").close()
-            os.chmod(job.log_path, 0o644)
+            spec = validate(raw, job_id, self.m)
+        except Refused as e:
+            self.blobs.put_json("jobs", f"{job_id}/status.json", {
+                "id": job_id, "state": "failed", "machine": self.m.name, "updated": now(), "ended": now(),
+                "reason": f"refused: {e}"}, metadata={"state": "failed"})
+            for n in raw.get("slots") or [raw.get("slot")]:
+                if isinstance(n, int):
+                    self.blobs.lease_release("slots", f"{self.m.name}/{n}", raw.get("lease_id", ""))
+            say(f"{job_id}: refused: {e}")
+            return
+        with self.lock:
+            if any(n in self.jobs for n in spec["slots"]):
+                return
+            # The CLI holds the slots with the job's lease id; acquiring with
+            # the same id takes them over.
+            taken = []
+            for n in spec["slots"]:
+                if not self.blobs.lease_acquire("slots", f"{self.m.name}/{n}", self.m.lease_seconds, spec["lease_id"]):
+                    for t in taken:
+                        self.blobs.lease_release("slots", f"{self.m.name}/{t}", spec["lease_id"])
+                    say(f"{job_id}: slot {n} is held by another lease; not taken")
+                    return
+                taken.append(n)
+            job = Job(self, job_id, spec)
+            for n in spec["slots"]:
+                self.jobs[n] = job
+        try:
             self.blobs.append_create("jobs", f"{job_id}/log")
             job.status("starting")
             job.save()
@@ -523,30 +707,25 @@ class Supervisor:
             self.release(job)
             raise
         self.touch()
+        say(f"{job_id}: taken (slots {spec['slots']})")
         threading.Thread(target=job.run, args=(False,), name=job_id, daemon=True).start()
         self.record()
-        return {"job": job_id, "slot": slot, "unit": job.unit, "machine": self.m.name}
-
-    def cancel(self, job_id):
-        for job in list(self.jobs.values()):
-            if job.id == job_id:
-                job.stop("cancelled (wafi-job cancel)")
-                return {"job": job_id, "stopping": True}
-        raise Refused(1, f"no job {job_id!r} runs here")
 
     def release(self, job):
-        name = f"{self.m.name}/{job.slot}"
-        try:
-            self.blobs.set_metadata("slots", name, {}, lease=job.lease)
-        except blob.HttpError:
-            pass
-        try:
-            self.blobs.lease_release("slots", name, job.lease)
-        except blob.HttpError as e:
-            say(f"{job.id}: lease release: {e}")
+        for n in job.slots:
+            name = f"{self.m.name}/{n}"
+            try:
+                self.blobs.set_metadata("slots", name, {}, lease=job.lease)
+            except blob.HttpError:
+                pass
+            try:
+                self.blobs.lease_release("slots", name, job.lease)
+            except blob.HttpError as e:
+                say(f"{job.id}: lease release: {e}")
         with self.lock:
-            if self.jobs.get(job.slot) is job:
-                del self.jobs[job.slot]
+            for n in job.slots:
+                if self.jobs.get(n) is job:
+                    del self.jobs[n]
         try:
             os.unlink(os.path.join(STATE_DIR, "jobs", job.id + ".json"))
         except FileNotFoundError:
@@ -559,35 +738,40 @@ class Supervisor:
             say(f"record: {e}")
 
     def recover(self):
-        """Jobs that ran when the supervisor (not the machine) restarted."""
+        """Jobs whose containers ran when the supervisor (not the machine)
+        restarted: their leases taken back with the same ids, followed again."""
         d = os.path.join(STATE_DIR, "jobs")
         for f in sorted(os.listdir(d)):
             if not f.endswith(".json"):
                 continue
             with open(os.path.join(d, f)) as fh:
                 s = json.load(fh)
-            job = Job(self, s["id"], s["slot"], s["spec"], s["lease"], s["unit"], s["log_offset"], s["started"])
-            name = f"{self.m.name}/{job.slot}"
-            if not self.blobs.lease_acquire("slots", name, self.m.lease_seconds, job.lease):
-                say(f"{job.id}: slot {job.slot} leased by someone else; stopping the job")
-                subprocess.run(["systemctl", "stop", job.unit], capture_output=True)
+            job = Job(self, s["id"], s["spec"], s["log_offset"], s["started"])
+            lost = [n for n in job.slots if not self.blobs.lease_acquire(
+                "slots", f"{self.m.name}/{n}", self.m.lease_seconds, job.lease)]
+            if lost:
+                say(f"{job.id}: slots {lost} leased by someone else; stopping the job")
+                subprocess.run(["docker", "rm", "-f", job.container], capture_output=True)
                 job.status("failed", ended=now(), reason="the supervisor restarted and lost the slot")
                 os.unlink(os.path.join(d, f))
                 continue
-            self.jobs[job.slot] = job
-            job.note("the supervisor restarted; following the job again")
-            threading.Thread(target=job.run, args=(True,), name=job.id, daemon=True).start()
+            for n in job.slots:
+                self.jobs[n] = job
+            started = job.container_state() is not None
+            job.note("the supervisor restarted; " + ("following the job again" if started else "starting the job"))
+            threading.Thread(target=job.run, args=(started,), name=job.id, daemon=True).start()
 
     def renew(self):
-        for job in list(self.jobs.values()):
-            name = f"{self.m.name}/{job.slot}"
-            try:
-                if not self.blobs.lease_renew("slots", name, job.lease):
-                    # Expired (storage unreachable for a minute): take it again.
-                    if not self.blobs.lease_acquire("slots", name, self.m.lease_seconds, job.lease):
-                        say(f"{job.id}: slot {job.slot} lost to another lease")
-            except blob.HttpError as e:
-                say(f"{job.id}: lease renew: {e}")
+        for job in list(self.running().values()):
+            for n in job.slots:
+                name = f"{self.m.name}/{n}"
+                try:
+                    if not self.blobs.lease_renew("slots", name, job.lease):
+                        # Expired (storage unreachable for a minute): take it again.
+                        if not self.blobs.lease_acquire("slots", name, self.m.lease_seconds, job.lease):
+                            say(f"{job.id}: slot {n} lost to another lease")
+                except blob.HttpError as e:
+                    say(f"{job.id}: lease renew: {e}")
 
     # Target directories and dependency bundles -----------------------------
 
@@ -595,10 +779,9 @@ class Supervisor:
         """When /mnt is fuller than the limit, removes the least recently used
         labels' target directories that no job uses; marks this job's label
         as used now."""
-        target = os.path.join(TARGET, job.spec["label"])
-        os.makedirs(target, exist_ok=True)
-        shutil.chown(target, JOB_USER, JOB_USER)
-        os.utime(target)
+        os.makedirs(job.target, exist_ok=True)
+        os.chown(job.target, JOB_UID, JOB_UID)
+        os.utime(job.target)
 
         def used():
             st = os.statvfs(TARGET)
@@ -606,7 +789,7 @@ class Supervisor:
 
         if used() <= limit:
             return
-        busy = {j.spec["label"] for j in list(self.jobs.values())}
+        busy = {j.spec["label"] for j in self.running().values()}
         old = sorted((os.path.getmtime(os.path.join(TARGET, d)), d) for d in os.listdir(TARGET) if d not in busy)
         for _, label in old:
             shutil.rmtree(os.path.join(TARGET, label), ignore_errors=True)
@@ -614,29 +797,24 @@ class Supervisor:
             if used() <= limit:
                 return
 
-
-    def as_job_user(self, tree, *cmd):
-        home = pwd.getpwnam(JOB_USER).pw_dir
-        env = {"HOME": home, "PATH": f"{home}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"}
-        return run([RUNUSER, "-u", JOB_USER, "--", *cmd], cwd=tree, env=env)
+    def in_image(self, job, *cmd):
+        """A command in the job's image, with its tree (read-only) and the
+        machine's Cargo home."""
+        return run(["docker", "run", "--rm", "--network", "bridge", "-v", f"{job.tree}:{WORK_SRC}:ro",
+                    "-v", f"{CARGO_HOME}:{JOB_HOME}/.cargo", "-w", WORK_SRC, job.spec["image"], *cmd], timeout=600)
 
     def bundle_key(self, job, profile):
         """cache/deps/<profile>-<key>.tar.zst: key = SHA-256 of Cargo.lock, the
-        compiler (rustc -vV) and the profile."""
+        compiler (rustc -vV, in the job's image) and the profile."""
         with open(os.path.join(job.tree, "Cargo.lock"), "rb") as f:
             lock = f.read()
-        rustc = self.as_job_user(job.tree, "rustc", "-vV").encode()
+        rustc = self.in_image(job, "rustc", "-vV").encode()
         digest = hashlib.sha256(lock + b"\0" + rustc + b"\0" + profile.encode()).hexdigest()[:32]
         return f"deps/{profile}-{digest}.tar.zst"
 
-    def has_rust(self, job):
-        """Bundles need Rust (not on a rig) and a Cargo project."""
-        home = pwd.getpwnam(JOB_USER).pw_dir
-        return os.path.exists(f"{home}/.cargo/bin/rustc") and os.path.exists(os.path.join(job.tree, "Cargo.lock"))
-
     def restore_bundle(self, job, profile):
-        target = os.path.join(TARGET, job.spec["label"], profile)
-        if os.path.isdir(target) or not self.has_rust(job):
+        target = os.path.join(job.target, profile)
+        if os.path.isdir(target) or not os.path.exists(os.path.join(job.tree, "Cargo.lock")):
             return  # warm, or nothing to restore
         key = self.bundle_key(job, profile)
         path = os.path.join(CACHE, f"get-{job.id}-{profile}.tar.zst")
@@ -646,33 +824,30 @@ class Supervisor:
                 job.note(f"dependency bundle {profile}: none for this Cargo.lock and compiler ({key})")
                 return
             size = os.path.getsize(path)
-            home = pwd.getpwnam(JOB_USER).pw_dir
-            roots = {"cargo-home/": os.path.join(home, ".cargo"), "target/": os.path.join(TARGET, job.spec["label"])}
+            roots = {"cargo-home/": CARGO_HOME, "target/": job.target}
             with self.bundle_lock:
                 extract_bundle(path, roots)
             for root in roots.values():
-                subprocess.run(["chown", "-R", f"{JOB_USER}:{JOB_USER}", root], check=True)
+                chown_tree(root)
             job.note(f"dependency bundle {profile}: restored {key} ({size >> 20} MiB, {time.time() - t:.0f} s)")
         finally:
             if os.path.exists(path):
                 os.unlink(path)
 
     def save_bundle(self, job, profile):
-        target = os.path.join(TARGET, job.spec["label"])
-        if not os.path.isdir(os.path.join(target, profile)) or not self.has_rust(job):
+        if not os.path.isdir(os.path.join(job.target, profile)) or not os.path.exists(
+                os.path.join(job.tree, "Cargo.lock")):
             return
         key = self.bundle_key(job, profile)
         if self.blobs.exists("cache", key):
             return
-        meta = json.loads(self.as_job_user(job.tree, "cargo", "metadata", "--no-deps", "--offline",
-                                           "--format-version", "1"))
+        meta = json.loads(self.in_image(job, "cargo", "metadata", "--no-deps", "--offline", "--format-version", "1"))
         workspace = {p["name"].replace("-", "_") for p in meta["packages"]}
         path = os.path.join(CACHE, f"put-{job.id}-{profile}.tar.zst")
         t = time.time()
         try:
-            home = pwd.getpwnam(JOB_USER).pw_dir
             with self.bundle_lock:
-                n = make_bundle(path, os.path.join(home, ".cargo"), target, profile, workspace)
+                n = make_bundle(path, CARGO_HOME, job.target, profile, workspace)
             self.blobs.upload_file("cache", key, path)
             job.note(f"dependency bundle {profile}: saved {key} ({n} entries, {os.path.getsize(path) >> 20} MiB, "
                      f"{time.time() - t:.0f} s)")
@@ -690,15 +865,27 @@ class Supervisor:
             return
         if time.time() - self.last_activity < self.m.idle_minutes * 60:
             return
-        say(f"idle for {self.m.idle_minutes:g} minutes: deleting the machine")
         with self.lock:
             if self.jobs:
                 return
             self.state = "deleting"
+        # An assignment that arrived since the last poll: run it instead.
+        self.record("deleting")
+        for _, md, lease in self.blobs.list_detail("slots", f"{self.m.name}/"):
+            if lease == "leased" and md.get("job"):
+                say(f"an assignment ({md['job']}) arrived while going idle: staying")
+                self.record("ready")
+                self.touch()
+                return
+        say(f"idle for {self.m.idle_minutes:g} minutes: deleting the machine")
         self.delete_machine()
 
     def delete_machine(self):
         try:
+            try:
+                self.ledger()
+            except blob.HttpError as e:
+                say(f"ledger: {e}")
             rec = self.record("deleting")
             for n in range(self.m.slots):
                 self.blobs.delete("slots", f"{self.m.name}/{n}")
@@ -729,14 +916,14 @@ class Supervisor:
         say(f"Spot eviction notice: {ev}")
         self.evicted = True
         self.state = "evicted"
-        for job in list(self.jobs.values()):
+        for job in list(self.running().values()):
             job.note("Spot eviction notice: the machine goes away within 30 seconds")
         try:
             self.record("evicted")
         except blob.HttpError as e:
             say(f"record: {e}")
         # The job threads mark their jobs evicted and upload their logs.
-        for job in list(self.jobs.values()):
+        for job in list(self.running().values()):
             job.done.wait(20)
 
     def member_check(self):
@@ -761,7 +948,7 @@ class Supervisor:
                 say(f"delete failed: {e}")
 
     def loop(self):
-        last = {"renew": 0.0, "record": time.time(), "events": 0.0, "idle": 0.0}
+        last = {"renew": 0.0, "record": time.time(), "events": 0.0, "idle": 0.0, "poll": 0.0, "ledger": 0.0}
         while True:
             time.sleep(1)
             t = time.time()
@@ -773,6 +960,12 @@ class Supervisor:
                     last["record"] = t
                     self.member_check()
                 continue
+            if t - last["poll"] >= 5 and self.state == "ready":
+                last["poll"] = t
+                try:
+                    self.poll()
+                except Exception as e:  # noqa: BLE001
+                    say(f"poll: {e}")
             if t - last["renew"] >= max(5, self.m.lease_seconds // 3):
                 last["renew"] = t
                 self.renew()
@@ -782,6 +975,12 @@ class Supervisor:
                     self.record()
                 except blob.HttpError as e:
                     say(f"record: {e}")
+            if t - last["ledger"] >= 600:
+                last["ledger"] = t
+                try:
+                    self.ledger()
+                except blob.HttpError as e:
+                    say(f"ledger: {e}")
             if t - last["idle"] >= 15:
                 last["idle"] = t
                 self.idle_check()
@@ -843,70 +1042,14 @@ def extract_bundle(path, roots):
             raise RuntimeError(f"zstd exited {z.returncode}")
 
 
-class Control(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    daemon_threads = True
-
-
-def serve(sup):
-    os.makedirs(os.path.dirname(SOCKET), mode=0o700, exist_ok=True)
-    if os.path.exists(SOCKET):
-        os.unlink(SOCKET)
-
-    class Handler(socketserver.StreamRequestHandler):
-        def handle(self):
-            try:
-                req = json.loads(self.rfile.readline(1 << 16))
-                op = req.get("op")
-                if op != "status":
-                    sup.touch()
-                if op == "start":
-                    out = sup.start(req.get("job"), req.get("slot"))
-                elif op == "cancel":
-                    out = sup.cancel(req.get("job"))
-                elif op == "ping":
-                    out = {"machine": sup.m.name, "state": sup.state}
-                elif op == "status":
-                    out = {"machine": sup.m.name, "class": sup.m.cls, "role": sup.m.role, "state": sup.state,
-                           "slots": {str(n): (sup.jobs[n].id if n in sup.jobs else None)
-                                     for n in range(0 if sup.m.member else sup.m.slots)},
-                           "idle_seconds": int(time.time() - sup.last_activity), "supervisor": VERSION}
-                else:
-                    raise Refused(2, f"unknown request {op!r}")
-                resp = {"code": 0, "out": out}
-            except Refused as e:
-                resp = {"code": e.code, "error": str(e)}
-            except Exception as e:  # noqa: BLE001
-                say(traceback.format_exc())
-                resp = {"code": 1, "error": f"{type(e).__name__}: {e}"}
-            self.wfile.write((json.dumps(resp) + "\n").encode())
-
-    server = Control(SOCKET, Handler)
-    os.chmod(SOCKET, 0o600)
-    threading.Thread(target=server.serve_forever, name="control", daemon=True).start()
-
-
 def prepare_dirs():
     for d in (STATE_DIR, os.path.join(STATE_DIR, "jobs")):
         os.makedirs(d, mode=0o700, exist_ok=True)
     os.makedirs(LOG_DIR, mode=0o755, exist_ok=True)
-    for d in (SRC, TARGET, TMP, WORK_SRC, WORK_TARGET):
+    for d in (SRC, TARGET, TESTDATA, CARGO_HOME):
         os.makedirs(d, exist_ok=True)
-        shutil.chown(d, JOB_USER, JOB_USER)
+        os.chown(d, JOB_UID, JOB_UID)
     os.makedirs(CACHE, mode=0o700, exist_ok=True)
-
-
-def update_toolchain():
-    """The image's toolchains to today's (a minute at most; a failure is
-    only logged)."""
-    home = pwd.getpwnam(JOB_USER).pw_dir
-    try:
-        subprocess.run([RUNUSER, "-u", JOB_USER, "--", f"{home}/.cargo/bin/rustup", "update", "--no-self-update"],
-                       env={"HOME": home, "PATH": f"{home}/.cargo/bin:/usr/bin:/bin"}, capture_output=True,
-                       timeout=600, check=True)
-        say("toolchains: " + run([RUNUSER, "-u", JOB_USER, "--", f"{home}/.cargo/bin/rustc", "--version"],
-                                 env={"HOME": home}).strip())
-    except Exception as e:  # noqa: BLE001
-        say(f"toolchain update failed: {e}")
 
 
 def main():
@@ -921,11 +1064,8 @@ def main():
     if machine.member:
         say(f"{machine.name}: the rig's {machine.role}")
     else:
-        if os.environ.get("WAFI_MACHINE_UPDATE_TOOLCHAIN", "1") == "1":
-            update_toolchain()
         sup.register()
         sup.recover()
-    serve(sup)
     sup.loop()
 
 

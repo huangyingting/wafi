@@ -1,16 +1,27 @@
 #!/usr/bin/env python3
 """Creates, deletes and reaps WaFi machines in Azure (docs/development/machines.md).
 
-    vms.py create <class> [--name NAME] [--cpu FAMILY] [--size SIZE] [--idle-minutes N]
-        Creates a machine of the class from its gallery image: one Spot VM,
-        or for a rig three (NAME-proxy, NAME-client, NAME-backend). Writes
-        machines/NAME (state "creating") first, tries the class's sizes in
-        order, grants the VMs' identities their roles, installs the Entra
-        SSH extension, and prints one JSON line:
-        {"name", "class", "size", "vms": [{"role", "vm", "id", "ip"}]}.
+    vms.py create <class> [--name NAME] [--region REGION] [--cpu FAMILY] [--size SIZE]
+                  [--idle-minutes N] [--ssh]
+        Creates a machine of the class in the region (default: the
+        inventory's first): one Spot VM of stock Ubuntu 24.04, or for a rig
+        three (NAME-proxy, NAME-client, NAME-backend). cloud-init installs
+        Docker (its data on /mnt), loads the kTLS module, keeps containers
+        on Docker's bridge away from the instance metadata service, pulls
+        the class's job image and starts the supervisor. Adopts the record
+        machines/NAME that scripts/dev/machine wrote (state "creating"), or
+        writes it; tries the class's sizes in order, grants the VMs'
+        identities their roles (--ssh: also the Entra SSH extension, for
+        debugging with az ssh vm), and prints one JSON line:
+        {"name", "class", "size", "region", "vms": [{"role", "vm", "id", "ip"}]}.
         Exit 0: the VMs run (the supervisor marks the record "ready" a
-        minute or two later); 3: no Spot capacity or quota for any size;
-        1: another failure. Nothing is left behind on failure.
+        minute or two later); 3: no Spot capacity or quota for any size in
+        the region ({"error": "capacity"|"quota", "message"} on stdout);
+        1: another failure. The VMs are deleted on failure; an adopted
+        record stays for its writer.
+    vms.py network <region>
+        The region's VNet, subnet and network security group (no inbound
+        rule): made when missing, by create and by infra/machines/setup.sh.
     vms.py delete <name>
         Deletes a machine now: its VMs (with their NICs, public IPs and
         disks), its record and slots; jobs it ran are marked failed.
@@ -107,7 +118,13 @@ class Inventory:
     def cls(self, name):
         if name not in self.data["class"]:
             raise SystemExit(f"vms.py: no class {name!r} in infra/machines.toml")
-        return {**self.d, **self.data["class"][name], "class": name}
+        c = {**self.d, **self.data["class"][name], "class": name}
+        # The job image: a name in [images], or a reference.
+        c["image_ref"] = self.data.get("images", {}).get(c["image"], c["image"])
+        return c
+
+    def regions(self):
+        return list(self.d.get("regions") or [self.d["location"]])
 
 
 class Azure:
@@ -183,6 +200,82 @@ def error_code(e):
         return "", e.body.decode(errors="replace")[:300]
 
 
+def network(az, region):
+    """The region's VNet (10.<n>.0.0/16, n from the region's place in the
+    inventory), subnet and network security group with no inbound rule of
+    its own (Azure's defaults admit only the VNet and the load balancer):
+    made when missing. Returns the subnet's and the group's ids."""
+    regions = az.inv.regions()
+    n = 100 + (regions.index(region) if region in regions else len(regions) + sum(map(ord, region)) % 50)
+    nsg = f"{az.rg}/providers/Microsoft.Network/networkSecurityGroups/wafi-machines-{region}-nsg"
+    vnet = f"{az.rg}/providers/Microsoft.Network/virtualNetworks/wafi-machines-{region}-vnet"
+    if not az.get(nsg, NETWORK_API):
+        log(f"network: creating {nsg.rsplit('/', 1)[1]}")
+        az.call("PUT", nsg, NETWORK_API, {"location": region, "properties": {"securityRules": []}})
+    if not az.get(vnet, NETWORK_API):
+        log(f"network: creating {vnet.rsplit('/', 1)[1]} (10.{n}.0.0/16)")
+        az.call("PUT", vnet, NETWORK_API, {"location": region, "properties": {
+            "addressSpace": {"addressPrefixes": [f"10.{n}.0.0/16"]},
+            "subnets": [{"name": "default", "properties": {"addressPrefix": f"10.{n}.0.0/20",
+                                                           "networkSecurityGroup": {"id": nsg}}}]}})
+        for _ in range(60):
+            state = (az.get(vnet, NETWORK_API) or {}).get("properties", {}).get("provisioningState")
+            if state == "Succeeded":
+                break
+            time.sleep(2)
+    return f"{vnet}/subnets/default", nsg
+
+
+def ubuntu(size):
+    """Stock Ubuntu 24.04 (Canonical's marketplace image), for x64 or Arm
+    sizes (a "p" in the family: Standard_D8pds_v6)."""
+    family = size.split("_")[1] if "_" in size else ""
+    arm = "p" in "".join(ch for ch in family if ch.isalpha())[1:]
+    return {"publisher": "Canonical", "offer": "ubuntu-24_04-lts", "sku": "server-arm64" if arm else "server",
+            "version": "latest"}
+
+
+def gz64(path):
+    import gzip
+    return base64.b64encode(gzip.compress(pathlib.Path(path).read_bytes(), 9)).decode()
+
+
+def cloud_init(c, rig_key=None):
+    """The machine's first boot: Docker with its data on the local disk,
+    the kTLS module, containers on Docker's bridge kept away from the
+    instance metadata service (169.254.169.254: the VM's identity), the
+    supervisor, and the job image pulled ahead of the first job."""
+    sup = REPO / "scripts/dev/machine-supervisor"
+    files = [
+        ("/etc/docker/daemon.json", '{"data-root": "/mnt/docker", "log-driver": "json-file", '
+                                    '"log-opts": {"max-size": "50m", "max-file": "2"}}\n', None),
+        ("/etc/systemd/system/docker.service.d/wafi.conf",
+         "[Unit]\nRequiresMountsFor=/mnt\n[Service]\nExecStartPost=/bin/sh -c 'iptables -C DOCKER-USER -d "
+         "169.254.169.254/32 -j DROP 2>/dev/null || iptables -I DOCKER-USER -d 169.254.169.254/32 -j DROP'\n", None),
+        ("/etc/modules-load.d/wafi-tls.conf", "tls\n", None),
+        ("/opt/wafi-machine/supervisor.py", gz64(sup / "supervisor.py"), "gz+b64"),
+        ("/opt/wafi-machine/blob.py", gz64(sup / "blob.py"), "gz+b64"),
+        ("/etc/systemd/system/wafi-machine-supervisor.service", gz64(sup / "wafi-machine-supervisor.service"),
+         "gz+b64"),
+        ("/opt/wafi-machine/image", c["image_ref"] + "\n", None),
+    ]
+    if rig_key:
+        priv, pub = rig_key
+        files += [("/opt/wafi-machine/rig/id_ed25519", priv, None), ("/opt/wafi-machine/rig/id_ed25519.pub", pub, None)]
+    out = ["#cloud-config", "package_update: true", "packages: [docker.io, git, zstd]", "write_files:"]
+    for path, content, enc in files:
+        out.append(f"  - path: {path}")
+        if enc:
+            out += [f"    encoding: {enc}", f"    content: {content}"]
+        else:
+            out.append("    content: |")
+            out += ["      " + line for line in content.rstrip("\n").split("\n")]
+    out += ["runcmd:", "  - [modprobe, tls]", "  - [systemctl, daemon-reload]", "  - [systemctl, restart, docker]",
+            "  - [systemctl, enable, --now, wafi-machine-supervisor]",
+            f"  - [docker, pull, -q, \"{c['image_ref']}\"]"]
+    return "\n".join(out) + "\n"
+
+
 def sku_disks(az, location):
     """size -> ephemeral OS disk placement ("ResourceDisk", "NvmeDisk") or None."""
     h = {"Authorization": "Bearer " + az.tokens.get(blob.ARM)}
@@ -210,19 +303,19 @@ def throwaway_key():
         return pathlib.Path(f"{d}/k.pub").read_text().strip()
 
 
-def vm_body(az, c, vm, size, placement, image, tags, custom_data=None, security="TrustedLaunch"):
-    d = az.inv.d
+def vm_body(az, c, vm, size, placement, image, tags, custom_data=None, security="TrustedLaunch", region="",
+            subnet="", nsg=""):
     os_disk = {"createOption": "FromImage", "deleteOption": "Delete"}
     if placement:
         os_disk.update({"caching": "ReadOnly", "diffDiskSettings": {"option": "Local", "placement": placement}})
     else:
         os_disk.update({"caching": "ReadWrite", "managedDisk": {"storageAccountType": "Premium_LRS"}})
     body = {
-        "location": d["location"], "tags": tags, "identity": {"type": "SystemAssigned"},
+        "location": region, "tags": tags, "identity": {"type": "SystemAssigned"},
         "properties": {
             "priority": "Spot", "evictionPolicy": "Delete", "billingProfile": {"maxPrice": -1},
             "hardwareProfile": {"vmSize": size},
-            "storageProfile": {"imageReference": {"id": image}, "osDisk": os_disk},
+            "storageProfile": {"imageReference": image, "osDisk": os_disk},
             "osProfile": {
                 "computerName": vm, "adminUsername": "wafiadmin",
                 "linuxConfiguration": {"disablePasswordAuthentication": True, "ssh": {"publicKeys": [
@@ -230,12 +323,11 @@ def vm_body(az, c, vm, size, placement, image, tags, custom_data=None, security=
             "networkProfile": {"networkApiVersion": "2022-11-01", "networkInterfaceConfigurations": [{
                 "name": f"{vm}-nic", "properties": {
                     "primary": True, "deleteOption": "Delete", "enableAcceleratedNetworking": True,
-                    "networkSecurityGroup": {"id": f"{az.rg}/providers/Microsoft.Network/networkSecurityGroups/{d['nsg']}"},
+                    "networkSecurityGroup": {"id": nsg},
                     "ipConfigurations": [{"name": "ipconfig1", "properties": {
-                        "primary": True, "subnet": {"id": f"{d['vnet']}/subnets/{d['subnet']}"},
-                        # Outbound internet only (the subnet has no default
-                        # outbound access); the security group admits nothing
-                        # from outside the VNet.
+                        "primary": True, "subnet": {"id": subnet},
+                        # Outbound internet only; the security group admits
+                        # nothing from outside the VNet.
                         "publicIPAddressConfiguration": {"name": f"{vm}-ip", "sku": {"name": "Standard"},
                                                          "properties": {"deleteOption": "Delete",
                                                                         "publicIPAllocationMethod": "Static"}}}}]}}]},
@@ -264,7 +356,7 @@ def wait_vm(az, path, timeout=900):
     raise RuntimeError("provisioning timed out")
 
 
-def create_vm(az, c, vm, sizes, image, tags, placements, custom_data=None):
+def create_vm(az, c, vm, sizes, tags, placements, custom_data, region, subnet, nsg):
     """One VM, the sizes tried in order. Returns (vm resource, size)."""
     path = f"{az.rg}/providers/Microsoft.Compute/virtualMachines/{vm}"
     last, kind = None, "capacity"
@@ -273,7 +365,8 @@ def create_vm(az, c, vm, sizes, image, tags, placements, custom_data=None):
         for placement in ([placements.get(size)] + ([None] if placements.get(size) else [])):
             log(f"{vm}: {size} (OS disk: {placement or 'managed'})")
             try:
-                az.call("PUT", path, COMPUTE_API, vm_body(az, c, vm, size, placement, image, tags, custom_data))
+                az.call("PUT", path, COMPUTE_API, vm_body(az, c, vm, size, placement, ubuntu(size), tags, custom_data,
+                                                          region=region, subnet=subnet, nsg=nsg))
                 return wait_vm(az, path), size
             except blob.HttpError as e:
                 code, msg = error_code(e)
@@ -294,7 +387,7 @@ def create_vm(az, c, vm, sizes, image, tags, placements, custom_data=None):
                     kind = "capacity"
                     break
                 raise
-    raise Unavailable(kind, f"{vm}: no {kind} for {', '.join(sizes)} ({last})")
+    raise Unavailable(kind, f"{vm}: no {kind} in {region} for {', '.join(sizes)} ({last})")
 
 
 def delete_vm_wait(az, path, timeout=600):
@@ -311,21 +404,13 @@ def nic_and_ip(az, vm):
     return nic_id, (ipc.get("publicIPAddress") or {}).get("id"), ipc["privateIPAddress"]
 
 
-def rig_cloud_config():
-    """The rig's own SSH key for the job user, so the job on the client
+def rig_key():
+    """The rig's own SSH key pair for the job user, so the job on the client
     drives the proxy and the backend (scripts/perf/proxies/); it exists only
     on the rig's three VMs and goes with them."""
     with tempfile.TemporaryDirectory() as d:
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "wafi-rig", "-f", f"{d}/k"], check=True)
-        priv, pub = pathlib.Path(f"{d}/k").read_text(), pathlib.Path(f"{d}/k.pub").read_text().strip()
-    ind = lambda s: "\n".join("      " + line for line in s.strip().splitlines())  # noqa: E731
-    return ("#cloud-config\nwrite_files:\n"
-            f"  - path: /home/wafi/.ssh/id_ed25519\n    owner: wafi:wafi\n    permissions: '0600'\n    defer: true\n"
-            f"    content: |\n{ind(priv)}\n"
-            f"  - path: /home/wafi/.ssh/authorized_keys\n    owner: wafi:wafi\n    permissions: '0600'\n    defer: true\n"
-            f"    content: |\n      {pub}\n"
-            f"  - path: /home/wafi/.ssh/config\n    owner: wafi:wafi\n    permissions: '0600'\n    defer: true\n"
-            f"    content: |\n      Host 10.*\n        StrictHostKeyChecking accept-new\n")
+        return pathlib.Path(f"{d}/k").read_text(), pathlib.Path(f"{d}/k.pub").read_text().strip()
 
 
 def create(args):
@@ -333,31 +418,21 @@ def create(args):
     c = inv.cls(args.cls)
     az = Azure(inv)
     name = args.name or f"{args.cls}-{secrets.token_hex(3)}"
-    gallery = f"{az.rg}/providers/Microsoft.Compute/galleries/{c['gallery']}/images"
+    region = args.region or inv.regions()[0]
     if args.cls == "rig":
         roles = [(r, [s]) for r, s in c["roles"].items()]
-        image = c["image"]
     elif "sizes_by_cpu" in c:
         cpu = args.cpu or c.get("default_cpu")
         if cpu not in c["sizes_by_cpu"]:
             return fail("error", f"class {args.cls}: --cpu one of {', '.join(c['sizes_by_cpu'])}")
         roles = [("main", [c["sizes_by_cpu"][cpu]])]
-        image = c.get("images_by_cpu", {}).get(cpu, c["image"])
     else:
         roles = [("main", c["sizes"])]
-        image = c["image"]
     if args.size and "=" in args.size:  # a rig: proxy=<size>+client=<size>+backend=<size>
         sizes = dict(part.split("=", 1) for part in args.size.split("+"))
         roles = [(r, [sizes.get(r, s[0])]) for r, s in roles]
     elif args.size:
         roles = [(r, [args.size]) for r, _ in roles]
-    # The newest version, named: "latest" can still resolve to a version
-    # deleted minutes ago.
-    versions = [v["name"] for v in az.list(f"{gallery}/{image}/versions", "2023-07-03")
-                if v["properties"].get("provisioningState") == "Succeeded"]
-    if not versions:
-        return fail("error", f"image {image} has no version (scripts/dev/machine-image/build.sh {image})")
-    image_id = f"{gallery}/{image}/versions/{max(versions, key=lambda v: tuple(map(int, v.split('.'))))}"
 
     # The record is the lock on the name: scripts/dev/machine writes it
     # (create-only) before calling this, and it is adopted; otherwise it is
@@ -371,12 +446,13 @@ def create(args):
         if not az.blobs.put_json("machines", name, record, if_none_match=True, metadata=record_metadata(record)):
             return fail("error", f"machines/{name} exists")
     record.update({"name": name, "class": args.cls, "state": "creating", "vms": [], "size": None,
-                   "slots": c["slots"]})
+                   "slots": c["slots"], "region": region})
     record.setdefault("created", now())
     created = []
     try:
-        placements = sku_disks(az, c["location"])
-        custom = rig_cloud_config() if args.cls == "rig" else None
+        subnet, nsg = network(az, region)
+        placements = sku_disks(az, region)
+        custom = cloud_init(c, rig_key() if args.cls == "rig" else None)
         tags = {"wafi-machine": name, "wafi-class": args.cls, "wafi-slots": str(c["slots"]),
                 "wafi-idle-minutes": f"{args.idle_minutes or c['idle_minutes']:g}", "wafi-max-hours": str(c.get("max_hours", "")),
                 "wafi-storage": c["storage_account"], "wafi-lease-seconds": str(c["lease_seconds"]),
@@ -385,7 +461,8 @@ def create(args):
         def one(role_sizes):
             role, sizes = role_sizes
             vm = name if role == "main" else f"{name}-{role}"
-            res, size = create_vm(az, c, vm, sizes, image_id, dict(tags, **{"wafi-role": role}), placements, custom)
+            res, size = create_vm(az, c, vm, sizes, dict(tags, **{"wafi-role": role}), placements, custom, region,
+                                  subnet, nsg)
             created.append(res["id"])
             nic, pip, ip = nic_and_ip(az, res)
             return {"role": role, "vm": vm, "id": res["id"], "ip": ip, "nic": nic, "pip": pip, "size": size,
@@ -412,7 +489,9 @@ def create(args):
                 for scope in (t["id"], t["nic"], t["pip"]):
                     if scope:
                         az.assign(scope, self_delete, v["principal"], desc)
-            ext = {"location": c["location"], "properties": {
+            if not args.ssh:
+                return
+            ext = {"location": region, "properties": {
                 "publisher": "Microsoft.Azure.ActiveDirectory", "type": "AADSSHLoginForLinux",
                 "typeHandlerVersion": "1.0", "autoUpgradeMinorVersion": True}}
             path = f"{v['id']}/extensions/AADSSHLoginForLinux"
@@ -441,7 +520,8 @@ def create(args):
         if isinstance(e, Unavailable):
             return fail(e.kind, str(e))
         return fail("error", str(e))
-    print(json.dumps({"name": name, "class": args.cls, "size": record["size"], "vms": record["vms"]}))
+    print(json.dumps({"name": name, "class": args.cls, "size": record["size"], "region": region,
+                      "vms": record["vms"]}))
     return 0
 
 
@@ -539,7 +619,7 @@ def reap(args):
                 if st.get("started") and age(st["started"]) > max_h * 3600 + 1800:
                     delete_machine(az, name, vms, rec, f"job {job} over max_hours ({max_h} h)", dry)
                     break
-    # Temporary VMs of image builds (scripts/dev/machine-image/build.sh) left behind.
+    # Temporary VMs of the earlier gallery image builds (tag wafi-image-build) left behind.
     for vm in all_vms:
         tags = vm.get("tags") or {}
         if tags.get("wafi-image-build") and age(vm["properties"].get("timeCreated")) > 6 * 3600:
@@ -590,6 +670,13 @@ def clean_role_assignments(az, vms, dry):
                 return
 
 
+def net(args):
+    az = Azure(Inventory())
+    subnet, nsg = network(az, args.region)
+    print(json.dumps({"subnet": subnet, "nsg": nsg}))
+    return 0
+
+
 def main(argv):
     p = argparse.ArgumentParser(prog="vms.py", description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -599,13 +686,17 @@ def main(argv):
     c.add_argument("--cpu")
     c.add_argument("--size")
     c.add_argument("--idle-minutes", type=float, help="instead of the inventory's (tests)")
+    c.add_argument("--region", help="an Azure region (default: the inventory's first)")
+    c.add_argument("--ssh", action="store_true", help="also the Entra SSH extension (debugging: az ssh vm)")
+    n = sub.add_parser("network")
+    n.add_argument("region")
     d = sub.add_parser("delete")
     d.add_argument("name")
     r = sub.add_parser("reap")
     r.add_argument("--dry-run", action="store_true")
     args = p.parse_args(argv)
     try:
-        return {"create": create, "delete": delete, "reap": reap}[args.cmd](args)
+        return {"create": create, "delete": delete, "reap": reap, "network": net}[args.cmd](args)
     except blob.HttpError as e:
         log(f"vms.py: Azure or storage: {e}")
         return EXIT_UNAVAILABLE

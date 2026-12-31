@@ -24,7 +24,7 @@ Terms used below:
 
 **What exists.** Machines come and go on their own: `scripts/dev/machine
 list` shows them, their slots and jobs. The shared resources they need
-(storage, image gallery, roles) are made once by `infra/machines/setup.sh`
+(storage, a network per region, roles) are made once by `infra/machines/setup.sh`
 (§3). The
 Spot LLM deployment (gateway VM, node pools, actuator functions) is
 recreated from its environment file by `scripts/deploy.py <environment
@@ -121,12 +121,13 @@ addresses. No SSH key is needed: logins are Entra ID's (`az ssh`).
    "Compute-VM (cores-vCPUs) subscription limit increases", quota type
    `lowPriorityCores`, region and new limit (southeastasia has 240).
 2. **The shared resources**, once: `infra/machines/setup.sh --github`
-   (resource group `wafi-machines`, storage, image gallery, roles, the
-   reaper's identity and GitHub environment; [machines.md](machines.md#setting-up-once)).
-   Each further user: `infra/machines/setup.sh --user <their login>`.
-3. **The images**, once and when their files change:
-   `scripts/dev/machine-image/build.sh build` and `... rig` (about 30
-   minutes each; [machines.md](machines.md#images)).
+   (resource group `wafi-machines`, storage, a VNet and security group per
+   region, roles, the reaper's identity and GitHub environment;
+   [machines.md](machines.md#setting-up-once)). Each further user:
+   `infra/machines/setup.sh --user <their login>`.
+3. **The job image** is published to ghcr.io by `.github/workflows/images.yml`
+   and pinned in `infra/machines.toml` ([machines.md](machines.md#the-job-image));
+   machines boot stock Ubuntu and pull it.
 4. **Check**: `scripts/dev/machine doctor`.
 
 Nothing else: machines are created when a job needs one, delete
@@ -134,11 +135,10 @@ themselves when idle, and the reaper workflow
 (`.github/workflows/machines-reaper.yml`, every 30 minutes) deletes what a
 failure left behind. There is no cron job on the development machine.
 
-Constraints that shape all of this: no inbound SSH from the internet
-(machines are reached on private addresses in the same virtual network),
-no storage account keys, no NAT gateway (a public IP per VM, outbound
-only), no paid services beyond Spot VMs, one storage account and one image
-gallery.
+Constraints that shape all of this: nothing connects to a machine (the
+machines pull their jobs from storage), no storage account keys, no NAT
+gateway (a public IP per VM, outbound only), no paid services beyond Spot
+VMs, one storage account.
 
 ## 4. Which machine for which work
 
@@ -188,11 +188,12 @@ Rules of thumb:
 
 | Machine | Spot $/h | Note |
 | --- | ---: | --- |
-| `build` or `fuzz` machine, D48ds_v5 | 0.63 | deletes itself after 20 idle minutes |
+| `build` or `fuzz` machine, D48ds_v5 | 0.54 (centralindia; 0.63 southeastasia) | deletes itself after 20 idle minutes |
 | a rig (D4ds_v5 + D16ds_v5 + D8ds_v5) | 0.37 | the same |
 | `quiet` machine, D8ds_v5 / D8ads_v6 / D8pds_v6 | 0.10 / 0.11 / 0.08 | the same |
 
-Between jobs only the storage account and the image gallery cost
-anything, a few dollars a month ([machines.md](machines.md#cost)). A full
+Between jobs only the storage account costs anything, a few dollars a
+month ([machines.md](machines.md#cost)); `scripts/dev/machine cost` shows
+the month's machine-hours and their price. A full
 evaluation (21 scenarios on 5 rigs) took about an hour in 2026-12: about
 $1.60 of rigs.
