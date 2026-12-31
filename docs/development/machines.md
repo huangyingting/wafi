@@ -488,7 +488,7 @@ test data, no model, no source tree.
 
 | What | Where in the image |
 | --- | --- |
-| Ubuntu 24.04 (the base pinned by digest) with the apt packages of [install-tools.sh](../../scripts/dev/install-tools.sh): build-essential, pkg-config, cmake, libssl-dev, clang, lld, valgrind, Redis, libpcre2-dev, libfuzzy-dev, curl, git, jq, python3, zstd, sudo, iproute2 | the system |
+| Ubuntu 24.04 (the base pinned by digest) with the apt packages of [install-tools.sh](../../scripts/dev/install-tools.sh): build-essential, pkg-config, cmake, libssl-dev, clang, lld, valgrind, Redis, libpcre2-dev, libfuzzy-dev, curl, git, jq, python3, zstd, sudo, iproute2, openssh-client (a rig job drives the proxy and backend over ssh and scp) | the system |
 | Rust stable (clippy, rustfmt, llvm-tools, wasm32-wasip1) as the default toolchain, a nightly of a fixed date as the toolchain `nightly` | `/opt/rust/rustup` (`RUSTUP_HOME`, read-only); the commands in `/opt/rust/cargo/bin`, on `PATH` |
 | cargo-nextest, cargo-fuzz, cargo-llvm-cov, cargo-deny | `/opt/rust/cargo/bin` |
 | Node.js, Go, the Docker CLI (the daemon is the host's) | `/opt/node`, `/usr/local/go`, `/usr/local/bin/docker` |

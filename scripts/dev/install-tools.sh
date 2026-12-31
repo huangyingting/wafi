@@ -26,7 +26,8 @@
 #   docker    the Docker CLI (Pebble for the ACME test; the daemon is the
 #             host's)
 #   base      ca-certificates curl git jq python3 zstd xz-utils unzip rsync
-#             openssl sudo iproute2 procps kmod
+#             openssl sudo iproute2 procps kmod openssh-client (a rig job
+#             drives the proxy and backend over ssh and scp)
 #   build     build-essential pkg-config cmake libssl-dev
 #   clang     clang and lld (the XDP program, the C references)
 #   valgrind  valgrind (callgrind instruction counts)
@@ -76,7 +77,7 @@ declare -A SHA=(
 )
 
 declare -A APT=(
-  [base]="ca-certificates curl git jq python3 zstd xz-utils unzip rsync openssl sudo iproute2 procps kmod"
+  [base]="ca-certificates curl git jq python3 zstd xz-utils unzip rsync openssl sudo iproute2 procps kmod openssh-client"
   [build]="build-essential pkg-config cmake libssl-dev"
   [clang]="clang lld"
   [valgrind]="valgrind"
@@ -250,6 +251,7 @@ versions() {
   v jq --version
   v python3 --version
   v git --version
+  v sh -c 'command -v ssh >/dev/null && ssh -V 2>&1'
   v curl --version
   [ "$MISSING" = 0 ]
 }
