@@ -129,10 +129,11 @@ pub fn yaml_1_1(text: &str) -> bool {
                 && t.starts_with(['|', '>'])
                 && t[1..].starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '+')
         })
-        // A top-level block scalar: its lines may start at column 0 in 1.2.
+        // A top-level block scalar (after a `---` or properties too): its
+        // lines may start at column 0 in 1.2.
         || text
             .split(['\n', '\r'])
-            .map(str::trim_start)
+            .map(|l| after_properties(l.strip_prefix("---").unwrap_or(l)))
             .find(|l| !l.is_empty() && !l.starts_with('#'))
             .is_some_and(|l| l.starts_with(['|', '>']))
         || words
@@ -149,6 +150,17 @@ pub fn yaml_1_1(text: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         })
+}
+
+/// `line` without the anchors and tags it starts with.
+fn after_properties(mut line: &str) -> &str {
+    loop {
+        line = line.trim_start();
+        if !line.starts_with(['&', '!']) {
+            return line;
+        }
+        line = &line[line.find(char::is_whitespace).unwrap_or(line.len())..];
+    }
 }
 
 /// What libyaml refuses that YAML (and ours) take, or ours refuses by
