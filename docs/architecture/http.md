@@ -203,7 +203,7 @@ where a spawned stream task ran on the connection's thread anyway.
 - L0: differential tests against the replaced `http`, `http-body` and
   `http-body-util` crates (`crates/wafi-http-types/tests`).
 - L1: fuzz targets per codec; HPACK and QPACK against their RFC examples.
-- L2: `crates/wafi-http/tests/cross_version.rs`. One table of requests goes
+- L2: `crates/wafi-http/tests/it/cross_version.rs`. One table of requests goes
   through the h1, h2 and h3 servers, each written by hand in that
   version's wire format: valid requests, malformed fields and targets,
   `Host`/authority cases, `Content-Length`, CONNECT and OPTIONS forms,

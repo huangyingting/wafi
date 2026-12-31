@@ -991,7 +991,7 @@ were). Each summary's profile and marks are checked against the values
 transformed each by `TransformationPipeline::apply` and searched on
 their own. It fails if a stage never changes and if the lists outlive
 `clear`. `chains_summed_up_after_restpath_see_the_path_arguments_in_args`
-(`tests/coraza_extensions.rs`) lists ARGS before `@restpath` and asks a
+(`tests/it/coraza_extensions.rs`) lists ARGS before `@restpath` and asks a
 new chain after it; it fails if the lists outlive `@restpath`.
 
 Instructions per transaction (callgrind, `crs_transaction`,

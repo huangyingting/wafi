@@ -1089,7 +1089,7 @@ fn stock_crs_blocks_attacks_and_passes_ordinary_traffic() {
 ///
 /// The corpus above runs at one level and the test before this one at the
 /// default. Level 3 is the one where the gates directly before a rule file's
-/// end marker fire (see `tests/skip_after_adjacent_marker.rs`), which used to
+/// end marker fire (see `tests/it/skip_after_adjacent_marker.rs`), which used to
 /// end the phase before the blocking evaluation.
 #[test]
 fn stock_crs_blocks_an_attack_at_every_paranoia_level() {

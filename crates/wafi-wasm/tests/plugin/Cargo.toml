@@ -1,6 +1,6 @@
 # A proxy-wasm plugin built with the official Rust SDK, for wafi-wasm's
 # tests (built by tests/plugins.rs into tests/plugin/target, as are
-# wafi-gateway's tests/plugins.rs). Its own workspace: not part of the
+# wafi-gateway's tests/it/plugins.rs). Its own workspace: not part of the
 # gateway's.
 [package]
 name = "wafi-test-plugin"

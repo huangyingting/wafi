@@ -732,7 +732,7 @@ by `StageKey`; `wafi-core` provides the adapters (§10).
 a differential test compared wafi-inspect's copy with wafi-modsec's own
 parsers (3,000 generated bodies and 28,200 mutated edge cases under five
 configurations, the CRS corpus and the ModSecurity suite; all identical).
-With one copy, [crates/wafi-modsec/tests/inspect_wiring.rs](../../crates/wafi-modsec/tests/inspect_wiring.rs)
+With one copy, [crates/wafi-modsec/tests/it/inspect_wiring.rs](../../crates/wafi-modsec/tests/it/inspect_wiring.rs)
 checks that both read paths stay wired to it: on the 3,000 generated
 bodies under the five configurations, the IR's argument list equals the
 transaction's `ARGS` (names, values, order: `Transaction::arguments`) with
@@ -832,7 +832,7 @@ removed on 2026-12-30: the API description covers it.)
   `SecUpload*` file writes, XML documents for `XML:` targets. So the WAF's
   verdicts cannot drift, and parser fixes in wafi-modsec keep one call
   path.
-- [crates/wafi-modsec/tests/inspect_wiring.rs](../../crates/wafi-modsec/tests/inspect_wiring.rs)
+- [crates/wafi-modsec/tests/it/inspect_wiring.rs](../../crates/wafi-modsec/tests/it/inspect_wiring.rs)
   checks, for 3,000 generated bodies under 5 configurations, that an IR
   adopting the transaction's model lists the same values (source, name,
   text) and body error as the IR's own parse.

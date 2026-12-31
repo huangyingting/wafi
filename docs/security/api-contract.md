@@ -410,7 +410,7 @@ describe: the contract of the vulnerable product describes the vulnerable
 endpoint, so it is not a detection rate, and it is superseded by the
 measurement above.
 
-The integration tests in `crates/wafi-core/tests/api_security.rs` declare
+The integration tests in `crates/wafi-core/tests/it/api_security.rs` declare
 clean, ordinary OpenAPI contracts for the applications of a few CVEs (no
 CVE signatures) and check that benign traffic passes while the CVE
 requests are refused as `UnknownEndpoint`, `AuthViolation`, `SchemaDrift`,
@@ -438,7 +438,7 @@ check weaker than designed; P2, a gap in coverage or tooling.
 | 10 | P2 | No fuzz target covered the contract, the trie or the BOLA tracker | `fuzz/fuzz_targets/api_contract.rs`, with seeds; 60 s under AddressSanitizer clean (40,079 runs, 4 workers) |
 
 **Verification (2026-12-29):** all ten fixed with regression tests
-(`wafi-core`'s `api::tests` and `tests/api_security.rs`, on the SIMD and
+(`wafi-core`'s `api::tests` and `tests/it/api_security.rs`, on the SIMD and
 the `WAFI_SIMD=portable` paths; `wafi-auth`; `wafi-gateway`'s
 `edge_security` `api_*` tests); `api_cve_eval` caught 2,153 of 2,157
 positive contract cases and 8 of 8 IDOR traversals at 0.00% false

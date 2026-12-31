@@ -179,7 +179,7 @@ inspected anyway), and 200007 (`&ARGS @ge 1000`), which LLM request bodies
 exceed. The gateway counts 200002–200016 as detections in verdicts,
 metrics and audit events.
 
-Legitimate bodies that pass (`crates/wafi-modsec/tests/crs_request_bodies.rs`,
+Legitimate bodies that pass (`crates/wafi-modsec/tests/it/crs_request_bodies.rs`,
 the gateway's configuration with CRS 4.32 at paranoia level 1): uploads
 from Chrome, Firefox, Safari, curl, .NET HttpClient (quoted boundary,
 unquoted `name=`, `filename*`), Python requests and Go, with binary files

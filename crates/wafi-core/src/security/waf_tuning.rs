@@ -793,7 +793,7 @@ mod tests {
         };
         assert!(waf.check_body(&head, b"").is_some());
         // A compressed body (`Content-Encoding`, which the gateway decodes
-        // for the WAF: crates/wafi-gateway/tests/sites.rs,
+        // for the WAF: crates/wafi-gateway/tests/it/sites.rs,
         // compressed_bodies_are_inspected_decoded) passes on the proxy
         // site; the LLM site keeps the CRS's restriction.
         let mut headers = HeaderMap::new();

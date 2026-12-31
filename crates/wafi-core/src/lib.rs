@@ -849,7 +849,7 @@ mod net_guard_tests {
 }
 
 /// Without the `test-hooks` feature, tests/ext_protocols.rs,
-/// tests/redis_limits.rs and the RESP and DNS hook tests compile to
+/// tests/it/redis_limits.rs and the RESP and DNS hook tests compile to
 /// nothing: say so, and fail under WAFI_TEST_STRICT.
 #[cfg(all(test, not(feature = "test-hooks")))]
 #[test]

@@ -364,7 +364,7 @@ The classifier is the gateway's prompt-injection model (a DeBERTa network,
    for it.** It took minutes, and settled which of seven schemes could ever
    be a default (#98).
 3. **Keep a numeric oracle in the loop** (`crates/wafi-classifier/scripts/reference.py` →
-   `tests/reference.rs`), so every speed change is also an accuracy check
+   `tests/it/reference.rs`), so every speed change is also an accuracy check
    (#84).
 
 ## 9. Keep the results reproducible

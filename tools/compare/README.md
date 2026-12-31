@@ -34,7 +34,7 @@ of the replacements below, or adding one.
 | `wafi_classifier::tokenizer` | tokenizers 0.23.2 | `tokenizer.rs` | `text` |
 | `wafi_classifier::safetensors` | safetensors 0.8.0 | `safetensors.rs` | `io` |
 | `wafi_modsec` `t:md5`, `t:sha1`, `t:htmlEntityDecode` | md-5 0.10.6, sha1 0.10.7, html-escape 0.2.15 | `modsec.rs` | `modsec` |
-| `wafi_http::client` (outbound HTTP/1.1) | reqwest 0.13.5 | `crates/wafi-http/tests/client.rs` | `http_client` |
+| `wafi_http::client` (outbound HTTP/1.1) | reqwest 0.13.5 | `crates/wafi-http/tests/it/client.rs` | `http_client` |
 | `wafi_http::url` (WHATWG http(s) URLs, for SSRF checks) | url 2.5.9 | `url.rs` | (none) |
 | `wafi_inspect::xml` (the WAF's XML body reader, re-exported as `wafi_modsec::xml`) | quick-xml 0.41.0 | `xml.rs` | `modsec` |
 | `wafi_http::ws` (WebSocket frames, the relay's) | tungstenite / tokio-tungstenite 0.28.0 | `websocket.rs` | `websocket` |
@@ -368,8 +368,8 @@ same entry.
 **Bugs these tests found** (all reported, most fixed the same day): see
 [testing.md](../../docs/development/testing.md#6-what-the-tests-found-2026-12-25-to-28).
 Fixed ones have regression tests in the crates' own `tests/`
-(`crates/wafi-common/tests/yaml_conformance.rs`, `limits.rs`;
-`crates/wafi-core/tests/json_limits.rs`).
+(`crates/wafi-common/tests/it/yaml_conformance.rs`, `limits.rs`;
+`crates/wafi-core/tests/it/json_limits.rs`).
 
 The comparisons the differential fuzz targets (fuzz/) share are in
 `src/diff/` (codecs, httpdate, JSON, YAML, Unicode), and the deliberate

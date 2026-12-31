@@ -1,0 +1,32 @@
+//! wafi-gateway's integration tests in one binary: one module per test file
+//! (docs/development/testing.md, "One test binary per crate").
+
+/// Held for their whole run by the tests that point the gateway at a mock
+/// Azure Instance Metadata Service: `WAFI_IMDS_ENDPOINT` is read on every
+/// token fetch, and under `cargo test` these tests share one process.
+static IMDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+mod admin_auth;
+mod admin_contract;
+mod admin_xdp_feeds;
+mod api_response_inspection;
+mod crs_update;
+mod edge;
+mod edge_security;
+mod export;
+mod grpc;
+mod grpc_framing;
+mod h2_response_framing;
+mod llm_guard;
+mod modules;
+mod plugins;
+mod proxy;
+mod proxying;
+mod routing;
+mod scopes;
+mod security;
+mod shared_state;
+mod shipped;
+mod sites;
+mod upstream_auth;
+mod websocket_hostile;

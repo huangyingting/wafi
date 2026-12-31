@@ -33,7 +33,7 @@ request's fate (`crates/wafi-core/src/security/shared.rs`):
 
 | Shared | How |
 | --- | --- |
-| Bans, network bans, throttles, JA4 bans (by TLS client fingerprint), flagged networks | Redis hashes, announced to every instance over pub/sub (`crates/wafi-gateway/tests/shared_state.rs`) |
+| Bans, network bans, throttles, JA4 bans (by TLS client fingerprint), flagged networks | Redis hashes, announced to every instance over pub/sub (`crates/wafi-gateway/tests/it/shared_state.rs`) |
 | Rate-limit and auto-ban counters, behaviour detector counts | one Redis counter per window |
 | Reputation scores | summed in Redis (an atomic decay-and-add) |
 | The under-attack mode | a Redis key, announced |

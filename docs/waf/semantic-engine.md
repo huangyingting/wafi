@@ -228,7 +228,7 @@ Hostile input must not make the WAF spend unbounded CPU or memory
 (AGENTS.md §2), so every analyser is linear in its input and every loop
 that could repeat has a cap. A cap is a risk of its own: an attacker who
 pads a payload past it must not get a clean pass. Two rules govern this,
-each with invariant tests (`crates/wafi-semantic/tests/budget_and_exemption_invariants.rs`)
+each with invariant tests (`crates/wafi-semantic/tests/it/budget_and_exemption_invariants.rs`)
 and checks in the `semantic_detect` fuzz target.
 
 **Rule 1: no budget ends silently.** Every cap either still inspects the
@@ -312,7 +312,7 @@ version turned several lookahead budgets into Medium findings and the
 false-positive rate on benign traffic rose from 0.17% to 6.3% of requests
 (JSON-in-JSON telemetry is full of `\":`, `{`, `$(` and `${`); they are
 notices now, and the test `budgets_are_not_findings`
-(`tests/reported_payload_rows.rs`) keeps them so (§11.6).
+(`tests/it/reported_payload_rows.rs`) keeps them so (§11.6).
 
 ## 4. Field context: `kind=` and request-level analysis
 
@@ -826,7 +826,7 @@ forgeable exemptions and coverage gaps; v2.5 fixed them:
    `semantic.conf` (`replay_raw`, 64 KiB values): 21.09 s to 7.1 ms
    (`<?php `), 5.68 s to 4.9 ms (`rO0ABQUJD`), 4.06 s to 7.2 ms
    (`<style>`), 1.24 s to 8.9 ms (`<!-- `), 0.61 s to 6.8 ms (`union `).
-   The engine-wide `max_work_bytes` and `tests/linearity.rs` came with it.
+   The engine-wide `max_work_bytes` and `tests/it/linearity.rs` came with it.
 2. **No silent budget, no forgeable exemption** (§3): `InspectionReport`
    and incomplete notices, head and tail windows, verified binary and
    local noise checks, per-directive CSP checks, RFC transport-header

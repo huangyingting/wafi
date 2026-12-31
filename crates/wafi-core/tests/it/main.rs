@@ -1,0 +1,23 @@
+//! wafi-core's integration tests in one binary: one module per test file
+//! (docs/development/testing.md, "One test binary per crate"). The
+//! conformance runners (`tests/ext_*.rs`) are binaries of their own.
+
+mod api_auth_schemes;
+mod api_contract_responses;
+mod api_security;
+mod dns_validation;
+mod http_redirect;
+mod json_limits;
+mod mmdb_crafted;
+mod mysql_policy;
+mod operational_hardening;
+mod postgres_policy;
+mod protocols;
+mod redis_limits;
+mod redis_policy;
+mod schema_recursion;
+mod security_invariants;
+mod slow_upstream_resilience;
+mod tcp;
+mod udp;
+mod zstd_frames;

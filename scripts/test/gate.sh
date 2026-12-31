@@ -157,7 +157,7 @@ test_step() {
     # shellcheck disable=SC1091 # written by redis-servers.sh
     (set -a; source "$REDIS/auth.env"; set +a
       run "$name-redis-auth" "${nextest[@]}" "${packages[@]}" "${features[@]}" \
-        -E 'package(wafi-gateway) & binary(shared_state)')
+        -E 'package(wafi-gateway) & binary(it) & test(/^shared_state::/)')
   fi
   local portable=()
   has wafi-common && portable+=("package(wafi-common)")
@@ -169,7 +169,7 @@ test_step() {
   if has wafi-classifier; then
     for isa in portable x86-64-v3 x86-64-v4; do
       WAFI_CLASSIFIER_ISA=$isa run "$name-classifier-$isa" "${nextest[@]}" "${packages[@]}" "${features[@]}" \
-        -E 'package(wafi-classifier) & binary(reference)'
+        -E 'package(wafi-classifier) & binary(it) & test(/^reference::/)'
     done
   fi
   return 0

@@ -1,0 +1,11 @@
+//! wafi-semantic's integration tests in one binary: one module per test file
+//! (docs/development/testing.md, "One test binary per crate").
+
+mod budget_and_exemption_invariants;
+mod declarative;
+mod framework;
+mod linearity;
+mod reported_payload_rows;
+mod response;
+mod robustness;
+mod sql;

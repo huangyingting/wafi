@@ -146,14 +146,56 @@ nextest does not run doctests: the gate runs them after it, with
 cargo install cargo-nextest --locked                      # once (CI installs a pinned release)
 cargo nextest run --cargo-profile gate -p wafi-modsec     # one crate's tests
 cargo nextest run --cargo-profile gate -p wafi-modsec linear     # tests whose name contains "linear"
-cargo nextest run --cargo-profile gate -p wafi-modsec -E 'binary(many_args)'   # one test file's
-cargo nextest run --cargo-profile gate -p wafi-modsec -E 'test(=many_parameters_take_linear_time)'   # one test
+cargo nextest run --cargo-profile gate -p wafi-modsec many_args::   # one test file's (tests/it/many_args.rs)
+cargo nextest run --cargo-profile gate -p wafi-modsec -E 'test(=many_args::many_parameters_take_linear_time)'   # one test
 cargo nextest list --cargo-profile gate -p wafi-modsec    # the tests, by binary
 cargo test --profile gate --doc -p wafi-modsec            # its doctests
 ```
 
-`cargo test` still works as before (`scripts/test/quick.sh` falls back to
-it when nextest is not installed).
+`cargo test` still works (`scripts/test/quick.sh` falls back to it when
+nextest is not installed): `cargo test --profile gate -p wafi-modsec --test
+it many_args::` runs one test file's tests.
+
+### One test binary per crate
+
+Each integration test file used to be a test binary of its own: 219 of
+them, each linking the crate and everything it depends on (a
+`wafi-gateway` test binary is 60 MB). Now a crate's test files are the
+modules of one binary, `tests/it/main.rs`, which declares one module per
+file (`tests/it/many_args.rs` is `mod many_args;`); a shared helper such as
+`tests/it/common/mod.rs` is a module too, which the files `use
+crate::common`. A test keeps its name inside its module: `many_args.rs`'s
+`many_parameters_take_linear_time` is now
+`many_args::many_parameters_take_linear_time` in the binary `it`.
+
+| | 219 binaries | one per crate |
+| --- | --- | --- |
+| test binaries (integration and unit tests) | 239 | 53 |
+| every test built from nothing (8 cores, `gate`) | 10.2 min, 3,435 CPU-s | 7.3 min, 2,547 CPU-s |
+| rebuild after a change to `wafi-gateway` | 145 s | 43 s |
+| rebuild after a change to one test file of `wafi-modsec` | 1 s | 10 s |
+
+Editing one test file now builds its crate's whole test binary again; any
+change to a library builds far less. These files stay binaries of their
+own:
+
+- the conformance runners, `tests/ext_*.rs` (the gate's `suites` step and
+  `--test 'ext_*'` select them by name);
+- `wafi-modsec`'s `tests/crs_conformance.rs`, which
+  `scripts/test/crs-conformance.sh` runs alone with its exact pass count,
+  and `tests/skipped_rule_allocation.rs`, which installs a counting global
+  allocator;
+- `wafi-auth`'s `tests/module.rs`, which installs the process's product
+  (`wafi_core::ext::install`), the first a process sees;
+- the single test file of `wafi-edge`, `wafi-grammar`, `wafi-mem`,
+  `wafi-runtime` and `wafi-wasm`.
+
+Tests that share one process under `cargo test` must not disturb each
+other: the three tests that point the gateway at a stand-in Azure metadata
+service (`WAFI_IMDS_ENDPOINT`, an environment variable) hold one lock,
+`IMDS` in `wafi-gateway`'s `tests/it/main.rs`; the tests that run their own
+binary again for one test (`simd_levels`, `simd_digests`) name it by its
+module path.
 
 ## Layer 0: before a commit
 
@@ -488,7 +530,7 @@ such a set. Point the tests at them with:
 - `WAFI_TEST_REDIS_AUTH_URL`
 - `WAFI_TEST_REDIS_ACL_URL`
 - `WAFI_TEST_REDIS_TLS_URL`, with `WAFI_TEST_REDIS_CA`
-- `WAFI_TEST_REDIS_PASSWORD` (`crates/wafi-gateway/tests/shared_state.rs`)
+- `WAFI_TEST_REDIS_PASSWORD` (`crates/wafi-gateway/tests/it/shared_state.rs`)
 
 ### ACME
 
@@ -581,8 +623,8 @@ The sweep times each function on input of 1 KB, 10 KB and 100 KB, and flags
 any whose time grows more than about 15× per 10× of input. It covers the WAF
 transformations, multipart, the URL and form decoders, the tokenizer, YAML
 and glob. It lives in the crates' tests: `transformations_and_detectors_grow_linearly`
-and `bodies_grow_linearly` in `crates/wafi-modsec/tests/hostile_bodies.rs`,
-`crates/wafi-modsec/tests/many_args.rs`, and the limits tests.
+and `bodies_grow_linearly` in `crates/wafi-modsec/tests/it/hostile_bodies.rs`,
+`crates/wafi-modsec/tests/it/many_args.rs`, and the limits tests.
 
 Punycode decoding was quadratic: 3 s for a 50 KB label, reachable from a
 request body (fixed in `d1df19a`). §6 lists what else the sweep found.

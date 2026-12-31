@@ -41,7 +41,7 @@ parsed; rule 200002 refuses such bodies.
    same pattern in every sibling path and fix them together:
    - HTTP/1.1, HTTP/2 and HTTP/3 together (they share
      `crates/wafi-http/src/semantics.rs` and `limits.rs`;
-     `crates/wafi-http/tests/cross_version.rs` sends each case through all
+     `crates/wafi-http/tests/it/cross_version.rs` sends each case through all
      three);
    - raw, decoded, UTF-16 LE/BE and salvage paths in the body processors
      and audit-log redactors (`wafi-inspect`, `wafi-modsec`);
@@ -63,7 +63,7 @@ parsed; rule 200002 refuses such bodies.
      another's policy. Review rounds had found the host side of this twice
      (the WAF's per-site preset taken from a Host header parsed differently
      from the router's, fixed in `3b1be9b` and `6626167`) before the scope
-     design removed the second parse altogether. `crates/wafi-gateway/tests/scopes.rs` asserts that the
+     design removed the second parse altogether. `crates/wafi-gateway/tests/it/scopes.rs` asserts that the
      scope equals the serving route for `..;`, `%2e%2e`, `%2f`, letter
      case, a trailing slash, `//`, `/./`, `;` parameters, overlong UTF-8
      and prefix boundaries, and that a route's WAF profile, exclusion, API
@@ -277,7 +277,7 @@ parsed; rule 200002 refuses such bodies.
    request bytes, and keep the stand-in mapping one-to-one, so no byte is
    lost or confused with another: running libinjection over the stand-ins
    let `1%a0OR%a01%3d1` pass CRS rule 942100 (verified by
-   `crates/wafi-modsec/tests/standin_bijection.rs`).
+   `crates/wafi-modsec/tests/it/standin_bijection.rs`).
 4. **Keep the SecLang rule-file parser strict and fail-fast.**
    `crates/wafi-modsec/src/parser/` parses the operator's own rule files,
    not hostile traffic. It tracks where top-level directives begin and end
@@ -324,7 +324,7 @@ protocol parser inside the redactor.
    and boundaries in the native format
    (`audit_index_escaping_json_utf8_sanitise_and_symlink_hardening`,
    `sanitise_covers_every_field_and_native_record_blocks_injection` in
-   `crates/wafi-modsec/tests/audit_log.rs`).
+   `crates/wafi-modsec/tests/it/audit_log.rs`).
 
 ## 5. Algorithmic complexity, stack safety, and resource bounds
 
@@ -387,7 +387,7 @@ default; [engineering-lessons.md](../development/engineering-lessons.md) §1.5�
      `Engine::detect` once did for padded values) and never be reported as
      an attack. The policy layer scores and enforces it uniformly (rule
      210006 logs it and adds to the anomaly score; test file
-     `crates/wafi-semantic/tests/budget_and_exemption_invariants.rs`;
+     `crates/wafi-semantic/tests/it/budget_and_exemption_invariants.rs`;
      [engineering-lessons.md](../development/engineering-lessons.md) §5.1).
    - *Test every false-positive guard adversarially:* exemptions for
      prose or for known-benign prefixes are a primary bypass surface; each

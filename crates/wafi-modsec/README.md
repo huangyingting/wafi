@@ -42,7 +42,7 @@ earns it, never lower it without naming the rules that regressed. Against
 other releases the script reports the count and the failing cases, which is
 where to start when a new CRS release needs engine work; then check the
 release in the gateway with `wafi-gateway waf update-crs --file ...` or the
-smoke test in `crates/wafi-gateway/tests/crs_update.rs`.
+smoke test in `crates/wafi-gateway/tests/it/crs_update.rs`.
 
 The libinjection port (`@detectSQLi`, `@detectXSS`) follows libinjection
 4.0.3. Upstream's README, changelog and guides were removed on 2026-12-28

@@ -148,7 +148,7 @@ itself, so SQL injection in that site's JSON bodies passed the CRS
 ([security/findings.md](findings.md), row E11). Now there is one
 answer.
 
-`crates/wafi-gateway/tests/scopes.rs` sends 41 path spellings (trailing
+`crates/wafi-gateway/tests/it/scopes.rs` sends 41 path spellings (trailing
 slashes and prefix boundaries, letter case, `//` and `.`/`..` segments,
 `%2e%2e`, `%2f`, backslashes, `..;` and `..%3b`, `;` parameters, overlong
 UTF-8 and double encoding) to sites of both `path_case` settings and
@@ -170,7 +170,7 @@ distinct-path counts) and the response cache (keys and purges) fold case
 for its requests too (`crates/wafi-core/src/paths.rs`); regular
 expressions stay as written. Lists that exempt paths from authentication
 stay case-sensitive: a spelling they miss is authenticated, which can only
-ask for more. `tests/scopes.rs` checks every spelling against a route's WAF
+ask for more. `tests/it/scopes.rs` checks every spelling against a route's WAF
 profile, a route's exclusion, the site's API contract and a route's LLM
 guard, on both kinds of site.
 

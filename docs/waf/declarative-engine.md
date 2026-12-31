@@ -366,7 +366,7 @@ automatic semicolon insertion. LDAP and XPath need none.
    most a few hundred); `{kind P}` interiors are decided once per group per
    pattern. Group depth is bounded and iterative; nothing recurses on the
    input. `crates/wafi-grammar/tests/engine.rs` and
-   `crates/wafi-semantic/tests/declarative.rs` check on pathological
+   `crates/wafi-semantic/tests/it/declarative.rs` check on pathological
    inputs, on a 2 MiB stack, that twice the input takes at most 3.5 times
    the time (linear, with room for timing noise), and the spec compiler is
    fuzzed.
@@ -423,7 +423,7 @@ Gate per language, on tuning data only (never a locked holdout): recall on
 the language's attack rows at least the hand-written analyser's; requests
 flagged on `benign_hard` and `benign_full` at most the hand-written's;
 instructions per value at most; the analyser's existing tests and the
-padding and exemption invariants (`tests/budget_and_exemption_invariants.rs`) pass against
+padding and exemption invariants (`tests/it/budget_and_exemption_invariants.rs`) pass against
 the spec; 10 minutes of fuzzing clean; disagreements listed and read.
 Then detect mode (shadow, waf/semantic-engine.md §6.3) before the
 hand-written code is deleted.
@@ -462,7 +462,7 @@ has not been measured there.
 | LDAP | `crates/wafi-semantic/specs/ldap.wsg` | 137 lines: 13 rules, 28 corpus lines | 161 lines: 17 rules, 41 corpus lines |
 | XPath | `crates/wafi-semantic/specs/xpath.wsg` | 125 lines: 12 rules, 25 corpus lines | 170 lines: 13 rules, 55 corpus lines |
 | Adapter | `crates/wafi-semantic/src/declarative.rs` | 120 lines, shared by every spec | 291 lines with tests |
-| Checks | `crates/wafi-semantic/tests/declarative.rs`; fuzz targets `grammar_spec`, `grammar_match` | | |
+| Checks | `crates/wafi-semantic/tests/it/declarative.rs`; fuzz targets `grammar_spec`, `grammar_match` | | |
 | Tools | `crates/wafi-semantic/examples/spec_cost.rs` (callgrind per value), `crates/wafi-modsec/examples/semantic_spec_parity.rs` (parity on a corpus) | | |
 
 The hand-written analysers are 574 (`ldap.rs`) and 467 (`xpath.rs`)
@@ -538,15 +538,15 @@ What the differences are:
 
 ### 7.3 The analysers' tests and the invariants
 
-`tests/declarative.rs`, against the pilot:
+`tests/it/declarative.rs`, against the pilot:
 
-- every LDAP and XPath row of `tests/framework.rs` and
-  `tests/robustness.rs` (detected and benign), and the soup rows of
-  `telemetry_soup_is_rejected_by_structure` (`tests/budget_and_exemption_invariants.rs`):
+- every LDAP and XPath row of `tests/it/framework.rs` and
+  `tests/it/robustness.rs` (detected and benign), and the soup rows of
+  `telemetry_soup_is_rejected_by_structure` (`tests/it/budget_and_exemption_invariants.rs`):
   all pass;
 - padding: six samples x 15 paddings x 17 lengths (0 to 300 KB) are never
   a silent clean pass (padding glued to a word that changes the sample, as
-  `aancestor::*`, is skipped as in `tests/budget_and_exemption_invariants.rs`);
+  `aancestor::*`, is skipped as in `tests/it/budget_and_exemption_invariants.rs`);
 - forged exemptions: PDF/ZIP/PNG/GZIP headers, control bytes, symbol soup
   on one or both sides, CSP text in front of a High sample leave it High.
   The one skip: `*))%00` behind bytes that are not UTF-8, where the
@@ -668,7 +668,7 @@ every verdict with and without the derived prefilters and check spans;
 `grammar_match` also checks the padding invariant. The one failure found
 was in the target: it applied the padding invariant to the
 PayloadsAllTheThings probe `*()|&'`, a rule anchored at the value's start
-that no padded value can match (fixed as in `tests/budget_and_exemption_invariants.rs`: a
+that no padded value can match (fixed as in `tests/it/budget_and_exemption_invariants.rs`: a
 sample counts only if it is still found behind a short padding).
 
 After the CPU work (§7.4.1), on a shared 8-core machine (3 processes a
