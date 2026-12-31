@@ -3038,7 +3038,7 @@ fn documentation_fields_are_suggested_a_kind() {
         json!({"content": content, "sections": [{"html": html}], "title": title}).to_string()
     };
     for n in 0..30u8 {
-        call("/pages", n % 6, &page(DOC, HTML, "Upgrading a cluster"));
+        call("/pages", n % 12, &page(DOC, HTML, "Upgrading a cluster"));
         // One source floods another endpoint.
         call("/notes", 7, &page(DOC, HTML, "note"));
         // Documentation is a small part of what this field takes.
@@ -3069,7 +3069,8 @@ fn documentation_fields_are_suggested_a_kind() {
             ("body.sections[].html", "richtext")
         ]
     );
-    assert_eq!(pages[0]["distinct_sources"].as_u64(), Some(6));
+    // An estimate (HLL), from 12 sources.
+    assert!(pages[0]["distinct_sources"].as_u64() >= Some(8), "{pages}");
     assert_eq!(
         pages[0]["contract"],
         "paths./pages.post.requestBody.content.application/json.schema.properties.content.x-wafi-kind: code"
