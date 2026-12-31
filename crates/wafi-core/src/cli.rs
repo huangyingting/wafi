@@ -53,6 +53,20 @@ fn command(product: &Product) -> Command {
         )
         .subcommand(Command::new("version").about("Print the version and the modules included"))
         .subcommand(
+            Command::new("account")
+                .about("Account protection data")
+                .subcommand(
+                    Command::new("pwned-index")
+                        .about(
+                            "Make the index of `[account.leaked_passwords] file` from a \
+                             Pwned Passwords text download (`<SHA-1>:<count>` lines, sorted \
+                             by hash)",
+                        )
+                        .arg(Arg::positional("input").required())
+                        .arg(Arg::positional("output").required()),
+                ),
+        )
+        .subcommand(
             Command::new("waf")
                 .about("Manage the OWASP Core Rule Set")
                 .subcommand(
@@ -260,6 +274,7 @@ pub fn main(product: Product) -> anyhow::Result<()> {
                 );
                 Ok(())
             }
+            "account" => account(m),
             "waf" => waf(m).await,
             "xdp" => xdp(m).await,
             _ => origin(m),
@@ -287,6 +302,14 @@ async fn xdp(matches: &Matches) -> anyhow::Result<()> {
 #[cfg(not(target_os = "linux"))]
 async fn xdp(_matches: &Matches) -> anyhow::Result<()> {
     anyhow::bail!("XDP needs Linux")
+}
+
+fn account(matches: &Matches) -> anyhow::Result<()> {
+    let (_, m) = action(matches);
+    let (input, output): (PathBuf, PathBuf) = (m.required("input"), m.required("output"));
+    let count = crate::security::leaked::build_index(&input, &output)?;
+    println!("{count} passwords indexed in {}", output.display());
+    Ok(())
 }
 
 async fn waf(matches: &Matches) -> anyhow::Result<()> {

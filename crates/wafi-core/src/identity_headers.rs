@@ -114,7 +114,7 @@ pub fn is_identity_header(name: &str) -> bool {
 
 /// `name` spells `entry` (lowercase, `-`): in any case, `_` for `-`.
 #[inline]
-fn same_name(name: &[u8], entry: &[u8]) -> bool {
+pub(crate) fn same_name(name: &[u8], entry: &[u8]) -> bool {
     name.len() == entry.len()
         && name.iter().zip(entry).all(|(&c, &e)| {
             let c = if c == b'_' {

@@ -206,6 +206,13 @@ waf = { disable_rules = ["942440"] }    # appended to the profile's
 # failure = { status = [401, 403] }
 # [account]
 # log_usernames = false
+# key_file = "/etc/wafi/account.key"   # shared by the gateways (openssl rand -hex 32)
+# Passwords checked against breaches: only the first five hex digits of the
+# SHA-1 go to Have I Been Pwned; the upstream gets "Wafi-Leaked-Password: 1".
+# [account.leaked_passwords]
+# source = "hibp"                      # or "file", with file = an index
+# action = "header"                    # header | challenge | block | log
+# new_password = "header"              # header | reject | log
 
 # The route "/ai/v1/" of site app is served by the LLM API (kind = "llm"):
 # the built-in "llm" profile, personal data blocked on this route.

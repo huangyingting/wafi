@@ -14,7 +14,9 @@ use wafi_http::body::Body;
 use wafi_http::router::middleware::Next;
 use wafi_http::router::{ConnectInfo, Request, State};
 use wafi_http::router::{IntoResponse, Response};
-use wafi_http_types::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version, header};
+use wafi_http_types::{
+    HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, Version, header,
+};
 
 use crate::App;
 use crate::ext::{
@@ -251,42 +253,34 @@ fn challenge_required(handler: Option<&dyn SiteHandler>) -> Response {
 
 /// A challenge rule matched and the client holds no clearance: page loads get
 /// the proof-of-work page, other requests a refusal naming the challenge.
-fn challenge_response(
+pub(crate) fn challenge_response(
     app: &App,
     ctx: &RequestContext,
-    req: &Request,
+    (method, uri, headers): (&Method, &Uri, &HeaderMap),
     rule: &str,
     handler: Option<&dyn SiteHandler>,
 ) -> Response {
     // Challenges of enforcement (reputation, under attack, a flagged
-    // network) carry its name as their source; the rest are rules'.
+    // network) and of a leaked password carry their name as their source;
+    // the rest are rules'.
     let source = match rule {
-        "reputation" | "under_attack" | "asn" => rule,
+        "reputation" | "under_attack" | "asn" | "leaked_password" => rule,
         _ => "rule",
     };
-    let event = SecurityEvent::new(
-        ctx,
-        req.method().as_str(),
-        req.uri(),
-        req.headers(),
-        "challenge",
-        source,
-        403,
-    );
+    let event = SecurityEvent::new(ctx, method.as_str(), uri, headers, "challenge", source, 403);
     let policy = app.security.policy.load();
     app.security
         .audit
         .record(policy.with_category(event.rule(rule), ctx.ip));
     app.metrics.rejected.with_label_values(&["challenge"]).inc();
-    if !is_browser_navigation(req.headers()) {
+    if !is_browser_navigation(headers) {
         return challenge_required(handler);
     }
     let score = policy.reputation.as_ref().map_or(0.0, |r| {
         app.security.reputation.current(ctx.ip, r.half_life_ms())
     });
     let difficulty = policy.challenge.difficulty_for(score);
-    let user_agent = req
-        .headers()
+    let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
@@ -297,7 +291,7 @@ fn challenge_response(
         crate::security::state::now(),
     );
     let script_nonce = format!("{:016x}", wafi_common::rand::u64(..));
-    let target = req.uri().path_and_query().map_or("/", |p| p.as_str());
+    let target = uri.path_and_query().map_or("/", |p| p.as_str());
     let html = challenge::page(
         &token,
         difficulty,
@@ -2121,7 +2115,8 @@ async fn guarded_inner(
     let (denial, waf_tag) = match (decision, waf_denial) {
         (Decision::Challenge { rule }, _) => {
             ensure_request_id(&mut ctx);
-            let response = challenge_response(app, &ctx, &req, &rule, handler);
+            let head = (req.method(), req.uri(), req.headers());
+            let response = challenge_response(app, &ctx, head, &rule, handler);
             return Err(as_grpc(
                 grpc,
                 response,

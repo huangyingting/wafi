@@ -179,8 +179,9 @@ is down each region counts on its own.
 
 **Keys and files.** Give every gateway, in both regions, the same
 `challenge.key` (in `[security] state_dir`), so that a browser that passed a
-challenge in one region is not challenged again in the other; the same API
-keys file, policy and rules; and `[security.redis]` pointing at its own
+challenge in one region is not challenged again in the other; where logins
+are declared, the same `account.key` (or `[account] key_file`), so that a
+user's HMAC is the same everywhere; the same API keys file, policy and rules; and `[security.redis]` pointing at its own
 region's server.
 
 **A replica as the second region's Redis.** Region B's Redis can instead

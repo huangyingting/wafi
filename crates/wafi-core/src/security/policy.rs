@@ -1850,11 +1850,12 @@ impl Policy {
         if modes.values().all(|m| *m == default_mode) {
             modes.clear();
         }
+        watched.extend(file.account.files().cloned());
         let logins = super::logins::Logins::compile(
             file.sites
                 .iter()
                 .map(|(name, a)| (name.as_str(), a.logins.as_slice())),
-            file.account,
+            &file.account,
             config,
             previous.map(|p| &p.logins),
         )?;

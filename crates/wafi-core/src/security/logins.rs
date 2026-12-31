@@ -4,13 +4,14 @@
 //! passwords, per-username stuffing, login risk).
 //!
 //! A username leaves this module as an HMAC-SHA256 of its normalised form
-//! (trimmed, NFKC, lower case) under the deployment's key in
-//! `<state_dir>/account.key`; only `[account] log_usernames` puts it in the
-//! audit log as sent. A password stays in memory and is never written.
+//! (trimmed, NFKC, lower case) under the deployment's key (`[account]
+//! key_file`, or `<state_dir>/account.key`); only `[account] log_usernames`
+//! puts it in the audit log as sent. A password stays in memory: it is looked
+//! up in the leaked lists ([`super::leaked`]) and forwarded, never written.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
@@ -24,12 +25,14 @@ use wafi_common::codec::percent::decode_form_part;
 use wafi_common::json;
 use wafi_common::json::Value;
 use wafi_http::body::{Body, Error as BodyError};
+use wafi_http::router::{IntoResponse, Response};
 use wafi_http_types::body::util::BodyExt;
 use wafi_http_types::body::{Body as HttpBody, Frame, SizeHint};
-use wafi_http_types::{HeaderMap, HeaderName, Method, Uri, header};
+use wafi_http_types::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 
 use super::RequestContext;
 use super::audit::SecurityEvent;
+use super::leaked::{Action, LeakCheck, LeakedConfig, NewPassword};
 use crate::App;
 use crate::api::selector::{is_json, media, multipart_ambiguous, strip_bom};
 use crate::paths::PathCase;
@@ -41,13 +44,30 @@ pub const MAX_BODY: usize = 256 * 1024;
 const MAX_USERNAME: usize = 1024;
 const MAX_ENDPOINTS: usize = 32;
 
+/// The reputation signal of a leaked password the application refused.
+pub const LEAKED_SIGNAL: &str = "account:leaked_attempt";
+
 /// `[account]` of the policy.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AccountConfig {
     /// Write usernames as sent in the audit log, beside their HMAC.
     #[serde(default)]
     pub log_usernames: bool,
+    /// A key shared by the gateways (32 bytes in hex), in place of
+    /// `<state_dir>/account.key`.
+    pub key_file: Option<PathBuf>,
+    /// Passwords checked against breaches.
+    pub leaked_passwords: Option<LeakedConfig>,
+}
+
+impl AccountConfig {
+    /// The files read, which a change reloads.
+    pub(crate) fn files(&self) -> impl Iterator<Item = &PathBuf> {
+        self.key_file
+            .iter()
+            .chain(self.leaked_passwords.iter().flat_map(LeakedConfig::files))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -160,7 +180,10 @@ pub struct Endpoint {
 pub struct Logins {
     sites: HashMap<String, (PathCase, Vec<Arc<Endpoint>>)>,
     key: Option<Arc<hmac::Key>>,
+    /// `[account] key_file`, when `key` came from it.
+    key_file: Option<PathBuf>,
     log_usernames: bool,
+    leaks: Option<Arc<LeakCheck>>,
 }
 
 /// A password, held for the account checks; its `Debug` shows nothing.
@@ -192,6 +215,7 @@ pub struct LoginRequest {
     pub credentials: Option<Credentials>,
     user_hmac: Option<String>,
     log_username: bool,
+    leaked: bool,
 }
 
 /// A login as the application answered it: what the account checks consume.
@@ -204,6 +228,8 @@ pub struct LoginAttempt<'a> {
     pub ip: IpAddr,
     pub ja4: Option<&'a str>,
     pub outcome: Outcome,
+    /// The password was found leaked or banned.
+    pub leaked: bool,
 }
 
 impl Logins {
@@ -211,7 +237,7 @@ impl Logins {
     /// the key of `previous` is kept across reloads.
     pub(crate) fn compile<'a>(
         sites: impl Iterator<Item = (&'a str, &'a [LoginConfig])>,
-        account: AccountConfig,
+        account: &AccountConfig,
         config: &crate::config::Config,
         previous: Option<&Logins>,
     ) -> anyhow::Result<Logins> {
@@ -251,17 +277,43 @@ impl Logins {
             }
             compiled.insert(name.to_string(), (case, endpoints));
         }
-        let previous_key = previous.and_then(|p| p.key.clone());
-        let key = match previous_key {
-            _ if compiled.is_empty() => previous_key,
-            Some(key) => Some(key),
-            None => Some(Arc::new(open_key(config.security.state_dir.as_deref())?)),
+        let key_file = account.key_file.clone();
+        let previous_key = previous
+            .filter(|p| p.key_file == key_file)
+            .and_then(|p| p.key.clone());
+        let key = match &key_file {
+            // Read at each load: a key rotated in the file applies.
+            Some(path) => Some(Arc::new(shared_key(path)?)),
+            None => match previous_key {
+                _ if compiled.is_empty() => previous_key,
+                Some(key) => Some(key),
+                None => Some(Arc::new(open_key(config.security.state_dir.as_deref())?)),
+            },
         };
+        let leaks = account
+            .leaked_passwords
+            .as_ref()
+            .map(|c| {
+                LeakCheck::compile(c, previous.and_then(|p| p.leaks.as_deref()))
+                    .context("account.leaked_passwords")
+                    .map(Arc::new)
+            })
+            .transpose()?;
+        if leaks.is_some() && compiled.is_empty() {
+            tracing::warn!("account.leaked_passwords checks nothing: no site declares logins");
+        }
         Ok(Logins {
             sites: compiled,
             key,
+            key_file,
             log_usernames: account.log_usernames,
+            leaks,
         })
+    }
+
+    /// The leaked-password check, when `[account.leaked_passwords]` is set.
+    pub(crate) fn leaks(&self) -> Option<&Arc<LeakCheck>> {
+        self.leaks.as_ref()
     }
 
     /// The endpoint a request is for. `path`: after the site's rewrites.
@@ -305,6 +357,7 @@ impl Logins {
             credentials: None,
             user_hmac: None,
             log_username: self.log_usernames,
+            leaked: false,
         };
         let Some(mut found) = found else {
             return Some(request);
@@ -427,6 +480,102 @@ impl LoginRequest {
         self.user_hmac.as_deref()
     }
 
+    /// Look the password up before the request is forwarded. A leaked one is
+    /// counted and audited, and either marked for the upstream or refused
+    /// (`Some`), as the settings say for this kind. A lookup that fails lets
+    /// the request through, unmarked.
+    #[cold]
+    #[inline(never)]
+    pub(crate) async fn check_leaked(
+        &mut self,
+        app: &App,
+        check: &LeakCheck,
+        site: &str,
+        ctx: &RequestContext,
+        (method, uri, request_headers): (&Method, &Uri, &HeaderMap),
+        upstream_headers: &mut HeaderMap,
+    ) -> Option<Response> {
+        let password = self
+            .credentials
+            .as_ref()
+            .and_then(|c| c.password.as_ref())
+            .filter(|p| !p.reveal().is_empty())?;
+        match check.leaked(password.reveal()).await {
+            Ok(false) => return None,
+            Ok(true) => self.leaked = true,
+            Err(e) => {
+                app.metrics
+                    .leaked_check_errors
+                    .with_label_values(&[e.as_str()])
+                    .inc();
+                tracing::debug!(site, error = e.as_str(), "leaked password lookup failed");
+                return None;
+            }
+        }
+        let kind = self.endpoint.kind;
+        let step = match kind {
+            Kind::Login => match check.action {
+                Action::Header => Step::Mark,
+                Action::Challenge if cleared(app, ctx, request_headers) => Step::Mark,
+                Action::Challenge => Step::Challenge,
+                Action::Block => Step::Block,
+                Action::Log => Step::Log,
+            },
+            Kind::Signup | Kind::ChangePassword => match check.new_password {
+                NewPassword::Header => Step::Mark,
+                NewPassword::Reject => Step::Reject,
+                NewPassword::Log => Step::Log,
+            },
+        };
+        app.metrics
+            .leaked_passwords
+            .with_label_values(&[site, kind.as_str(), step.as_str()])
+            .inc();
+        // A challenge audits itself.
+        if step != Step::Challenge {
+            let (action, status) = match step {
+                Step::Block => ("block", 403),
+                Step::Reject => ("block", 422),
+                _ => ("log", 0),
+            };
+            let detail = format!("user={}", self.user_hmac.as_deref().unwrap_or("-"));
+            let event = SecurityEvent::new(
+                ctx,
+                method.as_str(),
+                uri,
+                request_headers,
+                action,
+                "leaked_password",
+                status,
+            )
+            .rule(format!("login.{}", kind.as_str()))
+            .detail(detail);
+            app.security.audit.record(event);
+        }
+        match step {
+            Step::Mark => {
+                upstream_headers.insert(check.header.clone(), HeaderValue::from_static("1"));
+                None
+            }
+            Step::Log => None,
+            Step::Block => Some(refusal(
+                StatusCode::FORBIDDEN,
+                "This password has appeared in a data breach. Reset your password to sign in.\n",
+            )),
+            Step::Reject => Some(refusal(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "This password has appeared in a data breach. Choose a different one.\n",
+            )),
+            Step::Challenge => Some(crate::edge_guard::challenge_response(
+                app,
+                ctx,
+                (method, uri, request_headers),
+                "leaked_password",
+                None,
+            )),
+        }
+    }
+
     /// How the application's answer ends this request.
     pub fn outcome(&self, status: u16, headers: &HeaderMap) -> Outcome {
         if self.credentials.is_none() {
@@ -442,7 +591,8 @@ impl LoginRequest {
         }
     }
 
-    /// The application answered: count the attempt and audit it.
+    /// The application answered: count the attempt and audit it. Returns the
+    /// reputation signal it gives.
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -454,7 +604,7 @@ impl LoginRequest {
         (method, uri, request_headers): (&str, &Uri, &HeaderMap),
         status: u16,
         response_headers: &HeaderMap,
-    ) {
+    ) -> Option<&'static str> {
         let attempt = LoginAttempt {
             site,
             kind: self.endpoint.kind,
@@ -462,6 +612,7 @@ impl LoginRequest {
             ip: ctx.ip,
             ja4: ctx.ja4.as_deref(),
             outcome: self.outcome(status, response_headers),
+            leaked: self.leaked,
         };
         app.metrics
             .logins
@@ -476,6 +627,9 @@ impl LoginRequest {
             attempt.outcome.as_str(),
             attempt.user_hmac.unwrap_or("-")
         );
+        if attempt.leaked {
+            detail.push_str(" leaked");
+        }
         if let (true, Some(credentials)) = (self.log_username, &self.credentials) {
             detail.push_str(" username=");
             detail.push_str(&crate::edge_guard::truncate(&credentials.username, 256));
@@ -484,7 +638,55 @@ impl LoginRequest {
             .rule(format!("login.{}", attempt.kind.as_str()))
             .detail(detail);
         app.security.audit.record(event);
+        (attempt.leaked && attempt.outcome == Outcome::Failure).then_some(LEAKED_SIGNAL)
     }
+}
+
+/// What a leaked password asks of its request.
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    Mark,
+    Log,
+    Block,
+    Reject,
+    Challenge,
+}
+
+impl Step {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Mark => "header",
+            Self::Log => "log",
+            Self::Block => "block",
+            Self::Reject => "reject",
+            Self::Challenge => "challenge",
+        }
+    }
+}
+
+/// Whether the client holds a challenge clearance.
+fn cleared(app: &App, ctx: &RequestContext, headers: &HeaderMap) -> bool {
+    super::challenge::cookie_value(headers).is_some_and(|cookie| {
+        let user_agent = headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        app.security
+            .challenger
+            .cleared(cookie, ctx.ip, user_agent, super::state::now())
+    })
+}
+
+fn refusal(status: StatusCode, text: &'static str) -> Response {
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        text,
+    )
+        .into_response()
 }
 
 impl Endpoint {
@@ -766,6 +968,17 @@ fn sets_cookie(value: &str, name: &str) -> bool {
             .any(|a| a.trim().eq_ignore_ascii_case("max-age=0"))
 }
 
+/// `[account] key_file`: it must exist, so that a gateway missing the shared
+/// key does not hash under one of its own.
+fn shared_key(path: &Path) -> anyhow::Result<hmac::Key> {
+    let context = || format!("account.key_file {}", path.display());
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("{} (make one with `openssl rand -hex 32`)", context()))?;
+    let secret = wafi_common::hex::decode(text.trim()).with_context(context)?;
+    ensure!(secret.len() == 32, "{}: not a 32-byte hex key", context());
+    Ok(hmac::Key::new(hmac::HMAC_SHA256, &secret))
+}
+
 /// The key usernames are hashed with: `dir/account.key`, made on first use;
 /// an ephemeral one without a state directory.
 fn open_key(dir: Option<&Path>) -> anyhow::Result<hmac::Key> {
@@ -888,7 +1101,7 @@ mod tests {
         Logins {
             sites: HashMap::new(),
             key: Some(Arc::new(hmac::Key::new(hmac::HMAC_SHA256, &[7; 32]))),
-            log_usernames: false,
+            ..Default::default()
         }
     }
 

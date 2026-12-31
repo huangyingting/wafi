@@ -1151,7 +1151,8 @@ pub async fn dispatch(
         let ctx = crate::edge_guard::context(&app, peer, &req);
         req.extensions_mut().insert(ctx);
     }
-    crate::site_proxy::strip_client_headers_for_dispatch(&mut req, &site, |req| {
+    let mark = app.security.policy.load().logins.leaks().cloned();
+    crate::site_proxy::strip_client_headers_for_dispatch(&mut req, &site, mark.as_ref(), |req| {
         req.extensions()
             .get::<crate::edge_guard::WafBodyPending>()
             .is_some()
@@ -1260,9 +1261,12 @@ pub(crate) async fn dispatch_fast(
     // WAF-enabled sites reach this path too (bodyless requests the edge
     // guard's WAF passed): keep the wire headers for the WAF's later phases
     // (WebSocket messages, responses), as `dispatch_direct` does.
-    crate::site_proxy::strip_client_headers_for_dispatch(&mut req, &site, |_| {
-        gw.app.waf().is_some()
-    });
+    crate::site_proxy::strip_client_headers_for_dispatch(
+        &mut req,
+        &site,
+        policy.logins.leaks(),
+        |_| gw.app.waf().is_some(),
+    );
     let web = site.kind_of(route).is_web();
     if (web && site.forward_auth.is_some())
         || site.cache.is_some()
@@ -1315,7 +1319,8 @@ pub(crate) async fn dispatch_direct(
     if let Some(resp) = crate::site_proxy::check_rss_shed(app, &site, &req) {
         return resp;
     }
-    crate::site_proxy::strip_client_headers_for_dispatch(&mut req, &site, |req| {
+    let mark = app.security.policy.load().logins.leaks().cloned();
+    crate::site_proxy::strip_client_headers_for_dispatch(&mut req, &site, mark.as_ref(), |req| {
         req.extensions()
             .get::<crate::edge_guard::WafBodyPending>()
             .is_some()

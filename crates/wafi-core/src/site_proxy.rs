@@ -248,7 +248,8 @@ pub async fn forward_auth(
     // Connection headers so a custom `edge.client_ip_header` cannot be stripped
     // before `client_ip()` reads it.
     let ctx = crate::edge_guard::context(app, peer, req);
-    strip_client_headers_for_dispatch(req, site, |req| {
+    let mark = app.security.policy.load().logins.leaks().cloned();
+    strip_client_headers_for_dispatch(req, site, mark.as_ref(), |req| {
         req.extensions()
             .get::<crate::edge_guard::WafBodyPending>()
             .is_some()
@@ -1267,6 +1268,32 @@ async fn handle_inner(
         crate::edge_guard::ensure_request_id(&mut ctx);
     }
     prepare(&app, &site, route, &ctx, &ctx.host, &parts, &mut headers);
+    // A declared login whose password is leaked is marked for the upstream
+    // or refused, before anything is sent to it.
+    if let Some(login) = &mut login
+        && let Some(check) = policy.logins.leaks()
+    {
+        crate::edge_guard::ensure_request_id(&mut ctx);
+        if let Some(refused) = Box::pin(login.check_leaked(
+            &app,
+            check,
+            &site.name,
+            &ctx,
+            (&parts.method, &parts.uri, &parts.headers),
+            &mut headers,
+        ))
+        .await
+        {
+            log.finish(
+                &app,
+                &site,
+                refused.status().as_u16(),
+                None,
+                "rejected:leaked_password",
+            );
+            return refused;
+        }
+    }
     if inspect_responses || api_inspect_responses || leaks.is_on() {
         // Enforce after request header rules so site/route header rules cannot
         // re-enable upstream compression when a response inspection is active.
@@ -1567,14 +1594,16 @@ async fn handle_inner(
                 let (response_parts, response_body) = resp.into_parts();
                 if let Some(login) = &login {
                     crate::edge_guard::ensure_request_id(&mut ctx);
-                    login.answered(
+                    if let Some(signal) = login.answered(
                         &app,
                         &site.name,
                         &ctx,
                         (parts.method.as_str(), &parts.uri, &parts.headers),
                         code.as_u16(),
                         &response_parts.headers,
-                    );
+                    ) {
+                        app.security.signal(ctx.ip, signal).await;
+                    }
                 }
                 let mut response_body = response_body;
                 let total_deadline = route.total_timeout.map(|tot| req_start + tot);

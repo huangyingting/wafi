@@ -11,6 +11,7 @@ use wafi_http_types::{HeaderMap, HeaderName, HeaderValue, header};
 use super::WafWireHeaders;
 use crate::App;
 use crate::security::RequestContext;
+use crate::security::leaked::LeakCheck;
 use crate::sites::{ProxyRoute, Site};
 
 /// Connection-scoped headers that must not be forwarded (RFC 9110 §7.6.1).
@@ -164,18 +165,22 @@ fn has_connection_extras(headers: &HeaderMap) -> bool {
 /// ([`crate::identity_headers`]), on every HTTP version and WebSocket
 /// upgrades, before `forward_auth`, plugins and `upstream_auth` add theirs.
 /// Request trailers lose the same names ([`strip_client_trailers`]).
+/// The mark of a leaked password (`mark`, `account.leaked_passwords`) is
+/// the gateway's alone too.
 /// A [`WafWireHeaders`] snapshot is kept beforehand whenever deferred WAF
 /// body or response inspection still needs the original wire headers.
 pub(crate) fn strip_client_headers_for_dispatch(
     req: &mut Request,
     site: &Arc<Site>,
+    mark: Option<&Arc<LeakCheck>>,
     preserve_for_waf: impl FnOnce(&Request) -> bool,
 ) {
-    strip_client_trailers(req, site);
+    strip_client_trailers(req, site, mark);
     let extras = has_connection_extras(req.headers());
     let identity =
         crate::identity_headers::any_untrusted(req.headers(), &site.trusted_identity_headers);
-    if !extras && !identity {
+    let marked = mark.filter(|m| m.marked(req.headers()));
+    if !extras && !identity && marked.is_none() {
         return;
     }
     if req.extensions().get::<WafWireHeaders>().is_none() && preserve_for_waf(req) {
@@ -188,24 +193,31 @@ pub(crate) fn strip_client_headers_for_dispatch(
     if identity {
         crate::identity_headers::strip_untrusted(req.headers_mut(), &site.trusted_identity_headers);
     }
+    if let Some(mark) = marked {
+        mark.unmark(req.headers_mut());
+    }
 }
 
 /// Trailers follow the body, so they are filtered as it is read: the
 /// untrusted identity names and what `forward_auth` sets. HTTP/2 passes
 /// trailers on; HTTP/3 drops them today and is filtered all the same; an
 /// HTTP/1.1 body yields none.
-fn strip_client_trailers(req: &mut Request, site: &Arc<Site>) {
+fn strip_client_trailers(req: &mut Request, site: &Arc<Site>, mark: Option<&Arc<LeakCheck>>) {
     use wafi_http_types::Version;
     use wafi_http_types::body::Body as _;
     if !matches!(req.version(), Version::HTTP_2 | Version::HTTP_3) || req.body().is_end_stream() {
         return;
     }
     let site = Arc::clone(site);
+    let mark = mark.cloned();
     let body = std::mem::take(req.body_mut());
     *req.body_mut() = body.map_trailers(move |trailers| {
         crate::identity_headers::strip_untrusted(trailers, &site.trusted_identity_headers);
         if let Some(auth) = &site.forward_auth {
             crate::forward_auth::strip_identity(auth, trailers);
+        }
+        if let Some(mark) = &mark {
+            mark.unmark(trailers);
         }
     });
 }

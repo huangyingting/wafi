@@ -11,6 +11,7 @@ mod dns_validation;
 mod health;
 mod http_redirect;
 mod json_limits;
+mod leaked;
 mod logins;
 mod mmdb_crafted;
 mod mysql_policy;

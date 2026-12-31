@@ -42,6 +42,8 @@ pub struct Metrics {
     pub response_leak_findings: IntCounterVec,
     pub csp_reports: IntCounterVec,
     pub logins: IntCounterVec,
+    pub leaked_passwords: IntCounterVec,
+    pub leaked_check_errors: IntCounterVec,
     pub tcp_connections: IntCounterVec,
     pub tcp_active: IntGaugeVec,
     pub tcp_bytes: IntCounterVec,
@@ -258,6 +260,22 @@ impl Metrics {
             &["site", "kind", "outcome"],
         )
         .unwrap();
+        let leaked_passwords = IntCounterVec::new(
+            Opts::new(
+                "leaked_passwords_total",
+                "Leaked or banned passwords at declared login endpoints, by site, kind and action",
+            ),
+            &["site", "kind", "action"],
+        )
+        .unwrap();
+        let leaked_check_errors = IntCounterVec::new(
+            Opts::new(
+                "leaked_check_errors_total",
+                "Passwords that could not be looked up (let through), by reason",
+            ),
+            &["reason"],
+        )
+        .unwrap();
         let tcp_connections = IntCounterVec::new(
             Opts::new(
                 "tcp_connections_total",
@@ -453,6 +471,8 @@ impl Metrics {
             Box::new(response_leak_findings.clone()),
             Box::new(csp_reports.clone()),
             Box::new(logins.clone()),
+            Box::new(leaked_passwords.clone()),
+            Box::new(leaked_check_errors.clone()),
             Box::new(tcp_connections.clone()),
             Box::new(tcp_active.clone()),
             Box::new(tcp_bytes.clone()),
@@ -514,6 +534,8 @@ impl Metrics {
             response_leak_findings,
             csp_reports,
             logins,
+            leaked_passwords,
+            leaked_check_errors,
             tcp_connections,
             tcp_active,
             tcp_bytes,

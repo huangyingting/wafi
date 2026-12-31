@@ -3330,6 +3330,7 @@ bola_suspect = 8                # suspected BOLA (APIs, below)
 "api:excessive_data" = 6        # a response with far more records than usual
 antivirus = 10                  # an infected upload
 schema = 2                      # a request body against its JSON Schema
+"account:leaked_attempt" = 5    # a refused login with a leaked password
 # behavior:<name> signals: the behaviour detector's own points (below)
 
 [[reputation.ladder]]
@@ -3716,8 +3717,11 @@ log_usernames = false                # default: only HMACs are written
   and `user=<HMAC-SHA256>` of the user name (trimmed, NFKC, lower case).
   The key is `<state_dir>/account.key`, made on first use: give every
   gateway the same file, as `challenge.key`, or their HMACs differ (without
-  a `state_dir` they also change at restart). `[account] log_usernames =
-  true` adds `username=` as sent to the audit event.
+  a `state_dir` they also change at restart). `[account] key_file =
+  "/etc/wafi/account.key"` names a shared key instead (32 bytes in hex, for
+  example from `openssl rand -hex 32`); it must exist and is read again at
+  each policy load. `[account] log_usernames = true` adds `username=` as sent
+  to the audit event.
 - **Passwords** are held in memory while the request is in flight and never
   written; the audit record of a WAF match names rules, not values. A
   ModSecurity audit log that your own rules turn on (`SecAuditEngine`)
@@ -3727,6 +3731,56 @@ With API discovery on (`[sites.<name>.api] discover`), the inventory marks
 endpoints whose request bodies had a password field and suggests the
 `[[sites.<name>.logins]]` entry for those not declared
 (`login_suggestion`); nothing is applied.
+
+#### Leaked passwords
+
+The passwords at the declared login endpoints, checked against known breaches
+before the request is forwarded. Off unless the security policy has the
+table; once on, by default the request only gains a header for the
+application, which can ask for a new password or a second factor.
+
+```toml
+[account.leaked_passwords]
+source = "hibp"                      # hibp | file
+# file = "/var/lib/wafi/pwned.bin"   # source = "file"
+# extra_files = ["/etc/wafi/banned-passwords.txt"]  # your own, one per line
+action = "header"                    # logins: header (default) | challenge | block | log
+new_password = "header"              # signup, change_password: header (default) | reject | log
+header = "Wafi-Leaked-Password"      # added upstream as `1`
+timeout_ms = 300                     # a range lookup (10 to 10000)
+cache_mb = 32                        # range answers, kept a day
+# url = "https://api.pwnedpasswords.com"  # or a mirror
+```
+
+- **`source = "hibp"`** asks [Have I Been Pwned](https://haveibeenpwned.com/Passwords)'s
+  range API (free, no key) with only the first five hex digits of the
+  password's SHA-1 (k-anonymity, with `Add-Padding`), and compares the answer
+  in the gateway. The password and its full digest never leave. Answers are
+  cached by prefix for a day. At most 128 lookups run at once.
+- **`source = "file"`** asks nothing outside. Make the index once from a
+  [downloader](https://github.com/HaveIBeenPwned/PwnedPasswordsDownloader)'s
+  single text file (`<SHA-1>:<count>` lines, sorted by hash), about 20 bytes
+  a password: `wafi-gateway account pwned-index pwned.txt
+  /var/lib/wafi/pwned.bin`. It is searched on disk, not loaded; replace it
+  with a new one by the command (it renames into place) and reload.
+- **`extra_files`** are banned passwords of your own (company names and the
+  like), exactly as typed, checked beside either source.
+- **Logins:** `header` marks the request; `challenge` shows browsers the
+  proof-of-work page (other clients get its 403 refusal) until they hold a
+  clearance, then marks it; `block` answers 403; `log` only audits.
+  `new_password = "reject"` answers a signup or password change with 422.
+- **The header is the gateway's alone:** a client's own copy, in any case or
+  with `_` for `-`, is removed from every proxied request and its trailers
+  while the check is on.
+- **Failures let requests through**, unmarked (banned passwords are still
+  found): a timeout, an error or an unexpected answer is counted in
+  `wafi_gateway_leaked_check_errors_total{reason}`.
+- **Records:** `wafi_gateway_leaked_passwords_total{site,kind,action}`, an
+  audit event (source `leaked_password`, with the user's HMAC, never the
+  password), and `leaked` in the attempt's login record. A leaked password
+  the application refuses gives the client the reputation signal
+  `account:leaked_attempt` (5 points by default): the mark of credential
+  stuffing.
 
 ### Operators, policy versions, false positives, virtual patches
 
@@ -3981,6 +4035,7 @@ firewall or security group: it has no authentication.
 | `version` | The version and the modules included |
 | `waf update-crs [--version 4.32.0] [--sha256 ...] [--file ...] [--no-reload]` | Download a CRS release (default the latest), verify and test it, switch to it and reload; rolled back if the reload fails |
 | `waf rollback`, `waf version` | Switch back to the CRS used before the last update; print the installed CRS version |
+| `account pwned-index <input> <output>` | Make the leaked-password index from a Pwned Passwords text download ([Leaked passwords](#leaked-passwords)) |
 | `xdp run`, `xdp status` | Run the kernel packet filter (the `wafi-xdp` service, as root); print its counters |
 | `origin verify --secret-file ... --value ... --host ... --path ...` | Check an `X-WaFi-Origin` header value as an origin would (exit status 1 when it does not prove the request came through the gateway) |
 | `keys create\|list\|revoke\|enable` | Manage API keys ([Authentication](#authentication)) |
