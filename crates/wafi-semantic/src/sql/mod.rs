@@ -176,6 +176,15 @@ const SQL_SPACE: [bool; 256] = {
 };
 
 pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
+    if profile.has(ByteClass::High)
+        && let Some(spaced) = crate::spaces::with_plain_spaces(input)
+    {
+        return inspect_sql(&spaced, &ByteProfile::of(&spaced));
+    }
+    inspect_sql(input, profile)
+}
+
+fn inspect_sql(input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
     let mut best: Option<Finding> = None;
     let mut saw_over_budget = false;
     let mut consider =
@@ -419,10 +428,9 @@ pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutc
             } else if prose_words < 2
                 && (b == b'u' || b == b'U')
                 && i + 12 <= scan_len
-                && matches!(
-                    bytes[i - 1],
-                    b' ' | b'\t' | b'\r' | b'\n' | b'/' | b',' | b'+'
-                )
+                // Any byte a database may read as a space (SQL Server
+                // takes every control), a comment's end or a separator.
+                && matches!(bytes[i - 1], 0..=b' ' | b'/' | b',' | b'+')
                 && bytes[i..i + 5].eq_ignore_ascii_case(b"union")
                 && bytes.get(i + 5).is_some_and(|&c| c <= 0x20 || c == b'/')
             {

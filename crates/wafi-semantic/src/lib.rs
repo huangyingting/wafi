@@ -22,6 +22,7 @@ pub mod path;
 pub mod profile;
 pub mod response;
 pub mod shell;
+mod spaces;
 pub mod sql;
 pub mod ssrf;
 pub mod template;

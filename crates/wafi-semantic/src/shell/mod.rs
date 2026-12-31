@@ -638,6 +638,15 @@ pub(crate) fn inspect_prose(input: &[u8], profile: &ByteProfile) -> (AnalysisOut
 }
 
 pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
+    if profile.has(ByteClass::High)
+        && let Some(spaced) = crate::spaces::with_plain_spaces(input)
+    {
+        return inspect_shell(&spaced, &ByteProfile::of(&spaced));
+    }
+    inspect_shell(input, profile)
+}
+
+fn inspect_shell(input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
     if !maybe_matches(profile) {
         return AnalysisOutcome::default();
     }
