@@ -18,7 +18,8 @@
 # each direct row says how its completions a stream compare with the first
 # direct row's (rig_rate), and rig_saturated when below 0.9, which makes that
 # stream count's gateway row a measure of the rig, not the gateway. The mock
-# is checked (and restarted) before each run; failures are counted by cause.
+# is checked (and restarted) before each run; failures are counted by cause;
+# backend_completions is each mock's share of the run's completions.
 # MOCKS (2): mock instances, each on its own port.
 # LLM_EXTRA: TOML appended to the gateway's configuration (classifier.sh
 # turns the prompt classifier on with it); LLM_KEYS: top-level LLM keys put
@@ -83,6 +84,11 @@ key=$(ssh -n "$PROXY" "$llm_cfg_cmd")
 use_proxy wafi-llm
 CPUS=$(ssh -n "$PROXY" nproc)
 validate_uint "$CPUS" CPUS
+# Completions each mock has served (its /metrics), for the split between them.
+mock_completed() {
+  ssh -n "$BACKEND" "for i in \$(seq 0 $((MOCKS - 1))); do curl -s http://127.0.0.1:\$((8000 + i))/metrics | awk '/^wafi_mock_completed_total /{print \$2}'; done" \
+    | jq -sc .
+}
 base_rate=
 for n in $STREAMS; do
   for path in direct gateway; do
@@ -92,6 +98,7 @@ for n in $STREAMS; do
     # streams' events. Combined: sums, the median p50 and the highest p99/max.
     procs=$(( (n + 49) / 50 )); [ "$procs" -gt 16 ] && procs=16
     each=$(( n / procs ))
+    served=$(mock_completed)
     sample_start $((SECS + 2)) "$OUT/.samples"
     if [ "$path" = direct ]; then
       printf -v client_cmd 'export WAFI_LLM_UNIQUE=%q; ulimit -n 1000000; for i in $(seq %q); do python3 -I eval/llm.py %q $((8000 + i %% %q)) 0 %q %q - mock < /dev/null & done; wait' \
@@ -119,10 +126,13 @@ for n in $STREAMS; do
         | . + {rig_rate: $r, rig_saturated: ($r < 0.9)}')
     fi
     stats=$(sample_stats "$OUT/.samples" 3 $((SECS + 1)))
+    # Each mock's share of the completions of this run.
+    m=$(echo "$m" | jq -c --argjson a "${served:-[]}" --argjson b "$(mock_completed)" \
+      '. + {backend_completions: [range(0; $b | length) as $i | $b[$i] - ($a[$i] // 0)]}')
     echo "$m" | jq -c --arg p "$path" --arg kind "$KIND" --argjson s "$stats" --argjson cpus "$CPUS" \
       '. + {kind: $kind, path: $p, engine: "wafi"} + (if $p == "gateway" then $s + {cpu_cores: ($s.cpu_pct / 100 * $cpus)} else {} end)
        | if .cpu_cores and .tokens_per_s > 0 then . + {cpu_us_per_token: (.cpu_cores * 1e6 / .tokens_per_s * 10 | round / 10)} else . end' \
-      | tee -a "$OUT/$KIND.jsonl" | jq -c '{path, streams, completions, failed, errors, ttft_p50_ms, ttft_p99_ms, gap_p99_ms, cpu_cores, cpu_us_per_token, rig_rate, rss_peak_kib}'
+      | tee -a "$OUT/$KIND.jsonl" | jq -c '{path, streams, completions, failed, errors, ttft_p50_ms, ttft_p99_ms, gap_p99_ms, cpu_cores, cpu_us_per_token, rig_rate, rss_peak_kib, backend_completions}'
   done
 done
 ssh -n "$BACKEND" "sudo systemctl stop $mock_units"
