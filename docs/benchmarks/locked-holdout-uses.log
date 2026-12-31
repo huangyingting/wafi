@@ -6,3 +6,6 @@
 # instead (docs/development/releases.md).
 2026-12-30T14:09:38Z	scripts/waf/regression.sh (b748cc8 to 91c972a) api_security/cves_api_security	regression check	944 locked_holdout records inside the gated api_security slice, measured as totals by every run until the check moved to cves_api_security_temporal
 2026-12-30T17:41:00Z	api_cve_eval (91c972a) api_security/cves_api_security	azadmin@AgentOS	API CVE evaluation by class of flaw; its 944 locked_holdout records read as totals only, before they were noticed; numbers kept in evaluation.md as measured once
+2026-12-31T07:17:24Z	7c9fc9b2	azadmin@AgentOS	v0.1.0 release validation (#182): the semantic engine's own numbers for the release report, totals only
+2026-12-31T07:18:08Z	semantic_ab ds-locked_holdout-attacks_in_scope	azadmin	v0.1.0 release validation (#182): the semantic engine's own numbers for the release report, totals only
+2026-12-31T07:18:08Z	semantic_ab ds-locked_holdout-benign_hard	azadmin	v0.1.0 release validation (#182): the semantic engine's own numbers for the release report, totals only

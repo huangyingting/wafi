@@ -840,6 +840,29 @@ sources). Recall is about the same (86.60% against 86.46% M+). FPR rose on
 sources both snapshots have, it fell on web browsing (0.078% against
 0.120%) and rose on application traffic (1.17% against 0.97%).
 
+### The v0.1.0 release on `locked_holdout` (2026-12-31)
+
+The semantic engine's own numbers for the v0.1.0 release report, taken
+once on `locked_holdout` under the [Holdout rule](#holdout-rule):
+`scripts/waf/semantic-eval.sh --holdout` from a clean tree at the release
+commit (`7c9fc9b`), snapshot `20261230_v2.1` (salt `wafi-split-v2`),
+totals only (the use is logged in
+[`locked-holdout-uses.log`](locked-holdout-uses.log)). The gateway's
+default WAF (the CRS and the semantic rules) on the same split is in the
+release's notes: 94.07% of attacks refused, 1.18% of `benign_hard`.
+
+| Split | Slice | n | engine M+ | engine H | rule file (`semantic.conf`) | Metric |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `locked_holdout` | `attacks_in_scope` | 59,872 | 86.80% | 78.70% | 88.49% | recall |
+| `locked_holdout` | `benign_hard` | 64,858 | 0.331% | 0.261% | 0.313% | FPR |
+| `val` | `attacks_in_scope` | 30,889 | 86.66% | 79.32% | 88.34% | recall |
+| `val` | `benign_hard` | 34,217 | 0.371% | 0.310% | 0.359% | FPR |
+
+Per language (strict single-language `strong_construct`, M+): SQL 97.95%,
+XSS 97.35%, shell 81.65%, path 72.34%; micro 90.61% over 52,715 attacks.
+Mutation retention over all transforms: 99.98%. These numbers are now
+"seen holdout" for any later release.
+
 **API security.** What WaFi's API protection catches of the
 `api_security` CVEs, per class of flaw and deployment, is in
 [API security: what catches the API CVEs](#api-security-what-catches-the-api-cves-2026-12-30).
