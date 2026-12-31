@@ -572,6 +572,7 @@ async fn protected(files: &[(&str, &str)], policy: &str, path_case: PathCase) ->
             redis: None,
             exporters: vec![],
             policy_channel: Default::default(),
+            redact: Default::default(),
         },
         ..Config::default()
     };

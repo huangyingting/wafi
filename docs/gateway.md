@@ -2063,8 +2063,36 @@ the next `&`. A schema violation's text leaves out the value of such a
 parameter or body field. Everything else is kept, clipped to 512 bytes, so the
 attack can still be read. A secret under another name, inside another value (a
 URL-encoded `next=` address) or in the path itself (`/reset/<token>`) is not
-recognised. Such path parameters are redacted the same way in the request log,
-the `WAF match` log line, the console's rule statistics and trace spans.
+recognised by the built-in names. Such path parameters are redacted the same way
+in the request log, the `WAF match` log line, the console's rule statistics and
+trace spans.
+
+`[security.redact]` in gateway.toml adds to that, for the audit log, the
+console's recent events and the exporters (not the other logs):
+
+```toml
+[security.redact]
+names = ["code", "x-session-ticket"]     # more parameter and header names
+detectors = ["secrets", "credit_card"]   # built-in credential and personal-data detectors
+patterns = ['/reset/[A-Za-z0-9_-]{16,}', 'ACME-[0-9]{8}']  # your own regular expressions
+```
+
+- `names` are compared by their letters and digits in any case (`Code`,
+  `co-de` and `code` are one), in queries, path parameters, headers and the URL
+  headers. They do not reach the text of a schema violation.
+- `detectors` are those API sensitive data and LLM protection use (groups
+  `secrets`, `pii`, `default`, `all`, or names such as `jwt`, `aws_access_key`,
+  `private_key`, `email`, `credit_card`), checksums included. `patterns` are
+  regular expressions, linear in the text whatever they are; at most 32, of
+  1 KiB each.
+- Both search the path (each segment also percent-decoded), the query (each
+  parameter decoded; a match redacts the value), headers, `host`, `user_agent`
+  and `detail` (cut to 4 KiB), and write `[redacted]` or `[REDACTED:<name>]`.
+  They see the values as recorded, so a secret cut off by the 512-byte clip may
+  not match.
+
+The setting is checked at load (a bad pattern or detector name is refused) and
+applies on reload.
 
 `deploy/standalone/security.example.toml` (installed as
 `/etc/wafi/security.toml`) is annotated. Every request goes through: the
@@ -3571,7 +3599,7 @@ actions = ["block", "ban", "challenge"]
 kind = "syslog"
 address = "siem.example.com:6514"       # [v6]:port for an IPv6 address
 transport = "tls"                       # default; "tcp" or "udp" send in clear
-format = "cef"                          # default; or "json"
+format = "cef"                          # default; or "leef" (QRadar), "json"
 # ca_file = "/etc/wafi/siem-ca.pem"     # trust this CA instead of the system's
 
 [edge]
@@ -3587,11 +3615,14 @@ client).
 
 A syslog collector gets one message an event, facility `local0`, severity
 warning for `block` and `ban`, notice for `rate_limit` and `challenge`, info
-for the rest, the action as the message ID, and as the message either CEF
+for the rest, the action as the message ID, and as the message CEF
 (`CEF:0|WaFi|Gateway|<version>|<rule>|<source> <action>|<0-10>|...`, with
 `src`, `act`, `request`, `dhost`, `externalId`, the site, route and WAF rules,
-and the like; the request headers only in `json`) or the event's JSON. Values
-a client chose are escaped, so they cannot start a field or a line. Over TCP
+and the like), LEEF 1.0 (`LEEF:1.0|WaFi|Gateway|<version>|<rule>|` and
+tab-separated `devTime`, `sev`, `src`, `act`, `url`, `dhost`, `requestId` and
+the like) or the event's JSON; only JSON holds the request headers. Values a
+client chose are escaped in CEF, and in LEEF, which has no escapes, lose their
+tabs and control characters, so they cannot start a field or a line. Over TCP
 and TLS messages are octet-counted (RFC 6587, RFC 5425), a connection the
 collector closed is opened again, and a batch is tried three times; a message
 written into a connection that fails just after can still be lost, and over

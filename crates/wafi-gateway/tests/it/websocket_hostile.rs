@@ -208,6 +208,7 @@ async fn gateway(websocket: &str, api: &str) -> Gateway {
             state_dir: Some(dir.join("state")),
             redis: None,
             exporters: vec![],
+            redact: Default::default(),
             policy_channel: Default::default(),
         },
         ..Config::default()

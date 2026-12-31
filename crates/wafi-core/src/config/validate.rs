@@ -99,6 +99,7 @@ impl Config {
         for exporter in &self.security.exporters {
             exporter.validate()?;
         }
+        self.security.redact.compile().context("security.redact")?;
         if let Some(required) = &self.edge.require_header {
             ensure!(
                 !required.values.is_empty(),

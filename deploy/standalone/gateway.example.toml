@@ -72,6 +72,13 @@ state_dir = "/var/lib/wafi/gateway/security" # bans, IP feed cache, challenge ke
 # # or a password / access key:
 # # password_file = "/etc/wafi/secrets/redis.key"
 
+# Secrets kept out of the audit log and the exporters, besides the built-in
+# parameter and header names (password, token, api_key, ...).
+# [security.redact]
+# names = ["code"]                        # more parameter and header names
+# detectors = ["secrets", "credit_card"]  # built-in detectors
+# patterns = ['/reset/[A-Za-z0-9_-]{16,}']
+
 # Send security events to a SIEM.
 # [[security.exporters]]
 # kind = "azure_monitor"                  # Logs Ingestion API (Microsoft Sentinel)
@@ -85,6 +92,11 @@ state_dir = "/var/lib/wafi/gateway/security" # bans, IP feed cache, challenge ke
 # format = "splunk_hec"                   # or json_array, ndjson
 # token_file = "/etc/wafi/secrets/splunk.token"
 # actions = ["block", "ban", "challenge"]
+#
+# [[security.exporters]]
+# kind = "syslog"                         # RFC 5424 over TLS (or "tcp", "udp")
+# address = "siem.example.com:6514"
+# format = "cef"                          # or "leef", "json"
 
 # Behind a CDN or load balancer (Azure Front Door, Cloudflare, ...): trust
 # its addresses for the client IP, and refuse traffic that bypassed it.

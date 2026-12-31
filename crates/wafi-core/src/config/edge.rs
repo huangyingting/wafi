@@ -224,6 +224,10 @@ pub struct SecurityConfig {
     /// any HTTP collector).
     #[serde(default)]
     pub exporters: Vec<crate::security::export::ExporterConfig>,
+    /// Secrets kept out of the audit log and the exporters besides the
+    /// built-in names.
+    #[serde(default)]
+    pub redact: crate::security::audit::RedactConfig,
     /// Published policy versions this instance applies: `all`, or `canary`
     /// (also the canary versions, before they are promoted).
     #[serde(default)]

@@ -105,6 +105,7 @@ impl Edge2 {
                 redis: None,
                 exporters: vec![],
                 policy_channel: Default::default(),
+                redact: Default::default(),
             },
             ..Config::default()
         };

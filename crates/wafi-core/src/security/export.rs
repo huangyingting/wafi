@@ -1,7 +1,7 @@
 //! Delivery of security audit events to SIEMs: Azure Monitor (Logs
 //! Ingestion API, so Microsoft Sentinel can use them), Splunk HTTP Event
 //! Collector, any HTTP endpoint taking JSON, or a syslog collector
-//! (RFC 5424, CEF or JSON). Events to HTTP are batched (500 or every 5
+//! (RFC 5424; CEF, LEEF or JSON). Events to HTTP are batched (500 or every 5
 //! seconds) and compressed; syslog sends them as they come. Sends are
 //! retried; when a destination stays down, events are dropped and counted
 //! rather than slowing requests.
@@ -69,8 +69,8 @@ pub enum ExporterConfig {
         actions: Option<Vec<String>>,
         flush_secs: Option<u64>,
     },
-    /// A syslog collector (RFC 5424): one message an event, as CEF or the
-    /// event's JSON.
+    /// A syslog collector (RFC 5424): one message an event, as CEF, LEEF or
+    /// the event's JSON.
     Syslog {
         name: Option<String>,
         /// `host:port`, an IPv6 address in brackets.
@@ -104,6 +104,8 @@ pub enum SyslogFormat {
     /// ArcSight Common Event Format.
     #[default]
     Cef,
+    /// IBM QRadar's Log Event Extended Format (LEEF 1.0, tab-separated).
+    Leef,
     /// The event's JSON, as in the audit log.
     Json,
 }
@@ -594,21 +596,38 @@ fn cef_value(out: &mut String, s: &str) {
     }
 }
 
-/// An event as one CEF line.
-fn cef(event: &SecurityEvent) -> String {
-    let severity = match event.action.as_str() {
+/// An event's severity in CEF's and LEEF's 0 to 10.
+fn siem_severity(event: &SecurityEvent) -> u8 {
+    match event.action.as_str() {
         "ban" => 8,
         "block" => 7,
         "detect" | "rate_limit" => 5,
         "challenge" => 4,
         "allow" => 1,
         _ => 3,
-    };
-    let signature = event
+    }
+}
+
+/// What an event is an instance of: its rule, else its first WAF rule.
+fn signature(event: &SecurityEvent) -> &str {
+    event
         .rule
         .as_deref()
         .or(event.waf_rules.first().map(String::as_str))
-        .unwrap_or(&event.source);
+        .unwrap_or(&event.source)
+}
+
+fn request_target(event: &SecurityEvent) -> String {
+    match &event.query {
+        Some(query) => format!("{}?{query}", event.path),
+        None => event.path.clone(),
+    }
+}
+
+/// An event as one CEF line.
+fn cef(event: &SecurityEvent) -> String {
+    let severity = siem_severity(event);
+    let signature = signature(event);
     let mut out = String::with_capacity(512);
     out.push_str(concat!(
         "CEF:0|WaFi|Gateway|",
@@ -619,10 +638,7 @@ fn cef(event: &SecurityEvent) -> String {
     out.push('|');
     cef_header(&mut out, &format!("{} {}", event.source, event.action));
     let _ = write!(out, "|{severity}|rt={}", (event.ts * 1000.0) as u64);
-    let request = match &event.query {
-        Some(query) => format!("{}?{query}", event.path),
-        None => event.path.clone(),
-    };
+    let request = request_target(event);
     let status = (event.status != 0).then(|| event.status.to_string());
     let asn = event.asn.map(|a| a.to_string());
     let rules = event.waf_rules.join(",");
@@ -663,6 +679,74 @@ fn cef(event: &SecurityEvent) -> String {
     out
 }
 
+/// A LEEF header field: `|`, which has no escape, becomes `_`, breaks a
+/// space.
+fn leef_header(out: &mut String, s: &str) {
+    for c in clip_to(s, CEF_VALUE).chars() {
+        match c {
+            '|' => out.push('_'),
+            c if breaks(c) => out.push(' '),
+            c => out.push(c),
+        }
+    }
+}
+
+/// A LEEF attribute value. A tab ends an attribute and LEEF escapes
+/// nothing, so every control character becomes a space.
+fn leef_value(out: &mut String, s: &str) {
+    for c in clip_to(s, CEF_VALUE).chars() {
+        out.push(if breaks(c) { ' ' } else { c });
+    }
+}
+
+/// An event as one LEEF 1.0 line.
+fn leef(event: &SecurityEvent) -> String {
+    let mut out = String::with_capacity(512);
+    out.push_str(concat!(
+        "LEEF:1.0|WaFi|Gateway|",
+        env!("CARGO_PKG_VERSION"),
+        "|"
+    ));
+    leef_header(&mut out, signature(event));
+    let _ = write!(
+        out,
+        "|devTime={}\tsev={}",
+        (event.ts * 1000.0) as u64,
+        siem_severity(event)
+    );
+    let url = request_target(event);
+    let status = (event.status != 0).then(|| event.status.to_string());
+    let asn = event.asn.map(|a| a.to_string());
+    let rules = event.waf_rules.join(",");
+    let fields: [(&str, Option<&str>); 17] = [
+        ("requestId", Some(&event.request_id)),
+        ("src", Some(&event.client_ip)),
+        ("act", Some(&event.action)),
+        ("cat", Some(&event.source)),
+        ("status", status.as_deref()),
+        ("requestMethod", Some(&event.method)),
+        ("url", Some(&url)),
+        ("dhost", Some(&event.host)),
+        ("userAgent", event.user_agent.as_deref()),
+        ("usrName", event.operator.as_deref()),
+        ("site", event.site.as_deref()),
+        ("route", event.route.as_deref()),
+        ("wafRules", Some(&rules)),
+        ("ja4", event.ja4.as_deref()),
+        ("country", event.country.as_deref()),
+        ("profile", event.profile.as_deref()),
+        ("asn", asn.as_deref()),
+    ];
+    let detail = [("msg", event.detail.as_deref())];
+    for (key, value) in fields.into_iter().chain(detail) {
+        if let Some(value) = value.filter(|v| !v.is_empty()) {
+            let _ = write!(out, "\t{key}=");
+            leef_value(&mut out, value);
+        }
+    }
+    out
+}
+
 /// An RFC 5424 message of an event.
 fn syslog_message(
     event: &SecurityEvent,
@@ -686,6 +770,7 @@ fn syslog_message(
     .into_bytes();
     match format {
         SyslogFormat::Cef => out.extend_from_slice(cef(event).as_bytes()),
+        SyslogFormat::Leef => out.extend_from_slice(leef(event).as_bytes()),
         // JSON escapes every control character.
         SyslogFormat::Json => out.extend(wafi_common::json::to_vec(event).unwrap_or_default()),
     }
@@ -1050,6 +1135,35 @@ mod tests {
         let mut header = String::new();
         cef_header(&mut header, "a|b\\c\nd");
         assert_eq!(header, "a\\|b\\\\c d");
+    }
+
+    #[test]
+    fn leef_lets_no_value_start_an_attribute_or_a_line() {
+        let mut e = event("block");
+        e.rule = Some("a|b\tc".into());
+        e.user_agent = Some("x\ty=1\r\nLEEF:1.0|forged".into());
+        let line = leef(&e);
+        assert!(
+            line.starts_with("LEEF:1.0|WaFi|Gateway|") && line.contains("|a_b c|devTime="),
+            "{line}"
+        );
+        let attributes: Vec<&str> = line.split_once("|a_b c|").unwrap().1.split('\t').collect();
+        assert!(
+            attributes.iter().all(|a| !a.chars().any(breaks)),
+            "{line:?}"
+        );
+        let keys: Vec<&str> = attributes
+            .iter()
+            .map(|a| a.split_once('=').unwrap().0)
+            .collect();
+        assert!(!keys.contains(&"y"), "{keys:?}");
+        assert!(attributes.contains(&"sev=7"), "{line}");
+        assert!(
+            attributes.contains(&"userAgent=x y=1  LEEF:1.0|forged"),
+            "{line}"
+        );
+        let text = String::from_utf8(syslog_message(&e, SyslogFormat::Leef, "gw", 1)).unwrap();
+        assert!(text.contains(" block - LEEF:1.0|"), "{text}");
     }
 
     #[test]

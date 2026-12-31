@@ -139,6 +139,7 @@ async fn start(idp: &Idp) -> Admin {
             redis: None,
             exporters: vec![],
             policy_channel: Default::default(),
+            redact: Default::default(),
         },
         ..Config::default()
     };

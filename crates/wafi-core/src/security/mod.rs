@@ -429,6 +429,7 @@ impl Security {
         let audit = AuditLog::spawn(
             config.security.audit_log.clone(),
             export::Exporters::spawn(&config.security.exporters, metrics)?,
+            &config.security.redact,
             metrics.audit_dropped.clone(),
         )?;
         let security = Self {

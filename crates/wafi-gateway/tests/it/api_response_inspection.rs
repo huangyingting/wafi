@@ -286,6 +286,7 @@ async fn gateway_with(policy: &str, body_budget: Option<usize>) -> Gateway {
             redis: None,
             exporters: vec![],
             policy_channel: Default::default(),
+            redact: Default::default(),
         },
         ..Config::default()
     };

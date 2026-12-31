@@ -45,6 +45,7 @@ async fn admin(geo: &str) -> (String, Scratch) {
             state_dir: Some(dir.join("state")),
             redis: None,
             exporters: vec![],
+            redact: Default::default(),
             policy_channel: Default::default(),
         },
         ..Config::default()

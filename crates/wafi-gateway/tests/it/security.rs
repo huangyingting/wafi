@@ -153,6 +153,7 @@ impl Gateway {
                 state_dir: Some(dir.join("state")),
                 redis: None,
                 exporters: vec![],
+                redact: Default::default(),
                 policy_channel: Default::default(),
             },
             ..Config::default()
@@ -927,6 +928,7 @@ async fn ja4_fingerprints_are_recorded_and_matchable() {
             state_dir: None,
             redis: None,
             exporters: vec![],
+            redact: Default::default(),
             policy_channel: Default::default(),
         },
         ..Config::default()

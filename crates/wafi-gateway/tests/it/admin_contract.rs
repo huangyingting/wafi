@@ -51,6 +51,7 @@ async fn admin() -> Admin {
             state_dir: Some(dir.join("state")),
             redis: None,
             exporters: vec![],
+            redact: Default::default(),
             policy_channel: Default::default(),
         },
         ..Config::default()

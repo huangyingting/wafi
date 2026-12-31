@@ -72,6 +72,7 @@ async fn instance_on(
             redis: Some(redis.clone()),
             exporters: vec![],
             policy_channel: channel,
+            redact: Default::default(),
         },
         ..Config::default()
     };
