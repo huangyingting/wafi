@@ -73,7 +73,8 @@ pub mod builtin {
     /// Engine settings: body access and processors, and the body-error
     /// rules of modsecurity.conf-recommended (200002-200016).
     pub const ENGINE: &str = include_str!("../waf/engine.conf");
-    /// The semantic engine's rules (210001-210009, 210011-210016).
+    /// The semantic engine's rules (210001-210033, the ids of engine.conf's
+    /// CSP report rules among them).
     pub const SEMANTIC: &str = include_str!("../waf/semantic.conf");
     /// How the CRS and the semantic rules decide together (210010 and the
     /// rules that block alone), before the CRS rules when both run.

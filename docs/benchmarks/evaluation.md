@@ -910,8 +910,9 @@ scripts/dev/machine run --class build --results value-fp -- scripts/waf/value-fp
   [api-contract.md](../security/api-contract.md)).
 - MongoDB queries (6 of 9) are refused as operator injection, for the same
   reason.
-- A rare case worth a look: a CSP violation report whose `blocked-uri` is a
-  loopback address (`wss://127.0.0.1:5901/`) is refused as SSRF.
+- A rare case: a CSP violation report whose `blocked-uri` is a loopback
+  address (`wss://127.0.0.1:5901/`) was refused as SSRF; fixed since (rules
+  210022-210027, [semantic-engine.md](../waf/semantic-engine.md)).
 
 ## Combining the CRS and the semantic rules (2026-12-30)
 

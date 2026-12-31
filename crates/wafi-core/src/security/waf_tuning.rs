@@ -938,6 +938,84 @@ mod tests {
         assert_eq!(tags, LLM_INPUT_TAGS);
     }
 
+    /// A CSP report's blocked URL is the browser's, not fetched: loopback
+    /// ones are no forgery or inclusion (210022-210027). Anything else in a
+    /// report, and the same values elsewhere, are judged as before.
+    #[test]
+    fn loopback_blocked_urls_in_csp_reports_pass() {
+        let report = |url: &str| {
+            format!(
+                r#"{{"csp-report":{{"document-uri":"https://www.example.com/","blocked-uri":"{url}","violated-directive":"connect-src"}}}}"#
+            )
+        };
+        let batch = |urls: &[&str]| {
+            let reports: Vec<String> = urls
+                .iter()
+                .map(|u| format!(r#"{{"type":"csp-violation","body":{{"blockedURL":"{u}"}}}}"#))
+                .collect();
+            format!("[{}]", reports.join(","))
+        };
+        let layered = config(true);
+        let (waf, _) = waf_for(&layered, "[defaults]\nwaf = { mode = \"block\" }\n");
+        let semantic_only = {
+            let mut config = layered.clone();
+            config.waf.as_mut().unwrap().crs = None;
+            waf_for(&config, "[defaults]\nwaf = { mode = \"block\" }\n").0
+        };
+        let app = scope("app", None);
+        for waf in [&waf, &semantic_only] {
+            let refused = |ct: &str, body: &str| {
+                blocked(waf, Some(&app), "POST", "/csp", Some(ct), body.as_bytes())
+            };
+            for url in [
+                "wss://127.0.0.1:5901/",
+                "http://127.0.0.1:8080/x.js",
+                "http://localhost:3000/a?v=1",
+                "https://app.localhost/",
+                "http://[::1]:9/a",
+                "inline",
+            ] {
+                assert!(!refused("application/csp-report", &report(url)), "{url}");
+                assert!(
+                    !refused("application/reports+json", &batch(&[url])),
+                    "{url}"
+                );
+                assert!(
+                    !refused("application/csp-report; charset=utf-8", &report(url)),
+                    "{url}"
+                );
+            }
+            assert!(!refused(
+                "application/reports+json",
+                &batch(&["http://localhost:1/a", "wss://127.0.0.1:2/", "eval"])
+            ));
+            for url in [
+                "http://169.254.169.254/latest/meta-data/",
+                "http://localhost@169.254.169.254/latest/meta-data/",
+                "http://127.0.0.1\\\\@169.254.169.254/",
+                "http://localhost/?q=<script>alert(1)</script>",
+                "http://127.0.0.1/?id=1' UNION SELECT password FROM users--",
+            ] {
+                assert!(refused("application/csp-report", &report(url)), "{url}");
+            }
+            // One other URL in the batch: judged as a whole.
+            assert!(refused(
+                "application/reports+json",
+                &batch(&[
+                    "http://localhost:1/",
+                    "http://169.254.169.254/latest/meta-data/"
+                ])
+            ));
+            // Only the blocked URL, and only in a report.
+            let elsewhere = r#"{"csp-report":{"source-file":"http://127.0.0.1:8080/x.js","blocked-uri":"inline"}}"#;
+            assert!(refused("application/csp-report", elsewhere));
+            assert!(refused(
+                "application/json",
+                &report("http://127.0.0.1:8080/x.js")
+            ));
+        }
+    }
+
     /// Proxy scopes accept what browsers and APIs send as a matter of
     /// course (beacons and reports, the methods of REST APIs,
     /// `charset=utf8`), still refusing TRACE and a method override header;
