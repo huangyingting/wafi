@@ -43,6 +43,10 @@ fn pathological_inputs_scale_linearly_across_all_analysers() {
         "{${a(",
         "{${a(\"",
         "Use `ls -la` to see all files here. ",
+        "it's `a` ",
+        "'`",
+        "'$(",
+        "# $(a '",
     ];
 
     std::thread::Builder::new()

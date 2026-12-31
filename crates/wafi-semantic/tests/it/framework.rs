@@ -1069,7 +1069,9 @@ fn precision_attribution_oast_and_jelly_regressions() {
             "div.page-width>div.shopall.container>a.btn",
             "TypeError: x\n    at eval (eval at b (https://example.com/main.js:1:10), <anonymous>:3:5)",
             "ping event from https://www.example.com",
-            "dTM7k!M4/d@iW]jjN[V Vn^pmIXQBEaB ?1B#]#Qt9yhtj.Jwgo5Ck2Yo8]7JN%ow_yaFVu)6sn.]Zh^Yp) !R3X9Z$z/3[etuQ1#3n3TE$x2HTzj6mVU?<p'F7zRGLIr S)2uUhmMDduL1=rK@YDD/(u695oc`id`EO%WDgu(7V[h3xLihm6ivQWNro%n_BeC^x SehIvT1a/nY)",
+            // The AppNexus blob that was here holds `id` after an apostrophe: a
+            // double-quoted string runs it, and without the apostrophe it was
+            // always flagged (#192).
         ],
     );
     assert_detects(

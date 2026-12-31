@@ -152,7 +152,7 @@ fn is_shell_op_start(b: u8) -> bool {
 /// Returns `true` only when `$((` at `start` is a genuine arithmetic expansion `$(( ... ))`
 /// (its matching inner `)` is immediately followed by `)`), rather than bash command
 /// substitution of a subshell like `$((whoami) )`.
-fn is_arith_expansion(src: &[u8], start: usize) -> bool {
+pub(super) fn is_arith_expansion(src: &[u8], start: usize) -> bool {
     if src.get(start..start + 3) != Some(b"$((") {
         return false;
     }
@@ -481,7 +481,7 @@ fn lex_redir_op(src: &[u8], i: &mut usize) -> RedirKind {
 
 /// Scan `$( ... )` respecting nested parens, quotes, `#...\n` comments, and
 /// `case ... in pat) ... ;; esac` pattern parens; returns `(inner_span, end_pos)`.
-fn scan_dollar_subshell(
+pub(super) fn scan_dollar_subshell(
     src: &[u8],
     start: usize,
     budget: &mut usize,
@@ -611,7 +611,7 @@ fn scan_dollar_subshell(
 }
 
 /// Scan `` ` ... ` `` respecting `\` escapes; returns `(inner_span, end_pos)`.
-fn scan_backtick_subshell(
+pub(super) fn scan_backtick_subshell(
     src: &[u8],
     start: usize,
     budget: &mut usize,

@@ -2269,7 +2269,90 @@ fn detect_window(slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, Budge
         }
     }
 
+    // 4. A double-quoted string (`echo "$VALUE"`) runs substitutions that an
+    // apostrophe or `#` hides from the readings above, at any distance (#192).
+    if best.as_ref().is_none_or(|b| b.tier < Tier::High)
+        && (profile.has(ByteClass::SingleQuote) || profile.has(ByteClass::Hash))
+        && (profile.has(ByteClass::Backtick)
+            || (profile.has(ByteClass::Dollar) && profile.has(ByteClass::Paren)))
+    {
+        over_budget |= evaluate_double_quoted_substitutions(slice, &mut best);
+    }
+
     (best, over_budget)
+}
+
+/// Judge each command substitution of `slice` read as the text of a
+/// double-quoted string (`'` and `#` are plain there and only `\` escapes)
+/// that the unquoted reading may hide: one behind an open `'`, a `#` or a
+/// here-document. One pass, with the lexer's lookahead budget, so linear.
+fn evaluate_double_quoted_substitutions(slice: &[u8], best: &mut Option<Finding>) -> Budgets {
+    let mut lookahead = slice.len().max(4096) * 2;
+    let mut cut = false;
+    let mut backtick_eof = false;
+    let mut budgets = Budgets::NONE;
+    // Where the unquoted reading stands. Erring towards "hidden" only judges
+    // a substitution twice.
+    let (mut single, mut double, mut comment, mut heredoc) = (false, false, false, false);
+    // The bytes that open a substitution or move the unquoted reading.
+    const MARKS: [bool; 256] = {
+        let mut table = [false; 256];
+        let marks = *b"\\`$'\"#\n<";
+        let mut k = 0;
+        while k < marks.len() {
+            table[marks[k] as usize] = true;
+            k += 1;
+        }
+        table
+    };
+    let mut i = 0;
+    while best.as_ref().is_none_or(|b| b.tier < Tier::High) {
+        let Some(skip) = slice
+            .get(i..)
+            .and_then(|rest| rest.iter().position(|&b| MARKS[usize::from(b)]))
+        else {
+            break;
+        };
+        i += skip;
+        let end = match slice[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'`' => {
+                lexer::scan_backtick_subshell(slice, i, &mut lookahead, &mut cut, &mut backtick_eof)
+            }
+            // `$((` is arithmetic; substitutions inside it are still found.
+            b'$' if slice.get(i + 1) == Some(&b'(') && !lexer::is_arith_expansion(slice, i) => {
+                lexer::scan_dollar_subshell(slice, i, &mut lookahead, &mut cut)
+            }
+            c => {
+                match c {
+                    b'\'' if !double => single = !single,
+                    b'"' if !single => double = !double,
+                    b'#' if !single && !double => comment = true,
+                    b'\n' => comment = false,
+                    b'<' if slice.get(i + 1) == Some(&b'<') => heredoc = true,
+                    _ => {}
+                }
+                None
+            }
+        };
+        let Some((_, end)) = end else {
+            i += 1;
+            continue;
+        };
+        if single || comment || heredoc {
+            budgets |= evaluate_part(&slice[i..end], "in_double_quotes", best, |f| Finding {
+                context: "in_double_quotes",
+                span: f.span.start + i..f.span.end + i,
+                ..f
+            });
+        }
+        i = end;
+    }
+    budgets.scan |= cut;
+    budgets
 }
 
 /// The construct of a harmless command in a Markdown code span ([`code_span`]).

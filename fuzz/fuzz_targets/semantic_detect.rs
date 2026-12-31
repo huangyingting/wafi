@@ -16,7 +16,9 @@
 //! - `detect_request` is deterministic across repeated calls,
 //! - harmless padding of any length never turns a finding into "no finding,
 //!   complete" (#158), and a forged file header, control bytes or noise in
-//!   front of a High finding never clears it (#159).
+//!   front of a High finding never clears it (#159),
+//! - a High command substitution stays found behind an apostrophe or `#`, which
+//!   hide nothing in a double-quoted string (#192).
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -244,6 +246,28 @@ fuzz_target!(|data: &[u8]| {
             assert!(
                 rep.best.is_some() || !rep.is_complete(),
                 "prefix {:?} silently cleared {:?}",
+                String::from_utf8_lossy(prefix),
+                b.finding.construct
+            );
+        }
+    }
+
+    // Apostrophe invariant (#192): `echo "$VALUE"` runs a substitution whatever
+    // apostrophe or `#` is in front of it. Values without quotes, escapes and
+    // `#` of their own, so that the substitutions pair the same way.
+    if let Some(ref b) = best
+        && b.finding.tier == wafi_semantic::Tier::High
+        && b.finding.construct == "shell.command_substitution"
+        && b.decode_path.is_empty()
+        && data.len() <= 2048
+        && !data.iter().any(|&c| matches!(c, b'\'' | b'"' | b'\\' | b'#'))
+    {
+        for prefix in [&b"it's good "[..], b"# "] {
+            let value = [prefix, data].concat();
+            let rep = engine.inspect(&value);
+            assert!(
+                rep.best.is_some() || !rep.is_complete(),
+                "{:?} in front hid a {:?} finding",
                 String::from_utf8_lossy(prefix),
                 b.finding.construct
             );
