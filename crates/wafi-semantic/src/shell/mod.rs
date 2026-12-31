@@ -1013,6 +1013,16 @@ fn is_leading_line_command(slice: &[u8], span: &std::ops::Range<usize>) -> bool 
             || (slice.trim_ascii().len() <= 32 && !slice.contains(&b'{')))
 }
 
+/// Whether `<&` can take `word`: a descriptor, `-` or a variable. Any other
+/// word is an error to the shell, so the command does not run.
+fn is_dup_source(word: &[u8]) -> bool {
+    match word {
+        b"-" => true,
+        [b'$', next, ..] => next.is_ascii_alphanumeric() || matches!(next, b'_' | b'{'),
+        _ => !word.is_empty() && word.iter().all(u8::is_ascii_digit),
+    }
+}
+
 /// Structurally judge one parsed [`CommandNode`].
 fn judge_command(
     node: &CommandNode<'_>,
@@ -1243,6 +1253,8 @@ fn judge_command(
         // (eliminates telemetry noise like `sh<YW^oya` or `SC<VkChIoXqHh`).
         if matches!(r.kind, RedirKind::In) {
             is_plausible_target && (t.contains(&b'/') || t.contains(&b'\\') || t.contains(&b'.'))
+        } else if matches!(r.kind, RedirKind::DupIn) {
+            is_dup_source(t)
         } else {
             is_plausible_target
         }
@@ -1822,7 +1834,9 @@ fn judge_command(
             } else {
                 has_sensitive_arg
             };
-            if (primary && (has_effective_sensitive_arg || has_redir))
+            // As after a separator, a redirection is no evidence beside an
+            // unclosed quote (a syntax error).
+            if (primary && (has_effective_sensitive_arg || (has_redir && !node.has_unclosed_quote)))
                 || (cmd == b"type" && args.iter().any(|a| is_sensitive_file_target(&a.norm)))
             {
                 update_best(

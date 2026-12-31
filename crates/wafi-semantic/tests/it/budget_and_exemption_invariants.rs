@@ -1799,3 +1799,34 @@ fn noise_around_a_command_does_not_demote_it() {
         );
     }
 }
+
+/// `<&` takes a descriptor: with any other word the shell stops at the
+/// redirection, so it is none (a fuzz input, `<&$ php \'`).
+#[test]
+fn duplicating_a_non_descriptor_is_no_redirection() {
+    let engine = engine();
+    // Nor beside an unclosed quote, at the start of a value as anywhere.
+    for value in [&b"<&$ php '"[..], b"<&$e php '"] {
+        assert_eq!(shell_tier(&engine, value), None, "{value:?}");
+    }
+    for value in [&b"<&3 php x"[..], b"<&- php x", b"<&$fd php x"] {
+        assert_eq!(shell_tier(&engine, value), Some(Tier::High), "{value:?}");
+    }
+}
+
+/// #193's other fuzz input: PowerShell runs `` `xargs `` at the start of a
+/// value, blanks before and after it or not. (Behind other bytes it is another
+/// word, and no shell runs it.)
+#[test]
+fn a_leading_backtick_escape_survives_blank_padding() {
+    let engine = engine();
+    for n in [0, 62, 600, 10_000] {
+        let blanks = vec![b' '; n];
+        for input in [
+            [&blanks, &b"`xargs"[..]].concat(),
+            [&b"`xargs"[..], &blanks].concat(),
+        ] {
+            assert_eq!(shell_tier(&engine, &input), Some(Tier::High), "{n}");
+        }
+    }
+}
