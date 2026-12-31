@@ -82,7 +82,8 @@ flowchart TB
 | --- | --- |
 | [development/testing.md](development/testing.md) | Every test layer and how to run it |
 | [development/releases.md](development/releases.md) | The branches (`dev`, `main`), CI, making a release, hotfixes, the dependency and licence rules |
-| [development/build-and-rigs.md](development/build-and-rigs.md) | The build VM, the gates, the benchmark rigs |
+| [development/machines.md](development/machines.md) | The machine scheduler: Azure Spot build, measuring, rig and fuzzing machines created on demand, their images, supervisor and reaper |
+| [development/build-and-rigs.md](development/build-and-rigs.md) | The former build VMs and rigs (replaced by machines.md); the daily run; profile-guided builds |
 | [development/agent-workloads.md](development/agent-workloads.md) | Running work with parallel agents on Spot VMs |
 | [development/decisions.md](development/decisions.md) | Decisions, dated, with what each replaced |
 | [development/engineering-lessons.md](development/engineering-lessons.md) | Lessons from security fixes, differential tests and shared branches |

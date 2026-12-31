@@ -1,0 +1,64 @@
+# The machines' reaper (docs/development/machines.md, "The reaper"): every
+# 30 minutes, the backstop for a machine whose supervisor died or could
+# not delete its VM. It deletes machines with no supervisor heartbeat for
+# 15 minutes, machines stuck creating or past their class's limits,
+# records without VMs, and orphaned NICs, public IPs and disks in resource
+# group wafi-machines (infra/machines/vms.py reap).
+#
+# It signs in to Azure with GitHub's OIDC token: no stored secret. The
+# Azure identity (wafi-machines-reaper, infra/machines/setup.sh) trusts only
+# tokens for this repository's `machines` environment, which deploys from
+# dev only; its roles reach only resource group wafi-machines and three of
+# the storage account's containers. Pull requests never run it.
+name: machines-reaper
+
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: only list what would be deleted
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: machines-reaper
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  reap:
+    if: github.repository == 'huangyingting/wafi' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: machines
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            infra/machines.toml
+            infra/machines/vms.py
+            scripts/dev/machine-supervisor/blob.py
+          sparse-checkout-cone-mode: false
+      - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          WAFI_MACHINE_TOKEN: az
+        run: |
+          args=()
+          if [ "$DRY_RUN" = true ]; then args+=(--dry-run); fi
+          python3 infra/machines/vms.py reap "${args[@]}"

@@ -1,0 +1,53 @@
+# The machine inventory (docs/development/machines.md): every class of
+# Azure Spot machine, its sizes and limits. Read by scripts/dev/machine
+# (allocation), infra/machines/setup.sh, infra/machines/vms.py (creation),
+# scripts/dev/machine-image/build.sh and the reaper (vms.py reap).
+
+[defaults]
+subscription = "b99b5b7c-8c21-4203-863a-84cce54de7c0"
+location = "southeastasia"
+resource_group = "wafi-machines"        # machines, images, storage, identities
+vnet = "/subscriptions/b99b5b7c-8c21-4203-863a-84cce54de7c0/resourceGroups/agentos/providers/Microsoft.Network/virtualNetworks/AgentOS-vnet"
+subnet = "default"
+storage_account = "wafimachines"         # Entra auth only, no keys
+gallery = "wafi_machines"
+nsg = "wafi-machines-nsg"                # no inbound rules of its own (Azure's defaults: the VNet only)
+idle_minutes = 20                        # a machine with no job for this long deletes itself
+lease_seconds = 60                       # slot lease length; renewed every 20 s
+heartbeat_seconds = 60                   # the supervisor rewrites the machine record this often
+stale_minutes = 15                       # the reaper deletes a machine whose record is older than this
+max_jobs_per_owner = 2
+
+# Sizes are tried in order (Spot capacity, quota). Every size listed has a
+# local disk, so the OS disk is ephemeral (on that disk) and /mnt is fast;
+# infra/machines/vms.py falls back to a managed OS disk deleted with the VM
+# for a size without one.
+[class.build]
+sizes = ["Standard_D48ds_v5", "Standard_D48ads_v5", "Standard_D32ds_v5"]
+max = 2
+slots = 2                                # cores and memory split evenly
+image = "build"
+max_hours = 24
+
+[class.quiet]
+sizes_by_cpu = { icelake = "Standard_D8ds_v5", zen4 = "Standard_D8ads_v6", cobalt = "Standard_D8pds_v6" }
+default_cpu = "icelake"
+images_by_cpu = { cobalt = "build-arm64" }
+max = 3
+slots = 1                                # exclusive: nothing else runs on a measuring machine
+image = "build"
+max_hours = 12
+
+[class.rig]
+max = 2
+slots = 1                                # the job runs on the client; proxy and backend are driven from there
+roles = { proxy = "Standard_D4ds_v5", client = "Standard_D16ds_v5", backend = "Standard_D8ds_v5" }
+image = "rig"
+max_hours = 12
+
+[class.fuzz]
+sizes = ["Standard_D48ds_v5", "Standard_D48ads_v5"]
+max = 1
+slots = 1
+image = "build"
+max_hours = 12

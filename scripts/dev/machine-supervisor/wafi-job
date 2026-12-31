@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Talks to this machine's supervisor (docs/development/machines.md). Run as
+root (sudo); scripts/dev/machine runs it over SSH.
+
+    wafi-job start <job id> <slot>   start a job whose spec is in storage;
+                                     exit 75 when the slot is busy
+    wafi-job cancel <job id>         stop a running job
+    wafi-job ping                    the machine is about to be used: resets
+                                     its idle clock
+    wafi-job status                  the supervisor's view, as JSON
+
+Output: one JSON line. Exit codes: 0 done, 1 failed, 2 bad request, 75 busy.
+"""
+import json
+import os
+import socket
+import sys
+
+SOCKET = os.environ.get("WAFI_MACHINE_SOCKET", "/run/wafi-machine/control.sock")
+
+
+def main(argv):
+    if argv[:1] == ["start"] and len(argv) == 3 and argv[2].isdigit():
+        req = {"op": "start", "job": argv[1], "slot": int(argv[2])}
+    elif argv[:1] == ["cancel"] and len(argv) == 2:
+        req = {"op": "cancel", "job": argv[1]}
+    elif argv in (["ping"], ["status"]):
+        req = {"op": argv[0]}
+    else:
+        print(__doc__, file=sys.stderr)
+        return 2
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.connect(SOCKET)
+            s.sendall((json.dumps(req) + "\n").encode())
+            data = b""
+            while not data.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+    except OSError as e:
+        print(json.dumps({"error": f"supervisor not reachable at {SOCKET}: {e}"}))
+        return 1
+    resp = json.loads(data)
+    print(json.dumps(resp.get("out") if resp.get("code") == 0 else {"error": resp.get("error")}))
+    return resp.get("code", 1)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
