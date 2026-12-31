@@ -45,6 +45,34 @@ fn is_first_byte_union(language: Language, context: &str, construct: &str) -> bo
     language == Language::Sql && context == "bare" && construct == "sql.union_select"
 }
 
+/// The command substitution of `data` (which has no quotes, escapes or `#`)
+/// that holds `span`, innermost: the text `echo "$VALUE"` runs for it.
+fn substitution_around<'a>(data: &'a [u8], span: &std::ops::Range<usize>) -> Option<&'a [u8]> {
+    let ticks: Vec<usize> = (0..data.len()).filter(|&i| data[i] == b'`').collect();
+    let backticks = ticks
+        .chunks_exact(2)
+        .map(|p| (p[0], p[1]))
+        .filter(|&(open, close)| open < span.start && span.end <= close);
+    let dollars = (0..span.start.min(data.len()))
+        .filter(|&i| data[i..].starts_with(b"$("))
+        .filter_map(|open| {
+            let mut depth = 0usize;
+            let close = (open + 1..data.len()).find(|&j| {
+                match data[j] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            })?;
+            (span.end <= close).then_some((open, close))
+        });
+    backticks
+        .chain(dollars)
+        .max_by_key(|&(open, _)| open)
+        .map(|(open, close)| &data[open..=close])
+}
+
 fuzz_target!(|data: &[u8]| {
     let profile = ByteProfile::of(data);
     for &lang in &Language::ALL {
@@ -273,13 +301,22 @@ fuzz_target!(|data: &[u8]| {
 
     // Apostrophe invariant (#192): `echo "$VALUE"` runs a substitution whatever
     // apostrophe or `#` is in front of it. Values without quotes, escapes and
-    // `#` of their own, so that the substitutions pair the same way.
+    // `#` of their own, so that the substitutions pair the same way. Inside
+    // double quotes only a substitution's own text decides whether it runs, so
+    // the claim is for one found when read alone: a finding that rests on the
+    // unquoted reading around it (`` x(y);`;{id` ``, where `;{id` is a syntax
+    // error in every shell) says nothing about `echo "$VALUE"`.
     if let Some(ref b) = best
         && b.finding.tier == wafi_semantic::Tier::High
         && b.finding.construct == "shell.command_substitution"
         && b.decode_path.is_empty()
         && data.len() <= 2048
         && !data.iter().any(|&c| matches!(c, b'\'' | b'"' | b'\\' | b'#'))
+        && let Some(substitution) = substitution_around(data, &b.finding.span)
+        && engine.detect(substitution).is_some_and(|s| {
+            s.finding.tier == wafi_semantic::Tier::High
+                && s.finding.construct == "shell.command_substitution"
+        })
     {
         for prefix in [&b"it's good "[..], b"# "] {
             let value = [prefix, data].concat();
