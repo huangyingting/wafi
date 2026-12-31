@@ -554,7 +554,8 @@ def parser() -> argparse.ArgumentParser:
                              "`cache`: gate for build, release for the others)")
         sp.add_argument("--persist", action="append", metavar="NAME=PATH",
                         help="a directory of the tree kept in storage across machines: restored before the job, "
-                             "saved after it succeeds (e.g. fuzz-corpus=fuzz/corpus)")
+                             "saved when its command ran to its end, whatever its exit code "
+                             "(e.g. fuzz-corpus=fuzz/corpus)")
         sp.add_argument("--tree", help="the worktree whose state the job runs (default: the one around the current directory)")
         sp.add_argument("--fallback", choices=["github"],
                         help="when no machine is available, run the gate on GitHub (gate jobs only)")

@@ -212,7 +212,7 @@ the machine's managed identity) or a user-delegation SAS. Containers:
 | `jobs/<job-id>/results.tar.zst` | the paths the job named as results (`report.txt`, `logs/`, a built binary) | supervisor | 30 days |
 | `cache/deps/<profile>-<key>.tar.zst` | a dependency bundle (see [build caches](#build-caches)) | supervisor | 14 days after last use |
 | `usage/<YYYY-MM>/<machine>` | the usage ledger: one empty blob per machine under the month it was created; metadata `class`, `size`, `region`, `owner`, `created`, `last_seen` (the cost guard and `machine cost`) | the CLI on create; `last_seen` moved on by the supervisor while the machine lives, and by `vms.py` when it deletes the machine | kept |
-| `persist/<name>.tar.zst` | a persistent directory of jobs (`--persist NAME=PATH`), such as a fuzz corpus | the supervisor, after a job that succeeded | kept (no lifecycle rule) |
+| `persist/<name>.tar.zst` | a persistent directory of jobs (`--persist NAME=PATH`), such as a fuzz corpus | the supervisor, after a job whose command ran to its end (any exit code) | kept (no lifecycle rule) |
 
 A lifecycle rule in the account deletes `jobs/` after 30 days and `cache/`
 blobs not read for 14 days. Job ids sort by time: `20261231-101500-3f9a`
@@ -956,9 +956,13 @@ not started yet is prepared and started again.
 
 **Persistent directories** (`--persist`). Before the job, each named
 directory is restored from `persist/<name>.tar.zst` into its path in the
-tree (extracted with tarfile's `data` filter); after a job that succeeded,
-the directory is packed (tar, zstd) and uploaded back. A job that fails
-saves nothing, so the stored copy stays the last good one.
+tree (extracted with tarfile's `data` filter); after a job whose command
+ran to its end, **whatever its exit code**, the directory is packed (tar,
+zstd) and uploaded back: a fuzzing run that found a crash exits non-zero,
+and its corpus is the one to keep. A job that was stopped (cancelled,
+timed out, evicted, killed for memory) or never started saves nothing,
+since a half-written directory is not worth keeping; the stored copy stays
+the last complete one.
 
 **Versions.** A machine runs the supervisor of the tree that created it,
 so machines of different ages can run side by side. The supervisor writes
@@ -1190,7 +1194,7 @@ Options of `run` and `submit`:
 | `--image REF` | the class's image, pinned by digest in `infra/machines.toml` | run in another container image, to try one before pinning it: a tag or a digest, and only from `ghcr.io/huangyingting/` (anything else is a usage error; the supervisor checks it again) |
 | `--testdata SUITE[,SUITE...]` | none | the test data suites the job needs, by their names in `scripts/test/testdata/fetch.sh` (`json`, `crs`, `guard_model`, ...); the machine fetches only those (`testdata` in `spec.json`) |
 | `--cache PROFILE` (repeatable) | the class's `cache`: `gate` for `build` (gate.sh and quick.sh build with Cargo's `[profile.gate]`), `release` for the others | Cargo profiles whose dependency bundle the supervisor restores and saves |
-| `--persist NAME=PATH` (repeatable) | none | a directory of the tree kept in storage across machines and jobs (`persist/NAME.tar.zst`, a container without a lifecycle rule): restored into `PATH` before the job, saved back after it succeeds; for what must outlive a machine, such as fuzz corpora (`--persist fuzz-corpus=fuzz/corpus`). Needs a machine whose supervisor is version 3 or later (allocation picks one) |
+| `--persist NAME=PATH` (repeatable) | none | a directory of the tree kept in storage across machines and jobs (`persist/NAME.tar.zst`, a container without a lifecycle rule): restored into `PATH` before the job, saved back when its command ran to its end, whatever its exit code (not when cancelled, timed out or evicted); for what must outlive a machine, such as fuzz corpora (`--persist fuzz-corpus=fuzz/corpus`). Needs a machine whose supervisor is version 3 or later (allocation picks one) |
 | `--tree DIR` | the git worktree around the current directory | the worktree whose state the job runs (see [the source](#jobs)) |
 | `--fallback github` | off | for a gate job (`--priority gate` or `scripts/test/gate.sh`): when the machines are unavailable, push the worktree's `HEAD` to its own branch `ci/<label>` (replacing it), run `gh workflow run ci.yml --ref ci/<label>` and follow that run instead. It says so, and says that uncommitted changes are not in that run; the whole gate runs, not the given command |
 | `--cancel-on-exit` (`run` only) | off | Ctrl-C cancels the job instead of detaching |

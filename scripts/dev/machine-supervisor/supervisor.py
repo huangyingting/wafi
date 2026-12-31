@@ -260,6 +260,15 @@ def poll_interval(free_slots, idle_seconds):
     return POLL_BUSY_S if idle_seconds < POLL_IDLE_AFTER_S else POLL_IDLE_S
 
 
+def saves_persist(state, exit_code, reason):
+    """Whether a job's persistent directories are saved: when its command
+    ran to its end, whatever its exit code (a fuzzing run that found a
+    crash exits non-zero, and its corpus is the one to keep); not when it
+    was stopped (cancelled, timed out, evicted, killed for memory) or never
+    started, since a half-written directory is not worth keeping."""
+    return state in ("succeeded", "failed") and exit_code is not None and reason is None
+
+
 def cpu_list(ranges):
     """"0-23","24-47" -> "0-47" when contiguous, else a comma list."""
     lo = [int(r.split("-")[0]) for r in ranges]
@@ -550,11 +559,12 @@ class Job:
                 say(f"{self.id}: results: {e}")
                 reason = (reason + "; " if reason else "") + f"results not uploaded: {e}"
         self.status(state, ended=ended, exit_code=exit_code, reason=reason)
-        if state == "succeeded":
+        if saves_persist(state, exit_code, reason):
             try:
                 self.save_persist()
-            except Exception as e:  # noqa: BLE001 (the job succeeded; the next one starts from the old copy)
+            except Exception as e:  # noqa: BLE001 (the next job starts from the old copy)
                 self.note(f"persistent directories: not saved: {e}")
+        if state == "succeeded":
             for profile in self.spec["cache"]:
                 try:
                     sup.save_bundle(self, profile)

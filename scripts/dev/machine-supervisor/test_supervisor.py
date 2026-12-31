@@ -52,6 +52,17 @@ class Tests(unittest.TestCase):
         self.assertEqual(s.poll_interval(2, 120), 15)
         self.assertEqual(s.poll_interval(1, 3600), 15)
 
+    def test_persist_saved_when_the_command_ran_to_its_end(self):
+        self.assertTrue(s.saves_persist("succeeded", 0, None))
+        self.assertTrue(s.saves_persist("failed", 1, None))  # a fuzz run that found a crash
+        self.assertTrue(s.saves_persist("failed", 77, None))
+        self.assertFalse(s.saves_persist("cancelled", 143, "cancelled (jobs/ID/cancel)"))
+        self.assertFalse(s.saves_persist("cancelled", 143, "timeout"))
+        self.assertFalse(s.saves_persist("evicted", None, "evicted"))
+        self.assertFalse(s.saves_persist("failed", 137, "out of memory"))
+        self.assertFalse(s.saves_persist("failed", None, "start failed: no source"))
+        self.assertFalse(s.saves_persist("failed", None, "the job's container disappeared"))
+
     def spec(self, **kw):
         base = {"id": "j1", "class": "build", "label": "wt-a", "command": ["cargo", "test"], "image": IMAGE,
                 "lease_id": LEASE, "slot": 1, "source": {"base": "a" * 40, "archive": "jobs/j1/source.tar.gz",
