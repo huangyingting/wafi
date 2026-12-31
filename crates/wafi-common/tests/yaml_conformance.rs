@@ -161,3 +161,78 @@ fn properties_over_a_line_break() {
     assert_eq!(read("- !!str\n  |\n   x\n"), json!(["x\n"]));
     assert_eq!(read("a: !!str\n  123\n"), json!({"a": "123"}));
 }
+
+/// A byte order mark may start any line of the document's prefix (blank
+/// and comment lines before its content, YAML 1.2 §9.1.1) and any line
+/// after its end; there it is no content, and its line goes on as if it
+/// started after it. Inside a document only quoted scalars may hold one
+/// (§5.2): a key, a plain or block scalar or an anchor holding one is
+/// refused. (Found by the differential fuzzing, 2026-12-30 and 31.)
+#[test]
+fn byte_order_marks_only_in_a_prefix_or_quoted() {
+    // In the prefix, after blank and comment lines, perhaps several.
+    assert_eq!(read("\n\u{feff}\n"), json::Value::Null);
+    assert_eq!(read("\n\u{feff}a: 1\n"), json!({"a": 1}));
+    assert_eq!(read("# c\n\u{feff}# d\n\n\u{feff}  - x\n"), json!(["x"]));
+    assert_eq!(read("\u{feff}\u{feff}a"), json!("a"));
+    assert_eq!(read("\n\u{feff}--- x\n"), json!("x"));
+    assert!(to_json(" \n\n\n\n\u{feff}:").is_err());
+    // After the document, before a next one that never comes.
+    assert_eq!(read("a: 1\n...\n\u{feff}\n"), json!({"a": 1}));
+    assert_eq!(read("a: 1\n\u{feff}# c\n"), json!({"a": 1}));
+    assert!(to_json("a: 1\n\u{feff}---\nb: 2\n").is_err());
+    // In quoted scalars, anywhere.
+    assert_eq!(
+        read("\"\u{feff}k\": '\u{feff}'\nb: \"x\n\u{feff}y\"\n"),
+        json!({"\u{feff}k": "\u{feff}", "b": "x \u{feff}y"})
+    );
+    assert_eq!(
+        read("{'\u{feff}': \"\u{feff}\"}"),
+        json!({"\u{feff}": "\u{feff}"})
+    );
+    // Anywhere else inside a document.
+    for doc in [
+        "\u{ceff}:\n\u{feff}:",
+        "a: 1\n\u{feff}b: 2\n",
+        "a: 1\n\u{feff}\nb: 2\n",
+        "a: \u{feff}\n",
+        "a: x\u{feff}y\n",
+        "a:\n  x\n  \u{feff}y\n",
+        "k\u{feff}: 1\n",
+        "  \u{feff}a\n",
+        "- |\n  \u{feff}\n",
+        "{a: \u{feff}}",
+        "[\u{feff}a]",
+        "? \u{feff}\n: 1\n",
+        "a: &\u{feff} 1\nb: *\u{feff}\n",
+        "%YAML 1.2\n\u{feff}---\na\n",
+        "---\n\u{feff}a\n",
+        "\n base: &b {b: [x, y]}\noth?\t\u{feff}:\n\n\u{feff}:",
+    ] {
+        assert!(to_json(doc).is_err(), "{doc:?}");
+    }
+}
+
+/// An alias stands for the latest node with its anchor (§3.2.2.2), also
+/// after the anchor was defined again and another anchor followed.
+/// (serde_yaml 0.9.34 reads `*b` here as the `&i` node: the differential
+/// fuzzing's input, 2026-12-30.)
+#[test]
+fn an_alias_follows_its_anchor_redefined() {
+    let doc = read("base: &b {a: 1}\nlist:\n  -sp?\t: &b {a: 2}\nother: *b\nrist:\n  - &i\n");
+    assert_eq!(doc["other"], json!({"a": 2}));
+    assert_eq!(doc["list"], json!({"-sp?": {"a": 2}}));
+}
+
+/// In a flow mapping a key may run over lines, a double-quoted one too,
+/// its value right after the `:` (§7.4.2: c-ns-flow-map-json-key-entry;
+/// the single-line limit is for implicit keys of block mappings and of
+/// pairs in flow sequences). libyaml refuses it.
+#[test]
+fn flow_mapping_keys_run_over_lines() {
+    assert_eq!(
+        read("            {\"b\n\nody\":\"x\"}\n"),
+        json!({"b\nody": "x"})
+    );
+    assert_eq!(read("{\"a\n b\": c}"), json!({"a b": "c"}));
+}

@@ -27,6 +27,12 @@
 //! - A top-level block scalar's indentation indicator counts from column
 //!   -1, its parent's indentation (YAML 1.2; libyaml counts from 0).
 //! - A stream without a document (only comments) reads as `null`.
+//! - A byte order mark (U+FEFF) may start the stream, and any line before
+//!   the document's content or after its end (YAML 1.2 §5.2, §9.1.1: a
+//!   document prefix); there it is no content, and a line goes on as if it
+//!   started after it. Inside a document only quoted scalars may hold one
+//!   (§5.2); anywhere else (plain and block scalars, keys, anchors) the
+//!   document is refused. (A comment holding one is taken.)
 //! - As libyaml does, quoted scalars' continuation lines may be indented
 //!   less than YAML wants, and a `#` right after a quoted scalar or a
 //!   block scalar's header starts a comment.
@@ -46,6 +52,8 @@ const MAX_NODES: usize = 1_000_000;
 const MAX_EXPANDED_BYTES: usize = 64 * 1024 * 1024;
 /// Collections inside each other.
 const MAX_DEPTH: usize = 128;
+/// A byte order mark.
+const BOM: char = '\u{feff}';
 
 /// A document as a JSON value.
 pub fn to_json(text: &str) -> anyhow::Result<Value> {
@@ -106,6 +114,9 @@ struct Reader<'a> {
     bytes: usize,
     max_bytes: usize,
     depth: usize,
+    /// The document holds a byte order mark past its prefix (rare: only
+    /// then are scalars and names checked for one).
+    boms: bool,
 }
 
 /// YAML's white space is spaces and tabs only (other Unicode spaces, such
@@ -143,6 +154,23 @@ fn is_marker(line: &Line) -> bool {
         && matches!(line.text.as_bytes().get(3), None | Some(b' ' | b'\t'))
 }
 
+/// A line the document cannot go on over: a document marker, or a byte
+/// order mark starting the line (only a document prefix may hold one).
+fn ends_document(line: &Line) -> bool {
+    is_marker(line) || line.indent == 0 && line.text.starts_with(BOM)
+}
+
+/// A line starting with byte order marks, as if it started after them.
+fn after_boms<'a>(line: &Line<'a>) -> Line<'a> {
+    let rest = line.text.trim_start_matches(BOM);
+    let indent = rest.len() - rest.trim_start_matches(' ').len();
+    Line {
+        no: line.no,
+        indent,
+        text: &rest[indent..],
+    }
+}
+
 /// `? key`: an explicit key (emitters write long keys so).
 fn is_explicit_key(text: &str) -> bool {
     text == "?" || text.starts_with("? ") || text.starts_with("?\t")
@@ -170,7 +198,6 @@ fn only_comment(text: &str) -> bool {
 
 impl<'a> Reader<'a> {
     fn new(text: &'a str, max_nodes: usize, max_bytes: usize) -> Result<Self> {
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut lines = Vec::with_capacity(text.len() / 32);
         lines::each(text, |start, end, indent| {
             lines.push(Line {
@@ -184,6 +211,17 @@ impl<'a> Reader<'a> {
         if !unterminated {
             lines.pop();
         }
+        // The document's prefix: blank and comment lines, each of which may
+        // start with byte order marks (the stream's first among them).
+        for line in &mut lines {
+            if line.indent == 0 && line.text.starts_with(BOM) {
+                *line = after_boms(line);
+            }
+            if !is_blank(line.text) {
+                break;
+            }
+        }
+        let boms = text.contains(BOM) && lines.iter().any(|l| l.text.contains(BOM));
         Ok(Self {
             lines,
             unterminated,
@@ -194,7 +232,17 @@ impl<'a> Reader<'a> {
             bytes: 0,
             max_bytes,
             depth: 0,
+            boms,
         })
+    }
+
+    /// Only quoted scalars may hold a byte order mark inside a document.
+    fn no_bom(&self, text: &str) -> Result<()> {
+        if self.boms && text.contains(BOM) {
+            return self
+                .error("a byte order mark inside a document (only quoted text may hold one)");
+        }
+        Ok(())
     }
 
     fn line_no(&self) -> usize {
@@ -244,9 +292,9 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// At a `---` or `...` line.
+    /// At a `---` or `...` line, or another the document ends before.
     fn at_marker(&self) -> bool {
-        self.lines.get(self.pos).is_some_and(is_marker)
+        self.lines.get(self.pos).is_some_and(ends_document)
     }
 
     /// The line at `pos` may start a node in block context: tabs cannot
@@ -307,23 +355,34 @@ impl<'a> Reader<'a> {
             }
             None => self.node(0)?,
         };
-        self.skip_blank();
-        if self.pos < self.lines.len() {
-            let l = &self.lines[self.pos];
-            if is_marker(l) && l.text.starts_with("...") {
+        // After it: end markers (`...`), and blank and comment lines, which
+        // may start with byte order marks (a next document's prefix); but no
+        // next document.
+        loop {
+            self.skip_blank();
+            let Some(&l) = self.lines.get(self.pos) else {
+                break;
+            };
+            if is_marker(&l) && l.text.starts_with("...") {
                 if !only_comment(&l.text[3..]) {
                     return self.error("text after the document's end (`...`)");
                 }
-                self.pos += 1;
-                self.skip_blank();
+            } else if l.indent == 0 && l.text.starts_with(BOM) {
+                let rest = after_boms(&l);
+                if is_marker(&rest) {
+                    return self.error("only one document is read");
+                }
+                if !is_blank(rest.text) {
+                    return self.error(
+                        "a byte order mark inside a document (only quoted text may hold one)",
+                    );
+                }
+            } else if is_marker(&l) {
+                return self.error("only one document is read");
+            } else {
+                return self.error("unexpected text (check the indentation)");
             }
-            if self.pos < self.lines.len() {
-                return if self.at_marker() {
-                    self.error("only one document is read")
-                } else {
-                    self.error("unexpected text (check the indentation)")
-                };
-            }
+            self.pos += 1;
         }
         Ok(value)
     }
@@ -549,6 +608,7 @@ impl<'a> Reader<'a> {
                         &key[..1]
                     ));
                 }
+                self.no_bom(key)?;
                 return Ok(Some((Cow::Borrowed(key), &text[i + 1..])));
             }
             previous_space = b == b' ' || b == b'\t';
@@ -571,6 +631,7 @@ impl<'a> Reader<'a> {
                 if end == 1 {
                     return self.error("an anchor without a name");
                 }
+                self.no_bom(&rest[..end])?;
                 anchor = Some(rest[1..end].to_string());
                 rest = rest[end..].trim_white_start();
             } else if tag.is_none() && rest.starts_with('!') {
@@ -603,6 +664,7 @@ impl<'a> Reader<'a> {
 
     fn alias(&mut self, text: &str) -> Result<Value> {
         let name = text[1..].trim_white();
+        self.no_bom(name)?;
         let Some(&(_, nodes, bytes)) = self.anchors.get(name) else {
             return self.error(format!("an alias of an unknown anchor ({name})"));
         };
@@ -740,7 +802,7 @@ impl<'a> Reader<'a> {
                 ahead += 1;
                 continue;
             }
-            if l.indent < min_indent || is_marker(l) {
+            if l.indent < min_indent || ends_document(l) {
                 break;
             }
             if l.text.trim_white_start().starts_with('#') {
@@ -766,6 +828,7 @@ impl<'a> Reader<'a> {
             ahead += 1;
             self.pos = ahead;
         }
+        self.no_bom(&text)?;
         Ok(text)
     }
 
@@ -836,6 +899,7 @@ impl<'a> Reader<'a> {
             source: &source,
             at: 0,
             line: start_line,
+            boms: self.boms,
         };
         let value = self.flow_node(&mut flow)?;
         flow.skip_space();
@@ -946,6 +1010,7 @@ impl<'a> Reader<'a> {
                 }
             }
         }
+        self.no_bom(&text)?;
         Ok(text)
     }
 
@@ -1536,6 +1601,8 @@ struct Flow<'s> {
     at: usize,
     /// Its first line, for messages.
     line: usize,
+    /// The document holds a byte order mark (see `Reader::boms`).
+    boms: bool,
 }
 
 impl Flow<'_> {
@@ -1632,6 +1699,10 @@ impl Flow<'_> {
         }
         if text.is_empty() {
             return self.error("expected a value");
+        }
+        if self.boms && text.contains(BOM) {
+            return self
+                .error("a byte order mark inside a document (only quoted text may hold one)");
         }
         Ok(text)
     }
