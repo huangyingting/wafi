@@ -135,11 +135,13 @@ How work flows (`docs/development/releases.md`):
   push to `main`.
 
 ```bash
-scripts/test/quick.sh [--vm]                     # layer 0: changed crates, before a commit
+scripts/test/quick.sh [--machine]                # layer 0: changed crates, before a commit
 git push origin HEAD:dev                         # layer 1: GitHub CI runs scripts/test/gate.sh
-scripts/dev/vm.sh <label> <worktree> [step]...   # layer 1 on the build VM, for large changes
+scripts/dev/machine run --class build --priority gate --cache gate -- scripts/test/gate.sh [step]...
+                                                 # layer 1 on a build machine, for large changes
                                                  # (steps: test suites crs e2e clippy fmt)
-scripts/dev/daily.sh                             # layer 2 by hand: fuzz, differential, callgrind, WAF detection
+scripts/dev/machine run --class fuzz --priority batch --testdata jsts,crs_tests,guard_model \
+  --results daily -- scripts/dev/daily.sh daily  # layer 2 by hand: fuzz, differential, callgrind, WAF detection
 SMOKE=1 RIG=<n> scripts/eval/all.sh              # layer 3 smoke: rig scripts still work
 
 # Inner loops (the gate profile: release's optimisation without LTO; use --lib / --test <target>):

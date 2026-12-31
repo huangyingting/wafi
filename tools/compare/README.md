@@ -75,7 +75,7 @@ COMPARE_SEED=42 cargo test --profile compare    # other inputs (the default seed
 ```
 
 The nightly run (`.github/workflows/nightly.yml`, and `scripts/dev/daily.sh`
-by hand on the build VM:
+by hand on a fuzz machine:
 [build-and-rigs.md](../../docs/development/build-and-rigs.md#the-daily-run))
 runs them with all the optional data below, strict (`WAFI_TEST_STRICT=1`:
 missing data fails), `COMPARE_SCALE=20` and the date as seed
@@ -119,8 +119,8 @@ WAFI_BENCH_QUICK=1 cargo bench               # every benchmark briefly (CI: do t
 `--features soft` builds sha1 with its portable rounds. The other replaced
 crates have no vector paths of their own. Results are kept in
 `$CARGO_TARGET_DIR/wafi-bench.tsv` for the next run to compare with. Times on
-a shared development machine are noisy, so measure on a quiet VM
-([build-and-rigs.md](../../docs/development/build-and-rigs.md), `scripts/dev/verify-vm.sh`).
+a shared development machine are noisy, so measure on a quiet machine
+([machines.md](../../docs/development/machines.md): `scripts/dev/machine run --class quiet -- ...`).
 
 Instruction counts, which don't depend on the machine's load:
 `scripts/perf/micro/callgrind-check.sh` runs key benchmarks under

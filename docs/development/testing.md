@@ -50,17 +50,17 @@ before it runs, and more.
 ```mermaid
 flowchart LR
     L0["Layer 0: before a commit<br/>scripts/test/quick.sh<br/>minutes, the changed crates"]
-    L1["Layer 1: the gate, before every push<br/>scripts/test/gate.sh<br/>GitHub CI on every push to dev; build VM by hand<br/>about 35 min, everything, strict"]
-    L2["Layer 2: every night<br/>.github/workflows/nightly.yml<br/>scripts/dev/daily.sh on the build VM<br/>fuzzing, differential tests,<br/>instruction counts, WAF detection"]
+    L1["Layer 1: the gate, before every push<br/>scripts/test/gate.sh<br/>GitHub CI on every push to dev; a build machine by hand<br/>about 7 min on GitHub, everything, strict"]
+    L2["Layer 2: every night<br/>.github/workflows/nightly.yml<br/>scripts/dev/daily.sh on a fuzz machine<br/>fuzzing, differential tests,<br/>instruction counts, WAF detection"]
     L3["Layer 3: campaigns, by hand<br/>scripts/eval, scripts/perf/proxies on leased rigs<br/>SMOKE=1: minutes, proves the scripts work"]
     L0 --> L1 --> L2 --> L3
 ```
 
 | Layer | When | Where | Entry point | What it runs | Time |
 | --- | --- | --- | --- | --- | --- |
-| 0 | before a commit | development machine (or the build VM with `--vm`) | `scripts/test/quick.sh` | format check, clippy and the release tests of the crates the branch changed | minutes |
-| 1 | before every push; on every push to `dev` and every pull request to it | GitHub Actions (`ci.yml`); the build VM by hand (`scripts/dev/vm.sh`) | `scripts/test/gate.sh` | every test of the workspace with all its data and services, in strict mode; every conformance suite; the CRS corpus; the release binary end to end; clippy; format; on GitHub also the differential tests, a build of the benchmarks and the dependency policy | about 35 minutes on the build VM |
-| 2 | every night (02:17 UTC); by hand for longer runs | GitHub Actions (`nightly.yml`); the build VM (`scripts/dev/daily.sh`) | the workflow; `scripts/dev/daily.sh` | fuzzing of every target; the differential tests at twenty times their inputs; instruction counts against the stored baseline; the WAF detection regression check; on GitHub also the dependencies against that night's security advisories | about an hour |
+| 0 | before a commit | development machine (or a build machine with `--machine`) | `scripts/test/quick.sh` | format check, clippy and the release tests of the crates the branch changed | minutes |
+| 1 | before every push; on every push to `dev` and every pull request to it | GitHub Actions (`ci.yml`); a build machine by hand (`scripts/dev/machine run --class build`) | `scripts/test/gate.sh` | every test of the workspace with all its data and services, in strict mode; every conformance suite; the CRS corpus; the release binary end to end; clippy; format; on GitHub also the differential tests, a build of the benchmarks and the dependency policy | about 7 minutes on GitHub (warm cache) |
+| 2 | every night (02:17 UTC); by hand for longer runs | GitHub Actions (`nightly.yml`); a fuzz machine (`scripts/dev/machine run --class fuzz`) | the workflow; `scripts/dev/daily.sh` | fuzzing of every target; the differential tests at twenty times their inputs; instruction counts against the stored baseline; the WAF detection regression check; on GitHub also the dependencies against that night's security advisories | about an hour |
 | 3 | before a release or a performance claim | leased benchmark rigs (three Spot VMs each) | `scripts/eval/all.sh`, `scripts/eval/parallel.sh`, `scripts/perf/proxies/all.sh` | the evaluation's scenarios and the proxy comparison; `SMOKE=1` runs each for seconds | hours; smoke about an hour |
 
 A change is verified when layer 1 passes. Layers 2 and 3 find what a
@@ -209,7 +209,7 @@ module path.
 
 ```bash
 scripts/test/quick.sh                 # the changed crates, on this machine
-scripts/test/quick.sh --vm            # the same on the build VM
+scripts/test/quick.sh --machine       # the same in one job on a build machine
 scripts/test/quick.sh --dependants    # also the crates that depend on them
 ```
 
@@ -220,8 +220,8 @@ skip here; the gate runs them.
 
 ## Layer 1: the gate, before every push
 
-`scripts/test/gate.sh [step]...` defines the gate once; GitHub Actions and
-the build VM both run it. Without steps it runs them all, in this order:
+`scripts/test/gate.sh [step]...` defines the gate once; GitHub Actions
+runs it, and so does a build machine by hand. Without steps it runs them all, in this order:
 
 | Step | What it runs |
 | --- | --- |
@@ -236,8 +236,8 @@ the build VM both run it. Without steps it runs them all, in this order:
 The summary goes to `report.txt`, each step's output to `logs/<step>.log`
 (under `OUT`, default `target/gate-report`). The tools are the machine's: cargo-nextest, a C
 compiler, libpcre2, Go, redis-server, openssl, Python, and for `e2e` Chrome,
-Docker, clang and sudo; `scripts/dev/build-vm-provision.sh` installs them on
-the build VM.
+Docker, clang and sudo; `scripts/dev/install-tools.sh` installs them, and
+the machines' job image has them.
 
 **On GitHub.** `ci.yml` runs the lint steps, `test:<group>` for the four
 groups in parallel, `suites`, `crs` and `e2e`, plus the `tools/compare`
@@ -251,29 +251,29 @@ branch protection requires. The test data and build artefacts are cached
 between runs. [releases.md](releases.md#continuous-integration) describes
 the workflow, and why a release does not run it again.
 
-**On a build VM** (48 cores, started on demand; there are two,
-[build-and-rigs.md](build-and-rigs.md#choosing-a-vm)):
+**On a build machine** (half of a 48-core Spot VM, created when a job
+needs one and deleted when idle; [machines.md](machines.md)):
 
 ```bash
-scripts/dev/vm.sh <label> <worktree>                  # every step, on VM 1
-scripts/dev/vm.sh <label> <worktree> test clippy fmt  # some steps
-scripts/dev/vm.sh --vm 2 <label> <worktree>           # on VM 2 (--vm any: the first free slot)
+scripts/dev/machine run --class build --priority gate --cache gate -- scripts/test/gate.sh                  # every step
+scripts/dev/machine run --class build --priority gate --cache gate -- scripts/test/gate.sh test clippy fmt  # some steps
+scripts/dev/machine run --class build --priority gate --fallback github -- scripts/test/gate.sh            # on GitHub when no machine is free
 ```
 
-`<label>` keeps a source and target directory per worktree on the VM;
-results come back to `~/wafi-work/verify/<VM name>/<label>/` (`build-sea`
-or `build-sea-2`). Use it before
-pushing: it is faster than CI and shows failures before anyone else sees
-them.
+The job runs the worktree as it is, uncommitted changes included, and its
+log follows in the terminal; `--results target/gate-report` keeps the
+report and logs, which `scripts/dev/machine fetch <job id>` downloads to
+`~/wafi-work/machines/<job id>/`. Use it before pushing a large change: it
+is faster than CI and shows failures before anyone else sees them.
 
 ```mermaid
 flowchart LR
-    tree["worktree"] -- "scripts/dev/vm.sh: rsync" --> vm
-    subgraph vm["build VM (Spot, 48 cores)"]
+    tree["worktree"] -- "machine run: the source to storage" --> m
+    subgraph m["build machine (Spot, 24 cores per slot)"]
         direction LR
         test["test"] --> suites["suites"] --> crs["crs"] --> e2e["e2e"] --> clippy["clippy"] --> fmt["fmt"]
     end
-    vm -- "report.txt and logs" --> verify["~/wafi-work/verify/VM name/label/"]
+    m -- "log and results" --> fetch["~/wafi-work/machines/job id/"]
     push["git push"] --> gh["GitHub Actions: the same steps"]
 ```
 
@@ -299,11 +299,19 @@ publishes the static package of the commit tested (without PGO) as the
 pre-release `dev-latest`, replaced every night: a build of `dev` to try
 without a release ([releases.md](releases.md#the-nightly-build-dev-latest)).
 
-**On the build VM** (`scripts/dev/daily.sh`, by hand): the same parts with
-thirty minutes per fuzz target, all targets at once, about an hour in all.
-It checks out `origin/dev` into `~/wafi-work/wt-daily` and
-writes `~/wafi-work/reports/daily/<date>/summary.txt`, one line per part;
-exit 0 when everything passed, 1 on a regression, 2 when it could not run.
+**On a fuzz machine** (`scripts/dev/daily.sh`, by hand): the same parts
+with thirty minutes per fuzz target, all targets at once, about an hour in
+all, on the worktree it is started from:
+
+```bash
+scripts/dev/machine run --class fuzz --priority batch --testdata jsts,crs_tests,guard_model \
+  --results daily -- scripts/dev/daily.sh daily [part...]
+scripts/dev/machine fetch <job id>    # daily/status.txt, logs/, fuzz/ (failing inputs)
+```
+
+It writes `daily/status.txt`, one line per part; the job fails when a part
+regressed or could not run. The fuzz corpora stay in the machine's target
+directory between runs on that machine.
 
 A finding of layer 2 is triaged like any bug: fixed with a regression test,
 or recorded as a deliberate difference with its reason.
@@ -336,7 +344,9 @@ since a configuration change the same day.
 ## Coverage
 
 ```bash
-scripts/test/coverage.sh --vm      # line coverage of the workspace on the build VM (BUILD_VM_N), about 20 minutes
+scripts/test/coverage.sh           # line coverage of the workspace, on this machine
+scripts/dev/machine run --class build --env COVERAGE_OUT=coverage --results coverage \
+  -- bash -c 'scripts/test/testdata/fetch.sh && scripts/test/coverage.sh'   # on a build machine, about 20 minutes
 scripts/test/coverage-gaps.py <report>        # files ranked by exposure x uncovered lines
 scripts/test/coverage-gaps.py --fn <file>     # uncovered lines per function
 ```
@@ -595,8 +605,9 @@ cd tools/compare && cargo test --release
   targets ([fuzz/README.md](../../fuzz/README.md)). Each target checks that
   nothing panics and that limits hold. CI fuzzes both workspaces nightly
   (`.github/workflows/nightly.yml`, corpora kept between nights); long
-  campaigns run on a large Spot VM (`fuzz/vm.sh`; the first, on 2026-12-25,
-  ran every target for an hour with 8 processes on a D48s_v5).
+  campaigns run on a fuzz machine (`scripts/dev/machine run --class fuzz --
+  fuzz/run.sh ...`, [fuzz/README.md](../../fuzz/README.md); the first, on
+  2026-12-25, ran every target for an hour with 8 processes on a D48s_v5).
 - **Private parsers:** the RESP reply reader and the DNS answer parser are
   reached through `redis::read_replies` and `dns::parse_answer`. They are
   public only with the `test-hooks` feature of `wafi-core`, which production
@@ -702,18 +713,17 @@ and [performance/practices.md](../performance/practices.md)):
   Run a null A/B (the same code on both sides) first, to see the noise.
 - **Confirm on a quiet machine.** Timings on the shared development machine
   are noise; results count once they are rechecked on a quiet Azure Spot VM,
-  multi-threaded results in particular. A leased rig's proxy VM is the quiet
-  machine for its CPU ([build-and-rigs.md](build-and-rigs.md)); for another
-  CPU family:
+  multi-threaded results in particular. A rig's proxy VM is the quiet
+  machine for its CPU; for another CPU family, a `quiet` machine
+  ([machines.md](machines.md)):
 
   ```bash
-  scripts/dev/verify-vm.sh <vm> <size> <bench dir under ~/wafi-work> <command>
-  scripts/dev/verify-vm.sh delete <vm>
+  scripts/dev/machine run --class quiet --cpu zen4 --results <dir> -- <command>   # icelake, zen4 or cobalt
   ```
 
-  It ships the working tree and the bench directory there through
-  `az vm run-command` and brings the results back to
-  `~/wafi-work/verify/<vm>/`.
+  The job runs the worktree as it is on a machine of its own; `--results`
+  keeps what the command wrote, and `scripts/dev/machine fetch <job id>`
+  downloads it ([machines.md](machines.md)).
 
   Twice a result flipped on the quiet VM:
   - an LRU workload that had won on the busy machine lost (0.89×);

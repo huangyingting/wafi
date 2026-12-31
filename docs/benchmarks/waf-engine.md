@@ -17,20 +17,18 @@ numbers of 2026-12-26 are under [History](#history).
 ## Method
 
 `scripts/perf/waf-engine/run.sh [rounds]` builds the three engines and
-times them. It is meant for a quiet VM: `scripts/dev/verify-vm.sh`
-creates a Spot VM of the given size (or reuses it), copies the working tree
-and a bench directory there, runs the command through Azure run-command
-(no SSH; as root, so the repository is at `/root/Fleet`) and brings the
-results back to `~/wafi-work/verify/<vm>/`:
+times them. It is meant for a quiet machine of the CPU family under test
+([machines.md](../development/machines.md)): the job runs the working tree
+there, pinned to one CPU, and keeps the results:
 
 ```bash
-scripts/dev/verify-vm.sh wafcmp Standard_D4s_v5 waf-compare \
-  "/root/Fleet/scripts/perf/waf-engine/run.sh 5"
-scripts/dev/verify-vm.sh delete wafcmp
+scripts/dev/machine run --class quiet --cpu zen4 --results waf-compare \
+  -- bash -c 'mkdir -p waf-compare && cd waf-compare && ../scripts/perf/waf-engine/run.sh 5'
+scripts/dev/machine fetch <job id>    # waf-compare/results.md, results/*.txt
 ```
 
-Use `Standard_D4as_v6` for AMD Zen 4 and `Standard_D4ps_v6` for Azure
-Cobalt 100 (Arm). Results of each run are kept in
+`--cpu` takes `icelake`, `zen4` (AMD Zen 4) and `cobalt` (Azure Cobalt
+100, Arm). Results of each run are kept in
 `~/wafi-work/reports/waf-compare/`.
 
 - **Engines:**

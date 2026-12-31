@@ -12,7 +12,7 @@ separate VMs), and fuzzing for hours.
 This document is the design of the one tool that manages those machines,
 `scripts/dev/machine`. It replaces the earlier scripts (`vm.sh`,
 `vm-cargo.sh`, `vm-ensure.sh`, `vm-idle.sh`, `rig-lease.sh`, `rig-idle.sh`,
-`verify-vm.sh`, `fuzz/vm.sh`, `perf/xdp/rig.sh`), which each had their own
+`verify-vm.sh`, fuzz's `vm.sh`, `perf/xdp/rig.sh`), which each had their own
 arguments, state and idle rules, kept their leases in files on one
 development machine, and could only be used by an agent on that machine
 with one person's login and SSH key.
@@ -1186,15 +1186,19 @@ account.
 
 ## Migration from the old scripts
 
-| Old | New |
+| Old (removed) | Now |
 | --- | --- |
-| `scripts/dev/vm.sh <label> <tree> [steps]` | `machine run --class build --priority gate -- scripts/test/gate.sh [steps]` |
-| `scripts/dev/vm-cargo.sh <tree> -- <args>` | `machine run --class build -- cargo <args>` |
-| `scripts/dev/daily.sh` | `machine run --class fuzz --priority batch -- scripts/dev/daily-vm.sh` (and the nightly workflow on GitHub) |
-| `scripts/dev/rig-lease.sh`, `scripts/perf/proxies/up.sh` | `machine run --class rig -- scripts/perf/proxies/run.sh ...` |
-| `scripts/dev/verify-vm.sh` | `machine run --class quiet --cpu zen4 -- ...` |
-| `fuzz/vm.sh` | `machine run --class fuzz -- fuzz/run.sh ...` |
-| `vm-idle.sh`, `rig-idle.sh` (cron on one machine) | the supervisor's idle deletion and the reaper |
+| `vm.sh <label> <tree> [steps]`, `gates.sh` | `machine run --class build --priority gate --cache gate -- scripts/test/gate.sh [steps]` |
+| `vm-cargo.sh <tree> -- <args>`, `build-bin.sh` | `machine run --class build -- cargo <args>` (`--results` keeps what the job wrote in the tree) |
+| `scripts/test/quick.sh --vm`, `scripts/test/coverage.sh --vm` | `scripts/test/quick.sh --machine`; `machine run --class build -- scripts/test/coverage.sh` ([testing.md](testing.md#coverage)) |
+| `daily.sh` (on the development machine) and `daily-vm.sh` (on the build VM) | `machine run --class fuzz --priority batch --results daily -- scripts/dev/daily.sh daily` (and the nightly workflow on GitHub) |
+| `scripts/perf/micro/cg.sh <label> <tree> ...` | `machine run --class build -- scripts/perf/micro/cg.sh ...` |
+| `verify-vm.sh` | `machine run --class quiet --cpu zen4 -- ...` (the WAF engine comparison: [waf-engine.md](../benchmarks/waf-engine.md)) |
+| fuzz's `vm.sh` | `machine run --class fuzz --results fuzz/artifacts ... -- fuzz/run.sh ...` ([fuzz/README.md](../../fuzz/README.md)) |
+| `vm-ensure.sh`, `vm-select.sh`, `build-vm-up.sh`, `build-vm-provision.sh`, `fetch-result.sh` | nothing: machines are created, provisioned (the job image) and chosen by the scheduler; `machine fetch` brings results back |
+| `vm-idle.sh` (cron on one machine) | the supervisor's idle deletion and the reaper |
+| `scripts/dev/rig-lease.sh`, `scripts/dev/rig-idle.sh`, `scripts/perf/proxies/up.sh` | still in use by `scripts/eval` and `scripts/perf/proxies`; moving to `machine run --class rig` |
 
-The old scripts are removed once each use has moved, with the docs that
-describe them (build-and-rigs.md becomes a pointer to this document).
+The old scripts were removed on 2026-12-31 as their uses moved; the rig
+scripts follow once the evaluation runs as `rig` jobs. build-and-rigs.md
+is a pointer to this document.

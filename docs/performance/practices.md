@@ -123,9 +123,9 @@ gives timings that lie.
    `Mutex` was fastest at 1 thread and collapsed at 8 (#90).
 5. **Confirm on a quiet VM of each CPU family** before claiming a result,
    above all contended ones. The LRU's 8-thread case was a 1.62× win on the
-   busy development machine and a 0.89× loss on a quiet VM (#90). Use
-   `scripts/dev/verify-vm.sh` (a Spot VM created on demand) or a leased
-   rig (`scripts/dev/rig-lease.sh`), and the families in
+   busy development machine and a 0.89× loss on a quiet VM (#90). Use a
+   `quiet` machine (`scripts/dev/machine run --class quiet --cpu <family>`,
+   created on demand) or a rig (`--class rig`), and the families in
    [azure-vm-sizes.md](azure-vm-sizes.md).
 6. **Use the shipping build profile and the real shapes.** Kernels tuned on
    large square products, in a scratch crate with default settings, or on

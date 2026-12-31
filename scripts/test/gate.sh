@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The gate (layer 1, docs/development/testing.md): every step a change must
 # pass before it is pushed, the same on any machine. GitHub Actions
-# (.github/workflows/ci.yml) and the build VM
-# (scripts/dev/gates.sh, through scripts/dev/vm.sh) both run this.
+# (.github/workflows/ci.yml) runs it, and a build machine by hand:
+#   scripts/dev/machine run --class build --priority gate --cache gate -- scripts/test/gate.sh [step]...
 #
 #   scripts/test/gate.sh [step]...   (in order; no step: test suites crs e2e clippy fmt)
 #
@@ -37,19 +37,17 @@
 #   OUT          report.txt and logs/ go here (default target/gate-report)
 #   TESTDATA     the test data, fetched there (default $WAFI_TEST_DATA or
 #                ~/wafi-work/testdata)
-#   GATE_APPEND  set: add to report.txt and leave the final line to the
-#                caller (scripts/dev/gates.sh)
 # The tools are the machine's: cargo, cargo-nextest, a C compiler, libpcre2-dev, Go (the
 # Coraza profiles), redis-server, openssl, curl, python3, and for e2e
-# Chrome, Docker, clang and sudo (scripts/dev/build-vm-provision.sh
-# installs them on the build VM). Exits 0 when every step passed.
+# Chrome, Docker, clang and sudo (scripts/dev/install-tools.sh installs
+# them; the machines' job image has them). Exits 0 when every step passed.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT" || exit 1
 OUT=${OUT:-$ROOT/target/gate-report}
 TESTDATA=${TESTDATA:-${WAFI_TEST_DATA:-$HOME/wafi-work/testdata}}
 mkdir -p "$OUT/logs" "$TESTDATA"
-[ -n "${GATE_APPEND:-}" ] || : > "$OUT/report.txt"
+: > "$OUT/report.txt"
 [ $# -gt 0 ] || set -- test suites crs e2e clippy fmt
 export CARGO_TERM_COLOR=never NEXTEST_HIDE_PROGRESS_BAR=1
 PROFILE=gate
@@ -230,7 +228,6 @@ for step in "$@"; do
     *) say "unknown step $step" ;;
   esac
 done
-[ -n "${GATE_APPEND:-}" ] && exit 0
 failed=$(grep -cE "^== .*: exit [1-9]|^== .* failed|^unknown step" "$OUT/report.txt")
 say "== done: $failed failed"
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then

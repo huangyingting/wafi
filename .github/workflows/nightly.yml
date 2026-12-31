@@ -19,8 +19,8 @@
 #   published as the pre-release dev-latest, replaced every night: a build
 #   of dev to try without a release. Never a v* tag.
 # Scheduled workflows run on the default branch, dev.
-# scripts/dev/daily.sh runs the same checks on the build VM, by hand, with
-# longer fuzzing.
+# scripts/dev/daily.sh runs the same checks as a job on a fuzz machine, by
+# hand, with longer fuzzing.
 name: nightly
 
 on:

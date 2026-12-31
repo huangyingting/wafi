@@ -154,8 +154,9 @@ pushing to one shared branch. These lessons are about working that way.
    than it saved. Work sequentially, and parallelise only across machines
    or disjoint files. What later made parallel work pay, when the
    configuration model was split between two sessions (2026-12-30): every
-   build and test ran on the 48-core build VM (`scripts/dev/vm-cargo.sh`,
-   one source and target directory per worktree), the work was split by
+   build and test ran on the 48-core build VM (`vm-cargo.sh`, since
+   replaced by `scripts/dev/machine`; one source and target directory per
+   worktree), the work was split by
    files, and the shared interface was committed first (the type that
    names a request's site and route, which both halves coded against), so
    the two halves merged without conflicts. Give each failing test one

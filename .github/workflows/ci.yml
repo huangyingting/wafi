@@ -1,7 +1,7 @@
 # The gate (layer 1, docs/development/testing.md) on every push to dev and
 # to a hotfix/* branch, on every pull request to dev, and by hand on any
-# branch (gh workflow run ci.yml --ref <branch>): scripts/test/gate.sh's steps, as the build VM runs them
-# (scripts/dev/vm.sh), split into jobs that fit a 4-vCPU runner, plus the
+# branch (gh workflow run ci.yml --ref <branch>): scripts/test/gate.sh's
+# steps, split into jobs that fit a 4-vCPU runner, plus the
 # differential tests against the crates WaFi replaced, a build of the
 # benchmarks and the dependency policy (cargo-deny). The tests are strict
 # (WAFI_TEST_STRICT=1, set by gate.sh): a missing test dependency fails, so

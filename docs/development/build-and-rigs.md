@@ -3,7 +3,7 @@
 Until 2026-12-31 WaFi was built, gated and measured on two long-lived
 Azure Spot **build VMs** and a pool of benchmark **rigs** (proxy, client
 and backend VMs), driven by scripts on one development machine
-(`scripts/dev/vm.sh`, `vm-cargo.sh`, `build-vm-up.sh`, `vm-idle.sh`,
+(`vm.sh`, `vm-cargo.sh`, `build-vm-up.sh`, `vm-idle.sh`,
 `rig-lease.sh`, `rig-idle.sh`, `scripts/perf/proxies/up.sh` and others).
 Those VMs were deleted, and one scheduler replaces the scripts:
 **[machines.md](machines.md)** describes it, from the inventory of machine
@@ -12,9 +12,8 @@ Machines are now created when a job needs one and delete themselves when
 idle; any agent or person with the Azure roles can use them, from
 anywhere, through `scripts/dev/machine`.
 
-The old scripts stay in the repository until each use has moved
-([machines.md, migration](machines.md#migration-from-the-old-scripts));
-they expect the deleted VMs and no longer work as they are. This
+The old scripts were removed on 2026-12-31, once each use had moved
+([machines.md, migration](machines.md#migration-from-the-old-scripts)). This
 document's earlier, full description of them is in the repository's
 history (`git show 81d1b32f:docs/development/build-and-rigs.md`).
 
@@ -54,14 +53,13 @@ They run every night on GitHub, and by hand:
   input is uploaded as the run's artifact `fuzz-failures-<workspace>-<shard>`.
   The workflow also runs the timing test of constant-time comparison
   (`ct_eq_timing`, which needs a machine to itself).
-- **By hand on a machine**: `scripts/dev/daily.sh` ran the same parts on
-  the old build VM with 48 cores (every fuzz target for 30 minutes at
-  once). It has not moved to the machine scheduler yet; until it has, run
-  a part on a `fuzz` or `build` machine with `scripts/dev/machine run`, for
-  example every fuzz target for 30 minutes, 46 at once:
-  `scripts/dev/machine run --class fuzz --priority batch --env AT_ONCE=46
-  --results fuzz/artifacts -- fuzz/run.sh 1800`
-  ([machines.md, migration](machines.md#migration-from-the-old-scripts)).
+- **By hand on a machine**: `scripts/dev/daily.sh` runs the same parts as
+  a job on a 48-core fuzz machine (every fuzz target for 30 minutes at
+  once), its status, logs, failing inputs and fuzz corpora in the job's
+  results:
+  `scripts/dev/machine run --class fuzz --priority batch --testdata
+  jsts,crs_tests,guard_model --results daily -- scripts/dev/daily.sh daily`
+  ([testing.md, layer 2](testing.md#layer-2-every-night)).
 
 What to do with a finding:
 

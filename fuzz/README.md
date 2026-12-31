@@ -13,8 +13,13 @@ cargo install cargo-fuzz             # once; targets need a nightly toolchain
 fuzz/run.sh 60                       # every target, a minute each
 fuzz/run.sh 600 yaml json_schema     # some, longer
 JOBS=8 fuzz/run.sh 3600              # 8 processes per target, on a big machine
-JOBS=8 AT_ONCE=6 fuzz/vm.sh start fuzz1 Standard_D48s_v5 3600   # on a throwaway Azure Spot VM
-DAILY_FUZZ_SECONDS=600 scripts/dev/daily.sh fuzz                 # the daily run's fuzzing, on the build VM
+# A long campaign on a fuzz machine (48 cores; docs/development/machines.md), its
+# failing inputs, logs and corpora in the job's results (scripts/dev/machine fetch <job id>):
+scripts/dev/machine run --class fuzz --priority batch --env JOBS=8 --env AT_ONCE=6 \
+  --results fuzz/artifacts --results fuzz/logs --results fuzz/corpus -- fuzz/run.sh 3600
+# The daily run's fuzzing alone, ten minutes per target (testing.md, layer 2):
+scripts/dev/machine run --class fuzz --priority batch --env DAILY_FUZZ_SECONDS=600 \
+  --results daily -- scripts/dev/daily.sh daily fuzz
 cargo +nightly fuzz run yaml fuzz/corpus/yaml fuzz/seeds/yaml   # one, by hand
 ```
 
@@ -36,10 +41,10 @@ cargo +nightly fuzz run yaml fuzz/corpus/yaml fuzz/seeds/yaml   # one, by hand
   both workspaces on GitHub's runners, 10 minutes each, in shards whose
   corpora the Actions cache keeps between nights; a failing input is
   uploaded as the run's artifact `fuzz-failures-<workspace>-<shard>`.
-  `scripts/dev/daily.sh fuzz` does the same on the build VM, by hand: every
-  target at once for 30 minutes, corpora kept in the VM's
-  `~/persist/fuzz-corpus/`, failing inputs run again alone and saved in
-  `~/wafi-work/reports/daily/<date>/fuzz/`. Both run the codec targets a
+  `scripts/dev/daily.sh <out> fuzz` does the same as a job on a fuzz
+  machine, by hand: every target at once for 30 minutes, failing inputs
+  run again alone and saved in `<out>/fuzz/`, the corpora returned in
+  `<out>/corpus/`. Both run the codec targets a
   second time at `WAFI_SIMD=portable`, as `run.sh` always does
   ([build-and-rigs.md](../docs/development/build-and-rigs.md#the-daily-run)).
 

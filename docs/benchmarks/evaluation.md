@@ -98,8 +98,8 @@ conformance cases) do not depend on the machine.
 ```mermaid
 flowchart LR
   dev["Development machine<br/>scripts, reports under ~/wafi-work"]
-  build["Build VM<br/>Spot D48ds_v5: builds, test gates, callgrind"]
-  quiet["Quiet VM<br/>verify-vm.sh: engine microbenchmarks on one CPU"]
+  build["Build machine<br/>machine run --class build: builds, test gates, callgrind"]
+  quiet["Quiet machine<br/>machine run --class quiet: engine microbenchmarks on one CPU"]
   subgraph rig["A rig: three Spot VMs on one subnet"]
     client["client D16s_v5<br/>wrk, wrk2, h2load, attack tools"]
     proxy["proxy D4s_v5, Xeon 8370C<br/>one engine at a time on :443"]
@@ -107,18 +107,18 @@ flowchart LR
     client -->|"TLS 1.3"| proxy
     proxy -->|"keep-alive"| backend
   end
-  dev -->|"vm.sh, build-bin.sh"| build
-  build -->|"release binary"| dev
+  dev -->|"machine run"| build
+  build -->|"machine fetch: results"| dev
   dev -->|"rig-lease.sh, setup.sh, all.sh or parallel.sh over SSH"| rig
-  dev -->|"run-command"| quiet
+  dev -->|"machine run"| quiet
 ```
 
 | Machine | What runs there | Scripts |
 | --- | --- | --- |
 | **Rig** (proxy D4s_v5 with 4 vCPU Xeon Platinum 8370C, client D16s_v5, backend D8s_v5; Ubuntu 24.04) | every scenario of this document that sends traffic: the engine under test on the proxy machine, the load and attack tools on the client, the upstream on the backend. Rig *n* has the addresses 10.0.0.*n*0 (proxy), *n*1 (client), *n*2 (backend). Every rig carries every engine. | `scripts/perf/proxies/up.sh` (create, start, stop, delete), `setup.sh` (install), `scripts/eval/*` (scenarios) |
 | **Rig pool** | rigs are shared: a run leases rigs for its duration, and idle rigs are deallocated. | `scripts/dev/rig-lease.sh`, `scripts/dev/rig-idle.sh` |
-| **Build VM** (Spot D48ds_v5) | release builds of `wafi-gateway`, the test gates, callgrind instruction counts. Not used for timing comparisons between engines. | `scripts/dev/vm.sh`, `build-bin.sh`, `cg.sh` |
-| **Quiet VM** (a fresh Spot VM of the size under test) | engine microbenchmarks that need an idle machine and one pinned CPU, on several CPU families (docs/benchmarks/waf-engine.md). | `scripts/dev/verify-vm.sh` |
+| **Build machine** (half of a Spot D48ds_v5) | release builds of `wafi-gateway`, the test gates, callgrind instruction counts. Not used for timing comparisons between engines. | `scripts/dev/machine run --class build`, `scripts/perf/micro/cg.sh` |
+| **Quiet machine** (a Spot VM of the CPU family under test) | engine microbenchmarks that need an idle machine and one pinned CPU, on several CPU families (docs/benchmarks/waf-engine.md). | `scripts/dev/machine run --class quiet --cpu <family>` |
 | **Any machine, no rig** | the dataset evaluations of the semantic engine and the WAF combination, and the detection regression check: the WAF engine runs in-process over recorded requests, so the results are counts, not times. | `scripts/waf/regression.sh`, `semantic-eval.sh`, `combo.py`, `LOCAL=1 semantic-ab.sh` |
 
 **Fairness between rigs.** Rigs of the same VM size differ by up to about
@@ -1706,14 +1706,18 @@ again, so a cache keyed on the revision makes later runs offline. Each
 file is then checked against the manifest and the baseline as always.
 It needs `curl`, `zstd` and Python 3 (standard library only).
 
-On the development machine, build the example on the build VM and fetch
-it (`scripts/dev/vm-cargo.sh <worktree> --fetch
-release/examples/waf_verdicts -- build --release -p wafi-core --example
-waf_verdicts`, which copies it to
-`~/wafi-work/verify/build-sea/bin/<worktree name>/`), then run with
-`--bin`. On the build VM the data live on the OS disk
-(`~/persist/wafi-datasets-v2`), which survives restarts (`/mnt` does
-not).
+On the development machine, build the example on a build machine and
+fetch it, then run with `--bin`:
+
+```bash
+scripts/dev/machine run --class build --results bin -- bash -c \
+  'cargo build --release -p wafi-core --example waf_verdicts && mkdir -p bin && cp "$CARGO_TARGET_DIR/release/examples/waf_verdicts" bin/'
+scripts/dev/machine fetch <job id>    # bin/waf_verdicts, under ~/wafi-work/machines/<job id>/
+```
+
+Or run the whole check there: `scripts/dev/machine run --class build
+--results waf-regression -- scripts/waf/regression.sh --fetch --out
+waf-regression`.
 
 | Exit status | Meaning |
 | --- | --- |
