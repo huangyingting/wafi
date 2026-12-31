@@ -255,8 +255,8 @@ the workflow, and why a release does not run it again.
 needs one and deleted when idle; [machines.md](machines.md)):
 
 ```bash
-scripts/dev/machine run --class build --priority gate --cache gate -- scripts/test/gate.sh                  # every step
-scripts/dev/machine run --class build --priority gate --cache gate -- scripts/test/gate.sh test clippy fmt  # some steps
+scripts/dev/machine run --class build --priority gate -- scripts/test/gate.sh                  # every step
+scripts/dev/machine run --class build --priority gate -- scripts/test/gate.sh test clippy fmt  # some steps
 scripts/dev/machine run --class build --priority gate --fallback github -- scripts/test/gate.sh            # on GitHub when no machine is free
 ```
 
@@ -305,13 +305,15 @@ all, on the worktree it is started from:
 
 ```bash
 scripts/dev/machine run --class fuzz --priority batch --testdata jsts,crs_tests,zstd,guard_model \
+  --persist fuzz-corpus=fuzz/corpus --persist fuzz-corpus-http=crates/wafi-http/fuzz/corpus \
   --results daily -- scripts/dev/daily.sh daily [part...]
 scripts/dev/machine fetch <job id>    # daily/status.txt, logs/, fuzz/ (failing inputs)
 ```
 
 It writes `daily/status.txt`, one line per part; the job fails when a part
-regressed or could not run. The fuzz corpora stay in the machine's target
-directory between runs on that machine.
+regressed or could not run. The fuzz corpora outlive the machine
+(`--persist`: restored before the job, saved after one that succeeded), and
+are in the results too (`daily/corpus/`).
 
 A finding of layer 2 is triaged like any bug: fixed with a regression test,
 or recorded as a deliberate difference with its reason.

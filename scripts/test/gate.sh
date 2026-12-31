@@ -2,7 +2,7 @@
 # The gate (layer 1, docs/development/testing.md): every step a change must
 # pass before it is pushed, the same on any machine. GitHub Actions
 # (.github/workflows/ci.yml) runs it, and a build machine by hand:
-#   scripts/dev/machine run --class build --priority gate --cache gate -- scripts/test/gate.sh [step]...
+#   scripts/dev/machine run --class build --priority gate -- scripts/test/gate.sh [step]...
 #
 #   scripts/test/gate.sh [step]...   (in order; no step: test suites crs e2e clippy fmt)
 #

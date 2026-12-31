@@ -16,10 +16,10 @@ JOBS=8 fuzz/run.sh 3600              # 8 processes per target, on a big machine
 # A long campaign on a fuzz machine (48 cores; docs/development/machines.md), its
 # failing inputs, logs and corpora in the job's results (scripts/dev/machine fetch <job id>):
 scripts/dev/machine run --class fuzz --priority batch --env JOBS=8 --env AT_ONCE=6 \
-  --results fuzz/artifacts --results fuzz/logs --results fuzz/corpus -- fuzz/run.sh 3600
+  --persist fuzz-corpus=fuzz/corpus --results fuzz/artifacts --results fuzz/logs -- fuzz/run.sh 3600
 # The daily run's fuzzing alone, ten minutes per target (testing.md, layer 2):
 scripts/dev/machine run --class fuzz --priority batch --env DAILY_FUZZ_SECONDS=600 \
-  --results daily -- scripts/dev/daily.sh daily fuzz
+  --persist fuzz-corpus=fuzz/corpus --persist fuzz-corpus-http=crates/wafi-http/fuzz/corpus --results daily -- scripts/dev/daily.sh daily fuzz
 cargo +nightly fuzz run yaml fuzz/corpus/yaml fuzz/seeds/yaml   # one, by hand
 ```
 
@@ -29,7 +29,7 @@ cargo +nightly fuzz run yaml fuzz/corpus/yaml fuzz/seeds/yaml   # one, by hand
   its bug (or the target's) is fixed, under a name saying what it found
   (`seeds/inspect_ir/cookie-stand-in-code-point-1`), so every run tries it
   again; the fix itself gets a regression test in its crate.
-- **Corpora** grow in `corpus/<target>` (not kept). `run.sh` minimises a
+- **Corpora** grow in `corpus/<target>` (not in the repository; a machine job keeps them with `--persist`). `run.sh` minimises a
   corpus past `CORPUS_MAX_MB` (64) before fuzzing it, keeping only the
   inputs that reach code the others do not (libFuzzer's `-merge=1`, as
   `cargo fuzz cmin`); `CMIN=always` minimises every corpus (the daily and
@@ -43,8 +43,8 @@ cargo +nightly fuzz run yaml fuzz/corpus/yaml fuzz/seeds/yaml   # one, by hand
   uploaded as the run's artifact `fuzz-failures-<workspace>-<shard>`.
   `scripts/dev/daily.sh <out> fuzz` does the same as a job on a fuzz
   machine, by hand: every target at once for 30 minutes, failing inputs
-  run again alone and saved in `<out>/fuzz/`, the corpora returned in
-  `<out>/corpus/`. Both run the codec targets a
+  run again alone and saved in `<out>/fuzz/`, the corpora kept across
+  machines by the job's `--persist`. Both run the codec targets a
   second time at `WAFI_SIMD=portable`, as `run.sh` always does
   ([build-and-rigs.md](../docs/development/build-and-rigs.md#the-daily-run)).
 

@@ -4,17 +4,17 @@
 # (.github/workflows/nightly.yml) runs the same parts on GitHub every night.
 #
 #   scripts/dev/machine run --class fuzz --priority batch --testdata jsts,crs_tests,zstd,guard_model \
+#     --persist fuzz-corpus=fuzz/corpus --persist fuzz-corpus-http=crates/wafi-http/fuzz/corpus \
 #     --results daily -- scripts/dev/daily.sh daily [part...]
 #   scripts/dev/machine fetch <job id>        # the results, in ~/wafi-work/machines/<job id>/
 #
 #   daily.sh <out dir> [part...]   (from the tree's root; parts, default all four:)
 #   fuzz       every target of fuzz/ and crates/wafi-http/fuzz for
 #              DAILY_FUZZ_SECONDS (1800) each, all at once at nice 19, from the
-#              corpora kept under DAILY_PERSIST (default <target dir>/daily-persist:
-#              they last as long as the machine's target directory) and
-#              copied to <out>/corpus/ after the run, so that a job's results
-#              keep them; each input that failed is run again alone and saved
-#              under <out>/fuzz/.
+#              corpora in the tree's fuzz/corpus and crates/wafi-http/fuzz/corpus
+#              (the job's --persist restores them, and saves them after a run
+#              that succeeded), copied to <out>/corpus/ after the run too; each
+#              input that failed is run again alone and saved under <out>/fuzz/.
 #              On Sundays (UTC) every corpus is minimised first, on other days
 #              one past CORPUS_MAX_MB (64); DAILY_FUZZ_CMIN=always|auto|never
 #              overrides (fuzz/run.sh's CMIN)
@@ -26,7 +26,8 @@
 #              iteration against tools/compare/benches/callgrind-baseline.tsv
 #   waf        scripts/waf/regression.sh (detection rates against
 #              scripts/waf/baseline.json, on wafi-datasets' slices kept under
-#              DAILY_PERSIST), when the tree has it
+#              DAILY_PERSIST, default <target dir>/daily-persist), when the
+#              tree has it
 # The fuzzers run in the background while the other parts run one after
 # another. Each part writes one line, "<part>: <verdict> - <detail>", to
 # <out>/status.txt; verdicts: ok, REGRESSION, ERROR (could not run),
@@ -64,14 +65,10 @@ fuzz() {
   local ws name pids=()
   for w in "${FUZZ_WS[@]}"; do
     read -r ws name <<<"$w"
-    # The corpus lives under PERSIST; the tree's corpus/ points there.
-    # Artifacts and logs are this run's only.
-    mkdir -p "$PERSIST/fuzz-corpus/$name"
-    if [ -d "$ws/corpus" ] && [ ! -L "$ws/corpus" ]; then
-      cp -a "$ws/corpus/." "$PERSIST/fuzz-corpus/$name/"
-    fi
-    rm -rf "${ws:?}/corpus" "$ws/artifacts" "$ws/logs"
-    ln -s "$PERSIST/fuzz-corpus/$name" "$ws/corpus"
+    # The corpus is the tree's corpus/ (a job's --persist keeps it across
+    # machines). Artifacts and logs are this run's only.
+    mkdir -p "$ws/corpus"
+    rm -rf "${ws:?}/artifacts" "$ws/logs"
     # Every target at once (run.sh's AT_ONCE), one process each, at the
     # lowest priority.
     (FUZZ_DIR=$ws CARGO_TARGET_DIR=$ROOT/daily-fuzz-$name JOBS=1 CMIN=$FUZZ_CMIN \
@@ -123,10 +120,11 @@ fuzz() {
     fi
   done
   local corpus
-  corpus=$(du -sh "$PERSIST/fuzz-corpus" | cut -f1)
-  # The corpora in the results too: the machine and its target directory
-  # do not outlive the job for long.
-  cp -a "$PERSIST/fuzz-corpus" "$OUT/corpus" 2>/dev/null
+  corpus=$(du -sch fuzz/corpus crates/wafi-http/fuzz/corpus | tail -1 | cut -f1)
+  # The corpora in the results too (--persist saves them only after a job
+  # that succeeded).
+  mkdir -p "$OUT/corpus"
+  for w in "${FUZZ_WS[@]}"; do read -r ws name <<<"$w"; cp -a "$ws/corpus" "$OUT/corpus/$name"; done
   local detail="$runs runs x $FUZZ_SECONDS s, $execs inputs executed, corpora $corpus ($minimised minimised, CMIN=$FUZZ_CMIN)"
   if [ ${#errors[@]} -gt 0 ]; then
     status fuzz ERROR "$(printf '%s; ' "${errors[@]}")$detail"

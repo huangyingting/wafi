@@ -1215,10 +1215,10 @@ account.
 
 | Old (removed) | Now |
 | --- | --- |
-| `vm.sh <label> <tree> [steps]`, `gates.sh` | `machine run --class build --priority gate --cache gate -- scripts/test/gate.sh [steps]` |
+| `vm.sh <label> <tree> [steps]`, `gates.sh` | `machine run --class build --priority gate -- scripts/test/gate.sh [steps]` |
 | `vm-cargo.sh <tree> -- <args>`, `build-bin.sh` | `machine run --class build -- cargo <args>` (`--results` keeps what the job wrote in the tree) |
 | `scripts/test/quick.sh --vm`, `scripts/test/coverage.sh --vm` | `scripts/test/quick.sh --machine`; `machine run --class build -- scripts/test/coverage.sh` ([testing.md](testing.md#coverage)) |
-| `daily.sh` (on the development machine) and `daily-vm.sh` (on the build VM) | `machine run --class fuzz --priority batch --results daily -- scripts/dev/daily.sh daily` (and the nightly workflow on GitHub) |
+| `daily.sh` (on the development machine) and `daily-vm.sh` (on the build VM) | `machine run --class fuzz --priority batch --persist fuzz-corpus=fuzz/corpus ... --results daily -- scripts/dev/daily.sh daily` (and the nightly workflow on GitHub) |
 | `scripts/perf/micro/cg.sh <label> <tree> ...` | `machine run --class build -- scripts/perf/micro/cg.sh ...` |
 | `verify-vm.sh` | `machine run --class quiet --cpu zen4 -- ...` (the WAF engine comparison: [waf-engine.md](../benchmarks/waf-engine.md)) |
 | fuzz's `vm.sh` | `machine run --class fuzz --results fuzz/artifacts ... -- fuzz/run.sh ...` ([fuzz/README.md](../../fuzz/README.md)) |

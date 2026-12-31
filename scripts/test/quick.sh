@@ -93,7 +93,7 @@ if [ -n "$MACHINE" ]; then
   printf -v p '%q ' "${packages[@]}"
   d=true
   [ ${#doc[@]} -eq 0 ] || { printf -v d '%q ' "${doc[@]}"; d="cargo test --profile gate --doc $d"; }
-  exec "$ROOT/scripts/dev/machine" run --class build --cache gate -- bash -c \
+  exec "$ROOT/scripts/dev/machine" run --class build -- bash -c \
     "set -e; cargo clippy $p--all-targets -- -D warnings; cargo nextest run --cargo-profile gate $p; $d"
 fi
 echo "== clippy"
