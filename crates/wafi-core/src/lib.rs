@@ -36,6 +36,7 @@ pub mod ktls;
 pub use wafi_common::json_schema;
 pub mod jws;
 pub mod l4_protocols;
+mod l4_wire;
 pub mod memory_pressure;
 pub mod metrics;
 pub mod mode;

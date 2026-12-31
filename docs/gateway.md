@@ -1464,6 +1464,22 @@ upstreams = ["10.0.0.5:5432"]
   `FUNCTION`) whatever `allow_scripts` says; on its own it lets the read-only
   variants (`EVAL_RO`, `EVALSHA_RO`, `FCALL_RO`) through, since the server
   refuses writes inside them.
+* **Malformed frames are refused** by the gateway, with or without a
+  `protocol_policy`, not passed on for the server to refuse: a PostgreSQL
+  message whose fields do not parse as the protocol defines them (Simple
+  Query, Parse, Bind, Execute, Describe, Close, Sync, Flush, the fast-path
+  function call, Terminate, CopyDone and CopyFail: a name without its NUL,
+  a count or a length cut short, a format code other than text or binary,
+  a Close or Describe of neither a statement nor a portal, bytes left
+  over) gets an `ErrorResponse` with SQLSTATE `08P01` (protocol violation),
+  and a MySQL command packet with fields missing or left over (the
+  statement commands, `COM_SET_OPTION`, `COM_PING`, `COM_QUIT`,
+  `COM_STATISTICS`, `COM_RESET_CONNECTION`, an empty packet) gets error
+  1835 (`ER_MALFORMED_PACKET`); then the connection is closed. The
+  inspector builds its view of the session from these frames, so it does
+  not rely on each server's own strictness, which differs between versions
+  and wire-compatible databases. They count in
+  `wafi_gateway_protocol_blocked_total{reason="bad_frame"}`.
 * **Large values** (a `COPY`, a BLOB, a large Redis value) stream through:
   the inspector holds at most 1 MiB of a frame.
 * **SSH** is inspected before any upstream connection is made: the

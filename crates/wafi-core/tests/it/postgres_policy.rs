@@ -6,7 +6,8 @@
 //! blocked statements in other spellings and session settings that change
 //! how strings are read, and the extended-query protocol (Parse of a
 //! blocked statement, over-long statement names, the fast-path function
-//! call). Each is refused before the server sees it.
+//! call, frames whose fields do not parse). Each is refused before the
+//! server sees it.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -150,6 +151,15 @@ struct Proxy {
 }
 
 async fn proxy() -> Proxy {
+    proxy_with(
+        "[tcp.protocol_policy]\nallowed_users = [\"app\"]\nallowed_databases = [\"appdb\"]\n\
+         read_only = true\nblocked_commands = [\"DROP\"]\n",
+    )
+    .await
+}
+
+/// A listener with `policy` (a `[tcp.protocol_policy]` table, or nothing).
+async fn proxy_with(policy: &str) -> Proxy {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let upstream = server(seen.clone()).await;
     let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -158,8 +168,7 @@ async fn proxy() -> Proxy {
     let text = format!(
         "listen = \"127.0.0.1:0\"\nadmin_listen = \"127.0.0.1:0\"\nadmin_token_file = \"/dev/null\"\n\
          [[tcp]]\nname = \"pg\"\nlisten = \"{addr}\"\nprotocol = \"postgres\"\nupstreams = [\"{upstream}\"]\n\
-         [tcp.protocol_policy]\nallowed_users = [\"app\"]\nallowed_databases = [\"appdb\"]\n\
-         read_only = true\nblocked_commands = [\"DROP\"]\n"
+         {policy}"
     );
     let config: Config = toml::from_str(&text).unwrap();
     config.validate().unwrap();
@@ -452,34 +461,40 @@ async fn the_extended_protocol_is_held_to_the_same_rules() {
         r.as_ref().is_none_or(|m| m.0 == b'E'),
         "function call: {r:?}"
     );
-    // Malformed Bind, Execute and Close frames go to the server, which
-    // refuses them (a protocol error); they do not open a way for a blocked
-    // statement after them.
-    for (tag, payload) in [
-        (b'B', &b"no-terminator"[..]),
-        (b'E', &b"p\0"[..]),
-        (b'C', &b"Z\0"[..]),
-    ] {
-        let mut s = p.login().await;
-        s.write_all(&[msg(tag, payload), msg(b'S', b"")].concat())
-            .await
-            .unwrap();
-        let _ = read_message(&mut s).await;
-        let _ = read_message(&mut s).await;
-        s.write_all(&[parse("", "DROP TABLE t"), msg(b'S', b"")].concat())
-            .await
-            .unwrap();
-        let r = loop {
-            match read_message(&mut s).await {
-                Some((b'Z', _)) => continue,
-                other => break other,
-            }
-        };
-        assert!(
-            r.as_ref().is_none_or(|m| m.0 == b'E'),
-            "DROP after a malformed {}: {r:?}",
-            tag as char
-        );
+    // Malformed Bind, Execute and Close frames (and their siblings) are
+    // refused by the gateway, as a protocol violation, whatever the policy:
+    // the server never sees them (#185).
+    for p in [&p, &proxy_with("").await] {
+        for (tag, payload) in [
+            (b'B', &b"no-terminator"[..]),
+            (b'B', b"p\0s\0\0\x01\0\x07\0\0"),
+            (b'E', b"p\0"),
+            (b'C', b"Z\0"),
+            (b'C', b"Sname"),
+            (b'D', b"Q\0"),
+            (b'Q', b"SELECT 1\0DROP TABLE t\0"),
+            (b'P', b"s\0SELECT 1\0"),
+            (b'S', b"x"),
+        ] {
+            let mut s = p.login().await;
+            s.write_all(&[msg(tag, payload), msg(b'S', b"")].concat())
+                .await
+                .unwrap();
+            let r = read_message(&mut s).await;
+            assert_eq!(
+                r.as_ref().map(|m| (m.0, sqlstate(&m.1))),
+                Some((b'E', "08P01".to_string())),
+                "malformed {}: {r:?}",
+                tag as char
+            );
+            assert!(read_message(&mut s).await.is_none(), "closed after it");
+            let sent = [&[tag][..], payload].concat();
+            assert!(
+                !p.seen.lock().unwrap().contains(&sent),
+                "the server never sees a malformed {}",
+                tag as char
+            );
+        }
     }
     // An allowed statement goes through Parse/Bind/Execute/Sync.
     let mut s = p.login().await;

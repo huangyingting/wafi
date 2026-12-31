@@ -110,6 +110,15 @@ struct Proxy {
 }
 
 async fn proxy() -> Proxy {
+    proxy_with(
+        "[tcp.protocol_policy]\nallowed_users = [\"svc\"]\nallowed_databases = [\"orders\"]\n\
+         blocked_commands = [\"DROP\", \"TRUNCATE\", \"SHUTDOWN\", \"KILL\"]\n",
+    )
+    .await
+}
+
+/// A listener with `policy` (a `[tcp.protocol_policy]` table, or nothing).
+async fn proxy_with(policy: &str) -> Proxy {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let upstream = server(seen.clone()).await;
     let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -118,8 +127,7 @@ async fn proxy() -> Proxy {
     let text = format!(
         "listen = \"127.0.0.1:0\"\nadmin_listen = \"127.0.0.1:0\"\nadmin_token_file = \"/dev/null\"\n\
          [[tcp]]\nname = \"mysql\"\nlisten = \"{addr}\"\nprotocol = \"mysql\"\nupstreams = [\"{upstream}\"]\n\
-         [tcp.protocol_policy]\nallowed_users = [\"svc\"]\nallowed_databases = [\"orders\"]\n\
-         blocked_commands = [\"DROP\", \"TRUNCATE\", \"SHUTDOWN\", \"KILL\"]\n"
+         {policy}"
     );
     let config: Config = toml::from_str(&text).unwrap();
     config.validate().unwrap();
@@ -342,6 +350,55 @@ async fn blocked_statements_in_other_spellings_never_reach_the_server() {
         assert!(
             !matches!(c.first(), Some(0x08 | 0x0c)),
             "admin opcode reached the server: {c:?}"
+        );
+    }
+}
+
+/// A command packet whose fields do not parse (a statement ID cut short, a
+/// ping with bytes after it, an empty packet) is refused by the gateway
+/// with ER_MALFORMED_PACKET and the connection closed, whatever the
+/// policy: the server never sees it (#185).
+#[tokio::test]
+async fn malformed_command_packets_are_refused_by_the_gateway() {
+    for p in [proxy().await, proxy_with("").await] {
+        for (name, payload) in [
+            (
+                "COM_STMT_CLOSE without its statement ID",
+                &b"\x19\x01\0"[..],
+            ),
+            ("COM_STMT_RESET with bytes after it", b"\x1a\x01\0\0\0\0"),
+            ("COM_STMT_FETCH without its row count", b"\x1c\x01\0\0\0"),
+            ("COM_STMT_EXECUTE cut short", b"\x17\x01\0\0\0\0"),
+            ("COM_STMT_SEND_LONG_DATA cut short", b"\x18\x01\0"),
+            ("COM_SET_OPTION of no option", b"\x1b\x07\0"),
+            ("COM_PING with bytes after it", b"\x0e\x00"),
+            ("an empty command", b""),
+        ] {
+            let mut s = p.login().await;
+            s.write_all(&packet(0, payload)).await.unwrap();
+            let reply = read_packet(&mut s).await.map(|(_, b)| b);
+            assert_eq!(
+                reply.as_deref().and_then(error_code),
+                Some(1835),
+                "{name}: {reply:?}"
+            );
+            assert!(
+                read_packet(&mut s).await.is_none(),
+                "{name}: closed after it"
+            );
+            assert!(
+                !p.seen().contains(&payload.to_vec()),
+                "{name} reached the server"
+            );
+        }
+        // Well-formed, they pass.
+        let mut s = p.login().await;
+        assert_eq!(
+            command(&mut s, 0x0e, b"")
+                .await
+                .as_deref()
+                .and_then(|b| b.first()),
+            Some(&0x00)
         );
     }
 }

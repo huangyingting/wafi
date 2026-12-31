@@ -2030,6 +2030,21 @@ impl PostgresInspector {
             close_outcome: Some("protocol_blocked"),
         }
     }
+
+    /// Refuse a frame that does not parse (a protocol violation, `08P01`),
+    /// whatever the policy, and close (#185).
+    fn bad_frame(&self) -> InspectAction {
+        self.metrics
+            .blocked
+            .with_label_values(&[self.policy.listener.as_str(), "postgres", "bad_frame"])
+            .inc();
+        InspectAction {
+            forward: Bytes::new(),
+            reply_to_client: pg_error_response("FATAL", "08P01", "malformed PostgreSQL wire frame"),
+            close: true,
+            close_outcome: Some("protocol_blocked"),
+        }
+    }
 }
 
 impl ProtocolInspector for PostgresInspector {
@@ -2054,21 +2069,7 @@ impl ProtocolInspector for PostgresInspector {
                 self.client_buf[4],
             ]) as usize;
             if msg_len < 4 {
-                self.metrics
-                    .blocked
-                    .with_label_values(&[self.policy.listener.as_str(), "postgres", "bad_frame"])
-                    .inc();
-                reply.put_slice(&pg_error_response(
-                    "FATAL",
-                    "08P01",
-                    "malformed PostgreSQL wire frame",
-                ));
-                return InspectAction {
-                    forward: Bytes::new(),
-                    reply_to_client: reply.freeze(),
-                    close: true,
-                    close_outcome: Some("protocol_blocked"),
-                };
+                return self.bad_frame();
             }
             let total = 1 + msg_len;
             if total > MAX_INSPECT_FRAME {
@@ -2124,6 +2125,10 @@ impl ProtocolInspector for PostgresInspector {
             }
             let frame = self.client_buf.split_to(total);
             let payload = &frame[5..];
+            // Every field of the message, whatever the policy (#185).
+            if !crate::l4_wire::pg_frontend_frame_ok(msg_type, payload) {
+                return self.bad_frame();
+            }
 
             if self.policy.has_sql_policy()
                 && !self.seen_startup_ready
@@ -3791,6 +3796,29 @@ impl ProtocolInspector for MysqlInspector {
                 }
                 MysqlPhase::Authenticated => {
                     let cmd = payload.first().copied().unwrap_or(0);
+                    // Every field of the command, whatever the policy (#185).
+                    if payload.is_empty() || !crate::l4_wire::mysql_command_ok(cmd, &payload[1..]) {
+                        self.metrics
+                            .blocked
+                            .with_label_values(&[
+                                self.policy.listener.as_str(),
+                                "mysql",
+                                "bad_frame",
+                            ])
+                            .inc();
+                        reply.put_slice(&mysql_err_packet(
+                            seq_id.wrapping_add(1),
+                            1835,
+                            b"HY000",
+                            "Malformed communication packet",
+                        ));
+                        return InspectAction {
+                            forward: Bytes::new(),
+                            reply_to_client: reply.freeze(),
+                            close: true,
+                            close_outcome: Some("protocol_blocked"),
+                        };
+                    }
                     match cmd {
                         // COM_INIT_DB
                         0x02 => {
