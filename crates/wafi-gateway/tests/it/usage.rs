@@ -158,6 +158,7 @@ async fn gateways_sharing_redis_report_the_same_totals() {
         managed_identity_client_id: None,
         key_prefix: format!("wafi-test-{}:", wafi_common::rand::u64(..)),
         timeout_ms: 1000,
+        resync_secs: 30,
     };
     let (a, secret_a) = new_key("team-a", 100, 100_000, 8, None);
     let (b, secret_b) = new_key("team-b", 100, 100_000, 8, None);
@@ -215,6 +216,7 @@ async fn a_gateway_that_cannot_reach_redis_reports_its_own() {
         managed_identity_client_id: None,
         key_prefix: "wafi-test:".into(),
         timeout_ms: 300,
+        resync_secs: 30,
     };
     let (a, secret) = new_key("team-a", 100, 100_000, 8, None);
     let base = gateway(&[a], vec![pool("m", 1000).await], Some(redis)).await;
