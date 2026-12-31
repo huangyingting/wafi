@@ -81,6 +81,7 @@ flowchart TB
 | Document | What it covers |
 | --- | --- |
 | [development/testing.md](development/testing.md) | Every test layer and how to run it |
+| [development/issues.md](development/issues.md) | Working from issues: templates, labels, milestones, taking and closing an issue, private vulnerability reports |
 | [development/releases.md](development/releases.md) | The branches (`dev`, `main`), CI, making a release, hotfixes, the dependency and licence rules |
 | [development/machines.md](development/machines.md) | The machine scheduler: Azure Spot build, measuring, rig and fuzzing machines created on demand, their images, supervisor and reaper |
 | [development/build-and-rigs.md](development/build-and-rigs.md) | The former build VMs and rigs (replaced by machines.md); the daily run; profile-guided builds |

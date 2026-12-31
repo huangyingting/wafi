@@ -118,6 +118,10 @@ binary end to end, clippy and fmt. Tests run in four layers
 counts or a quiet machine.
 
 How work flows (`docs/development/releases.md`):
+- Work starts from a GitHub issue and ends with it closed with evidence
+  (`docs/development/issues.md`: templates, P0-P2 and ready/in-progress
+  labels, milestones = versions). Vulnerabilities go to private advisories,
+  never public issues.
 - Develop on `dev` (the default branch). Before pushing, run
   `scripts/test/quick.sh`; push small commits. GitHub CI on the push is the
   gate (one required check, `ci-ok`).
