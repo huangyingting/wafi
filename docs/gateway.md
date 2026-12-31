@@ -496,7 +496,9 @@ nginx's `worker_shutdown_timeout` and HAProxy's `hard-stop-after`:
 
 | Connection | When draining starts |
 | --- | --- |
-| No request in flight: idle keep-alive (HTTP/1.1), a TLS handshake not finished, a connection that has sent nothing (such as one a flood left half-open) | Closed at once. Bytes of a request already received are read and answered first. HTTP/2 and HTTP/3 connections get a GOAWAY and close once the client has seen it (within a second). |
+| A client that has sent nothing at all (such as a connection a flood left half-open) | Closed at once. |
+| Waiting for a request: idle keep-alive (HTTP/1.1), a TLS handshake under way, a connection just accepted | May still send a request for 2 s (the drain grace, or the bound if shorter): it is answered with `Connection: close`. Then closed. Closing at once would race with a request the client is sending at that moment (a reload under load lost requests so); Envoy and HAProxy give such connections a grace too, where nginx closes them and leaves the retry to the client. |
+| HTTP/2 and HTTP/3 connections without a request | A GOAWAY; closed once the client has seen it (within a second). |
 | A request in flight (its head being read, the upstream answering, a body or an SSE stream being sent) | Goes on; HTTP/1.1 responses carry `Connection: close`, HTTP/2 and HTTP/3 take no new streams. Cut when the bound is over. |
 | A WebSocket | Relayed until the bound is over, then closed. |
 | HTTP/3 requests | 5 s at most (or the bound, if shorter): the old process shares the UDP socket with its successor and must stop reading it. |

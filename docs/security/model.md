@@ -281,7 +281,7 @@ for exceptions.
 | Threat | Controls |
 | --- | --- |
 | Outage during changes | Reloads and upgrades hand the listening sockets to a new process (no refused connection); a configuration that fails to start leaves the running gateway serving |
-| A stop or reload held up by connections (a flood's half-open ones, slow clients) | Connections with no request in flight close as draining starts; requests in flight get `[timeouts] shutdown_drain_ms` (30 s), then are cut; the process ends within that bound plus 5 s ([gateway.md](../gateway.md#global-settings)) |
+| A stop or reload held up by connections (a flood's half-open ones, slow clients) | Clients that have sent nothing are closed as draining starts, idle connections after a 2 s grace (a request then is still answered); requests in flight get `[timeouts] shutdown_drain_ms` (30 s), then are cut; the process ends within that bound plus 5 s ([gateway.md](../gateway.md#global-settings)) |
 | Log flooding | Bounded log queues (dropped and counted, never blocking requests); logs rotated at 512 MB, checked hourly |
 
 ### Dynamic backends (the node table)

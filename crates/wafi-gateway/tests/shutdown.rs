@@ -1,6 +1,7 @@
-//! Shutdown and reload drain (`[timeouts] shutdown_drain_ms`): connections
-//! with no request in flight close at once; requests in flight finish
-//! within the bound and are cut after it.
+//! Shutdown and reload drain (`[timeouts] shutdown_drain_ms`): clients
+//! that have sent nothing are closed at once, connections waiting for a
+//! request within the drain grace (a request then is answered); requests
+//! in flight finish within the bound and are cut after it.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -54,7 +55,7 @@ async fn stop_and_time(
 }
 
 #[tokio::test]
-async fn connections_without_a_request_in_flight_close_at_once() {
+async fn connections_without_a_request_in_flight_close_within_the_grace() {
     let dir = wafi_common::scratch::Scratch::dir("wafi-shutdown-idle");
     std::fs::create_dir_all(&dir).unwrap();
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
@@ -111,22 +112,42 @@ async fn connections_without_a_request_in_flight_close_at_once() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    let took = stop_and_time(stop, served).await;
+    let started = Instant::now();
+    let stopping = tokio::spawn(stop_and_time(stop, served));
+    // Clients that have sent nothing are closed at once.
+    for mut conn in silent {
+        let mut buf = [0u8; 64];
+        let read = tokio::time::timeout(Duration::from_millis(500), conn.read(&mut buf))
+            .await
+            .expect("a silent connection left open while draining");
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    }
+    // An idle keep-alive connection may still send a request during the
+    // drain grace (2 s): it is answered and told to close. (A client that
+    // sends just as draining starts must not lose its request: a reload
+    // under load did when idle connections closed at once.)
+    tokio::time::sleep(Duration::from_millis(500).saturating_sub(started.elapsed())).await;
+    let response = idle[0]
+        .get(format!("https://localhost:{}/healthz", addr.port()))
+        .send()
+        .await
+        .expect("a request on an idle connection during the drain grace");
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["connection"], "close");
+    // A handshake under way gets the grace too, then is closed.
+    let mut buf = [0u8; 64];
+    let read = tokio::time::timeout(Duration::from_secs(3), half.read(&mut buf))
+        .await
+        .expect("an unfinished handshake left open after the drain grace");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    let took = stopping.await.unwrap();
     eprintln!(
         "stopped in {took:?} with 2 idle keep-alive, 10 silent and 1 half-handshake connections"
     );
     assert!(
-        took < Duration::from_secs(3),
-        "{took:?} to stop with no request in flight (bound 20 s)"
+        took < Duration::from_millis(3_500),
+        "{took:?} to stop with no request in flight (drain grace 2 s, bound 20 s)"
     );
-    // The silent ones were closed (EOF or reset), not left open.
-    for mut conn in silent.into_iter().chain([half]) {
-        let mut buf = [0u8; 64];
-        let read = tokio::time::timeout(Duration::from_secs(2), conn.read(&mut buf))
-            .await
-            .expect("a silent connection left open");
-        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
-    }
 }
 
 /// An upstream answering `/slow/<ms>` after that many milliseconds, and

@@ -799,17 +799,28 @@ fn h2_server_config(edge: &Edge, drain: Duration) -> wafi_http::server::h2::H2Se
     }
 }
 
-fn h1_server_config(edge: &Edge) -> wafi_http::server::h1::ServerConfig {
+/// When draining: how long a connection waiting for a request (idle
+/// keep-alive, or just accepted) may still send one, answered with
+/// `Connection: close`, before it is closed (the bound if shorter).
+/// Closing it at once races with a request the client is sending at that
+/// moment: a reload under load lost requests so. Envoy and HAProxy give
+/// such connections a grace too; nginx closes them at once and leaves the
+/// retry to the client.
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+/// [`DRAIN_GRACE`], within `[timeouts] shutdown_drain_ms`.
+fn drain_grace(timeouts: &crate::config::Timeouts) -> Duration {
+    DRAIN_GRACE.min(timeouts.shutdown_drain())
+}
+
+fn h1_server_config(edge: &Edge, drain_grace: Duration) -> wafi_http::server::h1::ServerConfig {
     wafi_http::server::h1::ServerConfig {
         // `Connections::sweep` already enforces idle timeouts >= 2s every 1s
         // without arming a Tokio timer-wheel entry on every keep-alive request.
         // Keep the per-read timer only for sub-2s timeouts (typically tests).
         idle_timeout: (edge.idle_timeout_ms < 2000)
             .then(|| Duration::from_millis(edge.idle_timeout_ms)),
-        // Draining, a connection waiting for a request closes at once (a
-        // request already sent is read and answered first, with
-        // `Connection: close`), as nginx closes its idle connections.
-        drain_grace: Duration::ZERO,
+        drain_grace,
         ..wafi_http::server::h1::ServerConfig::from_limits(&edge_limits(edge, false))
     }
 }
@@ -1183,7 +1194,7 @@ async fn serve_redirect_inner(
                 )?,
                 app.metrics.connections_rejected.clone(),
             );
-            let mut cfg = h1_server_config(edge);
+            let mut cfg = h1_server_config(edge, drain_grace(&app.config.timeouts));
             // Redirect listener uses NoopHooks without Connections::sweep, so
             // it must enforce an explicit per-connection idle timeout.
             cfg.idle_timeout = Some(Duration::from_millis(edge.idle_timeout_ms.max(1000)));
@@ -1201,7 +1212,7 @@ async fn serve_redirect_inner(
                 crate::security::ipset::IpSet::default(),
                 rejected,
             );
-            let mut cfg = h1_server_config(&edge);
+            let mut cfg = h1_server_config(&edge, DRAIN_GRACE);
             cfg.idle_timeout = Some(Duration::from_millis(edge.idle_timeout_ms.max(1000)));
             (cfg, limiter)
         }
@@ -1623,11 +1634,12 @@ impl<S: Send + 'static> Accept<TcpStream, S> for TlsAcceptor {
 }
 
 /// Serve the public service on `listener` until `stop` turns true, then
-/// drain: no new connections; connections with no request in flight (idle
-/// keep-alive, unfinished TLS handshakes, silent ones) close at once (a
-/// request already received is answered first); requests and streams in
-/// flight get `[timeouts] shutdown_drain_ms` (30 s) to finish, then their
-/// connections are closed.
+/// drain: no new connections; a client that has sent nothing is closed at
+/// once; a connection waiting for a request (idle keep-alive, a handshake
+/// under way, just accepted) may still send one within [`DRAIN_GRACE`],
+/// answered with `Connection: close`; requests and streams in flight get
+/// `[timeouts] shutdown_drain_ms` (30 s) to finish, then their connections
+/// are closed.
 pub async fn serve_public(
     app: Arc<App>,
     service: impl Into<crate::PublicService>,
@@ -1702,7 +1714,7 @@ pub async fn serve_public_group(
         Arc::new(move |ja4, ip| security.refuse_ja4(ja4, ip))
     };
     let h2 = h2_server_config(&edge, app.config.timeouts.shutdown_drain());
-    let h1 = h1_server_config(&edge);
+    let h1 = h1_server_config(&edge, drain_grace(&app.config.timeouts));
     let listen = listeners[0].local_addr()?;
     let counters = EdgeCounters::new(&app.metrics);
     macro_rules! edge_acceptor {
@@ -1883,6 +1895,33 @@ where
     Ok(())
 }
 
+/// Whether the client of the TCP socket `fd` has sent nothing at all
+/// (Linux `TCP_INFO`; elsewhere, or on a kernel before 4.1, assumed not).
+#[cfg(target_os = "linux")]
+fn sent_nothing(fd: std::os::fd::RawFd) -> bool {
+    // SAFETY: `tcp_info` is plain integers, for which zero is valid.
+    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
+    // SAFETY: getsockopt(2) TCP_INFO into a buffer of `len` bytes, on a
+    // socket the caller's accept future still owns.
+    let ok = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            (&mut info as *mut libc::tcp_info).cast(),
+            &mut len,
+        )
+    } == 0;
+    let filled = std::mem::offset_of!(libc::tcp_info, tcpi_bytes_received) + 8;
+    ok && len as usize >= filled && info.tcpi_bytes_received == 0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sent_nothing(_fd: std::os::fd::RawFd) -> bool {
+    false
+}
+
 /// Resolves once the flag is true (never, if its sender is gone).
 pub(crate) async fn until_set(mut flag: tokio::sync::watch::Receiver<bool>) {
     loop {
@@ -2027,6 +2066,7 @@ where
 async fn sniff_h2_or_h1<S: AsyncRead + Unpin>(
     stream: &mut S,
     header_timeout: Duration,
+    drain_grace: Duration,
     drain: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Option<(bool, wafi_http::buf::ConnBuf)> {
     let mut buf = wafi_http::buf::ConnBuf::new();
@@ -2050,16 +2090,18 @@ async fn sniff_h2_or_h1<S: AsyncRead + Unpin>(
                 Ok(r) => r,
                 Err(_) => return None,
             },
-            // Nothing read yet: draining closes the connection, unless its
-            // first bytes are already there.
+            // Nothing read yet: draining leaves the drain grace for the
+            // first bytes.
             None => {
-                let draining = *drain.borrow_and_update();
+                if *drain.borrow_and_update() {
+                    deadline = Some(tokio::time::Instant::now() + drain_grace);
+                    continue;
+                }
                 tokio::select! {
                     biased;
                     r = buf.read_more(stream, 4096) => r,
-                    () = std::future::ready(()), if draining => return None,
-                    changed = drain.changed(), if !draining => {
-                        if changed.is_err() || *drain.borrow() {
+                    changed = drain.changed() => {
+                        if changed.is_err() {
                             return None;
                         }
                         continue;
@@ -2147,13 +2189,14 @@ where
                 drain,
             ))),
             _ => {
-                let header_timeout = self.header_timeout;
+                let (header_timeout, drain_grace) = (self.header_timeout, self.h1.drain_grace);
                 // (An async block, not an `async fn`, which would keep a
                 // second copy of the stream: see
                 // `wafi_http::server::h1::serve`.)
                 Next::Sniff(Box::pin(async move {
                     let (is_h2, buf) =
-                        sniff_h2_or_h1(&mut stream, header_timeout, &mut drain).await?;
+                        sniff_h2_or_h1(&mut stream, header_timeout, drain_grace, &mut drain)
+                            .await?;
                     Some((stream, is_h2, buf, drain))
                 }))
             }
@@ -2240,13 +2283,28 @@ where
                     // awaits here: a binding of the stream would keep room
                     // for it in the task as long as the connection lasts,
                     // besides the stream in the serving future.
-                    // A handshake unfinished when draining starts ends there.
-                    let next = match tokio::select! {
-                        biased;
-                        accepted = setup.acceptor.accept(tcp, ()) => accepted,
-                        () = until_set(drain.clone()) => return,
-                    } {
-                        Ok((stream, _)) => setup.next(stream, peer, drain),
+                    // Draining: a client that has sent nothing yet (a
+                    // flood's half-open connection) is closed at once; a
+                    // handshake under way gets the drain grace.
+                    let accepted = {
+                        let fd = std::os::fd::AsRawFd::as_raw_fd(&tcp);
+                        let mut accept = setup.acceptor.accept(tcp, ());
+                        let waiting = tokio::select! {
+                            biased;
+                            accepted = &mut accept => Some(accepted.map(|(stream, _)| stream)),
+                            () = until_set(drain.clone()) => None,
+                        };
+                        match waiting {
+                            Some(accepted) => accepted,
+                            None if sent_nothing(fd) => return,
+                            None => match tokio::time::timeout(setup.h1.drain_grace, accept).await {
+                                Ok(accepted) => accepted.map(|(stream, _)| stream),
+                                Err(_) => return,
+                            },
+                        }
+                    };
+                    let next = match accepted {
+                        Ok(stream) => setup.next(stream, peer, drain),
                         Err(e) => {
                             tracing::debug!(%peer, error = %e, "connection refused or handshake failed");
                             return;

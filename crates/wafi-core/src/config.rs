@@ -1518,9 +1518,10 @@ pub struct Timeouts {
     /// Maximum time to write a request body to an upstream (`0` = disabled).
     pub write_ms: u64,
     /// At shutdown or reload: how long the requests and streams in flight
-    /// may go on before their connections are closed. Connections with no
-    /// request in flight (idle keep-alive, unfinished TLS handshakes,
-    /// silent ones) close at once. Global only.
+    /// may go on before their connections are closed. Clients that have
+    /// sent nothing are closed at once; connections waiting for a request
+    /// (idle keep-alive, a handshake under way) after a 2 s grace (or this,
+    /// if shorter). Global only.
     pub shutdown_drain_ms: u64,
 }
 
