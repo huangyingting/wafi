@@ -811,11 +811,13 @@ impl State {
                 }
             }
             Message::UnderAttack { mode } => self.store_under_attack(mode),
-            // Scores, policies, patches, and API contracts are handled by their modules.
+            // Scores, policies, patches, API contracts and script inventories
+            // are handled by their modules.
             Message::Score { .. }
             | Message::Policy { .. }
             | Message::Patches
-            | Message::ApiContract { .. } => {}
+            | Message::ApiContract { .. }
+            | Message::ClientScriptsCleared { .. } => {}
         }
         self.changed();
     }

@@ -157,6 +157,10 @@ pub enum Message {
     ApiContract {
         site: String,
     },
+    /// A site's script inventory was cleared: forget its entries.
+    ClientScriptsCleared {
+        site: String,
+    },
 }
 
 /// A change made here that Redis has not taken yet.
@@ -211,7 +215,8 @@ fn change_key(change: &Message) -> Option<String> {
         Message::Score { .. }
         | Message::Patches
         | Message::Policy { .. }
-        | Message::ApiContract { .. } => return None,
+        | Message::ApiContract { .. }
+        | Message::ClientScriptsCleared { .. } => return None,
     })
 }
 
@@ -302,7 +307,8 @@ impl Snapshot {
             Message::Score { .. }
             | Message::Patches
             | Message::Policy { .. }
-            | Message::ApiContract { .. } => {}
+            | Message::ApiContract { .. }
+            | Message::ClientScriptsCleared { .. } => {}
         }
     }
 }

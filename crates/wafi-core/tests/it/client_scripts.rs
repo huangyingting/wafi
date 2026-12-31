@@ -90,8 +90,12 @@ async fn report(gw: SocketAddr, content_type: &str, body: &str) -> u16 {
 }
 
 async fn admin(addr: SocketAddr, path: &str) -> (u16, Value) {
+    admin_as("GET", addr, path).await
+}
+
+async fn admin_as(method: &str, addr: SocketAddr, path: &str) -> (u16, Value) {
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-admin\r\nConnection: close\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-admin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
     let answer = send(addr, req.as_bytes()).await;
     let value = json::from_slice(&answer.body).unwrap_or(Value::Null);
@@ -203,6 +207,28 @@ async fn pages_report_their_scripts_and_the_inventory_lists_them() {
     );
     let (status, _) = admin(admin_addr, "/admin/v1/security/client_scripts?site=nope").await;
     assert_eq!(status, 404);
+
+    // Cleared, the inventory starts again.
+    let (status, _) = admin_as(
+        "DELETE",
+        admin_addr,
+        "/admin/v1/security/client_scripts?site=nope",
+    )
+    .await;
+    assert_eq!(status, 404);
+    let (status, cleared) =
+        admin_as("DELETE", admin_addr, "/admin/v1/security/client_scripts").await;
+    assert_eq!(
+        (status, &cleared["cleared"]),
+        (200, &json!(["app"])),
+        "{cleared}"
+    );
+    let (_, inv) = admin(admin_addr, "/admin/v1/security/client_scripts?site=app").await;
+    assert_eq!(
+        (&inv["scripts"], &inv["destinations"]),
+        (&json!([]), &json!([])),
+        "{inv}"
+    );
 
     // Past its budget, one address is refused.
     let mut refused = false;

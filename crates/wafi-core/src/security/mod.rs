@@ -1094,6 +1094,9 @@ impl Security {
                                 Ok(shared::Message::ApiContract { site }) => {
                                     let _ = this.api_contract_tx.send(site);
                                 }
+                                Ok(shared::Message::ClientScriptsCleared { site }) => {
+                                    this.client_scripts.forget(&site)
+                                }
                                 Ok(change) => {
                                     shared.superseded(&change);
                                     this.state.apply(change);

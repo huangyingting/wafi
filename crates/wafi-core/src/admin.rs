@@ -1459,6 +1459,55 @@ pub async fn waf_suggestions(
         .into_response()
 }
 
+/// The sites with `client_scripts` on.
+fn client_script_sites(policy: &crate::security::policy::Policy) -> Vec<&str> {
+    let mut sites: Vec<&str> = policy.client_scripts.keys().map(|k| &*k.site).collect();
+    sites.sort_unstable();
+    sites.dedup();
+    sites
+}
+
+fn no_client_scripts() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({"error": "no client_scripts on this site"})),
+    )
+        .into_response()
+}
+
+/// Forget the script inventory of a site, or of every site with
+/// `client_scripts` on, on every instance.
+pub async fn clear_client_scripts(
+    State(gw): State<Arc<Gateway>>,
+    wafi_http::router::Query(q): wafi_http::router::Query<SuggestQuery>,
+) -> Response {
+    let security = &gw.app.security;
+    let policy = security.policy.load_full();
+    let mut sites = client_script_sites(&policy);
+    if let Some(site) = q.site.as_deref() {
+        if !sites.contains(&site) {
+            return no_client_scripts();
+        }
+        sites = vec![site];
+    }
+    let shared = security.state.shared.as_deref();
+    let mut everywhere = true;
+    for site in &sites {
+        everywhere &= security.client_scripts.clear(site, shared).await;
+    }
+    if !everywhere {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": "cleared here only: Redis could not be reached, so other instances keep their entries",
+                "cleared": sites,
+            })),
+        )
+            .into_response();
+    }
+    Json(json!({"cleared": sites})).into_response()
+}
+
 /// The script inventory of a site with `client_scripts` on (#79), merged
 /// across instances; without `site`, the sites that have it.
 pub async fn client_scripts(
@@ -1467,18 +1516,12 @@ pub async fn client_scripts(
 ) -> Response {
     let security = &gw.app.security;
     let policy = security.policy.load_full();
-    let mut sites: Vec<&str> = policy.client_scripts.keys().map(|k| &*k.site).collect();
-    sites.sort_unstable();
-    sites.dedup();
+    let sites = client_script_sites(&policy);
     let Some(site) = q.site.as_deref() else {
         return Json(json!({"sites": sites})).into_response();
     };
     if !sites.contains(&site) {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": "no client_scripts on this site"})),
-        )
-            .into_response();
+        return no_client_scripts();
     }
     let shared = security.state.shared.as_deref();
     if let Some(shared) = shared {

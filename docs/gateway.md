@@ -2742,7 +2742,10 @@ seen, the number of reports and of distinct reporting addresses (counted to
 addresses reported is flagged, and a site keeps at most 2,048 entries, the
 least reported dropped first when new ones come. Read it in the console
 ("Client scripts") or with `GET /admin/v1/security/client_scripts?site=shop`
-(without `site`: the sites that have it).
+(without `site`: the sites that have it). `DELETE` on the same path (the
+console's "Clear" button; `security_admin`) starts a site's inventory again,
+on every instance; without `site`, every site's. It answers 503 when Redis
+cannot be reached, having cleared this instance only.
 
 The inventory is in memory. With `[security.redis]` the instances share it
 (each writes its own entries every 30 seconds, readers merge them, and an
@@ -3409,6 +3412,7 @@ throttles, network bans, JA4 bans, flagged networks and the mode.
 | `GET /admin/v1/security/ja4_bans`, `PUT`/`DELETE .../ja4_bans/{ja4}` | `{"secs", "reason"}` |
 | `GET /admin/v1/security/asn_flags`, `PUT`/`DELETE .../asn_flags/{asn}` | `{"secs", "action", "requests_per_minute", "reason"}` |
 | `GET`/`PUT`/`DELETE /admin/v1/security/under_attack` | `{"secs", "reason"}` |
+| `GET`/`DELETE /admin/v1/security/client_scripts[?site=]` | the [script inventory](#client-side-scripts); clear it |
 | `GET /admin/v1/security/enforcement` | what the driver must enforce |
 | `GET /admin/v1/security/enforcement/stream` | the same as server-sent events: a `snapshot`, then each `change` |
 

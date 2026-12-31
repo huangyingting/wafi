@@ -595,7 +595,7 @@ pub fn admin_router(gw: Arc<Gateway>) -> Router {
         .route("/admin/v1/security/rules/stats", get(admin::rule_stats))
         .route(
             "/admin/v1/security/client_scripts",
-            get(admin::client_scripts),
+            get(admin::client_scripts).delete(admin::clear_client_scripts),
         )
         .route(
             "/admin/v1/security/waf/suggestions",

@@ -471,7 +471,10 @@ async function scripts(main) {
     );
   };
   site.addEventListener("change", () => load().catch((e) => toast(e.message, true)));
-  main.append(el("div", { class: "row" }, "Site:", site), out);
+  const clear = can("security_admin")
+    ? el("button", { class: "danger", onclick: () => act("Cleared", () => api("DELETE", "/admin/v1/security/client_scripts?site=" + encodeURIComponent(site.value))) }, "Clear")
+    : null;
+  main.append(el("div", { class: "row" }, "Site:", site, clear), out);
   await load();
 }
 

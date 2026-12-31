@@ -21,7 +21,7 @@ use wafi_common::sha256::Sha256;
 use wafi_http_types::{HeaderMap, HeaderName, HeaderValue, header};
 
 use super::ipset::client_key;
-use super::shared::{Shared, attempt};
+use super::shared::{Message, Shared, attempt};
 use crate::mode::Mode;
 use crate::paths::PathCase;
 use crate::ratelimit::IpRateLimiter;
@@ -472,6 +472,8 @@ pub struct Inventory {
     sites: Mutex<BTreeMap<String, Site>>,
     limiter: IpRateLimiter,
     instance: String,
+    /// Held while writing to Redis, so that a clear is not written over.
+    writing: tokio::sync::Mutex<()>,
 }
 
 impl Default for Inventory {
@@ -480,6 +482,7 @@ impl Default for Inventory {
             sites: Mutex::default(),
             limiter: IpRateLimiter::new(REPORTS_PER_MINUTE),
             instance: format!("{:016x}", wafi_common::rand::u64(..)),
+            writing: tokio::sync::Mutex::default(),
         }
     }
 }
@@ -502,6 +505,43 @@ impl Inventory {
         for v in violations {
             site.record(v, reporter, now);
         }
+    }
+
+    /// Forget `site`'s entries held here (another instance cleared them).
+    pub fn forget(&self, site: &str) {
+        self.sites.lock().unwrap().remove(site);
+    }
+
+    /// Forget `site`'s entries on every instance: here, the others told to,
+    /// and what every one wrote to Redis deleted. `false`: Redis could not be
+    /// reached, so only the entries here are gone.
+    pub async fn clear(&self, site: &str, shared: Option<&Shared>) -> bool {
+        let Some(shared) = shared else {
+            self.forget(site);
+            return true;
+        };
+        let _writing = self.writing.lock().await;
+        self.forget(site);
+        attempt(shared, "client_scripts", self.clear_shared(site, shared))
+            .await
+            .is_some()
+    }
+
+    async fn clear_shared(&self, site: &str, shared: &Shared) -> anyhow::Result<()> {
+        // First, so that the others write nothing back.
+        shared
+            .announce(&Message::ClientScriptsCleared {
+                site: site.to_string(),
+            })
+            .await?;
+        let conn = shared.conn().await?;
+        let index = shared.key_for(&format!("csp:{site}"));
+        let members = conn.cmd(&[b"SMEMBERS", index.as_bytes()]).await?;
+        for instance in texts(members) {
+            conn.del(&shared.key_for(&format!("csp:{site}:{instance}")))
+                .await?;
+        }
+        conn.del(&index).await
     }
 
     /// The site's inventory, merged with the other instances' when shared.
@@ -549,14 +589,7 @@ impl Inventory {
         let index = shared.key_for(&format!("csp:{site}"));
         let members = conn.cmd(&[b"SMEMBERS", index.as_bytes()]).await?;
         let mut out = Vec::new();
-        let instances = match members {
-            crate::redis::Value::Array(items) => items
-                .into_iter()
-                .filter_map(|v| v.text().ok().flatten())
-                .collect(),
-            _ => Vec::new(),
-        };
-        for instance in instances
+        for instance in texts(members)
             .iter()
             .filter(|i| **i != self.instance)
             .take(MAX_INSTANCES)
@@ -582,6 +615,7 @@ impl Inventory {
     /// Write this instance's changes to Redis; what fails is written again
     /// at the next flush.
     pub async fn flush(&self, shared: &Shared) {
+        let _writing = self.writing.lock().await;
         let changes: Vec<Change> = {
             let mut sites = self.sites.lock().unwrap();
             let mut left = FLUSH_BATCH;
@@ -643,6 +677,17 @@ impl Inventory {
     /// Forget addresses whose report budget is full again.
     pub fn sweep(&self) {
         self.limiter.sweep();
+    }
+}
+
+/// The strings of an array reply.
+fn texts(value: crate::redis::Value) -> Vec<String> {
+    match value {
+        crate::redis::Value::Array(items) => items
+            .into_iter()
+            .filter_map(|v| v.text().ok().flatten())
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -921,6 +966,27 @@ mod tests {
                 ("https://cdn.test/a.js", 2, 2),
                 ("https://cdn.test/b.js", 1, 1)
             ]
+        );
+
+        // Cleared on one: every instance's hash is deleted, and the others
+        // are told to forget what they hold.
+        let mut events = sb.subscribe().await.unwrap();
+        assert!(a.clear("shop", Some(&sa)).await);
+        let message = events.next().await.unwrap();
+        let Ok(Message::ClientScriptsCleared { site }) = json::from_slice::<Message>(&message)
+        else {
+            panic!("{}", String::from_utf8_lossy(&message));
+        };
+        b.forget(&site);
+        assert!(a.list("shop", Some(&sa)).await.0.is_empty());
+        assert!(b.list("shop", Some(&sb)).await.0.is_empty());
+        b.flush(&sb).await;
+        assert!(
+            Inventory::default()
+                .list("shop", Some(&sa))
+                .await
+                .0
+                .is_empty()
         );
     }
 }
