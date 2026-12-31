@@ -652,7 +652,10 @@ flowchart LR
 - The gate's test (`waf_reencode.rs`) runs a fixed set of attack and benign
   values through every spelling, and over HTTP/1.1 (with a length, chunked,
   in split writes), HTTP/2, HTTP/3, gzip and deflate.
-- The fuzz target `waf_reencode` checks the relation on generated values.
+- The fuzz target `waf_reencode` checks the relation on generated values:
+  among the spellings that become `ARGS` (query, form, multipart, JSON),
+  and among the XML ones (`XML:/*`). Rules target the two variables
+  differently, so it compares them only in report mode:
   `WAF_REENCODE_REPORT=<dir>` records every distinct difference there
   instead of stopping at the first.
 - A body sent under a content type that names another format than its own

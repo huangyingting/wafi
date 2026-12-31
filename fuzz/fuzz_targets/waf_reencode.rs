@@ -4,8 +4,13 @@
 //! semantic engine, blocking); the carriers are those of the gate's test
 //! (crates/wafi-gateway/tests/it/waf_reencode.rs). No panic either.
 //!
+//! Parameters (query, form, multipart, JSON: all `ARGS`) are compared with
+//! each other, and XML spellings (`XML:/*`) with each other: rules target
+//! the two variables differently, so they are compared only in report mode.
+//!
 //! `WAF_REENCODE_REPORT=<dir>` records each distinct difference there (one
-//! file per set of refusing carriers and rules) instead of stopping at it.
+//! file per set of refusing carriers and rules) instead of stopping at it,
+//! and compares parameters with XML too.
 #![no_main]
 
 #[path = "../../crates/wafi-gateway/tests/it/waf_reencode/carriers.rs"]
@@ -76,6 +81,17 @@ fn refusal(req: &Req) -> Option<Verdict> {
         .filter(|v| !v.detect_only)
 }
 
+/// The parameter carriers, and the XML ones.
+fn families() -> &'static [Vec<Carrier>; 2] {
+    static FAMILIES: OnceLock<[Vec<Carrier>; 2]> = OnceLock::new();
+    FAMILIES.get_or_init(|| {
+        let (xml, parameters) = CARRIERS
+            .iter()
+            .partition(|(name, _)| name.starts_with("xml"));
+        [parameters, xml]
+    })
+}
+
 /// The carriers tried on every input: each family's usual spelling, and a
 /// few others the input chooses.
 fn sample<'a>(carriers: &'a [Carrier], seed: u64) -> impl Iterator<Item = &'a Carrier> {
@@ -141,7 +157,12 @@ fuzz_target!(
         let mut hash = DefaultHasher::new();
         value.hash(&mut hash);
         let seed = hash.finish();
-        alike("parameter", CARRIERS, value, seed);
+        let [parameters, xml] = families();
+        alike("parameter", parameters, value, seed);
+        alike("xml", xml, value, seed);
+        if std::env::var_os("WAF_REENCODE_REPORT").is_some() {
+            alike("parameter-and-xml", CARRIERS, value, seed);
+        }
         // A file name every spelling of `filename="..."` reads alike.
         if value.len() <= 128 && !value.chars().any(|c| c.is_control() || matches!(c, '"' | '\\')) {
             alike("file-name", FILE_CARRIERS, value, seed);
