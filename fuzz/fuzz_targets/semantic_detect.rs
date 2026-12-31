@@ -157,7 +157,9 @@ fuzz_target!(|data: &[u8]| {
     // - read as a JSON document (`json_value`): any prefix makes it not JSON;
     // - a Medium UNION read as SQL from the first byte (`bare`): text in front
     //   makes it no expression, and behind other text a UNION must parse (the
-    //   guard against prose), so only one that cannot run is lost.
+    //   guard against prose), so only one that cannot run is lost;
+    // - a shell redirection at the start beside an unbalanced quote: a syntax
+    //   error behind a line as at the start (a runnable one stays found).
     if let Some(ref b) = best
         && b.decode_path.is_empty()
         && b.finding.context != "json_value"
@@ -165,6 +167,12 @@ fuzz_target!(|data: &[u8]| {
             && b.finding.context == "bare"
             && b.finding.construct == "sql.union_select"
             && b.finding.tier < wafi_semantic::Tier::High)
+        && !(b.language == Language::Shell
+            && data[0] == b'<'
+            && b.finding.span.start == 0
+            && [b'\'', b'"']
+                .iter()
+                .any(|&q| data.iter().filter(|&&c| c == q).count() % 2 == 1))
         && data.len() <= 2048
         && matches!(data.first(), Some(b'\'' | b'"' | b';' | b'<' | b'{' | b'|'))
     {

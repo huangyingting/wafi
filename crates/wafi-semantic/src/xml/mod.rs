@@ -243,8 +243,16 @@ fn normalize_utf16_xml(slice: &[u8], (at, is_be): (usize, bool)) -> Option<Vec<u
     if head.len() < 6 || head.iter().filter(ascii).count() * 2 < head.len() {
         return None;
     }
-    let body = &slice[at % 2..];
-    let mut out = Vec::with_capacity(body.len() / 2);
+    let odd = at % 2;
+    let body = &slice[odd..];
+    let mut out = Vec::with_capacity(body.len() / 2 + 1);
+    // The byte an odd alignment leaves unpaired in front is still text, so
+    // bytes in front only ever add to the reading.
+    if let Some(&b @ 1..0x80) = slice.first()
+        && odd == 1
+    {
+        out.push(b);
+    }
     for pair in body.as_chunks::<2>().0 {
         let (hi, lo) = unit(pair);
         if hi == 0 && lo < 0x80 {

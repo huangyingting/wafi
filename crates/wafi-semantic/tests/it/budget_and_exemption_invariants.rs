@@ -1930,3 +1930,19 @@ fn a_broken_declaration_hides_no_doctype() {
         Some("xml.doctype_internal_subset")
     );
 }
+
+/// Aligned on an odd byte, a UTF-16 reading keeps the unpaired first byte, so
+/// bytes in front of a value only ever add to what is read.
+#[test]
+fn a_utf16_reading_keeps_the_unpaired_first_byte() {
+    let rest: Vec<u8> = "!DOCTYPE x [<!ENTITY a \"b\">]><x/>"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let value = [&b"<"[..], &rest].concat();
+    let finding = analyser(Language::Xml).detect(&value);
+    assert_eq!(
+        finding.map(|f| f.construct),
+        Some("xml.doctype_internal_subset")
+    );
+}
