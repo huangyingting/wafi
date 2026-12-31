@@ -52,7 +52,7 @@ const CHECKS_PER_PASS: usize = 32;
 const STABLE_AFTER: u8 = 3;
 const MAX_ERROR: usize = 200;
 /// The largest history file read.
-const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
 const REDIS_TTL_SECS: u64 = 30 * 24 * 3600;
 
 /// One content of a script.
@@ -324,12 +324,8 @@ impl Monitor {
     }
 
     fn save(&self) {
-        let Some(path) = &self.path else { return };
-        let Ok(text) = json::to_string(&*self.records.lock().unwrap()) else {
-            return;
-        };
-        if let Err(e) = wafi_common::util::atomic_write(path, text.as_bytes(), 0o600) {
-            tracing::warn!(path = %path.display(), error = %format!("{e:#}"), "script history not saved");
+        if let Some(path) = &self.path {
+            store(path, &*self.records.lock().unwrap());
         }
     }
 
@@ -543,18 +539,28 @@ fn host_of(url: &str) -> &str {
     rest.split('/').next().unwrap_or(rest)
 }
 
-fn load(path: &Path) -> Records {
+/// A state file of `client_scripts`, empty when absent or unreadable.
+pub(super) fn load<T: serde::de::DeserializeOwned + Default + 'static>(path: &Path) -> T {
     let Ok(meta) = std::fs::metadata(path) else {
-        return Records::new();
+        return T::default();
     };
-    let read = || -> anyhow::Result<Records> {
+    let read = || -> anyhow::Result<T> {
         anyhow::ensure!(meta.len() <= MAX_STATE_BYTES, "too large");
         Ok(json::from_str(&std::fs::read_to_string(path)?)?)
     };
     read().unwrap_or_else(|e| {
-        tracing::warn!(path = %path.display(), error = %format!("{e:#}"), "script history not read");
-        Records::new()
+        tracing::warn!(path = %path.display(), error = %format!("{e:#}"), "client script state not read");
+        T::default()
     })
+}
+
+pub(super) fn store<T: Serialize>(path: &Path, value: &T) {
+    let Ok(text) = json::to_string(value) else {
+        return;
+    };
+    if let Err(e) = wafi_common::util::atomic_write(path, text.as_bytes(), 0o600) {
+        tracing::warn!(path = %path.display(), error = %format!("{e:#}"), "client script state not saved");
+    }
 }
 
 fn lock_key(shared: &Shared, site: &str, url: &str) -> String {
@@ -636,7 +642,7 @@ pub(crate) async fn run(security: &Security, now: u64) {
             .check(site, interval, &found, shared, now, &mut budget)
             .await;
         for alert in alerts {
-            security.audit.record(alert.event());
+            super::report(security, alert.event()).await;
         }
         checked |= budget < CHECKS_PER_PASS;
     }

@@ -43,6 +43,7 @@ request's fate (`crates/wafi-core/src/security/shared.rs`):
 | API contracts replaced through the admin API | Redis, announced |
 | The script inventory (`client_scripts`) | each instance writes its own Redis hash; readers merge them |
 | Watched scripts' contents | one instance fetches each script per interval; the history is a Redis hash |
+| Script and header alerts | each instance detects, one audits (a Redis claim); the change log is a Redis list; header baselines are each instance's own |
 
 Each instance keeps a local copy of the bans, so ban checks never wait for
 the network. Every `resync_secs` (30 by default) it reads everything shared

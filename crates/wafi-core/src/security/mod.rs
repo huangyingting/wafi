@@ -733,7 +733,7 @@ impl Security {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
-                client_scripts::monitor::run(&this, state::now()).await;
+                client_scripts::run(&this, state::now()).await;
             }
         });
         let this = self.clone();

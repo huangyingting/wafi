@@ -1605,10 +1605,13 @@ pub async fn client_scripts(
     }
     let (mut items, dropped) = security.client_scripts.list(site, shared).await;
     let mut watched = security.client_scripts.monitor.records(site, shared).await;
+    let flags = security.client_scripts.flags.of(site);
     for item in &mut items {
         if item.kind == crate::security::client_scripts::Kind::Script {
             item.content = watched.remove(&item.value);
         }
+        item.flagged = crate::security::client_scripts::flagged::host_of(&item.value)
+            .and_then(|host| flags.get(&host).cloned());
     }
     let (destinations, scripts): (Vec<_>, Vec<_>) = items
         .into_iter()
@@ -1622,6 +1625,77 @@ pub async fn client_scripts(
         "dropped": dropped,
     }))
     .into_response()
+}
+
+#[derive(serde::Deserialize)]
+pub struct SummaryQuery {
+    site: Option<String>,
+    days: Option<u64>,
+    format: Option<String>,
+}
+
+/// The `client_scripts` alerts of the last `days` (7), by site, as JSON or
+/// CSV: the weekly review of PCI DSS 6.4.3 and 11.6.1.
+pub async fn client_script_summary(
+    State(gw): State<Arc<Gateway>>,
+    wafi_http::router::Query(q): wafi_http::router::Query<SummaryQuery>,
+) -> Response {
+    use crate::security::client_scripts::changes::{MAX_DAYS, csv, time};
+    let security = &gw.app.security;
+    let policy = security.policy.load_full();
+    let mut sites = client_script_sites(&policy);
+    if let Some(site) = q.site.as_deref() {
+        if !sites.contains(&site) {
+            return no_client_scripts();
+        }
+        sites = vec![site];
+    }
+    let days = q.days.unwrap_or(7);
+    let as_csv = match q.format.as_deref() {
+        None | Some("json") => false,
+        Some("csv") => true,
+        Some(_) => return (StatusCode::BAD_REQUEST, "format is json or csv").into_response(),
+    };
+    if !(1..=MAX_DAYS).contains(&days) {
+        return (StatusCode::BAD_REQUEST, "days is 1 to 31").into_response();
+    }
+    let to = wafi_common::util::unix_now() as u64;
+    let from = to.saturating_sub(days * 86_400);
+    let inventory = &security.client_scripts;
+    let shared = security.state.shared.as_deref();
+    let mut found = Vec::with_capacity(sites.len());
+    for site in sites {
+        found.push((site, inventory.changes.since(site, from, shared).await));
+    }
+    if as_csv {
+        return (
+            [
+                (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"client-scripts.csv\"",
+                ),
+            ],
+            csv(&found),
+        )
+            .into_response();
+    }
+    let sites: Vec<_> = found
+        .into_iter()
+        .map(|(site, changes)| {
+            let mut counts = std::collections::BTreeMap::new();
+            for c in &changes {
+                *counts.entry(c.rule.clone()).or_insert(0u64) += 1;
+            }
+            json!({
+                "site": site,
+                "counts": counts,
+                "header_changes_suppressed": inventory.headers.suppressed(site),
+                "changes": changes,
+            })
+        })
+        .collect();
+    Json(json!({"from": time(from), "to": time(to), "sites": sites})).into_response()
 }
 
 pub async fn list_patches(State(gw): State<Arc<Gateway>>) -> Response {

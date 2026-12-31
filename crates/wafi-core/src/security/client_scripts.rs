@@ -11,8 +11,13 @@
 //! With `[security.redis]`, each instance writes its own hash
 //! (`csp:<site>:<instance>`) and readers merge them. With
 //! `fetch_interval_secs`, the scripts are fetched and their content watched
-//! ([`monitor`]).
+//! ([`monitor`]). The pages' security headers are watched ([`headers`]),
+//! destinations are checked against threat lists ([`flagged`]), and every
+//! alert is kept for a summary ([`changes`]).
 
+pub mod changes;
+pub mod flagged;
+pub mod headers;
 pub mod monitor;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -25,6 +30,8 @@ use wafi_common::json::{self, Value};
 use wafi_common::sha256::Sha256;
 use wafi_http_types::{HeaderMap, HeaderName, HeaderValue, header};
 
+use super::Security;
+use super::audit::SecurityEvent;
 use super::ipset::client_key;
 use super::shared::{Message, Shared, attempt};
 use crate::mode::Mode;
@@ -61,6 +68,8 @@ const MAX_SAMPLE: usize = 64;
 const MAX_URL: usize = 4096;
 /// Entries written to Redis per flush.
 const FLUSH_BATCH: usize = 256;
+const MAX_THREAT_LISTS: usize = 16;
+const MAX_THREAT_HOSTS: usize = 1024;
 /// How long an instance's hash outlives its last write.
 const REDIS_TTL_SECS: u64 = 30 * 24 * 3600;
 /// Instances merged when reading.
@@ -85,6 +94,14 @@ pub struct ClientScripts {
     /// this often (60 to 604800); unset: never.
     #[serde(default)]
     pub fetch_interval_secs: Option<u64>,
+    /// `[ip_sets]` names: a script host or destination with an address on
+    /// one is audited.
+    #[serde(default)]
+    pub threat_lists: Vec<String>,
+    /// Host names audited likewise: exact, or `*.` and a domain for the
+    /// names below it.
+    #[serde(default)]
+    pub threat_hosts: Vec<String>,
 }
 
 fn default_sample() -> f64 {
@@ -127,10 +144,36 @@ impl ClientScripts {
                 "client_scripts.fetch_interval_secs must be between 60 and 604800"
             );
         }
+        anyhow::ensure!(
+            self.threat_lists.len() <= MAX_THREAT_LISTS,
+            "client_scripts.threat_lists: at most {MAX_THREAT_LISTS} lists"
+        );
+        anyhow::ensure!(
+            self.threat_hosts.len() <= MAX_THREAT_HOSTS,
+            "client_scripts.threat_hosts: at most {MAX_THREAT_HOSTS} names"
+        );
+        let mut threat_hosts = Vec::with_capacity(self.threat_hosts.len());
+        for h in &self.threat_hosts {
+            let (name, below) = match h.strip_prefix("*.") {
+                Some(rest) => (rest, true),
+                None => (h.as_str(), false),
+            };
+            anyhow::ensure!(
+                !name.is_empty()
+                    && name.len() <= 253
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b)),
+                "client_scripts.threat_hosts: {h:?} is not a host name or *.domain"
+            );
+            threat_hosts.push((name.trim_end_matches('.').to_ascii_lowercase(), below));
+        }
         Ok(Some(Compiled {
             sample: (self.sample * f64::from(SAMPLE_SCALE)).ceil() as u32,
             pages,
             fetch_secs: self.fetch_interval_secs,
+            threat_lists: self.threat_lists.clone(),
+            threat_hosts,
         }))
     }
 }
@@ -143,6 +186,8 @@ pub struct Compiled {
     sample: u32,
     pages: Vec<(String, bool)>,
     pub(crate) fetch_secs: Option<u64>,
+    pub(crate) threat_lists: Vec<String>,
+    pub(crate) threat_hosts: Vec<(String, bool)>,
 }
 
 impl Compiled {
@@ -168,14 +213,7 @@ impl Compiled {
 /// sent (each policy is applied on its own). `https`: the client's side is
 /// HTTPS.
 pub fn add_headers(headers: &mut HeaderMap, https: bool) {
-    let html = headers.get_all(header::CONTENT_TYPE).iter().any(|v| {
-        v.to_str().ok().is_some_and(|v| {
-            let media = v.split(';').next().unwrap_or("").trim();
-            media.eq_ignore_ascii_case("text/html")
-                || media.eq_ignore_ascii_case("application/xhtml+xml")
-        })
-    });
-    if !html {
+    if !is_html(headers) {
         return;
     }
     headers.append(
@@ -188,6 +226,16 @@ pub fn add_headers(headers: &mut HeaderMap, https: bool) {
             HeaderValue::from_static(ENDPOINTS),
         );
     }
+}
+
+fn is_html(headers: &HeaderMap) -> bool {
+    headers.get_all(header::CONTENT_TYPE).iter().any(|v| {
+        v.to_str().ok().is_some_and(|v| {
+            let media = v.split(';').next().unwrap_or("").trim();
+            media.eq_ignore_ascii_case("text/html")
+                || media.eq_ignore_ascii_case("application/xhtml+xml")
+        })
+    })
 }
 
 /// What a report was about.
@@ -485,6 +533,9 @@ pub struct Item {
     /// The content of a watched script.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<monitor::Record>,
+    /// Why the host is on a threat list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flagged: Option<flagged::Flag>,
 }
 
 /// The inventory of every site.
@@ -495,6 +546,9 @@ pub struct Inventory {
     /// Held while writing to Redis, so that a clear is not written over.
     writing: tokio::sync::Mutex<()>,
     pub monitor: monitor::Monitor,
+    pub headers: headers::HeaderWatch,
+    pub flags: flagged::Flags,
+    pub changes: changes::ChangeLog,
 }
 
 impl Default for Inventory {
@@ -505,15 +559,21 @@ impl Default for Inventory {
             instance: format!("{:016x}", wafi_common::rand::u64(..)),
             writing: tokio::sync::Mutex::default(),
             monitor: monitor::Monitor::default(),
+            headers: headers::HeaderWatch::default(),
+            flags: flagged::Flags::default(),
+            changes: changes::ChangeLog::default(),
         }
     }
 }
 
 impl Inventory {
-    /// With the watched scripts' history kept in `state_dir`, when given.
+    /// With the history and the baselines kept in `state_dir`, when given.
     pub fn open(state_dir: Option<&Path>) -> Self {
         Self {
             monitor: monitor::Monitor::open(state_dir),
+            headers: headers::HeaderWatch::open(state_dir),
+            flags: flagged::Flags::open(state_dir),
+            changes: changes::ChangeLog::open(state_dir),
             ..Self::default()
         }
     }
@@ -541,6 +601,8 @@ impl Inventory {
     pub fn forget(&self, site: &str) {
         self.sites.lock().unwrap().remove(site);
         self.monitor.forget(site);
+        self.headers.forget(site);
+        self.flags.forget(site);
     }
 
     /// Forget `site`'s entries on every instance: here, the others told to,
@@ -573,6 +635,7 @@ impl Inventory {
                 .await?;
         }
         conn.del(&index).await?;
+        flagged::clear_shared(site, shared).await?;
         self.monitor.clear_shared(site, shared).await
     }
 
@@ -603,6 +666,7 @@ impl Inventory {
                 reporters: e.reporters.len(),
                 few_reporters: e.reporters.len() < FEW_REPORTERS,
                 content: None,
+                flagged: None,
             })
             .collect();
         items.sort_by(|a, b| {
@@ -713,6 +777,60 @@ impl Inventory {
     }
 }
 
+/// Audit one alert and keep it for the summary.
+async fn report(security: &Security, event: SecurityEvent) {
+    let site = event.site.clone().unwrap_or_default();
+    let change = changes::Change::of(&event);
+    security.audit.record(event);
+    security.client_scripts.changes.add(&site, change.clone());
+    if let Some(shared) = security.state.shared.as_deref() {
+        attempt(
+            shared,
+            "client_scripts",
+            changes::share(shared, &site, &change),
+        )
+        .await;
+    }
+}
+
+/// The periodic pass: the header changes seen since the last one, the threat
+/// lists, then the watched scripts (the slowest). Started every minute by [`Security`]; `now`
+/// decides what is due.
+pub async fn run(security: &Security, now: u64) {
+    let inventory = &security.client_scripts;
+    for changed in inventory.headers.take() {
+        // Every instance sees the change; one audits it.
+        if let Some(shared) = security.state.shared.as_deref()
+            && attempt(shared, "client_scripts", async {
+                let conn = shared.conn().await?;
+                let key = shared.key_for(&format!("csh:{}:{}", changed.site, changed.id));
+                conn.cmd(&[b"SET", key.as_bytes(), b"1", b"NX", b"EX", b"86400"])
+                    .await
+            })
+            .await
+                == Some(crate::redis::Value::Nil)
+        {
+            continue;
+        }
+        let event = SecurityEvent {
+            ts: wafi_common::util::unix_now(),
+            action: "detect".into(),
+            source: "client_scripts".into(),
+            rule: Some("security_headers_changed".into()),
+            site: Some(changed.site),
+            path: changed.page,
+            detail: Some(changed.detail),
+            ..Default::default()
+        };
+        report(security, event).await;
+    }
+    flagged::run(security, now).await;
+    monitor::run(security, now).await;
+    inventory.headers.save();
+    inventory.flags.save();
+    inventory.changes.save();
+}
+
 /// The strings of an array reply.
 fn texts(value: crate::redis::Value) -> Vec<String> {
     match value {
@@ -734,6 +852,8 @@ mod tests {
             sample: 1.0,
             pages: pages.iter().map(|s| s.to_string()).collect(),
             fetch_interval_secs: None,
+            threat_lists: Vec::new(),
+            threat_hosts: Vec::new(),
         }
         .compile()
         .unwrap()
@@ -784,6 +904,8 @@ mod tests {
             sample: 0.001,
             pages: Vec::new(),
             fetch_interval_secs: None,
+            threat_lists: Vec::new(),
+            threat_hosts: Vec::new(),
         }
         .compile()
         .unwrap()

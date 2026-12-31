@@ -492,6 +492,27 @@ fn reports_scripts(
         })
 }
 
+/// What `client_scripts` does with a sampled page's response: compare its
+/// security headers, then add the report-only policy.
+fn watch_scripts(
+    app: &App,
+    site: &str,
+    method: &wafi_http_types::Method,
+    path: &str,
+    response: &mut Response,
+    https: bool,
+) {
+    if *method == wafi_http_types::Method::GET && response.status() == StatusCode::OK {
+        app.security.client_scripts.headers.observe(
+            site,
+            path,
+            response.headers(),
+            crate::security::state::now(),
+        );
+    }
+    client_scripts::add_headers(response.headers_mut(), https);
+}
+
 /// Whether the client's side of the request is HTTPS: TLS here, or a
 /// terminator in front saying so.
 fn client_side_https(app: &App, req: &Request) -> bool {
@@ -610,7 +631,7 @@ where
         .map(|a| capture_api_request_meta(&req, a, ip, ja4.as_deref()));
     let mut response = next(req).await;
     if let Some(https) = scripts {
-        client_scripts::add_headers(response.headers_mut(), https);
+        watch_scripts(&gw.app, &site_name, &method, &path, &mut response, https);
     }
     let resp_ct = response
         .headers()
@@ -883,7 +904,7 @@ async fn guarded_direct_slow(
     let mut response =
         crate::sites::dispatch_direct(gw, peer, peer_ip, site, route, ctx, policy, req).await;
     if let Some(https) = scripts {
-        client_scripts::add_headers(response.headers_mut(), https);
+        watch_scripts(&app, &site_name, &method, &path, &mut response, https);
     }
     let resp_ct = response
         .headers()

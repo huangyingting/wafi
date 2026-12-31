@@ -610,6 +610,10 @@ pub fn admin_router(gw: Arc<Gateway>) -> Router {
             get(admin::client_scripts).delete(admin::clear_client_scripts),
         )
         .route(
+            "/admin/v1/security/client_scripts/summary",
+            get(admin::client_script_summary),
+        )
+        .route(
             "/admin/v1/security/waf/suggestions",
             get(admin::waf_suggestions),
         )

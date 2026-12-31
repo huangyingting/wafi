@@ -1662,6 +1662,13 @@ impl Policy {
             if let Some(settings) = &r.client_scripts
                 && let Some(compiled) = settings.compile().with_context(|| at.clone())?
             {
+                if let Some(name) = compiled
+                    .threat_lists
+                    .iter()
+                    .find(|n| !sets.contains_key(*n))
+                {
+                    bail!("{at}: client_scripts.threat_lists: unknown ip_set {name}");
+                }
                 client_scripts.insert(scope.clone(), Arc::new(compiled));
             }
             let site = config.sites.iter().find(|s| s.name == *scope.site);

@@ -2763,6 +2763,11 @@ client_scripts = { mode = "detect", pages = ["/checkout/*", "/pay/*"], sample = 
 | `sample` | 1.0 | The share of HTML responses that get the policy (above 0, at most 1) |
 | `pages` | every page | Exact paths, or prefixes ending in `*`, of the normalized path |
 | `fetch_interval_secs` | unset | Fetch the scripts reported and [watch their content](#watching-script-content) this often (60 to 604800) |
+| `threat_lists` | none | `[ip_sets]` names to [check destinations against](#flagged-destinations) by address (at most 16) |
+| `threat_hosts` | none | Host names to flag: exact, or `*.` and a domain (at most 1024) |
+
+With `client_scripts` on, the [security headers](#watching-security-headers)
+of the same pages are watched too.
 
 An HTML response (`text/html`, `application/xhtml+xml`) of such a page gets,
 beside any policy the upstream sent:
@@ -2842,6 +2847,67 @@ client_scripts = { mode = "detect", pages = ["/pay/*"], fetch_interval_secs = 36
 The history is kept in `<state_dir>/client_scripts.json`, or, with
 `[security.redis]`, shared: one instance checks each script per interval
 (each on its own while Redis is unreachable).
+
+#### Watching security headers
+
+PCI DSS 4.0 11.6.1 also asks to detect changes to a payment page's HTTP
+headers. For each of the configured pages the gateway remembers these headers
+of its `200` HTML answers to `GET`, as the site's handler sends them (on the
+sampled responses, without the report-only policy it adds itself):
+`Content-Security-Policy` and `-Report-Only`, `Strict-Transport-Security`,
+`X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`,
+`Permissions-Policy` and `Cross-Origin-{Embedder,Opener,Resource}-Policy`.
+
+- The first answer of a page is its baseline. A header added, removed or
+  changed after that is audited as `security_headers_changed`, with the page
+  and the old and new values (the start of long ones). A CSP nonce, which
+  differs on every response, is not compared.
+- The same change is audited once a day: a page whose answers flip between
+  two sets of headers (two versions of an application behind one site) is
+  audited once each way. A page has at most 4 such alerts a day and a site
+  64; the summary counts the changes not audited for that reason
+  (`header_changes_suppressed`).
+- At most 256 pages per site are remembered, the least visited making room.
+- The baselines are kept by each instance in
+  `<state_dir>/client_script_headers.json`; with `[security.redis]`, one
+  instance audits a change the others see too.
+
+#### Flagged destinations
+
+With `threat_lists` or `threat_hosts`, the hosts that scripts are loaded from
+and that connections go to are checked, and one on a list is audited as
+`client_script_flagged`:
+
+```toml
+[ip_sets.threat-intel]
+url = "https://intel.example/bad-addresses.txt"
+
+[sites.shop]
+client_scripts = { mode = "detect", pages = ["/pay/*"], threat_lists = ["threat-intel"], threat_hosts = ["polyfill.io", "*.evil.test"] }
+```
+
+- `threat_hosts` matches the name. `threat_lists` uses the policy's
+  [IP lists](#rules) and their feeds, which hold addresses: a name is looked
+  up (at most 32 per site each minute, again after an hour) and flagged when
+  an address of it is listed.
+- Only destinations at least 3 addresses reported are checked. The lists of
+  all of a site's scopes apply to its inventory.
+- A host is audited once, with one URL and page, whatever the number of
+  URLs on it; the inventory marks each of them `flagged`. A host taken off
+  the lists stops being flagged at its next check.
+
+#### The change summary
+
+`GET /admin/v1/security/client_scripts/summary` lists the alerts of the last
+7 days (`days=1` to `31`) of every site with `client_scripts` on, or of
+`site=shop`, newest first: new and changed scripts, flagged destinations and
+changed headers, as JSON (with a count per kind) or, with `format=csv`, as
+CSV (`time,site,rule,page,detail`; a value a spreadsheet would read as a
+formula starts with `'`). It is the record of the weekly review. At most
+1,000 changes per site are kept, for 31 days, in
+`<state_dir>/client_script_changes.json` and, with `[security.redis]`, in a
+list the instances share. Clearing a site's inventory also forgets its header
+baselines and flags, but not this log.
 
 ### LLM protection
 
@@ -3518,6 +3584,7 @@ throttles, network bans, JA4 bans, flagged networks and the mode.
 | `GET /admin/v1/security/asn_flags`, `PUT`/`DELETE .../asn_flags/{asn}` | `{"secs", "action", "requests_per_minute", "reason"}` |
 | `GET`/`PUT`/`DELETE /admin/v1/security/under_attack` | `{"secs", "reason"}` |
 | `GET`/`DELETE /admin/v1/security/client_scripts[?site=]` | the [script inventory](#client-side-scripts); clear it |
+| `GET /admin/v1/security/client_scripts/summary[?site=&days=&format=]` | the [change summary](#the-change-summary), JSON or CSV |
 | `GET /admin/v1/security/enforcement` | what the driver must enforce |
 | `GET /admin/v1/security/enforcement/stream` | the same as server-sent events: a `snapshot`, then each `change` |
 

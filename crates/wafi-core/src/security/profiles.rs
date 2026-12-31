@@ -1450,6 +1450,14 @@ pub fn explain(resolved: &Resolved, config: &Config, floor: &Floor) -> String {
                 secs.to_string(),
             );
         }
+        for (key, names) in [
+            ("client_scripts.threat_lists", &c.threat_lists),
+            ("client_scripts.threat_hosts", &c.threat_hosts),
+        ] {
+            if !names.is_empty() {
+                line(&mut out, key, format!("{names:?}"));
+            }
+        }
     }
     if let Some(i) = &resolved.inspection {
         for (key, on) in [

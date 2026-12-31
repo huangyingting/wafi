@@ -4,6 +4,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -12,6 +13,7 @@ use wafi_common::json;
 use wafi_common::json::Value;
 use wafi_common::scratch::Scratch;
 use wafi_core::config::Config;
+use wafi_core::security::client_scripts::{self, Format};
 use wafi_core::{App, admin_router, public_router};
 
 use crate::proxy_refusals::{Answer, Script, get, response, site, upstream};
@@ -19,6 +21,7 @@ use crate::proxy_refusals::{Answer, Script, get, response, site, upstream};
 const POLICY: &str = "content-security-policy-report-only: script-src 'none' 'report-sample'; connect-src 'none'; report-uri /.wafi/csp-report";
 
 async fn page_upstream() -> SocketAddr {
+    let changing = AtomicUsize::new(0);
     let html = |extra: &str| {
         Script::reply(response(
             "text/html; charset=utf-8",
@@ -30,6 +33,11 @@ async fn page_upstream() -> SocketAddr {
     let (up, _) = upstream(move |_, path| match path {
         "/checkout" => html("content-security-policy-report-only: default-src 'self'\r\n"),
         "/other" => html(""),
+        // The first answer has a header the later ones have lost.
+        "/checkout/changing" => match changing.fetch_add(1, Ordering::Relaxed) {
+            0 => html("x-frame-options: DENY\r\n"),
+            _ => html(""),
+        },
         "/api" => Script::reply(response("application/json", "", 2, b"{}")),
         _ => Script::ok("from the upstream"),
     })
@@ -243,6 +251,77 @@ async fn pages_report_their_scripts_and_the_inventory_lists_them() {
         }
     }
     assert!(refused);
+}
+
+#[tokio::test]
+async fn header_changes_and_flagged_destinations_make_the_summary() {
+    let (gw, admin_addr, app) = gateway(
+        "[sites.app]\nclient_scripts = { mode = \"detect\", pages = [\"/checkout*\"], \
+         threat_hosts = [\"*.evil.test\"] }\n",
+    )
+    .await;
+    for _ in 0..3 {
+        assert_eq!(get(gw, "/checkout/changing").await.status, 200);
+    }
+    // Three addresses report a script from a listed host.
+    let body = legacy(
+        "http://app.test/checkout",
+        "script-src",
+        "https://cdn.evil.test/skim.js",
+    );
+    let (violations, _) = client_scripts::parse(Format::CspReport, body.as_bytes()).unwrap();
+    for ip in ["192.0.2.1", "192.0.2.2", "192.0.2.3"] {
+        app.security
+            .client_scripts
+            .record("app", &violations, ip.parse().unwrap());
+    }
+    let now = wafi_common::util::unix_now() as u64;
+    client_scripts::run(&app.security, now).await;
+    client_scripts::run(&app.security, now + 60).await;
+
+    let summary = "/admin/v1/security/client_scripts/summary";
+    let (status, found) = admin(admin_addr, summary).await;
+    assert_eq!(status, 200, "{found}");
+    let site = &found["sites"][0];
+    assert_eq!(
+        site["counts"],
+        json!({"client_script_flagged": 1, "security_headers_changed": 1}),
+        "{found}"
+    );
+    let changes = site["changes"].to_string();
+    assert!(
+        changes.contains("x-frame-options: \\\"DENY\\\" -> (absent)")
+            && changes.contains("host=cdn.evil.test"),
+        "{changes}"
+    );
+    let (_, inv) = admin(admin_addr, "/admin/v1/security/client_scripts?site=app").await;
+    assert_eq!(
+        inv["scripts"][0]["flagged"]["list"],
+        json!("threat_hosts"),
+        "{inv}"
+    );
+    let csv = send(
+        admin_addr,
+        format!(
+            "GET {summary}?site=app&days=1&format=csv HTTP/1.1\r\nHost: localhost\r\n\
+             Authorization: Bearer test-admin\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(csv.status, 200);
+    assert!(csv.head.contains("content-type: text/csv"), "{}", csv.head);
+    for text in [
+        "time,site,rule,page,detail",
+        "client_script_flagged",
+        "security_headers_changed",
+    ] {
+        assert!(csv.contains(text), "{text}");
+    }
+    for bad in ["?site=nope", "?days=0", "?days=32", "?format=xml"] {
+        let (status, _) = admin(admin_addr, &format!("{summary}{bad}")).await;
+        assert!(status == 400 || status == 404, "{bad}: {status}");
+    }
 }
 
 #[tokio::test]
