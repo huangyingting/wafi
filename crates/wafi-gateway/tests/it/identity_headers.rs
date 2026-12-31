@@ -389,3 +389,217 @@ async fn identity_headers_from_clients_never_reach_upstreams_over_http3() {
         check(site, &got, "HTTP/3");
     }
 }
+
+/// The trailers a client sends: every forged identity header and
+/// `X-Custom`.
+fn forged_trailers() -> http1::HeaderMap {
+    let mut trailers = http1::HeaderMap::new();
+    trailers.insert("x-custom", "kept".parse().unwrap());
+    for name in forged() {
+        trailers.insert(
+            http1::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            FORGED_VALUE.parse().unwrap(),
+        );
+    }
+    trailers
+}
+
+/// An h2c upstream answering as a gRPC server does, recording each
+/// request's trailers.
+async fn trailer_upstream(got: Arc<Mutex<Vec<Seen>>>) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let got = got.clone();
+            tokio::spawn(async move {
+                let mut connection = h2::server::handshake(socket).await.unwrap();
+                while let Some(Ok((request, mut respond))) = connection.accept().await {
+                    let got = got.clone();
+                    tokio::spawn(async move {
+                        let mut body = request.into_body();
+                        while let Some(Ok(data)) = body.data().await {
+                            let _ = body.flow_control().release_capacity(data.len());
+                        }
+                        let trailers = body.trailers().await.unwrap().unwrap_or_default();
+                        got.lock().unwrap().push(
+                            trailers
+                                .iter()
+                                .map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_string()))
+                                .collect(),
+                        );
+                        let response = http1::Response::builder()
+                            .header("content-type", "application/grpc")
+                            .header("grpc-status", "0")
+                            .body(())
+                            .unwrap();
+                        let _ = respond.send_response(response, true);
+                    });
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// An HTTP/1.1 upstream recording each request's bytes as they arrived.
+async fn raw_upstream(got: Arc<Mutex<Vec<String>>>) -> SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let got = got.clone();
+            tokio::spawn(async move {
+                let mut bytes = Vec::new();
+                let mut buf = [0; 4096];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    bytes.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+                    let done = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                        if head.contains("transfer-encoding: chunked") {
+                            body.ends_with("\r\n\r\n")
+                        } else {
+                            body.len() >= 5
+                        }
+                    });
+                    if done || n == 0 {
+                        got.lock().unwrap().push(text);
+                        break;
+                    }
+                }
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+/// The body reached the upstream and no forged trailer did.
+fn check_raw(got: &str, how: &str) {
+    assert!(got.contains("hello"), "{how}: {got:?}");
+    for name in forged() {
+        let name = name.to_ascii_lowercase();
+        assert!(!got.contains(&format!("\r\n{name}:")), "{name} over {how}");
+    }
+}
+
+#[tokio::test]
+async fn identity_trailers_from_clients_never_reach_upstreams() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let grpc: Arc<Mutex<Vec<Seen>>> = Arc::default();
+    let raw: Arc<Mutex<Vec<String>>> = Arc::default();
+    let h2c = trailer_upstream(grpc.clone()).await;
+    let h1 = raw_upstream(raw.clone()).await;
+    let auth = auth_service(Arc::default()).await;
+    let mut all: Vec<Site> = sites(h2c, auth)
+        .into_iter()
+        .map(|s| Site { grpc: true, ..s })
+        .collect();
+    all.push(Site {
+        name: "raw".into(),
+        hosts: vec!["raw.test".into()],
+        kind: SiteKind::proxy(),
+        upstreams: vec![format!("http://{h1}")],
+        ..Default::default()
+    });
+    let dir = wafi_common::scratch::Scratch::dir("wafi-identity-trailers");
+    std::fs::create_dir_all(&dir).unwrap();
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    std::fs::write(dir.join("cert.pem"), generated.cert.pem()).unwrap();
+    std::fs::write(dir.join("key.pem"), generated.signing_key.serialize_pem()).unwrap();
+    let gw = gateway(Config {
+        sites: all,
+        tls: Some(Tls::Files {
+            cert_file: dir.join("cert.pem"),
+            key_file: dir.join("key.pem"),
+        }),
+        http3: true,
+        ..Config::default()
+    })
+    .await;
+    let addr = listen(&gw).await;
+
+    // HTTP/2 to an HTTP/2 upstream, which is sent trailers.
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (client, connection) = h2::client::handshake(stream).await.unwrap();
+    tokio::spawn(connection);
+    let mut client = client.ready().await.unwrap();
+    for site in ["plain", "auth", "trust"] {
+        let request = http1::Request::post(format!("http://{site}.test/test.Echo/Unary"))
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(())
+            .unwrap();
+        let (response, mut send) = client.send_request(request, false).unwrap();
+        // An empty gRPC message, then the trailers.
+        send.send_data(bytes::Bytes::from_static(&[0; 5]), false)
+            .unwrap();
+        send.send_trailers(forged_trailers()).unwrap();
+        let response = response.await.unwrap();
+        assert_eq!(response.headers()["grpc-status"], "0", "{site}");
+        client = client.ready().await.unwrap();
+        let got = grpc.lock().unwrap().pop().unwrap();
+        assert_eq!(
+            got.get("x-custom").map(String::as_str),
+            Some("kept"),
+            "{site}: {got:?}"
+        );
+        for name in forged() {
+            let name = name.to_ascii_lowercase();
+            let trusted = site == "trust"
+                && matches!(name.as_str(), "x-forwarded-user" | "x-forwarded-email");
+            assert_eq!(
+                got.get(&name).map(String::as_str),
+                trusted.then_some(FORGED_VALUE),
+                "{name} at {site} in HTTP/2 trailers"
+            );
+        }
+    }
+
+    // HTTP/1.1 chunked trailers.
+    let mut request = String::from(
+        "POST /p HTTP/1.1\r\nhost: raw.test\r\ntransfer-encoding: chunked\r\n\
+         connection: close\r\n\r\n5\r\nhello\r\n0\r\n",
+    );
+    for name in forged() {
+        request.push_str(&format!("{name}: {FORGED_VALUE}\r\n"));
+    }
+    request.push_str("\r\n");
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = [0; 12];
+    stream.read_exact(&mut response).await.unwrap();
+    assert_eq!(&response, b"HTTP/1.1 200");
+    check_raw(&raw.lock().unwrap().pop().unwrap(), "HTTP/1.1");
+
+    // HTTP/3 trailers.
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp = socket.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    std::mem::forget(stop);
+    let tls = wafi_core::edge::tls_config(&gw.app).unwrap().unwrap();
+    tokio::spawn(wafi_core::http3::serve(
+        gw.app.clone(),
+        wafi_core::public_router(gw.clone()),
+        socket,
+        tls.config,
+        stopped,
+    ));
+    let mut h3 = h3_client(generated.cert.der().clone(), udp).await;
+    let request = http1::Request::post("https://raw.test/p").body(()).unwrap();
+    let mut stream = h3.send_request(request).await.unwrap();
+    stream
+        .send_data(bytes::Bytes::from_static(b"hello"))
+        .await
+        .unwrap();
+    stream.send_trailers(forged_trailers()).await.unwrap();
+    stream.finish().await.unwrap();
+    assert_eq!(stream.recv_response().await.unwrap().status(), 200);
+    check_raw(&raw.lock().unwrap().pop().unwrap(), "HTTP/3");
+}

@@ -232,13 +232,15 @@ fn has_connection_extras(headers: &HeaderMap) -> bool {
 /// the identity headers the site does not trust
 /// ([`crate::identity_headers`]), on every HTTP version and WebSocket
 /// upgrades, before `forward_auth`, plugins and `upstream_auth` add theirs.
+/// Request trailers lose the same names ([`strip_client_trailers`]).
 /// A [`WafWireHeaders`] snapshot is kept beforehand whenever deferred WAF
 /// body or response inspection still needs the original wire headers.
 pub(crate) fn strip_client_headers_for_dispatch(
     req: &mut Request,
-    site: &Site,
+    site: &Arc<Site>,
     preserve_for_waf: impl FnOnce(&Request) -> bool,
 ) {
+    strip_client_trailers(req, site);
     let extras = has_connection_extras(req.headers());
     let identity =
         crate::identity_headers::any_untrusted(req.headers(), &site.trusted_identity_headers);
@@ -255,6 +257,26 @@ pub(crate) fn strip_client_headers_for_dispatch(
     if identity {
         crate::identity_headers::strip_untrusted(req.headers_mut(), &site.trusted_identity_headers);
     }
+}
+
+/// Trailers follow the body, so they are filtered as it is read: the
+/// untrusted identity names and what `forward_auth` sets. HTTP/2 passes
+/// trailers on; HTTP/3 drops them today and is filtered all the same; an
+/// HTTP/1.1 body yields none.
+fn strip_client_trailers(req: &mut Request, site: &Arc<Site>) {
+    use wafi_http_types::Version;
+    use wafi_http_types::body::Body as _;
+    if !matches!(req.version(), Version::HTTP_2 | Version::HTTP_3) || req.body().is_end_stream() {
+        return;
+    }
+    let site = Arc::clone(site);
+    let body = std::mem::take(req.body_mut());
+    *req.body_mut() = body.map_trailers(move |trailers| {
+        crate::identity_headers::strip_untrusted(trailers, &site.trusted_identity_headers);
+        if let Some(auth) = &site.forward_auth {
+            crate::forward_auth::strip_identity(auth, trailers);
+        }
+    });
 }
 
 /// Strip client-nominated hop-by-hop headers listed in `Connection` at ingress,

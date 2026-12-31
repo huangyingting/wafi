@@ -12,6 +12,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use bytes::{Bytes, BytesMut};
+use wafi_http_types::HeaderMap;
 use wafi_http_types::body::{Body as HttpBody, Frame, SizeHint};
 
 /// Type-erased body error (drop-in replacement for `axum::Error`).
@@ -168,6 +169,20 @@ impl Body {
             Repr::Full(Some(b)) => Some(b.as_ref()),
             Repr::Full(None) => Some(&[]),
             Repr::Boxed(_) => None,
+        }
+    }
+
+    /// The body with `f` applied to its trailer section as it is read. An
+    /// inline body, or one already at its end, has none and is unchanged.
+    pub fn map_trailers<F>(self, f: F) -> Self
+    where
+        F: FnMut(&mut HeaderMap) + Send + Unpin + 'static,
+    {
+        match self.repr {
+            Repr::Boxed(inner) if !inner.is_end_stream() => Self {
+                repr: Repr::Boxed(Box::pin(MapTrailers { inner, f })),
+            },
+            repr => Self { repr },
         }
     }
 
@@ -407,6 +422,42 @@ where
             Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
             Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(Error::new(e)))),
         }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+struct MapTrailers<F> {
+    inner: DynBody,
+    f: F,
+}
+
+impl<F: FnMut(&mut HeaderMap) + Unpin> HttpBody for MapTrailers<F> {
+    type Data = Bytes;
+    type Error = Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        this.inner.as_mut().poll_frame(cx).map(|item| {
+            item.map(|result| {
+                result.map(|frame| match frame.into_trailers() {
+                    Ok(mut trailers) => {
+                        (this.f)(&mut trailers);
+                        Frame::trailers(trailers)
+                    }
+                    Err(frame) => frame,
+                })
+            })
+        })
     }
 
     fn is_end_stream(&self) -> bool {
