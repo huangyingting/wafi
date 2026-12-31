@@ -899,8 +899,10 @@ mod tests {
             wafi_common::rand::u64(..)
         ))
         .unwrap();
-        let shared =
-            |_| Shared::new(config.clone(), crate::metrics::Metrics::new().redis_errors).unwrap();
+        let shared = |_| {
+            let metrics = crate::metrics::Metrics::new();
+            Shared::new(config.clone(), metrics.redis_errors, metrics.redis_unshared).unwrap()
+        };
         let (sa, sb) = (shared(0), shared(1));
         let (a, b) = (Inventory::default(), Inventory::default());
         a.record("shop", &[script("https://cdn.test/a.js")], ip(1));
