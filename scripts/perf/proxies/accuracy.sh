@@ -50,10 +50,15 @@ fi
 if [ -z "${FTW:-}" ]; then
   FTW=$OUT/ftw-cloud
   if [ ! -x "$FTW" ]; then
+    # go-ftw's pinned source and modules from scripts/dev/install-tools.sh
+    # eval (the job image has them), patched and built here, offline.
+    tools=${WAFI_EVAL_TOOLS:-/opt/wafi-eval-tools}
+    [ -d "$tools/goftw/src" ] || { echo "no $tools/goftw: scripts/dev/install-tools.sh eval installs it" >&2; exit 1; }
     src=$(mktemp -d)
     trap 'rm -rf "$src"' EXIT
-    curl -fsSL https://github.com/coreruleset/go-ftw/archive/refs/tags/v2.7.0.tar.gz | tar -xz -C "$src"
-    (cd "$src/go-ftw-2.7.0" && patch -s -p1 < "$HERE/go-ftw-cloud.patch" && CGO_ENABLED=0 go build -o "$FTW" .)
+    cp -r "$tools/goftw/src" "$src/ftw" && chmod -R u+w "$src/ftw"
+    (cd "$src/ftw" && patch -s -p1 < "$HERE/go-ftw-cloud.patch" \
+      && GOMODCACHE="$tools/go-mod" GOFLAGS=-mod=mod GOPROXY=off CGO_ENABLED=0 go build -o "$FTW" .) || exit 1
     rm -rf "$src"
   fi
 fi

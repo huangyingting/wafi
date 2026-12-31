@@ -41,6 +41,8 @@
 #             /opt/wafi-eval-tools (needs go): h2spec, h3spec (x86-64),
 #             smuggler, gorilla/websocket's Autobahn echo server, GoTestWAF
 #             with its test cases, BlazeHTTP's release (x86-64) and source,
+#             go-ftw's source (the proxy kit's CRS corpus runner; both with
+#             their Go modules, for the kits' patched builds),
 #             and the sources of AutoSpear, WAF-A-MoLE and waf-bypass (their
 #             Python packages are installed on the rig's client)
 #
@@ -73,6 +75,7 @@ SMUGGLER=2be871e6151ce85167a277fab21c74c851d8b20b
 GORILLA=v1.5.3
 GOTESTWAF=5daeba073823a57e79ba922beef0c2d92a8dd776 # 0.5.11
 BLAZEHTTP=0.3.0
+GOFTW=2.7.0
 AUTOSPEAR=97e7163f8568440bdeb9ce58e918ea6fa7d0bc54
 WAFAMOLE=4a2cb9438f874ec0d09acaa04402174cc6334880
 WAFBYPASS=887f2f9d4667bc72c89a1384e1445925a10413c4
@@ -101,6 +104,7 @@ declare -A SHA=(
   [gotestwaf-any]=09de65b11232f56b5dc6b570ba912b89d81ae5fd95511ba049b87f0a85c35265
   [blazehttp-x86_64]=b4bda6cbb452140f5f4343f37439304ea7619d0976592cf7997084d8bd412ece
   [blazehttp-src-any]=9f3ad0abb7cd9bc8d9e3857b3b08fe16cf875478f3093f8238b06fed60c51acb
+  [goftw-any]=956320478c13b37d770374f7c44c2be47a2059c1a26cd4f6f26af1162bde9832
   [autospear-any]=eee0998bc69ed05824393b2e57909f847eac229b5f42571d92de482dadcafcb6
   [wafamole-any]=362cea80e20566c90162a9a8499f6b28eaa869730cdeb4b2d0da22ee17bfed17
   [wafbypass-any]=bf77c6d68c2761dc0746011c0f10bac39bbbc835b144052881a857d675605e56
@@ -241,7 +245,9 @@ install_go() {
 install_eval() {
   local d=$EVAL_TOOLS go=/usr/local/go/bin/go
   [ -x "$go" ] || go=go
-  # (The Go module proxy drops a stream now and then.)
+  # The Go module proxy drops HTTP/2 streams now and then (INTERNAL_ERROR):
+  # HTTP/1.1, and three tries.
+  export GODEBUG=http2client=0
   retry() { local i; for i in 1 2 3; do "$@" && return; sleep 5; done; return 1; }
   $SUDO mkdir -p "$d" && $SUDO chown "$(id -u):$(id -g)" "$d"
   if [ ! -x "$d/h2spec-$H2SPEC/h2spec" ]; then
@@ -288,6 +294,15 @@ install_eval() {
     fi
     touch "$d/blazehttp-$BLAZEHTTP/.done"
   fi
+  if [ ! -f "$d/goftw-$GOFTW/.done" ]; then
+    say "go-ftw $GOFTW (source and modules)"
+    rm -rf "$d/goftw-$GOFTW"
+    fetch goftw "https://github.com/coreruleset/go-ftw/archive/refs/tags/v$GOFTW.tar.gz"
+    mkdir -p "$d/goftw-$GOFTW/src"
+    tar xzf "$DL/goftw" -C "$d/goftw-$GOFTW/src" --strip-components=1
+    (cd "$d/goftw-$GOFTW/src" && GOMODCACHE="$d/go-mod" retry "$go" mod download)
+    touch "$d/goftw-$GOFTW/.done"
+  fi
   # Sources only: name, commit, GitHub repository.
   local src name commit repo
   for src in "autospear $AUTOSPEAR u21h2/AutoSpear" "wafamole $WAFAMOLE AvalZ/WAF-A-MoLE" \
@@ -302,7 +317,7 @@ install_eval() {
   done
   # The pinned version of each, by a name without it (what the scripts use).
   local t
-  for t in "h2spec-$H2SPEC" "h3spec-$H3SPEC" "smuggler-$SMUGGLER" "wsecho-$GORILLA" "gotestwaf-$GOTESTWAF" "blazehttp-$BLAZEHTTP" \
+  for t in "h2spec-$H2SPEC" "h3spec-$H3SPEC" "smuggler-$SMUGGLER" "wsecho-$GORILLA" "gotestwaf-$GOTESTWAF" "blazehttp-$BLAZEHTTP" "goftw-$GOFTW" \
     "autospear-$AUTOSPEAR" "wafamole-$WAFAMOLE" "wafbypass-$WAFBYPASS"; do
     [ -e "$d/$t" ] && ln -sfn "$t" "$d/${t%%-*}"
   done

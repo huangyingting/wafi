@@ -238,11 +238,15 @@ if [ ! -x /usr/local/bin/caddy ]; then
   go=$(curl -fsSL 'https://go.dev/dl/?mode=json' | jq -r '.[0].version')
   curl -fsSL "https://go.dev/dl/$go.linux-amd64.tar.gz" | tar -xz -C /usr/local
   export PATH=/usr/local/go/bin:$HOME/go/bin:$PATH GOPATH=/root/go GOCACHE=/root/.cache/go
-  go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
+  # The Go module proxy drops HTTP/2 streams now and then (INTERNAL_ERROR):
+  # HTTP/1.1, and three tries.
+  export GODEBUG=http2client=0
+  retry() { local i; for i in 1 2 3; do "$@" && return; sleep 5; done; return 1; }
+  retry go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
   xcaddy_dir=$(mktemp -d)
   (
     trap 'rm -rf "$xcaddy_dir"' EXIT
-    cd "$xcaddy_dir" && /root/go/bin/xcaddy build --with github.com/corazawaf/coraza-caddy/v2 --output /usr/local/bin/caddy > /var/log/bench-xcaddy.log 2>&1
+    cd "$xcaddy_dir" && retry /root/go/bin/xcaddy build --with github.com/corazawaf/coraza-caddy/v2 --output /usr/local/bin/caddy > /var/log/bench-xcaddy.log 2>&1
   )
 fi
 cat > /etc/bench/Caddyfile <<CONF
