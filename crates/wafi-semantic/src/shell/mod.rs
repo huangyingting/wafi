@@ -628,8 +628,17 @@ fn has_script_ext_ci(target: &[u8], ext: &[u8]) -> bool {
     false
 }
 
+/// Bash's network pseudo-devices (`/dev/tcp/host/port`).
+fn is_net_device(word: &[u8]) -> bool {
+    word.contains(&b'/') && (contains_ci(word, b"/dev/tcp/") || contains_ci(word, b"/dev/udp/"))
+}
+
 /// Sensitive local file/device targets valid for both command args and shell redirections.
 fn is_sensitive_file_target(arg: &[u8]) -> bool {
+    // Every target below has one of these bytes: most words have none.
+    if !arg.iter().any(|&b| matches!(b, b'/' | b'.' | b':')) {
+        return false;
+    }
     contains_ci(arg, b"/etc/passwd")
         || contains_ci(arg, b"/etc/shadow")
         || contains_ci(arg, b"/etc/hosts")
@@ -936,6 +945,24 @@ fn check_powershell_node(node: &CommandNode, context: &'static str, best: &mut O
     let Some(cmd_word) = node.argv.first() else {
         return;
     };
+    // The base name below is the end of the word: most end in none of these.
+    const NAMES: [&[u8]; 6] = [
+        b"powershell",
+        b"powershell.exe",
+        b"pwsh",
+        b"pwsh.exe",
+        b"iex",
+        b"invoke-expression",
+    ];
+    if !NAMES.iter().any(|name| {
+        cmd_word
+            .norm
+            .len()
+            .checked_sub(name.len())
+            .is_some_and(|at| cmd_word.norm[at..].eq_ignore_ascii_case(name))
+    }) {
+        return;
+    }
     let (_, _, base) = split_command_path(&cmd_word.norm);
     if !matches!(base.len(), 3 | 4 | 8 | 10 | 14 | 17) {
         return;
@@ -1084,7 +1111,7 @@ fn judge_command(
 
     // 1. Reverse shell redirection (`/dev/tcp/...`, `/dev/udp/...`) in redirects or args.
     for r in &node.redirects {
-        if contains_ci(&r.target.norm, b"/dev/tcp/") || contains_ci(&r.target.norm, b"/dev/udp/") {
+        if is_net_device(&r.target.norm) {
             update_best(
                 best,
                 Finding {
@@ -1097,11 +1124,7 @@ fn judge_command(
             return;
         }
     }
-    if node
-        .argv
-        .iter()
-        .any(|a| contains_ci(&a.norm, b"/dev/tcp/") || contains_ci(&a.norm, b"/dev/udp/"))
-    {
+    if node.argv.iter().any(|a| is_net_device(&a.norm)) {
         update_best(
             best,
             Finding {
