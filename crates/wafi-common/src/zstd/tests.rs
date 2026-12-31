@@ -137,6 +137,43 @@ fn bad_frames_are_refused() {
 }
 
 #[test]
+fn an_empty_compressed_block_is_refused() {
+    // With a content size the frame fits, libzstd decodes in one pass and
+    // refuses it; streaming, 1.5.7 skips it (#204).
+    let refused = Error::Corrupt("compressed block under 2 bytes");
+    for size in [None, Some(1)] {
+        for last in [false, true] {
+            let mut blocks: Vec<(u32, u32, &[u8], bool)> =
+                vec![(0, 1, b"a", false), (2, 0, b"", last)];
+            if !last {
+                blocks.push((0, 0, b"", true));
+            }
+            let f = frame(&blocks, size, None);
+            assert_eq!(decode(&f), Err(refused.clone()), "{size:?} {last}");
+            for chunk in [1, 64] {
+                let e = via_read(&f, chunk).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_rle_block_in_an_empty_frame_is_refused() {
+    // Single segment, content size 0: the block maximum is 0 (RFC 8878
+    // §3.1.1.2.4), and an RLE block takes one byte (#204).
+    let mut f = MAGIC.to_le_bytes().to_vec();
+    f.extend_from_slice(&[0x20, 0]);
+    let empty_raw = [&f[..], &[1, 0, 0]].concat();
+    assert_eq!(decode(&empty_raw).unwrap(), b"");
+    f.extend_from_slice(&[3, 0, 0, 0]);
+    assert_eq!(
+        decode(&f),
+        Err(Error::Corrupt("RLE block in an empty frame"))
+    );
+}
+
+#[test]
 fn truncation_is_reported_as_such() {
     // No input, or part of a magic number, is a truncated frame (libzstd);
     // bytes no frame can start with are not.

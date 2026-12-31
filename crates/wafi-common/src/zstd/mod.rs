@@ -12,8 +12,12 @@
 //! delivers 8 MiB. Decoding is linear in input and output.
 //!
 //! What is accepted follows libzstd 1.5.7 (the `zstd` crate),
-//! checked by differential tests (tools/compare), with four deliberate
+//! checked by differential tests (tools/compare), with six deliberate
 //! differences, each refusing what libzstd lets through:
+//! - a compressed block of no bytes is refused (RFC 8878 gives one at least
+//!   two; libzstd 1.5.7 skips it when streaming and refuses it in one pass);
+//! - an RLE block in a frame of no content is refused: its one byte is over
+//!   the block maximum of 0 (libzstd checks that only when streaming);
 //! - legacy (pre-1.0, v0.1–0.7) frames are refused: HTTP's `zstd` is RFC 8878;
 //! - a match may reach back no further than the window (libzstd allows up
 //!   to its whole history buffer, which can be a block or two longer);
@@ -325,7 +329,7 @@ impl<'a> Decoder<'a> {
                 }
                 1 => {
                     if frame.block_max < 1 {
-                        return Err(Error::Corrupt("block larger than the block maximum"));
+                        return Err(Error::Corrupt("RLE block in an empty frame"));
                     }
                     let &b = body.first().ok_or(Error::Truncated)?;
                     if size > frame.block_max {
@@ -340,19 +344,15 @@ impl<'a> Decoder<'a> {
                         return Err(Error::Corrupt("block larger than the block maximum"));
                     }
                     let src = body.get(..size).ok_or(Error::Truncated)?;
-                    if size > 0 {
-                        let reach = block::Reach {
-                            produced: frame.produced,
-                            window: frame.window,
-                        };
-                        block::decode(
-                            src,
-                            &mut self.state,
-                            &mut self.hist,
-                            reach,
-                            frame.block_max,
-                        )?;
+                    // Only a raw block may be empty.
+                    if size == 0 {
+                        return Err(Error::Corrupt("compressed block under 2 bytes"));
                     }
+                    let reach = block::Reach {
+                        produced: frame.produced,
+                        window: frame.window,
+                    };
+                    block::decode(src, &mut self.state, &mut self.hist, reach, frame.block_max)?;
                     self.pos += 3 + size;
                     size
                 }
