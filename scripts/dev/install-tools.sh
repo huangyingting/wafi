@@ -25,7 +25,7 @@
 #             as /usr/local/bin/google-chrome
 #   docker    the Docker CLI (Pebble for the ACME test; the daemon is the
 #             host's)
-#   base      ca-certificates curl git jq python3 zstd xz-utils unzip rsync
+#   base      ca-certificates curl git jq python3 python3-yaml zstd xz-utils unzip rsync
 #             openssl sudo iproute2 procps kmod openssh-client (a rig job
 #             drives the proxy and backend over ssh and scp)
 #   build     build-essential pkg-config cmake libssl-dev
@@ -111,7 +111,7 @@ declare -A SHA=(
 )
 
 declare -A APT=(
-  [base]="ca-certificates curl git jq python3 zstd xz-utils unzip rsync openssl sudo iproute2 procps kmod openssh-client"
+  [base]="ca-certificates curl git jq python3 python3-yaml zstd xz-utils unzip rsync openssl sudo iproute2 procps kmod openssh-client"
   [build]="build-essential pkg-config cmake libssl-dev"
   [clang]="clang lld"
   [valgrind]="valgrind"
