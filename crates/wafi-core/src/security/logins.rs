@@ -33,6 +33,7 @@ use wafi_http_types::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Ur
 use super::RequestContext;
 use super::audit::SecurityEvent;
 use super::leaked::{Action, LeakCheck, LeakedConfig, NewPassword};
+use super::stuffing::DetectionConfig;
 use crate::App;
 use crate::api::selector::{is_json, media, multipart_ambiguous, strip_bom};
 use crate::paths::PathCase;
@@ -59,6 +60,8 @@ pub struct AccountConfig {
     pub key_file: Option<PathBuf>,
     /// Passwords checked against breaches.
     pub leaked_passwords: Option<LeakedConfig>,
+    /// Credential stuffing and brute force ([`super::stuffing`]).
+    pub detection: Option<DetectionConfig>,
 }
 
 impl AccountConfig {
@@ -184,6 +187,7 @@ pub struct Logins {
     key_file: Option<PathBuf>,
     log_usernames: bool,
     leaks: Option<Arc<LeakCheck>>,
+    detection: Option<Arc<DetectionConfig>>,
 }
 
 /// A password, held for the account checks; its `Debug` shows nothing.
@@ -302,18 +306,51 @@ impl Logins {
         if leaks.is_some() && compiled.is_empty() {
             tracing::warn!("account.leaked_passwords checks nothing: no site declares logins");
         }
+        let detection = account
+            .detection
+            .as_ref()
+            .map(|c| c.validate().map(|()| c).context("account.detection"))
+            .transpose()?
+            .filter(|c| c.mode != crate::mode::Mode::Off)
+            .map(|c| Arc::new(c.clone()));
+        if detection.is_some() && compiled.is_empty() {
+            tracing::warn!("account.detection watches nothing: no site declares logins");
+        }
+        if detection.is_some() && config.security.redis.is_some() && key_file.is_none() {
+            tracing::warn!(
+                "account.detection shares Redis without account.key_file: gateways whose state_dir differs count accounts apart"
+            );
+        }
+        if detection.is_some() && config.security.redis.is_some() && key_file.is_none() {
+            tracing::warn!(
+                "account.detection shares Redis without account.key_file: gateways whose state_dir differs count accounts apart"
+            );
+        }
         Ok(Logins {
             sites: compiled,
             key,
             key_file,
             log_usernames: account.log_usernames,
             leaks,
+            detection,
         })
     }
 
     /// The leaked-password check, when `[account.leaked_passwords]` is set.
     pub(crate) fn leaks(&self) -> Option<&Arc<LeakCheck>> {
         self.leaks.as_ref()
+    }
+
+    /// `[account.detection]`, unless off.
+    pub(crate) fn detection(&self) -> Option<&Arc<DetectionConfig>> {
+        self.detection.as_ref()
+    }
+
+    /// The sites with logins declared.
+    pub(crate) fn sites(&self) -> Vec<&str> {
+        let mut sites: Vec<&str> = self.sites.keys().map(String::as_str).collect();
+        sites.sort_unstable();
+        sites
     }
 
     /// The endpoint a request is for. `path`: after the site's rewrites.
@@ -665,7 +702,7 @@ impl Step {
 }
 
 /// Whether the client holds a challenge clearance.
-fn cleared(app: &App, ctx: &RequestContext, headers: &HeaderMap) -> bool {
+pub(super) fn cleared(app: &App, ctx: &RequestContext, headers: &HeaderMap) -> bool {
     super::challenge::cookie_value(headers).is_some_and(|cookie| {
         let user_agent = headers
             .get(header::USER_AGENT)

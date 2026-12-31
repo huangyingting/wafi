@@ -3436,6 +3436,9 @@ bola_suspect = 8                # suspected BOLA (APIs, below)
 antivirus = 10                  # an infected upload
 schema = 2                      # a request body against its JSON Schema
 "account:leaked_attempt" = 5    # a refused login with a leaked password
+"account:username_targeted" = 2 # a failed login at an attacked account
+"account:distributed_bruteforce" = 2
+"account:stuffing" = 3          # a failed login while trying many accounts
 # behavior:<name> signals: the behaviour detector's own points (below)
 
 [[reputation.ladder]]
@@ -3887,6 +3890,72 @@ cache_mb = 32                        # range answers, kept a day
   the application refuses gives the client the reputation signal
   `account:leaked_attempt` (5 points by default): the mark of credential
   stuffing.
+
+#### Credential stuffing and brute force
+
+Failed logins at the declared endpoints, counted per account (by the HMAC of
+its user name), per address and per site. Off unless the policy has the
+table. No account is ever locked, so an attacker cannot shut its owner out:
+an attack on an account is answered with a challenge or a short delay, and
+only an address that has itself failed is refused.
+
+```toml
+[account.detection]
+mode = "block"            # detect (default): record only | block | off
+window_secs = 600         # failures are counted over this window
+username_failures = 10    # failures of one account, from anywhere
+username_ips = 5          # addresses that failed for one account
+ip_usernames = 5          # accounts one address failed for
+address_failures = 10     # one address at one account, then refused
+stuffing_failures = 50    # an address trying many accounts, then refused
+protect_secs = 900        # how long an account or address stays flagged
+known_secs = 2592000      # how long a successful sign-in trusts its address
+api = "delay"             # clients that solve no challenge: delay | block
+delay_ms = 500            # doubled with each failure of the address
+max_delay_ms = 5000       # at most 10000
+# Every login of a site is challenged while failures spike:
+login_mode = { failure_ratio = 0.5, min_attempts = 200, factor = 5.0, for_secs = 900 }
+```
+
+| Detection | When | Then, in `block` mode |
+| --- | --- | --- |
+| `username_targeted`, `distributed_bruteforce` | `username_failures` of one account; failures for it from `username_ips` addresses | logins to that account are challenged |
+| `stuffing` | one address failed for `ip_usernames` accounts | its logins are challenged; refused after `stuffing_failures` |
+| `address_bruteforce` | `address_failures` of one address at one account | that address is refused at that account (429) |
+| `login_mode` | a site's failures are over `failure_ratio` of `min_attempts` attempts and `factor` times their average | every login of the site is challenged for `for_secs` (0: never) |
+| `suspicious_success` | a sign-in from a new address after failures for the account | recorded only |
+
+- **Challenged** means: a browser (a request that accepts HTML) gets the
+  proof-of-work page until it holds a clearance. Any other client is delayed
+  and then forwarded; with `api = "block"` it is refused instead once its
+  address has failed for that account. At most 4096 requests wait at once;
+  past that the delay is skipped.
+- **The owner:** an address that signed in to the account in the last
+  `known_secs` is not challenged or delayed, whatever others do.
+- **Guesses sent at once** are held too: from an address not yet known for
+  the account, at most `2 × address_failures` attempts that have not
+  succeeded reach the application in a window.
+- **What is counted:** logins and password changes whose outcome matched
+  `failure` or `success`; signups are not judged. IPv6 addresses count by
+  /64.
+- **Several instances:** with `[security.redis]` the counts are shared; give
+  every instance the same `[account] key_file`, or an account's HMAC differs
+  between them. Without Redis, or while it fails, each instance counts in
+  bounded local maps.
+- **Records:** `wafi_gateway_login_detections_total{site,detection}`,
+  `wafi_gateway_login_actions_total{site,action,enforced}` (in `detect` mode,
+  `enforced="no"` shows what `block` would do), and audit events (source
+  `login_detection`, rule `login.<detection>` or `login.refused`, the user
+  as an HMAC). In `block` mode a failing address also gets the reputation
+  signals `account:username_targeted`, `account:distributed_bruteforce` and
+  `account:stuffing`.
+- **Operator switch:** `GET /admin/v1/security/login_protection` lists the
+  sites in login protection mode; `PUT
+  /admin/v1/security/login_protection/{site}` (optionally `{"secs": 3600}`)
+  turns it on, `DELETE` turns it off.
+
+Refusals do not replace a rate limit on the login path: add one where floods
+of attempts matter.
 
 ### Operators, policy versions, false positives, virtual patches
 

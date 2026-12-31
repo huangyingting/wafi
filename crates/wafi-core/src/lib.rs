@@ -548,6 +548,14 @@ pub fn admin_router(gw: Arc<Gateway>) -> Router {
                 .put(admin::put_under_attack)
                 .delete(admin::delete_under_attack),
         )
+        .route(
+            "/admin/v1/security/login_protection",
+            get(admin::login_protection),
+        )
+        .route(
+            "/admin/v1/security/login_protection/{site}",
+            put(admin::put_login_protection).delete(admin::delete_login_protection),
+        )
         .route("/admin/v1/security/enforcement", get(admin::enforcement))
         .route("/admin/v1/security/intel", get(admin::intel))
         .route("/admin/v1/security/overview", get(admin::overview))

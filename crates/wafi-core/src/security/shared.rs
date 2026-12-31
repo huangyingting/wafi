@@ -934,6 +934,56 @@ impl Shared {
         }
     }
 
+    /// Short-lived values (login detection) under this deployment's prefix,
+    /// in one round trip.
+    pub async fn values(&self, suffixes: &[String]) -> anyhow::Result<Vec<Option<String>>> {
+        let conn = self.connection().await?;
+        let keys: Vec<String> = suffixes.iter().map(|s| self.key(s)).collect();
+        let mut args: Vec<&[u8]> = vec![b"MGET"];
+        args.extend(keys.iter().map(|k| k.as_bytes()));
+        let crate::redis::Value::Array(items) = conn.cmd(&args).await? else {
+            anyhow::bail!("MGET gave no array");
+        };
+        anyhow::ensure!(items.len() == keys.len(), "MGET gave the wrong count");
+        items.into_iter().map(crate::redis::Value::text).collect()
+    }
+
+    /// Set a short-lived value for `ttl` seconds; whether none was set.
+    /// `keep`: an existing one is left as it is.
+    pub async fn put_value(
+        &self,
+        suffix: &str,
+        value: &str,
+        ttl: u64,
+        keep: bool,
+    ) -> anyhow::Result<bool> {
+        let conn = self.connection().await?;
+        let key = self.key(suffix);
+        let ttl = ttl.max(1).to_string();
+        let set: [&[u8]; 6] = [
+            b"SET",
+            key.as_bytes(),
+            value.as_bytes(),
+            b"EX",
+            ttl.as_bytes(),
+            b"NX",
+        ];
+        let new = !matches!(conn.cmd(&set).await?, crate::redis::Value::Nil);
+        if !new && !keep {
+            conn.cmd(&set[..5]).await?;
+        }
+        Ok(new)
+    }
+
+    /// Delete short-lived values.
+    pub async fn forget(&self, suffixes: &[String]) -> anyhow::Result<()> {
+        let conn = self.connection().await?;
+        for suffix in suffixes {
+            conn.del(&self.key(suffix)).await?;
+        }
+        Ok(())
+    }
+
     /// Persist a site's updated OpenAPI contract JSON in Redis, with when it
     /// was made (Unix seconds), and notify peer gateway instances to
     /// hot-reload it.

@@ -648,6 +648,82 @@ pub async fn delete_under_attack(State(gw): State<Arc<Gateway>>) -> Response {
     StatusCode::NO_CONTENT.into_response()
 }
 
+/// The sites with logins declared, and which are in login protection mode
+/// (`account.detection`, #67).
+pub async fn login_protection(State(gw): State<Arc<Gateway>>) -> Response {
+    let security = &gw.app.security;
+    let policy = security.policy.load_full();
+    let sites = policy.logins.sites();
+    Json(
+        security
+            .stuffing
+            .status(security.state.shared.as_deref(), &sites)
+            .await,
+    )
+    .into_response()
+}
+
+#[derive(serde::Deserialize, Default)]
+pub struct LoginProtectionRequest {
+    secs: Option<u64>,
+}
+
+pub async fn put_login_protection(
+    State(gw): State<Arc<Gateway>>,
+    Path(site): Path<String>,
+    body: Option<Json<LoginProtectionRequest>>,
+) -> Response {
+    let default = gw
+        .app
+        .security
+        .policy
+        .load()
+        .logins
+        .detection()
+        .map_or(900, |d| d.login_mode.for_secs.max(1));
+    let secs = body.and_then(|Json(b)| b.secs).unwrap_or(default);
+    if !(1..=7 * 86_400).contains(&secs) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "secs must be 1 to 604800"})),
+        )
+            .into_response();
+    }
+    set_login_protection(&gw, &site, Some(secs)).await
+}
+
+pub async fn delete_login_protection(
+    State(gw): State<Arc<Gateway>>,
+    Path(site): Path<String>,
+) -> Response {
+    set_login_protection(&gw, &site, None).await
+}
+
+async fn set_login_protection(gw: &Arc<Gateway>, site: &str, secs: Option<u64>) -> Response {
+    let security = &gw.app.security;
+    let policy = security.policy.load_full();
+    if policy.logins.detection().is_none() || !policy.logins.sites().contains(&site) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "no account.detection, or no logins on this site"})),
+        )
+            .into_response();
+    }
+    tracing::warn!(site, ?secs, "login protection mode set by an operator");
+    security
+        .stuffing
+        .set_mode(security.state.shared.as_deref(), site, secs)
+        .await;
+    record(
+        &gw.app,
+        if secs.is_some() { "on" } else { "off" },
+        "admin",
+        String::new(),
+        Some(format!("login_protection {site}")),
+    );
+    login_protection(State(gw.clone())).await
+}
+
 /// What the driver must enforce now (bans as networks, throttles, the
 /// SYN factor), for the XDP guard.
 pub fn enforcement_snapshot(security: &crate::security::Security) -> wafi_common::json::Value {

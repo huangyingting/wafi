@@ -81,6 +81,7 @@ const OPERATOR_WRITES: &[&str] = &[
     "/admin/v1/security/throttles",
     "/admin/v1/security/asn_flags",
     "/admin/v1/security/under_attack",
+    "/admin/v1/security/login_protection",
     "/admin/v1/cache",
 ];
 

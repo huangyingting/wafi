@@ -36,6 +36,7 @@ request's fate (`crates/wafi-core/src/security/shared.rs`):
 | Bans, network bans, throttles, JA4 bans (by TLS client fingerprint), flagged networks | Redis hashes, announced to every instance over pub/sub (`crates/wafi-gateway/tests/it/shared_state.rs`) |
 | Rate-limit and auto-ban counters, behaviour detector counts | one Redis counter per window |
 | Reputation scores | summed in Redis (an atomic decay-and-add) |
+| Login detection (`account.detection`): failure counts, flagged accounts and addresses, known addresses, login protection mode | Redis keys with expiry; instances need the same `account.key_file` |
 | The under-attack mode | a Redis key, announced |
 | Policy versions (canary, then all) | Redis, announced; each instance reports its version |
 | Virtual patches | Redis, announced |

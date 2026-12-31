@@ -261,10 +261,10 @@ pub(crate) fn challenge_response(
     handler: Option<&dyn SiteHandler>,
 ) -> Response {
     // Challenges of enforcement (reputation, under attack, a flagged
-    // network) and of a leaked password carry their name as their source;
+    // network) and of the account checks carry their name as their source;
     // the rest are rules'.
     let source = match rule {
-        "reputation" | "under_attack" | "asn" | "leaked_password" => rule,
+        "reputation" | "under_attack" | "asn" | "leaked_password" | "login_detection" => rule,
         _ => "rule",
     };
     let event = SecurityEvent::new(ctx, method.as_str(), uri, headers, "challenge", source, 403);

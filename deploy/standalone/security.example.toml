@@ -214,6 +214,10 @@ waf = { disable_rules = ["942440"] }    # appended to the profile's
 # source = "hibp"                      # or "file", with file = an index
 # action = "header"                    # header | challenge | block | log
 # new_password = "header"              # header | reject | log
+# Credential stuffing and brute force: challenged or delayed, never an
+# account locked (docs/gateway.md has every setting).
+# [account.detection]
+# mode = "detect"                      # detect | block | off
 
 # The route "/ai/v1/" of site app is served by the LLM API (kind = "llm"):
 # the built-in "llm" profile, personal data blocked on this route.

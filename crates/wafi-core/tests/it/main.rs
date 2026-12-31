@@ -27,6 +27,7 @@ mod security_invariants;
 mod shared_bola;
 mod slow_upstream_resilience;
 mod structured_bodies;
+mod stuffing;
 mod tap;
 mod tcp;
 mod udp;

@@ -44,6 +44,8 @@ pub struct Metrics {
     pub logins: IntCounterVec,
     pub leaked_passwords: IntCounterVec,
     pub leaked_check_errors: IntCounterVec,
+    pub login_detections: IntCounterVec,
+    pub login_actions: IntCounterVec,
     pub tcp_connections: IntCounterVec,
     pub tcp_active: IntGaugeVec,
     pub tcp_bytes: IntCounterVec,
@@ -276,6 +278,22 @@ impl Metrics {
             &["reason"],
         )
         .unwrap();
+        let login_detections = IntCounterVec::new(
+            Opts::new(
+                "login_detections_total",
+                "Login attacks found (account.detection), by site and detection",
+            ),
+            &["site", "detection"],
+        )
+        .unwrap();
+        let login_actions = IntCounterVec::new(
+            Opts::new(
+                "login_actions_total",
+                "Logins challenged, delayed or refused (enforced=no: detect mode)",
+            ),
+            &["site", "action", "enforced"],
+        )
+        .unwrap();
         let tcp_connections = IntCounterVec::new(
             Opts::new(
                 "tcp_connections_total",
@@ -472,6 +490,8 @@ impl Metrics {
             Box::new(csp_reports.clone()),
             Box::new(logins.clone()),
             Box::new(leaked_passwords.clone()),
+            Box::new(login_detections.clone()),
+            Box::new(login_actions.clone()),
             Box::new(leaked_check_errors.clone()),
             Box::new(tcp_connections.clone()),
             Box::new(tcp_active.clone()),
@@ -535,6 +555,8 @@ impl Metrics {
             csp_reports,
             logins,
             leaked_passwords,
+            login_detections,
+            login_actions,
             leaked_check_errors,
             tcp_connections,
             tcp_active,

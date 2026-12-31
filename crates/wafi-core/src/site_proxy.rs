@@ -1268,6 +1268,32 @@ async fn handle_inner(
         crate::edge_guard::ensure_request_id(&mut ctx);
     }
     prepare(&app, &site, route, &ctx, &ctx.host, &parts, &mut headers);
+    // A login to an account or from an address under attack is challenged,
+    // delayed or refused (`account.detection`).
+    if let Some(login) = &login
+        && let Some(detection) = policy.logins.detection()
+    {
+        crate::edge_guard::ensure_request_id(&mut ctx);
+        if let Some(refused) = Box::pin(app.security.stuffing.guard(
+            &app,
+            detection,
+            &site.name,
+            login,
+            &ctx,
+            (&parts.method, &parts.uri, &parts.headers),
+        ))
+        .await
+        {
+            log.finish(
+                &app,
+                &site,
+                refused.status().as_u16(),
+                None,
+                "rejected:login_detection",
+            );
+            return refused;
+        }
+    }
     // A declared login whose password is leaked is marked for the upstream
     // or refused, before anything is sent to it.
     if let Some(login) = &mut login
@@ -1603,6 +1629,18 @@ async fn handle_inner(
                         &response_parts.headers,
                     ) {
                         app.security.signal(ctx.ip, signal).await;
+                    }
+                    if let Some(detection) = policy.logins.detection() {
+                        Box::pin(app.security.stuffing.answered(
+                            &app,
+                            detection,
+                            &site.name,
+                            login,
+                            login.outcome(code.as_u16(), &response_parts.headers),
+                            &ctx,
+                            (&parts.method, &parts.uri, &parts.headers),
+                        ))
+                        .await;
                     }
                 }
                 let mut response_body = response_body;

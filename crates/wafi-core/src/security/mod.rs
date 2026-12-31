@@ -28,6 +28,7 @@ pub mod reputation;
 pub mod rule_stats;
 pub mod shared;
 pub mod state;
+pub mod stuffing;
 pub mod under_attack;
 pub mod volumetric;
 pub mod waf_tuning;
@@ -331,6 +332,7 @@ pub struct Security {
     pub rule_stats: rule_stats::RuleStats,
     /// The script inventory `client_scripts` reports make (#79).
     pub client_scripts: client_scripts::Inventory,
+    pub(crate) stuffing: stuffing::Tracker,
     /// Virtual patches in force, and where they are kept.
     pub patches: Current<patches::PatchSet>,
     pub patch_store: patches::PatchStore,
@@ -453,6 +455,7 @@ impl Security {
             distribution,
             rule_stats: rule_stats::RuleStats::default(),
             client_scripts: client_scripts::Inventory::open(state_dir.as_deref()),
+            stuffing: stuffing::Tracker::default(),
             patches: Current::from_pointee(patch_set),
             patch_store: match &shared {
                 Some(shared) => patches::PatchStore::Redis(shared.clone()),
@@ -702,6 +705,7 @@ impl Security {
                     }
                     this.distinct.sweep(state::now());
                     let now = state::now();
+                    this.stuffing.sweep(now);
                     if this.patches.load().patches.iter().any(|p| !p.live(now)) {
                         this.refresh_patches().await;
                     }
