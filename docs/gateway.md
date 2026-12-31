@@ -57,6 +57,7 @@ reference: look up the section you need.
 - [Security policy](#security-policy)
   - [Rules](#rules), [Bots](#bots)
   - [Profiles: how each site and route is protected](#profiles-how-each-site-and-route-is-protected)
+  - [Uploads](#uploads): accepted file types
   - [Deep inspection](#deep-inspection-proxy-and-static-sites-and-routes): responses, uploads, WebSocket messages
   - [LLM protection](#llm-protection): personal data, credentials, prompt injection, Content Safety
   - [Edge protection and DDoS](#edge-protection-and-ddos): connection limits, TLS, the compute pool, XDP
@@ -2142,6 +2143,7 @@ rules = ["200002-200016"]               # the default
 | `waf.disable_rules` | rule IDs or ranges turned off (`"942100"`, `"942100-942199"`) |
 | `waf.exclusions` | `{ rules or tags, target }`: a variable (`ARGS:search`, `REQUEST_COOKIES:session`) the listed rules (single IDs) or the rules with the listed CRS tags (`attack-xss`) do not read. No `path`: an exclusion for some paths is set on the route that serves them, so it covers exactly the requests that route serves (add a route, with the site's upstreams, where the paths have none) |
 | `waf.allowed_methods`, `waf.allowed_content_types` | replace the scope's default lists ([WAF](#waf); gRPC sites keep gRPC's content types) |
+| `waf.uploads` | `{ mode, extensions }`: the file types uploads may have; absent, any ([Uploads](#uploads)) |
 | `api` | API protection (below, under [APIs](#behaviour-client-checks-threat-intelligence-apis)): per site, its state being the site's; refused on routes and `[defaults]` |
 | `llm` | [LLM protection](#llm-protection), for the scopes the LLM API serves |
 | `inspect_responses`, `response_limit_bytes`, `response_types`, `scan_uploads`, `websocket` | [deep inspection](#deep-inspection-proxy-and-static-sites-and-routes), proxy and static scopes |
@@ -2193,6 +2195,45 @@ floor: waf.mode >= detect, CRS classes [protocol], rules ["200002-200016"]
 
 The audit log records the site, route and profile of each WAF decision
 (`site`, `route`, `profile`).
+
+### Uploads
+
+For a route that takes files:
+
+```toml
+[sites.app.routes."/upload/".waf]
+uploads = { extensions = ["jpg", "jpeg", "png", "pdf"] }  # mode = "block" by default
+allowed_content_types = ["multipart/form-data", "image/jpeg", "image/png", "application/pdf"]
+```
+
+Off unless set; needs `[waf]`; `waf.mode = "off"` turns it off
+with the rest of the WAF.
+
+**Accepted file types (`waf.uploads`).** `mode` is `block` (the default:
+403, rule 210120), `detect` (recorded, never refused, rule 210110) or
+`off`. `extensions` are matched in any case, without the dot (`tar.gz` is
+`gz`); `[]` accepts no file. Lists replace: a route's list replaces the
+site's.
+
+Judged: every multipart file name, and the `X-Filename`, `X_Filename`,
+`X-File-Name` and `Content-Disposition` headers of the request. A name
+passes only when its last extension is listed. Refused:
+
+- no extension, or anything after it (`photo.jpg.`, `photo.jpg `);
+- `:` or `;` in the name (NTFS streams, IIS) or a control character;
+- a server script's extension earlier in the name (`shell.php.jpg`), unless
+  listed;
+- a percent-encoded dot, slash, `:`, `;` or control character
+  (`shell%2ephp.jpg`);
+- a part with `filename*` (some applications read it instead of `filename`);
+- multipart other than `multipart/form-data` (its files are not read);
+- a `Content-Disposition` header naming a file in any form but
+  `attachment; filename="..."` or `inline; filename="..."`.
+
+An empty name (a file input left empty) passes. Not judged: a name the
+application takes from elsewhere (the path of a `PUT`, a JSON field), and
+the content, which may be anything whatever its name: scan it
+(`scan_uploads`) and keep uploads where nothing runs them.
 
 ### Deep inspection (proxy and static sites and routes)
 

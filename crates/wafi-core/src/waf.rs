@@ -218,13 +218,16 @@ pub struct RequestHead<'a> {
 /// modsecurity.conf-recommended) and the semantic rules' verdicts
 /// (210004/210005: a finding, 210101/210102 the same in `detect`; their
 /// inspection rules 210001–210003 also log incomplete inspections, which
-/// are not detections) are detections too.
+/// are not detections) and a refused upload (`waf.uploads`, 210120, or
+/// 210110 in `detect`) are detections too.
 fn attack_rule(id: &str) -> bool {
     id.parse::<u32>().is_ok_and(|n| {
         (((911_000..945_000).contains(&n) || (950_000..957_000).contains(&n)) && n % 1000 >= 100)
             || (200_002..=200_016).contains(&n)
             || (210_004..=210_005).contains(&n)
             || (210_101..=210_102).contains(&n)
+            || n == 210_110
+            || n == 210_120
     })
 }
 

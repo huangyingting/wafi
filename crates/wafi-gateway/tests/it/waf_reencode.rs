@@ -189,6 +189,11 @@ struct Running {
 /// A gateway with the default rules blocking, one proxy site, TLS and
 /// HTTP/3.
 async fn start() -> Running {
+    start_with("[defaults]\nwaf = { mode = \"block\" }\n").await
+}
+
+/// [`start`] with the security policy `policy`.
+async fn start_with(policy: &str) -> Running {
     let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend = upstream.local_addr().unwrap();
     let ok = || async { "ok" };
@@ -200,11 +205,7 @@ async fn start() -> Running {
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     std::fs::write(dir.join("cert.pem"), generated.cert.pem()).unwrap();
     std::fs::write(dir.join("key.pem"), generated.signing_key.serialize_pem()).unwrap();
-    std::fs::write(
-        dir.join("policy.toml"),
-        "[defaults]\nwaf = { mode = \"block\" }\n",
-    )
-    .unwrap();
+    std::fs::write(dir.join("policy.toml"), policy).unwrap();
     let config = Config {
         security: SecurityConfig {
             policy_file: Some(dir.join("policy.toml")),
@@ -293,6 +294,47 @@ async fn an_attack_is_refused_in_every_encoding() {
         let passed = differing(&waf, FILE_CARRIERS, name, true);
         if !passed.is_empty() {
             wrong.push(format!("file name {i} passes in: {passed:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A route's accepted upload types (`waf.uploads`) judge the name in every
+/// multipart spelling: the accepted pass in all of them, the rest, double
+/// extensions and trailing dots and spaces included, are refused in all.
+#[tokio::test]
+async fn an_upload_allow_list_holds_in_every_encoding() {
+    let running = start_with(
+        "[defaults]\nwaf = { mode = \"block\" }\n\
+         [sites.app]\nwaf = { uploads = { extensions = [\"png\", \"jpg\"] } }\n",
+    )
+    .await;
+    let waf = running.app.waf().expect("the WAF is loaded");
+    let mut wrong = Vec::new();
+    for (i, name) in ["photo.png", "PHOTO.JPG", "my.photos.2024.png"]
+        .iter()
+        .enumerate()
+    {
+        for carrier in differing(&waf, FILE_CARRIERS, name, false) {
+            wrong.push(format!("accepted name {i} refused in: {carrier}"));
+        }
+    }
+    for (i, name) in [
+        "tool.exe",
+        "photo",
+        "photo.png.",
+        "photo.png ",
+        "photo.png.exe",
+        "shell.phtml.png",
+        "photo.jpg::$DATA",
+        "shell%2ephp.png",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let passed = differing(&waf, FILE_CARRIERS, name, true);
+        if !passed.is_empty() {
+            wrong.push(format!("refused name {i} passes in: {passed:?}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

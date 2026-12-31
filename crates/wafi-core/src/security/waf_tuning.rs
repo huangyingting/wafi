@@ -24,12 +24,16 @@
 //! semantic verdicts (210004/210005), with `tx.wafi_crs_detect` or
 //! `tx.wafi_semantic_detect` set for the rules that record what they would
 //! have blocked (crates/wafi-core/waf/modes-*.conf).
+//!
+//! `waf.uploads` (the file types accepted) is rules of the preset too: they
+//! mark a refused upload, which one shared pair of rules after the presets
+//! refuses (210120) or records (210110).
 
 use std::fmt::Write;
 
 use anyhow::{Context, bail, ensure};
 
-use super::profiles::{CrsClass, WafScope};
+use super::profiles::{CrsClass, Uploads, WafScope};
 use crate::mode::Mode;
 use crate::scope::ScopeKey;
 
@@ -104,6 +108,39 @@ const SEMANTIC_CRS_THRESHOLD: &str = "210010";
 /// The CRS's rules past its initialization, and its blocking evaluations.
 const CRS_RULES: &str = "911000-999999";
 const CRS_BLOCKING: &[&str] = &["949110-949111", "959100-959101"];
+
+/// Where an upload's file name is: multipart file names, and the headers
+/// CRS reads them from.
+const UPLOAD_NAMES: &str =
+    "FILES|REQUEST_HEADERS:X-Filename|REQUEST_HEADERS:X_Filename|REQUEST_HEADERS:X-File-Name";
+
+/// Extensions a web server runs wherever they are in a name (Apache's
+/// multiple extensions, IIS): refused before the accepted last extension
+/// too, unless accepted themselves.
+const SERVER_SCRIPTS: &[&str] = &[
+    "php[0-9]?",
+    "phtml",
+    "pht",
+    "phar",
+    "phps",
+    "asp",
+    "aspx",
+    "ashx",
+    "asmx",
+    "cer",
+    "asa",
+    "jsp",
+    "jspx",
+    "shtml",
+    "cgi",
+    "pl",
+    "py",
+    "rb",
+];
+
+/// The variable a preset's rules set for an upload that is refused: where
+/// the name is, and the name.
+const UPLOAD_REFUSED: &str = "tx.wafi_upload_refused";
 
 const FIRST_ID: u32 = 9_000_100;
 
@@ -199,11 +236,12 @@ fn token_list(values: &[String], what: &str) -> anyhow::Result<()> {
 struct Body {
     actions: Vec<String>,
     paths: Vec<(String, String)>,
+    uploads: Option<Uploads>,
 }
 
 impl Body {
     fn is_empty(&self) -> bool {
-        self.actions.is_empty() && self.paths.is_empty()
+        self.actions.is_empty() && self.paths.is_empty() && self.uploads.is_none()
     }
 
     /// The preset of a scope's settings.
@@ -317,7 +355,127 @@ impl Body {
                 .collect();
             paths.push((ctls.join(","), pattern));
         }
-        Ok(Self { actions, paths })
+        if p.uploads.as_ref().is_some_and(|u| u.mode == Mode::Detect) {
+            actions.push("setvar:tx.wafi_uploads_detect=1".into());
+        }
+        Ok(Self {
+            actions,
+            paths,
+            uploads: p.uploads.clone(),
+        })
+    }
+}
+
+/// The rules that mark an upload the scope does not accept (`setvar`
+/// [`UPLOAD_REFUSED`]), numbered by `next`.
+fn render_uploads(out: &mut String, next: &mut impl FnMut() -> u32, uploads: &Uploads, tag: &str) {
+    let accepted: Vec<String> = uploads
+        .extensions
+        .iter()
+        .map(|e| regex::escape(e))
+        .collect();
+    // No accepted extension: only the empty name of a file input left empty.
+    let accepted = accepted.join("|");
+    let name = if accepted.is_empty() {
+        String::new()
+    } else {
+        // Directories before the name (an old browser's path) aside; no
+        // control characters; no `:` (NTFS streams) or `;` (IIS) in the
+        // name; nothing, not even a dot or a space, after the extension.
+        format!(r"(?:(?:[^\x00-\x1f\x7f]*[/\x5c])?[^\x00-\x1f\x7f/\x5c:;]*\.(?:{accepted}))?")
+    };
+    let quoted = if accepted.is_empty() {
+        r"\x22\x22".to_string()
+    } else {
+        format!(
+            r"(?:\x22(?:[^\x22\x5c\x00-\x1f\x7f:;/]*\.(?:{accepted}))?\x22|[^\x22\s;\x5c:/]*\.(?:{accepted}))"
+        )
+    };
+    // A request's own `Content-Disposition` (a raw upload names its file
+    // there): exactly this, or refused.
+    let disposition = format!(r"(?i)^\s*(?:attachment|inline)\s*;\s*filename\s*=\s*{quoted}\s*\z");
+    // A server script's extension before the last one, or an encoded dot,
+    // slash, `:`, `;` or control character, which an application that
+    // decodes the name reads differently.
+    let scripts: Vec<&str> = SERVER_SCRIPTS
+        .iter()
+        .copied()
+        .filter(|s| {
+            !uploads
+                .extensions
+                .iter()
+                .any(|e| e == s || (*s == "php[0-9]?" && e.starts_with("php")))
+        })
+        .collect();
+    let scripts = if scripts.is_empty() {
+        String::new()
+    } else {
+        format!(r"\.(?:{})[. \t]|", scripts.join("|"))
+    };
+    let hidden = format!(r"(?i)(?:{scripts}%(?:[01][0-9a-f]|2[ef]|3[ab]|5c))");
+    let mark = format!("setvar:'{UPLOAD_REFUSED}=%{{MATCHED_VAR_NAME}}: %{{MATCHED_VAR}}'");
+    let head = |id: u32| format!("\"id:{id},phase:2,pass,nolog,t:none{tag}");
+    let _ = writeln!(
+        out,
+        "SecRule {UPLOAD_NAMES} \"!@rx (?i)^{name}\\z\" {},{mark}\"",
+        head(next())
+    );
+    let _ = writeln!(
+        out,
+        "SecRule {UPLOAD_NAMES}|REQUEST_HEADERS:Content-Disposition \"@rx {hidden}\" {},{mark}\"",
+        head(next())
+    );
+    let _ = writeln!(
+        out,
+        "SecRule REQUEST_HEADERS:Content-Disposition \"@rx (?i)filename\" {},chain\"",
+        head(next())
+    );
+    let _ = writeln!(
+        out,
+        "  SecRule REQUEST_HEADERS:Content-Disposition \"!@rx {disposition}\" \"t:none,{mark}\""
+    );
+    // A part's `filename*` is read by some applications instead of the
+    // `filename` judged above; browsers send none (RFC 7578 §4.2).
+    let _ = writeln!(
+        out,
+        "SecRule MULTIPART_PART_HEADERS \"@rx (?i)\\bfilename\\s*\\*\" {},{mark}\"",
+        head(next())
+    );
+    // Multipart other than form-data: its files are not read.
+    let _ = writeln!(
+        out,
+        "SecRule REQUEST_HEADERS:Content-Type \"@rx (?i)multipart/\" {},chain\"",
+        head(next())
+    );
+    let _ = writeln!(
+        out,
+        "  SecRule REQUEST_HEADERS:Content-Type \"!@rx (?i)^multipart/form-data[ \\t]*(?:;|\\z)\" \"t:none,{mark}\""
+    );
+}
+
+/// The verdict on what [`render_uploads`] marked, after every preset:
+/// refused (210120), or recorded where the scope is in `detect` (210110).
+fn render_upload_verdicts(out: &mut String) {
+    let message = "Upload of a file type this scope does not accept";
+    for (id, what, detect, actions) in [
+        (210120, "", "@eq 0", "deny,status:403"),
+        (210110, " (detect)", "@gt 0", "pass"),
+    ] {
+        let detect_tag = if what.is_empty() {
+            ""
+        } else {
+            ",tag:'wafi-detect'"
+        };
+        let _ = writeln!(
+            out,
+            "SecRule &{} \"@gt 0\" \"id:{id},phase:2,{actions},log,t:none,severity:'CRITICAL',\
+             msg:'{message}{what}',logdata:'%{{TX.wafi_upload_refused}}',tag:'wafi-upload'{detect_tag},chain\"",
+            UPLOAD_REFUSED.replace("tx.", "TX:")
+        );
+        let _ = writeln!(
+            out,
+            "  SecRule &TX:wafi_uploads_detect \"{detect}\" \"t:none\""
+        );
     }
 }
 
@@ -335,6 +493,9 @@ fn render_body(out: &mut String, id: &mut u32, body: &Body, tag: &str) {
             next(),
             body.actions.join(",")
         );
+    }
+    if let Some(uploads) = &body.uploads {
+        render_uploads(out, &mut next, uploads, tag);
     }
     for (ctls, pat) in &body.paths {
         // `REQUEST_FILENAME` is already single-decoded by `wafi-modsec`'s
@@ -409,7 +570,7 @@ pub fn generate(scopes: &[(Option<ScopeKey>, WafScope)]) -> anyhow::Result<Strin
         &mut id,
         &Body {
             actions: vec!["setvar:tx.early_blocking=1".into()],
-            paths: Vec::new(),
+            ..Body::default()
         },
         "",
     );
@@ -455,6 +616,9 @@ pub fn generate(scopes: &[(Option<ScopeKey>, WafScope)]) -> anyhow::Result<Strin
         );
         render_body(&mut out, &mut id, body, &tag);
     }
+    if presets.iter().any(|p| p.uploads.is_some()) {
+        render_upload_verdicts(&mut out);
+    }
     out.push_str(&map);
     Ok(out)
 }
@@ -471,12 +635,16 @@ fn generate_alone(settings: &WafScope) -> anyhow::Result<String> {
         &mut id,
         &Body {
             actions: vec!["setvar:tx.early_blocking=1".into()],
-            paths: Vec::new(),
+            ..Body::default()
         },
         "",
     );
     if settings.profile.mode != Mode::Off {
-        render_body(&mut out, &mut id, &Body::of(settings)?, "");
+        let body = Body::of(settings)?;
+        render_body(&mut out, &mut id, &body, "");
+        if body.uploads.is_some() {
+            render_upload_verdicts(&mut out);
+        }
     }
     Ok(out)
 }
@@ -1366,6 +1534,185 @@ mod tests {
     }
 
     /// What cannot be written into rules is refused, naming the scope.
+    /// A request with any headers, judged as `verdict` judges one.
+    fn judge(
+        waf: &Waf,
+        scope: &ScopeKey,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Option<Verdict> {
+        let mut map = HeaderMap::new();
+        map.append("host", "example.com".parse().unwrap());
+        map.append("accept", "*/*".parse().unwrap());
+        map.append("user-agent", "Mozilla/5.0".parse().unwrap());
+        map.append("content-length", body.len().into());
+        for (name, value) in headers {
+            map.append(
+                wafi_http_types::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                wafi_http_types::HeaderValue::from_bytes(value.as_bytes()).unwrap(),
+            );
+        }
+        let head = RequestHead {
+            method: "POST",
+            uri,
+            version: "HTTP/1.1",
+            headers: &map,
+            authority: None,
+            peer: "203.0.113.7:5000".parse().unwrap(),
+            scope: Some(scope),
+        };
+        waf.check_body(&head, body)
+    }
+
+    fn refused(v: &Option<Verdict>) -> bool {
+        v.as_ref().is_some_and(|v| !v.detect_only)
+    }
+
+    fn multipart(disposition: &str) -> Vec<u8> {
+        format!(
+            "--b0\r\nContent-Disposition: {disposition}\r\nContent-Type: application/octet-stream\r\n\r\nx\r\n--b0--\r\n"
+        )
+        .into_bytes()
+    }
+
+    const MULTIPART: (&str, &str) = ("content-type", "multipart/form-data; boundary=b0");
+
+    const UPLOADS: &str = r#"
+        [sites.app.routes."/editor/"]
+        waf = { uploads = { extensions = ["JPG", "png", "pdf"] } }
+    "#;
+
+    /// `waf.uploads` (#209): the route accepts the listed extensions alone,
+    /// judged on every name the WAF sees, and refuses what it cannot read.
+    #[test]
+    fn uploads_take_the_listed_extensions_alone() {
+        let config = config(true);
+        let (waf, _) = waf_for(&config, UPLOADS);
+        let editor = scope("app", Some("/editor/"));
+        let app = scope("app", None);
+        let file = |scope: &ScopeKey, name: &str| {
+            let body = multipart(&format!("form-data; name=\"f\"; filename=\"{name}\""));
+            judge(&waf, scope, "/editor/", &[MULTIPART], &body)
+        };
+        for name in [
+            "photo.jpg",
+            "PHOTO.JpG",
+            "report.v2.pdf",
+            "my.photos.2024.png",
+            "my%20photo.jpg",
+            "résumé.pdf",
+            "",
+        ] {
+            let v = file(&editor, name);
+            assert!(v.is_none(), "{name:?}: {v:?}");
+        }
+        for name in [
+            "tool.exe",
+            "noextension",
+            "jpg",
+            "photo.jpg.",
+            "photo.jpg ",
+            "photo.jpg.exe",
+            "shell.php.jpg",
+            "shell.phtml.png",
+            "a.asp;.jpg",
+            "photo.jpg::$DATA",
+            "x.php%00.jpg",
+            "shell%2ephp.jpg",
+            "shell.php .jpg",
+            "dir/shell.php7.pdf",
+        ] {
+            let v = file(&editor, name);
+            assert!(refused(&v), "{name:?}: {v:?}");
+        }
+        let v = file(&editor, "tool.exe").unwrap();
+        assert!(v.rules.contains(&"210120".to_string()), "{v:?}");
+        // Elsewhere, no allow-list.
+        let v = file(&app, "tool.exe");
+        assert!(v.is_none(), "{v:?}");
+
+        // Names the multipart parser would read another way.
+        for disposition in [
+            "form-data; name=\"f\"; filename=\"a.jpg\"; filename*=utf-8''a.exe",
+            "form-data; name=\"f\"; filename*=utf-8''a.jpg",
+        ] {
+            let v = judge(
+                &waf,
+                &editor,
+                "/editor/",
+                &[MULTIPART],
+                &multipart(disposition),
+            );
+            assert!(refused(&v), "{disposition}: {v:?}");
+        }
+        // Multipart the WAF does not read the files of.
+        let related = ("content-type", "multipart/related; boundary=b0");
+        let body = multipart("attachment; filename=\"a.jpg\"");
+        let v = judge(&waf, &editor, "/editor/", &[related], &body);
+        assert!(refused(&v), "{v:?}");
+
+        // The headers a raw upload names its file in.
+        let png = ("content-type", "application/json");
+        for header in ["x-filename", "x_filename", "x-file-name"] {
+            let v = judge(&waf, &editor, "/editor/", &[png, (header, "a.exe")], b"{}");
+            assert!(refused(&v), "{header}: {v:?}");
+            let v = judge(&waf, &editor, "/editor/", &[png, (header, "a.png")], b"{}");
+            assert!(v.is_none(), "{header}: {v:?}");
+        }
+        for (value, passes) in [
+            ("attachment; filename=\"a.png\"", true),
+            ("inline;filename=a.pdf", true),
+            ("attachment", true),
+            ("attachment; filename=\"a.exe\"", false),
+            ("attachment; filename=a.png.exe", false),
+            ("attachment; filename=\"a.png\"; filename=\"a.exe\"", false),
+            ("attachment; filename*=UTF-8''a.png", false),
+            ("attachment; filename=\"a\\\".png\"", false),
+        ] {
+            let v = judge(
+                &waf,
+                &editor,
+                "/editor/",
+                &[png, ("content-disposition", value)],
+                b"{}",
+            );
+            assert_eq!(!refused(&v), passes, "{value}: {v:?}");
+        }
+    }
+
+    /// `detect` records a refused upload and refuses nothing; a route turns
+    /// an inherited allow-list off; `[]` accepts no file.
+    #[test]
+    fn uploads_modes_and_inheritance() {
+        let config = config(false);
+        let (waf, _) = waf_for(
+            &config,
+            r#"
+            [defaults]
+            waf = { uploads = { extensions = ["jpg"] } }
+            [sites.app.routes."/editor/"]
+            waf = { uploads = { mode = "off" } }
+            [sites.strict]
+            waf = { uploads = { mode = "detect" } }
+            [sites.twin]
+            waf = { uploads = { extensions = [] } }
+            "#,
+        );
+        let file = |scope: &ScopeKey, name: &str| {
+            let body = multipart(&format!("form-data; name=\"f\"; filename=\"{name}\""));
+            judge(&waf, scope, "/upload", &[MULTIPART], &body)
+        };
+        assert!(refused(&file(&scope("app", None), "a.exe")));
+        assert!(file(&scope("app", Some("/editor/")), "a.exe").is_none());
+        let v = file(&scope("strict", None), "a.exe").expect("recorded");
+        assert!(v.detect_only, "{v:?}");
+        assert!(v.rules.contains(&"210110".to_string()), "{v:?}");
+        assert!(file(&scope("strict", None), "a.jpg").is_none());
+        assert!(refused(&file(&scope("twin", None), "a.jpg")));
+        assert!(file(&scope("twin", None), "").is_none());
+    }
+
     #[test]
     fn invalid_settings_are_refused() {
         let config = config(false);
@@ -1389,6 +1736,23 @@ mod tests {
         ] {
             let policy = compile(&config, policy).unwrap();
             let err = format!("{:#}", generate(&policy.waf).unwrap_err());
+            assert!(err.contains(needle), "{err}");
+        }
+        for (policy, needle) in [
+            (
+                "[sites.app]\nwaf = { uploads = { extensions = [\".jpg\"] } }",
+                "not an extension",
+            ),
+            (
+                "[sites.app]\nwaf = { uploads = { extensions = [\"a|b\"] } }",
+                "not an extension",
+            ),
+            (
+                "[sites.app]\nwaf = { uploads = { mode = \"block\" } }",
+                "needs extensions",
+            ),
+        ] {
+            let err = format!("{:#}", compile(&config, policy).err().unwrap());
             assert!(err.contains(needle), "{err}");
         }
     }

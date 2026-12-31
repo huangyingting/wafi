@@ -231,6 +231,19 @@ pub struct WafLayer {
     pub allowed_methods: Option<Vec<String>>,
     /// Replaces the allowed request content types.
     pub allowed_content_types: Option<Vec<String>>,
+    /// The file types uploads may have.
+    pub uploads: Option<UploadsLayer>,
+}
+
+/// `waf.uploads`: absent, any file type is accepted.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct UploadsLayer {
+    /// `off`, `detect` (recorded, never refused) or `block` (the default).
+    pub mode: Option<Mode>,
+    /// The extensions accepted, without the dot, in any case; `[]` accepts
+    /// no file.
+    pub extensions: Option<Vec<String>>,
 }
 
 impl WafLayer {
@@ -240,6 +253,20 @@ impl WafLayer {
         }
         if let Some(t) = self.anomaly_threshold {
             ensure!(t >= 1, "anomaly_threshold must be positive");
+        }
+        for ext in self
+            .uploads
+            .iter()
+            .flat_map(|u| u.extensions.iter().flatten())
+        {
+            ensure!(
+                (1..=16).contains(&ext.len())
+                    && ext
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+                "uploads.extensions: {ext:?} is not an extension (1-16 letters, digits, - or _, \
+                 without the dot: the last one is judged, so tar.gz is \"gz\")"
+            );
         }
         Ok(())
     }
@@ -467,6 +494,17 @@ pub struct WafProfile {
     pub exclusions: Vec<(Vec<String>, Vec<String>, String)>,
     pub allowed_methods: Option<Vec<String>>,
     pub allowed_content_types: Option<Vec<String>>,
+    /// `None`: any file type is accepted.
+    pub uploads: Option<Uploads>,
+}
+
+/// The effective `waf.uploads` of a scope, when it refuses or records.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Uploads {
+    /// `detect` or `block`.
+    pub mode: Mode,
+    /// Lower case, sorted, each once.
+    pub extensions: Vec<String>,
 }
 
 impl Default for WafProfile {
@@ -494,6 +532,19 @@ impl WafProfile {
                 .collect(),
             allowed_methods: layer.allowed_methods,
             allowed_content_types: layer.allowed_content_types,
+            uploads: layer.uploads.and_then(|u| {
+                let mode = u.mode.unwrap_or(Mode::Block);
+                let extensions: BTreeSet<String> = u
+                    .extensions
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|e| e.to_ascii_lowercase())
+                    .collect();
+                (mode != Mode::Off).then(|| Uploads {
+                    mode,
+                    extensions: extensions.into_iter().collect(),
+                })
+            }),
         }
     }
 
@@ -901,6 +952,14 @@ fn resolve_one(
     waf_layer
         .check()
         .with_context(|| format!("{}: waf", describe(scope)))?;
+    ensure!(
+        waf_layer
+            .uploads
+            .as_ref()
+            .is_none_or(|u| u.mode == Some(Mode::Off) || u.extensions.is_some()),
+        "{}: waf.uploads needs extensions (the file types accepted; [] accepts none)",
+        describe(scope)
+    );
     let waf = WafScope {
         profile: WafProfile::from_layer(waf_layer),
         llm: (!web).then(|| strip.clone().unwrap_or_default()),
@@ -1145,6 +1204,18 @@ pub fn explain(resolved: &Resolved, config: &Config, floor: &Floor) -> String {
                 if let Some(value) = value {
                     line(&mut out, key, value);
                 }
+            }
+            if let Some(u) = &p.uploads {
+                line(
+                    &mut out,
+                    "waf.uploads.mode",
+                    u.mode.min(p.mode).as_str().into(),
+                );
+                line(
+                    &mut out,
+                    "waf.uploads.extensions",
+                    format!("{:?}", u.extensions),
+                );
             }
             if !p.disable_rules.is_empty() {
                 line(
