@@ -1089,7 +1089,10 @@ and on its way to the `forward_auth` service too, as Envoy,
 oauth2-proxy, Pomerium and the AWS load balancer do with the headers they
 own. Only then do `forward_auth` (its `copy_headers`), plugins and header
 rules (`headers.request`) add theirs, so the upstream sees an identity
-header only when the gateway's configuration put it there.
+header only when the gateway's configuration put it there. Request
+trailers (HTTP/2, sent after the body) lose the same names, the
+`copy_headers` ones included, as the body is read; HTTP/1.1 and HTTP/3
+request trailers are not passed on.
 
 ```mermaid
 flowchart LR
