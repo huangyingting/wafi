@@ -101,6 +101,7 @@ const TABS = [
   ["policy", "Policy"],
   ["patches", "Virtual patches"],
   ["apis", "APIs"],
+  ["scripts", "Client scripts"],
 ];
 
 function nav() {
@@ -440,7 +441,41 @@ async function apis(main) {
   if (o.sites.length) load();
 }
 
-const VIEWS = { overview, reputation, enforcement, events, rules, policy, patches, apis };
+// Report values are untrusted: they are shown as text only.
+async function scripts(main) {
+  const { sites } = await api("GET", "/admin/v1/security/client_scripts");
+  main.append(el("h1", {}, "Client scripts"));
+  if (!sites.length) {
+    main.append(el("p", { class: "muted" }, "No site reports its scripts (client_scripts = { mode = \"detect\" } in the security policy)."));
+    return;
+  }
+  const site = el("select", {}, sites.map((s) => el("option", { value: s }, s)));
+  if (sites.includes(state.scriptSite)) site.value = state.scriptSite;
+  const out = el("div", {});
+  const rows = (items) => items.map((i) => [
+    i.kind, mono(i.value || "(no sample)"), mono(i.pages.join(", ")), i.reports,
+    el("td", {}, String(i.reporters) + " ", i.few_reporters ? tag("few reporters", "detect") : null),
+    when(i.first_seen), when(i.last_seen),
+  ]);
+  const head = ["Kind", "Value", "Pages", "Reports", "Addresses", "First seen", "Last seen"];
+  const load = async () => {
+    state.scriptSite = site.value;
+    const inv = await api("GET", "/admin/v1/security/client_scripts?site=" + encodeURIComponent(site.value));
+    out.replaceChildren(
+      el("p", { class: "muted" }, "From browsers' reports, which anyone can forge: an entry few addresses reported needs checking." +
+        (inv.dropped ? " The inventory was full " + inv.dropped + " times." : "")),
+      el("h2", {}, "Scripts"),
+      table(head, rows(inv.scripts), "No script reported yet."),
+      el("h2", {}, "Connections"),
+      table(head, rows(inv.destinations), "No connection reported yet."),
+    );
+  };
+  site.addEventListener("change", () => load().catch((e) => toast(e.message, true)));
+  main.append(el("div", { class: "row" }, "Site:", site), out);
+  await load();
+}
+
+const VIEWS = { overview, reputation, enforcement, events, rules, policy, patches, apis, scripts };
 const LIVE = new Set(["overview", "events"]);
 
 async function render() {

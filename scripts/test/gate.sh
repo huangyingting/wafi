@@ -20,7 +20,7 @@
 #   suites      every crate's ext_* conformance runner, strict, with counts
 #   crs         scripts/test/crs-conformance.sh (exact pass count)
 #   e2e         the gateway end to end: proxy-e2e.py,
-#               console-smoke.sh, acme-pebble-check.sh, xdp.sh (one e2e at
+#               console-smoke.sh, csp-smoke.sh, acme-pebble-check.sh, xdp.sh (one e2e at
 #               a time on the machine: they use fixed ports)
 #   clippy      cargo clippy --workspace --all-targets -D warnings
 #   fmt         cargo fmt --all --check, and scripts/test/check-ids.sh (no
@@ -214,6 +214,7 @@ for step in "$@"; do
         bin=${CARGO_TARGET_DIR:-$ROOT/target}/$PROFILE
         run e2e-proxy python3 scripts/test/proxy-e2e.py --binary "$bin/wafi-gateway"
         run e2e-console env GW="$bin/wafi-gateway" scripts/test/console-smoke.sh
+        run e2e-csp env GW="$bin/wafi-gateway" scripts/test/csp-smoke.sh
         # Docker without a new login when the docker group is new.
         if docker info >/dev/null 2>&1; then
           run e2e-acme env GW="$bin/wafi-gateway" scripts/test/acme-pebble-check.sh

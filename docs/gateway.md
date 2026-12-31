@@ -2414,6 +2414,7 @@ rules = ["200002-200016"]               # the default
 | `api` | API protection (below, under [APIs](#behaviour-client-checks-threat-intelligence-apis)): per site, its state being the site's; refused on routes and `[defaults]` |
 | `llm` | [LLM protection](#llm-protection), for the scopes the LLM API serves |
 | `inspect_responses`, `response_leaks`, `response_leak_bytes`, `response_limit_bytes`, `response_types`, `scan_uploads`, `websocket` | [deep inspection](#deep-inspection-proxy-and-static-sites-and-routes), proxy and static scopes |
+| `client_scripts` | `{ mode, sample, pages }`: the [script inventory](#client-side-scripts), proxy and static scopes |
 
 Built-in profiles, precedence, the floor, the LLM relaxation and the
 validation against gateway.toml are in [Configuration model](#configuration-model),
@@ -2689,6 +2690,64 @@ the full CRS, a small GET and its response cost 37% fewer instructions, a
 small JSON POST 41% fewer; `tools/compare` benchmark `waf_response`). Where
 no transaction was kept (the request's head changed on the way, or the
 rules were reloaded in between) the request is evaluated again first.
+
+### Client-side scripts
+
+Scripts injected into a page (card skimming, Magecart) run in the browser,
+where the gateway does not see them. `client_scripts` has browsers report
+what a page runs, as PCI DSS 4.0 6.4.3 asks payment pages to keep track of:
+
+```toml
+[sites.shop]                  # or a route of it, or a profile
+client_scripts = { mode = "detect", pages = ["/checkout/*", "/pay/*"], sample = 0.1 }
+```
+
+| Key | Default | What |
+| --- | --- | --- |
+| `mode` | `off` | `detect`: report only. `block` (enforcement) is not available yet and is refused |
+| `sample` | 1.0 | The share of HTML responses that get the policy (above 0, at most 1) |
+| `pages` | every page | Exact paths, or prefixes ending in `*`, of the normalized path |
+
+An HTML response (`text/html`, `application/xhtml+xml`) of such a page gets,
+beside any policy the upstream sent:
+
+```
+Content-Security-Policy-Report-Only: script-src 'none' 'report-sample'; connect-src 'none'; report-uri /.wafi/csp-report; report-to wafi-csp
+Reporting-Endpoints: wafi-csp="/.wafi/csp-report"
+```
+
+The last directive and header are sent only when the client's side is HTTPS
+(TLS at the gateway, or `X-Forwarded-Proto: https` from a terminator in
+front): with `report-to` a browser sends through the Reporting API and
+ignores `report-uri`, and on plain HTTP it ignores `Reporting-Endpoints`.
+
+Report-only blocks nothing: the browser runs the page as before and reports
+every script it loads and every connection it opens. Reports come to
+`/.wafi/csp-report`, which the gateway answers itself for the sites with
+`client_scripts` on (elsewhere the path is the upstream's): `POST` of
+`application/csp-report` or `application/reports+json`, at most 16 KiB, at
+most 300 requests a minute from one address. A violation is kept only when
+its page is on the request's host and is one whose responses get the policy.
+
+**The inventory** of each site lists:
+- scripts, by URL without query, fragment or credentials;
+- inline scripts and event handlers, by the sample the browser sends (the
+  first 40 characters; browsers report no hash);
+- `eval` and WebAssembly compilation, `data:` and `blob:` scripts;
+- the destinations of connections (`fetch`, XHR, WebSocket, beacons).
+
+Each entry has the pages it was seen on (up to 8), when it was first and last
+seen, the number of reports and of distinct reporting addresses (counted to
+16; IPv6 by /64). **Reports are forgeable**: an entry that fewer than 3
+addresses reported is flagged, and a site keeps at most 2,048 entries, the
+least reported dropped first when new ones come. Read it in the console
+("Client scripts") or with `GET /admin/v1/security/client_scripts?site=shop`
+(without `site`: the sites that have it).
+
+The inventory is in memory. With `[security.redis]` the instances share it
+(each writes its own entries every 30 seconds, readers merge them, and an
+instance's entries are kept for 30 days after its last report). Metric:
+`wafi_gateway_csp_reports_total{result}` (`recorded`, `ignored`).
 
 ### LLM protection
 

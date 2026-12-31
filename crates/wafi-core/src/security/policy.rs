@@ -756,6 +756,8 @@ pub struct Policy {
     pub sites: HashMap<String, Arc<SitePolicy>>,
     /// Deep inspection of the routes inspected otherwise than their site.
     pub routes: HashMap<ScopeKey, Arc<SitePolicy>>,
+    /// `client_scripts` of the scopes that have it on (#79).
+    pub client_scripts: HashMap<ScopeKey, Arc<super::client_scripts::Compiled>>,
     pub antivirus: Option<AntivirusConfig>,
     pub reputation: Option<super::reputation::ReputationPolicy>,
     pub ja4_deny: HashSet<String>,
@@ -1126,6 +1128,24 @@ impl Policy {
             return Some(route);
         }
         self.sites.get(&*scope.site)
+    }
+
+    /// The scope's `client_scripts` settings, when on.
+    #[inline]
+    pub fn client_scripts(
+        &self,
+        scope: &ScopeKey,
+    ) -> Option<&Arc<super::client_scripts::Compiled>> {
+        if self.client_scripts.is_empty() {
+            return None;
+        }
+        self.client_scripts.get(scope)
+    }
+
+    /// Whether any scope of the site has `client_scripts` on (its report
+    /// endpoint answers).
+    pub fn client_scripts_on(&self, site: &str) -> bool {
+        self.client_scripts.keys().any(|k| &*k.site == site)
     }
 
     /// The site's API protection (`[sites.<name>] api`), by site name.
@@ -1566,6 +1586,7 @@ impl Policy {
         let mut default_mode = Mode::Detect;
         let mut default_profile: Arc<str> = Arc::from("web");
         let mut waf = Vec::with_capacity(resolved.len());
+        let mut client_scripts = HashMap::new();
         // Scopes with the same inspection share one.
         let mut site_apis: HashMap<String, Option<Arc<crate::api::SiteApi>>> = HashMap::new();
         for r in &resolved {
@@ -1578,6 +1599,11 @@ impl Policy {
             modes.insert(scope.clone(), r.waf.profile.mode);
             profile_names.insert(scope.clone(), Arc::from(r.profile.as_str()));
             let at = r.describe();
+            if let Some(settings) = &r.client_scripts
+                && let Some(compiled) = settings.compile().with_context(|| at.clone())?
+            {
+                client_scripts.insert(scope.clone(), Arc::new(compiled));
+            }
             let site = config.sites.iter().find(|s| s.name == *scope.site);
             if scope.route.is_none() {
                 let api = match &r.api {
@@ -1845,6 +1871,7 @@ impl Policy {
             challenge: challenge.unwrap_or_default(),
             sites,
             routes,
+            client_scripts,
             scoped_parts,
             antivirus: file.antivirus,
             parts: file

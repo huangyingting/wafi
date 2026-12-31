@@ -26,7 +26,9 @@ use crate::reqlog::RequestRecord;
 use crate::scope::ScopeKey;
 use crate::security::audit::SecurityEvent;
 use crate::security::policy::{Facts, normalize_path};
-use crate::security::{Decision, Denial, Notes, RequestContext, challenge, is_browser_navigation};
+use crate::security::{
+    Decision, Denial, Notes, RequestContext, challenge, client_scripts, is_browser_navigation,
+};
 use crate::sites::RouteMatch;
 use crate::waf::{Mode, RequestHead, Verdict};
 
@@ -407,6 +409,105 @@ async fn solve_challenge(app: &App, ctx: &RequestContext, req: Request) -> Respo
     response
 }
 
+/// `POST /.wafi/csp-report` (`client_scripts`): rate-limited per address,
+/// strictly parsed, and recorded for the site. A violation is kept only for
+/// a page of this host whose response would have had the policy.
+#[cold]
+#[inline(never)]
+async fn script_report(
+    app: &App,
+    policy: &crate::security::policy::Policy,
+    site: &Arc<crate::sites::Site>,
+    ip: IpAddr,
+    req: Request,
+) -> Response {
+    if req.method() != wafi_http_types::Method::POST {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response();
+    }
+    if let Err(wait) = app.security.client_scripts.admit(ip) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, wait.to_string())],
+        )
+            .into_response();
+    }
+    let host = crate::sites::request_host(&req).unwrap_or_default();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let (parts, body) = req.into_parts();
+    let format = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(client_scripts::Format::of);
+    let Some(format) = format.filter(|_| !parts.headers.contains_key(header::CONTENT_ENCODING))
+    else {
+        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+    };
+    let declared = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+    if declared.is_some_and(|n| n > client_scripts::MAX_REPORT_BYTES) {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let read = wafi_http::body::to_bytes(body, client_scripts::MAX_REPORT_BYTES);
+    let Ok(Ok(body)) = timeout(Duration::from_secs(10), read).await else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let (violations, ignored) = match client_scripts::parse(format, &body) {
+        Ok(parsed) => parsed,
+        Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+    };
+    let total = violations.len();
+    let violations: Vec<_> = violations
+        .into_iter()
+        .filter(|v| {
+            v.host.eq_ignore_ascii_case(host)
+                && policy
+                    .client_scripts(site.scope_of(site.resolve(&v.page)))
+                    .is_some_and(|c| c.matches(&normalize_path(&v.page), site.path_case))
+        })
+        .collect();
+    let metric = &app.metrics.csp_reports;
+    metric
+        .with_label_values(&["recorded"])
+        .inc_by(violations.len() as u64);
+    metric
+        .with_label_values(&["ignored"])
+        .inc_by((ignored + total - violations.len()) as u64);
+    app.security
+        .client_scripts
+        .record(&site.name, &violations, ip);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// Whether this request's HTML response gets the report-only policy
+/// (`client_scripts`).
+fn reports_scripts(
+    policy: &crate::security::policy::Policy,
+    site: Option<&Arc<crate::sites::Site>>,
+    route: RouteMatch,
+    req: &Request,
+) -> bool {
+    let Some(site) = site else { return false };
+    policy
+        .client_scripts(site.scope_of(route))
+        .is_some_and(|c| {
+            c.matches(&normalize_path(req.uri().path()), site.path_case) && c.sampled()
+        })
+}
+
+/// Whether the client's side of the request is HTTPS: TLS here, or a
+/// terminator in front saying so.
+fn client_side_https(app: &App, req: &Request) -> bool {
+    app.config.tls.is_some()
+        || req
+            .headers()
+            .get("x-forwarded-proto")
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"https"))
+}
+
 /// [`context`], taken out of the request rather than copied.
 pub fn take_context(app: &App, peer: SocketAddr, req: &mut Request) -> RequestContext {
     match req.extensions_mut().remove::<RequestContext>() {
@@ -496,6 +597,8 @@ where
         .as_ref()
         .map_or_else(PathCase::default, |s| s.path_case);
     let ja4 = ctx.ja4.clone();
+    let scripts = reports_scripts(&policy, site.as_ref(), route, &req)
+        .then(|| client_side_https(&gw.app, &req));
     if let Some(site) = site {
         req.extensions_mut().insert(site);
         req.extensions_mut().insert(route);
@@ -503,7 +606,7 @@ where
     req.extensions_mut().insert(ctx);
     let track_api = api.filter(|a| a.config.discover || a.bola.is_some());
     let observe = !policy.behavior.is_empty();
-    if track_api.is_none() && !observe {
+    if track_api.is_none() && !observe && scripts.is_none() {
         return next(req).await;
     }
     let method = req.method().clone();
@@ -511,7 +614,10 @@ where
     let seen = track_api
         .as_ref()
         .map(|a| capture_api_request_meta(&req, a, ip, ja4.as_deref()));
-    let response = next(req).await;
+    let mut response = next(req).await;
+    if let Some(https) = scripts {
+        client_scripts::add_headers(response.headers_mut(), https);
+    }
     let resp_ct = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -586,6 +692,7 @@ fn try_guard_fast(gw: &Arc<Gateway>, peer: SocketAddr, mut req: Request) -> Fast
         || app.security.state.has_under_attack()
         || crate::grpc::is_grpc(req.headers())
         || req.uri().path() == challenge::PATH
+        || req.uri().path() == client_scripts::REPORT_PATH
     {
         return FastGuard::Slow(req);
     }
@@ -627,7 +734,7 @@ fn try_guard_fast(gw: &Arc<Gateway>, peer: SocketAddr, mut req: Request) -> Fast
     }
     // The route, resolved once: the WAF and the handler use it.
     let route = site.resolve(req.uri().path());
-    if gw.handler(&site, route).is_some() {
+    if gw.handler(&site, route).is_some() || policy.client_scripts(site.scope_of(route)).is_some() {
         return FastGuard::Slow(req);
     }
     // A WAF-enabled site keeps the fast path for requests without a body,
@@ -759,7 +866,9 @@ async fn guarded_direct_slow(
     } = pass;
     let track_api = api.filter(|a| a.config.discover || a.bola.is_some());
     let observe = !policy.behavior.is_empty();
-    if track_api.is_none() && !observe {
+    let scripts = reports_scripts(&policy, site.as_ref(), route, &req)
+        .then(|| client_side_https(&gw.app, &req));
+    if track_api.is_none() && !observe && scripts.is_none() {
         return crate::sites::dispatch_direct(gw, peer, peer_ip, site, route, ctx, policy, req)
             .await;
     }
@@ -777,8 +886,11 @@ async fn guarded_direct_slow(
         .as_ref()
         .map(|a| capture_api_request_meta(&req, a, ip, ja4.as_deref()));
     let app = gw.app.clone();
-    let response =
+    let mut response =
         crate::sites::dispatch_direct(gw, peer, peer_ip, site, route, ctx, policy, req).await;
+    if let Some(https) = scripts {
+        client_scripts::add_headers(response.headers_mut(), https);
+    }
     let resp_ct = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -1363,6 +1475,17 @@ async fn guarded_inner(
     {
         ensure_request_id(&mut ctx);
         return Err(Box::pin(solve_challenge(app, &ctx, req)).await);
+    }
+
+    // Reports of the scripts a page ran (`client_scripts`, #79), which
+    // browsers send without credentials; banned clients go on to be refused.
+    if req.uri().path() == client_scripts::REPORT_PATH
+        && origin_ok
+        && let Some(site) = &site
+        && policy.client_scripts_on(&site.name)
+        && app.security.state.banned(ip).is_none()
+    {
+        return Err(Box::pin(script_report(app, &policy, site, ip, req)).await);
     }
 
     let mut notes = Notes::new();

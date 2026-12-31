@@ -40,6 +40,7 @@ request's fate (`crates/wafi-core/src/security/shared.rs`):
 | Policy versions (canary, then all) | Redis, announced; each instance reports its version |
 | Virtual patches | Redis, announced |
 | API contracts replaced through the admin API | Redis, announced |
+| The script inventory (`client_scripts`) | each instance writes its own Redis hash; readers merge them |
 
 Each instance keeps a local copy of the bans, so ban checks never wait for
 the network. Every `resync_secs` (30 by default) it reads everything shared

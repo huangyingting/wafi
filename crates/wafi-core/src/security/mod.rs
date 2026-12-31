@@ -8,6 +8,7 @@ pub mod audit;
 pub mod behavior;
 pub mod bots;
 pub mod challenge;
+pub mod client_scripts;
 pub mod consistency;
 pub mod counter;
 pub mod detectors;
@@ -325,6 +326,8 @@ pub struct Security {
     pub distribution: Option<distribution::Distribution>,
     /// Rule hits, for tuning false positives.
     pub rule_stats: rule_stats::RuleStats,
+    /// The script inventory `client_scripts` reports make (#79).
+    pub client_scripts: client_scripts::Inventory,
     /// Virtual patches in force, and where they are kept.
     pub patches: Current<patches::PatchSet>,
     pub patch_store: patches::PatchStore,
@@ -446,6 +449,7 @@ impl Security {
             distinct: behavior::DistinctPaths::default(),
             distribution,
             rule_stats: rule_stats::RuleStats::default(),
+            client_scripts: client_scripts::Inventory::default(),
             patches: Current::from_pointee(patch_set),
             patch_store: match &shared {
                 Some(shared) => patches::PatchStore::Redis(shared.clone()),
@@ -694,6 +698,17 @@ impl Security {
                 }
                 if n % 15 == 1 {
                     this.feeds.refresh_due(&client).await;
+                }
+            }
+        });
+        let this = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                tick.tick().await;
+                this.client_scripts.sweep();
+                if let Some(shared) = &this.state.shared {
+                    this.client_scripts.flush(shared).await;
                 }
             }
         });

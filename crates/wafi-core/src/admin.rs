@@ -1452,6 +1452,46 @@ pub async fn waf_suggestions(
         .into_response()
 }
 
+/// The script inventory of a site with `client_scripts` on (#79), merged
+/// across instances; without `site`, the sites that have it.
+pub async fn client_scripts(
+    State(gw): State<Arc<Gateway>>,
+    wafi_http::router::Query(q): wafi_http::router::Query<SuggestQuery>,
+) -> Response {
+    let security = &gw.app.security;
+    let policy = security.policy.load_full();
+    let mut sites: Vec<&str> = policy.client_scripts.keys().map(|k| &*k.site).collect();
+    sites.sort_unstable();
+    sites.dedup();
+    let Some(site) = q.site.as_deref() else {
+        return Json(json!({"sites": sites})).into_response();
+    };
+    if !sites.contains(&site) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "no client_scripts on this site"})),
+        )
+            .into_response();
+    }
+    let shared = security.state.shared.as_deref();
+    if let Some(shared) = shared {
+        security.client_scripts.flush(shared).await;
+    }
+    let (items, dropped) = security.client_scripts.list(site, shared).await;
+    let (destinations, scripts): (Vec<_>, Vec<_>) = items
+        .into_iter()
+        .partition(|i| i.kind == crate::security::client_scripts::Kind::Connect);
+    Json(json!({
+        "site": site,
+        "shared": shared.is_some(),
+        "few_reporters_below": crate::security::client_scripts::FEW_REPORTERS,
+        "scripts": scripts,
+        "destinations": destinations,
+        "dropped": dropped,
+    }))
+    .into_response()
+}
+
 pub async fn list_patches(State(gw): State<Arc<Gateway>>) -> Response {
     Json(json!({"patches": gw.app.security.patches.load().patches})).into_response()
 }

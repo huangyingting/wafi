@@ -3,8 +3,9 @@
 //!
 //! The policy names **profiles** (`[profiles.<name>]`), sets of
 //! capabilities: the WAF (`waf`), API protection (`api`), LLM protection
-//! (`llm`) and deep inspection (`inspect_responses`, `response_limit_bytes`,
-//! `response_types`, `scan_uploads`, `websocket`). Built-in ones serve each
+//! (`llm`), deep inspection (`inspect_responses`, `response_limit_bytes`,
+//! `response_types`, `scan_uploads`, `websocket`) and the script inventory
+//! (`client_scripts`). Built-in ones serve each
 //! handler kind ([`BUILTIN`]). **Attachments** apply them: `[defaults]` to
 //! every request, `[sites.<name>]` to a site (by its `name` in
 //! gateway.toml), `[sites.<name>.routes."<path>"]` to one of its routes
@@ -100,6 +101,8 @@ pub struct Layer {
     pub response_types: Option<Vec<String>>,
     pub scan_uploads: Option<bool>,
     pub websocket: Option<toml::Table>,
+    /// The script inventory (`client_scripts`, #79), for web scopes.
+    pub client_scripts: Option<toml::Table>,
 }
 
 /// `[sites.<name>]`: the site's attachment and its routes'.
@@ -117,6 +120,7 @@ pub struct SiteAttachment {
     pub response_types: Option<Vec<String>>,
     pub scan_uploads: Option<bool>,
     pub websocket: Option<toml::Table>,
+    pub client_scripts: Option<toml::Table>,
     /// By the route's `path` in gateway.toml.
     #[serde(default)]
     pub routes: BTreeMap<String, Layer>,
@@ -136,6 +140,7 @@ impl SiteAttachment {
             response_types: self.response_types.clone(),
             scan_uploads: self.scan_uploads,
             websocket: self.websocket.clone(),
+            client_scripts: self.client_scripts.clone(),
         }
     }
 }
@@ -190,6 +195,10 @@ impl Layer {
         );
         put("scan_uploads", self.scan_uploads.map(toml::Value::Boolean));
         put("websocket", self.websocket.clone().map(toml::Value::Table));
+        put(
+            "client_scripts",
+            self.client_scripts.clone().map(toml::Value::Table),
+        );
         t
     }
 
@@ -201,6 +210,7 @@ impl Layer {
             || self.response_types.is_some()
             || self.scan_uploads.is_some()
             || self.websocket.is_some()
+            || self.client_scripts.is_some()
     }
 
     /// Its keys, typed: what each would be refused for, refused here, where
@@ -221,6 +231,11 @@ impl Layer {
             toml::Value::Table(ws.clone())
                 .try_into::<super::policy::WebSocketInspection>()
                 .with_context(|| format!("{at}.websocket"))?;
+        }
+        if let Some(scripts) = &self.client_scripts {
+            toml::Value::Table(scripts.clone())
+                .try_into::<super::client_scripts::ClientScripts>()
+                .with_context(|| format!("{at}.client_scripts"))?;
         }
         Ok(())
     }
@@ -670,6 +685,8 @@ pub struct Resolved {
     pub api: Option<crate::api::ApiConfig>,
     /// Deep inspection (web scopes).
     pub inspection: Option<super::policy::SiteInspection>,
+    /// The script inventory (web scopes).
+    pub client_scripts: Option<super::client_scripts::ClientScripts>,
 }
 
 impl Resolved {
@@ -1078,6 +1095,14 @@ fn resolve_one(
     } else {
         None
     };
+    let client_scripts = match table.get("client_scripts") {
+        Some(t) if web => Some(
+            t.clone()
+                .try_into::<super::client_scripts::ClientScripts>()
+                .with_context(|| format!("{}: client_scripts", describe(scope)))?,
+        ),
+        _ => None,
+    };
     Ok(Resolved {
         scope: scope.cloned(),
         kind,
@@ -1087,6 +1112,7 @@ fn resolve_one(
         waf,
         api,
         inspection,
+        client_scripts,
     })
 }
 
@@ -1409,6 +1435,11 @@ pub fn explain(resolved: &Resolved, config: &Config, floor: &Floor) -> String {
         for (key, value) in flat {
             let _ = writeln!(out, "  {key} = {value}    # {}", source_of(resolved, &key));
         }
+    }
+    if let Some(c) = &resolved.client_scripts
+        && c.mode.is_some_and(Mode::is_on)
+    {
+        line(&mut out, "client_scripts.mode", "detect".into());
     }
     if let Some(i) = &resolved.inspection {
         for (key, on) in [

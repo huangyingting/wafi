@@ -77,6 +77,7 @@ check rules "Rules &amp; WAF" "attack"
 check policy "Security policy" "comment" "smoke"
 check patches "Virtual patches" "smoke-patch" "detect"
 check apis "APIs" "/orders/{id}"
+check scripts "Client scripts" "No site reports its scripts"
 # Without a token: the sign-in page. The token is never shown.
 render overview | grep -qF "Sign in with your identity provider" || fail "no sign-in page"
 echo "ok: sign-in page without a token"

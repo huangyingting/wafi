@@ -40,6 +40,7 @@ pub struct Metrics {
     pub security_exported: IntCounterVec,
     pub response_leak_scans: IntCounterVec,
     pub response_leak_findings: IntCounterVec,
+    pub csp_reports: IntCounterVec,
     pub tcp_connections: IntCounterVec,
     pub tcp_active: IntGaugeVec,
     pub tcp_bytes: IntCounterVec,
@@ -240,6 +241,14 @@ impl Metrics {
             &["rule", "action"],
         )
         .unwrap();
+        let csp_reports = IntCounterVec::new(
+            Opts::new(
+                "csp_reports_total",
+                "Violations in client_scripts reports, recorded or ignored",
+            ),
+            &["result"],
+        )
+        .unwrap();
         let tcp_connections = IntCounterVec::new(
             Opts::new(
                 "tcp_connections_total",
@@ -433,6 +442,7 @@ impl Metrics {
             Box::new(response_leak_scans.clone()),
             Box::new(tap_requests.clone()),
             Box::new(response_leak_findings.clone()),
+            Box::new(csp_reports.clone()),
             Box::new(tcp_connections.clone()),
             Box::new(tcp_active.clone()),
             Box::new(tcp_bytes.clone()),
@@ -492,6 +502,7 @@ impl Metrics {
             response_leak_scans,
             tap_requests,
             response_leak_findings,
+            csp_reports,
             tcp_connections,
             tcp_active,
             tcp_bytes,
