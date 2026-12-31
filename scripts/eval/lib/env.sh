@@ -204,6 +204,14 @@ envoy --mode validate -c /etc/bench/envoy-h3.yaml > /dev/null
 EOF
 }
 
+# wafi-default: the gateway as it ships, the CRS and the semantic rules
+# blocking (wafi-waf is the CRS alone, as the other engines run it).
+make_default_variant() {
+  ssh -n "$PROXY" "sudo sh -c 'sed \"s/^semantic = false\$/semantic = true/\" /etc/bench/wafi-waf.toml > /etc/bench/wafi-default.toml \
+    && grep -qx \"semantic = true\" /etc/bench/wafi-default.toml && wafi-gateway check --config /etc/bench/wafi-default.toml > /dev/null'" \
+    || { echo "could not make the wafi-default variant" >&2; return 1; }
+}
+
 # The engines with a WAF, and without.
 WAF_ENGINES=(wafi-waf nginx-waf envoy-waf caddy-waf)
 PLAIN_ENGINES=(wafi nginx haproxy envoy caddy)

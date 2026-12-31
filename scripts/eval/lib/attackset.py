@@ -17,13 +17,16 @@ sender that replays one through a proxy (docs/benchmarks/evaluation.md: E9, E10)
   attackset.py build csic <dir> <out> [--sample N] [--seed S]
   attackset.py build cve <out>
   attackset.py build httpparams <dir> <out>
-  attackset.py send <set> <ip:port> <out> [--conc N] [--host H]
+  attackset.py send <set> <ip:port> <out> [--conc N] [--host H] [--new-conn]
   attackset.py summarize <set> <results> <engine>   (JSON lines on stdout)
 
 A set is JSON lines: id, set, class, position, label (attack | benign),
 method, path, headers ([name, value]...), body (latin-1 text), and cve for
-E10. The sender writes exactly those bytes over TLS, a new connection a
-request, and records the status (0 with an error when there is none).
+E10. The sender writes exactly those bytes over TLS and records the status
+(0 with an error when there is none). Each of its --conc workers keeps its
+connection while the server does (a new one for every request with
+--new-conn); a request that finds a kept connection closed, with nothing
+answered, is sent again on a new one.
 """
 
 import concurrent.futures
@@ -34,6 +37,7 @@ import random
 import socket
 import ssl
 import sys
+import threading
 import urllib.parse
 import urllib.request
 
@@ -306,47 +310,160 @@ def build_cve(out):
     print(f"{len(CVES)} PoC requests ({len({c[0] for c in CVES})} CVEs), {len(CVE_BENIGN)} benign look-alikes")
 
 
-def send_one(req, target, host, timeout=10):
-    ip, port = target.rsplit(":", 1)
-    body = req["body"].encode("utf-8", "surrogateescape") if req["body"] else b""
-    lines = [f"{req['method']} {req['path']} HTTP/1.1", f"Host: {host}"]
-    names = set()
-    for name, value in req["headers"]:
-        if name.lower() in ("host", "content-length"):
-            continue
-        names.add(name.lower())
-        lines.append(f"{name}: {value}")
-    if body or req["method"] in ("POST", "PUT"):
-        lines.append(f"Content-Length: {len(body)}")
-    if "connection" not in names:
-        lines.append("Connection: close")
-    head = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1", "replace")
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
+class Closed(Exception):
+    """The connection ended before any byte of a response."""
+
+
+def read_response(sock, method):
+    """The final response's status and whether the connection can be used
+    again (its whole body read, no "Connection: close", nothing after it)."""
+    buf = b""
+
+    def more():
+        nonlocal buf
+        chunk = sock.recv(65536)
+        if not chunk:
+            raise EOFError
+        buf += chunk
+
+    def line():
+        nonlocal buf
+        while b"\r\n" not in buf:
+            if len(buf) > 65536:
+                raise ValueError("line too long")
+            more()
+        out, buf = buf.split(b"\r\n", 1)
+        return out
+
+    def skip(n):
+        nonlocal buf
+        while n > len(buf):
+            n -= len(buf)
+            buf = b""
+            more()
+        buf = buf[n:]
+
+    status = 0
     try:
-        with socket.create_connection((ip, int(port)), timeout=timeout) as raw:
-            with ctx.wrap_socket(raw, server_hostname=host) as s:
-                s.sendall(head + body)
-                data = b""
-                while b"\r\n" not in data and len(data) < 4096:
-                    chunk = s.recv(4096)
-                    if not chunk:
-                        break
-                    data += chunk
-        line = data.split(b"\r\n", 1)[0].decode("latin-1")
-        parts = line.split(" ")
-        if len(parts) >= 2 and parts[1].isdigit():
-            return {"id": req["id"], "status": int(parts[1])}
-        return {"id": req["id"], "status": 0, "error": "no status line" if not data else line[:80]}
-    except Exception as e:
-        return {"id": req["id"], "status": 0, "error": type(e).__name__}
+        while True:
+            try:
+                parts = line().decode("latin-1").split(" ")
+            except (EOFError, ConnectionError):
+                if not buf and status == 0:
+                    raise Closed from None
+                raise
+            if len(parts) < 2 or not parts[1].isdigit():
+                raise ValueError("no status line")
+            status = int(parts[1])
+            headers = {}
+            while True:
+                h = line()
+                if not h:
+                    break
+                name, _, value = h.partition(b":")
+                headers[name.strip().lower()] = value.strip().lower()
+            if not 100 <= status < 200 or status == 101:
+                break
+        keep = parts[0] == "HTTP/1.1" and b"close" not in headers.get(b"connection", b"")
+        if method == "HEAD" or status in (204, 304):
+            pass
+        elif b"chunked" in headers.get(b"transfer-encoding", b""):
+            while True:
+                size = int(line().split(b";")[0], 16)
+                if size == 0:
+                    while line():
+                        pass
+                    break
+                skip(size)
+                line()
+        elif b"content-length" in headers:
+            skip(int(headers[b"content-length"]))
+        else:
+            keep = False
+        return status, keep and not buf
+    except (EOFError, OSError, ValueError):
+        if status:  # the status is what the set asks; the connection is spent
+            return status, False
+        raise
 
 
-def send(set_path, target, out, conc, host):
+class Sender:
+    def __init__(self, target, host, reuse=True, timeout=10):
+        ip, port = target.rsplit(":", 1)
+        self.addr, self.host, self.reuse, self.timeout = (ip, int(port)), host, reuse, timeout
+        self.ctx = ssl.create_default_context()
+        self.ctx.check_hostname = False
+        self.ctx.verify_mode = ssl.CERT_NONE
+        self.local = threading.local()
+
+    def connect(self):
+        raw = socket.create_connection(self.addr, timeout=self.timeout)
+        try:
+            return self.ctx.wrap_socket(raw, server_hostname=self.host)
+        except Exception:
+            raw.close()
+            raise
+
+    def drop(self):
+        sock = getattr(self.local, "sock", None)
+        self.local.sock = None
+        if sock is not None:
+            sock.close()
+
+    def exchange(self, data, method):
+        sock = getattr(self.local, "sock", None)
+        kept = sock is not None
+        if not kept:
+            sock = self.local.sock = self.connect()
+        try:
+            try:
+                sock.sendall(data)
+            except OSError as sent:
+                # Answered before the whole request was read, perhaps: read it.
+                try:
+                    status, _ = read_response(sock, method)
+                except (Closed, EOFError, OSError, ValueError):
+                    raise sent from None
+                self.drop()
+                return status
+            status, keep = read_response(sock, method)
+        except (Closed, ConnectionError, ssl.SSLEOFError) as e:
+            self.drop()
+            if kept:
+                return self.exchange(data, method)
+            raise e
+        except Exception:
+            self.drop()
+            raise
+        if not (keep and self.reuse):
+            self.drop()
+        return status
+
+    def send(self, req):
+        body = req["body"].encode("utf-8", "surrogateescape") if req["body"] else b""
+        lines = [f"{req['method']} {req['path']} HTTP/1.1", f"Host: {self.host}"]
+        names = set()
+        for name, value in req["headers"]:
+            if name.lower() in ("host", "content-length"):
+                continue
+            names.add(name.lower())
+            lines.append(f"{name}: {value}")
+        if body or req["method"] in ("POST", "PUT"):
+            lines.append(f"Content-Length: {len(body)}")
+        if not self.reuse and "connection" not in names:
+            lines.append("Connection: close")
+        head = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1", "replace")
+        try:
+            return {"id": req["id"], "status": self.exchange(head + body, req["method"])}
+        except Exception as e:
+            return {"id": req["id"], "status": 0, "error": type(e).__name__}
+
+
+def send(set_path, target, out, conc, host, reuse):
     reqs = [json.loads(l) for l in open(set_path)]
+    sender = Sender(target, host, reuse)
     with concurrent.futures.ThreadPoolExecutor(conc) as pool, open(out, "w") as f:
-        for r in pool.map(lambda q: send_one(q, target, host), reqs):
+        for r in pool.map(sender.send, reqs):
             f.write(json.dumps(r) + "\n")
 
 
@@ -389,7 +506,7 @@ def main():
     elif a[:2] == ["build", "httpparams"]:
         build_httpparams(a[2], a[3])
     elif a[:1] == ["send"]:
-        send(a[1], a[2], a[3], opt("--conc", 32), opt("--host", "bench.test"))
+        send(a[1], a[2], a[3], opt("--conc", 32), opt("--host", "bench.test"), "--new-conn" not in a)
     elif a[:1] == ["summarize"]:
         summarize(a[1], a[2], a[3])
     else:

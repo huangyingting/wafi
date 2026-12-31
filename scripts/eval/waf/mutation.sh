@@ -21,6 +21,7 @@ need_tool wafamole/
 python3 -I "$EVAL/lib/attackset.py" fetch "$HOME/wafi-work/testdata/evalx" > /dev/null || exit 1
 rig_ready
 [[ " $* " == *"-rec "* ]] && { make_rec_variants || exit 1; }
+[[ " $* " == *" wafi-default "* ]] && { make_default_variant || exit 1; }
 ssh -n "$CLIENT" 'rm -rf ~/eval/mutation && mkdir -p ~/eval/mutation/sqli'
 tar -C "$EVAL_TOOLS" -czhf "$OUT/mutation/tools.tgz" autospear wafamole
 scp -q "$OUT/mutation/tools.tgz" "$EVAL/waf/mutation.py" "${CLIENT}:eval/mutation/"
