@@ -329,7 +329,16 @@ class Submitter:
         names = [f"{d.machine}/{n}" for n in d.all_slots()]
         held = []
         for slot in names:
-            if not svc.store.lease_acquire("slots", slot, spec.lease_id, self.inv.lease_seconds):
+            try:
+                won = svc.store.lease_acquire("slots", slot, spec.lease_id, self.inv.lease_seconds)
+            except NotFound:
+                # The machine deleted itself (idle) after the snapshot that
+                # chose it: its slots are gone.
+                svc.say(f"job {spec.id}: {d.machine} is gone; allocating again")
+                self.release(held)
+                self.avoid.add(d.machine)
+                return False
+            if not won:
                 svc.say(f"job {spec.id}: {slot} was taken by another request; allocating again")
                 self.release(held)
                 return False

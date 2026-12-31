@@ -92,6 +92,23 @@ class AssignTest(unittest.TestCase):
         self.assertEqual(w.lease_of("build-aaaaaa/0"), rival)
         self.assertTrue(w.said("taken by another request"))
 
+    def test_machine_gone_between_snapshot_and_lease(self):
+        # An idle machine deletes itself (its slot blobs with it) after the
+        # allocator chose it: allocate again, never a NotFound traceback.
+        w = World()
+        add_machine(w.store, "build-aaaaaa")
+
+        def machine_deletes_itself(container, name):
+            if container == "slots" and name.startswith("build-aaaaaa/"):
+                for key in [k for k in w.store.blobs if k[1].startswith("build-aaaaaa")]:
+                    del w.store.blobs[key]
+        w.store.before_acquire = machine_deletes_itself
+        spec = w.spec()
+        w.submit(spec)
+        self.assertTrue(w.said("build-aaaaaa is gone; allocating again"))
+        self.assertNotEqual(spec.machine, "build-aaaaaa")
+        self.assertEqual(w.status(spec.id)["state"], "running")
+
     def test_supervisor_without_lease_take_over(self):
         # A supervisor that breaks the CLI's lease and takes its own.
         w = World()
