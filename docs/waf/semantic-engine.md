@@ -144,6 +144,14 @@ decode path, recording each splice (input range to output range), and
 maps the span back; a bound inside a decoded region widens to the whole
 region. This replay runs only for findings, not for every variant.
 
+A finding's span is on the bytes that matched, and its context says how a
+part of the value was read (`json_value`, `json_object`, `single_quoted`,
+`embedded_paren`, ...). The field checks read more than the value: a
+finding from the parameter's name is `field_name`, and one from an
+assembled duplicate parameter `hpp_assembly`, both without a `raw_span`
+(their span indexes that text); one from `name=value` is `name_value`,
+mapped onto the value (#189).
+
 **Decoded variants of binary values are read around their changes.** In
 random bytes, `+` and stray `%xx`, `\x..` or overlong UTF-8 sequences turn
 up every few hundred bytes, so a binary value of 100 KiB used to get four

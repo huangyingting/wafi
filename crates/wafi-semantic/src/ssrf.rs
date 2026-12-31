@@ -811,6 +811,7 @@ fn find_bare_metadata_ip(slice: &[u8]) -> Option<Finding> {
 /// also detects schemeless `localhost:<port>`, `127.0.0.1:<port>`, `[::1]:<port>` (#163).
 pub(crate) fn detect_schemeless_url_host(input: &[u8]) -> Option<Finding> {
     let trimmed = input.trim_ascii();
+    let lead = input.len() - input.trim_ascii_start().len();
     let host_end = trimmed
         .iter()
         .position(|&b| matches!(b, b'/' | b'?' | b'#' | b' ' | b'\t' | b'\r' | b'\n'))
@@ -825,7 +826,7 @@ pub(crate) fn detect_schemeless_url_host(input: &[u8]) -> Option<Finding> {
             tier,
             construct,
             context: "url_host",
-            span: 0..host_end,
+            span: lead..lead + host_end,
         });
     }
     None
