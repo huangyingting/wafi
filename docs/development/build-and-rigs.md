@@ -58,7 +58,7 @@ They run every night on GitHub, and by hand:
   once), its status, logs, failing inputs and fuzz corpora in the job's
   results:
   `scripts/dev/machine run --class fuzz --priority batch --testdata
-  jsts,crs_tests,guard_model --results daily -- scripts/dev/daily.sh daily`
+  jsts,crs_tests,zstd,guard_model --results daily -- scripts/dev/daily.sh daily`
   ([testing.md, layer 2](testing.md#layer-2-every-night)).
 
 What to do with a finding:

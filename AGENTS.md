@@ -140,7 +140,7 @@ git push origin HEAD:dev                         # layer 1: GitHub CI runs scrip
 scripts/dev/machine run --class build --priority gate --cache gate -- scripts/test/gate.sh [step]...
                                                  # layer 1 on a build machine, for large changes
                                                  # (steps: test suites crs e2e clippy fmt)
-scripts/dev/machine run --class fuzz --priority batch --testdata jsts,crs_tests,guard_model \
+scripts/dev/machine run --class fuzz --priority batch --testdata jsts,crs_tests,zstd,guard_model \
   --results daily -- scripts/dev/daily.sh daily  # layer 2 by hand: fuzz, differential, callgrind, WAF detection
 scripts/dev/machine run --class rig --env SMOKE=1 --results eval-results -- scripts/eval/all.sh
                                                  # layer 3 smoke: rig scripts still work

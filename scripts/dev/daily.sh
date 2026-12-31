@@ -3,7 +3,7 @@
 # no gate runs, by hand on a fuzz machine; the nightly workflow
 # (.github/workflows/nightly.yml) runs the same parts on GitHub every night.
 #
-#   scripts/dev/machine run --class fuzz --priority batch --testdata jsts,crs_tests,guard_model \
+#   scripts/dev/machine run --class fuzz --priority batch --testdata jsts,crs_tests,zstd,guard_model \
 #     --results daily -- scripts/dev/daily.sh daily [part...]
 #   scripts/dev/machine fetch <job id>        # the results, in ~/wafi-work/machines/<job id>/
 #
@@ -145,11 +145,19 @@ compare() {
   # skipping it (the gate's WAFI_TEST_STRICT and paths).
   local env=("CARGO_TARGET_DIR=$ROOT/daily-compare" "COMPARE_SCALE=$SCALE" "COMPARE_SEED=$SEED"
     WAFI_TEST_STRICT=1)
-  local missing=() var dir
+  local missing=() var dir db f mmdb=${WAFI_TEST_MMDB:-$PERSIST/mmdb}
+  # DB-IP's free country and ASN databases (CC BY 4.0), this month's, as
+  # the nightly workflow fetches them.
+  mkdir -p "$mmdb"
+  for db in country asn; do
+    f=$mmdb/dbip-$db.mmdb
+    [ -s "$f" ] || curl -sSfL --retry 3 "https://download.db-ip.com/free/dbip-$db-lite-$(date -u +%Y-%m).mmdb.gz" \
+      | gunzip > "$f" || rm -f "$f"
+  done
   for v in "WAFI_TEST_DATA $TESTDATA" \
     "WAFI_TEST_JSON_SCHEMA $TESTDATA/json-schema-test-suite/validation" \
     "WAFI_TEST_YAML_CORPUS $TESTDATA/crs-tests" \
-    "WAFI_TEST_MMDB $TESTDATA/mmdb" \
+    "WAFI_TEST_MMDB $mmdb" \
     "WAFI_TEST_GUARD_MODEL $TESTDATA/guard-model"; do
     read -r var dir <<<"$v"
     env+=("$var=$dir")

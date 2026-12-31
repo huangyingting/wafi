@@ -304,7 +304,7 @@ with thirty minutes per fuzz target, all targets at once, about an hour in
 all, on the worktree it is started from:
 
 ```bash
-scripts/dev/machine run --class fuzz --priority batch --testdata jsts,crs_tests,guard_model \
+scripts/dev/machine run --class fuzz --priority batch --testdata jsts,crs_tests,zstd,guard_model \
   --results daily -- scripts/dev/daily.sh daily [part...]
 scripts/dev/machine fetch <job id>    # daily/status.txt, logs/, fuzz/ (failing inputs)
 ```
