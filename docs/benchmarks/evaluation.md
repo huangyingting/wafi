@@ -2822,6 +2822,32 @@ mock's tokens are 6.7 ms apart):
 - The default stays 0: a window trades token cadence (gap p99 +10 ms) for
   CPU, and only pays for streams faster than half the window.
 
+#### L1 with load-aware routing and prefix affinity (2026-12-31)
+
+wafi-gateway `e7bca32`, one rig, two mock backends (#21).
+`[load_aware_routing]` and `[prefix_affinity]` (both off by default) were
+turned on together, alternated with them off (two runs each with every
+prompt unique, one each with one prompt for all). The mock has no prefix
+cache, so only the cost and the spread are measured, not the hit rate.
+
+| streams | routing | CPU (cores) | µs a token | TTFT p50 / p99 (ms) | gap p99 (ms) | split between the two mocks |
+| ---: | --- | ---: | ---: | ---: | ---: | --- |
+| 100, unique prompts | off | 0.63 | 43.5–43.6 | 51.7–51.8 / 55.1–55.8 | 7.5–8.0 | 50 / 50 |
+| 100, unique prompts | on | 0.60 | 41.4 | 51.7 / 54.5–56.5 | 7.5–7.9 | 49–51 / 49–51 |
+| 1,000, unique prompts | off | 3.86–3.88 | 28.1–28.6 | 61.0–61.4 / 85.6–95.6 | 14.3–14.4 | 50 / 50 |
+| 1,000, unique prompts | on | 3.83–3.84 | 27.5–27.9 | 57.5–58.8 / 83.2–90.4 | 12.6–13.0 | 50 / 50 |
+| 100, one prompt | off | 0.53 | 36.7 | 51.7 / 55.1 | 8.0 | 50 / 50 |
+| 100, one prompt | on | 0.56 | 38.3 | 51.7 / 55.8 | 8.0 | 37 / 63 |
+| 1,000, one prompt | off | 3.77 | 27.2 | 56.3 / 82.0 | 12.4 | 50 / 50 |
+| 1,000, one prompt | on | 3.96 | 28.7 | 61.5 / 79.4 | 13.9 | 37.5 / 62.5 |
+
+- No failed completions in any run.
+- With unique prompts the two features cost nothing measurable, and the
+  keys spread the requests evenly.
+- With one prompt, affinity keeps it on its preferred node up to the load
+  bound (`load_factor` 1.25 times the mean, 62.5% of two nodes) and spills
+  the rest, as designed.
+
 #### L2 prompt-injection classifier (2026-12-27)
 
 The model is protectai/deberta-v3-base-prompt-injection-v2, run by
