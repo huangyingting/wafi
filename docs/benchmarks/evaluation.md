@@ -2295,39 +2295,58 @@ engines, build and rig as E13 (clean rerun).
 The gateway as it ships, the CRS with the semantic rules blocking
 (`wafi-default`, made from `wafi-waf` by `scripts/eval/lib/env.sh`), against
 the CRS alone (`wafi-waf`, as the other engines run it); same tools, pins and
-seeds as on 2026-12-28; wafi-gateway `179d4f8`.
+seeds as on 2026-12-28. The first run, wafi-gateway `179d4f8`, found two gaps
+in the default rules; they are fixed, and E13 and WAF-A-MoLE were run again
+on `1f1dc317`. Everything else in this section is from `179d4f8`.
+
+- **A body without a `Content-Type`** (waf-bypass's body zone sends its
+  bodies so) was split into form arguments at `=` and `&`, and the semantic
+  rules judged only the pieces, while the CRS's injection rules only score
+  under the default. It is now also judged whole (rule 210019).
+- **White space written as U+00A0** (UTF-8), in 43 of the 44 variants
+  WAF-A-MoLE found, was read by the SQL analyser as part of a word. The SQL
+  and shell analysers now read the Unicode space separators as spaces.
 
 **E13 waf-bypass** (6,810 attack tests, 19 false-positive tests):
 
-| attack tests let through | default | CRS alone |
-| --- | ---: | ---: |
-| XSS | 1,543 | **1,179** |
-| SQLi | **94** | 122 |
-| RCE | **86** | 115 |
-| SSRF | **34** | 57 |
-| NoSQLi | 21 | **14** |
-| SSTI | **7** | 80 |
-| LFI | **14** | 51 |
-| open redirect | 30 | **13** |
-| SSI, RFI, LDAP, CM, API, GraphQL, MFD, Misc, UWA | **27** | 180 |
-| **all** | 1,856 (27.3%) | **1,771 (26.0%)** |
-| false-positive tests blocked (of 19) | **0** | 9 |
+| attack tests let through | default, `179d4f8` | default, `1f1dc317` | CRS alone |
+| --- | ---: | ---: | ---: |
+| XSS | 1,543 | 1,195 | **1,179** |
+| SQLi | 94 | **90** | 122 |
+| RCE | 86 | **83** | 115 |
+| SSRF | 34 | **34** | 57 |
+| NoSQLi | 21 | 16 | **14** |
+| SSTI | 7 | **7** | 80 |
+| LFI | 14 | **14** | 51 |
+| open redirect | 30 | 30 | **13** |
+| SSI, RFI, LDAP, CM, API, GraphQL, MFD, Misc, UWA | 27 | **27** | 140 |
+| **all** | 1,856 (27.3%) | **1,496 (22.0%)** | 1,771 (26.0%) |
+| false-positive tests blocked (of 19) | 0 | **0** | 9 |
 
-- The two let through different tests: 1,332 only the default lets through,
-  1,247 only the CRS alone, 524 both.
-- The full zone breakdown, and what most of the default's extra misses share,
-  are held back until fixed (the repository is public). No detector issue of
-  2026-12-28 covers them; #117 (product and CVE pack) covers none of this set.
+| the same by zone | default, `179d4f8` | default, `1f1dc317` | CRS alone |
+| --- | ---: | ---: | ---: |
+| arguments | 586 | 586 | **446** |
+| body | 628 | 268 | **8** |
+| cookie | 237 | **237** | 490 |
+| header | 213 | **213** | 569 |
+| `Referer` | 59 | **59** | 113 |
+| URL | 67 | 67 | **50** |
+| `User-Agent` | 66 | **66** | 95 |
+
+- The two let through different tests: on `1f1dc317`, 972 only the default
+  lets through, 1,247 only the CRS alone, 524 both (on `179d4f8`: 1,332,
+  1,247, 524). The fixes refuse 360 tests the default let through and let
+  through none it refused.
+- Of the 972 that only the default lets through, 807 are XSS.
 
 **E15 mutation** (60 seeds, 47 blocked unmutated by the default):
 
-| bypass found | default (2026-12-31) | CRS 4.32 engines (2026-12-28) |
-| --- | ---: | ---: |
-| AutoSpear | **2 of 47 (4.3%)** | 5 of 46 (10.9%) |
-| WAF-A-MoLE | 44 of 47 (93.6%) | **11 of 46 (23.9%)** |
+| bypass found | default, `179d4f8` | default, `1f1dc317` | CRS 4.32 engines (2026-12-28) |
+| --- | ---: | ---: | ---: |
+| AutoSpear | **2 of 47 (4.3%)** | not run again | 5 of 46 (10.9%) |
+| WAF-A-MoLE | 44 of 47 (93.6%) | 12 of 47 (25.5%) | **11 of 46 (23.9%)** |
 
-WAF-A-MoLE's variants get past the default far more often than past the CRS;
-they are held back with the E13 finding until fixed.
+The 12 variants left are mostly ones rewritten with comments.
 
 **E16 HttpParamsDataset** (31,067 values):
 
