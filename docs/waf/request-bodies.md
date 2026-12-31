@@ -51,7 +51,13 @@ the policy (the two rules above), not by more recovery code
 ## Multipart
 
 `crates/wafi-inspect/src/model/multipart.rs` follows v3.0.19's
-`multipart.cc` throughout:
+`multipart.cc` throughout. Its parts are in `multipart/`: the boundary
+and its salvage (`boundary.rs`), the line-by-line parser (`parser.rs`),
+Content-Disposition (`disposition.rs`), transfer encodings
+(`transfer.rs`) and the salvage of parts after a header error
+(`salvage.rs`).
+
+The rules it follows:
 
 - **`filename` and `filename*`** (GHSA-2c7f-4p3h-5444, GHSA-qgrh-jpmm-4gjv,
   GHSA-6vc5-6jv2-23c5). A part is a file only with a non-empty `filename`;

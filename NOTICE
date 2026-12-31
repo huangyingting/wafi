@@ -26,8 +26,8 @@ contains (scripts/release/third-party-licenses.py writes it).
    A pure Rust ModSecurity rule engine. crates/wafi-modsec is derived from
    it, and the request model and parsers of crates/wafi-inspect (src/model,
    src/bytes.rs, src/xml.rs) were moved there from wafi-modsec; the
-   multipart processor (crates/wafi-inspect/src/model/multipart.rs) was
-   ported from PQCrypta/pqcrypta-proxy's vendored copy of the same crate
+   multipart processor (crates/wafi-inspect/src/model/multipart.rs and
+   multipart/) was ported from PQCrypta/pqcrypta-proxy's vendored copy of the same crate
    (Apache License 2.0). Modifications copyright the WaFi authors; they are
    recorded in crates/wafi-modsec/README.md and in the Git history. The
    licence text is in crates/wafi-modsec/LICENSE; the crates' own notices
