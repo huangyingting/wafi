@@ -922,3 +922,273 @@ fn graphql_and_protobuf_guards_resist_compression_limit_and_complexity_evasion()
         GraphQlViolationKind::DepthExceeded
     );
 }
+
+/// Every way a GraphQL request is refused before or beside its document:
+/// ambiguous envelopes, parameters given twice, batches past their limits,
+/// operation kinds, fields and unregistered queries.
+#[test]
+fn graphql_requests_that_are_ambiguous_or_over_a_limit_are_refused() {
+    use GraphQlViolationKind as K;
+    let cfg = GraphQlConfig {
+        max_bytes: 4096,
+        max_aliases: 2,
+        max_fields: 3,
+        max_fragment_expansions: 2,
+        allow_mutations: false,
+        allow_subscriptions: false,
+        deny_fields: ["passwordHash".to_string()].into(),
+        ..Default::default()
+    };
+    let json = Some("application/json");
+    let deep_variables = format!(
+        r#"{{"query":"{{ a }}","variables":{}{}}}"#,
+        "{\"a\":".repeat(100),
+        "1".to_string() + &"}".repeat(100)
+    );
+    let refused = |query: &str, content_type, body: &[u8]| {
+        inspect_http_request("POST", query, content_type, body, &cfg)
+            .err()
+            .map(|v| v.kind)
+    };
+    for (body, kind) in [
+        (&br#"[]"#[..], K::MalformedPayload),
+        (br#"[1]"#, K::MalformedPayload),
+        (br#""{ a }""#, K::MalformedPayload),
+        (br#"{}"#, K::MalformedPayload),
+        (br#"{"query":1}"#, K::MalformedPayload),
+        (
+            br#"{"query":"{ a }","operationName":1}"#,
+            K::MalformedPayload,
+        ),
+        (br#"{"query":"{ a }","variables":1}"#, K::MalformedPayload),
+        (
+            br#"{"query":"{ a }","variables":"[1]"}"#,
+            K::MalformedPayload,
+        ),
+        (br#"{"query":"{ a }","extensions":1}"#, K::MalformedPayload),
+        (br#"{"Query":"{ a }"}"#, K::MalformedPayload),
+        // Aliases and fields add up over a batch.
+        (
+            br#"[{"query":"{ x: a y: a }"},{"query":"{ z: a }"}]"#,
+            K::TooManyAliases,
+        ),
+        (
+            br#"[{"query":"{ a b }"},{"query":"{ c d }"}]"#,
+            K::TooManyFields,
+        ),
+        (br#"{"query":"mutation { drop }"}"#, K::OperationKindDenied),
+        (
+            br#"{"query":"subscription { feed }"}"#,
+            K::OperationKindDenied,
+        ),
+        (br#"{"query":"{ user { passwordHash } }"}"#, K::FieldDenied),
+        (br#"{"query":"{ a b c d }"}"#, K::TooManyFields),
+        (
+            br#"{"query":"{ ...F ...F ...F } fragment F on Q { a }"}"#,
+            K::FragmentExpansionExceeded,
+        ),
+        (deep_variables.as_bytes(), K::DepthExceeded),
+    ] {
+        assert_eq!(
+            refused("", json, body),
+            Some(kind),
+            "{}",
+            String::from_utf8_lossy(body)
+        );
+    }
+    // The same parameter from two places: which the server reads is anyone's
+    // guess.
+    for (content_type, body) in [
+        (json, &br#"{"query":"{ a }"}"#[..]),
+        (Some("application/graphql"), b"{ a }"),
+        (Some("application/x-www-form-urlencoded"), b"query=%7Bb%7D"),
+    ] {
+        assert_eq!(
+            refused("query=%7Ba%7D", content_type, body),
+            Some(K::MalformedPayload),
+            "{content_type:?}"
+        );
+    }
+    for content_type in ["application/graphql", "application/x-www-form-urlencoded"] {
+        assert_eq!(
+            refused("", Some(content_type), b"\xff\xfe"),
+            Some(K::MalformedPayload),
+            "{content_type}"
+        );
+    }
+    assert_eq!(refused("", json, &[b' '; 5000]), Some(K::OversizedBody));
+    assert_eq!(
+        inspect_document(&"a".repeat(5000), None, None, &cfg)
+            .unwrap_err()
+            .kind,
+        K::OversizedBody
+    );
+
+    // Persisted queries only: by the text's hash, not by a claimed one.
+    let allowed = "{ a }";
+    let hash = wafi_common::hex::encode(wafi_common::sha256::Sha256::digest(allowed.as_bytes()));
+    let cfg = GraphQlConfig {
+        allow_persisted_only: true,
+        persisted_hashes: [hash.clone()].into(),
+        ..Default::default()
+    };
+    let apq = |query: Option<&str>, hash: Option<&str>| {
+        let mut body = Vec::new();
+        if let Some(q) = query {
+            body.push(format!(r#""query":"{q}""#));
+        }
+        if let Some(h) = hash {
+            body.push(format!(
+                r#""extensions":{{"persistedQuery":{{"version":1,"sha256Hash":"{h}"}}}}"#
+            ));
+        }
+        let body = format!("{{{}}}", body.join(","));
+        inspect_http_request("POST", "", json, body.as_bytes(), &cfg)
+            .err()
+            .map(|v| v.kind)
+    };
+    let upper = hash.to_uppercase();
+    let other = "0".repeat(64);
+    assert_eq!(apq(Some(allowed), None), None);
+    assert_eq!(apq(Some(allowed), Some(&upper)), None);
+    assert_eq!(apq(None, Some(&upper)), None);
+    for (query, claimed) in [
+        (Some("{ secrets }"), None),
+        (Some("{ secrets }"), Some(hash.as_str())),
+        (Some(allowed), Some(other.as_str())),
+        (None, Some(other.as_str())),
+    ] {
+        assert_eq!(
+            apq(query, claimed),
+            Some(K::UnregisteredPersistedQuery),
+            "{query:?} {claimed:?}"
+        );
+    }
+}
+
+/// A `.pb` set: `p.S/Call` takes a message of packed and unpacked fields.
+fn limits_descriptor_set() -> Vec<u8> {
+    let field = |name: &str, number: u64, label: u64, kind: u64| {
+        let mut f = Vec::new();
+        push_bytes(1, name.as_bytes(), &mut f);
+        push_varint(3, number, &mut f);
+        push_varint(4, label, &mut f);
+        push_varint(5, kind, &mut f);
+        f
+    };
+    let mut message = Vec::new();
+    push_bytes(1, b"M", &mut message);
+    for f in [
+        field("fixed", 1, 3, 7),  // repeated fixed32
+        field("double", 2, 3, 1), // repeated double
+        field("ints", 3, 3, 3),   // repeated int64
+        field("blob", 4, 1, 12),  // bytes
+        field("names", 6, 3, 9),  // repeated string
+    ] {
+        push_bytes(2, &f, &mut message);
+    }
+    let mut method = Vec::new();
+    push_bytes(1, b"Call", &mut method);
+    push_bytes(2, b".p.M", &mut method);
+    push_bytes(3, b".p.M", &mut method);
+    let mut service = Vec::new();
+    push_bytes(1, b"S", &mut service);
+    push_bytes(2, &method, &mut service);
+    let mut file = Vec::new();
+    push_bytes(2, b"p", &mut file);
+    push_bytes(4, &message, &mut file);
+    push_bytes(6, &service, &mut file);
+    let mut set = Vec::new();
+    push_bytes(1, &file, &mut set);
+    set
+}
+
+#[test]
+fn grpc_messages_are_held_to_every_limit() {
+    use GrpcViolationKind as K;
+    let ds = DescriptorSet::from_bytes(&limits_descriptor_set()).unwrap();
+    let cfg = GrpcConfig {
+        max_repeated_items: 3,
+        max_string_bytes: 32,
+        max_fields: 8,
+        max_frames: 2,
+        deny_methods: vec!["p.Admin/*".into()],
+        ..Default::default()
+    };
+    let field = |number, data: &[u8]| {
+        let mut out = Vec::new();
+        push_bytes(number, data, &mut out);
+        out
+    };
+    let call = |payload: &[u8]| {
+        inspect_grpc_request("/p.S/Call", &grpc_frame(0, payload), Some(&ds), &cfg)
+    };
+    let kind = |payload: &[u8]| call(payload).err().map(|v| v.kind);
+
+    // Within every limit; bytes that are text are judged as text.
+    let mut ok = field(1, &[0; 12]);
+    ok.extend(field(3, &[1, 2, 3]));
+    ok.extend(field(4, b"<script>"));
+    let report = call(&ok).unwrap();
+    assert!(report.values.iter().any(|v| v.value == "<script>"));
+
+    assert_eq!(kind(&field(1, &[0; 16])), Some(K::RepeatedLimitExceeded));
+    assert_eq!(kind(&field(2, &[0; 32])), Some(K::RepeatedLimitExceeded));
+    assert_eq!(kind(&field(3, &[1; 4])), Some(K::RepeatedLimitExceeded));
+    // Packed runs of one field add up.
+    let twice = [field(3, &[1, 2]), field(3, &[3, 4])].concat();
+    assert_eq!(kind(&twice), Some(K::RepeatedLimitExceeded));
+    assert_eq!(
+        kind(&field(6, b"a").repeat(4)),
+        Some(K::RepeatedLimitExceeded)
+    );
+    assert_eq!(kind(&field(1, &[0; 5])), Some(K::MalformedProtobuf));
+    assert_eq!(kind(&field(2, &[0; 9])), Some(K::MalformedProtobuf));
+    assert_eq!(kind(&field(3, &[0x80])), Some(K::MalformedProtobuf));
+    assert_eq!(kind(&field(6, b"\xff")), Some(K::MalformedProtobuf));
+    assert_eq!(kind(&[0x32, 9, b'a']), Some(K::MalformedProtobuf));
+    assert_eq!(kind(&field(4, &[b'x'; 33])), Some(K::StringTooLarge));
+    assert_eq!(kind(&field(4, b"").repeat(9)), Some(K::FieldBudgetExceeded));
+
+    // The frame itself.
+    let frames = |body: &[u8], cfg: &GrpcConfig, encoding| {
+        inspect_grpc_request_with_encoding("/p.S/Call", encoding, body, Some(&ds), cfg)
+            .err()
+            .map(|v| v.kind)
+    };
+    let one = grpc_frame(0, b"");
+    assert_eq!(
+        frames(&one.repeat(3), &cfg, None),
+        Some(K::FrameLimitExceeded)
+    );
+    assert_eq!(
+        frames(&grpc_frame(2, b""), &cfg, None),
+        Some(K::MalformedFrame)
+    );
+    let gzip = grpc_frame(1, b"\x1f\x8bnot gzip");
+    assert!(frames(&gzip, &cfg, Some("gzip")).is_some(), "corrupt");
+    assert!(frames(&gzip, &cfg, Some("br")).is_some(), "unknown coding");
+    let strict = GrpcConfig {
+        allow_compressed: false,
+        ..cfg.clone()
+    };
+    assert_eq!(
+        frames(&gzip, &strict, Some("gzip")),
+        Some(K::CompressedDisallowed)
+    );
+
+    // The method.
+    let path = |path: &str, cfg: &GrpcConfig| {
+        inspect_grpc_request(path, &one, None, cfg)
+            .err()
+            .map(|v| v.kind)
+    };
+    assert_eq!(path("/p.Admin/Drop", &cfg), Some(K::MethodDenied));
+    assert_eq!(path("p.S/Call", &cfg), Some(K::InvalidPath));
+    let listed = GrpcConfig {
+        allow_methods: vec!["p.S/Call".into()],
+        ..Default::default()
+    };
+    assert_eq!(path("/p.S/Call", &listed), None);
+    assert_eq!(path("/p.S/Other", &listed), Some(K::MethodDenied));
+}
