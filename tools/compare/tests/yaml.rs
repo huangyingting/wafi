@@ -383,7 +383,9 @@ fn edited_documents_agree() {
 /// integer, a block scalar indicator on the line after its key where a
 /// lone CR ends the key's line, what follows byte order marks in the
 /// document's prefix, an alias of an anchor defined again (serde_yaml's
-/// numbering), and a double-quoted flow mapping key over lines; and byte
+/// numbering), a double-quoted flow mapping key over lines, a byte order
+/// mark line after a top-level plain scalar, and an anchored empty key in
+/// a flow sequence (a single-pair mapping there); and byte
 /// order marks inside a document, which both refuse since 2026-12-31.
 #[test]
 fn found_differences_stay_deliberate() {
@@ -403,6 +405,9 @@ fn found_differences_stay_deliberate() {
         "\u{ceff}:\n\u{feff}:",
         "\n base: &b {b: [x, y]}\noth?\t\u{feff}:\n\n\u{feff}:",
         "base: &b {a: 1, b: [x, y]}\n...er: *b\nlist:\n  -sp?\t: &b {a: 1, b: [x, y]}\nother: *b\nrist:\n  -sp?\tisqqqqqqqqqqqqqqqqqqqqqqqkqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqt:\n  -sp?\tt:\n  -s...lmst:\n  - &i\n",
+        "f\n\u{feff}",
+        ")\n\u{feff}\n\u{feff}",
+        "            expect_ids: [&a : 941400]\n",
         "            {\"b\n\nody\":\"[match sql-''errors.data]the used select statements have different number of columns[/match]: [Microsoft][ODBC Microsoft Access Driver] Syntax error (missing operator) in query expression\"}\n",
     ] {
         if let Err(e) = compare_doc(doc) {

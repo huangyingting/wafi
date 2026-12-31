@@ -192,9 +192,10 @@ describes its own. All of them:
   refuses it), `{?x}` is the plain scalar `?x`, and keys may run over lines
   (`{a\n b: c}`, yaml-test-suite NJ66), double-quoted ones too with their
   value right after the `:` (`{"a\n\nb":"c"}` is `{"a\nb": "c"}`; YAML 1.2.2
-  §7.4.2, `c-ns-flow-map-json-key-entry`: only implicit keys of block
-  mappings and of pairs in flow sequences are limited to one line). libyaml
-  refuses all of them.
+  §7.4.2, `c-ns-flow-map-json-key-entry`, yaml-test-suite 9SA2: only
+  implicit keys of block mappings (§8.2.2) and of pairs in flow sequences
+  (§7.4.2's single-pair notation; yaml-test-suite C2SP, DK4H, ZXT5) are
+  limited to one line). libyaml refuses all of them.
 - An alias is the latest node with its anchor (YAML 1.2.2 §3.2.2.2, §7.1),
   also after the anchor was defined again. serde_yaml 0.9.34 numbers anchors
   by how many names it has seen (`anchors.len()` in its loader), so after a
@@ -221,7 +222,11 @@ describes its own. All of them:
   libyaml also reads what follows a mark in the prefix otherwise than
   without it (`\u{feff}---` is the string `---`, and the line after a mark
   past the stream's start is indented by one); ours reads the same with
-  and without the marks, and the rest is compared without them.
+  and without the marks, and the rest is compared without them. A mark
+  starting a line after a top-level plain scalar ends the document (a
+  plain scalar cannot hold one; the stream may go on with one, §9.2
+  `l-yaml-stream`); libyaml reads it into the scalar (`f\n\u{feff}` is
+  `"f \u{feff}"` to it, `"f"` to ours).
 - Ours refuses empty explicit keys (`{? , a: 1}`) and tags it does not read
   (`!!binary`, `!!!`).
 - Reported 2026-12-25, excluded until fixed: ours takes tags libyaml cannot

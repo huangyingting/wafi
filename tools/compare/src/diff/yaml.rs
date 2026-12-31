@@ -37,7 +37,7 @@
 //! in flow (`{?x}`) starts a plain scalar, not an explicit key; and flow
 //! mapping keys may run over lines (`{a\n b: c}`, yaml-test-suite NJ66),
 //! which libyaml refuses; a double-quoted one too, its value right after
-//! the `:` (`{"a\n\nb":c}`, YAML 1.2 §7.4.2). A stream of only `...` is
+//! the `:` (`{"a\n\nb":c}`, YAML 1.2 §7.4.2, yaml-test-suite 9SA2). A stream of only `...` is
 //! empty (null); a byte order mark inside a document, but in quoted
 //! scalars, is refused (§5.2). libyaml refuses the first and takes the
 //! second. A byte order mark starting a line of the document's prefix
@@ -47,7 +47,10 @@
 //! it, null to ours), its words as the first word's (`\u{feff}078`), and
 //! the line after one past the start as indented by one (`\n\u{feff}a: 1\nb: 2`
 //! is refused): ours must read such a stream as without the marks, and
-//! the rest is compared. Ours refuses empty explicit keys
+//! the rest is compared. A byte order mark starting a line after a
+//! top-level plain scalar ends the document (a plain scalar cannot hold
+//! one, and the stream may go on with one, §9.2); libyaml reads it into
+//! the scalar (`f\n\u{feff}` is `f \u{feff}` to it, `f` to ours). Ours refuses empty explicit keys
 //! (`{? , a: 1}`) and tags it does not read (`!!binary`, `!!!`) by design.
 //! serde_yaml numbers anchors by how many names it has seen, so after an
 //! anchor is defined again, the next new anchor takes the same number,
@@ -385,6 +388,14 @@ pub fn compare(doc: &str) -> Result<(), String> {
     }
     match (ours(doc), theirs(doc)) {
         _ if yaml_1_1(doc) || flow_1_2(doc) => Ok(()),
+        // A byte order mark line after a top-level plain scalar (above).
+        (Ok(Value::String(a)), Ok(Value::String(b)))
+            if b.starts_with(a.as_str())
+                && b[a.len()..].contains('\u{feff}')
+                && (doc.contains("\n\u{feff}") || doc.contains("\r\u{feff}")) =>
+        {
+            Ok(())
+        }
         // An alias of an anchor defined again (above).
         (Ok(a), Ok(b)) if normal(&a) != normal(&b) && anchors_collide(doc) => Ok(()),
         // Tags on flow keys (above): reported.
