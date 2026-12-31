@@ -4,7 +4,8 @@
 //! (RFC 5424; CEF, LEEF or JSON). Events to HTTP are batched (500 or every 5
 //! seconds) and compressed; syslog sends them as they come. Sends are
 //! retried; when a destination stays down, events are dropped and counted
-//! rather than slowing requests.
+//! rather than slowing requests. An `alert_webhook` turns events into
+//! aggregated alerts instead ([`super::alerting`]).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -22,6 +23,7 @@ use tokio::sync::mpsc;
 use wafi_common::json;
 use wafi_common::json::Value;
 
+use super::alerting::{self, AlertOptions};
 use super::audit::SecurityEvent;
 
 const BATCH: usize = 500;
@@ -84,6 +86,27 @@ pub enum ExporterConfig {
         ca_file: Option<PathBuf>,
         actions: Option<Vec<String>>,
     },
+    /// Alerts to a webhook: events counted by source, action and site, one
+    /// signed alert a window, with a cooldown and a rate limit
+    /// ([`super::alerting`]).
+    AlertWebhook {
+        name: Option<String>,
+        url: String,
+        /// The HMAC-SHA256 signing key, at least 16 bytes.
+        secret_file: PathBuf,
+        /// Actions counted toward `threshold` (block, ban and rate_limit by
+        /// default).
+        actions: Option<Vec<String>>,
+        /// Events in one window that make an alert (default 50).
+        threshold: Option<u64>,
+        /// Default 60.
+        window_secs: Option<u64>,
+        /// Shortest time between two alerts of one kind, site and action
+        /// (default 300).
+        cooldown_secs: Option<u64>,
+        /// Default 10.
+        max_per_minute: Option<u32>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -139,15 +162,42 @@ impl ExporterConfig {
                 })
             }
             ExporterConfig::Syslog { name, .. } => name.clone().unwrap_or_else(|| "syslog".into()),
+            ExporterConfig::AlertWebhook { name, .. } => {
+                name.clone().unwrap_or_else(|| "alert_webhook".into())
+            }
         }
     }
 
+    /// The events the exporter is given.
     fn actions(&self) -> Option<&Vec<String>> {
         match self {
             ExporterConfig::AzureMonitor { actions, .. }
             | ExporterConfig::Http { actions, .. }
             | ExporterConfig::Syslog { actions, .. } => actions.as_ref(),
+            // Alerts read every event: some alert whatever `actions` says.
+            ExporterConfig::AlertWebhook { .. } => None,
         }
+    }
+
+    fn alert_options(&self) -> Option<anyhow::Result<AlertOptions>> {
+        let ExporterConfig::AlertWebhook {
+            actions,
+            threshold,
+            window_secs,
+            cooldown_secs,
+            max_per_minute,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        Some(AlertOptions::new(
+            actions.as_deref(),
+            *threshold,
+            *window_secs,
+            *cooldown_secs,
+            *max_per_minute,
+        ))
     }
 
     fn flush_interval(&self) -> Duration {
@@ -156,7 +206,7 @@ impl ExporterConfig {
             | ExporterConfig::Http { flush_secs, .. } => {
                 flush_secs.map_or(FLUSH, |s| Duration::from_secs(s.max(1)))
             }
-            ExporterConfig::Syslog { .. } => FLUSH,
+            ExporterConfig::Syslog { .. } | ExporterConfig::AlertWebhook { .. } => FLUSH,
         }
     }
 
@@ -206,6 +256,15 @@ impl ExporterConfig {
                 );
                 if *transport == SyslogTransport::Tls {
                     syslog_tls(ca_file.as_deref())?;
+                }
+            }
+            ExporterConfig::AlertWebhook {
+                url, secret_file, ..
+            } => {
+                validate_exporter_url(url, "alert_webhook url")?;
+                alerting::signing_key(secret_file)?;
+                if let Some(options) = self.alert_options() {
+                    options?;
                 }
             }
         }
@@ -308,7 +367,9 @@ impl Exporter {
                     ExporterConfig::Http { format: HttpFormat::SplunkHec, .. } => {
                         json!({"time": e.ts, "sourcetype": "wafi:security", "source": "wafi-gateway", "event": e.as_ref()})
                     }
-                    ExporterConfig::Http { .. } | ExporterConfig::Syslog { .. } => {
+                    ExporterConfig::Http { .. }
+                    | ExporterConfig::Syslog { .. }
+                    | ExporterConfig::AlertWebhook { .. } => {
                         wafi_common::json::to_value(e.as_ref()).unwrap_or_default()
                     }
                 };
@@ -364,7 +425,9 @@ impl Exporter {
                 true,
             ),
             ExporterConfig::Http { url, gzip, .. } => (url.clone(), *gzip),
-            ExporterConfig::Syslog { .. } => anyhow::bail!("not an HTTP exporter"),
+            ExporterConfig::Syslog { .. } | ExporterConfig::AlertWebhook { .. } => {
+                anyhow::bail!("not an event exporter over HTTP")
+            }
         };
         let content_type = match &self.config {
             ExporterConfig::Http {
@@ -410,7 +473,7 @@ impl Exporter {
                     request = request.header("authorization", format!("{scheme} {token}"));
                 }
             }
-            ExporterConfig::Syslog { .. } => {}
+            ExporterConfig::Syslog { .. } | ExporterConfig::AlertWebhook { .. } => {}
         }
         let response = request.body(body).send().await?;
         let status = response.status();
@@ -543,6 +606,13 @@ fn syslog_tls(ca_file: Option<&Path>) -> anyhow::Result<tokio_rustls::TlsConnect
             .with_no_client_auth(),
     };
     Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
+}
+
+fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 /// A syslog header field: printable ASCII, at most `max` bytes, `-` for none.
@@ -945,6 +1015,29 @@ impl Exporters {
         let mut queues = Vec::new();
         for config in configs {
             config.validate()?;
+            if let ExporterConfig::AlertWebhook {
+                url, secret_file, ..
+            } = config
+                && let Some(options) = config.alert_options()
+            {
+                let webhook = alerting::Webhook {
+                    name: config.name(),
+                    url: url.clone(),
+                    key: alerting::signing_key(secret_file)?,
+                    client: wafi_http::client::Client::builder()
+                        .redirect(wafi_http::client::Redirect::none())
+                        .no_proxy()
+                        .dns_resolver(Arc::new(crate::SafeBackendDnsResolver))
+                        .timeout(Duration::from_secs(10))
+                        .build()?,
+                    sent: metrics.security_exported.clone(),
+                };
+                let aggregator = alerting::Aggregator::new(options?, hostname());
+                let (tx, rx) = mpsc::channel(QUEUE);
+                tokio::spawn(webhook.run(aggregator, rx));
+                queues.push((None, tx));
+                continue;
+            }
             if let ExporterConfig::Syslog {
                 address,
                 transport,
@@ -958,8 +1051,6 @@ impl Exporters {
                     SyslogTransport::Tls => Some(syslog_tls(ca_file.as_deref())?),
                     _ => None,
                 };
-                let hostname =
-                    std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
                 let exporter = Syslog {
                     name: config.name(),
                     host,
@@ -967,7 +1058,7 @@ impl Exporters {
                     transport: *transport,
                     format: *format,
                     tls,
-                    hostname: header_field(hostname.trim(), 255),
+                    hostname: header_field(&hostname(), 255),
                     sent: metrics.security_exported.clone(),
                 };
                 let (tx, rx) = mpsc::channel(QUEUE);
@@ -1223,6 +1314,62 @@ mod tests {
         for transport in [SyslogTransport::Tcp, SyslogTransport::Tls] {
             assert!(syslog(transport).validate().is_err(), "{transport:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn alert_webhook_posts_a_signed_alert() {
+        let dir = wafi_common::scratch::Scratch::dir("wafi-alerts");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("key"), "0123456789abcdef\n").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/alerts", listener.local_addr().unwrap());
+        let (tx, mut rx) = mpsc::channel(4);
+        let app = wafi_http::router::Router::new().route(
+            "/alerts",
+            wafi_http::router::post(
+                move |headers: wafi_http_types::HeaderMap, body: bytes::Bytes| {
+                    let tx = tx.clone();
+                    async move {
+                        tx.send((headers, body)).await.ok();
+                        "ok"
+                    }
+                },
+            ),
+        );
+        tokio::spawn(async move { wafi_http::router::serve(listener, app).await });
+        let config = ExporterConfig::AlertWebhook {
+            name: None,
+            url,
+            secret_file: dir.join("key"),
+            actions: None,
+            threshold: None,
+            window_secs: None,
+            cooldown_secs: None,
+            max_per_minute: None,
+        };
+        let exporters = Exporters::spawn(&[config], &crate::metrics::Metrics::new()).unwrap();
+        let mut attack = event("on");
+        attack.source = "under_attack".into();
+        exporters.send(&Arc::new(attack));
+        let (headers, body) = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let alert: Value = wafi_common::json::from_slice(&body).unwrap();
+        assert_eq!(alert["kind"], "under_attack");
+        let timestamp = headers["x-wafi-timestamp"].to_str().unwrap();
+        let signature = headers["x-wafi-signature"].to_str().unwrap();
+        let mac: Vec<u8> = signature
+            .strip_prefix("sha256=")
+            .unwrap()
+            .as_bytes()
+            .chunks(2)
+            .map(|h| u8::from_str_radix(std::str::from_utf8(h).unwrap(), 16).unwrap())
+            .collect();
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, b"0123456789abcdef");
+        let mut signed = format!("{timestamp}.").into_bytes();
+        signed.extend_from_slice(&body);
+        aws_lc_rs::hmac::verify(&key, &signed, &mac).unwrap();
     }
 
     fn spawn(address: String, transport: SyslogTransport, ca_file: Option<PathBuf>) -> Exporters {

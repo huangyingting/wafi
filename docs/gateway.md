@@ -3937,6 +3937,16 @@ transport = "tls"                       # default; "tcp" or "udp" send in clear
 format = "cef"                          # default; or "leef" (QRadar), "json"
 # ca_file = "/etc/wafi/siem-ca.pem"     # trust this CA instead of the system's
 
+[[security.exporters]]                  # alerts, see below
+kind = "alert_webhook"
+url = "https://alerts.example.com/wafi" # https (http for loopback only)
+secret_file = "/etc/wafi/secrets/alert-webhook.key"   # at least 16 bytes
+# actions = ["block", "ban", "rate_limit"]  # events counted
+# threshold = 50                        # this many in one window make an alert
+# window_secs = 60
+# cooldown_secs = 300                   # between alerts of one kind, site and action
+# max_per_minute = 10
+
 [edge]
 trusted_proxies = ["147.243.0.0/16"]    # e.g. Azure Front Door back-end ranges
 client_ip_header = "x-forwarded-for"
@@ -3965,6 +3975,39 @@ UDP any message can. TCP and UDP are for a collector on the gateway's own
 network. As for the others, events wait in a bounded queue and are dropped and
 counted (`wafi_gateway_security_exported_total{exporter,result}`,
 `wafi_gateway_security_audit_dropped_total`) rather than holding up requests.
+
+An `alert_webhook` does not forward events: it counts them by source, action
+and site, and posts one alert when a count reaches `threshold` within
+`window_secs`. Four things alert at once (within about a second), whatever
+`actions` and `threshold` say: under-attack mode going on or off, a suspected
+volumetric attack, a security policy reload that failed, and virtual-patch
+matches (policy patches, and SecLang patches by their rule ids 9100000 to
+9999999). Alerts of one kind, site and action are `cooldown_secs` apart and
+at most `max_per_minute` are made; an urgent alert held back is sent when it
+may be, the others add to the next alert's `suppressed_events`. The body:
+
+```json
+{"type":"wafi.alert","id":"9f1c2a7b4e0d5c11","kind":"events","gateway":"gw-1",
+ "source":"waf","action":"block","site":"shop","events":412,"suppressed_events":0,
+ "first_seen":1798761600.1,"last_seen":1798761659.8,"window_secs":60,
+ "distinct_clients":3,"events_of_other_clients":0,
+ "top_clients":[{"ip":"203.0.113.9","events":400}],
+ "top_rules":[{"rule":"942100","events":412}],"request_ids":["req_..."]}
+```
+
+`kind` is `events`, `under_attack`, `volumetric`, `policy_reload_failed` or
+`virtual_patch`; `distinct_clients` counts up to 256. An alert carries no
+paths, queries or headers. Check that it came from the gateway:
+`x-wafi-signature` is `sha256=` and the hex HMAC-SHA256, keyed with the
+contents of `secret_file` (surrounding whitespace removed), of the
+`x-wafi-timestamp` header, a `.`, and the body as received; refuse old
+timestamps. Delivery is tried three times, waits in a queue of 64 alerts and
+never holds up requests
+(`wafi_gateway_security_exported_total{exporter,result}` counts `ok`,
+`failed`, `dropped` and `rate_limited`). Like every exporter's, the URL may
+not be a cloud metadata address and redirects are not followed. Alerts are
+per gateway instance; for chat or paging tools, have the receiver reshape
+them.
 
 The Azure Monitor table needs the event's columns (`TimeGenerated`,
 `action`, `source`, `rule`, `waf_rules`, `status`, `client_ip`, `country`,

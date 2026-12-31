@@ -3,6 +3,7 @@
 //! tuning and a security audit log. The policy file and WAF rules reload
 //! while the gateway runs.
 
+pub mod alerting;
 pub mod antivirus;
 pub mod audit;
 pub mod behavior;
@@ -638,6 +639,14 @@ impl Security {
                 *self.fingerprint.lock().unwrap() = fingerprint(&paths);
                 self.metrics.reloads.with_label_values(&["error"]).inc();
                 tracing::error!(error = %format!("{e:#}"), "security policy reload failed; keeping the previous policy");
+                // Not the error itself, which may quote the file.
+                self.audit.record(SecurityEvent {
+                    ts: wafi_common::util::unix_now(),
+                    action: "error".into(),
+                    source: "policy_reload".into(),
+                    detail: Some("security policy reload failed".into()),
+                    ..Default::default()
+                });
                 Err(e)
             }
         }
