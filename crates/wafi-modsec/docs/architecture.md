@@ -183,7 +183,7 @@ Each kind of rule element is a name-to-implementation table:
 |---|---|---|---|
 | Operator | `operators::Operator` (`src/operators/traits.rs`) | `compile_operator` in `src/operators/mod.rs` | `src/parser/operator.rs` (`OperatorName`) |
 | Transformation | `transformations::Transformation` | `create_transformation` in `src/transformations/mod.rs` | `t:` in `src/parser/action.rs` |
-| Action | `parser::Action` enum | `execute_actions` in `src/actions/mod.rs`; `setvar`, `capture`, flow and disruptive outcomes are applied in `src/engine/transaction.rs` | `src/parser/action.rs` |
+| Action | `parser::Action` enum | `execute_actions` in `src/actions/mod.rs`; `setvar`, `capture`, flow and disruptive outcomes are applied in `src/engine/transaction/` (`evaluate.rs`, `effects.rs`) | `src/parser/action.rs` |
 | `ctl:` | `CtlDirective` | `CtlDirective::parse` in `src/engine/control.rs` | as an action |
 | Variable | `parser::VariableName` | `VariableResolver` in `src/variables/resolver.rs` | `src/parser/variable.rs` |
 
