@@ -2,7 +2,9 @@
 //! attribute tokenizer paired with a bounded JavaScript analyser across HTML
 //! text, attribute-breakout, URL-attribute, and script-body contexts.
 
-use crate::profile::{ByteClass, ByteProfile, contains_ci, find, find_ci, head_tail_slices};
+use crate::profile::{
+    ByteClass, ByteProfile, contains_ci, find, find_byte, find_ci, head_tail_slices,
+};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
@@ -2263,8 +2265,9 @@ fn scan_js_breakout(
         let mut esc_hit_cap_at = None;
         let mut evidence_inspected = 0usize;
         let mut esc_evidence_inspected = 0usize;
-        while i < input.len() {
-            if input[i] == quote {
+        while let Some(k) = input.get(i..).and_then(|rest| find_byte(rest, quote)) {
+            i += k;
+            {
                 if is_odd_backslash_escaped(input, i) {
                     // Check a bounded number of backslash-escaped quotes (for
                     // sanitizer-escape breakouts like `\\\";alert(1)//`) without
@@ -3049,8 +3052,9 @@ fn detect_window(slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, bool)
         let mut ci = 10usize;
         let mut matches_checked = 0usize;
         let mut hit_js_cap_at = None;
-        while ci < slice.len() {
-            if slice[ci] == b':' && slice[ci - 10..ci].eq_ignore_ascii_case(b"javascript") {
+        while let Some(k) = slice.get(ci..).and_then(|rest| find_byte(rest, b':')) {
+            ci += k;
+            if slice[ci - 10..ci].eq_ignore_ascii_case(b"javascript") {
                 let pos = ci - 10;
                 if pos == 0 || !slice[pos - 1].is_ascii_alphanumeric() {
                     if matches_checked >= MAX_JS_URI_PROBES {

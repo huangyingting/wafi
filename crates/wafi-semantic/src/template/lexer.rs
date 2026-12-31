@@ -246,6 +246,14 @@ pub(crate) fn extract_blocks(input: &[u8]) -> BlockScan {
             break;
         }
 
+        // Only these bytes open a block: skip to the next before the last byte.
+        match input[i..input.len() - 1]
+            .iter()
+            .position(|&b| matches!(b, b'{' | b'$' | b'*' | b'#' | b'[' | b'<' | b'@'))
+        {
+            Some(k) => i += k,
+            None => break,
+        }
         match input[i] {
             b'{' => {
                 let next = input[i + 1];

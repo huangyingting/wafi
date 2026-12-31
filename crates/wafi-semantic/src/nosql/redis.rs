@@ -344,7 +344,9 @@ pub(crate) fn detect_redis(input: &[u8], best: &mut Option<Finding>) {
     // 2. Inline Redis command lines (single line, real CRLF, or literal `\r\n` escaped CRLF smuggling).
     {
         let unescaped_owned;
-        let effective: &[u8] = if input.windows(2).any(|w| w == b"\\r" || w == b"\\n") {
+        let escaped_break = wafi_common::find::byte_iter(b'\\', input)
+            .any(|i| matches!(input.get(i + 1), Some(b'r' | b'n')));
+        let effective: &[u8] = if escaped_break {
             let mut buf = Vec::with_capacity(input.len());
             let mut i = 0;
             while i < input.len() {

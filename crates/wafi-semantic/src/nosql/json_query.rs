@@ -8,6 +8,7 @@
 //!   JSON.NET discriminators like `{"$type": "ImageItem"}`)
 //! - `\u0024` JSON unicode escapes inside object keys are decoded before judging
 
+use crate::profile::find_byte2;
 use std::ops::Range;
 
 use crate::js::decode_js_string;
@@ -339,7 +340,12 @@ pub(crate) fn parse_structured_operators(input: &[u8], best: &mut Option<Finding
                 let q = b;
                 let start = i;
                 i += 1;
-                while i < input.len() {
+                loop {
+                    let Some(k) = input.get(i..).and_then(|r| find_byte2(r, b'\\', q)) else {
+                        i = input.len();
+                        break;
+                    };
+                    i += k;
                     if input[i] == b'\\' && i + 1 < input.len() {
                         i += 2;
                         continue;

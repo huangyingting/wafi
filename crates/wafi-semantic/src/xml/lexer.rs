@@ -6,6 +6,7 @@
 //! for an external ID), and extracts XML start-tag namespaces and attributes.
 
 use crate::profile::contains_ci;
+use crate::profile::find_byte;
 use std::ops::Range;
 
 const MAX_TOKENS: usize = 512;
@@ -214,10 +215,10 @@ pub(crate) fn lex(input: &[u8]) -> LexResult<'_> {
     let mut next_pi_close: Option<usize> = None;
 
     while i < input.len() {
-        if input[i] != b'<' {
-            i += 1;
-            continue;
-        }
+        let Some(k) = find_byte(&input[i..], b'<') else {
+            break;
+        };
+        i += k;
         if events.len() >= MAX_TOKENS {
             over_budget = true;
             break;

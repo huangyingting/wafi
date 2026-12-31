@@ -12,7 +12,7 @@
 mod lexer;
 mod parser;
 
-use crate::profile::{ByteClass, ByteProfile, contains_ci, head_tail_slices};
+use crate::profile::{ByteClass, ByteProfile, contains_ci, find_byte, head_tail_slices};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 use lexer::{BlockKind, MAX_SCAN_BYTES};
 
@@ -63,7 +63,11 @@ pub fn maybe_matches(profile: &ByteProfile) -> bool {
 fn find_jelly_evaluate(slice: &[u8]) -> Option<Finding> {
     let mut i = 0usize;
     while i + 11 < slice.len() {
-        if slice[i] == b'<' {
+        let Some(k) = find_byte(&slice[i..slice.len() - 11], b'<') else {
+            break;
+        };
+        i += k;
+        {
             let rest = &slice[i + 1..];
             let prefix_len = if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case(b"g:evaluate") {
                 Some(10)

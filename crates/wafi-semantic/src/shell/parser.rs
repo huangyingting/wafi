@@ -287,6 +287,10 @@ fn normalize_command_prefixes(commands: &mut [CommandNode<'_>]) {
 }
 
 fn expand_vars_in_word(raw: &[u8], env: &[(Vec<u8>, Vec<u8>)], max_len: usize) -> Option<Vec<u8>> {
+    // Only a variable that was assigned changes a word.
+    if env.is_empty() {
+        return None;
+    }
     let mut out = Vec::with_capacity(raw.len().min(max_len));
     let mut changed = false;
     let mut i = 0usize;

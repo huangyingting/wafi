@@ -832,8 +832,9 @@ fn update_best(best: &mut Option<Finding>, candidate: Finding) {
 /// - Backtick-obfuscated `i`ex` / `p`o`w`e`r`s`h`e`l`l` with `-enc`/`-e`/`New-Object`/`DownloadString`
 fn check_powershell_obfuscated_cradle(slice: &[u8], best: &mut Option<Finding>) -> bool {
     // 1. Call-operator concat `&('i'+'ex')` or `.('i'+'ex')`.
-    for (pos, w) in slice.windows(2).enumerate() {
-        if matches!(w, b"&(" | b".(") {
+    for open in wafi_common::find::byte_iter(b'(', slice) {
+        if open > 0 && matches!(slice[open - 1], b'&' | b'.') {
+            let pos = open - 1;
             let rest = &slice[pos + 2..slice.len().min(pos + 64)];
             if let Some(close) = rest.iter().position(|&c| c == b')') {
                 let inner = &rest[..close];
