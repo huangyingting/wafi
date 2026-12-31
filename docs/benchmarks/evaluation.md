@@ -1514,7 +1514,8 @@ then of its body; a site in `block` mode):
        `route`, `option`, `task`, `method`, `cmd`, `op`, `controller`,
        `module`, `function` or `do` parameter; SOAP; JSON-RPC). An
        OpenAPI operation is a method and a path, so it cannot require
-       authentication for one function of a dispatcher only.
+       authentication for one function of a dispatcher only (the numbers
+       under **With selectors** describe dispatchers per action instead).
   3. The proof of concept's credentials are not credentials the gateway
      verifies: a JWT signed with a product's default secret, an empty
      token, a session cookie of the application. So a request to an
@@ -1575,9 +1576,33 @@ is in registration, sign-in or password reset, or the request is the
 template's version check of a public page) and 107 (77 CVEs) because they
 go to a shared dispatcher. 10 requests have a request target that is not
 a path (the HTTP parser's to refuse) and are not judged. Keying a
-contract's operation on a dispatcher's selecting parameter would let an
-operator require authentication per action; it is the largest gap the
-classification shows in the contract engine, and is not built yet.
+contract's operation on a dispatcher's selecting parameter lets an
+operator require authentication per action; it was the largest gap the
+classification showed in the contract engine, and `x-wafi-selector` closes
+half of it (below).
+
+**With selectors (2026-12-31).** The product's contract now describes a
+dispatcher with [`x-wafi-selector`](../security/api-contract.md#shared-dispatchers-x-wafi-selector):
+the action the proof of concept calls requires authentication and the
+others stay public (`SOAPAction`, JSON-RPC's `method`, `methodName`, or the
+first of the parameters above in the query or form; one whose selector
+these rules do not find stays open). The same 681 requests, engine as of
+2026-12-31:
+
+| Class | Product contract (before → with selectors) | WAF or product contract (before → with selectors) |
+| --- | ---: | ---: |
+| `missing_authentication` | 51.9% → 64.2% | 60.4% → 71.9% |
+| `privilege_escalation` | 40.2% → 52.4% | 41.5% → 52.4% |
+| `forged_credential` | 77.1% → 79.2% | 77.1% → 79.2% |
+| `bfla` | 63.6% → 72.7% | 63.6% → 72.7% |
+| `idor_bola` | 63.3% → 86.7% | 63.3% → 86.7% |
+| **all** | 41.0% → 48.9% | 47.3% → 54.8% |
+
+CVEs with a request refused (of 398): the product's contract 186 → 226, with
+the WAF 207 → 244; known exploited vulnerabilities 31 → 35 of 75. Requests
+passed because they go to a shared dispatcher fell from 107 (77 CVEs) to
+53 (34 CVEs); those left name their function in ways these rules do not
+read.
 
 **The whole set, holdout records included (measured once, 2026-12-30).**
 These numbers were first measured on all of `cves_api_security` (1,625

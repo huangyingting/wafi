@@ -20,9 +20,11 @@
 //!      unknown endpoint or schema drift is never credited); an operation
 //!      requires authentication when the advisory says the flaw is reaching
 //!      it without authentication or authorization, unless it is a public
-//!      entry point (login, registration, password reset, ...) or a shared
-//!      dispatcher (one script serving many functions by a parameter, which
-//!      an endpoint-level contract cannot split); the gateway verifies
+//!      entry point (login, registration, password reset, ...). On a shared
+//!      dispatcher (one script serving many functions by a parameter) the
+//!      action called requires it (`x-wafi-selector`) and the others stay
+//!      public; one whose selecting parameter the rules do not find is left
+//!      open. The gateway verifies
 //!      credentials, so the proof of concept's forged or default ones do
 //!      not verify. A GraphQL CVE's endpoint gets the GraphQL guard.
 //!
@@ -401,27 +403,27 @@ fn is_public_entry(path: &str) -> bool {
         || STATIC.iter().any(|ext| trimmed.ends_with(ext))
 }
 
+/// The parameters a dispatcher selects by.
+const SELECTORS: &[&str] = &[
+    "action",
+    "rest_route",
+    "route",
+    "option",
+    "task",
+    "method",
+    "cmd",
+    "op",
+    "controller",
+    "module",
+    "function",
+    "do",
+];
+
 /// A shared dispatcher: one endpoint serving many functions chosen by a
 /// parameter (WordPress `admin-ajax.php`, `admin-post.php`, `xmlrpc.php`
-/// or `?rest_route=`, a front controller's `?action=`, SOAP, JSON-RPC). An
-/// OpenAPI operation is a method and a path, so it cannot require
-/// authentication for one function of it only.
+/// or `?rest_route=`, a front controller's `?action=`, SOAP, JSON-RPC).
 fn is_dispatcher(rec: &ApiCveRecord, path: &str, query: &str, body: &[u8]) -> bool {
     const SCRIPTS: &[&str] = &["admin-ajax.php", "admin-post.php", "xmlrpc.php"];
-    const SELECTORS: &[&str] = &[
-        "action",
-        "rest_route",
-        "route",
-        "option",
-        "task",
-        "method",
-        "cmd",
-        "op",
-        "controller",
-        "module",
-        "function",
-        "do",
-    ];
     let lower = path.to_ascii_lowercase();
     if SCRIPTS.iter().any(|s| lower.ends_with(s))
         || rec.header("soapaction").is_some()
@@ -441,6 +443,69 @@ fn is_dispatcher(rec: &ApiCveRecord, path: &str, query: &str, body: &[u8]) -> bo
             let k = pair.split_once('=').map_or(pair, |(k, _)| k);
             SELECTORS.iter().any(|s| k.eq_ignore_ascii_case(s))
         })
+}
+
+/// Where a dispatcher's action is and which one `rec` calls: `in`, `name`
+/// and the value.
+fn selection(rec: &ApiCveRecord, path: &str, query: &str, body: &[u8]) -> Option<[String; 3]> {
+    let found = |location: &str, name: &str, value: String| {
+        let usable =
+            !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control);
+        usable.then(|| [location.to_string(), name.to_string(), value])
+    };
+    if let Some(action) = rec.header("soapaction") {
+        return found(
+            "header",
+            "SOAPAction",
+            action.trim().trim_matches('"').into(),
+        );
+    }
+    if let Ok(Value::Object(call)) = wafi_common::json::from_slice(body)
+        && call.contains_key("jsonrpc")
+    {
+        let method = call.get("method")?.as_str()?.to_string();
+        return found("json", "/method", method);
+    }
+    if path.to_ascii_lowercase().ends_with("xmlrpc.php") {
+        let text = std::str::from_utf8(body).ok()?;
+        let name = text.split_once("<methodName>")?.1.split_once('<')?.0;
+        return found("xml-rpc", "", name.into());
+    }
+    let form = std::str::from_utf8(body).unwrap_or("");
+    query
+        .split('&')
+        .chain(form.split('&'))
+        .find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            let k = percent_decode(k);
+            SELECTORS
+                .contains(&k.as_str())
+                .then(|| (k, percent_decode(v)))
+        })
+        .and_then(|(k, v)| found("query-or-form", &k, v))
+}
+
+/// Require authentication for one action of the operation `op`.
+fn require_action(op: &mut Map, [location, name, value]: &[String; 3]) {
+    let selector = op.entry("x-wafi-selector".to_string()).or_insert_with(|| {
+        let mut selector = wafi_common::json!({"in": location, "operations": {},
+            "default": {"security": []}});
+        if !name.is_empty() {
+            selector["name"] = Value::String(name.clone());
+        }
+        selector
+    });
+    let same = selector["in"].as_str() == Some(location)
+        && selector["name"].as_str().unwrap_or("") == name;
+    if let Some(actions) = selector["operations"].as_object_mut()
+        && same
+        && !actions.keys().any(|k| k.eq_ignore_ascii_case(value))
+    {
+        actions.insert(
+            value.clone(),
+            wafi_common::json!({"security": [{"bearerAuth": []}]}),
+        );
+    }
 }
 
 /// The contract of the vulnerable product an operator would have, for one
@@ -476,9 +541,12 @@ fn product_contract(class: &str, recs: &[&ApiCveRecord]) -> (Value, Vec<String>)
                     "schema": {"type": "string"}}));
             }
         }
-        let auth = AUTH_CLASSES.contains(&class)
-            && !is_public_entry(&path)
-            && !is_dispatcher(rec, &path, query, &body);
+        let protected = AUTH_CLASSES.contains(&class) && !is_public_entry(&path);
+        let dispatcher = is_dispatcher(rec, &path, query, &body);
+        let auth = protected && !dispatcher;
+        let action = (protected && dispatcher)
+            .then(|| selection(rec, &path, query, &body))
+            .flatten();
         let mut op = Map::new();
         op.insert("parameters".into(), Value::Array(params));
         op.insert(
@@ -535,8 +603,13 @@ fn product_contract(class: &str, recs: &[&ApiCveRecord]) -> (Value, Vec<String>)
                 }
             }
             _ => {
-                item.insert(method, Value::Object(op));
+                item.insert(method.clone(), Value::Object(op));
             }
+        }
+        if let Some(action) = &action
+            && let Some(Value::Object(op)) = item.get_mut(&method)
+        {
+            require_action(op, action);
         }
     }
     let mut path_map = Map::new();
@@ -871,17 +944,23 @@ fn main() -> anyhow::Result<()> {
             let path = normalize_path(raw_path);
             let body = rec.body();
             let mut devs = generic_head(query, &rec.headers);
-            let outcome = spec.evaluate_request(&ContractRequest {
-                method: &rec.method,
-                path: &path,
-                query,
-                headers: &rec.headers,
-                principal_id: None,
-                principal_scopes: &[],
-                principal_auth: None,
-                claims: &claims,
-                require_verified_principal: true,
-            });
+            let reading = spec
+                .selector(&rec.method, &path)
+                .map(|s| s.read(query, &rec.headers, &body));
+            let outcome = spec.evaluate_request_read(
+                &ContractRequest {
+                    method: &rec.method,
+                    path: &path,
+                    query,
+                    headers: &rec.headers,
+                    principal_id: None,
+                    principal_scopes: &[],
+                    principal_auth: None,
+                    claims: &claims,
+                    require_verified_principal: true,
+                },
+                reading.as_ref(),
+            );
             if outcome
                 .matched
                 .as_ref()
