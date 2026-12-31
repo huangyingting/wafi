@@ -236,3 +236,39 @@ fn flow_mapping_keys_run_over_lines() {
     );
     assert_eq!(read("{\"a\n b\": c}"), json!({"a b": "c"}));
 }
+
+/// `!!float` takes what the core schema writes as a float (decimal, an
+/// integer among them), not a hexadecimal or octal integer. (The
+/// differential test, 2026-12-31: ours read `!!float 0o7` as 7.)
+#[test]
+fn float_tag_takes_decimal_only() {
+    assert_eq!(
+        read("a: !!float 7\nb: !!float 1.5\n"),
+        json!({"a": 7, "b": 1.5})
+    );
+    assert!(to_json("!!float 0o7").is_err());
+    assert!(to_json("!!float 0x1F").is_err());
+    assert_eq!(read("!!int 0o7"), json!(7));
+}
+
+/// An anchored empty key before `:` in a flow sequence is a single-pair
+/// mapping there, refused as such (not as a value starting with `:`).
+#[test]
+fn empty_anchored_key_in_flow_sequence() {
+    let e = to_json("k: [&a : 1]\n").unwrap_err().to_string();
+    assert!(
+        e.contains("mappings inside flow sequences are not supported"),
+        "{e}"
+    );
+    assert_eq!(read("[&a , *a]"), json!([null, null]));
+}
+
+/// A byte order mark starting a line after a top-level plain scalar ends
+/// the document (a plain scalar cannot hold one, and a stream may go on
+/// with one, §9.2 l-yaml-stream); libyaml reads it into the scalar.
+#[test]
+fn byte_order_mark_line_ends_a_top_level_scalar() {
+    assert_eq!(read(" f\n\u{feff}"), json!("f"));
+    assert_eq!(read(")\n\u{feff}\n\u{feff}"), json!(")"));
+    assert!(to_json("f\n\u{feff}g").is_err());
+}

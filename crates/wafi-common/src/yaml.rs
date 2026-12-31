@@ -1158,7 +1158,11 @@ impl<'a> Reader<'a> {
                     .map_err(|e| flow.relabel(e))?
             }
             // An empty node with properties: its tag says what it is.
-            Some(',' | ']' | '}') | None if tag.is_some() || anchor.is_some() => {
+            // (Or before a `:` that is the value indicator: an empty key.)
+            next if (tag.is_some() || anchor.is_some())
+                && (matches!(next, Some(',' | ']' | '}') | None)
+                    || next == Some(':') && !flow.plain_starts()) =>
+            {
                 self.count(1).map_err(|e| flow.relabel(e))?;
                 let empty = Scalar {
                     text: String::new(),
@@ -1187,7 +1191,9 @@ impl<'a> Reader<'a> {
         let fits = |value: Value, kind: &str| -> Result<Value> {
             let ok = match kind {
                 "int" => value.as_i64().is_some() || value.as_u64().is_some(),
-                "float" => value.is_number(),
+                // (The core schema writes floats in decimal: `0x1F` and
+                // `0o7` are integers only.)
+                "float" => value.is_number() && !text.starts_with("0x") && !text.starts_with("0o"),
                 "bool" => value.is_boolean(),
                 _ => value.is_null(),
             };
