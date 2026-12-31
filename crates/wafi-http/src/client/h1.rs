@@ -1172,6 +1172,7 @@ where
             client.write_timeout,
             is_head,
             strip_hop_by_hop,
+            true,
         )
         .await
         {
@@ -1235,6 +1236,7 @@ where
         client.write_timeout,
         is_head,
         strip_hop_by_hop,
+        false,
     )
     .await
     .map_err(|e| Error::Failed(e.into_boxed()))?;
@@ -1320,14 +1322,14 @@ where
     let use_chunked = streaming_len.is_none();
     let mut written: u64 = 0;
     while let Some(frame) = stream.frame().await {
-        let frame = frame.map_err(|e| SendConnError::Fatal(e.into()))?;
+        let frame = frame.map_err(|e| SendConnError::Body(e.into()))?;
         if let Ok(data) = frame.into_data()
             && !data.is_empty()
         {
             if let Some(expected) = streaming_len {
                 written = written.saturating_add(data.len() as u64);
                 if written > expected {
-                    return Err(SendConnError::Fatal(
+                    return Err(SendConnError::Body(
                         io::Error::new(
                             io::ErrorKind::InvalidData,
                             "request body exceeded declared Content-Length",
@@ -1360,7 +1362,7 @@ where
     if let Some(expected) = streaming_len
         && written != expected
     {
-        return Err(SendConnError::Fatal(
+        return Err(SendConnError::Body(
             io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "request body ended before declared Content-Length",
@@ -1387,13 +1389,15 @@ struct ParsedUpstreamResponse {
 enum SendConnError {
     Retryable(io::Error),
     Fatal(Box<dyn std::error::Error + Send + Sync>),
+    /// The request body itself failed or disagreed with its length.
+    Body(Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl SendConnError {
     fn into_boxed(self) -> Box<dyn std::error::Error + Send + Sync> {
         match self {
             Self::Retryable(e) => e.into(),
-            Self::Fatal(e) => e,
+            Self::Fatal(e) | Self::Body(e) => e,
         }
     }
 }
@@ -1409,6 +1413,7 @@ async fn send_on_conn<B>(
     write_timeout: Option<Duration>,
     is_head: bool,
     strip_hop_by_hop: bool,
+    reused: bool,
 ) -> Result<ParsedUpstreamResponse, SendConnError>
 where
     B: HttpBody<Data = Bytes> + Unpin,
@@ -1427,59 +1432,89 @@ where
     write_request_head(&mut conn.write_buf, origin, parts, streaming_len)
         .map_err(SendConnError::Fatal)?;
 
-    // Fast path: coalesce tiny buffered bodies (<= 2 KiB) into `write_buf`, or
-    // send larger bodies zero-copy via `poll_write_vectored` in a single write.
-    if let Some(body) = buffered_body {
-        if let Some(wt) = write_timeout {
-            Box::pin(write_buffered_with_timeout(conn, body, wt)).await?;
-        } else if body.is_empty() {
-            conn.io
-                .write_all(&conn.write_buf)
-                .await
-                .map_err(SendConnError::Retryable)?;
-        } else if body.len() > 2048 && conn.io.is_write_vectored() {
-            write_all_slices(&mut conn.io, &conn.write_buf, &[body])
-                .await
-                .map_err(SendConnError::Retryable)?;
-        } else if body.len() <= 32 * 1024 {
-            conn.write_buf.extend_from_slice(body);
-            conn.io
-                .write_all(&conn.write_buf)
-                .await
-                .map_err(SendConnError::Retryable)?;
-        } else {
-            conn.io
-                .write_all(&conn.write_buf)
-                .await
-                .map_err(SendConnError::Retryable)?;
-            conn.io
-                .write_all(body)
-                .await
-                .map_err(SendConnError::Retryable)?;
-        }
-    } else if let Some(stream) = streaming_body.as_mut() {
-        if let Some(wt) = write_timeout {
-            tokio::time::timeout(
-                wt,
-                Box::pin(write_streaming_body(conn, stream, streaming_len)),
-            )
-            .await
-            .map_err(|_| {
-                SendConnError::Fatal(
-                    io::Error::new(io::ErrorKind::TimedOut, "upstream request write timeout")
-                        .into(),
+    let written: Result<(), SendConnError> = async {
+        // Fast path: coalesce tiny buffered bodies (<= 2 KiB) into `write_buf`, or
+        // send larger bodies zero-copy via `poll_write_vectored` in a single write.
+        if let Some(body) = buffered_body {
+            if let Some(wt) = write_timeout {
+                Box::pin(write_buffered_with_timeout(conn, body, wt)).await?;
+            } else if body.is_empty() {
+                conn.io
+                    .write_all(&conn.write_buf)
+                    .await
+                    .map_err(SendConnError::Retryable)?;
+            } else if body.len() > 2048 && conn.io.is_write_vectored() {
+                write_all_slices(&mut conn.io, &conn.write_buf, &[body])
+                    .await
+                    .map_err(SendConnError::Retryable)?;
+            } else if body.len() <= 32 * 1024 {
+                conn.write_buf.extend_from_slice(body);
+                conn.io
+                    .write_all(&conn.write_buf)
+                    .await
+                    .map_err(SendConnError::Retryable)?;
+            } else {
+                conn.io
+                    .write_all(&conn.write_buf)
+                    .await
+                    .map_err(SendConnError::Retryable)?;
+                conn.io
+                    .write_all(body)
+                    .await
+                    .map_err(SendConnError::Retryable)?;
+            }
+        } else if let Some(stream) = streaming_body.as_mut() {
+            if let Some(wt) = write_timeout {
+                tokio::time::timeout(
+                    wt,
+                    Box::pin(write_streaming_body(conn, stream, streaming_len)),
                 )
-            })??;
-        } else {
-            Box::pin(write_streaming_body(conn, stream, streaming_len)).await?;
+                .await
+                .map_err(|_| {
+                    SendConnError::Fatal(
+                        io::Error::new(io::ErrorKind::TimedOut, "upstream request write timeout")
+                            .into(),
+                    )
+                })??;
+            } else {
+                Box::pin(write_streaming_body(conn, stream, streaming_len)).await?;
+            }
         }
+        Ok(())
+    }
+    .await;
+    if let Err(e) = written {
+        // An upstream that refuses a request need not read its body (a 413
+        // or 401, then a close): what it answered is the response.
+        if !matches!(e, SendConnError::Body(_))
+            && let Some(answer) = Box::pin(early_response(
+                conn,
+                reused,
+                is_head,
+                limits,
+                strip_hop_by_hop,
+            ))
+            .await
+        {
+            return Ok(answer);
+        }
+        return Err(e);
     }
 
-    // Read response head, skipping any `1xx` interim responses (except `101`,
-    // which is rejected on ordinary non-upgrade requests). The request is
-    // out: while the upstream thinks, the connection holds no buffer (the
-    // read buffer is released in `read_more_lazy`).
+    // The request is out: while the upstream thinks, the connection holds
+    // no buffer (the read buffer is released in `read_more_lazy`).
     conn.write_buf.release();
+    read_response_head(conn, is_head, limits, strip_hop_by_hop).await
+}
+
+/// The final response's head, skipping `1xx` interim responses (`101` is
+/// refused: no upgrade was asked for).
+async fn read_response_head(
+    conn: &mut UpstreamConn,
+    is_head: bool,
+    limits: Limits,
+    strip_hop_by_hop: bool,
+) -> Result<ParsedUpstreamResponse, SendConnError> {
     let mut first_read = true;
     loop {
         if !conn.read_buf.is_empty() {
@@ -1549,6 +1584,35 @@ where
         }
         first_read = false;
     }
+}
+
+/// How long to look for an answer sent before the upstream stopped taking
+/// the request: it is already here.
+const EARLY_ANSWER_WAIT: Duration = Duration::from_millis(100);
+
+/// The response an upstream sent before the request was all written. Its
+/// connection is not used again.
+#[cold]
+#[inline(never)]
+async fn early_response(
+    conn: &mut UpstreamConn,
+    reused: bool,
+    is_head: bool,
+    limits: Limits,
+    strip_hop_by_hop: bool,
+) -> Option<ParsedUpstreamResponse> {
+    conn.write_buf.release();
+    let read = read_response_head(conn, is_head, limits, strip_hop_by_hop);
+    let mut answer = tokio::time::timeout(EARLY_ANSWER_WAIT, read)
+        .await
+        .ok()?
+        .ok()?;
+    // On a reused connection a `408` is the server closing it for idleness.
+    if reused && answer.status == StatusCode::REQUEST_TIMEOUT {
+        return None;
+    }
+    answer.keep_alive = false;
+    Some(answer)
 }
 
 #[cold]

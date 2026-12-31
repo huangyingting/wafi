@@ -2781,3 +2781,72 @@ async fn control_frame_and_empty_data_flood_triggers_enhance_your_calm() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// An answer before the request body is all sent
+// ---------------------------------------------------------------------------
+
+/// A server that opens its windows wide, answers `413` once it has the
+/// request's head, and then either drops the connection with the upload
+/// unread (a reset) or resets only the stream with `NO_ERROR`.
+async fn early_answer<IO: AsyncRead + AsyncWrite + Unpin>(io: IO, drop_connection: bool) {
+    let mut peer = MockH2Peer::new(io);
+    peer.handshake(&[Setting::InitialWindowSize(1 << 30)])
+        .await
+        .unwrap();
+    let mut wire = Vec::new();
+    write_window_update(&mut wire, 0, 1 << 30);
+    peer.send_raw(&wire).await.unwrap();
+    loop {
+        match peer.read_non_control_frame().await {
+            Ok(Some(Frame::Headers { stream_id: 1, .. })) => break,
+            Ok(Some(_)) => {}
+            other => panic!("no request: {other:?}"),
+        }
+    }
+    peer.send_headers(1, &[(b":status", b"413")], true)
+        .await
+        .unwrap();
+    if drop_connection {
+        return;
+    }
+    let mut wire = Vec::new();
+    write_rst_stream(&mut wire, 1, ErrorCode::NoError);
+    peer.send_raw(&wire).await.unwrap();
+    while let Ok(Some(_)) = peer.read_frame().await {}
+}
+
+#[tokio::test]
+async fn an_answer_before_the_body_is_sent_reaches_the_caller() {
+    for drop_connection in [true, false] {
+        // Repeated: the reset races the client's writes.
+        for round in 0..20 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                early_answer(socket, drop_connection).await;
+            });
+            let connection = connect_io(
+                tokio::net::TcpStream::connect(addr).await.unwrap(),
+                H2ClientConfig::default(),
+            );
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{addr}/upload"))
+                .body(Body::from(vec![b'x'; 32 << 20]))
+                .unwrap();
+            let response = tokio::time::timeout(Duration::from_secs(10), connection.request(req))
+                .await
+                .expect("bounded")
+                .unwrap_or_else(|e| panic!("drop {drop_connection}, round {round}: {e}"));
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            let (body, _) = collect_body_and_trailers(response.into_body())
+                .await
+                .unwrap();
+            assert!(body.is_empty());
+            drop(connection);
+            server.await.unwrap();
+        }
+    }
+}

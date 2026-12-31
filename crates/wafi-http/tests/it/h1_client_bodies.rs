@@ -392,3 +392,137 @@ async fn a_forward_proxy_that_does_not_tunnel_is_a_connect_error() {
         assert!(failed.to_string().contains(error), "{failed}");
     }
 }
+
+/// Reads `socket` until it holds a request head; false at its end.
+async fn read_head(socket: &mut TcpStream) -> bool {
+    let mut raw = Vec::new();
+    let mut buf = [0; 1024];
+    while split(&raw).is_none() {
+        match socket.read(&mut buf).await {
+            Ok(n @ 1..) => raw.extend_from_slice(&buf[..n]),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// An upstream that answers `answer` once it has a request's head, reading
+/// no body: then closes (`hold`: keeps the connection open, still not
+/// reading). `first` answers a whole bodyless request before that, on the
+/// same connection.
+async fn rejecting(
+    first: Option<&'static [u8]>,
+    answer: &'static [u8],
+    hold: bool,
+) -> (Origin, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = accepted.clone();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((mut socket, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            if let Some(first) = first {
+                assert!(read_head(&mut socket).await);
+                socket.write_all(first).await.unwrap();
+            }
+            if read_head(&mut socket).await {
+                let _ = socket.write_all(answer).await;
+            }
+            if hold {
+                held.push(socket);
+            }
+            // Otherwise dropped with the body unread: the peer is reset.
+        }
+    });
+    (origin(addr), accepted)
+}
+
+const TOO_LARGE: &[u8] =
+    b"HTTP/1.1 413 Content Too Large\r\ncontent-length: 7\r\nconnection: close\r\n\r\ntoo big";
+const UNAUTHORIZED: &[u8] = b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 7\r\n\r\ntoo big";
+
+/// Far past what the socket buffers take.
+const BIG: usize = 32 << 20;
+
+async fn status_and_body<B>(client: &ClientConfig, origin: &Origin, body: B) -> (u16, Vec<u8>)
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let response = tokio::time::timeout(Duration::from_secs(20), send(client, origin, post(body)))
+        .await
+        .expect("bounded")
+        .expect("the upstream's answer");
+    let status = response.status().as_u16();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, body.to_vec())
+}
+
+#[tokio::test]
+async fn an_answer_before_the_body_is_read_reaches_the_caller() {
+    for client in [
+        client(),
+        client().with_write_timeout(Some(Duration::from_secs(5))),
+    ] {
+        for (answer, want) in [(TOO_LARGE, 413), (UNAUTHORIZED, 401)] {
+            for length in [Some(BIG as u64), None] {
+                let (origin, accepted) = rejecting(None, answer, false).await;
+                let body = Frames::new(BIG, length);
+                assert_eq!(
+                    status_and_body(&client, &origin, body).await,
+                    (want, b"too big".to_vec()),
+                    "{length:?}"
+                );
+                // The half-written connection is not used again, even when
+                // the answer did not say to close it.
+                let body = Frames::new(BIG, length);
+                assert_eq!(status_and_body(&client, &origin, body).await.0, want);
+                assert_eq!(accepted.load(Ordering::SeqCst), 2);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_answer_before_the_body_on_a_reused_connection_reaches_the_caller() {
+    let client = client();
+    let (origin, accepted) = rejecting(Some(OK), TOO_LARGE, false).await;
+    assert_eq!(
+        answered(&client, &origin, Frames::new(0, Some(0))).await,
+        b"ok"
+    );
+    let body = Frames::new(BIG, Some(BIG as u64));
+    assert_eq!(status_and_body(&client, &origin, body).await.0, 413);
+    assert_eq!(accepted.load(Ordering::SeqCst), 1, "it was reused");
+}
+
+/// A `408` on a reused connection is what a server says as it closes an idle
+/// one: not an answer to this request.
+#[tokio::test]
+async fn an_idle_timeout_notice_is_not_taken_for_the_answer() {
+    const TIMEOUT: &[u8] =
+        b"HTTP/1.1 408 Request Timeout\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+    let client = client();
+    let (origin, _) = rejecting(Some(OK), TIMEOUT, false).await;
+    assert_eq!(
+        answered(&client, &origin, Frames::new(0, Some(0))).await,
+        b"ok"
+    );
+    let body = Frames::new(BIG, Some(BIG as u64));
+    assert!(send(&client, &origin, post(body)).await.is_err());
+}
+
+#[tokio::test]
+async fn an_answer_from_an_upstream_that_stops_reading_reaches_the_caller() {
+    let client = client().with_write_timeout(Some(Duration::from_millis(500)));
+    for length in [Some(BIG as u64), None] {
+        let (origin, accepted) = rejecting(None, UNAUTHORIZED, true).await;
+        let body = Frames::new(BIG, length);
+        assert_eq!(status_and_body(&client, &origin, body).await.0, 401);
+        let body = Frames::new(BIG, length);
+        assert_eq!(status_and_body(&client, &origin, body).await.0, 401);
+        assert_eq!(accepted.load(Ordering::SeqCst), 2, "not pooled");
+    }
+}
