@@ -173,7 +173,7 @@ idle_minutes = 5                         # a measurement reuses nothing but the 
 down = true                              # a job takes its machine down when it ends
 
 [class.rig]
-max = 2
+max = 4
 slots = 1                                # the job runs on the client; proxy and backend are driven from there
 roles = { proxy = "Standard_D4ds_v5", client = "Standard_D16ds_v5", backend = "Standard_D8ds_v5" }
 image = "rig"
