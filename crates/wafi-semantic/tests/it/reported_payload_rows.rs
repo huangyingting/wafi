@@ -794,3 +794,61 @@ fn hex_over_letterless_encodings_is_read() {
     let decoded = wafi_semantic::decode::decode_variants(number.as_bytes(), &Default::default());
     assert!(decoded.variants.is_empty(), "{decoded:?}");
 }
+
+/// Open-redirect probes (#198): a quoted `Refresh` value where the value or a
+/// path segment starts, plain and encoded once or twice.
+#[test]
+fn refresh_redirect_probes_are_detected() {
+    let owasp = "5;URL='http://8501779237819759495.owasp.org'";
+    let mut rows = vec![
+        owasp.to_string(),
+        format!("/{owasp}/index.php"),
+        format!("/blog/{owasp}"),
+        format!("{owasp}?a=1"),
+        "URL='http://evil.test'".to_string(),
+        "0; url=\"https://evil.test/login\"".to_string(),
+        "  5 ;url='//evil.test'  ".to_string(),
+        format!("/a/{}/", encode_url(owasp.as_bytes())),
+        encode_url(encode_url(owasp.as_bytes()).as_bytes()),
+    ];
+    rows.push(format!("/{}/URL='http://evil.test'", "a".repeat(80_000)));
+    let cases: Vec<(&[u8], Language, Tier)> = rows
+        .iter()
+        .map(|v| (v.as_bytes(), Language::Ssrf, Tier::Medium))
+        .collect();
+    assert_engine_detects(&cases);
+    // Past one scan window the value's start is still read.
+    let long = format!("{owasp}/{}", "a".repeat(200_000));
+    let got = wafi_semantic::analyser(Language::Ssrf)
+        .detect(long.as_bytes())
+        .expect("long value");
+    assert_eq!(got.construct, "ssrf.refresh_redirect");
+    assert_eq!(got.span, 0..owasp.len());
+}
+
+/// An external address alone, and the same words elsewhere in a value.
+#[test]
+fn quoted_urls_elsewhere_are_no_redirect() {
+    let engine = engine();
+    for benign in [
+        "https://example.org/after-login",
+        "url=https://example.org",
+        "/oembed?url=http://example.org/a",
+        "$url = \"http://example.org\";",
+        "url='http://example.org';",
+        "url = 'http://example.org'",
+        "<meta http-equiv=\"refresh\" content=\"0;url='https://example.org'\">",
+        "<enclosure url=\"http://example.org/a.mp3\" />",
+        "id=1;tzo=0;url=https://example.org",
+        "tzo=0;url='https://example.org'",
+        ";url='https://example.org'",
+        "5;url='/local/path'",
+        "5;url='http://'",
+        "5;url='http://example.org\"",
+        "5;url='http://example.org' and more",
+        "the url='http://example.org' attribute",
+    ] {
+        let got = engine.detect(benign.as_bytes());
+        assert!(got.is_none(), "{benign:?}: {got:?}");
+    }
+}
