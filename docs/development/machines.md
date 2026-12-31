@@ -44,7 +44,7 @@ Contents:
 | Tier | Who | Needs | Use it for |
 | --- | --- | --- | --- |
 | **A: GitHub** | any agent or person, anywhere | push access to the repository and `gh` | the full gate: push to `dev`, or run `gh workflow run ci.yml --ref <branch>` on a branch of your own; the nightly checks by hand (`gh workflow run nightly.yml --ref <branch>`) |
-| **B: machines** | agents and people on a machine inside the `AgentOS-vnet` network, with an Azure login (`az login`) and the roles listed under [permissions](#security-and-permissions) | `scripts/dev/machine doctor` passes | fast iteration on big changes, performance measurement, benchmark rigs, long fuzzing |
+| **B: machines** | agents and people anywhere with an Azure login (`az login`) and the roles listed under [permissions](#security-and-permissions); no network path to the machines is needed, they fetch their work from storage | `scripts/dev/machine doctor` passes | fast iteration on big changes, performance measurement, benchmark rigs, long fuzzing |
 
 Tier A is the default. Tier B is optional: when it is unavailable (no
 access, no Spot capacity), `machine run --class build` says so and points
@@ -176,74 +176,142 @@ max_hours = 12
 
 One storage account, `wafimachines`, in `wafi-machines`, with shared-key
 access **disabled** (the tenant's policy forbids account keys): every
-reader and writer uses its Entra identity (`az ... --auth-mode login`) or a
-user-delegation SAS. Containers:
+reader and writer uses its Entra identity (`az ... --auth-mode login`, or
+the machine's managed identity) or a user-delegation SAS. Containers:
 
 | Container / blob | What | Written by | Kept |
 | --- | --- | --- | --- |
-| `slots/<machine>/<n>` | one empty blob per slot; its **lease** is the slot's lock; metadata: `job`, `owner`, `label`, `since` | the machine's supervisor | while the machine exists |
-| `machines/<machine>` | the machine record: class, size, VM ids, private IP, state (`creating`, `ready`, `draining`, `evicted`, `deleting`), last job end, the worktree labels whose build output it holds | CLI on create, supervisor afterwards | deleted with the machine |
-| `tickets/<class>/<priority>-<timestamp>-<id>` | a waiting request: owner, label, slots wanted, deadline; **leased** by the waiting CLI, so an abandoned ticket expires | the waiting CLI | until served or expired |
-| `jobs/<job-id>/spec.json` | the job: class, label, command, environment, source commit, owner, priority, timeout | CLI on submit | 30 days |
-| `jobs/<job-id>/status.json` | `queued`, `starting`, `running`, `succeeded`, `failed`, `cancelled`, `evicted`, with times, exit code and machine | supervisor | 30 days |
+| `slots/<machine>/<n>` | one empty blob per slot, `n` from 0; its **lease** is the slot's lock; metadata: `job`, `owner`, `label`, `since` | the CLI takes the lease, the machine's supervisor holds it while the job runs | while the machine exists |
+| `machines/<machine>` | the machine record, as JSON: class, size, VMs with their ids and private IPs, state (`creating`, `ready`, `draining`, `evicted`, `deleting`), heartbeat, last job end, the worktree labels whose build output it holds; the fields allocation needs are repeated in the blob's metadata (`class`, `state`, `slots`, `size`, `labels`, `private_ip`, `created`, `heartbeat`) so that one listing reads every machine | CLI on create (create-only: the record is the lock on the name), supervisor afterwards | deleted with the machine |
+| `tickets/<class>/<rank>-<time>-<job-id>` | a waiting request (`rank` is the priority's position, 0 for `gate`, so names sort by priority, then arrival); metadata: `owner`, `label`, `priority`, `cpu`, `created`, `job`, `exclusive` (a whole-machine request); **leased** by the waiting CLI, so an abandoned ticket expires | the waiting CLI | until served or expired |
+| `jobs/<job-id>/spec.json` | the job: `id`, `class`, `label`, `owner`, `priority`, `command` (a list), `env`, `workdir`, `results`, `cache` (Cargo profiles whose dependency bundle to restore and save), `image` (the container image), `privileged`, `testdata` (suites to fetch), `source` (`repo`, `base`, `archive`, `sha256`), `timeout_seconds`, `commit`, `dirty`, `cpu`, `lease_id`, `machine`, `slot`, `slots` (every slot it holds), `created`, `resubmit_of`; metadata `owner`, `label`, `class`, `priority`, `created` | CLI on submit | 30 days |
+| `jobs/<job-id>/status.json` | `queued`, `starting`, `running`, `succeeded`, `failed`, `cancelled`, `evicted`, with times, exit code, reason and machine; metadata `state` | the CLI writes `queued` (and `failed` or `cancelled` for a job that never reached a machine), the supervisor everything else | 30 days |
+| `jobs/<job-id>/cancel` | present when someone asked to stop the job | `machine cancel` | 30 days |
 | `jobs/<job-id>/log` | the job's output, appended as it runs (append blob) | supervisor | 30 days |
-| `jobs/<job-id>/results.tar.zst` | the directories the job named as results (`report.txt`, `logs/`, a built binary) | supervisor | 30 days |
-| `cache/deps/<key>.tar.zst` | a dependency bundle (see [build caches](#build-caches)) | supervisor | 14 days after last use |
+| `jobs/<job-id>/results.tar.zst` | the paths the job named as results (`report.txt`, `logs/`, a built binary) | supervisor | 30 days |
+| `cache/deps/<profile>-<key>.tar.zst` | a dependency bundle (see [build caches](#build-caches)) | supervisor | 14 days after last use |
+| `usage/<YYYY-MM>/<machine>` | the usage ledger: one empty blob per machine under the month it was created; metadata `class`, `size`, `region`, `owner`, `created`, `last_seen` (the cost guard and `machine cost`) | the CLI on create; `last_seen` moved on while the machine lives | kept |
 
 A lifecycle rule in the account deletes `jobs/` after 30 days and `cache/`
-blobs not read for 14 days.
+blobs not read for 14 days. Job ids sort by time: `20261231-101500-3f9a`
+(UTC date and time of the submit, then 4 random hexadecimal digits).
 
 ## Leases, tickets and allocation
 
-A slot is free when its blob has no lease. The supervisor takes the lease
-when it starts a job (60 seconds, renewed every 20) and releases it when
-the job ends. If the machine dies, the lease runs out within a minute and
-the slot reads as free; the machine record then shows it gone.
+A slot is free when its blob has no lease. Leases last 60 seconds
+(`lease_seconds`) and their holder renews them every 20. If the machine
+dies, the lease runs out within a minute and the slot reads as free; the
+machine record then shows the machine gone (no heartbeat).
 
-**Allocation** (`machine run` and `machine submit`), a pure function of the
-inventory, the machine records, the slot leases and the tickets, with unit
-tests on a fake backend:
+The lease of a slot changes hands once, without a gap: the CLI that
+allocated the slot acquires its lease with the job's `lease_id` (a random
+UUID in `spec.json`) and renews it while it copies the worktree; the
+supervisor, asked to start the job, acquires the same lease with the same
+id (Azure lets the holder of a lease acquire it again), keeps renewing it
+while the job runs and releases it when the job ends. So a race for a slot
+is decided before anything is copied: the second CLI's acquire fails and it
+allocates again.
+
+**Allocation** (`machine run`, `machine submit`) is a pure function of the
+inventory, the machine records, the slot leases, the tickets and the free
+Spot quota (`scripts/dev/machinelib/alloc.py`, tested rule by rule in
+`scripts/dev/machinelib/tests/test_alloc.py`). Its answer is one of: use
+this slot, create a machine of this class (with the sizes to try), wait (and
+why), or unavailable (waiting cannot help).
 
 ```mermaid
 flowchart TD
-    req["request: class, slots, label (worktree), priority, owner"] --> cap{"owner already holds its maximum<br/>of concurrent jobs?"}
+    req["request: class, label (worktree), priority, owner, CPU family"] --> cap{"the owner already runs<br/>max_jobs_per_owner jobs?"}
     cap -- yes --> wait
-    cap -- no --> head{"any older or higher-priority ticket<br/>waiting for this class?"}
-    head -- yes --> wait["write or renew a ticket; wait (poll 10 s)"]
-    head -- no --> warm{"a ready machine with a free slot<br/>that already holds this label's build output?"}
-    warm -- yes --> take["submit the job there"]
-    warm -- no --> free{"any ready machine with a free slot?"}
-    free -- yes --> take
-    free -- no --> room{"fewer machines of the class than max,<br/>and quota left?"}
-    room -- yes --> create["create a machine from the class image<br/>(sizes tried in order); submit when ready"]
-    room -- no --> wait
-    wait --> head
+    cap -- no --> ahead["count the tickets ahead: live, same class,<br/>higher priority or older, of owners below their cap"]
+    ahead --> free{"more free slots than tickets ahead?<br/>(ready machines; not on a machine<br/>where this label already runs a job)"}
+    free -- yes --> take["take a slot: a machine that holds this label's<br/>build output first, then the busiest machine"]
+    free -- no --> coming{"enough slots on machines<br/>being created?"}
+    coming -- yes --> wait
+    coming -- no --> room{"fewer machines of the class than max?"}
+    room -- no --> wait["write and lease a ticket; wait (poll_seconds, 10 s)"]
+    room -- yes --> regions{"a region with enough free Spot quota<br/>that has not just refused?"}
+    regions -- yes --> create["create a machine: regions in price order,<br/>sizes in order in each; allocate again when it is ready"]
+    regions -- "no, and the class has machines" --> wait
+    regions -- "no, and no machine of the class" --> unavailable["unavailable (exit 3; --fallback github)"]
+    wait --> cap
 ```
 
-Priorities, highest first: `gate` (a check before pushing), `interactive`
-(someone waiting at the terminal), `measure`, `batch` (fuzzing, long
-runs). Within a priority, the oldest ticket goes first. Each owner may hold
-at most 2 jobs at once (configurable), so one agent cannot take every slot.
-A ticket is leased by the waiting CLI; a waiter that gives up or dies stops
-renewing, and its ticket is ignored after the lease runs out and removed
-by the next allocator that sees it.
-
-Two allocators can race for the same free slot. The race is decided by the
-lease: whoever's supervisor takes the slot's lease first wins; the other
-submit sees the slot leased and goes back to allocation.
+- **Priorities**, highest first: `gate` (a check before pushing),
+  `interactive` (someone waiting at the terminal, the default), `measure`,
+  `batch` (fuzzing, long runs). Within a priority, the oldest ticket goes
+  first. A request takes a slot only when there are more free slots than
+  tickets ahead of it, so a newer request never takes the last slot from an
+  older one, but does not wait behind it when there is room for both.
+- **Warm machines first**: a machine whose record lists the request's label
+  (it holds `/mnt/target/<label>`, the worktree's build output) is
+  preferred; among the others, the machine with the most busy slots, so an
+  idle machine stays idle and deletes itself.
+- **One job per label per machine**: a label's source and target
+  directories (`/mnt/src/<label>`, `/mnt/target/<label>`) are shared by its
+  jobs, so a second job of the same worktree goes to another machine, or
+  waits.
+- **Whole machines**: a privileged job (`--privileged`, which the gate's
+  end-to-end step implies) needs a machine to itself: only a machine with
+  every slot free qualifies, and the job leases all its slots with its
+  lease id (`slots` in `spec.json`). A one-slot request leaves alone the
+  free machines that older or higher-priority whole-machine requests wait
+  for, so those requests are not starved by small jobs.
+- **Cost guard**: no machine is created once the month's machine-hours
+  reach `monthly_machine_hours` (400 by default) in `infra/machines.toml`;
+  the request is told why, and machines that exist still take jobs. The
+  hours come from the usage ledger (one blob per machine,
+  `usage/<YYYY-MM>/<machine>`: class, size, region, owner, created,
+  last seen), which the CLI writes when it creates a machine and which
+  moves on while the machine lives; `machine cost` reports them.
+- **Per owner**: each owner runs at most `max_jobs_per_owner` (2) jobs at
+  once, so one agent cannot take every slot. The owner is `WAFI_OWNER`, or
+  `<host name>/<label>` by default.
+- **Per class**: at most `max` machines of a class exist (records in state
+  `creating`, `ready` or `draining`). A new machine is named
+  `<class>-<6 hexadecimal digits>`, new each time, so it never reuses the
+  name of a VM Azure is still deleting. The creating CLI writes the record
+  first (create-only), then lists the records again: if two CLIs both saw
+  room for one more machine, the one whose record is not among the class's
+  `max` oldest deletes its record and waits for the other's machine.
+- **Regions**: a machine may run in any region of the inventory's
+  `regions`, cheapest Spot price first (`centralindia`,
+  `indonesiacentral`, `malaysiawest`, `koreasouth`, `southeastasia`); a
+  class with `region` (the quiet machines, which measure on one known
+  platform) uses that region only. Allocation drops the regions whose free
+  Spot vCPU quota (`lowPriorityCores`)
+  is below the class's smallest size, and those where this request already
+  found no capacity or quota; the rest are tried in order, each by `infra/machines/vms.py create --region`
+  (which tries the class's sizes in order there). Every attempt is printed
+  and kept in the job's `status.json` (`attempts`: region, outcome,
+  message, time) while it waits.
+- **Tickets**: a request that has to wait writes a ticket and leases it;
+  the waiting CLI renews the lease. A waiter that gives up or dies stops
+  renewing; its ticket no longer counts once the lease runs out, and the
+  next allocator (or `machine gc`) deletes it.
 
 ## Jobs
+
+Machines pull their work; nothing connects to a machine. The CLI puts the
+job's spec and its source in storage and assigns the job to a slot; the
+machine's supervisor, which watches its slots, takes the job, fetches the
+source and runs it.
 
 ```mermaid
 sequenceDiagram
     participant A as agent (machine CLI)
     participant S as storage
+    participant G as GitHub
     participant M as machine (supervisor)
-    A->>S: jobs/ID/spec.json (queued)
-    A->>A: allocate a slot (above)
-    A->>M: az ssh vm: rsync the worktree to /mnt/src/LABEL
-    A->>M: ask the supervisor to start job ID in slot n
-    M->>S: lease slots/<machine>/N, status running
+    A->>S: jobs/ID/source.tar.gz, spec.json, status.json (queued)
+    A->>S: allocate (above): list machines, slots, tickets
+    A->>S: lease slots/MACHINE/N with the job's lease id, metadata job=ID
+    loop every 5 s
+        M->>S: list its slots: a leased slot naming a queued job is an assignment
+    end
+    M->>S: take the lease over (same lease id), status starting
+    M->>G: fetch the base commit
+    M->>S: download source.tar.gz: apply the patch, add the files
     M->>S: download the dependency bundle if the target is cold
     loop every 20 s
         M->>S: renew the lease, append the log
@@ -254,6 +322,31 @@ sequenceDiagram
     A->>S: machine logs -f / machine fetch ID
 ```
 
+- **The source** is the worktree as it is, described as a commit GitHub
+  has plus an archive (`scripts/dev/machinelib/source.py`). The base is
+  `git merge-base HEAD origin/dev`, after a `git fetch origin dev`: `dev`
+  is never rewritten, so every commit of it is on GitHub, where the
+  machine can fetch it. When origin/dev cannot be fetched, or `HEAD` has
+  no history in common with it, the job is refused and the CLI says why.
+  The archive `jobs/<id>/source.tar.gz` holds
+  `patch.diff` (`git diff --binary <base>`: commits not pushed yet and
+  uncommitted changes, deletions, renames and modes included) and every
+  untracked file git does not ignore under `files/`. Ignored files (build
+  output, `target/`) stay behind; an archive over 256 MiB is refused with
+  the largest files named. `spec.json` has `source: {repo, base, archive,
+  sha256}`. The machine checks the base out in `/mnt/src/<label>` (a label
+  always lands in the same directory, so its build output on that machine
+  stays valid between runs), applies the patch and unpacks the files; a
+  base it cannot fetch or a patch that does not apply fails the job with
+  the reason.
+- **Assignment**: the slot's lease, taken by the CLI with the job's
+  `lease_id`, and the slot's metadata naming the job are the assignment.
+  The CLI renews the lease until the supervisor has taken it over (the job
+  leaves `queued`); a supervisor that cannot run the job (it is deleting
+  itself, say) writes `declined` with the reason into `status.json` and
+  leaves it `queued`. A machine that declines, or does not take the job
+  within 3 minutes, is avoided for the rest of the request and the CLI
+  allocates again; after three such machines it gives up (exit 3).
 - The job runs as a transient systemd service of the user `wafi` with the
   slot's CPUs and memory, `CARGO_BUILD_JOBS` set to the slot's cores, its
   tree at `/work/src` and its target directory at `/work/target`
@@ -262,10 +355,16 @@ sequenceDiagram
   The command is any command of the repository, typically
   `scripts/test/gate.sh`, `fuzz/run.sh`, a benchmark script.
 - `machine run` is `submit` followed by `logs -f`; pressing Ctrl-C detaches
-  (the job goes on) unless `--cancel-on-exit` is given. `machine fetch <id>`
-  downloads the results into `~/wafi-work/machines/<id>/`.
-- A job has a timeout from the class (`max_hours`) or `--timeout`; the
-  supervisor stops it after that and marks it `failed: timeout`.
+  (the job goes on; `machine logs -f <id>` reattaches) unless
+  `--cancel-on-exit` is given. `machine fetch <id>` downloads the log, the
+  status and the results into `~/wafi-work/machines/<id>/`.
+- A job has a timeout: `--timeout`, else the class's `max_hours`, else 4
+  hours; the supervisor stops it after that and marks it `failed: timeout`.
+- **Cancel**: `machine cancel <id>` writes `jobs/<id>/cancel`, which the
+  supervisor checks every 10 seconds. A job still waiting for a slot is
+  marked `cancelled` at once; its waiting CLI sees the cancel and stops.
+- **Spot eviction**: `machine run` resubmits a job marked `evicted` once,
+  as a new job (with the same source) on another machine, and says so.
 
 ## Machine lifecycle
 
@@ -701,15 +800,17 @@ Roles, as `infra/machines/setup.sh` and `vms.py create` assign them:
 
 | Failure | What happens |
 | --- | --- |
-| the agent disconnects or is killed | the job goes on; the supervisor holds the lease; `machine logs -f <id>` reattaches |
+| the agent disconnects or is killed | a running job goes on (the supervisor holds the lease); `machine logs -f <id>` reattaches. A job still waiting for a slot stays `queued` until `machine cancel` (its ticket expires within a minute) |
 | the machine is evicted (Spot) | jobs marked `evicted` with their partial log; `machine run` resubmits once on another machine; leases expire within a minute |
 | the supervisor dies, the machine hangs | leases expire within a minute (slots read free, the machine record goes stale); the reaper deletes the VM within 30 minutes |
 | the supervisor restarts (a crash; systemd restarts it) | the jobs go on in their own units; it follows them again and takes their leases back with the same ids |
 | a new machine's identity cannot reach storage yet (role assignments take a few minutes to apply) | the supervisor retries for up to 10 minutes; the record stays `creating`; a machine still `creating` after 30 minutes is deleted by the reaper |
 | the idle deletion fails | the supervisor marks itself `ready` again and retries 5 minutes later; the reaper deletes a machine idle for `idle_minutes` + 30 minutes |
 | an image build is interrupted | its exit trap deletes the temporary VM; if that did not run, the reaper deletes it after 6 hours |
-| no Spot capacity for any size of the class, or no quota | `machine run` says so; with `--fallback github` a gate job runs on GitHub instead (`gh workflow run ci.yml --ref <branch>`) |
-| two agents race for one slot | the slot's lease decides; the loser allocates again |
+| no Spot capacity for any size of the class, or no quota | with no machine of the class to wait for, `machine run` says so and exits 3; with `--fallback github` a gate job runs on GitHub instead (`gh workflow run ci.yml --ref ci/<label>`); with machines of the class busy, it waits for them |
+| two agents race for one slot | the slot's lease decides, right after allocation and before anything is copied; the loser allocates again. Two agents that choose the same new machine name: the create-only write of its record decides |
+| a machine does not take an assigned job (its supervisor is dead or declines) | after 3 minutes (at once when it declines) the CLI releases the slot, avoids that machine for this request and allocates again; after three such machines it exits 3 |
+| no Spot capacity or quota in a region | the next region in price order is tried; each attempt (region, outcome, message) is printed and kept in `status.json` (`attempts`) while the job is queued |
 | a ticket's owner gives up | its ticket lease expires; the next allocator removes it |
 | storage unreachable | nothing can be allocated; the CLI exits 3 and says why (no silent local fallback) |
 
@@ -730,26 +831,73 @@ images (southeastasia list prices, 2026-12-31):
 
 ## Command reference: the contract for agents
 
-Every command takes `--json` for machine-readable output, and exits 0 on
-success, 1 when the job or check failed, 2 on a usage error, 3 when the
-machines are unavailable (storage, Azure, capacity).
+`scripts/dev/machine` is Python 3 (standard library only) and drives Azure
+through the `az` CLI. Every command takes `--json` (before or after the
+command's name) for machine-readable output on stdout; messages and, with
+`--json`, a followed log go to stderr. Exit codes:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | success: the command did what it says; for `run` and `logs -f`, the job succeeded |
+| 1 | the job failed (non-zero exit, timeout, cancelled, evicted twice), or a check of `doctor` failed |
+| 2 | a usage or configuration error (a bad option, an unknown job id, an invalid `infra/machines.toml`) |
+| 3 | the machines are unavailable: storage or Azure unreachable or refusing, no Spot capacity or quota, a machine that would not start |
+| 130 | interrupted (Ctrl-C): a followed job goes on |
 
 | Command | Does |
 | --- | --- |
-| `machine doctor` | checks the Azure login and roles, storage access, the VNet path to a machine, `az ssh`; prints what is missing and how to fix it |
-| `machine run --class C [--label L] [--priority P] [--timeout D] [--results DIR]... [--fallback github] -- CMD...` | submit, then follow the log; exits with the job's exit code |
-| `machine submit ... -- CMD...` | the same without following; prints the job id |
-| `machine status [ID]` | one job, or the caller's recent jobs |
-| `machine logs [-f] ID` | the job's log |
-| `machine fetch ID` | downloads the results into `~/wafi-work/machines/ID/` |
-| `machine cancel ID` | stops a job |
-| `machine list` | machines, their slots and jobs, and waiting tickets |
-| `machine up CLASS` / `machine down MACHINE` | create a machine ahead of time / delete one now |
-| `machine image build CLASS` | rebuild a class's image |
-| `machine gc` | what the reaper does, by hand |
+| `machine doctor` | checks what tier B needs and prints each missing piece with the command that fixes it: the `az` CLI and `git`; the Azure login and subscription; the resource group; every permission the CLI and `infra/machines/vms.py` use (read from Azure's effective-permissions API at the resource group and the storage account, so roles granted through groups count), with the role that grants it; each storage container; the free Spot quota of each region; `gh` for `--fallback github` |
+| `machine run --class C [options] -- CMD...` | submits the job and follows its log until it ends; exits 0 when the job succeeded, 1 when it did not (the job's exit code is printed, and in `--json`) |
+| `machine submit --class C [options] -- CMD...` | the same, but returns once the job runs on a machine, printing its id (it waits in the queue first when no slot is free) |
+| `machine status [ID] [--all] [--days N]` | one job (state, machine, exit code, command, commit), or the caller's jobs of the last N days (2), or everyone's with `--all` |
+| `machine logs [-f] ID` | the job's log; `-f` follows it until the job ends (reattaching after a disconnect) and exits like `run` |
+| `machine fetch ID [--dest DIR]` | downloads the log, `status.json` and the results into `~/wafi-work/machines/ID/` |
+| `machine cancel ID` | stops a job (see [jobs](#jobs)); exits 0 once it has stopped |
+| `machine list` | machines with their state, size, address, warm labels and slots (job, owner, label), and the waiting tickets |
+| `machine up CLASS [--cpu F]` / `machine down MACHINE [--force]` | create a machine ahead of time and wait until it is ready / delete one now (`--force` when it still runs jobs) |
+| `machine image` | the container image each class's jobs run in, as `infra/machines.toml` pins it (each class its own, by digest) |
+| `machine cost [--month YYYY-MM] [--prices]` | the month's machine-hours and their Spot price per class and owner (hours from the usage ledger, prices from `[prices]` in `infra/machines.toml` with their date and source), against the monthly cap; `--prices` prints a fresh `[prices]` table from the Azure Retail Prices API |
+| `machine gc [--dry-run]` | what the reaper does, by hand (see [machine lifecycle](#machine-lifecycle)) |
 
-The label defaults to the worktree's directory name, so the same worktree
-lands on the machine that already holds its build output.
+Options of `run` and `submit`:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--class C` | required | `build`, `quiet`, `rig` or `fuzz` |
+| `--label L` | the worktree's directory name, lower-cased | the worktree's label: its directories on the machine and its warm machine |
+| `--priority P` | `interactive` | `gate`, `interactive`, `measure` or `batch` |
+| `--cpu F` | the class's `default_cpu` | the CPU family of a `quiet` machine (`icelake`, `zen4`, `cobalt`) |
+| `--timeout D` | the class's `max_hours`, else 4 h | stop the job after `D` (`90m`, `2h`, `3600`) |
+| `--results PATH` (repeatable) | none | a path relative to the worktree to keep as the job's results |
+| `--env NAME=VALUE` (repeatable) | none | the job's environment |
+| `--privileged` | on for `scripts/test/gate.sh` with its `e2e` step (or no step: all of them), off otherwise | run the job with the machine's privileges: the end-to-end tests load XDP programs, make network namespaces, use kTLS and run Docker (`privileged` in `spec.json`) |
+| `--image REF` | the class's image, pinned by digest in `infra/machines.toml` | run in another container image, to try one before pinning it: a tag or a digest, and only from `ghcr.io/huangyingting/` (anything else is a usage error; the supervisor checks it again) |
+| `--testdata SUITE[,SUITE...]` | none | the test data suites the job needs, by their names in `scripts/test/testdata/fetch.sh` (`json`, `crs`, `guard_model`, ...); the machine fetches only those (`testdata` in `spec.json`) |
+| `--cache PROFILE` (repeatable) | `release` | Cargo profiles whose dependency bundle the supervisor restores and saves |
+| `--tree DIR` | the git worktree around the current directory | the worktree whose state the job runs (see [the source](#jobs)) |
+| `--fallback github` | off | for a gate job (`--priority gate` or `scripts/test/gate.sh`): when the machines are unavailable, push the worktree's `HEAD` to its own branch `ci/<label>` (replacing it), run `gh workflow run ci.yml --ref ci/<label>` and follow that run instead. It says so, and says that uncommitted changes are not in that run; the whole gate runs, not the given command |
+| `--cancel-on-exit` (`run` only) | off | Ctrl-C cancels the job instead of detaching |
+
+Examples:
+
+```bash
+scripts/dev/machine doctor
+scripts/dev/machine run --class build -- cargo test --release -p wafi-http
+scripts/dev/machine run --class build --priority gate --fallback github -- scripts/test/gate.sh test
+id=$(scripts/dev/machine submit --class fuzz --priority batch --results fuzz/artifacts -- fuzz/run.sh 3600)
+scripts/dev/machine logs -f "$id"; scripts/dev/machine fetch "$id"
+```
+
+The code is in `scripts/dev/machinelib/`: `alloc.py` (allocation),
+`jobs.py` (the job flow), `source.py` (the source archive),
+`storage.py` (`az storage blob`), `cloud.py` (`infra/machines/vms.py` and
+the Spot quota), `records.py` (records in storage), `cost.py` (the usage
+ledger, the monthly cap, prices), `doctor.py`, `cli.py`. Its unit tests (`python3 -m unittest discover -s
+scripts/dev/machinelib/tests -t scripts/dev`) run the allocation rules and
+the job flow against fakes of storage, Azure and the supervisor; they run
+in CI's lint job and in `scripts/test/quick.sh` when these files change.
+`WAFI_MACHINES_LIVE=1` adds tests of the storage layer against the real
+account.
 
 ## Migration from the old scripts
 

@@ -125,6 +125,11 @@ How work flows (`docs/development/releases.md`):
   and closes itself. Never leave `dev` red for others.
 - Run the build-VM gate before pushing only for large or cross-cutting
   changes, end-to-end debugging, or when CI cannot run something.
+- Machines (`docs/development/machines.md`): tier A, GitHub, is the default
+  and works from anywhere (push, or `gh workflow run ci.yml --ref <branch>`).
+  Tier B, our Azure Spot machines, is optional: use `scripts/dev/machine`
+  only when `scripts/dev/machine doctor` passes (`machine run --class build
+  -- <cmd>`; a gate job with `--fallback github` falls back to tier A).
 - `main` is releases only: one click on the prepare-release workflow, a PR
   dev→main merged with a merge commit; the release builds itself. Never
   push to `main`.
