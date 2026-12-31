@@ -10,6 +10,8 @@
 //!   raw span lies within the input (#167),
 //! - `Engine::detect` and `Engine::inspect` agree on presence and max tier,
 //! - every `DetailedFinding.matched_snippet` is bounded to `<= 128` bytes,
+//! - `Config::markdown` turns a finding into a Low one at most, never into none
+//!   (#177),
 //! - `detect_request` is deterministic across repeated calls,
 //! - harmless padding of any length never turns a finding into "no finding,
 //!   complete" (#158), and a forged file header, control bytes or noise in
@@ -48,6 +50,22 @@ fuzz_target!(|data: &[u8]| {
                     "prefilter rejected positive finding for {lang:?}"
                 );
             }
+        }
+    }
+
+    if data.len() <= 8192 {
+        let strict = Engine::new(Config::default().with_decode()).detect(data);
+        let prose = Engine::new(Config::default().with_decode().with_markdown()).detect(data);
+        assert_eq!(strict.is_some(), prose.is_some(), "markdown lost a finding");
+        if let (Some(s), Some(p)) = (strict, prose) {
+            assert!(
+                p.finding.construct == wafi_semantic::shell::MARKDOWN_CODE_SPAN
+                    || p.finding.tier >= wafi_semantic::Tier::Medium
+            );
+            assert!(
+                s.language == p.language || s.language == Language::Shell,
+                "markdown concerns shell findings only"
+            );
         }
     }
 

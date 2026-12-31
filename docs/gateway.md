@@ -83,7 +83,7 @@ reference: look up the section you need.
 | **CRS** | The OWASP Core Rule Set, the open rule set ModSecurity-compatible WAFs run (rule IDs 9xxxxx, grouped by attack class: SQL injection 942, XSS 941, ...). The release bundles CRS 4.32. |
 | **Anomaly score, threshold** | CRS rules add points to a request's anomaly score instead of blocking on their own; a request whose score reaches the inbound threshold (CRS's default 5) is blocked. |
 | **Paranoia level** | 1 to 4: how many CRS rules run. Higher levels catch more and refuse more legitimate traffic (false positives). |
-| **Semantic rules** | WaFi's own WAF rules (IDs 210001–210011): they parse values as SQL, HTML and JavaScript, shell, templates and other languages instead of matching patterns ([waf/semantic-engine.md](waf/semantic-engine.md)). |
+| **Semantic rules** | WaFi's own WAF rules (IDs 210001–210012): they parse values as SQL, HTML and JavaScript, shell, templates and other languages instead of matching patterns ([waf/semantic-engine.md](waf/semantic-engine.md)). |
 | **Mode** | How a protection acts: `off` (not evaluated), `detect` (findings are logged and audited, nothing is refused) or `block` (findings are refused). |
 | **Security policy** | security.toml: how requests are protected. It reloads without a restart. |
 | **Profile** | A named set of protection settings in the security policy (`[profiles.<name>]`). Built-in ones exist for each handler kind. |
@@ -1540,7 +1540,7 @@ so the order is always right:
 5. with the semantic rules, how the CRS and the semantic rules decide
    together (`crs-semantic.conf`, below);
 6. the CRS rules, with the semantic rules (`@detectSemantic`, rules
-   210001–210011, `semantic.conf`) before the CRS's blocking evaluation
+   210001–210012, `semantic.conf`) before the CRS's blocking evaluation
    (REQUEST-949), so their findings count in it;
 7. the rules recording what a capability in `detect` would have blocked
    (210101–210114, `modes-*.conf`), after the blocking evaluations;

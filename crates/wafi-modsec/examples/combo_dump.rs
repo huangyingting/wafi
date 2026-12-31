@@ -108,7 +108,10 @@ fn run(waf: &ModSecurity, rec: &Record) -> String {
         let Some(id) = msg.rule_id.clone() else {
             continue;
         };
-        if matches!(id.as_str(), "210001" | "210002" | "210003" | "210011") {
+        if matches!(
+            id.as_str(),
+            "210001" | "210002" | "210003" | "210011" | "210012"
+        ) {
             // `... (lang=sql tier=high)`
             let text = msg.msg.as_deref().unwrap_or("");
             if let Some(at) = text.rfind("(lang=") {

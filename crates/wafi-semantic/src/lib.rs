@@ -358,6 +358,12 @@ pub struct Config {
     pub min_tier: Tier,
     /// Optional bounded decoding pass before analysis (`None` inspects raw bytes only).
     pub decode: Option<DecodeConfig>,
+    /// The values are texts that people write (parameters, not headers or
+    /// cookies): a harmless command in a Markdown code span of a sentence
+    /// (``Use `kubectl get pods` to ...``) is reported as
+    /// `shell.markdown_code_span` at [`Tier::Low`] whatever `min_tier` is, so
+    /// that a rule can log it (#177). Default `false`.
+    pub markdown: bool,
     /// Whether `*.over_budget` findings are reported (default `true`, fail-closed).
     pub fail_closed_over_budget: bool,
     /// Cumulative work budget (in analysed variant-bytes across all analysers)
@@ -375,6 +381,7 @@ impl Default for Config {
             languages: LanguageSet::ALL,
             min_tier: Tier::Medium,
             decode: None,
+            markdown: false,
             fail_closed_over_budget: true,
             max_work_bytes: 64 * 1024 * 1024,
             ssrf_oast_domains: Vec::new(),
@@ -386,6 +393,12 @@ impl Config {
     /// Enable bounded decoding with default budgets.
     pub fn with_decode(mut self) -> Self {
         self.decode = Some(DecodeConfig::default());
+        self
+    }
+
+    /// Accept harmless commands in Markdown code spans ([`Config::markdown`]).
+    pub fn with_markdown(mut self) -> Self {
+        self.markdown = true;
         self
     }
 
@@ -848,6 +861,12 @@ impl Engine {
 
             let outcome = if lang == Language::Ssrf && !self.config.ssrf_oast_domains.is_empty() {
                 ssrf::inspect_with_profile_and_oast(bytes, profile, &self.config.ssrf_oast_domains)
+            } else if lang == Language::Shell && self.config.markdown {
+                let (outcome, again) = shell::inspect_prose(bytes, profile);
+                if again {
+                    *work_left = work_left.saturating_sub(3 * cost);
+                }
+                outcome
             } else {
                 a.inspect_with_profile(bytes, profile)
             };
@@ -860,7 +879,8 @@ impl Engine {
             if finding.is_over_budget() && !self.config.fail_closed_over_budget {
                 continue;
             }
-            if finding.tier < self.config.min_tier {
+            if finding.tier < self.config.min_tier && finding.construct != shell::MARKDOWN_CODE_SPAN
+            {
                 continue;
             }
             let matched_snippet = make_snippet(bytes, finding.span.clone());

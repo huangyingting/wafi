@@ -42,12 +42,13 @@ fn pathological_inputs_scale_linearly_across_all_analysers() {
         "$(id \"",
         "{${a(",
         "{${a(\"",
+        "Use `ls -la` to see all files here. ",
     ];
 
     std::thread::Builder::new()
         .stack_size(2 << 20)
         .spawn(move || {
-            let engine = Engine::new(Config::default().with_decode());
+            let engine = Engine::new(Config::default().with_decode().with_markdown());
             let dcfg = DecodeConfig::default();
 
             for pat in patterns {

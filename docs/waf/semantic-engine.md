@@ -380,6 +380,7 @@ whitespace-separated, all optional:
 | `low`, `medium`, `high` (or `tier=...`) | `medium` | the lowest tier that matches |
 | `decode`, `nodecode` | `nodecode` | run step 1 (bounded decoding) |
 | `incomplete=pass\|structural\|match` | `structural` | what a value with no finding but an incomplete inspection does (§5.4) |
+| `markdown` | off | the values are texts that people write: a harmless command in a Markdown code span matches as `shell.markdown_code_span`, tier low, whatever the lowest tier (§5.1.1) |
 | `fail_open_budget` | off | drop `*.over_budget` findings and do not match structural budgets (§3.2) |
 | `kind=plain\|url\|richtext\|code\|querydsl` | `plain` | the field's business content (§4) |
 | `langs=sql,xss,!deser,...` (or bare names) | all 13 | the languages to run; `!name` excludes one; aliases such as `sqli`, `rce`, `lfi`, `xxe`, `ssti` are accepted |
@@ -390,6 +391,56 @@ whitespace-separated, all optional:
 the rule's load logs a warning naming both ways to write it
 (`langs=nosql,deser` to keep the meaning, `langs=nosql,!deser` for
 `nosql` alone).
+
+#### 5.1.1 `markdown`: commands in code spans
+
+``Use `kubectl get pods` to list all pods in the namespace.`` is a command
+substitution to a shell and a sentence to everybody else. Tickets, comments,
+wikis and chats are full of them: the engine refused 12.5% of the requests
+that carry Kubernetes documentation, most of them for this (#177). With
+`markdown`, such a value is logged and not refused. `semantic.conf` sets it for parameters
+only; the path, headers, cookies and names hold no sentences.
+
+The analysis stays in charge (`crates/wafi-semantic/src/shell/code_span.rs`):
+
+1. The backticks are paired as a shell pairs them, each with the next. A
+   value in which a shell could start one backtick later (a `'` or a `\`
+   inside a span, a line end inside a span that a `#` comment hides) is not
+   accepted: the shell would run the text *between* two spans.
+2. The harmless parts are found: spans, lines of a fenced block and the
+   block's language (`` ```bash copy ``). At least five words of prose must
+   stand outside the spans, and a span must stand free.
+3. They are replaced, and the value is analysed again as what the shell may
+   see: a word, an assignment, nothing. Every other span is analysed on its
+   own. Whatever else the value holds is found as before.
+
+Harmless is a list, not the absence of a danger: commands that print
+(`ls`, `cat file.txt`), reading and applying with `kubectl`, `docker`,
+`docker compose` and `systemctl`, a command named without arguments
+(`docker run`), and `sudo` before a command that is not reported without
+it. Downloads, interpreters, deletions, `exec`, probes (`id`, `whoami`,
+`sleep`), separators, redirections, expansions, paths outside the working
+directory, hidden files and names of secrets never are.
+
+What it costs: when an application passes a whole parameter to a shell, an
+attacker can now run the listed commands from within a sentence. What it
+gains, requests refused by the engine before and after (snapshot v3.2,
+parameters with a backtick; the Kubernetes documentation was not used to
+write the list):
+
+| Texts | Requests | Before | After |
+| --- | ---: | ---: | ---: |
+| Kubernetes documentation | 8,000 | 12.53% | 8.26% |
+| tldr pages | 20,321 | 13.38% | 10.14% |
+| GitHub Docs | 45,654 | 2.72% | 2.42% |
+| GitHub security advisories | 30,000 | 3.64% | 3.50% |
+| 430,744 attack requests, those with a backtick | 9,425 refused | | 9,425 refused |
+
+15,000 accepted values, random mixtures of prose, spans, fences, quotes and
+separators, were run in dash, bash, zsh and BusyBox at six places of a
+command line with stub commands. None ran anything that it would not run
+with the harmless parts taken out. What is left of the false positives is
+mostly `` `id` `` as the name of a field and real downloads and deletions.
 
 ### 5.2 Single-language operators
 
@@ -455,7 +506,7 @@ loads it when `[waf] semantic = true`, the default
 policy's tuning; with the CRS it is inserted just before the CRS's
 blocking evaluation (`REQUEST-949`), so its anomaly score counts there
 (`Waf::load` in `crates/wafi-core/src/waf.rs`). Its rule ids
-(210001–210011; 210010 is in crs-semantic.conf) avoid those of the
+(210001–210012; 210010 is in crs-semantic.conf) avoid those of the
 built-in engine settings (`engine.conf`, 200002–200016, the ids of
 modsecurity.conf-recommended) and the CRS's (900000–999999), so it can be
 loaded with or without the CRS.
@@ -468,7 +519,8 @@ variables, and leaves the verdict to separate rules:
 | 210001 | 1 | `@detectSemantic medium decode incomplete=match` on `REQUEST_FILENAME` (the URL path) and every request header except `Cookie` |
 | 210004 | 1 | denies (403) when `tx.semantic_high` or `tx.semantic_medium` is set: an attack in the path or a header is refused before the body is read |
 | 210007 | 2 | when the body was read as JSON without error and without reaching the argument limit, removes `GQL_VARS` from 210002 for this request (GraphQL variables are then already `ARGS`, so each value is inspected once) |
-| 210002 | 2 | the same operator on cookies and their names, argument names and values (`ARGS_NAMES`, `ARGS`), XML nodes and attributes, and the GraphQL and gRPC values (`GQL_ARGS`, `GQL_VARS`, `GRPC_FIELDS`) |
+| 210002 | 2 | the same operator with `markdown` (§5.1.1) on argument values (`ARGS`), XML nodes, and the GraphQL and gRPC values (`GQL_ARGS`, `GQL_VARS`, `GRPC_FIELDS`) |
+| 210012 | 2 | the same operator, without `markdown`, on cookies and their names, argument names (`ARGS_NAMES`) and XML attributes |
 | 210003 | 2 | the raw `REQUEST_BODY` with `langs=xml,xpath,nosql,deser,code`: document-level structure (DOCTYPE, JSON operator objects, serialized streams, code tags) that is lost once a body is flattened into arguments |
 | 210011 | 2 | when a body processor failed (`REQBODY_ERROR` not 0: malformed JSON, XML or multipart), the raw `REQUEST_BODY` with every language |
 | 210005 | 2 | denies (403) on `tx.semantic_high` or `tx.semantic_medium` |
@@ -491,8 +543,9 @@ flowchart TD
         T1 --> D1["210004 deny 403"]
     end
     subgraph phase2["Phase 2: body"]
-        R7["210007 JSON body read cleanly:<br/>drop GQL_VARS from 210002"] --> R2["210002 cookies, args, XML,<br/>GraphQL and gRPC values"]
-        R2 --> R3["210003 raw body: xml, xpath,<br/>nosql, deser, code"]
+        R7["210007 JSON body read cleanly:<br/>drop GQL_VARS from 210002"] --> R2["210002 args, XML nodes,<br/>GraphQL and gRPC values"]
+        R2 --> R12["210012 cookies, names,<br/>XML attributes"]
+        R12 --> R3["210003 raw body: xml, xpath,<br/>nosql, deser, code"]
         R3 --> R11["210011 body parse error:<br/>raw body, all languages"]
         R11 --> D2{"210005 tx.semantic_medium<br/>or tx.semantic_high?"}
         D2 -->|"yes"| DENY["deny 403"]

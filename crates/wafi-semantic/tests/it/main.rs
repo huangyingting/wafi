@@ -5,6 +5,7 @@ mod budget_and_exemption_invariants;
 mod declarative;
 mod framework;
 mod linearity;
+mod markdown_code_spans;
 mod reported_payload_rows;
 mod response;
 mod robustness;

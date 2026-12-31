@@ -4,6 +4,7 @@
 //! substitution, paired with a pipeline/command IR parser (`parser.rs`) and
 //! structural semantic judger.
 
+mod code_span;
 mod lexer;
 mod parser;
 mod posix;
@@ -2240,6 +2241,58 @@ fn detect_window_text(
     }
 
     (best, over_budget)
+}
+
+/// The construct of a harmless command in a Markdown code span ([`code_span`]).
+pub const MARKDOWN_CODE_SPAN: &str = "shell.markdown_code_span";
+
+/// [`inspect_with_profile`] for a field that people write text in
+/// ([`crate::Config::markdown`]): a value whose only shell commands are
+/// harmless ones in Markdown code spans is reported as
+/// [`MARKDOWN_CODE_SPAN`], at [`Tier::Low`]. The flag tells whether the value
+/// was analysed again.
+pub(crate) fn inspect_prose(input: &[u8], profile: &ByteProfile) -> (AnalysisOutcome, bool) {
+    let outcome = inspect_with_profile(input, profile);
+    if !outcome
+        .finding
+        .as_ref()
+        .is_some_and(|f| f.construct == "shell.command_substitution")
+    {
+        return (outcome, false);
+    }
+    let Some(spans) = code_span::harmless_code_spans(input) else {
+        return (outcome, false);
+    };
+    // Each other span on its own, so that the sentence around it has no say
+    // in how it is read.
+    let as_words = spans.replaced(input, code_span::Becomes::Word);
+    if spans.others.iter().any(|span| {
+        let code = &as_words[span.clone()];
+        inspect_with_profile(code, &ByteProfile::of(code))
+            .finding
+            .is_some()
+    }) {
+        return (outcome, true);
+    }
+    let mut finding = Finding {
+        tier: Tier::Low,
+        construct: MARKDOWN_CODE_SPAN,
+        context: "prose",
+        span: spans.harmless[0].clone(),
+    };
+    for becomes in code_span::Becomes::ALL {
+        let rest = spans.replaced(input, becomes);
+        if let Some(found) = inspect_with_profile(&rest, &ByteProfile::of(&rest)).finding
+            && found.tier > finding.tier
+        {
+            finding = found;
+        }
+    }
+    let outcome = AnalysisOutcome {
+        finding: Some(finding),
+        incomplete: outcome.incomplete,
+    };
+    (outcome, true)
 }
 
 pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {

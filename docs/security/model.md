@@ -41,7 +41,7 @@ Related documents:
 | CRS | The OWASP Core Rule Set, the standard open-source rule set for ModSecurity-compatible WAFs. WaFi ships v4.32.0. |
 | Anomaly score, threshold | CRS rules do not block one by one: each match adds points to the request's anomaly score, and the CRS's blocking evaluation (rule file REQUEST-949) refuses the request when the score reaches the threshold (5 by default). |
 | Paranoia level | CRS's dial from 1 to 4: higher levels add stricter rules, catching more attacks at the cost of more false positives. Level 1 is the default. |
-| Semantic engine, semantic rules | `wafi-semantic`: an in-house analyser that parses a value as SQL, shell, a template and 10 other languages and reports an injection when the value changes the structure of that language. The built-in rules that call it are the *semantic rules* (IDs 210001–210011). |
+| Semantic engine, semantic rules | `wafi-semantic`: an in-house analyser that parses a value as SQL, shell, a template and 10 other languages and reports an injection when the value changes the structure of that language. The built-in rules that call it are the *semantic rules* (IDs 210001–210012). |
 | Phase | The point in a transaction where a WAF rule runs: 1 request headers, 2 request body, 3 response headers, 4 response body (ModSecurity's numbering). |
 | Mode | One switch every protection takes: `off` (not evaluated), `detect` (recorded, never refused) or `block` (refused). |
 | Site, route | gateway.toml's units of serving: a site (by `name`) answers some hosts; a route is a path prefix within a site with its own handler (`proxy`, `static` or `llm`). |
@@ -349,7 +349,7 @@ flowchart TD
    and the access policy block alone ([evaluation.md](../benchmarks/evaluation.md),
    "Combining the CRS and the semantic rules").
 6. The CRS rules, with `crates/wafi-core/waf/semantic.conf` (built in: the
-   `@detectSemantic` rules 210001–210009 and 210011) placed just before
+   `@detectSemantic` rules 210001–210009, 210011 and 210012) placed just before
    the CRS's blocking evaluation (REQUEST-949), so their anomaly score
    counts in it. After the semantic rules and after each of the CRS's
    blocking evaluations come the rules that record what a capability in
