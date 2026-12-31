@@ -1,0 +1,2 @@
+base: &b {a!tag b: &b }
+other: *b

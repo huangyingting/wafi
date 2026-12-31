@@ -123,7 +123,7 @@ pub fn refused_by_design(text: &str) -> bool {
 pub fn yaml_1_1(text: &str) -> bool {
     let words = text.split(|c: char| c.is_whitespace() || "[]{},:-".contains(c));
     text.contains(['\u{85}', '\u{2028}', '\u{2029}'])
-        || text.lines().any(|l| {
+        || text.split(['\n', '\r']).any(|l| {
             let t = l.trim_start();
             (l.starts_with(['|', '>']) || !l.split('#').next().unwrap_or_default().contains(':'))
                 && t.starts_with(['|', '>'])
@@ -131,13 +131,16 @@ pub fn yaml_1_1(text: &str) -> bool {
         })
         // A top-level block scalar: its lines may start at column 0 in 1.2.
         || text
-            .lines()
+            .split(['\n', '\r'])
             .map(str::trim_start)
             .find(|l| !l.is_empty() && !l.starts_with('#'))
             .is_some_and(|l| l.starts_with(['|', '>']))
         || words
             .clone()
-            .any(|w| w.len() > 1 && w.starts_with('0') && w.bytes().all(|b| b.is_ascii_digit()))
+            .any(|w| {
+                let w = w.strip_prefix('+').unwrap_or(w);
+                w.len() > 1 && w.starts_with('0') && w.bytes().all(|b| b.is_ascii_digit())
+            })
         // (Anchors split at white space and flow indicators only: `&r:2`
         // is one in 1.2, `&r` then `:2` in libyaml.)
         || text.split(|c: char| c.is_whitespace() || "[]{},".contains(c)).any(|w| {
@@ -184,17 +187,10 @@ pub fn libyaml_refuses(theirs: &str) -> bool {
 /// non-space character, keys running over lines.
 pub fn flow_1_2(text: &str) -> bool {
     let b = text.as_bytes();
-    let after_indicator = |i: usize| {
-        b[..i]
-            .iter()
-            .rev()
-            .find(|&&c| c != b' ')
-            .is_some_and(|c| b"[{,".contains(c))
-    };
     let early = (0..b.len()).any(|i| {
         (b[i] == b'#' && i > 0 && b"[{,".contains(&b[i - 1]))
             || (b[i] == b'?'
-                && after_indicator(i)
+                && before_properties(&text[..i]).ends_with(['[', '{', ','])
                 && b.get(i + 1).is_some_and(|c| !c.is_ascii_whitespace()))
     });
     early || multiline_flow_key(text)
@@ -311,7 +307,7 @@ pub fn normal(v: &Value) -> Value {
         // A sign before a hexadecimal or octal integer (`-0o7`), and a
         // binary one (`0b101`): text in ours, as YAML 1.2's core schema has
         // neither, a number in `serde_yaml` (README.md).
-        Value::String(s) if radix_int(s).is_some() => json!(radix_int(s)),
+        Value::String(s) if radix_int(s).is_some() => normal(&json!(radix_int(s))),
         Value::Number(n) => match n.as_f64() {
             Some(f) if f.fract() == 0.0 && f.abs() < 9e15 => json!(f as i64),
             Some(f) => json!(f),
@@ -324,7 +320,7 @@ pub fn normal(v: &Value) -> Value {
 }
 
 /// `+0x1F`, `-0o7`, `0b101` as `serde_yaml` reads them.
-fn radix_int(s: &str) -> Option<i64> {
+fn radix_int(s: &str) -> Option<f64> {
     let (negative, rest) = match s.as_bytes().first()? {
         b'-' => (true, &s[1..]),
         b'+' => (false, &s[1..]),
@@ -339,7 +335,7 @@ fn radix_int(s: &str) -> Option<i64> {
     if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
         return None;
     }
-    let n = i64::from_str_radix(digits, radix).ok()?;
+    let n = u128::from_str_radix(digits, radix).ok()? as f64;
     Some(if negative { -n } else { n })
 }
 
@@ -384,8 +380,9 @@ fn before_properties(mut text: &str) -> &str {
     loop {
         text = text.trim_end();
         let word = text
-            .rfind(|c: char| c.is_whitespace() || "[]{},".contains(c))
-            .map_or(0, |i| i + 1);
+            .char_indices()
+            .rfind(|&(_, c)| c.is_whitespace() || "[]{},".contains(c))
+            .map_or(0, |(i, c)| i + c.len_utf8());
         if !text[word..].starts_with(['&', '!']) {
             return text;
         }
@@ -405,7 +402,7 @@ fn without_trailing_marks(text: &str) -> Option<&str> {
         let t = line
             .trim_start_matches('\u{feff}')
             .trim_start_matches([' ', '\t']);
-        if !(t.is_empty() || t.starts_with(['#', '\n', '\r'])) {
+        if !(t.is_empty() || t.starts_with(['#', '\n', '\r']) || t.starts_with("...")) {
             marks.clear();
         } else if at > 0 && line.starts_with('\u{feff}') {
             marks.push(at);
@@ -446,6 +443,18 @@ fn without_prefix_marks(text: &str) -> Option<String> {
 /// One document: the same value, or both refusing, or a difference
 /// above.
 pub fn compare(doc: &str) -> Result<(), String> {
+    compare_as(doc, true)
+}
+
+/// Where both read `doc`, they read the same (the differences above
+/// aside): what the fuzz target checks. Which documents each refuses is
+/// compared on documents near well-formed ones (tests/yaml.rs); on
+/// arbitrary bytes those differences have no end.
+pub fn compare_values(doc: &str) -> Result<(), String> {
+    compare_as(doc, false)
+}
+
+fn compare_as(doc: &str, refusals: bool) -> Result<(), String> {
     // Byte order marks in the document's prefix are no content (above):
     // ours reads the stream as it reads it without them, and the rest is
     // compared without them.
@@ -455,13 +464,14 @@ pub fn compare(doc: &str) -> Result<(), String> {
             ours(doc).ok(),
             ours(&rest).ok(),
         )?;
-        return compare(&rest);
+        return compare_as(&rest, refusals);
     }
     // Likewise the marks on the lines after the document.
     if let Some(rest) = without_trailing_marks(doc) {
-        return compare(rest);
+        return compare_as(rest, refusals);
     }
     match (ours(doc), theirs(doc)) {
+        (a, b) if !refusals && (a.is_err() || b.is_err()) => Ok(()),
         _ if yaml_1_1(doc) || flow_1_2(doc) => Ok(()),
         // Spaces ending the input without a line break (above): libyaml,
         // given the break, reads what ours reads.

@@ -176,7 +176,9 @@ describes its own. All of them:
   stays within the capacity (over it only by insertions in flight, from many
   threads) and equals the entries present.
 
-**YAML** (ours reads YAML 1.2, libyaml 1.1).
+**YAML** (ours reads YAML 1.2, libyaml 1.1). The `diff_yaml` fuzz target
+compares values where both read a document; which documents each refuses is
+compared by `yaml.rs` on documents near well-formed ones.
 - U+0085, U+2028 and U+2029 are no line breaks.
 - A top-level block scalar's indentation indicator counts from column -1.
 - `007` is the integer 7.
