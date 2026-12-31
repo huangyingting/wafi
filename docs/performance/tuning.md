@@ -716,7 +716,7 @@ peer IP, request id and upstream pool key.
    §7.6.1 and those `Connection` names while building the map, instead of
    inserting and then removing them (`send_proxied`).
 3. **Per-connection header scratch, and a `Copy` pool key
-   (`wafi-http/src/client/h1.rs`, `server/h1.rs`).** Each pooled upstream
+   (`wafi-http/src/client/h1/conn.rs`, `server/h1.rs`).** Each pooled upstream
    connection keeps its parsed-header vector across requests; the pool key
    is a pair of numeric ids instead of a cloned `(String, u16)` on every
    checkout; the slow-client header deadline is armed only when a read
