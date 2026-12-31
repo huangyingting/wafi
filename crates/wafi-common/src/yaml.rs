@@ -94,6 +94,15 @@ struct Line<'a> {
     text: &'a str,
 }
 
+/// An anchored node: its value, the nodes read before it, and what an alias
+/// of it adds.
+struct Anchored {
+    value: Value,
+    start: usize,
+    nodes: usize,
+    bytes: usize,
+}
+
 /// A scalar as written, before the schema gives it a type.
 struct Scalar {
     text: String,
@@ -108,7 +117,7 @@ struct Reader<'a> {
     unterminated: bool,
     pos: usize,
     /// Anchor name -> `(value, node_count, byte_count)`.
-    anchors: HashMap<String, (Value, usize, usize)>,
+    anchors: HashMap<String, Anchored>,
     nodes: usize,
     max_nodes: usize,
     bytes: usize,
@@ -654,10 +663,23 @@ impl<'a> Reader<'a> {
         start_nodes: usize,
         start_bytes: usize,
     ) -> Value {
-        if let Some(name) = anchor {
-            let nodes = (self.nodes - start_nodes).max(1);
-            let bytes = self.bytes.saturating_sub(start_bytes);
-            self.anchors.insert(name, (value.clone(), nodes, bytes));
+        // An alias is the latest node with its anchor before it: one defined
+        // inside this node comes after this node's.
+        if let Some(name) = anchor
+            && self
+                .anchors
+                .get(&name)
+                .is_none_or(|a| a.start <= start_nodes)
+        {
+            self.anchors.insert(
+                name,
+                Anchored {
+                    value: value.clone(),
+                    start: start_nodes,
+                    nodes: (self.nodes - start_nodes).max(1),
+                    bytes: self.bytes.saturating_sub(start_bytes),
+                },
+            );
         }
         value
     }
@@ -665,14 +687,14 @@ impl<'a> Reader<'a> {
     fn alias(&mut self, text: &str) -> Result<Value> {
         let name = text[1..].trim_white();
         self.no_bom(name)?;
-        let Some(&(_, nodes, bytes)) = self.anchors.get(name) else {
+        let Some(&Anchored { nodes, bytes, .. }) = self.anchors.get(name) else {
             return self.error(format!("an alias of an unknown anchor ({name})"));
         };
         // Enforce both node and expanded-byte limits BEFORE cloning `Value`
         // so alias bombs cannot allocate megabytes before being rejected.
         self.count(nodes)?;
         self.charge_bytes(bytes)?;
-        Ok(self.anchors.get(name).expect("checked").0.clone())
+        Ok(self.anchors.get(name).expect("checked").value.clone())
     }
 
     /// The value after a mapping's colon or a sequence's dash (`rest`), its

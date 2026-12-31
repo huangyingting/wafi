@@ -314,3 +314,14 @@ fn properties_before_a_compact_collection_are_refused() {
     );
     assert_eq!(read("- &a x\n- !!str 1\n- *a\n"), json!(["x", "1", "x"]));
 }
+
+/// An alias is the latest node with its anchor before it (§3.2.2.2): one
+/// defined inside an anchored node comes after that node's. (The
+/// differential fuzzing, 2026-12-31: ours gave the outer node.)
+#[test]
+fn an_anchor_inside_a_node_of_the_same_name_wins() {
+    assert_eq!(read("a: &x {k: &x v}\nb: *x\n")["b"], json!("v"));
+    assert_eq!(read("a: &x [&x 1, 2]\nb: *x\n")["b"], json!(1));
+    assert_eq!(read("a: &x\n  k: &x v\nb: *x\n")["b"], json!("v"));
+    assert_eq!(read("a: &x 1\nb: &x [*x]\nc: *x\n")["c"], json!([1]));
+}
