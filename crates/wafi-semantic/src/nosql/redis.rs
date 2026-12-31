@@ -8,6 +8,7 @@
 //!    validating exact command syntax and arity so natural-language prose never
 //!    false-positives.
 
+use crate::profile::find;
 use crate::profile::find_byte;
 use crate::{Finding, Tier};
 
@@ -329,7 +330,7 @@ fn judge_redis_argv<T: AsRef<[u8]>>(
 /// Lua `redis.call(...)` / `redis.pcall(...)` invocations.
 pub(crate) fn detect_redis(input: &[u8], best: &mut Option<Finding>) {
     // 1. Scan for RESP array frames (`*<argc>\r\n$...`).
-    if input.contains(&b'*') && input.windows(2).any(|w| w == b"\r\n") {
+    if input.contains(&b'*') && find(input, b"\r\n").is_some() {
         let mut pos = 0usize;
         while let Some(rel) = input[pos..].iter().position(|&b| b == b'*') {
             let start = pos + rel;

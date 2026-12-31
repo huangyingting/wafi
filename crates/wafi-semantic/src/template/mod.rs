@@ -12,7 +12,7 @@
 mod lexer;
 mod parser;
 
-use crate::profile::{ByteClass, ByteProfile, contains_ci, find_byte, head_tail_slices};
+use crate::profile::{ByteClass, ByteProfile, contains_ci, find, find_byte, head_tail_slices};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 use lexer::{BlockKind, MAX_SCAN_BYTES};
 
@@ -164,7 +164,7 @@ fn detect_window(slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, bool,
         if profile.has(ByteClass::Dollar)
             && profile.has(ByteClass::Lt)
             && profile.has(ByteClass::Percent)
-            && slice.windows(7).any(|w| w == b"${{<%[%")
+            && find(slice, b"${{<%[%").is_some()
         {
             return (
                 Some(Finding {

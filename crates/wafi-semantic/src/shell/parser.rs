@@ -296,6 +296,15 @@ fn expand_vars_in_word(raw: &[u8], env: &[(Vec<u8>, Vec<u8>)], max_len: usize) -
     let mut changed = false;
     let mut i = 0usize;
     while i < raw.len() && out.len() < max_len {
+        // Bytes up to the next `$` or `%` are copied as they are.
+        let plain = find_byte2(&raw[i..], b'$', b'%')
+            .unwrap_or(raw.len() - i)
+            .min(max_len - out.len());
+        if plain > 0 {
+            out.extend_from_slice(&raw[i..i + plain]);
+            i += plain;
+            continue;
+        }
         if raw[i] == b'$' {
             if raw.get(i + 1) == Some(&b'{')
                 && let Some(rel_end) = raw[i + 2..].iter().take(40).position(|&c| c == b'}')

@@ -436,7 +436,11 @@ pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if n == 0 || haystack.len() < n {
         return None;
     }
-    find::sub(haystack, needle)
+    // The needles are short and fixed: scanning for their first byte costs
+    // less per call than choosing the two rarest.
+    let rest = &needle[1..];
+    find::byte_iter(needle[0], &haystack[..=haystack.len() - n])
+        .find(|&at| &haystack[at + 1..at + n] == rest)
 }
 
 /// Whether `haystack` contains `needle`, ignoring ASCII case ([`find_ci`]).
