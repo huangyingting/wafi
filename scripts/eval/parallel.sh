@@ -62,7 +62,7 @@ for s in "${SCENARIOS[@]}"; do [[ "$s" =~ ^[a-z0-9]+$ ]] || { echo "invalid scen
 declare -A DURATIONS=([slo]=31 [h2mix]=28 [scale]=10 [hol]=6 [conns]=10 [resume]=7 [verdicts]=1
   [blazehttp]=37 [gotestwaf]=1 [paranoia]=4 [evasion]=5 [h2spec]=3 [tls]=4 [smuggle]=4
   [exhaust]=27 [backend]=12 [ops]=10 [ruleupdate]=1 [llm]=3 [tuned]=7 [datasets]=50 [waffled]=2 [wafbypass]=9 [mutation]=17
-  [websocket]=112 [h3spec]=3 [smuggler]=3 [slowhttp]=19 [garden]=45 [guardsets]=40 [soak]=120 [classifier]=10 [comparators]=0)
+  [websocket]=112 [h3spec]=3 [smuggler]=3 [slowhttp]=65 [garden]=45 [guardsets]=40 [soak]=120 [classifier]=10 [comparators]=0)
 # Minutes recorded by an earlier run (durations.jsonl), by scenario.
 minutes_from() { # run dir or file -> "scenario minutes" lines
   local f=$1
