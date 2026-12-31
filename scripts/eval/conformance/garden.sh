@@ -9,7 +9,7 @@
 # per proxy, the streams it forwarded that the origin servers disagree
 # about (or all reject), though they agreed about the input.
 #
-#   RIG=n [OUT=dir] garden.sh <wafi-gateway binary>
+#   [OUT=dir] garden.sh <wafi-gateway binary>
 #
 # ORIGINS (gunicorn waitress aiohttp uvicorn nginx hyper go_stdlib),
 # TRANSDUCERS (wafi haproxy nginx_proxy; the Garden's Envoy is built from
@@ -30,7 +30,7 @@ ITERATIONS=${ITERATIONS:-800} SEED=${SEED:-1}
 validate_uint "$ITERATIONS" ITERATIONS
 validate_uint "$SEED" SEED
 for n in $ORIGINS $TRANSDUCERS; do validate_name "$n" target; done
-rig_up
+rig_ready
 mkdir -p "$OUT/garden"
 ssh -n "$CLIENT" "set -e
   command -v docker > /dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker.io > /dev/null

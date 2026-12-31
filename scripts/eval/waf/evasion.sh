@@ -8,12 +8,12 @@
 #   benign     the benign value's status (403: the engine refuses the carrier
 #              itself, which is not detection)
 #
-#   RIG=n [OUT=dir] evasion.sh [engine...]   (default: every WAF engine)
+#   [OUT=dir] evasion.sh [engine...]   (default: every WAF engine)
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=("${WAF_ENGINES[@]}")
 for engine in "${ENGINES[@]}"; do validate_name "$engine" engine; done
-rig_up
+rig_ready
 push_client
 for engine in "${ENGINES[@]}"; do
   use_proxy "$engine"

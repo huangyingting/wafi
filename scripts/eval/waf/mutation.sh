@@ -8,7 +8,7 @@
 # JSON lines in $OUT/mutation.jsonl; every seed's outcome, and the variant
 # that passed, in $OUT/mutation/<engine>-<tool>.jsonl.
 #
-#   RIG=n [OUT=dir] [N=60] [TOOLS="autospear wafamole"] mutation.sh <engine>...
+#   [OUT=dir] [N=60] [TOOLS="autospear wafamole"] mutation.sh <engine>...
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 for engine in "$@"; do validate_name "$engine" engine; done
@@ -26,7 +26,7 @@ fetch() { # name, commit, sha256, repo
 fetch autospear 97e7163f8568440bdeb9ce58e918ea6fa7d0bc54 eee0998bc69ed05824393b2e57909f847eac229b5f42571d92de482dadcafcb6 u21h2/AutoSpear || exit 1
 fetch wafamole 4a2cb9438f874ec0d09acaa04402174cc6334880 362cea80e20566c90162a9a8499f6b28eaa869730cdeb4b2d0da22ee17bfed17 AvalZ/WAF-A-MoLE || exit 1
 python3 -I "$EVAL/lib/attackset.py" fetch "$HOME/wafi-work/testdata/evalx" > /dev/null || exit 1
-rig_up
+rig_ready
 [[ " $* " == *"-rec "* ]] && { make_rec_variants || exit 1; }
 ssh -n "$CLIENT" 'rm -rf ~/eval/mutation && mkdir -p ~/eval/mutation/sqli'
 tar -C "$DATA" -czf "$OUT/mutation/tools.tgz" autospear wafamole

@@ -71,7 +71,7 @@ the current code.
 | CPU µs a request | the proxy's busy CPU time divided by the requests it served; "user" counts only user-space time |
 | the first bench | three Azure VMs created by `scripts/perf/xdp/rig.sh` and driven by `scripts/perf/xdp/run.py` (§0); used for §0–§16 |
 | the local pinned rig | one Linux host, with the backend, the proxy and the load generator pinned to separate cores (§17); used for §17–§21 |
-| a rig | three Azure Spot VMs (proxy D4s_v5 with 4 vCPUs, client D16s_v5, backend D8s_v5) created by `scripts/perf/proxies/up.sh`; several exist, numbered by `RIG=n` ([build-and-rigs.md](../development/build-and-rigs.md), [scripts/perf/proxies/README.md](../../scripts/perf/proxies/README.md)); used from §22 on. A/B comparisons run both sides on one rig |
+| a rig | three Azure Spot VMs (proxy D4s_v5 with 4 vCPUs, client D16s_v5, backend D8s_v5; now the machine scheduler's `rig` class, created for a job: [machines.md](../development/machines.md), [scripts/perf/proxies/README.md](../../scripts/perf/proxies/README.md)); used from §22 on. A/B comparisons run both sides on one rig |
 | the build VM | the 48-core Azure Spot VM where the project is built, tested and run under callgrind ([build-and-rigs.md](../development/build-and-rigs.md)) |
 | callgrind | valgrind's tool that counts executed instructions exactly, unaffected by machine load |
 | `alloc_per_request` | an example program (`crates/wafi-gateway/examples/alloc_per_request.rs`) that runs the gateway in process on one current-thread runtime and counts instructions (under callgrind) and allocations per request. Modes: `plain`, `tls`, `tls-new`, `h2`, `waf-get`, `waf-json`, `waf-sites`, `waf-large`; `UPSTREAM=nginx` makes its upstream answer with nginx's response fields |

@@ -109,14 +109,13 @@ flowchart LR
   end
   dev -->|"machine run"| build
   build -->|"machine fetch: results"| dev
-  dev -->|"rig-lease.sh, setup.sh, all.sh or parallel.sh over SSH"| rig
+  dev -->|"machine run --class rig: all.sh, or parallel.sh's jobs"| rig
   dev -->|"machine run"| quiet
 ```
 
 | Machine | What runs there | Scripts |
 | --- | --- | --- |
-| **Rig** (proxy D4s_v5 with 4 vCPU Xeon Platinum 8370C, client D16s_v5, backend D8s_v5; Ubuntu 24.04) | every scenario of this document that sends traffic: the engine under test on the proxy machine, the load and attack tools on the client, the upstream on the backend. Rig *n* has the addresses 10.0.0.*n*0 (proxy), *n*1 (client), *n*2 (backend). Every rig carries every engine. | `scripts/perf/proxies/up.sh` (create, start, stop, delete), `setup.sh` (install), `scripts/eval/*` (scenarios) |
-| **Rig pool** | rigs are shared: a run leases rigs for its duration, and idle rigs are deallocated. | `scripts/dev/rig-lease.sh`, `scripts/dev/rig-idle.sh` |
+| **Rig** (proxy D4ds_v5, client D16ds_v5, backend D8ds_v5; Ubuntu 24.04; the machine scheduler's `rig` class) | every scenario of this document that sends traffic: the engine under test on the proxy machine, the load and attack tools on the client, the upstream on the backend. A rig is created for a job and deleted after it; the job runs on the client and drives the three hosts over SSH. Every rig carries every engine, installed by the job. | `scripts/dev/machine run --class rig`, `scripts/perf/proxies/setup.sh` (install), `scripts/eval/*` (scenarios) |
 | **Build machine** (half of a Spot D48ds_v5) | release builds of `wafi-gateway`, the test gates, callgrind instruction counts. Not used for timing comparisons between engines. | `scripts/dev/machine run --class build`, `scripts/perf/micro/cg.sh` |
 | **Quiet machine** (a Spot VM of the CPU family under test) | engine microbenchmarks that need an idle machine and one pinned CPU, on several CPU families (docs/benchmarks/waf-engine.md). | `scripts/dev/machine run --class quiet --cpu <family>` |
 | **Any machine, no rig** | the dataset evaluations of the semantic engine and the WAF combination, and the detection regression check: the WAF engine runs in-process over recorded requests, so the results are counts, not times. | `scripts/waf/regression.sh`, `semantic-eval.sh`, `combo.py`, `LOCAL=1 semantic-ab.sh` |
@@ -436,27 +435,31 @@ after `wafi-waf.toml` moved to the `[waf] crs` keys).
 
 ## Running it
 
-The scripts are in `scripts/eval/`. They use the rigs of
-`scripts/perf/proxies` (created with `up.sh` and installed with
-`setup.sh`): `RIG=n` names the rig, which must be one you hold
-(`scripts/dev/rig-lease.sh acquire <owner>` prints a free one; there is no
-default), and they start it if it is deallocated. `parallel.sh` leases its
-rigs itself. Results go to `$OUT` (default
-`~/wafi-work/reports/eval/<date>`), one JSON-lines file per scenario.
+The scripts are in `scripts/eval/`. They run in a rig job, on the rig's
+client (`scripts/dev/machine run --class rig`,
+[machines.md](../development/machines.md)), and drive its proxy, client and
+backend over SSH (`scripts/perf/proxies/hosts.sh`). A rig's first job
+builds this tree's `wafi-gateway` and `wafi-mock-llm` and sets the rig up
+(`setup.sh`; `WAFI_BIN` names another gateway binary in the tree). Results
+go to `$OUT`, in a job `eval-results/<date>` under the tree (the job's
+`--results`; `scripts/dev/machine fetch <job id>` brings them back), one
+JSON-lines file per scenario. `parallel.sh` runs on the development
+machine and starts the rig jobs itself.
 
 ```bash
-RIG=n scripts/eval/all.sh                   # every scenario but the soak on one rig, then $OUT/scorecard.md (about 3 hours)
-RIG=n scripts/eval/all.sh soak              # the one-hour soak, wafi and nginx (SOAK_ENGINES)
-RIG=n scripts/eval/all.sh gotestwaf evasion # some scenarios
-RIG=n PLAIN="wafi nginx" WAF="wafi-waf nginx-waf" scripts/eval/all.sh slo   # some engines
-SMOKE=1 RIG=n MOCK=<wafi-mock-llm> CLASSIFIER_LAT=<latency> scripts/eval/all.sh   # the smoke mode, below
-python3 scripts/eval/lib/report.py "$OUT"       # the scorecard again
+R='scripts/dev/machine run --class rig --priority measure --results eval-results'
+$R -- scripts/eval/all.sh                   # every scenario but the soak on one rig, then scorecard.md (about 3 hours)
+$R -- scripts/eval/all.sh soak              # the one-hour soak, wafi and nginx (SOAK_ENGINES)
+$R -- scripts/eval/all.sh gotestwaf evasion # some scenarios
+$R --env PLAIN="wafi nginx" --env WAF="wafi-waf nginx-waf" -- scripts/eval/all.sh slo   # some engines
+$R --env SMOKE=1 -- scripts/eval/all.sh     # the smoke mode, below
+scripts/dev/machine fetch <job id>          # the run's results, in ~/wafi-work/machines/<job id>/eval-results/
+python3 scripts/eval/lib/report.py <run>    # the scorecard again
 
-scripts/eval/parallel.sh target/release/wafi-gateway   # every scenario but the soak, on six leased rigs at once (about 2 hours)
-NRIGS=2 scripts/eval/parallel.sh <bin> h2spec tls      # some scenarios on two rigs
-RIGS="4 5" scripts/eval/parallel.sh <bin> h2spec tls   # on rigs the caller already holds
-DRY=1 NRIGS=4 scripts/eval/parallel.sh -               # print the schedule only, no rig touched
-DRY=1 NRIGS=4 DRY_ACTUAL=<run> scripts/eval/parallel.sh -   # ... with a past run's real minutes
+scripts/eval/parallel.sh                    # every scenario but the soak, a rig job each, on two rigs at once
+NRIGS=1 scripts/eval/parallel.sh h2spec tls # some scenarios on one rig
+DRY=1 NRIGS=4 scripts/eval/parallel.sh      # print the schedule only, no job started
+DRY=1 NRIGS=4 DRY_ACTUAL=<run> scripts/eval/parallel.sh   # ... with a past run's real minutes
 python3 scripts/eval/lib/report.py <run> --compare <older run>   # <run>/compare-<older>.md: what changed beyond the rigs' noise
 ```
 
@@ -479,14 +482,14 @@ campaigns, and a moved file or a changed external tool breaks them
 unnoticed. `SMOKE=1` runs every scenario — those asked for by name
 included — with the smallest durations and counts that still go through
 all of its steps, to prove the scripts work. It is the "campaign" test
-layer's quick check, run by hand on one leased rig.
+layer's quick check, run by hand as one rig job.
 
 ```mermaid
 flowchart LR
-  lease["rig-lease.sh acquire"] --> run["SMOKE=1 RIG=n all.sh<br/>(or SMOKE=1 RIGS=n parallel.sh bin)"]
+  job["machine run --class rig --env SMOKE=1"] --> run["all.sh<br/>(or SMOKE=1 parallel.sh)"]
   run --> scen["each scenario: lib/env.sh sets its knobs<br/>to the smoke values, unless already set"]
   scen --> out["OUT smoke-date: status.jsonl,<br/>results, scorecard.md marked as a smoke run"]
-  out --> release["rig-lease.sh release"]
+  out --> fetch["machine fetch: the results; the rig deleted"]
 ```
 
 - **Engines.** Two of each kind: `wafi`, `nginx`, `wafi-waf`, `nginx-waf`
@@ -509,17 +512,18 @@ flowchart LR
   are written as in a real run, so `status.jsonl` and the scorecard are
   produced the same way. The scorecard says at its top that its numbers
   are not measurements.
-- **What it needs.** The rig (leased); `MOCK` and `CLASSIFIER_LAT` built on
-  the build VM; `GUARD_SETS` is optional (without it, four texts of its
+- **What it needs.** A rig job, which builds `wafi-gateway` and `MOCK`;
+  `CLASSIFIER_LAT` (wafi-classifier's `latency` example); `GUARD_SETS` is optional (without it, four texts of its
   own). External tools are downloaded as in a real run. Docker is
   installed on the client and the backend where scenarios need it, and the
   comparators leave the docker daemon on the proxy, as in a real run.
-- **`parallel.sh`.** `SMOKE=1` makes it lease one rig (unless `NRIGS` or
-  `RIGS` say otherwise), calibrate for 3 s and queue every scenario; a rig
+- **`parallel.sh`.** `SMOKE=1` makes it use one rig (unless `NRIGS` says
+  otherwise), calibrate for 3 s and queue every scenario; a rig
   keeps taking scenarios after failed ones (in a real run it stops after
   two in a row), since failures are what a smoke run looks for.
-- **The proxy kit.** `SMOKE=1 RIG=n scripts/perf/proxies/all.sh <binary>
-  <out>` does the same for the proxy comparison on one rig
+- **The proxy kit.** `scripts/dev/machine run --class rig --env SMOKE=1
+  --results proxies -- scripts/perf/proxies/all.sh proxies` does the same
+  for the proxy comparison on one rig
   ([scripts/perf/proxies/README.md](../../scripts/perf/proxies/README.md)).
 - **How long.** On 2026-12-30, on rig 2 through `parallel.sh`: 33
   scenarios in 51 minutes, all `ok` (the first pass on that rig took 73
@@ -534,35 +538,32 @@ flowchart LR
 
 ```mermaid
 sequenceDiagram
-  participant P as parallel.sh
-  participant L as rig-lease.sh
-  participant R as each leased rig
-  P->>L: acquire NRIGS rigs (renewed while the run lasts)
-  P->>R: start, setup.sh: binary and scripts installed, checks
-  P->>R: calibration (nginx, HTTP/1.1, GET /1k)
-  loop until the queue is empty
-    R->>P: idle: take the next scenario, longest first
-    P->>R: all.sh scenario into OUT/rig n
+  participant P as parallel.sh (development machine)
+  participant M as scripts/dev/machine
+  participant R as each worker's rig
+  loop until the queue is empty, per worker
+    P->>M: submit all.sh <next scenario>, label eval-rig n, --no-down
+    M->>R: the job (the first sets the rig up and calibrates)
+    R->>P: log followed, results fetched into OUT/rig n
   end
   P->>P: merge every rig's files, write scorecard.md
-  P->>L: release the rigs (however the run ends)
 ```
 
-- **Leasing.** `parallel.sh` leases `NRIGS` (6) rigs with
-  `scripts/dev/rig-lease.sh`, renews the leases while it runs and releases
-  them when it ends, however it ends. `RIGS="n ..."` uses rigs the caller
-  already holds. `STOP=1` deallocates the rigs at the end.
-- **Readiness.** Every rig is started and made ready: `setup.sh` installs
-  the binary and the scripts, then the slow upstream, a free :443 and the
-  binary's hash are checked. A rig that fails is left out.
+- **Rigs.** `NRIGS` workers (2, the `rig` class's maximum in
+  `infra/machines.toml`), each with a label of its own, so that its jobs
+  land on one rig, kept up between them (`--no-down`; it deletes itself a
+  few minutes after the last). Interrupting `parallel.sh` cancels the jobs
+  running.
+- **Readiness.** A rig's first job builds the tree's binaries, installs
+  them and the scripts (`setup.sh`, again only when the binary or a script
+  changed) and runs the calibration (nginx, HTTP/1.1, GET /1k).
 - **The queue.** The scenarios go on one queue, longest first. Each rig
-  takes the next one whenever it finishes one (`all.sh <scenario>` into
-  `$OUT/rig<n>`), so a scenario that runs long holds up only its own rig.
-  A scenario runs all its engines on one rig. A rig found unreachable
-  before a scenario puts it back and takes no more; a rig with two failed
-  scenarios in a row takes no more. Interrupting `parallel.sh` ends every
-  running scenario's process group; `$OUT/.queue` then holds the scenarios
-  no rig took.
+  takes the next one whenever it finishes one (a job, `all.sh <scenario>`,
+  its results fetched into `$OUT/rig<n>`), so a scenario that runs long
+  holds up only its own rig. A scenario runs all its engines on one rig. A
+  worker whose job could not run puts the scenario back and takes no more;
+  one with two failed scenarios in a row takes no more. `$OUT/.queue` then
+  holds the scenarios no rig took.
 - **Output.** At the end it merges the rigs' files into `$OUT` and writes
   one scorecard. `groups.json` names the rig each scenario ran on,
   `durations.jsonl` records each scenario's rig, start, end and minutes,
@@ -571,7 +572,7 @@ sequenceDiagram
 - **Ordering.** The built-in `DURATIONS` (minutes per scenario) only order
   the queue; `DURATIONS_FROM=<run>` orders it by an earlier run's minutes,
   and the run prints its own in the table's syntax.
-- **Dry runs.** `DRY=1` touches no rig: it prints the queue's schedule on
+- **Dry runs.** `DRY=1` starts no job: it prints the queue's schedule on
   `NRIGS` (or `RIGS`) rigs and, for comparison, the fixed groups
   parallel.sh used before 2026-12-29, each against the lower bound (the
   longest scenario, or the rig-minutes shared evenly). `DRY_ACTUAL=<run or
@@ -583,9 +584,8 @@ sequenceDiagram
 `all.sh` records each scenario in `$OUT/status.jsonl`: `ok` (exit 0,
 results written), `partial` (a non-zero exit, but results written: they
 are in the scorecard, and the log says what failed) or `failed` (no
-results). The run exits non-zero only when a scenario failed. `STOP=1`
-deallocates the rig at the end; `DOWN=1` deletes it only when every
-scenario was `ok`, and deallocates it otherwise.
+results). The run exits non-zero only when a scenario failed. The rig is
+deleted when the job ends.
 
 ### The scorecard
 

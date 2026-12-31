@@ -23,7 +23,7 @@
 #              lines; nginx: ModSecurity's [id "..."] in its error log).
 # JSON lines in $OUT/blazehttp.jsonl.
 #
-#   RIG=n [OUT=dir] [LEVELS="waf pl4"] blazehttp.sh <engine>...
+#   [OUT=dir] [LEVELS="waf pl4"] blazehttp.sh <engine>...
 #   e.g. blazehttp.sh wafi nginx caddy envoy; LEVELS="waf tuned" for E11
 #   (tuned.sh makes the -tuned variants)
 # BLAZE_SAMPLE=n: every run on the first n attack and n benign samples only
@@ -54,7 +54,7 @@ if [ ! -x "$TOOLS/blazehttp-eval" ] || [ "$EVAL/waf/blazehttp-eval.patch" -nt "$
     && CGO_ENABLED=0 go build -o "$TOOLS/blazehttp-eval" ./cmd/blazehttp) || { rm -rf "$src"; exit 1; }
   rm -rf "$src"
 fi
-rig_up
+rig_ready
 ssh -n "$CLIENT" 'rm -rf ~/blaze && mkdir -p ~/blaze'
 scp -q "$TOOLS/release/blazehttp" "${CLIENT}:blaze/blazehttp-official"
 scp -q "$TOOLS/blazehttp-eval" "${CLIENT}:blaze/blazehttp-eval"

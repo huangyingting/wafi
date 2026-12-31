@@ -1,19 +1,12 @@
 # Sourced by the evaluation scripts (docs/benchmarks/evaluation.md): the rig, and
-# helpers to drive it.
-#   RIG       the rig: one you hold (scripts/dev/rig-lease.sh acquire <owner>
-#             prints one) or created with scripts/perf/proxies/up.sh
+# helpers to drive it. The scripts run in a rig job, on the rig's client
+# (scripts/dev/machine run --class rig -- scripts/eval/all.sh ...); its
+# hosts are scripts/perf/proxies/hosts.sh's.
 #   OUT       the run directory (results as JSON lines; created)
 #   SMOKE=1   the smoke mode (below): every knob at its smallest
-# Each script starts the rig if it is deallocated (rigs are deallocated when
-# idle: scripts/dev/rig-idle.sh).
 EVAL=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 PROXIES_DIR=$(cd "$EVAL/../perf/proxies" && pwd)
-RIG=${RIG:-}
-[ -n "$RIG" ] || { echo "set RIG to a rig you hold (scripts/dev/rig-lease.sh acquire <owner>)" >&2; exit 2; }
-[[ "$RIG" =~ ^[0-9]+$ ]] && [ "$((10#$RIG))" -ge 1 ] && [ "$((10#$RIG))" -le 25 ] \
-  || { echo "invalid RIG: $RIG" >&2; exit 2; }
-PROXY=azureuser@10.0.0.${RIG}0 CLIENT=azureuser@10.0.0.${RIG}1 BACKEND=azureuser@10.0.0.${RIG}2
-TARGET=10.0.0.${RIG}0 BACKEND_IP=10.0.0.${RIG}2
+source "$PROXIES_DIR/hosts.sh"
 # A managed gateway reached directly instead of through the proxy machine
 # (scripts/waf/azure-appgw/: the App Gateway's private frontend).
 [ -z "${TARGET_OVERRIDE:-}" ] || TARGET=$TARGET_OVERRIDE
@@ -57,7 +50,9 @@ if [ "${SMOKE:-}" = 1 ]; then
   esac
 fi
 RUN_NAME=$(date -u +%Y%m%d); [ "${SMOKE:-}" = 1 ] && RUN_NAME=smoke-$RUN_NAME
-OUT=${OUT:-$HOME/wafi-work/reports/eval/$RUN_NAME}
+# In a job, under the tree, where --results can keep it.
+if [ -n "${WAFI_JOB_ID:-}" ]; then OUT=${OUT:-$EVAL/../../eval-results/$RUN_NAME}
+else OUT=${OUT:-$HOME/wafi-work/reports/eval/$RUN_NAME}; fi
 mkdir -p "$OUT"
 
 # SET_LINES=n keeps n of a request set's lines (JSON lines), spread evenly
@@ -85,14 +80,30 @@ validate_decimal() {
     || { echo "invalid ${2:-number}: ${1:-}" >&2; exit 2; }
 }
 
-# Start the rig if it does not answer.
-rig_up() {
-  ssh -n -o ConnectTimeout=5 -o BatchMode=yes "$PROXY" true 2>/dev/null && return
-  echo "rig $RIG is not up: starting it" >&2
-  RIG=$RIG "$PROXIES_DIR/up.sh" start >&2
+# The rig ready for the scenarios: its hosts answer (a new rig's proxy and
+# backend may still be starting), and they run this tree's wafi-gateway
+# (WAFI_BIN, else the tree's release build, made here with wafi-mock-llm)
+# and its rig scripts: setup.sh, once per rig and setup (a rig kept up
+# with --no-down is set up again only when the binary or a script of
+# scripts/perf/proxies changed).
+rig_ready() {
+  local h ok bin id
   for h in "$PROXY" "$CLIENT" "$BACKEND"; do
-    for _ in $(seq 60); do ssh -n -o ConnectTimeout=5 -o BatchMode=yes "$h" true 2>/dev/null && break; sleep 5; done
+    ok=
+    for _ in $(seq 60); do ssh -n -o ConnectTimeout=5 -o BatchMode=yes "$h" true 2>/dev/null && { ok=1; break; }; sleep 5; done
+    [ -n "$ok" ] || { echo "rig host $h does not answer" >&2; exit 1; }
   done
+  bin=${WAFI_BIN:-}
+  if [ -z "$bin" ]; then
+    (cd "$EVAL/../.." && cargo build --release -q -p wafi-gateway -p wafi-mock-llm) >&2 \
+      || { echo "the build failed" >&2; exit 1; }
+    bin=${CARGO_TARGET_DIR:-$EVAL/../../target}/release/wafi-gateway
+  fi
+  id=$( { sha256sum "$bin" | cut -c1-64; cat "$PROXIES_DIR"/*.sh "$PROXIES_DIR"/*.go; } | sha256sum | cut -c1-64)
+  [ "$(ssh -n "$PROXY" 'cat bench/.setup-id 2>/dev/null')" = "$id" ] && return
+  echo "setting the rig up with $bin" >&2
+  "$PROXIES_DIR/setup.sh" "$bin" >&2 || { echo "the rig's setup failed" >&2; exit 1; }
+  ssh -n "$PROXY" "echo $id > bench/.setup-id"
 }
 
 # Switch the proxy machine to one proxy (bench-proxy: wafi, nginx-waf, ...).

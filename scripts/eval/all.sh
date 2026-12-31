@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # The whole evaluation (docs/benchmarks/evaluation.md) on one rig, every engine, into
-# one run directory, then the scorecard ($OUT/scorecard.md).
+# one run directory, then the scorecard ($OUT/scorecard.md). It runs in a
+# rig job, on the rig's client:
 #
-#   RIG=n [OUT=dir] [STOP=1] all.sh [scenario...]
+#   scripts/dev/machine run --class rig --priority measure --results eval-results \
+#     -- scripts/eval/all.sh [scenario...]
+#   scripts/dev/machine fetch <job id>     # eval-results/<run>/scorecard.md and the results
+#
+#   [OUT=dir] all.sh [scenario...]
 #
 # Scenarios, in order (the default: all but soak): slo h2mix scale hol
 # conns resume verdicts blazehttp gotestwaf tuned paranoia evasion datasets
@@ -16,8 +21,10 @@
 # (C7: the HTTP Garden's images built on the client, about 30 minutes; the
 # wafi-gateway binary in WAFI_BIN, by default the proxy's own copy),
 # guardsets (L3: GUARD_SETS, the guardsets_prep.py output) and classifier
-# (L2: CLASSIFIER_LAT, wafi-classifier's latency example binary). MOCK: the
-# wafi-mock-llm binary (default ~/wafi-work/verify/build-sea/bin/eval/).
+# (L2: CLASSIFIER_LAT, wafi-classifier's latency example binary). The rig
+# is set up first when it runs another build (lib/env.sh's rig_ready):
+# WAFI_BIN, else this tree's release build, made in the job. MOCK: the
+# wafi-mock-llm binary (default this tree's release build).
 # PLAIN and WAF override the engine lists ("wafi nginx" ...).
 #
 # SMOKE=1: every scenario, those asked for by name included (comparators
@@ -31,8 +38,8 @@
 # $OUT/status.jsonl: "ok" (exit 0), "partial" (a non-zero exit, but results
 # written: the scorecard uses them, the log says what went wrong), "failed"
 # (no results). The run exits non-zero only when a scenario failed.
-# STOP=1 deallocates the rig at the end (up.sh stop); DOWN=1 deletes it, but
-# only when every scenario was ok, and otherwise deallocates it.
+# The rig is deleted when the job ends (rigs default to --down; with
+# --no-down it stays for the next job, idle for a few minutes at most).
 # A full run takes about three hours.
 set -uo pipefail
 source "$(dirname "$0")/lib/env.sh"
@@ -53,8 +60,18 @@ PARANOIA_WAF=()
 for engine in "${WAF[@]}"; do
   [[ "$engine" == *envoy* ]] || PARANOIA_WAF+=("$engine")
 done
-export OUT RIG
-rig_up
+export OUT
+rig_ready
+# CALIB=1: first the calibration (parallel.sh's: the same nginx run on
+# every rig, HTTP/1.1, 1 KiB), to $OUT/calib.jsonl.
+if [ "${CALIB:-}" = 1 ]; then
+  scp -q "$PROXIES_DIR/load.sh" "$CLIENT:bench/"
+  ssh -n "$PROXY" 'sudo bench-proxy nginx < /dev/null > /dev/null'
+  ssh -n "$CLIENT" "TARGET=$TARGET SECS=$([ "${SMOKE:-}" = 1 ] && echo 3 || echo 20) bench/load.sh calib h1 /1k 256" \
+    | jq -c --arg rig "$RIG_NAME" --arg cpu "$(ssh -n "$PROXY" "lscpu | sed -n 's/^Model name: *//p'")" \
+      '{kind: "calib", rig: $rig, cpu: $cpu, rps, p99_us}' >> "$OUT/calib.jsonl"
+  ssh -n "$PROXY" 'sudo bench-proxy stop < /dev/null > /dev/null'
+fi
 ssh -n "$PROXY" 'wafi-gateway version | head -1' > "$OUT/wafi-version.txt"
 # The file a scenario writes its results to.
 results_of() {
@@ -68,7 +85,7 @@ results_of() {
 lines() { [ -f "$1" ] && wc -l < "$1" || echo 0; }
 SOAK_DEFAULT="wafi nginx"; [ "${SMOKE:-}" = 1 ] && SOAK_DEFAULT=wafi
 read -r -a SOAK <<< "${SOAK_ENGINES:-$SOAK_DEFAULT}"
-MOCK=${MOCK:-$HOME/wafi-work/verify/build-sea/bin/eval/wafi-mock-llm}
+MOCK=${MOCK:-${CARGO_TARGET_DIR:-$EVAL/../../target}/release/wafi-mock-llm}
 # The smoke mode's prompt-injection set when none is given: a few texts.
 if [ "${SMOKE:-}" = 1 ] && [ -z "${GUARD_SETS:-}" ]; then
   GUARD_SETS=$OUT/guardsets-smoke-in.jsonl
@@ -103,7 +120,7 @@ for s in "${SCENARIOS[@]}"; do
     waffled) "$EVAL/waf/waffled.sh" "${WAF[@]}" ;;
     wafbypass) "$EVAL/waf/wafbypass.sh" "${WAF[@]}" ;;
     mutation) "$EVAL/waf/mutation.sh" "${WAF[@]}" ;;
-    comparators) RIG=$RIG "$PROXIES_DIR/comparators.sh" install \
+    comparators) "$PROXIES_DIR/comparators.sh" install \
         && { "$EVAL/waf/gotestwaf.sh" "${CMP[@]}"; LEVELS=waf "$EVAL/waf/blazehttp.sh" "${CMP[@]%-waf}"
              "$EVAL/waf/evasion.sh" "${CMP[@]}"; "$EVAL/waf/datasets.sh" "${CMP[@]}"; } ;;
     paranoia) "$EVAL/waf/paranoia.sh" "${PARANOIA_WAF[@]}" ;;
@@ -140,11 +157,4 @@ done
   python3 -I "$EVAL/lib/report.py" "$OUT"
 } > "$OUT/scorecard.md"
 echo "scorecard: $OUT/scorecard.md ($failed failed, $partial partial)"
-if [ "${DOWN:-}" = 1 ] && [ "$failed" -eq 0 ] && [ "$partial" -eq 0 ]; then
-  RIG=$RIG "$PROXIES_DIR/up.sh" down > /dev/null
-  echo "rig $RIG deleted: every scenario was ok"
-elif [ "${DOWN:-}" = 1 ] || [ "${STOP:-}" = 1 ]; then
-  RIG=$RIG "$PROXIES_DIR/up.sh" stop > /dev/null
-  echo "rig $RIG deallocated"
-fi
 [ "$failed" -eq 0 ]

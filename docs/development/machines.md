@@ -1197,8 +1197,7 @@ account.
 | fuzz's `vm.sh` | `machine run --class fuzz --results fuzz/artifacts ... -- fuzz/run.sh ...` ([fuzz/README.md](../../fuzz/README.md)) |
 | `vm-ensure.sh`, `vm-select.sh`, `build-vm-up.sh`, `build-vm-provision.sh`, `fetch-result.sh` | nothing: machines are created, provisioned (the job image) and chosen by the scheduler; `machine fetch` brings results back |
 | `vm-idle.sh` (cron on one machine) | the supervisor's idle deletion and the reaper |
-| `scripts/dev/rig-lease.sh`, `scripts/dev/rig-idle.sh`, `scripts/perf/proxies/up.sh` | still in use by `scripts/eval` and `scripts/perf/proxies`; moving to `machine run --class rig` |
+| `rig-lease.sh`, `rig-idle.sh`, the proxy kit's `up.sh` and `RIG=n` | `machine run --class rig -- scripts/eval/all.sh ...` or `-- scripts/perf/proxies/all.sh ...`: the job runs on the rig's client and reaches its hosts through `scripts/perf/proxies/hosts.sh`; `scripts/eval/parallel.sh` starts a rig job per scenario ([evaluation.md](../benchmarks/evaluation.md#running-it)) |
 
-The old scripts were removed on 2026-12-31 as their uses moved; the rig
-scripts follow once the evaluation runs as `rig` jobs. build-and-rigs.md
-is a pointer to this document.
+The old scripts were removed on 2026-12-31, once their uses had moved.
+build-and-rigs.md is a pointer to this document.

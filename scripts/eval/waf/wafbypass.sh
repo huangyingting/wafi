@@ -11,7 +11,7 @@
 # report per engine in $OUT/wafbypass/<engine>.json. WAFBYPASS_EXCLUDE: payload
 # directories left out (the tool's --exclude-dir, e.g. "XSS,RCE"; none).
 #
-#   RIG=n [OUT=dir] wafbypass.sh <engine>...
+#   [OUT=dir] wafbypass.sh <engine>...
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 for engine in "$@"; do validate_name "$engine" engine; done
@@ -22,7 +22,7 @@ mkdir -p "$OUT/wafbypass" "$DATA"
 f="$DATA/waf-bypass-$COMMIT.tar.gz"
 [ -f "$f" ] || curl -sSfL -o "$f" "https://codeload.github.com/nemesida-waf/waf-bypass/tar.gz/$COMMIT" || exit 1
 echo "$SHA  $f" | sha256sum -c --quiet || { echo "checksum mismatch: $f" >&2; exit 1; }
-rig_up
+rig_ready
 [[ " $* " == *"-rec "* ]] && { make_rec_variants || exit 1; }
 ssh -n "$CLIENT" 'rm -rf ~/eval/wafbypass && mkdir -p ~/eval/wafbypass/src'
 scp -q "$f" "${CLIENT}:eval/wafbypass/src.tar.gz"

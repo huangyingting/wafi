@@ -18,14 +18,14 @@
 #      admin API is off here) are marked n/a.
 # One JSON line per engine and measure in $OUT/ops.jsonl.
 #
-#   RIG=n [OUT=dir] ops.sh <engine>...
+#   [OUT=dir] ops.sh <engine>...
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 SECS=${SECS:-30}
 validate_uint "$SECS" SECS
 [ -n "${RATE:-}" ] && validate_uint "$RATE" RATE
 for engine in "$@"; do validate_name "$engine" engine; done
-rig_up
+rig_ready
 push_client
 reload_cmd() { # engine -> a command for the proxy machine, or nothing
   validate_name "${1:-}" engine

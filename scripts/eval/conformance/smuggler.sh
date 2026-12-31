@@ -9,7 +9,7 @@
 # (It runs on the client with its own lib/ on the path, so not with -I.)
 # (smuggle.py's backend log) before it counts.
 #
-#   RIG=n [OUT=dir] smuggler.sh [engine...]   (default: every plain engine)
+#   [OUT=dir] smuggler.sh [engine...]   (default: every plain engine)
 #   CONFIGS: smuggler's mutation sets ("default exhaustive")
 #
 # Output: $OUT/smuggler/<engine>-<config>.log and one line per engine and
@@ -33,7 +33,7 @@ if [ ! -f "$TOOLS/smuggler-$COMMIT/smuggler.py" ]; then
   printf '%s  %s\n' "$SHA256" "$TOOLS/s.tgz.part" | sha256sum -c - > /dev/null || exit 1
   tar -xz -f "$TOOLS/s.tgz.part" -C "$TOOLS" && rm -f "$TOOLS/s.tgz.part"
 fi
-rig_up
+rig_ready
 trap 'ssh -n "$PROXY" "sudo bench-proxy stop < /dev/null" > /dev/null 2>&1' EXIT
 ssh -n "$CLIENT" 'rm -rf smuggler && mkdir -p smuggler'
 scp -q -r "$TOOLS/smuggler-$COMMIT"/* "$CLIENT:smuggler/"

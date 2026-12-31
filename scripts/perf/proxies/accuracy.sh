@@ -10,7 +10,7 @@
 # connection; go-ftw-cloud.patch fixes both and prints each stage's status
 # (FTWSTAT lines), which accuracy.py tabulates.
 #
-#   RIG=<n> accuracy.sh <out dir> <corpus dir> [engine...]
+#   accuracy.sh <out dir> <corpus dir> [engine...]
 #
 # corpus dir: coreruleset's tests/regression/tests at the CRS version the
 # proxies run. Engines: wafi nginx envoy caddy (the default: all). The
@@ -27,11 +27,9 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$1 CORPUS=$2; shift 2
-RIG=${RIG:-2}
+source "$HERE/hosts.sh"
 VARIANT=${VARIANT:-acc}
-[[ "$RIG" =~ ^[0-9]+$ ]] || { echo "invalid RIG: $RIG" >&2; exit 2; }
 [[ "$VARIANT" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "invalid VARIANT: $VARIANT" >&2; exit 2; }
-PROXY=azureuser@10.0.0.${RIG}0 CLIENT=azureuser@10.0.0.${RIG}1 TARGET=10.0.0.${RIG}0
 ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=(wafi nginx envoy caddy)
 for engine in "${ENGINES[@]}"; do
   [[ "$engine" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "invalid engine: $engine" >&2; exit 2; }

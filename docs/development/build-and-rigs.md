@@ -4,7 +4,7 @@ Until 2026-12-31 WaFi was built, gated and measured on two long-lived
 Azure Spot **build VMs** and a pool of benchmark **rigs** (proxy, client
 and backend VMs), driven by scripts on one development machine
 (`vm.sh`, `vm-cargo.sh`, `build-vm-up.sh`, `vm-idle.sh`,
-`rig-lease.sh`, `rig-idle.sh`, `scripts/perf/proxies/up.sh` and others).
+`rig-lease.sh`, `rig-idle.sh`, the proxy kit's `up.sh` and others).
 Those VMs were deleted, and one scheduler replaces the scripts:
 **[machines.md](machines.md)** describes it, from the inventory of machine
 classes to the job image, the supervisor on each machine and the reaper.

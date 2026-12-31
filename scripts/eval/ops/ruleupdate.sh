@@ -10,7 +10,7 @@
 # across the change. Envoy (no hot restart here) and Caddy (admin API off)
 # are not run. One JSON line per engine in $OUT/ruleupdate.jsonl.
 #
-#   RIG=n [OUT=dir] ruleupdate.sh <engine>...     e.g. wafi-waf nginx-waf
+#   [OUT=dir] ruleupdate.sh <engine>...     e.g. wafi-waf nginx-waf
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 RATE=${RATE:-500} SECS=${SECS:-30}
@@ -19,7 +19,7 @@ validate_uint "$SECS" SECS
 UPDATE_AT=${UPDATE_AT:-10}
 validate_uint "$UPDATE_AT" UPDATE_AT
 for engine in "$@"; do validate_name "$engine" engine; done
-rig_up
+rig_ready
 push_client
 # The -upd variants: the benchmark WAF plus the update file (nginx: included
 # after waf.conf; wafi-gateway, which builds its WAF from the CRS itself: as

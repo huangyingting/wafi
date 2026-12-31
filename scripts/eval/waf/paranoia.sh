@@ -9,7 +9,7 @@
 # attacks blocked (true positives) and the benign texts passed (true
 # negatives): the points of each engine's ROC-style curve.
 #
-#   RIG=n [OUT=dir] paranoia.sh [engine...]   (default: wafi-waf nginx-waf caddy-waf)
+#   [OUT=dir] paranoia.sh [engine...]   (default: wafi-waf nginx-waf caddy-waf)
 #
 # Envoy's WASM filter carries its own rules and is left out (its directives
 # could set the level too; not done here).
@@ -22,7 +22,7 @@ read -r -a level_list <<< "${LEVELS:-1 2 3 4}"
 for n in "${level_list[@]}"; do
   [[ "$n" =~ ^[1-4]$ ]] || { echo "invalid paranoia level: $n" >&2; exit 2; }
 done
-rig_up
+rig_ready
 printf -v pl_args '%q ' "${level_list[@]}"
 ssh "$PROXY" "bash -s -- $pl_args" <<'REMOTE' || { echo "could not make the paranoia variants" >&2; exit 1; }
 set -euo pipefail

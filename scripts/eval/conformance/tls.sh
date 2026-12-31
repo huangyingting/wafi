@@ -6,7 +6,7 @@
 # left out of the counts; so is testssl's rating, which a self-signed
 # certificate caps at T for every engine.
 #
-#   RIG=n [OUT=dir] tls.sh [engine...]   (default: every plain engine)
+#   [OUT=dir] tls.sh [engine...]   (default: every plain engine)
 #
 # Output: $OUT/tls/<engine>.json (testssl's findings) and one line per engine
 # in $OUT/tls.jsonl: the rating, protocols offered, and findings per severity
@@ -18,7 +18,7 @@ COMMIT=4f17be931a9d60f3f987975aea8221f1a8eaf7aa
 SHA256=e1daa4b9136825d32e77a70cfc08faf95852a1862732e52b7bc1f6dd6d6f6c30
 ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=("${PLAIN_ENGINES[@]}")
 for engine in "${ENGINES[@]}"; do validate_name "$engine" engine; done
-rig_up
+rig_ready
 printf -v install_cmd 'set -e; [ -x testssl.sh-%q/testssl.sh ] && exit 0; tmp=$(mktemp -d ./testssl.XXXXXX); trap '\''rm -rf "$tmp"'\'' EXIT; curl -fsSL %q -o "$tmp/testssl.tar.gz"; printf "%%s  %%s\\n" %q "$tmp/testssl.tar.gz" | sha256sum -c - > /dev/null; tar -xzf "$tmp/testssl.tar.gz" -C "$tmp"; mv "$tmp/testssl.sh-%q" "testssl.sh-%q"' \
   "$COMMIT" "https://github.com/testssl/testssl.sh/archive/${COMMIT}.tar.gz" "$SHA256" "$COMMIT" "$COMMIT"
 ssh -n "$CLIENT" "$install_cmd" || { echo "failed to install testssl.sh" >&2; exit 1; }

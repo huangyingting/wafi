@@ -14,7 +14,7 @@
 # $OUT/waffled/<engine>.jsonl. SET_LINES=n sends n of the requests, spread
 # over the set (env.sh sample_lines).
 #
-#   RIG=n [OUT=dir] waffled.sh <engine>...
+#   [OUT=dir] waffled.sh <engine>...
 #   e.g. waffled.sh wafi-waf nginx-waf caddy-waf envoy-waf
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
@@ -24,7 +24,7 @@ mkdir -p "$OUT/waffled"
 python3 -I "$EVAL/waf/waffled.py" fetch "$DATA" || exit 1
 python3 -I "$EVAL/waf/waffled.py" build "$DATA" "$OUT/waffled/set.jsonl" || exit 1
 sample_lines "$OUT/waffled/set.jsonl"
-rig_up
+rig_ready
 
 # The echo servers. WAFFLED's Dockerfile resolves Laravel 10, which
 # composer now refuses for its advisories by default: allowed here, the
@@ -76,7 +76,7 @@ conf = conf.replace(answer, """    location / { error_page 418 = @waffled; if ($
 open(sys.argv[2], "w").write(conf)
 PY
 scp -q "$OUT/waffled/nginx.conf.router" "${BACKEND}:nginx.conf.router"
-ssh -n "$BACKEND" 'sudo sh -c "cp ~azureuser/nginx.conf.router /etc/nginx/nginx.conf && nginx -t -q && nginx -s reload"' \
+ssh -n "$BACKEND" 'sudo cp ~/nginx.conf.router /etc/nginx/nginx.conf && sudo sh -c "nginx -t -q && nginx -s reload"' \
   || { echo "router not installed" >&2; exit 1; }
 ssh -n "$BACKEND" 'curl -s -m 5 -H "X-Waffled-Port: 8632" http://127.0.0.1:8080/ | grep -q true' \
   || { echo "router does not reach the echo servers" >&2; exit 1; }

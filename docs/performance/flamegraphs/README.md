@@ -86,8 +86,8 @@ In shares ([charts/eval-20261229/08-cpu-by-crate.png](../../benchmarks/charts/ev
 
 ## Making your own
 
-- On a rig: `RIG=n scripts/perf/proxies/profile.sh <out dir> <binary>`,
-  as above; build the binary with the two `--config` flags above so perf
+- On a rig, in a rig job (`scripts/dev/machine run --class rig`, after
+  `setup.sh`): `scripts/perf/proxies/profile.sh <out dir> <binary>`, as above; build the binary with the two `--config` flags above so perf
   can name functions.
 - Locally, without a rig: `scripts/perf/profile/profile.sh [scenario]`
   ([scripts/perf/profile/profile.sh](../../../scripts/perf/profile/profile.sh)) loads a

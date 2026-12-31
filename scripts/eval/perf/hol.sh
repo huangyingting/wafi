@@ -5,7 +5,7 @@
 # 1 MiB uploads): the small requests' p99 should not follow the large ones.
 # One JSON line per engine and case in $OUT/hol.jsonl.
 #
-#   RIG=n [OUT=dir] hol.sh <engine>...       e.g. hol.sh wafi-waf nginx-waf
+#   [OUT=dir] hol.sh <engine>...       e.g. hol.sh wafi-waf nginx-waf
 #
 # RATE   the small requests' rate (200/s: within every WAF's capacity with
 #        half its cores busy)
@@ -22,7 +22,7 @@ read -r heavy_kind heavy_size heavy_extra <<< "$HEAVY"
 validate_name "${heavy_kind:-}" "HEAVY kind"
 validate_uint "${heavy_size:-}" "HEAVY size"
 for engine in "$@"; do validate_name "$engine" engine; done
-rig_up
+rig_ready
 push_client
 for engine in "$@"; do
   use_proxy "$engine"

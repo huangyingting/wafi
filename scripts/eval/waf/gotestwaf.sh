@@ -6,7 +6,7 @@
 # several encodings and placements) and its true-negative set (ordinary
 # texts). Judged by status: 403 is blocked, 200 or 404 passed.
 #
-#   RIG=n [OUT=dir] gotestwaf.sh [engine...]   (default: every WAF engine)
+#   [OUT=dir] gotestwaf.sh [engine...]   (default: every WAF engine)
 #
 # Output: $OUT/gotestwaf/<engine>.json (GoTestWAF's full report) and one line
 # per engine in $OUT/gotestwaf.jsonl: the score, the true-positive and
@@ -37,7 +37,7 @@ if [ ! -x "$TOOLS/gotestwaf" ] || [ ! -d "$SRC" ]; then
     CGO_ENABLED=0 go build -o "$TOOLS/gotestwaf" ./cmd/gotestwaf
   ) || exit 1
 fi
-rig_up
+rig_ready
 ssh -n "$CLIENT" 'rm -rf gtw && mkdir -p gtw/out'
 scp -q "$TOOLS/gotestwaf" "$CLIENT:gtw/"
 scp -q -r "$SRC/testcases" "$SRC/config.yaml" "$CLIENT:gtw/"

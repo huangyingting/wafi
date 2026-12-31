@@ -25,7 +25,7 @@
 # runs them under "limits" (12.3, German text, valid UTF-8, is judged under
 # either setting).
 #
-#   RIG=n [OUT=dir] websocket.sh [engine...]
+#   [OUT=dir] websocket.sh [engine...]
 #     (default: wafi-ws wafi-wsi wafi-wsil wafi-wsid wafi-wsib nginx-ws haproxy-ws envoy-ws caddy-ws)
 #
 # The cases: all but the long 9.3-9.8 performance cases (fragmented and
@@ -61,7 +61,7 @@ if [ ! -x "$TOOLS/wsecho-$GORILLA" ]; then
     CGO_ENABLED=0 go build -o "$TOOLS/wsecho-$GORILLA" ./examples/autobahn
   ) || exit 1
 fi
-rig_up
+rig_ready
 
 # The echo server on the backend (a transient unit, stopped at the end).
 scp -q "$TOOLS/wsecho-$GORILLA" "$BACKEND:wsecho"

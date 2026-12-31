@@ -17,14 +17,14 @@
 # Off, so a body no processor takes (text/plain, x-ndjson) fills no ARGS,
 # as in libmodsecurity v3 (WaFi's default parses it, fail-closed).
 #
-#   RIG=n [OUT=dir] [LEVELS=tuned] tuned.sh [engine...]   (default: wafi nginx)
+#   [OUT=dir] [LEVELS=tuned] tuned.sh [engine...]   (default: wafi nginx)
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=(wafi nginx)
 for engine in "${ENGINES[@]}"; do
   case $engine in wafi|nginx) ;; *) echo "tuned.sh: wafi or nginx, not $engine" >&2; exit 2 ;; esac
 done
-rig_up
+rig_ready
 TUNED="SecAction \"id:900007,phase:1,nolog,pass,setvar:'tx.allowed_methods=|GET| |HEAD| |POST| |OPTIONS| |PUT| |PATCH| |DELETE|',setvar:'tx.allowed_request_content_type=|application/x-www-form-urlencoded| |multipart/form-data| |text/xml| |application/xml| |application/soap+xml| |application/json| |text/plain| |application/x-ndjson| |application/graphql|'\""
 # nginx loads waf-tuned.conf (waf.conf with the profile before the CRS);
 # wafi-gateway, which builds its WAF from the CRS itself, the profile alone

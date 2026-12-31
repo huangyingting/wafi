@@ -65,7 +65,7 @@ against nginx, HAProxy, Envoy and Caddy) and
 | portable path | code that uses only the architecture's baseline instructions (SSE2 on x86-64, NEON on aarch64), forced with `WAFI_SIMD=portable` (§1.5) |
 | callgrind | valgrind's tool that counts executed instructions exactly; the project's main measure on shared or cloud machines (§1.7) |
 | build VM | the 48-core Azure Spot VM where the project is built, tested and measured under callgrind ([build-and-rigs.md](../development/build-and-rigs.md)) |
-| rig | three Azure Spot VMs (proxy D4s_v5, client, backend) for end-to-end load tests, created by `scripts/perf/proxies/up.sh` and numbered by `RIG=n` ([build-and-rigs.md](../development/build-and-rigs.md)) |
+| rig | three Azure Spot VMs (proxy D4ds_v5, client, backend) for end-to-end load tests, created for a job by the machine scheduler (`scripts/dev/machine run --class rig`, [machines.md](../development/machines.md)) |
 
 ## 1. How the gateway is built for speed
 

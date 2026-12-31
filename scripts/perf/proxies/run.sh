@@ -4,11 +4,10 @@
 # split (user, system, softirq) and the proxies' resident memory (peak).
 # One JSON line a measurement, appended to <out>.
 #
-#   RIG=<n> run.sh <out.jsonl> <category> [proxy...]
+#   run.sh <out.jsonl> <category> [proxy...]
 #
-# RIG (2 by default) picks the rig: its proxy, client and backend at
-# 10.0.0.<RIG>0, <RIG>1, <RIG>2. Every proxy of one comparison runs on one
-# rig (rigs are different hosts).
+# On the rig this job runs on (hosts.sh). Every proxy of one comparison
+# runs on one rig (rigs are different hosts).
 #
 # Categories (each lists its workloads below):
 #   plain    HTTP/1.1, new TLS connections, HTTP/2 (plain proxies)
@@ -29,13 +28,11 @@
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$1 CATEGORY=$2; shift 2
-RIG=${RIG:-2}
+source "$HERE/hosts.sh"
 [ "${SMOKE:-}" = 1 ] && : "${SECS:=3}" "${WARMUP:=1}" "${RATES:=1000 2000}"
 SECS=${SECS:-30} WARMUP=${WARMUP:-5}
-[[ "$RIG" =~ ^[0-9]+$ ]] || { echo "invalid RIG: $RIG" >&2; exit 2; }
 [[ "$SECS" =~ ^[0-9]+$ ]] || { echo "invalid SECS: $SECS" >&2; exit 2; }
 [[ "$WARMUP" =~ ^[1-9][0-9]*$ ]] || { echo "invalid WARMUP: $WARMUP" >&2; exit 2; }
-PROXY=azureuser@10.0.0.${RIG}0 CLIENT=azureuser@10.0.0.${RIG}1 TARGET=10.0.0.${RIG}0
 CPUS=$(ssh -n "$PROXY" nproc)
 MODEL=$(ssh -n "$PROXY" "lscpu | sed -n 's/^Model name: *//p'")
 PROXIES=("$@")
@@ -96,7 +93,7 @@ measure() { # proxy, idle rss, kind what n
           u / n, s / n, q / n, 100 - i / n, peak }' "$samples")
   rm -f "$samples"
   echo "$m" | jq -c --argjson s "$stats" --arg proxy "$proxy" --arg category "$CATEGORY" \
-    --argjson cpus "$CPUS" --argjson idle "$idle" --argjson rig "$RIG" --arg cpu_model "$MODEL" \
+    --argjson cpus "$CPUS" --argjson idle "$idle" --arg rig "$RIG_NAME" --arg cpu_model "$MODEL" \
     '. + $s + {proxy: $proxy, category: $category, rig: $rig, cpu_model: $cpu_model, rss_idle_kib: $idle,
        cpu_us_per_req: (if .rps > 0 then ($s.cpu_pct / 100 * $cpus * 1000000 / .rps) else null end)}' \
     | tee -a "$OUT"

@@ -52,7 +52,7 @@ flowchart LR
     L0["Layer 0: before a commit<br/>scripts/test/quick.sh<br/>minutes, the changed crates"]
     L1["Layer 1: the gate, before every push<br/>scripts/test/gate.sh<br/>GitHub CI on every push to dev; a build machine by hand<br/>about 7 min on GitHub, everything, strict"]
     L2["Layer 2: every night<br/>.github/workflows/nightly.yml<br/>scripts/dev/daily.sh on a fuzz machine<br/>fuzzing, differential tests,<br/>instruction counts, WAF detection"]
-    L3["Layer 3: campaigns, by hand<br/>scripts/eval, scripts/perf/proxies on leased rigs<br/>SMOKE=1: minutes, proves the scripts work"]
+    L3["Layer 3: campaigns, by hand<br/>scripts/eval, scripts/perf/proxies as rig jobs<br/>SMOKE=1: minutes, proves the scripts work"]
     L0 --> L1 --> L2 --> L3
 ```
 
@@ -61,7 +61,7 @@ flowchart LR
 | 0 | before a commit | development machine (or a build machine with `--machine`) | `scripts/test/quick.sh` | format check, clippy and the release tests of the crates the branch changed | minutes |
 | 1 | before every push; on every push to `dev` and every pull request to it | GitHub Actions (`ci.yml`); a build machine by hand (`scripts/dev/machine run --class build`) | `scripts/test/gate.sh` | every test of the workspace with all its data and services, in strict mode; every conformance suite; the CRS corpus; the release binary end to end; clippy; format; on GitHub also the differential tests, a build of the benchmarks and the dependency policy | about 7 minutes on GitHub (warm cache) |
 | 2 | every night (02:17 UTC); by hand for longer runs | GitHub Actions (`nightly.yml`); a fuzz machine (`scripts/dev/machine run --class fuzz`) | the workflow; `scripts/dev/daily.sh` | fuzzing of every target; the differential tests at twenty times their inputs; instruction counts against the stored baseline; the WAF detection regression check; on GitHub also the dependencies against that night's security advisories | about an hour |
-| 3 | before a release or a performance claim | leased benchmark rigs (three Spot VMs each) | `scripts/eval/all.sh`, `scripts/eval/parallel.sh`, `scripts/perf/proxies/all.sh` | the evaluation's scenarios and the proxy comparison; `SMOKE=1` runs each for seconds | hours; smoke about an hour |
+| 3 | before a release or a performance claim | benchmark rigs (three Spot VMs each; `scripts/dev/machine run --class rig`) | `scripts/eval/all.sh`, `scripts/eval/parallel.sh`, `scripts/perf/proxies/all.sh` | the evaluation's scenarios and the proxy comparison; `SMOKE=1` runs each for seconds | hours; smoke about an hour |
 
 A change is verified when layer 1 passes. Layers 2 and 3 find what a
 change's own tests cannot: inputs nobody thought of, slow drifts in speed
@@ -319,7 +319,7 @@ or recorded as a deliberate difference with its reason.
 ## Layer 3: measurement campaigns and their smoke mode
 
 The evaluation ([evaluation.md](../benchmarks/evaluation.md)) and the proxy
-comparison ([proxy-cases.md](../benchmarks/proxy-cases.md)) run on leased
+comparison ([proxy-cases.md](../benchmarks/proxy-cases.md)) run as jobs on
 benchmark rigs (three Spot VMs: proxy, client, backend). They take hours
 and produce the published numbers.
 
@@ -330,9 +330,10 @@ with two engines of each kind, into a directory of its own (`smoke-<date>`)
 whose scorecard says it is a smoke run:
 
 ```bash
-SMOKE=1 RIG=<n> scripts/eval/all.sh                    # one leased rig, about 50 minutes
-SMOKE=1 [RIGS=<n>] scripts/eval/parallel.sh <bin>       # leases a rig itself
-SMOKE=1 RIG=<n> scripts/perf/proxies/all.sh <bin> <out> # the proxy kit, about 10 minutes
+# One rig job each (scripts/dev/machine fetch <job id> brings the results back):
+scripts/dev/machine run --class rig --env SMOKE=1 --results eval-results -- scripts/eval/all.sh          # about 50 minutes
+scripts/dev/machine run --class rig --env SMOKE=1 --results proxies -- scripts/perf/proxies/all.sh proxies  # the proxy kit, about 10 minutes
+SMOKE=1 scripts/eval/parallel.sh       # from the development machine: a rig job per scenario
 ```
 
 Run it after changing anything under `scripts/eval` or `scripts/perf`, and

@@ -6,7 +6,7 @@
 # curve is kept: one JSON line each in $OUT/slo.jsonl, then a summary line
 # (kind "capacity").
 #
-#   RIG=n [OUT=dir] slo.sh <engine>...      e.g. slo.sh wafi nginx wafi-waf nginx-waf
+#   [OUT=dir] slo.sh <engine>...      e.g. slo.sh wafi nginx wafi-waf nginx-waf
 #
 # SLO_MS     the p99 target (10 for plain engines, 50 for *-waf ones)
 # START      first rate for plain engines (5000); WAF_START for *-waf ones (25:
@@ -26,7 +26,7 @@ validate_decimal "$STEP" STEP
 [ -n "${WAF_START:-}" ] && validate_uint "$WAF_START" WAF_START
 [ -n "${POINTS:-}" ] && validate_uint "$POINTS" POINTS
 for engine in "$@"; do validate_name "$engine" engine; done
-rig_up
+rig_ready
 mkdir -p "$OUT/mix"
 python3 -I "$EVAL/lib/mix.py" "$OUT/mix" --target "$TARGET" > "$OUT/mix/summary.json"
 ssh -n "$CLIENT" 'mkdir -p ~/eval'

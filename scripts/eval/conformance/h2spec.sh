@@ -4,7 +4,7 @@
 # Built from source with a current Go: the release binary's old Go offers
 # only TLS 1.2, and the proxies here accept TLS 1.3 alone.
 #
-#   RIG=n [OUT=dir] h2spec.sh [engine...]   (default: every plain engine)
+#   [OUT=dir] h2spec.sh [engine...]   (default: every plain engine)
 #
 # Output: $OUT/h2spec/<engine>.xml (JUnit) and .txt, and one line per engine
 # in $OUT/h2spec.jsonl: cases passed, failed and skipped, and the failed
@@ -30,7 +30,7 @@ if [ ! -x "$TOOLS/h2spec-tls13" ]; then
     GOFLAGS=-mod=mod CGO_ENABLED=0 go build -o "$TOOLS/h2spec-tls13" ./cmd/h2spec
   ) || exit 1
 fi
-rig_up
+rig_ready
 ssh -n "$CLIENT" 'mkdir -p h2spec'
 scp -q "$TOOLS/h2spec-tls13" "$CLIENT:h2spec/h2spec"
 mkdir -p "$OUT/h2spec"

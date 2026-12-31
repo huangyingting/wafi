@@ -6,7 +6,7 @@
 # own counters (h2attack: did the server cut it off?) and the proxy machine's
 # CPU and memory over the run. One JSON line a run, appended to <out>.
 #
-#   RIG=<n> attack.sh <out.jsonl> [proxy...]     (ATTACKS to pick some)
+#   attack.sh <out.jsonl> [proxy...]     (ATTACKS to pick some)
 #
 # Attacks (ATTACK_SECS, 40 s; the probe runs from second 5 to 5 before the end):
 #   none          the probe alone (the baseline)
@@ -21,12 +21,10 @@
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$1; shift
-RIG=${RIG:-2}
-[[ "$RIG" =~ ^[0-9]+$ ]] || { echo "invalid RIG: $RIG" >&2; exit 2; }
+source "$HERE/hosts.sh"
 [ "${SMOKE:-}" = 1 ] && : "${ATTACK_SECS:=12}" "${ATTACKS:=none flood slowloris rapid-reset}"
 D=${ATTACK_SECS:-40}
 [[ "$D" =~ ^[0-9]+$ ]] && [ "$D" -ge 12 ] || { echo "invalid ATTACK_SECS (12 or more): $D" >&2; exit 2; }
-PROXY=azureuser@10.0.0.${RIG}0 CLIENT=azureuser@10.0.0.${RIG}1 TARGET=10.0.0.${RIG}0
 PROXIES=("$@"); [ ${#PROXIES[@]} -eq 0 ] && PROXIES=(wafi nginx haproxy envoy caddy)
 read -r -a ATTACKS <<< "${ATTACKS:-none flood tls-flood slowloris slow-post rapid-reset continuation hpack ping settings}"
 for proxy in "${PROXIES[@]}"; do
@@ -80,7 +78,7 @@ for proxy in "${PROXIES[@]}"; do
     esac
     echo "$a" | jq -e . > /dev/null 2>&1 || a='{}'
     echo "$probe" | jq -c --argjson s "$stats" --argjson a "$a" --arg proxy "$proxy" --arg attack "$attack" \
-      --argjson rig "$RIG" --argjson cpus "$CPUS" \
+      --arg rig "$RIG_NAME" --argjson cpus "$CPUS" \
       '{proxy: $proxy, attack: $attack, rig: $rig, cpus: $cpus, legit: ., attacker: $a} + $s' | tee -a "$OUT"
     rm -f "$samples" "$attack_out"
   done

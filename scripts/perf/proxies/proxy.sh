@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The machine under test (scripts/perf/proxies/README.md): every proxy on
 # :443 with the same certificate (ECDSA P-256, TLS 1.3), the same upstream
-# ($BACKEND:8080, 10.0.0.22 by default) and keep-alive to it, one at a time (`bench-proxy
+# ($BACKEND:8080, the backend host setup.sh passes) and keep-alive to it, one at a time (`bench-proxy
 # <name>`), each using every CPU:
 #   wafi, wafi-waf            wafi-gateway (binary at ./wafi-gateway)
 #   nginx, nginx-waf          nginx (Ubuntu's), + ModSecurity v3 (libmodsecurity3)
@@ -14,7 +14,7 @@
 # carries CRS inside (its version is printed).
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-UP=${BACKEND:-10.0.0.22}:8080
+UP=${BACKEND:?BACKEND: the backend host}:8080
 bash "$HERE/common.sh"
 export DEBIAN_FRONTEND=noninteractive
 apt-get install -y -qq nginx libnginx-mod-http-modsecurity haproxy unzip git > /dev/null

@@ -10,7 +10,7 @@
 # machine's CPU and memory per stream. One JSON line per run in
 # $OUT/llm.jsonl.
 #
-#   RIG=n [OUT=dir] llm.sh <wafi-mock-llm binary>
+#   [OUT=dir] llm.sh <wafi-mock-llm binary>
 #
 # STREAMS ("100 1000 2000"), SECS (30), TTFT_MS (50), TPS (200).
 # The rig's client (16 vCPUs of Python) and mock (8 vCPUs) carry about 1,500
@@ -36,7 +36,7 @@ for n in $STREAMS; do validate_uint "$n" STREAMS; done
 UNIQUE=${UNIQUE:-0} KIND=${KIND:-llm} LLM_EXTRA=${LLM_EXTRA:-} LLM_KEYS=${LLM_KEYS:-}
 [[ "$UNIQUE" =~ ^[01]$ ]] || { echo "invalid UNIQUE: $UNIQUE" >&2; exit 2; }
 validate_name "$KIND" KIND
-rig_up
+rig_ready
 push_client
 # MOCKS mock instances (2), on ports 8000, 8001, ...: one wafi-http server
 # takes at most 4,096 connections and resets the rest (at 4,000 direct streams

@@ -142,7 +142,8 @@ scripts/dev/machine run --class build --priority gate --cache gate -- scripts/te
                                                  # (steps: test suites crs e2e clippy fmt)
 scripts/dev/machine run --class fuzz --priority batch --testdata jsts,crs_tests,guard_model \
   --results daily -- scripts/dev/daily.sh daily  # layer 2 by hand: fuzz, differential, callgrind, WAF detection
-SMOKE=1 RIG=<n> scripts/eval/all.sh              # layer 3 smoke: rig scripts still work
+scripts/dev/machine run --class rig --env SMOKE=1 --results eval-results -- scripts/eval/all.sh
+                                                 # layer 3 smoke: rig scripts still work
 
 # Inner loops (the gate profile: release's optimisation without LTO; use --lib / --test <target>):
 cargo test --profile gate -p <crate>

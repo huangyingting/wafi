@@ -19,7 +19,7 @@
 # request's status in $OUT/datasets/<engine>-<set>.jsonl. SET_LINES=n sends
 # n requests of each set, spread over it (env.sh sample_lines).
 #
-#   RIG=n [OUT=dir] [SETS="payloads csic cve httpparams"] datasets.sh <engine>...
+#   [OUT=dir] [SETS="payloads csic cve httpparams"] datasets.sh <engine>...
 #   e.g. datasets.sh wafi-waf nginx-waf caddy-waf envoy-waf wafi-pl4 nginx-pl4
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
@@ -40,7 +40,7 @@ for set in "${SETS[@]}"; do
   esac || exit 1
   sample_lines "$OUT/datasets/set-$set.jsonl"
 done
-rig_up
+rig_ready
 [[ " $* " == *"-rec "* ]] && { make_rec_variants || exit 1; }
 ssh -n "$CLIENT" 'mkdir -p ~/eval/sets'
 scp -q "$EVAL/lib/attackset.py" "${CLIENT}:eval/"

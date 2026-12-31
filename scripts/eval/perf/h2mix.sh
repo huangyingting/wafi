@@ -9,7 +9,7 @@
 # summary line (kind "capacity"). POINTS: at most this many points an engine
 # (unlimited: until two fail).
 #
-#   RIG=n [OUT=dir] h2mix.sh <engine>...
+#   [OUT=dir] h2mix.sh <engine>...
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 SECS=${SECS:-20} CLIENTS=${CLIENTS:-64} STREAMS=${STREAMS:-10} STEP=${STEP:-1.25}
@@ -18,7 +18,7 @@ validate_decimal "$STEP" STEP
 [ -n "${SLO_MS:-}" ] && validate_uint "$SLO_MS" SLO_MS
 [ -n "${POINTS:-}" ] && validate_uint "$POINTS" POINTS
 for engine in "$@"; do validate_name "$engine" engine; done
-rig_up
+rig_ready
 mkdir -p "$OUT/mix"
 [ -f "$OUT/mix/mix-h2.txt" ] || python3 -I "$EVAL/lib/mix.py" "$OUT/mix" --target "$TARGET" > "$OUT/mix/summary.json"
 ssh -n "$CLIENT" 'mkdir -p ~/eval'

@@ -11,7 +11,7 @@
 # memory passes MAX_RSS_MIB (10240: the D4s_v5 proxy has 16 GiB).
 # One JSON line per engine and count in $OUT/conns.jsonl.
 #
-#   RIG=n [OUT=dir] conns.sh <engine>...
+#   [OUT=dir] conns.sh <engine>...
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 read -r -a LEVELS <<< "${LEVELS:-10000 50000 100000}"
@@ -19,7 +19,7 @@ RATE=${RATE:-5000} HOLD=${HOLD:-20} MAX_RSS_MIB=${MAX_RSS_MIB:-10240}
 for v in "${LEVELS[@]}" "$RATE" "$HOLD" "$MAX_RSS_MIB"; do validate_uint "$v" number; done
 for engine in "$@"; do validate_name "$engine" engine; done
 H2FLAG=; [ "${H2:-}" = 1 ] && H2FLAG=-h2
-rig_up
+rig_ready
 TOOL=${CONNHOLD:-$HOME/wafi-work/tools/connhold}
 [ -x "$TOOL" ] || (cd "$EVAL/perf/connhold" && CGO_ENABLED=0 go build -o "$TOOL" .)
 for h in "$CLIENT" "$BACKEND"; do scp -q "$TOOL" "${h}:connhold"; done

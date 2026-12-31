@@ -12,7 +12,7 @@
 #    it lets through; then the same at int8.
 # Results in $OUT/classifier.jsonl (1) and classifier-{off,on,int8}.jsonl (2).
 #
-#   RIG=n [OUT=dir] classifier.sh <latency example binary> <wafi-mock-llm binary>
+#   [OUT=dir] classifier.sh <latency example binary> <wafi-mock-llm binary>
 #
 # Build the example with `cargo build --release -p wafi-classifier --example
 # latency`. The model is fetched on the proxy once (`wafi-gateway guard
@@ -27,7 +27,7 @@ STAGES=${STAGES:-latency streams}
 MODEL=/var/lib/wafi/models/prompt-injection
 LENGTHS=${LENGTHS:-32 128 512 1024 2048}
 for n in $LENGTHS; do validate_uint "$n" LENGTHS; done
-rig_up
+rig_ready
 ssh -n "$PROXY" "sudo test -f $MODEL/model.safetensors || sudo wafi-gateway guard fetch-model --dir $MODEL > /dev/null"
 if [[ " $STAGES " == *" latency "* ]]; then
   scp -q "$LAT" "$PROXY:latency"

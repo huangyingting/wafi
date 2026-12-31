@@ -376,7 +376,7 @@ The classifier is the gateway's prompt-injection model (a DeBERTa network,
 | WAF engine | `scripts/perf/waf-engine/run.sh` on a quiet VM ([benchmarks/waf-engine.md](../benchmarks/waf-engine.md)); `cargo bench -p wafi-modsec --features libmodsec-compare --bench libmodsec_compare` where libmodsecurity is installed | libmodsecurity v3, Coraza |
 | instructions and allocations per request, whole gateway | `alloc_per_request` under callgrind (`crates/wafi-gateway/examples/alloc_per_request.rs`) | before/after |
 | native CPU per request, A/B of builds | `scripts/perf/profile/gw-cpu.sh` on a leased rig's proxy VM | before/after |
-| whole gateway under load | `RIG=n scripts/perf/proxies/run.sh <out> <category>` ([scripts/perf/proxies/README.md](../../scripts/perf/proxies/README.md)) | nginx, HAProxy, Envoy, Caddy |
+| whole gateway under load | `scripts/perf/proxies/run.sh <out> <category>` in a rig job ([scripts/perf/proxies/README.md](../../scripts/perf/proxies/README.md)) | nginx, HAProxy, Envoy, Caddy |
 | profiles | `scripts/perf/profile/profile.sh [scenario]` (locally), `scripts/perf/proxies/profile.sh` (on a rig) | before/after |
 
 - Scripts go in the repository; results, profiles and test data in

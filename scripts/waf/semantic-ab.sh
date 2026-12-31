@@ -8,10 +8,11 @@
 # Two modes:
 #   1. Local in-process mode (no Azure rig needed; runs in seconds):
 #        LOCAL=1 scripts/waf/semantic-ab.sh [--sets mix,cve,payloads,csic] [...]
-#   2. Azure 3-VM rig mode (idempotently creates wafi-semantic and
+#   2. Rig mode, in a rig job (idempotently creates wafi-semantic and
 #      wafi-waf-semantic next to wafi-waf on the proxy VM, validates with
 #      `wafi-gateway check`, then runs verdicts.sh and datasets.sh):
-#        RIG=n [OUT=dir] [WITH_BLAZEHTTP=0|1] scripts/waf/semantic-ab.sh
+#        scripts/dev/machine run --class rig --results eval-results \
+#          -- env [OUT=dir] [WITH_BLAZEHTTP=0|1] scripts/waf/semantic-ab.sh
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 
@@ -20,7 +21,7 @@ if [ "${LOCAL:-0}" = "1" ]; then
 fi
 
 source "$HERE/../eval/lib/env.sh"
-rig_up
+rig_ready
 
 # The gateway carries the semantic rules (crates/wafi-core/waf/semantic.conf):
 # [waf] semantic = true inserts them before CRS's REQUEST-949 when crs = is

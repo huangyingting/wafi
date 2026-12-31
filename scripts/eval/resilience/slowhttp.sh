@@ -13,7 +13,7 @@
 # open (pending/connected) or closed by the proxy at the end; one JSON line
 # per run in $OUT/slowhttp.jsonl.
 #
-#   RIG=n [OUT=dir] slowhttp.sh [engine...]   (default: every plain engine)
+#   [OUT=dir] slowhttp.sh [engine...]   (default: every plain engine)
 #
 # ATTACKS (all four), CONNS (8000), RATE (100), SECS (40).
 set -uo pipefail
@@ -25,7 +25,7 @@ validate_uint "$CONNS" CONNS
 ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=("${PLAIN_ENGINES[@]}")
 for engine in "${ENGINES[@]}"; do validate_name "$engine" engine; done
 read -r -a ATTACK_LIST <<< "${ATTACKS:-slow-headers slow-body range slow-read}"
-rig_up
+rig_ready
 push_client
 ssh -n "$CLIENT" 'command -v slowhttptest > /dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq slowhttptest > /dev/null'
 CPUS=$(ssh -n "$PROXY" nproc)

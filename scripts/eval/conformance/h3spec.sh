@@ -8,7 +8,7 @@
 # `limited-quic`) and envoy-h3 (a QUIC listener beside the TCP one).
 # Ubuntu's nginx 1.24 is built without HTTP/3, so it is not measured.
 #
-#   RIG=n [OUT=dir] h3spec.sh [engine...]
+#   [OUT=dir] h3spec.sh [engine...]
 #     (default: wafi-h3 caddy haproxy-h3 envoy-h3)
 #
 # Output: $OUT/h3spec/<engine>.txt and one line per engine in
@@ -27,7 +27,7 @@ if [ ! -x "$TOOLS/h3spec-$VERSION" ]; then
   printf '%s  %s\n' "$SHA256" "$TOOLS/h3spec-$VERSION.part" | sha256sum -c - > /dev/null || exit 1
   chmod +x "$TOOLS/h3spec-$VERSION.part" && mv "$TOOLS/h3spec-$VERSION.part" "$TOOLS/h3spec-$VERSION"
 fi
-rig_up
+rig_ready
 trap 'ssh -n "$PROXY" "sudo bench-proxy stop < /dev/null" > /dev/null 2>&1' EXIT
 
 h3_variants || { echo "could not make the -h3 variants" >&2; exit 1; }
