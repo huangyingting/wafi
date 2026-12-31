@@ -2,6 +2,9 @@
 //! limit, ban, challenge, WAF detection, logged rule match). Records pass
 //! through a bounded channel; when it is full they are dropped and counted,
 //! so auditing never slows requests down.
+//!
+//! Credential headers are not written, nor is the value of a parameter or
+//! header whose name says it holds a secret ([`is_secret_name`]).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -24,8 +27,121 @@ const REDACTED: &[&str] = &[
     "x-functions-key",
     "ocp-apim-subscription-key",
 ];
+/// Request headers that hold a URL.
+const URL_HEADERS: &[&str] = &[
+    "referer",
+    "x-original-url",
+    "x-rewrite-url",
+    "x-original-uri",
+    "x-forwarded-uri",
+];
+const REDACTION: &str = "[redacted]";
 const MAX_VALUE: usize = 512;
 const MAX_HEADERS: usize = 64;
+
+/// Whether a parameter, header or field of this name holds a secret. Only
+/// letters and digits count, so `api_key`, `Api-Key` and `apiKey` are one.
+pub(crate) fn is_secret_name(name: &str) -> bool {
+    const PARTS: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "pwd",
+        "secret",
+        "token",
+        "apikey",
+        "accesskey",
+        "privatekey",
+        "authkey",
+        "signature",
+        "credential",
+        "assertion",
+        "jwt",
+        "sessionid",
+        "sessid",
+    ];
+    // Too common inside other words to match anywhere (`monkey`, `design`).
+    const WHOLE: &[&str] = &[
+        "pass",
+        "key",
+        "sig",
+        "auth",
+        "authorization",
+        "cookie",
+        "session",
+        "otp",
+    ];
+    let name: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    WHOLE.contains(&name.as_str()) || PARTS.iter().any(|p| name.contains(p))
+}
+
+/// Append `part`, the parameters between two `&`, with a secret's value
+/// redacted. `;` and `#` start a parameter for some readers and belong to
+/// the value for others, so the value runs to the end of `part`.
+fn push_redacted(out: &mut String, part: &str) {
+    let mut at = 0;
+    for pair in part.split([';', '#']) {
+        if let Some((name, _)) = pair.split_once('=')
+            && at + name.len() + 1 < part.len()
+        {
+            let name_end = at + name.len();
+            let name = wafi_common::codec::percent::decode_form_part(name.as_bytes());
+            if is_secret_name(&String::from_utf8_lossy(&name)) {
+                out.push_str(&part[..=name_end]);
+                out.push_str(REDACTION);
+                return;
+            }
+        }
+        at += pair.len() + 1;
+    }
+    out.push_str(part);
+}
+
+fn redact_query(query: &str) -> String {
+    let mut out = String::with_capacity(query.len());
+    for (i, part) in query.split('&').enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        push_redacted(&mut out, part);
+    }
+    out
+}
+
+/// `path` with its secret matrix parameters (`;jsessionid=...`) redacted.
+fn redact_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for (i, segment) in path.split('/').enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        match segment.split_once(';') {
+            Some((head, params)) => {
+                out.push_str(head);
+                out.push(';');
+                push_redacted(&mut out, params);
+            }
+            None => out.push_str(segment),
+        }
+    }
+    out
+}
+
+fn redact_url(url: &str) -> String {
+    match url.find(['?', '#']) {
+        Some(i) => format!(
+            "{}{}{}",
+            redact_path(&url[..i]),
+            &url[i..=i],
+            redact_query(&url[i + 1..])
+        ),
+        None => redact_path(url),
+    }
+}
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct SecurityEvent {
@@ -95,10 +211,15 @@ impl SecurityEvent {
         let mut redacted = BTreeMap::new();
         for (name, value) in headers.iter().take(MAX_HEADERS) {
             let n = name.as_str();
-            let v = if REDACTED.contains(&n) {
-                "[redacted]".to_string()
+            let v = if REDACTED.contains(&n) || is_secret_name(n) {
+                REDACTION.to_string()
             } else {
-                clip(&String::from_utf8_lossy(value.as_bytes()))
+                let v = clip(&String::from_utf8_lossy(value.as_bytes()));
+                if URL_HEADERS.contains(&n) {
+                    clip(&redact_url(&v))
+                } else {
+                    v
+                }
             };
             redacted
                 .entry(n.to_string())
@@ -120,8 +241,10 @@ impl SecurityEvent {
             site: ctx.site.clone(),
             host: ctx.host.clone(),
             method: method.into(),
-            path: clip(uri.path()),
-            query: uri.query().map(clip),
+            // Clipped first, which bounds the work: a value kept by the
+            // clip has its name before it.
+            path: clip(&redact_path(&clip(uri.path()))),
+            query: uri.query().map(|q| clip(&redact_query(&clip(q)))),
             user_agent: headers
                 .get(wafi_http_types::header::USER_AGENT)
                 .map(|v| clip(&String::from_utf8_lossy(v.as_bytes()))),
@@ -279,5 +402,92 @@ mod tests {
         assert_eq!(event.headers["x-multi"], "a, b");
         assert!(event.headers["x-long"].len() <= MAX_VALUE);
         assert_eq!(event.query.as_deref(), Some("user=x"));
+    }
+
+    fn event(uri: &str, headers: &HeaderMap) -> SecurityEvent {
+        let ctx = RequestContext::default();
+        let uri: Uri = uri.parse().unwrap();
+        SecurityEvent::new(&ctx, "GET", &uri, headers, "block", "rule", 403)
+    }
+
+    #[test]
+    fn redacts_secret_parameters_and_keeps_the_rest() {
+        let headers = HeaderMap::new();
+        for (query, want) in [
+            (
+                "q=1'+OR+1=1&password=hunter2&page=2",
+                "q=1'+OR+1=1&password=[redacted]&page=2",
+            ),
+            // Any case and spelling of the name, encoded or nested.
+            (
+                "Access-Token=a&API_KEY=b&apiKey=c",
+                "Access-Token=[redacted]&API_KEY=[redacted]&apiKey=[redacted]",
+            ),
+            (
+                "pass%77ord=a&user%5Bpwd%5D=b",
+                "pass%77ord=[redacted]&user%5Bpwd%5D=[redacted]",
+            ),
+            (
+                "token=a&x=1&token=b",
+                "token=[redacted]&x=1&token=[redacted]",
+            ),
+            // `;` before a secret and inside one, `=` inside one.
+            (
+                "a=1;sig=abc&password=x;y&z=2",
+                "a=1;sig=[redacted]&password=[redacted]&z=2",
+            ),
+            ("key=a=b&monkey=banana", "key=[redacted]&monkey=banana"),
+            (
+                "token=&secret&keyword=x&sort=asc",
+                "token=&secret&keyword=x&sort=asc",
+            ),
+        ] {
+            let got = event(&format!("/s?{query}"), &headers).query;
+            assert_eq!(got.as_deref(), Some(want), "{query}");
+        }
+    }
+
+    #[test]
+    fn redacts_secrets_in_paths_and_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "referer",
+            "https://a.test/r;jsessionid=S1?next=/x&code=1&token=S2#access_token=S3"
+                .parse()
+                .unwrap(),
+        );
+        headers.insert("x-original-url", "/a?client_secret=S4".parse().unwrap());
+        headers.insert("x-csrf-token", "S5".parse().unwrap());
+        headers.insert("x-amz-security-token", "S6".parse().unwrap());
+        headers.insert("sec-websocket-key", "dGhl".parse().unwrap());
+        let event = event("/app;jsessionid=S7/b;v=2?x=1", &headers);
+        assert_eq!(event.path, "/app;jsessionid=[redacted]/b;v=2");
+        assert_eq!(
+            event.headers["referer"],
+            "https://a.test/r;jsessionid=[redacted]?next=/x&code=1&token=[redacted]"
+        );
+        assert_eq!(
+            event.headers["x-original-url"],
+            "/a?client_secret=[redacted]"
+        );
+        assert_eq!(event.headers["x-csrf-token"], REDACTION);
+        assert_eq!(event.headers["sec-websocket-key"], "dGhl");
+        let json = wafi_common::json::to_string(&event).unwrap();
+        for s in 1..=7 {
+            assert!(!json.contains(&format!("S{s}")), "S{s}: {json}");
+        }
+    }
+
+    #[test]
+    fn a_secret_cut_by_the_clip_stays_redacted() {
+        let headers = HeaderMap::new();
+        for pad in 480..MAX_VALUE + 8 {
+            let uri = format!("/s?{}&password=hunter2hunter2", "a".repeat(pad));
+            let query = event(&uri, &headers).query.unwrap();
+            assert!(query.len() <= MAX_VALUE && !query.contains("hunter"));
+        }
+        let uri = format!("/s?{}", "token=abcdef&".repeat(2000));
+        let query = event(&uri, &headers).query.unwrap();
+        assert!(query.len() <= MAX_VALUE && !query.contains("abc"));
     }
 }
