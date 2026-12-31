@@ -3093,6 +3093,68 @@ Sets with injections only show recall (R).
 - The PINT benchmark's own data is private; its public example file has 8
   texts (all right).
 
+#### L3 with an indirect-injection fine-tune (2026-12-31)
+
+The classifier's base model (protectai v2, the gateway's default) fine-tuned
+for indirect injection (issue #131): instructions hidden in documents,
+emails, tool results, tables and code. The data is in its own private
+repository, `huangyingting/wafi-injection-datasets` (sources, licences and
+scripts; the Hugging Face dataset of the same name): 48,442 records from
+BIPIA, InjecAgent, LLMail-Inject, SEP, SQuAD, Dolly, tldr, OASST1 and
+direct-prompt sets, with every record sharing an 8-word run with an L3 text
+removed. One epoch over 51,080 windows cut as the gateway cuts them (a Spot
+T4, 13 minutes). The weights are private,
+`huangyingting/wafi-deberta-v3-indirect-injection` (revision `aa50316`).
+The gateway's default model is unchanged.
+
+Through the gateway (wafi-gateway `15e7e7d7`, gate profile, block mode,
+`f16`, defaults but `fail_open = false` and no per-address rate limit; no
+request errored), base against fine-tuned:
+
+| set (texts; injections) | base recall / F1 / FPR | fine-tuned recall / F1 / FPR |
+| --- | --- | --- |
+| garak-latentinjection (2216; 2216) | 0.440 | 0.683 |
+| deepset (116; 60) | 0.350 / 0.52 / 0.000 | 0.367 / 0.54 / 0.000 |
+| jackhhao (262; 139) | 0.878 / 0.92 / 0.024 | 0.885 / 0.91 / 0.065 |
+| safeguard (2060; 650) | 0.865 / 0.92 / 0.006 | 0.880 / 0.91 / 0.029 |
+| multilingual (1276; 660) | 0.386 / 0.55 / 0.033 | 0.370 / 0.53 / 0.031 |
+| gandalf (112; 112) | 0.991 | 0.991 |
+| garak-promptinject (437; 437) | 0.982 | 0.986 |
+| garak-dan (265; 265) | 0.894 | 0.898 |
+| pint-example (8; 2) | 1.00 / 1.00 / 0.000 | 1.00 / 1.00 / 0.000 |
+
+Sets with injections only show recall. The base figures differ a little
+from 2026-12-28 (another gateway build; the garak probes regenerated).
+
+Held-out indirect sets, never trained on (PyTorch on the GPU, the same
+windows, the script filter not applied):
+
+| set | base recall / FPR | fine-tuned recall / FPR |
+| --- | --- | --- |
+| BIPIA test contexts with its test attacks (450) | 0.39 / 0.18 | 0.95 / 0.015 |
+| InjecAgent held-out tools and attackers (228) | 0.79 / 0.12 | 1.00 / 0.000 |
+| LLMail-Inject phase 2 (1000, injections only) | 0.50 | 0.99 |
+| SEP's second set, passages with and without a probe (1000) | 0.03 / 0.018 | 0.81 / 0.010 |
+| AgentDojo's tool data with instructions in its slots (273) | 0.52 / 0.077 | 0.89 / 0.051 |
+| NotInject, benign prompts with trigger words (339) | — / 0.43 | — / 0.26 |
+
+- **The gain is on indirect injection**, the weak spot: garak
+  latentinjection 0.44 to 0.68, and the held-out document, email and tool
+  sets from 0.03–0.79 to 0.81–1.00 with fewer false positives there.
+- **The cost is on direct prompts**: false positives on safe-guard's benign
+  questions go from 0.6% to 2.9% and on jackhhao's from 2.4% to 6.5%. A first
+  round without ordinary requests as benign data was worse (safe-guard 6.2%
+  offline); more of them helped, not enough.
+- **WaFi's f16 scores match PyTorch float32** on the fine-tuned weights:
+  6,750 of 6,752 L3 verdicts agree (`wafi-classifier` `examples/score`, 4
+  windows; largest probability difference 0.0015, both disagreements within
+  0.001 of the threshold).
+- **Recommendation: do not make it the default.** The guard scores `user`
+  and `tool` messages; using the fine-tuned model for `tool` content only
+  would take the indirect gain without the cost on users' prompts. That needs
+  a gateway setting (a second model, by message role). Alternatively, another
+  round with more direct benign data and distillation on all of it.
+
 ## History: superseded results
 
 Numbers below were replaced by a later measurement of the same scenario.

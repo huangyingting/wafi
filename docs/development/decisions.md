@@ -26,6 +26,7 @@ the linked documents; a row that a later one changes says so.
 | 2026-12-31 | **ZAP's `Refresh` redirect probe is an attack** (#198), relabelled in wafi-datasets and left out of the benign rates on the older slices. | owner | A scanner sends it; no client does. |
 | 2026-12-31 | **Technical content is told apart by declared field kinds, not by loosening the engine** (#166; `x-wafi-kind`, #196). | owner | Code and queries in a value look like attacks without the context only the contract has. |
 | 2026-12-31 | **Next features** (the recommendations on the issues): per-username stuffing detection that challenges rather than locks (#67); decoding one layer of base64/hex in the prompt-injection guard (#213); alerting by generic webhook first, no log archive (#150); AI-crawler categories before any JavaScript bot probe (#152); third-party script monitoring, off by default (#80). | owner | The smallest step of each that stands on its own, with no paid service. |
+| 2026-12-31 | **Prompt-injection data lives in its own repository** (issue #131): `huangyingting/wafi-injection-datasets` (GitHub: sources, licences, build and training scripts) and the Hugging Face dataset of the same name, both private until the licences are reviewed for publication; not in this repository, and not in wafi-datasets (the WAF's data). The fine-tune is for indirect injection only; non-Latin text stays unscored. | owner | Its sources, licences and training have nothing to do with the WAF's data. |
 
 ## Owning the code
 
