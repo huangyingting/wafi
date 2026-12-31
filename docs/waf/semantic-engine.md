@@ -1182,7 +1182,7 @@ Dev `benign_hard` went from 0.17% to 6.30% Medium+ per request. Now:
 
 - XSS: past a probe cap, a quote is probed only when the code after it,
   up to the next quote, has what an executable breakout is made of (`(`,
-  a backtick, an assignment, `name[`, `new`; `may_execute` in `xss.rs`),
+  a backtick, an assignment, `name[`, `new`; `may_execute` in `xss/js_breakout.rs`),
   up to 32 more; only when those run out is it Medium. An over-budget
   `${...}` is Medium only while the part parsed is JavaScript.
 - The shell and template lookaheads report `shell_scan_budget` and

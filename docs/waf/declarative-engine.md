@@ -410,7 +410,7 @@ risk (how much is context-sensitive):
 3. **SQL** (`sql/`, about 2,100 lines): dialects as spec overlays (MySQL,
    PostgreSQL, MSSQL, Oracle, SQLite), plugins for `$tag$` and `/*!`
    comments.
-4. **Shell** (`shell/`, about 4,800 lines) and **XSS/JS** (`xss.rs` and
+4. **Shell** (`shell/`, about 4,800 lines) and **XSS/JS** (`xss/` and
    `js.rs`, about 5,500 lines): the HTML5 tokenizer as modes; plugins for
    here-documents, quote removal and semicolon insertion.
 
