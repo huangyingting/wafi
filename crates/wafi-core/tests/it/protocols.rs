@@ -815,3 +815,120 @@ ssh_tarpit_ms = 70
     let _ = stop_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
 }
+
+/// An SSH listener with `policy` in front of a backend that answers
+/// whatever it hears: what reached it, and the listener's address.
+async fn ssh_gateway(
+    policy: &str,
+) -> (
+    SocketAddr,
+    Arc<std::sync::Mutex<Vec<u8>>>,
+    Arc<AtomicUsize>,
+    Arc<App>,
+    watch::Sender<bool>,
+) {
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend.local_addr().unwrap();
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let conns = Arc::new(AtomicUsize::new(0));
+    let (log, count) = (heard.clone(), conns.clone());
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = backend.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            let log = log.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                let mut greeted = false;
+                while let Ok(n @ 1..) = s.read(&mut buf).await {
+                    let seen = {
+                        let mut log = log.lock().unwrap();
+                        log.extend_from_slice(&buf[..n]);
+                        log.len()
+                    };
+                    // The server's banner only once the client's later
+                    // bytes are in, and in two pieces.
+                    if !greeted && seen >= "SSH-2.0-client\r\nearly".len() {
+                        greeted = true;
+                        let _ = s.write_all(b"SSH-2.0-ser").await;
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        let _ = s.write_all(b"ver\r\nkex").await;
+                    }
+                }
+            });
+        }
+    });
+    let (std_listener, proxy_addr) = bind_std_listener();
+    let config = test_config(&format!(
+        "[[tcp]]\nname = \"ssh\"\nlisten = \"{proxy_addr}\"\nprotocol = \"ssh\"\n\
+         upstreams = [\"{backend_addr}\"]\n[tcp.protocol_policy]\n{policy}"
+    ));
+    let tcp_cfg = config.tcp[0].clone();
+    let app = App::new(config, "t".into()).unwrap();
+    let gw = Gateway::new(app.clone(), Vec::new()).unwrap();
+    let (stop, stop_rx) = watch::channel(false);
+    tokio::spawn(tcp::serve(gw, tcp_cfg, std_listener, None, stop_rx));
+    (proxy_addr, heard, conns, app, stop)
+}
+
+#[tokio::test]
+async fn ssh_refuses_banners_it_cannot_judge_and_clients_not_listed() {
+    let (addr, _, conns, app, _stop) =
+        ssh_gateway("ssh_allowed_clients = [\"OpenSSH\"]\nssh_banner_timeout_ms = 2000\n").await;
+    let long = [&b"SSH-2.0-OpenSSH_"[..], &[b'x'; 300]].concat();
+    let refused: [(&[u8], &str); 5] = [
+        (b"SSH-2.0-PuTTY_0.80\r\n", "client_not_allowed"),
+        (b"GET / HTTP/1.1\r\n", "bad_banner"),
+        (b"SSH-2.0-OpenSSH_\xff\r\n", "bad_banner"),
+        // Past RFC 4253's 255 bytes without a line end.
+        (&long, "bad_banner"),
+        // Closed before the line ends.
+        (b"SSH-2.0-OpenSSH", "bad_banner"),
+    ];
+    let mut bad = 0;
+    for (banner, reason) in refused {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(banner).await.unwrap();
+        s.shutdown().await.unwrap();
+        let mut answer = Vec::new();
+        // Closed, or reset when bytes past the limit were never read.
+        tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut answer))
+            .await
+            .expect("refused")
+            .ok();
+        assert!(answer.is_empty());
+        bad += u64::from(reason == "bad_banner");
+    }
+    let blocked = |reason| {
+        app.metrics
+            .protocol_blocked
+            .with_label_values(&["ssh", "ssh", reason])
+            .get()
+    };
+    assert_eq!(blocked("client_not_allowed"), 1);
+    assert_eq!(blocked("bad_banner"), bad);
+    assert_eq!(conns.load(Ordering::SeqCst), 0, "the backend heard of none");
+}
+
+#[tokio::test]
+async fn ssh_relays_bytes_sent_before_the_server_banner() {
+    let (addr, heard, _, _, _stop) = ssh_gateway("ssh_require_v2 = true\n").await;
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"SSH-2.0-client\r\n").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Key exchange starts before the server has said anything.
+    s.write_all(b"early").await.unwrap();
+    let mut from_server = [0u8; "SSH-2.0-server\r\nkex".len()];
+    tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut from_server))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&from_server, b"SSH-2.0-server\r\nkex");
+    s.write_all(b"after").await.unwrap();
+    for _ in 0..200 {
+        if heard.lock().unwrap().ends_with(b"after") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(*heard.lock().unwrap(), b"SSH-2.0-client\r\nearlyafter");
+}

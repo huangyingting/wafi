@@ -124,8 +124,17 @@ async fn server(seen: Arc<Mutex<Vec<Vec<u8>>>>) -> SocketAddr {
                     let mut m = vec![hdr[0]];
                     m.extend_from_slice(&p);
                     seen.lock().unwrap().push(m);
+                    let has = |w: &[u8]| p.windows(w.len()).any(|x| x == w);
                     let reply: Vec<u8> = match hdr[0] {
+                        // A row too big for the gateway to inspect.
+                        b'Q' if has(b"big_result") => [
+                            &msg(b'D', &vec![b'x'; 2 * 1024 * 1024])[..],
+                            &msg(b'C', b"SELECT 1\0"),
+                            &ready,
+                        ]
+                        .concat(),
                         b'Q' => [&msg(b'C', b"SELECT 1\0")[..], &ready].concat(),
+                        b'P' if has(b"refuse_me") => msg(b'E', b"SERROR\0C42601\0\0"),
                         b'P' => msg(b'1', b""),
                         b'B' => msg(b'2', b""),
                         b'E' => msg(b'C', b"SELECT 1\0"),
@@ -530,4 +539,117 @@ async fn the_extended_protocol_is_held_to_the_same_rules() {
         !text.lines().any(|l| l.starts_with('F')),
         "a function call reached the server"
     );
+}
+
+fn bind(portal: &str, statement: &str) -> Vec<u8> {
+    let mut p = [portal.as_bytes(), b"\0", statement.as_bytes(), b"\0"].concat();
+    p.extend_from_slice(&[0; 6]);
+    msg(b'B', &p)
+}
+
+fn execute(portal: &str) -> Vec<u8> {
+    let mut p = [portal.as_bytes(), b"\0"].concat();
+    p.extend_from_slice(&0u32.to_be_bytes());
+    msg(b'E', &p)
+}
+
+fn close(kind: u8, name: &str) -> Vec<u8> {
+    msg(b'C', &[&[kind][..], name.as_bytes(), b"\0"].concat())
+}
+
+fn sync() -> Vec<u8> {
+    msg(b'S', b"")
+}
+
+const SET: &str = "SET search_path TO other";
+
+/// Send `bytes` and read to the ReadyForQuery that answers its Sync.
+async fn round(s: &mut TcpStream, bytes: &[Vec<u8>]) -> Vec<u8> {
+    s.write_all(&bytes.concat()).await.unwrap();
+    let mut tags = Vec::new();
+    while tags.last() != Some(&b'Z') {
+        tags.push(read_message(s).await.expect("an answer").0);
+    }
+    tags
+}
+
+/// Whether a query pipelined behind `run` (an Execute and its Sync) is
+/// refused: it is while what ran may have changed how the session reads SQL.
+async fn held(s: &mut TcpStream, run: &[Vec<u8>]) -> bool {
+    let mut bytes = run.concat();
+    bytes.extend(query("SELECT 1"));
+    s.write_all(&bytes).await.unwrap();
+    let mut ready = 0;
+    while ready < 2 {
+        match read_message(s).await {
+            Some((b'E', body)) => {
+                assert_eq!(sqlstate(&body), "42501");
+                return true;
+            }
+            Some((tag, _)) => ready += u32::from(tag == b'Z'),
+            // Closed by the refusal before its error was read.
+            None => return true,
+        }
+    }
+    false
+}
+
+#[tokio::test]
+async fn statements_that_change_the_session_are_tracked_until_the_server_drops_them() {
+    let p = proxy_with("[tcp.protocol_policy]\nblocked_commands = [\"DROP\"]\n").await;
+    let run = |statement| [bind("", statement), execute(""), sync()];
+
+    // Unnamed statement: held while it changes the session.
+    let mut s = p.login().await;
+    round(&mut s, &[parse("", SET), sync()]).await;
+    assert!(held(&mut s, &run("")).await);
+    // Overwritten, and the server said so: no longer held.
+    let mut s = p.login().await;
+    round(&mut s, &[parse("", SET), sync()]).await;
+    round(&mut s, &[parse("", "SELECT 2"), sync()]).await;
+    assert!(!held(&mut s, &run("")).await);
+    // The server refused the overwrite: the old statement is still there.
+    let mut s = p.login().await;
+    round(&mut s, &[parse("", SET), sync()]).await;
+    let tags = round(&mut s, &[parse("", "SELECT refuse_me"), sync()]).await;
+    assert_eq!(tags, b"EZ");
+    assert!(held(&mut s, &run("")).await);
+
+    // A named statement, until it is closed.
+    let mut s = p.login().await;
+    round(&mut s, &[parse("s1", SET), sync()]).await;
+    assert!(held(&mut s, &run("s1")).await);
+    let mut s = p.login().await;
+    round(&mut s, &[parse("s1", SET), sync()]).await;
+    round(&mut s, &[close(b'S', "s1"), sync()]).await;
+    assert!(!held(&mut s, &run("s1")).await);
+
+    // A portal bound to it, until it is rebound or closed.
+    let rerun = [execute(""), sync()];
+    let mut s = p.login().await;
+    round(&mut s, &[parse("s1", SET), bind("", "s1"), sync()]).await;
+    assert!(held(&mut s, &rerun).await);
+    let mut s = p.login().await;
+    round(&mut s, &[parse("s1", SET), bind("", "s1"), sync()]).await;
+    round(&mut s, &[bind("", "plain"), sync()]).await;
+    assert!(!held(&mut s, &rerun).await);
+    let mut s = p.login().await;
+    round(&mut s, &[parse("s1", SET), bind("c1", "s1"), sync()]).await;
+    assert!(held(&mut s, &[execute("c1"), sync()]).await);
+    let mut s = p.login().await;
+    round(&mut s, &[parse("s1", SET), bind("c1", "s1"), sync()]).await;
+    round(&mut s, &[close(b'P', "c1"), sync()]).await;
+    assert!(!held(&mut s, &[execute("c1"), sync()]).await);
+}
+
+#[tokio::test]
+async fn a_result_too_big_to_inspect_does_not_lose_the_servers_framing() {
+    let p = proxy_with("[tcp.protocol_policy]\nblocked_commands = [\"DROP\"]\n").await;
+    let mut s = p.login().await;
+    let tags = round(&mut s, &[query("SELECT big_result")]).await;
+    assert_eq!(tags, b"DCZ");
+    // A session change holds the pipeline until its ReadyForQuery is seen:
+    // the next query passes only if the gateway still finds it.
+    round(&mut s, &[query(SET)]).await;
+    assert_eq!(round(&mut s, &[query("SELECT 1")]).await, b"CZ");
 }
