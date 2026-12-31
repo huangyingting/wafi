@@ -13,6 +13,7 @@ publish.workspace = true
 wafi-common.workspace = true
 wafi-runtime = { path = "../wafi-runtime" }
 wafi-inspect = { path = "../wafi-inspect" }
+wafi-semantic = { path = "../wafi-semantic" }
 wafi-http.workspace = true
 wafi-http-types.workspace = true
 anyhow.workspace = true
@@ -31,7 +32,6 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 rustls-platform-verifier = "0.7"
 wafi-modsec = { path = "../wafi-modsec" }
 # The response leak scanner (`response_leaks`).
-wafi-semantic = { path = "../wafi-semantic" }
 aws-lc-rs = "1"
 # Descriptor passing to a successor process (handoff.rs).
 libc = "0.2"

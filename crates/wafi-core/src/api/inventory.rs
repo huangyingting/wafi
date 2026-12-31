@@ -12,6 +12,7 @@ use wafi_common::sharded::ShardedMap;
 
 use super::config::ApiConfig;
 use super::contract::{ContractDeviation, DeviationKind, Spec};
+use super::shapes::{Shapes, body_strings, contract_line};
 use super::{MiniHll, SensitiveFieldHit};
 
 /// Whether `s` is a canonical hyphenated UUID (`8-4-4-4-12` hex).
@@ -275,6 +276,8 @@ struct Endpoint {
     /// Sensitive-data hits observed in JSON responses: `(json_path, kind) -> count`
     /// (Issue #82, capped at 64 entries per endpoint).
     sensitive_fields: BTreeMap<(String, String), u64>,
+    /// What each field's values look like (#197).
+    shapes: Shapes,
     first: u64,
     last: u64,
 }
@@ -481,6 +484,15 @@ impl Inventory {
                 break;
             }
             entry.params.insert(name.clone());
+            if let Some(ip) = client_ip {
+                let value = wafi_common::codec::percent::decode_form_part(raw_val.as_bytes());
+                let name = wafi_common::codec::percent::decode_form_part(raw_name.as_bytes());
+                entry.shapes.observe(
+                    &format!("query.{}", String::from_utf8_lossy(&name)),
+                    &String::from_utf8_lossy(&value),
+                    ip,
+                );
+            }
             entry
                 .param_stats
                 .entry(name)
@@ -513,6 +525,22 @@ impl Inventory {
             entry.record_source(ip);
         }
         auth_regression
+    }
+
+    /// Count what the string values of a JSON request body look like, for
+    /// the kind suggestions. Only for an endpoint already recorded, so
+    /// requests to paths the site does not have add nothing.
+    pub fn observe_body(&self, method: &str, path: &str, body: &[u8], source: IpAddr) {
+        let key = (method.to_ascii_uppercase(), template(path));
+        if !self.endpoints.contains_key(&key) {
+            return;
+        }
+        let values = body_strings(body);
+        if let Some(mut entry) = self.endpoints.get_mut(&key) {
+            for (field, value) in values {
+                entry.shapes.observe(&field, &value, source);
+            }
+        }
     }
 
     /// Merge JSON response sensitive-data field hits into the discovered API
@@ -812,6 +840,28 @@ impl Inventory {
                 "risk_score": risk_score,
                 "risk_reasons": risk_reasons,
                 "sensitive_data": sensitive_json,
+                // Suggestions only: an operator declares a kind, or nothing
+                // changes.
+                "kind_suggestions": v
+                    .shapes
+                    .iter()
+                    .filter(|(field, _)| {
+                        !matched_op
+                            .as_ref()
+                            .is_some_and(|op| op.kinds.iter().any(|k| k.field == *field))
+                    })
+                    .filter_map(|(field, shape)| {
+                        let (kind, mut suggestion) = shape.suggestion()?;
+                        let template = matched_op
+                            .as_ref()
+                            .map_or(path.as_str(), |op| op.template.as_str());
+                        suggestion["field"] = json!(field);
+                        suggestion["kind"] = json!(kind.as_str());
+                        suggestion["contract"] =
+                            json!(contract_line(method, template, field, kind));
+                        Some(suggestion)
+                    })
+                    .collect::<Vec<_>>(),
             }));
         }
 

@@ -37,6 +37,7 @@ mod openapi;
 pub mod protocols;
 mod selector;
 pub mod sensitive;
+mod shapes;
 
 pub use bola::{
     ActorIdentity, BolaAlert, BolaBlock, BolaConfig, BolaEndpointRule, BolaReason, BolaSeverity,

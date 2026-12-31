@@ -486,12 +486,29 @@ paths:
   `system.multicall` wraps other calls, which are not looked into; leave it
   unlisted.
 
+### Kind suggestions
+
+With `discover = true` the inventory also looks at what each field takes:
+query parameters, and the string values of JSON request bodies of at most
+128 KiB, of endpoints it already records. A value counts as documentation
+when it is long prose with Markdown structure (headings, fences, code
+spans, lists and links) or editor HTML. A field is suggested `code` (or
+`richtext` for HTML) once at least 20 documentation values from at least 5
+distinct sources are 80% or more of its values; one source flooding a field
+never gets it suggested. Each suggestion shows the counts, how many of the
+judged values (the first 64) the default semantic rules refuse and by which
+constructs (what the kind would stop refusing), and the contract line to
+add. At most 32 fields are counted per endpoint. Suggestions are never
+applied: an operator declares the kind in the contract (`x-wafi-kind`, or a
+media type) or writes a `kind=` rule.
+
 ## 6. Governance admin API
 
 - `GET /admin/v1/api/inventory?site=<name>`: the reconciled asset view
   (`documented_active`, `drifted`, `shadow`, `zombie`, `documented_idle`),
   drift diffs, authentication posture, distinct and top sources, a BOLA
-  tracker summary, and the older `endpoints` and `not_recorded` fields.
+  tracker summary, the older `endpoints` and `not_recorded` fields, and
+  each endpoint's `kind_suggestions` (below).
 - `GET /admin/v1/api/openapi?site=<name>`: the full discovered OpenAPI
   3.0.3 draft (inferred parameter types, `x-wafi-object-id` annotations).
 - `GET /admin/v1/api/openapi/patch?site=<name>`: a minimal OpenAPI 3.0.3

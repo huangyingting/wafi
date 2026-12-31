@@ -369,12 +369,32 @@ impl BodyChecks<'_> {
     /// (logged and audited); `Ok` gives the log back with all API-description
     /// deviations to act on after the others (detect mode records them, block
     /// mode refuses).
+    /// Feed the API inventory what the body's fields look like, where it
+    /// learns (`discover`): for kind suggestions, never for verdicts.
+    fn observe_shapes(&self, body: &Bytes) {
+        let json = self
+            .content_type
+            .is_some_and(crate::api::is_json_content_type);
+        if !self.body_read || !json || body.len() > 128 * 1024 {
+            return;
+        }
+        let policy = self.app.security.policy.load();
+        if let Some(api) = policy.api(&self.site.name)
+            && api.config.discover
+        {
+            let path = crate::security::policy::normalize_path(self.parts.uri.path());
+            api.inventory
+                .observe_body(self.parts.method.as_str(), &path, body, self.ip);
+        }
+    }
+
     pub(super) async fn run(
         &self,
         ctx: &mut RequestContext,
         log: Logged,
         body: &Bytes,
     ) -> Result<(Logged, Vec<crate::api::ContractDeviation>), Response> {
+        self.observe_shapes(body);
         let mut cx = BodyCx {
             checks: self,
             ctx,

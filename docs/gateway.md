@@ -3244,7 +3244,9 @@ written as clients send the paths. Below, `api.bola` and the like stand for
   (deprecated, unused for `zombie_after_secs`, 30 days by default, or an
   older version beside a newer one: `/v1` while `/v2` is active). It also
   notices an endpoint that used to require authentication answering 2xx
-  without it.
+  without it. It also counts which query parameters and JSON body fields
+  carry documentation or editor HTML and suggests a field kind for them
+  ([api-contract.md](security/api-contract.md#kind-suggestions)).
 - **Contract validation (`openapi` and/or inline `[[sites.<name>.api.endpoints]]`)**:
   - *Matching.* The request is matched to its endpoint template; a path no
     template matches exactly is matched again without regard to ASCII case,

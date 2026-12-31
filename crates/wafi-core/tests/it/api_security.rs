@@ -3006,3 +3006,78 @@ paths:
         .expect("an unknown kind is refused");
     assert!(format!("{error:#}").contains("x-wafi-kind"), "{error:#}");
 }
+
+/// The inventory suggests a kind for a field that carries documentation from
+/// many sources, and only then; it applies nothing (#197).
+#[test]
+fn documentation_fields_are_suggested_a_kind() {
+    const DOC: &str = "## Upgrade\n\nRun the following command to see which pods are \
+        running in the namespace before you upgrade the cluster, then wait for them.\n\n\
+        ```\nkubectl get pods\n```\n";
+    const HTML: &str = "<h2>Upgrade</h2><p>Read these notes before you upgrade the \
+        cluster, and wait until every one of the pods has been restarted.</p><p>Then \
+        check the <a href=\"/status\">status page</a> once more.</p>";
+    let inventory = Inventory::new_at(1_000);
+    let call = |path: &str, source: u8, body: &str| {
+        let ip: IpAddr = format!("198.51.100.{source}").parse().unwrap();
+        inventory.record_detailed(
+            100,
+            "POST",
+            path,
+            "",
+            Some("application/json"),
+            &[],
+            Some(ip),
+            false,
+            200,
+            2_000,
+        );
+        inventory.observe_body("POST", path, body.as_bytes(), ip);
+    };
+    let page = |content: &str, html: &str, title: &str| {
+        json!({"content": content, "sections": [{"html": html}], "title": title}).to_string()
+    };
+    for n in 0..30u8 {
+        call("/pages", n % 6, &page(DOC, HTML, "Upgrading a cluster"));
+        // One source floods another endpoint.
+        call("/notes", 7, &page(DOC, HTML, "note"));
+        // Documentation is a small part of what this field takes.
+        let text = if n % 3 == 0 { DOC } else { "hello there" };
+        call("/chat", n, &json!({"text": text}).to_string());
+    }
+    let report = inventory.reconcile_at(None, &ApiConfig::default(), 3_000);
+    let suggestions = |path: &str| {
+        report["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["path"] == path)
+            .unwrap()["kind_suggestions"]
+            .clone()
+    };
+    let pages = suggestions("/pages");
+    let got: Vec<(&str, &str)> = pages
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["field"].as_str().unwrap(), s["kind"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("body.content", "code"),
+            ("body.sections[].html", "richtext")
+        ]
+    );
+    assert_eq!(pages[0]["distinct_sources"].as_u64(), Some(6));
+    assert_eq!(
+        pages[0]["contract"],
+        "paths./pages.post.requestBody.content.application/json.schema.properties.content.x-wafi-kind: code"
+    );
+    assert_eq!(
+        pages[1]["contract"],
+        "paths./pages.post.requestBody.content.application/json.schema.properties.sections.items.properties.html.x-wafi-kind: richtext"
+    );
+    assert_eq!(suggestions("/notes"), json!([]));
+    assert_eq!(suggestions("/chat"), json!([]));
+}
