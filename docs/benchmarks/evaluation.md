@@ -1023,7 +1023,9 @@ precision:
 - **CRS classes the semantic engine does not parse**, whose rules match
   fixed names, signatures and structures: scanners (913), multipart
   attacks (922100–922130), LFI (930), RFI (931), Java (944). They block
-  alone;
+  alone, and since 2026-12-31 so do the rules refusing uploads named as PHP
+  scripts or session files (933110, 933111, 933220), for the same reason:
+  the semantic engine reads no file names;
 - **the access policy** the site's tuning sets (911100, 920420, 920430,
   920440, 920450, 920480) blocks alone: it is configuration, not
   detection.
@@ -1032,7 +1034,7 @@ precision:
 flowchart TD
   req["Request"] --> sem{"Semantic finding,<br/>Medium or High?"}
   sem -->|"yes: 210004 / 210005"| deny["Refused"]
-  sem -->|no| alone{"A CRS rule that blocks alone matched?<br/>913, 922100-922130, 930, 931, 944,<br/>or the access policy"}
+  sem -->|no| alone{"A CRS rule that blocks alone matched?<br/>913, 922100-922130, 930, 931, 944,<br/>PHP upload names, or the access policy"}
   alone -->|"yes: 210008 / 210009 raise the score to the threshold"| deny
   alone -->|no| body{"Body unreadable or ambiguous?<br/>200002-200004, 200016"}
   body -->|yes| deny

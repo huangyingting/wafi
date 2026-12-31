@@ -682,6 +682,7 @@ detectors by confidence:
 | --- | --- | --- |
 | injection (SQL, XSS, shell, PHP and code, generic) and protocol anomalies | the semantic rules (210004/210005) | 911, 920, 921, 932–934, 941–943 score and log, and block only if the operator sets a threshold |
 | classes the semantic engine does not parse, matched on fixed names, signatures and structures | the CRS, alone | scanners (913), multipart attacks (922100–922130), LFI (930), RFI (931), Java (944) |
+| uploads named as PHP scripts or session files (the semantic engine reads no file names) | the CRS, alone | 933110, 933111 (paranoia level 3), 933220 |
 | the access policy the site's tuning sets | the CRS, alone | allowed methods (911100), content types (920420) and charsets (920480), HTTP versions (920430), restricted extensions (920440) and headers (920450) |
 
 How it works: rule 210010 sets the CRS's inbound anomaly threshold to
