@@ -6,6 +6,7 @@
 //! syntactic `relation` (`Start`, `Chained`, `Subshell`, `BraceExpanded`,
 //! `Redirected`).
 
+use crate::profile::find_byte2;
 use std::borrow::Cow;
 use std::ops::Range;
 
@@ -287,8 +288,8 @@ fn normalize_command_prefixes(commands: &mut [CommandNode<'_>]) {
 }
 
 fn expand_vars_in_word(raw: &[u8], env: &[(Vec<u8>, Vec<u8>)], max_len: usize) -> Option<Vec<u8>> {
-    // Only a variable that was assigned changes a word.
-    if env.is_empty() {
+    // Only an assigned variable, named after a `$` or `%`, changes a word.
+    if env.is_empty() || find_byte2(raw, b'$', b'%').is_none() {
         return None;
     }
     let mut out = Vec::with_capacity(raw.len().min(max_len));

@@ -733,10 +733,10 @@ fn scan_html(
             );
             return;
         }
-        if input[i] != b'<' {
-            i += 1;
-            continue;
-        }
+        let Some(k) = find_byte(&input[i..], b'<') else {
+            break;
+        };
+        i += k;
         let tag_start = i;
         i += 1;
         if i >= input.len() {
@@ -2669,8 +2669,9 @@ fn scan_js_breakout(
             b"globalThis",
         ];
         let mut i = 3usize;
-        while i < input.len() {
-            if input[i] == b'[' {
+        while let Some(k) = input.get(i..).and_then(|rest| find_byte(rest, b'[')) {
+            i += k;
+            {
                 let prefix = &input[..i];
                 for root in GLOBAL_ROOTS {
                     if prefix.ends_with(root) {

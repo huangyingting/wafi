@@ -8,6 +8,7 @@
 //!    validating exact command syntax and arity so natural-language prose never
 //!    false-positives.
 
+use crate::profile::find_byte;
 use crate::{Finding, Tier};
 
 const MAX_RESP_ARGS: usize = 32;
@@ -349,25 +350,18 @@ pub(crate) fn detect_redis(input: &[u8], best: &mut Option<Finding>) {
         let effective: &[u8] = if escaped_break {
             let mut buf = Vec::with_capacity(input.len());
             let mut i = 0;
-            while i < input.len() {
-                if input[i] == b'\\' && i + 1 < input.len() {
-                    match input[i + 1] {
-                        b'r' => {
-                            buf.push(b'\r');
-                            i += 2;
-                            continue;
-                        }
-                        b'n' => {
-                            buf.push(b'\n');
-                            i += 2;
-                            continue;
-                        }
-                        _ => {}
-                    }
-                }
-                buf.push(input[i]);
-                i += 1;
+            while let Some(k) = find_byte(&input[i..], b'\\') {
+                buf.extend_from_slice(&input[i..i + k]);
+                i += k;
+                let (byte, took) = match input.get(i + 1) {
+                    Some(b'r') => (b'\r', 2),
+                    Some(b'n') => (b'\n', 2),
+                    _ => (b'\\', 1),
+                };
+                buf.push(byte);
+                i += took;
             }
+            buf.extend_from_slice(&input[i..]);
             unescaped_owned = buf;
             &unescaped_owned
         } else {
