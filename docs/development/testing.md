@@ -349,7 +349,8 @@ since a configuration change the same day.
 ```bash
 scripts/test/coverage.sh           # line coverage of the workspace, on this machine
 scripts/dev/machine run --class build --env COVERAGE_OUT=coverage --results coverage \
-  -- bash -c 'scripts/test/testdata/fetch.sh && scripts/test/coverage.sh'   # on a build machine, about 20 minutes
+  -- bash -c 'scripts/test/testdata/fetch.sh && scripts/test/testdata/fetch.sh guard_model && scripts/test/coverage.sh'
+                                   # on a build machine, about 20 minutes
 scripts/test/coverage-gaps.py <report>        # files ranked by exposure x uncovered lines
 scripts/test/coverage-gaps.py --fn <file>     # uncovered lines per function
 ```

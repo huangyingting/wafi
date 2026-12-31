@@ -5,7 +5,7 @@
 #
 #   scripts/test/coverage.sh [<cargo llvm-cov test args>...]
 #   scripts/dev/machine run --class build --env COVERAGE_OUT=coverage --results coverage \
-#     -- bash -c 'scripts/test/testdata/fetch.sh && scripts/test/coverage.sh'
+#     -- bash -c 'scripts/test/testdata/fetch.sh && scripts/test/testdata/fetch.sh guard_model && scripts/test/coverage.sh'
 #                    # on a build machine, with all the test data; the report in its results
 #
 # It runs in this tree on this machine: needs rustup's
@@ -31,8 +31,11 @@
 # inlined functions instantiated differently in different test binaries
 # (a crate built for its own tests and as a dependency); llvm-cov keeps
 # one instance's counts, so those lines may read as uncovered. The guard
-# model's tests run only with WAFI_TEST_GUARD_MODEL (not part of the test
-# data). scripts/test/coverage-gaps.py ranks the report's files by risk.
+# model's tests run when WAFI_TEST_DATA holds it (fetch.sh guard_model,
+# about 740 MB). The libpcre2 and libfuzzy reference programs are built as
+# the gate builds them (a C compiler, libpcre2-dev), so their differential
+# tests run too. scripts/test/coverage-gaps.py ranks the report's files by
+# risk.
 #
 # The report goes to $COVERAGE_OUT (default
 # ~/wafi-work/reports/coverage/<date>/, outside the repository; a relative
@@ -72,6 +75,13 @@ if [ -n "${WAFI_TEST_DATA:-}" ]; then
   [ -d "$WAFI_TEST_DATA/ucd18" ] && export WAFI_TEST_UCD=$WAFI_TEST_DATA/ucd18
   [ -d "$WAFI_TEST_DATA/json-schema-test-suite/validation" ] && export WAFI_TEST_JSON_SCHEMA=$WAFI_TEST_DATA/json-schema-test-suite/validation
   [ -f "$WAFI_TEST_DATA/coraza/profiles.json" ] && export WAFI_TEST_CORAZA=$WAFI_TEST_DATA/coraza
+  [ -d "$WAFI_TEST_DATA/guard-model" ] && export WAFI_TEST_GUARD_MODEL=$WAFI_TEST_DATA/guard-model
+  if scripts/test/testdata/pcre-ref.sh >/dev/null; then
+    export WAFI_PCRE_REF=$WAFI_TEST_DATA/pcre-ref/pcre-ref
+  fi
+  if scripts/test/testdata/ssdeep-ref.sh >/dev/null; then
+    export WAFI_SSDEEP_REF=$WAFI_TEST_DATA/ssdeep-ref/ssdeep-ref
+  fi
 else
   echo "coverage.sh: no test data (WAFI_TEST_DATA); the ext_* suites will skip" >&2
 fi
