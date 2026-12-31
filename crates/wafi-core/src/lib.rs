@@ -119,6 +119,9 @@ pub struct App {
     pub admin_token: String,
     /// Signed console sessions and sign-in state.
     pub admin_sessions: admin_auth::Sessions,
+    /// Turns true when the process stops serving (SIGTERM, or a successor
+    /// taking over): streams of this process's own state end then.
+    pub stopping: tokio::sync::watch::Sender<bool>,
 }
 
 impl App {
@@ -196,6 +199,7 @@ impl App {
             reqlog,
             client,
             admin_sessions,
+            stopping: tokio::sync::watch::Sender::new(false),
             admin_token,
         }))
     }

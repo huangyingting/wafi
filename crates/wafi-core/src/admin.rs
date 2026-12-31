@@ -681,7 +681,11 @@ pub async fn enforcement(State(gw): State<Arc<Gateway>>) -> Response {
 
 /// Server-sent events: a `snapshot` of what the driver enforces, then each
 /// `change` as it happens (a fresh snapshot after a resync, or when this
-/// reader fell behind). The XDP guard follows this.
+/// reader fell behind). The XDP guard follows this. The stream ends when
+/// the process stops serving: a successor has its own (the reader
+/// reconnects to it), and a reader gone unnoticed (nothing is read while
+/// the stream is written) would otherwise hold the drain until the next
+/// keep-alive.
 pub async fn enforcement_stream(
     State(gw): State<Arc<Gateway>>,
 ) -> wafi_http::sse::Sse<
@@ -692,6 +696,7 @@ pub async fn enforcement_stream(
     use wafi_http::sse::{Event, KeepAlive, Sse};
     let security = gw.app.security.clone();
     let changes = security.state.subscribe();
+    let stopping = gw.app.stopping.subscribe();
     let snapshot = |security: &crate::security::Security| {
         Event::default()
             .event("snapshot")
@@ -699,19 +704,23 @@ pub async fn enforcement_stream(
     };
     let first = snapshot(&security);
     let stream = wafi_common::future::stream::unfold(
-        (security, changes, Some(first)),
-        move |(security, mut changes, pending)| async move {
+        (security, changes, stopping, Some(first)),
+        move |(security, mut changes, mut stopping, pending)| async move {
             if let Some(event) = pending {
-                return Some((Ok(event), (security, changes, None)));
+                return Some((Ok(event), (security, changes, stopping, None)));
             }
-            let event = match changes.recv().await {
+            let received = tokio::select! {
+                received = changes.recv() => received,
+                _ = stopping.wait_for(|stop| *stop) => return None,
+            };
+            let event = match received {
                 Ok(Change::Resync) | Err(RecvError::Lagged(_)) => snapshot(&security),
                 Ok(change) => Event::default()
                     .event("change")
                     .data(wafi_common::json::to_string(&change).unwrap_or_default()),
                 Err(RecvError::Closed) => return None,
             };
-            Some((Ok(event), (security, changes, None)))
+            Some((Ok(event), (security, changes, stopping, None)))
         },
     );
     Sse::new(stream).keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)))

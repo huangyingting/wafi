@@ -684,6 +684,14 @@ async fn the_enforcement_stream_carries_each_change_at_once() {
         next_event(&mut events).await.1,
         json!({"type": "mode", "syn_factor": 0.5})
     );
+
+    // The process stops serving: the stream ends (its reader follows the
+    // successor), so it does not hold up the drain.
+    edge.app.stopping.send_replace(true);
+    let ended = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("the stream ended when the process stopped");
+    assert!(ended.is_none(), "{ended:?}");
 }
 
 async fn next_event(events: &mut tokio::sync::mpsc::Receiver<(String, Value)>) -> (String, Value) {

@@ -792,8 +792,10 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
     {
         let mut stopping = public_stop.clone();
         let bound = hard_stop_after(&config);
+        let app = app.clone();
         tokio::spawn(async move {
             if stopping.wait_for(|stop| *stop).await.is_ok() {
+                app.stopping.send_replace(true);
                 hard_stop(bound);
             }
         });
