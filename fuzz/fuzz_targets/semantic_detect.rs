@@ -29,12 +29,13 @@ use wafi_semantic::decode::{
 use wafi_semantic::profile::ByteProfile;
 use wafi_semantic::{Config, Engine, Language, analyser};
 
-/// A value whose only backtick is its first byte. No POSIX shell runs it (the
-/// substitution is not closed); PowerShell reads the backtick as an escape, so
+/// A value whose only unescaped backtick is its first byte. No POSIX shell
+/// runs it (the substitution is not closed); PowerShell reads the backtick as an escape, so
 /// the next word is the command only at the start of the value (#199). What is
 /// glued in front joins that word, or takes it as its argument.
 fn is_lone_leading_backtick(data: &[u8]) -> bool {
-    data.first() == Some(&b'`') && !data[1..].contains(&b'`')
+    let escaped = |i: usize| data[1..i].iter().rev().take_while(|&&c| c == b'\\').count() % 2 == 1;
+    data.first() == Some(&b'`') && (1..data.len()).all(|i| data[i] != b'`' || escaped(i))
 }
 
 /// A UNION read as SQL from the value's first byte. Bytes in front make the
