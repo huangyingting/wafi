@@ -1960,4 +1960,141 @@ mod tests {
             );
         }
     }
+
+    fn read_only_inspector(name: &str, slow_command_ms: u64) -> MysqlInspector {
+        let raw = ProtocolPolicy {
+            read_only: true,
+            slow_command_ms,
+            ..Default::default()
+        };
+        let policy = CompiledProtocolPolicy::compile(name, TcpProtocol::Mysql, &raw);
+        let peer: SocketAddr = "127.0.0.1:33333".parse().unwrap();
+        let metrics = Metrics::new();
+        MysqlInspector::new(peer, policy, ProtocolMetrics::from_metrics(&metrics))
+    }
+
+    fn packet(seq: u8, payload: &[u8]) -> Vec<u8> {
+        let len = (payload.len() as u32).to_le_bytes();
+        let mut p = vec![len[0], len[1], len[2], seq];
+        p.extend_from_slice(payload);
+        p
+    }
+
+    fn handshake_response() -> Vec<u8> {
+        let flags = MYSQL_CLIENT_PROTOCOL_41 | MYSQL_CLIENT_SECURE_CONNECTION;
+        let mut hs = flags.to_le_bytes().to_vec();
+        hs.extend_from_slice(&16_777_216u32.to_le_bytes());
+        hs.push(45);
+        hs.extend_from_slice(&[0u8; 23]);
+        hs.extend_from_slice(b"app\0\0");
+        packet(1, &hs)
+    }
+
+    const OK: &[u8] = &[0x00, 0, 0, 2, 0, 0, 0];
+
+    fn authenticated(name: &str, slow_command_ms: u64) -> MysqlInspector {
+        let mut insp = read_only_inspector(name, slow_command_ms);
+        assert!(!insp.on_client(&handshake_response()).close);
+        let _ = insp.on_upstream(&packet(2, OK));
+        insp
+    }
+
+    #[test]
+    fn mysql_greeting_split_across_reads_is_stripped_once() {
+        // Protocol 10, version, connection id, auth data, filler, then the
+        // capability flags, every one offered.
+        let mut greeting = vec![0x0a];
+        greeting.extend_from_slice(b"8.0.0\0");
+        greeting.extend_from_slice(&[1, 0, 0, 0]);
+        greeting.extend_from_slice(b"abcdefgh\0");
+        let caps_at = greeting.len();
+        greeting.extend_from_slice(&[0xff, 0xff, 45, 2, 0, 0xff, 0xff]);
+        let greeting = packet(0, &greeting);
+        let rest = packet(1, b"\x00more");
+        let wire = [greeting.clone(), rest.clone()].concat();
+
+        let flags = |forwarded: &[u8]| {
+            let at = 4 + caps_at;
+            u32::from(u16::from_le_bytes([forwarded[at], forwarded[at + 1]]))
+                | u32::from(u16::from_le_bytes([forwarded[at + 5], forwarded[at + 6]])) << 16
+        };
+        for cut in 1..wire.len() {
+            let mut insp = read_only_inspector("mysql-greeting", 0);
+            let mut out = insp.on_upstream(&wire[..cut]).forward.to_vec();
+            out.extend_from_slice(&insp.on_upstream(&wire[cut..]).forward);
+            assert_eq!(out.len(), wire.len(), "cut {cut}");
+            assert_eq!(flags(&out) & MYSQL_FORBIDDEN_WITH_POLICY, 0, "cut {cut}");
+            assert_eq!(&out[greeting.len()..], &rest[..], "cut {cut}");
+        }
+    }
+
+    #[test]
+    fn mysql_auth_waits_through_more_data_and_errors() {
+        // caching_sha2_password: fast-auth success is followed by OK, so the
+        // client may not speak; full authentication asks for its password.
+        let mut insp = read_only_inspector("mysql-more-data", 0);
+        assert!(!insp.on_client(&handshake_response()).close);
+        let _ = insp.on_upstream(&packet(2, &[0x01, 0x04]));
+        let password = packet(3, b"secret\0");
+        let a = insp.on_client(&password);
+        assert_eq!(a.forward.as_ref(), &password[..]);
+        let _ = insp.on_upstream(&packet(4, &[0x01, 0x03]));
+        let a = insp.on_client(&packet(5, b"\x03SELECT 1"));
+        assert!(a.close && a.forward.is_empty());
+
+        // An error during authentication authenticates nothing.
+        let mut insp = read_only_inspector("mysql-auth-err", 0);
+        assert!(!insp.on_client(&handshake_response()).close);
+        let _ = insp.on_upstream(&packet(2, &[0xff, 0x15, 0x04, b'#']));
+        assert_eq!(
+            insp.metrics
+                .errors
+                .with_label_values(&["mysql-auth-err", "mysql"])
+                .get(),
+            1
+        );
+        let a = insp.on_client(&packet(0, b"\x03SELECT 1"));
+        assert!(a.close && a.forward.is_empty());
+    }
+
+    #[test]
+    fn mysql_replies_stay_aligned_after_an_oversized_frame() {
+        let mut insp = authenticated("mysql-big-reply", 0);
+        let big = packet(1, &vec![0u8; MAX_INSPECT_FRAME + 1]);
+        let err = packet(2, &[0xff, 0x15, 0x04]);
+        let wire = [big, err].concat();
+        let mut out = Vec::new();
+        for chunk in wire.chunks(65_537) {
+            out.extend_from_slice(&insp.on_upstream(chunk).forward);
+        }
+        assert_eq!(out, wire);
+        assert_eq!(
+            insp.metrics
+                .errors
+                .with_label_values(&["mysql-big-reply", "mysql"])
+                .get(),
+            1
+        );
+    }
+
+    #[test]
+    fn mysql_slow_queries_are_counted_from_the_reply() {
+        let slow = |insp: &MysqlInspector| {
+            insp.metrics
+                .slow_commands
+                .with_label_values(&["mysql-slow", "mysql"])
+                .get()
+        };
+        let mut insp = authenticated("mysql-slow", 20);
+        assert!(!insp.on_client(&packet(0, b"\x03SELECT 1")).close);
+        let _ = insp.on_upstream(&packet(1, OK));
+        assert_eq!(slow(&insp), 0);
+        assert!(!insp.on_client(&packet(0, b"\x03SELECT 2")).close);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let _ = insp.on_upstream(&packet(1, OK));
+        assert_eq!(slow(&insp), 1);
+        // A reply with no command waiting counts nothing.
+        let _ = insp.on_upstream(&packet(2, OK));
+        assert_eq!(slow(&insp), 1);
+    }
 }
