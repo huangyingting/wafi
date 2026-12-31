@@ -273,7 +273,8 @@ jobs:
         with:
           key: nightly-ct-eq
       - name: ct_eq takes the same time whatever its inputs (dudect)
-        run: cargo test --release -p wafi-common --test it ct_eq_timing:: -- --ignored --nocapture
+        run: |
+          cargo test --release -p wafi-common --test it ct_eq_timing:: -- --ignored --nocapture
 
   # Advisories published since the last push: RustSec's database is
   # fetched afresh, every workspace checked (deny.toml).
