@@ -150,28 +150,31 @@ up every few hundred bytes, so a binary value of 100 KiB used to get four
 decoded variants that were near-copies of it, each analysed in full by
 every analyser. The decoder now records where each variant differs from
 the raw value (`DecodeResult::changes`: the ranges a decoding replaced,
-carried through each later decoding), and the engine reads such a variant
-only around those changes when the variant holds control bytes:
+carried through each later decoding), and the engine reads a variant that
+holds control bytes only around those changes:
 
 - A *segment* is a run of bytes between two control bytes (C0 controls
   other than tab, line feed, vertical tab, form feed and carriage return,
-  and DEL). No language the analysers read carries a construct across one:
-  they are syntax errors in JavaScript, SQL, XML and template expressions,
-  and end a shell command's name. Each change is read with the segment
-  around it, the control byte on each side included; parts closer than 16
-  bytes are read together (`variant_regions` in `lib.rs`).
-- When those parts would cover half of the variant or more, the variant is
-  read whole, as before. A text value has no control bytes and is one
-  segment, so every text value is read exactly as before; only binary
-  values with sparse changes are read in parts.
+  and DEL; outside comments and strings they are syntax errors in
+  JavaScript, SQL, XML and template expressions, and end a shell
+  command's name). Each change is read with the segment around it, the
+  control byte on each side included; parts closer than 16 bytes are read
+  together (`variant_regions` in `lib.rs`).
+- A variant with no control bytes (every text value), or whose one part
+  is the whole variant, is read whole, as before. The choice depends on no
+  share of the value, so padding cannot move it: padding in front only
+  extends the first segment.
 - A part whose bytes the parent variant (the one it was decoded from)
   already had, read in parts too, is not read again: only parts holding a
   change of the last decoding are new.
-- A segment read alone starts where the value does not (after a quote, or
-  with a comment opening it), so only its **High** findings count. A lower
-  finding becomes a `segment_finding` notice (§3.1), never a silent pass.
-  The tests are `encoded_attacks_in_binary_values_are_found_in_their_segments`
-  and `segment_findings_below_high_are_notices`
+- Reading in parts is a limit like a scan window: a construct can still
+  cross a control byte (a comment or a string holding one), and a segment
+  read alone starts where the value does not (after a quote, or with a
+  comment opening it). So only a segment's **High** findings count, and
+  every variant read in parts adds a `variant_segments` notice (§3.1):
+  never a silent pass. The tests are
+  `encoded_attacks_in_binary_values_are_found_in_their_segments` and
+  `reading_in_segments_is_reported`
   (`crates/wafi-semantic/tests/it/linearity.rs`).
 
 A caller that already has decoded variants (the `wafi-inspect` request
@@ -298,7 +301,7 @@ header's own RFC grammar, which an attack does not.
 | --- | --- | --- | --- |
 | `scan_bytes_truncated` | every analyser | the value is longer than the analyser's window and only the head and tail were read; windows are 16 KiB (`ldap`, `xpath`), 256 KiB (`xml`), 128 KiB (the rest) | size |
 | `decode_budget` | none (engine) | the decoder stopped at a depth, variant or byte budget | size |
-| `segment_finding` | the language that found it | a decoded variant of a binary value was read in segments (§2.1), and a segment had a finding below High, which a segment read alone cannot confirm | size |
+| `variant_segments` | none (engine) | a decoded variant holding control bytes was read only in the segments around its changes, where only High findings count (§2.1) | size |
 | `engine_work_budget` | none, or the language it stopped at | the engine's per-value budget of analysed bytes across all analysers and variants (`max_work_bytes`, 64 MiB) ran out | size |
 | `token_budget` | `sql` | more SQL tokens in one context than the grammar's budget (4,096, `sql/grammar.rs`) | **structural** |
 | `segment_budget` | `path` | more path segments than the budget (4,096) | **structural** |
@@ -1273,7 +1276,13 @@ attack slices identical; three `benign_full` requests lost an
 probe was already rejected); otherwise notices only. Reading segments
 with every tier counted would have added seven `benign_full` false
 positives (SQL comment truncations at a segment's start), hence High
-only.
+only. The `variant_segments` notice is new on 0.7% of `benign_full`
+requests (mostly binary raw bodies) and on 59 attack fields. A first
+version read a variant whole when its parts covered half of it; fuzzing
+found that padding then moved the choice (a sample read whole when short
+was read in parts, and silently missed, when padded), so the choice no
+longer depends on any share of the value, and reading in parts is
+always reported.
 
 **GraphQL and gRPC values through the WAF.** Cost (callgrind, 1 thread,
 400 requests over four GraphQL fixtures, guard plus WAF with engine.conf

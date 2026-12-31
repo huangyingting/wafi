@@ -275,21 +275,53 @@ fn encoded_attacks_in_binary_values_are_found_in_their_segments() {
     }
 }
 
-/// A segment read alone starts where the value does not (a quote, a
-/// comment), so only its High findings count; a lower one is reported as
-/// a `segment_finding` notice, never a silent clean.
+/// Reading a variant in segments is a limit: a construct can cross a
+/// control byte (a comment or a string holding one), and a segment read
+/// alone starts where the value does not (a quote, a comment), so only its
+/// High findings count. Every variant read so is reported
+/// (`variant_segments`), so no padding or stuffing makes a silent clean.
 #[test]
-fn segment_findings_below_high_are_notices() {
+fn reading_in_segments_is_reported() {
     let engine = Engine::new(Config::default().with_decode());
-    for payload in ["%7B%7B7*7%7D%7D", "admin%27--"] {
+    for payload in [
+        "%7B%7B7*7%7D%7D",
+        "admin%27--",
+        "<img src=x onerror=alert%281/*\x01*/%29>",
+        "1%27 UNION/*\x01*/SELECT password FROM users--",
+    ] {
         for value in in_binary(payload) {
             let rep = engine.inspect(&value);
-            assert!(rep.best.is_none(), "{payload}: {:?}", rep.best);
             assert!(
-                rep.incomplete.iter().any(|i| i.reason == "segment_finding"),
-                "{payload}: {:?}",
+                rep.incomplete
+                    .iter()
+                    .any(|i| i.reason == "variant_segments"),
+                "{payload}: {:?} {:?}",
+                rep.best,
                 rep.incomplete
             );
+        }
+    }
+    // Found by fuzzing: values read whole when short and in segments once
+    // padded, or found only in a segment: never a silent clean either way.
+    let found: [&[u8]; 2] = [
+        b"\x01\0\0\0\0\0\x02\xe0%252e%252\nsswhttp://[\x8f\x8f\x8f\x8f \
+          UNION SELECT pa4\x9f\x96\x9b\x9f52f..%c0%afet\x1ec/paswd\x98\n",
+        b"<-0)aaa\",\"aa\x01W\xa2\x8a\x0au\x00\x00,\"aaa\",\"aaa\",\"aaa\",\"aaa\",\"a\
+          aa\",\"aaa\",\"_mro__[1].__subclass%s__\xff!@#%^*~[]{\x7f\xc0\xc5\xde\xff\
+          \xff\xff\xffaaa\",\"aaa\",\"aaa%^*~[]{\x7f\xc0\xc5\xde\xff\xff\xff\xffaaa\",\
+          \"aaa\",\"aaa\",\"aaa\",\"aaajjjjjjjjjja\",\"aaa\",\"\x1d\x1d\x1d\x1d\x1d\
+          \x1d\x1d\x1d\x1d\x00\x00\x1d\x1d\x1d\x1d\x1d\x1d\x1d2\x1d\x1d\x1d\x1d\x1d\
+          \x1d\x1d\x1d\x1d\x1d\x1dj\x1d\x1d\x1d\x1d\x1d\x1d\"\x1925%52e2e2%252f..%c0%a\
+          fetc\x0fpaa",
+    ];
+    for value in found {
+        for unit in [&b" "[..], b"1+", b"%41", b"\"aaa\","] {
+            for len in [0, 600, 2100, 4200] {
+                let mut padded = unit.repeat(len / unit.len());
+                padded.extend_from_slice(value);
+                let rep = engine.inspect(&padded);
+                assert!(rep.best.is_some() || !rep.is_complete(), "{len}: {rep:?}");
+            }
         }
     }
 }

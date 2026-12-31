@@ -800,9 +800,8 @@ impl Engine {
         self.inspect(input).findings
     }
 
-    /// Analyse a decoded variant: whole, or, when it is binary and its
-    /// changes are sparse, only the segments around them
-    /// ([`variant_regions`], #171).
+    /// Analyse a decoded variant: whole, or, when it holds control bytes,
+    /// only the segments around its changes ([`variant_regions`], #171).
     #[allow(clippy::too_many_arguments)]
     fn inspect_variant(
         &self,
@@ -846,9 +845,12 @@ impl Engine {
             );
             return;
         };
-        // A segment read alone has a start the value does not have (a
-        // quote or a comment opening it), so only its High findings count;
-        // a lower one is a notice (`segment_finding`), never silent.
+        // A construct can still cross a control byte (a comment or string
+        // holding one), and a segment read alone has a start the value does
+        // not have (a quote or a comment opening it): reading in parts is a
+        // limit, reported as such (`variant_segments`), and only High
+        // findings count.
+        let scanned = regions.iter().map(|r| r.len()).sum();
         let languages = match per_lang.as_deref() {
             Some(slots) => languages.iter().fold(LanguageSet::EMPTY, |set, lang| {
                 match &slots[lang as usize] {
@@ -859,7 +861,12 @@ impl Engine {
             None => languages,
         };
         let mut found: [Option<DetailedFinding>; 13] = Default::default();
-        let mut notices = Vec::new();
+        let mut notices = vec![IncompleteInspection {
+            language: None,
+            reason: "variant_segments",
+            scanned_bytes: scanned,
+            input_bytes: variant.bytes.len(),
+        }];
         let mut unused = None;
         for r in regions {
             let part = &variant.bytes[r.clone()];
@@ -880,12 +887,7 @@ impl Engine {
                 continue;
             };
             if d.finding.tier < Tier::High {
-                notices.push(IncompleteInspection {
-                    language: Some(lang),
-                    reason: "segment_finding",
-                    scanned_bytes: variant.bytes.len(),
-                    input_bytes: variant.bytes.len(),
-                });
+                continue;
             } else if let Some(slots) = per_lang.as_deref_mut() {
                 let slot = &mut slots[lang as usize];
                 if slot
@@ -1048,9 +1050,9 @@ impl Engine {
 
 /// Whether `b` ends a segment of a binary value: a C0 control byte other
 /// than whitespace (tab, line feed, vertical tab, form feed, carriage
-/// return), or DEL. No language the analysers read carries a construct
-/// across one: they are syntax errors in JavaScript, SQL, XML and template
-/// expressions, and end a shell command's name (#171).
+/// return), or DEL. Outside comments and strings they are syntax errors
+/// in JavaScript, SQL, XML and template expressions, and end a shell
+/// command's name (#171).
 #[inline]
 fn is_segment_boundary(b: u8) -> bool {
     matches!(b, 0..=8 | 0x0e..=0x1f | 0x7f)
@@ -1060,11 +1062,12 @@ fn is_segment_boundary(b: u8) -> bool {
 /// value (already analysed whole) only at `changes`: each change with the
 /// segment around it, up to and including the boundary byte on each side
 /// ([`is_segment_boundary`]); parts closer than 16 bytes are joined.
-/// `None` (analyse the variant whole) when the parts would cover half of
-/// it or more: a text value is one segment, so only binary values with
-/// sparse changes are read in parts. Linear: each scan for a boundary
-/// stops at the previous part's end or the next change's start. With
-/// `new`, only the parts holding one of those changes are returned.
+/// `None` (analyse the variant whole) when one part is the whole variant,
+/// as for every text value. The choice depends on no share of the value,
+/// so padding cannot move it: padding in front only extends the first
+/// segment. Linear: each scan for a boundary stops at the previous part's
+/// end or the next change's start. With `new`, only the parts holding one
+/// of those changes are returned.
 fn variant_regions(
     bytes: &[u8],
     changes: &[std::ops::Range<usize>],
@@ -1075,7 +1078,6 @@ fn variant_regions(
         return None;
     }
     let mut regions: Vec<std::ops::Range<usize>> = Vec::new();
-    let mut covered = 0usize;
     for c in changes {
         let (a, b) = (c.start.min(bytes.len()), c.end.min(bytes.len()));
         let floor = regions.last().map_or(0, |r| r.end);
@@ -1083,12 +1085,10 @@ fn variant_regions(
             // Inside the previous part: extend it past this change.
             let last = regions.last_mut().expect("floor > 0");
             if b > last.end {
-                let end = bytes[b..]
+                last.end = bytes[b..]
                     .iter()
                     .position(|&x| is_segment_boundary(x))
                     .map_or(bytes.len(), |p| b + p + 1);
-                covered += end - last.end;
-                last.end = end;
             }
             continue;
         }
@@ -1101,18 +1101,12 @@ fn variant_regions(
             .position(|&x| is_segment_boundary(x))
             .map_or(bytes.len(), |p| b + p + 1);
         match regions.last_mut() {
-            Some(last) if start <= last.end + JOIN_GAP => {
-                covered += end - last.end;
-                last.end = end;
-            }
-            _ => {
-                covered += end - start;
-                regions.push(start..end);
-            }
+            Some(last) if start <= last.end + JOIN_GAP => last.end = end,
+            _ => regions.push(start..end),
         }
-        if 2 * covered >= bytes.len() {
-            return None;
-        }
+    }
+    if regions.len() == 1 && regions[0] == (0..bytes.len()) {
+        return None;
     }
     if let Some(new) = new {
         let mut k = 0;
