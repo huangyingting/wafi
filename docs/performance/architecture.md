@@ -705,6 +705,16 @@ parses nothing until asked.
   crate. Their Apache-2.0 origin (zentinel-modsec) is in the crate's
   NOTICE.
 
+**What a content classifier reads** (`fields`): `classifier_fields(&ir)`
+selects the values a model judges: the path, arguments, cookies, content
+headers, names that hold an operator (`json.user.$ne`), and the whole body
+where its values do not tell all (XML, uploads, an unknown type, a body
+error). It is the only definition: wafi-datasets builds its training and
+evaluation values with it (`examples/classifier_fields.rs`), so a model is
+never trained on a form of a value that the gateway does not send. A change
+here needs a new dataset and a new model. No model is wired into the gateway
+yet.
+
 **Stages** (`stage`): `trait Stage` with `id`, `version`, `reads` (which IR
 parts), `cost(ir)`, `max_tier`, `streaming`, `inspect(ir, ctx) -> Findings`,
 and optional per-value and per-chunk methods. A `Finding` has a kind, a tier

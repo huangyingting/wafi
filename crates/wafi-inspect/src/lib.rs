@@ -6,6 +6,8 @@
 //!   ([`model`], the parsers the WAF engine itself uses), and each value carries its decoded variants ([`decode`]), its
 //!   byte profile ([`profile`]) and room for prefilter marks. Every stage
 //!   reads the same parse.
+//! - [`fields`]: which of those values a content classifier reads, for
+//!   training and for live requests alike.
 //! - [`stage`]: the interface every inspector implements, and the findings
 //!   it returns.
 //! - [`cascade`]: runs stages by precedence, cheap first within one,
@@ -23,6 +25,7 @@
 
 pub mod cascade;
 pub mod decode;
+pub mod fields;
 pub mod graphql;
 pub mod ir;
 pub mod pipeline;
