@@ -1009,6 +1009,20 @@ fn nul_interleaved_run_end(input: &[u8], start: usize) -> Option<usize> {
     None
 }
 
+/// The bytes that can start a replacement of [`decode_unicode_escapes_with_profile`]:
+/// a UTF-7 shift, the lead bytes of the overlong and confusable forms, and `\`.
+/// Every other byte is copied as it is.
+const ESCAPE_LEADS: [bool; 256] = {
+    let mut table = [false; 256];
+    let leads = [b'+', b'\\', 0xc0, 0xc1, 0xe0, 0xe2, 0xe3, 0xef, 0xf0];
+    let mut k = 0;
+    while k < leads.len() {
+        table[leads[k] as usize] = true;
+        k += 1;
+    }
+    table
+};
+
 fn decode_unicode_escapes_with_profile(
     input: &[u8],
     profile: &ByteProfile,
@@ -1057,8 +1071,11 @@ fn decode_unicode_escapes_with_profile(
         let mut oct_count = 0usize;
         let mut k = 0usize;
         while k + 3 < input.len() && oct_count < 3 {
-            if input[k] == b'\\'
-                && matches!(input[k + 1], b'0'..=b'3')
+            let Some(skip) = find_byte(&input[k..input.len() - 3], b'\\') else {
+                break;
+            };
+            k += skip;
+            if matches!(input[k + 1], b'0'..=b'3')
                 && matches!(input[k + 2], b'0'..=b'7')
                 && matches!(input[k + 3], b'0'..=b'7')
             {
@@ -1073,7 +1090,17 @@ fn decode_unicode_escapes_with_profile(
 
     let mut i = 0;
     while i < input.len() {
-        let b = input[i];
+        let j = input[i..]
+            .iter()
+            .position(|&b| ESCAPE_LEADS[usize::from(b)])
+            .map_or(input.len(), |k| i + k);
+        if let Some(v) = out.as_mut() {
+            v.extend_from_slice(&input[i..j]);
+        }
+        i = j;
+        let Some(&b) = input.get(i) else {
+            break;
+        };
         // RFC 2152 UTF-7 shift sequences (`+<modified-b64>-`, e.g. `+ADw-` or full
         // `+ADwAcwBjAHIAaQBwAHQAPg-...-` UTF-16BE blocks) (#161).
         if has_plus
@@ -1657,18 +1684,25 @@ fn decode_base64_runs(input: &[u8], min_run: usize, mut out: Out) -> Option<Deco
         return None;
     }
     let mut i = 0usize;
+    // A run of `min_run` bytes, its padding among them, has at least this
+    // many data characters, so it covers one of every such stride of bytes.
+    let stride = min_run.saturating_sub(2).max(1);
+    // Bytes of `input` already in the output.
+    let mut copied = 0usize;
 
     // Scan Base64 runs where `=` is ONLY allowed as 1–2 trailing padding bytes
     // (never gluing `data=` onto a following Base64 value, #161).
-    while i < input.len() {
-        if !is_b64_data_char(input[i]) {
-            if let Some(v) = out.as_mut() {
-                v.push(input[i]);
-            }
-            i += 1;
+    while i + stride <= input.len() {
+        let probe = i + stride - 1;
+        if !is_b64_data_char(input[probe]) {
+            i = probe + 1;
             continue;
         }
-        let start = i;
+        let mut start = probe;
+        while start > i && is_b64_data_char(input[start - 1]) {
+            start -= 1;
+        }
+        i = probe + 1;
         while i < input.len() && is_b64_data_char(input[i]) {
             i += 1;
         }
@@ -1682,14 +1716,15 @@ fn decode_base64_runs(input: &[u8], min_run: usize, mut out: Out) -> Option<Deco
         if run.len() >= min_run
             && let Some(decoded) = decode_b64_run_or_subruns(run, min_run)
         {
+            if let Some(v) = out.as_mut() {
+                v.extend_from_slice(&input[copied..start]);
+            }
             out.put(input, start..i, &decoded);
-            continue;
-        }
-        if let Some(v) = out.as_mut() {
-            v.extend_from_slice(run);
+            copied = i;
         }
     }
-    if out.buf.is_some() {
+    if let Some(v) = out.as_mut() {
+        v.extend_from_slice(&input[copied..]);
         return out.finish();
     }
     // The folded lines decode as one value: one splice for all of it.
@@ -1779,6 +1814,18 @@ fn decode_spaced_hex_runs(input: &[u8], mut out: Out) -> Option<Decoded> {
     }
     let mut i = 0usize;
     while i < input.len() {
+        // A run's first pair is followed by a space: skip to the next such.
+        let next = input
+            .get(i + 2..)
+            .and_then(|rest| find_byte(rest, b' '))
+            .map_or(input.len(), |k| i + k);
+        if let Some(v) = out.as_mut() {
+            v.extend_from_slice(&input[i..next]);
+        }
+        i = next;
+        if i >= input.len() {
+            break;
+        }
         if i + 2 < input.len()
             && is_hex(input[i])
             && is_hex(input[i + 1])
