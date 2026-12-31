@@ -288,10 +288,12 @@ telemetry-noise check (`has_local_telemetry_noise`) reads the match alone,
 never what surrounds it, and only demotes findings below High; and a file
 header exempts nothing. Until 2026-12-31 a value that began like a PNG,
 JPEG, gzip, ZIP or PDF file lost its Medium findings, so 33 forged bytes let
-`;id` through (issue #193). What the removal costs, measured: 2 more Medium
-findings in 10,680 gzip files read as raw values, and on the evaluation's
-106,525 benign requests one more refusal (a compressed telemetry beacon
-sent without a Content-Type).
+`;id` through (issue #193). What the removal costs, measured: on 4,390 real
+PNG, JPEG, PDF, ZIP and gzip files sent through the default rules, no
+refusal more as a multipart file part and one more as a raw body (a PNG); on
+the evaluation's 106,525 benign requests, one more (a compressed telemetry
+beacon sent without a Content-Type). Both are raw bodies read as form
+fields, with the finding in the field that starts with the file header.
 The invariant test: High samples behind forged file headers, control
 bytes, noise and CSP wrappers stay High.
 
