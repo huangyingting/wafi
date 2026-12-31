@@ -164,31 +164,43 @@ fn calibration(value: &[u8], passes: usize) -> u64 {
     h
 }
 
-/// A 100 KiB random binary value (an upload): 1.29 G instructions per
-/// inspect before the shared `find_ci`, 0.47 G after, 0.40 G with the
-/// exact scans of 2026-12-30 (on 3dea0aa). The bound catches a return to whole-value
-/// scans per needle or per probe (#157 follow-up, #171).
+/// Random printable ASCII of `len` bytes (no control bytes: a text value).
+fn random_text(len: usize) -> Vec<u8> {
+    random_binary(b"", len)
+        .iter()
+        .map(|b| 0x20 + b % 95)
+        .collect()
+}
+
+/// A 100 KiB random value: binary (an upload, with a PNG or gzip header or
+/// none) or printable text. The binary value cost 1.29 G instructions per
+/// inspect before the shared `find_ci`, 0.47 G after, 0.40 G with the exact
+/// scans of 2026-12-30 (#157 follow-up), 0.42 G on 05f5cd78 and 93 M once
+/// strict JavaScript probes stop at their first syntax error and decoded
+/// variants of binary values are read around their changes (#171). Random
+/// text has no control bytes, so its variants are read whole: 630 M, then
+/// 293 M.
 ///
 /// It is a ratio, not seconds: each inspect is timed against the same
 /// calibration work over the same bytes, interleaved, best of seven each,
-/// so a loaded machine slows both sides. One inspect is about 8.5 to 10x
-/// the calibration on the dev machine (up to about 1.3x more under heavy
-/// contention, while the inspect alone went from 60 to 190 ms); the bound
-/// leaves that headroom and still fails a doubling (f58316e's 0.68 G
-/// measured 14 to 15x before the exact scans; 0.72 G on 3dea0aa).
+/// so a loaded machine slows both sides. On the dev machine a binary
+/// inspect is about 1.6x the calibration (6.6x on 05f5cd78) and a text one
+/// about 4x (up to about 1.3x more under heavy contention); the bounds
+/// leave that headroom and still fail a return to whole-variant reads.
 #[test]
 fn random_binary_value_is_cheap() {
     const CALIBRATION_PASSES: usize = 64;
-    const MAX_RATIO: f64 = 16.0;
     std::thread::Builder::new()
         .stack_size(2 << 20)
         .spawn(|| {
             let engine = Engine::new(Config::default().with_decode());
-            for header in [
-                &b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR"[..],
-                b"\x1f\x8b\x08\0\0\0\0\0\0\x03",
-            ] {
-                let value = random_binary(header, 100 * 1024);
+            let values = [
+                ("PNG", random_binary(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR", 100 * 1024), 4.0),
+                ("gzip", random_binary(b"\x1f\x8b\x08\0\0\0\0\0\0\x03", 100 * 1024), 4.0),
+                ("headerless", random_binary(b"", 100 * 1024), 4.0),
+                ("text", random_text(100 * 1024), 9.0),
+            ];
+            for (name, value, max_ratio) in values {
                 let (mut inspect, mut calib) = (f64::MAX, f64::MAX);
                 for _ in 0..7 {
                     let s = Instant::now();
@@ -202,10 +214,10 @@ fn random_binary_value_is_cheap() {
                     calib = calib.min(s.elapsed().as_secs_f64());
                 }
                 let ratio = inspect / calib;
-                eprintln!("100 KiB random binary: inspect {inspect:.4}s, calibration {calib:.4}s, ratio {ratio:.2}");
+                eprintln!("100 KiB random {name}: inspect {inspect:.4}s, calibration {calib:.4}s, ratio {ratio:.2}");
                 assert!(
-                    ratio < MAX_RATIO,
-                    "100 KiB random binary took {inspect:.3}s, {ratio:.1}x the calibration (bound {MAX_RATIO})"
+                    ratio < max_ratio,
+                    "100 KiB random {name} took {inspect:.3}s, {ratio:.1}x the calibration (bound {max_ratio})"
                 );
             }
         })

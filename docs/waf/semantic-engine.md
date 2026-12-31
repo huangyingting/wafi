@@ -755,7 +755,7 @@ Tests (`crates/wafi-semantic/tests`):
 | `budget_and_exemption_invariants.rs` | rule 1 and rule 2 of §3: padding never yields a silent clean pass, forged headers and noise never drop a High finding |
 | `robustness.rs` | budgets, exemptions, mutation retention, business-content benign rows |
 | `reported_payload_rows.rs` | the payload rows of past security reviews at Medium with decoding, and the rules each design change must keep (`budgets_are_not_findings`, `shell_commands_must_be_runnable`, `business_context_rows_expected_tiers`, ...) |
-| `linearity.rs` | every analyser, the decoder and `detect_request` grow linearly on pathological inputs (2 MiB stack); a 100 KiB random binary value stays cheap |
+| `linearity.rs` | every analyser, the decoder and `detect_request` grow linearly on pathological inputs (2 MiB stack); a 100 KiB random binary or text value stays cheap; encoded attacks in binary values are found in their segments |
 | `response.rs` | the response scanner: chunk boundaries do not change findings, redaction, opt-in PII |
 | `declarative.rs` | the declarative pilot (see its document) |
 
@@ -798,14 +798,17 @@ The A/B script writes its per-request verdicts under
 
 ## 10. Known gaps and next steps
 
-- **Decoded variants cost a full pass each.** A 100 KiB random binary
-  value costs about 247 M instructions with decoding: the raw pass about
-  45 M, the decoder 29 M, and four decoded near-copies (incidental `%xx`
-  and escapes in random bytes) about 45 M each. Analysing each variant
-  only around its decoded splices would remove most of it, but changes
-  verdicts (an analyser's state, such as an open quote, crosses the
-  splices) and must pass the padding invariant and the benign baseline
-  before it can be adopted.
+- **The cost of a random value.** A 100 KiB random binary value costs
+  about 92 M instructions per inspect with decoding (with a PNG header;
+  111 M without one): the raw value about 50 M, the decoder 30 M, and its
+  decoded variants, read around their changes (§2.1), 12 M. Most of the
+  rest is the shell analyser (about 19 M a pass on random bytes: its
+  parse and the judgement of every command it finds) and whole-value
+  case-insensitive scans in several analysers. A random printable text
+  value costs about 290 M: text has no control bytes, so its decoded
+  near-copies (incidental `+`, `%xx` and `&...;` in random text) are each
+  read whole, about 69 M a pass. The target is under 50 M for either
+  (issue #171).
 - **Coverage.** A hand-labelled sample of PayloadsAllTheThings misses
   (§11.7) points at the sensitive-file list (LFI), MSSQL
   `declare`/`exec`, `HAVING`, FreeMarker's square-bracket syntax and a few
@@ -1243,6 +1246,34 @@ three slices):
 v2.4 (`300af96`) on the same runs: `benign_hard` 2.89 G, `benign_full`
 664 M; what remains of the gap is v2.5's deeper decoder (depth 4, 16
 variants, Base64 sub-runs).
+
+**Breakout probes and binary variants (2026-12-31, issue #171).** Two
+changes, measured with callgrind per `Engine::inspect` of a 100 KiB value
+with decoding:
+
+- The XSS analyser's JavaScript quote-breakout probes (and the NoSQL
+  analyser's) parse the code after a quote strictly: an invalid token, or
+  an unterminated string before the last token, rejects it. The lexer
+  read the whole 16 KiB / 1,024-token budget first; it now stops at the
+  first such token, and a budget counts only when lexing reached it.
+- Decoded variants of binary values are read around their changes, a
+  segment between control bytes at a time, only High findings counting
+  (§2.1).
+
+| Value | `05f5cd78` | Strict probes | Variants in segments |
+| --- | ---: | ---: | ---: |
+| random bytes with a PNG header | 418 M | 289 M | 92 M |
+| random bytes, no header | 544 M | | 111 M |
+| random printable text | 630 M | 293 M | 290 M |
+
+Verdicts, per field of every `val` slice of wafi-datasets (as
+`semantic_eval` extracts them, `Engine::inspect` with decoding): the
+attack slices identical; three `benign_full` requests lost an
+`xss.over_budget` Medium (a token budget the lexer had reached after the
+probe was already rejected); otherwise notices only. Reading segments
+with every tier counted would have added seven `benign_full` false
+positives (SQL comment truncations at a segment's start), hence High
+only.
 
 **GraphQL and gRPC values through the WAF.** Cost (callgrind, 1 thread,
 400 requests over four GraphQL fixtures, guard plus WAF with engine.conf
