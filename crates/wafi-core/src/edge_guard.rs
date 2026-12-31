@@ -14,7 +14,7 @@ use wafi_http::body::Body;
 use wafi_http::router::middleware::Next;
 use wafi_http::router::{ConnectInfo, Request, State};
 use wafi_http::router::{IntoResponse, Response};
-use wafi_http_types::{HeaderMap, HeaderValue, StatusCode, Uri, Version, header};
+use wafi_http_types::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, Version, header};
 
 use crate::App;
 use crate::ext::{
@@ -26,7 +26,7 @@ use crate::reqlog::RequestRecord;
 use crate::scope::ScopeKey;
 use crate::security::audit::SecurityEvent;
 use crate::security::policy::{Facts, normalize_path};
-use crate::security::{Decision, Denial, Notes, RequestContext, challenge};
+use crate::security::{Decision, Denial, Notes, RequestContext, challenge, is_browser_navigation};
 use crate::sites::RouteMatch;
 use crate::waf::{Mode, RequestHead, Verdict};
 
@@ -212,8 +212,43 @@ pub async fn waf_verdict(
     (format!("{}:{rules}", mode.as_str()), denial)
 }
 
-/// A challenge rule matched and the client holds no clearance: browsers get
-/// the proof-of-work page, other clients a plain refusal.
+/// What a challenged request that is no page load is told.
+const CHALLENGE_REQUIRED: &str =
+    "browser challenge required: load a page of this site in a browser to pass it";
+
+/// The refusal of a challenged script, API or XHR request: the site's error
+/// format, or JSON.
+fn challenge_required(handler: Option<&dyn SiteHandler>) -> Response {
+    let info = ErrorInfo {
+        status: StatusCode::FORBIDDEN,
+        category: Category::Blocked,
+        code: "challenge_required",
+        message: CHALLENGE_REQUIRED,
+        retry_after: None,
+    };
+    let mut response = match handler {
+        Some(_) => render_error(handler, &info),
+        None => (
+            info.status,
+            [(header::CONTENT_TYPE, "application/json")],
+            format!(
+                r#"{{"error":{{"code":"{}","message":"{}"}}}}"#,
+                info.code, info.message
+            ),
+        )
+            .into_response(),
+    };
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        HeaderName::from_static("x-wafi-challenge-required"),
+        HeaderValue::from_static("pow"),
+    );
+    response
+}
+
+/// A challenge rule matched and the client holds no clearance: page loads get
+/// the proof-of-work page, other requests a refusal naming the challenge.
 fn challenge_response(
     app: &App,
     ctx: &RequestContext,
@@ -238,27 +273,14 @@ fn challenge_response(
     );
     app.security.audit.record(event.rule(rule));
     app.metrics.rejected.with_label_values(&["challenge"]).inc();
-    let browser = req
-        .headers()
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.contains("text/html"));
-    if !browser {
-        let denial = Denial {
-            status: 403,
-            source: "rule",
-            rule: Some(rule.to_string()),
-            action: "challenge",
-            retry_after: None,
-        };
-        let mut response = denial_response(&denial, handler);
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        return response;
+    if !is_browser_navigation(req.headers()) {
+        return challenge_required(handler);
     }
     let policy = app.security.policy.load();
-    let difficulty = policy.challenge.difficulty;
+    let score = policy.reputation.as_ref().map_or(0.0, |r| {
+        app.security.reputation.current(ctx.ip, r.half_life_ms())
+    });
+    let difficulty = policy.challenge.difficulty_for(score);
     let user_agent = req
         .headers()
         .get(header::USER_AGENT)

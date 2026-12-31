@@ -2144,11 +2144,29 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" 127.0.0.1:9101/admin/v1/securit
 
 ### Bots
 
-* **Challenge** (`action = "challenge"`): browsers get a page that solves a
-  SHA-256 proof of work (difficulty 16 ≈ 65k hashes, well under a second)
-  and receive an HttpOnly clearance cookie bound to their network and
-  User-Agent for `[challenge] ttl_secs`. Other clients get a plain 403, so
+* **Challenge** (`action = "challenge"`): a browser loading a page
+  (`Sec-Fetch-Mode: navigate`, or without that header `Accept: text/html`)
+  gets a page that solves a SHA-256 proof of work (difficulty 16 ≈ 65k
+  hashes, well under a second) and receives an HttpOnly clearance cookie
+  bound to its network and User-Agent for `[challenge] ttl_secs`. Every
+  other request without that cookie (scripts, XHR and API calls) is refused
+  with 403 and `X-Wafi-Challenge-Required: pow`, as JSON
+  (`{"error":{"code":"challenge_required",...}}`; an LLM site answers in its
+  own error format). Neither kind of request passes without the cookie, so
   scope challenges to browser sites.
+* **Harder work for a bad reputation**: with `[reputation]` and
+  `[challenge] max_difficulty` set, a client's page asks one more bit (twice
+  the work) for each `score_per_bit` points of its score, up to the maximum.
+  The work is set when the page is served, from that address's score; a
+  clearance already earned stays valid. Unset, every client is asked
+  `difficulty`.
+
+  ```toml
+  [challenge]
+  difficulty = 16
+  max_difficulty = 20       # difficulty to 24; needs [reputation]
+  score_per_bit = 5         # 1-1000
+  ```
 * **Crawler verification**: `verified_bot = true` holds when the
   User-Agent claims Googlebot, Bingbot, Applebot, Yandex, Baidu, Petal,
   Naver or Sogou (or a `[[bots]]` entry) and reverse DNS ends in the

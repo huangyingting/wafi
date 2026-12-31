@@ -655,8 +655,32 @@ async fn browsers_solve_the_challenge_and_get_a_clearance() {
     assert!(html.contains(&format!("<script nonce=\"{nonce}\">")));
     assert!(html.contains("value=\"/shop/cart?item=7\""));
 
-    // API clients get a plain refusal instead of a page.
-    assert_eq!(gw.status("app.test", "/shop", "198.51.100.20").await, 403);
+    // Scripts, XHR and API calls are refused too, told what is required.
+    let api = gw.get("app.test", "/shop", "198.51.100.20").await;
+    let xhr = gw
+        .http
+        .get(format!("{}/shop", gw.url))
+        .header("host", "app.test")
+        .header("x-forwarded-for", "198.51.100.20")
+        .header("accept", "text/html")
+        .header("sec-fetch-mode", "cors")
+        .send()
+        .await
+        .unwrap();
+    for refused in [api, xhr] {
+        assert_eq!(refused.status(), 403);
+        assert_eq!(refused.headers()["x-wafi-challenge-required"], "pow");
+        assert_eq!(refused.headers()["content-type"], "application/json");
+        assert_eq!(refused.headers()["cache-control"], "no-store");
+        let body = refused.text().await.unwrap();
+        let body: Value = wafi_common::json::from_str(&body).unwrap();
+        assert_eq!(body["error"]["code"], "challenge_required");
+    }
+    // A site with an error format of its own keeps it.
+    let llm = gw.get("llm.test", "/shop", "198.51.100.20").await;
+    assert_eq!(llm.status(), 403);
+    assert_eq!(llm.headers()["x-wafi-challenge-required"], "pow");
+    assert!(llm.text().await.unwrap().contains("challenge_required"));
 
     let no_redirects = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -729,6 +753,78 @@ async fn browsers_solve_the_challenge_and_get_a_clearance() {
             .iter()
             .any(|e| e["source"] == "challenge" && e["detail"] == "invalid challenge solution")
     );
+}
+
+#[tokio::test]
+async fn a_bad_reputation_is_asked_for_more_work() {
+    let gw = Gateway::start(
+        r#"
+        [challenge]
+        difficulty = 4
+        max_difficulty = 7
+        score_per_bit = 5
+
+        [reputation]
+        half_life_secs = 86400      # no decay while the test counts
+
+        [[rules]]
+        name = "shop"
+        action = "challenge"
+        when = { path = ["/shop"] }
+        "#,
+        |_| {},
+    )
+    .await;
+    let token = async |client: &str| {
+        let html = gw
+            .http
+            .get(format!("{}/shop", gw.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", client)
+            .header("user-agent", "Mozilla/5.0")
+            .header("accept", "text/html")
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let token = html
+            .split("name=\"token\" value=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap();
+        token.to_string()
+    };
+    let bits = |token: &str| token.split('.').nth(2).unwrap().to_string();
+    let post = async |token: &str, nonce: String| {
+        let body = [("token", token.to_string()), ("nonce", nonce)];
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+            .post(format!("{}/.wafi/challenge", gw.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", "198.51.100.30")
+            .header("user-agent", "Mozilla/5.0")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(wafi_common::form::to_string(body).unwrap())
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    let first = token("198.51.100.30").await;
+    assert_eq!(bits(&first), "4");
+    // Each wrong solution is 3 points: a bit more for each 5.
+    for want in ["4", "5", "5", "6", "7", "7", "7"] {
+        assert_eq!(post(&first, wrong_nonce(&first)).await, 403);
+        assert_eq!(bits(&token("198.51.100.30").await), want);
+    }
+    assert_eq!(bits(&token("198.51.100.31").await), "4");
+    let harder = token("198.51.100.30").await;
+    assert_eq!(post(&harder, solve(&harder)).await, 303);
 }
 
 #[tokio::test]

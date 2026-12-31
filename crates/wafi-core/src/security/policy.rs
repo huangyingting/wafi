@@ -1694,11 +1694,7 @@ impl Policy {
 
         let challenge = file.challenge;
         if let Some(c) = &challenge {
-            ensure!(
-                (1..=24).contains(&c.difficulty),
-                "challenge.difficulty must be 1-24"
-            );
-            ensure!(c.ttl_secs >= 60, "challenge.ttl_secs must be at least 60");
+            c.validate(file.reputation.is_some())?;
         }
         let reputation = file
             .reputation

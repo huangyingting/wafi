@@ -103,6 +103,8 @@ unless = { verified_bot = true }
 # [challenge]
 # difficulty = 16       # leading zero bits; +1 doubles the work
 # ttl_secs = 3600       # how long a clearance cookie lasts
+# max_difficulty = 20   # more work for a bad reputation (needs [reputation]) ...
+# score_per_bit = 5     # ... one bit per so many points of its score
 
 # Extra crawlers verified by DNS (built in: googlebot, bingbot, applebot,
 # yandexbot, baiduspider, petalbot, naver, sogou).
