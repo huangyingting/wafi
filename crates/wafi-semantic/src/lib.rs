@@ -511,8 +511,8 @@ impl Engine {
         self.inspect_with_languages(input, self.config.languages)
     }
 
-    /// Inspect `input` reusing caller-supplied pre-decoded variants (e.g. from
-    /// `wafi-inspect`'s shared decoder), avoiding duplicate decoding (#161, #167).
+    /// Inspect `input` reusing caller-supplied pre-decoded variants,
+    /// avoiding duplicate decoding (#161, #167).
     pub fn inspect_with_variants(
         &self,
         input: &[u8],
