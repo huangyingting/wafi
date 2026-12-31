@@ -190,7 +190,8 @@ sequenceDiagram
    - The response's status and Content-Type against the contract (and
      `writeOnly` fields when the response body is inspected).
    - The provenance Bloom filter fed with the object IDs the response gave
-     out.
+     out. Whether the request's own ID had been issued is judged as the
+     request arrives, since its response usually names it.
    - The BOLA counters (`MiniHll`, the per-endpoint baseline, stepping, the
      `401/403/404` ratio, Redis synchronisation).
 

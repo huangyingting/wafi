@@ -764,6 +764,8 @@ struct ApiRequestMeta {
     principal_id: Option<String>,
     actor: crate::api::ActorIdentity,
     matched_op: Option<Arc<crate::api::Operation>>,
+    /// The object the request names, for BOLA.
+    access: Option<crate::api::ObjectAccess>,
 }
 
 fn capture_api_request_meta(
@@ -808,6 +810,21 @@ fn capture_api_request_meta(
         .extensions()
         .get::<crate::api::ApiOperation>()
         .map(|o| Arc::clone(&o.operation));
+    let access = api.bola.as_ref().and_then(|bola| {
+        let mut access = crate::api::extract_object_access(
+            req.method().as_str(),
+            &normalize_path(req.uri().path()),
+            &query,
+            &headers,
+            matched_op.as_deref(),
+            principal_id.as_deref(),
+            &bola.config.id_query_params,
+        )?;
+        // Before the request is forwarded: its response names the object.
+        access.unissued =
+            Some(bola.is_unissued_object(&actor, &access, crate::security::state::now()));
+        Some(access)
+    });
     ApiRequestMeta {
         query,
         content_type,
@@ -816,6 +833,7 @@ fn capture_api_request_meta(
         principal_id,
         actor,
         matched_op,
+        access,
     }
 }
 
@@ -907,15 +925,7 @@ fn record_post_response(
             {
                 bola.record_visit(&meta.actor, op.id, now);
             }
-            if let Some(access) = crate::api::extract_object_access(
-                method.as_str(),
-                path,
-                &meta.query,
-                &meta.headers,
-                meta.matched_op.as_deref(),
-                meta.principal_id.as_deref(),
-                &bola.config.id_query_params,
-            ) {
+            if let Some(access) = meta.access.clone() {
                 let security = app.security.clone();
                 let api_owned = Arc::clone(api);
                 let site_owned = site_name.to_string();

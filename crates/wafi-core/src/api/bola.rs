@@ -620,6 +620,10 @@ pub struct ObjectAccess {
     pub numeric_id: Option<u64>,
     /// True when the extracted object ID equals the caller's own `principal.id`.
     pub matches_principal: bool,
+    /// Whether the session had not been issued the ID when the request
+    /// arrived. The response usually names the object asked for, so this is
+    /// judged before it is read; `None`: judged when observed.
+    pub unissued: Option<bool>,
 }
 
 /// Return the ASCII-digit slice if `raw` is an unsigned or `'+'`-signed non-empty decimal integer.
@@ -791,6 +795,7 @@ pub fn extract_object_access(
                     cluster_id_hash: cluster_hash(&hash_parts),
                     numeric_id: last_numeric,
                     matches_principal: all_match_principal,
+                    unissued: None,
                 });
             }
         }
@@ -838,6 +843,7 @@ pub fn extract_object_access(
             cluster_id_hash: cluster_hash(&hash_parts),
             numeric_id: last_numeric,
             matches_principal: all_match_principal,
+            unissued: None,
         });
     }
 
@@ -878,6 +884,7 @@ pub fn extract_object_access(
                     cluster_id_hash,
                     numeric_id: last_num,
                     matches_principal: all_match,
+                    unissued: None,
                 });
             }
         }
@@ -1607,7 +1614,9 @@ impl BolaTracker {
             (distinct_lim, None)
         };
 
-        let unissued = self.is_unissued_object(actor, access, now);
+        let unissued = access
+            .unissued
+            .unwrap_or_else(|| self.is_unissued_object(actor, access, now));
 
         // Evaluate orthogonal BOLA signals.
         let trigger: Option<(BolaReason, BolaSeverity)> =

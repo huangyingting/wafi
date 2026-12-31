@@ -5,7 +5,9 @@
 //! encodings and JSON media types, and bodies cut short. In `redact` and
 //! `block` mode personal data never reaches the client: what cannot be
 //! inspected is refused (502/503), never passed on unread. In `detect` mode
-//! the response passes unchanged.
+//! the response passes unchanged. Then the checks an API description adds
+//! (`writeOnly` properties, object provenance) and the record-count
+//! baseline.
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -20,6 +22,31 @@ use wafi_gateway::{Settings, build};
 
 const EMAIL: &str = "bob.builder@example.com";
 const MAX_BYTES: usize = 4096;
+const PASSWORD: &str = "hunter2-hunter2";
+
+const ACCOUNTS_API: &str = r#"
+openapi: 3.0.3
+info: {title: accounts, version: "1"}
+paths:
+  /account: &account
+    get:
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name: {type: string}
+                  password: {type: string, writeOnly: true}
+  /account-gzip: *account
+  /account-latin1: *account
+  /account-clean: *account
+  /orders/{order_id}:
+    get:
+      parameters: [{name: order_id, in: path, required: true, schema: {type: integer}}]
+"#;
 
 fn gzip(data: &[u8]) -> Vec<u8> {
     let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -130,6 +157,54 @@ fn scripted(path: &str) -> Vec<u8> {
             out.extend_from_slice(b.as_bytes());
             out
         }
+        "/gzip-large" => {
+            // Under the inspection limit inflated, a few bytes on the wire.
+            let b = gzip(json_with_email(3000).as_bytes());
+            with(
+                head("application/json", "content-encoding: gzip\r\n", b.len()),
+                &b,
+            )
+        }
+        "/deep" => {
+            let b = format!(
+                "{}{{\"email\":\"{EMAIL}\"}}{}",
+                "[".repeat(200),
+                "]".repeat(200)
+            );
+            with(head("application/json", "", b.len()), b.as_bytes())
+        }
+        p if p.starts_with("/rows?n=") => {
+            let n: usize = p["/rows?n=".len()..].parse().unwrap();
+            let b = format!("[{}]", vec![r#"{"n":1}"#; n].join(","));
+            with(head("application/json", "", b.len()), b.as_bytes())
+        }
+        p @ ("/account" | "/account-gzip" | "/account-latin1" | "/account-clean") => {
+            let b = match p {
+                "/account-clean" => r#"{"name":"bob"}"#.to_string(),
+                _ => format!(r#"{{"name":"bob","password":"{PASSWORD}"}}"#),
+            };
+            match p {
+                "/account-gzip" => {
+                    let b = gzip(b.as_bytes());
+                    with(
+                        head("application/json", "content-encoding: gzip\r\n", b.len()),
+                        &b,
+                    )
+                }
+                "/account-latin1" => with(
+                    head("application/json; charset=iso-8859-1", "", b.len()),
+                    b.as_bytes(),
+                ),
+                _ => with(head("application/json", "", b.len()), b.as_bytes()),
+            }
+        }
+        p if p.starts_with("/orders/") => {
+            let b = match &p["/orders/".len()..] {
+                "101" => r#"[{"order_id":101},{"order_id":102}]"#.to_string(),
+                id => format!(r#"{{"order_id":{id}}}"#),
+            };
+            with(head("application/json", "", b.len()), b.as_bytes())
+        }
         _ => b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_vec(),
     }
 }
@@ -164,23 +239,39 @@ async fn upstream() -> SocketAddr {
 
 struct Gateway {
     url: String,
-    _dir: Scratch,
+    dir: Scratch,
     http: reqwest::Client,
 }
 
 async fn gateway(mode: &str) -> Gateway {
-    let dir = wafi_common::scratch::Scratch::dir("wafi-api-response");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("policy.toml"),
-        format!(
+    gateway_with(
+        &format!(
             "[sites.app.api]\ndiscover = true\n[sites.app.api.sensitive_data]\nsample = 1.0\n\
              max_bytes = {MAX_BYTES}\ndetectors = [\"default\"]\nmode = \"{mode}\"\n"
         ),
+        None,
     )
-    .unwrap();
+    .await
+}
+
+/// A gateway with [`ACCOUNTS_API`] as the site's description, the API in
+/// `mode`, and `extra` in the policy.
+async fn described(mode: &str, extra: &str) -> Gateway {
+    let file = Scratch::file("wafi-api-accounts", "yaml");
+    std::fs::write(file.path(), ACCOUNTS_API).unwrap();
+    let policy = format!(
+        "[sites.app.api]\nmode = \"{mode}\"\nopenapi = \"{}\"\n{extra}",
+        file.path().display()
+    );
+    gateway_with(&policy, None).await
+}
+
+async fn gateway_with(policy: &str, body_budget: Option<usize>) -> Gateway {
+    let dir = wafi_common::scratch::Scratch::dir("wafi-api-response");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("policy.toml"), policy).unwrap();
     let up = upstream().await;
-    let config = Config {
+    let mut config = Config {
         sites: vec![Site {
             name: "app".into(),
             hosts: vec!["app.test".into()],
@@ -198,6 +289,9 @@ async fn gateway(mode: &str) -> Gateway {
         },
         ..Config::default()
     };
+    if let Some(bytes) = body_budget {
+        config.edge.max_buffered_body_bytes = bytes;
+    }
     let gw = build(Settings::new(config, KeyStore::from_entries(vec![]))).unwrap();
     gw.spawn_tasks();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -206,12 +300,43 @@ async fn gateway(mode: &str) -> Gateway {
     tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     Gateway {
         url: format!("http://{addr}"),
-        _dir: dir,
+        dir,
         http: reqwest::Client::new(),
     }
 }
 
 impl Gateway {
+    /// Status, `Content-Type` and body as sent.
+    async fn raw(&self, path: &str) -> (u16, String, Vec<u8>) {
+        let r = self
+            .http
+            .get(format!("{}{path}", self.url))
+            .header("host", "app.test")
+            .send()
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        let content_type = r
+            .headers()
+            .get("content-type")
+            .map_or_else(String::new, |v| v.to_str().unwrap().to_string());
+        let body = r.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
+        (status, content_type, body)
+    }
+
+    /// Whether the audit log comes to hold `needle` (it is written in the
+    /// background).
+    async fn audited(&self, needle: &str) -> bool {
+        let file = self.dir.join("audit.jsonl");
+        for _ in 0..200 {
+            if std::fs::read_to_string(&file).is_ok_and(|s| s.contains(needle)) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        false
+    }
+
     /// Status and the body as the client would read it (decompressed when
     /// the gateway passed a compressed body on, UTF-16 decoded too).
     async fn get(&self, path: &str) -> (u16, String) {
@@ -320,5 +445,141 @@ async fn detect_mode_changes_nothing() {
             body.contains(EMAIL),
             "{path}: the response was altered in detect mode"
         );
+    }
+}
+
+/// What `redact` and `block` refuse because they cannot read it, `detect`
+/// passes on as it came.
+#[tokio::test]
+async fn detect_mode_passes_what_cannot_be_inspected() {
+    let gw = gateway("detect").await;
+    for path in [
+        "/gzip-bomb",
+        "/bad-gzip",
+        "/unknown-coding",
+        "/utf16",
+        "/deep",
+    ] {
+        let (status, body) = gw.get(path).await;
+        assert_eq!(status, 200, "{path}");
+        assert!(body.contains(EMAIL), "{path}: altered in detect mode");
+    }
+    // Cut short by the upstream, it is never passed off as complete.
+    let cut = gw
+        .http
+        .get(format!("{}/truncated", gw.url))
+        .header("host", "app.test")
+        .send()
+        .await;
+    if let Ok(response) = cut {
+        assert!(response.bytes().await.is_err(), "a whole response");
+    }
+    assert_eq!(gateway("redact").await.get("/deep").await.0, 502);
+}
+
+#[tokio::test]
+async fn detect_mode_records_what_it_sees() {
+    let gw = gateway("detect").await;
+    assert_eq!(gw.get("/small").await.0, 200);
+    assert!(
+        gw.audited("sensitive data observed in JSON response").await,
+        "a detection is audited"
+    );
+    assert_eq!(gw.get("/malformed").await.0, 200);
+    assert!(
+        gw.audited("sensitive data observed in malformed JSON response")
+            .await,
+        "a detection in what does not parse is audited"
+    );
+}
+
+/// A redacted body is UTF-8 whatever the upstream sent, and says so.
+#[tokio::test]
+async fn redacted_utf16_is_declared_utf8() {
+    let gw = gateway("redact").await;
+    let (status, content_type, body) = gw.raw("/utf16").await;
+    assert_eq!(status, 200);
+    assert_eq!(content_type, "application/json; charset=utf-8");
+    let body = String::from_utf8(body).unwrap();
+    assert!(body.contains("REDACTED") && !body.contains(EMAIL), "{body}");
+}
+
+/// Inflating a compressed response counts against the body budget.
+#[tokio::test]
+async fn a_compressed_response_needs_the_budget_to_be_inspected() {
+    for (mode, want) in [("redact", 503), ("detect", 200)] {
+        let policy = format!(
+            "[sites.app.api]\n[sites.app.api.sensitive_data]\nsample = 1.0\n\
+             max_bytes = {MAX_BYTES}\nmode = \"{mode}\"\n"
+        );
+        let gw = gateway_with(&policy, Some(1024)).await;
+        let (status, body) = gw.get("/gzip-large").await;
+        assert_eq!(status, want, "{mode}");
+        assert_eq!(body.contains(EMAIL), want == 200, "{mode}");
+    }
+}
+
+/// Far more records than the operation has been returning is reported.
+#[tokio::test]
+async fn a_response_of_far_more_records_than_usual_is_reported() {
+    let gw = gateway_with(
+        "[sites.app.api]\n[sites.app.api.sensitive_data]\nsample = 1.0\n\
+         excessive_min_samples = 3\nexcessive_min_records = 5\nmode = \"detect\"\n",
+        None,
+    )
+    .await;
+    for _ in 0..4 {
+        assert_eq!(gw.get("/rows?n=2").await.0, 200);
+    }
+    assert_eq!(gw.get("/rows?n=100").await.0, 200);
+    assert!(gw.audited("api:excessive_data").await);
+}
+
+/// A `writeOnly` property in a response is advisory unless the policy says
+/// to block it, whatever the API's mode.
+#[tokio::test]
+async fn write_only_properties_leave_only_where_the_policy_allows() {
+    const BLOCK: &str = "[sites.app.api.policy]\nwrite_only_data_exposure = \"block\"\n";
+    let gw = described("block", BLOCK).await;
+    for path in ["/account", "/account-gzip", "/account-latin1"] {
+        let (status, body) = gw.get(path).await;
+        assert_eq!(status, 502, "{path}");
+        assert!(!body.contains(PASSWORD), "{path}");
+    }
+    assert_eq!(gw.get("/account-clean").await.0, 200);
+
+    let gw = described("block", "").await;
+    for path in ["/account", "/account-gzip", "/account-latin1"] {
+        let (status, body) = gw.get(path).await;
+        assert_eq!(status, 200, "{path}");
+        assert!(body.contains(PASSWORD), "{path}: altered");
+    }
+}
+
+/// Object ids a response gave the session are its own to ask for; another
+/// one, once answered, gets the session blocked on the operation, though
+/// that answer names it too.
+#[tokio::test]
+async fn object_ids_are_learned_from_responses() {
+    for (provenance, after) in [(true, 403), (false, 200)] {
+        let gw = described(
+            "block",
+            &format!("[sites.app.api.bola]\nmode = \"block\"\nprovenance = {provenance}\n"),
+        )
+        .await;
+        for id in [101, 102, 101] {
+            assert_eq!(gw.get(&format!("/orders/{id}")).await.0, 200, "{id}");
+        }
+        assert_eq!(gw.get("/orders/999").await.0, 200);
+        // The verdict on an answered request is recorded after it.
+        let mut status = 0;
+        for _ in 0..100 {
+            status = gw.get("/orders/102").await.0;
+            if status == after {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(status, after, "provenance = {provenance}");
     }
 }
