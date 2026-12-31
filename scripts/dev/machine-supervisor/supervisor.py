@@ -52,6 +52,9 @@ STATE_DIR = os.environ.get("WAFI_MACHINE_STATE", "/var/lib/wafi-machine")
 LOG_DIR = "/var/log/wafi-jobs"
 SRC, TARGET, CACHE = "/mnt/src", "/mnt/target", "/mnt/cache"
 TESTDATA, CARGO_HOME = "/mnt/testdata", "/mnt/cargo-home"
+# A rig's own SSH key (vms.py writes it on the rig's three VMs) and the
+# hosts' user it signs in as (the VMs' admin, with passwordless sudo).
+RIG_KEY, RIG_USER = "/opt/wafi-machine/rig/id_ed25519", "wafiadmin"
 # What a job sees (bind mounts into its container).
 WORK_SRC, WORK_TARGET, WORK_TESTDATA, WORK_LOG = "/work/src", "/work/target", "/work/testdata", "/work/.log"
 JOB_HOME = "/home/wafi"
@@ -417,10 +420,24 @@ class Job:
             "TESTDATA": WORK_TESTDATA,
             "WAFI_JOB_ID": self.id, "WAFI_JOB_SLOT": ",".join(map(str, self.slots)), "WAFI_MACHINE": sup.m.name,
         }
-        # A rig's job (on the client) reaches the proxy and the backend at these.
-        for vm in sup.record_base.get("vms", []):
-            if vm.get("role") in ("proxy", "client", "backend"):
-                env[f"WAFI_RIG_{vm['role'].upper()}"] = vm["ip"]
+        # A rig's job (on the client) reaches the proxy and the backend at
+        # these, signing in as WAFI_RIG_USER with the rig's own key (in the
+        # job's ~/.ssh).
+        rig = [vm for vm in sup.record_base.get("vms", []) if vm.get("role") in ("proxy", "client", "backend")]
+        for vm in rig:
+            env[f"WAFI_RIG_{vm['role'].upper()}"] = vm["ip"]
+        ssh_dir = None
+        if rig and os.path.exists(RIG_KEY):
+            env["WAFI_RIG_USER"] = RIG_USER
+            ssh_dir = os.path.join(self.log_dir, "ssh")
+            os.makedirs(ssh_dir, mode=0o700, exist_ok=True)
+            shutil.copyfile(RIG_KEY, os.path.join(ssh_dir, "id_ed25519"))
+            with open(os.path.join(ssh_dir, "config"), "w") as f:
+                f.write(f"Host {' '.join(vm['ip'] for vm in rig)}\n  User {RIG_USER}\n"
+                        "  StrictHostKeyChecking accept-new\n")
+            for name in ("", "id_ed25519", "config"):
+                os.chown(os.path.join(ssh_dir, name), JOB_UID, JOB_UID)
+            os.chmod(os.path.join(ssh_dir, "id_ed25519"), 0o600)
         env.update(spec["env"])
         # --init: a PID 1 that passes signals on, so a cancel stops the job at once.
         cmd = ["docker", "run", "-d", "--init", "--name", self.container, "--label", f"wafi-job={self.id}",
@@ -429,6 +446,8 @@ class Job:
                "-v", f"{self.tree}:{WORK_SRC}", "-v", f"{self.target}:{WORK_TARGET}",
                "-v", f"{TESTDATA}:{WORK_TESTDATA}", "-v", f"{CARGO_HOME}:{JOB_HOME}/.cargo",
                "-v", f"{self.log_dir}:{WORK_LOG}", "-w", os.path.join(WORK_SRC, spec["workdir"])]
+        if ssh_dir:
+            cmd += ["-v", f"{ssh_dir}:{JOB_HOME}/.ssh"]
         if spec["privileged"]:
             # The end-to-end tests: XDP, network namespaces, kTLS, Docker
             # (the host's daemon), pinned BPF maps (the host's bpffs); the

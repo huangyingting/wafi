@@ -88,7 +88,9 @@ def http(method, url, data=None, headers=None, timeout=60, ok=(200, 201, 202, 20
             # A role assignment made minutes ago (a new machine's identity)
             # can be in force for one request and not yet for the next:
             # give it two minutes more.
-            if e.code == 403 and b"AuthorizationPermissionMismatch" in body and rbac_waited < 120:
+            # (A HEAD request's 403 has no body to tell why.)
+            if (e.code == 403 and (b"AuthorizationPermissionMismatch" in body or (method == "HEAD" and not body))
+                    and rbac_waited < 120):
                 time.sleep(15)
                 rbac_waited += 15
                 attempt -= 1  # not one of the retries of throttling

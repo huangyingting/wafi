@@ -158,6 +158,7 @@ max = 2
 slots = 2                                # cores and memory split evenly
 image = "build"
 max_hours = 24
+idle_minutes = 6                         # a new machine's ~4 min + what a warm target saves a gate (1.3 min)
 
 [class.quiet]
 sizes_by_cpu = { icelake = "Standard_D8ds_v5", zen4 = "Standard_D8ads_v6", cobalt = "Standard_D8pds_v6" }
@@ -439,6 +440,22 @@ stateDiagram-v2
   log says whether the label's target directory was warm or cold, and the
   first job of a new machine how many seconds the machine took from its
   request to ready, so the setting can be checked against real runs.
+
+  Measured on 2026-12-31 (dev at db669720 with the gate profile without
+  LTO and nextest), `scripts/test/gate.sh test` on one slot of a D48ds_v5
+  in centralindia, the same label twice:
+
+  | Run | Machine | deps step | test step (build) | the job |
+  | --- | --- | --- | --- | --- |
+  | cold | new: ready 139 s after the request | 27 s | 186 s (2 min 31 s) | 8 min 0 s from the request |
+  | warm | the same, 30 s later | 1 s | 136 s (1 min 49 s) | 3 min 26 s |
+
+  A warm target directory saves about 1.3 minutes of the gate itself, a
+  machine that exists the 2–4 minutes of a new one (103 to 139 s to ready
+  in these runs, plus the request): so `build` stays 6 minutes. The warm
+  build still recompiles the workspace's own crates (1 min 49 s against
+  2 min 31 s cold), which is why the saving is small; quiet, rig and fuzz
+  gain less still.
 - **Spot eviction**: the supervisor watches the instance metadata service's
   scheduled events; on a `Preempt` notice it marks running jobs `evicted`,
   uploads their logs, and marks the machine `evicted`. `machine run`
@@ -884,8 +901,15 @@ PID 1 (signals reach the command, so a cancel stops it at once), and:
 - the environment: `WAFI_TEST_DATA=/work/testdata` (and `TESTDATA`),
   `WAFI_TEST_GUARD_MODEL=/work/testdata/guard-model`, `WAFI_JOB_ID`,
   `WAFI_JOB_SLOT`, `WAFI_MACHINE`, on a rig `WAFI_RIG_PROXY`,
-  `WAFI_RIG_CLIENT`, `WAFI_RIG_BACKEND` (the private IPs), then the spec's
-  `env`;
+  `WAFI_RIG_CLIENT`, `WAFI_RIG_BACKEND` (the private IPs) and
+  `WAFI_RIG_USER`, then the spec's `env`;
+- on a rig, the rig's own SSH key and an SSH config for its three hosts in
+  the job's `~/.ssh`: `ssh $WAFI_RIG_PROXY ...` signs in to the proxy host
+  as its admin user, with passwordless sudo. The rig's hosts are stock
+  Ubuntu: the job installs what each role needs there (the proxies,
+  `wrk`, the backend's nginx: `scripts/perf/proxies/proxy.sh`,
+  `client.sh`, `backend.sh`), and it all goes with the rig. No rig image
+  is needed;
 - the network: Docker's bridge, which cannot reach the instance metadata
   service; a **privileged** job instead gets the host's network,
   `--privileged` (XDP programs, network namespaces, kTLS), the host's

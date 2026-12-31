@@ -265,6 +265,10 @@ def cloud_init(c, rig_key=None):
         ("/opt/wafi-machine/image", c["image_ref"] + "\n", None),
     ]
     if rig_key:
+        # The job on the client signs in to the rig's three hosts as their
+        # admin user (passwordless sudo) with this key: the rig's roles
+        # (scripts/perf/proxies/proxy.sh, backend.sh, client.sh) install
+        # their engines on the stock hosts, which go when the rig goes.
         priv, pub = rig_key
         files += [("/opt/wafi-machine/rig/id_ed25519", priv, None), ("/opt/wafi-machine/rig/id_ed25519.pub", pub, None)]
     out = ["#cloud-config", "package_update: true", "packages: [docker.io, git, zstd]", "write_files:"]
@@ -275,7 +279,11 @@ def cloud_init(c, rig_key=None):
         else:
             out.append("    content: |")
             out += ["      " + line for line in content.rstrip("\n").split("\n")]
-    out += ["runcmd:", "  - [modprobe, tls]", "  - [systemctl, daemon-reload]", "  - [systemctl, restart, docker]",
+    run = ["  - [modprobe, tls]", "  - [systemctl, daemon-reload]", "  - [systemctl, restart, docker]"]
+    if rig_key:
+        run = ["  - [chmod, '0600', /opt/wafi-machine/rig/id_ed25519]",
+               "  - [sh, -c, 'cat /opt/wafi-machine/rig/id_ed25519.pub >> /home/wafiadmin/.ssh/authorized_keys']"] + run
+    out += ["runcmd:", *run,
             "  - [systemctl, enable, --now, wafi-machine-supervisor]",
             f"  - [docker, pull, -q, \"{c['image_ref']}\"]"]
     return "\n".join(out) + "\n"
