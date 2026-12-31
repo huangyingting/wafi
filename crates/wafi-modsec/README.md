@@ -21,7 +21,7 @@ new CRS releases; it has since diverged far from upstream (below).
 ## Working on it
 
 ```bash
-cargo test --release -p wafi-modsec                  # unit and engine tests (about 1,200)
+cargo test --profile gate -p wafi-modsec                  # unit and engine tests (about 1,200)
 scripts/test/crs-conformance.sh                            # CRS regression corpus, pinned release
 scripts/test/crs-conformance.sh v4.33.0                    # the corpus of another CRS release (report only)
 ```
@@ -31,7 +31,7 @@ The ModSecurity v3 and Coraza suites run with fetched data
 
 ```bash
 scripts/test/testdata/fetch.sh
-WAFI_TEST_DATA=~/wafi-work/testdata cargo test --release -p wafi-modsec --test 'ext_*'
+WAFI_TEST_DATA=~/wafi-work/testdata cargo test --profile gate -p wafi-modsec --test 'ext_*'
 ```
 
 The conformance suite runs every case of the CRS regression corpus (the

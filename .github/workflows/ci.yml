@@ -89,12 +89,6 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-    # The release profile without thin LTO and with parallel code
-    # generation: the same code and the same optimisation level, built in a
-    # fraction of the time on a small runner.
-    env:
-      CARGO_PROFILE_RELEASE_LTO: "false"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     strategy:
       fail-fast: false
       matrix:
@@ -147,10 +141,6 @@ jobs:
   conformance:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-    # As in test: the release profile built faster, the same code.
-    env:
-      CARGO_PROFILE_RELEASE_LTO: "false"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     strategy:
       fail-fast: false
       matrix:
@@ -200,10 +190,6 @@ jobs:
   e2e:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    # As in test: the release profile built faster, the same code.
-    env:
-      CARGO_PROFILE_RELEASE_LTO: "false"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: scripts/dev/install-tools.sh rust

@@ -480,7 +480,7 @@ WAFI_TEST_DATA=~/wafi-work/testdata ./scripts/security-audit-tests.sh --with-ext
 (cd tools/compare && cargo test --release)
 
 # 5. The portable (no run-time SIMD) path, and cargo-fuzz
-WAFI_SIMD=portable cargo test --release -p <crate>
+WAFI_SIMD=portable cargo test --profile gate -p <crate>
 fuzz/run.sh 60
 ```
 
@@ -504,7 +504,7 @@ fuzz/run.sh 60
 one per crate (the semantic and grammar engines share one; each group's
 targets are listed in the script), among them `wafi-inspect`'s `ir` suite
 (the body processors' salvage, budgets and decoding), which the table
-counts under WAF body parsing. The semantic and grammar suites run in
-`--release`, because their linearity checks bound time. The unit tests
+counts under WAF body parsing. The semantic and grammar suites run
+optimised (the `gate` profile), because their linearity checks bound time. The unit tests
 named in the table run with their crate's tests
-(`cargo test --release -p <crate>`).
+(`cargo test --profile gate -p <crate>`).

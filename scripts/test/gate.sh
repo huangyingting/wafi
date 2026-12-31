@@ -6,7 +6,7 @@
 #
 #   scripts/test/gate.sh [step]...   (in order; no step: test suites crs e2e clippy fmt)
 #
-#   test        cargo test --workspace --release, strict (WAFI_TEST_STRICT=1:
+#   test        cargo test --workspace, strict (WAFI_TEST_STRICT=1:
 #               a missing dependency fails the test) with every dependency:
 #               the test data, the guard model, the regex and ssdeep reference
 #               programs, the CRS corpus, Redis (plain, AUTH, ACL, TLS) and
@@ -17,14 +17,17 @@
 #               base, waf, core, or rest (every crate in none of the others)
 #   suites      every crate's ext_* conformance runner, strict, with counts
 #   crs         scripts/test/crs-conformance.sh (exact pass count)
-#   e2e         the release gateway end to end: proxy-e2e.py,
+#   e2e         the gateway end to end: proxy-e2e.py,
 #               console-smoke.sh, acme-pebble-check.sh, xdp.sh (one e2e at
 #               a time on the machine: they use fixed ports)
 #   clippy      cargo clippy --workspace --all-targets -D warnings
 #   fmt         cargo fmt --all --check
 #
+# Every step builds with Cargo.toml's [profile.gate]: the release profile's
+# optimisation level without LTO, built several times faster.
+#
 # Environment:
-#   OUT          report.txt and logs/ go here (default target/gate)
+#   OUT          report.txt and logs/ go here (default target/gate-report)
 #   TESTDATA     the test data, fetched there (default $WAFI_TEST_DATA or
 #                ~/wafi-work/testdata)
 #   GATE_APPEND  set: add to report.txt and leave the final line to the
@@ -36,12 +39,13 @@
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT" || exit 1
-OUT=${OUT:-$ROOT/target/gate}
+OUT=${OUT:-$ROOT/target/gate-report}
 TESTDATA=${TESTDATA:-${WAFI_TEST_DATA:-$HOME/wafi-work/testdata}}
 mkdir -p "$OUT/logs" "$TESTDATA"
 [ -n "${GATE_APPEND:-}" ] || : > "$OUT/report.txt"
 [ $# -gt 0 ] || set -- test suites crs e2e clippy fmt
 export CARGO_TERM_COLOR=never
+PROFILE=gate
 
 say() { echo "$*" | tee -a "$OUT/report.txt"; }
 # Totals of the "test result:" lines of a log.
@@ -136,20 +140,20 @@ test_step() {
   # wafi-core's test hooks, for the groups that build wafi-core.
   { has wafi-core || has wafi-gateway; } && features=(--features wafi-core/test-hooks)
   deps; redis_up
-  run "$name" cargo test --release --no-fail-fast "${packages[@]}" "${features[@]}"
+  run "$name" cargo test --profile "$PROFILE" --no-fail-fast "${packages[@]}" "${features[@]}"
   # The shared state through Redis with a password (URL and password apart).
   if has wafi-gateway && [ -f "$REDIS/auth.env" ]; then
     # shellcheck disable=SC1091 # written by redis-servers.sh
     (set -a; source "$REDIS/auth.env"; set +a
-      run "$name-redis-auth" cargo test --release -p wafi-gateway "${features[@]}" --test shared_state)
+      run "$name-redis-auth" cargo test --profile "$PROFILE" -p wafi-gateway "${features[@]}" --test shared_state)
   fi
   local portable=()
   has wafi-common && portable+=(-p wafi-common)
   has wafi-modsec && portable+=(-p wafi-modsec)
-  [ ${#portable[@]} -gt 0 ] && WAFI_SIMD=portable run "$name-portable" cargo test --release "${portable[@]}" --lib
+  [ ${#portable[@]} -gt 0 ] && WAFI_SIMD=portable run "$name-portable" cargo test --profile "$PROFILE" "${portable[@]}" --lib
   if has wafi-classifier; then
     for isa in portable x86-64-v3 x86-64-v4; do
-      WAFI_CLASSIFIER_ISA=$isa run "$name-classifier-$isa" cargo test --release -p wafi-classifier --test reference
+      WAFI_CLASSIFIER_ISA=$isa run "$name-classifier-$isa" cargo test --profile "$PROFILE" -p wafi-classifier --test reference
     done
   fi
   return 0
@@ -166,17 +170,17 @@ for step in "$@"; do
         [ ${#args[@]} -gt 0 ] || continue
         crate=$(basename "$(dirname "$dir")"); features=()
         [ "$crate" = wafi-core ] && features=(--features test-hooks)
-        run "suites-$crate" cargo test --release -p "$crate" "${features[@]}" "${args[@]}" -- --nocapture
+        run "suites-$crate" cargo test --profile "$PROFILE" -p "$crate" "${features[@]}" "${args[@]}" -- --nocapture
         grep -E "^[a-zA-Z0-9_ .:/-]+: [0-9]+ (passed|cases)|passed.*(failed|unsupported)|FEWER" \
           "$OUT/logs/suites-$crate.log" | grep -v "^test result:" | sort -u | head -20 | sed 's/^/  /' >> "$OUT/report.txt"
       done ;;
-    crs) run crs scripts/test/crs-conformance.sh; tail -5 "$OUT/logs/crs.log" >> "$OUT/report.txt" ;;
+    crs) run crs env PROFILE="$PROFILE" scripts/test/crs-conformance.sh; tail -5 "$OUT/logs/crs.log" >> "$OUT/report.txt" ;;
     e2e)
       # Fixed ports: one e2e at a time on the machine.
       exec {e2e_lock}>/tmp/wafi-gate-e2e.lock
       flock -n "$e2e_lock" || { say "   e2e: waiting for another gate's e2e"; flock "$e2e_lock"; }
-      if run e2e-build cargo build --release -p wafi-gateway; then
-        bin=${CARGO_TARGET_DIR:-$ROOT/target}/release
+      if run e2e-build cargo build --profile "$PROFILE" -p wafi-gateway; then
+        bin=${CARGO_TARGET_DIR:-$ROOT/target}/$PROFILE
         run e2e-proxy python3 scripts/test/proxy-e2e.py --binary "$bin/wafi-gateway"
         run e2e-console env GW="$bin/wafi-gateway" scripts/test/console-smoke.sh
         # Docker without a new login when the docker group is new.

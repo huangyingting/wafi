@@ -207,6 +207,6 @@ Each is in the `.known` ratchets with its reason.
 
 ```bash
 python3 -I scripts/waf/feature-inventory.py          # gaps table; full TSV in ~/wafi-work/reports
-WAFI_TEST_DATA=~/wafi-work/testdata cargo test --release -p wafi-modsec --test 'ext_*' -- --nocapture
+WAFI_TEST_DATA=~/wafi-work/testdata cargo test --profile gate -p wafi-modsec --test 'ext_*' -- --nocapture
 scripts/test/crs-conformance.sh
 ```

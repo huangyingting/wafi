@@ -142,10 +142,10 @@ scripts/dev/vm.sh <label> <worktree> [step]...   # layer 1 on the build VM, for 
 scripts/dev/daily.sh                             # layer 2 by hand: fuzz, differential, callgrind, WAF detection
 SMOKE=1 RIG=<n> scripts/eval/all.sh              # layer 3 smoke: rig scripts still work
 
-# Inner loops (release builds use LTO; use --lib / --test <target>):
-cargo test --release -p <crate>
-WAFI_SIMD=portable cargo test --release -p <crate>
-scripts/test/testdata/fetch.sh && WAFI_TEST_DATA=<dir> cargo test --release -p <crate> --test 'ext_*'
+# Inner loops (the gate profile: release's optimisation without LTO; use --lib / --test <target>):
+cargo test --profile gate -p <crate>
+WAFI_SIMD=portable cargo test --profile gate -p <crate>
+scripts/test/testdata/fetch.sh && WAFI_TEST_DATA=<dir> cargo test --profile gate -p <crate> --test 'ext_*'
 scripts/test/security-audit-tests.sh             # security invariants & audit
 scripts/test/deny.sh                             # dependency advisories, licences, duplicates (cargo-deny)
 scripts/waf/regression.sh --fetch                # WAF detection vs scripts/waf/baseline.json

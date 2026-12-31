@@ -45,9 +45,9 @@ cargo test -p wafi-llm --test guard_invariants --test request_limits --test sse_
 echo "==> [10/12] wafi-wasm: WASM plugin sandbox isolation & resource limits"
 cargo test -p wafi-wasm --test plugins
 
-echo "==> [11/12] wafi-semantic, wafi-grammar: no silent clean, FP guards that cannot drop an attack, linear lexers, response leaks (timing bounds need --release)"
-cargo test --release -p wafi-semantic --test budget_and_exemption_invariants --test robustness --test linearity --test response --test declarative
-cargo test --release -p wafi-grammar --test engine
+echo "==> [11/12] wafi-semantic, wafi-grammar: no silent clean, FP guards that cannot drop an attack, linear lexers, response leaks (timing bounds need an optimised build)"
+cargo test --profile gate -p wafi-semantic --test budget_and_exemption_invariants --test robustness --test linearity --test response --test declarative
+cargo test --profile gate -p wafi-grammar --test engine
 
 echo "==> [12/12] wafi-gateway: end-to-end edge, auth, CRS updater, LLM guard & security integration"
 cargo test -p wafi-gateway --test security --test scopes --test edge_security --test admin_auth --test upstream_auth --test crs_update --test llm_guard --test api_response_inspection --test grpc_framing --test admin_contract --test websocket_hostile --test h2_response_framing --test admin_xdp_feeds
@@ -58,13 +58,13 @@ if [[ "$WITH_EXT" == "1" ]]; then
         exit 1
     fi
     echo "==> [EXT 1/4] wafi-common external conformance (IDNA/WPT/YAML/Test262)"
-    cargo test --release -p wafi-common --test 'ext_*'
+    cargo test --profile gate -p wafi-common --test 'ext_*'
     echo "==> [EXT 2/4] wafi-core external conformance (JSONTestSuite/MaxMind/protocols)"
-    cargo test --release -p wafi-core --test 'ext_*'
+    cargo test --profile gate -p wafi-core --test 'ext_*'
     echo "==> [EXT 3/4] wafi-classifier external conformance (safetensors)"
-    cargo test --release -p wafi-classifier --test 'ext_*'
+    cargo test --profile gate -p wafi-classifier --test 'ext_*'
     echo "==> [EXT 4/4] wafi-modsec upstream ModSecurity / libinjection / digest regression suites"
-    cargo test --release -p wafi-modsec --test 'ext_*'
+    cargo test --profile gate -p wafi-modsec --test 'ext_*'
 fi
 
 echo "ALL SECURITY AUDIT TEST SUITES PASSED."

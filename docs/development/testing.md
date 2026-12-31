@@ -25,6 +25,7 @@ Contents:
 
 - [When each test runs: four layers](#when-each-test-runs-four-layers)
 - [Strict mode: a skipped test is a failed test](#strict-mode-a-skipped-test-is-a-failed-test)
+- [Build profiles](#build-profiles)
 - [Layer 0: before a commit](#layer-0-before-a-commit)
 - [Layer 1: the gate, before every push](#layer-1-the-gate-before-every-push)
 - [Layer 2: every night](#layer-2-every-night)
@@ -81,6 +82,34 @@ or `None` when it is unset, and panics with "`<VARIABLE>` is not set
 asks for it through this function. Layer 1 runs strict and provides every
 dependency; a plain `cargo test` on a laptop still skips them.
 
+## Build profiles
+
+The tests build with Cargo's `gate` profile (`Cargo.toml`), not with
+`release`:
+
+| Profile | Optimisation | LTO | Code-generation units | Used by |
+| --- | --- | --- | --- | --- |
+| `release` | 3 | thin | 1 | release packages, benchmarks, performance measurements |
+| `gate` | 3 (inherited from `release`) | off | 16 | `scripts/test/gate.sh` (every step, so CI), `scripts/test/quick.sh`, test runs by hand |
+
+The code is optimised as much as in a release, so a test with a time bound
+(the linearity, hostile-body and declarative-engine timing tests) sees the
+speed it would see in a release. What the profile drops is the link-time
+optimisation: with thin LTO and one code-generation unit, every test
+binary had the whole program optimised again at link time. Building every
+test of the workspace from nothing took 67 minutes on an 8-core machine
+under `release` and 10 minutes under `gate`; after a change to
+`wafi-gateway`, 25 minutes and 2.5.
+
+```bash
+cargo test --profile gate -p <crate>     # the gate's build of one crate's tests
+cargo build --profile gate -p wafi-gateway   # target/gate/wafi-gateway, as the gate's e2e step uses
+```
+
+The linker is the toolchain's default, `rust-lld` (the default on
+x86_64-unknown-linux-gnu since Rust 1.90). mold links the largest test
+binary in 0.12 s against lld's 0.24 s: too little to be worth another tool.
+
 ## Layer 0: before a commit
 
 ```bash
@@ -110,7 +139,7 @@ the build VM both run it. Without steps it runs them all, in this order:
 | `fmt` | `cargo fmt --all --check` |
 
 The summary goes to `report.txt`, each step's output to `logs/<step>.log`
-(under `OUT`, default `target/gate`). The tools are the machine's: a C
+(under `OUT`, default `target/gate-report`). The tools are the machine's: a C
 compiler, libpcre2, Go, redis-server, openssl, Python, and for `e2e` Chrome,
 Docker, clang and sudo; `scripts/dev/build-vm-provision.sh` installs them on
 the build VM.
@@ -276,9 +305,9 @@ section); `fetch.sh --source upstream` fetches them from their origins.
 
 ```bash
 scripts/test/testdata/fetch.sh                      # every suite into ~/wafi-work/testdata
-WAFI_TEST_DATA=~/wafi-work/testdata cargo test --release -p wafi-modsec --test 'ext_*' -- --nocapture
-WAFI_TEST_DATA=~/wafi-work/testdata cargo test --release -p wafi-common --test 'ext_*'
-WAFI_TEST_CORAZA=~/wafi-work/testdata/coraza cargo test --release -p wafi-modsec --test ext_coraza_engine -- --nocapture
+WAFI_TEST_DATA=~/wafi-work/testdata cargo test --profile gate -p wafi-modsec --test 'ext_*' -- --nocapture
+WAFI_TEST_DATA=~/wafi-work/testdata cargo test --profile gate -p wafi-common --test 'ext_*'
+WAFI_TEST_CORAZA=~/wafi-work/testdata/coraza cargo test --profile gate -p wafi-modsec --test ext_coraza_engine -- --nocapture
 ```
 
 Each runner skips cleanly when its variable is unset, so a plain
