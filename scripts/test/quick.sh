@@ -68,6 +68,7 @@ fi
 
 echo "== fmt"
 cargo fmt --all --check
+scripts/test/check-ids.sh
 if grep -qE '^(scripts/dev/machine|infra/machines)' <<<"$files"; then
   echo "== machine scheduler unit tests"
   python3 -m unittest discover -s scripts/dev/machinelib/tests -t scripts/dev

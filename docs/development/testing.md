@@ -231,7 +231,7 @@ the build VM both run it. Without steps it runs them all, in this order:
 | `crs` | `scripts/test/crs-conformance.sh`: the OWASP CRS corpus, exact pass count |
 | `e2e` | the release gateway end to end, one at a time (they use fixed ports): `scripts/test/proxy-e2e.py`, `scripts/test/console-smoke.sh` (the console in headless Chrome), `scripts/test/acme-pebble-check.sh` (certificates from Pebble, Let's Encrypt's test CA), `scripts/test/xdp.sh` (the XDP filter in a network namespace) |
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
-| `fmt` | `cargo fmt --all --check` |
+| `fmt` | `cargo fmt --all --check`, then `scripts/test/check-ids.sh`: the repository is public, so no Azure account identifier (subscription, tenant, client id) may appear in it; random-looking GUIDs in `infra/`, `docs/`, `scripts/`, `.github/` and `deploy/` fail unless they are well-known public ids, and the locally configured account's ids fail anywhere |
 
 The summary goes to `report.txt`, each step's output to `logs/<step>.log`
 (under `OUT`, default `target/gate-report`). The tools are the machine's: cargo-nextest, a C

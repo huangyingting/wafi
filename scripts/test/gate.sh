@@ -23,7 +23,8 @@
 #               console-smoke.sh, acme-pebble-check.sh, xdp.sh (one e2e at
 #               a time on the machine: they use fixed ports)
 #   clippy      cargo clippy --workspace --all-targets -D warnings
-#   fmt         cargo fmt --all --check
+#   fmt         cargo fmt --all --check, and scripts/test/check-ids.sh (no
+#               Azure account ids in the public repository)
 #
 # Every step builds with Cargo.toml's [profile.gate]: the release profile's
 # optimisation level without LTO, built several times faster.
@@ -225,7 +226,7 @@ for step in "$@"; do
       fi
       exec {e2e_lock}>&- ;;
     clippy) run clippy cargo clippy --workspace --all-targets -- -D warnings ;;
-    fmt) run fmt cargo fmt --all --check ;;
+    fmt) run fmt cargo fmt --all --check; run ids scripts/test/check-ids.sh ;;
     *) say "unknown step $step" ;;
   esac
 done
