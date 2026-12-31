@@ -72,7 +72,7 @@ SAID=$RGID/providers/Microsoft.Storage/storageAccounts/$SA
 REAPER=wafi-machines-reaper
 SELF_DELETE=wafi-machine-self-delete
 DEFENDER_FREE=wafi-machine-defender-free
-CONTAINERS=(slots machines tickets jobs cache usage)
+CONTAINERS=(slots machines tickets jobs cache usage persist)
 changes=0
 
 if [ $teardown = 1 ]; then

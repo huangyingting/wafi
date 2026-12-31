@@ -49,6 +49,8 @@ class ClassSpec:
     # Its jobs take the machine down when they end (one-off work: a
     # measurement, a fuzz campaign, a rig run); machine run --no-down keeps it.
     down: bool = False
+    # The Cargo profiles whose dependency bundle its jobs use by default.
+    cache: tuple[str, ...] = ("release",)
 
     def size_choices(self, cpu: str | None) -> tuple[str, ...]:
         """The sizes to try, in order, for a machine of this class (one
@@ -125,7 +127,7 @@ _OPTIONAL_DEFAULTS = {"max_jobs_per_owner": 2, "poll_seconds": 10, "heartbeat_se
 _CLASS_KEYS = {
     "sizes": list, "sizes_by_cpu": dict, "default_cpu": str, "images_by_cpu": dict, "roles": dict,
     "max": int, "slots": int, "image": str, "max_hours": (int, float), "region": str, "idle_minutes": int,
-    "down": bool,
+    "down": bool, "cache": list,
 }
 _REGION = re.compile(r"^[a-z][a-z0-9]{2,40}$")
 # registry/path@sha256:<digest>: a tag can move, a digest cannot.
@@ -260,6 +262,8 @@ def parse(data: dict, path: str = DEFAULT_PATH) -> Inventory:
             _image(where, f"images_by_cpu.{cpu}", by_cpu[cpu])
         if "region" in c and not _REGION.match(c["region"]):
             raise ConfigError(f"{where}: region {c['region']!r} is not an Azure region name")
+        if not all(isinstance(p, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", p) for p in c.get("cache", [])):
+            raise ConfigError(f"{where}: cache must list Cargo profile names, not {c['cache']!r}")
         if "idle_minutes" in c and not 1 <= c["idle_minutes"] <= 24 * 60:
             raise ConfigError(f"{where}: idle_minutes must be 1 to 1440, not {c['idle_minutes']}")
         mh = c.get("max_hours")
@@ -271,7 +275,8 @@ def parse(data: dict, path: str = DEFAULT_PATH) -> Inventory:
             default_cpu=c.get("default_cpu") or (next(iter(c["sizes_by_cpu"])) if kind == "sizes_by_cpu" else None),
             images_by_cpu=by_cpu, roles=dict(c.get("roles", {})),
             max_hours=float(mh) if mh is not None else None, region=c.get("region"),
-            idle_minutes=c.get("idle_minutes"), down=c.get("down", False))
+            idle_minutes=c.get("idle_minutes"), down=c.get("down", False),
+            cache=tuple(c.get("cache", ("release",))))
     acct = account.load()
     return Inventory(classes=classes, prices=_prices(name, data.get("prices", {})), path=path,
                      subscription=acct["subscription"], tenant=acct["tenant"], **d)

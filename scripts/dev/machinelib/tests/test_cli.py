@@ -41,6 +41,9 @@ class CliTest(unittest.TestCase):
             (("run", "--class", "build", "--cpu", "zen4", "--", "true"), "--cpu"),
             (("submit", "--class", "build", "--fallback", "github", "--", "cargo", "test"), "--fallback github"),
             (("cost", "--month", "2027-13"), "--month"),
+            (("run", "--class", "build", "--persist", "corpus", "--", "true"), "--persist"),
+            (("run", "--class", "build", "--persist", "Corpus=x", "--", "true"), "--persist"),
+            (("run", "--class", "build", "--persist", "c=../x", "--", "true"), "--persist"),
         ]
         for argv, text in cases:
             code, out, err = run(*argv)

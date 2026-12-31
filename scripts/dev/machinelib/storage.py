@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 from .azcli import AzError, Unavailable, az
 
-CONTAINERS = ("slots", "machines", "tickets", "jobs", "cache", "usage")
+CONTAINERS = ("slots", "machines", "tickets", "jobs", "cache", "usage", "persist")
 
 
 class Conflict(Exception):

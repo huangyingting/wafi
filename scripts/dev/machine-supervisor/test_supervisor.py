@@ -67,6 +67,11 @@ class Tests(unittest.TestCase):
         self.assertEqual(v["timeout"], 24 * 3600)
         self.assertEqual((v["slots"], v["privileged"], v["testdata"], v["down"]), ([1], False, ["json", "crs"], False))
         self.assertTrue(s.validate(self.spec(down=True), "j1", FakeMachine)["down"])
+        v = s.validate(self.spec(persist=[{"name": "fuzz-corpus", "path": "fuzz/corpus/"}]), "j1", FakeMachine)
+        self.assertEqual(v["persist"], [{"name": "fuzz-corpus", "path": "fuzz/corpus"}])
+        for bad in ([{"name": "x/y", "path": "a"}], [{"name": "x", "path": "../a"}], ["x"]):
+            with self.assertRaises(s.Refused):
+                s.validate(self.spec(persist=bad), "j1", FakeMachine)
         self.assertEqual(s.validate(self.spec(slots=[1, 0], privileged=True), "j1", FakeMachine)["slots"], [0, 1])
         self.assertEqual(s.validate(self.spec(timeout_seconds=10**9), "j1", FakeMachine)["timeout"], 24 * 3600)
         # A resubmission runs the first job's archive.
@@ -96,6 +101,38 @@ class Tests(unittest.TestCase):
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
         from machinelib import config
         self.assertEqual(s.IMAGE_RE.pattern, config._TRIAL_IMAGE.pattern)
+
+    def test_unchanged_files_keep_their_mtime(self):
+        """The next job's source rewrites the files the previous one
+        changed; those whose content is the same keep their old mtime (Cargo
+        must not rebuild for them), the others get a new one."""
+        with tempfile.TemporaryDirectory() as d:
+            def g(*a):
+                subprocess.run(["git", "-c", "user.email=t@e", "-c", "user.name=t", *a], cwd=d, check=True,
+                               capture_output=True)
+            g("init", "-q")
+            for name in ("same.rs", "changed.rs", "base.rs"):
+                pathlib.Path(d, name).write_text("base\n")
+            g("add", "-A")
+            g("commit", "-q", "-m", "base")
+            pathlib.Path(d, "same.rs").write_text("job\n")
+            pathlib.Path(d, "changed.rs").write_text("job 1\n")
+            pathlib.Path(d, "new.rs").write_text("untracked\n")
+            old = 1_700_000_000_000_000_000
+            for name in ("same.rs", "changed.rs", "new.rs"):
+                os.utime(os.path.join(d, name), ns=(old, old))
+            git = ["git", "-c", "safe.directory=*", "-C", d]
+            before = s.dirty_files(git, d)
+            self.assertEqual(sorted(before), ["changed.rs", "new.rs", "same.rs"])
+            g("checkout", "-q", "--force", "HEAD")
+            g("clean", "-q", "-fd")
+            pathlib.Path(d, "same.rs").write_text("job\n")
+            pathlib.Path(d, "changed.rs").write_text("job 2\n")
+            pathlib.Path(d, "new.rs").write_text("untracked\n")
+            self.assertEqual(s.keep_mtimes(d, before), 2)
+            self.assertEqual(os.stat(os.path.join(d, "same.rs")).st_mtime_ns, old)
+            self.assertEqual(os.stat(os.path.join(d, "new.rs")).st_mtime_ns, old)
+            self.assertNotEqual(os.stat(os.path.join(d, "changed.rs")).st_mtime_ns, old)
 
     def test_apply_source_matches_the_cli(self):
         """An archive made by scripts/dev/machinelib/source.py, applied by the

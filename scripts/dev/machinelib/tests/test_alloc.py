@@ -311,6 +311,18 @@ class AllocateTest(unittest.TestCase):
         self.assertEqual(alloc.owner_jobs(snap, "a"), 1)
         self.assertIsInstance(alloc.allocate(INV, req(owner="a", label="l2"), snap), Use)
 
+    def test_new_features_need_a_new_supervisor(self):
+        old = dataclasses.replace(machine("m-old"), supervisor=2)
+        new = dataclasses.replace(machine("m-new"), supervisor=3)
+        snap = Snapshot(machines=(old,), slots=tuple(slots("m-old")), quota=everywhere(240))
+        r = dataclasses.replace(req(), min_supervisor=alloc.needed_supervisor({"persist": [{"name": "c"}]}))
+        self.assertEqual(r.min_supervisor, 3)
+        self.assertEqual(allocate(INV, r, snap), create())  # the old machine cannot run it
+        snap = dataclasses.replace(snap, machines=(old, new), slots=tuple(slots("m-old") + slots("m-new")))
+        self.assertEqual(alloc.allocate(INV, r, snap).machine, "m-new")
+        self.assertEqual(alloc.needed_supervisor({"persist": []}), 0)
+        self.assertEqual(alloc.allocate(INV, req(), snap).machine, "m-new")  # busiest first: both empty, name
+
     # Races: the decision is advice; the lease decides (tests/test_jobs.py
     # runs the race through the lease).
 

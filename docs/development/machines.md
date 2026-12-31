@@ -145,8 +145,8 @@ monthly_machine_hours = 400              # no new machine once this month's mach
 # arm64). The image workflow (images.yml) bumps the digest; a class names
 # its image here.
 [images]
-build = "ghcr.io/huangyingting/wafi-build@sha256:d8f5caee46a060e76ff3de22180e5830c15721601a06e2d9c9ca38e3f991c1b0"
-rig = "ghcr.io/huangyingting/wafi-build@sha256:d8f5caee46a060e76ff3de22180e5830c15721601a06e2d9c9ca38e3f991c1b0"
+build = "ghcr.io/huangyingting/wafi-build@sha256:cedce42902fbb8645b9b7fc73b013cca47ecbffdf7f145e3e83be7f9fd7cfed8"
+rig = "ghcr.io/huangyingting/wafi-build@sha256:cedce42902fbb8645b9b7fc73b013cca47ecbffdf7f145e3e83be7f9fd7cfed8"
 
 # Sizes are tried in order (Spot capacity, quota). Every size listed has a
 # local disk, so the OS disk is ephemeral (on that disk) and /mnt is fast;
@@ -158,7 +158,8 @@ max = 2
 slots = 2                                # cores and memory split evenly
 image = "build"
 max_hours = 24
-idle_minutes = 6                         # a new machine's ~4 min + what a warm target saves a gate (1.3 min)
+idle_minutes = 7                         # a new machine's ~4 min + what a warm target saves a gate (2.7 min)
+cache = ["gate"]                         # gate.sh and quick.sh build with Cargo's [profile.gate]
 
 [class.quiet]
 sizes_by_cpu = { icelake = "Standard_D8ds_v5", zen4 = "Standard_D8ads_v6", cobalt = "Standard_D8pds_v6" }
@@ -211,6 +212,7 @@ the machine's managed identity) or a user-delegation SAS. Containers:
 | `jobs/<job-id>/results.tar.zst` | the paths the job named as results (`report.txt`, `logs/`, a built binary) | supervisor | 30 days |
 | `cache/deps/<profile>-<key>.tar.zst` | a dependency bundle (see [build caches](#build-caches)) | supervisor | 14 days after last use |
 | `usage/<YYYY-MM>/<machine>` | the usage ledger: one empty blob per machine under the month it was created; metadata `class`, `size`, `region`, `owner`, `created`, `last_seen` (the cost guard and `machine cost`) | the CLI on create; `last_seen` moved on by the supervisor while the machine lives, and by `vms.py` when it deletes the machine | kept |
+| `persist/<name>.tar.zst` | a persistent directory of jobs (`--persist NAME=PATH`), such as a fuzz corpus | the supervisor, after a job that succeeded | kept (no lifecycle rule) |
 
 A lifecycle rule in the account deletes `jobs/` after 30 days and `cache/`
 blobs not read for 14 days. Job ids sort by time: `20261231-101500-3f9a`
@@ -441,21 +443,23 @@ stateDiagram-v2
   first job of a new machine how many seconds the machine took from its
   request to ready, so the setting can be checked against real runs.
 
-  Measured on 2026-12-31 (dev at db669720 with the gate profile without
-  LTO and nextest), `scripts/test/gate.sh test` on one slot of a D48ds_v5
-  in centralindia, the same label twice:
+  Measured on 2026-12-31 (dev at 78398de5, the gate profile without LTO
+  and nextest, with the supervisor keeping mtimes), `scripts/test/gate.sh
+  test` on one slot of a D48ds_v5 in centralindia, the same label:
 
-  | Run | Machine | deps step | test step (build) | the job |
+  | Run | Machine | deps step | test step (its build) | the job |
   | --- | --- | --- | --- | --- |
-  | cold | new: ready 139 s after the request | 27 s | 186 s (2 min 31 s) | 8 min 0 s from the request |
-  | warm | the same, 30 s later | 1 s | 136 s (1 min 49 s) | 3 min 26 s |
+  | cold | new: ready 75 s after the request | 27 s | 205 s (2 min 33 s) | 7 min 48 s from the request |
+  | warm, no change | the same | 1 s | 45 s (0.2 s) | 1 min 47 s |
+  | warm, a one-line change in wafi-gateway's library | the same | 1 s | 70 s (25 s) | 2 min |
 
-  A warm target directory saves about 1.3 minutes of the gate itself, a
-  machine that exists the 2–4 minutes of a new one (103 to 139 s to ready
-  in these runs, plus the request): so `build` stays 6 minutes. The warm
-  build still recompiles the workspace's own crates (1 min 49 s against
-  2 min 31 s cold), which is why the saving is small; quiet, rig and fuzz
-  gain less still.
+  A warm target directory saves about 2.7 minutes of the gate (27 s of
+  test data and 135 to 160 s of build); a machine that exists saves the 2
+  to 4 minutes of a new one (75 to 139 s to ready in these runs, plus the
+  request and the first pull). So `build` stays idle 7 minutes (4 + 2.7,
+  rounded up). Before the supervisor kept mtimes, a warm build still took
+  1 min 49 s (every workspace crate rebuilt), and the class stayed 6
+  minutes. quiet, rig and fuzz gain less from a warm target directory.
 - **Spot eviction**: the supervisor watches the instance metadata service's
   scheduled events; on a `Preempt` notice it marks running jobs `evicted`,
   uploads their logs, and marks the machine `evicted`. `machine run`
@@ -506,7 +510,7 @@ infra/machines/setup.sh --github                # also the reaper's GitHub envir
 | --- | --- | --- |
 | resource group | `wafi-machines` (`location`, centralindia) | everything below, and the machines |
 | storage account | `wafimachines` (`location`, centralindia, where most machines run: bundles, sources and results stay in the region) | Standard_LRS, StorageV2; shared-key access **off** (the tenant forbids account keys), anonymous blob access off, HTTPS only, TLS 1.2; last-access tracking on; Microsoft Defender for Storage **off for this account** (below) |
-| containers | `slots`, `machines`, `tickets`, `jobs`, `cache`, `usage` | private ([storage layout](#storage-layout)) |
+| containers | `slots`, `machines`, `tickets`, `jobs`, `cache`, `usage`, `persist` | private ([storage layout](#storage-layout)) |
 | lifecycle rules | `jobs-30-days`, `cache-14-days-unread`, `tickets-1-day` | `jobs/` deleted 30 days after the last write; `cache/` 14 days after the last read; `tickets/` 1 day after the last write ([infra/machines/lifecycle.json](../../infra/machines/lifecycle.json)); `usage/` is kept |
 | per region of the inventory | `wafi-machines-<region>-vnet` (10.100.0.0/16 for the first region, 10.101.0.0/16 for the second, ...; subnet `default`, a /20) and `wafi-machines-<region>-nsg` | the security group has no rule of its own: Azure's defaults admit traffic from inside the VNet only; setup.sh fails if someone added an inbound rule. `vms.py network <region>` makes them; `vms.py create` too, for a region added later |
 | custom role | `wafi-machine-self-delete` | read and delete a VM, a NIC, a public IP and a disk, nothing else ([infra/machines/self-delete-role.json](../../infra/machines/self-delete-role.json)); assignable only in `wafi-machines`, assigned per machine on its own resources |
@@ -875,7 +879,16 @@ again.
   ignored files such as the CRS checkout stay), and the job's archive is
   applied (`git apply --binary` of `patch.diff`, then the untracked files,
   with tarfile's `data` filter); the archive's SHA-256 must match the
-  spec's. The tree belongs to uid 1500 (`wafi` in the image).
+  spec's. The tree belongs to uid 1500 (`wafi` in the image). **Mtimes are
+  kept**, because Cargo decides what to rebuild by them: git compares
+  files by size and mtime only (`core.trustctime=false`,
+  `core.checkStat=minimal`), so a checkout rewrites only the files that
+  differ from the base; the files the previous job's source had changed
+  or added are hashed first, and those the new source leaves with the
+  same content get their old mtime back (the log says how many); and
+  only files not yet owned by the job user are chown'ed. So a job that
+  changes one file of a warm label rebuilds that file's crate and what
+  depends on it, not the workspace.
 - **The test data**: the suites the spec names (`--testdata`) are fetched
   into `/mnt/testdata` by the tree's `scripts/test/testdata/fetch.sh`, run
   in the job's image, one fetch at a time on the machine (`flock`);
@@ -936,8 +949,21 @@ follows them again from its state in `/var/lib/wafi-machine/jobs/`
 (re-acquiring each slot's lease with the same id); a job it had taken but
 not started yet is prepared and started again.
 
+**Persistent directories** (`--persist`). Before the job, each named
+directory is restored from `persist/<name>.tar.zst` into its path in the
+tree (extracted with tarfile's `data` filter); after a job that succeeded,
+the directory is packed (tar, zstd) and uploaded back. A job that fails
+saves nothing, so the stored copy stays the last good one.
+
+**Versions.** A machine runs the supervisor of the tree that created it,
+so machines of different ages can run side by side. The supervisor writes
+its version in the machine record (`supervisor`, 3 since `--persist`);
+a job that uses a newer field (`alloc.FEATURES`) is allocated only to
+machines whose supervisor knows it, and a new machine is created when none
+does.
+
 **Dependency bundles** ([build caches](#build-caches)). For each profile in
-the spec's `cache` (the CLI's default: `release`): when the label's target
+the spec's `cache` (the CLI's default: the class's `cache`): when the label's target
 directory has no `<profile>/` yet (a cold start), the supervisor downloads
 `cache/deps/<profile>-<key>.tar.zst`, where the key is the first 32
 hexadecimal digits of the SHA-256 of `Cargo.lock`, the compiler's `rustc
@@ -1158,7 +1184,8 @@ Options of `run` and `submit`:
 | `--privileged` | on for `scripts/test/gate.sh` with its `e2e` step (or no step: all of them), off otherwise | run the job with the machine's privileges: the end-to-end tests load XDP programs, make network namespaces, use kTLS and run Docker (`privileged` in `spec.json`) |
 | `--image REF` | the class's image, pinned by digest in `infra/machines.toml` | run in another container image, to try one before pinning it: a tag or a digest, and only from `ghcr.io/huangyingting/` (anything else is a usage error; the supervisor checks it again) |
 | `--testdata SUITE[,SUITE...]` | none | the test data suites the job needs, by their names in `scripts/test/testdata/fetch.sh` (`json`, `crs`, `guard_model`, ...); the machine fetches only those (`testdata` in `spec.json`) |
-| `--cache PROFILE` (repeatable) | `release` | Cargo profiles whose dependency bundle the supervisor restores and saves |
+| `--cache PROFILE` (repeatable) | the class's `cache`: `gate` for `build` (gate.sh and quick.sh build with Cargo's `[profile.gate]`), `release` for the others | Cargo profiles whose dependency bundle the supervisor restores and saves |
+| `--persist NAME=PATH` (repeatable) | none | a directory of the tree kept in storage across machines and jobs (`persist/NAME.tar.zst`, a container without a lifecycle rule): restored into `PATH` before the job, saved back after it succeeds; for what must outlive a machine, such as fuzz corpora (`--persist fuzz-corpus=fuzz/corpus`). Needs a machine whose supervisor is version 3 or later (allocation picks one) |
 | `--tree DIR` | the git worktree around the current directory | the worktree whose state the job runs (see [the source](#jobs)) |
 | `--fallback github` | off | for a gate job (`--priority gate` or `scripts/test/gate.sh`): when the machines are unavailable, push the worktree's `HEAD` to its own branch `ci/<label>` (replacing it), run `gh workflow run ci.yml --ref ci/<label>` and follow that run instead. It says so, and says that uncommitted changes are not in that run; the whole gate runs, not the given command |
 | `--cancel-on-exit` (`run` only) | off | Ctrl-C cancels the job instead of detaching |

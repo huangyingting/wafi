@@ -31,6 +31,8 @@ class Request:
     created: float = float("inf")
     # Needs a whole machine (a privileged or end-to-end job): every slot.
     exclusive: bool = False
+    # The oldest supervisor that can run it (needed_supervisor).
+    min_supervisor: int = 0
 
 
 @dataclass(frozen=True)
@@ -46,6 +48,8 @@ class Machine:
     created: float = 0.0
     heartbeat: float = 0.0
     region: str = ""
+    # The machine's supervisor version (0: unknown, before versions).
+    supervisor: int = 0
 
 
 @dataclass(frozen=True)
@@ -135,6 +139,15 @@ def owner_jobs(snap: Snapshot, owner: str) -> int:
     return len({s.job or f"{s.machine}/{s.index}" for s in snap.slots if s.leased and s.owner == owner})
 
 
+# Spec fields a supervisor of at least this version understands: a machine
+# made by an older tree would ignore them, so such a job goes elsewhere.
+FEATURES = {"persist": 3}
+
+
+def needed_supervisor(spec_fields: dict) -> int:
+    return max([v for k, v in FEATURES.items() if spec_fields.get(k)] or [0])
+
+
 def machine_name(klass: str, token: str | None = None) -> str:
     """<class>-<6 hex digits>: a new name each time, so a machine never
     reuses the name of one Azure is still deleting."""
@@ -169,7 +182,8 @@ def allocate(inv: Inventory, req: Request, snap: Snapshot,
     for s in snap.slots:
         slots_of.setdefault(s.machine, []).append(s)
 
-    ready = [m for m in active if m.state == "ready" and _cpu_ok(m.cpu, req.cpu)]
+    ready = [m for m in active if m.state == "ready" and _cpu_ok(m.cpu, req.cpu)
+             and m.supervisor >= req.min_supervisor]
     # Machines with every slot free (and registered), as a whole-machine
     # job needs them.
     whole = [m for m in ready

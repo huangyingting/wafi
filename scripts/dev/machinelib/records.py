@@ -80,7 +80,9 @@ def machine_from_fields(name: str, md: dict, etag: str = "", inv=None) -> Machin
         cpu = spec.cpu_of(md.get("size", ""))
     m = alloc.Machine(name=name, klass=md.get("class", ""), state=md.get("state", "creating"),
                       slots=slots, cpu=cpu, size=md.get("size", ""), labels=labels,
-                      created=parse_time(md.get("created", "")), heartbeat=parse_time(md.get("heartbeat", "")))
+                      created=parse_time(md.get("created", "")), heartbeat=parse_time(md.get("heartbeat", "")),
+                      region=md.get("region", ""),
+                      supervisor=int(md["supervisor"]) if md.get("supervisor", "").isdigit() else 0)
     return MachineInfo(m, md.get("private_ip", ""), md.get("created", ""), etag, md)
 
 

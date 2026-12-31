@@ -47,7 +47,10 @@ import traceback
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import blob  # noqa: E402
 
-VERSION = "2"
+# The supervisor's version, in the machine record: scripts/dev/machine
+# sends a job that needs a newer one (alloc.FEATURES) only to machines that
+# have it (a machine runs the supervisor of the tree that created it).
+VERSION = "3"
 STATE_DIR = os.environ.get("WAFI_MACHINE_STATE", "/var/lib/wafi-machine")
 LOG_DIR = "/var/log/wafi-jobs"
 SRC, TARGET, CACHE = "/mnt/src", "/mnt/target", "/mnt/cache"
@@ -65,6 +68,7 @@ LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 PROFILE_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 SUITE_RE = re.compile(r"^[a-z0-9_]{1,40}$")
+PERSIST_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 # The images a job may run in: scripts/dev/machinelib/config.trial_image's rule.
@@ -128,6 +132,11 @@ def validate(spec, job_id, machine):
     cache = spec.get("cache") or []
     if not isinstance(cache, list) or not all(isinstance(p, str) and PROFILE_RE.match(p) for p in cache):
         raise Refused("spec.json: cache must list profile names")
+    persist = spec.get("persist") or []
+    if not isinstance(persist, list) or not all(
+            isinstance(p, dict) and isinstance(p.get("name"), str) and PERSIST_RE.match(p["name"]) for p in persist):
+        raise Refused("spec.json: persist must list {name, path}")
+    persist = [{"name": p["name"], "path": relative(p.get("path"), f"persist {p['name']}")} for p in persist]
     testdata = spec.get("testdata") or []
     if not isinstance(testdata, list) or not all(isinstance(p, str) and SUITE_RE.match(p) for p in testdata):
         raise Refused("spec.json: testdata must list suite names")
@@ -154,7 +163,7 @@ def validate(spec, job_id, machine):
         raise Refused(f"spec.json: source.archive {archive!r}")
     return {"label": label, "command": cmd, "env": env, "workdir": workdir, "results": results, "cache": cache,
             "testdata": testdata, "image": image, "privileged": spec.get("privileged") is True,
-            "down": spec.get("down") is True,
+            "down": spec.get("down") is True, "persist": persist,
             "timeout": min(timeout, limit), "owner": str(spec.get("owner", "")),
             "priority": str(spec.get("priority", "")), "class": machine.cls, "lease_id": lease,
             "slots": sorted(slots), "base": base, "archive": archive, "sha256": str(src.get("sha256") or "")}
@@ -176,7 +185,7 @@ def record_metadata(rec):
     return ascii_meta({"class": rec.get("class"), "state": rec.get("state"), "slots": rec.get("slots", 1),
                        "size": size, "region": rec.get("region"), "labels": ",".join(rec.get("labels") or []),
                        "private_ip": main.get("ip"), "created": rec.get("created"),
-                       "heartbeat": rec.get("heartbeat")})
+                       "heartbeat": rec.get("heartbeat"), "supervisor": rec.get("supervisor")})
 
 
 def workspace_entry(entry, workspace):
@@ -261,7 +270,43 @@ def cpu_list(ranges):
 
 
 def chown_tree(path):
-    subprocess.run(["chown", "-R", f"{JOB_UID}:{JOB_UID}", path], check=True)
+    """The job user's: only what is not yet (a chown changes the file's
+    ctime, and a tree whose every file changed would look new)."""
+    subprocess.run(["find", path, "(", "!", "-uid", str(JOB_UID), "-o", "!", "-gid", str(JOB_UID), ")",
+                    "-exec", "chown", "-h", f"{JOB_UID}:{JOB_UID}", "{}", "+"], check=True)
+
+
+def dirty_files(git, tree):
+    """The files the previous job's source changed or added on top of its
+    base (the tracked files that differ, and the untracked ones git does
+    not ignore): path -> (SHA-256 of the content, mtime)."""
+    out = {}
+    names = run(git + ["diff", "--name-only", "-z", "HEAD"]).split("\0") + \
+        run(git + ["ls-files", "-z", "--others", "--exclude-standard"]).split("\0")
+    for name in filter(None, names):
+        p = os.path.join(tree, name)
+        if os.path.isfile(p) and not os.path.islink(p):
+            with open(p, "rb") as f:
+                out[name] = (hashlib.sha256(f.read()).hexdigest(), os.stat(p).st_mtime_ns)
+    return out
+
+
+def keep_mtimes(tree, before):
+    """Files the new source left as they were get their old mtime back:
+    Cargo decides what to rebuild by mtimes, and a file rewritten with the
+    same content must not look changed."""
+    kept = 0
+    for name, (digest, mtime) in before.items():
+        p = os.path.join(tree, name)
+        try:
+            with open(p, "rb") as f:
+                same = hashlib.sha256(f.read()).hexdigest() == digest
+        except OSError:
+            continue
+        if same:
+            os.utime(p, ns=(mtime, mtime), follow_symlinks=False)
+            kept += 1
+    return kept
 
 
 def apply_source(archive: bytes, tree: str) -> None:
@@ -354,15 +399,22 @@ class Job:
         reset to it (ignored files stay: build caches, the CRS checkout),
         then the job's archive applied."""
         tree, base = self.tree, self.spec["base"]
-        git = ["git", "-c", "safe.directory=*", "-C", tree]
+        # Git judges a file unchanged by its size and mtime only: ownership
+        # changes (ctime) must not make it rewrite the whole tree.
+        git = ["git", "-c", "safe.directory=*", "-c", "core.trustctime=false", "-c", "core.checkStat=minimal",
+               "-C", tree]
+        before = {}
         if not os.path.isdir(os.path.join(tree, ".git")):
             os.makedirs(tree, exist_ok=True)
             run(git + ["init", "-q"])
             run(git + ["remote", "add", "origin", REPO_URL])
+        else:
+            before = dirty_files(git, tree)
         t = time.time()
         have = subprocess.run(git + ["cat-file", "-e", f"{base}^{{commit}}"], capture_output=True).returncode == 0
         if not have:
             run(git + ["fetch", "-q", "--depth", "1", "origin", base], timeout=900)
+        # Only the files that differ from the base are rewritten.
         run(git + ["checkout", "-q", "--force", "--detach", base])
         run(git + ["clean", "-q", "-fd"])
         # "jobs/<id>/source.tar.gz": the container, then the blob.
@@ -372,8 +424,10 @@ class Job:
         if self.spec["sha256"] and hashlib.sha256(data).hexdigest() != self.spec["sha256"]:
             raise RuntimeError("the source archive's SHA-256 does not match the spec")
         apply_source(data, tree)
+        kept = keep_mtimes(tree, before)
         chown_tree(tree)
-        self.note(f"source: {base[:12]} (fetched in {time.time() - t:.0f} s) + {len(data) >> 10} KiB archive")
+        self.note(f"source: {base[:12]} (fetched in {time.time() - t:.0f} s) + {len(data) >> 10} KiB archive"
+                  + (f"; {kept} unchanged file(s) kept their mtime" if kept else ""))
 
     def testdata(self):
         """The suites the job names, fetched into /mnt/testdata with the
@@ -492,6 +546,10 @@ class Job:
                 reason = (reason + "; " if reason else "") + f"results not uploaded: {e}"
         self.status(state, ended=ended, exit_code=exit_code, reason=reason)
         if state == "succeeded":
+            try:
+                self.save_persist()
+            except Exception as e:  # noqa: BLE001 (the job succeeded; the next one starts from the old copy)
+                self.note(f"persistent directories: not saved: {e}")
             for profile in self.spec["cache"]:
                 try:
                     sup.save_bundle(self, profile)
@@ -505,6 +563,43 @@ class Job:
         sup.release(self)
         shutil.rmtree(self.log_dir, ignore_errors=True)
         self.done.set()
+
+    def restore_persist(self):
+        """The job's persistent directories (machine run --persist NAME=PATH)
+        from the container persist (no lifecycle rule: they outlive
+        machines), before the job."""
+        for p in self.spec["persist"]:
+            path = os.path.join(CACHE, f"persist-{self.id}-{p['name']}.tar.zst")
+            try:
+                if not self.sup.blobs.download_file("persist", f"{p['name']}.tar.zst", path):
+                    self.note(f"persistent {p['name']}: none yet ({p['path']} starts as the source has it)")
+                    continue
+                dest = os.path.join(self.tree, p["path"])
+                os.makedirs(dest, exist_ok=True)
+                extract_bundle(path, {"": dest})
+                chown_tree(dest)
+                self.note(f"persistent {p['name']}: restored into {p['path']} ({os.path.getsize(path) >> 20} MiB)")
+            finally:
+                if os.path.exists(path):
+                    os.unlink(path)
+
+    def save_persist(self):
+        for p in self.spec["persist"]:
+            src = os.path.join(self.tree, p["path"])
+            if not os.path.isdir(src):
+                continue
+            path = os.path.join(CACHE, f"persist-{self.id}-{p['name']}.tar.zst")
+            try:
+                tar = subprocess.Popen(["tar", "-C", src, "-cf", "-", "."], stdout=subprocess.PIPE)
+                subprocess.run(["zstd", "-q", "-T0", "-3", "-f", "-o", path], stdin=tar.stdout, check=True)
+                tar.stdout.close()
+                if tar.wait() not in (0, 1):
+                    raise RuntimeError(f"tar exited {tar.returncode}")
+                self.sup.blobs.upload_file("persist", f"{p['name']}.tar.zst", path)
+                self.note(f"persistent {p['name']}: saved {p['path']} ({os.path.getsize(path) >> 20} MiB)")
+            finally:
+                if os.path.exists(path):
+                    os.unlink(path)
 
     def upload_results(self):
         paths = [p for p in self.spec["results"] if os.path.lexists(os.path.join(self.tree, p))]
@@ -542,6 +637,7 @@ class Job:
                 self.pull()
                 self.checkout()
                 self.testdata()
+                self.restore_persist()
                 sup.trim_targets(self)
                 for profile in self.spec["cache"]:
                     try:

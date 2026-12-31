@@ -70,6 +70,9 @@ class JobSpec:
     image: str = ""
     # The machine deletes itself when the job ends and nothing else runs.
     down: bool = False
+    # Directories of the tree kept in storage across machines:
+    # [{"name", "path"}], restored before the job, saved after a success.
+    persist: list[dict] = field(default_factory=list)
     # The test data suites the machine fetches for the job (names of
     # scripts/test/testdata/fetch.sh); WAFI_TEST_DATA points at them.
     testdata: list[str] = field(default_factory=list)
@@ -226,7 +229,8 @@ class Submitter:
         return alloc.Request(klass=self.spec.klass, owner=self.spec.owner, label=self.spec.label,
                              priority=self.spec.priority, cpu=self.spec.cpu or None,
                              ticket=t.name if t else None, created=t.created if t else float("inf"),
-                             exclusive=self.spec.privileged)
+                             exclusive=self.spec.privileged,
+                             min_supervisor=alloc.needed_supervisor(dataclasses.asdict(self.spec)))
 
     def snapshot(self):
         snap, infos = records.read_snapshot(self.svc.store, self.inv)

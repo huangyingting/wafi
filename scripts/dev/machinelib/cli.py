@@ -117,7 +117,7 @@ def build_spec(args, inv) -> tuple[jobs.JobSpec, str]:
         if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
             raise UsageError(f"--env {kv!r}: NAME=VALUE")
         env[k] = v
-    cache = args.cache if args.cache is not None else ["release"]
+    cache = args.cache if args.cache is not None else list(spec_c.cache)
     for c in cache:
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", c):
             raise UsageError(f"--cache {c!r}: a Cargo profile name (release, dev, ...)")
@@ -131,6 +131,13 @@ def build_spec(args, inv) -> tuple[jobs.JobSpec, str]:
     else:
         timeout = jobs.DEFAULT_TIMEOUT_S
     dirty = bool(git(tree, "status", "--porcelain"))
+    persist = []
+    for kv in args.persist or []:
+        name, sep, path = kv.partition("=")
+        if not sep or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", name) or not path \
+                or os.path.isabs(path) or ".." in path.split("/"):
+            raise UsageError(f"--persist {kv!r}: NAME=PATH, PATH relative to the worktree")
+        persist.append({"name": name, "path": path.rstrip("/")})
     privileged = args.privileged or needs_privileges(cmd)
     image = config.trial_image(args.image) if args.image else spec_c.image
     testdata = parse_testdata(args.testdata)
@@ -138,7 +145,7 @@ def build_spec(args, inv) -> tuple[jobs.JobSpec, str]:
                         priority=args.priority, command=cmd, env=env, commit=git(tree, "rev-parse", "HEAD"),
                         dirty=dirty, cpu=args.cpu or "", timeout_seconds=timeout, results=list(args.results or []),
                         cache=cache, privileged=privileged, image=image, testdata=testdata,
-                        down=spec_c.down if args.down is None else args.down)
+                        down=spec_c.down if args.down is None else args.down, persist=persist)
     return spec, tree
 
 
@@ -543,7 +550,11 @@ def parser() -> argparse.ArgumentParser:
         sp.add_argument("--testdata", metavar="SUITE[,SUITE...]",
                         help="the test data suites the job needs (names of scripts/test/testdata/fetch.sh)")
         sp.add_argument("--cache", action="append", metavar="PROFILE",
-                        help="Cargo profile whose dependency bundle to restore and save (default: release)")
+                        help="Cargo profile whose dependency bundle to restore and save (default: the class's "
+                             "`cache`: gate for build, release for the others)")
+        sp.add_argument("--persist", action="append", metavar="NAME=PATH",
+                        help="a directory of the tree kept in storage across machines: restored before the job, "
+                             "saved after it succeeds (e.g. fuzz-corpus=fuzz/corpus)")
         sp.add_argument("--tree", help="the worktree whose state the job runs (default: the one around the current directory)")
         sp.add_argument("--fallback", choices=["github"],
                         help="when no machine is available, run the gate on GitHub (gate jobs only)")
