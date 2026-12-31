@@ -1,63 +1,55 @@
 # Coraza v3.9.0 engine profiles failing (a ratchet): profile<TAB>count<TAB>severity<TAB>reason
 # Triaged 2026-12-29 against the profiles of scripts/test/testdata/coraza-profiles.sh.
-# deviation: docs/waf/feature-parity.md, "Different on purpose"; low/medium: a
-# gap, a follow-up in #107 or #104. A profile failing for several reasons takes
-# the severity of its gap.
-action_escaped_quotes.yaml	2	low	skipAfter to a marker whose name has an escaped quote does not find it (#107)
-actions.yaml	1	low	a chain started by SecAction ignores its links (a SecAction head matches alone); skip after a chain counts differently (#107)
+# deviation: deliberate (docs/waf/feature-parity.md, "Different on purpose");
+# low/medium: a gap. A profile failing for several reasons takes the severity of
+# its gap.
 arguments_limit_reqbody_error.yaml	5	deviation	REQBODY_PROCESSOR_ERROR is REQBODY_ERROR; SecArgumentsLimit counts the query's and the body's arguments together; the body error text is v3's, not Coraza's `JSON: SecArgumentsLimit exceeded` (waf/feature-parity.md)
-chains.yaml	6	low	a chain started by SecAction ignores its links, so rule 2 (SecAction chain ending in @noMatch) matches; MATCHED_VAR(_NAME) in a chain starter's logdata is the starter's own, not the last link's (#107)
+chains.yaml	2	deviation	header names are lower case (as the gateway receives them; they are case-insensitive), so a rule that writes one in capitals needs t:lowercase or (?i) (MATCHED_VARS_NAMES, MATCHED_VAR_NAME)
 count_exceptions.yaml	1	deviation	a ctl: key exclusion lowers the count of the collection it names (`&ARGS` after removing ARGS:id), Coraza counts every value (engine/transaction.rs: a count is what is left)
 ctl.yaml	2	deviation	a body with no Content-Type has no REQBODY_PROCESSOR (Coraza: URLENCODED), as v3; a ctl:ruleEngine=On after Off turns the engine back on (waf/feature-parity.md)
-directives.yaml	1	low	a line continuation followed by indentation joins the operator's list words differently (`@pm foo     bar`) (#107)
+directives.yaml	1	deviation	a continued line joins the one before without a blank, as v3 (seclang-scanner.ll), so `@pm foo\` and `bar` on the next line are one phrase
 disruptive_actions.yaml	4	deviation	drop reports 444 (nginx's close-the-connection status), Coraza 403 (waf/feature-parity.md)
 envs_nul.yaml	1	deviation	setenv does not change the process environment (ENV holds only what setenv set; a gateway's environment is shared and holds its secrets), so @inspectFile's program does not see it (waf/feature-parity.md)
 json_flatten_budget.yaml	1	deviation	the argument budget's error text is v3.0.19's, not Coraza's `flattened form exceeds` (the body is refused either way)
 json_long_s.yaml	3	deviation	`block` with no SecDefaultAction denies, Coraza passes (waf/feature-parity.md, Different on purpose); the rules after the deny do not run
 jsonyaml	2	deviation	`block` with no SecDefaultAction denies, Coraza passes (waf/feature-parity.md, Different on purpose); the rules after the deny do not run; REQUEST_BODY is kept for a JSON body, as v3 (Coraza withholds it)
-macroexpansion_secaction.yaml	1	low	%{RULE.logdata} of a SecAction in its own setvar does not expand MATCHED_VAR of the rule before (#107)
+macroexpansion_secaction.yaml	1	deviation	MATCHED_VAR and MATCHED_VARS are cleared after each rule, as v3 (RulesSet::cleanMatchedVars); Coraza keeps them
 match.yaml	1	deviation	`block` with no SecDefaultAction denies, Coraza passes (waf/feature-parity.md, Different on purpose); the rules after the deny do not run
 matched_var_name_args.yaml	1	deviation	`block` with no SecDefaultAction denies, Coraza passes (waf/feature-parity.md, Different on purpose); the rules after the deny do not run
-matched_var_noop_rules.yaml	1	low	a SecAction link inside a chain, and MATCHED_VAR across a SecMarker and SecAction, are not as Coraza keeps them (#107)
-missing_comma_quoted_action.yaml	1	low	an action after a quoted value without a comma (`msg:'x' deny`) is not read as its own action (#107)
+matched_var_noop_rules.yaml	1	deviation	MATCHED_VAR and MATCHED_VARS are cleared after each rule, as v3 (RulesSet::cleanMatchedVars); Coraza keeps them
+missing_comma_quoted_action.yaml	1	deviation	an action after a quoted value without a comma (`msg:'x' deny`) is refused at load, as v3 does not load it (Coraza reads the action)
 multipart_bare_lf.yaml	1	deviation	LF-only line ends set MULTIPART_LF_LINE and so MULTIPART_STRICT_ERROR, as v3 (Coraza tolerates them)
 multipart_boundary.yaml	2	deviation	an ambiguous boundary (`type="boundary=A"; boundary=B`) is a request body error here (fails closed, Content-Type parsing); LF-only line ends set MULTIPART_LF_LINE and so MULTIPART_STRICT_ERROR, as v3 (Coraza tolerates them)
 multipart_encoded_word.yaml	1	deviation	LF-only line ends set MULTIPART_LF_LINE and so MULTIPART_STRICT_ERROR, as v3 (Coraza tolerates them)
 multipart_error.yaml	4	deviation	the profile's rule never closes a quoted value (`msg:'...`), which is refused at load (waf/feature-parity.md)
 multipart_escaped_backslash.yaml	3	deviation	a quoted parameter closed after an escaped backslash is a request body error as well as a strict one (fails closed); LF-only line ends set MULTIPART_LF_LINE and so MULTIPART_STRICT_ERROR, as v3 (Coraza tolerates them)
-multipart_filename_star.yaml	5	low	LF-only line ends set MULTIPART_LF_LINE and so MULTIPART_STRICT_ERROR, as v3 (Coraza tolerates them) (3); both filename and filename* are inspected, so 933110 sees the decoy name (fails closed); MULTIPART_FILENAME_CHARSET is not filled for an empty charset (gap, #107)
+multipart_filename_star.yaml	5	deviation	LF-only line ends set MULTIPART_LF_LINE and so MULTIPART_STRICT_ERROR, as v3 (Coraza tolerates them); both filename and filename* are inspected, so 933110 sees the decoy name (fails closed)
 multipart_process_partial.yaml	4	deviation	a multipart body cut by ProcessPartial is incomplete (no final boundary), a request body error, as v3's multipart_complete; LF-only line ends set MULTIPART_LF_LINE and so MULTIPART_STRICT_ERROR, as v3 (Coraza tolerates them)
 multipart_upload_file_limit.yaml	2	deviation	SecUploadFileLimit applies to files stored on disk (SecUploadKeepFiles / SecTmpSaveUploadedFiles), as v3; LF-only line ends set MULTIPART_LF_LINE and so MULTIPART_STRICT_ERROR, as v3 (Coraza tolerates them)
 numeric_operators_large.yaml	5	deviation	a number beyond 64 bits saturates in @gt, @eq and the others, as v3 (atoll); Coraza compares it exactly (waf/feature-parity.md)
-operator_leading_blank.yaml	1	low	a blank before `!` in the operator is dropped, so ` !@within` is a negated @within, not a literal regex (#107)
-operator_trailing_blank.yaml	4	low	a trailing blank of an operator's argument is dropped (`@streq foo `, `@within ... `, `!@beginsWith Bearer `) (#107)
-pm_capture_first.yaml	2	low	@pm and @validateNid with capture change TX.1-9 (Coraza: TX.0 only) (#107)
+operator_leading_blank.yaml	1	deviation	a blank before `!` is ignored: ` !@within` is the negation it was written as (Coraza: a regex of that text, which hardly matches)
 posturlencoded.yaml	3	deviation	`block` with no SecDefaultAction denies, Coraza passes (waf/feature-parity.md, Different on purpose); the rules after the deny do not run; a Content-Type with a malformed parameter (`===broken`) is a request body error (fails closed)
 postxml.yaml	1	deviation	`block` with no SecDefaultAction denies, Coraza passes (waf/feature-parity.md, Different on purpose); the rules after the deny do not run
 postxmldepth.yaml	1	deviation	XML nesting is bounded at 64 levels (fails closed), lower than Coraza's limit
 postxmllimit.yaml	2	deviation	SecArgumentsLimit counts ARGS, as v3; the XML collection has a budget of its own, so its values are not dropped at the limit
 postxmlmatchnames.yaml	1	deviation	an XML:/* match is named by its node (`XML:/xml/Cs7QAF`), so %{MATCHED_VAR_NAME} says where it was (variables/resolver.rs); Coraza names the selector
-request_derived_variables.yaml	1	low	FULL_REQUEST does not hold some header lines as sent (X-Api-Version, Authorization) (#107)
+request_derived_variables.yaml	1	deviation	FULL_REQUEST: header names are lower case (as the gateway receives them; they are case-insensitive), so a rule that writes one in capitals needs t:lowercase or (?i)
 request_uri_percent_decoded.yaml	1	deviation	the log line's [uri ...] field is not written as Coraza writes it (log text only)
 response.yaml	2	deviation	`block` with no SecDefaultAction denies, Coraza passes (waf/feature-parity.md, Different on purpose); the rules after the deny do not run
 response_default_mime.yaml	1	deviation	`block` with no SecDefaultAction denies, Coraza passes (waf/feature-parity.md, Different on purpose); the rules after the deny do not run
 response_mimetypes.yaml	1	deviation	`block` with no SecDefaultAction denies, Coraza passes (waf/feature-parity.md, Different on purpose); the rules after the deny do not run
 restpath_filename.yaml	1	low	@restpath on an authority-form (CONNECT) target with a path finds nothing (#107)
-rulemetadata_rule_severity.yaml	1	low	RULE:severity in a chain's links, and &RULE:severity without a severity, are not as Coraza (#107)
-rulemetadata_rule_severity_idless_chain.yaml	1	low	RULE:severity in the chain of a starter without an id is empty (#107)
 rx_byte_escape.yaml	1	deviation	@rx `.` matches a byte, as v3's PCRE without UTF (Coraza: a character), so a negated `^.{6,}$` does not fire on six bytes of two characters
-setenv_self_append.yaml	1	low	setenv appending to its own variable (`%{ENV.x}`) does not keep the earlier values (#107)
-setvar.yaml	1	low	a setvar with an empty key leaves a TX value Coraza does not (#107)
-setvar_relative.yaml	1	low	a setvar sum beyond 64 bits does not saturate as Coraza's (#107)
+setenv_self_append.yaml	1	deviation	setenv runs once per rule, after its last match, as v3 (Coraza: once per match)
 transformations.yaml	3	deviation	`block` with no SecDefaultAction denies, Coraza passes (waf/feature-parity.md, Different on purpose); the rules after the deny do not run; normalizePathWin keeps a leading blank and removeComments ends a comment at either `*/` or `-->`, as v3 (waf/feature-parity.md)
 transformations_multimatch.yaml	1	deviation	multiMatch: setvar and logging run once, for the first stage that matches (waf/feature-parity.md)
 truncatedjsonyaml	1	deviation	`block` with no SecDefaultAction denies, Coraza passes (waf/feature-parity.md, Different on purpose); the rules after the deny do not run; REQUEST_BODY is kept for a JSON body, as v3; JSON array members are named as v3 names them
-unicode_space_lists.yaml	1	low	a @pmFromFile phrase made only of U+3000 is dropped (#107)
+unicode_space_lists.yaml	1	deviation	@pmFromFile takes each line as it is, blanks and all, as v3 pm_from_file.cc (Coraza trims them)
 uri_fragment.yaml	2	deviation	a raw `#` ends the request target (URI_PARSE_ERROR is set), Coraza keeps the query after it (waf/feature-parity.md)
-validate_schema.yaml	1	low	@validateSchema (JSON Schema) does not refuse a document with more values than SecArgumentsLimit (#104)
+validate_schema.yaml	1	deviation	SecArgumentsLimit is the body processor's (REQBODY_ERROR), not part of the schema
 variables.yaml	1	deviation	`block` with no SecDefaultAction denies, Coraza passes (waf/feature-parity.md, Different on purpose); the rules after the deny do not run
-variables_regex_key_byte_escapes.yaml	1	low	a regex key's `\x{c0}` escapes are not read as Coraza reads them for non-Latin-1 names (#107)
-variables_with_non_utf8_keys.yaml	1	low	an exclusion of a non-UTF-8 argument name written in the rule file is not matched as Coraza matches it (#107)
+variables_regex_key_byte_escapes.yaml	1	deviation	regex keys match names as bytes, as v3's PCRE without UTF, which refuses code points above U+00FF
+variables_with_non_utf8_keys.yaml	1	deviation	the dump holds U+FFFD for the raw bytes the rule file writes, so the profile cannot run as written
 xml_doctype.yaml	1	deviation	XML text after a parse error is salvaged into XML:/* (fails closed, #126; waf/feature-parity.md)
 xml_process_partial.yaml	2	deviation	an XML body cut by ProcessPartial is a parse error, as v3; XML text after a parse error is salvaged into XML:/* (#126; waf/feature-parity.md)
 xmlattributewhitespace.yaml	1	deviation	attribute values are normalized as XML 1.0 3.3.3 says (line breaks to spaces), as libxml2 and v3

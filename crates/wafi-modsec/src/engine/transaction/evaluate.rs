@@ -501,7 +501,12 @@ impl Transaction {
                                 .map(|(_, value)| value.get(&self.texts)),
                             None => None,
                         };
-                        self.tx.store_captures(whole, &m.captures);
+                        match whole {
+                            Some(whole) if m.captures.is_empty() && !head.has_groups() => {
+                                self.tx.store_whole_capture(whole)
+                            }
+                            whole => self.tx.store_captures(whole, &m.captures),
+                        }
                     }
                     if !on_match.setvar_ops.is_empty() {
                         // `%{rule.*}` in a setvar names this rule.
@@ -823,7 +828,7 @@ impl Transaction {
 
         let context = RuleContext {
             vars: &self.vars,
-            rule: Some(&rule.metadata),
+            rule: Some(rule.vars_metadata()),
             web_app: self.ruleset.web_app_id(),
             document_tree: rule.operator_spec.name == crate::parser::OperatorName::ValidateDtd,
             xml_doc: Some(&self.xml_doc),
@@ -1388,7 +1393,7 @@ impl Transaction {
         let visit = |visit: &mut dyn FnMut(Cow<'_, str>)| {
             let context = RuleContext {
                 vars: &self.vars,
-                rule: Some(&rule.metadata),
+                rule: Some(rule.vars_metadata()),
                 web_app: self.ruleset.web_app_id(),
                 document_tree: rule.operator_spec.name == crate::parser::OperatorName::ValidateDtd,
                 xml_doc: Some(&self.xml_doc),

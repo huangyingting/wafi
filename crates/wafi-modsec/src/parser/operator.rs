@@ -274,6 +274,23 @@ impl OperatorName {
         operator_named(lower)
     }
 
+    /// Whether the operator compares or matches its argument as text, blanks
+    /// and all.
+    fn takes_text(self) -> bool {
+        matches!(
+            self,
+            Self::Rx
+                | Self::RxGlobal
+                | Self::StreQ
+                | Self::Contains
+                | Self::ContainsWord
+                | Self::BeginsWith
+                | Self::EndsWith
+                | Self::Within
+                | Self::StrMatch
+        )
+    }
+
     /// Check if this operator requires an argument.
     #[inline]
     pub fn requires_argument(&self) -> bool {
@@ -327,7 +344,9 @@ pub fn parse_operator(input: &str) -> Result<OperatorSpec> {
             ));
         }
     }
-    let input = input.trim();
+    // A text operator's argument is kept to its last blank, as v3 keeps it
+    // (`!@beginsWith Bearer `); the others read a list, a number or a path.
+    let input = input.trim_start();
     let bytes = input.as_bytes();
 
     // Check for negation
@@ -343,18 +362,23 @@ pub fn parse_operator(input: &str) -> Result<OperatorSpec> {
         // Find the end of the operator name (first space or end)
         let space_pos = rest.bytes().position(|b| b.is_ascii_whitespace());
         let (name_str, argument) = match space_pos {
-            Some(pos) => (&rest[..pos], rest[pos..].trim_start().to_string()),
-            None => (rest, String::new()),
+            Some(pos) => (&rest[..pos], rest[pos..].trim_start()),
+            None => (rest, ""),
         };
 
         let name = OperatorName::from_str(name_str).ok_or_else(|| Error::UnknownOperator {
             name: name_str.to_string(),
         })?;
+        let argument = if name.takes_text() {
+            argument
+        } else {
+            argument.trim_end()
+        };
 
         Ok(OperatorSpec {
             negated,
             name,
-            argument,
+            argument: argument.to_string(),
         })
     } else {
         // Default to @rx (regex) operator

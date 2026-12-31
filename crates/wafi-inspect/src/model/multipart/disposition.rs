@@ -279,10 +279,10 @@ pub(super) fn file_names(part: &Current, mp: &mut Multipart) {
     if !part.filename_star.is_empty() {
         mp.filenames
             .push((part.name.clone(), crate::bytes::text(&part.filename_star)));
-        if !part.filename_charset.is_empty() {
-            mp.filename_charsets
-                .push((part.name.clone(), part.filename_charset.clone()));
-        }
+        // An empty charset too (Coraza): a rule that allows only the
+        // charsets it names sees it.
+        mp.filename_charsets
+            .push((part.name.clone(), part.filename_charset.clone()));
         if !part.filename_language.is_empty() {
             mp.filename_languages
                 .push((part.name.clone(), part.filename_language.clone()));

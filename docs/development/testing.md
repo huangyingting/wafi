@@ -539,9 +539,9 @@ Coraza's. Each entry has a reason:
 The run stays green while those cases fail. A new failure fails the run. So
 does a listed case that starts passing: the fix is noticed and the entry is
 removed. The lists are ratchets: their counts only go down. (Coraza's list
-as triaged on 2026-12-29: of 113 failing stages, 76 were deliberate
-deviations, 22 of them a `block` without a `SecDefaultAction`, which WaFi
-turns into a deny; 37 were gaps, tracked in issues #104 and #107.)
+as of 2026-12-31: of 96 failing stages, 94 are deliberate deviations, most
+of them a `block` without a `SecDefaultAction`, which WaFi turns into a deny;
+two are gaps, tracked in issue #107.)
 
 ### Redis tests
 

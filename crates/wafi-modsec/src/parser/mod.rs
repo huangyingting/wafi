@@ -821,6 +821,17 @@ impl Parser {
                 self.location.to_string(),
             ));
         }
+        Ok(self.chainable_rule(variables, operator, own))
+    }
+
+    /// A rule in the chain state the rules before it left: it takes the open
+    /// chain's phase, and opens one when it says `chain`.
+    fn chainable_rule(
+        &mut self,
+        variables: Vec<VariableSpec>,
+        operator: OperatorSpec,
+        own: Vec<Action>,
+    ) -> Directive {
         let own_phase = phase_of(&own);
         if !self.dropping_chain
             && self
@@ -834,20 +845,17 @@ impl Parser {
             .take()
             .or(own_phase)
             .unwrap_or(DEFAULT_PHASE);
-        if own
-            .iter()
-            .any(|a| matches!(a, Action::Flow(FlowAction::Chain)))
-        {
+        if declares_chain(&own) {
             self.open_chain_phase = Some(phase);
         }
         let actions = self.merge_default_actions(own, phase);
 
-        Ok(Directive::SecRule(SecRule {
+        Directive::SecRule(SecRule {
             variables,
             operator,
             actions,
             location: self.location.clone(),
-        }))
+        })
     }
 
     /// Resolve a relative data-file argument (`@pmFromFile`/`@ipMatchFromFile`)
@@ -944,6 +952,21 @@ impl Parser {
     fn parse_secaction(&mut self, lexer: &mut Lexer) -> Result<Directive> {
         let actions_str = self.expect_quoted_argument(lexer, "SecAction")?;
         let actions = action::parse_actions(&actions_str)?;
+        // In a chain (Coraza): a head that says `chain`, or a link, which
+        // has no id. It is a rule with no variable, which always matches.
+        // Left an action of its own, its links would be rules of their own.
+        let link = self.open_chain_phase.is_some()
+            && !actions
+                .iter()
+                .any(|a| matches!(a, Action::Metadata(MetadataAction::Id(_))));
+        if link || declares_chain(&actions) {
+            let always = OperatorSpec {
+                negated: false,
+                name: OperatorName::UnconditionalMatch,
+                argument: String::new(),
+            };
+            return Ok(self.chainable_rule(Vec::new(), always, actions));
+        }
 
         Ok(Directive::SecAction(SecAction {
             actions,
@@ -1607,6 +1630,12 @@ fn glob_files(pattern: &str) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(files)
+}
+
+fn declares_chain(actions: &[Action]) -> bool {
+    actions
+        .iter()
+        .any(|a| matches!(a, Action::Flow(FlowAction::Chain)))
 }
 
 /// Arity of an unquoted operator token during failed-rule chain inspection.

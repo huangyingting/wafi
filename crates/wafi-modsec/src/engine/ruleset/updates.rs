@@ -67,8 +67,8 @@ pub(super) fn excluded_rules(directives: &[Directive]) -> Vec<bool> {
                 remove = false;
             }
             Directive::SecAction(action) => {
-                // `SecAction` terminates any preceding dangling chain and never
-                // starts a chain of its own.
+                // A `SecAction` left one (not in a chain) terminates any
+                // preceding dangling chain.
                 chain_phase = None;
                 remove = matches_removal(&action.actions);
                 *excluded = remove;

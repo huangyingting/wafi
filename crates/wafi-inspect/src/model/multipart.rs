@@ -157,8 +157,8 @@ pub struct Multipart {
     /// Content-Disposition that parsed, as v3 sets it: `filename*` when not
     /// empty, else `filename`; both, `filename` first, when they differ.
     pub filenames: Vec<(String, String)>,
-    /// `MULTIPART_FILENAME_CHARSET`: (part name, charset) of a non-empty
-    /// `filename*`.
+    /// `MULTIPART_FILENAME_CHARSET`: (part name, charset, which may be
+    /// empty) of a non-empty `filename*`.
     pub filename_charsets: Vec<(String, String)>,
     /// `MULTIPART_FILENAME_LANGUAGE`: (part name, language) of a non-empty
     /// `filename*` that gives one.

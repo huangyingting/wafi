@@ -253,6 +253,32 @@ pub(crate) fn leaves_quote_open(input: &str) -> bool {
     quote.is_some()
 }
 
+/// Refuse an action written after a quoted value with only blanks between
+/// (`msg:'x' deny`): v3 does not load it, and read as the value's text its
+/// `deny` would be lost. Other text after a quote stays the value's (the
+/// lexer unescapes `msg:'prefix \'UP\' to'`).
+fn refuse_missing_comma(item: &str, value_end: Option<usize>) -> Result<()> {
+    let Some(rest) = value_end.map(|end| &item[end..]) else {
+        return Ok(());
+    };
+    if !rest.starts_with(char::is_whitespace) {
+        return Ok(());
+    }
+    let rest = rest.trim();
+    let name_end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric())
+        .unwrap_or(rest.len());
+    let (name, after) = rest.split_at(name_end);
+    let after = after.trim_start();
+    if is_known_action_name(name) && (after.is_empty() || after.starts_with(':')) {
+        return Err(Error::parse(
+            format!("a comma is missing before the action `{name}`"),
+            "1:1",
+        ));
+    }
+    Ok(())
+}
+
 /// Parse an action list from a string, also returning the total number of
 /// accepted top-level action items (including accepted no-op actions such as
 /// `proxy`, `pause`, and `xmlns` that produce no [`Action`] value).
@@ -268,6 +294,8 @@ pub(crate) fn parse_actions_counting_accepted(input: &str) -> Result<(Vec<Action
     let mut current_has_non_ws_after_colon = false;
     let mut in_quotes = false;
     let mut quote_char = '"';
+    // Where the item's quoted value closed.
+    let mut value_end = None;
 
     for c in chars {
         match c {
@@ -289,8 +317,10 @@ pub(crate) fn parse_actions_counting_accepted(input: &str) -> Result<(Vec<Action
             c if in_quotes && c == quote_char => {
                 in_quotes = false;
                 current.push(c);
+                value_end = Some(current.len());
             }
             ',' if !in_quotes => {
+                refuse_missing_comma(&current, value_end.take())?;
                 if !current.trim().is_empty() {
                     accepted_count += 1;
                     actions.extend(parse_single_action(current.trim())?);
@@ -320,6 +350,7 @@ pub(crate) fn parse_actions_counting_accepted(input: &str) -> Result<(Vec<Action
     }
 
     // Don't forget the last action
+    refuse_missing_comma(&current, value_end)?;
     if !current.trim().is_empty() {
         accepted_count += 1;
         actions.extend(parse_single_action(current.trim())?);
@@ -643,6 +674,7 @@ fn parse_action(input: &str) -> Result<Action> {
                 action: "skipAfter".to_string(),
                 message: "missing marker name".to_string(),
             })?;
+            let marker = single_quoted(&marker).to_string();
             Ok(Action::Flow(FlowAction::SkipAfter(marker)))
         }
 

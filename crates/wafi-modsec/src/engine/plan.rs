@@ -579,6 +579,8 @@ const MACRO: u16 = 1 << 6;
 const EFFECTS: u16 = 1 << 7;
 /// The rule belongs to a preset (`CompiledRule::preset`).
 const PRESET: u16 = 1 << 8;
+/// The operator captures groups (`@rx`, `@rxGlobal`).
+const GROUPS: u16 = 1 << 9;
 
 /// What `ctl:ruleRemoveById` and `ctl:ruleRemoveByTag` check of a rule first.
 #[derive(Clone, Copy)]
@@ -623,6 +625,13 @@ impl PhaseHeads {
                 rule.actions
                     .iter()
                     .any(|a| matches!(a, Action::Data(DataAction::Capture))),
+            );
+            set(
+                GROUPS,
+                matches!(
+                    rule.operator_spec.name,
+                    OperatorName::Rx | OperatorName::RxGlobal
+                ),
             );
             set(MACRO, rule.operand_has_macro);
             set(
@@ -735,6 +744,12 @@ impl RuleHead {
     #[inline]
     pub(super) fn captures(&self) -> bool {
         self.has(CAPTURE)
+    }
+
+    /// Whether the operator is one that captures groups.
+    #[inline]
+    pub(super) fn has_groups(&self) -> bool {
+        self.has(GROUPS)
     }
 
     /// `CompiledRule::operand_has_macro`.

@@ -319,7 +319,7 @@ impl Transaction {
         self.ruleset
             .rules_for_phase(at.phase)
             .get(at.index)
-            .map(|rule| &rule.metadata)
+            .map(|rule| rule.vars_metadata())
     }
 
     /// `%{rule.<name>}`: the running rule's `id`, `rev`, `severity`, and its
@@ -377,6 +377,10 @@ impl Transaction {
         } else {
             Cow::Borrowed(op.name.as_str())
         };
+        // A macro that expands to nothing names no variable (Coraza).
+        if name.is_empty() {
+            return;
+        }
         // A macro-bearing value (e.g. `+%{tx.critical_anomaly_score}`) is
         // resolved here, where TX state is available. Which operation it is
         // comes from the text as written, before any expansion.
@@ -492,5 +496,11 @@ pub(crate) fn leading_int(s: &str) -> i64 {
         .take_while(u8::is_ascii_digit)
         .count();
     let sign = s.len() - s.strip_prefix(['+', '-']).unwrap_or(s).len();
-    s[..sign + digits].parse().unwrap_or(0)
+    // Past 64 bits the number saturates, as in the comparisons: a score
+    // raised by it stays high instead of not rising at all.
+    s[..sign + digits].parse().unwrap_or_else(|_| match digits {
+        0 => 0,
+        _ if s.starts_with('-') => i64::MIN,
+        _ => i64::MAX,
+    })
 }

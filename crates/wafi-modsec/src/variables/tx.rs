@@ -139,6 +139,13 @@ impl TxCollection {
         }
     }
 
+    /// The capture of an operator that has no groups (`@pm`, `@validateNid`):
+    /// `TX:0` alone, so a chain link does not clear the groups its starter's
+    /// `@rx` captured, as v3 (`operators/pm.cc`) and Coraza leave them.
+    pub(crate) fn store_whole_capture(&mut self, whole: &str) {
+        self.set_lowered(Cow::Borrowed(CAPTURE_KEYS[0]), whole.to_owned());
+    }
+
     pub(crate) fn uses_default(&self, defaults: &HashMapCollection, position: usize) -> bool {
         self.shared
             .as_deref()

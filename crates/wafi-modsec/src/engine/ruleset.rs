@@ -61,6 +61,9 @@ pub struct CompiledRule {
     /// Whether the operator argument holds a `%{...}` macro to expand at each
     /// evaluation. Decided at load time, as the argument can be long.
     pub operand_has_macro: bool,
+    /// What `RULE:x` and `%{rule.x}` give in a chain link: its own fields,
+    /// else its starter's, as v3 (`src/variables/rule.h`) walks up.
+    pub(crate) inherited: Option<Box<RuleMetadata>>,
     /// Transformation pipeline.
     pub transformations: TransformationPipeline,
     /// Actions to execute on match.
@@ -126,6 +129,11 @@ pub struct CompiledRule {
 pub const PRESET_TAG: &str = "wafi-preset/";
 
 impl CompiledRule {
+    /// The metadata `RULE:x` and `%{rule.x}` read.
+    pub(crate) fn vars_metadata(&self) -> &RuleMetadata {
+        self.inherited.as_deref().unwrap_or(&self.metadata)
+    }
+
     /// The rule's `tag:` values, in the order they were written.
     pub fn tags(&self) -> impl Iterator<Item = &str> + Clone {
         self.tags.iter().map(String::as_str)
@@ -279,6 +287,28 @@ impl Rules {
             }
             for (rule, target) in rules.iter_mut().zip(targets) {
                 rule.skip_after_index = target;
+            }
+        }
+    }
+
+    /// Give every chain link [`CompiledRule::inherited`].
+    fn inherit_chain_metadata(&mut self) {
+        for rules in self.by_phase.values_mut() {
+            for index in 0..rules.len() {
+                let Some(next) = rules[index].chain_next else {
+                    continue;
+                };
+                let parent = rules[index].vars_metadata().clone();
+                let Some(link) = rules.get_mut(next) else {
+                    continue;
+                };
+                let mut own = link.metadata.clone();
+                own.id = own.id.or(parent.id);
+                own.rev = own.rev.or(parent.rev);
+                own.severity = own.severity.or(parent.severity);
+                own.logdata = own.logdata.or(parent.logdata);
+                own.msg = own.msg.or(parent.msg);
+                link.inherited = Some(Box::new(own));
             }
         }
     }
@@ -592,7 +622,8 @@ impl CompiledRuleset {
                     pending_chain = None;
                 }
                 Directive::SecAction(action) => {
-                    // `SecAction` never continues or starts a chain (clear
+                    // A `SecAction` left one (the parser makes those in a
+                    // chain rules) ends a dangling chain (clear
                     // `pending_chain` before `if excluded { continue; }` so an
                     // excluded SecAction cannot let a preceding dangling chain
                     // hijack the following SecRule).
@@ -818,6 +849,7 @@ impl CompiledRuleset {
                         is_chain,
                         chain_next: None,
                         preset: None,
+                        inherited: None,
                     };
 
                     let rules_for_phase = ruleset.rules.by_phase.entry(phase).or_default();
@@ -921,6 +953,7 @@ impl CompiledRuleset {
                         is_chain: false,
                         chain_next: None,
                         preset: None,
+                        inherited: None,
                     };
 
                     note_updated_rule(
@@ -968,6 +1001,7 @@ impl CompiledRuleset {
         apply_action_updates(&mut ruleset, updated_rules, unicode_map.as_ref());
         ruleset.rules.apply_chain_logging();
         ruleset.rules.resolve_skip_targets(&rule_starts);
+        ruleset.rules.inherit_chain_metadata();
         // A rule that turns the audit log on makes it ready even while it
         // is off (v3's m_ctlAuditEngineActive); CRS's `ctl:auditEngine=Off`
         // does not.
