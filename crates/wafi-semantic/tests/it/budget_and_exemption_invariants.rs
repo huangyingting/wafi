@@ -1895,3 +1895,38 @@ fn a_header_line_hides_no_runnable_payload() {
         );
     }
 }
+
+/// A UTF-16 document is read aligned on its first `<`, in either byte order,
+/// whatever bytes are in front of it or behind.
+#[test]
+fn utf16_documents_are_read_wherever_they_lie() {
+    let doc = "<?xml version=\"1.0\"?><!DOCTYPE x [<!ENTITY a SYSTEM \"file:///etc/passwd\">]>\
+               <x>&a;</x>";
+    let le: Vec<u8> = doc.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let be: Vec<u8> = doc.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    for (order, document) in [("le", le), ("be", be)] {
+        for (what, value) in [
+            ("alone", document.clone()),
+            ("behind three bytes", [&b"abc"[..], &document].concat()),
+            ("before 4 KiB", [&document[..], &[b'a'; 4096]].concat()),
+        ] {
+            let finding = analyser(Language::Xml).detect(&value);
+            assert_eq!(
+                finding.map(|f| f.construct),
+                Some("xml.xxe_external_entity"),
+                "{order} {what}"
+            );
+        }
+    }
+}
+
+/// `<!` that declares nothing hides nothing behind a quote.
+#[test]
+fn a_broken_declaration_hides_no_doctype() {
+    let value = b"{\"<! x \"<!DOCTYPE x [<!ENTITY a \"b\">]><x/>\"}";
+    let finding = analyser(Language::Xml).detect(value);
+    assert_eq!(
+        finding.map(|f| f.construct),
+        Some("xml.doctype_internal_subset")
+    );
+}

@@ -387,8 +387,18 @@ pub(crate) fn lex(input: &[u8]) -> LexResult<'_> {
                     continue;
                 }
             }
-            // Other DTD declaration (`<!ELEMENT`, `<!ATTLIST`, `<!NOTATION`): skip cleanly.
-            i = find_decl_end(input, i + 2);
+            // Other DTD declaration: skip it, its quoted parts too. Anything
+            // else after `<!` declares nothing, so quotes there hide nothing.
+            let declaration = read_name(input, i + 2).is_some_and(|(keyword, _)| {
+                [&b"ELEMENT"[..], b"ATTLIST", b"NOTATION"]
+                    .iter()
+                    .any(|d| keyword.eq_ignore_ascii_case(d))
+            });
+            i = if declaration {
+                find_decl_end(input, i + 2)
+            } else {
+                i + 2
+            };
             continue;
         }
 

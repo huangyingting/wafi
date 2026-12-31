@@ -157,9 +157,7 @@ fuzz_target!(|data: &[u8]| {
     // - read as a JSON document (`json_value`): any prefix makes it not JSON;
     // - a Medium UNION read as SQL from the first byte (`bare`): text in front
     //   makes it no expression, and behind other text a UNION must parse (the
-    //   guard against prose), so only one that cannot run is lost;
-    // - XML in NUL-interleaved bytes, also read as UTF-16: an odd number of
-    //   bytes in front shifts that reading, as it would a parser's.
+    //   guard against prose), so only one that cannot run is lost.
     if let Some(ref b) = best
         && b.decode_path.is_empty()
         && b.finding.context != "json_value"
@@ -167,7 +165,6 @@ fuzz_target!(|data: &[u8]| {
             && b.finding.context == "bare"
             && b.finding.construct == "sql.union_select"
             && b.finding.tier < wafi_semantic::Tier::High)
-        && !(b.language == Language::Xml && data.contains(&0))
         && data.len() <= 2048
         && matches!(data.first(), Some(b'\'' | b'"' | b';' | b'<' | b'{' | b'|'))
     {
