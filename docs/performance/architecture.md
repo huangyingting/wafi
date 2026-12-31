@@ -796,7 +796,7 @@ Both are tested in that file; no gateway check uses them yet.
 
 ### The request-body checks as a pipeline
 
-`site_proxy.rs`'s request-body checks run as a
+The proxy's request-body checks (`site_proxy/body_checks.rs`) run as a
 [`wafi_inspect::Pipeline`](../../crates/wafi-inspect/src/pipeline.rs): each is
 a `Check` (`BodyCheck`) that says whether it is configured for the request,
 its precedence, and decides with a typed answer.

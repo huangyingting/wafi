@@ -7,7 +7,7 @@ do: the design of its contract-driven API security engine
 contract's types, `openapi.rs` for compiling an OpenAPI description,
 `check.rs` for checking requests against it, `inventory.rs` for the
 endpoints learned from traffic, and `bola.rs`, `sensitive.rs`,
-`protocols.rs`, `generic.rs`; wired in `edge_guard.rs`, `site_proxy.rs` and
+`protocols.rs`, `generic.rs`; wired in `edge_guard.rs`, `site_proxy/` and
 `admin.rs`), the checks it makes without a contract, the industry practice
 it follows, its memory bounds, its OpenAPI extensions and admin API, what
 it catches of published API security flaws, and the reviews it has had. It is for operators
@@ -562,7 +562,7 @@ failure.
   parameters produce a warning at load instead of being ignored silently.
 - **Compressed JSON responses**: `gzip`, `deflate`, `br` and `zstd`
   responses are decoded (at most 256 KiB, `coding::decoded_prefix_with_budget`)
-  before the `writeOnly` check and the provenance filter in `site_proxy.rs`.
+  before the `writeOnly` check and the provenance filter in `site_proxy/response.rs`.
 - **Contract sync across gateways**: runtime contract edits
   (`PUT /admin/v1/api/contract`, `POST`/`DELETE /admin/v1/api/endpoints`)
   replicate to every gateway through Redis (a `shared::Message::ApiContract`
