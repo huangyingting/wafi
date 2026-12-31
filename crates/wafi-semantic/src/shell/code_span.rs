@@ -27,61 +27,39 @@ const PRINTING: [&[u8]; 12] = [
     b"tail", b"type",
 ];
 
-/// Commands that are harmless with these subcommands only.
+/// Commands that are harmless with these subcommands only: the ones that
+/// read and print, never one that changes a cluster, a container or a
+/// service (`kubectl create`, `docker start`, `systemctl enable`), which a
+/// shell handed the text would run as surely as a download.
 const WITH_SUBCOMMAND: [(&[u8], &[&[u8]]); 3] = [
     (
         b"kubectl",
         &[
-            b"annotate",
             b"api-resources",
             b"api-versions",
-            b"apply",
-            b"auth",
-            b"autoscale",
             b"cluster-info",
-            b"completion",
-            b"config",
-            b"cordon",
-            b"create",
             b"describe",
-            b"diff",
-            b"edit",
             b"explain",
-            b"expose",
             b"get",
-            b"kustomize",
-            b"label",
             b"logs",
-            b"patch",
-            b"rollout",
-            b"scale",
-            b"taint",
             b"top",
-            b"uncordon",
             b"version",
-            b"wait",
         ],
     ),
     (
         b"docker",
         &[
-            b"build", b"compose", b"history", b"images", b"info", b"inspect", b"logs", b"port",
-            b"ps", b"restart", b"start", b"stats", b"tag", b"top", b"version",
+            b"history", b"images", b"info", b"logs", b"port", b"ps", b"stats", b"top", b"version",
         ],
     ),
     (
         b"systemctl",
         &[
-            b"daemon-reload",
-            b"enable",
             b"is-active",
             b"is-enabled",
             b"list-unit-files",
             b"list-units",
-            b"reload",
-            b"restart",
             b"show",
-            b"start",
             b"status",
         ],
     ),
@@ -319,7 +297,9 @@ fn is_harmless(code: &[u8]) -> bool {
             && run
                 .iter()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'));
-        if is_name && !is_dangerous_command(run) && !is_secondary_command(run) {
+        let with_subcommand = WITH_SUBCOMMAND.iter().any(|(name, _)| *name == run)
+            || matches!(run, b"docker" | b"git" | b"kubectl");
+        if is_name && !with_subcommand && !is_dangerous_command(run) && !is_secondary_command(run) {
             return words.all(|a| !is_sensitive_target(a) && !names_secret_or_code(a));
         }
         command = run;

@@ -415,10 +415,15 @@ The analysis stays in charge (`crates/wafi-semantic/src/shell/code_span.rs`):
    own. Whatever else the value holds is found as before.
 
 Harmless is a list, not the absence of a danger: commands that print
-(`ls`, `cat file.txt`), reading and applying with `kubectl`, `docker`,
-`docker compose` and `systemctl`, a command named without arguments
-(`docker run`), and `sudo` before a command that is not reported without
-it. Downloads, interpreters, deletions, `exec`, probes (`id`, `whoami`,
+(`ls`, `cat file.txt`), the subcommands of `kubectl`, `docker` and
+`systemctl` that only read (`kubectl get`, `describe`, `logs`; `docker
+ps`, `images`, `logs`; `systemctl status`, `show`), a command named
+without arguments (`docker run`), and `sudo` before a command that is not
+reported without it (`sudo kubectl ...` and `sudo systemctl ...` are judged
+as the command without `sudo`). A subcommand that changes a cluster, a
+container or a service (`kubectl create`, `apply`, `patch`, `scale`;
+`docker start`, `build`, `compose up`; `systemctl enable`, `restart`) is
+not harmless: a shell handed the text runs it as surely as a download. Downloads, interpreters, deletions, `exec`, probes (`id`, `whoami`,
 `sleep`), separators, redirections, expansions, paths outside the working
 directory, hidden files and names of secrets never are.
 
@@ -435,6 +440,16 @@ write the list):
 | GitHub Docs | 45,654 | 2.72% | 2.42% |
 | GitHub security advisories | 30,000 | 3.64% | 3.50% |
 | 430,744 attack requests, those with a backtick | 9,425 refused | | 9,425 refused |
+
+The list first also held subcommands that change state (`kubectl create`
+and `apply`, `docker start`, `systemctl enable` and `restart`), so a
+parameter holding, for example, a cluster-admin role binding in backticks
+was only logged. Keeping only the reading subcommands (2026-12-31) costs,
+with the gateway's default rules (refused, before and after): Kubernetes
+documentation 9.80% → 11.10% (+104 of 8,000), tldr pages 11.56% → 11.69%
+(+27), GitHub Docs 3.87% → 3.89% (+7), GitHub security advisories 5.85% →
+5.87% (+6); on wafi-datasets' `val` no request changed. A field that
+carries documentation is declared `kind=code`.
 
 15,000 accepted values, random mixtures of prose, spans, fences, quotes and
 separators, were run in dash, bash, zsh and BusyBox at six places of a
