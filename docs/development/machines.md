@@ -154,7 +154,7 @@ rig = "ghcr.io/huangyingting/wafi-build@sha256:cedce42902fbb8645b9b7fc73b013cca4
 # for a size without one.
 [class.build]
 sizes = ["Standard_D48ds_v5", "Standard_D48ads_v5", "Standard_D32ds_v5"]
-max = 2
+max = 4
 slots = 2                                # cores and memory split evenly
 image = "build"
 max_hours = 24
@@ -183,7 +183,7 @@ down = true
 
 [class.fuzz]
 sizes = ["Standard_D48ds_v5", "Standard_D48ads_v5"]
-max = 1
+max = 2
 slots = 1
 image = "build"
 max_hours = 12

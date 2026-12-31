@@ -2,6 +2,7 @@
 supervisors: assignment through the slot's lease, races, machine creation
 across regions, waiting requests with leased tickets, cancel, eviction."""
 import contextlib
+import dataclasses
 import io
 import json
 import unittest
@@ -10,7 +11,10 @@ from machinelib import cli, config, jobs, records
 from machinelib.azcli import Unavailable
 from machinelib.tests.fakes import Clock, FakeCloud, FakeStore, FakeSupervisors, add_machine
 
+# The rules are tested with fixed class limits (two build machines), not
+# whatever infra/machines.toml sets today.
 INV = config.load()
+INV = dataclasses.replace(INV, classes={**INV.classes, "build": dataclasses.replace(INV.classes["build"], max=2)})
 REGIONS = INV.regions
 
 

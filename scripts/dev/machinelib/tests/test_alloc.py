@@ -6,7 +6,10 @@ import unittest
 from machinelib import alloc, config
 from machinelib.alloc import Create, Machine, Request, Slot, Snapshot, Ticket, Unavailable, Use, Wait
 
+# The rules are tested with fixed class limits (two build machines), not
+# whatever infra/machines.toml sets today.
 INV = config.load()
+INV = dataclasses.replace(INV, classes={**INV.classes, "build": dataclasses.replace(INV.classes["build"], max=2)})
 # One build machine at most: a request behind a ticket cannot create one.
 INV1 = dataclasses.replace(INV, classes={**INV.classes, "build": dataclasses.replace(INV.classes["build"], max=1)})
 T0 = 1_800_000_000.0
