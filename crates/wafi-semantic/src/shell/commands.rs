@@ -648,12 +648,20 @@ pub(super) fn is_probe_command(cmd: &[u8]) -> bool {
     )
 }
 
-/// Whether `<&` can take `word`: a descriptor, `-` or a variable. Any other
-/// word is an error to the shell, so the command does not run.
+/// Whether `<&` can take `word`: a descriptor (`3-` moves it), `-` or one
+/// variable. Any other word, a variable with bytes glued on included, is an
+/// "ambiguous redirect" to the shell, so the command does not run.
 pub(super) fn is_dup_source(word: &[u8]) -> bool {
+    let digits = |w: &[u8]| !w.is_empty() && w.iter().all(u8::is_ascii_digit);
     match word {
         b"-" => true,
-        [b'$', next, ..] => next.is_ascii_alphanumeric() || matches!(next, b'_' | b'{'),
-        _ => !word.is_empty() && word.iter().all(u8::is_ascii_digit),
+        [b'$', b'{', rest @ ..] => rest
+            .iter()
+            .position(|&b| b == b'}')
+            .is_some_and(|end| end + 1 == rest.len()),
+        [b'$', name @ ..] => {
+            !name.is_empty() && name.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+        }
+        _ => digits(word.strip_suffix(b"-").unwrap_or(word)),
     }
 }

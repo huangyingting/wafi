@@ -262,20 +262,29 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
     inspect_with_profile(input, profile).finding
 }
 
-fn detect_window(raw_slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, bool) {
+fn detect_window(slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, bool) {
     if !maybe_matches(profile) {
         return (None, false);
     }
-    let utf16_owned;
-    let slice: &[u8] = if profile.has(ByteClass::Nul)
-        && let Some(decoded) = normalize_utf16_xml(raw_slice)
+    let (mut best, mut over_budget) = detect_document(slice);
+    // Both readings: whoever pads a document until it looks like UTF-16 must
+    // not hide the bytes as sent from a parser that reads them as they are.
+    if profile.has(ByteClass::Nul)
+        && let Some(decoded) = normalize_utf16_xml(slice)
     {
-        utf16_owned = decoded;
-        &utf16_owned
-    } else {
-        raw_slice
-    };
+        let (utf16, over) = detect_document(&decoded);
+        over_budget |= over;
+        if let Some(mut f) = utf16 {
+            f.span.start = f.span.start.min(slice.len());
+            f.span.end = f.span.end.min(slice.len()).max(f.span.start);
+            update_best(&mut best, f);
+        }
+    }
+    (best, over_budget)
+}
 
+/// The findings of one reading of a document.
+fn detect_document(slice: &[u8]) -> (Option<Finding>, bool) {
     let mut best: Option<Finding> = None;
 
     let lexed = lexer::lex(slice);
@@ -287,7 +296,7 @@ fn detect_window(raw_slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, b
                 tier: Tier::Medium,
                 construct: "xml.over_budget",
                 context: "xml",
-                span: 0..slice.len().min(raw_slice.len()),
+                span: 0..slice.len(),
             },
         );
     }
@@ -550,7 +559,7 @@ fn detect_window(raw_slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, b
                 tier: Tier::High,
                 construct: "xml.entity_expansion",
                 context: "dtd",
-                span: 0..slice.len().min(raw_slice.len()),
+                span: 0..slice.len(),
             },
         );
     } else if saw_doctype_subset && best.is_none() {
@@ -560,14 +569,9 @@ fn detect_window(raw_slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, b
                 tier: Tier::Medium,
                 construct: "xml.doctype_internal_subset",
                 context: "doctype",
-                span: 0..slice.len().min(raw_slice.len()),
+                span: 0..slice.len(),
             },
         );
-    }
-
-    if let Some(ref mut f) = best {
-        f.span.start = f.span.start.min(raw_slice.len());
-        f.span.end = f.span.end.min(raw_slice.len()).max(f.span.start);
     }
 
     (best, over_budget)

@@ -152,12 +152,22 @@ fuzz_target!(|data: &[u8]| {
     // Completeness & fake-magic invariant (#158, #159):
     // Prepending a fake `%PDF-1.4\n` header when `data` produced a raw finding
     // and begins with an explicit syntactic boundary (`'`, `"`, `;`, `<`, `{`, `|`)
-    // must never silently clear a finding (valid PDF binary verification must reject fake magic).
-    // A finding read from the value as a JSON document (`json_value`) is no
-    // exemption case: any prefix makes the value not JSON.
+    // must never silently clear a finding.
+    // Not exemption cases, where the finding rests on how the value starts:
+    // - read as a JSON document (`json_value`): any prefix makes it not JSON;
+    // - a Medium UNION read as SQL from the first byte (`bare`): text in front
+    //   makes it no expression, and behind other text a UNION must parse (the
+    //   guard against prose), so only one that cannot run is lost;
+    // - XML in NUL-interleaved bytes, also read as UTF-16: an odd number of
+    //   bytes in front shifts that reading, as it would a parser's.
     if let Some(ref b) = best
         && b.decode_path.is_empty()
         && b.finding.context != "json_value"
+        && !(b.language == Language::Sql
+            && b.finding.context == "bare"
+            && b.finding.construct == "sql.union_select"
+            && b.finding.tier < wafi_semantic::Tier::High)
+        && !(b.language == Language::Xml && data.contains(&0))
         && data.len() <= 2048
         && matches!(data.first(), Some(b'\'' | b'"' | b';' | b'<' | b'{' | b'|'))
     {

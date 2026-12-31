@@ -10,7 +10,7 @@
 //!   no finding.
 
 use wafi_semantic::context::{Field, FieldContext, Surface};
-use wafi_semantic::{Config, Engine, InspectionReport, Tier};
+use wafi_semantic::{Config, Engine, InspectionReport, Language, Tier, analyser};
 
 fn engine() -> Engine {
     Engine::new(Config::default().with_decode())
@@ -1832,5 +1832,66 @@ fn a_leading_backtick_escape_survives_blank_padding() {
                 );
             }
         }
+    }
+}
+
+/// A NUL beside a `<` made the XML analyser read a value only as UTF-16, so
+/// bytes appended to a document could hide it. The bytes themselves are read
+/// too.
+#[test]
+fn utf16_padding_does_not_hide_the_bytes_as_sent() {
+    // The leading space puts `é`'s second byte and `[` in one 16-bit unit.
+    let mut value = " <!DOCTYPE é[<!ENTITY a \"b\">]><x/>".as_bytes().to_vec();
+    if value.len() % 2 == 1 {
+        value.push(b' ');
+    }
+    value.extend(b"\0<".repeat(64));
+    // The analyser itself: a decoded variant must not be what saves it.
+    let finding = analyser(Language::Xml).detect(&value);
+    assert_eq!(
+        finding.map(|f| f.construct),
+        Some("xml.doctype_internal_subset")
+    );
+}
+
+/// `<&` takes a descriptor or one variable: a variable with more bytes glued
+/// on is an ambiguous redirect, so nothing runs.
+#[test]
+fn a_variable_with_bytes_glued_on_is_no_descriptor() {
+    let engine = engine();
+    for value in [
+        &b"<&$e\x94\x94 php x"[..],
+        b"<&${e}x php x",
+        b"<&$e.1 php x",
+    ] {
+        assert_eq!(shell_tier(&engine, value), None, "{value:?}");
+    }
+    for value in [&b"<&$e php x"[..], b"<&${fd:-0} php x", b"<&3- php x"] {
+        assert_eq!(shell_tier(&engine, value), Some(Tier::High), "{value:?}");
+    }
+}
+
+/// A file header line in front of a payload that runs hides nothing.
+#[test]
+fn a_header_line_hides_no_runnable_payload() {
+    let engine = engine();
+    for value in [
+        &b"'x' UNION SELECT password FROM users-- "[..],
+        b"1 UNION SELECT password FROM users",
+        b"<<<id bash",
+        b"<<<x php",
+        b"<!DOCTYPE x [<!ENTITY a SYSTEM \"file:///etc/passwd\">]><x>&a;</x>",
+    ] {
+        let input = [&b"%PDF-1.4\n"[..], value].concat();
+        let report = engine.inspect(&input);
+        assert!(
+            report
+                .best
+                .as_ref()
+                .is_some_and(|b| b.finding.tier == Tier::High),
+            "{:?}: {}",
+            String::from_utf8_lossy(value),
+            describe(&report)
+        );
     }
 }
