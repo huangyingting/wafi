@@ -21,8 +21,8 @@ monthly_machine_hours = 400              # no new machine once this month's mach
 # arm64). The image workflow (images.yml) bumps the digest; a class names
 # its image here.
 [images]
-build = "ghcr.io/huangyingting/wafi-build@sha256:d60313d4655103fabc59d11e53c39d67dcb4c2ba762aaba75216952ddca19e40"
-rig = "ghcr.io/huangyingting/wafi-build@sha256:d60313d4655103fabc59d11e53c39d67dcb4c2ba762aaba75216952ddca19e40"
+build = "ghcr.io/huangyingting/wafi-build@sha256:9740a586ebfed0e330e40e151bd6bdc51ef52123b9346ae9da20f4c046670e7d"
+rig = "ghcr.io/huangyingting/wafi-build@sha256:9740a586ebfed0e330e40e151bd6bdc51ef52123b9346ae9da20f4c046670e7d"
 
 # Sizes are tried in order (Spot capacity, quota). Every size listed has a
 # local disk, so the OS disk is ephemeral (on that disk) and /mnt is fast;
