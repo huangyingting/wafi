@@ -34,6 +34,7 @@ pub mod generic;
 mod inventory;
 mod openapi;
 pub mod protocols;
+mod selector;
 pub mod sensitive;
 
 pub use bola::{
@@ -66,6 +67,7 @@ pub use contract::{
 pub use inventory::{EndpointLifecycle, Inventory, template, template_to_path_regex};
 pub(crate) use inventory::{is_notable_api_header, template_segment};
 pub use openapi::{load_openapi_doc, parse_openapi_text};
+pub use selector::{Problem, Reading, Selector, SelectorIn};
 
 use contract::METHODS;
 use openapi::{empty_openapi_doc, merge_custom_endpoint, normalize_path_for_doc};

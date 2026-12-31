@@ -7,7 +7,8 @@ use super::contract::{
     AuthContract, CheckOutcome, ClaimBinding, ContractDeviation, ContractRequest, DeviationKind,
     MatchedOperation, Operation, SecurityRequirement, SecuritySchemeKind, Spec, Violation,
 };
-use super::{BolaEndpointRule, bola, sensitive};
+use super::{BolaEndpointRule, Reading, Selector, bola, sensitive};
+use wafi_common::json::Value;
 
 #[derive(Default)]
 struct RawBodyContractFindings {
@@ -345,6 +346,12 @@ impl Spec {
             .expect("no non-advisory deviations implies a matched operation"))
     }
 
+    /// The selector of the endpoint `(method, path)` reaches, when it is a
+    /// dispatcher: read it and use [`Self::evaluate_request_read`].
+    pub fn selector(&self, method: &str, path: &str) -> Option<Arc<Selector>> {
+        self.find_operation(method, path)?.selector.clone()
+    }
+
     /// Complete non-short-circuiting Contract-Driven request evaluation:
     /// 1. `PathTrie` routing (`UnknownEndpoint` 404/405)
     /// 2. `AuthContract` & BFLA scopes (`AuthViolation` 401 / `BflaScopeViolation` 403)
@@ -355,6 +362,16 @@ impl Spec {
     /// Always populates `outcome.matched` once routing succeeds so `detect`-mode
     /// deviations cannot skip downstream body, sequence, or BOLA enforcement.
     pub fn evaluate_request(&self, req: &ContractRequest<'_>) -> CheckOutcome {
+        self.evaluate_request_read(req, None)
+    }
+
+    /// [`Self::evaluate_request`] with what the endpoint's [`Selector`] read.
+    /// A dispatcher without a reading is held to all its operations.
+    pub fn evaluate_request_read(
+        &self,
+        req: &ContractRequest<'_>,
+        reading: Option<&Reading>,
+    ) -> CheckOutcome {
         let Some((matching, raw_path_captures)) = self.trie.lookup(req.path) else {
             return CheckOutcome {
                 matched: None,
@@ -385,56 +402,122 @@ impl Spec {
             };
         };
 
-        let mut deviations: Vec<ContractDeviation> = Vec::new();
-
-        // 2. AuthContract & BFLA scope enforcement (API2 & API5).
-        //    Evaluate each OpenAPI `SecurityRequirement` OR-branch atomically so
-        //    a single branch must satisfy BOTH its authenticating scheme(s)
-        //    (AND semantics inside the branch) AND its required scopes.
-        if let AuthContract::Required(ref requirements) = op.auth {
-            let allow_oauth_on_http_bearer = !self
-                .security_schemes
-                .values()
-                .any(|k| matches!(k, SecuritySchemeKind::OAuth2OrOidc))
-                && !(requirements.len() > 1
-                    && requirements
-                        .iter()
-                        .any(|b| b.schemes.iter().any(|(_, s)| !s.is_empty())));
-            let mut matched_any_scheme_branch = false;
-            let mut matched_branch_with_scopes = false;
-            for branch in requirements {
-                if self.branch_schemes_satisfied(branch, req, allow_oauth_on_http_bearer) {
-                    matched_any_scheme_branch = true;
-                    let scopes_ok = branch.schemes.iter().all(|(_, needed_scopes)| {
-                        needed_scopes.iter().all(|s| {
-                            req.principal_scopes
-                                .iter()
-                                .any(|held| held == s || held == "*")
-                        })
-                    });
-                    if scopes_ok {
-                        matched_branch_with_scopes = true;
-                        break;
-                    }
-                }
+        match op.selector.clone() {
+            Some(selector) => {
+                self.evaluate_selected(&selector, &op, req, &raw_path_captures, reading)
             }
-            if !matched_any_scheme_branch {
-                deviations.push(ContractDeviation::new(
-                    DeviationKind::AuthViolation,
-                    401,
-                    format!("{} {} requires authentication", op.method, op.template),
-                ));
-            } else if !matched_branch_with_scopes {
-                deviations.push(ContractDeviation::new(
-                    DeviationKind::BflaScopeViolation,
-                    403,
-                    format!(
-                        "{} {}: caller lacks required scope for operation",
-                        op.method, op.template
-                    ),
-                ));
+            None => self.evaluate_operation(op, req, raw_path_captures),
+        }
+    }
+
+    /// A dispatcher's request: held to every operation its reading could
+    /// reach.
+    fn evaluate_selected(
+        &self,
+        selector: &Selector,
+        base: &Operation,
+        req: &ContractRequest<'_>,
+        captures: &[&str],
+        reading: Option<&Reading>,
+    ) -> CheckOutcome {
+        let unread;
+        let reading = match reading {
+            Some(r) => r,
+            None => {
+                unread = Reading::unreadable("the request was not read");
+                &unread
+            }
+        };
+        let judged = selector.judge(base, reading);
+        let mut deviations = judged.deviations;
+        let add = |deviations: &mut Vec<ContractDeviation>, d: ContractDeviation| {
+            if !deviations.iter().any(|x| x.kind == d.kind) {
+                deviations.push(d);
+            }
+        };
+        for op in &judged.auth_only {
+            if let Some(d) = self.auth_deviation(op, req) {
+                add(&mut deviations, d);
             }
         }
+        let single = judged.candidates.len() == 1;
+        let mut matched = None;
+        for op in judged.candidates {
+            let outcome = self.evaluate_operation(op, req, captures.to_vec());
+            for d in outcome.deviations {
+                if single {
+                    deviations.push(d);
+                } else {
+                    add(&mut deviations, d);
+                }
+            }
+            matched = matched.or(outcome.matched);
+        }
+        CheckOutcome {
+            matched,
+            deviations,
+        }
+    }
+
+    /// AuthContract and BFLA scope enforcement (API2 and API5). Each OpenAPI
+    /// `SecurityRequirement` OR-branch is evaluated atomically, so a single
+    /// branch satisfies both its schemes (AND) and its scopes.
+    fn auth_deviation(
+        &self,
+        op: &Operation,
+        req: &ContractRequest<'_>,
+    ) -> Option<ContractDeviation> {
+        let AuthContract::Required(ref requirements) = op.auth else {
+            return None;
+        };
+        let allow_oauth_on_http_bearer = !self
+            .security_schemes
+            .values()
+            .any(|k| matches!(k, SecuritySchemeKind::OAuth2OrOidc))
+            && !(requirements.len() > 1
+                && requirements
+                    .iter()
+                    .any(|b| b.schemes.iter().any(|(_, s)| !s.is_empty())));
+        let mut matched_any_scheme_branch = false;
+        for branch in requirements {
+            if self.branch_schemes_satisfied(branch, req, allow_oauth_on_http_bearer) {
+                matched_any_scheme_branch = true;
+                let scopes_ok = branch.schemes.iter().all(|(_, needed_scopes)| {
+                    needed_scopes.iter().all(|s| {
+                        req.principal_scopes
+                            .iter()
+                            .any(|held| held == s || held == "*")
+                    })
+                });
+                if scopes_ok {
+                    return None;
+                }
+            }
+        }
+        Some(if matched_any_scheme_branch {
+            ContractDeviation::new(
+                DeviationKind::BflaScopeViolation,
+                403,
+                format!("{}: caller lacks required scope for operation", op.label()),
+            )
+        } else {
+            ContractDeviation::new(
+                DeviationKind::AuthViolation,
+                401,
+                format!("{} requires authentication", op.label()),
+            )
+        })
+    }
+
+    /// The checks of a routed request against its operation.
+    fn evaluate_operation(
+        &self,
+        op: Arc<Operation>,
+        req: &ContractRequest<'_>,
+        raw_path_captures: Vec<&str>,
+    ) -> CheckOutcome {
+        let mut deviations: Vec<ContractDeviation> = Vec::new();
+        deviations.extend(self.auth_deviation(&op, req));
 
         // Pair captured path values with `{param}` names from `op.template`.
         // `req.path` is already percent-decoded once by `normalize_path`; do NOT
@@ -607,7 +690,9 @@ impl Spec {
 
         // 5. Query parameter presence, schema drift, typed scalar/array validation, and ClaimBinding.
         for (qk, _) in &query_values {
-            if !op.query_params.iter().any(|qp| qp.name == *qk) && !self.is_security_query_param(qk)
+            if !op.query_params.iter().any(|qp| qp.name == *qk)
+                && !self.is_security_query_param(qk)
+                && op.selector_param.as_deref() != Some(qk.as_str())
             {
                 deviations.push(ContractDeviation::new(
                     DeviationKind::SchemaDrift,
@@ -730,10 +815,7 @@ impl Spec {
             let dep = ContractDeviation::new(
                 DeviationKind::DeprecatedOrZombie,
                 410,
-                format!(
-                    "{} {} is marked deprecated in the API contract",
-                    op.method, op.template
-                ),
+                format!("{} is marked deprecated in the API contract", op.label()),
             );
             advisories.push(dep.clone());
             deviations.push(dep);
@@ -1001,6 +1083,34 @@ impl Operation {
     /// schema can never mask a `block`-mode `ReadOnlyMassAssignment`,
     /// `ParamLocationConflict`, or `ParamValidation` deviation.
     pub fn evaluate_body_contract(
+        &self,
+        content_type: Option<&str>,
+        body: &[u8],
+        path_values: &[(String, String)],
+        query_values: &[(String, String)],
+    ) -> Vec<ContractDeviation> {
+        // A JSON-RPC batch: the description is of one call, so each is held
+        // to it.
+        let trimmed = body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body);
+        if self.batch
+            && trimmed.trim_ascii_start().first() == Some(&b'[')
+            && let Ok(Value::Array(calls)) = wafi_common::json::from_slice_unique(trimmed)
+        {
+            let mut out: Vec<ContractDeviation> = Vec::new();
+            for call in &calls {
+                let call = wafi_common::json::to_vec(call).unwrap_or_default();
+                for d in self.evaluate_one(content_type, &call, path_values, query_values) {
+                    if !out.iter().any(|x| x.kind == d.kind) {
+                        out.push(d);
+                    }
+                }
+            }
+            return out;
+        }
+        self.evaluate_one(content_type, body, path_values, query_values)
+    }
+
+    fn evaluate_one(
         &self,
         content_type: Option<&str>,
         body: &[u8],

@@ -55,6 +55,10 @@ async fn upstream() -> SocketAddr {
                     },
                 ),
             )
+            .route(
+                "/rpc",
+                wafi_http::router::post(|body: bytes::Bytes| async move { body }),
+            )
             .fallback(|| async { "ok" }),
     )
     .await
@@ -1406,6 +1410,111 @@ async fn api_requests_are_held_to_the_description() {
         )
         .await;
     assert_eq!(status, 404);
+}
+
+const DISPATCH_API: &str = r##"
+openapi: 3.1.0
+info: {title: wp, version: "1"}
+components:
+  securitySchemes:
+    cookieAuth: {type: apiKey, in: cookie, name: wp_session}
+paths:
+  /wp-admin/admin-ajax.php:
+    post:
+      security: [{cookieAuth: []}]
+      x-wafi-selector:
+        in: query-or-form
+        name: action
+        operations:
+          heartbeat: {security: []}
+          save: {}
+  /rpc:
+    post:
+      x-wafi-selector:
+        in: json
+        name: /method
+        operations:
+          ping: {}
+          admin.reset: {security: [{cookieAuth: []}]}
+"##;
+
+/// A shared dispatcher's actions are each held to their own operation
+/// (`x-wafi-selector`), read from the body as the upstream will.
+#[tokio::test]
+async fn api_selector_holds_each_action_to_its_operation() {
+    let dir = wafi_common::scratch::Scratch::dir("wafi-api-selector");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("wp.yaml"), DISPATCH_API).unwrap();
+    let mut edge = Edge2::start(&format!(
+        "[sites.app.api]\nmode = \"block\"\nopenapi = \"{}\"\n",
+        dir.join("wp.yaml").display()
+    ))
+    .await;
+    edge.files = Some(dir);
+    let post = |path: &str, content_type: &str, body: Vec<u8>, gzip: bool| {
+        let mut req = edge
+            .http
+            .post(format!("{}{path}", edge.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", "198.51.100.61")
+            .header("content-type", content_type)
+            .body(body);
+        if gzip {
+            req = req.header("content-encoding", "gzip");
+        }
+        async move {
+            let res = req.send().await.unwrap();
+            (res.status().as_u16(), res.text().await.unwrap())
+        }
+    };
+    let form = "application/x-www-form-urlencoded";
+    let ajax = "/wp-admin/admin-ajax.php";
+    for (path, body, status) in [
+        (ajax, "action=heartbeat", 200),
+        (ajax, "action=save", 401),
+        (ajax, "action=other", 404),
+        ("/wp-admin/admin-ajax.php?action=heartbeat", "x=1", 200),
+        (
+            "/wp-admin/admin-ajax.php?action=heartbeat",
+            "action=save",
+            400,
+        ),
+    ] {
+        let got = post(path, form, body.as_bytes().to_vec(), false).await;
+        assert_eq!(got.0, status, "{path} {body}: {}", got.1);
+    }
+    let multipart =
+        "--XX\r\nContent-Disposition: form-data; name=\"action\"\r\n\r\nsave\r\n--XX--\r\n";
+    let got = post(
+        ajax,
+        "multipart/form-data; boundary=XX",
+        multipart.as_bytes().to_vec(),
+        false,
+    )
+    .await;
+    assert_eq!(got.0, 401, "{}", got.1);
+    let json = "application/json";
+    let ping = r#"{"jsonrpc":"2.0","method":"ping","id":1}"#;
+    let got = post("/rpc", json, ping.as_bytes().to_vec(), false).await;
+    assert_eq!(got, (200, ping.to_string()));
+    for (body, status) in [
+        (r#"{"method":"admin.reset"}"#, 401),
+        (r#"[{"method":"ping"},{"method":"admin.reset"}]"#, 401),
+        (r#"{"method":"ping","method":"admin.reset"}"#, 401),
+    ] {
+        let got = post("/rpc", json, body.as_bytes().to_vec(), false).await;
+        assert!(got.0 == status || got.0 == 400, "{body}: {got:?}");
+    }
+    let gz = |text: &str| {
+        use std::io::Write;
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(text.as_bytes()).unwrap();
+        e.finish().unwrap()
+    };
+    let got = post("/rpc", json, gz(r#"{"method":"admin.reset"}"#), true).await;
+    assert_eq!(got.0, 401, "{}", got.1);
+    let got = post("/rpc", json, gz(ping), true).await;
+    assert_eq!(got.0, 200, "{}", got.1);
 }
 
 #[tokio::test]

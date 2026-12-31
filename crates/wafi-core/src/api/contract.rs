@@ -9,6 +9,7 @@ use wafi_common::json;
 use wafi_common::json::Value;
 
 use super::BolaEndpointRule;
+use super::Selector;
 use super::inventory::is_uuid;
 use crate::security::audit::is_secret_name;
 
@@ -451,6 +452,26 @@ pub struct Operation {
     pub requires_ops: Vec<u16>,
     /// Optional per-endpoint BOLA threshold override (`x-wafi-bola`).
     pub bola_override: Option<BolaEndpointRule>,
+    /// `x-wafi-selector` on this endpoint: the request's operation is one of
+    /// the selector's, never this one.
+    pub selector: Option<Arc<Selector>>,
+    /// The selector value this operation is for (`None` for an endpoint
+    /// without a selector, and for its `default`).
+    pub action: Option<String>,
+    /// The selector's query parameter, declared by the selector itself.
+    pub(super) selector_param: Option<String>,
+    /// Whether a top-level JSON array is a batch of this operation's calls.
+    pub(super) batch: bool,
+}
+
+impl Operation {
+    /// `METHOD template`, with the action where there is one.
+    pub(super) fn label(&self) -> String {
+        match &self.action {
+            Some(action) => format!("{} {} (action {action:?})", self.method, self.template),
+            None => format!("{} {}", self.method, self.template),
+        }
+    }
 }
 
 impl std::fmt::Debug for Operation {
