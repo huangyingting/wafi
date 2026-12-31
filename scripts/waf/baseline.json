@@ -7,8 +7,8 @@
   "overrides": {}
  },
  "measured": {
-  "commit": "2533584f",
-  "date": "2026-12-30",
+  "commit": "05f5cd7-dirty",
+  "date": "2026-12-31",
   "crs": "v4.32.0"
  },
  "dataset": {
@@ -48,8 +48,8 @@
   "val/attacks_in_scope tpr": {
    "kind": "tpr",
    "n": 30889,
-   "refused": 28686,
-   "rate": 92.868
+   "refused": 28744,
+   "rate": 93.056
   },
   "val/attacks_in_scope tpr minimal_probe": {
    "kind": "tpr",
@@ -60,8 +60,8 @@
   "val/attacks_in_scope tpr strong_construct": {
    "kind": "tpr",
    "n": 28861,
-   "refused": 27804,
-   "rate": 96.338
+   "refused": 27862,
+   "rate": 96.539
   },
   "val/benign_hard fpr": {
    "kind": "fpr",
@@ -96,8 +96,8 @@
   "eval_temporal/attacks_in_scope tpr": {
    "kind": "tpr",
    "n": 1007,
-   "refused": 778,
-   "rate": 77.259
+   "refused": 783,
+   "rate": 77.756
   },
   "eval_temporal/attacks_in_scope tpr minimal_probe": {
    "kind": "tpr",
@@ -108,8 +108,8 @@
   "eval_temporal/attacks_in_scope tpr strong_construct": {
    "kind": "tpr",
    "n": 735,
-   "refused": 686,
-   "rate": 93.333
+   "refused": 691,
+   "rate": 94.014
   },
   "eval_temporal/benign_full fpr": {
    "kind": "fpr",
@@ -163,7 +163,7 @@
   },
   "val/attacks_in_scope tpr source=wamm": {
    "n": 17602,
-   "rate": 94.182
+   "rate": 94.512
   },
   "val/benign_hard fpr source=crs_regression": {
    "n": 11,
@@ -207,7 +207,7 @@
   },
   "eval_temporal/attacks_in_scope tpr source=nuclei_cves": {
    "n": 1007,
-   "rate": 77.259
+   "rate": 77.756
   },
   "eval_temporal/benign_full fpr source=wafi_hard_benign": {
    "n": 186,

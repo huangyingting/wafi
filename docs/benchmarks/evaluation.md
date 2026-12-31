@@ -1236,6 +1236,34 @@ between the string and the subquery (`'+(select*from(select(sleep(20)))a)+'`,
 CRS's 942160 still scores and logs it. `wafi_hard_benign` went from
 59.70% to 27.76% of its `benign_full` requests.
 
+The probe is now refused all the same (2026-12-31). It does not run as
+written, but it is what Burp Suite's active scan sends to find a
+time-based blind injection, and a request carrying it is hostile. The SQL
+analyser reads a parenthesised group glued to the quote that closes the
+application's string as an expression of its own, and reports it as
+Medium `sql.subquery_probe` when it holds a subquery calling a dangerous
+function (a delay such as `sleep`, `pg_sleep`, `benchmark` or
+`dbms_lock.sleep`, a file read, an error-based extractor such as
+`extractvalue`); docs/waf/semantic-engine.md, §2.3. The rule follows from
+the probe's structure, not from the record: it catches the same probe in
+a path segment, a query value, a header, a cookie and a JSON key or value.
+On the regression check (every source counted), against the baseline:
+
+| Slice | Before | After |
+| --- | ---: | ---: |
+| `val/attacks_in_scope` TPR | 92.868% | 93.056% (+58 requests, all `wamm`: the probe in the path, `User-Agent`, `Referer` and cookies) |
+| `strong_construct` / `minimal_probe` | 96.338 / 43.491% | 96.539 / 43.491% |
+| `val/benign_hard` FPR, and per subtype | 0.821% | 0.821% (no request changed) |
+| `val/benign_full` FPR | 1.402% | 1.402% (no request changed) |
+| `eval_temporal/attacks_in_scope` TPR | 77.259% | 77.756% (+5: one CVE's proof of concept, the probe as a JSON key in a cookie) |
+| `strong_construct` | 93.333% | 94.014% |
+| `eval_temporal/benign_full` FPR, `api_security` TPR | 24.731%, 8.664% | unchanged |
+
+The semantic engine alone (`scripts/waf/semantic-eval.sh`, `val`): SQL
+recall at Medium and above 98.560% → 98.965% (strict single-language
+`strong_construct`), all attacks 86.659% → 86.846%, and the false-positive
+rates of `benign_hard` (0.371%) and `benign_full` (0.263%) unchanged.
+
 A later change found by fuzzing the semantic engine (a forged file
 header in front of a value cleared a shell finding; the cause was a gap,
 not an exemption): after a quote breakout, a command substitution glued
@@ -1776,28 +1804,30 @@ wafi-datasets is adopted the same way (below, in a commit of its own),
 and so is a new CRS version (the baseline records
 the CRS version and the check prints a note when it differs).
 
-### The current baseline (2026-12-30)
+### The current baseline (2026-12-31)
 
-Commit `2533584f`, CRS 4.32.0, snapshot `20261230_v2.1` (salt
-`wafi-split-v2`). Every source is counted (`crs_regression` too). The
-rates of the first baseline on v2.1 (`9ad67c6`; the API security CVEs as
-their non-holdout part, `22f6588`) are in brackets; the changes are the
-false-positive fixes and the shell analyser's reading of command
-substitutions after a quote breakout, both described in
-[Where the default's false positives on v2.1 came from](#where-the-defaults-false-positives-on-v21-came-from-and-what-was-fixed).
+CRS 4.32.0, snapshot `20261230_v2.1` (salt `wafi-split-v2`). Every source
+is counted (`crs_regression` too). The rates of the first baseline on
+v2.1 (`9ad67c6`; the API security CVEs as their non-holdout part,
+`22f6588`) are in brackets; the changes are the false-positive fixes, the
+shell analyser's reading of command substitutions after a quote breakout,
+both described in
+[Where the default's false positives on v2.1 came from](#where-the-defaults-false-positives-on-v21-came-from-and-what-was-fixed),
+and the SQL analyser's reading of a delay subquery glued to a quote (the
+same section, the scanner's probe).
 
 | Slice | `n` | Metric | Rate |
 | --- | ---: | --- | ---: |
-| `val/attacks_in_scope` | 30,889 | TPR | 92.868% (92.816%) |
-| | 28,861 | `strong_construct` | 96.338% (96.282%) |
+| `val/attacks_in_scope` | 30,889 | TPR | 93.056% (92.816%) |
+| | 28,861 | `strong_construct` | 96.539% (96.282%) |
 | | 2,028 | `minimal_probe` | 43.491% (43.491%) |
 | `val/benign_hard` | 34,217 | FPR | 0.821% (1.017%) |
 | | 11,043 | `api` | 0.688% (0.688%) |
 | | 18,957 | `cookies` | 0.554% (0.554%) |
 | | 4,217 | `prose` | 2.371% (3.960%) |
 | `val/benign_full` | 106,525 | FPR | 1.402% (1.498%) |
-| `eval_temporal/attacks_in_scope` | 1,007 | TPR | 77.259% (77.259%) |
-| | 735 | `strong_construct` | 93.333% (93.333%) |
+| `eval_temporal/attacks_in_scope` | 1,007 | TPR | 77.756% (77.259%) |
+| | 735 | `strong_construct` | 94.014% (93.333%) |
 | | 272 | `minimal_probe` | 33.824% (33.824%) |
 | `eval_temporal/benign_full` | 186 | FPR | 24.731% (60.215%) |
 | `api_security/cves_api_security_temporal` | 681 | TPR | 8.664% (8.664%) |

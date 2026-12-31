@@ -285,3 +285,69 @@ fn arbitrary_bytes_never_panic() {
         }
     }
 }
+
+/// A subquery calling a delay (or another dangerous function) glued to the
+/// quote that closes the application's string: scanners' time-based probe
+/// (`'(select*from(select(sleep(20)))a)'`). A string cannot be followed by
+/// `(`, so it never runs as written, but the request is hostile: Medium,
+/// wherever the value is (a path segment, a query value, a JSON value).
+#[test]
+fn delay_subquery_glued_to_a_quote_is_a_medium_probe() {
+    let probes = [
+        "139.0.4'(select*from(select(sleep(20)))a)'",
+        "/app/139.0.4'(select*from(select(sleep(20)))a)'/index",
+        "x\"(select*from(select(sleep(20)))a)\"",
+        "x' (SELECT * FROM (SELECT(SLEEP(5)))b)'",
+        "x'/**/(select*from(select(sleep(5)))a)/**/'",
+        "1'((select pg_sleep(10)))'",
+        "1'(select benchmark(5000000,md5(1)))'",
+        "1'(select 1 from dual where 1=dbms_lock.sleep(5))'",
+        "1'(select extractvalue(1,concat(0x7e,version())))'",
+    ];
+    check(&probes.map(|p| (p, "sql.subquery_probe")), Tier::Medium);
+    // With a joining operator it runs, and stays High.
+    check(
+        &[(
+            "139.0.4'+(select*from(select(sleep(20)))a)+'",
+            "sql.dangerous_function",
+        )],
+        Tier::High,
+    );
+
+    use wafi_semantic::context::{FieldContext, Surface};
+    use wafi_semantic::{Config, Engine, Language};
+    let engine = Engine::new(Config::default().with_decode());
+    let probe = "139.0.4'(select*from(select(sleep(20)))a)'";
+    let json = format!("{{\"version\":\"{probe}\"}}");
+    for (surface, value) in [
+        (Surface::UriPath, format!("/static/{probe}/app.js")),
+        (Surface::QueryValue, probe.to_string()),
+        (Surface::JsonField, probe.to_string()),
+        (Surface::RawBody, json),
+    ] {
+        let found = engine.detect_field(&FieldContext::new(surface), value.as_bytes());
+        assert!(
+            found
+                .as_ref()
+                .is_some_and(|f| f.language == Language::Sql && f.finding.tier >= Tier::Medium),
+            "{surface:?} {value:?}: {found:?}"
+        );
+    }
+
+    // Look-alikes: prose and code mentioning a delay, a group after a
+    // quote without a subquery or a dangerous call, version strings.
+    for benign in [
+        "the job runs sleep(20) between retries",
+        "use time.sleep(20) or 'await asyncio.sleep(20)'",
+        "call it as 'retry'(sleep(5)) in the DSL",
+        "He said 'wait' (select the second option) and left",
+        "it's (select one) of the 'best'",
+        "Chrome 139.0.4'(beta)' build",
+        "version '1.2.3'(rev 4)",
+        "'SELECT name FROM users' (select statement example)",
+        "print('done') (select all), then sleep",
+    ] {
+        let found = detect(benign.as_bytes()).filter(|f| f.tier >= Tier::Medium);
+        assert_eq!(found, None, "{benign:?}");
+    }
+}

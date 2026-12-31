@@ -138,6 +138,21 @@ fn judge(seen: &Seen, quoted: bool) -> Option<(Tier, &'static str)> {
     })
 }
 
+/// A parenthesised group right after the quote that closes the
+/// application's string, walked as an expression of its own:
+/// `'(select*from(select(sleep(20)))a)'`. No dialect lets `(` follow a
+/// string literal, so as written this never runs, but it is how scanners
+/// probe for time-based blind injection (Burp's active scan sends exactly
+/// this); with a joining operator (`'+(select ...)+'`) the same subquery is
+/// High. The caller reports it only when the group holds a subquery calling
+/// a dangerous function (a delay, a file read, an error-based extractor).
+fn glued_subquery(input: &[u8], start: usize, backslash: bool) -> Option<grammar::Seen> {
+    let mut lexer = lexer::Lexer::new(input, start, backslash);
+    let open = lexer.next_token()?;
+    (open.kind == lexer::Kind::Open)
+        .then(|| grammar::walk(input, open.start, backslash, Before::Nothing))
+}
+
 /// The most severe SQL injection `input` forms in any context.
 pub fn detect(input: &[u8]) -> Option<Finding> {
     let profile = ByteProfile::of(input);
@@ -156,7 +171,15 @@ pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutc
         |start: usize, backslash: bool, before: Before, context: &'static str| -> bool {
             let seen = grammar::walk(input, start, backslash, before);
             saw_over_budget |= seen.over_budget;
-            let Some((mut tier, construct)) = judge(&seen, before == Before::String) else {
+            let verdict = judge(&seen, before == Before::String).or_else(|| {
+                if before != Before::String {
+                    return None;
+                }
+                let probe = glued_subquery(input, start, backslash)?;
+                saw_over_budget |= probe.over_budget;
+                (probe.subquery && probe.dangerous).then_some((Tier::Medium, "sql.subquery_probe"))
+            });
+            let Some((mut tier, construct)) = verdict else {
                 return false;
             };
             // Works only if the application supplies the head of the expression.
