@@ -1,0 +1,14 @@
+ 
+
+
+
+﻿bare: &b {a: 1, b: [x, y]}
+...e?	r: *b
+list:
+  -sp?	: &b {a: 1, b: [x, y]}
+othelist:
+  -sp?	: &b {a: 1, b: [x, y]}
+other: *b
+rist::
+ t:
+  -sp?	: &b  -sp?	isqqqqqqqqq

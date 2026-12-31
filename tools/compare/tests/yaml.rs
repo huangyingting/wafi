@@ -408,6 +408,17 @@ fn found_differences_stay_deliberate() {
         "f\n\u{feff}",
         ")\n\u{feff}\n\u{feff}",
         "            expect_ids: [&a : 941400]\n",
+        "\"\n\n\n \n\n\n\n\u{feff} \n \n\n\n\n\u{feff}  # l\" \n\u{feff}  # l# # l# \n\u{feff}  # l# ",
+        "ds: [?\tplain1400]\n",
+        "  - test_id:  >+2\n ",
+        "  - test_id: >+1\n  ",
+        "    stages:\n \n\n     - &a input:\n          dest_addr]: \"127.0.0.1\"\n",
+        "rule_id: 921250\n&a tests:\t\n",
+        "{a: [1,?\t 2, {b: s}], \"[d\":of pl}\n",
+        "expect_ids: [&a :94 1400]\n",
+        "0\n\u{feff}",
+        "\u{feff}-\r\u{feff}\u{feff}\n",
+        " \n\n\n\n\u{feff}bare: &b {a: 1, b: [x, y]}\n...e?\tr: *b\nlist:\n  -sp?\t: &b {a: 1, b: [x, y]}\nothelist:\n  -sp?\t: &b {a: 1, b: [x, y]}\nother: *b\nrist::\n t:\n  -sp?\t: &b  -sp?\tisqqqqqqqqq",
         "            {\"b\n\nody\":\"[match sql-''errors.data]the used select statements have different number of columns[/match]: [Microsoft][ODBC Microsoft Access Driver] Syntax error (missing operator) in query expression\"}\n",
     ] {
         if let Err(e) = compare_doc(doc) {

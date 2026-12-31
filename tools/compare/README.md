@@ -187,7 +187,9 @@ describes its own. All of them:
   only before a character the scalar may hold (yaml-test-suite G5U8);
   libyaml reads `-`.
 - Anchors may hold any non-flow character.
-- `[:x]` is a plain scalar, and `{a:}` is `a` with an empty value.
+- `[:x]` is a plain scalar, after an anchor or tag too (`[&a :x]` is `":x"`;
+  YAML 1.2.2 §7.3.3, `ns-plain-first`; libyaml reads an empty key and `x`),
+  and `{a:}` is `a` with an empty value.
 - In flow, `#` right after an indicator (`{a,#x}`) starts no comment (ours
   refuses it), `{?x}` is the plain scalar `?x`, and keys may run over lines
   (`{a\n b: c}`, yaml-test-suite NJ66), double-quoted ones too with their
@@ -213,6 +215,9 @@ describes its own. All of them:
 - Ours accepts control characters YAML does not allow in a stream (NUL among
   them).
 - A stream of only `...` is empty to ours (libyaml refuses it).
+- A line of spaces ending the input without a line break is an empty line of
+  a block scalar before it (yaml-test-suite JEF9: `- |+\n   ` is `["\n"]`);
+  libyaml drops it.
 - Byte order marks (YAML 1.2.2 §5.2, §9.1.1): one may start any line of a
   document's prefix (the blank and comment lines before its content, the
   stream's start among them) or of what follows its end, and is no content

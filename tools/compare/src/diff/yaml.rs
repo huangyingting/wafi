@@ -23,7 +23,11 @@
 //! multi-line scalars as
 //! "more than one document", tabs before comments, and `!!null` with no
 //! value, which YAML 1.2 (and ours) take; and `[:x]`, which YAML 1.2
-//! takes. libyaml takes a block scalar whose indicator is on the line
+//! takes. In flow a `:` before a character a plain scalar may hold starts
+//! one (`[&a :x]`, §7.3.3 ns-plain-first); libyaml reads it as the value
+//! indicator. A line of spaces ending the input without a line break is an
+//! empty line of a block scalar before it (yaml-test-suite JEF9); libyaml
+//! drops it. libyaml takes a block scalar whose indicator is on the line
 //! after its key or `-`, at their indentation; ours refuses it. A lone
 //! `-` in a flow collection (`[-]`) starts no plain scalar in YAML 1.2
 //! (yaml-test-suite G5U8): ours refuses it, libyaml reads `-`. A sign
@@ -47,15 +51,18 @@
 //! it, null to ours), its words as the first word's (`\u{feff}078`), and
 //! the line after one past the start as indented by one (`\n\u{feff}a: 1\nb: 2`
 //! is refused): ours must read such a stream as without the marks, and
-//! the rest is compared. A byte order mark starting a line after a
-//! top-level plain scalar ends the document (a plain scalar cannot hold
-//! one, and the stream may go on with one, §9.2); libyaml reads it into
-//! the scalar (`f\n\u{feff}` is `f \u{feff}` to it, `f` to ours). Ours refuses empty explicit keys
-//! (`{? , a: 1}`) and tags it does not read (`!!binary`, `!!!`) by design.
+//! the rest is compared. Marks may also start the lines after the
+//! document (§9.2); libyaml reads them into what came before
+//! (`f\n\u{feff}` is `f \u{feff}` to it, `f` to ours): where only such,
+//! blank and comment lines follow and ours reads the same without them,
+//! the rest is compared without them. Ours refuses empty
+//! explicit keys (`{? , a: 1}`) and tags it does not read (`!!binary`,
+//! `!!!`) by design.
 //! serde_yaml numbers anchors by how many names it has seen, so after an
-//! anchor is defined again, the next new anchor takes the same number,
-//! and aliases of the first then read the last's node (an alias is the
-//! latest node with its anchor, YAML 1.2 §3.2.2.2; ours reads that):
+//! anchor is defined again, the next one defined, new or the same again,
+//! takes the same number, and earlier aliases then read the last's node
+//! (an alias is the latest node with its anchor before it, YAML 1.2
+//! §3.2.2.2; ours reads that):
 //! documents where the two values differ and the anchors collide so are
 //! left out. Reported 2026-12-25 and left out until fixed: ours takes,
 //! without reading them, tags on flow keys that libyaml cannot scan
@@ -96,8 +103,9 @@ pub fn refused_by_design(text: &str) -> bool {
     text.lines().any(|l| {
         let l = l.trim_start_matches(['-', ' ']);
         (l.starts_with('&') || l.starts_with('!'))
-            && l.split_once(' ')
-                .is_some_and(|(_, rest)| rest.contains(": ") || rest.ends_with(':'))
+            && l.split_once([' ', '\t']).is_some_and(|(_, rest)| {
+                rest.contains(": ") || rest.contains(":\t") || rest.trim_end().ends_with(':')
+            })
     }) || text.contains("\n---")
         || text.starts_with("---")
         || text.contains("? ")
@@ -252,7 +260,7 @@ fn multiline_flow_key(text: &str) -> bool {
 
 /// Whether serde_yaml gives two anchors one number (above): it numbers
 /// each anchor by how many names it has seen, so after a name is defined
-/// again, the next new one takes the number of the latest name.
+/// again, the next one defined takes the number of the latest.
 /// (Approximate: `&` inside quoted text counts too.)
 fn anchors_collide(text: &str) -> bool {
     let mut numbers: Vec<(&str, usize)> = Vec::new();
@@ -266,10 +274,10 @@ fn anchors_collide(text: &str) -> bool {
             .find(|c: char| c.is_whitespace() || ",[]{}".contains(c))
             .unwrap_or(rest.len())];
         let number = numbers.len();
-        numbers.retain(|(n, _)| *n != name);
         if numbers.iter().any(|&(_, k)| k == number) {
             return true;
         }
+        numbers.retain(|(n, _)| *n != name);
         numbers.push((name, number));
     }
     false
@@ -351,6 +359,69 @@ fn lone_dash_in_flow(text: &str) -> bool {
     })
 }
 
+/// Whether the last line is spaces only, with no line break.
+fn ends_in_spaces(text: &str) -> bool {
+    text.rsplit(['\n', '\r'])
+        .next()
+        .is_some_and(|l| !l.is_empty() && l.bytes().all(|b| b == b' '))
+}
+
+/// Whether a flow collection holds a plain scalar starting with `:`
+/// (above). (Approximate: quoted text counts too.)
+fn colon_starts_flow_scalar(text: &str) -> bool {
+    let b = text.as_bytes();
+    (0..b.len()).any(|i| {
+        b[i] == b':'
+            && b.get(i + 1)
+                .is_some_and(|c| !c.is_ascii_whitespace() && !b",[]{}".contains(c))
+            && text[..i].contains(['[', '{'])
+            && before_properties(&text[..i]).ends_with(['[', '{', ',', ':'])
+    })
+}
+
+/// `text` without the anchors and tags it ends with.
+fn before_properties(mut text: &str) -> &str {
+    loop {
+        text = text.trim_end();
+        let word = text
+            .rfind(|c: char| c.is_whitespace() || "[]{},".contains(c))
+            .map_or(0, |i| i + 1);
+        if !text[word..].starts_with(['&', '!']) {
+            return text;
+        }
+        text = &text[..word];
+    }
+}
+
+/// `text` cut before marks on the lines after its document (above), where
+/// ours reads the same without them: at the earliest of the lines starting
+/// with a byte order mark among the blank, comment and mark lines it ends
+/// with. (Such a line may be inside a quoted scalar; ours then reads the
+/// cut otherwise.)
+fn without_trailing_marks(text: &str) -> Option<&str> {
+    let mut marks = Vec::new();
+    let mut at = 0;
+    for line in text.split_inclusive(['\n', '\r']) {
+        let t = line
+            .trim_start_matches('\u{feff}')
+            .trim_start_matches([' ', '\t']);
+        if !(t.is_empty() || t.starts_with(['#', '\n', '\r'])) {
+            marks.clear();
+        } else if at > 0 && line.starts_with('\u{feff}') {
+            marks.push(at);
+        }
+        at += line.len();
+    }
+    let value = ours(text).ok()?;
+    let cut = marks
+        .into_iter()
+        .rev()
+        .take(32)
+        .take_while(|&at| ours(&text[..at]).is_ok_and(|v| v == value))
+        .last()?;
+    Some(&text[..cut])
+}
+
 /// `text` without the byte order marks starting lines of its prefix (the
 /// blank and comment lines before its content), if it has any. Lines end
 /// at a line feed or a carriage return, as in ours.
@@ -386,16 +457,24 @@ pub fn compare(doc: &str) -> Result<(), String> {
         )?;
         return compare(&rest);
     }
+    // Likewise the marks on the lines after the document.
+    if let Some(rest) = without_trailing_marks(doc) {
+        return compare(rest);
+    }
     match (ours(doc), theirs(doc)) {
         _ if yaml_1_1(doc) || flow_1_2(doc) => Ok(()),
-        // A byte order mark line after a top-level plain scalar (above).
-        (Ok(Value::String(a)), Ok(Value::String(b)))
-            if b.starts_with(a.as_str())
-                && b[a.len()..].contains('\u{feff}')
-                && (doc.contains("\n\u{feff}") || doc.contains("\r\u{feff}")) =>
+        // Spaces ending the input without a line break (above): libyaml,
+        // given the break, reads what ours reads.
+        (Ok(a), Ok(b))
+            if normal(&a) != normal(&b)
+                && ends_in_spaces(doc)
+                && theirs(&format!("{doc}\n")).is_ok_and(|t| normal(&t) == normal(&a)) =>
         {
             Ok(())
         }
+        // A plain scalar starting with `:` in flow (above).
+        (Ok(a), Ok(b)) if normal(&a) != normal(&b) && colon_starts_flow_scalar(doc) => Ok(()),
+        (Ok(_), Err(_)) if colon_starts_flow_scalar(doc) => Ok(()),
         // An alias of an anchor defined again (above).
         (Ok(a), Ok(b)) if normal(&a) != normal(&b) && anchors_collide(doc) => Ok(()),
         // Tags on flow keys (above): reported.
