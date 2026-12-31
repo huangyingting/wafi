@@ -188,7 +188,7 @@ request.
 
 ### Attacks: limits that act early
 
-The HTTP/2 server (`crates/wafi-http/src/server/h2.rs`) meters abuse per
+The HTTP/2 server (`crates/wafi-http/src/server/h2.rs`; the token buckets are in `server/h2/limits.rs`) meters abuse per
 connection and ends an abusive one with GOAWAY:
 - **Rapid Reset and MadeYouReset:** a token bucket over the resets the
   client sends and the ones it provokes. In the test, an attack connection

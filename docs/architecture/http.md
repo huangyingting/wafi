@@ -164,7 +164,7 @@ All in `crates/wafi-http/src/` unless named otherwise.
 ## How HTTP/2 runs a connection's streams
 
 Each HTTP/2 stream's handler and response body are a future that the
-connection's task polls itself (`DriverSlot` in `server/h2.rs`), not a
+connection's task polls itself (`DriverSlot` in `server/h2/conn.rs`), not a
 separately spawned task with a response channel:
 
 - Each driver slot has its own waker: a wake queues the slot and wakes the
