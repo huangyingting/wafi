@@ -29,6 +29,8 @@ mode = "auto"
 syn_per_second = 0
 syn_cookies = true
 drop_closed_ports = true
+# SSH: the rig job drives this host over it.
+open_ports = [22]
 stats_file = "/run/wafi-xdp/stats.json"
 CONF
 wafi-gateway check --config /etc/bench/xdp.toml > /dev/null

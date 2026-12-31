@@ -36,11 +36,14 @@ def run(role: str, script: str, files: tuple[str, ...] = (), timeout: int = 1800
     """Run a shell script as root on a rig host (with some of this
     directory's files in /tmp/bench); its output."""
     host = HOSTS[role]
+    # The gateway through the backend: a ban of the client's address (the
+    # flood's source) drops the client's own packets at the guard.
+    jump = ["-J", BACKEND] if role == "proxy" else []
     if files:
-        subprocess.run(["ssh", "-n", host, "mkdir -p /tmp/bench"], check=True)
-        subprocess.run(["scp", "-q", *[f if os.path.isabs(f) else os.path.join(HERE, f) for f in files],
+        subprocess.run(["ssh", *jump, "-n", host, "mkdir -p /tmp/bench"], check=True)
+        subprocess.run(["scp", *jump, "-q", *[f if os.path.isabs(f) else os.path.join(HERE, f) for f in files],
                         f"{host}:/tmp/bench/"], check=True)
-    p = subprocess.run(["ssh", host, "sudo bash -s"], input=script, capture_output=True, text=True,
+    p = subprocess.run(["ssh", *jump, host, "sudo bash -s"], input=script, capture_output=True, text=True,
                        timeout=timeout)
     if p.returncode != 0:
         print(f"{role}: exit {p.returncode}: {p.stderr.strip()[-500:]}", file=sys.stderr)
@@ -114,7 +117,7 @@ while sleep 1; do
   idle=$(( (cur[4] - prev[4]) + (cur[5] - prev[5]) )); soft=$(( cur[7] - prev[7] ))
   prev=("${{cur[@]}}")
   x=$(wafi-gateway xdp status 2>/dev/null | awk '{{printf "%s ", $2}}')
-  [ -z "$x" ] && x="0 0 0 0 0 0 0 0 "
+  [ -z "$x" ] && x="0 0 0 0 0 0 0 0 0 0 "
   # The Accelerated Networking VF's XDP counters, when there is a VF.
   vf=$(ip -br link | awk '$1 ~ /^enP/ {{print $1; exit}}')
   v=$( [ -n "$vf" ] && ethtool -S "$vf" | awk '$1=="rx_packets:"||$1=="rx_xdp_drop:"||$1=="rx_xdp_tx_xmit:" {{printf "%s ", $2}}')
@@ -129,7 +132,7 @@ echo sampler started"""
 
 # Columns of the sampler log after time, busy, soft.
 COUNTERS = ["passed", "allowed", "denied", "syn_limited", "syn", "closed_port", "syn_cookie",
-            "quic_limited", "vf_rx_packets", "vf_rx_xdp_drop", "vf_rx_xdp_tx_xmit", "kernel_syncookies",
+            "quic_limited", "throttled", "udp_limited", "vf_rx_packets", "vf_rx_xdp_drop", "vf_rx_xdp_tx_xmit", "kernel_syncookies",
             "listen_overflows", "listen_drops", "reqq_full_drops"]
 
 
@@ -200,7 +203,10 @@ def setup() -> str:
         t.join()
     # The legitimate client's tools, on the backend.
     print(run("backend", "apt-get install -y -qq wrk jq > /dev/null && wrk -v 2>&1 | head -1"))
-    return out.splitlines()[-1].strip()
+    mac = next((l.split()[1] for l in out.splitlines() if l.startswith("mac ")), "")
+    if not mac:
+        sys.exit("attack.sh printed no MAC: the client's setup failed")
+    return mac
 
 
 def main() -> int:
