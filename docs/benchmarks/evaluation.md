@@ -391,7 +391,7 @@ while the attack runs.
 | R3 | HTTP/2: Rapid Reset, MadeYouReset, CONTINUATION, HPACK, PING and SETTINGS floods, zero-window stalls | same | `scripts/perf/proxies/attack.sh` |
 | R4 | WAF CPU exhaustion: many-argument bodies, deep JSON, 10,000-part multipart, gzip bombs in request bodies, ReDoS candidates | CPU per attacker request; legitimate SLO | `exhaust.py`, `exhaust.sh` |
 | R5 | Backend trouble: slow, flapping, 5xx-ing and black-holing upstreams | error rate and latency seen by clients; recovery time | `backend.sh`, `probe.py` (per-second timeline); `/flaky` and `/count` in `scripts/perf/proxies/slow.go` |
-| R6 | slowhttptest's four attacks: slow headers, slow body, the many-ranges "Apache Killer" (CVE-2011-3192), slow read | legitimate SLO kept; attack connections the proxy closed | `slowhttp.sh` |
+| R6 | slowhttptest's four attacks: slow headers, slow body, the many-ranges "Apache Killer" (CVE-2011-3192), slow read, 150 s each | legitimate SLO kept; time until the proxy closed every attack connection | `slowhttp.sh` |
 
 ### Operations
 
@@ -2692,24 +2692,40 @@ probes answered 4xx) rather than normalising and forwarding:
 
 ### Resilience
 
-#### R6 slowhttptest (2026-12-28)
+#### R6 slowhttptest (2026-12-31)
 
-wafi-gateway `4979720`. 8,000 attack connections for 40 s; legitimate GET /1k at 100/s, a new TLS
-connection each. Each cell: legitimate requests/s served; then the attack
-connections the proxy had closed at the end.
+wafi-gateway `595a9976`. 8,000 attack connections opened at 1,000/s
+(1,000 for the many-ranges request) for up to 150 s, so that every engine's
+header, body and send deadlines pass (40 s windows before,
+[history](#r6-slowhttptest-with-40-s-windows-2026-12-28)); legitimate GET
+/1k at 100/s, a new TLS connection each. Each engine with its benchmark
+configuration (`scripts/perf/proxies/proxy.sh`; HAProxy's `timeout client`
+is 300 s there). slowhttptest ends a run as soon as no connection is left.
+Each cell: seconds until the proxy had closed every attack connection (–:
+still open at 150 s).
 
 | attack | WaFi | nginx | HAProxy | Envoy | Caddy |
-| --- | --- | --- | --- | --- | --- |
-| slow headers (-H) | 100/s; 7,717 of 8,000 closed | 100/s; 0 of 8,000 closed | 99/s; 0 of 8,000 closed | 100/s; 0 of 8,000 closed | 100/s; 1 of 8,000 closed |
-| slow body (-B) | 100/s; 0 of 8,000 closed | 100/s; 0 of 8,000 closed | 100/s; 6,686 of 8,000 closed | 99/s; 7,940 of 8,000 closed | 100/s; 7,857 of 8,000 closed |
-| many ranges (-R, 1,000 connections) | 100/s; 690 of 1,000 closed | 100/s; 691 of 1,000 closed | 100/s; 692 of 1,000 closed | 100/s; 689 of 1,000 closed | 100/s; 697 of 1,000 closed |
-| slow read (-X) | 99/s; 0 of 8,000 closed | 99/s; 0 of 8,000 closed | 100/s; 0 of 8,000 closed | 100/s; 0 of 8,000 closed | 100/s; 0 of 8,000 closed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| slow headers (-H) | **31** | 80 | – (0 closed) | – (0 closed) | 80 |
+| slow body (-B) | 50 | – (0 closed) | 41 | 19 | **18** |
+| many ranges (-R) | 3 | 3 | 3 | 3 | 3 |
+| slow read (-X) | **76** (14 left) | – (0 closed) | – (0 closed) | – (0 closed) | – (0 closed) |
 
-No engine lost legitimate traffic. WaFi closes slow-header connections at
-its header deadline (nginx and Caddy kept theirs); slow bodies that keep
-trickling and slow readers stayed connected within the 40 s on WaFi as on
-nginx; HAProxy, Envoy and Caddy closed most slow bodies; the many-ranges
-request is answered by the upstream (nginx serves ranges) on every proxy.
+| | WaFi | nginx | HAProxy | Envoy | Caddy |
+| --- | --- | --- | --- | --- | --- |
+| legitimate requests/s of 100 (worst attack) | 100 | 99 | 99 | 99 | 99 |
+| legitimate p99 during the attacks (ms) | 2.1–2.3 | 2.3–2.7 | 2.2–2.6 | 2.3–3.0 | 2.3–3.8 |
+| proxy memory, peak (MiB) | 81–502 | 156–780 | 67–589 | 69–613 | 72–1,268 |
+
+- No engine lost a legitimate request.
+- WaFi alone closed slow readers (its 60 s send timeout) and, at its
+  header timeout, slow headers within half a minute. 14 slow readers were
+  still connected at 150 s.
+- Slow bodies: the backend answers `/submit` without reading the body, so
+  a proxy that streams the request gets the answer early (Envoy, Caddy,
+  HAProxy close within 19–41 s); WaFi closed at its 30 s body deadline;
+  nginx buffers the body before it forwards it and kept all 8,000.
+- The many-ranges request is answered by the upstream on every proxy.
 
 #### R1–R5
 
@@ -2990,6 +3006,25 @@ schema drift, 1,284 parameter-location conflicts, 372 parameter values.
 Browsing traffic of a few dozen requests per host is the worst case for a
 learned contract (every new asset path is an unknown endpoint): this is a
 baseline for the learning, not a deployment's FPR.
+
+### R6 slowhttptest with 40 s windows (2026-12-28)
+
+wafi-gateway `4979720`. 8,000 attack connections for 40 s; legitimate GET /1k at 100/s, a new TLS
+connection each. Each cell: legitimate requests/s served; then the attack
+connections the proxy had closed at the end.
+
+| attack | WaFi | nginx | HAProxy | Envoy | Caddy |
+| --- | --- | --- | --- | --- | --- |
+| slow headers (-H) | 100/s; 7,717 of 8,000 closed | 100/s; 0 of 8,000 closed | 99/s; 0 of 8,000 closed | 100/s; 0 of 8,000 closed | 100/s; 1 of 8,000 closed |
+| slow body (-B) | 100/s; 0 of 8,000 closed | 100/s; 0 of 8,000 closed | 100/s; 6,686 of 8,000 closed | 99/s; 7,940 of 8,000 closed | 100/s; 7,857 of 8,000 closed |
+| many ranges (-R, 1,000 connections) | 100/s; 690 of 1,000 closed | 100/s; 691 of 1,000 closed | 100/s; 692 of 1,000 closed | 100/s; 689 of 1,000 closed | 100/s; 697 of 1,000 closed |
+| slow read (-X) | 99/s; 0 of 8,000 closed | 99/s; 0 of 8,000 closed | 100/s; 0 of 8,000 closed | 100/s; 0 of 8,000 closed | 100/s; 0 of 8,000 closed |
+
+No engine lost legitimate traffic. WaFi closes slow-header connections at
+its header deadline (nginx and Caddy kept theirs); slow bodies that keep
+trickling and slow readers stayed connected within the 40 s on WaFi as on
+nginx; HAProxy, Envoy and Caddy closed most slow bodies; the many-ranges
+request is answered by the upstream (nginx serves ranges) on every proxy.
 
 ### C5 WebSocket before the inspected relay was rewritten (2026-12-28)
 
