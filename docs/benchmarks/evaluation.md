@@ -867,6 +867,52 @@ Mutation retention over all transforms: 99.98%. These numbers are now
 `api_security` CVEs, per class of flaw and deployment, is in
 [API security: what catches the API CVEs](#api-security-what-catches-the-api-cves-2026-12-30).
 
+### Benign values per source (wafi-datasets v3.4, 2026-12-31)
+
+wafi-datasets v3.x publishes values, not requests: each row is one value
+and the place it was taken from. `scripts/waf/value-fp.sh` puts each benign
+`val` value of v3.4 (tag `v3.4-r2`; 21,478 values) in that place in a
+request (path, query, JSON or form body, header, cookie, raw body; PUT,
+PATCH and DELETE as POST) and counts the requests the gateway's default
+WAF refuses, on `937cde1a`. These are rates per value in a minimal request,
+not the rates of real traffic.
+
+```bash
+scripts/dev/machine run --class build --results value-fp -- scripts/waf/value-fp.sh value-fp
+```
+
+| Source | What it holds | Values | Refused | Rate | By the semantic rules |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `openappsec_legit` | web browsing | 5,179 | 7 | 0.14% | 3 |
+| `hf_aiwaf` | API requests | 1,470 | 4 | 0.27% | 0 |
+| `aya_prompts` | chat prompts, many languages | 833 | 0 | 0.00% | 0 |
+| `wamm` | application traffic | 761 | 4 | 0.53% | 0 |
+| `openapi_examples` | API descriptions' examples | 517 | 2 | 0.39% | 0 |
+| `citation_api_paths` | API paths | 489 | 0 | 0.00% | 0 |
+| `graphql_queries` | GraphQL | 221 | 0 | 0.00% | 0 |
+| `search_queries` | search terms | 210 | 0 | 0.00% | 0 |
+| `http_fixtures` | request bodies from test suites | 347 | 11 | 3.17% | 1 |
+| `github_docs` | documentation | 3,340 | 140 | 4.19% | 103 |
+| `ghsa_advisories` | security advisories | 2,151 | 136 | 6.32% | 102 |
+| `tldr_pages` | command-line examples | 2,014 | 233 | 11.57% | 205 |
+| `text_to_sql` | SQL in a parameter | 747 | 96 | 12.85% | 96 |
+| `source_code` | code in a parameter | 2,779 | 437 | 15.73% | 358 |
+| `database_queries` | database queries | 179 | 31 | 17.32% | 31 |
+| `stackexchange_sql` | SQL from questions | 136 | 29 | 21.32% | 29 |
+| other (four sources under 100 values) | CRS tests, queries, hard cases, MongoDB | 105 | 12 | 11.43% | 12 |
+| **all** | | **21,478** | **1,142** | **5.32%** | **940** |
+
+- Ordinary browsing, API, GraphQL, search and chat values are refused
+  rarely (under 0.6%). The refusals are where a parameter holds code,
+  shell commands or a database query: the semantic rules refuse them unless
+  the field is declared `kind=code` or `querydsl`, which an OpenAPI
+  contract's schema can say (`x-wafi-kind`, `contentMediaType`;
+  [api-contract.md](../security/api-contract.md)).
+- MongoDB queries (6 of 9) are refused as operator injection, for the same
+  reason.
+- A rare case worth a look: a CSP violation report whose `blocked-uri` is a
+  loopback address (`wss://127.0.0.1:5901/`) is refused as SSRF.
+
 ## Combining the CRS and the semantic rules (2026-12-30)
 
 This section records how the gateway's default WAF policy was chosen: when
@@ -1870,9 +1916,15 @@ the CRS version and the check prints a note when it differs).
 ### The current baseline (2026-12-31)
 
 CRS 4.32.0, snapshot `20261230_v2.1` (salt `wafi-split-v2`). Every source
-is counted (`crs_regression` too). The rates of the first baseline on
-v2.1 (`9ad67c6`; the API security CVEs as their non-holdout part,
-`22f6588`) are in brackets; the changes are the false-positive fixes, the
+is counted (`crs_regression` too). The dataset's v3.x releases publish values
+only: the request slices at its `v3.4-r2` tag are these v2.1 files, so the
+baseline stays on them. They still label as benign the ZAP refresh-redirect
+probes that v3.3 removed from the values, so a rule that refuses the probes
+fails the check ([#198](https://github.com/huangyingting/wafi/issues/198)).
+
+The rates of the first baseline on v2.1 (`9ad67c6`; the API security CVEs
+as their non-holdout part, `22f6588`) are in brackets; the changes are
+the false-positive fixes, the
 shell analyser's reading of command substitutions after a quote breakout,
 both described in
 [Where the default's false positives on v2.1 came from](#where-the-defaults-false-positives-on-v21-came-from-and-what-was-fixed),
