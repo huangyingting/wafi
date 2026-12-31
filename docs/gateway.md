@@ -566,12 +566,14 @@ DNS providers:
 * `azure`: an Azure DNS zone. The gateway authenticates with the VM's managed
   identity, which needs *DNS Zone Contributor* on the zone. For a
   user-assigned identity, set `managed_identity_client_id`; for a bearer token
-  instead, set `token_file`. A name and its wildcard share the same TXT record
-  set, so their values are merged, not overwritten.
+  instead, set `token_file`. A name and its wildcard, and gateways serving the
+  same name, share one TXT record set: each adds and removes only its own
+  value, and writes only over the set as it read it (its ETag).
 * `cloudflare`: `zone_id`, and `api_token_file` holding a token with
   Zone.DNS:Edit.
 * `exec`: any other DNS. The gateway runs `<command…> present|cleanup <fqdn>
-  <value>`, so an nsupdate (RFC 2136) script or a lego/acme.sh hook works.
+  <value>`, so an nsupdate (RFC 2136) script or a lego/acme.sh hook works. It
+  should add or remove only that value, keeping the name's other TXT records.
 
 A wildcard in `domains` always uses dns-01, whatever `challenge` says.
 

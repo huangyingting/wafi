@@ -177,9 +177,9 @@ The CA checks `tls-alpn-01` and `http-01` on whichever gateway the DNS
 answer gives it, which for a standby region is never the one asking: use
 `challenge = "dns-01"` with `[tls] dns` (Azure DNS or Cloudflare), or manage
 one certificate elsewhere and deploy it to every gateway
-(`mode = "files"`). Two gateways answering dns-01 for the same name at the
-same moment can, on Azure DNS, overwrite each other's record; the failed
-order is tried again within an hour.
+(`mode = "files"`). Gateways answering dns-01 for the same name at the same
+moment keep each other's records; an `exec` hook must do the same, adding
+and removing only the value it is given.
 
 ## Checking a layout without deploying
 

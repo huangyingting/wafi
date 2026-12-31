@@ -705,6 +705,9 @@ fn file_name(name: &str) -> String {
         .collect()
 }
 
+/// Tries of a record set write before giving up on concurrent writers.
+const AZURE_ATTEMPTS: usize = 8;
+
 /// A DNS provider for dns-01 TXT records.
 pub struct Dns {
     config: DnsProvider,
@@ -793,7 +796,9 @@ impl Dns {
     }
 
     /// Add (or remove) a value of an Azure DNS TXT record set, keeping its
-    /// other values (a name and its wildcard share `_acme-challenge`).
+    /// other records (a name and its wildcard share `_acme-challenge`, as do
+    /// gateways serving the same name). A write holds only while the set is
+    /// as read (its ETag); otherwise it is read again.
     async fn azure(&self, fqdn: &str, value: &str, add: bool) -> anyhow::Result<()> {
         let DnsProvider::Azure {
             subscription,
@@ -827,58 +832,65 @@ impl Dns {
                 .await?
             }
         };
-        let current = self
-            .http
-            .get(&url)
-            .bearer_auth(&token)
-            .timeout(Duration::from_secs(30))
-            .send()
-            .await?;
-        let mut values: Vec<String> = if current.status() == wafi_http_types::StatusCode::NOT_FOUND
-        {
-            Vec::new()
-        } else {
-            let body: wafi_common::json::Value = current.error_for_status()?.json().await?;
-            body["properties"]["TXTRecords"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|r| {
-                    r["value"]
-                        .as_array()
-                        .and_then(|v| v.first())
-                        .and_then(|v| v.as_str())
-                })
-                .map(String::from)
-                .collect()
-        };
-        values.retain(|v| v != value);
-        if add {
-            values.push(value.to_string());
-        }
-        if values.is_empty() {
-            self.http
-                .delete(&url)
+        let own = wafi_common::json!([value]);
+        for attempt in 0..AZURE_ATTEMPTS {
+            if attempt > 0 {
+                let wait = wafi_common::rand::u64(10..=200) * attempt as u64;
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+            }
+            let current = self
+                .http
+                .get(&url)
                 .bearer_auth(&token)
                 .timeout(Duration::from_secs(30))
                 .send()
-                .await?
-                .error_for_status()?;
-        } else {
-            let records: Vec<wafi_common::json::Value> = values
-                .iter()
-                .map(|v| wafi_common::json!({"value": [v]}))
-                .collect();
-            self.http
-                .put(&url)
+                .await?;
+            let (etag, mut records) = if current.status() == wafi_http_types::StatusCode::NOT_FOUND
+            {
+                (None, Vec::new())
+            } else {
+                let body: wafi_common::json::Value = current.error_for_status()?.json().await?;
+                let etag = body["etag"]
+                    .as_str()
+                    .context("Azure DNS record set without an etag")?
+                    .to_string();
+                let records = body["properties"]["TXTRecords"].as_array().cloned();
+                (Some(etag), records.unwrap_or_default())
+            };
+            let before = records.len();
+            records.retain(|r| r["value"] != own);
+            if add {
+                records.push(wafi_common::json!({"value": [value]}));
+            } else if records.len() == before {
+                return Ok(());
+            }
+            let write = if records.is_empty() {
+                self.http.delete(&url)
+            } else {
+                self.http
+                    .put(&url)
+                    .json(&wafi_common::json!({"properties": {"TTL": 60, "TXTRecords": records}}))
+            };
+            // Only over the set as read: 412 if another writer came first.
+            let write = match etag {
+                Some(etag) => write.header("if-match", etag),
+                None => write.header("if-none-match", "*"),
+            };
+            let written = write
                 .bearer_auth(&token)
-                .json(&wafi_common::json!({"properties": {"TTL": 60, "TXTRecords": records}}))
                 .timeout(Duration::from_secs(30))
                 .send()
-                .await?
-                .error_for_status()?;
+                .await?;
+            if !matches!(
+                written.status(),
+                wafi_http_types::StatusCode::PRECONDITION_FAILED
+                    | wafi_http_types::StatusCode::CONFLICT
+            ) {
+                written.error_for_status()?;
+                return Ok(());
+            }
         }
-        Ok(())
+        bail!("TXT record set {relative} keeps changing: gave up after {AZURE_ATTEMPTS} tries")
     }
 }
 
@@ -1413,78 +1425,214 @@ mod dns_tests {
         file
     }
 
-    /// Azure DNS: a name and its wildcard share one TXT record set, so
-    /// values are merged in and taken out one by one.
-    #[tokio::test]
-    async fn azure_dns_merges_txt_values() {
-        let token = token_file("azure");
-        let records: Records = Default::default();
+    /// The part of Azure DNS's record set API the provider uses, with its
+    /// ETags: `If-Match` and `If-None-Match: *` answer 412 when the set has
+    /// changed.
+    #[derive(Default)]
+    struct Arm {
+        sets: HashMap<String, wafi_common::json::Value>,
+        version: u64,
+        /// Reads still to hold until two writers have read the same set.
+        holds: usize,
+        /// Refuse every write, as if someone always wrote first.
+        busy: bool,
+        writes: usize,
+    }
+
+    impl Arm {
+        fn refuses(&mut self, name: &str, headers: &wafi_http_types::HeaderMap) -> bool {
+            self.writes += 1;
+            let etag = self.sets.get(name).map(|s| s["etag"].as_str().unwrap());
+            self.busy
+                || headers.get("if-none-match").is_some_and(|_| etag.is_some())
+                || headers
+                    .get("if-match")
+                    .is_some_and(|m| Some(m.to_str().unwrap()) != etag)
+        }
+
+        /// The values of the set, each record's strings joined by `|`.
+        fn values(&self, name: &str) -> Vec<String> {
+            let Some(set) = self.sets.get(name) else {
+                return Vec::new();
+            };
+            let mut values: Vec<String> = set["properties"]["TXTRecords"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    let parts = r["value"].as_array().unwrap().iter();
+                    parts
+                        .map(|v| v.as_str().unwrap())
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+                .collect();
+            values.sort();
+            values
+        }
+    }
+
+    struct Pair(tokio::sync::Barrier);
+
+    impl Default for Pair {
+        fn default() -> Self {
+            Self(tokio::sync::Barrier::new(2))
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeArm {
+        arm: Arc<StdMutex<Arm>>,
+        both_read: Arc<Pair>,
+    }
+
+    async fn fake_arm() -> (FakeArm, String) {
+        use wafi_http_types::StatusCode;
+        let fake = FakeArm::default();
         let path = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/dnsZones/example.com/TXT/{name}";
         let router = wafi_http::router::Router::new()
             .route(
                 path,
                 get(
-                    |State(r): State<Records>,
+                    |State(f): State<FakeArm>,
                      UrlPath(name): UrlPath<String>,
                      headers: wafi_http_types::HeaderMap| async move {
                         assert_eq!(headers["authorization"], "Bearer t0ken");
-                        match r.lock().unwrap().get(&name) {
-                            Some(v) => wafi_http::router::Json(v.clone()).into_response(),
-                            None => wafi_http_types::StatusCode::NOT_FOUND.into_response(),
+                        let (set, hold) = {
+                            let mut a = f.arm.lock().unwrap();
+                            let hold = a.holds > 0;
+                            a.holds = a.holds.saturating_sub(1);
+                            (a.sets.get(&name).cloned(), hold)
+                        };
+                        if hold {
+                            f.both_read.0.wait().await;
+                        }
+                        match set {
+                            Some(v) => wafi_http::router::Json(v).into_response(),
+                            None => StatusCode::NOT_FOUND.into_response(),
                         }
                     },
                 )
                 .put(
-                    |State(r): State<Records>,
+                    |State(f): State<FakeArm>,
                      UrlPath(name): UrlPath<String>,
-                     wafi_http::router::Json(body): wafi_http::router::Json<
+                     headers: wafi_http_types::HeaderMap,
+                     wafi_http::router::Json(mut body): wafi_http::router::Json<
                         wafi_common::json::Value,
                     >| async move {
-                        r.lock().unwrap().insert(name, body);
+                        let mut a = f.arm.lock().unwrap();
+                        if a.refuses(&name, &headers) {
+                            return StatusCode::PRECONDITION_FAILED;
+                        }
+                        a.version += 1;
+                        body["etag"] = wafi_common::json!(format!("e{}", a.version));
+                        a.sets.insert(name, body);
+                        StatusCode::OK
                     },
                 )
                 .delete(
-                    |State(r): State<Records>, UrlPath(name): UrlPath<String>| async move {
-                        r.lock().unwrap().remove(&name);
+                    |State(f): State<FakeArm>,
+                     UrlPath(name): UrlPath<String>,
+                     headers: wafi_http_types::HeaderMap| async move {
+                        let mut a = f.arm.lock().unwrap();
+                        if a.refuses(&name, &headers) {
+                            return StatusCode::PRECONDITION_FAILED;
+                        }
+                        a.sets.remove(&name);
+                        StatusCode::OK
                     },
                 ),
             )
-            .with_state(records.clone());
-        let base = serve(router).await;
-        let dns = Dns::new(
+            .with_state(fake.clone());
+        (fake, serve(router).await)
+    }
+
+    /// A gateway's Azure DNS provider for the zone example.com.
+    fn azure(base: &str, token: &std::path::Path) -> Dns {
+        Dns::new(
             &DnsProvider::Azure {
                 subscription: "sub".into(),
                 resource_group: "rg".into(),
                 zone: "example.com".into(),
                 managed_identity_client_id: None,
                 token_file: Some(token.to_path_buf()),
-                management_url: Some(base),
+                management_url: Some(base.into()),
             },
             wafi_http::client::Client::new(),
             wafi_http::client::Client::new(),
-        );
-        let fqdn = "_acme-challenge.wild.example.com";
-        dns.present(fqdn, "one").await.unwrap();
-        dns.present(fqdn, "two").await.unwrap();
-        let values = |r: &Records| -> Vec<String> {
-            r.lock()
-                .unwrap()
-                .get("_acme-challenge.wild")
-                .map_or(Vec::new(), |v| {
-                    v["properties"]["TXTRecords"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|r| r["value"][0].as_str().unwrap().to_string())
-                        .collect()
-                })
-        };
-        assert_eq!(values(&records), ["one", "two"]);
-        dns.cleanup(fqdn, "one").await.unwrap();
-        assert_eq!(values(&records), ["two"]);
-        dns.cleanup(fqdn, "two").await.unwrap();
-        assert!(records.lock().unwrap().is_empty());
+        )
+    }
+
+    const FQDN: &str = "_acme-challenge.wild.example.com";
+    const SET: &str = "_acme-challenge.wild";
+
+    /// Azure DNS: a name and its wildcard share one TXT record set, so
+    /// values are merged in and taken out one by one.
+    #[tokio::test]
+    async fn azure_dns_merges_txt_values() {
+        let token = token_file("azure");
+        let (fake, base) = fake_arm().await;
+        let dns = azure(&base, &token);
+        dns.present(FQDN, "one").await.unwrap();
+        dns.present(FQDN, "two").await.unwrap();
+        assert_eq!(fake.arm.lock().unwrap().values(SET), ["one", "two"]);
+        dns.cleanup(FQDN, "one").await.unwrap();
+        assert_eq!(fake.arm.lock().unwrap().values(SET), ["two"]);
+        // A value that is not there is not written over.
+        let writes = fake.arm.lock().unwrap().writes;
+        dns.cleanup(FQDN, "one").await.unwrap();
+        assert_eq!(fake.arm.lock().unwrap().writes, writes);
+        dns.cleanup(FQDN, "two").await.unwrap();
+        assert!(fake.arm.lock().unwrap().sets.is_empty());
         assert!(dns.present("_acme-challenge.other.org", "x").await.is_err());
+    }
+
+    /// Two gateways that read the record set before either writes it keep
+    /// each other's values, and another's record stays as it was.
+    #[tokio::test]
+    async fn azure_dns_concurrent_writers_keep_each_others_values() {
+        let token = token_file("azure-race");
+        let (fake, base) = fake_arm().await;
+        let (one, two) = (azure(&base, &token), azure(&base, &token));
+        let present = async || {
+            fake.arm.lock().unwrap().holds = 2;
+            let (a, b) = tokio::join!(one.present(FQDN, "one"), two.present(FQDN, "two"));
+            a.unwrap();
+            b.unwrap();
+        };
+        let cleanup = async || {
+            fake.arm.lock().unwrap().holds = 2;
+            let (a, b) = tokio::join!(one.cleanup(FQDN, "one"), two.cleanup(FQDN, "two"));
+            a.unwrap();
+            b.unwrap();
+        };
+        // No record set yet, then none left.
+        present().await;
+        assert_eq!(fake.arm.lock().unwrap().values(SET), ["one", "two"]);
+        cleanup().await;
+        assert!(fake.arm.lock().unwrap().sets.is_empty());
+
+        fake.arm.lock().unwrap().sets.insert(
+            SET.into(),
+            wafi_common::json!({"etag": "e0", "properties": {"TXTRecords": [{"value": ["other", "part"]}]}}),
+        );
+        present().await;
+        assert_eq!(
+            fake.arm.lock().unwrap().values(SET),
+            ["one", "other|part", "two"]
+        );
+        cleanup().await;
+        assert_eq!(fake.arm.lock().unwrap().values(SET), ["other|part"]);
+    }
+
+    #[tokio::test]
+    async fn azure_dns_gives_up_on_a_record_set_that_keeps_changing() {
+        let token = token_file("azure-busy");
+        let (fake, base) = fake_arm().await;
+        fake.arm.lock().unwrap().busy = true;
+        let error = azure(&base, &token).present(FQDN, "one").await;
+        assert!(format!("{:#}", error.unwrap_err()).contains("changing"));
+        assert_eq!(fake.arm.lock().unwrap().writes, AZURE_ATTEMPTS);
     }
 
     #[tokio::test]
