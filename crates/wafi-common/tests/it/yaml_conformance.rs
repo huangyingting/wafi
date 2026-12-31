@@ -272,3 +272,45 @@ fn byte_order_mark_line_ends_a_top_level_scalar() {
     assert_eq!(read(")\n\u{feff}\n\u{feff}"), json!(")"));
     assert!(to_json("f\n\u{feff}g").is_err());
 }
+
+/// `?` before white space in a flow sequence is an explicit key (§7.4.2),
+/// so a single-pair mapping, refused as such; before another character it
+/// starts a plain scalar (§7.3.3), as `:` does.
+#[test]
+fn explicit_key_in_flow_sequence() {
+    for doc in ["ds: [?\tplain1400]\n", "[1,?\t 2]", "[? a]", "[?\n a]"] {
+        let e = to_json(doc).unwrap_err().to_string();
+        assert!(
+            e.contains("mappings inside flow sequences are not supported"),
+            "{doc:?}: {e}"
+        );
+    }
+    assert_eq!(read("[?a, :b]"), json!(["?a", ":b"]));
+    assert_eq!(read("k: [&a :94 1400]"), json!({"k": [":94 1400"]}));
+}
+
+/// `- &a k: v` anchors the key `k` (libyaml reads it so), which is not
+/// supported: refused, not read as anchoring the mapping, nor the mapping
+/// taken to be indented as its first key. (The differential test,
+/// 2026-12-31: ours read a nested mapping as its parent's sibling.)
+#[test]
+fn properties_before_a_compact_collection_are_refused() {
+    for doc in [
+        "- &a input:\n     k: v\n",
+        "- &a k: v\n- *a\n",
+        "- !!map k: v\n",
+        "- - &a k: v\n",
+        "- &a - b\n",
+    ] {
+        let e = to_json(doc).unwrap_err().to_string();
+        assert!(
+            e.contains("anchors and tags on mapping keys are not supported"),
+            "{doc:?}: {e}"
+        );
+    }
+    assert_eq!(
+        read("- &a\n  k: v\n- *a\n"),
+        json!([{"k": "v"}, {"k": "v"}])
+    );
+    assert_eq!(read("- &a x\n- !!str 1\n- *a\n"), json!(["x", "1", "x"]));
+}

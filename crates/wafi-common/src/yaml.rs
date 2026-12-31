@@ -446,24 +446,24 @@ impl<'a> Reader<'a> {
             let after_dash = &text[1..];
             let rest = after_dash.trim_white_start();
             let column = indent + 1 + (after_dash.len() - rest.len());
-            let (anchor, tag, bare) = self.properties(rest)?;
-            let consumed = rest.len() - bare.len();
+            let (_, _, bare) = self.properties(rest)?;
             if !bare.is_empty() && (is_seq_entry(bare) || self.split_key(bare)?.is_some()) {
-                if text[..text.len() - bare.len()].contains('\t') {
+                // On this line they would be the first key's (`- &a k: v`),
+                // not the collection's.
+                if bare.len() < rest.len() {
+                    return self.error("anchors and tags on mapping keys are not supported");
+                }
+                if text[..text.len() - rest.len()].contains('\t') {
                     return self.error("tabs cannot indent YAML");
                 }
                 // A compact collection: `- name: x` or `- - x`, its entries
                 // lined up after the dash.
                 self.lines[self.pos] = Line {
                     no,
-                    indent: column + consumed,
-                    text: bare,
+                    indent: column,
+                    text: rest,
                 };
-                let start = self.nodes;
-                let start_bytes = self.bytes;
-                let value = self.node(column + consumed)?;
-                let value = self.collection_tag(value, tag.as_deref())?;
-                items.push(self.anchored(anchor, value, start, start_bytes));
+                items.push(self.node(column)?);
             } else {
                 self.pos += 1;
                 items.push(self.value_after(rest, indent + 1, None)?);
@@ -1044,6 +1044,10 @@ impl<'a> Reader<'a> {
                             break;
                         }
                         None => return flow.error("a flow sequence is never closed"),
+                        // `[? k]`: an explicit key, so a mapping of one pair.
+                        Some('?') if !flow.plain_starts() => {
+                            return flow.error("mappings inside flow sequences are not supported");
+                        }
                         _ => {}
                     }
                     items.push(self.flow_node(flow)?);
