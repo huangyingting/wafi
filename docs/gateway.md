@@ -3495,6 +3495,13 @@ url = "https://siem.example.com/ingest"
 token_file = "/etc/wafi/secrets/siem.token"
 actions = ["block", "ban", "challenge"]
 
+[[security.exporters]]                  # a syslog collector (RFC 5424)
+kind = "syslog"
+address = "siem.example.com:6514"       # [v6]:port for an IPv6 address
+transport = "tls"                       # default; "tcp" or "udp" send in clear
+format = "cef"                          # default; or "json"
+# ca_file = "/etc/wafi/siem-ca.pem"     # trust this CA instead of the system's
+
 [edge]
 trusted_proxies = ["147.243.0.0/16"]    # e.g. Azure Front Door back-end ranges
 client_ip_header = "x-forwarded-for"
@@ -3505,6 +3512,21 @@ For Azure Managed Redis, give the VM's identity data access:
 `az redisenterprise database access-policy-assignment create --cluster-name my-redis -g <rg> --database-name default --access-policy-name default --access-policy-assignment-name gateway --object-id <principal id>`.
 Use the Enterprise clustering policy (the gateway is not a cluster-aware
 client).
+
+A syslog collector gets one message an event, facility `local0`, severity
+warning for `block` and `ban`, notice for `rate_limit` and `challenge`, info
+for the rest, the action as the message ID, and as the message either CEF
+(`CEF:0|WaFi|Gateway|<version>|<rule>|<source> <action>|<0-10>|...`, with
+`src`, `act`, `request`, `dhost`, `externalId`, the site, route and WAF rules,
+and the like; the request headers only in `json`) or the event's JSON. Values
+a client chose are escaped, so they cannot start a field or a line. Over TCP
+and TLS messages are octet-counted (RFC 6587, RFC 5425), a connection the
+collector closed is opened again, and a batch is tried three times; a message
+written into a connection that fails just after can still be lost, and over
+UDP any message can. TCP and UDP are for a collector on the gateway's own
+network. As for the others, events wait in a bounded queue and are dropped and
+counted (`wafi_gateway_security_exported_total{exporter,result}`,
+`wafi_gateway_security_audit_dropped_total`) rather than holding up requests.
 
 The Azure Monitor table needs the event's columns (`TimeGenerated`,
 `action`, `source`, `rule`, `waf_rules`, `status`, `client_ip`, `country`,

@@ -11,7 +11,7 @@ use wafi_auth::keys::KeyStore;
 use wafi_common::json::Value;
 use wafi_core::config::{Config, Edge, SecurityConfig, Site, SiteKind};
 use wafi_core::public_router;
-use wafi_core::security::export::{ExporterConfig, HttpFormat};
+use wafi_core::security::export::{ExporterConfig, HttpFormat, SyslogFormat, SyslogTransport};
 use wafi_gateway::{Settings, build};
 use wafi_http_types::HeaderMap;
 
@@ -176,6 +176,58 @@ async fn http_collectors_receive_batches() {
     let all = format!("{:?}", seen.lock().unwrap());
     assert!(!all.contains("do-not-export"));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn syslog_collectors_receive_cef() {
+    use tokio::io::AsyncReadExt;
+    let dir = wafi_common::scratch::Scratch::dir("wafi-export-syslog");
+    std::fs::create_dir_all(&dir).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = gateway(
+        &dir,
+        vec![ExporterConfig::Syslog {
+            name: None,
+            address: listener.local_addr().unwrap().to_string(),
+            transport: SyslogTransport::Tcp,
+            format: SyslogFormat::Cef,
+            ca_file: None,
+            actions: None,
+        }],
+    )
+    .await;
+    reqwest::Client::new()
+        .get(format!("{url}/admin;token=do-not-export?key=do-not-export"))
+        .header("x-forwarded-for", "198.51.100.3")
+        .header("authorization", "Bearer do-not-export")
+        .send()
+        .await
+        .unwrap();
+    let message = tokio::time::timeout(Duration::from_secs(10), async {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut length = 0;
+        loop {
+            match conn.read_u8().await.unwrap() {
+                b' ' => break,
+                digit => length = length * 10 + usize::from(digit - b'0'),
+            }
+        }
+        let mut message = vec![0; length];
+        conn.read_exact(&mut message).await.unwrap();
+        String::from_utf8(message).unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(message.starts_with("<132>1 "), "{message}");
+    assert!(message.contains(" - CEF:0|WaFi|Gateway|"), "{message}");
+    for field in [
+        " src=198.51.100.3 ",
+        " act=block ",
+        " request=/admin;token\\=[redacted]?key\\=[redacted] ",
+    ] {
+        assert!(message.contains(field), "{field}: {message}");
+    }
+    assert!(!message.contains("do-not-export"), "{message}");
 }
 
 #[tokio::test]
