@@ -33,7 +33,7 @@
 # stay). Results: $OUT/websocket/<engine>/ (Autobahn's report, index.json)
 # and one line per engine in $OUT/websocket.jsonl: cases by behavior (OK,
 # NON-STRICT, INFORMATIONAL, UNIMPLEMENTED, FAILED) and the failed cases.
-# AUTOBAHN_IMAGE (crossbario/autobahn-testsuite:25.10.1), GORILLA (v1.5.3),
+# AUTOBAHN_IMAGE (crossbario/autobahn-testsuite:25.10.1),
 # AUTOBAHN_CASES: the cases to run, a JSON list of Autobahn's case patterns
 # (["*"]; the exclusions above still apply).
 set -uo pipefail
@@ -43,28 +43,13 @@ ENGINES=("$@")
 for engine in "${ENGINES[@]}"; do validate_name "$engine" engine; done
 IMAGE=${AUTOBAHN_IMAGE:-crossbario/autobahn-testsuite:25.10.1}
 [[ "$IMAGE" =~ ^[a-z0-9./_-]+:[A-Za-z0-9._-]+$ ]] || { echo "invalid image: $IMAGE" >&2; exit 2; }
-GORILLA=${GORILLA:-v1.5.3}
 CASES=${AUTOBAHN_CASES:-["*"]}
 jq -e 'type == "array" and all(type == "string")' <<< "$CASES" > /dev/null 2>&1 || { echo "invalid AUTOBAHN_CASES: $CASES" >&2; exit 2; }
-GORILLA_SHA256=707f217e9a46c516c289b71c45a4e51b11b5e0fcec54c1fbfecde47b8a001799
-TOOLS=$HOME/wafi-work/tools/wsecho
-if [ ! -x "$TOOLS/wsecho-$GORILLA" ]; then
-  mkdir -p "$TOOLS"
-  (
-    set -e
-    tmp=$(mktemp -d)
-    trap 'rm -rf -- "$tmp"' EXIT
-    curl -fsSL -o "$tmp/g.tgz" "https://github.com/gorilla/websocket/archive/refs/tags/$GORILLA.tar.gz"
-    printf '%s  %s\n' "$GORILLA_SHA256" "$tmp/g.tgz" | sha256sum -c - > /dev/null
-    tar -xz -f "$tmp/g.tgz" -C "$tmp"
-    cd "$tmp"/websocket-*/
-    CGO_ENABLED=0 go build -o "$TOOLS/wsecho-$GORILLA" ./examples/autobahn
-  ) || exit 1
-fi
+need_tool wsecho/wsecho
 rig_ready
 
 # The echo server on the backend (a transient unit, stopped at the end).
-scp -q "$TOOLS/wsecho-$GORILLA" "$BACKEND:wsecho"
+scp -q "$EVAL_TOOLS/wsecho/wsecho" "$BACKEND:wsecho"
 ssh -n "$BACKEND" 'sudo systemctl stop bench-wsecho 2> /dev/null; sudo systemd-run --quiet --unit=bench-wsecho --collect -p LimitNOFILE=1000000 "$HOME/wsecho" -addr :9001'
 trap 'ssh -n "$BACKEND" "sudo systemctl stop bench-wsecho" 2> /dev/null; ssh -n "$PROXY" "sudo bench-proxy stop < /dev/null" > /dev/null 2>&1' EXIT
 

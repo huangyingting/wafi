@@ -37,6 +37,12 @@
 #   fuzzy     libfuzzy-dev (the ssdeep reference program)
 #   modsec    libmodsecurity's build dependencies (the WAF engine
 #             comparison builds it: scripts/perf/waf-engine/run.sh)
+#   eval      the evaluation's external tools (scripts/eval), in
+#             /opt/wafi-eval-tools (needs go): h2spec, h3spec (x86-64),
+#             smuggler, gorilla/websocket's Autobahn echo server, GoTestWAF
+#             with its test cases, BlazeHTTP's release (x86-64) and source,
+#             and the sources of AutoSpear, WAF-A-MoLE and waf-bypass (their
+#             Python packages are installed on the rig's client)
 #
 # Everything downloaded is pinned by version and checked against its
 # SHA-256 below; the apt packages are Ubuntu 24.04's (the series pins
@@ -59,6 +65,17 @@ NODE=v24.24.0
 GO=go1.26.12
 CHROME=159.0.8154.112
 DOCKER=29.10.2
+# The evaluation's tools (eval).
+EVAL_TOOLS=${WAFI_EVAL_TOOLS:-/opt/wafi-eval-tools}
+H2SPEC=70ac2294010887f48b18e2d64f5cccd48421fad1    # 2.6.0
+H3SPEC=v0.1.15
+SMUGGLER=2be871e6151ce85167a277fab21c74c851d8b20b
+GORILLA=v1.5.3
+GOTESTWAF=5daeba073823a57e79ba922beef0c2d92a8dd776 # 0.5.11
+BLAZEHTTP=0.3.0
+AUTOSPEAR=97e7163f8568440bdeb9ce58e918ea6fa7d0bc54
+WAFAMOLE=4a2cb9438f874ec0d09acaa04402174cc6334880
+WAFBYPASS=887f2f9d4667bc72c89a1384e1445925a10413c4
 
 declare -A SHA=(
   [rustup-init-x86_64]=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
@@ -76,6 +93,17 @@ declare -A SHA=(
   [chrome-x86_64]=6b10f4a9d82f26bff4c2ad4884f3ff955245de7cd8c9ec0745eee485fdd2f4eb
   [docker-x86_64]=6813af07af22b513006ef8c5a06ce9de8e19342274fdd300999ebd11ef5501d9
   [docker-aarch64]=99b00c61e432feedd1c723fb95c9d8b639e7d46948d527346764f467611d205f
+  # The evaluation's tools: sources (any architecture) and x86-64 binaries.
+  [h2spec-any]=791b995048c7e2a2895ed2c019eb9abe46015c3a7a6107cb9ea3f5e5f311da39
+  [h3spec-x86_64]=c3c5f497153f4ba81f82023791ba7f9a4bc46d4141211e614196f141c5996830
+  [smuggler-any]=b90437bb161a1ab4a1ed3decdc7d803a844d7bfdf4684801afeb0d5cd7d7a059
+  [gorilla-any]=707f217e9a46c516c289b71c45a4e51b11b5e0fcec54c1fbfecde47b8a001799
+  [gotestwaf-any]=09de65b11232f56b5dc6b570ba912b89d81ae5fd95511ba049b87f0a85c35265
+  [blazehttp-x86_64]=b4bda6cbb452140f5f4343f37439304ea7619d0976592cf7997084d8bd412ece
+  [blazehttp-src-any]=9f3ad0abb7cd9bc8d9e3857b3b08fe16cf875478f3093f8238b06fed60c51acb
+  [autospear-any]=eee0998bc69ed05824393b2e57909f847eac229b5f42571d92de482dadcafcb6
+  [wafamole-any]=362cea80e20566c90162a9a8499f6b28eaa869730cdeb4b2d0da22ee17bfed17
+  [wafbypass-any]=bf77c6d68c2761dc0746011c0f10bac39bbbc835b144052881a857d675605e56
 )
 
 declare -A APT=(
@@ -92,7 +120,7 @@ declare -A APT=(
     libdbus-1-3 libcups2t64 libexpat1 libxcb1 libxkbcommon0 libasound2t64 libgbm1 libx11-6 libxext6
     libcairo2 libpango-1.0-0 libudev1 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 fonts-liberation"
 )
-ALL=(base build clang valgrind redis pcre2 fuzzy modsec rust nightly nextest fuzz deny llvm-cov node go chrome docker)
+ALL=(base build clang valgrind redis pcre2 fuzzy modsec rust nightly nextest fuzz deny llvm-cov node go eval chrome docker)
 
 ARCH=$(uname -m)
 case $ARCH in x86_64 | aarch64) ;; *) echo "install-tools.sh: unsupported $ARCH" >&2; exit 1 ;; esac
@@ -103,10 +131,11 @@ DL=$(mktemp -d)
 trap 'rm -rf "$DL"' EXIT
 say() { echo "install-tools: $*"; }
 
-# fetch <name> <url>: download to $DL/<name>, checked against SHA[<name>-<arch>].
+# fetch <name> <url>: download to $DL/<name>, checked against
+# SHA[<name>-<arch>], or SHA[<name>-any] for a source archive.
 fetch() {
   curl -sSfL --retry 3 -o "$DL/$1" "$2"
-  echo "${SHA[$1-$ARCH]}  $DL/$1" | sha256sum -c --quiet
+  echo "${SHA[$1-$ARCH]:-${SHA[$1-any]}}  $DL/$1" | sha256sum -c --quiet
 }
 # have <command> <version>: the command is there and says this version.
 have() { command -v "$1" >/dev/null && "$1" --version 2>/dev/null | head -1 | grep -qF "$2"; }
@@ -206,6 +235,80 @@ install_go() {
   $SUDO ln -sf /usr/local/go/bin/go /usr/local/go/bin/gofmt /usr/local/bin/
 }
 
+# The evaluation's tools, built from their pinned sources with Go, in
+# EVAL_TOOLS (one directory per tool and version, so a new pin installs
+# beside the old). The scripts copy them to the rig's hosts.
+install_eval() {
+  local d=$EVAL_TOOLS go=/usr/local/go/bin/go
+  [ -x "$go" ] || go=go
+  # (The Go module proxy drops a stream now and then.)
+  retry() { local i; for i in 1 2 3; do "$@" && return; sleep 5; done; return 1; }
+  $SUDO mkdir -p "$d" && $SUDO chown "$(id -u):$(id -g)" "$d"
+  if [ ! -x "$d/h2spec-$H2SPEC/h2spec" ]; then
+    say "h2spec ${H2SPEC:0:12}"
+    fetch h2spec "https://github.com/summerwind/h2spec/archive/$H2SPEC.tar.gz"
+    tar xzf "$DL/h2spec" -C "$DL"
+    (cd "$DL/h2spec-$H2SPEC" && GOFLAGS=-mod=mod CGO_ENABLED=0 retry "$go" build -o "$d/h2spec-$H2SPEC/h2spec" ./cmd/h2spec)
+  fi
+  if [ "$ARCH" = x86_64 ] && [ ! -x "$d/h3spec-$H3SPEC/h3spec" ]; then
+    say "h3spec $H3SPEC"
+    fetch h3spec "https://github.com/kazu-yamamoto/h3spec/releases/download/$H3SPEC/h3spec-linux-x86_64"
+    install -D -m 0755 "$DL/h3spec" "$d/h3spec-$H3SPEC/h3spec"
+  fi
+  if [ ! -f "$d/smuggler-$SMUGGLER/smuggler.py" ]; then
+    say "smuggler ${SMUGGLER:0:12}"
+    fetch smuggler "https://github.com/defparam/smuggler/archive/$SMUGGLER.tar.gz"
+    tar xzf "$DL/smuggler" -C "$d"
+  fi
+  if [ ! -x "$d/wsecho-$GORILLA/wsecho" ]; then
+    say "the Autobahn echo server of gorilla/websocket $GORILLA"
+    fetch gorilla "https://github.com/gorilla/websocket/archive/refs/tags/$GORILLA.tar.gz"
+    tar xzf "$DL/gorilla" -C "$DL"
+    (cd "$DL"/websocket-*/ && CGO_ENABLED=0 retry "$go" build -o "$d/wsecho-$GORILLA/wsecho" ./examples/autobahn)
+  fi
+  if [ ! -x "$d/gotestwaf-$GOTESTWAF/gotestwaf" ]; then
+    say "GoTestWAF ${GOTESTWAF:0:12}"
+    fetch gotestwaf "https://github.com/wallarm/gotestwaf/archive/$GOTESTWAF.tar.gz"
+    tar xzf "$DL/gotestwaf" -C "$d"
+    (cd "$d/gotestwaf-$GOTESTWAF" && CGO_ENABLED=0 retry "$go" build -o gotestwaf ./cmd/gotestwaf)
+  fi
+  if [ ! -f "$d/blazehttp-$BLAZEHTTP/.done" ]; then
+    say "BlazeHTTP $BLAZEHTTP"
+    rm -rf "$d/blazehttp-$BLAZEHTTP"
+    fetch blazehttp-src "https://github.com/chaitin/blazehttp/archive/refs/tags/v$BLAZEHTTP.tar.gz"
+    mkdir -p "$d/blazehttp-$BLAZEHTTP/src"
+    tar xzf "$DL/blazehttp-src" -C "$d/blazehttp-$BLAZEHTTP/src" --strip-components=1
+    # The modules its build needs (GOMODCACHE=$d/go-mod), so that the
+    # evaluation's patched build (scripts/eval/waf/blazehttp.sh) needs no
+    # network.
+    (cd "$d/blazehttp-$BLAZEHTTP/src" && GOMODCACHE="$d/go-mod" retry "$go" mod download)
+    if [ "$ARCH" = x86_64 ]; then
+      fetch blazehttp "https://github.com/chaitin/blazehttp/releases/download/v$BLAZEHTTP/blazehttp_${BLAZEHTTP}_linux_amd64.zip"
+      unzip -q -o "$DL/blazehttp" -d "$d/blazehttp-$BLAZEHTTP/release"
+    fi
+    touch "$d/blazehttp-$BLAZEHTTP/.done"
+  fi
+  # Sources only: name, commit, GitHub repository.
+  local src name commit repo
+  for src in "autospear $AUTOSPEAR u21h2/AutoSpear" "wafamole $WAFAMOLE AvalZ/WAF-A-MoLE" \
+    "wafbypass $WAFBYPASS nemesida-waf/waf-bypass"; do
+    read -r name commit repo <<<"$src"
+    [ -d "$d/$name-$commit" ] && continue
+    say "$name ${commit:0:12} (source)"
+    fetch "$name" "https://codeload.github.com/$repo/tar.gz/$commit"
+    mkdir -p "$d/$name-$commit.part"
+    tar xzf "$DL/$name" -C "$d/$name-$commit.part" --strip-components=1 --no-same-owner
+    mv "$d/$name-$commit.part" "$d/$name-$commit"
+  done
+  # The pinned version of each, by a name without it (what the scripts use).
+  local t
+  for t in "h2spec-$H2SPEC" "h3spec-$H3SPEC" "smuggler-$SMUGGLER" "wsecho-$GORILLA" "gotestwaf-$GOTESTWAF" "blazehttp-$BLAZEHTTP" \
+    "autospear-$AUTOSPEAR" "wafamole-$WAFAMOLE" "wafbypass-$WAFBYPASS"; do
+    [ -e "$d/$t" ] && ln -sfn "$t" "$d/${t%%-*}"
+  done
+  chmod -R a+rX "$d"
+}
+
 install_chrome() {
   if [ "$ARCH" != x86_64 ]; then say "chrome: none for $ARCH, skipped"; return; fi
   # shellcheck disable=SC2086 # a list of package names
@@ -245,6 +348,7 @@ versions() {
   v go version
   if [ "$ARCH" = x86_64 ]; then v google-chrome --version; fi
   v docker --version
+  v sh -c "ls -d $EVAL_TOOLS/h2spec-$H2SPEC $EVAL_TOOLS/gotestwaf-$GOTESTWAF >/dev/null && echo eval tools"
   v valgrind --version
   v redis-server --version
   v clang --version
@@ -288,6 +392,7 @@ for t in "${tools[@]}"; do
     llvm-cov) install_llvm_cov ;;
     node) install_node ;;
     go) install_go ;;
+    eval) install_eval ;;
     chrome) install_chrome ;;
     docker) install_docker ;;
     redis)

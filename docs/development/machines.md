@@ -12,7 +12,7 @@ separate VMs), and fuzzing for hours.
 This document is the design of the one tool that manages those machines,
 `scripts/dev/machine`. It replaces the earlier scripts (`vm.sh`,
 `vm-cargo.sh`, `vm-ensure.sh`, `vm-idle.sh`, `rig-lease.sh`, `rig-idle.sh`,
-`verify-vm.sh`, fuzz's `vm.sh`, `perf/xdp/rig.sh`), which each had their own
+`verify-vm.sh`, fuzz's `vm.sh`, the XDP kit's `rig.sh`), which each had their own
 arguments, state and idle rules, kept their leases in files on one
 development machine, and could only be used by an agent on that machine
 with one person's login and SSH key.
@@ -1236,6 +1236,7 @@ account.
 | `vm-ensure.sh`, `vm-select.sh`, `build-vm-up.sh`, `build-vm-provision.sh`, `fetch-result.sh` | nothing: machines are created, provisioned (the job image) and chosen by the scheduler; `machine fetch` brings results back |
 | `vm-idle.sh` (cron on one machine) | the supervisor's idle deletion and the reaper |
 | `rig-lease.sh`, `rig-idle.sh`, the proxy kit's `up.sh` and `RIG=n` | `machine run --class rig -- scripts/eval/all.sh ...` or `-- scripts/perf/proxies/all.sh ...`: the job runs on the rig's client and reaches its hosts through `scripts/perf/proxies/hosts.sh`; `scripts/eval/parallel.sh` starts a rig job per scenario ([evaluation.md](../benchmarks/evaluation.md#running-it)) |
+| the XDP kit's `rig.sh` and `run.py` (VMs of their own, driven by run-command) | `machine run --class rig -- scripts/perf/xdp/xdp.py <out>` (the floods; the proxy comparison is the proxy kit's) |
 
 The old scripts were removed on 2026-12-31, once their uses had moved.
 build-and-rigs.md is a pointer to this document.

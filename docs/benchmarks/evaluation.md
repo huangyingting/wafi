@@ -1819,8 +1819,10 @@ replaced are in [History](#history-superseded-results).
 [BlazeHTTP](https://github.com/chaitin/blazehttp) (Chaitin, GPL-3.0)
 replays 33,877 requests recorded from real traffic: 658 attacks and 33,219
 benign. `blazehttp.sh` runs it as an external tool. The v0.3.0 release
-(SHA-256 `b4bda6cb…`) and source (`9f3ad0ab…`) are pinned and kept under
-`~/wafi-work/tools`; none of its test cases are in this repository.
+(SHA-256 `b4bda6cb…`) and source (`9f3ad0ab…`) are pinned in
+`scripts/dev/install-tools.sh` (`eval`, in the machines' job image with the
+other external tools of the evaluation); none of its test cases are in this
+repository.
 
 **How it is run.** The official binary finds a WAF's block status from one
 probe request. That request's target holds raw `"`, `<` and `>`, which RFC

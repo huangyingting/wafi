@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# Kernel and limits for benchmarking (all three VMs).
+# Kernel and limits for benchmarking (the rig's three hosts).
 set -euo pipefail
+# No service restarted by apt's needrestart (scripts/perf/proxies/common.sh).
+mkdir -p /etc/needrestart/conf.d
+echo "\$nrconf{restart} = 'l';" > /etc/needrestart/conf.d/90-bench.conf
 cat > /etc/sysctl.d/90-bench.conf <<'SYS'
 net.core.somaxconn = 65535
 net.ipv4.tcp_max_syn_backlog = 65535

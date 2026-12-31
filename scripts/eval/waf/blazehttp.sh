@@ -3,8 +3,8 @@
 # v0.3.0, GPL-3.0), an external WAF efficacy tool: 33,877 recorded requests,
 # 658 attacks (*.black) and 33,219 benign ones (*.white), replayed raw
 # (Connection: close). Run as an external tool: the release and source are
-# pinned by SHA-256 and kept under ~/wafi-work/tools, never in this
-# repository.
+# pinned by SHA-256 in scripts/dev/install-tools.sh (eval; the job image
+# has them), never in this repository.
 #
 # For each engine, at paranoia level 1 (<engine>-waf) and 4 (<engine>-pl4:
 # CRS's default anomaly threshold, as BlazeHTTP's own "ModSecurity PARANOIA
@@ -33,35 +33,24 @@ source "$(dirname "$0")/../lib/env.sh"
 CONC=${CONC:-32}
 validate_uint "$CONC" CONC
 for engine in "$@"; do validate_name "$engine" engine; done
-TOOLS=${BLAZE_TOOLS:-$HOME/wafi-work/tools/blazehttp}
-RELEASE_SHA=b4bda6cbb452140f5f4343f37439304ea7619d0976592cf7997084d8bd412ece
-SOURCE_SHA=9f3ad0abb7cd9bc8d9e3857b3b08fe16cf875478f3093f8238b06fed60c51acb
-mkdir -p "$TOOLS"
-fetch() { # url, file, sha256
-  [ -f "$TOOLS/$2" ] || curl -fsSL "$1" -o "$TOOLS/$2"
-  echo "$3  $TOOLS/$2" | sha256sum -c --quiet || { echo "checksum mismatch: $2" >&2; exit 1; }
-}
-fetch https://github.com/chaitin/blazehttp/releases/download/v0.3.0/blazehttp_0.3.0_linux_amd64.zip \
-  blazehttp_0.3.0_linux_amd64.zip "$RELEASE_SHA"
-fetch https://github.com/chaitin/blazehttp/archive/refs/tags/v0.3.0.tar.gz blazehttp-v0.3.0.tar.gz "$SOURCE_SHA"
-if [ ! -x "$TOOLS/release/blazehttp" ]; then
-  mkdir -p "$TOOLS/release" && unzip -o -q "$TOOLS/blazehttp_0.3.0_linux_amd64.zip" -d "$TOOLS/release"
-fi
-if [ ! -x "$TOOLS/blazehttp-eval" ] || [ "$EVAL/waf/blazehttp-eval.patch" -nt "$TOOLS/blazehttp-eval" ]; then
-  src=$(mktemp -d)
-  tar -xzf "$TOOLS/blazehttp-v0.3.0.tar.gz" -C "$src"
-  (cd "$src/blazehttp-0.3.0" && patch -s -p1 < "$EVAL/waf/blazehttp-eval.patch" \
-    && CGO_ENABLED=0 go build -o "$TOOLS/blazehttp-eval" ./cmd/blazehttp) || { rm -rf "$src"; exit 1; }
-  rm -rf "$src"
-fi
+need_tool blazehttp/src/cmd/blazehttp
+BLAZE=$EVAL_TOOLS/blazehttp
+WORK_DIR=$(mktemp -d)
+trap 'rm -rf "$WORK_DIR"' EXIT
+# The evaluation's build (blazehttp-eval.patch) of the pinned source, with
+# the modules install-tools.sh fetched (no network).
+cp -r "$BLAZE/src" "$WORK_DIR/src" && chmod -R u+w "$WORK_DIR/src"
+(cd "$WORK_DIR/src" && patch -s -p1 < "$EVAL/waf/blazehttp-eval.patch" \
+  && GOMODCACHE="$BLAZE/../go-mod" GOFLAGS=-mod=mod GOPROXY=off CGO_ENABLED=0 go build -o "$WORK_DIR/blazehttp-eval" ./cmd/blazehttp) \
+  || { echo "the patched BlazeHTTP did not build" >&2; exit 1; }
 rig_ready
 ssh -n "$CLIENT" 'rm -rf ~/blaze && mkdir -p ~/blaze'
-scp -q "$TOOLS/release/blazehttp" "${CLIENT}:blaze/blazehttp-official"
-scp -q "$TOOLS/blazehttp-eval" "${CLIENT}:blaze/blazehttp-eval"
+need_tool blazehttp/release/blazehttp
+scp -q "$BLAZE/release/blazehttp" "${CLIENT}:blaze/blazehttp-official"
+scp -q "$WORK_DIR/blazehttp-eval" "${CLIENT}:blaze/blazehttp-eval"
 # The benign samples alone, in a directory of their own for the white-only
 # run (-g takes a directory to walk, whatever its help says).
-tar -C "$TOOLS" -xzf "$TOOLS/blazehttp-v0.3.0.tar.gz" blazehttp-0.3.0/testcases 2>/dev/null
-tar -C "$TOOLS/blazehttp-0.3.0" -czf - testcases | ssh "$CLIENT" 'tar -xzf - -C blaze && cd blaze/testcases && mkdir -p ../white && find . -name "*.white" -print0 | tar --null -T - -cf - | tar -xf - -C ../white'
+tar -C "$BLAZE/src" -czf - testcases | ssh "$CLIENT" 'tar -xzf - -C blaze && cd blaze/testcases && mkdir -p ../white && find . -name "*.white" -print0 | tar --null -T - -cf - | tar -xf - -C ../white'
 ALL=
 if [ -n "${BLAZE_SAMPLE:-}" ]; then
   validate_uint "$BLAZE_SAMPLE" BLAZE_SAMPLE

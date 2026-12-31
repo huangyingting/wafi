@@ -7,6 +7,13 @@
 EVAL=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 PROXIES_DIR=$(cd "$EVAL/../perf/proxies" && pwd)
 source "$PROXIES_DIR/hosts.sh"
+# The external tools the scenarios copy to the rig's hosts (h2spec,
+# GoTestWAF, ...): scripts/dev/install-tools.sh eval puts them here, and
+# the machines' job image has them.
+EVAL_TOOLS=${WAFI_EVAL_TOOLS:-/opt/wafi-eval-tools}
+need_tool() { # path under EVAL_TOOLS
+  [ -e "$EVAL_TOOLS/$1" ] || { echo "no $EVAL_TOOLS/$1: scripts/dev/install-tools.sh eval installs it" >&2; exit 1; }
+}
 # A managed gateway reached directly instead of through the proxy machine
 # (scripts/waf/azure-appgw/: the App Gateway's private frontend).
 [ -z "${TARGET_OVERRIDE:-}" ] || TARGET=$TARGET_OVERRIDE

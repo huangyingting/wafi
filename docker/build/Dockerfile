@@ -28,15 +28,16 @@ ENV RUSTUP_HOME=/opt/rust/rustup CARGO_HOME=/opt/rust/cargo
 RUN install-tools.sh rust nightly nextest fuzz deny llvm-cov \
   && rm -rf /opt/rust/cargo/registry /opt/rust/cargo/git /opt/rust/rustup/downloads /opt/rust/rustup/tmp
 
-# Node.js, Go and the Docker CLI.
+# Node.js, Go, the Docker CLI and the evaluation's tools (built with Go).
 FROM base AS other
-RUN install-tools.sh node go docker
+RUN install-tools.sh node go docker eval
 
 FROM base
 # Chrome (x86-64; its libraries come from apt, so it is installed here).
 RUN install-tools.sh chrome && rm -rf /var/lib/apt/lists/* /var/cache/apt/*
 COPY --from=other /opt/node /opt/node
 COPY --from=other /usr/local/go /usr/local/go
+COPY --from=other /opt/wafi-eval-tools /opt/wafi-eval-tools
 COPY --from=other /usr/local/bin/ /usr/local/bin/
 COPY --from=rust /opt/rust /opt/rust
 ENV RUSTUP_HOME=/opt/rust/rustup \

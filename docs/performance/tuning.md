@@ -69,7 +69,7 @@ the current code.
 | --- | --- |
 | req/s | proxied requests per second, the load generator's count |
 | CPU µs a request | the proxy's busy CPU time divided by the requests it served; "user" counts only user-space time |
-| the first bench | three Azure VMs created by `scripts/perf/xdp/rig.sh` and driven by `scripts/perf/xdp/run.py` (§0); used for §0–§16 |
+| the first bench | three Azure VMs created by `rig.sh` and driven by `run.py` (§0; both since replaced by rig jobs); used for §0–§16 |
 | the local pinned rig | one Linux host, with the backend, the proxy and the load generator pinned to separate cores (§17); used for §17–§21 |
 | a rig | three Azure Spot VMs (proxy D4s_v5 with 4 vCPUs, client D16s_v5, backend D8s_v5; now the machine scheduler's `rig` class, created for a job: [machines.md](../development/machines.md), [scripts/perf/proxies/README.md](../../scripts/perf/proxies/README.md)); used from §22 on. A/B comparisons run both sides on one rig |
 | the build VM | the 48-core Azure Spot VM where the project is built, tested and run under callgrind ([build-and-rigs.md](../development/build-and-rigs.md)) |
@@ -118,8 +118,8 @@ and the `http` crate; the lessons name the code as it was.*
   * Each run has a 5 s warm-up, then 30 s measured.
   * The gateway's CPU is logged every second and matched to each run's
     time window.
-* **No SSH.** Everything runs through `az vm run-command`
-  (`scripts/perf/xdp/run.py`). Binaries travel through a storage account with
+* **No SSH.** Everything ran through `az vm run-command`
+  (`run.py`, since removed). Binaries travel through a storage account with
   Entra-only access and short user-delegation SAS URLs. (The later rigs,
   §22 on, are reached by SSH on private addresses.)
 

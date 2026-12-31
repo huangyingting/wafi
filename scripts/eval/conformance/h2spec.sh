@@ -11,28 +11,12 @@
 # cases' names.
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
-VERSION=2.6.0
-COMMIT=70ac2294010887f48b18e2d64f5cccd48421fad1
-SHA256=791b995048c7e2a2895ed2c019eb9abe46015c3a7a6107cb9ea3f5e5f311da39
-TOOLS=$HOME/wafi-work/tools/h2spec
 ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=("${PLAIN_ENGINES[@]}")
 for engine in "${ENGINES[@]}"; do validate_name "$engine" engine; done
-if [ ! -x "$TOOLS/h2spec-tls13" ]; then
-  mkdir -p "$TOOLS"
-  (
-    set -e
-    tmp=$(mktemp -d)
-    trap 'rm -rf -- "$tmp"' EXIT
-    curl -fsSL -o "$tmp/src.tar.gz" "https://github.com/summerwind/h2spec/archive/$COMMIT.tar.gz"
-    printf '%s  %s\n' "$SHA256" "$tmp/src.tar.gz" | sha256sum -c - > /dev/null
-    tar -xz -f "$tmp/src.tar.gz" -C "$TOOLS"
-    cd "$TOOLS/h2spec-$COMMIT"
-    GOFLAGS=-mod=mod CGO_ENABLED=0 go build -o "$TOOLS/h2spec-tls13" ./cmd/h2spec
-  ) || exit 1
-fi
+need_tool h2spec/h2spec
 rig_ready
 ssh -n "$CLIENT" 'mkdir -p h2spec'
-scp -q "$TOOLS/h2spec-tls13" "$CLIENT:h2spec/h2spec"
+scp -q "$EVAL_TOOLS/h2spec/h2spec" "$CLIENT:h2spec/h2spec"
 mkdir -p "$OUT/h2spec"
 for engine in "${ENGINES[@]}"; do
   use_proxy "$engine"

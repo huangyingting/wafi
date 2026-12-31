@@ -18,25 +18,17 @@
 # CL.TE and TE.CL, and the potential ones' names.
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
-COMMIT=2be871e6151ce85167a277fab21c74c851d8b20b
-SHA256=b90437bb161a1ab4a1ed3decdc7d803a844d7bfdf4684801afeb0d5cd7d7a059
-TOOLS=$HOME/wafi-work/tools/smuggler
 ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=("${PLAIN_ENGINES[@]}")
 for engine in "${ENGINES[@]}"; do validate_name "$engine" engine; done
 read -r -a CONFIG_LIST <<< "${CONFIGS:-default exhaustive}"
 for config in "${CONFIG_LIST[@]}"; do
   case $config in default|exhaustive) ;; *) echo "unknown config: $config" >&2; exit 2 ;; esac
 done
-if [ ! -f "$TOOLS/smuggler-$COMMIT/smuggler.py" ]; then
-  mkdir -p "$TOOLS"
-  curl -fsSL -o "$TOOLS/s.tgz.part" "https://github.com/defparam/smuggler/archive/$COMMIT.tar.gz"
-  printf '%s  %s\n' "$SHA256" "$TOOLS/s.tgz.part" | sha256sum -c - > /dev/null || exit 1
-  tar -xz -f "$TOOLS/s.tgz.part" -C "$TOOLS" && rm -f "$TOOLS/s.tgz.part"
-fi
+need_tool smuggler/smuggler.py
 rig_ready
 trap 'ssh -n "$PROXY" "sudo bench-proxy stop < /dev/null" > /dev/null 2>&1' EXIT
 ssh -n "$CLIENT" 'rm -rf smuggler && mkdir -p smuggler'
-scp -q -r "$TOOLS/smuggler-$COMMIT"/* "$CLIENT:smuggler/"
+scp -q -r "$EVAL_TOOLS/smuggler"/* "$CLIENT:smuggler/"
 # Its client speaks TLS 1.2 only; the proxies here take TLS 1.3 alone.
 ssh -n "$CLIENT" "sed -i 's/ssl.SSLContext(ssl.PROTOCOL_TLSv1_2)/ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT); self.context.check_hostname = False; self.context.verify_mode = ssl.CERT_NONE/' smuggler/lib/EasySSL.py"
 mkdir -p "$OUT/smuggler"
