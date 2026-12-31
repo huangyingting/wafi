@@ -49,6 +49,8 @@ pub struct RequestLog {
     /// Extension fields every record carries (null when not set), so the
     /// log has one shape.
     defaults: Arc<std::sync::RwLock<wafi_common::json::Map>>,
+    /// `[security.redact]`.
+    redactor: Option<Arc<crate::security::audit::Redactor>>,
 }
 
 impl RequestLog {
@@ -57,6 +59,7 @@ impl RequestLog {
             tx: None,
             dropped,
             defaults: Default::default(),
+            redactor: None,
         }
     }
 
@@ -97,7 +100,17 @@ impl RequestLog {
             tx: Some(tx),
             dropped,
             defaults: Default::default(),
+            redactor: None,
         })
+    }
+
+    /// Redact records as `[security.redact]` says too.
+    pub(crate) fn redacting(
+        mut self,
+        redactor: Option<Arc<crate::security::audit::Redactor>>,
+    ) -> Self {
+        self.redactor = redactor;
+        self
     }
 
     /// Fields every record gets unless set (an extension's, null or false).
@@ -116,9 +129,12 @@ impl RequestLog {
         }
         // Here, so that every producer's is covered.
         if let std::borrow::Cow::Owned(endpoint) =
-            crate::security::audit::redacted_path(&record.endpoint)
+            crate::security::audit::redacted_path_with(&record.endpoint, self.redactor.as_deref())
         {
             record.endpoint = endpoint;
+        }
+        if let (Some(redactor), Some(agent)) = (&self.redactor, &mut record.user_agent) {
+            redactor.scrub(agent);
         }
         for (key, value) in self.defaults.read().unwrap().iter() {
             record

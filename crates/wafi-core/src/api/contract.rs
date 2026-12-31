@@ -104,6 +104,32 @@ pub struct ContractDeviation {
     pub signal: &'static str,
     /// `reason` for the audit log, where `reason` quotes a secret's value.
     log_reason: Option<String>,
+    /// The parts of `reason` that name what they quote, so that the
+    /// operator's secret names apply too ([`Self::audit_reason_with`]).
+    #[serde(skip)]
+    quotes: Vec<Quote>,
+}
+
+/// One quoted value in a violation's reason.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Quote {
+    /// The parameter's name, or the schema error's path.
+    path: String,
+    /// The message, where it starts with the object it refuses.
+    object: Option<String>,
+    plain: String,
+    /// `plain` without the value.
+    hidden: String,
+}
+
+impl Quote {
+    fn secret(&self, extra: impl Fn(&str) -> bool, mentions: impl Fn(&str) -> bool) -> bool {
+        self.path.split('/').any(|s| is_secret_name(s) || extra(s))
+            || self
+                .object
+                .as_deref()
+                .is_some_and(|o| is_secret_name(o) || mentions(o))
+    }
 }
 
 impl ContractDeviation {
@@ -114,6 +140,7 @@ impl ContractDeviation {
             reason: reason.into(),
             signal: kind.signal(),
             log_reason: None,
+            quotes: Vec::new(),
         }
     }
 
@@ -121,25 +148,60 @@ impl ContractDeviation {
         self.log_reason.as_deref().unwrap_or(&self.reason)
     }
 
+    /// [`Self::audit_reason`], with the values named by `[security.redact]`
+    /// left out too.
+    pub(crate) fn audit_reason_with(
+        &self,
+        redactor: &crate::security::audit::Redactor,
+    ) -> std::borrow::Cow<'_, str> {
+        let named = |n: &str| redactor.named(n);
+        let mentions = |t: &str| redactor.mentions(t);
+        if !self
+            .quotes
+            .iter()
+            .any(|q| q.path.split('/').any(named) || q.object.as_deref().is_some_and(mentions))
+        {
+            return self.audit_reason().into();
+        }
+        let parts = self.quotes.iter().map(|q| {
+            if q.secret(named, mentions) {
+                q.hidden.as_str()
+            } else {
+                q.plain.as_str()
+            }
+        });
+        parts.collect::<Vec<_>>().join("; ").into()
+    }
+
     /// A request body's schema violations.
     pub(super) fn invalid_body(errors: &[crate::json_schema::Error]) -> Self {
-        let text = |log: bool| {
-            let one = |e: &crate::json_schema::Error| {
+        let quotes: Vec<Quote> = errors
+            .iter()
+            .map(|e| Quote {
+                path: e.path.to_string(),
                 // A message starts with the value it refuses, a whole object
                 // for some keywords.
-                if log
-                    && (e.path.split('/').any(is_secret_name)
-                        || (e.message.starts_with(['{', '[']) && is_secret_name(&e.message)))
-                {
-                    format!("{}: does not match the schema (value redacted)", e.path)
+                object: e
+                    .message
+                    .starts_with(['{', '['])
+                    .then(|| e.message.to_string()),
+                plain: format!("{}: {e}", e.path),
+                hidden: format!("{}: does not match the schema (value redacted)", e.path),
+            })
+            .collect();
+        let text = |log: bool| {
+            let parts = quotes.iter().map(|q| {
+                if log && q.secret(|_| false, |_| false) {
+                    q.hidden.as_str()
                 } else {
-                    format!("{}: {e}", e.path)
+                    q.plain.as_str()
                 }
-            };
-            errors.iter().map(one).collect::<Vec<_>>().join("; ")
+            });
+            parts.collect::<Vec<_>>().join("; ")
         };
         let mut d = Self::new(DeviationKind::ParamValidation, 400, text(false));
         d.log_reason = Some(text(true));
+        d.quotes = quotes;
         d
     }
 
@@ -253,13 +315,20 @@ impl ParamSpec {
     /// The refusal of a value of this parameter.
     pub(super) fn invalid(&self, reason: String) -> ContractDeviation {
         let mut d = ContractDeviation::new(DeviationKind::ParamValidation, 400, reason);
+        let hidden = format!(
+            "{} parameter {:?} does not match its schema (value redacted)",
+            location_label(self.location),
+            self.name
+        );
         if is_secret_name(&self.name) {
-            d.log_reason = Some(format!(
-                "{} parameter {:?} does not match its schema (value redacted)",
-                location_label(self.location),
-                self.name
-            ));
+            d.log_reason = Some(hidden.clone());
         }
+        d.quotes = vec![Quote {
+            path: self.name.clone(),
+            object: None,
+            plain: d.reason.clone(),
+            hidden,
+        }];
         d
     }
 

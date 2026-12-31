@@ -1191,7 +1191,7 @@ impl Security {
                 &rule_stats::Hit {
                     site: facts.host,
                     route: None,
-                    path: facts.path,
+                    path: &self.audit.redacted_path(facts.path),
                     blocked: !rule.dry_run,
                     request_id: "",
                     variables: &[],
@@ -1220,7 +1220,7 @@ impl Security {
                 &rule_stats::Hit {
                     site: facts.host,
                     route: None,
-                    path: facts.path,
+                    path: &self.audit.redacted_path(facts.path),
                     blocked: !rule.dry_run
                         && match rule.action {
                             Action::Block { .. } | Action::Ban { .. } => true,

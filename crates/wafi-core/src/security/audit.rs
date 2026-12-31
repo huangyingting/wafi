@@ -137,6 +137,15 @@ pub(crate) fn redacted_path(path: &str) -> Cow<'_, str> {
     }
 }
 
+/// [`redacted_path`], and as `[security.redact]` says.
+pub(crate) fn redacted_path_with<'a>(path: &'a str, redactor: Option<&Redactor>) -> Cow<'a, str> {
+    let path = redacted_path(path);
+    match redactor {
+        Some(redactor) => redactor.path(path),
+        None => path,
+    }
+}
+
 /// `path` with its secret matrix parameters (`;jsessionid=...`) redacted.
 fn redact_path(path: &str, secret: &dyn Fn(&str) -> bool) -> String {
     let mut out = String::with_capacity(path.len());
@@ -169,7 +178,9 @@ fn redact_url(url: &str, secret: &dyn Fn(&str) -> bool) -> String {
 }
 
 /// `[security.redact]`: what else is kept out of the events, for the audit
-/// log, the console's recent events and the exporters.
+/// log, the console's recent events and the exporters, and out of the paths
+/// (and patterns' matches in the user agent) of the request log, the "WAF
+/// match" line, rule statistics and trace spans.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct RedactConfig {
@@ -236,6 +247,35 @@ pub(crate) struct Redactor {
 }
 
 impl Redactor {
+    /// Whether the operator listed this name.
+    pub(crate) fn named(&self, name: &str) -> bool {
+        self.names.contains(&normalized(name))
+    }
+
+    /// Whether `text` (an object a message quotes) holds a listed name.
+    pub(crate) fn mentions(&self, text: &str) -> bool {
+        let text = normalized(text);
+        self.names.iter().any(|n| text.contains(n.as_str()))
+    }
+
+    /// `path` as the logs beside the audit log show it; a copy only when
+    /// something is redacted.
+    pub(crate) fn path<'a>(&self, path: Cow<'a, str>) -> Cow<'a, str> {
+        let path = if !self.names.is_empty() && path.contains(';') {
+            Cow::Owned(redact_path(&path, &|n| self.named(n)))
+        } else {
+            path
+        };
+        if self.detectors.is_empty()
+            || !(self.matches(&path) || path.split('/').any(|s| self.matches_decoded(s)))
+        {
+            return path;
+        }
+        let mut path = path.into_owned();
+        self.scrub_path(&mut path);
+        Cow::Owned(path)
+    }
+
     fn apply(&self, event: &mut SecurityEvent) {
         let named = |n: &str| self.names.contains(&normalized(n));
         if !self.names.is_empty() {
@@ -277,8 +317,16 @@ impl Redactor {
         !detectors::scan(&self.detectors, text).is_empty()
     }
 
+    /// Whether a path segment matches as it decodes.
+    fn matches_decoded(&self, segment: &str) -> bool {
+        segment.contains('%') && {
+            let bytes = wafi_common::codec::percent::decode(segment.as_bytes());
+            self.matches(&String::from_utf8_lossy(&bytes))
+        }
+    }
+
     /// Redact what the patterns find in `text`.
-    fn scrub(&self, text: &mut String) {
+    pub(crate) fn scrub(&self, text: &mut String) {
         let found = detectors::scan(&self.detectors, text);
         if !found.is_empty() {
             *text = detectors::redact(text, &found);
@@ -288,14 +336,16 @@ impl Redactor {
     /// [`Self::scrub`], and each segment as it decodes.
     fn scrub_path(&self, path: &mut String) {
         self.scrub(path);
-        let decoded = |s: &str| {
-            let bytes = wafi_common::codec::percent::decode(s.as_bytes());
-            s.contains('%') && self.matches(&String::from_utf8_lossy(&bytes))
-        };
-        if path.split('/').any(decoded) {
+        if path.split('/').any(|s| self.matches_decoded(s)) {
             *path = path
                 .split('/')
-                .map(|s| if decoded(s) { REDACTION } else { s })
+                .map(|s| {
+                    if self.matches_decoded(s) {
+                        REDACTION
+                    } else {
+                        s
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join("/");
         }
@@ -513,6 +563,25 @@ impl AuditLog {
             dropped,
             recent: Default::default(),
             redactor: None,
+        }
+    }
+
+    /// The compiled `[security.redact]`, for the other logs.
+    pub(crate) fn redactor(&self) -> Option<Arc<Redactor>> {
+        self.redactor.clone()
+    }
+
+    /// A path for the logs beside this one ([`redacted_path_with`]).
+    pub(crate) fn redacted_path<'a>(&self, path: &'a str) -> Cow<'a, str> {
+        redacted_path_with(path, self.redactor.as_deref())
+    }
+
+    /// A contract violation's reason for this log, without the values of
+    /// secrets, the operator's names among them.
+    pub(crate) fn violation_detail(&self, violation: &crate::api::ContractDeviation) -> String {
+        match &self.redactor {
+            Some(redactor) => violation.audit_reason_with(redactor).into_owned(),
+            None => violation.audit_reason().to_string(),
         }
     }
 
@@ -791,6 +860,32 @@ mod tests {
             event.detail.as_deref(),
             Some("[REDACTED:private_key] and [REDACTED:pattern2]")
         );
+    }
+
+    #[test]
+    fn the_other_logs_redact_as_configured_too() {
+        let redactor = redactor(r#"{"names": ["ssn"], "patterns": ["ACME-[0-9]{6}"]}"#)
+            .unwrap()
+            .unwrap();
+        let shown = |path: &str| redacted_path_with(path, Some(&redactor)).into_owned();
+        assert_eq!(
+            shown("/a;ssn=123;v=1/%41CME-654321/ACME-222222"),
+            "/a;ssn=[redacted]/[redacted]/[REDACTED:pattern1]"
+        );
+        assert_eq!(shown("/a;jsessionid=S1"), "/a;jsessionid=[redacted]");
+        assert!(matches!(
+            redacted_path_with("/a/b%20c", Some(&redactor)),
+            Cow::Borrowed(_)
+        ));
+        let record = crate::reqlog::RequestRecord {
+            endpoint: "a.test/u;ssn=9".into(),
+            user_agent: Some("probe ACME-111111".into()),
+            ..Default::default()
+        };
+        assert_eq!(shown(&record.endpoint), "a.test/u;ssn=[redacted]");
+        let mut agent = record.user_agent.unwrap();
+        redactor.scrub(&mut agent);
+        assert_eq!(agent, "probe [REDACTED:pattern1]");
     }
 
     #[test]

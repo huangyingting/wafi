@@ -179,6 +179,8 @@ pub struct Tracer {
     queue: tokio::sync::mpsc::Sender<Span>,
     receiver: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<Span>>>,
     dropped: wafi_common::metrics::IntCounterVec,
+    /// `[security.redact]`, for the spans' paths.
+    redactor: Option<Arc<crate::security::audit::Redactor>>,
 }
 
 impl Tracer {
@@ -189,7 +191,16 @@ impl Tracer {
             queue,
             receiver: std::sync::Mutex::new(Some(receiver)),
             dropped,
+            redactor: None,
         }
+    }
+
+    pub(crate) fn redacting(
+        mut self,
+        redactor: Option<Arc<crate::security::audit::Redactor>>,
+    ) -> Self {
+        self.redactor = redactor;
+        self
     }
 
     fn record(&self, span: Span) {
@@ -242,8 +253,11 @@ impl Tracer {
             span: random(),
             start: now_nanos(),
             method: method.to_string(),
-            url: crate::security::audit::redacted_path(url.split(['?', '#']).next().unwrap_or(url))
-                .into_owned(),
+            url: crate::security::audit::redacted_path_with(
+                url.split(['?', '#']).next().unwrap_or(url),
+                self.redactor.as_deref(),
+            )
+            .into_owned(),
         }
     }
 
@@ -403,7 +417,7 @@ pub async fn trace_requests(
         ("http.request.method", Value::from(method.as_str())),
         (
             "url.path",
-            Value::from(crate::security::audit::redacted_path(req.uri().path()).as_ref()),
+            Value::from(app.security.audit.redacted_path(req.uri().path()).as_ref()),
         ),
         (
             "url.scheme",

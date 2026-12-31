@@ -2192,7 +2192,9 @@ in the request log, the `WAF match` log line, the console's rule statistics and
 trace spans.
 
 `[security.redact]` in gateway.toml adds to that, for the audit log, the
-console's recent events and the exporters (not the other logs):
+console's recent events and the exporters, and for the path and `user_agent`
+of the request log, the `WAF match` log line, the console's rule statistics,
+trace spans and the text of a schema violation:
 
 ```toml
 [security.redact]
@@ -2203,7 +2205,8 @@ patterns = ['/reset/[A-Za-z0-9_-]{16,}', 'ACME-[0-9]{8}']  # your own regular ex
 
 - `names` are compared by their letters and digits in any case (`Code`,
   `co-de` and `code` are one), in queries, path parameters, headers and the URL
-  headers. They do not reach the text of a schema violation.
+  headers. In the text of a schema violation they hide the value of the
+  parameter or body field so named.
 - `detectors` are those API sensitive data and LLM protection use (groups
   `secrets`, `pii`, `default`, `all`, or names such as `jwt`, `aws_access_key`,
   `private_key`, `email`, `credit_card`), checksums included. `patterns` are

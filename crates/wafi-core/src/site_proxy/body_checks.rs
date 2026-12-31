@@ -323,7 +323,7 @@ pub(super) async fn api_verdicts(
             if block { violation.status } else { 0 },
         )
         .rule(violation.kind.as_str())
-        .detail(violation.audit_reason());
+        .detail(app.security.audit.violation_detail(&violation));
         app.security.refused(event, ip, false).await;
         if block && first.is_none() {
             first = Some(violation);

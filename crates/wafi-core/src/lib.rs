@@ -139,10 +139,12 @@ impl App {
             // Each App has a registry of its own; the pool is the process's.
             let _ = metrics.registry.register(collector);
         }
+        let security = Arc::new(Security::new(&config, &metrics)?);
         let reqlog = match &config.request_log {
             Some(path) => RequestLog::spawn(path.clone(), metrics.log_dropped.clone())?,
             None => RequestLog::disabled(metrics.log_dropped.clone()),
-        };
+        }
+        .redacting(security.audit.redactor());
         let dns_resolver = Arc::new(SafeBackendDnsResolver);
         let client = wafi_http::client::Client::builder()
             .connect_timeout(config.timeouts.connect())
@@ -155,12 +157,14 @@ impl App {
             .build()?;
         Ok(Arc::new(Self {
             ip_limiter: IpRateLimiter::new(config.edge.requests_per_minute_per_ip),
-            security: Arc::new(Security::new(&config, &metrics)?),
+            tracer: config.tracing.as_ref().map(|t| {
+                Arc::new(
+                    trace::Tracer::new(t, metrics.trace_dropped.clone())
+                        .redacting(security.audit.redactor()),
+                )
+            }),
+            security,
             sites: sites::Sites::build(&config, Some(&metrics))?,
-            tracer: config
-                .tracing
-                .as_ref()
-                .map(|t| Arc::new(trace::Tracer::new(t, metrics.trace_dropped.clone()))),
             proxy_client: wafi_http::client::Client::builder()
                 .connect_timeout(config.timeouts.connect())
                 .pool_idle_timeout(std::time::Duration::from_secs(90))

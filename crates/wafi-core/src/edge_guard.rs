@@ -162,8 +162,8 @@ pub async fn waf_verdict(
             .inc();
     }
     let ip = ctx.ip;
-    let path = truncate(uri.path(), 200);
-    let path = crate::security::audit::redacted_path(&path);
+    let shown = app.security.audit.redacted_path(uri.path());
+    let path = truncate_str(&shown, 200);
     tracing::warn!(%ip, site = ?ctx.site, mode = mode.as_str(), rules = %rules, path = %path, request_id = %ctx.request_id, "WAF match");
     let block = mode == Mode::Block;
     let site = scope
@@ -183,7 +183,7 @@ pub async fn waf_verdict(
             &crate::security::rule_stats::Hit {
                 site,
                 route: scope.and_then(|s| s.route.as_deref()),
-                path: uri.path(),
+                path: &shown,
                 blocked: block,
                 request_id: &ctx.request_id,
                 variables: &variables,
@@ -1823,7 +1823,7 @@ async fn guarded_inner(
                 if block { dev.status } else { 0 },
             )
             .rule(dev.kind.as_str())
-            .detail(dev.audit_reason());
+            .detail(app.security.audit.violation_detail(&dev));
             app.security.refused(event, ip, false).await;
             if block && blocking_dev.is_none() {
                 blocking_dev = Some(dev);

@@ -573,6 +573,29 @@ components:
             assert!(!d.audit_reason().contains(secret), "{}", d.audit_reason());
             assert!(d.audit_reason().contains("abcdef"), "{}", d.audit_reason());
         }
+
+        // Names of `[security.redact]` count too.
+        let redact: crate::security::audit::RedactConfig =
+            wafi_common::json::from_str(r#"{"names": ["page", "name"]}"#).unwrap();
+        let redactor = redact.compile().unwrap().unwrap();
+        let page = param("page=seven");
+        assert!(!page.audit_reason_with(&redactor).contains("seven"));
+        for (body, secret) in [
+            (&br#"{"password":"hunter2","name":"abcdef"}"#[..], "hunter2"),
+            (br#"{"name":"abcdef"}"#, "abcdef"),
+        ] {
+            let found = op.evaluate_body_contract(Some("application/json"), body, &[], &[]);
+            let d = found
+                .iter()
+                .find(|d| d.kind == DeviationKind::ParamValidation)
+                .unwrap();
+            let shown = d.audit_reason_with(&redactor);
+            assert!(
+                !shown.contains(secret) && !shown.contains("abcdef"),
+                "{shown}"
+            );
+            assert!(shown.contains("name"), "{shown}");
+        }
     }
 
     #[test]
