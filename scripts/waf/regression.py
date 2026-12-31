@@ -6,8 +6,8 @@ per-request lines and compares them with scripts/waf/baseline.json.
 
   regression.py check <out dir> --manifest <02_splits/manifest.json>
       [--lock <manifests/latest.lock.json>] [--commit C] [--baseline FILE] [--update]
-  regression.py totals <out dir> --split SPLIT [--commit C] [--snapshot S]
-      [--revision R] [--crs-version V]
+  regression.py totals <out dir> --splits <02_splits> --split SPLIT [--commit C]
+      [--snapshot S] [--revision R] [--crs-version V]
 
 <out dir> holds one `<split>__<slice>.jsonl` per slice (the waf_verdicts
 example's lines). `check` writes <out dir>/metrics.json and prints a
@@ -20,7 +20,10 @@ Exit status: 0 every gated metric is within tolerance of the baseline (or
 regression, 2 the data or the files differ from what the baseline was
 measured on (or another error).
 
-Stdlib only. `check` reads validation and evaluation splits only, never
+The benign slices' requests that are attacks (RELABELLED) are left out of
+the false-positive rates and counted.
+
+Stdlib only (and the zstd command). `check` reads validation and evaluation splits only, never
 locked_holdout. A record carries the split the dataset assigns it
 (`eval_split`), and a slice can mix them: api_security/cves_api_security
 holds 944 `locked_holdout` records beside its 681 `eval_temporal` ones, so
@@ -30,11 +33,15 @@ one reader of locked_holdout: a release's numbers, totals only.
 """
 
 import argparse
+import base64
 import collections
 import datetime
 import json
 import pathlib
+import re
+import subprocess
 import sys
+import urllib.parse
 
 # Slices and what is measured on each: attack slices give a detection rate
 # (TPR, share refused), benign ones a false-positive rate (FPR).
@@ -58,16 +65,45 @@ TOTAL_SLICES = (
 # points by kind, and a change of at most `min_requests` requests always
 # passes (on a slice of 186 requests one request is 0.5 points).
 DEFAULT_TOLERANCE = {"tpr": 0.3, "fpr": 0.1, "min_requests": 2}
+# Requests the benign slices label as legitimate that are attacks: left out
+# of the false-positive rates, and counted. OWASP ZAP's external-redirect
+# probe, a quoted `Refresh` redirect to a numbered host under owasp.org
+# (the owner's decision, 2026-12-31; wafi-datasets v3.3 removed them from
+# its benign values, the v2.1 request splits still carry them).
+RELABELLED = re.compile(r"""(?i)url\s*=\s*['"]\s*https?://[0-9]+\.owasp\.org""")
 
 
 def rate(rows):
     return round(100.0 * sum(1 for r in rows if r["refused"]) / len(rows), 3) if rows else None
 
 
-def measure(out, slices=SLICES, holdout=False):
+def relabelled(splits, name):
+    """The ids of the slice `name`'s requests that RELABELLED matches, in the
+    URI, the body or a header, percent-decoded up to twice."""
+    path = splits / json.loads((splits / "manifest.json").read_text())["files"][name]["file"]
+    ids = set()
+    with subprocess.Popen(["zstd", "-dcq", str(path)], stdout=subprocess.PIPE) as z:
+        for line in z.stdout:
+            r = json.loads(line)
+            body = r.get("body") or ""
+            if r.get("body_b64"):
+                body = base64.b64decode(r["body_b64"]).decode("latin-1")
+            for text in [r.get("uri") or "", body, *(v for _, v in r.get("headers") or [])]:
+                once = urllib.parse.unquote(text)
+                if RELABELLED.search(once) or RELABELLED.search(urllib.parse.unquote(once)):
+                    ids.add(r["id"])
+                    break
+    if z.returncode:
+        raise ValueError(f"{name}: zstd failed")
+    return ids
+
+
+def measure(out, slices=SLICES, holdout=False, splits=None):
     """Gated metrics (headline rates) and per-source rates (informational).
-    `holdout`: the slices are a release's locked_holdout totals (`totals`)."""
-    gated, info, dropped = {}, {}, {}
+    `holdout`: the slices are a release's locked_holdout totals (`totals`).
+    `splits` (02_splits): where the benign slices' RELABELLED requests are
+    found, to be left out."""
+    gated, info, dropped, excluded = {}, {}, {}, {}
     for split, slc, kind in slices:
         path = out / f"{split}__{slc}.jsonl"
         rows = [json.loads(line) for line in path.open()]
@@ -78,6 +114,10 @@ def measure(out, slices=SLICES, holdout=False):
         if any("eval_split" not in r for r in rows):
             raise ValueError(f"{name}: lines without eval_split (an older waf_verdicts)")
         dropped[name] = sum(1 for r in rows if r["dropped_headers"])
+        if splits and kind == "fpr":
+            ids = relabelled(splits, name)
+            excluded[name] = sum(1 for r in rows if r["id"] in ids)
+            rows = [r for r in rows if r["id"] not in ids]
 
         def put(key, sub):
             if sub:
@@ -96,7 +136,7 @@ def measure(out, slices=SLICES, holdout=False):
             by[r["source"]].append(r)
         for src, sub in sorted(by.items()):
             info[f"{name} {kind} source={src}"] = {"n": len(sub), "rate": rate(sub)}
-    return gated, info, dropped
+    return gated, info, dropped, excluded
 
 
 def dataset(manifest, lock, revision):
@@ -133,7 +173,7 @@ def tolerance(base, key, m):
 
 def check(args):
     out = pathlib.Path(args.out)
-    gated, info, dropped = measure(out)
+    gated, info, dropped, excluded = measure(out, splits=pathlib.Path(args.manifest).parent)
     data = dataset(pathlib.Path(args.manifest), pathlib.Path(args.lock) if args.lock else None,
                    args.revision)
     run = {
@@ -143,6 +183,7 @@ def check(args):
         "metrics": gated,
         "sources": info,
         "dropped_headers": dropped,
+        "relabelled_left_out": excluded,
     }
     (out / "metrics.json").write_text(json.dumps(run, indent=1) + "\n")
     baseline_path = pathlib.Path(args.baseline)
@@ -163,7 +204,7 @@ def check(args):
         }
         baseline_path.write_text(json.dumps(new, indent=1) + "\n")
         print(f"baseline written: {baseline_path}")
-        report(gated, None, info)
+        report(gated, None, info, excluded)
         return 0
     if base is None:
         print(f"no baseline at {baseline_path}: run with --update", file=sys.stderr)
@@ -176,11 +217,14 @@ def check(args):
     if base["measured"].get("crs") != args.crs_version:
         print(f"note: CRS {base['measured'].get('crs')} in the baseline, {args.crs_version} now",
               file=sys.stderr)
-    return report(gated, base, info)
+    return report(gated, base, info, excluded)
 
 
-def report(gated, base, info):
+def report(gated, base, info, excluded):
     status = 0
+    for name, n in excluded.items():
+        if n:
+            print(f"left out of {name}: {n} relabelled requests (attacks labelled benign)")
     print(f"| metric | n | rate % | baseline % | change (points) | tolerance | |")
     print("| --- | ---: | ---: | ---: | ---: | ---: | --- |")
     for key, m in gated.items():
@@ -220,14 +264,18 @@ def report(gated, base, info):
 
 def totals(args):
     """One split's rates, counts only: no request, no source."""
-    gated, _, _ = measure(pathlib.Path(args.out), [(args.split, slc, kind) for slc, kind in TOTAL_SLICES],
-                          holdout=True)
+    gated, _, _, excluded = measure(pathlib.Path(args.out),
+                                    [(args.split, slc, kind) for slc, kind in TOTAL_SLICES],
+                                    holdout=True, splits=pathlib.Path(args.splits))
     about = ", ".join(f"{k} {v}" for k, v in (("commit", args.commit), ("CRS", args.crs_version),
                                                ("dataset snapshot", args.snapshot),
                                                ("revision", args.revision)) if v)
     print(f"Detection on wafi-datasets' `{args.split}` split ({about}): the gateway's default WAF "
           "(the CRS and the semantic rules, blocking). TPR: share of attacks refused; FPR: share "
           "of legitimate requests refused.\n")
+    for name, n in excluded.items():
+        if n:
+            print(f"Left out of {name}: {n} relabelled requests (attacks labelled benign).")
     print("| metric | requests | refused | rate % |")
     print("| --- | ---: | ---: | ---: |")
     for key, m in gated.items():
@@ -249,6 +297,7 @@ def main():
     c.add_argument("--update", action="store_true")
     t = sub.add_parser("totals")
     t.add_argument("out")
+    t.add_argument("--splits", required=True, help="02_splits, to leave out relabelled requests")
     t.add_argument("--split", required=True)
     t.add_argument("--commit")
     t.add_argument("--snapshot")

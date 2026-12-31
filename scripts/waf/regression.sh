@@ -191,7 +191,7 @@ if [ -n "$TOTALS" ]; then
   SNAPSHOT=$(python3 -I -c 'import json, sys
 print(json.load(open(sys.argv[1])).get("snapshot_id") or "")' "$DS/manifests/latest.lock.json" 2>/dev/null || true)
   status=0
-  python3 -I "$HERE/regression.py" totals "$OUT" --split "$TOTALS" --commit "$COMMIT" \
+  python3 -I "$HERE/regression.py" totals "$OUT" --splits "$SP" --split "$TOTALS" --commit "$COMMIT" \
     ${REV:+--revision "$REV"} ${SNAPSHOT:+--snapshot "$SNAPSHOT"} ${CRS_VERSION:+--crs-version "$CRS_VERSION"} ||
     status=$?
   rm -f "$OUT"/*.jsonl
