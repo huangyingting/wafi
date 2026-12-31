@@ -26,6 +26,7 @@ Contents:
 - [When each test runs: four layers](#when-each-test-runs-four-layers)
 - [Strict mode: a skipped test is a failed test](#strict-mode-a-skipped-test-is-a-failed-test)
 - [Build profiles](#build-profiles)
+- [Running tests: cargo-nextest](#running-tests-cargo-nextest)
 - [Layer 0: before a commit](#layer-0-before-a-commit)
 - [Layer 1: the gate, before every push](#layer-1-the-gate-before-every-push)
 - [Layer 2: every night](#layer-2-every-night)
@@ -110,6 +111,50 @@ The linker is the toolchain's default, `rust-lld` (the default on
 x86_64-unknown-linux-gnu since Rust 1.90). mold links the largest test
 binary in 0.12 s against lld's 0.24 s: too little to be worth another tool.
 
+## Running tests: cargo-nextest
+
+The gate runs the tests with [cargo-nextest](https://nexte.st), which
+runs every test in a process of its own. `cargo test` runs a test binary's
+tests as threads of one process, one binary after the other; nextest runs
+the tests of every binary side by side, as many at a time as the machine
+has cores, so the slowest binary no longer holds up the rest. The
+workspace's tests took 155 seconds under `cargo test` and 62 under
+nextest on an 8-core machine. And a test can no longer see another's
+process state: a global tracing subscriber, an environment variable, the
+installed product (`wafi_core::ext::install`), a counting allocator.
+
+Its settings are in `.config/nextest.toml`:
+
+- **A time limit per test.** A test running longer than a minute is
+  reported as `SLOW`; at five minutes it is stopped and fails as
+  `TIMEOUT`. The longest tests take about 20 seconds.
+- **Retries only for the two load-sensitive tests**
+  (`deployments_share_threat_intelligence`, `http3_serves_the_same_router`):
+  up to two more tries. A pass on a retry is reported as `FLAKY`, in the
+  output and in the summary line (`1 passed (1 flaky)`), and the gate's
+  report keeps those lines. No other test is retried.
+- **The conformance runners' counts.** The `ext_*` runners and the CRS
+  corpus print their counts; nextest keeps a passing test's output for
+  them, as `cargo test -- --nocapture` showed it.
+- **The `ci` profile** (`--profile ci`, the gate's): every test runs even
+  after a failure, and the failures are listed again at the end.
+
+nextest does not run doctests: the gate runs them after it, with
+`cargo test --doc`.
+
+```bash
+cargo install cargo-nextest --locked                      # once (CI installs a pinned release)
+cargo nextest run --cargo-profile gate -p wafi-modsec     # one crate's tests
+cargo nextest run --cargo-profile gate -p wafi-modsec linear     # tests whose name contains "linear"
+cargo nextest run --cargo-profile gate -p wafi-modsec -E 'binary(many_args)'   # one test file's
+cargo nextest run --cargo-profile gate -p wafi-modsec -E 'test(=many_parameters_take_linear_time)'   # one test
+cargo nextest list --cargo-profile gate -p wafi-modsec    # the tests, by binary
+cargo test --profile gate --doc -p wafi-modsec            # its doctests
+```
+
+`cargo test` still works as before (`scripts/test/quick.sh` falls back to
+it when nextest is not installed).
+
 ## Layer 0: before a commit
 
 ```bash
@@ -130,7 +175,7 @@ the build VM both run it. Without steps it runs them all, in this order:
 
 | Step | What it runs |
 | --- | --- |
-| `test` | `cargo test --workspace --release`, strict, with every dependency: the external test data, the classifier's model, the PCRE and ssdeep reference programs, the CRS corpus, Redis (plain, password, ACL user, TLS) and `wafi-core`'s test hooks; then the shared-state tests against the password-protected Redis, the codecs at the portable SIMD level, and the classifier at every instruction-set level |
+| `test` | `cargo nextest run --workspace` and the doctests (`cargo test --doc`), strict, with every dependency: the external test data, the classifier's model, the PCRE and ssdeep reference programs, the CRS corpus, Redis (plain, password, ACL user, TLS) and `wafi-core`'s test hooks; then the shared-state tests against the password-protected Redis, the codecs at the portable SIMD level, and the classifier at every instruction-set level |
 | `test:<group>` | the same for one group of crates (`base`, `waf`, `core`, `rest`), so CI can run the groups side by side |
 | `suites` | every crate's `ext_*` conformance runner (§1), strict, with its counts |
 | `crs` | `scripts/test/crs-conformance.sh`: the OWASP CRS corpus, exact pass count |
@@ -139,7 +184,7 @@ the build VM both run it. Without steps it runs them all, in this order:
 | `fmt` | `cargo fmt --all --check` |
 
 The summary goes to `report.txt`, each step's output to `logs/<step>.log`
-(under `OUT`, default `target/gate-report`). The tools are the machine's: a C
+(under `OUT`, default `target/gate-report`). The tools are the machine's: cargo-nextest, a C
 compiler, libpcre2, Go, redis-server, openssl, Python, and for `e2e` Chrome,
 Docker, clang and sudo; `scripts/dev/build-vm-provision.sh` installs them on
 the build VM.

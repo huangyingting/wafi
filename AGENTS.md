@@ -144,6 +144,7 @@ SMOKE=1 RIG=<n> scripts/eval/all.sh              # layer 3 smoke: rig scripts st
 
 # Inner loops (the gate profile: release's optimisation without LTO; use --lib / --test <target>):
 cargo test --profile gate -p <crate>
+cargo nextest run --cargo-profile gate -p <crate>  # as the gate runs them: every test in its own process
 WAFI_SIMD=portable cargo test --profile gate -p <crate>
 scripts/test/testdata/fetch.sh && WAFI_TEST_DATA=<dir> cargo test --profile gate -p <crate> --test 'ext_*'
 scripts/test/security-audit-tests.sh             # security invariants & audit

@@ -85,7 +85,8 @@ jobs:
   # The workspace's tests in four groups of crates side by side
   # (scripts/test/gate.sh test:<group>; "rest" is every crate in no other
   # group), each with the test data, the guard model, the reference
-  # programs and Redis (plain, AUTH, ACL, TLS).
+  # programs and Redis (plain, AUTH, ACL, TLS); run by cargo-nextest, every
+  # test in a process of its own (.config/nextest.toml).
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -97,11 +98,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Rust (with wasm32-wasip1: wafi-wasm's tests build a proxy-wasm
-      # plugin with the Rust SDK), libpcre2 for the regex reference, Redis;
-      # the kernel TLS module.
+      # plugin with the Rust SDK), cargo-nextest, libpcre2 for the regex
+      # reference, Redis; the kernel TLS module.
       - name: Tools
         run: |
-          scripts/dev/install-tools.sh rust pcre2 redis
+          scripts/dev/install-tools.sh rust nextest pcre2 redis
           sudo modprobe tls
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:

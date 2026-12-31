@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Layer 0, before a commit (docs/development/testing.md): format check,
-# clippy and the tests (Cargo.toml's gate profile) of the crates this
-# branch changes against its base, on the development machine or on the
-# build VM, and the unit tests of scripts/dev/machine when it or
-# infra/machines.toml changed.
+# clippy and the tests (Cargo.toml's gate profile; with cargo-nextest when
+# it is installed) of the crates this branch changes against its base, on
+# the development machine or on the build VM, and the unit tests of
+# scripts/dev/machine when it or infra/machines.toml changed.
 #
 #   scripts/test/quick.sh [--vm] [--dependants] [--base <ref>]
 #
@@ -88,5 +88,18 @@ cargo_() {
 echo "== clippy"
 cargo_ clippy "${packages[@]}" --all-targets -- -D warnings
 echo "== test"
-cargo_ test --profile gate "${packages[@]}"
+if [ -z "$VM" ] && cargo nextest --version >/dev/null 2>&1; then
+  cargo nextest run --cargo-profile gate "${packages[@]}"
+  # The doctests (nextest does not run them), of the crates with a library.
+  doc=()
+  for ((i = 0; i < ${#packages[@]}; i++)); do
+    case ${packages[i]} in
+      -p) i=$((i + 1)); [ -f "crates/${packages[i]}/src/lib.rs" ] && doc+=(-p "${packages[i]}") ;;
+      *) doc+=("${packages[i]}") ;;
+    esac
+  done
+  [ ${#doc[@]} -eq 0 ] || cargo test --profile gate --doc "${doc[@]}"
+else
+  cargo_ test --profile gate "${packages[@]}"
+fi
 echo "== quick: passed"

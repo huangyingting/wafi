@@ -1,0 +1,32 @@
+# cargo-nextest (docs/development/testing.md, "Running tests"): every test
+# in a process of its own, so no test sees another's process state (a
+# global subscriber, environment variables, a counting allocator).
+#
+#   cargo nextest run --cargo-profile gate -p <crate>            # the default profile
+#   cargo nextest run --cargo-profile gate --profile ci ...      # the gate's (scripts/test/gate.sh)
+#
+# The default profile's overrides apply to every profile.
+
+[profile.default]
+# A test running longer than a minute is reported as SLOW; one running
+# five minutes is stopped and fails as TIMEOUT. (The longest take about 20
+# seconds on an 8-core machine.)
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+# The two tests AGENTS.md lists as load-sensitive, and only they, are run
+# again when they fail; a pass on a retry shows as FLAKY in the output and
+# the summary.
+[[profile.default.overrides]]
+filter = "test(/(^|::)deployments_share_threat_intelligence$/) | test(/(^|::)http3_serves_the_same_router$/)"
+retries = 2
+
+# The conformance runners print their counts: kept in the output when they
+# pass, as cargo test -- --nocapture shows them.
+[[profile.default.overrides]]
+filter = "binary(/^ext_/) | binary(crs_conformance)"
+success-output = "final"
+
+[profile.ci]
+# Every test runs, the failures are listed at the end.
+fail-fast = false
+failure-output = "immediate-final"

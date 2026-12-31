@@ -6,8 +6,10 @@
 #
 #   scripts/test/gate.sh [step]...   (in order; no step: test suites crs e2e clippy fmt)
 #
-#   test        cargo test --workspace, strict (WAFI_TEST_STRICT=1:
-#               a missing dependency fails the test) with every dependency:
+#   test        cargo nextest run --workspace (every test in a process of its
+#               own, .config/nextest.toml) and the doctests, strict
+#               (WAFI_TEST_STRICT=1: a missing dependency fails the test)
+#               with every dependency:
 #               the test data, the guard model, the regex and ssdeep reference
 #               programs, the CRS corpus, Redis (plain, AUTH, ACL, TLS) and
 #               wafi-core's test-hooks; then shared_state with a password, the
@@ -32,7 +34,7 @@
 #                ~/wafi-work/testdata)
 #   GATE_APPEND  set: add to report.txt and leave the final line to the
 #                caller (scripts/dev/gates.sh)
-# The tools are the machine's: cargo, a C compiler, libpcre2-dev, Go (the
+# The tools are the machine's: cargo, cargo-nextest, a C compiler, libpcre2-dev, Go (the
 # Coraza profiles), redis-server, openssl, curl, python3, and for e2e
 # Chrome, Docker, clang and sudo (scripts/dev/build-vm-provision.sh
 # installs them on the build VM). Exits 0 when every step passed.
@@ -44,13 +46,15 @@ TESTDATA=${TESTDATA:-${WAFI_TEST_DATA:-$HOME/wafi-work/testdata}}
 mkdir -p "$OUT/logs" "$TESTDATA"
 [ -n "${GATE_APPEND:-}" ] || : > "$OUT/report.txt"
 [ $# -gt 0 ] || set -- test suites crs e2e clippy fmt
-export CARGO_TERM_COLOR=never
+export CARGO_TERM_COLOR=never NEXTEST_HIDE_PROGRESS_BAR=1
 PROFILE=gate
 
 say() { echo "$*" | tee -a "$OUT/report.txt"; }
-# Totals of the "test result:" lines of a log.
+# Totals of a log: cargo nextest's summary line, or cargo test's
+# "test result:" lines.
 counts() {
-  awk '/^test result:/ { for (i = 1; i <= NF; i++) { if ($i ~ /^passed|^failed|^ignored/) t[$i] += $(i-1) } n++ }
+  awk '/^ *Summary \[/ { sub(/.*\] */, ""); print "  " $0; next }
+    /^test result:/ { for (i = 1; i <= NF; i++) { if ($i ~ /^passed|^failed|^ignored/) t[$i] += $(i-1) } n++ }
     END { if (n) printf "  %d passed, %d failed, %d ignored (%d test binaries)\n", t["passed;"], t["failed;"], t["ignored;"], n }' "$1"
 }
 run() { # name, command...
@@ -60,7 +64,7 @@ run() { # name, command...
   local code=$?
   say "== $name: exit $code ($((SECONDS - start))s)"
   counts "$OUT/logs/$name.log" >> "$OUT/report.txt"
-  grep -E "test result: FAILED|panicked at|^error|FAILED|FAIL|FEWER|passed.*failed|^warning: unused|: skipping$" "$OUT/logs/$name.log" \
+  grep -E "test result: FAILED|panicked at|^error|FAILED|FAIL|FEWER|passed.*failed|^warning: unused|: skipping$|FLAKY|TRY [0-9]|TIMEOUT" "$OUT/logs/$name.log" \
     | grep -v " 0 failed" | head -40 >> "$OUT/report.txt"
   return $code
 }
@@ -140,20 +144,32 @@ test_step() {
   # wafi-core's test hooks, for the groups that build wafi-core.
   { has wafi-core || has wafi-gateway; } && features=(--features wafi-core/test-hooks)
   deps; redis_up
-  run "$name" cargo test --profile "$PROFILE" --no-fail-fast "${packages[@]}" "${features[@]}"
+  # Every test in a process of its own; then the doctests, which nextest
+  # does not run.
+  local nextest=(cargo nextest run --cargo-profile "$PROFILE" --profile ci)
+  run "$name" "${nextest[@]}" "${packages[@]}" "${features[@]}"
+  run "$name-doc" cargo test --profile "$PROFILE" --no-fail-fast --doc "${packages[@]}" "${features[@]}"
+  # The runs below select the same packages and features as the one above
+  # and filter its tests: another selection would unify the dependencies'
+  # features differently and build them again.
   # The shared state through Redis with a password (URL and password apart).
   if has wafi-gateway && [ -f "$REDIS/auth.env" ]; then
     # shellcheck disable=SC1091 # written by redis-servers.sh
     (set -a; source "$REDIS/auth.env"; set +a
-      run "$name-redis-auth" cargo test --profile "$PROFILE" -p wafi-gateway "${features[@]}" --test shared_state)
+      run "$name-redis-auth" "${nextest[@]}" "${packages[@]}" "${features[@]}" \
+        -E 'package(wafi-gateway) & binary(shared_state)')
   fi
   local portable=()
-  has wafi-common && portable+=(-p wafi-common)
-  has wafi-modsec && portable+=(-p wafi-modsec)
-  [ ${#portable[@]} -gt 0 ] && WAFI_SIMD=portable run "$name-portable" cargo test --profile "$PROFILE" "${portable[@]}" --lib
+  has wafi-common && portable+=("package(wafi-common)")
+  has wafi-modsec && portable+=("package(wafi-modsec)")
+  if [ ${#portable[@]} -gt 0 ]; then
+    WAFI_SIMD=portable run "$name-portable" "${nextest[@]}" "${packages[@]}" "${features[@]}" \
+      -E "kind(lib) & ($(IFS='|'; echo "${portable[*]}"))"
+  fi
   if has wafi-classifier; then
     for isa in portable x86-64-v3 x86-64-v4; do
-      WAFI_CLASSIFIER_ISA=$isa run "$name-classifier-$isa" cargo test --profile "$PROFILE" -p wafi-classifier --test reference
+      WAFI_CLASSIFIER_ISA=$isa run "$name-classifier-$isa" "${nextest[@]}" "${packages[@]}" "${features[@]}" \
+        -E 'package(wafi-classifier) & binary(reference)'
     done
   fi
   return 0
