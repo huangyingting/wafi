@@ -4,6 +4,7 @@
 mod budget_and_exemption_invariants;
 mod cve;
 mod declarative;
+mod detector_branches;
 mod framework;
 mod linearity;
 mod markdown_code_spans;

@@ -385,12 +385,25 @@ fn classify_hostname(host: &[u8]) -> Option<(Tier, &'static str)> {
             if let Some(v4) = parse_ipv4_any_spelling(prefix) {
                 return classify_ipv4(v4);
             }
-            // Dashed form `169-254-169-254.nip.io` or `<label>.169.254.169.254.nip.io`.
+            // Dashed form `169-254-169-254.nip.io`.
             let dashed: Vec<u8> = prefix
                 .iter()
                 .map(|&b| if b == b'-' { b'.' } else { b })
                 .collect();
             if let Some(v4) = parse_ipv4_any_spelling(&dashed) {
+                return classify_ipv4(v4);
+            }
+            // Behind labels (`app.127.0.0.1.nip.io`, `app-127-0-0-1.sslip.io`)
+            // the services read the address from the last four.
+            let mut labels = dashed.rsplitn(5, |&b| b == b'.');
+            let last: Vec<&[u8]> = labels.by_ref().take(4).collect();
+            if labels.next().is_some()
+                && last
+                    .iter()
+                    .all(|l| (1..=3).contains(&l.len()) && l.iter().all(u8::is_ascii_digit))
+                && let Some(v4) =
+                    parse_ipv4_any_spelling(&[last[3], last[2], last[1], last[0]].join(&b'.'))
+            {
                 return classify_ipv4(v4);
             }
         }
