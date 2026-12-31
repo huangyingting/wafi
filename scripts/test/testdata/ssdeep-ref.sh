@@ -5,7 +5,7 @@
 # ~/wafi-work/testdata). Then:
 #
 #   WAFI_SSDEEP_REF=~/wafi-work/testdata/ssdeep-ref/ssdeep-ref \
-#     cargo test --profile gate -p wafi-common --lib ssdeep
+#     cargo test --release -p wafi-common --lib ssdeep
 #
 # Needs curl and a C compiler. libfuzzy is GPL-2.0: it is built here for
 # testing only, never linked into the gateway.

@@ -4,7 +4,7 @@
 # $WAFI_TEST_DATA/pcre-ref (default ~/wafi-work/testdata). Then:
 #
 #   WAFI_PCRE_REF=~/wafi-work/testdata/pcre-ref/pcre-ref \
-#     cargo test --profile gate -p wafi-modsec --lib pcre
+#     cargo test --release -p wafi-modsec --lib pcre
 #   # more cases, other seeds: WAFI_PCRE_CASES=20000 WAFI_PCRE_SEED=7
 #
 # Needs a C compiler and libpcre2-dev. PCRE2's start-of-match

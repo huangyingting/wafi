@@ -63,9 +63,13 @@ run() { # name, command...
   "$@" > "$OUT/logs/$name.log" 2>&1
   local code=$?
   say "== $name: exit $code ($((SECONDS - start))s)"
-  counts "$OUT/logs/$name.log" >> "$OUT/report.txt"
-  grep -E "test result: FAILED|panicked at|^error|FAILED|FAIL|FEWER|passed.*failed|^warning: unused|: skipping$|FLAKY|TRY [0-9]|TIMEOUT" "$OUT/logs/$name.log" \
-    | grep -v " 0 failed" | head -40 >> "$OUT/report.txt"
+  {
+    # How long cargo took to build (the rest of the step ran the tests).
+    grep -E "^ *Finished " "$OUT/logs/$name.log" | sed 's/^ */  /'
+    counts "$OUT/logs/$name.log"
+    grep -E "test result: FAILED|panicked at|^error|FAILED|FAIL|FEWER|passed.*failed|^warning: unused|: skipping$|FLAKY|TRY [0-9]|TIMEOUT" "$OUT/logs/$name.log" \
+      | grep -v " 0 failed" | head -40
+  } >> "$OUT/report.txt"
   return $code
 }
 
