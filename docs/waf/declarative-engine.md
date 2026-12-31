@@ -411,7 +411,7 @@ risk (how much is context-sensitive):
    PostgreSQL, MSSQL, Oracle, SQLite), plugins for `$tag$` and `/*!`
    comments.
 4. **Shell** (`shell/`, about 4,800 lines) and **XSS/JS** (`xss/` and
-   `js.rs`, about 5,500 lines): the HTML5 tokenizer as modes; plugins for
+   `js/`, about 5,500 lines): the HTML5 tokenizer as modes; plugins for
    here-documents, quote removal and semicolon insertion.
 
 (Line counts with comments and tests in the files, 2026-12-30.)
