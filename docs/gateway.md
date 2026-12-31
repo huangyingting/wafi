@@ -1099,9 +1099,12 @@ flowchart LR
     F --> U["Upstream"]
 ```
 
-The headers removed, in any case (the list is in
-crates/wafi-core/src/identity_headers.rs, and API protection's
-`trusted_header_spoofing` check uses the same one):
+The headers removed, in any case and also spelled with `_` for `-` (the
+list is in crates/wafi-core/src/identity_headers.rs, and API protection's
+`trusted_header_spoofing` check uses the same one). CGI, WSGI and Rack
+applications read `X_Forwarded_User` as `X-Forwarded-User` (both become
+`HTTP_X_FORWARDED_USER`), so the underscore spelling is removed too, and
+never trusted: the proxy a site trusts sends the standard one.
 
 | Who sets them | Headers |
 | --- | --- |
@@ -1112,6 +1115,11 @@ crates/wafi-core/src/identity_headers.rs, and API protection's
 | Google Identity-Aware Proxy | `X-Goog-Authenticated-User-*`, `X-Goog-IAP-JWT-Assertion` |
 | AWS Application Load Balancer authentication | `X-Amzn-OIDC-*` |
 | Next.js (marks its middleware's own subrequests) | `X-Middleware-Subrequest` |
+| Cloudflare Access | `Cf-Access-Jwt-Assertion`, `Cf-Access-Authenticated-User-Email` |
+| Pomerium | `X-Pomerium-*` |
+| authentik's proxy outpost | `X-authentik-*` |
+| Vouch Proxy | `X-Vouch-*` |
+| Tailscale Serve | `Tailscale-User-*` |
 
 A site that sits behind another authenticating proxy, which sets some of
 these headers itself, names the ones to keep:

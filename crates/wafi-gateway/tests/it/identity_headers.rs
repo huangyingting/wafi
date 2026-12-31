@@ -112,10 +112,13 @@ async fn auth_service(asked: Arc<Mutex<Vec<Seen>>>) -> SocketAddr {
 }
 
 /// Every identity header, as a client would forge it: each listed name,
-/// and a name under each listed prefix, in the case clients write them.
+/// and a name under each listed prefix, in the case clients write them,
+/// and each also spelled with `_` for `-` (read as the same by CGI, WSGI
+/// and Rack applications; never trusted).
 fn forged() -> Vec<String> {
     let mut names: Vec<String> = NAMES.iter().map(|n| n.to_string()).collect();
     names.extend(PREFIXES.iter().map(|p| format!("{p}user")));
+    let underscored: Vec<String> = names.iter().map(|n| n.replace('-', "_")).collect();
     names
         .into_iter()
         .map(|n| {
@@ -129,6 +132,7 @@ fn forged() -> Vec<String> {
                 .collect::<Vec<_>>()
                 .join("-")
         })
+        .chain(underscored)
         .collect()
 }
 

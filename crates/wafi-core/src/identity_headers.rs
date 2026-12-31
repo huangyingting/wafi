@@ -18,6 +18,13 @@
 //! A site behind another authenticating proxy names the headers that proxy
 //! sets in `trusted_identity_headers`: those are neither removed nor
 //! refused.
+//!
+//! A name matches in any case, and with `_` for `-`: CGI, WSGI and Rack
+//! applications read `X-Forwarded-User` and `X_Forwarded_User` as the same
+//! variable (`HTTP_X_FORWARDED_USER`), so a client could pass the identity
+//! under the other spelling (Django's CVE-2015-0219). An underscore
+//! spelling is never trusted: the proxy a site trusts sends the standard
+//! one.
 
 use wafi_http_types::{HeaderMap, HeaderName};
 
@@ -43,6 +50,9 @@ pub const NAMES: &[&str] = &[
     "x-goog-iap-jwt-assertion",
     // Next.js marks its middleware's own subrequests with it.
     "x-middleware-subrequest",
+    // Cloudflare Access.
+    "cf-access-jwt-assertion",
+    "cf-access-authenticated-user-email",
 ];
 
 /// Identity headers by prefix (lowercase): every header whose name starts
@@ -62,31 +72,58 @@ pub const PREFIXES: &[&str] = &[
     // AWS Application Load Balancer authentication (`X-Amzn-Oidc-Data`,
     // `-Identity`, `-Accesstoken`).
     "x-amzn-oidc-",
+    // Pomerium (`X-Pomerium-Jwt-Assertion`, `X-Pomerium-Claim-Email`, ...).
+    "x-pomerium-",
+    // authentik's proxy outpost (`X-authentik-username`, `-groups`, ...).
+    "x-authentik-",
+    // Vouch Proxy (`X-Vouch-User`, `X-Vouch-Idp-Claims-*`).
+    "x-vouch-",
+    // Tailscale Serve (`Tailscale-User-Login`, `-Name`, `-Profile-Pic`).
+    "tailscale-user-",
 ];
 
-/// The shortest name [`NAMES`] and [`PREFIXES`] match (`remote-name`,
-/// `x-consumer-`).
-const MIN_LEN: usize = 11;
+/// The shortest name [`NAMES`] and [`PREFIXES`] match (`x-vouch-`).
+const MIN_LEN: usize = 8;
 
-/// Whether `name` (in any case) is an identity header.
+/// Whether `name` (in any case, `_` read as `-`) is an identity header.
 #[inline]
 pub fn is_identity_header(name: &str) -> bool {
     let b = name.as_bytes();
-    // Most headers fail here: every entry starts with `remote-` or `x-`
-    // and a third byte among these (checked in the tests).
+    // Most headers fail here: every entry starts with `remote-`, `cf-`,
+    // `tailscale-` or `x-` and a third byte among these (checked in the
+    // tests).
     if b.len() < MIN_LEN {
         return false;
     }
     match b[0] | 0x20 {
-        b'r' => {}
-        b'x' if b[1] == b'-'
-            && matches!(b[2] | 0x20, b'r' | b'w' | b'f' | b'c' | b'g' | b'm' | b'a') => {}
+        b'r' if b[1] | 0x20 == b'e' => {}
+        b'c' if b[1] | 0x20 == b'f' => {}
+        b't' if b[1] | 0x20 == b'a' => {}
+        b'x' if matches!(b[1], b'-' | b'_')
+            && matches!(
+                b[2] | 0x20,
+                b'r' | b'w' | b'f' | b'c' | b'g' | b'm' | b'a' | b'p' | b'v'
+            ) => {}
         _ => return false,
     }
-    NAMES.iter().any(|n| n.eq_ignore_ascii_case(name))
+    NAMES.iter().any(|n| same_name(b, n.as_bytes()))
         || PREFIXES
             .iter()
-            .any(|p| b.len() >= p.len() && b[..p.len()].eq_ignore_ascii_case(p.as_bytes()))
+            .any(|p| b.len() >= p.len() && same_name(&b[..p.len()], p.as_bytes()))
+}
+
+/// `name` spells `entry` (lowercase, `-`): in any case, `_` for `-`.
+#[inline]
+fn same_name(name: &[u8], entry: &[u8]) -> bool {
+    name.len() == entry.len()
+        && name.iter().zip(entry).all(|(&c, &e)| {
+            let c = if c == b'_' {
+                b'-'
+            } else {
+                c.to_ascii_lowercase()
+            };
+            c == e
+        })
 }
 
 /// Whether `name` is an identity header that `trusted` does not name.
@@ -136,6 +173,10 @@ mod tests {
             }
             assert!(prefix.len() >= MIN_LEN, "{prefix}");
         }
+        for entry in NAMES.iter().chain(PREFIXES) {
+            let underscored = entry.replace('-', "_");
+            assert!(is_identity_header(&underscored), "{underscored}");
+        }
         for name in [
             "X-Auth-Request-User",
             "X-Consumer-Username",
@@ -144,9 +185,40 @@ mod tests {
             "X-Goog-Authenticated-User-Email",
             "X-Amzn-Oidc-Data",
             "Remote-User",
+            "X-Pomerium-Jwt-Assertion",
+            "X-authentik-username",
+            "X-Vouch-User",
+            "Tailscale-User-Login",
+            "Cf-Access-Authenticated-User-Email",
         ] {
             assert!(is_identity_header(name), "{name}");
         }
+    }
+
+    /// CGI, WSGI and Rack read `_` as `-` (Django's CVE-2015-0219): the
+    /// underscore spellings are identity headers too, and never trusted.
+    #[test]
+    fn underscore_spellings_are_identity_headers_and_never_trusted() {
+        for name in [
+            "X_Forwarded_User",
+            "remote_user",
+            "X-Forwarded_Email",
+            "x_auth_request_user",
+            "X_MS_CLIENT_PRINCIPAL_NAME",
+            "Cf_Access_Jwt_Assertion",
+            "Tailscale_User_Login",
+        ] {
+            assert!(is_identity_header(name), "{name}");
+        }
+        let trusted = [HeaderName::from_static("x-forwarded-user")];
+        assert!(!is_untrusted("X-Forwarded-User", &trusted));
+        assert!(is_untrusted("x_forwarded_user", &trusted));
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-user", HeaderValue::from_static("proxy"));
+        headers.append("x_forwarded_user", HeaderValue::from_static("client"));
+        assert!(strip_untrusted(&mut headers, &trusted));
+        let left: Vec<&str> = headers.keys().map(HeaderName::as_str).collect();
+        assert_eq!(left, ["x-forwarded-user"]);
     }
 
     #[test]
@@ -171,6 +243,15 @@ mod tests {
             "x-ms-request-id",
             "x-middleware-prefetch",
             "x-forwarded-user-agent",
+            "x_forwarded_for",
+            "cf-connecting-ip",
+            "cf-ray",
+            "cf-access-client-id",
+            "content-type",
+            "transfer-encoding",
+            "tailscale",
+            "x-vouch",
+            "x-pomerium",
         ] {
             assert!(!is_identity_header(name), "{name}");
         }
