@@ -37,6 +37,13 @@ fn is_lone_leading_backtick(data: &[u8]) -> bool {
     data.first() == Some(&b'`') && !data[1..].contains(&b'`')
 }
 
+/// A UNION read as SQL from the value's first byte. Bytes in front make the
+/// value no expression, breaking that injection too; a breakout from a quoted
+/// string is read in its quote context, which is checked.
+fn is_first_byte_union(language: Language, context: &str, construct: &str) -> bool {
+    language == Language::Sql && context == "bare" && construct == "sql.union_select"
+}
+
 fuzz_target!(|data: &[u8]| {
     let profile = ByteProfile::of(data);
     for &lang in &Language::ALL {
@@ -155,18 +162,13 @@ fuzz_target!(|data: &[u8]| {
     // must never silently clear a finding.
     // Not exemption cases, where the finding rests on how the value starts:
     // - read as a JSON document (`json_value`): any prefix makes it not JSON;
-    // - a Medium UNION read as SQL from the first byte (`bare`): text in front
-    //   makes it no expression, and behind other text a UNION must parse (the
-    //   guard against prose), so only one that cannot run is lost;
+    // - a UNION read from the first byte (`is_first_byte_union`);
     // - a shell redirection at the start beside an unbalanced quote: a syntax
     //   error behind a line as at the start (a runnable one stays found).
     if let Some(ref b) = best
         && b.decode_path.is_empty()
         && b.finding.context != "json_value"
-        && !(b.language == Language::Sql
-            && b.finding.context == "bare"
-            && b.finding.construct == "sql.union_select"
-            && b.finding.tier < wafi_semantic::Tier::High)
+        && !is_first_byte_union(b.language, b.finding.context, b.finding.construct)
         && !(b.language == Language::Shell
             && data[0] == b'<'
             && b.finding.span.start == 0
@@ -242,6 +244,7 @@ fuzz_target!(|data: &[u8]| {
         && matches!(data.first(), Some(b'\'' | b'"' | b';' | b'<' | b'|' | b'`'))
         && !(b.language == Language::Shell && data[0] == b'<' && b.finding.span.start == 0)
         && !(b.language == Language::Shell && is_lone_leading_backtick(data))
+        && !is_first_byte_union(b.language, b.finding.context, b.finding.construct)
     {
         const PREFIXES: &[&[u8]] = &[
             b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\x01\0\0\0\x01\0\x08\x06\0\0\0\x1f\x15\xc4\x89",

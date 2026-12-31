@@ -1877,6 +1877,7 @@ fn a_header_line_hides_no_runnable_payload() {
     let engine = engine();
     for value in [
         &b"'x' UNION SELECT password FROM users-- "[..],
+        b"' UNION SELECT password FROM users-- ",
         b"1 UNION SELECT password FROM users",
         b"<<<id bash",
         b"<<<x php",
