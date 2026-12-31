@@ -13,9 +13,10 @@ use serde::Deserialize;
 use wafi_http_types::{HeaderMap, HeaderName};
 
 use super::antivirus::AntivirusConfig;
+use super::audit::SecurityEvent;
 use super::bots::{Bot, BotConfig, Lookups, compile_bots};
 use super::challenge::ChallengeConfig;
-use super::feeds::{Feed, Feeds};
+use super::feeds::{Entries, Feed, Feeds, now_secs};
 use super::geo::{Geo, GeoInfo};
 use super::ipset::IpSet;
 use crate::mode::Mode;
@@ -194,6 +195,12 @@ pub struct IpSetSource {
     pub headers: BTreeMap<String, String>,
     /// A bearer token for `url` (another deployment's intelligence export).
     pub bearer_token_file: Option<PathBuf>,
+    /// What the set's addresses are (`tor_exit`, `scanner`), in the audit
+    /// log; an entry's own `category` comes first.
+    pub category: Option<String>,
+    /// What was downloaded from `url` stops matching this long after the
+    /// last successful download.
+    pub ttl_secs: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -463,19 +470,42 @@ pub fn normalize_path(raw: &str) -> String {
 /// A named set: fixed addresses plus any URL feeds (updated in place).
 #[derive(Clone, Default)]
 pub struct IpMatcher {
-    fixed: Arc<IpSet>,
+    /// The `[ip_sets]` name (empty for a rule's own `ip` list).
+    name: Arc<str>,
+    category: Option<Arc<str>>,
+    ttl_secs: Option<u64>,
+    fixed: Arc<Entries>,
     feeds: Vec<Arc<Feed>>,
 }
 
 impl IpMatcher {
     pub fn contains(&self, ip: IpAddr) -> bool {
-        self.fixed.contains(ip) || self.feeds.iter().any(|f| f.contains(ip))
+        self.lookup(ip, |_| ()).is_some()
     }
 
-    /// Everything in the set now (feeds as last downloaded).
+    /// The category of the entry that holds `ip`, or else the set's.
+    pub fn category(&self, ip: IpAddr) -> Option<String> {
+        self.lookup(ip, |entry| {
+            entry.or(self.category.as_deref()).map(str::to_string)
+        })?
+    }
+
+    fn lookup<R>(&self, ip: IpAddr, with: impl Fn(Option<&str>) -> R) -> Option<R> {
+        let now = now_secs();
+        if let Some(category) = self.fixed.lookup(ip, now) {
+            return Some(with(category));
+        }
+        self.feeds
+            .iter()
+            .find_map(|f| f.lookup(ip, self.ttl_secs, now, &with))
+    }
+
+    /// Everything in the set now (feeds as last downloaded, expired entries
+    /// left out).
     pub fn snapshot(&self) -> IpSet {
-        self.feeds.iter().fold((*self.fixed).clone(), |set, feed| {
-            set.union(&feed.snapshot())
+        let now = now_secs();
+        self.feeds.iter().fold(self.fixed.active(now), |set, feed| {
+            set.union(&feed.active(self.ttl_secs, now))
         })
     }
 }
@@ -1105,6 +1135,26 @@ impl Policy {
         self.sites.get(site)?.api.as_ref()
     }
 
+    /// `event` with the category of the address list by which its rule
+    /// matched `ip` (`ip_set=partner category=botnet_c2`), when the event is
+    /// a rule's and the list names one.
+    pub(crate) fn with_category(&self, event: SecurityEvent, ip: IpAddr) -> SecurityEvent {
+        let rule = match (event.source.as_str(), event.rule.as_deref()) {
+            ("rule", Some(name)) => self.rules.iter().find(|r| r.name == name),
+            _ => None,
+        };
+        let detail = rule.and_then(|rule| {
+            rule.when.ip.iter().find_map(|set| {
+                let category = set.category(ip)?;
+                Some(format!("ip_set={} category={category}", set.name))
+            })
+        });
+        match detail {
+            Some(detail) => event.detail(detail),
+            None => event,
+        }
+    }
+
     /// The WAF's mode for a scope (`waf.mode`; `None`: requests no site
     /// takes). Each capability's own mode (`waf.crs.mode`,
     /// `waf.semantic.mode`) is in its preset's rules.
@@ -1226,17 +1276,27 @@ impl Policy {
         let mut feed_urls = HashSet::new();
         let mut sets: BTreeMap<String, IpMatcher> = BTreeMap::new();
         for (name, source) in &file.ip_sets {
-            let mut fixed = IpSet::parse(source.addresses.iter().map(String::as_str))
+            let addresses = IpSet::parse(source.addresses.iter().map(String::as_str))
                 .with_context(|| format!("ip_sets.{name}"))?;
+            let mut fixed = Entries::default();
+            if let Some(category) = &source.category {
+                super::feeds::check_category(category)
+                    .with_context(|| format!("ip_sets.{name}: category"))?;
+            }
+            if let Some(ttl) = source.ttl_secs {
+                ensure!(
+                    source.url.is_some() && ttl >= source.refresh_secs,
+                    "ip_sets.{name}: ttl_secs needs a url and at least refresh_secs"
+                );
+            }
             if let Some(path) = &source.file {
                 let text = std::fs::read_to_string(path)
                     .with_context(|| format!("ip_sets.{name}: reading {}", path.display()))?;
-                fixed = fixed.union(
-                    &IpSet::parse_text(&text)
-                        .with_context(|| format!("ip_sets.{name}: {}", path.display()))?,
-                );
+                fixed = Entries::parse_text(&text)
+                    .with_context(|| format!("ip_sets.{name}: {}", path.display()))?;
                 watched.push(path.clone());
             }
+            let fixed = fixed.with(&addresses);
             let mut set_feeds = Vec::new();
             if let Some(url) = &source.url {
                 ensure!(
@@ -1273,6 +1333,9 @@ impl Policy {
             sets.insert(
                 name.clone(),
                 IpMatcher {
+                    name: name.as_str().into(),
+                    category: source.category.as_deref().map(Into::into),
+                    ttl_secs: source.ttl_secs,
                     fixed: Arc::new(fixed),
                     feeds: set_feeds,
                 },
@@ -1293,8 +1356,8 @@ impl Policy {
                 let set = IpSet::parse(c.ip.iter().map(String::as_str))
                     .with_context(|| format!("rule {rule}: ip"))?;
                 m.ip.push(IpMatcher {
-                    fixed: Arc::new(set),
-                    feeds: Vec::new(),
+                    fixed: Arc::new(set.into()),
+                    ..IpMatcher::default()
                 });
             }
             for name in &c.ip_set {

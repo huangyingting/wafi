@@ -332,6 +332,67 @@ async fn rules_allow_block_rate_limit_and_log() {
 }
 
 #[tokio::test]
+async fn ip_list_categories_reach_the_audit_log_and_entries_lapse() {
+    let dir = wafi_common::scratch::Scratch::dir("wafi-ip-lists");
+    std::fs::create_dir_all(&dir).unwrap();
+    let list = dir.join("threats.json");
+    let soon = wafi_common::util::unix_now() as u64 + 3;
+    std::fs::write(
+        &list,
+        format!(
+            "{{\"cidr\":\"198.51.100.7\",\"category\":\"botnet_c2\"}}\n\
+             {{\"cidr\":\"198.51.100.8\",\"expires_at\":{soon}}}\n\
+             {{\"cidr\":\"198.51.100.9\",\"expires_at\":1}}\n\
+             198.51.100.10\n"
+        ),
+    )
+    .unwrap();
+    let gw = Gateway::start(
+        &format!(
+            r#"
+            [ip_sets.threats]
+            file = "{}"
+            category = "scanner"
+
+            [[rules]]
+            name = "threats"
+            action = "block"
+            when = {{ ip_set = ["threats"] }}
+            "#,
+            list.display()
+        ),
+        |_| {},
+    )
+    .await;
+    assert_eq!(gw.status("app.test", "/a", "198.51.100.7").await, 403);
+    assert_eq!(gw.status("app.test", "/a", "198.51.100.8").await, 403);
+    assert_eq!(gw.status("app.test", "/a", "198.51.100.9").await, 200);
+    assert_eq!(gw.status("app.test", "/a", "198.51.100.10").await, 403);
+    // The entry lapses without a reload.
+    tokio::time::sleep(Duration::from_millis(3200)).await;
+    assert_eq!(gw.status("app.test", "/a", "198.51.100.8").await, 200);
+    assert_eq!(gw.status("app.test", "/a", "198.51.100.7").await, 403);
+
+    let audit = gw.audit().await;
+    let detail = |client: &str| {
+        audit
+            .iter()
+            .find(|e| e["client_ip"] == client && e["rule"] == "threats")
+            .map(|e| e["detail"].as_str().unwrap_or_default().to_string())
+    };
+    assert_eq!(
+        detail("198.51.100.7").as_deref(),
+        Some("ip_set=threats category=botnet_c2")
+    );
+    // The set's category where the entry names none.
+    assert_eq!(
+        detail("198.51.100.10").as_deref(),
+        Some("ip_set=threats category=scanner")
+    );
+    assert_eq!(detail("198.51.100.9"), None);
+}
+
+#[tokio::test]
 async fn geography_and_networks() {
     let dir = wafi_common::scratch::Scratch::dir("wafi-geo");
     std::fs::create_dir_all(&dir).unwrap();

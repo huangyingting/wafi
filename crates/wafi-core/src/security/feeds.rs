@@ -1,6 +1,7 @@
 //! IP lists downloaded from URLs (Spamhaus DROP, cloud provider ranges, your
 //! own blocklist service), refreshed in the background and cached on disk so
-//! a restart does not depend on the feed being reachable.
+//! a restart does not depend on the feed being reachable. An entry written as
+//! a JSON line may carry a category and an expiry ([`Entries`]).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
@@ -8,14 +9,257 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use anyhow::Context;
 use wafi_common::current::Current;
 use wafi_common::future::StreamExt;
+use wafi_common::json::Value;
 use wafi_common::sharded::ShardedMap;
 
 use super::ipset::IpSet;
 
 const MAX_FEED_BYTES: usize = 32 * 1024 * 1024;
 const RETRY_SECS: u64 = 300;
+const MAX_CATEGORY_BYTES: usize = 64;
+/// Distinct categories one list may name.
+const MAX_CATEGORIES: usize = 256;
+/// The expiry of an entry that has none.
+const NEVER: u64 = u64::MAX;
+
+pub(crate) fn now_secs() -> u64 {
+    wafi_common::util::unix_now() as u64
+}
+
+/// A category is a short name, which a SIEM can filter on.
+pub(crate) fn check_category(category: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        (1..=MAX_CATEGORY_BYTES).contains(&category.len())
+            && category
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')),
+        "a category is 1 to {MAX_CATEGORY_BYTES} of A-Z a-z 0-9 _ - . :"
+    );
+    Ok(())
+}
+
+/// Addresses of the entries that carry a category or an expiry; IPv4 as its
+/// 32-bit value.
+#[derive(Clone, Copy, Debug)]
+struct Segment {
+    start: u128,
+    end: u128,
+    /// Unix seconds from which it no longer matches.
+    expires_at: u64,
+    category: Option<u16>,
+}
+
+/// Cut nested entries into disjoint segments, each with the expiry and
+/// category of the covering entry that lasts longest (of equals, the
+/// narrowest that names one). CIDR blocks nest or are apart, so a stack of
+/// the open ones is enough.
+fn flatten(mut nets: Vec<Segment>) -> Vec<Segment> {
+    fn push(out: &mut Vec<Segment>, start: u128, end: u128, of: Segment) {
+        if start > end {
+            return;
+        }
+        if let Some(last) = out.last_mut()
+            && last.end + 1 == start
+            && (last.expires_at, last.category) == (of.expires_at, of.category)
+        {
+            last.end = end;
+            return;
+        }
+        out.push(Segment { start, end, ..of });
+    }
+    nets.sort_unstable_by_key(|n| (n.start, std::cmp::Reverse(n.end)));
+    let mut out = Vec::new();
+    let mut open: Vec<Segment> = Vec::new();
+    // The first address of the innermost open block not yet written.
+    let mut at = 0u128;
+    for mut net in nets {
+        while let Some(&top) = open.last()
+            && top.end < net.start
+        {
+            push(&mut out, at, top.end, top);
+            at = at.max(top.end + 1);
+            open.pop();
+        }
+        if let Some(&top) = open.last() {
+            if at < net.start {
+                push(&mut out, at, net.start - 1, top);
+            }
+            if top.expires_at > net.expires_at {
+                (net.expires_at, net.category) = (top.expires_at, top.category);
+            } else if top.expires_at == net.expires_at {
+                net.category = net.category.or(top.category);
+            }
+        }
+        at = net.start;
+        open.push(net);
+    }
+    while let Some(top) = open.pop() {
+        push(&mut out, at, top.end, top);
+        let Some(next) = top.end.checked_add(1) else {
+            break;
+        };
+        at = at.max(next);
+    }
+    out
+}
+
+fn segment_of(segments: &[Segment], address: u128) -> Option<&Segment> {
+    let after = segments.partition_point(|s| s.start <= address);
+    segments[..after].last().filter(|s| address <= s.end)
+}
+
+/// A list of addresses and CIDRs. A JSON line with a `cidr` may also give
+/// `category` (a string) and `expires_at` (unix seconds, from which the entry
+/// no longer matches).
+#[derive(Clone, Debug, Default)]
+pub struct Entries {
+    /// Entries with neither: all of a plain list.
+    plain: IpSet,
+    v4: Vec<Segment>,
+    v6: Vec<Segment>,
+    categories: Vec<Box<str>>,
+}
+
+impl From<IpSet> for Entries {
+    fn from(plain: IpSet) -> Self {
+        Self {
+            plain,
+            ..Self::default()
+        }
+    }
+}
+
+impl Entries {
+    /// Parse a list in the format of [`IpSet::parse_text`]. One bad entry
+    /// refuses the whole list.
+    pub fn parse_text(text: &str) -> anyhow::Result<Self> {
+        // One item per line, so that errors give line numbers.
+        let mut plain: Vec<String> = Vec::new();
+        let (mut v4, mut v6) = (Vec::new(), Vec::new());
+        let mut categories: Vec<Box<str>> = Vec::new();
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('{') {
+                plain.push(line.to_string());
+                continue;
+            }
+            plain.push(String::new());
+            let number = idx + 1;
+            let value: Value = wafi_common::json::from_str(trimmed)
+                .with_context(|| format!("invalid JSON entry on line {number}"))?;
+            // A line without a `cidr` is metadata (Spamhaus' last line).
+            let Some(cidr) = value.get("cidr").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let (category, expires_at) = (value.get("category"), value.get("expires_at"));
+            if category.is_none() && expires_at.is_none() {
+                plain[idx] = cidr.to_string();
+                continue;
+            }
+            let category = match category {
+                None => None,
+                Some(c) => {
+                    let c = c
+                        .as_str()
+                        .with_context(|| format!("line {number}: category must be a string"))?;
+                    check_category(c).with_context(|| format!("line {number}"))?;
+                    let at = match categories.iter().position(|known| &**known == c) {
+                        Some(at) => at,
+                        None => {
+                            anyhow::ensure!(
+                                categories.len() < MAX_CATEGORIES,
+                                "line {number}: more than {MAX_CATEGORIES} categories"
+                            );
+                            categories.push(c.into());
+                            categories.len() - 1
+                        }
+                    };
+                    Some(at as u16)
+                }
+            };
+            let expires_at = match expires_at {
+                None => NEVER,
+                Some(v) => v
+                    .as_u64()
+                    .with_context(|| format!("line {number}: expires_at must be unix seconds"))?,
+            };
+            let net = IpSet::parse([cidr]).with_context(|| format!("line {number}"))?;
+            let segment = |start, end| Segment {
+                start,
+                end,
+                expires_at,
+                category,
+            };
+            v4.extend(
+                net.v4_ranges()
+                    .iter()
+                    .map(|&(a, b)| segment(a.into(), b.into())),
+            );
+            v6.extend(net.v6_ranges().iter().map(|&(a, b)| segment(a, b)));
+        }
+        Ok(Self {
+            plain: IpSet::parse(plain.iter().map(String::as_str))?,
+            v4: flatten(v4),
+            v6: flatten(v6),
+            categories,
+        })
+    }
+
+    /// The same list with `addresses` added, which never expire.
+    pub(crate) fn with(mut self, addresses: &IpSet) -> Self {
+        self.plain = self.plain.union(addresses);
+        self
+    }
+
+    /// No entries at all, expired or not.
+    pub fn is_empty(&self) -> bool {
+        self.plain.is_empty() && self.v4.is_empty() && self.v6.is_empty()
+    }
+
+    /// Number of ranges (for logs).
+    pub fn ranges(&self) -> usize {
+        self.plain.ranges() + self.v4.len() + self.v6.len()
+    }
+
+    /// `Some` when an entry unexpired at `now` holds `ip`, with the category
+    /// it names.
+    pub fn lookup(&self, ip: IpAddr, now: u64) -> Option<Option<&str>> {
+        let segment = match ip.to_canonical() {
+            IpAddr::V4(v4) => segment_of(&self.v4, u32::from(v4).into()),
+            IpAddr::V6(v6) => segment_of(&self.v6, v6.into()),
+        };
+        match segment {
+            Some(s) if s.expires_at > now => Some(
+                s.category
+                    .and_then(|at| self.categories.get(usize::from(at)))
+                    .map(|c| &**c),
+            ),
+            _ => self.plain.contains(ip).then_some(None),
+        }
+    }
+
+    /// The addresses that match at `now`.
+    pub fn active(&self, now: u64) -> IpSet {
+        if self.v4.is_empty() && self.v6.is_empty() {
+            return self.plain.clone();
+        }
+        let live = |segments: &[Segment]| -> Vec<(u128, u128)> {
+            segments
+                .iter()
+                .filter(|s| s.expires_at > now)
+                .map(|s| (s.start, s.end))
+                .collect()
+        };
+        let v4 = live(&self.v4)
+            .into_iter()
+            .map(|(a, b)| (a as u32, b as u32))
+            .collect();
+        self.plain.union(&IpSet::from_ranges(v4, live(&self.v6)))
+    }
+}
 
 /// Returns `true` iff `ip` is a globally routable unicast address (rejects
 /// loopback, RFC 1918 private, link-local / cloud metadata `169.254.0.0/16`,
@@ -187,28 +431,63 @@ fn validate_public_feed_target(url: &str) -> anyhow::Result<(String, String, Vec
     }
 }
 
+/// A list as last downloaded.
+#[derive(Default)]
+struct Download {
+    entries: Entries,
+    /// Unix seconds; a set with `ttl_secs` counts from here.
+    fetched_at: u64,
+}
+
+impl Download {
+    fn live(&self, ttl_secs: Option<u64>, now: u64) -> bool {
+        ttl_secs.is_none_or(|ttl| now < self.fetched_at.saturating_add(ttl))
+    }
+}
+
 pub struct Feed {
     pub url: String,
     /// Request headers (another deployment's export needs its token).
     headers: Current<Vec<(String, String)>>,
     refresh_secs: AtomicU64,
     public_only: AtomicBool,
-    set: Current<IpSet>,
+    set: Current<Download>,
     next_due: AtomicU64,
     cache_file: Option<PathBuf>,
 }
 
 impl Feed {
     pub fn contains(&self, ip: IpAddr) -> bool {
-        self.set.load().contains(ip)
+        self.lookup(ip, None, now_secs(), |_| ()).is_some()
+    }
+
+    /// [`Entries::lookup`] on the last download, unless it is older than
+    /// `ttl_secs`; `with` reads the category.
+    pub(crate) fn lookup<R>(
+        &self,
+        ip: IpAddr,
+        ttl_secs: Option<u64>,
+        now: u64,
+        with: impl FnOnce(Option<&str>) -> R,
+    ) -> Option<R> {
+        let download = self.set.load();
+        if !download.live(ttl_secs, now) {
+            return None;
+        }
+        download.entries.lookup(ip, now).map(with)
     }
 
     pub fn ranges(&self) -> usize {
-        self.set.load().ranges()
+        self.set.load().entries.ranges()
     }
 
-    pub fn snapshot(&self) -> Arc<IpSet> {
-        self.set.load_full()
+    /// The addresses that match at `now`.
+    pub(crate) fn active(&self, ttl_secs: Option<u64>, now: u64) -> IpSet {
+        let download = self.set.load();
+        if !download.live(ttl_secs, now) {
+            return IpSet::default();
+        }
+        download.entries.active(now)
     }
 }
 
@@ -265,12 +544,21 @@ impl Feeds {
             );
             dir.join(format!("feed-{digest}.txt"))
         });
-        let cached = cache_file
-            .as_ref()
-            .and_then(|f| std::fs::read_to_string(f).ok())
-            .and_then(|text| IpSet::parse_text(&text).ok());
-        if let Some(set) = &cached {
-            tracing::info!(%url, ranges = set.ranges(), "IP feed loaded from cache");
+        let cached = cache_file.as_ref().and_then(|f| {
+            let entries = Entries::parse_text(&std::fs::read_to_string(f).ok()?).ok()?;
+            // Written when it was downloaded.
+            let fetched_at = std::fs::metadata(f)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            Some(Download {
+                entries,
+                fetched_at,
+            })
+        });
+        if let Some(download) = &cached {
+            tracing::info!(%url, ranges = download.entries.ranges(), "IP feed loaded from cache");
         }
         let feed = Arc::new(Feed {
             url: url.to_string(),
@@ -296,7 +584,7 @@ impl Feeds {
 
     /// Download every feed that is due.
     pub async fn refresh_due(&self, client: &wafi_http::client::Client) {
-        let now = wafi_common::util::unix_now() as u64;
+        let now = now_secs();
         for feed in self.all() {
             if feed.next_due.load(Ordering::Relaxed) > now {
                 continue;
@@ -309,9 +597,12 @@ impl Feeds {
             )
             .await
             {
-                Ok((set, text)) => {
-                    tracing::info!(url = %feed.url, ranges = set.ranges(), "IP feed refreshed");
-                    feed.set.store(Arc::new(set));
+                Ok((entries, text)) => {
+                    tracing::info!(url = %feed.url, ranges = entries.ranges(), "IP feed refreshed");
+                    feed.set.store(Arc::new(Download {
+                        entries,
+                        fetched_at: now_secs(),
+                    }));
                     if let Some(file) = &feed.cache_file {
                         let file = file.clone();
                         let _ = tokio::task::spawn_blocking(move || {
@@ -339,7 +630,7 @@ async fn fetch(
     url: &str,
     headers: &[(String, String)],
     public_only: bool,
-) -> anyhow::Result<(IpSet, String)> {
+) -> anyhow::Result<(Entries, String)> {
     let pinned_client;
     let effective_url;
     let effective_client = if public_only {
@@ -386,10 +677,10 @@ async fn fetch(
         body.extend_from_slice(&chunk);
     }
     let text = String::from_utf8(body)?;
-    let set = IpSet::parse_text(&text)?;
+    let entries = Entries::parse_text(&text)?;
     // An empty download is far more likely an outage page than a real list.
-    anyhow::ensure!(!set.is_empty(), "feed is empty");
-    Ok((set, text))
+    anyhow::ensure!(!entries.is_empty(), "feed is empty");
+    Ok((entries, text))
 }
 
 #[cfg(test)]
@@ -443,6 +734,121 @@ mod tests {
                 .contains("192.0.2.9".parse().unwrap())
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn entries_carry_categories_and_expire() {
+        let list = Entries::parse_text(concat!(
+            "# plain and tagged entries\n",
+            "198.51.100.0/24 ; SBL1\n",
+            "{\"cidr\":\"203.0.113.0/24\",\"category\":\"tor_exit\",\"expires_at\":1000}\n",
+            "{\"cidr\":\"203.0.113.64/26\",\"category\":\"botnet_c2\",\"expires_at\":2000}\n",
+            "{\"cidr\":\"203.0.113.128/25\",\"category\":\"scanner\",\"expires_at\":500}\n",
+            "{\"cidr\":\"203.0.113.7\",\"expires_at\":3000}\n",
+            "{\"cidr\":\"2001:db8::/48\",\"category\":\"vpn\"}\n",
+            "{\"cidr\":\"192.0.2.0/24\",\"sblid\":\"SBL2\"}\n",
+            "{\"type\":\"metadata\",\"category\":7}\n",
+        ))
+        .unwrap();
+        let at = |a: &str, now| list.lookup(ip(a), now);
+        assert_eq!(at("198.51.100.1", 5000), Some(None));
+        assert_eq!(at("192.0.2.1", 5000), Some(None));
+        assert_eq!(at("198.18.0.1", 0), None);
+        assert_eq!(at("203.0.113.1", 999), Some(Some("tor_exit")));
+        assert_eq!(at("203.0.113.1", 1000), None, "expired");
+        // A nested entry lasts as long as the longest that covers it.
+        assert_eq!(at("203.0.113.65", 1500), Some(Some("botnet_c2")));
+        assert_eq!(at("203.0.113.63", 1500), None);
+        assert_eq!(at("203.0.113.129", 999), Some(Some("tor_exit")));
+        assert_eq!(at("203.0.113.255", 1000), None);
+        assert_eq!(at("203.0.113.7", 2999), Some(None));
+        assert_eq!(at("::ffff:203.0.113.1", 0), Some(Some("tor_exit")));
+        assert_eq!(at("2001:db8::1", u64::MAX - 1), Some(Some("vpn")));
+        assert_eq!(at("2001:db8:1::1", 0), None);
+
+        assert!(list.active(999).contains(ip("203.0.113.1")));
+        let later = list.active(1500);
+        assert!(later.contains(ip("203.0.113.65")) && later.contains(ip("203.0.113.7")));
+        assert!(!later.contains(ip("203.0.113.1")) && later.contains(ip("198.51.100.1")));
+    }
+
+    #[test]
+    fn nested_entries_match_as_any_one_of_them() {
+        // Every block of a few sizes around one /28, against a direct scan.
+        let mut lines = String::new();
+        let mut blocks = Vec::new();
+        for (i, (base, len)) in [
+            (0u32, 28),
+            (0, 30),
+            (2, 31),
+            (4, 30),
+            (4, 30),
+            (7, 32),
+            (8, 29),
+            (15, 32),
+            (0, 32),
+            (12, 30),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let expires = (i as u64 * 7) % 10;
+            lines.push_str(&format!(
+                "{{\"cidr\":\"10.0.0.{base}/{len}\",\"expires_at\":{expires}}}\n"
+            ));
+            blocks.push((base, base + (1 << (32 - len)) - 1, expires));
+        }
+        let list = Entries::parse_text(&lines).unwrap();
+        for host in 0..20u32 {
+            for now in 0..11 {
+                let want = blocks
+                    .iter()
+                    .any(|&(a, b, e)| a <= host && host <= b && e > now);
+                let got = list.lookup(ip(&format!("10.0.0.{host}")), now).is_some();
+                assert_eq!(got, want, "10.0.0.{host} at {now}");
+            }
+        }
+        // The last address of a family.
+        let top = Entries::parse_text(concat!(
+            "{\"cidr\":\"ffff::/16\",\"category\":\"a\"}\n",
+            "{\"cidr\":\"ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff\",\"expires_at\":1}\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            top.lookup(ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), 5),
+            Some(Some("a"))
+        );
+    }
+
+    #[test]
+    fn one_bad_entry_refuses_the_list() {
+        for bad in [
+            r#"{"cidr":"192.0.2.1","category":7}"#,
+            r#"{"cidr":"192.0.2.1","category":""}"#,
+            r#"{"cidr":"192.0.2.1","category":"two words"}"#,
+            r#"{"cidr":"192.0.2.1","category":"a\nb"}"#,
+            r#"{"cidr":"192.0.2.1","expires_at":"2026-01-01"}"#,
+            r#"{"cidr":"192.0.2.1","expires_at":-1}"#,
+            r#"{"cidr":"192.0.2.1","expires_at":1.5}"#,
+            r#"{"cidr":"secret","expires_at":1}"#,
+            r#"{"cidr":"192.0.2.1""#,
+        ] {
+            let text = format!("192.0.2.9\n{bad}\n");
+            let err = format!("{:#}", Entries::parse_text(&text).unwrap_err());
+            assert!(
+                err.contains("line 2") || err.contains("entry 2"),
+                "{bad}: {err}"
+            );
+            assert!(!err.contains("secret"), "{err}");
+        }
+        let many: String = (0..=MAX_CATEGORIES)
+            .map(|i| format!("{{\"cidr\":\"192.0.2.1\",\"category\":\"c{i}\"}}\n"))
+            .collect();
+        assert!(Entries::parse_text(&many).is_err());
     }
 
     #[test]

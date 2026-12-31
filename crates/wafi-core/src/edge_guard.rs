@@ -271,12 +271,14 @@ fn challenge_response(
         source,
         403,
     );
-    app.security.audit.record(event.rule(rule));
+    let policy = app.security.policy.load();
+    app.security
+        .audit
+        .record(policy.with_category(event.rule(rule), ctx.ip));
     app.metrics.rejected.with_label_values(&["challenge"]).inc();
     if !is_browser_navigation(req.headers()) {
         return challenge_required(handler);
     }
-    let policy = app.security.policy.load();
     let score = policy.reputation.as_ref().map_or(0.0, |r| {
         app.security.reputation.current(ctx.ip, r.half_life_ms())
     });
@@ -1356,7 +1358,9 @@ async fn guarded_inner(
                 source,
                 0,
             );
-            app.security.audit.record(event.rule(rule));
+            app.security
+                .audit
+                .record(policy.with_category(event.rule(rule), ip));
         }
     }
 
@@ -1942,6 +1946,7 @@ async fn guarded_inner(
                 None => event,
             };
             let strike = denial.source == "rule" && denial.action == "block";
+            let event = policy.with_category(event, ip);
             app.security.refused(event, ip, strike).await;
             (denial, None)
         }

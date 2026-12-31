@@ -17,7 +17,10 @@ ban_secs = 3600       # ...ban it for an hour
 
 # ------------------------------------------------------------- IP sets
 # Inline addresses, a file (one address/CIDR per line, # or ; comments), or a
-# URL feed (also JSON lines with a "cidr" field), refreshed and cached.
+# URL feed (also JSON lines with a "cidr" field, and optionally "category" and
+# "expires_at" in Unix seconds), refreshed and cached. A set may give a
+# `category` for the audit log and a `ttl_secs` after which an unrefreshed
+# download lapses.
 [ip_sets.spamhaus_drop]
 url = "https://www.spamhaus.org/drop/drop.txt"
 refresh_secs = 43200

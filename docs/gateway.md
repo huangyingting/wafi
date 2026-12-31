@@ -2121,6 +2121,11 @@ addresses = ["203.0.113.0/24"]
 [ip_sets.spamhaus_drop]                     # also: file = "/etc/wafi/blocklist.txt"
 url = "https://www.spamhaus.org/drop/drop.txt"
 refresh_secs = 43200
+ttl_secs = 604800                           # a list not re-downloaded for a week lapses
+
+[ip_sets.tor_exits]
+url = "https://intel.example.com/tor.json"
+category = "tor_exit"
 
 [geo]                                        # MaxMind GeoLite2 or DB-IP Lite
 country_database = "/var/lib/wafi/geo/dbip-country-lite.mmdb"
@@ -2142,6 +2147,29 @@ threshold = 20        # blocked requests within window_secs ban the address
 window_secs = 60
 ban_secs = 3600
 ```
+
+**IP lists** (`[ip_sets.<name>]`: `addresses`, `file`, `url`). A list holds
+one address or CIDR per line (`#` and `;` start comments), or JSON lines with
+a `cidr`, which may also say what the entry is and until when it holds:
+
+```json
+{"cidr": "198.51.100.0/24", "category": "botnet_c2", "expires_at": 1798761600}
+```
+
+- `category`: 1 to 64 of `A-Z a-z 0-9 _ - . :`, up to 256 in a list. The
+  set's `category` is used for entries that give none. When a list makes a
+  rule match, the audit event's detail is
+  `ip_set=<name> category=<category>`.
+- `expires_at`: Unix seconds. From then the entry no longer matches, without
+  a reload. Where entries nest, an address matches while any of them holds,
+  and takes the category of the one that lasts longest.
+- `ttl_secs` (with `url`, at least `refresh_secs`): everything downloaded
+  stops matching this long after the last successful download, so a feed that
+  has gone away does not keep blocking. Without it the last list stays.
+
+One malformed entry refuses the whole list, and a feed then keeps its last
+good one. The XDP filter reads the sets every minute, so expiry reaches it
+within that.
 
 Conditions: `ip`, `ip_set`, `country`, `asn`, `host` (`*.example.com`),
 `path` (prefixes, matched after percent-decoding, `..` removal and
