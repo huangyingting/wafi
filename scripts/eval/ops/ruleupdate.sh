@@ -52,7 +52,7 @@ for engine in "$@"; do
     "$TARGET" "$RATE" "$SECS" "X-Eval-Rule: on"
   ssh -n "$CLIENT" "$cmd" > "$OUT/.update-timeline"
   wait "$updater"
-  python3 -I - "$OUT/.update-timeline" "$engine" "$(echo "$(cat "$OUT/.update-at") - $start" | bc)" <<'PY' | tee -a "$OUT/ruleupdate.jsonl"
+  python3 -I - "$OUT/.update-timeline" "$engine" "$(awk -v a="$(cat "$OUT/.update-at")" -v b="$start" 'BEGIN { printf "%.6f", a - b }')" <<'PY' | tee -a "$OUT/ruleupdate.jsonl"
 import json, sys
 path, engine, at = sys.argv[1], sys.argv[2], float(sys.argv[3])
 rows = [json.loads(l) for l in open(path) if l.strip()]
