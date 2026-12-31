@@ -686,8 +686,11 @@ impl Resolved {
             Some(ScopeKey {
                 site,
                 route: Some(route),
+                ..
             }) => format!("site {site}, route {route}"),
-            Some(ScopeKey { site, route: None }) => format!("site {site}"),
+            Some(ScopeKey {
+                site, route: None, ..
+            }) => format!("site {site}"),
             None => "requests no site takes".into(),
         }
     }
@@ -938,7 +941,9 @@ fn resolve_one(
     } else {
         kind.to_string()
     };
-    let web = kind == SiteKind::PROXY || kind == SiteKind::STATIC;
+    // A tap site mirrors web traffic: it takes the same profiles and deep
+    // inspection.
+    let web = kind == SiteKind::PROXY || kind == SiteKind::STATIC || kind == SiteKind::TAP;
     let site = scope.and_then(|s| att.sites.get(&*s.site));
     let route = scope
         .and_then(|s| s.route.as_deref())
@@ -1090,8 +1095,9 @@ fn describe(scope: Option<&ScopeKey>) -> String {
         Some(ScopeKey {
             site,
             route: Some(route),
+            ..
         }) => format!("site {site}, route {route}"),
-        Some(ScopeKey { site, route: None }) => format!("site {site}"),
+        Some(ScopeKey { site, .. }) => format!("site {site}"),
         None => "[defaults]".into(),
     }
 }

@@ -6,12 +6,30 @@
 use std::sync::Arc;
 
 /// A site and, when one matched, the route within it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug)]
 pub struct ScopeKey {
     /// The site's `name`.
     pub site: Arc<str>,
     /// The matched route's `path`, `None` for the site's own handler.
     pub route: Option<Arc<str>>,
+    /// A `tap` site's: its WAF transactions keep their persistent
+    /// collections apart from inline traffic's. Not part of the identity.
+    pub tap: bool,
+}
+
+impl PartialEq for ScopeKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.site == other.site && self.route == other.route
+    }
+}
+
+impl Eq for ScopeKey {}
+
+impl std::hash::Hash for ScopeKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.site.hash(state);
+        self.route.hash(state);
+    }
 }
 
 impl ScopeKey {
@@ -19,6 +37,7 @@ impl ScopeKey {
         Self {
             site: site.into(),
             route: None,
+            tap: false,
         }
     }
 
@@ -26,6 +45,7 @@ impl ScopeKey {
         Self {
             site: site.into(),
             route: Some(route.into()),
+            tap: false,
         }
     }
 }

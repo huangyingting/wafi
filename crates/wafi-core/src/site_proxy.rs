@@ -26,6 +26,7 @@ mod body_checks;
 mod grpc;
 mod headers;
 mod response;
+mod tap;
 mod websocket;
 
 pub(crate) use crate::waf::WafWireHeaders;
@@ -33,8 +34,11 @@ pub use body_checks::waf_offload;
 pub(crate) use headers::{
     HOP_BY_HOP, canonical_cache_headers, strip_client_headers_for_dispatch, upstream_headers,
 };
+pub(crate) use tap::{judge_tapped, refuse_tapped_size};
 
-use body_checks::{BodyChecks, body_phase, decode_body};
+use body_checks::{
+    ApiRefusal, BodyChecks, BodyPlan, api_verdicts, body_phase, decode_offloaded, read_graphql,
+};
 use grpc::grpc;
 use headers::{
     add_credentials, client_span, forwarded_prefix, is_websocket, origin_form, prepare,
@@ -171,6 +175,9 @@ impl Logged {
 
     #[inline]
     fn finish(self, app: &App, site: &Site, status: u16, upstream: Option<&str>, outcome: &str) {
+        if site.is_tap() {
+            return self.finish_tap(app, outcome);
+        }
         site.inc_request_status(status, &app.metrics.site_requests);
         if let Some(inner) = self.record {
             let (mut record, started) = *inner;
@@ -181,6 +188,48 @@ impl Logged {
             app.reqlog.record(record);
         }
     }
+
+    /// A mirrored request was answered 204 whatever the verdict: a refusal
+    /// is logged as `tap:would_block:<reason>`, and it is not one of the
+    /// site's served requests.
+    #[cold]
+    fn finish_tap(self, app: &App, outcome: &str) {
+        let Some(inner) = self.record else { return };
+        let (mut record, started) = *inner;
+        record.status = 204;
+        record.outcome = match outcome.strip_prefix("rejected:") {
+            Some(reason) => format!("tap:would_block:{reason}"),
+            None => outcome.to_string(),
+        };
+        record.duration_ms = started.elapsed().as_millis() as u64;
+        app.reqlog.record(record);
+    }
+}
+
+/// The request log line of a proxied request, built only when a log is kept.
+fn request_log(app: &App, ctx: &mut RequestContext, req: &Request, path: &str) -> Logged {
+    if !app.reqlog.enabled() {
+        return Logged::disabled();
+    }
+    crate::edge_guard::ensure_request_id(ctx);
+    Logged::enabled(RequestRecord {
+        ts: wafi_common::util::unix_now(),
+        request_id: ctx.request_id.clone(),
+        ja4: ctx.ja4.as_deref().map(str::to_string),
+        trace_id: ctx.trace_id.clone(),
+        endpoint: format!("{}{}", ctx.host, crate::edge_guard::truncate_str(path, 200)),
+        client_ip: ctx.ip.to_string(),
+        key_id: req
+            .extensions()
+            .get::<crate::ext::Principal>()
+            .map(|p| p.id.clone()),
+        user_agent: req
+            .headers()
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| crate::edge_guard::truncate(s, 200)),
+        ..Default::default()
+    })
 }
 
 /// `forward_auth`: the site's authentication service decides. None lets
@@ -604,30 +653,7 @@ async fn handle_inner(
     // bytes).
     let uri = req.uri().clone();
     let path = uri.path();
-    // The record is built only when a request log is kept.
-    let mut log = if app.reqlog.enabled() {
-        crate::edge_guard::ensure_request_id(&mut ctx);
-        Logged::enabled(RequestRecord {
-            ts: wafi_common::util::unix_now(),
-            request_id: ctx.request_id.clone(),
-            ja4: ctx.ja4.as_deref().map(str::to_string),
-            trace_id: ctx.trace_id.clone(),
-            endpoint: format!("{}{}", ctx.host, crate::edge_guard::truncate_str(path, 200)),
-            client_ip: ip.to_string(),
-            key_id: req
-                .extensions()
-                .get::<crate::ext::Principal>()
-                .map(|p| p.id.clone()),
-            user_agent: req
-                .headers()
-                .get(header::USER_AGENT)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| crate::edge_guard::truncate(s, 200)),
-            ..Default::default()
-        })
-    } else {
-        Logged::disabled()
-    };
+    let mut log = request_log(&app, &mut ctx, &req, path);
     // The WAF's later phases (bodies, responses, messages) and deep
     // inspection name the scope too; a request from the fast path does not
     // carry it yet.
@@ -811,59 +837,25 @@ async fn handle_inner(
     // HTTP/2 bodies need neither Content-Length nor Transfer-Encoding; the
     // body stream itself knows whether anything follows the headers.
     let has_body = crate::edge_guard::declares_body(req.headers(), req.body());
-    // Resolve the API operation and Content-Type even when `!has_body` so
-    // required request bodies (`requestBody.required = true`) cannot be
-    // bypassed by omitting Content-Length or sending Content-Length: 0.
+    // The responses of every matched operation are inspected, with a request
+    // body or not.
     let api_matched = req.extensions().get::<crate::api::ApiOperation>().cloned();
-    let api_operation = api_matched
-        .as_ref()
-        .filter(|o| o.operation.body.is_some() || !o.operation.body_content_types.is_empty())
-        .cloned();
-    let graphql_guard = api
-        .as_ref()
-        .and_then(|a| a.graphql.as_ref())
-        .filter(|g| g.matches_path(path));
-    // The API protection's contract-free body check (`api::generic`):
-    // writes by a caller without credentials.
-    let api_generic_body = api.is_some()
-        && matches!(
-            *req.method(),
-            wafi_http_types::Method::POST
-                | wafi_http_types::Method::PUT
-                | wafi_http_types::Method::PATCH
-        )
-        && !crate::api::generic::carries_credentials(
-            req.headers().keys().map(|k| k.as_str()),
-            req.uri().query().unwrap_or(""),
-        );
-    let content_type = if inspection.is_some()
-        || api_operation.is_some()
-        || graphql_guard.is_some()
-        || api_generic_body
-    {
-        req.headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
-    } else {
-        None
-    };
-    let multiple_content_types = req.headers().get_all(header::CONTENT_TYPE).iter().count() > 1;
-    let invalid_content_type = req
-        .headers()
-        .get_all(header::CONTENT_TYPE)
-        .iter()
-        .any(|v| v.to_str().is_err());
-    let antivirus = if has_body {
-        inspection
-            .as_ref()
-            .filter(|i| {
-                i.scan_uploads && crate::security::antivirus::scannable_headers(req.headers())
-            })
-            .and(policy.antivirus.as_ref())
-    } else {
-        None
-    };
+    let BodyPlan {
+        api_operation,
+        graphql_guard,
+        api_generic_body,
+        content_type,
+        multiple_content_types,
+        invalid_content_type,
+        antivirus,
+    } = BodyPlan::new(
+        &req,
+        path,
+        api.as_ref(),
+        inspection.as_deref(),
+        &policy,
+        has_body,
+    );
     let (mut parts, body) = req.into_parts();
     let mut body = Some(body);
 
@@ -968,25 +960,10 @@ async fn handle_inner(
         // during decompression so compressed bodies cannot burst past the
         // gateway memory cap before the permit check runs.
         let mut _decoded_permit: Option<crate::bulkhead::MemoryPermit> = None;
-        // A body with a Content-Encoding is decoded on the compute pool when
-        // it takes large inspections (`edge.waf_offload_bytes`): its size
-        // once decoded is unknown until then, and inflating a decompression
-        // bomb up to the limit on a core's event loop stalled every
-        // connection of that core. A full queue sheds the request: the body
-        // could not be inspected.
-        let codings = crate::coding::codings(&parts.headers);
-        let decoding = if app.config.edge.waf_offload_bytes > 0 && !codings.is_empty() {
-            let (headers, body) = (parts.headers.clone(), bytes.clone());
-            let (limit, budget) = (site.max_body_bytes, app.body_budget.clone());
-            let ratio = app.config.edge.max_decompression_ratio;
-            let cost = decode_offload_cost(bytes.len(), limit, ratio, codings.len());
-            let decode =
-                crate::compute::Offload::new(&app.compute.decode, 1, app.compute.client_key(ip));
-            match decode
-                .run(cost, move || {
-                    decode_body(&headers, &body, limit, ratio, &budget)
-                })
-                .await
+        // A full decode queue sheds the request: the body could not be
+        // inspected.
+        let decoding =
+            match decode_offloaded(&app, &site, &parts.headers, &bytes, &app.body_budget, ip).await
             {
                 Ok(decoding) => decoding,
                 Err(crate::compute::Busy(_)) => {
@@ -997,16 +974,7 @@ async fn handle_inner(
                     log.finish(&app, &site, 503, None, "rejected:decode_busy");
                     return shed_503(1, "gateway busy");
                 }
-            }
-        } else {
-            decode_body(
-                &parts.headers,
-                &bytes,
-                site.max_body_bytes,
-                app.config.edge.max_decompression_ratio,
-                &app.body_budget,
-            )
-        };
+            };
         let inspected = match decoding {
             Ok((None, _)) => bytes.clone(),
             Ok((Some(decoded), dp)) => {
@@ -1054,24 +1022,13 @@ async fn handle_inner(
         // after the body checks, as before.
         let mut protocol_values = None;
         if let Some(gql) = graphql_guard {
-            if multiple_content_types || invalid_content_type {
-                graphql_refusal = Some(crate::api::GraphQlRefusal {
-                    rule: "graphql.malformed_payload".into(),
-                    status: 400,
-                    message: "ambiguous or non-ASCII Content-Type header on GraphQL request".into(),
-                    operation: None,
-                });
-            } else {
-                match gql.inspect(
-                    parts.method.as_str(),
-                    parts.uri.query().unwrap_or(""),
-                    content_type.as_deref(),
-                    &inspected,
-                ) {
-                    Ok(report) => protocol_values = gql.protocol_values(report),
-                    Err(refusal) => graphql_refusal = Some(refusal),
-                }
-            }
+            (protocol_values, graphql_refusal) = read_graphql(
+                gql,
+                &parts,
+                content_type.as_deref(),
+                multiple_content_types || invalid_content_type,
+                &inspected,
+            );
         }
         let checks = BodyChecks {
             app: &app,
@@ -1113,24 +1070,13 @@ async fn handle_inner(
         // after the body checks, as before.
         let mut protocol_values = None;
         if let Some(gql) = graphql_guard {
-            if multiple_content_types || invalid_content_type {
-                graphql_refusal = Some(crate::api::GraphQlRefusal {
-                    rule: "graphql.malformed_payload".into(),
-                    status: 400,
-                    message: "ambiguous or non-ASCII Content-Type header on GraphQL request".into(),
-                    operation: None,
-                });
-            } else {
-                match gql.inspect(
-                    parts.method.as_str(),
-                    parts.uri.query().unwrap_or(""),
-                    content_type.as_deref(),
-                    b"",
-                ) {
-                    Ok(report) => protocol_values = gql.protocol_values(report),
-                    Err(refusal) => graphql_refusal = Some(refusal),
-                }
-            }
+            (protocol_values, graphql_refusal) = read_graphql(
+                gql,
+                &parts,
+                content_type.as_deref(),
+                multiple_content_types || invalid_content_type,
+                b"",
+            );
         }
         let checks = BodyChecks {
             app: &app,
@@ -1157,61 +1103,25 @@ async fn handle_inner(
             Err(refused) => return refused,
         }
     }
-    if let (Some(gql), Some(refusal)) = (graphql_guard, graphql_refusal) {
-        crate::edge_guard::ensure_request_id(&mut ctx);
-        let block = gql.config.mode == crate::api::Mode::Block;
-        let detail = match &refusal.operation {
-            Some(op) => format!("op={op} {}", refusal.message),
-            None => refusal.message.clone(),
-        };
-        let event = SecurityEvent::new(
-            &ctx,
-            parts.method.as_str(),
-            &parts.uri,
-            &parts.headers,
-            if block { "block" } else { "detect" },
-            "api_graphql",
-            if block { refusal.status } else { 0 },
-        )
-        .rule(&refusal.rule)
-        .detail(detail);
-        app.security.refused(event, ip, false).await;
-        if block {
+    let first_blocking_api_violation = match api_verdicts(
+        &app,
+        &mut ctx,
+        &parts,
+        ip,
+        api.as_ref(),
+        graphql_guard,
+        graphql_refusal,
+        api_violations,
+    )
+    .await
+    {
+        Some(ApiRefusal::GraphQl(refusal)) => {
             log.finish(&app, &site, refusal.status, None, "rejected:api_graphql");
             return refusal.into_response();
         }
-    }
-    let mut first_blocking_api_violation: Option<crate::api::ContractDeviation> = None;
-    for violation in api_violations {
-        let action = api.as_ref().map_or(crate::api::Mode::Detect, |a| {
-            a.config.action_for(violation.kind)
-        });
-        if action == crate::api::Mode::Off {
-            continue;
-        }
-        crate::edge_guard::ensure_request_id(&mut ctx);
-        let block = action == crate::api::Mode::Block;
-        let source = if violation.signal == "bola_suspect" {
-            "api_bola"
-        } else {
-            "api"
-        };
-        let event = SecurityEvent::new(
-            &ctx,
-            parts.method.as_str(),
-            &parts.uri,
-            &parts.headers,
-            if block { "block" } else { "detect" },
-            source,
-            if block { violation.status } else { 0 },
-        )
-        .rule(violation.kind.as_str())
-        .detail(violation.audit_reason());
-        app.security.refused(event, ip, false).await;
-        if block && first_blocking_api_violation.is_none() {
-            first_blocking_api_violation = Some(violation);
-        }
-    }
+        Some(ApiRefusal::Contract(violation)) => Some(violation),
+        None => None,
+    };
     if let Some(violation) = first_blocking_api_violation {
         log.finish(&app, &site, violation.status, None, "rejected:api");
         return (

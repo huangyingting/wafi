@@ -59,6 +59,15 @@ impl Config {
             }
         }
 
+        ensure!(
+            (1..=65_536).contains(&self.tap.max_in_flight),
+            "tap.max_in_flight must be 1 to 65536"
+        );
+        ensure!(
+            self.tap.max_buffered_bytes >= 1,
+            "tap.max_buffered_bytes must be at least 1"
+        );
+
         let mut names = HashSet::new();
         let mut hosts = HashSet::new();
         let mut default_sites = 0;
@@ -366,6 +375,10 @@ impl Config {
             kinds.join(", ")
         );
         let web = kind == SiteKind::PROXY || kind == SiteKind::STATIC;
+        let tap = kind == SiteKind::TAP;
+        if tap {
+            validate_tap_site(site)?;
+        }
         ensure!(
             web || site.upstreams.is_empty(),
             "upstreams are for proxy sites ({kind} sites are served by their module)"
@@ -409,6 +422,10 @@ impl Config {
                 kinds.contains(&route_kind),
                 "route {path}: kind {route_kind} is not served by {product} (kinds: {})",
                 kinds.join(", ")
+            );
+            ensure!(
+                route_kind != SiteKind::TAP || tap,
+                "route {path}: tap is a site's kind, not a route's"
             );
             ensure!(
                 web || route_kind == kind,
@@ -492,8 +509,8 @@ impl Config {
             );
         }
         ensure!(
-            web || site.trusted_identity_headers.is_empty(),
-            "trusted_identity_headers is for proxy and static sites ({kind} sites pass no client headers on)"
+            web || tap || site.trusted_identity_headers.is_empty(),
+            "trusted_identity_headers is for proxy, static and tap sites ({kind} sites pass no client headers on)"
         );
         for name in &site.trusted_identity_headers {
             ensure!(
@@ -526,6 +543,57 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// A `tap` site serves nothing: only its names, limits, rewrites and routes
+/// (for route-level protection) mean anything.
+fn validate_tap_site(site: &Site) -> anyhow::Result<()> {
+    let no_headers = |h: &crate::config::HeaderRules| h.request.is_empty() && h.response.is_empty();
+    ensure!(
+        site.upstreams.is_empty()
+            && site.root.is_none()
+            && !site.spa
+            && !site.compress
+            && !site.grpc
+            && site.health_check.is_none()
+            && site.forward_auth.is_none()
+            && site.upstream_auth.is_none()
+            && site.upstream_tls.is_none()
+            && no_headers(&site.headers)
+            && site.cors.is_none()
+            && site.redirects.is_empty()
+            && site.lb.is_none()
+            && site.retries.is_none()
+            && site.timeouts.is_none()
+            && site.bulkhead.is_none()
+            && site.cache.is_none()
+            && site.client_certs.is_none()
+            && !site.forward_client_cert
+            && site.origin_auth.is_none(),
+        "a tap site serves nothing: only name, hosts, path_case, max_body_bytes, \
+         trusted_identity_headers, rewrites and routes apply"
+    );
+    ensure!(
+        site.ext.is_empty(),
+        "a tap site takes no module settings (auth, plugins)"
+    );
+    for route in &site.routes {
+        ensure!(
+            route.upstreams.is_empty()
+                && route.root.is_none()
+                && !route.strip_prefix
+                && route.upstream_auth.is_none()
+                && route.upstream_tls.is_none()
+                && no_headers(&route.headers)
+                && route.lb.is_none()
+                && route.retries.is_none()
+                && route.timeouts.is_none()
+                && route.bulkhead.is_none(),
+            "route {}: a tap route takes only its path",
+            route.path
+        );
+    }
+    Ok(())
 }
 
 /// Headers, CORS, redirects, rewrites, load balancing, retries, timeouts,

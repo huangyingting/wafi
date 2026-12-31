@@ -649,8 +649,11 @@ pub fn generate(scopes: &[(Option<ScopeKey>, WafScope)]) -> anyhow::Result<Strin
             Some(ScopeKey {
                 site,
                 route: Some(route),
+                ..
             }) => writeln!(map, "{PRESET_MAP}{name} scope {site} {route}"),
-            Some(ScopeKey { site, route: None }) => {
+            Some(ScopeKey {
+                site, route: None, ..
+            }) => {
                 writeln!(map, "{PRESET_MAP}{name} scope {site}")
             }
             None => writeln!(map, "{PRESET_MAP}{name} default"),

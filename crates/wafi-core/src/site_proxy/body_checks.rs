@@ -58,7 +58,13 @@ pub(super) async fn body_phase(
         None => values,
     };
     let verdict = match waf
-        .check_body_after_offloaded_with(&head, bytes, pending, &waf_offload(app, ctx.ip), values)
+        .check_body_after_offloaded_with(
+            &head,
+            bytes,
+            pending,
+            &waf_offload(app, crate::tap::offload_ip(ctx)),
+            values,
+        )
         .await
     {
         Ok(verdict) => verdict?,
@@ -97,6 +103,233 @@ pub(super) fn decode_body(
             std::borrow::Cow::Owned(decoded) => (Some(decoded), permit),
         },
     )
+}
+
+/// `bytes` decoded for inspection within `budget`, on the compute pool under
+/// `ip`'s share when its Content-Encoding takes large inspections
+/// (`edge.waf_offload_bytes`): inflating a decompression bomb up to the limit
+/// on a core's event loop stalled every connection of that core.
+pub(super) async fn decode_offloaded(
+    app: &App,
+    site: &Site,
+    headers: &HeaderMap,
+    bytes: &Bytes,
+    budget: &Arc<crate::bulkhead::MemoryBudget>,
+    ip: std::net::IpAddr,
+) -> Result<Result<Decoded, crate::coding::CodingError>, crate::compute::Busy> {
+    let codings = crate::coding::codings(headers);
+    let ratio = app.config.edge.max_decompression_ratio;
+    if app.config.edge.waf_offload_bytes == 0 || codings.is_empty() {
+        return Ok(decode_body(
+            headers,
+            bytes,
+            site.max_body_bytes,
+            ratio,
+            budget,
+        ));
+    }
+    let (headers, body) = (headers.clone(), bytes.clone());
+    let (limit, budget) = (site.max_body_bytes, budget.clone());
+    let cost = super::decode_offload_cost(bytes.len(), limit, ratio, codings.len());
+    let decode = crate::compute::Offload::new(&app.compute.decode, 1, app.compute.client_key(ip));
+    decode
+        .run(cost, move || {
+            decode_body(&headers, &body, limit, ratio, &budget)
+        })
+        .await
+}
+
+/// What a request's body must be read for, besides the WAF.
+pub(super) struct BodyPlan<'a> {
+    /// The API operation whose description judges the body.
+    pub(super) api_operation: Option<crate::api::ApiOperation>,
+    pub(super) graphql_guard: Option<&'a crate::api::GraphQlGuard>,
+    /// The API protection's contract-free body check (`api::generic`):
+    /// writes by a caller without credentials.
+    pub(super) api_generic_body: bool,
+    pub(super) content_type: Option<String>,
+    pub(super) multiple_content_types: bool,
+    pub(super) invalid_content_type: bool,
+    pub(super) antivirus: Option<&'a crate::security::antivirus::AntivirusConfig>,
+}
+
+impl<'a> BodyPlan<'a> {
+    pub(super) fn new(
+        req: &wafi_http::router::Request,
+        path: &str,
+        api: Option<&'a Arc<crate::api::SiteApi>>,
+        inspection: Option<&crate::security::policy::SitePolicy>,
+        policy: &'a crate::security::policy::Policy,
+        has_body: bool,
+    ) -> Self {
+        // The API operation and Content-Type are resolved even without a body
+        // so that a required one (`requestBody.required = true`) cannot be
+        // bypassed by omitting Content-Length or sending Content-Length: 0.
+        let api_operation = req
+            .extensions()
+            .get::<crate::api::ApiOperation>()
+            .filter(|o| o.operation.body.is_some() || !o.operation.body_content_types.is_empty())
+            .cloned();
+        let graphql_guard = api
+            .and_then(|a| a.graphql.as_ref())
+            .filter(|g| g.matches_path(path));
+        let api_generic_body = api.is_some()
+            && matches!(
+                *req.method(),
+                wafi_http_types::Method::POST
+                    | wafi_http_types::Method::PUT
+                    | wafi_http_types::Method::PATCH
+            )
+            && !crate::api::generic::carries_credentials(
+                req.headers().keys().map(|k| k.as_str()),
+                req.uri().query().unwrap_or(""),
+            );
+        let content_type = if inspection.is_some()
+            || api_operation.is_some()
+            || graphql_guard.is_some()
+            || api_generic_body
+        {
+            req.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        } else {
+            None
+        };
+        let multiple_content_types = req.headers().get_all(header::CONTENT_TYPE).iter().count() > 1;
+        let invalid_content_type = req
+            .headers()
+            .get_all(header::CONTENT_TYPE)
+            .iter()
+            .any(|v| v.to_str().is_err());
+        let antivirus = if has_body {
+            inspection
+                .filter(|i| {
+                    i.scan_uploads && crate::security::antivirus::scannable_headers(req.headers())
+                })
+                .and(policy.antivirus.as_ref())
+        } else {
+            None
+        };
+        Self {
+            api_operation,
+            graphql_guard,
+            api_generic_body,
+            content_type,
+            multiple_content_types,
+            invalid_content_type,
+            antivirus,
+        }
+    }
+}
+
+/// The GraphQL guard's reading of a request: its values for the WAF
+/// (`GQL_ARGS`, `GQL_VARS`), or why it refuses.
+pub(super) fn read_graphql(
+    gql: &crate::api::GraphQlGuard,
+    parts: &wafi_http_types::request::Parts,
+    content_type: Option<&str>,
+    ambiguous_content_type: bool,
+    body: &[u8],
+) -> (
+    Option<crate::waf::ProtocolValues>,
+    Option<crate::api::GraphQlRefusal>,
+) {
+    if ambiguous_content_type {
+        let refusal = crate::api::GraphQlRefusal {
+            rule: "graphql.malformed_payload".into(),
+            status: 400,
+            message: "ambiguous or non-ASCII Content-Type header on GraphQL request".into(),
+            operation: None,
+        };
+        return (None, Some(refusal));
+    }
+    match gql.inspect(
+        parts.method.as_str(),
+        parts.uri.query().unwrap_or(""),
+        content_type,
+        body,
+    ) {
+        Ok(report) => (gql.protocol_values(report), None),
+        Err(refusal) => (None, Some(refusal)),
+    }
+}
+
+/// The GraphQL refusal or API-description violation that refuses a request.
+pub(super) enum ApiRefusal {
+    GraphQl(crate::api::GraphQlRefusal),
+    Contract(crate::api::ContractDeviation),
+}
+
+/// Audit the GraphQL guard's refusal and the API-description violations the
+/// body checks noted (detect records them, block refuses): the one that
+/// refuses, the GraphQL refusal first.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn api_verdicts(
+    app: &App,
+    ctx: &mut RequestContext,
+    parts: &wafi_http_types::request::Parts,
+    ip: std::net::IpAddr,
+    api: Option<&Arc<crate::api::SiteApi>>,
+    graphql: Option<&crate::api::GraphQlGuard>,
+    graphql_refusal: Option<crate::api::GraphQlRefusal>,
+    violations: Vec<crate::api::ContractDeviation>,
+) -> Option<ApiRefusal> {
+    if let (Some(gql), Some(refusal)) = (graphql, graphql_refusal) {
+        crate::edge_guard::ensure_request_id(ctx);
+        let block = gql.config.mode == crate::api::Mode::Block;
+        let detail = match &refusal.operation {
+            Some(op) => format!("op={op} {}", refusal.message),
+            None => refusal.message.clone(),
+        };
+        let event = SecurityEvent::new(
+            ctx,
+            parts.method.as_str(),
+            &parts.uri,
+            &parts.headers,
+            if block { "block" } else { "detect" },
+            "api_graphql",
+            if block { refusal.status } else { 0 },
+        )
+        .rule(&refusal.rule)
+        .detail(detail);
+        app.security.refused(event, ip, false).await;
+        if block {
+            return Some(ApiRefusal::GraphQl(refusal));
+        }
+    }
+    let mut first = None;
+    for violation in violations {
+        let action = api.map_or(crate::api::Mode::Detect, |a| {
+            a.config.action_for(violation.kind)
+        });
+        if action == crate::api::Mode::Off {
+            continue;
+        }
+        crate::edge_guard::ensure_request_id(ctx);
+        let block = action == crate::api::Mode::Block;
+        let source = if violation.signal == "bola_suspect" {
+            "api_bola"
+        } else {
+            "api"
+        };
+        let event = SecurityEvent::new(
+            ctx,
+            parts.method.as_str(),
+            &parts.uri,
+            &parts.headers,
+            if block { "block" } else { "detect" },
+            source,
+            if block { violation.status } else { 0 },
+        )
+        .rule(violation.kind.as_str())
+        .detail(violation.audit_reason());
+        app.security.refused(event, ip, false).await;
+        if block && first.is_none() {
+            first = Some(violation);
+        }
+    }
+    first.map(ApiRefusal::Contract)
 }
 
 /// Where a WAF inspection of a body from `ip` runs: inline under
@@ -324,7 +557,7 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
                 let check = crate::compute::Offload::new(
                     &app.compute.check,
                     app.config.edge.waf_offload_bytes,
-                    app.compute.client_key(ip),
+                    app.compute.client_key(crate::tap::offload_ip(cx.ctx)),
                 );
                 match check
                     .run(owned.len(), move || {

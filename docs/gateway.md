@@ -49,6 +49,7 @@ reference: look up the section you need.
   - [Global settings](#global-settings): listeners, admin API, body limit, timeouts, upstream connections
   - [TLS](#tls): ACME, DNS challenges, on-demand certificates
   - [Sites](#sites): routes, proxying, gRPC, files, headers, CORS, load balancing, cache, mutual TLS, forward auth, upstream credentials, plugins
+  - [Mirrored traffic (tap sites)](#mirrored-traffic-tap-sites): judging another proxy's requests, detect only
   - [TCP (layer 4)](#tcp-layer-4), [UDP](#udp)
   - [WAF](#waf): what the WAF loads and how the CRS and the semantic rules decide together
   - [Authentication](#authentication): API keys, Entra ID, any OAuth 2.0 / OpenID Connect provider
@@ -265,7 +266,7 @@ Two files, configured at the same scopes:
 
 | File | Holds | Applied by |
 | --- | --- | --- |
-| gateway.toml | **What serves a request**: listeners, TLS, sites (each with a `name`), their routes (`[[sites.routes]]`), the handler of each (`kind = "proxy"`, `"static"` or `"llm"`), and what handlers and engines load: upstreams, pools, providers and models, the CRS directory and rule files (`[waf]`) | a reload: a new process takes over the sockets; a configuration that fails leaves the old one serving |
+| gateway.toml | **What serves a request**: listeners, TLS, sites (each with a `name`), their routes (`[[sites.routes]]`), the handler of each (`kind = "proxy"`, `"static"` or `"llm"`; a whole site may be a [`"tap"`](#mirrored-traffic-tap-sites)), and what handlers and engines load: upstreams, pools, providers and models, the CRS directory and rule files (`[waf]`) | a reload: a new process takes over the sockets; a configuration that fails leaves the old one serving |
 | security.toml (`[security] policy_file`) | **How it is protected**: profiles, their attachments to sites and routes, the floor; WAF modes and tuning, API protection, LLM protection, deep inspection; and the global controls (rules, IP sets, bans, rate limits, bots, reputation) | a hot reload: the file changing, `systemctl reload`, or the admin policy API; a broken policy is refused and the previous one stays |
 
 **Scopes.** Protection is set for every request, for a site, or for a
@@ -1361,6 +1362,89 @@ plugins = ["coraza"]             # in order; responses pass them in reverse
   connection.
 * **Not supported.** Foreign functions (Envoy-specific extensions). A plugin
   that calls one fails; it is not given a fake answer.
+
+### Mirrored traffic (tap sites)
+
+A **tap** site judges copies of requests that another proxy serves (nginx
+`mirror`, Envoy request mirroring), so WaFi's verdicts can be read on real
+traffic before, or without, putting it in the path. Nothing changes unless
+a site says `kind = "tap"`.
+
+```toml
+# gateway.toml
+[[sites]]
+name = "mirror"
+kind = "tap"
+hosts = ["app.example.com"]          # the Host the mirrored requests carry
+# max_body_bytes = 1048576           # as the inline proxy's limit
+
+[tap]                                # all tap sites together
+max_in_flight = 64                   # mirrored requests read or being judged at once
+max_buffered_bytes = 67108864        # their bodies held in memory
+
+[edge]
+trusted_proxies = ["10.0.0.0/24"]    # the mirroring proxy: believe its X-Forwarded-For
+```
+
+```toml
+# security.toml: the same profile the site would have inline. "block" reports
+# what would be refused (would_block); "detect" reports findings only.
+[sites.mirror]
+waf = { mode = "block" }
+[sites.mirror.api]
+discover = true
+```
+
+nginx sends each copy as a subrequest; its answer is ignored:
+
+```nginx
+location / {
+    mirror /_wafi;
+    proxy_pass http://app;
+}
+location = /_wafi {
+    internal;
+    proxy_pass http://wafi.internal:8080$request_uri;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+}
+```
+
+Envoy (`request_mirror_policies`) appends `-shadow` to the copy's `Host`:
+set `disable_shadow_host_suffix_append: true`, or list
+`app.example.com-shadow` in `hosts`.
+
+**What a tap does.** Every mirrored request is answered 204 as soon as its
+body is read, and judged after. The security policy attached to the site
+applies (by default the `web` profile): WAF rules (CRS and semantic),
+`[[rules]]`, bots, API contracts and discovery, request body checks
+(decompression, uploads, antivirus) and rule statistics. Nothing is
+forwarded and nothing is refused: what inline traffic would be refused for
+is audited as `would_block` (or `would_challenge`) with `"tap": true`, and
+`detect` findings as usual. `tap_requests_total{site,outcome}` counts them
+as `passed`, `would_block`, `error` (not judged: unreadable, or the gateway
+would have shed it) and `dropped`. The engines' own counters (rule matches,
+decisions, WAF) include them too.
+
+**What it does not do.** Copies count against no one: no bans or strikes, no
+rate limits, reputation, under-attack counting or per-address budgets, no
+challenges, and ModSecurity's persistent collections are kept apart from
+inline traffic's. So rate limits, throttles and behaviour detectors report
+nothing for a tap. It sees requests only: no response checks, no BOLA or
+sequence checks, no gRPC message or WebSocket frame inspection. It does not
+authenticate (`auth`, `forward_auth` and plugins are refused on a tap site,
+so a contract operation that needs a verified identity reports
+`would_block`), and conditions on the client's own connection (JA4, HTTP/2
+fingerprint) match nothing, since the connection is the proxy's. LLM
+protection does not run.
+
+**Overload.** Past `[tap]`'s limits, or above `rss_hard_limit_bytes`, copies
+are answered 204 and dropped (`dropped`), so the sender is never held up
+and inline traffic keeps its own body budget. Mirrored traffic takes one
+client's share of the compute pool. Its connections do count toward
+`edge.max_connections`. Anyone who can reach the listener can send to a tap
+site and so write to its audit events and API inventory: keep it on a
+private network.
 
 ### TCP (layer 4)
 

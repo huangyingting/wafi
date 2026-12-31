@@ -69,6 +69,8 @@ pub struct RequestContext {
     pub h2: Option<Arc<str>>,
     /// The request's trace (tracing on).
     pub trace_id: Option<String>,
+    /// A tap site's mirrored request: judged, never refused or counted.
+    pub tap: bool,
 }
 
 impl Default for RequestContext {
@@ -83,6 +85,7 @@ impl Default for RequestContext {
             ja4: None,
             h2: None,
             trace_id: None,
+            tap: false,
         }
     }
 }
@@ -1165,10 +1168,12 @@ impl Security {
                     route: None,
                     path: facts.path,
                     blocked: !rule.dry_run
-                        && matches!(
-                            rule.action,
-                            Action::Block { .. } | Action::Ban { .. } | Action::RateLimit { .. }
-                        ),
+                        && match rule.action {
+                            Action::Block { .. } | Action::Ban { .. } => true,
+                            // Not counted on mirrored traffic.
+                            Action::RateLimit { .. } => !facts.tap,
+                            _ => false,
+                        },
                     request_id: "",
                     variables: &[],
                 },
@@ -1191,7 +1196,7 @@ impl Security {
                     retry_after: None,
                 }),
                 Action::Ban { secs, status } => {
-                    if !rule.dry_run {
+                    if !rule.dry_run && !facts.tap {
                         Box::pin(self.ban(facts.ip, *secs, &format!("rule:{}", rule.name))).await;
                     }
                     Some(Denial {
@@ -1208,6 +1213,10 @@ impl Security {
                     status,
                     ..
                 } => {
+                    // Rate counters are inline traffic's alone.
+                    if facts.tap {
+                        continue;
+                    }
                     let hit = self.state.hit(&rule.limit_key(facts), *window_secs).await;
                     (hit.count > *requests).then(|| Denial {
                         status: *status,
@@ -1231,6 +1240,10 @@ impl Security {
                             notes.push((rule.name.clone(), "dry_run", "rule"));
                         }
                     } else if !cleared {
+                        if facts.tap {
+                            notes.push((rule.name.clone(), "would_challenge", "rule"));
+                            continue;
+                        }
                         self.metrics
                             .decisions
                             .with_label_values(&["rule", "challenge"])
@@ -1295,6 +1308,12 @@ impl Security {
         counts_as_strike: bool,
     ) -> wafi_common::future::BoxFuture<'_, ()> {
         Box::pin(async move {
+            // Mirrored traffic: recorded only. No strike, reputation or
+            // under-attack count.
+            if event.tap {
+                self.audit.record(event);
+                return;
+            }
             let template = event.clone();
             let signal = signal_of(&event.source, &event.action);
             if !matches!(

@@ -455,6 +455,7 @@ pub fn known_kinds() -> Vec<&'static str> {
     let mut kinds = vec![
         crate::config::SiteKind::PROXY,
         crate::config::SiteKind::STATIC,
+        crate::config::SiteKind::TAP,
     ];
     for m in modules() {
         kinds.extend(m.site_kinds());
@@ -501,6 +502,7 @@ impl Gateway {
             for kind in kinds.map(crate::config::SiteKind::as_str) {
                 if kind == crate::config::SiteKind::PROXY
                     || kind == crate::config::SiteKind::STATIC
+                    || kind == crate::config::SiteKind::TAP
                     || handlers.contains_key(kind)
                 {
                     continue;

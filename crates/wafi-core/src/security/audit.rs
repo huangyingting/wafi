@@ -358,7 +358,8 @@ impl Redactor {
 pub struct SecurityEvent {
     pub ts: f64,
     pub request_id: String,
-    /// block | rate_limit | ban | challenge | detect | log | dry_run | allow
+    /// block | rate_limit | ban | challenge | detect | log | dry_run | allow;
+    /// on tap sites would_block | would_challenge for the refusals
     pub action: String,
     /// rule | waf | ban | auto_ban | origin | ip_rate | admin | ...
     pub source: String,
@@ -399,6 +400,19 @@ pub struct SecurityEvent {
     pub headers: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// A tap site's mirrored request: nothing was refused, so a refusal is
+    /// `would_block`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tap: bool,
+}
+
+/// A tap site refuses nothing: what inline traffic would be refused for.
+fn tapped(action: &str) -> &str {
+    match action {
+        "block" | "ban" | "rate_limit" => "would_block",
+        "challenge" => "would_challenge",
+        other => other,
+    }
 }
 
 fn clip(s: &str) -> String {
@@ -443,7 +457,8 @@ impl SecurityEvent {
         Self {
             ts: wafi_common::util::unix_now(),
             request_id: ctx.request_id.clone(),
-            action: action.into(),
+            action: if ctx.tap { tapped(action) } else { action }.into(),
+            tap: ctx.tap,
             source: source.into(),
             status,
             client_ip: ctx.ip.to_string(),

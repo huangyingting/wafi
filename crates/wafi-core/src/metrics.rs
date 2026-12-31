@@ -21,6 +21,9 @@ pub struct Metrics {
     pub trace_dropped: IntCounterVec,
     pub upstream_retries: IntCounterVec,
     pub bulkhead_rejected: IntCounterVec,
+    /// Mirrored requests of tap sites, by site and what they would have met
+    /// inline.
+    pub tap_requests: IntCounterVec,
     pub upstream_circuit_trips: IntCounterVec,
     pub body_budget_bytes: IntGauge,
     pub connections_rejected: IntCounter,
@@ -145,6 +148,14 @@ impl Metrics {
                 "Connections closed by the gateway: idle, send_stall, websocket_idle, banned (refused before TLS), h2_flood",
             ),
             &["reason"],
+        )
+        .unwrap();
+        let tap_requests = IntCounterVec::new(
+            Opts::new(
+                "tap_requests_total",
+                "Mirrored requests of tap sites: passed, would_block, error or dropped",
+            ),
+            &["site", "outcome"],
         )
         .unwrap();
         let waf = IntCounterVec::new(
@@ -413,6 +424,7 @@ impl Metrics {
             Box::new(redis_errors.clone()),
             Box::new(security_exported.clone()),
             Box::new(response_leak_scans.clone()),
+            Box::new(tap_requests.clone()),
             Box::new(response_leak_findings.clone()),
             Box::new(tcp_connections.clone()),
             Box::new(tcp_active.clone()),
@@ -470,6 +482,7 @@ impl Metrics {
             redis_errors,
             security_exported,
             response_leak_scans,
+            tap_requests,
             response_leak_findings,
             tcp_connections,
             tcp_active,

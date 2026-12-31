@@ -171,8 +171,10 @@ impl Transaction {
         }
     }
 
-    /// Give the transaction the engine's store of persistent collections.
-    pub(crate) fn set_collection_store(&mut self, store: Arc<super::persistent::CollectionStore>) {
+    /// Give the transaction its store of persistent collections: the
+    /// engine's, or one of the caller's to keep its writes apart (mirrored
+    /// traffic).
+    pub fn set_collection_store(&mut self, store: Arc<super::persistent::CollectionStore>) {
         self.store = Some(store);
     }
 

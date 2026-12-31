@@ -63,6 +63,9 @@ pub struct Config {
     pub timeouts: Timeouts,
     #[serde(default)]
     pub circuit: Circuit,
+    /// The limits of `tap` sites' mirrored requests.
+    #[serde(default)]
+    pub tap: TapLimits,
     #[serde(default)]
     pub upstream_pool: UpstreamPoolConfig,
     #[serde(default)]
@@ -115,6 +118,8 @@ pub struct SiteKind(pub String);
 impl SiteKind {
     pub const PROXY: &'static str = "proxy";
     pub const STATIC: &'static str = "static";
+    /// Mirrored copies of requests, judged and answered 204 (`crate::tap`).
+    pub const TAP: &'static str = "tap";
 
     pub fn new(kind: &str) -> Self {
         Self(kind.to_string())
@@ -156,6 +161,28 @@ impl std::fmt::Display for SiteKind {
     }
 }
 
+/// How much mirrored traffic `tap` sites judge at once; more is dropped
+/// (answered 204 unjudged), so that tap work never holds up the sender or
+/// inline requests.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TapLimits {
+    /// Mirrored requests being read or judged at once.
+    pub max_in_flight: usize,
+    /// Bytes their bodies (and decoded copies) may hold, apart from
+    /// `edge.max_buffered_body_bytes`.
+    pub max_buffered_bytes: usize,
+}
+
+impl Default for TapLimits {
+    fn default() -> Self {
+        Self {
+            max_in_flight: 64,
+            max_buffered_bytes: 64 << 20,
+        }
+    }
+}
+
 fn default_listen() -> SocketAddr {
     "127.0.0.1:8080".parse().unwrap()
 }
@@ -184,6 +211,7 @@ impl Default for Config {
             max_body_bytes: default_max_body_bytes(),
             timeouts: Timeouts::default(),
             circuit: Circuit::default(),
+            tap: TapLimits::default(),
             upstream_pool: UpstreamPoolConfig::default(),
             edge: Edge::default(),
             waf: None,

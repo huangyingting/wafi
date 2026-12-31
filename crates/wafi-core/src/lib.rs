@@ -53,6 +53,7 @@ pub mod site_proxy;
 pub mod site_rules;
 pub mod sites;
 pub mod static_files;
+mod tap;
 pub mod tcp;
 pub mod tls_stream;
 pub mod trace;
@@ -99,6 +100,8 @@ pub struct App {
     pub connections: edge::Connections,
     /// Process-wide cap on concurrently buffered HTTP request bodies.
     pub body_budget: Arc<bulkhead::MemoryBudget>,
+    /// The tap sites' limits (mirrored traffic).
+    pub(crate) tap: tap::Tap,
     /// Process-wide file descriptor admission guard across L7 + L4 listeners.
     pub fd_budget: Arc<bulkhead::FdBudget>,
     /// Process RSS memory watermark guard (cache eviction + load shedding).
@@ -180,6 +183,7 @@ impl App {
                 config.edge.max_buffered_body_bytes,
                 Some(metrics.body_budget_bytes.clone()),
             ),
+            tap: tap::Tap::new(&config),
             fd_budget: bulkhead::FdBudget::new(
                 config.edge.max_open_fds,
                 Some(metrics.fd_budget_used.clone()),

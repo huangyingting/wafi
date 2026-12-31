@@ -412,6 +412,8 @@ pub struct Facts<'a> {
     pub mismatch: Option<&'a str>,
     /// The HTTP/2 fingerprint of the client's connection.
     pub h2: Option<&'a str>,
+    /// Mirrored traffic (a tap site): no bans, counters or challenges.
+    pub tap: bool,
 }
 
 impl Facts<'_> {
@@ -1894,6 +1896,7 @@ mod tests {
             lookups: lookups(),
             mismatch: None,
             h2: None,
+            tap: false,
         }
     }
 

@@ -464,6 +464,11 @@ pub fn check(path: PathBuf) -> anyhow::Result<()> {
                     .map_or("?".into(), |r| r.display().to_string()),
                 if site.spa { " (single-page app)" } else { "" },
             ),
+            crate::config::SiteKind::TAP => {
+                println!(
+                    "site {name}: {hosts} -> tap (mirrored requests judged, answered 204){extras}"
+                )
+            }
             kind => println!("site {name}: {hosts} -> {kind}{extras}"),
         }
     }

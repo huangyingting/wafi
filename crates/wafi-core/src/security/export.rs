@@ -601,7 +601,7 @@ fn siem_severity(event: &SecurityEvent) -> u8 {
     match event.action.as_str() {
         "ban" => 8,
         "block" => 7,
-        "detect" | "rate_limit" => 5,
+        "detect" | "rate_limit" | "would_block" => 5,
         "challenge" => 4,
         "allow" => 1,
         _ => 3,

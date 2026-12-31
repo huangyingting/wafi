@@ -652,6 +652,12 @@ impl Site {
         self.route_at(self.resolve(path))
     }
 
+    /// Judges mirrored traffic ([`crate::tap`]) rather than serving.
+    #[inline]
+    pub fn is_tap(&self) -> bool {
+        self.kind == SiteKind::TAP
+    }
+
     /// The scope of a route resolved.
     #[inline]
     pub fn scope_of(&self, route: RouteMatch) -> &ScopeKey {
@@ -734,7 +740,11 @@ impl Sites {
         for site in sites {
             let name = site.name.clone();
             let site_kind = SiteKind::new(site.kind.resolved());
-            let site_scope = ScopeKey::site(name.as_str());
+            let tap = site_kind == SiteKind::TAP;
+            let site_scope = ScopeKey {
+                tap,
+                ..ScopeKey::site(name.as_str())
+            };
             // Routes without their own share the site's (and its tokens).
             let site_auth = site
                 .upstream_auth
@@ -801,7 +811,10 @@ impl Sites {
                 let (kind, scope) = match route {
                     Some(r) => (
                         SiteKind::new(r.kind_in(site_kind.as_str())),
-                        ScopeKey::route(name.as_str(), r.path.as_str()),
+                        ScopeKey {
+                            tap,
+                            ..ScopeKey::route(name.as_str(), r.path.as_str())
+                        },
                     ),
                     None if files.is_some() => (SiteKind::static_files(), site_scope.clone()),
                     None => (SiteKind::proxy(), site_scope.clone()),

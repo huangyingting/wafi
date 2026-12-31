@@ -499,6 +499,13 @@ impl Waf {
         head: &RequestHead<'_>,
     ) -> Result<wafi_modsec::engine::Transaction, String> {
         let mut tx = self.engine.new_transaction_with_preset(self.preset(head));
+        if head.scope.is_some_and(|s| s.tap) {
+            // Mirrored traffic counts apart from inline traffic.
+            static TAP: std::sync::OnceLock<
+                std::sync::Arc<wafi_modsec::engine::persistent::CollectionStore>,
+            > = std::sync::OnceLock::new();
+            tx.set_collection_store(std::sync::Arc::clone(TAP.get_or_init(Default::default)));
+        }
         tx.set_client_addr(&head.peer.ip().to_string(), head.peer.port());
         tx.process_uri(head.uri, head.method, head.version)
             .map_err(|e| e.to_string())?;
