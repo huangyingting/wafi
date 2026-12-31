@@ -414,7 +414,14 @@ rules = ["200002-200016"]       # rules no such scope turns off or excludes a ta
 max_body_bytes = 10485760       # no site in gateway.toml accepts larger bodies; default unset
 # raw_body = false             # no attachment reads bodies as raw files (Uploads and raw bodies)
 # block_at = "medium"          # no attachment blocks on High findings only; unset, "high" only while mode < "block"
+# api_kinds = false            # no API contract's field kind lowers a finding (docs/security/api-contract.md)
 ```
+
+An API contract may declare what its fields hold (`x-wafi-kind`, media
+types; [api-contract.md](security/api-contract.md#field-kinds-from-the-contract)),
+and the semantic rules then judge those fields more leniently. Unset,
+`api_kinds` allows that only while the floor does not require `block` and
+its `rules` name none of the semantic rules (210000–210099).
 
 The floor classes' rules are protected like `rules`: with `crs_classes =
 ["protocol"]`, no scope can turn off or exclude a target from 911, 920 or

@@ -2923,3 +2923,86 @@ paths:
     assert!(!unissued("/v1/users/42/invoices/55", None));
     assert!(unissued("/v1/orders/55", None));
 }
+
+/// Each way a contract says what a field holds (#196): `x-wafi-kind` over a
+/// media type over a format; `allOf` adds, `anyOf` and `oneOf` say nothing.
+#[test]
+fn a_contract_declares_field_kinds() {
+    let spec = compile_yaml(
+        r##"
+openapi: 3.0.3
+info: {title: docs, version: "1"}
+paths:
+  /v1/pages:
+    parameters:
+      - {name: q, in: query, schema: {type: string, format: uri-reference}}
+    post:
+      parameters:
+        - {name: q, in: query, x-wafi-kind: code, schema: {type: string, format: uri}}
+        - {name: tags, in: query, schema: {type: array, items: {type: string, contentMediaType: text/x-python}}}
+        - {name: "a.b", in: query, schema: {type: string, format: uri}}
+        - {name: n, in: query, schema: {type: integer, format: uri}}
+      requestBody:
+        content:
+          application/json:
+            schema:
+              allOf:
+                - {$ref: "#/components/schemas/Base"}
+                - type: object
+                  properties:
+                    md: {type: string, contentMediaType: Text/Markdown}
+                    html: {type: string, contentMediaType: "text/html;x=1"}
+                    link: {type: string, format: uri}
+                    both: {type: string, contentMediaType: text/html, x-wafi-kind: url}
+                    plain: {type: string, format: uri, x-wafi-kind: plain}
+                    rows: {type: array, items: {type: array, items: {type: string, x-wafi-kind: richtext}}}
+                    search: {type: object, x-wafi-kind: querydsl, properties: {inner: {x-wafi-kind: code}}}
+                    either: {anyOf: [{type: string, x-wafi-kind: code}, {type: string}]}
+                    "x.y": {type: string, x-wafi-kind: code}
+                    clash: {type: string, contentMediaType: text/html}
+components:
+  schemas:
+    Base:
+      type: object
+      properties:
+        clash: {type: string, format: uri}
+"##,
+    );
+    let op = spec.find_operation("POST", "/v1/pages").unwrap();
+    let got: Vec<(&str, &str)> = op
+        .kinds
+        .iter()
+        .map(|f| (f.field.as_str(), f.kind.as_str()))
+        .collect();
+    let mut want = vec![
+        ("query.q", "code"),
+        ("query.tags", "code"),
+        ("body.md", "code"),
+        ("body.html", "richtext"),
+        ("body.link", "url"),
+        ("body.both", "url"),
+        ("body.rows[][]", "richtext"),
+        ("body.search.**", "querydsl"),
+    ];
+    let mut got = got;
+    got.sort_unstable();
+    want.sort_unstable();
+    assert_eq!(got, want);
+
+    let doc = wafi_common::yaml::to_json(
+        r#"
+openapi: 3.0.3
+info: {title: bad, version: "1"}
+paths:
+  /x:
+    get:
+      parameters:
+        - {name: q, in: query, schema: {type: string, x-wafi-kind: markdown}}
+"#,
+    )
+    .unwrap();
+    let error = Spec::compile(&doc)
+        .err()
+        .expect("an unknown kind is refused");
+    assert!(format!("{error:#}").contains("x-wafi-kind"), "{error:#}");
+}

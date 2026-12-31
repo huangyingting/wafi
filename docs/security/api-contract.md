@@ -327,6 +327,64 @@ All are optional; standard OpenAPI 3.0 and 3.1 documents work as they are:
   `denied_ratio`, `points`).
 - `x-wafi-selector` on an operation: one method and path serving many
   actions, below.
+- `x-wafi-kind: plain | code | richtext | url | querydsl` on a query
+  parameter or a request body schema: what the field holds, below.
+
+### Field kinds from the contract
+
+The semantic rules judge a value by what its field holds: a
+documentation field may hold commands and SQL, an editor's HTML, a webhook
+a URL ([semantic-engine.md](../waf/semantic-engine.md), "Field context").
+On a site with a contract the gateway reads each **query parameter** and
+**JSON request body** value's kind from its schema:
+
+| Schema | Kind |
+| --- | --- |
+| `x-wafi-kind` (on the parameter or the schema) | that kind; `plain` turns the others off |
+| `contentMediaType: text/markdown` or `text/x-*` | `code` |
+| `contentMediaType: text/html` | `richtext` |
+| `format: uri` or `uri-reference` | `url` |
+| anything else | `plain` |
+
+`x-wafi-kind` wins over a media type, a media type over a format. On an
+object or an array, `x-wafi-kind` covers everything in it. Every `allOf`
+member counts (two that disagree leave the field plain); `anyOf` and
+`oneOf` declare nothing, since the value picks the branch. Fields whose
+names are not letters, digits, `_` and `-`, form fields, path, header and
+cookie parameters keep the plain reading.
+
+The kind applies to that field of that operation only: the built-in rules
+take the field out of rule 210002 and inspect it again with its kind, so
+`code` leaves only Low findings (logged by a rule that asks for them),
+`richtext` lets embeds and page-code handlers through, `querydsl` lets
+query operators through and `url` also reports a bare
+`127.0.0.1:6379`. Only the contract decides: nothing a client sends changes a
+kind, and a request that names a body value's argument name in its query
+(or a query parameter's name in its body) keeps the plain reading of both.
+Argument names are ModSecurity v2's (`sections.sections.text` for
+`{"sections":[{"text":…}]}`), so a body shaped to give the same name is
+read the same way. The CRS rules that block alone (such as 930120 on
+`/etc/passwd`), the whole-body rule 210003 and an operator's own rules are
+not changed: a hand-written `kind=` rule or exclusion still applies.
+
+**The floor.** A kind that lowers findings (`code`, `richtext`, `querydsl`)
+applies only if the floor lets it (`[floor] api_kinds`; unset, only while
+the floor does not require `block` and names none of the semantic rules).
+`url`, which only adds findings, always applies.
+
+The rules follow the contract in force when the policy is loaded: after
+editing a contract through the admin API, reload the policy for its new
+kinds to apply (until then, fields whose declaration changed are read as
+plain). `GET /admin/v1/api/inventory` lists the declared kinds per
+operation (`declared_kinds`) and whether the floor lets them lower findings
+(`declared_kinds_may_lower`).
+
+On the Kubernetes documentation corpus (8,000 requests carrying
+documentation in JSON fields, query parameters and form fields), declaring
+the JSON and query fields `text/markdown` took their refusals from 668 to
+110 of 5,914, all of them CRS rule 930120 (paths such as `/etc/passwd`);
+the semantic rules refused none. The form fields are not declared and keep
+their 228 refusals.
 
 ### Shared dispatchers: `x-wafi-selector`
 

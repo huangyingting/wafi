@@ -1838,6 +1838,14 @@ async fn guarded_inner(
                 .as_ref()
                 .and_then(|a| a.graphql.as_ref())
                 .is_some_and(|g| g.matches_path(req.uri().path()));
+        // The API operation's declared field kinds (`api::kinds`), judged in
+        // the body phase of a request without one.
+        let kinds: Vec<(String, String)> = req
+            .extensions()
+            .get::<crate::api::ApiOperation>()
+            .and_then(crate::api::ApiOperation::kinds_value)
+            .into_iter()
+            .collect();
         let mut pending = None;
         let verdict = if let Some(WafVerdictFromFastPath(verdict)) = fast_verdict {
             // Reached by the fast path on this very request (bodyless).
@@ -1852,11 +1860,11 @@ async fn guarded_inner(
             .is_some_and(|s| s.inspect_responses)
         {
             // Kept for the response phases, which then go on with it.
-            let (verdict, kept) = waf.check_body_keeping(&head);
+            let (verdict, kept) = waf.check_body_keeping_with(&head, &kinds);
             pending = Some(kept);
             verdict
         } else {
-            waf.check_body(&head, b"")
+            waf.check_body_with(&head, b"", &kinds)
         };
         if let Some(verdict) = verdict {
             ensure_request_id(&mut ctx);

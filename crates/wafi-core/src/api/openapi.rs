@@ -14,6 +14,7 @@ use super::contract::{
     ArrayMeta, ArrayStyle, AuthContract, ClaimBinding, METHODS, ObjectSlot, Operation,
     ParamLocation, ParamSpec, PathTrie, ScalarType, SecurityRequirement, SecuritySchemeKind, Spec,
 };
+use super::kinds::{body_fields, finish as finish_kinds, query_param};
 use super::selector::MAX_ACTIONS;
 use super::{BolaEndpointRule, Mode, Selector, SelectorIn};
 
@@ -297,6 +298,8 @@ impl<'a> Endpoint<'a> {
 
         let mut path_params: Vec<ParamSpec> = Vec::new();
         let mut query_params: Vec<ParamSpec> = Vec::new();
+        // By name, the operation's own over the path's.
+        let mut query_kinds = BTreeMap::new();
         let mut header_params: Vec<ParamSpec> = Vec::new();
         let mut cookie_params: Vec<ParamSpec> = Vec::new();
         let mut param_roots: Vec<(ParamLocation, usize, crate::json_schema::Root)> = Vec::new();
@@ -331,6 +334,13 @@ impl<'a> Endpoint<'a> {
                 }
                 (None, None)
             };
+            if loc == ParamLocation::Query {
+                let declared = query_param(&name, p, schema_val.unwrap_or(&Value::Null), |v| {
+                    resolve(doc, v)
+                })
+                .with_context(|| format!("{method} {template} param {name}"))?;
+                query_kinds.insert(name.clone(), declared);
+            }
             let raw_type = schema_val.and_then(|s| s["type"].as_str());
             if raw_type == Some("object") {
                 tracing::warn!(
@@ -580,6 +590,17 @@ impl<'a> Endpoint<'a> {
             .collect();
         let bola_override = parse_bola_override(layers[0].0, method, full);
 
+        let mut kinds: Vec<_> = query_kinds.into_values().flatten().collect();
+        if let Some(ref media_key) = json_media_key {
+            let schema = &body_val["content"][media_key]["schema"];
+            kinds.extend(
+                body_fields(schema, |v| resolve(doc, v))
+                    .with_context(|| format!("{method} {template}"))?,
+            );
+        }
+        let (kinds, kinds_key) =
+            finish_kinds(kinds).with_context(|| format!("{method} {template}"))?;
+
         let op = Operation {
             id: self.id,
             method: method.to_ascii_uppercase(),
@@ -600,6 +621,8 @@ impl<'a> Endpoint<'a> {
             write_only_paths,
             // The whole contract's, filled once every slot is known.
             response_id_fields: Vec::new(),
+            kinds,
+            kinds_key,
             requires_ops: Vec::new(),
             bola_override,
             selector: None,

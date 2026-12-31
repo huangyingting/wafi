@@ -696,6 +696,9 @@ pub struct Policy {
     profile_names: HashMap<ScopeKey, Arc<str>>,
     default_profile: Arc<str>,
     pub floor: super::profiles::Floor,
+    /// The rules for the field kinds the sites' API contracts declare
+    /// (`crate::api::kinds`), as the floor lets them apply.
+    pub(crate) api_kind_rules: String,
     /// Files whose changes trigger a reload (policy, IP lists, databases).
     pub watched: Vec<PathBuf>,
     /// Feed URLs in use.
@@ -1543,6 +1546,25 @@ impl Policy {
                 );
             }
         }
+        // The field kinds the contracts declare (#196), which the built-in
+        // rules then judge those fields by. A contract edited without a
+        // reload keeps the rules of the fields it declared before.
+        let api_kind_rules = if config.waf.as_ref().is_some_and(|w| w.semantic) {
+            let specs: Vec<_> = site_apis
+                .values()
+                .flatten()
+                .filter_map(|api| api.current_spec())
+                .collect();
+            crate::api::kinds::seclang(
+                specs
+                    .iter()
+                    .flat_map(|spec| spec.every_operation())
+                    .map(|op| (op.kinds_key.as_str(), &op.kinds[..])),
+                file.floor.relaxes_api_kinds(),
+            )?
+        } else {
+            String::new()
+        };
         // A site's entry: its inspection and API protection, where either
         // is on; a route's, where it is inspected otherwise than its site.
         let entry = |r: &super::profiles::Resolved, api: Option<Arc<crate::api::SiteApi>>| {
@@ -1733,6 +1755,7 @@ impl Policy {
             default_mode,
             profile_names,
             default_profile,
+            api_kind_rules,
             floor: file.floor,
             watched,
             feed_urls,

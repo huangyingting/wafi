@@ -190,7 +190,15 @@ fn add_protocol_values(
     values: &[(String, String)],
 ) -> wafi_modsec::Result<()> {
     for (name, value) in values {
-        tx.add_protocol_value(name, value)?;
+        if name == crate::api::kinds::VALUE_NAME {
+            // The API operation's declared field kinds (`api::kinds`), for
+            // the generated rules; no client value reaches `TX`.
+            use wafi_modsec::variables::MutableCollection;
+            tx.tx_mut()
+                .set(crate::api::kinds::TX_KINDS.into(), value.clone());
+        } else {
+            tx.add_protocol_value(name, value)?;
+        }
     }
     Ok(())
 }
@@ -632,8 +640,19 @@ impl Waf {
     /// the transaction for the response phases
     /// ([`check_response`](Self::check_response)).
     pub fn check_body_keeping(&self, head: &RequestHead<'_>) -> (Option<Verdict>, PendingHead) {
+        self.check_body_keeping_with(head, &[])
+    }
+
+    /// [`check_body_keeping`](Self::check_body_keeping) with the gateway's
+    /// values ([`check_body_after_with`](Self::check_body_after_with)).
+    pub fn check_body_keeping_with(
+        &self,
+        head: &RequestHead<'_>,
+        values: &[(String, String)],
+    ) -> (Option<Verdict>, PendingHead) {
         let (verdict, pending) = self.check_head_keeping(head);
-        let verdict = verdict.or_else(|| self.check_body_after(head, b"", Some(&pending)));
+        let verdict =
+            verdict.or_else(|| self.check_body_after_with(head, b"", Some(&pending), values));
         (verdict, pending)
     }
 

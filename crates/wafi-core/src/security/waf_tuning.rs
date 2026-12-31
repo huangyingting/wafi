@@ -341,7 +341,10 @@ impl Body {
             }
         }
         match p.semantic {
-            Mode::Off => actions.push(format!("ctl:ruleRemoveById={SEMANTIC_RULES}")),
+            Mode::Off => {
+                actions.push(format!("ctl:ruleRemoveById={SEMANTIC_RULES}"));
+                actions.push(format!("ctl:ruleRemoveByTag={}", crate::api::kinds::TAG));
+            }
             Mode::Detect => {
                 actions.push(format!("ctl:ruleRemoveById={SEMANTIC_VERDICTS}"));
                 actions.push(format!("ctl:ruleRemoveById={SEMANTIC_CRS_THRESHOLD}"));
@@ -594,6 +597,7 @@ pub fn response_directives(policy: &super::policy::Policy) -> String {
 /// and the virtual patches' SecLang.
 pub fn render(policy: &super::policy::Policy, patches: &str) -> anyhow::Result<String> {
     let mut out = generate(&policy.waf)?;
+    out.push_str(&policy.api_kind_rules);
     out.push_str(&response_directives(policy));
     out.push_str(patches);
     Ok(out)

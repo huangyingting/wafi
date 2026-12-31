@@ -398,6 +398,13 @@ SecRule REQUEST_URI "@beginsWith /api/search" "id:1003,phase:2,deny,log,chain"
 SecRule ARGS:webhook_url "@detectSemantic medium decode kind=url" "id:1004,phase:2,deny,log,capture"
 ```
 
+On a site with an API contract the gateway declares the kinds itself, from
+the schema (`x-wafi-kind`, `contentMediaType`, `format`), for query
+parameters and JSON body fields
+([api-contract.md](../security/api-contract.md#field-kinds-from-the-contract));
+its rules take those fields out of 210002 and inspect them with their
+kind (ids from 9500000, tagged `wafi-api-kind`).
+
 The engine also has a richer API that the WAF operators do not use yet
 and the evaluator (`semantic_eval --detect-request`) measures:
 

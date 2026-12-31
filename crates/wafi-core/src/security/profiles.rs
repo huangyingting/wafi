@@ -475,6 +475,22 @@ pub struct Floor {
     /// block. By default `high` is allowed only while `mode` is below
     /// `block`, as it lets Medium findings through.
     pub block_at: Option<BlockAt>,
+    /// Whether the kinds an API contract declares (`x-wafi-kind`, media
+    /// types) may lower what the semantic rules find in those fields. By
+    /// default they may only while the floor does not require `block` and
+    /// keeps none of the semantic rules.
+    pub api_kinds: Option<bool>,
+}
+
+impl Floor {
+    pub(crate) fn relaxes_api_kinds(&self) -> bool {
+        self.api_kinds.unwrap_or_else(|| {
+            self.mode != Mode::Block
+                && !self.rules.iter().any(|spec| {
+                    id_range(spec).is_some_and(|(lo, hi)| lo <= 210_099 && hi >= 210_000)
+                })
+        })
+    }
 }
 
 impl Default for Floor {
@@ -486,6 +502,7 @@ impl Default for Floor {
             max_body_bytes: None,
             raw_body: None,
             block_at: None,
+            api_kinds: None,
         }
     }
 }

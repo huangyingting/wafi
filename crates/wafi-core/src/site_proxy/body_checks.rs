@@ -40,6 +40,23 @@ pub(super) async fn body_phase(
         scope,
     };
     let pending = parts.extensions.get::<crate::waf::PendingHead>();
+    // And the API operation's declared field kinds (`api::kinds`).
+    let with_kinds: crate::waf::ProtocolValues;
+    let values = match parts
+        .extensions
+        .get::<crate::api::ApiOperation>()
+        .and_then(crate::api::ApiOperation::kinds_value)
+    {
+        Some(kinds) => {
+            with_kinds = values
+                .into_iter()
+                .flat_map(|v| v.iter().cloned())
+                .chain([kinds])
+                .collect();
+            Some(&with_kinds)
+        }
+        None => values,
+    };
     let verdict = match waf
         .check_body_after_offloaded_with(&head, bytes, pending, &waf_offload(app, ctx.ip), values)
         .await

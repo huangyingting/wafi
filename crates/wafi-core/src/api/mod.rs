@@ -32,6 +32,7 @@ mod config;
 mod contract;
 pub mod generic;
 mod inventory;
+pub(crate) mod kinds;
 mod openapi;
 pub mod protocols;
 mod selector;
@@ -42,6 +43,7 @@ pub use bola::{
     BolaTracker, EndpointBaseline, MiniHll, ObjectAccess, ProvenanceBloom, collect_cookie_header,
     extract_object_access,
 };
+pub use kinds::{FieldKind, Kind};
 pub use protocols::{
     GraphQlGuard, GraphQlRefusal, GraphQlSiteConfig, GrpcGuard, GrpcRefusal, GrpcSiteConfig,
 };
@@ -329,6 +331,15 @@ pub struct ApiOperation {
     pub operation: Arc<Operation>,
     pub path_values: Vec<(String, String)>,
     pub query_values: Vec<(String, String)>,
+}
+
+impl ApiOperation {
+    /// The value that selects the rules of this operation's declared field
+    /// kinds in the WAF's body phase.
+    pub(crate) fn kinds_value(&self) -> Option<(String, String)> {
+        let key = &self.operation.kinds_key;
+        (!key.is_empty()).then(|| (kinds::VALUE_NAME.to_string(), key.clone()))
+    }
 }
 
 impl std::ops::Deref for ApiOperation {

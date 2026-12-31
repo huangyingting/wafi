@@ -823,6 +823,13 @@ pub async fn api_inventory(
             let mut body = api
                 .inventory
                 .reconcile_at(spec.as_deref(), &api.config, now);
+            if let Some(spec) = &spec {
+                // What the contract's field kinds let the semantic rules
+                // judge differently; lowering needs the floor's leave.
+                body["declared_kinds"] = spec.declared_kinds();
+                body["declared_kinds_may_lower"] =
+                    json!(gw.app.security.policy.load().floor.relaxes_api_kinds());
+            }
             if let Some(bola) = &api.bola {
                 body["bola"] = bola.summary(now);
             }

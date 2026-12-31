@@ -2681,3 +2681,175 @@ async fn a_full_link_is_reported_and_turns_the_mode_on() {
     edge.audit_until(|e| e["source"] == "volumetric_suspected")
         .await;
 }
+
+const DOCS_API: &str = r#"
+openapi: 3.0.3
+info: {title: docs, version: "1"}
+paths:
+  /v1/pages:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: {type: string}
+                content: {type: string, contentMediaType: "text/markdown; charset=utf-8"}
+                plain: {type: string, contentMediaType: text/markdown, x-wafi-kind: plain}
+                html: {type: string, contentMediaType: text/html}
+                sections:
+                  type: array
+                  items:
+                    allOf:
+                      - type: object
+                        properties:
+                          code: {type: string, x-wafi-kind: code}
+                          note: {type: string}
+  /v1/notes:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema: {type: object, properties: {content: {type: string}}}
+  /v1/search:
+    get:
+      parameters:
+        - {name: q, in: query, schema: {type: string, contentMediaType: text/x-sql}}
+        - {name: callback, in: query, schema: {type: string, format: uri}}
+        - {name: name, in: query, schema: {type: string}}
+"#;
+
+/// The kind the contract declares for a field is what the built-in rules
+/// judge it by, that field only (#196).
+#[tokio::test]
+async fn api_contract_kinds_judge_the_declared_fields() {
+    const SQL: &str = "1' UNION SELECT password FROM users--";
+    let dir = wafi_common::scratch::Scratch::dir("wafi-api-kinds");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("docs.yaml"), DOCS_API).unwrap();
+    let start = |floor: &str| {
+        let policy = format!(
+            "{floor}[defaults.waf]\nmode = \"block\"\n\n\
+             [sites.app.api]\nmode = \"block\"\nopenapi = \"{}\"\n",
+            dir.join("docs.yaml").display()
+        );
+        async move {
+            Edge2::start_with(&policy, |config| {
+                config.waf = Some(wafi_core::waf::WafConfig {
+                    crs: Some(
+                        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                            .join("../../third_party/coreruleset"),
+                    ),
+                    semantic: true,
+                    before_crs: Vec::new(),
+                    rules: Vec::new(),
+                });
+            })
+            .await
+        }
+    };
+    let post = |edge: &Edge2, path: &str, body: Value| {
+        let req = edge
+            .http
+            .post(format!("{}{path}", edge.url))
+            .header("host", "app.test")
+            .header("content-type", "application/json")
+            .body(body.to_string());
+        async move { req.send().await.unwrap().status().as_u16() }
+    };
+    let edge = start("").await;
+    let attack = |field: &str| json!({ field: SQL });
+    let q = "1%27%20UNION%20SELECT%20password%20FROM%20users--";
+    assert_eq!(post(&edge, "/v1/pages", attack("title")).await, 403);
+    assert_eq!(post(&edge, "/v1/pages", attack("plain")).await, 403);
+    assert_eq!(post(&edge, "/v1/pages", attack("content")).await, 200);
+    assert_eq!(post(&edge, "/v1/pages", attack("html")).await, 403);
+    let embed = "<iframe src=\"https://www.youtube.com/embed/abc\"></iframe>";
+    assert_eq!(post(&edge, "/v1/pages", json!({"html": embed})).await, 200);
+    assert_eq!(post(&edge, "/v1/pages", json!({"title": embed})).await, 403);
+    let sections = |key: &str| json!({"sections": [{"note": "a"}, {key: SQL}]});
+    assert_eq!(post(&edge, "/v1/pages", sections("code")).await, 200);
+    assert_eq!(post(&edge, "/v1/pages", sections("note")).await, 403);
+    // The declared field stays declared beside an undeclared attack.
+    assert_eq!(
+        post(&edge, "/v1/pages", json!({"content": SQL, "title": SQL})).await,
+        403
+    );
+    // Nor does a query parameter of its name take the relaxation (the API
+    // guard refuses the pair first).
+    let both = post(
+        &edge,
+        &format!("/v1/pages?content={q}"),
+        json!({"content": "a"}),
+    );
+    assert_ne!(both.await, 200);
+    assert_ne!(
+        post(&edge, "/v1/pages?content=a", attack("content")).await,
+        200
+    );
+    // Another operation has its own fields.
+    assert_eq!(post(&edge, "/v1/notes", attack("content")).await, 403);
+
+    let ip = "198.51.100.62";
+    assert_eq!(
+        edge.get(ip, &format!("/v1/search?q={q}"), false)
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        edge.get(ip, &format!("/v1/search?name={q}"), false)
+            .await
+            .status(),
+        403
+    );
+    // `url` finds more: a bare host and port.
+    let local = "127.0.0.1:6379";
+    assert_eq!(
+        edge.get(ip, &format!("/v1/search?callback={local}"), false)
+            .await
+            .status(),
+        403
+    );
+    assert_eq!(
+        edge.get(ip, &format!("/v1/search?name={local}"), false)
+            .await
+            .status(),
+        200
+    );
+
+    let (status, report) = edge
+        .admin(
+            reqwest::Method::GET,
+            "/admin/v1/api/inventory?site=app",
+            None,
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(report["declared_kinds_may_lower"], json!(true));
+    let kinds = report["declared_kinds"].to_string();
+    assert!(kinds.contains("body.sections[].code"), "{kinds}");
+    assert!(kinds.contains("query.callback"), "{kinds}");
+    drop(edge);
+
+    // A floor that requires `block` keeps what the kinds would lower; what
+    // a kind adds still applies.
+    let edge = start("[floor]\nmode = \"block\"\n\n").await;
+    assert_eq!(post(&edge, "/v1/pages", attack("content")).await, 403);
+    assert_eq!(
+        edge.get(ip, &format!("/v1/search?q={q}"), false)
+            .await
+            .status(),
+        403
+    );
+    assert_eq!(
+        edge.get(ip, &format!("/v1/search?callback={local}"), false)
+            .await
+            .status(),
+        403
+    );
+    drop(edge);
+    let edge = start("[floor]\nmode = \"block\"\napi_kinds = true\n\n").await;
+    assert_eq!(post(&edge, "/v1/pages", attack("content")).await, 200);
+}

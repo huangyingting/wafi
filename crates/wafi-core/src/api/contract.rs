@@ -9,6 +9,7 @@ use wafi_common::json;
 use wafi_common::json::Value;
 
 use super::BolaEndpointRule;
+use super::FieldKind;
 use super::Selector;
 use super::inventory::is_uuid;
 use crate::security::audit::is_secret_name;
@@ -447,6 +448,10 @@ pub struct Operation {
     /// Field names eligible for Object Provenance Bloom extraction from JSON
     /// responses.
     pub response_id_fields: Vec<String>,
+    /// Query parameters and body values whose semantic kind the contract
+    /// declares, and the key the WAF's rules know them by.
+    pub kinds: Vec<FieldKind>,
+    pub(crate) kinds_key: String,
     /// Prerequisite operation IDs (`x-wafi-requires`) that must appear earlier
     /// in the session's sequence history.
     pub requires_ops: Vec<u16>,
@@ -640,6 +645,40 @@ impl PathTrie {
             }
         }
         None
+    }
+}
+
+impl Spec {
+    /// The fields whose kind the contract declares, per operation.
+    pub(crate) fn declared_kinds(&self) -> Value {
+        self.every_operation()
+            .filter(|op| !op.kinds.is_empty())
+            .map(|op| {
+                let fields: Vec<Value> = op
+                    .kinds
+                    .iter()
+                    .map(|f| json!({"field": f.field, "kind": f.kind.as_str()}))
+                    .collect();
+                json!({
+                    "method": op.method,
+                    "path": op.template,
+                    "action": op.action,
+                    "fields": fields,
+                })
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    /// Every operation, a dispatcher's actions included.
+    pub(crate) fn every_operation(&self) -> impl Iterator<Item = &Operation> {
+        self.operations.iter().flat_map(|op| {
+            let actions = op
+                .selector
+                .iter()
+                .flat_map(|s| s.operations.values().chain(s.default.as_ref()));
+            std::iter::once(op).chain(actions).map(Arc::as_ref)
+        })
     }
 }
 
