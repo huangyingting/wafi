@@ -376,7 +376,7 @@ There is no E8.
 | C4 | TLS configuration (testssl.sh) | protocol and cipher grade, known vulnerabilities | `tls.sh` |
 | C5 | WebSocket conformance: Autobahn\|Testsuite (fuzzingclient) through each proxy to a conforming echo server; WaFi also with every message inspected | cases OK, NON-STRICT, UNIMPLEMENTED, FAILED | `websocket.sh` |
 | C6 | QUIC and HTTP/3 error handling: h3spec, on the engines that serve HTTP/3 | cases failed | `h3spec.sh` |
-| C7 | HTTP Garden (arXiv 2405.17737): the Garden's mutations of well-formed HTTP/1.1 streams through each proxy, the forwarded bytes given to several origin servers | forwarded streams the origins disagree about, or all reject (should be 0) | `garden.sh`, `garden/` |
+| C7 | HTTP Garden (arXiv 2405.17737): the Garden's mutations of well-formed HTTP/1.1 streams through each proxy, the forwarded bytes given to several origin servers | forwarded streams the origins disagree about, or all reject (should be 0), counted when they reproduce | `garden.sh`, `garden/` |
 | C8 | defparam/smuggler, a public smuggling scanner, default and exhaustive Transfer-Encoding mutations | potential desyncs (checked by hand), mutations refused | `smuggler.sh` |
 
 ### Resilience
@@ -2290,6 +2290,79 @@ engines, build and rig as E13 (clean rerun).
   are fragments without a traversal to a known file or a shell construct
   PL1 scores. Again the CRS 4.32 engines agree to the request.
 
+#### E13, E15 and E16 through the default gateway (2026-12-31)
+
+The gateway as it ships, the CRS with the semantic rules blocking
+(`wafi-default`, made from `wafi-waf` by `scripts/eval/lib/env.sh`), against
+the CRS alone (`wafi-waf`, as the other engines run it); same tools, pins and
+seeds as on 2026-12-28; wafi-gateway `179d4f8`.
+
+**E13 waf-bypass** (6,810 attack tests, 19 false-positive tests):
+
+| attack tests let through | default | CRS alone |
+| --- | ---: | ---: |
+| XSS | 1,543 | **1,179** |
+| SQLi | **94** | 122 |
+| RCE | **86** | 115 |
+| SSRF | **34** | 57 |
+| NoSQLi | 21 | **14** |
+| SSTI | **7** | 80 |
+| LFI | **14** | 51 |
+| open redirect | 30 | **13** |
+| SSI, RFI, LDAP, CM, API, GraphQL, MFD, Misc, UWA | **27** | 180 |
+| **all** | 1,856 (27.3%) | **1,771 (26.0%)** |
+| false-positive tests blocked (of 19) | **0** | 9 |
+
+- The two let through different tests: 1,332 only the default lets through,
+  1,247 only the CRS alone, 524 both.
+- The full zone breakdown, and what most of the default's extra misses share,
+  are held back until fixed (the repository is public). No detector issue of
+  2026-12-28 covers them; #117 (product and CVE pack) covers none of this set.
+
+**E15 mutation** (60 seeds, 47 blocked unmutated by the default):
+
+| bypass found | default (2026-12-31) | CRS 4.32 engines (2026-12-28) |
+| --- | ---: | ---: |
+| AutoSpear | **2 of 47 (4.3%)** | 5 of 46 (10.9%) |
+| WAF-A-MoLE | 44 of 47 (93.6%) | **11 of 46 (23.9%)** |
+
+WAF-A-MoLE's variants get past the default far more often than past the CRS;
+they are held back with the E13 finding until fixed.
+
+**E16 HttpParamsDataset** (31,067 values):
+
+| | default | default, `block_at = "high"` | CRS alone |
+| --- | ---: | ---: | ---: |
+| all attacks stopped (11,763) | 96.8% | 96.1% | **98.5%** |
+| SQL injection (10,852) | 98.6% | 98.2% | **99.9%** |
+| XSS (532) | 79.7% | 76.3% | **97.2%** |
+| path traversal (290) | **66.2%** | **66.2%** | 62.8% |
+| command injection (89) | **79.8%** | 56.2% | 49.4% |
+| normal values blocked (19,304) | 0 | 0 | 0 |
+
+The sender now keeps its connections (`attackset.py`, `--new-conn` for the
+old way): the 31,067 requests take under 10 s instead of about 9 minutes,
+and on 3,000 of them both ways gave every request the same status.
+
+#### The semantic rules' `block_at = "high"` (2026-12-31)
+
+`waf.semantic.block_at = "high"` (`wafi-high`) refuses on High findings only;
+the default also refuses Medium ones (#114). Same build and rig as above.
+
+| | default (`medium`) | `high` |
+| --- | ---: | ---: |
+| E7 BlazeHTTP attacks blocked (658) | **92.86%** | 82.22% |
+| E7 BlazeHTTP benign blocked (33,219) | 4.85% (1,611) | 4.84% (1,607) |
+| E2 GoTestWAF score (true positive / true negative) | **71.80** (74.66 / 97.87) | 67.41 (69.23 / **100**) |
+| E9 payloads stopped (5,548; 403 or refused) | **67.9%** | 57.9% |
+| E9 CSIC anomalous stopped (3,000) | 25.7% | 25.4% |
+| E9 CSIC normal blocked (3,000) | 0 | 0 |
+
+On these sets `high` gives up about 10 points of detection and removes few
+false positives: BlazeHTTP's blocked benign requests are mostly the access
+policy's (rule 920420, content type not allowed), which `block_at` does not
+touch.
+
 ### WAFs without the CRS: open-appsec and SafeLine (2026-12-28)
 
 Two free WAFs that detect without the OWASP CRS, installed on the rig's
@@ -2656,26 +2729,27 @@ the QPACK and control-stream cases as connection errors. Its 18 failures
 on 2026-12-28, before it served HTTP/3 with its own code, are in
 [History](#history-superseded-results).
 
-#### C7 HTTP Garden (2026-12-28)
+#### C7 HTTP Garden (2026-12-31)
 
-wafi-gateway `4979720`; HTTP Garden commit `b417e80`; 800 mutated streams, seed 1; origins:
-gunicorn, waitress, aiohttp, uvicorn, nginx, hyper, Go's net/http. 521 of
-the streams were ones all origins agreed on, and went through each proxy:
+wafi-gateway `179d4f8`; HTTP Garden commit `b417e80`, 21 of its origins
+(all built), Envoy 1.37.0 and Caddy 2.10.2 as transducers besides WaFi,
+HAProxy and nginx; 1,355 mutated streams over seeds 1-4 (15 minutes, side by
+side). A proxy's finding counts when it reproduced sent again alone. 423
+streams all 21 origins agreed on; 474 more a group of at least 16 did.
 
-| | WaFi | HAProxy (master) | nginx (master) |
-| --- | ---: | ---: | ---: |
-| refused (an error answered by the proxy) | 363 | 357 | 357 |
-| forwarded | 158 | 164 | 164 |
-| forwarded, origins disagree about it | **0** | 3 | 0 |
-| forwarded, every origin rejects it | 1 | 0 | 0 |
+| | WaFi | HAProxy | nginx | Envoy | Caddy |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| forwarded | 326 | 340 | 341 | 313 | 326 |
+| all 21 agreed on the input, and disagree on what was forwarded | **0** | **0** | **0** | **0** | **0** |
+| a group of 16 or more agreed, and splits on what was forwarded | 5 | 10 | **3** | 10 | 7 |
+| a group agreed, and all of it rejects what was forwarded | **0** | **0** | **0** | 9 | 5 |
 
-WaFi's one is not a discrepancy: a chunked body sent in two pieces, which
-WaFi streams on as it arrives where HAProxy and nginx buffered it; the
-Garden's echo server answered before the last chunk came, so the origins
-saw an unfinished body. HAProxy's three: a header line ending in a bare LF,
-a `H:ost` header and a tab in the request line, forwarded in forms the
-origins split on. Envoy (a Bazel source build) and Caddy are not Garden
-targets.
+- No proxy forwarded anything the whole set of origins reads two ways.
+- WaFi's five have one origin reading differently: lighttpd a POST without a
+  Content-Length, which WaFi forwards with `content-length: 0` (Envoy and
+  Caddy split it too), and WEBrick an empty `Host`, for which WaFi forwards
+  an empty `x-forwarded-host`. Neither moves a request boundary for the
+  others.
 
 #### C8 defparam/smuggler (2026-12-28)
 
@@ -3051,6 +3125,27 @@ its header deadline (nginx and Caddy kept theirs); slow bodies that keep
 trickling and slow readers stayed connected within the 40 s on WaFi as on
 nginx; HAProxy, Envoy and Caddy closed most slow bodies; the many-ranges
 request is answered by the upstream (nginx serves ranges) on every proxy.
+
+### C7 HTTP Garden on seven origins (2026-12-28)
+
+wafi-gateway `4979720`; HTTP Garden commit `b417e80`; 800 mutated streams, seed 1; origins:
+gunicorn, waitress, aiohttp, uvicorn, nginx, hyper, Go's net/http. 521 of
+the streams were ones all origins agreed on, and went through each proxy:
+
+| | WaFi | HAProxy (master) | nginx (master) |
+| --- | ---: | ---: | ---: |
+| refused (an error answered by the proxy) | 363 | 357 | 357 |
+| forwarded | 158 | 164 | 164 |
+| forwarded, origins disagree about it | **0** | 3 | 0 |
+| forwarded, every origin rejects it | 1 | 0 | 0 |
+
+WaFi's one is not a discrepancy: a chunked body sent in two pieces, which
+WaFi streams on as it arrives where HAProxy and nginx buffered it; the
+Garden's echo server answered before the last chunk came, so the origins
+saw an unfinished body. HAProxy's three: a header line ending in a bare LF,
+a `H:ost` header and a tab in the request line, forwarded in forms the
+origins split on. Envoy (a Bazel source build) and Caddy are not Garden
+targets.
 
 ### C5 WebSocket before the inspected relay was rewritten (2026-12-28)
 
