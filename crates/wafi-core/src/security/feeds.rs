@@ -132,10 +132,42 @@ impl From<IpSet> for Entries {
     }
 }
 
+/// The addresses of a document of the form
+/// `{"prefixes":[{"ipv4Prefix":..},{"ipv6Prefix":..}]}`; None for a list.
+fn published_prefixes(text: &str) -> anyhow::Result<Option<Vec<String>>> {
+    if !text.trim_start().starts_with('{') {
+        return Ok(None);
+    }
+    // A list of several JSON lines is not one value.
+    let Ok(value) = wafi_common::json::from_str::<Value>(text) else {
+        return Ok(None);
+    };
+    let Some(prefixes) = value.get("prefixes") else {
+        return Ok(None);
+    };
+    prefixes
+        .as_array()
+        .context("prefixes must be an array")?
+        .iter()
+        .map(|p| {
+            p.get("ipv4Prefix")
+                .or_else(|| p.get("ipv6Prefix"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .context("a prefix needs ipv4Prefix or ipv6Prefix")
+        })
+        .collect::<anyhow::Result<_>>()
+        .map(Some)
+}
+
 impl Entries {
-    /// Parse a list in the format of [`IpSet::parse_text`]. One bad entry
+    /// Parse a list in the format of [`IpSet::parse_text`], or a crawler
+    /// operator's published `{"prefixes": [..]}` document. One bad entry
     /// refuses the whole list.
     pub fn parse_text(text: &str) -> anyhow::Result<Self> {
+        if let Some(prefixes) = published_prefixes(text)? {
+            return Ok(IpSet::parse(prefixes.iter().map(String::as_str))?.into());
+        }
         // One item per line, so that errors give line numbers.
         let mut plain: Vec<String> = Vec::new();
         let (mut v4, mut v6) = (Vec::new(), Vec::new());
@@ -686,6 +718,27 @@ async fn fetch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_published_prefix_documents() {
+        for text in [
+            r#"{"creationTime":"x","prefixes":[{"ipv4Prefix":"192.0.2.0/28"},{"ipv6Prefix":"2001:db8::/64"}]}"#,
+            "{\n \"prefixes\": [\n  {\"ipv4Prefix\": \"192.0.2.1\"},\n  {\"ipv6Prefix\": \"2001:db8::1\"}\n ]\n}\n",
+        ] {
+            let list = Entries::parse_text(text).unwrap();
+            for ip in ["192.0.2.1", "2001:db8::1"] {
+                assert!(list.lookup(ip.parse().unwrap(), 0).is_some(), "{text}");
+            }
+            assert!(list.lookup("192.0.2.99".parse().unwrap(), 0).is_none());
+        }
+        for bad in [
+            r#"{"prefixes":{}}"#,
+            r#"{"prefixes":[{"ipv4":"192.0.2.1"}]}"#,
+            r#"{"prefixes":[{"ipv4Prefix":"not an address"}]}"#,
+        ] {
+            assert!(Entries::parse_text(bad).is_err(), "{bad}");
+        }
+    }
 
     #[tokio::test]
     async fn downloads_caches_and_survives_failures() {

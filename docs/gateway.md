@@ -2303,7 +2303,8 @@ Conditions: `ip`, `ip_set`, `country`, `asn`, `host` (`*.example.com`),
 dropping `;` path parameters, so `/public/..;/admin` and `/admin;x` match a
 rule for `/admin`, as Tomcat, Jetty and Spring route them),
 `path_regex`, `method`, `user_agent`, `headers = { name = "regex" }`,
-`query`, `ja4`, `verified_bot`, `claimed_bot`, `bot`, `dnsbl`. All given
+`query`, `ja4`, `verified_bot`, `claimed_bot`, `bot`, `bot_category`, `dnsbl`
+([Bots](#bots)). All given
 conditions must hold; lists match any entry; `unless` excludes. `path`
 compares case as the request's site does (`path_case` in gateway.toml:
 on a site whose upstreams ignore case, `/ADMIN` matches a rule for
@@ -2355,7 +2356,58 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" 127.0.0.1:9101/admin/v1/securit
   Naver or Sogou (or a `[[bots]]` entry) and reverse DNS ends in the
   operator's domain and resolves back to the address. Use
   `when = { claimed_bot = true }, unless = { verified_bot = true }` to block
-  impostors.
+  impostors. Without `bot_category`, `claimed_bot` and `verified_bot` speak
+  only of search engines and your own entries, not of the AI crawlers below.
+* **AI crawlers**: `bot_category` holds when the User-Agent claims a
+  catalogued crawler of one of the listed categories, verified or not:
+
+  | category | crawlers (their names, for `bot`) |
+  | --- | --- |
+  | `ai_training` | `gptbot`, `claudebot`, `ccbot`, `bytespider`, `meta-externalagent`, `facebookbot`, `amazonbot`, `google-cloudvertexbot`, `cohere-training`, `diffbot`, `omgili`, `imagesiftbot`, `pangubot`, `ai2bot` |
+  | `ai_search` | `oai-searchbot`, `claude-searchbot`, `perplexitybot`, `duckassistbot`, `youbot`, `amzn-searchbot` |
+  | `ai_assistant` (fetches on a user's request) | `chatgpt-user`, `claude-user`, `perplexity-user`, `mistralai-user`, `meta-externalfetcher`, `cohere-ai`, `amzn-user` |
+  | `search_engine` | the eight above |
+
+  ```toml
+  [[rules]]
+  name = "no-ai-training"
+  action = "block"
+  when = { bot_category = ["ai_training"] }
+  ```
+
+  A User-Agent is only a claim: a crawler that lies about it is not matched
+  here. Verification matters when a rule lets a crawler through. Except
+  `ccbot` (reverse DNS), an AI crawler is verified only against the addresses
+  its operator publishes, which you name as an IP set (a feed is downloaded
+  and refreshed like any other; the operators' `{"prefixes": [...]}`
+  documents are read as they are; feeds do not follow redirects):
+
+  ```toml
+  [ip_sets.openai-gptbot]
+  url = "https://openai.com/gptbot.json"
+
+  [[bots]]                  # no user_agent: completes the built-in entry
+  name = "gptbot"
+  ip_set = "openai-gptbot"
+
+  [[rules]]
+  name = "gptbot-impostors"
+  action = "block"
+  when = { bot_category = ["ai_training"], user_agent = "(?i)gptbot", verified_bot = false }
+  ```
+
+  Put `verified_bot` in the same condition as `bot_category`: on its own (in
+  a separate `unless`, say) it speaks of search engines and your entries only.
+
+  OpenAI publishes `gptbot.json`, `searchbot.json` and `chatgpt-user.json`
+  under `https://openai.com/`; Perplexity, Mistral and Amazon publish theirs
+  too (see their crawler pages). With `bot_category`, `verified_bot` and
+  `bot` speak of the crawlers of those categories the request claims to be;
+  `verified_bot = false` includes those that cannot be verified. `bot` names
+  only a crawler that can be verified. A `[[bots]]` entry of your own takes
+  `name`, `user_agent` (a regex), `domains` (reverse DNS suffixes), `ip_set`
+  and `category`; it needs `domains` or `ip_set` unless its category is one
+  of the `ai_` ones.
 * **DNS blocklists**: `dnsbl = ["zen.spamhaus.org"]` (needs a resolver the
   list answers; public resolvers are often refused).
 * **JA4**: TLS client fingerprints, in the request and audit logs, usable in

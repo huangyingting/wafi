@@ -1,42 +1,68 @@
-//! DNS-based client checks: search-engine crawler verification (reverse DNS
-//! then forward confirmation, as Google and Bing document) and DNS
-//! blocklists. Results are cached; lookups only happen when a rule's other
-//! conditions already matched.
+//! Crawlers and DNS-based client checks: the catalogue of search-engine and
+//! AI crawlers, their verification (published addresses, or reverse DNS then
+//! forward confirmation, as Google and Bing document) and DNS blocklists.
+//! DNS results are cached; lookups only happen when a rule's other conditions
+//! already matched.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use wafi_common::sharded::ShardedMap;
+
+use super::policy::IpMatcher;
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_millis(1500);
 const BOT_TTL: Duration = Duration::from_secs(3600);
 const DNSBL_TTL: Duration = Duration::from_secs(1800);
 
-/// A crawler that can be verified through DNS.
-#[derive(Clone, Debug, Deserialize)]
+/// What a catalogued crawler is for (`bot_category` in rule conditions).
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BotCategory {
+    SearchEngine,
+    /// Collects content to train models.
+    AiTraining,
+    /// Indexes content for an AI answer engine.
+    AiSearch,
+    /// Fetches a page because a user of an assistant asked.
+    AiAssistant,
+}
+
+/// A crawler: how it names itself and how it can be verified.
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BotConfig {
     pub name: String,
-    /// Regex over the User-Agent identifying the bot's claim.
-    pub user_agent: String,
+    /// Regex over the User-Agent identifying the bot's claim. Without one,
+    /// the entry changes the built-in bot of that name.
+    pub user_agent: Option<String>,
     /// Hostname suffixes its reverse DNS must end with (e.g. ".googlebot.com").
+    #[serde(default)]
     pub domains: Vec<String>,
+    /// The `[ip_sets]` entry holding its published addresses.
+    pub ip_set: Option<String>,
+    pub category: Option<BotCategory>,
 }
 
-/// Crawlers whose operators document reverse-DNS verification.
+/// The crawlers known without configuration. Operators' published address
+/// lists are not built in: name them with `ip_set`.
 pub fn builtin_bots() -> Vec<BotConfig> {
-    let bot = |name: &str, ua: &str, domains: &[&str]| BotConfig {
+    use BotCategory::{AiAssistant, AiSearch, AiTraining, SearchEngine};
+    let bot = |name: &str, category, ua: &str, domains: &[&str]| BotConfig {
         name: name.into(),
-        user_agent: ua.into(),
+        user_agent: Some(ua.into()),
         domains: domains.iter().map(|d| d.to_string()).collect(),
+        ip_set: None,
+        category: Some(category),
     };
     vec![
         bot(
             "googlebot",
+            SearchEngine,
             r"(?i)googlebot|google-inspectiontool|googleother|storebot-google|adsbot-google|mediapartners-google|apis-google|feedfetcher-google",
             // Not googleusercontent.com: every Google Cloud VM has a
             // forward-confirmed name there, so it proves nothing.
@@ -44,23 +70,98 @@ pub fn builtin_bots() -> Vec<BotConfig> {
         ),
         bot(
             "bingbot",
+            SearchEngine,
             r"(?i)bingbot|bingpreview|msnbot|adidxbot",
             &[".search.msn.com"],
         ),
-        bot("applebot", r"(?i)applebot", &[".applebot.apple.com"]),
+        bot(
+            "applebot",
+            SearchEngine,
+            r"(?i)applebot",
+            &[".applebot.apple.com"],
+        ),
         bot(
             "yandexbot",
+            SearchEngine,
             r"(?i)yandex(bot|images|mobilebot|metrika|webmaster)",
             &[".yandex.ru", ".yandex.net", ".yandex.com"],
         ),
         bot(
             "baiduspider",
+            SearchEngine,
             r"(?i)baiduspider",
             &[".baidu.com", ".baidu.jp"],
         ),
-        bot("petalbot", r"(?i)petalbot", &[".petalsearch.com"]),
-        bot("naver", r"(?i)\byeti\b", &[".naver.com"]),
-        bot("sogou", r"(?i)sogou web spider", &[".sogou.com"]),
+        bot(
+            "petalbot",
+            SearchEngine,
+            r"(?i)petalbot",
+            &[".petalsearch.com"],
+        ),
+        bot("naver", SearchEngine, r"(?i)\byeti\b", &[".naver.com"]),
+        bot(
+            "sogou",
+            SearchEngine,
+            r"(?i)sogou web spider",
+            &[".sogou.com"],
+        ),
+        bot("gptbot", AiTraining, r"(?i)\bgptbot\b", &[]),
+        bot("claudebot", AiTraining, r"(?i)claudebot|anthropic-ai", &[]),
+        bot(
+            "ccbot",
+            AiTraining,
+            r"(?i)\bccbot\b",
+            &[".crawl.commoncrawl.org"],
+        ),
+        bot("bytespider", AiTraining, r"(?i)bytespider", &[]),
+        bot(
+            "meta-externalagent",
+            AiTraining,
+            r"(?i)meta-externalagent",
+            &[],
+        ),
+        bot("facebookbot", AiTraining, r"(?i)\bfacebookbot\b", &[]),
+        bot("amazonbot", AiTraining, r"(?i)\bamazonbot\b", &[]),
+        bot(
+            "google-cloudvertexbot",
+            AiTraining,
+            r"(?i)google-cloudvertexbot",
+            &[],
+        ),
+        bot(
+            "cohere-training",
+            AiTraining,
+            r"(?i)cohere-training-data-crawler",
+            &[],
+        ),
+        bot("diffbot", AiTraining, r"(?i)diffbot", &[]),
+        bot("omgili", AiTraining, r"(?i)omgili", &[]),
+        bot("imagesiftbot", AiTraining, r"(?i)imagesiftbot", &[]),
+        bot("pangubot", AiTraining, r"(?i)pangubot", &[]),
+        bot("ai2bot", AiTraining, r"(?i)ai2bot", &[]),
+        bot("oai-searchbot", AiSearch, r"(?i)oai-searchbot", &[]),
+        bot("claude-searchbot", AiSearch, r"(?i)claude-searchbot", &[]),
+        bot("perplexitybot", AiSearch, r"(?i)perplexitybot", &[]),
+        bot("duckassistbot", AiSearch, r"(?i)duckassistbot", &[]),
+        bot("youbot", AiSearch, r"(?i)\byoubot\b", &[]),
+        bot("amzn-searchbot", AiSearch, r"(?i)amzn-searchbot", &[]),
+        bot("chatgpt-user", AiAssistant, r"(?i)chatgpt-user", &[]),
+        bot(
+            "claude-user",
+            AiAssistant,
+            r"(?i)claude-user|claude-web",
+            &[],
+        ),
+        bot("perplexity-user", AiAssistant, r"(?i)perplexity-user", &[]),
+        bot("mistralai-user", AiAssistant, r"(?i)mistralai-user", &[]),
+        bot(
+            "meta-externalfetcher",
+            AiAssistant,
+            r"(?i)meta-externalfetcher",
+            &[],
+        ),
+        bot("cohere-ai", AiAssistant, r"(?i)\bcohere-ai\b", &[]),
+        bot("amzn-user", AiAssistant, r"(?i)amzn-user", &[]),
     ]
 }
 
@@ -68,15 +169,70 @@ pub struct Bot {
     pub name: String,
     user_agent: Regex,
     domains: Vec<String>,
+    ips: Option<IpMatcher>,
+    category: Option<BotCategory>,
 }
 
-pub fn compile_bots(extra: &[BotConfig]) -> anyhow::Result<Vec<Bot>> {
+impl Bot {
+    /// A search engine or an operator's own entry: what `claimed_bot`,
+    /// `verified_bot` and `bot` speak of without naming AI crawlers.
+    pub fn standard(&self) -> bool {
+        matches!(self.category, None | Some(BotCategory::SearchEngine))
+    }
+
+    pub fn in_category(&self, categories: &[BotCategory]) -> bool {
+        self.category.is_some_and(|c| categories.contains(&c))
+    }
+
+    pub fn claims(&self, user_agent: &str) -> bool {
+        self.user_agent.is_match(user_agent)
+    }
+
+    pub fn verifiable(&self) -> bool {
+        !self.domains.is_empty() || self.ips.is_some()
+    }
+}
+
+/// The built-in crawlers followed by the configured ones. A configured entry
+/// without `user_agent` replaces the built-in of its name, keeping what it
+/// does not set.
+pub fn compile_bots(
+    extra: &[BotConfig],
+    ip_sets: &BTreeMap<String, IpMatcher>,
+) -> anyhow::Result<Vec<Bot>> {
+    let mut configs = builtin_bots();
+    let builtins = configs.len();
+    for b in extra {
+        if b.user_agent.is_some() {
+            configs.push(b.clone());
+            continue;
+        }
+        let base = configs[..builtins]
+            .iter_mut()
+            .find(|base| base.name == b.name)
+            .ok_or_else(|| anyhow::anyhow!("bot {} needs a user_agent", b.name))?;
+        if !b.domains.is_empty() {
+            base.domains.clone_from(&b.domains);
+        }
+        base.ip_set = b.ip_set.clone().or_else(|| base.ip_set.take());
+        base.category = b.category.or(base.category);
+    }
     let mut bots = Vec::new();
-    for b in builtin_bots().iter().chain(extra) {
-        anyhow::ensure!(!b.domains.is_empty(), "bot {} needs domains", b.name);
-        bots.push(Bot {
+    for b in &configs {
+        let user_agent = b.user_agent.as_deref().unwrap_or_default();
+        let ips = b
+            .ip_set
+            .as_ref()
+            .map(|name| {
+                ip_sets
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("bot {}: unknown ip_set {name}", b.name))
+            })
+            .transpose()?;
+        let bot = Bot {
             name: b.name.clone(),
-            user_agent: Regex::new(&b.user_agent)
+            user_agent: Regex::new(user_agent)
                 .map_err(|e| anyhow::anyhow!("bot {}: invalid user_agent regex: {e}", b.name))?,
             domains: b
                 .domains
@@ -90,17 +246,26 @@ pub fn compile_bots(extra: &[BotConfig]) -> anyhow::Result<Vec<Bot>> {
                     }
                 })
                 .collect(),
-        });
+            ips,
+            category: b.category,
+        };
+        // Only a crawler of an AI category may be known by its claim alone.
+        anyhow::ensure!(
+            bot.verifiable() || !bot.standard(),
+            "bot {} needs domains or an ip_set",
+            bot.name
+        );
+        bots.push(bot);
     }
     Ok(bots)
 }
 
-/// The bot a User-Agent claims to be.
+/// The search engine or operator's bot a User-Agent claims to be.
 pub fn claimed<'a>(bots: &'a [Bot], user_agent: &str) -> Option<&'a Bot> {
     // Custom bots come last but are more specific; prefer them.
     bots.iter()
         .rev()
-        .find(|b| b.user_agent.is_match(user_agent))
+        .find(|b| b.standard() && b.claims(user_agent))
 }
 
 /// Fixed answers instead of real DNS (tests, air-gapped setups).
@@ -202,10 +367,17 @@ impl DnsChecks {
         }
     }
 
-    /// Reverse DNS ends in one of the bot's domains and that name resolves
-    /// back to the address.
+    /// The address is in the bot's published set, or its reverse DNS ends
+    /// in one of the bot's domains and that name resolves back to it.
     pub async fn verify_bot(&self, ip: IpAddr, bot: &Bot) -> bool {
         let ip = ip.to_canonical();
+        // Not cached: feeds are refreshed in place.
+        if bot.ips.as_ref().is_some_and(|ips| ips.contains(ip)) {
+            return true;
+        }
+        if bot.domains.is_empty() {
+            return false;
+        }
         let key = (ip, bot.name.clone());
         if let Some(hit) = self.bots.get(&key)
             && hit.1.elapsed() < BOT_TTL
@@ -252,10 +424,10 @@ impl DnsChecks {
     }
 }
 
-/// Per-request memo of DNS answers, so several rules share one lookup.
+/// Per-request memo of DNS blocklist answers, so several rules share one
+/// lookup (bot verification is cached in [`DnsChecks`]).
 pub struct Lookups {
     pub checks: Arc<DnsChecks>,
-    bot: tokio::sync::OnceCell<Option<String>>,
     lists: tokio::sync::Mutex<HashMap<String, bool>>,
 }
 
@@ -263,28 +435,8 @@ impl Lookups {
     pub fn new(checks: Arc<DnsChecks>) -> Self {
         Self {
             checks,
-            bot: tokio::sync::OnceCell::new(),
             lists: Default::default(),
         }
-    }
-
-    /// The verified bot behind this request, if any.
-    pub async fn verified_bot(
-        &self,
-        bots: &[Bot],
-        ip: IpAddr,
-        user_agent: Option<&str>,
-    ) -> Option<String> {
-        self.bot
-            .get_or_init(|| async {
-                let bot = claimed(bots, user_agent?)?;
-                self.checks
-                    .verify_bot(ip, bot)
-                    .await
-                    .then(|| bot.name.clone())
-            })
-            .await
-            .clone()
     }
 
     pub async fn listed(&self, ip: IpAddr, zone: &str) -> bool {
@@ -328,7 +480,7 @@ mod tests {
 
     #[tokio::test]
     async fn verifies_bots_by_reverse_and_forward_dns() {
-        let bots = compile_bots(&[]).unwrap();
+        let bots = compile_bots(&[], &BTreeMap::new()).unwrap();
         let checks = checks();
         let ua = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
         let google = claimed(&bots, ua).unwrap();
@@ -358,6 +510,90 @@ mod tests {
             .name,
             "naver"
         );
+    }
+
+    #[tokio::test]
+    async fn ai_crawlers_are_catalogued_and_verified_by_published_addresses() {
+        let checks = checks();
+        let bots = compile_bots(&[], &BTreeMap::new()).unwrap();
+        let by_ua = |ua: &str| -> Vec<(&str, BotCategory)> {
+            bots.iter()
+                .filter(|b| !b.standard() && b.claims(ua))
+                .map(|b| (b.name.as_str(), b.category.unwrap()))
+                .collect()
+        };
+        for (ua, name, category) in [
+            (
+                "Mozilla/5.0; compatible; GPTBot/1.1; +https://openai.com/gptbot",
+                "gptbot",
+                BotCategory::AiTraining,
+            ),
+            (
+                "Mozilla/5.0 (compatible; ClaudeBot/1.0; +claudebot@anthropic.com)",
+                "claudebot",
+                BotCategory::AiTraining,
+            ),
+            (
+                "Mozilla/5.0 (compatible; OAI-SearchBot/1.0; +https://openai.com/searchbot)",
+                "oai-searchbot",
+                BotCategory::AiSearch,
+            ),
+            (
+                "Mozilla/5.0 (compatible; ChatGPT-User/1.0; +https://openai.com/bot)",
+                "chatgpt-user",
+                BotCategory::AiAssistant,
+            ),
+        ] {
+            assert_eq!(by_ua(ua), [(name, category)], "{ua}");
+            assert!(claimed(&bots, ua).is_none(), "not a standard bot: {ua}");
+        }
+        assert!(by_ua("Mozilla/5.0 Chrome/120").is_empty());
+        assert!(by_ua("facebookexternalhit/1.1").is_empty());
+
+        let verifiable = |bots: &[Bot]| bots.iter().any(|b| b.name == "gptbot" && b.verifiable());
+        assert!(!verifiable(&bots));
+
+        // An entry without user_agent gives the built-in its published list.
+        let sets = BTreeMap::from([(
+            "openai".to_string(),
+            IpMatcher::fixed(super::super::ipset::IpSet::parse(["192.0.2.0/28"]).unwrap()),
+        )]);
+        let extra = [BotConfig {
+            name: "gptbot".into(),
+            ip_set: Some("openai".into()),
+            ..Default::default()
+        }];
+        let with_ips = compile_bots(&extra, &sets).unwrap();
+        assert_eq!(with_ips.len(), bots.len(), "replaced, not added");
+        assert!(verifiable(&with_ips));
+        let bot = with_ips.iter().find(|b| b.name == "gptbot").unwrap();
+        assert!(bot.in_category(&[BotCategory::AiTraining]));
+        assert!(checks.verify_bot("192.0.2.7".parse().unwrap(), bot).await);
+        assert!(
+            checks
+                .verify_bot("::ffff:192.0.2.7".parse().unwrap(), bot)
+                .await
+        );
+        assert!(!checks.verify_bot("192.0.2.77".parse().unwrap(), bot).await);
+
+        for bad in [
+            BotConfig {
+                name: "mine".into(),
+                ..Default::default()
+            },
+            BotConfig {
+                name: "mine".into(),
+                user_agent: Some("mine".into()),
+                ..Default::default()
+            },
+            BotConfig {
+                name: "gptbot".into(),
+                ip_set: Some("missing".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(compile_bots(&[bad], &sets).is_err());
+        }
     }
 
     #[tokio::test]

@@ -14,7 +14,7 @@ use wafi_http_types::{HeaderMap, HeaderName};
 
 use super::antivirus::AntivirusConfig;
 use super::audit::SecurityEvent;
-use super::bots::{Bot, BotConfig, Lookups, compile_bots};
+use super::bots::{Bot, BotCategory, BotConfig, Lookups, compile_bots};
 use super::challenge::ChallengeConfig;
 use super::feeds::{Entries, Feed, Feeds, now_secs};
 use super::geo::{Geo, GeoInfo};
@@ -301,11 +301,16 @@ pub struct Conditions {
     /// The client is (true) or is not (false) a crawler verified through
     /// reverse and forward DNS.
     pub verified_bot: Option<bool>,
-    /// The User-Agent claims to be a known crawler (verified or not).
+    /// The User-Agent claims to be a known search engine or operator's bot
+    /// (verified or not).
     pub claimed_bot: Option<bool>,
     /// Verified crawlers by name (googlebot, bingbot, ...).
     #[serde(default)]
     pub bot: Vec<String>,
+    /// The User-Agent claims to be a crawler of one of these categories
+    /// (verified or not). `verified_bot` and `bot` then speak of it.
+    #[serde(default)]
+    pub bot_category: Vec<BotCategory>,
     /// DNS blocklist zones (e.g. zen.spamhaus.org); matches when listed in any.
     #[serde(default)]
     pub dnsbl: Vec<String>,
@@ -484,6 +489,14 @@ pub struct IpMatcher {
 }
 
 impl IpMatcher {
+    /// A set of the given addresses, with no feeds.
+    pub(crate) fn fixed(set: IpSet) -> Self {
+        Self {
+            fixed: Arc::new(set.into()),
+            ..Self::default()
+        }
+    }
+
     pub fn contains(&self, ip: IpAddr) -> bool {
         self.lookup(ip, |_| ()).is_some()
     }
@@ -581,6 +594,7 @@ struct Matcher {
     verified_bot: Option<bool>,
     claimed_bot: Option<bool>,
     bot: Vec<String>,
+    bot_category: Vec<BotCategory>,
     dnsbl: Vec<String>,
     client_mismatch: Option<bool>,
     h2: HashSet<String>,
@@ -599,14 +613,19 @@ impl Matcher {
             return true;
         }
         if self.verified_bot.is_some() || !self.bot.is_empty() {
-            let verified = f.lookups.verified_bot(bots, f.ip, f.user_agent()).await;
-            if self
-                .verified_bot
-                .is_some_and(|want| want != verified.is_some())
+            let mut verified = false;
+            for bot in f
+                .user_agent()
+                .map_or_else(Vec::new, |ua| self.crawlers(bots, ua))
             {
-                return false;
+                if f.lookups.checks.verify_bot(f.ip, bot).await {
+                    verified = true;
+                    break;
+                }
             }
-            if !self.bot.is_empty() && !verified.is_some_and(|name| self.bot.contains(&name)) {
+            if self.verified_bot.is_some_and(|want| want != verified)
+                || (!self.bot.is_empty() && !verified)
+            {
                 return false;
             }
         }
@@ -623,6 +642,28 @@ impl Matcher {
             }
         }
         true
+    }
+
+    /// The crawlers the User-Agent claims to be that the bot conditions
+    /// speak of.
+    fn crawlers<'a>(&self, bots: &'a [Bot], ua: &str) -> Vec<&'a Bot> {
+        let named = |b: &Bot| self.bot.is_empty() || self.bot.contains(&b.name);
+        if !self.bot_category.is_empty() {
+            return bots
+                .iter()
+                .filter(|b| b.in_category(&self.bot_category) && named(b) && b.claims(ua))
+                .collect();
+        }
+        let mut out: Vec<&Bot> = super::bots::claimed(bots, ua)
+            .into_iter()
+            .filter(|b| named(b))
+            .collect();
+        // AI crawlers are only spoken of by name.
+        out.extend(
+            bots.iter()
+                .filter(|b| !b.standard() && self.bot.contains(&b.name) && b.claims(ua)),
+        );
+        out
     }
 
     /// Conditions that need no network lookups.
@@ -665,12 +706,20 @@ impl Matcher {
                 .client_mismatch
                 .is_none_or(|want| want == f.mismatch.is_some())
             && (self.h2.is_empty() || f.h2.is_some_and(|h| self.h2.contains(h)))
-            && self.claimed_bot.is_none_or(|want| {
-                want == f
-                    .user_agent()
-                    .and_then(|ua| super::bots::claimed(bots, ua))
-                    .is_some()
-            })
+            && if self.bot_category.is_empty() {
+                self.claimed_bot.is_none_or(|want| {
+                    want == f
+                        .user_agent()
+                        .and_then(|ua| super::bots::claimed(bots, ua))
+                        .is_some()
+                })
+            } else {
+                // Any of them: naming a second crawler does not hide one.
+                f.user_agent().is_some_and(|ua| {
+                    bots.iter()
+                        .any(|b| b.in_category(&self.bot_category) && b.claims(ua))
+                })
+            }
     }
 }
 
@@ -1376,16 +1425,13 @@ impl Policy {
         watched.extend(file.geo.country_database.iter().cloned());
         watched.extend(file.geo.asn_database.iter().cloned());
 
-        let bots = compile_bots(&file.bots)?;
+        let bots = compile_bots(&file.bots, &sets)?;
         let compile_matcher = |rule: &str, c: &Conditions| -> anyhow::Result<Matcher> {
             let mut m = Matcher::default();
             if !c.ip.is_empty() {
                 let set = IpSet::parse(c.ip.iter().map(String::as_str))
                     .with_context(|| format!("rule {rule}: ip"))?;
-                m.ip.push(IpMatcher {
-                    fixed: Arc::new(set.into()),
-                    ..IpMatcher::default()
-                });
+                m.ip.push(IpMatcher::fixed(set));
             }
             for name in &c.ip_set {
                 match sets.get(name) {
@@ -1464,8 +1510,17 @@ impl Policy {
                     bots.iter().any(|b| &b.name == name),
                     "rule {rule}: unknown bot {name}"
                 );
+                ensure!(
+                    bots.iter().any(|b| &b.name == name && b.verifiable()),
+                    "rule {rule}: bot {name} cannot be verified: give it an ip_set, or match it by bot_category"
+                );
             }
             m.bot = c.bot.clone();
+            ensure!(
+                c.bot_category.is_empty() || c.claimed_bot != Some(false),
+                "rule {rule}: bot_category needs a claim; claimed_bot = false never matches with it"
+            );
+            m.bot_category = c.bot_category.clone();
             for zone in &c.dnsbl {
                 ensure!(
                     zone.contains('.')
@@ -1966,6 +2021,78 @@ mod tests {
         assert_eq!(normalize_path("/public/..;/admin"), "/admin");
         assert_eq!(normalize_path("/public/%2e%2e%3b/admin"), "/admin");
         assert_eq!(normalize_path("/;x/admin"), "/admin");
+    }
+
+    #[tokio::test]
+    async fn bot_categories_match_claims_and_leave_the_other_bot_conditions_alone() {
+        let policy = compile(
+            r#"
+            [ip_sets.openai]
+            addresses = ["192.0.2.0/28"]
+
+            [[bots]]
+            name = "gptbot"
+            ip_set = "openai"
+
+            [[rules]]
+            name = "no-training"
+            action = "block"
+            when = { bot_category = ["ai_training"] }
+
+            [[rules]]
+            name = "impostors"
+            action = "block"
+            when = { bot_category = ["ai_training"], verified_bot = false }
+
+            [[rules]]
+            name = "gptbot"
+            action = "allow"
+            when = { bot = ["gptbot"] }
+
+            [[rules]]
+            name = "claimed"
+            action = "log"
+            when = { claimed_bot = true }
+            "#,
+        )
+        .unwrap();
+        let geo = GeoInfo::default();
+        let matching = async |ua: &str, ip: &str| {
+            let mut h = HeaderMap::new();
+            h.insert("user-agent", ua.parse().unwrap());
+            let mut names = Vec::new();
+            for rule in &policy.rules {
+                if rule.matches(&facts(ip, "/", &h, &geo), &policy.bots).await {
+                    names.push(rule.name.clone());
+                }
+            }
+            names
+        };
+        let gptbot = "Mozilla/5.0; compatible; GPTBot/1.1";
+        assert_eq!(
+            matching(gptbot, "192.0.2.1").await,
+            ["no-training", "gptbot"]
+        );
+        assert_eq!(
+            matching(gptbot, "198.51.100.1").await,
+            ["no-training", "impostors"]
+        );
+        // Naming a search engine too does not hide the AI crawler.
+        assert_eq!(
+            matching("GPTBot/1.1 Googlebot/2.1", "198.51.100.1").await,
+            ["no-training", "impostors", "claimed"]
+        );
+        assert_eq!(matching("Googlebot/2.1", "198.51.100.1").await, ["claimed"]);
+        assert!(matching("ChatGPT-User/1.0", "192.0.2.1").await.is_empty());
+
+        for bad in [
+            r#"when = { bot_category = ["ai_training"], claimed_bot = false }"#,
+            r#"when = { bot_category = ["ai"] }"#,
+            r#"when = { bot = ["claudebot"] }"#,
+        ] {
+            let text = format!("[[rules]]\nname = \"x\"\naction = \"block\"\n{bad}\n");
+            assert!(compile(&text).is_err(), "{bad}");
+        }
     }
 
     #[tokio::test]
