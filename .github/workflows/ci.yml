@@ -5,7 +5,9 @@
 # differential tests against the crates WaFi replaced, a build of the
 # benchmarks and the dependency policy (cargo-deny). The tests are strict
 # (WAFI_TEST_STRICT=1, set by gate.sh): a missing test dependency fails, so
-# a green run means every test ran.
+# a green run means every test ran. The tools (Rust, Node.js, cargo-deny,
+# the apt packages) come from scripts/dev/install-tools.sh, at the versions
+# the machines' job image has (docs/development/machines.md).
 #
 # One job, ci-ok, sums up the others: it is the check that branch
 # protection requires (docs/development/releases.md). A release pull
@@ -60,11 +62,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Machine scheduler unit tests
         run: python3 -m unittest discover -s scripts/dev/machinelib/tests -t scripts/dev
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-          targets: wasm32-wasip1
+      - run: scripts/dev/install-tools.sh rust
       # Build caches are saved by runs on dev only (the repository's 10 GB
       # of cache would otherwise churn); every branch restores dev's.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -102,21 +100,17 @@ jobs:
     name: test (${{ matrix.group }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
-        with:
-          toolchain: stable
-          # wafi-wasm's tests build a proxy-wasm plugin with the Rust SDK.
-          targets: wasm32-wasip1
+      # Rust (with wasm32-wasip1: wafi-wasm's tests build a proxy-wasm
+      # plugin with the Rust SDK), libpcre2 for the regex reference, Redis;
+      # the kernel TLS module.
+      - name: Tools
+        run: |
+          scripts/dev/install-tools.sh rust pcre2 redis
+          sudo modprobe tls
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: test-${{ matrix.group }}
           save-if: ${{ github.ref == 'refs/heads/dev' }}
-      - name: Tools (libpcre2 for the regex reference, Redis), kernel TLS
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libpcre2-dev redis-server >/dev/null
-          sudo systemctl stop redis-server || true
-          sudo modprobe tls
       - name: The test data's revision (its mirror's, the cache key)
         id: testdata
         run: echo "rev=$(scripts/test/testdata/fetch.sh --revision)" >>"$GITHUB_OUTPUT"
@@ -162,16 +156,13 @@ jobs:
     name: ${{ matrix.step }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
-        with:
-          toolchain: stable
+      # Rust; for suites libpcre2 (the regex reference program, built with
+      # the data).
+      - run: scripts/dev/install-tools.sh rust ${{ matrix.step == 'suites' && 'pcre2' || '' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.step }}
           save-if: ${{ github.ref == 'refs/heads/dev' }}
-      - name: libpcre2 (the regex reference program, built with the data)
-        if: matrix.step == 'suites'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libpcre2-dev >/dev/null
       - name: The test data's revision (its mirror's, the cache key)
         if: matrix.step == 'suites'
         id: testdata
@@ -213,9 +204,7 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
-        with:
-          toolchain: stable
+      - run: scripts/dev/install-tools.sh rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: e2e
@@ -240,19 +229,14 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
-        with:
-          toolchain: stable
+      # Rust, and Node.js: V8, the oracle for ECMA-262 pattern syntax
+      # (RegExp modifiers and duplicate group names need a recent one).
+      - run: scripts/dev/install-tools.sh rust node
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: tools/compare
           key: differential
           save-if: ${{ github.ref == 'refs/heads/dev' }}
-      # V8, the oracle for ECMA-262 pattern syntax (RegExp modifiers and
-      # duplicate group names need a recent one).
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "24"
       - name: The test data's revision (its mirror's, the cache key)
         id: testdata
         run: echo "rev=$(scripts/test/testdata/fetch.sh --revision)" >>"$GITHUB_OUTPUT"
@@ -282,9 +266,7 @@ jobs:
       CARGO_PROFILE_BENCH_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
-        with:
-          toolchain: stable
+      - run: scripts/dev/install-tools.sh rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
@@ -305,12 +287,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
-        with:
-          toolchain: stable
-      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
-        with:
-          tool: cargo-deny@0.22.0
+      - run: scripts/dev/install-tools.sh rust deny
       - run: scripts/test/deny.sh
 
   # The one check branch protection requires: every job above succeeded.

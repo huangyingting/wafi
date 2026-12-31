@@ -71,15 +71,12 @@ jobs:
     name: fuzz (${{ matrix.name }} ${{ matrix.shard }}/${{ matrix.shards }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
-        with:
-          toolchain: nightly
+      - run: scripts/dev/install-tools.sh nightly fuzz
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ${{ matrix.dir }}
           key: fuzz-${{ matrix.name }}
           cache-all-crates: true
-      - run: cargo install cargo-fuzz --locked --version 0.13.2
       - name: The targets of this shard
         id: targets
         working-directory: ${{ matrix.dir }}
@@ -135,18 +132,13 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
-        with:
-          toolchain: stable
+      # Rust, and Node.js: V8, the oracle for ECMA-262 pattern syntax
+      # (RegExp modifiers and duplicate group names need a recent one).
+      - run: scripts/dev/install-tools.sh rust node
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: tools/compare
           key: nightly-compare
-      # V8, the oracle for ECMA-262 pattern syntax (RegExp modifiers and
-      # duplicate group names need a recent one).
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "24"
       # From the test data's mirror on Hugging Face; the cache is keyed on
       # the mirror revision fetch.sh pins.
       - name: The test data's revision (its mirror's, the cache key)
@@ -209,14 +201,11 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
-        with:
-          toolchain: stable
+      - run: scripts/dev/install-tools.sh rust valgrind
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: tools/compare
           key: nightly-callgrind
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind >/dev/null
       # The YAML benchmark reads the CRS regression tests where
       # scripts/test/crs-conformance.sh checks the CRS out.
       - name: The test data's revision (its mirror's, the cache key)
@@ -250,9 +239,7 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
-        with:
-          toolchain: stable
+      - run: scripts/dev/install-tools.sh rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: nightly-waf
@@ -279,9 +266,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
-        with:
-          toolchain: stable
+      - run: scripts/dev/install-tools.sh rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: nightly-ct-eq
@@ -295,12 +280,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
-        with:
-          toolchain: stable
-      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
-        with:
-          tool: cargo-deny@0.22.0
+      - run: scripts/dev/install-tools.sh rust deny
       - run: scripts/test/deny.sh advisories 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
 
   # The rolling build of dev: the package of the commit this run tests,
@@ -314,9 +294,7 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
-        with:
-          toolchain: stable
+      - run: scripts/dev/install-tools.sh rust
       - name: The package (static musl binaries, no PGO)
         run: |
           # A pre-release version: <version>-dev.<date>.<commit>.
