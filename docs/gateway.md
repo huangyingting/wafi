@@ -2053,7 +2053,8 @@ the next `&`. A schema violation's text leaves out the value of such a
 parameter or body field. Everything else is kept, clipped to 512 bytes, so the
 attack can still be read. A secret under another name, inside another value (a
 URL-encoded `next=` address) or in the path itself (`/reset/<token>`) is not
-recognised.
+recognised. Such path parameters are redacted the same way in the request log,
+the `WAF match` log line, the console's rule statistics and trace spans.
 
 `deploy/standalone/security.example.toml` (installed as
 `/etc/wafi/security.toml`) is annotated. Every request goes through: the

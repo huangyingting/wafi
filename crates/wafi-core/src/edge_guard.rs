@@ -158,7 +158,9 @@ pub async fn waf_verdict(
             .inc();
     }
     let ip = ctx.ip;
-    tracing::warn!(%ip, site = ?ctx.site, mode = mode.as_str(), rules = %rules, path = %truncate(uri.path(), 200), request_id = %ctx.request_id, "WAF match");
+    let path = truncate(uri.path(), 200);
+    let path = crate::security::audit::redacted_path(&path);
+    tracing::warn!(%ip, site = ?ctx.site, mode = mode.as_str(), rules = %rules, path = %path, request_id = %ctx.request_id, "WAF match");
     let block = mode == Mode::Block;
     let site = scope
         .map(|s| &*s.site)

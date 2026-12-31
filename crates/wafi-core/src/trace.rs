@@ -242,7 +242,8 @@ impl Tracer {
             span: random(),
             start: now_nanos(),
             method: method.to_string(),
-            url: url.split(['?', '#']).next().unwrap_or(url).to_string(),
+            url: crate::security::audit::redacted_path(url.split(['?', '#']).next().unwrap_or(url))
+                .into_owned(),
         }
     }
 
@@ -400,7 +401,10 @@ pub async fn trace_requests(
     let method = req.method().to_string();
     let mut attributes = vec![
         ("http.request.method", Value::from(method.as_str())),
-        ("url.path", Value::from(req.uri().path())),
+        (
+            "url.path",
+            Value::from(crate::security::audit::redacted_path(req.uri().path()).as_ref()),
+        ),
         (
             "url.scheme",
             Value::from(if app.config.tls.is_some() {
@@ -539,6 +543,28 @@ mod tests {
             parse_traceparent("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00-x")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn span_urls_keep_no_secret() {
+        let tracer = Tracer::new(
+            &Tracing {
+                endpoint: "http://127.0.0.1:9/v1/traces".into(),
+                headers: Default::default(),
+                service_name: "t".into(),
+                sample_ratio: 1.0,
+                accept_incoming: false,
+            },
+            crate::metrics::Metrics::new().trace_dropped.clone(),
+        );
+        let ctx = TraceContext {
+            trace: [1; 16],
+            span: [2; 8],
+            sampled: true,
+            tracestate: None,
+        };
+        let span = tracer.client_span(&ctx, "GET", "http://b.test/x;token=S3CR3T/y?k=1");
+        assert_eq!(span.url, "http://b.test/x;token=[redacted]/y");
     }
 
     #[test]

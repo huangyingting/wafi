@@ -6,6 +6,7 @@
 //! Credential headers are not written, nor is the value of a parameter or
 //! header whose name says it holds a secret ([`is_secret_name`]).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -110,6 +111,16 @@ fn redact_query(query: &str) -> String {
         push_redacted(&mut out, part);
     }
     out
+}
+
+/// [`redact_path`] for the logs beside the audit log, without a copy of a
+/// path that has no parameter.
+pub(crate) fn redacted_path(path: &str) -> Cow<'_, str> {
+    if path.contains(';') {
+        Cow::Owned(redact_path(path))
+    } else {
+        Cow::Borrowed(path)
+    }
 }
 
 /// `path` with its secret matrix parameters (`;jsessionid=...`) redacted.

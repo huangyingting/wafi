@@ -114,6 +114,12 @@ impl RequestLog {
         if self.tx.is_none() {
             return;
         }
+        // Here, so that every producer's is covered.
+        if let std::borrow::Cow::Owned(endpoint) =
+            crate::security::audit::redacted_path(&record.endpoint)
+        {
+            record.endpoint = endpoint;
+        }
         for (key, value) in self.defaults.read().unwrap().iter() {
             record
                 .ext
@@ -251,6 +257,31 @@ fn write_u64(buf: &mut Vec<u8>, mut n: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn secret_path_parameters_are_not_logged() {
+        let dir = wafi_common::scratch::Scratch::dir("wafi-reqlog");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("requests.jsonl");
+        let metrics = crate::metrics::Metrics::new();
+        let log = RequestLog::spawn(path.clone(), metrics.log_dropped.clone()).unwrap();
+        log.record(RequestRecord {
+            endpoint: "a.test/app;jsessionid=S3CR3T/x;v=2".into(),
+            ..Default::default()
+        });
+        for _ in 0..500 {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            if text.ends_with('\n') {
+                assert!(
+                    text.contains(r#""endpoint":"a.test/app;jsessionid=[redacted]/x;v=2""#),
+                    "{text}"
+                );
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("nothing was logged");
+    }
 
     #[test]
     fn direct_json_writer_matches_the_serde_writer() {
