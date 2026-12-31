@@ -52,11 +52,15 @@ jobs:
           sparse-checkout-cone-mode: false
       - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
-          client-id: ${{ vars.AZURE_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
       - env:
           DRY_RUN: ${{ inputs.dry_run }}
+          # The account's ids are secrets of the environment (masked in the
+          # public run log), never in the repository.
+          WAFI_MACHINES_SUBSCRIPTION: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          WAFI_MACHINES_TENANT: ${{ secrets.AZURE_TENANT_ID }}
           WAFI_MACHINE_TOKEN: az
         run: |
           args=()
