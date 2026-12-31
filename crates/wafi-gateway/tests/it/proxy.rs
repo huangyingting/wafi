@@ -311,7 +311,9 @@ async fn retries_dead_backend_before_first_byte() {
         ],
     )
     .await;
-    for _ in 0..10 {
+    // Each request picks one of two idle nodes at random: enough of them that
+    // the dead one is tried.
+    for _ in 0..40 {
         let resp = gw
             .chat(json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
             .send()
