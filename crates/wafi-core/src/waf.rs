@@ -73,7 +73,7 @@ pub mod builtin {
     /// Engine settings: body access and processors, and the body-error
     /// rules of modsecurity.conf-recommended (200002-200016).
     pub const ENGINE: &str = include_str!("../waf/engine.conf");
-    /// The semantic engine's rules (210001-210009, 210011-210014).
+    /// The semantic engine's rules (210001-210009, 210011-210016).
     pub const SEMANTIC: &str = include_str!("../waf/semantic.conf");
     /// How the CRS and the semantic rules decide together (210010 and the
     /// rules that block alone), before the CRS rules when both run.
@@ -216,8 +216,9 @@ pub struct RequestHead<'a> {
 /// paranoia-level markers, 949xxx/959xxx the scoring bookkeeping. The
 /// request-body checks of engine.conf (200002–200016, the ids of
 /// modsecurity.conf-recommended) and the semantic rules' verdicts
-/// (210004/210005: a finding, 210101/210102 the same in `detect`; their
-/// inspection rules 210001–210003 also log incomplete inspections, which
+/// (210004/210005: a finding, 210101/210102 the same in `detect`; with
+/// `block_at = "high"`, 210015/210016 for a budget hit and 210103/210104
+/// recording a Medium finding; their inspection rules 210001–210003 also log incomplete inspections, which
 /// are not detections) and a refused upload (`waf.uploads`, 210120, or
 /// 210110 in `detect`) are detections too.
 fn attack_rule(id: &str) -> bool {
@@ -225,7 +226,8 @@ fn attack_rule(id: &str) -> bool {
         (((911_000..945_000).contains(&n) || (950_000..957_000).contains(&n)) && n % 1000 >= 100)
             || (200_002..=200_016).contains(&n)
             || (210_004..=210_005).contains(&n)
-            || (210_101..=210_102).contains(&n)
+            || (210_015..=210_016).contains(&n)
+            || (210_101..=210_104).contains(&n)
             || n == 210_110
             || n == 210_120
     })

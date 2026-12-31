@@ -150,7 +150,7 @@ fn run(waf: &Waf, scope: &ScopeKey, rec: &Record) -> String {
         Ok(inspected) => {
             let verdict = waf.check_body(&head, &inspected);
             (
-                verdict.is_some(),
+                verdict.as_ref().is_some_and(|v| !v.detect_only),
                 verdict.map(|v| v.rules).unwrap_or_default(),
             )
         }

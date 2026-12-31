@@ -413,6 +413,7 @@ crs_classes = ["protocol"]      # CRS classes every scope where the WAF runs kee
 rules = ["200002-200016"]       # rules no such scope turns off or excludes a target from (the default)
 max_body_bytes = 10485760       # no site in gateway.toml accepts larger bodies; default unset
 # raw_body = false             # no attachment reads bodies as raw files (Uploads and raw bodies)
+# block_at = "medium"          # no attachment blocks on High findings only; unset, "high" only while mode < "block"
 ```
 
 The floor classes' rules are protected like `rules`: with `crs_classes =
@@ -1582,7 +1583,14 @@ with its profile's `waf.semantic.mode = "off"`. A semantic finding refuses
 the request (rules 210004 and 210005, logged as the request's rules); an
 inspection that hit one of the engine's budgets (a value too large or
 nested too deep to inspect completely) only adds 3 to the anomaly score
-(210006).
+(210006). A scope with `waf.semantic.block_at = "high"` refuses on High
+findings and on budgets only and records Medium findings
+([waf/semantic-engine.md §6.3](waf/semantic-engine.md#63-modes-per-site-and-route)):
+
+```toml
+[sites.app.routes."/comments/"]
+waf = { semantic = { block_at = "high" } }
+```
 
 **How the CRS and the semantic rules decide together.** Each class of
 attack is decided by the engine that is precise for it (layered by
@@ -2139,7 +2147,7 @@ rules = ["200002-200016"]               # the default
 | --- | --- |
 | `waf.mode` | `off` (not evaluated), `detect` (default: recorded, never refused), `block` |
 | `waf.crs` | `{ mode, classes }`: the CRS's mode (`block` by default; `detect` records its anomaly score reaching the threshold without refusing) and the request rule classes run (`protocol` = 911/920/921, `scanner`, `multipart`, `lfi`, `rfi`, `rce`, `php`, `generic`, `xss`, `sqli`, `fixation`, `java`; all by default) |
-| `waf.semantic` | `{ mode }`: the semantic rules' mode (`block` by default) |
+| `waf.semantic` | `{ mode, block_at }`: the semantic rules' mode (`block` by default) and the least confidence they refuse at in `block`: `medium` (default: every finding they report) or `high` (Medium findings only recorded) |
 | `waf.paranoia`, `waf.anomaly_threshold` | CRS paranoia level 1-4, inbound anomaly threshold |
 | `waf.disable_rules` | rule IDs or ranges turned off (`"942100"`, `"942100-942199"`) |
 | `waf.exclusions` | `{ rules or tags, target }`: a variable (`ARGS:search`, `REQUEST_COOKIES:session`) the listed rules (single IDs) or the rules with the listed CRS tags (`attack-xss`) do not read. No `path`: an exclusion for some paths is set on the route that serves them, so it covers exactly the requests that route serves (add a route, with the site's upstreams, where the paths have none) |

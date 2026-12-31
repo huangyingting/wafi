@@ -566,7 +566,7 @@ loads it when `[waf] semantic = true`, the default
 policy's tuning; with the CRS it is inserted just before the CRS's
 blocking evaluation (`REQUEST-949`), so its anomaly score counts there
 (`Waf::load` in `crates/wafi-core/src/waf.rs`). Its rule ids
-(210001–210014; 210010 is in crs-semantic.conf) avoid those of the
+(210001–210016; 210010 is in crs-semantic.conf) avoid those of the
 built-in engine settings (`engine.conf`, 200002–200016, the ids of
 modsecurity.conf-recommended) and the CRS's (900000–999999), so it can be
 loaded with or without the CRS.
@@ -579,6 +579,7 @@ variables, and leaves the verdict to separate rules:
 | 210001 | 1 | `@detectSemantic medium decode incomplete=match` on `REQUEST_FILENAME` (the URL path) and every request header except `Cookie` |
 | 210013 | 1 | before 210001: leaves the `Content-Type` header out of it when the one such header is `multipart/form-data` with a quoted boundary (and at most a `charset`); dashes and a quote read as SQL there (`boundary="----=_Part_1"`, as Java writes it) |
 | 210004 | 1 | denies (403) when `tx.semantic_high` or `tx.semantic_medium` is set: an attack in the path or a header is refused before the body is read |
+| 210015 | 1 | with `block_at = "high"` (§6.3), where 210004 leaves Medium findings out: denies (403) an inspection that hit a budget |
 | 210007 | 2 | when the body was read as JSON without error and without reaching the argument limit, removes `GQL_VARS` from 210002 for this request (GraphQL variables are then already `ARGS`, so each value is inspected once) |
 | 210002 | 2 | the same operator with `markdown` (§5.1.1) on argument values (`ARGS`), XML nodes, and the GraphQL and gRPC values (`GQL_ARGS`, `GQL_VARS`, `GRPC_FIELDS`) |
 | 210012 | 2 | the same operator, without `markdown`, on cookies and their names, argument names (`ARGS_NAMES`) and XML attributes |
@@ -586,6 +587,7 @@ variables, and leaves the verdict to separate rules:
 | 210011 | 2 | when a body processor failed (`REQBODY_ERROR` not 0: malformed JSON, XML or multipart), the raw `REQUEST_BODY` with every language |
 | 210014 | 2 | records a finding for an upload named as a web server's configuration file (`.htaccess`, `.htpasswd`, `.user.ini`, `web.config`, `php.ini`; the whole name, with what Windows drops from its end). The CRS's 932180 also matches ordinary names (`version.txt`, `config.json`), so it only scores. Where such uploads are wanted: `disable_rules = ["210014"]` |
 | 210005 | 2 | denies (403) on `tx.semantic_high` or `tx.semantic_medium` |
+| 210016 | 2 | 210015 for the body phase |
 | 210006 | 2 | on `tx.semantic_incomplete`: logs the reason, adds 3 to `tx.semantic_incomplete_score` and 3 (a CRS "warning") to `tx.inbound_anomaly_score_pl1` |
 | 210008, 210009 | 1, 2 | under the CRS only: when a CRS rule marked to block alone matched (`tx.crs_blocks_alone`, §6.4), raise the inbound anomaly score to the threshold |
 
@@ -593,7 +595,9 @@ Every inspection rule records its match with
 `setvar:'tx.semantic_%{TX.2}=%{TX.0}'`: a finding (or a structural
 budget) sets `tx.semantic_medium` or `tx.semantic_high` to the construct,
 any other incomplete inspection sets `tx.semantic_incomplete` to the
-reason. The rules log the construct, language, tier, decode path and
+reason. Each is kept once more by construct
+(`tx.semantic_<tier>_<construct>`), as a later value's finding takes an
+earlier one's place in the tier's variable. The rules log the construct, language, tier, decode path and
 snippet (`msg`, `logdata`) and tag the match `wafi-semantic` and
 `attack-<language>`.
 
@@ -671,6 +675,24 @@ injection would otherwise not be blocked by anything.
 
 Detect mode is how a site runs the semantic rules in shadow before
 blocking with them.
+
+**Confidence tiers (`block_at`).** In `block`,
+`waf.semantic.block_at = "high"` refuses on High findings only; Medium
+ones are recorded (rules 210103 and 210104, logged like a finding in
+`detect`, in a verdict that does not refuse). The default, `"medium"`,
+refuses on every finding the rules report (Low ones, such as a command in
+a Markdown code span, never refuse). The preset takes `tx.semantic_medium`
+out of 210004 and 210005
+(`ctl:ruleRemoveTargetById`), and an inspection that hit a budget, a
+Medium finding, still refuses (210015, 210016): padding past a budget
+would otherwise turn a High finding into a recorded one. One limit
+remains: where the same value also holds an unrelated Medium finding, the
+budget is not reported, so a High attack hidden past it is only recorded.
+The CRS rules that block alone (§6.4) match fixed names and signatures and
+block at either setting; where the CRS decides alone (semantic rules off
+or in `detect`), its anomaly threshold and paranoia level are the
+confidence settings. The floor keeps `block_at` at `medium` where
+`[floor] mode = "block"`, unless `[floor] block_at = "high"`.
 
 ### 6.4 With the CRS: `crs-semantic.conf`
 

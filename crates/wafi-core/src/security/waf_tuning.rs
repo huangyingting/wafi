@@ -19,6 +19,9 @@
 //! the text as comments ([`PRESET_MAP`]), so the rules and the map are
 //! loaded and compared as one.
 //!
+//! `waf.semantic.block_at = "high"` takes Medium findings out of the
+//! semantic verdicts, which other rules record instead.
+//!
 //! A capability in `detect` keeps its rules and loses its blocking ones:
 //! the CRS's blocking evaluation (949110/949111, 959100/959101) or the
 //! semantic verdicts (210004/210005), with `tx.wafi_crs_detect` or
@@ -35,7 +38,7 @@ use std::fmt::Write;
 
 use anyhow::{Context, bail, ensure};
 
-use super::profiles::{CrsClass, Uploads, WafScope};
+use super::profiles::{BlockAt, CrsClass, Uploads, WafScope};
 use crate::mode::Mode;
 use crate::scope::ScopeKey;
 
@@ -106,6 +109,13 @@ const GRPC_CONTENT_TYPES: &[&str] = &[
 /// CRS decides alone, at its own threshold.
 const SEMANTIC_RULES: &str = "210001-210099";
 const SEMANTIC_VERDICTS: &str = "210004-210005";
+/// `block_at = "high"`: the verdict rules leave Medium findings out (they are
+/// recorded by 210103/210104; budget hits still refuse, 210015/210016).
+const BLOCK_HIGH: &[&str] = &[
+    "ctl:ruleRemoveTargetById=210004;TX:semantic_medium",
+    "ctl:ruleRemoveTargetById=210005;TX:semantic_medium",
+    "setvar:tx.wafi_semantic_block_high=1",
+];
 const SEMANTIC_CRS_THRESHOLD: &str = "210010";
 /// The CRS's rules past its initialization, and its blocking evaluations.
 const CRS_RULES: &str = "911000-999999";
@@ -336,6 +346,9 @@ impl Body {
                 actions.push(format!("ctl:ruleRemoveById={SEMANTIC_VERDICTS}"));
                 actions.push(format!("ctl:ruleRemoveById={SEMANTIC_CRS_THRESHOLD}"));
                 actions.push("setvar:tx.wafi_semantic_detect=1".into());
+            }
+            Mode::Block if p.block_at == BlockAt::High => {
+                actions.extend(BLOCK_HIGH.iter().map(|a| a.to_string()));
             }
             Mode::Block => {}
         }
@@ -1177,6 +1190,59 @@ mod tests {
         assert!(blocked(&waf, Some(&twin), "POST", "/s.S/M", grpc, frame));
     }
 
+    /// `block_at = "high"` (#114): High findings refuse, Medium ones are
+    /// recorded, and an inspection that hit a budget still refuses.
+    #[test]
+    fn block_at_high_records_medium_findings() {
+        let config = config(true);
+        let (waf, _) = waf_for(
+            &config,
+            r#"
+            [defaults]
+            waf = { mode = "block" }
+            [sites.strict]
+            waf = { semantic = { block_at = "high" } }
+            "#,
+        );
+        let (app, strict) = (scope("app", None), scope("strict", None));
+        fn get(waf: &Waf, scope: &ScopeKey, uri: &str) -> Option<Verdict> {
+            verdict(waf, Some(scope), "GET", uri, None, b"")
+        }
+        // Medium findings: a probe in a parameter and in a form.
+        for (uri, body) in [("/?q=%3Bps", &b""[..]), ("/f", b"q=x%26id")] {
+            let (method, ct) = if body.is_empty() {
+                ("GET", None)
+            } else {
+                ("POST", Some("application/x-www-form-urlencoded"))
+            };
+            let v = verdict(&waf, Some(&app), method, uri, ct, body);
+            assert!(refused(&v), "{uri}: {v:?}");
+            let v = verdict(&waf, Some(&strict), method, uri, ct, body).unwrap();
+            assert!(v.detect_only, "{uri}: {v:?}");
+            assert!(v.rules.contains(&"210104".to_string()), "{uri}: {v:?}");
+        }
+        // High findings refuse, also beside a Medium one.
+        for uri in [
+            "/search?q=1%27%20UNION%20SELECT%20password%20FROM%20users--",
+            "/search?a=%3Bps&q=1%27%20UNION%20SELECT%20password%20FROM%20users--",
+        ] {
+            let v = get(&waf, &strict, uri);
+            assert!(refused(&v), "{uri}: {v:?}");
+        }
+        // A budget hit (5,000 path segments) refuses, also when a later
+        // value's Medium finding takes its place in `tx.semantic_medium`.
+        let long = "a/".repeat(5000);
+        for uri in [format!("/?p={long}"), format!("/?p={long}&q=%3Bps")] {
+            let v = get(&waf, &strict, &uri);
+            assert!(refused(&v), "{v:?}");
+            assert!(
+                v.unwrap().rules.contains(&"210016".to_string()),
+                "budget rule"
+            );
+        }
+        assert_eq!(get(&waf, &strict, "/search?q=books"), None);
+    }
+
     /// Each capability's mode acts alone (#175): the semantic rules in
     /// `detect` record while the CRS blocks, and the other way round; a
     /// detection of a capability in `detect` is a verdict that does not
@@ -1830,6 +1896,34 @@ mod tests {
         compile(
             &config,
             &format!("[floor]\ncrs_classes = [\"protocol\"]\nraw_body = true\n{route}"),
+        )
+        .unwrap();
+    }
+
+    /// A floor that demands blocking keeps `block_at` at `medium` unless it
+    /// allows `high`; where the semantic rules do not block, it says nothing.
+    #[test]
+    fn a_blocking_floor_keeps_block_at_medium() {
+        let config = config(true);
+        let high = "[defaults]\nwaf = { mode = \"block\", semantic = { block_at = \"high\" } }\n";
+        compile(&config, high).unwrap();
+        for floor in [
+            "[floor]\nmode = \"block\"\n",
+            "[floor]\nblock_at = \"medium\"\n",
+        ] {
+            let policy = format!("{floor}{high}");
+            let err = format!("{:#}", compile(&config, &policy).err().unwrap());
+            assert!(err.contains("waf.semantic.block_at"), "{floor}: {err}");
+        }
+        compile(
+            &config,
+            &format!("[floor]\nmode = \"block\"\nblock_at = \"high\"\n{high}"),
+        )
+        .unwrap();
+        compile(
+            &config,
+            "[floor]\nmode = \"block\"\n[defaults]\nwaf = { mode = \"block\", \
+             semantic = { mode = \"detect\", block_at = \"high\" } }\n",
         )
         .unwrap();
     }

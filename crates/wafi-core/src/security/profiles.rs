@@ -294,6 +294,30 @@ pub struct SemanticLayer {
     /// `off`, `detect` (findings recorded, never refused) or `block` (the
     /// default).
     pub mode: Option<Mode>,
+    /// The least confidence tier a finding refuses at in `block`
+    /// (#114): `medium` (the default) or `high`, lower findings recorded.
+    pub block_at: Option<BlockAt>,
+}
+
+/// `waf.semantic.block_at`, ordered by how much it lets through.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum BlockAt {
+    /// Every finding the rules report (Medium and High) refuses.
+    #[default]
+    Medium,
+    /// Only High findings refuse; Medium ones are recorded. An inspection
+    /// that hit a budget still refuses.
+    High,
+}
+
+impl BlockAt {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
 }
 
 /// A CRS exclusion. Paths are routes' (#175): an exclusion for some paths
@@ -437,6 +461,10 @@ pub struct Floor {
     /// while the floor keeps no CRS classes and no rules beyond the default
     /// ones, which a raw body is not read by.
     pub raw_body: Option<bool>,
+    /// The highest `waf.semantic.block_at` of any scope whose semantic rules
+    /// block. By default `high` is allowed only while `mode` is below
+    /// `block`, as it lets Medium findings through.
+    pub block_at: Option<BlockAt>,
 }
 
 impl Default for Floor {
@@ -447,6 +475,7 @@ impl Default for Floor {
             rules: floor_rules(),
             max_body_bytes: None,
             raw_body: None,
+            block_at: None,
         }
     }
 }
@@ -496,6 +525,7 @@ pub struct WafProfile {
     /// `None`: every class.
     pub crs_classes: Option<BTreeSet<CrsClass>>,
     pub semantic: Mode,
+    pub block_at: BlockAt,
     pub paranoia: Option<u8>,
     pub anomaly_threshold: Option<u32>,
     pub disable_rules: Vec<String>,
@@ -526,11 +556,13 @@ impl Default for WafProfile {
 impl WafProfile {
     fn from_layer(layer: WafLayer) -> Self {
         let crs = layer.crs.unwrap_or_default();
+        let semantic = layer.semantic.unwrap_or_default();
         Self {
             mode: layer.mode.unwrap_or(Mode::Detect),
             crs: crs.mode.unwrap_or(Mode::Block),
             crs_classes: crs.classes.map(|c| c.into_iter().collect()),
-            semantic: layer.semantic.and_then(|s| s.mode).unwrap_or(Mode::Block),
+            semantic: semantic.mode.unwrap_or(Mode::Block),
+            block_at: semantic.block_at.unwrap_or_default(),
             paranoia: layer.paranoia,
             anomaly_threshold: layer.anomaly_threshold,
             disable_rules: layer.disable_rules,
@@ -1085,6 +1117,20 @@ fn check_floor(floor: &Floor, config: &Config, scopes: &[Resolved]) -> anyhow::R
              (allow it with [floor] raw_body = true)",
             r.source("waf.raw_body")
         );
+        if config.waf.as_ref().is_some_and(|w| w.semantic) && p.semantic == Mode::Block {
+            let most = floor.block_at.unwrap_or(if floor.mode == Mode::Block {
+                BlockAt::Medium
+            } else {
+                BlockAt::High
+            });
+            ensure!(
+                p.block_at <= most,
+                "{at}: waf.semantic.block_at = {} ({}) is below the floor \
+                 (allow it with [floor] block_at = \"high\")",
+                p.block_at.as_str(),
+                r.source("waf.semantic.block_at")
+            );
+        }
         if crs {
             ensure!(
                 p.crs >= floor.mode,
@@ -1202,6 +1248,13 @@ pub fn explain(resolved: &Resolved, config: &Config, floor: &Floor) -> String {
                     "waf.semantic.mode",
                     p.semantic.min(p.mode).as_str().into(),
                 );
+                if p.block_at != BlockAt::default() {
+                    line(
+                        &mut out,
+                        "waf.semantic.block_at",
+                        p.block_at.as_str().into(),
+                    );
+                }
             } else {
                 let _ = writeln!(out, "  waf.semantic: not loaded");
             }
