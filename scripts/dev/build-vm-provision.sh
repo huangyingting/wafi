@@ -11,7 +11,7 @@
 #           reference programs), Docker (Pebble for the ACME test)
 #   nightly the nightly toolchain and cargo-fuzz (fuzzing, the daily run)
 #   Node.js the challenge solver test and V8 as the regex oracle
-#   Go      the Coraza engine profiles (fetch.sh coraza)
+#   Go      the Coraza engine profiles (scripts/test/testdata/mirror.sh)
 #   Chrome  the console smoke test (headless)
 #   tls     the kernel TLS module (the kTLS tests), loaded at boot
 #

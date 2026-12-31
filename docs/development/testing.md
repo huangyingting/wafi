@@ -250,16 +250,18 @@ is unset.
 
 These are run by `crates/*/tests/ext_*.rs`, which read the data from
 `WAFI_TEST_DATA`. `scripts/test/testdata/fetch.sh` downloads each suite at a
-pinned commit or URL and checks its SHA-256 before extracting it, into
+pinned version and checks its SHA-256 before extracting it, into
 `$WAFI_TEST_DATA` (default `~/wafi-work/testdata`). It is idempotent, so CI
 can cache the directory; `fetch.sh <name>...` fetches only the named suites.
+By default the suites come from WaFi's mirror of them on Hugging Face (next
+section); `fetch.sh --source upstream` fetches them from their origins.
 
 | Suite | Code under test | Runner |
 | --- | --- | --- |
 | nst/JSONTestSuite | JSON reader | `wafi-core/tests/ext_jsontestsuite.rs` |
 | ModSecurity v3.0.19 unit tests, secrules-language-tests | WAF transformations and operators | `wafi-modsec/tests/ext_modsec_unit.rs` |
 | ModSecurity v3.0.19 and v3.0.14 regression tests | the WAF engine | `wafi-modsec/tests/ext_modsec_regression.rs` |
-| Coraza v3.9.0's engine test profiles (165 profiles, 462 stages), dumped with Go from the pinned source and checked by the dump's SHA-256 (`fetch.sh coraza`, skipped without Go); run when `WAFI_TEST_CORAZA` names `$WAFI_TEST_DATA/coraza` | the WAF engine against Coraza's semantics | `wafi-modsec/tests/ext_coraza_engine.rs` |
+| Coraza v3.9.0's engine test profiles (165 profiles, 462 stages), dumped as JSON from the pinned source and checked by the dump's SHA-256 (`fetch.sh coraza`; the mirror holds the dump, only `--source upstream` needs Go to make it); run when `WAFI_TEST_CORAZA` names `$WAFI_TEST_DATA/coraza` | the WAF engine against Coraza's semantics | `wafi-modsec/tests/ext_coraza_engine.rs` |
 | libinjection test data | the libinjection port | `wafi-modsec/tests/ext_libinjection.rs` |
 | NIST and RFC 1321 vectors | MD5, SHA-1 | `wafi-modsec/tests/ext_digests.rs` |
 | tc39/test262 RegExp syntax | ECMA-262 regex checker | `wafi-common/tests/ext_test262_regexp.rs` |
@@ -289,6 +291,102 @@ case is classed as one of:
 - supported and passing;
 - supported and failing (a bug);
 - unsupported, which must give a clean error rather than wrong data.
+
+### Where the suites come from: the Hugging Face mirror
+
+The suites live in about fifteen places: GitHub repositories, the WHATWG
+and Unicode sites, the RFC Editor, NIST, Hugging Face datasets. Two of them
+had to be generated on the machine (Coraza's profiles with Go, zstd's frames
+with a C compiler). Test machines that boot fresh for every use and CI would
+download from all of them, every time a cache is cold. So WaFi mirrors them,
+unchanged, in one public Hugging Face dataset,
+[huangyingting/wafi-testdata](https://huggingface.co/datasets/huangyingting/wafi-testdata),
+the same way the evaluation data lives in `huangyingting/wafi-datasets`.
+
+```mermaid
+flowchart LR
+  O["origins: GitHub, unicode.org,<br/>rfc-editor.org, NIST, ..."] -->|"fetch.sh --source upstream<br/>(upstream SHA-256 pins)"| M["mirror.sh: stage, archive,<br/>manifest, card"]
+  M -->|"hf upload, tag vYYYY.MM.DD"| H["huangyingting/wafi-testdata<br/>(one revision)"]
+  H -->|"fetch.sh (default):<br/>curl, SHA-256 per archive or file"| D["$WAFI_TEST_DATA"]
+  O -->|"fetch.sh --source upstream"| D
+```
+
+- **What it holds.** One directory per suite with exactly what
+  `fetch.sh --source upstream` extracts (only the parts the runners read),
+  including Coraza's profile dump and zstd's generated frames, so neither Go
+  nor a C compiler is needed any more. Each directory also has an
+  `UPSTREAM.md` (the repository and commit or the URL, the SHA-256 of the
+  download, the licence) and, where the suite as extracted carries no
+  licence file, the upstream licence text as `LICENSE`. `archives/` packs
+  each extracted suite into one deterministic `.tar.gz` (symbolic links and
+  empty directories included, which a Hugging Face repository cannot hold
+  as files), and `manifest.json` lists every file's SHA-256 and size.
+- **How fetch.sh uses it.** `fetch.sh` pins a commit of the dataset
+  (`MIRROR_REV`, tagged `v2026.12.31`) and, for every suite, the SHA-256 of
+  its archive (`MIRRORED`). It downloads the archive with plain `curl` from
+  the dataset's `resolve` URL, checks the SHA-256 before extracting, and
+  stamps the directory with the same pin as an upstream fetch, so the two
+  sources are interchangeable. Suites that are single files (WPT, the RFCs,
+  the Unicode files, WHATWG's entities, the guard evaluation sets) are
+  fetched file by file and checked against the same upstream SHA-256 as
+  before. A cold fetch of every suite is about 30 requests and 40 MB. On
+  2026-12-31 it took 13 to 30 seconds on a development VM in Azure (against
+  70 to 80 seconds from the origins, Go and C builds included), and on
+  GitHub's runners the gate's whole dependency step (every suite with a
+  cold cache, the reference programs built, the guard model from its cache)
+  took 7 to 17 seconds. The guard model is not mirrored: it is fetched
+  from its own Hugging Face repository at the revision
+  `crates/wafi-llm/src/guard/injection_model.rs` pins, the one the gateway
+  itself downloads.
+- **Nothing changed.** `scripts/test/testdata/mirror.sh --check` fetches
+  every suite from the origins and again from the pinned mirror into two
+  empty directories and compares them byte for byte, symbolic links
+  included. The revision `v2026.12.31` was checked that way, and against an
+  older upstream fetch: 8,772 files and links, no difference.
+- **Updating it.** When an upstream pin in `fetch.sh` changes (or a suite is
+  added), run `scripts/test/testdata/mirror.sh` (with `hf auth login` done,
+  Go and a C compiler installed): it fetches from the origins, stages and
+  uploads a new revision, tags it `vYYYY.MM.DD` (or `--tag`), rewrites the
+  mirror block of `fetch.sh` (revision and archive SHA-256s) and runs the
+  comparison against the new revision. Commit `fetch.sh` with the change.
+  `mirror.sh --stage DIR` builds the revision locally without uploading.
+- **CI.** The workflows' test-data caches are keyed on the mirror revision
+  (`fetch.sh --revision`), so they change only when the revision does.
+
+Only suites whose licence clearly allows redistribution are mirrored: MIT,
+BSD, Apache-2.0, the Unicode License v3, CC0 or Creative Commons
+Attribution, public-domain works, and documents whose own notice allows
+verbatim copies. Anything else is fetched from its origin even in the
+default mode:
+
+| Directory | Suite | Licence | Redistribution | Mirrored |
+| --- | --- | --- | --- | --- |
+| `jsontestsuite` | nst/JSONTestSuite | MIT | allowed, with the notice | yes |
+| `modsecurity`, `modsecurity-v3.0.14` | OWASP ModSecurity v3.0.19 and v3.0.14 tests | Apache-2.0 | allowed, with the licence (no NOTICE file upstream) | yes |
+| `secrules-language-tests` | OWASP secrules-language-tests | none stated (converted from ModSecurity's Apache-2.0 tests, but the repository has no licence) | unclear | **no**, from GitHub |
+| `libinjection` | libinjection v4.0.2 tests and corpora | BSD-3-Clause | allowed, with the notice | yes |
+| `test262` | tc39/test262 RegExp tests | BSD-3-Clause (Ecma International) | allowed, with the notice | yes |
+| `maxmind-db` | MaxMind DB test databases | Apache-2.0 or MIT | allowed, with the notice | yes |
+| `yaml-test-suite` | yaml-test-suite data release 2022-01-17 | MIT (the repository's; the data release ships no licence file, the mirror adds it) | allowed, with the notice | yes |
+| `html5lib-tests` | html5lib tokenizer tests | MIT | allowed, with the notice | yes |
+| `whatwg` | WHATWG HTML `entities.json` | CC-BY-4.0 | allowed, with attribution | yes |
+| `wpt` | web-platform-tests data files | BSD-3-Clause | allowed, with the notice | yes |
+| `rfc` | RFC 3492, RFC 1321 | the RFCs' own notices (RFC 3492: may be copied in full; RFC 1321: distribution unlimited) | allowed, verbatim | yes |
+| `nist-cavp` | NIST CAVP SHA-1 vectors | public domain (US Government work) | allowed | yes |
+| `hiredis` | redis/hiredis `test.c` | BSD-3-Clause | allowed, with the notice | yes |
+| `safetensors` | huggingface/safetensors sources | Apache-2.0 | allowed, with the licence | yes |
+| `json-schema-test-suite` | JSON-Schema-Test-Suite | MIT | allowed, with the notice | yes |
+| `ucd18` | Unicode 18.0.0 test files | Unicode-3.0 (the mirror adds its text) | allowed, with the notice | yes |
+| `crs`, `crs-tests` | OWASP CRS v4.32.0 | Apache-2.0 | allowed, with the licence | yes |
+| `zstd` | facebook/zstd v1.5.7 golden files and decodecorpus frames | BSD-3-Clause (zstd is BSD-3-Clause or GPL-2.0-only) | allowed, with the notice | yes |
+| `coraza` | Coraza v3.9.0 profiles and test data | Apache-2.0 | allowed, with the licence | yes |
+| `guard-eval` (opt-in) | deepset (Apache-2.0), rikka-snow (MIT), jackhhao (Apache-2.0), Lakera Gandalf (MIT), PINT example (MIT) | as listed | allowed | yes |
+| `guard-eval/xTRam1-safe-guard-prompt-injection` (opt-in) | xTRam1/safe-guard-prompt-injection | none stated | unclear | **no**, from Hugging Face |
+| `guard-model` (opt-in) | protectai/deberta-v3-base-prompt-injection-v2 | Apache-2.0 | allowed | **no**, by choice: its own repository at the pinned revision |
+
+Outside `fetch.sh`, `ssdeep-ref.sh` downloads five libfuzzy sources
+(GPL-2.0, built for testing only) from GitHub, and `pcre-ref.sh` builds
+against the system's libpcre2; neither is mirrored.
 
 ### Known bugs and deliberate deviations: the `.known` ratchets
 

@@ -147,13 +147,18 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
+      # From the test data's mirror on Hugging Face; the cache is keyed on
+      # the mirror revision fetch.sh pins.
+      - name: The test data's revision (its mirror's, the cache key)
+        id: testdata
+        run: echo "rev=$(scripts/test/testdata/fetch.sh --revision)" >>"$GITHUB_OUTPUT"
       - name: Cache the conformance suites
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             /home/runner/wafi-testdata
             !/home/runner/wafi-testdata/guard-model
-          key: testdata-compare-full-${{ hashFiles('scripts/test/testdata/fetch.sh') }}
+          key: testdata-compare-full-${{ steps.testdata.outputs.rev }}
       - name: JSON-Schema-Test-Suite, the CRS tests (YAML), zstd's files
         run: WAFI_TEST_DATA=$HOME/wafi-testdata scripts/test/testdata/fetch.sh jsts crs_tests zstd
       # DB-IP's free country and ASN databases (CC BY 4.0), this month's.
@@ -214,11 +219,14 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind >/dev/null
       # The YAML benchmark reads the CRS regression tests where
       # scripts/test/crs-conformance.sh checks the CRS out.
+      - name: The test data's revision (its mirror's, the cache key)
+        id: testdata
+        run: echo "rev=$(scripts/test/testdata/fetch.sh --revision)" >>"$GITHUB_OUTPUT"
       - name: The test data (the CRS tests)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /home/runner/wafi-testdata
-          key: testdata-crs-tests-${{ hashFiles('scripts/test/testdata/fetch.sh') }}
+          key: testdata-crs-tests-${{ steps.testdata.outputs.rev }}
       - name: The CRS tests (YAML)
         run: |
           WAFI_TEST_DATA=$HOME/wafi-testdata scripts/test/testdata/fetch.sh crs_tests

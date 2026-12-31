@@ -38,7 +38,10 @@ concurrency:
 env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
-  # The test data, kept between runs (actions/cache below).
+  # The test data, kept between runs (actions/cache below): fetched by
+  # scripts/test/testdata/fetch.sh from its mirror on Hugging Face, so the
+  # caches are keyed on the mirror revision fetch.sh pins and change only
+  # with it.
   TESTDATA: /home/runner/wafi-testdata
 
 # bash -eo pipefail (a step's pipe fails when a command in it does).
@@ -114,13 +117,16 @@ jobs:
           sudo apt-get install -y -qq libpcre2-dev redis-server >/dev/null
           sudo systemctl stop redis-server || true
           sudo modprobe tls
+      - name: The test data's revision (its mirror's, the cache key)
+        id: testdata
+        run: echo "rev=$(scripts/test/testdata/fetch.sh --revision)" >>"$GITHUB_OUTPUT"
       - name: The test data
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             /home/runner/wafi-testdata
             !/home/runner/wafi-testdata/guard-model
-          key: testdata-all-${{ hashFiles('scripts/test/testdata/*.sh') }}
+          key: testdata-all-${{ steps.testdata.outputs.rev }}
       - name: The guard model
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -166,6 +172,10 @@ jobs:
       - name: libpcre2 (the regex reference program, built with the data)
         if: matrix.step == 'suites'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq libpcre2-dev >/dev/null
+      - name: The test data's revision (its mirror's, the cache key)
+        if: matrix.step == 'suites'
+        id: testdata
+        run: echo "rev=$(scripts/test/testdata/fetch.sh --revision)" >>"$GITHUB_OUTPUT"
       - name: The test data
         if: matrix.step == 'suites'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -173,7 +183,7 @@ jobs:
           path: |
             /home/runner/wafi-testdata
             !/home/runner/wafi-testdata/guard-model
-          key: testdata-all-${{ hashFiles('scripts/test/testdata/*.sh') }}
+          key: testdata-all-${{ steps.testdata.outputs.rev }}
       - name: The guard model
         if: matrix.step == 'suites'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -243,11 +253,14 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
+      - name: The test data's revision (its mirror's, the cache key)
+        id: testdata
+        run: echo "rev=$(scripts/test/testdata/fetch.sh --revision)" >>"$GITHUB_OUTPUT"
       - name: The test data (JSON-Schema-Test-Suite, the CRS tests)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /home/runner/wafi-testdata
-          key: testdata-compare-${{ hashFiles('scripts/test/testdata/fetch.sh') }}
+          key: testdata-compare-${{ steps.testdata.outputs.rev }}
       - name: Fetch JSON-Schema-Test-Suite and the CRS tests (YAML)
         run: WAFI_TEST_DATA=$TESTDATA scripts/test/testdata/fetch.sh jsts crs_tests
       - name: Differential tests

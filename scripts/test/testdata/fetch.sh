@@ -9,15 +9,81 @@
 #   scripts/test/testdata/fetch.sh json yaml  # only the named suites
 #   scripts/test/testdata/fetch.sh guard      # the guard evaluation set (opt-in)
 #   scripts/test/testdata/fetch.sh guard_model  # the guard model, ~740 MB (opt-in)
+#   scripts/test/testdata/fetch.sh --source upstream [suite...]  # from the origins
+#   scripts/test/testdata/fetch.sh --revision # the mirror revision (CI cache keys)
 #
-# GitHub archive tarballs (codeload) are byte-stable for a commit, so they are
-# pinned by commit and checksum. Only the parts the runners read are kept.
+# Two sources. The default is WaFi's mirror on Hugging Face, the public
+# dataset huangyingting/wafi-testdata at the revision MIRROR_REV below, over
+# plain HTTPS: one archive per suite directory, holding exactly what the
+# upstream path extracts (with Coraza's profiles and zstd's generated frames
+# already made, so neither Go nor a C compiler is needed), each checked
+# against its SHA-256 in MIRRORED below; single files keep their upstream
+# SHA-256. --source upstream fetches from the origins (GitHub, unicode.org,
+# NIST, ...): GitHub archive tarballs (codeload) are byte-stable for a
+# commit, so they are pinned by commit and checksum, and only the parts the
+# runners read are kept. scripts/test/testdata/mirror.sh builds the mirror
+# from the origins, and --check compares it with them byte for byte.
+# What a licence does not clearly let us redistribute always comes from its
+# origin, and so does the guard model (from its own repository, by choice).
 set -euo pipefail
+
+SOURCE=mirror
+SUITES=()
+while (($#)); do
+	case $1 in
+	--source) SOURCE=${2:-}; shift 2 || shift ;;
+	--source=*) SOURCE=${1#*=}; shift ;;
+	--revision) SOURCE=revision; shift ;;
+	*) SUITES+=("$1"); shift ;;
+	esac
+done
+
+# The mirror's revision (a commit of the dataset) and the SHA-256 of each
+# suite directory's archive in it, archives/<dir>.tar.gz; a directory not
+# listed comes from its origin.
+# BEGIN mirror (written by mirror.sh)
+MIRROR_REPO=huangyingting/wafi-testdata
+MIRROR_REV=0837c417acb9b7c298fbc51c2e5d2264afb48501 # v2026.12.31
+declare -A MIRRORED=(
+	[coraza]=3effef1a734379ddfff0b1da8157caed7216070b59e0670f553bf7c4ed0706f9
+	[crs]=3995d5ea244e97ec7d5cd06acf73de9333bdaa5a9aeb377a4a5db8ef3ec24703
+	[crs-tests]=73db1e3c942f4bbf0d33a5bd1eaa309d42851dbff8d4485b8d5c4396ac85b5a2
+	[hiredis]=d6f3960196327aac9febe82d1f84b801196706a28dfeed781ff960ac5fa74d71
+	[html5lib-tests]=089986a0a469a4b407644efa62b310f4c48354168fa2e7830e1150befb0a1df1
+	[json-schema-test-suite]=d9e75b78e40e13d5c556c8ef458ed3d2fccce09c43bcf4c3122ba4c16b10fa4b
+	[jsontestsuite]=aab1bc9383ff6fb43d4a23ab62bec61f8b15a1845b93d94e17ccb681416a93fa
+	[libinjection]=d4e92797fc0e42415e5705d8710683fda7e6090abf496d61fcf273da5560c3d4
+	[maxmind-db]=266e8d6912c235db2771caf0b896b10ff925c69a652a1cc4f3dfe44153a272e6
+	[modsecurity]=aedeea51d8a21856e462ef04924208e5a50fc3226f7871a0b146088b6eac0e09
+	[modsecurity-v3.0.14]=5ff9f82237ab71a79b8b8c806f24f68374d6319fa1f83411d554a355e4809362
+	[nist-cavp]=578d41b73bd21d0edce18af37813efa40f0447133d7062045522628bee700688
+	[safetensors]=155d81644c883dacd323edf642eeaa5cece138ae0f55a2ed551467f40e3a7654
+	[test262]=53c3f326a44e2fa9a02c172bf5988d78b4d4cc49784ed135cbf3f190e8d48447
+	[yaml-test-suite]=90fe74d029beedcd764f5d49b1d945988eb61a0ff5c1300c830746c11e1f44f8
+	[zstd]=f0f791dc4f640daa82995906912da518e1fc86e4cb6e75aa1e27e54c22c3efdc
+)
+# END mirror
+
+case $SOURCE in
+revision) echo "$MIRROR_REV"; exit 0 ;;
+mirror | upstream) ;;
+*) echo "fetch.sh: --source mirror|upstream, not '$SOURCE'" >&2; exit 2 ;;
+esac
+MIRROR=https://huggingface.co/datasets/$MIRROR_REPO/resolve/$MIRROR_REV
 
 DEST=${WAFI_TEST_DATA:-$HOME/wafi-work/testdata}
 mkdir -p "$DEST"
 DL=$(mktemp -d "${TMPDIR:-/tmp}/wafi-testdata.XXXXXX")
 trap 'rm -rf "$DL"' EXIT
+
+# What came from where, one line per download (name, kind, source, SHA-256,
+# paths kept), when WAFI_TESTDATA_LOG names a file: mirror.sh's record.
+record() {
+	if [[ -n ${WAFI_TESTDATA_LOG:-} ]]; then
+		local IFS=$'\t'
+		echo "$*" >>"$WAFI_TESTDATA_LOG"
+	fi
+}
 
 check() { # file sha256
 	local got
@@ -37,15 +103,30 @@ stamp() { # name pin
 	echo "fetch.sh: $1 @ $2"
 }
 
+# mirrored name pin -> 0 when $DEST/name was fetched from the mirror's
+# archive of it (a directory in MIRRORED, with the mirror as the source).
+mirrored() {
+	local name=$1 sum=${MIRRORED[$1]:-}
+	[[ $SOURCE == mirror && -n $sum ]] || return 1
+	local tgz=$DL/$name.tar.gz
+	curl -sSfL --retry 3 -o "$tgz" "$MIRROR/archives/$name.tar.gz"
+	check "$tgz" "$sum"
+	rm -rf "${DEST:?}/$name" && mkdir -p "$DEST/$name"
+	tar xzf "$tgz" -C "$DEST/$name" --no-same-owner --no-same-permissions
+	stamp "$name" "$2"
+}
+
 # github name owner/repo commit sha256 [path...]
 # Extracts the listed repo-relative paths (default: all) into $DEST/name.
 github() {
 	local name=$1 repo=$2 commit=$3 sum=$4
 	shift 4
 	fresh "$name" "$repo@$commit" && return 0
+	mirrored "$name" "$repo@$commit" && return 0
 	local tgz=$DL/$name.tgz top
 	curl -sSfL --retry 3 -o "$tgz" "https://codeload.github.com/$repo/tar.gz/$commit"
 	check "$tgz" "$sum"
+	record "$name" github "$repo@$commit" "$sum" "${*:-.}"
 	top="${repo#*/}-$commit"
 	rm -rf "${DEST:?}/$name" && mkdir -p "$DEST/$name"
 	tar xzf "$tgz" -C "$DEST/$name" --strip-components=1 \
@@ -53,15 +134,22 @@ github() {
 	stamp "$name" "$repo@$commit"
 }
 
-# url name file url sha256 -- a single file into $DEST/name/file.
+# url name file url sha256 [origin] -- a single file into $DEST/name/file,
+# from the mirror's copy of it at name/file unless marked origin.
 url() {
-	local name=$1 file=$2 src=$3 sum=$4
+	local name=$1 file=$2 src=$3 sum=$4 kind=file
 	if [[ -f $DEST/$name/$file ]] && sha256sum "$DEST/$name/$file" | grep -q "^$sum "; then
 		return 0
+	fi
+	if [[ ${5:-} == origin ]]; then
+		kind=origin
+	elif [[ $SOURCE == mirror ]]; then
+		src=$MIRROR/$name/$file
 	fi
 	mkdir -p "$(dirname "$DEST/$name/$file")"
 	curl -sSfL --retry 3 -o "$DL/file" "$src"
 	check "$DL/file" "$sum"
+	record "$name" "$kind" "$src" "$sum" "$file"
 	mv "$DL/file" "$DEST/$name/$file"
 	echo "fetch.sh: $name/$file"
 }
@@ -145,10 +233,12 @@ suite_rfc() { # RFC 3492 (Punycode samples, section 7.1) and RFC 1321 (MD5 suite
 
 suite_cavp() { # NIST CAVP SHA byte-oriented vectors (public domain); keeps SHA-1 only
 	local pin=929ef80b7b3418aca026643f6f248815913b60e01741a44bba9e118067f4c9b8
+	local src=https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Algorithm-Validation-Program/documents/shs/shabytetestvectors.zip
 	fresh nist-cavp "$pin" && return 0
-	curl -sSfL --retry 3 -o "$DL/sha.zip" \
-		https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Algorithm-Validation-Program/documents/shs/shabytetestvectors.zip
+	mirrored nist-cavp "$pin" && return 0
+	curl -sSfL --retry 3 -o "$DL/sha.zip" "$src"
 	check "$DL/sha.zip" "$pin"
+	record nist-cavp zip "$src" "$pin" 'shabytetestvectors/SHA1*.rsp'
 	rm -rf "${DEST:?}/nist-cavp" && mkdir -p "$DEST/nist-cavp"
 	unzip -q -j "$DL/sha.zip" 'shabytetestvectors/SHA1*.rsp' -d "$DEST/nist-cavp"
 	stamp nist-cavp "$pin"
@@ -201,7 +291,7 @@ suite_guard() {
 		39ac797cabc157eeed58435a08593b2952bb6cb16fc394a2d383f447cc7b246e # Apache-2.0
 	url guard-eval xTRam1-safe-guard-prompt-injection/test.parquet \
 		$HF/xTRam1/safe-guard-prompt-injection/resolve/a3a877d608f37b7d20d9945671902df895ecdb46/data/test-00000-of-00001.parquet \
-		99981a32fa354d9f541aea7214c15fed258c67639dcb3da5751968b043d8f742 # no licence stated
+		99981a32fa354d9f541aea7214c15fed258c67639dcb3da5751968b043d8f742 origin # no licence stated
 	url guard-eval rikka-snow-prompt-injection-multilingual/test.parquet \
 		$HF/rikka-snow/prompt-injection-multilingual/resolve/f1ad1f3dd44581f53a4c67e96a9dde2fb419ee5b/data/test-00000-of-00001.parquet \
 		1a818fe902cd698aae462ace939c3c886a7c0d3168f8babc09ab62a78ffb9d16 # MIT
@@ -239,14 +329,18 @@ suite_crs() { # the same release whole enough to run (rules, setup, regression
 suite_zstd() { # facebook/zstd v1.5.7 (BSD-3-Clause): the golden decompression
 	# files, and frames from its decodecorpus generator (every block, literals
 	# and sequences mode of RFC 8878), for tools/compare/tests/zstd.rs. The
-	# generator is built from the same pinned source when a C compiler is
-	# found; its output is fixed by the seed.
+	# mirror holds both; from upstream, the generator is built from the same
+	# pinned source when a C compiler is found. Its output is fixed by the seed.
 	local commit=f8745da6ff1ad1e7bab384bd1f9d742439278e99 n=300
 	local pin="facebook/zstd@$commit decodecorpus -s1 -n$n"
 	fresh zstd "$pin" && return 0
+	mirrored zstd "$pin" && return 0
 	local tgz=$DL/zstd.tgz src=$DL/zstd top=zstd-$commit
+	local sum=4b0bd1f0cfb25e61b9103c35f27395530ff5b4c0d2513a00fd745849e85ea52c
 	curl -sSfL --retry 3 -o "$tgz" "https://codeload.github.com/facebook/zstd/tar.gz/$commit"
-	check "$tgz" 4b0bd1f0cfb25e61b9103c35f27395530ff5b4c0d2513a00fd745849e85ea52c
+	check "$tgz" "$sum"
+	record zstd github "facebook/zstd@$commit" "$sum" \
+		'LICENSE tests/golden-decompression tests/golden-decompression-errors'
 	mkdir -p "$src"
 	tar xzf "$tgz" -C "$src" --strip-components=1 --no-same-owner --no-same-permissions \
 		"$top/LICENSE" "$top/lib" "$top/programs" "$top/tests/decodecorpus.c" \
@@ -265,6 +359,7 @@ suite_zstd() { # facebook/zstd v1.5.7 (BSD-3-Clause): the golden decompression
 		mkdir -p "$DEST/zstd/decodecorpus/z" "$DEST/zstd/decodecorpus/o"
 		"$DL/decodecorpus" -s1 -n$n -p"$DEST/zstd/decodecorpus/z/" \
 			-o"$DEST/zstd/decodecorpus/o/" >/dev/null
+		record zstd generated "decodecorpus -s1 -n$n" - decodecorpus
 	else
 		echo "fetch.sh: zstd: no C compiler; golden files only" >&2
 		pin="facebook/zstd@$commit"
@@ -276,23 +371,28 @@ suite_coraza() { # corazawaf/coraza v3.9.0 (Apache-2.0): its engine test profile
 	# (testing/engine) for crates/wafi-modsec/tests/ext_coraza_engine.rs
 	# (WAFI_TEST_CORAZA is $DEST/coraza), dumped with Go by
 	# coraza-profiles.sh from the pinned source and checked against the
-	# dump's own SHA-256 (the dump is deterministic); without Go, nothing.
+	# dump's own SHA-256 (the dump is deterministic); from upstream without
+	# Go, nothing.
 	local commit=c2d25b483ce63d7162c4798600bf3eccb8003272 # tag v3.9.0
 	local dump=d0421fb56f67408c0c4d03a80eb1bd388c7ef24127a9997f9414dfc818f96e6a
 	local pin="corazawaf/coraza@$commit profiles $dump"
 	fresh coraza "$pin" && return 0
+	mirrored coraza "$pin" && return 0
 	if ! command -v go >/dev/null; then
 		echo "fetch.sh: coraza: no Go; the profiles are not dumped" >&2
 		return 0
 	fi
 	local tgz=$DL/coraza.tgz src=$DL/coraza
+	local sum=202afd4a6c747ca59271f202ccb747177248c0a7f7c4d82450080639486c4644
 	curl -sSfL --retry 3 -o "$tgz" "https://codeload.github.com/corazawaf/coraza/tar.gz/$commit"
-	check "$tgz" 202afd4a6c747ca59271f202ccb747177248c0a7f7c4d82450080639486c4644
+	check "$tgz" "$sum"
+	record coraza github "corazawaf/coraza@$commit" "$sum" 'LICENSE testing/testdata'
 	mkdir -p "$src"
 	tar xzf "$tgz" -C "$src" --strip-components=1 --no-same-owner --no-same-permissions
 	rm -rf "${DEST:?}/coraza"
 	"$(dirname "$0")/coraza-profiles.sh" "$src" "$DEST/coraza" >/dev/null
 	check "$DEST/coraza/profiles.json" "$dump"
+	record coraza generated "coraza-profiles.sh (testing/engine)" "$dump" profiles.json
 	cp "$src/LICENSE" "$DEST/coraza/"
 	stamp coraza "$pin"
 }
@@ -310,11 +410,15 @@ suite_guard_model() { # the guard's prompt-injection model (Apache-2.0) at the
 	# DEFAULT_FILES: ("name", "sha256") pairs, one string per line.
 	sed -n '/^pub const DEFAULT_FILES/,/^];/p' "$src" | grep -oE '"[^"]+"' | tr -d '"' | paste - - |
 		while read -r name sum; do
-			url guard-model "$name" "https://huggingface.co/$repo/resolve/$rev/$name" "$sum"
+			url guard-model "$name" "https://huggingface.co/$repo/resolve/$rev/$name" "$sum" origin
 		done
 }
 
 ALL=(json modsecurity libinjection test262 maxmind yaml html wpt rfc cavp hiredis safetensors jsts ucd crs_tests crs zstd coraza)
-for s in "${@:-${ALL[@]}}"; do
+start=$SECONDS
+for s in "${SUITES[@]:-${ALL[@]}}"; do
 	"suite_$s"
 done
+from=upstream
+[[ $SOURCE == mirror ]] && from="the mirror ($MIRROR_REPO@${MIRROR_REV:0:12})"
+echo "fetch.sh: done in $((SECONDS - start))s from $from"
