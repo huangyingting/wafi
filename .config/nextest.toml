@@ -20,6 +20,16 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 filter = "test(/(^|::)deployments_share_threat_intelligence$/) | test(/(^|::)http3_serves_the_same_router$/)"
 retries = 2
 
+# The tests that time how work grows with input (their names say linear
+# or grow: four times the input in at most so many times the time) run
+# alone, first (so that no slot waits idle for one). Beside other tests
+# starting and stopping, one size could be timed on a busy machine and the
+# other on an idle one.
+[[profile.default.overrides]]
+filter = "test(/linear|grow/)"
+threads-required = "num-test-threads"
+priority = 100
+
 # The conformance runners print their counts: kept in the output when they
 # pass, as cargo test -- --nocapture shows them.
 [[profile.default.overrides]]

@@ -133,6 +133,14 @@ Its settings are in `.config/nextest.toml`:
   up to two more tries. A pass on a retry is reported as `FLAKY`, in the
   output and in the summary line (`1 passed (1 flaky)`), and the gate's
   report keeps those lines. No other test is retried.
+- **The growth tests run alone.** A test that times how work grows with
+  its input (four times the input in at most so many times the time) has
+  `linear` or `grow` in its name, and runs with no other test beside it
+  (`threads-required`), before the others (`priority`, so that no core
+  waits idle for one): otherwise one size could be timed on a busy machine
+  and the other on an idle one, as `bodies_grow_linearly` once was on CI.
+  There are about 50; running them alone adds about 30 seconds to the
+  workspace's 63 on an 8-core machine.
 - **The conformance runners' counts.** The `ext_*` runners and the CRS
   corpus print their counts; nextest keeps a passing test's output for
   them, as `cargo test -- --nocapture` showed it.
