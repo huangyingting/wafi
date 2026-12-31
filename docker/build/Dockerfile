@@ -18,7 +18,7 @@ COPY scripts/dev/install-tools.sh /usr/local/bin/install-tools.sh
 # Azure): archive.ubuntu.com is often several times slower from there.
 RUN sed -i 's|http://archive.ubuntu.com/|http://azure.archive.ubuntu.com/|; s|http://security.ubuntu.com/|http://azure.archive.ubuntu.com/|' \
     /etc/apt/sources.list.d/ubuntu.sources
-RUN install-tools.sh base build clang valgrind redis pcre2 fuzzy \
+RUN install-tools.sh base build clang valgrind redis pcre2 fuzzy modsec \
   && rm -rf /var/lib/apt/lists/* /var/cache/apt/*
 
 # Rust stable and nightly with the cargo tools, in /opt/rust (read-only to

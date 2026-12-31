@@ -35,6 +35,8 @@
 #             the packaged service is stopped)
 #   pcre2     libpcre2-dev (the regex reference program)
 #   fuzzy     libfuzzy-dev (the ssdeep reference program)
+#   modsec    libmodsecurity's build dependencies (the WAF engine
+#             comparison builds it: scripts/perf/waf-engine/run.sh)
 #
 # Everything downloaded is pinned by version and checked against its
 # SHA-256 below; the apt packages are Ubuntu 24.04's (the series pins
@@ -84,12 +86,13 @@ declare -A APT=(
   [redis]="redis-server redis-tools"
   [pcre2]="libpcre2-dev"
   [fuzzy]="libfuzzy-dev"
+  [modsec]="libxml2-dev libyajl-dev libcurl4-openssl-dev liblmdb-dev libmaxminddb-dev zlib1g-dev"
   # What Chrome links (readelf -d), by its Ubuntu 24.04 package names.
   [chrome]="libglib2.0-0t64 libnspr4 libnss3 libatk1.0-0t64 libatk-bridge2.0-0t64 libatspi2.0-0t64
     libdbus-1-3 libcups2t64 libexpat1 libxcb1 libxkbcommon0 libasound2t64 libgbm1 libx11-6 libxext6
     libcairo2 libpango-1.0-0 libudev1 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 fonts-liberation"
 )
-ALL=(base build clang valgrind redis pcre2 fuzzy rust nightly nextest fuzz deny llvm-cov node go chrome docker)
+ALL=(base build clang valgrind redis pcre2 fuzzy modsec rust nightly nextest fuzz deny llvm-cov node go chrome docker)
 
 ARCH=$(uname -m)
 case $ARCH in x86_64 | aarch64) ;; *) echo "install-tools.sh: unsupported $ARCH" >&2; exit 1 ;; esac
@@ -247,6 +250,7 @@ versions() {
   v clang --version
   v ld.lld --version
   v pkg-config --modversion --print-errors libpcre2-8
+  v sh -c 'test -f /usr/include/yajl/yajl_parse.h && test -f /usr/include/lmdb.h && echo modsec build dependencies'
   v zstd --version
   v jq --version
   v python3 --version
