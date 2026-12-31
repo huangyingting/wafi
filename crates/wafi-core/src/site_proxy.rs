@@ -19,6 +19,7 @@ use crate::reqlog::RequestRecord;
 use crate::scope::ScopeKey;
 use crate::security::RequestContext;
 use crate::security::audit::SecurityEvent;
+use crate::security::logins::LoginRequest;
 use crate::sites::{RouteMatch, Site};
 use crate::waf::{Mode, RequestHead};
 
@@ -837,6 +838,11 @@ async fn handle_inner(
     // HTTP/2 bodies need neither Content-Length nor Transfer-Encoding; the
     // body stream itself knows whether anything follows the headers.
     let has_body = crate::edge_guard::declares_body(req.headers(), req.body());
+    // A declared login endpoint (`security::logins`): its credentials are
+    // read before the request is forwarded.
+    let login_endpoint = has_body
+        .then(|| policy.logins.find(&site.name, req.method(), path).cloned())
+        .flatten();
     // The responses of every matched operation are inspected, with a request
     // body or not.
     let api_matched = req.extensions().get::<crate::api::ApiOperation>().cloned();
@@ -870,13 +876,41 @@ async fn handle_inner(
         && inspection.as_ref().is_some_and(|i| i.inspect_responses);
     let api_violations: Vec<crate::api::ContractDeviation>;
     let mut graphql_refusal: Option<crate::api::GraphQlRefusal> = None;
+    let inspect_body = mode != Mode::Off
+        || antivirus.is_some()
+        || api_operation.is_some()
+        || api_generic_body
+        || graphql_guard.is_some();
+    // What the body of a login names, held until the application answers.
+    let mut login: Option<LoginRequest> = None;
     if has_body
-        && (mode != Mode::Off
-            || antivirus.is_some()
-            || api_operation.is_some()
-            || api_generic_body
-            || graphql_guard.is_some())
+        && !inspect_body
+        && let Some(endpoint) = &login_endpoint
+        && let Some(unread) = body.take()
     {
+        let wait = Duration::from_millis(app.config.edge.body_read_timeout_ms);
+        let wait = route.total_timeout.map_or(wait, |tot| {
+            wait.min(tot.saturating_sub(req_start.elapsed()))
+        });
+        let (request, read) = Box::pin(policy.logins.read_unchecked(
+            &app,
+            endpoint,
+            &parts.headers,
+            unread,
+            site.max_body_bytes,
+            wait,
+        ))
+        .await;
+        login = request;
+        match read {
+            Ok((bytes, permit)) => {
+                buffered = Some(bytes);
+                _mem_permit = Some(permit);
+            }
+            Err(stream) => body = Some(stream),
+        }
+    }
+    if has_body && inspect_body {
         use wafi_common::future::StreamExt;
         crate::edge_guard::ensure_request_id(&mut ctx);
         let initial_reserve = declared.unwrap_or(0);
@@ -1054,6 +1088,11 @@ async fn handle_inner(
             }
             Err(refused) => return refused,
         }
+        if let Some(endpoint) = &login_endpoint {
+            login = policy
+                .logins
+                .read(endpoint, &parts.headers, Some(&inspected));
+        }
         if keep_waf_decoded {
             waf_request_body = Some(inspected);
             _waf_decoded_permit = _decoded_permit;
@@ -1202,8 +1241,11 @@ async fn handle_inner(
     // Preserve client `parts.headers` whenever API security is enabled so BOLA
     // response provenance (`Cookie` session identity) and post-upstream
     // `SecurityEvent` logs see the original headers rather than an emptied map.
-    let keep_original_headers =
-        inspect_responses || leaks.is_on() || route.balancer.is_cookie() || api.is_some();
+    let keep_original_headers = inspect_responses
+        || leaks.is_on()
+        || route.balancer.is_cookie()
+        || api.is_some()
+        || login.is_some();
     let mut headers = if keep_original_headers {
         upstream_headers(&app, &parts.headers, ip, &ctx.host, false)
     } else {
@@ -1523,6 +1565,17 @@ async fn handle_inner(
                 }
                 let code = resp.status();
                 let (response_parts, response_body) = resp.into_parts();
+                if let Some(login) = &login {
+                    crate::edge_guard::ensure_request_id(&mut ctx);
+                    login.answered(
+                        &app,
+                        &site.name,
+                        &ctx,
+                        (parts.method.as_str(), &parts.uri, &parts.headers),
+                        code.as_u16(),
+                        &response_parts.headers,
+                    );
+                }
                 let mut response_body = response_body;
                 let total_deadline = route.total_timeout.map(|tot| req_start + tot);
                 response_body.apply_stream_timeouts(route.idle_timeout, total_deadline);

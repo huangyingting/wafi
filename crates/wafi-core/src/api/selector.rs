@@ -209,9 +209,28 @@ fn scan_urlencoded(
     }
 }
 
+/// Whether applications may read a multipart body otherwise than parsed.
+pub(crate) fn multipart_ambiguous(parsed: &wafi_modsec::variables::Multipart) -> bool {
+    let f = &parsed.flags;
+    parsed.error.is_some()
+        || f.fatal
+        || f.boundary_whitespace
+        || f.missing_semicolon
+        || f.data_before
+        || f.data_after
+        || f.lf_line
+        || f.header_folding
+        || f.invalid_header_folding
+        || f.duplicate_part_header
+        || f.invalid_quoting
+        || f.invalid_part
+        || f.file_limit_exceeded
+        || f.nested_multipart
+}
+
 /// The media type as the most lenient reader cuts it, and whether its
 /// `charset` is one every reader decodes alike.
-fn media(content_type: &str) -> (String, bool) {
+pub(crate) fn media(content_type: &str) -> (String, bool) {
     let essence = content_type
         .split([';', ',', ' ', '\t'])
         .find(|t| !t.is_empty())
@@ -229,11 +248,11 @@ fn media(content_type: &str) -> (String, bool) {
     (essence, charset_ok)
 }
 
-fn is_json(essence: &str) -> bool {
+pub(crate) fn is_json(essence: &str) -> bool {
     essence == "application/json" || essence.ends_with("+json")
 }
 
-fn strip_bom(body: &[u8]) -> &[u8] {
+pub(crate) fn strip_bom(body: &[u8]) -> &[u8] {
     body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body)
 }
 
@@ -360,22 +379,7 @@ impl Selector {
                     body,
                     None,
                 );
-                let f = &parsed.flags;
-                if parsed.error.is_some()
-                    || f.fatal
-                    || f.boundary_whitespace
-                    || f.missing_semicolon
-                    || f.data_before
-                    || f.data_after
-                    || f.lf_line
-                    || f.header_folding
-                    || f.invalid_header_folding
-                    || f.duplicate_part_header
-                    || f.invalid_quoting
-                    || f.invalid_part
-                    || f.file_limit_exceeded
-                    || f.nested_multipart
-                {
+                if multipart_ambiguous(&parsed) {
                     reading.unread("a multipart body applications may read differently");
                     return;
                 }

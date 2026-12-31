@@ -118,36 +118,43 @@ pub fn work(text: &str) -> u32 {
     u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]).leading_zeros()
 }
 
+/// A 32-byte secret kept in `dir/<name>` (hex, mode 0600), made on first
+/// use; a fresh one without a directory.
+pub(crate) fn state_key(dir: Option<&Path>, name: &str) -> anyhow::Result<[u8; 32]> {
+    let mut secret = [0u8; 32];
+    if let Some(dir) = dir {
+        let path = dir.join(name);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let bytes = wafi_common::hex::decode(text.trim())?;
+                anyhow::ensure!(
+                    bytes.len() == 32,
+                    "{} is not a 32-byte hex key",
+                    path.display()
+                );
+                secret.copy_from_slice(&bytes);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                getrandom::fill(&mut secret).map_err(|e| anyhow::anyhow!("{e}"))?;
+                wafi_common::util::atomic_write(
+                    &path,
+                    wafi_common::hex::encode(secret).as_bytes(),
+                    0o600,
+                )?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        getrandom::fill(&mut secret).map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    Ok(secret)
+}
+
 impl Challenger {
     /// Key from `dir/challenge.key`, created on first use; an ephemeral key
     /// without a state directory.
     pub fn open(dir: Option<&Path>) -> anyhow::Result<Self> {
-        let mut secret = [0u8; 32];
-        if let Some(dir) = dir {
-            let path = dir.join("challenge.key");
-            match std::fs::read_to_string(&path) {
-                Ok(text) => {
-                    let bytes = wafi_common::hex::decode(text.trim())?;
-                    anyhow::ensure!(
-                        bytes.len() == 32,
-                        "{} is not a 32-byte hex key",
-                        path.display()
-                    );
-                    secret.copy_from_slice(&bytes);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    getrandom::fill(&mut secret).map_err(|e| anyhow::anyhow!("{e}"))?;
-                    wafi_common::util::atomic_write(
-                        &path,
-                        wafi_common::hex::encode(secret).as_bytes(),
-                        0o600,
-                    )?;
-                }
-                Err(e) => return Err(e.into()),
-            }
-        } else {
-            getrandom::fill(&mut secret).map_err(|e| anyhow::anyhow!("{e}"))?;
-        }
+        let secret = state_key(dir, "challenge.key")?;
         Ok(Self {
             key: hmac::Key::new(hmac::HMAC_SHA256, &secret),
         })

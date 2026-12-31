@@ -836,6 +836,13 @@ pub async fn api_inventory(
             if let Some(sensitive) = &api.sensitive {
                 body["sensitive_data"] = sensitive.summary();
             }
+            // Login endpoints not yet declared (`security::logins`).
+            gw.app
+                .security
+                .policy
+                .load()
+                .logins
+                .suggest(&q.site, &mut body);
             Json(body).into_response()
         }
         Err(response) => response,

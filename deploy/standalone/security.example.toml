@@ -195,6 +195,18 @@ waf = { disable_rules = ["942440"] }    # appended to the profile's
 # raw_body = true
 # allowed_content_types = ["multipart/form-data", "image/jpeg", "image/png", "application/pdf"]
 
+# Login endpoints of site app (proxy sites): the outcome of each attempt is
+# counted and audited, the user name as an HMAC under
+# <state_dir>/account.key. Passwords are never written.
+# [[sites.app.logins]]
+# path = "/api/login"
+# username = "$.email"                 # $.a.b: JSON; a name: a form field
+# password = "$.password"
+# success = { status = [200], set_cookie = "session" }
+# failure = { status = [401, 403] }
+# [account]
+# log_usernames = false
+
 # The route "/ai/v1/" of site app is served by the LLM API (kind = "llm"):
 # the built-in "llm" profile, personal data blocked on this route.
 # [sites.app.routes."/ai/v1/"]

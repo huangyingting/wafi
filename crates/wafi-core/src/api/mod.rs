@@ -35,7 +35,7 @@ mod inventory;
 pub(crate) mod kinds;
 mod openapi;
 pub mod protocols;
-mod selector;
+pub(crate) mod selector;
 pub mod sensitive;
 mod shapes;
 

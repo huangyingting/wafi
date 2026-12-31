@@ -41,6 +41,7 @@ pub struct Metrics {
     pub response_leak_scans: IntCounterVec,
     pub response_leak_findings: IntCounterVec,
     pub csp_reports: IntCounterVec,
+    pub logins: IntCounterVec,
     pub tcp_connections: IntCounterVec,
     pub tcp_active: IntGaugeVec,
     pub tcp_bytes: IntCounterVec,
@@ -249,6 +250,14 @@ impl Metrics {
             &["result"],
         )
         .unwrap();
+        let logins = IntCounterVec::new(
+            Opts::new(
+                "logins_total",
+                "Answered requests to declared login endpoints, by site, kind and outcome",
+            ),
+            &["site", "kind", "outcome"],
+        )
+        .unwrap();
         let tcp_connections = IntCounterVec::new(
             Opts::new(
                 "tcp_connections_total",
@@ -443,6 +452,7 @@ impl Metrics {
             Box::new(tap_requests.clone()),
             Box::new(response_leak_findings.clone()),
             Box::new(csp_reports.clone()),
+            Box::new(logins.clone()),
             Box::new(tcp_connections.clone()),
             Box::new(tcp_active.clone()),
             Box::new(tcp_bytes.clone()),
@@ -503,6 +513,7 @@ impl Metrics {
             tap_requests,
             response_leak_findings,
             csp_reports,
+            logins,
             tcp_connections,
             tcp_active,
             tcp_bytes,

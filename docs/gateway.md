@@ -3666,6 +3666,68 @@ other instances through Redis):
 | `POST`, `DELETE /admin/v1/api/endpoints?site=...` | add (or promote a discovered endpoint into the contract) or retire single endpoints |
 | `POST /admin/v1/api/inventory/block?site=...` | block a shadow or zombie endpoint at once, as a virtual patch |
 
+#### Login endpoints
+
+A site's login, signup and password-change endpoints, declared in the
+security policy, so that the gateway knows a request is a login, who tried
+and how the application answered. Nothing is refused: each attempt is
+counted and audited, for the account checks to build on. Off unless
+declared; proxy sites only, per site (not per route).
+
+```toml
+[[sites.app.logins]]
+path = "/api/login"                  # the path, after the site's rewrites
+method = "POST"                      # POST (default), PUT or PATCH
+kind = "login"                       # login (default) | signup | change_password
+username = "$.email"                 # $.a.b: a JSON member; a name: a form field
+password = "$.password"              # defaults "username", "password"
+success = { status = [200], set_cookie = "session" }
+failure = [{ status = [401, 403] }, { location = "/login?error*" }]
+
+[[sites.app.logins]]                 # an OAuth token endpoint:
+path = "/oauth/token"                # only grant_type=password counts
+oauth_password_grant = true
+success = { status = [200] }
+failure = { status = [400, 401] }
+
+[account]
+log_usernames = false                # default: only HMACs are written
+```
+
+- **Matching:** the method and the path after the site's rewrites,
+  normalised as routes are (percent-decoded, `..` resolved, `;` parameters
+  dropped), with or without a trailing `/`, without regard to case
+  where the site's `path_case` is `insensitive`. Requests without a body are
+  not counted.
+- **Credentials:** read from urlencoded forms, multipart fields and JSON
+  (names compared without case; decompressed first), from the body the
+  other checks already hold, else read ahead and then forwarded unchanged.
+  A body over 256 KiB (or `max_body_bytes`), of another or no type, in a
+  charset other than UTF-8, that does not parse, or that names a field
+  twice has no credentials: the attempt is counted as `unknown`.
+- **Outcome:** judged from the application's answer (not the gateway's).
+  A rule's conditions (`status`, `location`, `set_cookie`, `headers = {
+  "x-auth" = "fail*" }`) all hold; a list of rules needs one. `failure` is
+  tried first, then `success`; neither: `unknown`. `location` and header
+  values take `*`; a `location` starting with `/` matches the path of an
+  absolute URL too; a cookie set empty or with `Max-Age=0` does not count.
+- **Records:** `wafi_gateway_logins_total{site,kind,outcome}`, and an audit
+  event (source `login`, rule `login.<kind>`, action `log`) with the outcome
+  and `user=<HMAC-SHA256>` of the user name (trimmed, NFKC, lower case).
+  The key is `<state_dir>/account.key`, made on first use: give every
+  gateway the same file, as `challenge.key`, or their HMACs differ (without
+  a `state_dir` they also change at restart). `[account] log_usernames =
+  true` adds `username=` as sent to the audit event.
+- **Passwords** are held in memory while the request is in flight and never
+  written; the audit record of a WAF match names rules, not values. A
+  ModSecurity audit log that your own rules turn on (`SecAuditEngine`)
+  writes bodies: name the password field in `sanitiseArg` there.
+
+With API discovery on (`[sites.<name>.api] discover`), the inventory marks
+endpoints whose request bodies had a password field and suggests the
+`[[sites.<name>.logins]]` entry for those not declared
+(`login_suggestion`); nothing is applied.
+
 ### Operators, policy versions, false positives, virtual patches
 
 **The console** (`/admin/ui/` on `admin_listen`): an overview (requests

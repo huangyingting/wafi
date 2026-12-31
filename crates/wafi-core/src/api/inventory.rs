@@ -278,6 +278,9 @@ struct Endpoint {
     sensitive_fields: BTreeMap<(String, String), u64>,
     /// What each field's values look like (#197).
     shapes: Shapes,
+    /// The password field (and user name field) a request body had: a login
+    /// endpoint the operator may declare (#65).
+    login_fields: Option<(String, Option<String>)>,
     first: u64,
     last: u64,
 }
@@ -540,6 +543,23 @@ impl Inventory {
             for (field, value) in values {
                 entry.shapes.observe(&field, &value, source);
             }
+        }
+    }
+
+    /// Note a request body with a password field, for the login endpoint
+    /// suggestion. Only for an endpoint already recorded.
+    pub fn observe_login_fields(&self, method: &str, path: &str, json: bool, body: &[u8]) {
+        if !matches!(method, "POST" | "PUT" | "PATCH") {
+            return;
+        }
+        let key = (method.to_string(), template(path));
+        if !self.endpoints.contains_key(&key) {
+            return;
+        }
+        if let Some(fields) = login_fields(json, body)
+            && let Some(mut entry) = self.endpoints.get_mut(&key)
+        {
+            entry.login_fields = Some(fields);
         }
     }
 
@@ -830,6 +850,9 @@ impl Inventory {
                 "query_params": v.params,
                 "headers": v.headers,
                 "content_types": v.content_types,
+                "login_fields": v.login_fields.as_ref().map(|(password, username)| {
+                    json!({"password": password, "username": username})
+                }),
                 "distinct_sources": distinct_sources,
                 "top_sources": top_sources_json,
                 "first_seen": v.first,
@@ -1136,6 +1159,54 @@ impl Inventory {
         }
         doc
     }
+}
+
+const PASSWORD_NAMES: &[&str] = &["password", "passwd", "pwd"];
+const USERNAME_NAMES: &[&str] = &["username", "email", "user", "login", "userid", "user_name"];
+
+/// The password field and user name field of a login-like body, as the
+/// selectors of `[[sites.<name>.logins]]`.
+fn login_fields(json: bool, body: &[u8]) -> Option<(String, Option<String>)> {
+    fn named<'a>(names: impl Iterator<Item = &'a str>, wanted: &[&str]) -> Option<&'a str> {
+        let mut names = names;
+        names.find(|n| wanted.iter().any(|w| n.eq_ignore_ascii_case(w)))
+    }
+    if !json {
+        let names: Vec<String> = body
+            .split(|&b| b == b'&')
+            .take(64)
+            .map(|pair| {
+                let name = pair.split(|&b| b == b'=').next().unwrap_or_default();
+                let name = wafi_common::codec::percent::decode_form_part(name);
+                String::from_utf8_lossy(&name).into_owned()
+            })
+            .collect();
+        let password = named(names.iter().map(String::as_str), PASSWORD_NAMES)?;
+        let username = named(names.iter().map(String::as_str), USERNAME_NAMES);
+        return Some((password.to_string(), username.map(str::to_string)));
+    }
+    let root: Value = wafi_common::json::from_slice(body).ok()?;
+    // The top level, or one object inside it (`{"user": {...}}`).
+    let top = root.as_object()?;
+    let nested = top
+        .iter()
+        .filter_map(|(k, v)| Some((format!("$.{k}."), v.as_object()?)));
+    std::iter::once(("$.".to_string(), top))
+        .chain(nested)
+        .find_map(|(prefix, object)| {
+            let strings = || {
+                object
+                    .iter()
+                    .filter(|(_, v)| v.as_str().is_some())
+                    .map(|(k, _)| k.as_str())
+            };
+            let password = named(strings(), PASSWORD_NAMES)?;
+            let username = named(strings(), USERNAME_NAMES);
+            Some((
+                format!("{prefix}{password}"),
+                username.map(|u| format!("{prefix}{u}")),
+            ))
+        })
 }
 
 #[cfg(test)]

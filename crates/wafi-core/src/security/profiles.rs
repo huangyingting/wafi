@@ -121,6 +121,9 @@ pub struct SiteAttachment {
     pub scan_uploads: Option<bool>,
     pub websocket: Option<toml::Table>,
     pub client_scripts: Option<toml::Table>,
+    /// Login endpoints (`super::logins`), per site.
+    #[serde(default)]
+    pub logins: Vec<super::logins::LoginConfig>,
     /// By the route's `path` in gateway.toml.
     #[serde(default)]
     pub routes: BTreeMap<String, Layer>,

@@ -75,6 +75,9 @@ pub struct PolicyFile {
     pub client_checks: Option<ClientChecks>,
     /// Threat intelligence export on the public listener (`/.wafi/intel`).
     pub intel: Option<IntelConfig>,
+    /// What the account protections record (`[account]`).
+    #[serde(default)]
+    pub account: super::logins::AccountConfig,
     /// Sections of extension modules, compiled by them (a module's
     /// capability, `llm`, is a key of profiles and attachments instead).
     #[serde(skip)]
@@ -770,6 +773,8 @@ pub struct Policy {
     /// A rule asks for HTTP/2 fingerprints.
     pub uses_h2: bool,
     pub intel: Option<IntelExport>,
+    /// Login endpoints by site (`[[sites.<name>.logins]]`).
+    pub logins: super::logins::Logins,
     /// Compiled sections of extension modules, by section name.
     pub parts: HashMap<String, crate::ext::PolicyPart>,
     /// Compiled capabilities of modules (`llm`) by scope, for the scopes a
@@ -1845,8 +1850,17 @@ impl Policy {
         if modes.values().all(|m| *m == default_mode) {
             modes.clear();
         }
+        let logins = super::logins::Logins::compile(
+            file.sites
+                .iter()
+                .map(|(name, a)| (name.as_str(), a.logins.as_slice())),
+            file.account,
+            config,
+            previous.map(|p| &p.logins),
+        )?;
         Ok(Self {
             intel,
+            logins,
             client_checks: file.client_checks,
             checks_clients,
             uses_h2,

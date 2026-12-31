@@ -18,6 +18,7 @@ pub mod feeds;
 pub mod geo;
 pub mod ipset;
 pub mod ja4;
+pub mod logins;
 pub mod patches;
 pub mod policy;
 pub mod profiles;

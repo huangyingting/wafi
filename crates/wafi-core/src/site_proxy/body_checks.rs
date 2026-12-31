@@ -603,12 +603,17 @@ impl BodyChecks<'_> {
     /// deviations to act on after the others (detect mode records them, block
     /// mode refuses).
     /// Feed the API inventory what the body's fields look like, where it
-    /// learns (`discover`): for kind suggestions, never for verdicts.
+    /// learns (`discover`): for kind and login suggestions, never for
+    /// verdicts.
     fn observe_shapes(&self, body: &Bytes) {
         let json = self
             .content_type
             .is_some_and(crate::api::is_json_content_type);
-        if !self.body_read || !json || body.len() > 128 * 1024 {
+        let form = self.content_type.is_some_and(|ct| {
+            let essence = ct.split(';').next().unwrap_or_default().trim();
+            essence.eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        });
+        if !self.body_read || !(json || form) || body.len() > 128 * 1024 {
             return;
         }
         let policy = self.app.security.policy.load();
@@ -616,8 +621,12 @@ impl BodyChecks<'_> {
             && api.config.discover
         {
             let path = crate::security::policy::normalize_path(self.parts.uri.path());
+            let method = self.parts.method.as_str();
+            if json {
+                api.inventory.observe_body(method, &path, body, self.ip);
+            }
             api.inventory
-                .observe_body(self.parts.method.as_str(), &path, body, self.ip);
+                .observe_login_fields(method, &path, json, body);
         }
     }
 
