@@ -12,8 +12,11 @@
 # slowhttptest's own last sample says how many attack connections were still
 # open (pending/connected) or closed by the proxy at the end, and its
 # per-second samples when half and 99% of them had been closed (null: not
-# within the window); one JSON line per run in $OUT/slowhttp.jsonl, the
-# per-second CSV in $OUT/slowhttp/. The window has to pass every engine's
+# within the window). slowhttptest ends a test early once no connection is
+# left, so a run that ended before the window (ended_s) had all of them
+# closed a second later at the latest, whatever its last sample still
+# counts. One JSON line per run in $OUT/slowhttp.jsonl, the per-second CSV
+# in $OUT/slowhttp/. The window has to pass every engine's
 # header, body and send deadlines for their closing behaviour to show: 150 s
 # by default (WaFi 10 s headers, 30 s body, 60 s send; nginx 60 s).
 #
@@ -58,11 +61,12 @@ for engine in "${ENGINES[@]}"; do
     # slowhttptest's CSV: seconds, closed, pending, connected, service available.
     cp "$OUT/.attack" "$OUT/slowhttp/$engine-$attack.csv"
     n=$CONNS; [ "$attack" != range ] || n=1000
-    a=$(awk -F, -v n="$n" 'NF >= 5 && $1 ~ /^[0-9]+$/ {
+    a=$(awk -F, -v n="$n" -v secs="$SECS" 'NF >= 5 && $1 ~ /^[0-9]+$/ {
           if (h == "" && $2 >= n / 2) h = $1; if (f == "" && $2 >= n * 0.99) f = $1
-          c = $2; p = $3; k = $4; v = $5; seen = 1 }
-        END { if (seen) printf "{\"closed\":%d,\"pending\":%d,\"connected\":%d,\"available\":%d,\"half_closed_s\":%s,\"all_closed_s\":%s}",
-              c, p, k, v, h == "" ? "null" : h, f == "" ? "null" : f }' "$OUT/.attack")
+          c = $2; p = $3; k = $4; v = $5; s = $1; seen = 1 }
+        END { if (f == "" && s < secs - 1) f = s + 1
+              if (seen) printf "{\"closed\":%d,\"pending\":%d,\"connected\":%d,\"available\":%d,\"half_closed_s\":%s,\"all_closed_s\":%s,\"ended_s\":%d}",
+              c, p, k, v, h == "" ? "null" : h, f == "" ? "null" : f, s }' "$OUT/.attack")
     [ -n "$a" ] || a='{}'
     echo "$legit" | jq -c --argjson s "$stats" --argjson a "$a" --arg e "$engine" --arg at "$attack" \
       '{kind: "slowhttp", engine: $e, attack: $at, legit_rps: .rps, legit_p99_us: .p99_us,

@@ -232,16 +232,16 @@ def protx_tables(card, run):
         sl[r["attack"]][base(r["engine"])] = r["legit_rps"]
         sl99[r["attack"]][base(r["engine"])] = round(r["legit_p99_us"] / 1000, 1) if r.get("legit_p99_us") else None
         a = r.get("attacker") or {}
-        if "half_closed_s" in a:
-            slc[r["attack"]][base(r["engine"])] = a["closed"]
+        if "all_closed_s" in a:
+            slc[r["attack"]][base(r["engine"])] = a["all_closed_s"]
     if sl:
         card.table("4. Resilience", "R6 slowhttptest: legitimate requests served during the attack",
                    sorted(sl.items()), "of 100/s wanted", True, "slowhttp.jsonl")
         card.table("4. Resilience", "R6 slowhttptest: legitimate p99 during the attack",
                    sorted(sl99.items()), "ms", False, "slowhttp.jsonl")
     if slc:
-        card.table("4. Resilience", "R6 slowhttptest: attack connections the proxy closed within the window",
-                   sorted(slc.items()), "connections", True, "slowhttp.jsonl")
+        card.table("4. Resilience", "R6 slowhttptest: seconds until the proxy had closed every attack connection",
+                   sorted(slc.items()), "s", False, "slowhttp.jsonl", "-: some still open at the end of the window")
     gs = load(run, "guardsets.jsonl")
     if gs:
         rows, fprs = [], []
