@@ -33,5 +33,6 @@ mod shipped;
 mod shutdown;
 mod sites;
 mod upstream_auth;
+mod usage;
 mod waf_reencode;
 mod websocket_hostile;

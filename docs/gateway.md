@@ -1862,7 +1862,8 @@ listed tenants, Entra's keys, the `tid` claim and the object ID as subject
 ### LLM routing
 
 `llm` sites and routes (in `wafi-gateway` only) serve the OpenAI API
-(`/v1/chat/completions`, `/v1/completions`, `/v1/models`), the same under
+(`/v1/chat/completions`, `/v1/completions`, `/v1/models`) and
+[`/v1/usage`](#a-callers-limits-and-usage), the same under
 `/openai/v1/`, the Azure OpenAI form
 (`/openai/deployments/{name}/chat/completions?api-version=...`, and
 `.../completions`), and a public `/healthz`. Clients name a public model;
@@ -1972,6 +1973,45 @@ Metrics: `wafi_gateway_node_waiting_requests` and
 `wafi_gateway_node_kv_cache_usage_permille` (per node, while the scrape is
 fresh), `wafi_gateway_node_scrape_failures_total` and
 `wafi_gateway_prefix_affinity_total{result="preferred"|"spilled"|"fallback"}`.
+
+#### A caller's limits and usage
+
+`GET /v1/usage`, with the caller's own API key or token, returns that
+caller's limits and what it has used, never another caller's:
+
+```json
+{
+  "object": "usage",
+  "key": { "id": "k_3fa91c07", "name": "team-a" },
+  "limits": { "requests_per_minute": 600, "tokens_per_minute": 1000000,
+              "max_concurrency": 32, "models": null, "enforced": "per_gateway" },
+  "concurrency": 2,
+  "usage": {
+    "minute": { "since": 1798759260, "requests": 4, "prompt_tokens": 812,
+                "completion_tokens": 390, "total_tokens": 1202,
+                "models": { "chat": { "requests": 4, "prompt_tokens": 812,
+                                      "completion_tokens": 390, "total_tokens": 1202 } } },
+    "day": { "...": "as minute" },
+    "month": { "...": "as minute" }
+  },
+  "source": "shared"
+}
+```
+
+* **Windows** are the current minute, day and month in UTC; `since` is when
+  the window began. Requests count when admitted (refused ones do not);
+  tokens when a request ends, as reported by the backend or, where it
+  reports none, estimated as the token quota counts them.
+* **`concurrency`** is the caller's requests in flight.
+* **Limits** are enforced by each gateway on its own (`per_gateway`), so
+  behind several gateways a caller may use more than one gateway's limit.
+  `models` is the key's allow-list (`null`: every model).
+* **`source`**: with `[security.redis]`, gateways add their counts to Redis
+  every second and `shared` figures cover all of them (another gateway's
+  last second may be missing). Otherwise, or while Redis cannot be reached
+  (`"shared_unavailable": true`), `local`: this gateway's own counts since
+  `since`. A restart loses counts not yet written (at most a second's), and
+  all local ones.
 
 
 ### Dynamic backend pool API

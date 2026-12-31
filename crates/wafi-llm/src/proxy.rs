@@ -31,6 +31,7 @@ use crate::limits::{Admission, Rejection};
 use crate::nodes::InflightGuard;
 use crate::routing::{ProviderRuntime, TargetKind};
 use crate::sse::{SseProcessor, Usage};
+use crate::usage::Tracked;
 use crate::validate::{Endpoint, Invalid, validate};
 
 const MAX_NON_STREAM_RESPONSE: usize = 16 * 1024 * 1024;
@@ -99,6 +100,8 @@ struct Finalizer {
     started: Instant,
     model_label: String,
     admission: Option<Admission>,
+    /// The request in the caller's usage, once admitted.
+    tracked: Option<Tracked>,
     est_prompt_tokens: u64,
     refund_precharge: bool,
     usage: Option<Usage>,
@@ -117,6 +120,7 @@ impl Finalizer {
             started,
             model_label: "unknown".into(),
             admission: None,
+            tracked: None,
             est_prompt_tokens: 0,
             refund_precharge: false,
             usage: None,
@@ -215,6 +219,14 @@ impl Drop for Finalizer {
         {
             admission.charge_tokens(0);
         }
+        if let Some(tracked) = &self.tracked {
+            match self.usage {
+                Some(usage) => tracked.tokens(usage.prompt_tokens, usage.completion_tokens),
+                // Kept against the token quota, so counted as used.
+                None if !self.refund_precharge => tracked.tokens(self.est_prompt_tokens, 0),
+                None => {}
+            }
+        }
         self.record.duration_ms = elapsed.as_millis() as u64;
         self.fields.write(&mut self.record);
         self.llm.app.reqlog.record(std::mem::take(&mut self.record));
@@ -279,6 +291,54 @@ pub async fn list_models(
         .map(|m| json!({"id": m, "object": "model", "owned_by": "wafi"}))
         .collect();
     Json(json!({"object": "list", "data": data})).into_response()
+}
+
+/// The caller's own limits and usage.
+pub async fn usage(
+    State(llm): State<Arc<Llm>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: Request,
+) -> Response {
+    let started = Instant::now();
+    let ctx = context(&llm.app, peer, &req);
+    let record = RequestRecord {
+        ts: wafi_common::util::unix_now(),
+        request_id: ctx.request_id.clone(),
+        endpoint: "/v1/usage".into(),
+        client_ip: ctx.ip.to_string(),
+        ja4: ctx.ja4.as_deref().map(str::to_string),
+        trace_id: ctx.trace_id.clone(),
+        ..Default::default()
+    };
+    let mut fin = Finalizer::new(llm.clone(), record, started);
+    fin.trace = req
+        .extensions()
+        .get::<wafi_core::trace::TraceContext>()
+        .cloned();
+    let Some(key) = principal_key(&req) else {
+        return unauthenticated(fin);
+    };
+    fin.record.key_id = Some(key.id.clone());
+    fin.record.status = 200;
+    fin.record.outcome = "completed".into();
+    let mut body = llm.ledger.report(&key.id).await;
+    body.insert("object".into(), json!("usage"));
+    body.insert("key".into(), json!({"id": key.id, "name": key.name}));
+    body.insert(
+        "limits".into(),
+        json!({
+            "requests_per_minute": key.rpm,
+            "tokens_per_minute": key.tpm,
+            "max_concurrency": key.max_concurrency,
+            "models": key.models,
+            "enforced": "per_gateway",
+        }),
+    );
+    let mut response = Json(Value::Object(body)).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 pub async fn completions(
@@ -518,7 +578,10 @@ pub async fn completions(
     fin.est_prompt_tokens = est_prompt_tokens;
 
     match llm.limiter.admit_with_estimate(&key, est_prompt_tokens) {
-        Ok(admission) => fin.admission = Some(admission),
+        Ok(admission) => {
+            fin.admission = Some(admission);
+            fin.tracked = Some(llm.ledger.start(&key.id, &model));
+        }
         Err(rejection) => {
             let (status, reason, message, retry) = match rejection {
                 Rejection::RequestRate { retry_after } => (

@@ -481,7 +481,7 @@ fn timestamp(out: &mut String) {
 
 /// The year, month and day of a day since 1970-01-01 (Howard Hinnant's
 /// `civil_from_days`).
-fn civil(d: i64) -> (i64, i64, i64) {
+pub fn civil(d: i64) -> (i64, i64, i64) {
     let z = d + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);

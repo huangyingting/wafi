@@ -15,6 +15,7 @@ pub mod nodes;
 pub mod proxy;
 pub mod routing;
 pub mod sse;
+pub mod usage;
 pub mod validate;
 
 use std::path::PathBuf;
@@ -182,6 +183,8 @@ pub struct Llm {
     pub router: ModelRouter,
     pub nodes: NodeRegistry,
     pub limiter: Limiter,
+    /// What each caller has used (`GET /v1/usage`).
+    pub ledger: usage::Ledger,
     pub metrics: LlmMetrics,
     pub backend_key: Option<String>,
     api: Router,
@@ -207,6 +210,7 @@ impl Llm {
                         .collect(),
                 ),
                 limiter: Limiter::new(config.max_concurrent_requests),
+                ledger: usage::Ledger::new(app.security.state.shared.clone()),
                 metrics: LlmMetrics::register(&app.metrics.registry, &app.metrics.shared),
                 app,
                 config,
@@ -271,6 +275,7 @@ fn api_router(llm: Weak<Llm>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/v1/models", get(proxy::list_models))
+        .route("/v1/usage", get(proxy::usage))
         .route("/v1/chat/completions", post(proxy::completions))
         .route("/v1/completions", post(proxy::completions))
         // Azure OpenAI URL styles, so Azure OpenAI SDKs work unchanged.
@@ -355,6 +360,9 @@ impl Extension for Llm {
         if let Some(routing) = &self.config.load_aware_routing {
             let interval = Duration::from_millis(routing.interval_ms);
             tokio::spawn(load::poll(self.me.clone(), interval));
+        }
+        if self.ledger.is_shared() {
+            tokio::spawn(usage::flush_loop(self.me.clone()));
         }
     }
 }
