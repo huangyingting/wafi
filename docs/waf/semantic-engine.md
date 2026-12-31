@@ -795,8 +795,9 @@ snippet). No built-in rule file uses it.
 The gateway runs the scanner itself over upstream responses where the
 security policy sets `response_leaks`
 ([gateway.md](../gateway.md#deep-inspection-proxy-and-static-sites-and-routes)):
-off by default, the first 64 KiB, Medium and High findings, no personal data
-and no request trace (so no confirmation of an attack).
+off by default, the first `response_leak_bytes` (64 KiB), Medium and High
+findings, no personal data and no request trace (so no confirmation of an
+attack).
 
 ## 8. Engineering rules, tests and fuzzing
 

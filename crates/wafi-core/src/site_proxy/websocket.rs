@@ -322,6 +322,9 @@ pub(super) async fn websocket(
                         .map_or_else(|| req.headers(), |h| &h.0)
                         .clone(),
                     block: leaks.blocks(),
+                    window: site_inspection
+                        .as_ref()
+                        .map_or(0, |i| i.response_leak_bytes),
                 };
                 match Box::pin(check_response_leaks(
                     check,

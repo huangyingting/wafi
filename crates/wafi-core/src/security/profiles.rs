@@ -95,6 +95,7 @@ pub struct Layer {
     pub llm: Option<toml::Table>,
     pub inspect_responses: Option<bool>,
     pub response_leaks: Option<Mode>,
+    pub response_leak_bytes: Option<usize>,
     pub response_limit_bytes: Option<usize>,
     pub response_types: Option<Vec<String>>,
     pub scan_uploads: Option<bool>,
@@ -111,6 +112,7 @@ pub struct SiteAttachment {
     pub llm: Option<toml::Table>,
     pub inspect_responses: Option<bool>,
     pub response_leaks: Option<Mode>,
+    pub response_leak_bytes: Option<usize>,
     pub response_limit_bytes: Option<usize>,
     pub response_types: Option<Vec<String>>,
     pub scan_uploads: Option<bool>,
@@ -129,6 +131,7 @@ impl SiteAttachment {
             llm: self.llm.clone(),
             inspect_responses: self.inspect_responses,
             response_leaks: self.response_leaks,
+            response_leak_bytes: self.response_leak_bytes,
             response_limit_bytes: self.response_limit_bytes,
             response_types: self.response_types.clone(),
             scan_uploads: self.scan_uploads,
@@ -141,6 +144,7 @@ impl SiteAttachment {
 const INSPECTION: &[&str] = &[
     "inspect_responses",
     "response_leaks",
+    "response_leak_bytes",
     "response_limit_bytes",
     "response_types",
     "scan_uploads",
@@ -169,6 +173,11 @@ impl Layer {
                 .map(|m| toml::Value::String(m.as_str().into())),
         );
         put(
+            "response_leak_bytes",
+            self.response_leak_bytes
+                .map(|n| toml::Value::Integer(n as i64)),
+        );
+        put(
             "response_limit_bytes",
             self.response_limit_bytes
                 .map(|n| toml::Value::Integer(n as i64)),
@@ -187,6 +196,7 @@ impl Layer {
     fn sets_inspection(&self) -> bool {
         self.inspect_responses.is_some()
             || self.response_leaks.is_some()
+            || self.response_leak_bytes.is_some()
             || self.response_limit_bytes.is_some()
             || self.response_types.is_some()
             || self.scan_uploads.is_some()
@@ -480,6 +490,11 @@ pub struct Floor {
     /// default they may only while the floor does not require `block` and
     /// keeps none of the semantic rules.
     pub api_kinds: Option<bool>,
+    /// The least `response_leaks` of any proxy or static scope (default
+    /// `off`: none). While it is on, no scope scans less than the default
+    /// window.
+    #[serde(default = "off")]
+    pub response_leaks: Mode,
 }
 
 impl Floor {
@@ -503,6 +518,7 @@ impl Default for Floor {
             raw_body: None,
             block_at: None,
             api_kinds: None,
+            response_leaks: Mode::Off,
         }
     }
 }
@@ -1119,6 +1135,29 @@ fn check_floor(floor: &Floor, config: &Config, scopes: &[Resolved]) -> anyhow::R
             }
         }
     }
+    // The leak scan needs no WAF.
+    if floor.response_leaks.is_on() {
+        for r in scopes {
+            let Some(i) = &r.inspection else { continue };
+            let mode = i.response_leaks.unwrap_or(Mode::Off);
+            ensure!(
+                mode >= floor.response_leaks,
+                "{}: response_leaks = {} ({}) is below the floor's {}",
+                r.describe(),
+                mode.as_str(),
+                r.source("response_leaks"),
+                floor.response_leaks.as_str()
+            );
+            ensure!(
+                i.response_leak_bytes >= super::policy::LEAK_WINDOW,
+                "{}: response_leak_bytes = {} ({}) is below {}, which the floor's response_leaks keeps",
+                r.describe(),
+                i.response_leak_bytes,
+                r.source("response_leak_bytes"),
+                super::policy::LEAK_WINDOW
+            );
+        }
+    }
     if config.waf.is_none() {
         return Ok(());
     }
@@ -1377,11 +1416,18 @@ pub fn explain(resolved: &Resolved, config: &Config, floor: &Floor) -> String {
         }
         if let Some(mode) = i.response_leaks.filter(|m| m.is_on()) {
             line(&mut out, "response_leaks", mode.as_str().into());
+            if i.response_leak_bytes != super::policy::LEAK_WINDOW {
+                line(
+                    &mut out,
+                    "response_leak_bytes",
+                    i.response_leak_bytes.to_string(),
+                );
+            }
         }
     }
     let _ = writeln!(
         out,
-        "floor: waf.mode >= {}, CRS classes [{}], rules {:?}{}",
+        "floor: waf.mode >= {}, CRS classes [{}], rules {:?}{}{}",
         floor.mode.as_str(),
         floor
             .crs_classes
@@ -1393,7 +1439,12 @@ pub fn explain(resolved: &Resolved, config: &Config, floor: &Floor) -> String {
         floor
             .max_body_bytes
             .map(|m| format!(", bodies up to {m} bytes"))
-            .unwrap_or_default()
+            .unwrap_or_default(),
+        if floor.response_leaks.is_on() {
+            format!(", response_leaks >= {}", floor.response_leaks.as_str())
+        } else {
+            String::new()
+        }
     );
     out
 }
@@ -1690,6 +1741,45 @@ mod tests {
             "[floor]\ncrs_classes = [\"protocol\"]\n[defaults]\nwaf = { crs = { mode = \"off\" } }",
         )
         .unwrap();
+    }
+
+    /// `[floor] response_leaks` holds for every proxy and static scope, and
+    /// keeps the default scan window.
+    #[test]
+    fn the_floor_keeps_the_leak_scan() {
+        let floor =
+            "[floor]\nresponse_leaks = \"detect\"\n[defaults]\nresponse_leaks = \"block\"\n";
+        compile(floor).unwrap();
+        compile(&format!("{floor}[sites.app]\nresponse_leak_bytes = 131072")).unwrap();
+        for (text, needle) in [
+            (
+                "[sites.app]\nresponse_leaks = \"off\"",
+                "below the floor's detect",
+            ),
+            (
+                "[sites.app]\nresponse_leak_bytes = 4096",
+                "floor's response_leaks keeps",
+            ),
+        ] {
+            let text = format!("{floor}{text}");
+            let err = format!(
+                "{:#}",
+                compile(&text).err().unwrap_or_else(|| panic!("{text}"))
+            );
+            assert!(err.contains(needle), "{text}: {err}");
+        }
+        // Every scope is held to it, [defaults] included.
+        assert!(compile("[floor]\nresponse_leaks = \"detect\"").is_err());
+        // Without it the window may be any size in its range.
+        compile("[sites.app]\nresponse_leaks = \"detect\"\nresponse_leak_bytes = 4096").unwrap();
+        for bytes in [0, 4095, 1024 * 1024 + 1] {
+            let text = format!("[sites.app]\nresponse_leak_bytes = {bytes}");
+            let err = format!(
+                "{:#}",
+                compile(&text).err().unwrap_or_else(|| panic!("{text}"))
+            );
+            assert!(err.contains("response_leak_bytes"), "{text}: {err}");
+        }
     }
 
     /// A site's profile is for its own kind: a route served by another kind

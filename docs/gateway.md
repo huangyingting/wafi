@@ -415,6 +415,7 @@ max_body_bytes = 10485760       # no site in gateway.toml accepts larger bodies;
 # raw_body = false             # no attachment reads bodies as raw files (Uploads and raw bodies)
 # block_at = "medium"          # no attachment blocks on High findings only; unset, "high" only while mode < "block"
 # api_kinds = false            # no API contract's field kind lowers a finding (docs/security/api-contract.md)
+# response_leaks = "detect"    # the least response_leaks of any proxy or static scope (default "off")
 ```
 
 An API contract may declare what its fields hold (`x-wafi-kind`, media
@@ -2214,7 +2215,7 @@ rules = ["200002-200016"]               # the default
 | `waf.raw_body` | `true`: the request body is a file's bytes, not read as fields ([Uploads and raw bodies](#uploads-and-raw-bodies)) |
 | `api` | API protection (below, under [APIs](#behaviour-client-checks-threat-intelligence-apis)): per site, its state being the site's; refused on routes and `[defaults]` |
 | `llm` | [LLM protection](#llm-protection), for the scopes the LLM API serves |
-| `inspect_responses`, `response_leaks`, `response_limit_bytes`, `response_types`, `scan_uploads`, `websocket` | [deep inspection](#deep-inspection-proxy-and-static-sites-and-routes), proxy and static scopes |
+| `inspect_responses`, `response_leaks`, `response_leak_bytes`, `response_limit_bytes`, `response_types`, `scan_uploads`, `websocket` | [deep inspection](#deep-inspection-proxy-and-static-sites-and-routes), proxy and static scopes |
 
 Built-in profiles, precedence, the floor, the LLM relaxation and the
 validation against gateway.toml are in [Configuration model](#configuration-model),
@@ -2351,6 +2352,7 @@ defaults:
 | --- | --- | --- |
 | `inspect_responses` | `false` | Run the CRS response rules (data leakage, SQL error pages, web shells) over upstream responses; upstreams are asked for uncompressed responses |
 | `response_leaks` | `off` | `off`, `detect` or `block`: the leak scan (below) |
+| `response_leak_bytes` | 64 KiB | How much of each body the leak scan reads, from 4 KiB to 1 MiB |
 | `response_limit_bytes` | 1 MiB | Responses are buffered and inspected up to this size; beyond it only the first part is |
 | `response_types` | `text/html`, `text/plain`, `application/json`, `application/xml`, `text/xml` | Response content types inspected |
 | `scan_uploads` | `false` | Multipart files and binary bodies go to ClamAV (`[antivirus]`) |
@@ -2363,8 +2365,8 @@ cloud or database credentials
 ([the scanner](waf/semantic-engine.md#7-response-side-leak-detection); card
 numbers and national IDs are not looked for). It needs neither the CRS nor
 the WAF's mode. Binary, media, font, PDF and event-stream types pass unread;
-the first 64 KiB of any other body are scanned, whatever its status, and the
-rest passes. Upstreams are asked for uncompressed responses. The scan costs
+the first `response_leak_bytes` (64 KiB) of any other body are scanned,
+whatever its status, and the rest passes. Upstreams are asked for uncompressed responses. The scan costs
 CPU on the connection's thread: about 1.7 ms for 64 KiB of HTML and 1.1 ms
 of JSON, in proportion for shorter bodies, so set it on the routes that can
 leak. Off, it costs nothing.
@@ -2384,7 +2386,16 @@ leak. Off, it costs nothing.
 A leak is not the client's attack: it counts no strike and no reputation.
 Documentation and log-viewing routes, which serve such text on purpose, set
 `response_leaks = "off"`. WebSocket messages and responses served from files
-are not scanned.
+are not scanned. In `block` at most the first 64 KiB are held: a larger
+window is scanned as the body passes, and of a compressed body only the held
+part is decoded.
+
+`[floor] response_leaks = "detect"` or `"block"` holds every proxy and static
+scope to at least that mode and to no less than the 64 KiB window; set it in
+`[defaults]` too. The scan counts the responses it reads in
+`wafi_gateway_response_leak_scans_total{result}` (`scanned`, `undecodable`)
+and its findings in
+`wafi_gateway_response_leak_findings_total{rule,action}`.
 
 A site's API protection (its contract, request bodies against their JSON
 Schemas, BOLA, sensitive data, GraphQL, gRPC) is in the same table,
@@ -3660,6 +3671,8 @@ banned, h2_flood), `wafi_gateway_upstream_healthy{site,upstream}`,
 `wafi_gateway_security_decisions_total{source,action}`,
 `wafi_gateway_security_rule_matches_total{rule,action}`, `wafi_gateway_security_reloads_total`,
 `wafi_gateway_security_exported_total{exporter,result}`, `wafi_gateway_security_redis_errors_total`,
+`wafi_gateway_response_leak_scans_total{result}`,
+`wafi_gateway_response_leak_findings_total{rule,action}`,
 `wafi_gateway_upstream_retries_total{site,reason}`, `wafi_gateway_cache_lookups_total{site,result}`,
 `wafi_gateway_cache_bytes{site}`, `wafi_gateway_trace_spans_dropped_total{reason}`.
 

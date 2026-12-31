@@ -195,3 +195,45 @@ async fn a_refused_upgrade_is_scanned() {
     assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
     assert!(!answer.contains("views.py"), "{answer}");
 }
+
+#[tokio::test]
+async fn the_window_bounds_the_scan_and_the_counters_count() {
+    // The leak comes after 8 KiB, and after 70 KiB on `/far`.
+    let (up, _) = upstream(|_, path| {
+        let pad = if path == "/far" { 35_000 } else { 4096 };
+        Script::ok(&format!("{}{TRACE}", "x ".repeat(pad)))
+    })
+    .await;
+    let scoped = |mode: &str, bytes: usize| {
+        format!("[sites.app]\nresponse_leaks = \"{mode}\"\nresponse_leak_bytes = {bytes}\n")
+    };
+
+    let (gw, app) = gateway(up, &scoped("block", 4096)).await;
+    passes(&get(gw, "/").await, "views.py");
+    assert!(recorded(&app).is_empty());
+
+    let (gw, app) = gateway(up, "[sites.app]\nresponse_leaks = \"block\"\n").await;
+    assert_eq!(get(gw, "/").await.status, 403);
+    let counted = |rule: &str, action: &str| {
+        app.metrics
+            .response_leak_findings
+            .with_label_values(&[rule, action])
+            .get()
+    };
+    assert_eq!(counted("resp.stack_trace", "block"), 1);
+    let scanned = app
+        .metrics
+        .response_leak_scans
+        .with_label_values(&["scanned"]);
+    assert_eq!(scanned.get(), 1);
+    passes(&get(gw, "/far").await, "views.py");
+    assert_eq!(scanned.get(), 2);
+
+    // A window past what `block` holds is scanned as the body passes.
+    let (gw, app) = gateway(up, &scoped("detect", 128 * 1024)).await;
+    passes(&get(gw, "/far").await, "views.py");
+    assert_eq!(recorded(&app).len(), 1);
+    let (gw, app) = gateway(up, &scoped("block", 128 * 1024)).await;
+    assert!(!get(gw, "/far").await.contains("views.py"));
+    assert_eq!(recorded(&app).len(), 1);
+}

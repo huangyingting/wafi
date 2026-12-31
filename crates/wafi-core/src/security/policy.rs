@@ -97,6 +97,10 @@ pub struct SiteInspection {
     /// files and secrets (`wafi_semantic::response`, #147): `off` (the
     /// default), `detect` (recorded, forwarded unchanged) or `block`.
     pub response_leaks: Option<Mode>,
+    /// How much of a response body the leak scan reads ([`LEAK_WINDOWS`];
+    /// default [`LEAK_WINDOW`]).
+    #[serde(default = "default_leak_window")]
+    pub response_leak_bytes: usize,
     /// Responses are buffered and inspected up to this size; beyond it only
     /// the first part is inspected.
     #[serde(default = "default_response_limit")]
@@ -355,6 +359,14 @@ fn default_true() -> bool {
 }
 fn default_response_limit() -> usize {
     1024 * 1024
+}
+/// The bytes of a response body `response_leaks` scans unless
+/// `response_leak_bytes` says otherwise.
+pub const LEAK_WINDOW: usize = 64 * 1024;
+/// What `response_leak_bytes` may be.
+pub const LEAK_WINDOWS: std::ops::RangeInclusive<usize> = 4 * 1024..=1024 * 1024;
+fn default_leak_window() -> usize {
+    LEAK_WINDOW
 }
 fn default_response_types() -> Vec<String> {
     [
@@ -741,6 +753,7 @@ pub struct SitePolicy {
     pub inspect_responses: bool,
     /// `response_leaks`; `off` costs nothing.
     pub response_leaks: Mode,
+    pub response_leak_bytes: usize,
     pub response_limit_bytes: usize,
     pub response_types: Vec<String>,
     pub scan_uploads: bool,
@@ -1539,6 +1552,12 @@ impl Policy {
                 inspection.response_limit_bytes >= 1024,
                 "{at}: response_limit_bytes is too small"
             );
+            ensure!(
+                LEAK_WINDOWS.contains(&inspection.response_leak_bytes),
+                "{at}: response_leak_bytes must be from {} to {}",
+                LEAK_WINDOWS.start(),
+                LEAK_WINDOWS.end()
+            );
             if let Some(ws) = &inspection.websocket {
                 ensure!(
                     ws.binary == BinaryMessages::Waf || (ws.waf && ws.allow_binary),
@@ -1572,6 +1591,7 @@ impl Policy {
             SitePolicy {
                 inspect_responses: i.inspect_responses,
                 response_leaks: i.response_leaks.unwrap_or(Mode::Off),
+                response_leak_bytes: i.response_leak_bytes,
                 response_limit_bytes: i.response_limit_bytes,
                 response_types: i.response_types,
                 scan_uploads: i.scan_uploads,
@@ -2095,6 +2115,7 @@ mod tests {
         let insp = SitePolicy {
             inspect_responses: true,
             response_leaks: Mode::Off,
+            response_leak_bytes: LEAK_WINDOW,
             response_types: vec!["text/html".into(), "application/json".into()],
             response_limit_bytes: 1024,
             scan_uploads: false,

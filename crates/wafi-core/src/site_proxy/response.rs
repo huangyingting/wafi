@@ -1116,10 +1116,11 @@ pub(super) async fn inspect_response(
     Ok(Body::from_stream(first.chain(stream)))
 }
 
-/// What `response_leaks` scans (#147): the first 64 KiB of a body, for
-/// server errors, source code, system files and secrets (no personal data).
+/// What `response_leaks` scans (#147): the start of a body, for server
+/// errors, source code, system files and secrets (no personal data). Each
+/// scope's window (`response_leak_bytes`) is applied by [`scan_window`].
 static LEAK_SCAN: ResponseConfig = ResponseConfig {
-    max_scan_bytes: 64 * 1024,
+    max_scan_bytes: *crate::security::policy::LEAK_WINDOWS.end(),
     enable_error_leak: true,
     enable_dlp_secrets: true,
     enable_dlp_pii: false,
@@ -1130,6 +1131,10 @@ static LEAK_SCAN: ResponseConfig = ResponseConfig {
 /// How long a blocking scope holds a response's first bytes back, to refuse
 /// a leak in them; a slower body is scanned as it passes.
 const LEAK_HOLD: Duration = Duration::from_millis(50);
+
+/// The most a response's first bytes are held: the rest of a larger window
+/// is scanned as the body passes.
+const LEAK_HOLD_BYTES: usize = crate::security::policy::LEAK_WINDOW;
 
 /// Chunks already waiting are scanned together up to this size, so that a
 /// body sent in tiny chunks costs no more to scan than one sent whole.
@@ -1143,6 +1148,7 @@ pub(super) struct LeakCheck {
     pub uri: Uri,
     pub headers: HeaderMap,
     pub block: bool,
+    pub window: usize,
 }
 
 impl LeakCheck {
@@ -1152,6 +1158,11 @@ impl LeakCheck {
     fn report(&self, findings: &[ResponseFinding], status: u16) {
         let action = if self.block { "block" } else { "detect" };
         for finding in findings {
+            self.app
+                .metrics
+                .response_leak_findings
+                .with_label_values(&[finding.construct, action])
+                .inc();
             let event = SecurityEvent::new(
                 &self.ctx,
                 self.method.as_str(),
@@ -1185,6 +1196,18 @@ fn leak_denial(status: StatusCode, rule: &str) -> crate::security::Denial {
     }
 }
 
+/// Feed `scanner` what `window` has left of `data`; whether any is left.
+fn scan_window(
+    scanner: &mut ResponseScanner<'static>,
+    data: &[u8],
+    window: usize,
+    findings: &mut Vec<ResponseFinding>,
+) -> bool {
+    let left = window.saturating_sub(scanner.scanned_bytes());
+    scanner.feed(&data[..data.len().min(left)], findings);
+    scanner.scanned_bytes() < window
+}
+
 /// Scan an upstream's response for leaks. Binary, media and event-stream
 /// types pass unread. In `detect` the body is scanned as it is forwarded; in
 /// `block` its first bytes are held up to [`LEAK_HOLD`] to answer a leak with
@@ -1215,7 +1238,7 @@ pub(super) async fn check_response_leaks(
     let mut stash = None;
     if check.block || encoded {
         let started = Instant::now();
-        while head.len() < LEAK_SCAN.max_scan_bytes {
+        while head.len() < check.window.min(LEAK_HOLD_BYTES) {
             let wait = if encoded {
                 check.app.config.timeouts.idle()
             } else {
@@ -1241,18 +1264,24 @@ pub(super) async fn check_response_leaks(
         }
     }
     let mut findings = Vec::new();
+    let scans = &check.app.metrics.response_leak_scans;
     if !encoded {
-        scanner.feed(&head, &mut findings);
+        scans.with_label_values(&["scanned"]).inc();
+        scan_window(&mut scanner, &head, check.window, &mut findings);
     } else if !head.is_empty() {
         match crate::coding::decoded_prefix_with_budget(
             headers,
             &head,
-            LEAK_SCAN.max_scan_bytes,
+            check.window,
             matches!(stash, Some(None) | Some(Some(Ok(_)))),
             Some(&check.app.body_budget),
         ) {
-            Ok((decoded, _permit)) => scanner.feed(&decoded, &mut findings),
+            Ok((decoded, _permit)) => {
+                scans.with_label_values(&["scanned"]).inc();
+                scan_window(&mut scanner, &decoded, check.window, &mut findings);
+            }
             Err(err) => {
+                scans.with_label_values(&["undecodable"]).inc();
                 tracing::warn!(
                     site = ?check.ctx.site,
                     error = ?err,
@@ -1277,8 +1306,7 @@ pub(super) async fn check_response_leaks(
         }
         check.report(&findings, status);
     }
-    let scanner =
-        (!encoded && scanner.scanned_bytes() < LEAK_SCAN.max_scan_bytes).then_some(scanner);
+    let scanner = (!encoded && scanner.scanned_bytes() < check.window).then_some(scanner);
     Ok(Body::new(LeakScan {
         check,
         status,
@@ -1362,8 +1390,7 @@ impl HttpBody for LeakScan {
             }
         }
         let mut findings = Vec::new();
-        scanner.feed(&data, &mut findings);
-        if scanner.scanned_bytes() >= LEAK_SCAN.max_scan_bytes {
+        if !scan_window(scanner, &data, this.check.window, &mut findings) {
             this.scanner = None;
         }
         if !findings.is_empty() {

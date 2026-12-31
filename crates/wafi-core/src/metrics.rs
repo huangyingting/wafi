@@ -34,6 +34,8 @@ pub struct Metrics {
     pub audit_dropped: IntCounter,
     pub redis_errors: IntCounter,
     pub security_exported: IntCounterVec,
+    pub response_leak_scans: IntCounterVec,
+    pub response_leak_findings: IntCounterVec,
     pub tcp_connections: IntCounterVec,
     pub tcp_active: IntGaugeVec,
     pub tcp_bytes: IntCounterVec,
@@ -203,6 +205,22 @@ impl Metrics {
                 "Security events sent to SIEM exporters, by exporter and result",
             ),
             &["exporter", "result"],
+        )
+        .unwrap();
+        let response_leak_scans = IntCounterVec::new(
+            Opts::new(
+                "response_leak_scans_total",
+                "Upstream responses the leak scan read (scanned) or could not decode (undecodable)",
+            ),
+            &["result"],
+        )
+        .unwrap();
+        let response_leak_findings = IntCounterVec::new(
+            Opts::new(
+                "response_leak_findings_total",
+                "Leaks found in upstream responses, by rule and action",
+            ),
+            &["rule", "action"],
         )
         .unwrap();
         let tcp_connections = IntCounterVec::new(
@@ -394,6 +412,8 @@ impl Metrics {
             Box::new(audit_dropped.clone()),
             Box::new(redis_errors.clone()),
             Box::new(security_exported.clone()),
+            Box::new(response_leak_scans.clone()),
+            Box::new(response_leak_findings.clone()),
             Box::new(tcp_connections.clone()),
             Box::new(tcp_active.clone()),
             Box::new(tcp_bytes.clone()),
@@ -449,6 +469,8 @@ impl Metrics {
             audit_dropped,
             redis_errors,
             security_exported,
+            response_leak_scans,
+            response_leak_findings,
             tcp_connections,
             tcp_active,
             tcp_bytes,
