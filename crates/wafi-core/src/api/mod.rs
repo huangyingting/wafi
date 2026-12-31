@@ -503,6 +503,64 @@ components:
         assert_eq!(get.check_body(None, b"anything"), Ok(()));
     }
 
+    /// A refusal quotes the refused value to its sender, and to the audit log
+    /// unless the value is a secret's.
+    #[test]
+    fn audit_reasons_leave_out_secret_values() {
+        let spec = json!({"openapi": "3.0.3", "paths": {"/login": {"post": {
+            "parameters": [
+                {"name": "token", "in": "query", "schema": {"type": "string", "maxLength": 3}},
+                {"name": "page", "in": "query", "schema": {"type": "integer"}},
+            ],
+            "requestBody": {"content": {"application/json": {"schema": {"type": "object",
+                "properties": {
+                    "password": {"type": "string", "minLength": 20},
+                    "name": {"type": "string", "maxLength": 3},
+                },
+                "not": {"required": ["client_secret"]},
+            }}}},
+        }}}});
+        let spec = Spec::compile(&spec).unwrap();
+        let op = spec.find_operation("POST", "/login").unwrap();
+        let claims = Default::default();
+        let param = |query: &str| {
+            spec.check_request(&ContractRequest {
+                method: "POST",
+                path: "/login",
+                query,
+                headers: &[],
+                principal_id: None,
+                principal_scopes: &[],
+                principal_auth: None,
+                claims: &claims,
+                require_verified_principal: false,
+            })
+            .unwrap_err()
+        };
+        let token = param("token=hunter2");
+        assert!(token.reason.contains("hunter2"), "{}", token.reason);
+        assert!(
+            !token.audit_reason().contains("hunter2"),
+            "{}",
+            token.audit_reason()
+        );
+        assert!(param("page=seven").audit_reason().contains("seven"));
+
+        for (body, secret) in [
+            (&br#"{"password":"hunter2","name":"abcdef"}"#[..], "hunter2"),
+            (br#"{"client_secret":"hunter2","name":"abcdef"}"#, "hunter2"),
+        ] {
+            let found = op.evaluate_body_contract(Some("application/json"), body, &[], &[]);
+            let d = found
+                .iter()
+                .find(|d| d.kind == DeviationKind::ParamValidation)
+                .unwrap();
+            assert!(d.reason.contains(secret), "{}", d.reason);
+            assert!(!d.audit_reason().contains(secret), "{}", d.audit_reason());
+            assert!(d.audit_reason().contains("abcdef"), "{}", d.audit_reason());
+        }
+    }
+
     #[test]
     fn descriptions_are_checked() {
         assert!(Spec::compile(&json!({"openapi": "2.0", "paths": {}})).is_err());

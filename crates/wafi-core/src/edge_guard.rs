@@ -1434,7 +1434,7 @@ async fn guarded_inner(
                 if block { dev.status } else { 0 },
             )
             .rule(dev.kind.as_str())
-            .detail(dev.reason.clone());
+            .detail(dev.audit_reason());
             app.security.refused(event, ip, false).await;
             if block && blocking_dev.is_none() {
                 blocking_dev = Some(dev);

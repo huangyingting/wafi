@@ -10,6 +10,7 @@ use wafi_common::json::Value;
 
 use super::BolaEndpointRule;
 use super::inventory::is_uuid;
+use crate::security::audit::is_secret_name;
 
 /// Orthogonal contract deviation classes emitted by the unified API engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
@@ -99,6 +100,8 @@ pub struct ContractDeviation {
     pub status: u16,
     pub reason: String,
     pub signal: &'static str,
+    /// `reason` for the audit log, where `reason` quotes a secret's value.
+    log_reason: Option<String>,
 }
 
 impl ContractDeviation {
@@ -108,7 +111,34 @@ impl ContractDeviation {
             status,
             reason: reason.into(),
             signal: kind.signal(),
+            log_reason: None,
         }
+    }
+
+    pub fn audit_reason(&self) -> &str {
+        self.log_reason.as_deref().unwrap_or(&self.reason)
+    }
+
+    /// A request body's schema violations.
+    pub(super) fn invalid_body(errors: &[crate::json_schema::Error]) -> Self {
+        let text = |log: bool| {
+            let one = |e: &crate::json_schema::Error| {
+                // A message starts with the value it refuses, a whole object
+                // for some keywords.
+                if log
+                    && (e.path.split('/').any(is_secret_name)
+                        || (e.message.starts_with(['{', '[']) && is_secret_name(&e.message)))
+                {
+                    format!("{}: does not match the schema (value redacted)", e.path)
+                } else {
+                    format!("{}: {e}", e.path)
+                }
+            };
+            errors.iter().map(one).collect::<Vec<_>>().join("; ")
+        };
+        let mut d = Self::new(DeviationKind::ParamValidation, 400, text(false));
+        d.log_reason = Some(text(true));
+        d
     }
 
     pub fn into_violation(self) -> Violation {
@@ -216,6 +246,19 @@ impl ParamSpec {
     pub(super) fn allows_repeated_query(&self) -> bool {
         self.array
             .is_some_and(|a| a.explode && a.style == ArrayStyle::Form)
+    }
+
+    /// The refusal of a value of this parameter.
+    pub(super) fn invalid(&self, reason: String) -> ContractDeviation {
+        let mut d = ContractDeviation::new(DeviationKind::ParamValidation, 400, reason);
+        if is_secret_name(&self.name) {
+            d.log_reason = Some(format!(
+                "{} parameter {:?} does not match its schema (value redacted)",
+                location_label(self.location),
+                self.name
+            ));
+        }
+        d
     }
 
     /// Coerce one or more wire values (`raws`) according to the parameter's

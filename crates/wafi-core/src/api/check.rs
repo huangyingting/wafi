@@ -595,11 +595,7 @@ impl Spec {
         for ps in &op.path_params {
             if let Some((_, val)) = path_values.iter().find(|(n, _)| n == &ps.name) {
                 if let Err(msg) = ps.validate_values(&[val.as_str()]) {
-                    deviations.push(ContractDeviation::new(
-                        DeviationKind::ParamValidation,
-                        400,
-                        msg,
-                    ));
+                    deviations.push(ps.invalid(msg));
                 }
                 if let Some(bind) = &ps.claim_bind
                     && let Err(d) = check_claim_binding(bind, &ps.name, val, req)
@@ -636,11 +632,7 @@ impl Spec {
                 }
             } else {
                 if let Err(msg) = qp.validate_values(&vals) {
-                    deviations.push(ContractDeviation::new(
-                        DeviationKind::ParamValidation,
-                        400,
-                        msg,
-                    ));
+                    deviations.push(qp.invalid(msg));
                 }
                 if let Some(bind) = &qp.claim_bind {
                     for &val in &vals {
@@ -682,11 +674,7 @@ impl Spec {
                     ));
                 }
                 if let Err(msg) = hp.validate_values(&vals) {
-                    deviations.push(ContractDeviation::new(
-                        DeviationKind::ParamValidation,
-                        400,
-                        msg,
-                    ));
+                    deviations.push(hp.invalid(msg));
                 }
                 if let Some(bind) = &hp.claim_bind {
                     for &val in &vals {
@@ -724,11 +712,7 @@ impl Spec {
                     ));
                 }
                 if let Err(msg) = cp.validate_values(&vals) {
-                    deviations.push(ContractDeviation::new(
-                        DeviationKind::ParamValidation,
-                        400,
-                        msg,
-                    ));
+                    deviations.push(cp.invalid(msg));
                 }
                 if let Some(bind) = &cp.claim_bind {
                     for &val in &vals {
@@ -1090,14 +1074,13 @@ impl Operation {
             return deviations;
         }
 
-        let mut schema_errors_out: Option<Vec<String>> = None;
+        let mut schema_errors_out = None;
         if let Some(validator) = &self.body {
             if is_json_ct || looks_like_json {
                 match validator.errors_json(trimmed_body, 5) {
                     Ok(errs) => {
                         if !errs.is_empty() {
-                            schema_errors_out =
-                                Some(errs.iter().map(|e| format!("{}: {e}", e.path)).collect());
+                            schema_errors_out = Some(errs);
                         }
                     }
                     Err(e) => {
@@ -1140,11 +1123,7 @@ impl Operation {
         }
 
         if let Some(errors) = schema_errors_out {
-            deviations.push(ContractDeviation::new(
-                DeviationKind::ParamValidation,
-                400,
-                errors.join("; "),
-            ));
+            deviations.push(ContractDeviation::invalid_body(&errors));
         }
         deviations
     }

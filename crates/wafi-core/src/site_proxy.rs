@@ -2676,7 +2676,7 @@ async fn handle_inner(
             if block { violation.status } else { 0 },
         )
         .rule(violation.kind.as_str())
-        .detail(violation.reason.clone());
+        .detail(violation.audit_reason());
         app.security.refused(event, ip, false).await;
         if block && first_blocking_api_violation.is_none() {
             first_blocking_api_violation = Some(violation);

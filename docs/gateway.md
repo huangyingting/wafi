@@ -1981,6 +1981,18 @@ audit_log = "/var/log/wafi/security.jsonl"   # one JSON line per decision
 state_dir = "/var/lib/wafi/gateway/security" # bans, feed cache, challenge key
 ```
 
+The audit log, the console's recent events and the exporters get the same
+records, and secrets are left out of them. Credential headers (`Authorization`,
+`Cookie`, `Api-Key` and the like) are written as `[redacted]`. So is the value
+of a query parameter, path parameter (`;jsessionid=`) or header whose name says
+it holds a secret (`password`, `token`, `secret`, `api_key`, `sig`, `key`,
+`session` and their spellings), also inside `Referer`. A secret's value runs to
+the next `&`. A schema violation's text leaves out the value of such a
+parameter or body field. Everything else is kept, clipped to 512 bytes, so the
+attack can still be read. A secret under another name, inside another value (a
+URL-encoded `next=` address) or in the path itself (`/reset/<token>`) is not
+recognised.
+
 `deploy/standalone/security.example.toml` (installed as
 `/etc/wafi/security.toml`) is annotated. Every request goes through: the
 origin check (`[edge] require_header`), bans, the rules top to bottom (the
