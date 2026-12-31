@@ -15,6 +15,7 @@ mod crs_update;
 mod edge;
 mod edge_security;
 mod export;
+mod failover;
 mod grpc;
 mod grpc_framing;
 mod h2_response_framing;

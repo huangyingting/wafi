@@ -106,8 +106,80 @@ serve without it.
 probe at `GET /health` on it: it answers 503 while the gateway drains or a
 site has no usable upstream, which a probe of TCP 443 does not see
 ([gateway.md](../gateway.md#operations)). Allow the probes' source addresses
-only. Two regions (state sharing, certificates, failover times) are not yet
-documented here.
+only.
+
+## Two regions
+
+Gateways in two regions sit behind a DNS-based traffic manager (Azure
+Traffic Manager, Route 53, any global load balancer) that probes each one's
+health endpoint and answers DNS with the address of a healthy region. Each
+region has its own gateways, its own Redis and usually its own origins.
+
+```mermaid
+flowchart TB
+    clients(["clients"]) -->|DNS query| tm{"traffic manager<br/>probes GET /health"}
+    clients -->|connect| a
+    clients -.->|when A is unhealthy| b
+    tm -.->|probe| a
+    tm -.->|probe| b
+    subgraph A["region A"]
+        a["gateways"] <--> ra[("Redis")]
+        a --> oa["origins"]
+    end
+    subgraph B["region B"]
+        b["gateways"] <--> rb[("Redis")]
+        b --> ob["origins"]
+    end
+```
+
+**Probe.** HTTP `GET /health` on the `health_listen` port. A gateway answers
+503 while it drains for a shutdown (`systemctl stop` or a restart; a
+`reload` hands over without a 503) and while any proxy site with upstreams
+has none usable, by its `health_check` or an open circuit. Give proxy sites a
+`health_check`, so that a region whose origins are down is taken out before
+clients' requests fail. LLM model pools and TCP/UDP upstreams do not count,
+and neither does Redis: a gateway whose Redis is unreachable keeps serving
+with local state.
+
+**How long a failover takes.** About the gateway's own detection
+(`health_check` `interval_secs` × `fails`), plus the traffic manager's probe
+interval × failure threshold, plus the DNS record's TTL (and clients that
+keep an answer longer). Use a short TTL (Azure Traffic Manager allows 0 s;
+30 to 60 s is common) and fast probing (for example every 10 s, 3 failures).
+A DNS switch does not move open connections: HTTP keep-alive, HTTP/2,
+HTTP/3, WebSocket and LLM streaming connections stay on the old region until
+they close. A draining gateway finishes requests in flight within
+`[timeouts] shutdown_drain_ms` and closes idle connections; a region that
+only lost its origins keeps its connections, and its answers are errors until
+clients reconnect. TLS session tickets are per gateway, so the first
+connection to the other region does a full handshake. A real traffic
+manager's failover time has not been measured here; the gateway side is
+tested with two processes and a stand-in probe
+(`crates/wafi-gateway/tests/it/failover.rs`).
+
+**State.** Gateways share what [`[security.redis]`](#what-the-gateways-share)
+points at. With a Redis per region, bans, counters, reputation, the
+under-attack mode, policy versions and virtual patches stay within their
+region: a ban, patch or policy published through one region's admin API
+must also be published to the other, and a client limited or banned in A
+starts afresh in B. Nothing replicates one Redis's state to another. Pointing
+both regions at one Redis works too, but then every shared counter crosses
+the regions, and while the link is down each region counts on its own.
+
+**Keys and files.** Give every gateway, in both regions, the same
+`challenge.key` (in `[security] state_dir`), so that a browser that passed a
+challenge in one region is not challenged again in the other; the same API
+keys file, policy and rules; and `[security.redis]` pointing at its own
+region's server.
+
+**Certificates.** Each gateway with `[tls] mode = "acme"` obtains its own.
+The CA checks `tls-alpn-01` and `http-01` on whichever gateway the DNS
+answer gives it, which for a standby region is never the one asking: use
+`challenge = "dns-01"` with `[tls] dns` (Azure DNS or Cloudflare), or manage
+one certificate elsewhere and deploy it to every gateway
+(`mode = "files"`). Two gateways answering dns-01 for the same name at the
+same moment can, on Azure DNS, overwrite each other's record; the failed
+order is tried again within an hour.
 
 ## Checking a layout without deploying
 
