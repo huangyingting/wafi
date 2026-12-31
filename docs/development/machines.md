@@ -349,7 +349,7 @@ infra/machines/setup.sh --github                # also the reaper's GitHub envir
 | image gallery | `wafi_machines` | image definitions `build` (x64), `rig` (x64), `build-arm64` (Arm64): Linux, generalized, Hyper-V generation 2, Trusted Launch supported, accelerated networking |
 | network security group | `wafi-machines-nsg` | no rules of its own: Azure's defaults admit traffic from inside the VNet only; setup.sh fails if someone added an inbound rule |
 | custom role | `wafi-machine-self-delete` | read and delete a VM, a NIC, a public IP and a disk, nothing else ([infra/machines/self-delete-role.json](../../infra/machines/self-delete-role.json)); assignable only in `wafi-machines`, assigned per machine on its own resources |
-| managed identity | `wafi-machines-reaper` | the reaper's Azure identity, with a federated credential that trusts GitHub's OIDC tokens for `repo:huangyingting/wafi:environment:machines` only ([the reaper](#the-reaper)) |
+| managed identity | `wafi-machines-reaper` | the reaper's Azure identity, with a federated credential that trusts GitHub's OIDC tokens for this repository's environment `machines` only ([the reaper](#the-reaper)) |
 | role assignments | see [security and permissions](#security-and-permissions) | for the reaper's identity and each user |
 | GitHub environment (`--github`) | `machines` in `huangyingting/wafi` | deployments from `dev` only; variables `AZURE_CLIENT_ID` (the reaper identity's), `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` (not secrets: identifiers) |
 
@@ -644,7 +644,12 @@ How it signs in, with no stored secret: the job runs in the GitHub
 environment `machines`, which deploys from `dev` only, and asks GitHub for
 an OIDC token; Azure exchanges it for a token of the managed identity
 `wafi-machines-reaper`, whose federated credential accepts only the
-subject `repo:huangyingting/wafi:environment:machines`. A pull request (from
+token subject of this repository's environment `machines`:
+`repo:huangyingting@24954047/wafi@1507851503:environment:machines` (the
+repository uses GitHub's immutable subjects, which carry the owner's and
+the repository's ids; setup.sh reads the prefix from
+`gh api repos/huangyingting/wafi/actions/oidc/customization/sub`). A
+pull request (from
 a fork or not) runs on another ref and cannot use the environment, so it
 can never get the token; the workflow also checks the repository and the
 ref. The workflow's token has only `contents: read` and `id-token: write`.

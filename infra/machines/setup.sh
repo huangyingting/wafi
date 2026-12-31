@@ -165,10 +165,15 @@ if ! reaper=$(az identity show -g "$RG" -n "$REAPER" -o json 2>/dev/null); then
   reaper=$(az identity create -g "$RG" -n "$REAPER" -l "$LOC" -o json); made "$REAPER"
 else have "$REAPER"; fi
 reaper_pid=$(jq -r .principalId <<<"$reaper") reaper_cid=$(jq -r .clientId <<<"$reaper")
-subject="repo:$REPO_SLUG:environment:machines"
+# The subject of the repository's OIDC tokens for the environment: GitHub
+# names the repository by name and immutable id when the repository uses
+# immutable subjects ("repo:<owner>@<id>/<repo>@<id>"), which it reports.
+prefix=$(gh api "repos/$REPO_SLUG/actions/oidc/customization/sub" --jq .sub_claim_prefix 2>/dev/null || true)
+subject="${prefix:-repo:$REPO_SLUG}:environment:machines"
 got=$(az identity federated-credential list -g "$RG" --identity-name "$REAPER" --query "[?name=='github-machines'].subject | [0]" -o tsv)
 if [ "$got" = "$subject" ]; then have "federated credential $subject"; else
-  az identity federated-credential create -g "$RG" --identity-name "$REAPER" -n github-machines \
+  verb=create; [ -n "$got" ] && verb=update
+  az identity federated-credential $verb -g "$RG" --identity-name "$REAPER" -n github-machines \
     --issuer https://token.actions.githubusercontent.com --subject "$subject" --audiences api://AzureADTokenExchange -o none
   made "federated credential $subject"
 fi
