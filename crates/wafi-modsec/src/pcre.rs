@@ -143,6 +143,9 @@ mod tests {
         assert_eq!(whole("a++a", b"aaa"), None);
         assert_eq!(whole("\\d\\K\\d{3}", b"x12345"), Some((2, 5)));
         assert_eq!(whole("(?<n>x)\\k<n>", b"axx"), Some((1, 3)));
+        // Numbered and relative references in braces, as without them.
+        assert_eq!(whole("(a)\\g{1}", b"xaa"), Some((1, 3)));
+        assert_eq!(whole("(a)(b)\\g{-2}", b"aba"), Some((0, 3)));
     }
 
     #[test]
@@ -184,6 +187,9 @@ mod tests {
             "(*COMMIT)a",
             "\\p{L}",
             "(?(1)a|b)",
+            "(?J)a",
+            "(?|(a)|(b))",
+            "\\X",
             "(",
             "a)",
             "a{2,1}",
@@ -328,6 +334,153 @@ mod tests {
             }
             for subject in subjects {
                 cases.push((flags.to_string(), pattern.clone(), subject.to_vec()));
+            }
+        }
+        cases.extend(syntax_cases());
+        cases
+    }
+
+    /// The escapes, classes and options the random patterns leave out, each
+    /// against subjects holding the bytes they name.
+    fn syntax_cases() -> Vec<(String, String, Vec<u8>)> {
+        let patterns = [
+            // Characters.
+            r"\a",
+            r"\e",
+            r"\f",
+            r"\t",
+            r"\r",
+            r"\x41",
+            r"\x4",
+            r"\x",
+            r"\x{41}",
+            r"\x{100}",
+            r"\o{101}",
+            r"\101",
+            r"\0",
+            r"\011",
+            r"\11",
+            r"\cA",
+            r"\cz",
+            r"\c1",
+            r"\.",
+            r"\-",
+            // References.
+            r"(a)\g1",
+            r"(a)\g{1}",
+            r"(a)\g{-1}",
+            r"(a)(b)\g{-2}",
+            r"(a)(b)\g-2",
+            r"(?<n>a)\g{n}",
+            r"(?<n>a)\k{n}",
+            r"(?<n>a)\k'n'",
+            r"(?P<n>a)(?P=n)",
+            r"(?'n'b)\k<n>",
+            r"(a)\2",
+            r"(a)\g{2}",
+            r"(a)\g{-2}",
+            r"\g",
+            r"\g{",
+            r"\g{1",
+            r"\g0",
+            r"\g{0}",
+            r"\k<m>",
+            // Classes.
+            r"[[:alpha:]]+",
+            r"[[:^digit:]]+",
+            r"[[:upper:][:digit:]]+",
+            r"[^[:space:]]+",
+            r"[[:punct:]]+",
+            r"[[:xdigit:]]{2}",
+            r"[[:alnum:]]+",
+            r"[[:blank:]]+",
+            r"[[:cntrl:]]+",
+            r"[[:graph:]]+",
+            r"[[:print:]]+",
+            r"[[:lower:]]+",
+            r"[[:word:]]+",
+            r"[[:ascii:]]+",
+            r"[^[:^alpha:]]+",
+            r"[[:nope:]]",
+            r"[:alpha:]",
+            r"[\d-z]+",
+            r"[\b]",
+            r"[]a]+",
+            r"[^]a]+",
+            r"[\x41-\x43]+",
+            r"[a\-z]+",
+            r"[\Qa-z\E]+",
+            r"[z-a]",
+            r"[a-\d]",
+            r"[\e\t\n]+",
+            r"[\101-\103]+",
+            r"[\h\v]+",
+            r"[\H]+",
+            r"[\V]+",
+            r"[\D\W]+",
+            r"[[=a=]]",
+            r"[[.a.]]",
+            // Escapes with a meaning of their own.
+            r"\Qa+b\E",
+            r"\Qa.",
+            r"a\Eb",
+            r"\h+",
+            r"\H+",
+            r"\v+",
+            r"\V+",
+            r"\D\W\S",
+            r"\N+",
+            r"\R",
+            r"a\Rb",
+            r"\G",
+            r"\C",
+            r"\y",
+            r"\",
+            // Options and comments.
+            "(?x) a  b # comment\n c",
+            r"(?x)[ a]+",
+            r"(?x)a\ b",
+            "(?x)a {2} # x",
+            r"(?s)a.b",
+            r"(?m)^b",
+            r"(?i)A(?-i)b",
+            r"(?i-s:A.)",
+            r"(?^i)a",
+            r"a(?i)b|c",
+            r"(?#comment)a",
+            r"(?U)a+",
+            r"(?z)a",
+            r"a{,2}",
+            r"a{",
+            r"a{1,}+",
+            r"x{2,1}",
+            r"a**",
+            r"(?i)\x41",
+            r"(?i)[^a]+",
+            r"(?i)[[:upper:]]+",
+        ];
+        let subjects: [&[u8]; 14] = [
+            b"",
+            b"a",
+            b"aa",
+            b"ab",
+            b"aab",
+            b"AbcD 019 -]_",
+            b"a+b a.b",
+            b"a b\tc\r\nd",
+            b"\x07\x1b\x0c\x01\x1a",
+            b"a\nb\r\nb",
+            b"abc",
+            b"q~!{}[:]",
+            b"\xa0\x85\x0b \x00",
+            b"ba\n",
+        ];
+        let mut cases = Vec::new();
+        for pattern in patterns {
+            for flags in ["", "i"] {
+                for subject in subjects {
+                    cases.push((flags.to_string(), pattern.to_string(), subject.to_vec()));
+                }
             }
         }
         cases

@@ -925,10 +925,11 @@ impl<'p> Parser<'p> {
         while self.peek().is_some_and(digit) {
             self.i += 1;
         }
-        if self.i == digits || (braced && !self.eat(b"}")) {
+        let end = self.i;
+        if end == digits || (braced && !self.eat(b"}")) {
             return self.err("\\g is not followed by a group number or name");
         }
-        let n: usize = std::str::from_utf8(&self.p[digits..self.i])
+        let n: usize = std::str::from_utf8(&self.p[digits..end])
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(usize::MAX);
