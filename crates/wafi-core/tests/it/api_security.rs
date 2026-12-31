@@ -1133,8 +1133,11 @@ fn bounded_memory_mini_hll_and_provenance_bloom_invariants() {
     }
     h1.merge(&h2);
     let est = h1.estimate();
+    // 64 registers estimate 500 ids within about 13% (one standard error), so
+    // 350..=680 failed in 0.8% of runs (simulated, and seen in a gate).
+    // 250..=1000 failed in none of 50,000 simulated runs (326 to 849).
     assert!(
-        (350..=680).contains(&est),
+        (250..=1000).contains(&est),
         "merged 500-item MiniHll estimate out of bounds: {est}"
     );
 
