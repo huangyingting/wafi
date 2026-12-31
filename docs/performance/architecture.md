@@ -397,8 +397,6 @@ What was built is in §9 and §10.
   representation: one parse of the request into an argument tree (query,
   form, JSON, XML and multipart fields, headers, cookies). Each value
   carries:
-  - its decoded variants, with the decoding path that produced each
-    ([waf/semantic-engine.md](../waf/semantic-engine.md), step 1);
   - its byte profile and prefilter marks;
   - its source position.
 
@@ -685,12 +683,13 @@ parses nothing until asked.
 - `values()` lists every value: `ARGS` in the WAF's order (query, then
   body), cookies, headers. Each value is a borrowed view (name, text,
   source, index) over the parsed model; it copies nothing.
-- Per value and on first use: `decoded(budget)`, the decoded variants
-  (URL, double URL, HTML entities, `\u`/`\x` escapes, base64 and hex runs,
-  JSON or XML inside a value, gzip and zip), each with its decoding path,
-  within depth, size and time budgets. Also `profile()` (byte classes) and
-  128 prefilter mark bits any stage can set and read. These caches are
+- Per value and on first use: `profile()` (byte classes) and 128
+  prefilter mark bits any stage can set and read. These caches are
   allocated for all values only when a stage first uses one.
+- The IR decodes nothing: the semantic engine decodes values itself
+  ([waf/semantic-engine.md](../waf/semantic-engine.md), step 1). `decode`
+  holds only bounded gzip and ZIP extraction for uploaded archives, which
+  no live path calls yet.
 - The body processor is chosen and the body routed exactly as
   wafi-modsec's transaction does: every `Content-Type` header split on
   unquoted commas, multipart anywhere first, then XML, JSON, urlencoded,

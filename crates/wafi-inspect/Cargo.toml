@@ -15,7 +15,3 @@ bytes.workspace = true
 serde.workspace = true
 flate2 = "1"
 
-
-# The decoder differential (tests/it/decoder_differential.rs, #161).
-[dev-dependencies]
-wafi-semantic = { path = "../wafi-semantic" }

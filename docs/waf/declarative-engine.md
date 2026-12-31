@@ -333,12 +333,12 @@ automatic semicolon insertion. LDAP and XPath need none.
   `incomplete=` policy do not change. Not done yet: the table still holds
   the hand-written `LdapAnalyser` and `XPathAnalyser`.
 - **`wafi-inspect` stages** (planned). The semantic stage would read
-  values and their decoded variants from the request model (one decoding
-  per value). The byte-class presence would join the model's per-value
+  values from the request model and decode them with the semantic
+  engine's own decoder. The byte-class presence would join the model's per-value
   profile, computed once and shared by every spec language, and
   `Stage::cost` could use the derived prefilter (a value that no rule's
   bytes allow costs nothing). Findings map one-to-one: kind = construct,
-  tier, evidence span and decode path
+  tier and evidence span
   ([performance/architecture.md](../performance/architecture.md) §4 and §9).
 - **Crate layout.** The engine is a crate of its own, `crates/wafi-grammar`:
   language-agnostic, no dependencies, `#![forbid(unsafe_code)]`. Keeping it

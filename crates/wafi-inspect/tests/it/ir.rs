@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use wafi_inspect::model::{BodyLimits, XmlArgsMode};
-use wafi_inspect::{Config, Decoding, Ir, Processor, Request, Source};
+use wafi_inspect::{Config, Ir, Processor, Request, Source};
 
 fn request(target: &str, headers: &[(&str, &str)], body: &[u8]) -> Request {
     Request {
@@ -158,22 +158,10 @@ fn every_body_type() {
 }
 
 #[test]
-fn decoded_variants_profiles_and_marks() {
-    let ir = ir("/?q=%253Cscript%253E&b=JHtqbmRpOmxkYXA6Ly94L2F9", &[], b"");
-    let budget = ir.config().decode;
+fn profiles_and_marks() {
+    let ir = ir("/?q=%253Cscript%253E", &[], b"");
     let q = ir.values().find(|v| v.name == "q").unwrap();
     assert_eq!(q.text, "%3Cscript%3E");
-    assert!(
-        q.decoded(&budget)
-            .iter()
-            .any(|v| v.bytes == b"<script>" && v.path == [Decoding::Url])
-    );
-    let b = ir.values().find(|v| v.name == "b").unwrap();
-    assert!(
-        b.decoded(&budget)
-            .iter()
-            .any(|v| v.bytes == b"${jndi:ldap://x/a}" && v.path == [Decoding::Base64])
-    );
     assert!(q.profile().has(wafi_inspect::profile::Class::Percent));
     assert!(!q.marked(3));
     q.mark(3);
@@ -226,9 +214,7 @@ fn hostile_bodies_stay_bounded_and_linear() {
             body.as_bytes(),
         );
         assert_eq!(args(&ir).len(), n);
-        let budget = ir.config().decode;
         for v in ir.values() {
-            let _ = v.decoded(&budget);
             let _ = v.profile();
         }
         times.push(t.elapsed());
@@ -237,17 +223,6 @@ fn hostile_bodies_stay_bounded_and_linear() {
         times[1] < times[0] * 4 + Duration::from_millis(50),
         "{times:?}"
     );
-    // A gzip bomb inside a value: the inflation budget caps it.
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-    std::io::Write::write_all(&mut gz, &vec![b'a'; 20 << 20]).unwrap();
-    let bomb = gz.finish().unwrap();
-    let ir2 = ir("/", &[("Content-Type", "application/octet-stream")], &bomb);
-    let budget = ir2.config().decode;
-    let total: usize = ir2
-        .values()
-        .flat_map(|v| v.decoded(&budget).iter().map(|x| x.bytes.len()))
-        .sum();
-    assert!(total <= 16 * (budget.max_bytes + 4 * bomb.len()), "{total}");
     assert!(t.elapsed() < Duration::from_secs(20));
 }
 
@@ -453,10 +428,8 @@ fn json_salvage_pass2_budget_and_multipart_spans_stay_linear() {
 
 #[test]
 fn pua_standin_codepoints_preserve_utf8_and_with_model_keeps_processor() {
-    use wafi_inspect::decode::{DecodeBudget, Decoding};
-
     // Alert 8: literal U+F780 in query and header must round-trip as valid UTF-8
-    // bytes (`EF 9E 80`) and never corrupt embedded JSON decoding.
+    // bytes (`EF 9E 80`).
     let json_val = "{\"a\":\"\u{F780}\",\"q\":\"<script>\"}";
     let pua_ir = ir(&format!("/?j={json_val}"), &[("X-Custom", json_val)], b"");
     let q = pua_ir
@@ -464,23 +437,11 @@ fn pua_standin_codepoints_preserve_utf8_and_with_model_keeps_processor() {
         .find(|v| v.name == "j")
         .unwrap();
     assert_eq!(q.bytes().as_ref(), json_val.as_bytes());
-    assert!(
-        q.decoded(&DecodeBudget::default())
-            .iter()
-            .any(|v| v.path == [Decoding::Json]
-                && String::from_utf8_lossy(&v.bytes).contains("<script>"))
-    );
     let h = pua_ir
         .values_from(Source::Header)
         .find(|v| v.name == "X-Custom")
         .unwrap();
     assert_eq!(h.bytes().as_ref(), json_val.as_bytes());
-    assert!(
-        h.decoded(&DecodeBudget::default())
-            .iter()
-            .any(|v| v.path == [Decoding::Json]
-                && String::from_utf8_lossy(&v.bytes).contains("<script>"))
-    );
 
     // Alert 9: Ir::with_model with model.body_processor == "" (unknown type parsed
     // as form args by Transaction) must NOT leave Ir::processor as Processor::Ndjson.

@@ -247,7 +247,6 @@ mod tests {
                             source: None,
                             name: None,
                             span: None,
-                            path: Vec::new(),
                             excerpt: String::new(),
                         },
                         confidence: 1.0,

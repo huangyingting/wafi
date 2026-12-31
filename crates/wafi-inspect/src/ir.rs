@@ -7,8 +7,8 @@
 //!   arguments, cookies, body arguments, body errors and limits, exactly as
 //!   the WAF engine names and values them;
 //! - [`Ir::values`]: every value as a [`Value`] with its [`Source`];
-//! - per value, on demand: decoded variants ([`Value::decoded`]), the byte
-//!   profile ([`Value::profile`]), and prefilter marks ([`Value::mark`]).
+//! - per value, on demand: the byte profile ([`Value::profile`]) and
+//!   prefilter marks ([`Value::mark`]).
 //!
 //! An `Ir` is `Sync`: stages may run on the compute pool while the request
 //! waits on its own core.
@@ -19,12 +19,11 @@ use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 
-use crate::decode::{self, DecodeBudget, Variant};
 use crate::model::{BodyLimits, RequestData, XmlArgsMode, content_type};
 use crate::profile::ByteProfile;
 
-/// How a request is analysed: the WAF's body settings, and the decoding
-/// budget. One per configuration snapshot, shared by its requests.
+/// How a request is analysed: the WAF's body settings. One per configuration
+/// snapshot, shared by its requests.
 #[derive(Debug, Clone)]
 pub struct Config {
     /// `SecArgumentsLimit`, `SecRequestBodyNoFilesLimit`,
@@ -40,8 +39,6 @@ pub struct Config {
     pub unknown_body_args: bool,
     /// Whether the request body is analysed at all (`SecRequestBodyAccess`).
     pub body_access: bool,
-    /// Limits of the decoding of each value.
-    pub decode: DecodeBudget,
     /// The configuration snapshot this belongs to: part of every result
     /// cache key, so a new snapshot never sees an old verdict.
     pub snapshot: u64,
@@ -55,7 +52,6 @@ impl Default for Config {
             xml_args: XmlArgsMode::Off,
             unknown_body_args: true,
             body_access: true,
-            decode: DecodeBudget::default(),
             snapshot: 0,
         }
     }
@@ -149,7 +145,6 @@ const MARK_WORDS: usize = 2;
 /// uses any of them, so a request no stage decodes or marks pays nothing.
 #[derive(Debug, Default)]
 struct Cache {
-    decoded: OnceLock<Vec<Variant>>,
     profile: OnceLock<ByteProfile>,
     marks: [AtomicU64; MARK_WORDS],
 }
@@ -200,16 +195,6 @@ impl<'a> Value<'a> {
         } else {
             crate::bytes::request_bytes(self.text)
         }
-    }
-
-    /// The value's decoded variants (URL, HTML entities, escapes, base64 and
-    /// hex runs, JSON or XML inside it, gzip and zip), each with the
-    /// decodings that produced it, within the budget. Computed once per
-    /// request, whichever stage asks first.
-    pub fn decoded(&self, budget: &DecodeBudget) -> &'a [Variant] {
-        self.cache()
-            .decoded
-            .get_or_init(|| decode::variants(&self.bytes(), budget))
     }
 
     /// The value's byte profile. Computed once.

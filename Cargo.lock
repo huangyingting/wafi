@@ -2959,7 +2959,6 @@ dependencies = [
  "flate2",
  "serde",
  "wafi-common",
- "wafi-semantic",
 ]
 
 [[package]]

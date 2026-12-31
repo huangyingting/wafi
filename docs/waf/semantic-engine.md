@@ -185,12 +185,8 @@ holds control bytes only around those changes:
   `reading_in_segments_is_reported`
   (`crates/wafi-semantic/tests/it/linearity.rs`).
 
-A caller that already has decoded variants (the `wafi-inspect` request
-model has its own decoder, `crates/wafi-inspect/src/decode.rs`, not on the
-request path) can pass them to `Engine::inspect_with_variants` instead;
-those are read whole. For the encodings both decoders know, one and two
-layers deep, `crates/wafi-inspect/tests/it/decoder_differential.rs` checks
-that they read the same payloads.
+A caller that already has decoded variants can pass them to
+`Engine::inspect_with_variants` instead; those are read whole.
 
 ### 2.2 Step 2: guess (the byte profile)
 

@@ -4,7 +4,6 @@
 
 use std::ops::Range;
 
-use crate::decode::Decoding;
 use crate::ir::{Ir, Source};
 use crate::stream::Chunk;
 
@@ -27,8 +26,6 @@ pub struct Reads {
     pub values: bool,
     /// Header fields.
     pub headers: bool,
-    /// Decoded variants of values.
-    pub decoded: bool,
     /// The raw body.
     pub body: bool,
 }
@@ -52,10 +49,8 @@ pub struct Evidence {
     /// The value's source and name, when the finding is about one value.
     pub source: Option<Source>,
     pub name: Option<String>,
-    /// The bytes of the value (or variant) that matched.
+    /// The bytes of the value that matched.
     pub span: Option<Range<usize>>,
-    /// The decodings of the variant that matched (empty: the value itself).
-    pub path: Vec<Decoding>,
     /// A short excerpt for logs.
     pub excerpt: String,
 }
@@ -67,7 +62,6 @@ impl Evidence {
             source: Some(source),
             name: Some(name.to_string()),
             span: None,
-            path: Vec::new(),
             excerpt: String::new(),
         }
     }

@@ -1,5 +1,5 @@
 //! wafi-inspect's IR on arbitrary requests: every part built (values,
-//! decoded variants, profiles) within its budgets, and its request model
+//! profiles), the archive extractors within their limit, and its request model
 //! identical to wafi-modsec's own (`RequestData`) on the same input, as
 //! tests/differential.rs checks on the corpora.
 //!
@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use libfuzzer_sys::fuzz_target;
+use wafi_inspect::decode::{gzip, zip};
 use wafi_inspect::model::{BodyLimits, XmlArgsMode};
 use wafi_inspect::{Config, Ir, Processor, Request};
 
@@ -69,16 +70,14 @@ fuzz_target!(|data: &[u8]| {
         processor: Processor::Auto,
     };
     let ir = Ir::new(Arc::new(config.clone()), &request);
-    // Every part, within its budgets.
-    let budget = config.decode;
+    // Every part.
     for v in ir.values() {
-        let len = v.bytes().len();
-        let variants = v.decoded(&budget);
-        assert!(variants.len() <= budget.max_variants);
-        let total: usize = variants.iter().map(|x| x.bytes.len()).sum();
-        assert!(total <= budget.max_bytes + 4 * len);
-        assert!(variants.iter().all(|x| x.path.len() <= budget.max_depth));
-        assert_eq!(v.profile().len, len);
+        assert_eq!(v.profile().len, v.bytes().len());
+    }
+    // The archive extractors, on the body as sent.
+    const MAX: usize = 64 * 1024;
+    for out in [gzip(body, MAX), zip(body, MAX)].into_iter().flatten() {
+        assert!(out.len() <= MAX);
     }
     // The model equals wafi-modsec's.
     if matches!(ir.processor(), Processor::Ndjson | Processor::None) {
