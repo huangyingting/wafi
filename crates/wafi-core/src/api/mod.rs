@@ -812,6 +812,17 @@ struct Endpoint {
 }
 
 impl Endpoint {
+    /// Distinct client sources: the HLL's estimate, but never fewer than
+    /// the distinct sources `top_sources` holds exactly (up to 5). Two
+    /// sources can share one of the HLL's 64 registers (about 1 in 64 for
+    /// two), and the estimate would then say one.
+    fn distinct_sources(&self) -> u64 {
+        self.sources
+            .estimate()
+            .max(self.top_sources.len() as u64)
+            .max(u64::from(self.calls > 0))
+    }
+
     fn record_source(&mut self, ip: IpAddr) {
         let canonical = crate::security::ipset::client_key(ip);
         let s = canonical.to_string();
@@ -1134,7 +1145,7 @@ impl Inventory {
 
         for e in self.endpoints.iter() {
             let ((method, path), v) = (e.key(), e.value());
-            let distinct_sources = v.sources.estimate().max(u64::from(v.calls > 0));
+            let distinct_sources = v.distinct_sources();
             let ok_ratio = if v.calls > 0 {
                 v.statuses[1] as f64 / v.calls as f64
             } else {
@@ -1425,7 +1436,7 @@ impl Inventory {
 
         for e in self.endpoints.iter() {
             let ((method, path), v) = (e.key(), e.value());
-            let distinct_sources = v.sources.estimate().max(u64::from(v.calls > 0));
+            let distinct_sources = v.distinct_sources();
             let matched = patch_against.and_then(|s| s.match_discovered_template(method, path));
 
             if let (Some(c), None) = (cfg, matched)
@@ -4337,6 +4348,21 @@ impl std::ops::Deref for ApiOperation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two sources share one of the HLL's 64 registers about 1 time in 64;
+    /// the exact `top_sources` keeps the count right for up to five.
+    #[test]
+    fn two_sources_are_never_counted_as_one() {
+        for i in 0..=255u8 {
+            let mut e = Endpoint {
+                calls: 2,
+                ..Endpoint::default()
+            };
+            e.record_source(IpAddr::from([10, 0, i, 1]));
+            e.record_source(IpAddr::from([10, 0, i, 2]));
+            assert_eq!(e.distinct_sources(), 2, "10.0.{i}.1 and 10.0.{i}.2");
+        }
+    }
 
     #[test]
     fn contract_files_of_renamed_sites_are_found() {
