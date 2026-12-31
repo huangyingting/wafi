@@ -16,10 +16,16 @@ use wafi_gateway::{Settings, build};
 
 const TOKEN: &str = "admin-token";
 
-/// maxmind/MaxMind-DB's test databases, when the test data is there.
+/// maxmind/MaxMind-DB's test databases. Without them the test skips, or
+/// fails in strict mode.
 fn maxmind() -> Option<PathBuf> {
-    let dir = PathBuf::from(std::env::var_os("WAFI_TEST_DATA")?).join("maxmind-db/test-data");
-    dir.is_dir().then_some(dir)
+    let root = wafi_common::test_env::require("WAFI_TEST_DATA")?;
+    let dir = PathBuf::from(root).join("maxmind-db/test-data");
+    if !dir.is_dir() {
+        wafi_common::test_env::missing(&format!("no {}", dir.display()));
+        return None;
+    }
+    Some(dir)
 }
 
 async fn admin(geo: &str) -> (String, Scratch) {
@@ -149,7 +155,6 @@ async fn geo_networks_take_strict_queries() {
 #[tokio::test]
 async fn geo_networks_come_from_the_databases() {
     let Some(data) = maxmind() else {
-        eprintln!("WAFI_TEST_DATA unset or without maxmind-db: skipping");
         return;
     };
     let geo = format!(
