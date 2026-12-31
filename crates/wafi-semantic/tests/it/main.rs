@@ -2,6 +2,7 @@
 //! (docs/development/testing.md, "One test binary per crate").
 
 mod budget_and_exemption_invariants;
+mod cve;
 mod declarative;
 mod framework;
 mod linearity;

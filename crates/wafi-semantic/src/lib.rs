@@ -10,6 +10,7 @@
 
 pub mod code;
 pub mod context;
+mod cve;
 pub mod declarative;
 pub mod decode;
 pub mod deser;
