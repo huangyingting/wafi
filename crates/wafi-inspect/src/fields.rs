@@ -63,6 +63,16 @@ pub fn classifier_fields<'a>(ir: &'a Ir<'_>) -> Vec<Field<'a>> {
     if model.path != "/" {
         push(&mut out, Slot::UriPath, "path".into(), text(&model.path));
     }
+    // The parse ends a target at a raw `#`; an attack behind it still arrived.
+    let target = ir.request().target.as_str();
+    if target.contains('#') {
+        push(
+            &mut out,
+            Slot::UriPath,
+            "target".into(),
+            target.as_bytes().into(),
+        );
+    }
 
     let mut body_values = false;
     for value in ir.values() {
@@ -125,10 +135,19 @@ fn text(text: &str) -> Cow<'_, [u8]> {
 }
 
 /// A name of letters, digits and the separators of paths and arrays says
-/// nothing; one with an operator (`json.user.$ne`, `id' or 1=1`) does.
+/// nothing; one with an operator (`json.user.$ne`, `id' or 1=1`) does, and so
+/// does one that reaches for a JavaScript object's prototype.
 fn is_plain_name(name: &str) -> bool {
     name.bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'[' | b']' | b':'))
+        && !contains_ignore_case(name, "__proto__")
+        && !contains_ignore_case(name, "constructor")
+}
+
+fn contains_ignore_case(text: &str, word: &str) -> bool {
+    text.as_bytes()
+        .windows(word.len())
+        .any(|w| w.eq_ignore_ascii_case(word.as_bytes()))
 }
 
 /// Headers whose value HTTP itself defines or a credential fills. Everything

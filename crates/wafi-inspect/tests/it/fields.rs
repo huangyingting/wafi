@@ -47,6 +47,17 @@ fn values_come_decoded_and_only_names_that_say_something() {
     assert!(has(&f, "query", "1'--") && has(&f, "query", "x'or"));
     assert!(!has(&f, "query", "page") && !has(&f, "query", "id"));
     assert_eq!(fields("/", &[], b""), []);
+    for name in ["__PROTO__[admin]", "constructor[prototype][x]"] {
+        let f = fields(&format!("/?{name}=1"), &[], b"");
+        assert!(has(&f, "query", name), "{f:?}");
+    }
+}
+
+#[test]
+fn what_stands_behind_a_raw_hash_is_read() {
+    let f = fields("/a?b=1#<script>", &[], b"");
+    assert!(has(&f, "uri_path", "/a") && has(&f, "query", "1"));
+    assert!(has(&f, "uri_path", "/a?b=1#<script>"));
 }
 
 #[test]
