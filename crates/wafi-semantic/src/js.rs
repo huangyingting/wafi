@@ -354,7 +354,19 @@ fn regex_allowed_after(
 /// quote `q` at top-level depth (useful for JS string-breakout tails like
 /// `';alert(1);//` or `'+alert(1)+'`).
 pub(crate) fn lex(src: &[u8], stop_at_quote: Option<u8>) -> (Vec<Token>, bool) {
-    let (tokens, over_budget, _) = lex_internal(src, stop_at_quote, false);
+    let (tokens, over_budget, _) = lex_internal(src, stop_at_quote, false, false);
+    (tokens, over_budget)
+}
+
+/// [`lex`] for a strict breakout parse ([`analyze_breakout`]), which
+/// rejects a token stream with an `Invalid` token, or an unterminated one
+/// before its last, wherever it is: lexing stops at the first such token,
+/// so a probe into random bytes costs the bytes up to its first syntax
+/// error, not the whole byte or token budget (#171). The stream is then
+/// rejected as before; `over_budget` is reported only when lexing reached
+/// the byte or token budget itself, not merely because the input is long.
+fn lex_breakout(src: &[u8], stop_at_quote: Option<u8>) -> (Vec<Token>, bool) {
+    let (tokens, over_budget, _) = lex_internal(src, stop_at_quote, false, true);
     (tokens, over_budget)
 }
 
@@ -362,7 +374,7 @@ pub(crate) fn lex(src: &[u8], stop_at_quote: Option<u8>) -> (Vec<Token>, bool) {
 /// interpolation, honoring JS comments, strings, nested template literals, and
 /// regex literals, plus whether lexing hit its byte/token budget.
 pub(crate) fn find_balanced_template_close(after: &[u8]) -> (Option<usize>, bool) {
-    let (_, over_budget, close) = lex_internal(after, None, true);
+    let (_, over_budget, close) = lex_internal(after, None, true, false);
     if let Some(pos) = close {
         return (Some(pos), over_budget);
     }
@@ -380,10 +392,12 @@ fn lex_internal(
     full_src: &[u8],
     stop_at_quote: Option<u8>,
     stop_at_rbrace: bool,
+    strict: bool,
 ) -> (Vec<Token>, bool, Option<usize>) {
-    let mut over_budget = !stop_at_rbrace && full_src.len() > MAX_JS_BYTES;
+    let truncated = !stop_at_rbrace && full_src.len() > MAX_JS_BYTES;
+    let mut over_budget = truncated && !strict;
     let src = &full_src[..full_src.len().min(MAX_JS_BYTES)];
-    let mut tokens = Vec::with_capacity(64);
+    let mut tokens: Vec<Token> = Vec::with_capacity(64);
     let mut i = 0usize;
     let mut tpl_brace_stack: Vec<usize> = Vec::new();
     let mut brace_depth = 0usize;
@@ -393,6 +407,14 @@ fn lex_internal(
     let mut last_rbrace_was_block = false;
 
     while i < src.len() {
+        // A strict parse rejects the stream from here on (`JsParser::run`).
+        if strict
+            && let Some(last) = tokens.last()
+            && (last.kind == TokKind::Invalid
+                || tokens.len() >= 2 && tokens[tokens.len() - 2].unterminated)
+        {
+            return (tokens, false, None);
+        }
         let ws = js_ws_len(src, i);
         if ws > 0 {
             i += ws;
@@ -977,6 +999,10 @@ fn lex_internal(
     }
 
     if stop_at_rbrace && full_src.len() > MAX_JS_BYTES {
+        over_budget = true;
+    }
+    // Strict: the byte budget counts once lexing reached it.
+    if strict && truncated && i >= src.len() {
         over_budget = true;
     }
     (tokens, over_budget, None)
@@ -2249,7 +2275,7 @@ pub(crate) fn analyze_script(src: &[u8]) -> JsAnalysis {
 
 /// Analyse a candidate JavaScript string/template breakout tail (strict syntax).
 pub(crate) fn analyze_breakout(src: &[u8], host_quote: Option<u8>) -> JsAnalysis {
-    let (tokens, lex_over) = lex(src, host_quote);
+    let (tokens, lex_over) = lex_breakout(src, host_quote);
     let mut out = JsParser::new(src, &tokens, true).run();
     out.over_budget |= lex_over;
     if out.over_budget && !out.is_breakout_executable() {
@@ -2280,7 +2306,7 @@ pub(crate) fn analyze_breakout(src: &[u8], host_quote: Option<u8>) -> JsAnalysis
                 }
             }
             let win_eff = &win_trimmed[..trimmed_end];
-            let (tt, _) = lex(win_eff, host_quote);
+            let (tt, _) = lex_breakout(win_eff, host_quote);
             let tout = JsParser::new(win_eff, &tt, true).run();
             if tout.is_breakout_executable() {
                 out.valid_syntax = true;
@@ -2301,4 +2327,50 @@ pub(crate) fn analyze_breakout(src: &[u8], host_quote: Option<u8>) -> JsAnalysis
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A strict breakout probe stops at the first token the parse rejects,
+    /// so a probe into random bytes reads up to its first syntax error, not
+    /// the whole 16 KiB / 1,024-token budget (#171).
+    #[test]
+    fn strict_breakout_lexing_stops_at_the_first_rejected_token() {
+        let mut src = b";a@".to_vec();
+        src.extend(b"b;".repeat(12 * 1024));
+        let (tokens, over) = lex_breakout(&src, Some(b'\''));
+        assert_eq!(tokens.len(), 3, "{tokens:?}");
+        assert!(!over);
+        // Not lexed past the stop: the plain lexer reaches its budgets.
+        let (tokens, over) = lex(&src, Some(b'\''));
+        assert_eq!(tokens.len(), MAX_JS_TOKENS);
+        assert!(over);
+        // An unterminated string followed by another token is rejected there.
+        let mut src = b";'a\n".to_vec();
+        src.extend(b"b;".repeat(12 * 1024));
+        assert_eq!(lex_breakout(&src, Some(b'"')).0.len(), 3);
+        assert!(!analyze_breakout(&src, Some(b'"')).valid_syntax);
+    }
+
+    /// The budgets still count where lexing reaches them, and an executable
+    /// breakout is the same as before.
+    #[test]
+    fn strict_breakout_lexing_keeps_its_budgets_and_verdicts() {
+        let src = format!(";{}alert(1)//", "1;".repeat(600));
+        let (_, over) = lex_breakout(src.as_bytes(), Some(b'\''));
+        assert!(over, "token budget");
+        assert!(analyze_breakout(src.as_bytes(), Some(b'\'')).is_breakout_executable());
+        let src = format!(";/*{}*/", "x".repeat(MAX_JS_BYTES));
+        assert!(lex_breakout(src.as_bytes(), None).1, "byte budget");
+        // A clean stop at the host quote is not a budget, however long the
+        // rest; a string running into the byte budget is.
+        let src = format!(";alert(1);'a\n{}", "x".repeat(MAX_JS_BYTES));
+        let (_, over) = lex_breakout(src.as_bytes(), Some(b'\''));
+        assert!(!over);
+        assert!(analyze_breakout(src.as_bytes(), Some(b'\'')).is_breakout_executable());
+        let src = format!(";alert(1);'{}", "x".repeat(MAX_JS_BYTES));
+        assert!(lex_breakout(src.as_bytes(), Some(b'\'')).1);
+    }
 }
