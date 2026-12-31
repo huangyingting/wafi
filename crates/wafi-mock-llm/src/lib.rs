@@ -113,6 +113,9 @@ impl Args {
 struct Counters {
     running: AtomicU64,
     waiting: AtomicU64,
+    /// Load a test reports on top of the simulator's own.
+    queued_elsewhere: AtomicU64,
+    kv_cache_permille: AtomicU64,
     completed: AtomicU64,
     aborted: AtomicU64,
 }
@@ -142,6 +145,15 @@ impl AppState {
 
     pub fn completed(&self) -> u64 {
         self.counters.completed.load(Ordering::Relaxed)
+    }
+
+    /// What `/metrics` reports besides the simulator's own requests: a queue
+    /// filled by other clients, and the KV cache in use (thousandths).
+    pub fn set_load(&self, queued: u64, kv_cache_permille: u64) {
+        let c = &self.counters;
+        c.queued_elsewhere.store(queued, Ordering::Relaxed);
+        c.kv_cache_permille
+            .store(kv_cache_permille, Ordering::Relaxed);
     }
 }
 
@@ -192,10 +204,12 @@ async fn metrics(State(state): State<Shared>) -> String {
     format!(
         "vllm:num_requests_running{{model_name=\"{model}\"}} {}\n\
          vllm:num_requests_waiting{{model_name=\"{model}\"}} {}\n\
+         vllm:kv_cache_usage_perc{{model_name=\"{model}\"}} {}\n\
          wafi_mock_completed_total {}\n\
          wafi_mock_aborted_total {}\n",
         c.running.load(Ordering::Relaxed),
-        c.waiting.load(Ordering::Relaxed),
+        c.waiting.load(Ordering::Relaxed) + c.queued_elsewhere.load(Ordering::Relaxed),
+        c.kv_cache_permille.load(Ordering::Relaxed) as f64 / 1000.0,
         c.completed.load(Ordering::Relaxed),
         c.aborted.load(Ordering::Relaxed),
     )

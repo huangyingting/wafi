@@ -18,6 +18,8 @@ pub const CONFIG_KEYS: &[&str] = &[
     "models",
     "providers",
     "pools",
+    "load_aware_routing",
+    "prefix_affinity",
 ];
 
 #[derive(Clone, Debug, Deserialize)]
@@ -55,6 +57,14 @@ pub struct LlmConfig {
     /// merged with the orchestrator's nodes of the same pool.
     #[serde(default)]
     pub pools: Vec<StaticPool>,
+    /// Choose nodes by their own queue and KV cache use (vLLM's
+    /// `/metrics`), not only the gateway's in-flight counts. Absent: off.
+    #[serde(default)]
+    pub load_aware_routing: Option<LoadAwareRouting>,
+    /// Send requests that start with the same prompt to the same node, for
+    /// its prefix cache. Absent: off.
+    #[serde(default)]
+    pub prefix_affinity: Option<PrefixAffinity>,
 }
 
 impl Default for LlmConfig {
@@ -69,6 +79,8 @@ impl Default for LlmConfig {
             models: Vec::new(),
             providers: Vec::new(),
             pools: Vec::new(),
+            load_aware_routing: None,
+            prefix_affinity: None,
         }
     }
 }
@@ -98,6 +110,26 @@ impl LlmConfig {
                     anyhow::anyhow!("pool {} invalid backend url: {reason}", pool.name)
                 })?;
             }
+        }
+        if let Some(routing) = &self.load_aware_routing {
+            ensure!(
+                (100..=60_000).contains(&routing.interval_ms),
+                "load_aware_routing.interval_ms must be from 100 to 60000"
+            );
+        }
+        if let Some(affinity) = &self.prefix_affinity {
+            ensure!(
+                (64..=65_536).contains(&affinity.prefix_bytes),
+                "prefix_affinity.prefix_bytes must be from 64 to 65536"
+            );
+            ensure!(
+                affinity.load_factor > 1.0 && affinity.load_factor <= 10.0,
+                "prefix_affinity.load_factor must be over 1 and at most 10"
+            );
+            ensure!(
+                affinity.min_inflight >= 1,
+                "prefix_affinity.min_inflight must be at least 1"
+            );
         }
         let mut names = HashSet::new();
         for route in &self.models {
@@ -204,6 +236,41 @@ pub struct StaticPool {
     pub name: String,
     /// Backend base URLs (without `/v1`).
     pub backends: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LoadAwareRouting {
+    /// How often each ready node's `/metrics` is read.
+    pub interval_ms: u64,
+}
+
+impl Default for LoadAwareRouting {
+    fn default() -> Self {
+        Self { interval_ms: 1000 }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PrefixAffinity {
+    /// How much of the prompt's start decides the node.
+    pub prefix_bytes: usize,
+    /// A node takes a request by its prefix while it has fewer in flight
+    /// than this times the pool's mean...
+    pub load_factor: f64,
+    /// ...or fewer than this.
+    pub min_inflight: u64,
+}
+
+impl Default for PrefixAffinity {
+    fn default() -> Self {
+        Self {
+            prefix_bytes: 4096,
+            load_factor: 1.25,
+            min_inflight: 8,
+        }
+    }
 }
 
 /// Positive validation of request parameters that drive backend cost.

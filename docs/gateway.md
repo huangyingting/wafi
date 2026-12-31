@@ -31,7 +31,7 @@ reference: look up the section you need.
 | Kernel packet filter | Optional XDP program in the network driver: bans and block lists dropped, per-source SYN rate cap; a separate privileged service, detached (fail-open) whenever it stops |
 | LLM API | `/v1/...` and Azure OpenAI `/openai/deployments/{name}/...?api-version=`, streaming, usage accounting |
 | Authentication | WaFi API keys (`Authorization: Bearer` or `api-key`) and OAuth 2.0 / OpenID Connect access tokens from any provider (Okta, Auth0, Keycloak, Cognito, Google, ...): JWTs verified locally, opaque tokens by introspection; Microsoft Entra ID preset compatible with Azure OpenAI clients. Always on LLM sites, opt-in on web sites; checked before the WAF; external services through `forward_auth` |
-| LLM routing | Public model names → pools of your servers or external providers; priority failover or weighted; model rewrite |
+| LLM routing | Public model names → pools of your servers or external providers; priority failover or weighted; model rewrite; nodes chosen by load and, optionally, prompt prefix |
 | Reverse proxy | Host and path routing; load balancing (weighted round robin, least connections, random, failover, consistent hashing, sticky sessions) with passive and active health checks and method-aware retries; rewrites, redirects, header rules, CORS; an RFC 9111 response cache; streaming, WebSockets, gRPC (HTTP/2 to upstreams, streams both ways, trailers), credentials to upstreams (keys, OAuth client credentials, managed identity) and mutual TLS,  `X-Forwarded-*`, response compression (zstd, br, gzip) |
 | Static files | Sites or routes served from a directory: ranges, conditional requests, pre-compressed files, single-page apps |
 | Plugins | proxy-wasm (the Envoy / Istio plugin ABI): filters written with the Rust, Go or C++ SDKs, sandboxed in WebAssembly, on any site and TCP listener |
@@ -1915,6 +1915,54 @@ to the first token no worse) and added about 10 ms to the 99th percentile
 of the gap between tokens; 10 ms gained nothing (2026-12-29;
 [evaluation.md](benchmarks/evaluation.md#l1-streamed-completions-and-stream-write-coalescing-2026-12-29)).
 
+#### Choosing a pool's node
+
+By default a node is chosen by the power of two choices: two ready nodes at
+random, the one with fewer requests from this gateway in flight. A node
+that just failed (circuit open) is used only when no other is left. Two
+settings in gateway.toml, both off unless present, add to this:
+
+```toml
+[load_aware_routing]     # ask each node how loaded it is
+interval_ms = 1000       # 100 to 60000
+
+[prefix_affinity]        # keep a prompt's prefix on one node
+prefix_bytes = 4096      # how much of the prompt's start decides (64 to 65536)
+load_factor = 1.25       # over 1, at most 10
+min_inflight = 8         # a node may always hold this many
+```
+
+**`[load_aware_routing]`** reads each ready node's `GET /metrics` (vLLM's
+Prometheus text, sent the backend key) every interval:
+`vllm:num_requests_waiting`, `vllm:num_requests_running` and
+`vllm:kv_cache_usage_perc` (`gpu_cache_usage_perc` before vLLM 0.10). Of the
+two nodes chosen at random, the one with the lower
+`(1 + held + waiting) × (1 + KV cache use)` wins, where `held` is the larger
+of this gateway's in-flight count and the node's running and waiting
+requests (which include other gateways'). A scrape counts for three
+intervals and 2 s. When either node has none that fresh (no answer, an
+answer over 1 MiB, or a sample that does not parse), the two are compared
+by in-flight requests alone, so a node with a broken `/metrics` does not
+look idle. A failed scrape does not open the node's circuit.
+
+**`[prefix_affinity]`** raises the hit rate of the servers' prefix cache. A
+chat request is keyed by its system messages and first user message, which
+every later turn of the conversation repeats; a completion by the start of
+its prompt; only the first `prefix_bytes` count, so requests sharing a
+system prompt that long share a node. Each key orders the pool's nodes
+(rendezvous hashing, the same on every gateway with the same node ids; a
+node coming or going moves only its own keys). The first node in that order
+takes the request unless it already holds `load_factor` times the pool's
+mean in-flight requests (and at least `min_inflight`) or, with
+load-aware routing, reports a queue; then the next does, and when all are
+busy, two random choices as above. A client that picks its prompts to hit
+one node can therefore load it no further than that bound.
+
+Metrics: `wafi_gateway_node_waiting_requests` and
+`wafi_gateway_node_kv_cache_usage_permille` (per node, while the scrape is
+fresh), `wafi_gateway_node_scrape_failures_total` and
+`wafi_gateway_prefix_affinity_total{result="preferred"|"spilled"|"fallback"}`.
+
 
 ### Dynamic backend pool API
 
@@ -1974,8 +2022,8 @@ refused, is refused whole (`400 {"error": "invalid_node", "node_id": ...,
 each node's `ready`, `inflight` and `circuit_open` (a node that just
 failed is avoided for a while).
 
-Requests are balanced over a pool's ready nodes by the power of two
-choices: two at random, the one with fewer requests in flight. With
+Requests are balanced over a pool's ready nodes as in
+[Choosing a pool's node](#choosing-a-pools-node). With
 `node_table_file` set, the gateway saves each accepted table there and
 loads it at start, so a restarted gateway routes at once instead of
 waiting for the orchestrator. Metrics: `wafi_gateway_node_ready`,

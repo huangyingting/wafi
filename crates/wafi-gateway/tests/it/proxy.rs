@@ -63,6 +63,12 @@ async fn spawn_gateway(lockout_failures: u32) -> Gateway {
 
 /// A gateway whose streamed completions coalesce writes over `coalesce_ms`.
 async fn spawn_gateway_coalescing(lockout_failures: u32, coalesce_ms: u64) -> Gateway {
+    spawn_gateway_with(lockout_failures, |llm| llm.stream_coalesce_ms = coalesce_ms).await
+}
+
+/// A gateway with `tweak` applied to the LLM API's settings, its background
+/// tasks (the node metrics poller) running.
+async fn spawn_gateway_with(lockout_failures: u32, tweak: impl FnOnce(&mut LlmConfig)) -> Gateway {
     let (entry, secret) = new_key("test", 10_000, 10_000_000, 64, None);
     let keys = KeyStore::from_entries(vec![entry]);
     let config = Config {
@@ -100,7 +106,7 @@ async fn spawn_gateway_coalescing(lockout_failures: u32, coalesce_ms: u64) -> Ga
         llm: LlmConfig {
             max_concurrent_requests: 128,
             max_attempts: 2,
-            stream_coalesce_ms: coalesce_ms,
+            stream_coalesce_ms: 0,
             request_limits: RequestLimits::default(),
             ..Default::default()
         },
@@ -108,7 +114,10 @@ async fn spawn_gateway_coalescing(lockout_failures: u32, coalesce_ms: u64) -> Ga
         admin_token: ADMIN_TOKEN.into(),
         ..Settings::new(config, keys)
     };
+    let mut settings = settings;
+    tweak(&mut settings.llm);
     let running = build_parts(settings.clone()).unwrap();
+    wafi_core::ext::Extension::spawn_tasks(&*running.llm);
     let app = running.gateway;
     let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let admin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -678,5 +687,91 @@ async fn coalescing_does_not_hold_the_first_token_or_a_slow_stream() {
                 .any(|(_, c)| c.matches("n2-t").count() == 1 && c.contains(&format!("n2-t{i} "))),
             "token {i} not alone: {chunks:?}"
         );
+    }
+}
+
+/// Which of the nodes answered a chat with `prompt`.
+async fn answered_by(gw: &Gateway, prompt: &str) -> &'static str {
+    let resp = gw
+        .chat(json!({"model": "m", "messages": [{"role": "user", "content": prompt}], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let text = collect_stream(resp).await;
+    ["n1", "n2"]
+        .into_iter()
+        .find(|n| text.contains(&format!("{n}-t0")))
+        .unwrap_or_else(|| panic!("{text}"))
+}
+
+#[tokio::test]
+async fn a_prompt_prefix_stays_on_one_node() {
+    let (n1, _) = spawn_mock("n1", "m", 1000).await;
+    let (n2, _) = spawn_mock("n2", "m", 1000).await;
+    let gw = spawn_gateway_with(20, |llm| {
+        llm.prefix_affinity = Some(Default::default());
+    })
+    .await;
+    gw.put_nodes(
+        1,
+        vec![
+            node("n1", n1, "m", RouteState::Ready),
+            node("n2", n2, "m", RouteState::Ready),
+        ],
+    )
+    .await;
+    let home = answered_by(&gw, "the same question").await;
+    for _ in 0..12 {
+        assert_eq!(answered_by(&gw, "the same question").await, home);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for i in 0..32 {
+        seen.insert(answered_by(&gw, &format!("question {i}")).await);
+    }
+    assert_eq!(seen.len(), 2, "different prompts spread");
+    let metrics = gw.metrics().await;
+    assert!(
+        metrics.contains(r#"wafi_gateway_prefix_affinity_total{result="preferred"}"#),
+        "{metrics}"
+    );
+}
+
+#[tokio::test]
+async fn a_node_with_a_queue_of_its_own_is_passed_over() {
+    let (n1, busy) = spawn_mock("n1", "m", 1000).await;
+    let (n2, _) = spawn_mock("n2", "m", 1000).await;
+    busy.set_load(50, 900);
+    let gw = spawn_gateway_with(20, |llm| {
+        llm.load_aware_routing = Some(wafi_llm::config::LoadAwareRouting { interval_ms: 100 });
+    })
+    .await;
+    gw.put_nodes(
+        1,
+        vec![
+            node("n1", n1, "m", RouteState::Ready),
+            node("n2", n2, "m", RouteState::Ready),
+        ],
+    )
+    .await;
+    // Until both nodes have been scraped.
+    let scraped = |metrics: &str, node: &str, value: &str| {
+        metrics.lines().any(|l| {
+            l.starts_with("wafi_gateway_node_waiting_requests{")
+                && l.contains(&format!("node=\"{node}\""))
+                && l.ends_with(value)
+        })
+    };
+    let mut metrics = String::new();
+    for _ in 0..200 {
+        metrics = gw.metrics().await;
+        if scraped(&metrics, "n1", " 50") && scraped(&metrics, "n2", " 0") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(scraped(&metrics, "n1", " 50"), "{metrics}");
+    for i in 0..16 {
+        assert_eq!(answered_by(&gw, &format!("question {i}")).await, "n2");
     }
 }

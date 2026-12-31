@@ -8,6 +8,7 @@ pub mod config;
 pub mod error;
 pub mod guard;
 pub mod limits;
+pub mod load;
 pub mod metrics;
 pub mod node_table;
 pub mod nodes;
@@ -18,10 +19,12 @@ pub mod validate;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use wafi_common::cli::{Arg, Command, Matches};
 use wafi_common::future::BoxFuture;
 use wafi_common::json;
+use wafi_common::json::Value;
 use wafi_core::App;
 use wafi_core::config::Config;
 use wafi_core::ext::{ErrorInfo, Extension, Module, PolicyPart, SiteHandler};
@@ -83,6 +86,18 @@ impl Module for LlmModule {
             wafi_common::util::read_secret(file)?;
         }
         let mut lines = Vec::new();
+        if let Some(routing) = &llm.load_aware_routing {
+            lines.push(format!(
+                "load-aware routing: node metrics every {} ms",
+                routing.interval_ms
+            ));
+        }
+        if let Some(affinity) = &llm.prefix_affinity {
+            lines.push(format!(
+                "prefix affinity: {} bytes, load factor {}",
+                affinity.prefix_bytes, affinity.load_factor
+            ));
+        }
         if let Some(model) = policy
             .part::<guard::LlmGuard>("llm")
             .as_ref()
@@ -204,6 +219,27 @@ impl Llm {
         Ok(llm)
     }
 
+    /// How old a scraped load may be and still count: three intervals and a
+    /// scrape's time.
+    fn max_load_age(&self) -> Option<Duration> {
+        let routing = self.config.load_aware_routing.as_ref()?;
+        Some(Duration::from_millis(routing.interval_ms * 3) + load::SCRAPE_TIMEOUT)
+    }
+
+    /// What chooses among a pool's nodes for this request.
+    fn preference(&self, endpoint: validate::Endpoint, body: &Value) -> nodes::Preference {
+        nodes::Preference {
+            max_load_age: self.max_load_age(),
+            affinity: self.config.prefix_affinity.as_ref().and_then(|a| {
+                Some(nodes::Affinity {
+                    key: load::prefix_key(endpoint, body, a.prefix_bytes)?,
+                    load_factor: a.load_factor,
+                    min_inflight: a.min_inflight,
+                })
+            }),
+        }
+    }
+
     /// Load the node table saved by the previous process, if any.
     fn restore_node_table(&self) {
         let Some(path) = &self.config.node_table_file else {
@@ -312,7 +348,14 @@ impl Extension for Llm {
     }
 
     fn before_metrics(&self) {
-        self.metrics.refresh_nodes(&self.nodes);
+        self.metrics.refresh_nodes(&self.nodes, self.max_load_age());
+    }
+
+    fn spawn_tasks(&self) {
+        if let Some(routing) = &self.config.load_aware_routing {
+            let interval = Duration::from_millis(routing.interval_ms);
+            tokio::spawn(load::poll(self.me.clone(), interval));
+        }
     }
 }
 

@@ -764,6 +764,7 @@ async fn forward(
     (stream, client_wants_usage): (bool, bool),
     guard: Option<Arc<LlmGuard>>,
 ) -> Response {
+    let preference = llm.preference(endpoint, &json);
     let mut payloads: std::collections::HashMap<String, Bytes> = Default::default();
     let mut payload_for = |upstream_model: &str| -> Bytes {
         payloads
@@ -787,8 +788,16 @@ async fn forward(
                 break 'targets;
             }
             let upstream = match &target.kind {
-                TargetKind::Pool(pool) => match llm.nodes.select(pool, &tried) {
-                    Some(node) => Upstream::Node(node.acquire()),
+                TargetKind::Pool(pool) => match llm.nodes.select_with(pool, &tried, &preference) {
+                    Some((node, affinity)) => {
+                        if let Some(outcome) = affinity {
+                            llm.metrics
+                                .affinity
+                                .with_label_values(&[outcome.label()])
+                                .inc();
+                        }
+                        Upstream::Node(node.acquire())
+                    }
                     None => break,
                 },
                 TargetKind::Provider(p) => Upstream::Provider(p.clone()),
