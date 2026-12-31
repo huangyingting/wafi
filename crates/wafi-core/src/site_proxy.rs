@@ -1961,7 +1961,12 @@ pub(crate) async fn handle_fast(
         site.inc_request_status(502, &app.metrics.site_requests);
         return status(StatusCode::BAD_GATEWAY, "bad upstream URL");
     };
-    let observed_gen = upstream.circuit_generation();
+    // As the other paths: once an upstream's open period has passed, one
+    // request at a time probes it.
+    let Some((observed_gen, _half_open)) = upstream.try_begin_attempt() else {
+        site.inc_request_status(503, &app.metrics.site_requests);
+        return shed_503(1, "upstream circuit recovering");
+    };
     let req_start = total_timeout.map(|_| tokio::time::Instant::now());
     match timeout(
         first_byte,
@@ -1970,8 +1975,12 @@ pub(crate) async fn handle_fast(
     .await
     {
         Ok(Ok(resp)) => {
-            upstream.record_success(observed_gen, None, 0);
             let code = resp.status();
+            if matches!(code.as_u16(), 502..=504) && app.config.circuit.consecutive_5xx > 0 {
+                record_fast_failure(&app, &site, route, &upstream, "5xx");
+            } else {
+                upstream.record_success(observed_gen, None, app.config.circuit.slow_start_ms);
+            }
             let (response_parts, response_body) = resp.into_parts();
             let out_body = match response_body {
                 crate::upstream_pool::ResponseBody::Complete(Some(bytes)) if !bytes.is_empty() => {
@@ -2001,25 +2010,37 @@ pub(crate) async fn handle_fast(
             out
         }
         Ok(Err(e)) => {
-            upstream.trip(Duration::from_millis(app.config.circuit.open_ms));
             let reason = if e.is_connect() { "connect" } else { "error" };
-            app.metrics
-                .upstream_circuit_trips
-                .with_label_values(&[site.name.as_str(), upstream.base.as_str(), reason])
-                .inc();
+            record_fast_failure(&app, &site, route, &upstream, reason);
             tracing::warn!(site = %site.name, upstream = %upstream.base, error = %e, "upstream request failed");
             site.inc_request_status(502, &app.metrics.site_requests);
             status(StatusCode::BAD_GATEWAY, "upstream unavailable")
         }
         Err(_) => {
-            upstream.trip(Duration::from_millis(app.config.circuit.open_ms));
-            app.metrics
-                .upstream_circuit_trips
-                .with_label_values(&[site.name.as_str(), upstream.base.as_str(), "timeout"])
-                .inc();
+            record_fast_failure(&app, &site, route, &upstream, "timeout");
             site.inc_request_status(504, &app.metrics.site_requests);
             status(StatusCode::GATEWAY_TIMEOUT, "upstream timed out")
         }
+    }
+}
+
+/// A failure on the fast path, counted against the circuit's thresholds and
+/// ejection cap; `reason` labels the trip it causes.
+#[cold]
+#[inline(never)]
+fn record_fast_failure(
+    app: &App,
+    site: &Site,
+    route: RouteMatch,
+    upstream: &crate::sites::Upstream,
+    reason: &str,
+) {
+    let siblings = site.route_at(route).map_or(&[][..], |r| &r.upstreams[..]);
+    if upstream.record_failure(&app.config.circuit, siblings, reason == "5xx") {
+        app.metrics
+            .upstream_circuit_trips
+            .with_label_values(&[site.name.as_str(), upstream.base.as_str(), reason])
+            .inc();
     }
 }
 
