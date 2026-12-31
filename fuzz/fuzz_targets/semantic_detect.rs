@@ -6,8 +6,9 @@
 //! - `decode_variants` and `decode_variants_with_profile` produce identical variants,
 //!   and each variant's returned profile is its `ByteProfile`,
 //! - replaying a variant's path makes the same variant, its span map covers
-//!   the input, copied bytes map to equal input bytes, and every finding's
-//!   raw span lies within the input (#167),
+//!   the input, copied bytes map to equal input bytes, every decoded byte
+//!   lies in the variant's recorded changes (#171), and every finding's raw
+//!   span lies within the input (#167),
 //! - `Engine::detect` and `Engine::inspect` agree on presence and max tier,
 //! - every `DetailedFinding.matched_snippet` is bounded to `<= 128` bytes,
 //! - `Config::markdown` turns a finding into a Low one at most, never into none
@@ -80,9 +81,11 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(*p, ByteProfile::of(&v.bytes));
     }
     // Each variant maps back to the input: whole to whole, and every byte a
-    // step copied unchanged equals the raw byte it came from (#167).
+    // step copied unchanged equals the raw byte it came from (#167). Its
+    // recorded changes cover every byte a step decoded (#171).
+    assert_eq!(d1.changes, d2.changes);
     if data.len() <= 8192 {
-        for v in &d1.variants {
+        for (v, changes) in d1.variants.iter().zip(&d1.changes) {
             let (bytes, map) = span_map(data, &v.path, &dcfg).expect("a variant's path replays");
             assert_eq!(
                 bytes, v.bytes,
@@ -94,7 +97,21 @@ fuzz_target!(|data: &[u8]| {
             for (pos, &b) in v.bytes.iter().enumerate() {
                 if let Some(r) = map.copied_from(pos) {
                     assert_eq!(data[r], b, "copied byte {pos} maps to raw {r}");
+                } else if let Some(c) = changes {
+                    assert!(
+                        c.all.iter().any(|r| r.contains(&pos)),
+                        "decoded byte {pos} of {:?} outside its changes {:?}",
+                        v.path,
+                        c.all
+                    );
                 }
+            }
+            if let Some(c) = changes {
+                for w in c.all.windows(2) {
+                    assert!(w[0].end < w[1].start, "changes sorted and disjoint");
+                }
+                assert!(c.all.last().is_none_or(|r| r.end <= v.bytes.len()));
+                assert!(c.last.iter().all(|l| c.all.iter().any(|r| r.start <= l.start && l.end <= r.end)));
             }
         }
     }
