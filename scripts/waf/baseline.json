@@ -7,7 +7,7 @@
   "overrides": {}
  },
  "measured": {
-  "commit": "6440e7f2",
+  "commit": "31d368e-dirty",
   "date": "2026-12-31",
   "crs": "v4.32.0"
  },
@@ -66,14 +66,14 @@
   "val/benign_hard fpr": {
    "kind": "fpr",
    "n": 33869,
-   "refused": 285,
-   "rate": 0.841
+   "refused": 253,
+   "rate": 0.747
   },
   "val/benign_hard fpr api": {
    "kind": "fpr",
    "n": 11043,
-   "refused": 78,
-   "rate": 0.706
+   "refused": 46,
+   "rate": 0.417
   },
   "val/benign_hard fpr cookies": {
    "kind": "fpr",
@@ -90,8 +90,8 @@
   "val/benign_full fpr": {
    "kind": "fpr",
    "n": 106168,
-   "refused": 1499,
-   "rate": 1.412
+   "refused": 1467,
+   "rate": 1.382
   },
   "eval_temporal/attacks_in_scope tpr": {
    "kind": "tpr",
@@ -175,7 +175,7 @@
   },
   "val/benign_hard fpr source=openappsec_legit": {
    "n": 33425,
-   "rate": 0.628
+   "rate": 0.533
   },
   "val/benign_hard fpr source=wafi_hard_benign": {
    "n": 153,
@@ -195,7 +195,7 @@
   },
   "val/benign_full fpr source=openappsec_legit": {
    "n": 94048,
-   "rate": 1.065
+   "rate": 1.031
   },
   "val/benign_full fpr source=wafi_hard_benign": {
    "n": 263,
