@@ -626,6 +626,41 @@ cd tools/compare && cargo test --release
   - a statistical constant-time check of `ct_eq` (dudect, nightly);
   - every SIMD kernel against the portable code.
 
+### Bypasses by re-encoding
+
+Most WAF bypasses come from the WAF and the application reading a request
+differently. One relation catches that class without knowing any attack: a
+value the WAF refuses in one spelling must be refused in every spelling an
+application reads as the same value.
+
+```mermaid
+flowchart LR
+  V[one value] --> Q[query]
+  V --> F[form]
+  V --> M[multipart]
+  V --> J[JSON]
+  V --> X[XML]
+  Q & F & M & J & X --> W{the gateway's<br/>default rules}
+  W -->|refused in one| A[must be refused in all]
+```
+
+- The spellings are in
+  `crates/wafi-gateway/tests/it/waf_reencode/carriers.rs`: percent-encoding,
+  the parameter's place, media type case and parameters, multipart part
+  headers, JSON escapes and content types, XML references, CDATA, comments
+  and processing instructions, and file names in multipart uploads.
+- The gate's test (`waf_reencode.rs`) runs a fixed set of attack and benign
+  values through every spelling, and over HTTP/1.1 (with a length, chunked,
+  in split writes), HTTP/2, HTTP/3, gzip and deflate.
+- The fuzz target `waf_reencode` checks the relation on generated values.
+  `WAF_REENCODE_REPORT=<dir>` records every distinct difference there
+  instead of stopping at the first.
+- A body sent under a content type that names another format than its own
+  is not compared: only an application that ignores the type reads it as
+  the WAF did not.
+- A difference that lets an attack through is a vulnerability: report it
+  privately (AGENTS.md §3), not in a test or a public issue.
+
 ### Recursion runs on a 2 MiB stack
 
 tokio's worker threads have 2 MiB stacks, so recursion tests run on a thread

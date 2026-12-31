@@ -213,6 +213,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "waf_reencode"
+path = "fuzz_targets/waf_reencode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "waf_request"
 path = "fuzz_targets/waf_request.rs"
 test = false

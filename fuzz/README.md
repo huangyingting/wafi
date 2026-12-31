@@ -23,6 +23,8 @@ scripts/dev/machine run --class fuzz --priority batch --env DAILY_FUZZ_SECONDS=6
 cargo +nightly fuzz run yaml fuzz/corpus/yaml fuzz/seeds/yaml   # one, by hand
 ```
 
+- **Dictionaries**: `dict/<target>.dict`, where there is one, gives libFuzzer
+  the words its input is made of; `run.sh` passes it.
 - **Seeds** are in `seeds/<target>` (small, kept in the repository).
   Differential targets use the seeds of the target they compare (`diff_yaml`
   uses `seeds/yaml`). An input that once failed is kept there too, once
@@ -80,6 +82,7 @@ nothing hangs or exhausts memory). Each also checks:
 | `grammar_match` | any bytes through the shipped declarative specs (wafi-semantic's LDAP and XPath) | a span lies in the input; the languages together judge as each alone; prefilters never change a verdict; a finding behind a little harmless padding stays a finding (or the inspection says it is incomplete) behind a lot of it |
 | `multi_literal` | string sets and a text (NUL-separated; the first byte picks case folding and DFA, NFA or a hybrid) | all strings found and the first one found are what a naive search finds |
 | `waf_request` | whole requests (request line, headers, body) through the gateway's rules (OWASP CRS, `third_party/coreruleset`, the gateway's tuning) | an intervention's status is a status |
+| `waf_reencode` | a value, sent as a parameter and as a file name in every spelling an application reads alike (query, form, multipart, JSON, XML), through the gateway's default rules | what one spelling is refused for, every spelling is ([testing.md](../docs/development/testing.md#bypasses-by-re-encoding)) |
 | `form` | query strings and form bodies through serde (`wafi_common::form`) | pairs written and read back are the same |
 | `xml` | the WAF's XML body reader (`wafi_inspect::xml`, re-exported by wafi-modsec) | each event takes input forward; attribute values normalise or fail cleanly |
 | `inspect_ir` | whole requests through wafi-inspect's IR | every part within its budgets; arguments, body error and cookies as wafi-modsec's request model reads them from the same text |
