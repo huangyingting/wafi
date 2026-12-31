@@ -114,6 +114,19 @@ hand the router a `Request`; the router's `Response` goes back the same way.
    flow control, keep-alive, GOAWAY, timeouts and backpressure. Each
    server driver hands the router the same shape and takes the same
    response back.
+   - **A client that goes away ends its response at once**, in every
+     version: the response body is dropped, and with it the upstream a
+     proxy relays it from, instead of at the next write, which for
+     server-sent events may be a minute away. h2 sees the stream reset or
+     the connection end; h3 watches the stream's `STOP_SENDING` and the
+     connection while the response is produced; h1 reads the client's
+     side while it waits for the next frame of a response body (the end of
+     the stream or an error means the client is gone; as nginx reads it,
+     a client that shut only its sending side is gone too; bytes of a
+     pipelined next request are kept, up to 64 KiB, and served after).
+     Tests: `h1_client_gone` (wafi-http) and `client_gone` (wafi-gateway:
+     an event stream through the proxy over h1, h2 and h3, whose upstream
+     connection closes within a second of its client).
 7. **Extensions sit on the model, not on a version.** WebSocket
    (`ws`: RFC 6455 over an HTTP/1.1 Upgrade, RFC 8441 extended CONNECT over
    h2, RFC 9220 over h3), server-sent events (`sse`) and the WHATWG URL

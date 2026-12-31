@@ -1160,15 +1160,30 @@ async fn request<F, Fut, B>(
         }
         resp = handler(req) => resp,
     };
+    // While the response is produced, a client that stops the stream or
+    // loses the connection ends it (and its upstream) at once, not at the
+    // next write, which for server-sent events may be a minute away (#191).
+    let stopped = send.stopped();
     let sent = tokio::select! {
         biased;
-        code = aborted(abort.as_deref()) => Err(code),
+        code = aborted(abort.as_deref()) => Err(Some(code)),
         sent = send_response(&mut send, response, is_head, limits.send_timeout) => Ok(sent),
+        stop = stopped => match stop {
+            // Finished and acknowledged: sent.
+            Ok(None) => Ok(Ok(())),
+            Ok(Some(_)) => {
+                shared.charge_rst();
+                Err(Some(code(H3_REQUEST_CANCELLED)))
+            }
+            // The connection is gone: nothing to reset.
+            Err(_) => Err(None),
+        },
     };
     match sent {
-        Err(code) => {
+        Err(Some(code)) => {
             let _ = send.reset(code);
         }
+        Err(None) => {}
         Ok(Err(e)) => {
             tracing::debug!(error = %e, "HTTP/3 response not sent");
             shared.charge_rst();

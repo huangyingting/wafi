@@ -3,6 +3,7 @@
 
 mod client;
 mod cross_version;
+mod h1_client_gone;
 mod h1_response_framing;
 mod h1_security;
 mod h2_client;

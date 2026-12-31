@@ -48,6 +48,10 @@ const INLINE_REQ_BODY_CAP: usize = 64 * 1024;
 const COALESCE_RESP_BODY_CAP: usize = 32 * 1024;
 /// Bounded streaming request body channel depth (4 * ~16 KiB = ~64 KiB window).
 const STREAM_BODY_CHANNEL_CAP: usize = 4;
+/// While a response is produced, at most this much of a pipelined next
+/// request is read ahead ([`client_gone`]); past it the client's side is
+/// left unread until the response is written.
+const WATCH_READ_CAP: usize = 64 * 1024;
 
 /// Type-erased bidirectional upgraded stream (`101 Switching Protocols`).
 pub trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -539,8 +543,12 @@ where
             //    The write buffer is taken only now: a request whose body is slow
             //    to come holds none while it waits.
             write_buf.ensure();
+            // The client's side is free to watch once its request body is
+            // read whole (an upgrade hands the socket over instead).
             let write_res = write_response(
                 &mut io,
+                &mut read_buf,
+                body_clean,
                 &mut write_buf,
                 response,
                 version,
@@ -1016,8 +1024,52 @@ async fn write_upgrade_response<S: AsyncWrite + Unpin, H: ServerHooks>(
     res
 }
 
+/// Resolves when the client has gone (the end of its stream, or an error,
+/// on the read side) while its response is produced or streamed (#191): a
+/// response that writes rarely (server-sent events) would otherwise notice
+/// only at its next write, holding its upstream until then. Bytes it reads
+/// are a pipelined next request, kept in `read_buf`; past
+/// [`WATCH_READ_CAP`] of them it stops reading and never resolves. As
+/// nginx (`proxy_ignore_client_abort off`), a client that only shut its
+/// sending side counts as gone. Cancel-safe: bytes read stay in `read_buf`.
+async fn client_gone<S: AsyncRead + Unpin>(io: &mut S, read_buf: &mut ConnBuf) {
+    while read_buf.len() < WATCH_READ_CAP {
+        match read_buf.read_more_lazy(io, 4096).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
+    std::future::pending().await
+}
+
+/// The next frame of a response body, or `None` and an error when the
+/// client goes away first (`watch`: the client's side is free to read,
+/// its request body read whole).
+async fn next_frame<S, B>(
+    io: &mut S,
+    read_buf: &mut ConnBuf,
+    watch: bool,
+    body: &mut B,
+) -> io::Result<Option<Result<Frame<Bytes>, B::Error>>>
+where
+    S: AsyncRead + Unpin,
+    B: HttpBody<Data = Bytes> + Unpin,
+{
+    tokio::select! {
+        biased;
+        frame = body.frame() => Ok(frame),
+        () = client_gone(io, read_buf), if watch => Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "client closed the connection while its response was produced",
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn write_response<S, H, ResBody>(
     io: &mut S,
+    read_buf: &mut ConnBuf,
+    watch: bool,
     write_buf: &mut Vec<u8>,
     response: Response<ResBody>,
     req_version: Version,
@@ -1026,7 +1078,7 @@ async fn write_response<S, H, ResBody>(
     hooks: &H,
 ) -> io::Result<()>
 where
-    S: AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
     H: ServerHooks,
     ResBody: HttpBody<Data = Bytes> + Unpin,
     ResBody::Error: std::fmt::Display,
@@ -1106,7 +1158,7 @@ where
             let mut single: Option<Bytes> = None;
             let mut multi: Option<Vec<Bytes>> = None;
             let mut total: usize = 0;
-            while let Some(frame) = body.frame().await {
+            while let Some(frame) = next_frame(io, read_buf, watch, &mut body).await? {
                 let frame = frame.map_err(|e| io::Error::other(e.to_string()))?;
                 if let Ok(data) = frame.into_data() {
                     if data.is_empty() {
@@ -1267,7 +1319,10 @@ where
 
     if use_chunked {
         let mut trailers: Option<HeaderMap> = None;
-        while let Some(frame) = body.frame().await {
+        while let Some(frame) = next_frame(io, read_buf, watch, &mut body)
+            .await
+            .inspect_err(|_| *keep_alive = false)?
+        {
             let frame = match frame {
                 Ok(f) => f,
                 Err(e) => {
@@ -1342,7 +1397,10 @@ where
     } else {
         // Fixed Content-Length or HTTP/1.0 UntilEof streaming.
         let mut written: u64 = 0;
-        while let Some(frame) = body.frame().await {
+        while let Some(frame) = next_frame(io, read_buf, watch, &mut body)
+            .await
+            .inspect_err(|_| *keep_alive = false)?
+        {
             let frame = match frame {
                 Ok(f) => f,
                 Err(e) => {
