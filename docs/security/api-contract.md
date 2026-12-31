@@ -2,7 +2,11 @@
 
 This document explains how WaFi protects APIs beyond what the WAF's rules
 do: the design of its contract-driven API security engine
-(`crates/wafi-core/src/api/`: `mod.rs`, `bola.rs`, `sensitive.rs`,
+(`crates/wafi-core/src/api/`: `mod.rs` for a site's runtime state,
+`config.rs` for its configuration, `contract.rs` for the compiled
+contract's types, `openapi.rs` for compiling an OpenAPI description,
+`check.rs` for checking requests against it, `inventory.rs` for the
+endpoints learned from traffic, and `bola.rs`, `sensitive.rs`,
 `protocols.rs`, `generic.rs`; wired in `edge_guard.rs`, `site_proxy.rs` and
 `admin.rs`), the checks it makes without a contract, the industry practice
 it follows, its memory bounds, its OpenAPI extensions and admin API, what
@@ -216,7 +220,7 @@ and the reputation `signal` it feeds to the client's score):
 The site's `mode` defaults to `detect`. An operator can override any kind
 in `[sites.api.policy]` (`off | detect | block`, by the kind's snake-case
 name, e.g. `schema_drift`) without turning off the rest of the contract
-(`ApiConfig::action_for` in `crates/wafi-core/src/api/mod.rs`).
+(`ApiConfig::action_for` in `crates/wafi-core/src/api/config.rs`).
 
 ### Checks without a contract
 

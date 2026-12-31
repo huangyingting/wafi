@@ -1,0 +1,768 @@
+//! Compiling an OpenAPI 3.x document into a [`Spec`], and editing the document.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{Context, bail};
+use wafi_common::json;
+use wafi_common::json::Value;
+
+use super::config::CustomEndpointSpec;
+use super::contract::{
+    ArrayMeta, ArrayStyle, AuthContract, ClaimBinding, METHODS, ObjectSlot, Operation,
+    ParamLocation, ParamSpec, PathTrie, ScalarType, SecurityRequirement, SecuritySchemeKind, Spec,
+};
+use super::{BolaEndpointRule, Mode};
+
+/// A local `$ref` (`#/components/...`) resolved.
+fn resolve<'a>(doc: &'a Value, value: &'a Value) -> &'a Value {
+    resolve_at(doc, value, String::new()).0
+}
+
+fn resolve_at<'a>(doc: &'a Value, value: &'a Value, pointer: String) -> (&'a Value, String) {
+    let (mut value, mut pointer) = (value, pointer);
+    for _ in 0..8 {
+        match value.get("$ref").and_then(Value::as_str) {
+            Some(r) if r.starts_with("#/") => match doc.pointer(&r[1..]) {
+                Some(target) => (value, pointer) = (target, r[1..].to_string()),
+                None => break,
+            },
+            _ => break,
+        }
+    }
+    (value, pointer)
+}
+
+fn token(name: &str) -> String {
+    name.replace('~', "~0").replace('/', "~1")
+}
+
+/// Recursively extract property paths with `flag_key: true` (`"readOnly"` or
+/// `"writeOnly"`) from an OpenAPI schema (depth capped at 12, count capped at 64).
+fn collect_flagged_paths(
+    doc: &Value,
+    schema: &Value,
+    flag_key: &str,
+    prefix: &mut Vec<String>,
+    out: &mut Vec<Vec<String>>,
+    depth: usize,
+) {
+    if depth >= 12 || out.len() >= 64 {
+        return;
+    }
+    let resolved = resolve(doc, schema);
+    for combiner in ["allOf", "oneOf", "anyOf"] {
+        if let Some(subs) = resolved.get(combiner).and_then(Value::as_array) {
+            for sub in subs {
+                collect_flagged_paths(doc, sub, flag_key, prefix, out, depth + 1);
+            }
+        }
+    }
+    if let Some(props) = resolved.get("properties").and_then(Value::as_object) {
+        for (prop_name, prop_schema) in props {
+            if out.len() >= 64 {
+                return;
+            }
+            let prop_res = resolve(doc, prop_schema);
+            prefix.push(prop_name.clone());
+            if prop_res[flag_key].as_bool() == Some(true) {
+                out.push(prefix.clone());
+            } else {
+                collect_flagged_paths(doc, prop_res, flag_key, prefix, out, depth + 1);
+            }
+            prefix.pop();
+        }
+    }
+    if let Some(items) = resolved.get("items") {
+        prefix.push("*".to_string());
+        collect_flagged_paths(doc, items, flag_key, prefix, out, depth + 1);
+        prefix.pop();
+    }
+}
+
+fn parse_security_requirements(val: &Value) -> Option<AuthContract> {
+    let arr = val.as_array()?;
+    if arr.is_empty() {
+        return Some(AuthContract::Public);
+    }
+    let mut reqs = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if obj.is_empty() {
+            // OpenAPI `{}` inside `security` explicitly allows anonymous access.
+            return Some(AuthContract::Public);
+        }
+        let mut schemes = Vec::new();
+        for (scheme_name, scopes_val) in obj {
+            let scopes: Vec<String> = scopes_val
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            schemes.push((scheme_name.clone(), scopes));
+        }
+        reqs.push(SecurityRequirement { schemes });
+    }
+    if reqs.is_empty() {
+        Some(AuthContract::Public)
+    } else {
+        Some(AuthContract::Required(reqs))
+    }
+}
+
+fn parse_security_schemes(doc: &Value) -> BTreeMap<String, SecuritySchemeKind> {
+    let mut out = BTreeMap::new();
+    let Some(map) = doc["components"]["securitySchemes"].as_object() else {
+        return out;
+    };
+    for (name, raw) in map {
+        let s = resolve(doc, raw);
+        let kind = match s["type"].as_str().unwrap_or("") {
+            "http" => {
+                if s["scheme"]
+                    .as_str()
+                    .is_some_and(|m| m.eq_ignore_ascii_case("basic"))
+                {
+                    SecuritySchemeKind::HttpBasic
+                } else {
+                    SecuritySchemeKind::HttpBearer
+                }
+            }
+            "apiKey" => {
+                let key_name = s["name"].as_str().unwrap_or("x-api-key").to_string();
+                match s["in"].as_str().unwrap_or("header") {
+                    "query" => SecuritySchemeKind::ApiKeyQuery(key_name),
+                    "cookie" => SecuritySchemeKind::ApiKeyCookie(key_name),
+                    _ => SecuritySchemeKind::ApiKeyHeader(key_name),
+                }
+            }
+            "oauth2" | "openIdConnect" => SecuritySchemeKind::OAuth2OrOidc,
+            "mutualTLS" => SecuritySchemeKind::MutualTls,
+            _ => SecuritySchemeKind::Unknown,
+        };
+        out.insert(name.clone(), kind);
+    }
+    out
+}
+
+fn parse_scalar_type(schema: &Value) -> ScalarType {
+    match schema["type"].as_str() {
+        Some("integer") => ScalarType::Integer,
+        Some("number") => ScalarType::Number,
+        Some("boolean") => ScalarType::Boolean,
+        Some("string") => ScalarType::String,
+        _ => ScalarType::Any,
+    }
+}
+
+fn parse_claim_binding(param: &Value, schema: &Value) -> Option<ClaimBinding> {
+    let source = param["x-wafi-bind"]
+        .as_str()
+        .or_else(|| schema["x-wafi-bind"].as_str())?
+        .trim()
+        .to_string();
+    if source.is_empty() {
+        return None;
+    }
+    let bypass_scopes: Vec<String> = param["x-wafi-bind-bypass-scopes"]
+        .as_array()
+        .or_else(|| schema["x-wafi-bind-bypass-scopes"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    Some(ClaimBinding {
+        source,
+        bypass_scopes,
+    })
+}
+
+fn parse_bola_override(op: &Value, method: &str, full_template: &str) -> Option<BolaEndpointRule> {
+    let obj = op.get("x-wafi-bola")?.as_object()?;
+    let mode = obj.get("mode").and_then(Value::as_str).and_then(|s| {
+        [Mode::Off, Mode::Detect, Mode::Block]
+            .into_iter()
+            .find(|m| s.eq_ignore_ascii_case(m.as_str()))
+    });
+    Some(BolaEndpointRule {
+        path: full_template.to_string(),
+        method: vec![method.to_ascii_uppercase()],
+        distinct_ids: obj.get("distinct_ids").and_then(Value::as_u64),
+        sequential_hits: obj.get("sequential_hits").and_then(Value::as_u64),
+        probe_min_distinct: obj.get("probe_min_distinct").and_then(Value::as_u64),
+        denied_ratio: obj.get("denied_ratio").and_then(Value::as_f64),
+        points: obj.get("points").and_then(Value::as_f64),
+        mode,
+    })
+}
+
+impl Spec {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let doc: Value = if text.trim_start().starts_with('{') {
+            wafi_common::json::from_str(&text)?
+        } else {
+            wafi_common::yaml::to_json(&text)?
+        };
+        Self::compile(&doc).with_context(|| format!("OpenAPI description {}", path.display()))
+    }
+
+    pub fn compile(doc: &Value) -> anyhow::Result<Self> {
+        let version = doc["openapi"].as_str().unwrap_or("");
+        if !version.starts_with("3.") {
+            bail!("an OpenAPI 3 description is needed (openapi: 3.x)");
+        }
+        let base = doc["servers"][0]["url"]
+            .as_str()
+            .map(|url| {
+                let path = match url.find("://") {
+                    Some(i) => url[i + 3..].find('/').map_or("", |j| &url[i + 3 + j..]),
+                    None => url,
+                };
+                path.trim_end_matches('/').to_string()
+            })
+            .unwrap_or_default();
+        let Some(paths) = doc["paths"].as_object() else {
+            bail!("no paths");
+        };
+
+        let root_auth =
+            parse_security_requirements(&doc["security"]).unwrap_or(AuthContract::Public);
+        let security_schemes = parse_security_schemes(doc);
+        let mut schemas = crate::json_schema::Document::new(doc)?;
+
+        struct PendingOp {
+            op: Operation,
+            body_root: Option<crate::json_schema::Root>,
+            param_roots: Vec<(ParamLocation, usize, crate::json_schema::Root)>,
+            requires_names: Vec<String>,
+        }
+        let mut pending: Vec<PendingOp> = Vec::new();
+        let mut next_id: u16 = 0;
+
+        for (template, item) in paths {
+            if !template.starts_with('/') {
+                bail!("path {template:?} must start with /");
+            }
+            let (item, item_at) = resolve_at(doc, item, format!("/paths/{}", token(template)));
+            let full = format!("{base}{template}");
+
+            // Record `{param}` segment indices from the full path template.
+            let mut path_param_positions: BTreeMap<String, usize> = BTreeMap::new();
+            let mut ordered_path_names: Vec<(String, usize)> = Vec::new();
+            for (idx, seg) in full.trim_end_matches('/').split('/').skip(1).enumerate() {
+                if let Some(pname) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
+                    && !pname.is_empty()
+                {
+                    path_param_positions.insert(pname.to_string(), idx);
+                    ordered_path_names.push((pname.to_string(), idx));
+                }
+            }
+
+            let shared_params: Vec<(&Value, String)> = item["parameters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(idx, p)| resolve_at(doc, p, format!("{item_at}/parameters/{idx}")))
+                .collect();
+
+            for method in METHODS {
+                let Some(op_val) = item.get(method) else {
+                    continue;
+                };
+                let op_at = format!("{item_at}/{method}");
+                let auth = parse_security_requirements(&op_val["security"])
+                    .unwrap_or_else(|| root_auth.clone());
+                let deprecated = op_val["deprecated"].as_bool().unwrap_or(false);
+
+                let op_params = op_val["parameters"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .map(|(idx, p)| resolve_at(doc, p, format!("{op_at}/parameters/{idx}")));
+
+                let mut path_params: Vec<ParamSpec> = Vec::new();
+                let mut query_params: Vec<ParamSpec> = Vec::new();
+                let mut header_params: Vec<ParamSpec> = Vec::new();
+                let mut cookie_params: Vec<ParamSpec> = Vec::new();
+                let mut param_roots: Vec<(ParamLocation, usize, crate::json_schema::Root)> =
+                    Vec::new();
+
+                for (p, p_at) in shared_params.iter().cloned().chain(op_params) {
+                    let Some(raw_name) = p["name"].as_str() else {
+                        continue;
+                    };
+                    let loc = match p["in"].as_str() {
+                        Some("path") => ParamLocation::Path,
+                        Some("query") => ParamLocation::Query,
+                        Some("header") => ParamLocation::Header,
+                        Some("cookie") => ParamLocation::Cookie,
+                        _ => continue,
+                    };
+                    let name = if loc == ParamLocation::Header {
+                        raw_name.to_ascii_lowercase()
+                    } else {
+                        raw_name.to_string()
+                    };
+                    let (schema_val, schema_at) = if p.get("schema").is_some_and(|v| !v.is_null()) {
+                        let (sv, sat) = resolve_at(doc, &p["schema"], format!("{p_at}/schema"));
+                        (Some(sv), Some(sat))
+                    } else {
+                        if p.get("content").is_some_and(|v| v.is_object()) {
+                            tracing::warn!(
+                                method,
+                                path = %full,
+                                param = %name,
+                                "OpenAPI `content`-encoded parameter values are not validated by schema; see docs/gateway.md"
+                            );
+                        }
+                        (None, None)
+                    };
+                    let raw_type = schema_val.and_then(|s| s["type"].as_str());
+                    if raw_type == Some("object") {
+                        tracing::warn!(
+                            method,
+                            path = %full,
+                            param = %name,
+                            "OpenAPI `type: object` parameter values are not validated by schema; see docs/gateway.md"
+                        );
+                    }
+                    let array_meta = if raw_type == Some("array") {
+                        let default_style = match loc {
+                            ParamLocation::Query | ParamLocation::Cookie => ArrayStyle::Form,
+                            ParamLocation::Path | ParamLocation::Header => ArrayStyle::Simple,
+                        };
+                        let style = match p["style"].as_str() {
+                            Some("form") => ArrayStyle::Form,
+                            Some("spaceDelimited") => ArrayStyle::SpaceDelimited,
+                            Some("pipeDelimited") => ArrayStyle::PipeDelimited,
+                            Some("simple") => ArrayStyle::Simple,
+                            Some(other) => {
+                                tracing::warn!(
+                                    method,
+                                    path = %full,
+                                    param = %name,
+                                    style = other,
+                                    "unsupported OpenAPI array parameter style; falling back to default"
+                                );
+                                default_style
+                            }
+                            None => default_style,
+                        };
+                        let explode = p["explode"].as_bool().unwrap_or(style == ArrayStyle::Form);
+                        let items_schema = schema_val
+                            .and_then(|s| s.get("items"))
+                            .map(|it| resolve(doc, it));
+                        let item_scalar = items_schema.map_or(ScalarType::Any, parse_scalar_type);
+                        let item_is_uuid = items_schema
+                            .and_then(|s| s["format"].as_str())
+                            .is_some_and(|f| f.eq_ignore_ascii_case("uuid"));
+                        Some(ArrayMeta {
+                            style,
+                            explode,
+                            item_scalar,
+                            item_is_uuid,
+                        })
+                    } else {
+                        None
+                    };
+                    let scalar = schema_val.map_or(ScalarType::Any, parse_scalar_type);
+                    let is_uuid_format = schema_val
+                        .and_then(|s| s["format"].as_str())
+                        .is_some_and(|f| f.eq_ignore_ascii_case("uuid"));
+                    let is_enum = schema_val
+                        .and_then(|s| s["enum"].as_array())
+                        .is_some_and(|a| !a.is_empty());
+                    let pagination = p["x-wafi-pagination"].as_bool().unwrap_or(false)
+                        || schema_val
+                            .and_then(|s| s["x-wafi-pagination"].as_bool())
+                            .unwrap_or(false);
+                    let explicit_obj = p["x-wafi-object-id"]
+                        .as_bool()
+                        .or_else(|| schema_val.and_then(|s| s["x-wafi-object-id"].as_bool()));
+                    let claim_bind = parse_claim_binding(p, schema_val.unwrap_or(&Value::Null));
+
+                    // Contract-native ObjectSlot derivation:
+                    // - explicit `x-wafi-object-id: true/false` always wins
+                    // - `in: path` parameters are object slots unless marked pagination/enum/array
+                    // - `in: query` parameters with `format: uuid` or `x-wafi-bind` are object slots
+                    let object_slot = match explicit_obj {
+                        Some(flag) => flag,
+                        None if pagination
+                            || is_enum
+                            || scalar == ScalarType::Boolean
+                            || array_meta.is_some() =>
+                        {
+                            false
+                        }
+                        None => {
+                            loc == ParamLocation::Path || is_uuid_format || claim_bind.is_some()
+                        }
+                    };
+
+                    let root = if let Some(sat) = schema_at
+                        && raw_type != Some("object")
+                    {
+                        Some(schemas.add(&sat).map_err(|e| {
+                            anyhow::anyhow!("{method} {template} param {name}: {e:#}")
+                        })?)
+                    } else {
+                        None
+                    };
+
+                    let spec = ParamSpec {
+                        name: name.clone(),
+                        location: loc,
+                        required: loc == ParamLocation::Path
+                            || p["required"].as_bool().unwrap_or(false),
+                        scalar,
+                        is_uuid_format,
+                        array: array_meta,
+                        validator: None,
+                        object_slot,
+                        pagination,
+                        claim_bind,
+                    };
+
+                    let list = match loc {
+                        ParamLocation::Path => &mut path_params,
+                        ParamLocation::Query => &mut query_params,
+                        ParamLocation::Header => &mut header_params,
+                        ParamLocation::Cookie => &mut cookie_params,
+                    };
+                    if let Some(pos) = list.iter().position(|x| x.name == name) {
+                        list[pos] = spec;
+                        param_roots.retain(|(l, i, _)| !(*l == loc && *i == pos));
+                        if let Some(r) = root {
+                            param_roots.push((loc, pos, r));
+                        }
+                    } else {
+                        let idx = list.len();
+                        list.push(spec);
+                        if let Some(r) = root {
+                            param_roots.push((loc, idx, r));
+                        }
+                    }
+                }
+
+                // Ensure every `{param}` in the path template has a Path ParamSpec
+                // (even if omitted from `parameters:`), so ObjectSlot extraction works.
+                for (pname, _) in &ordered_path_names {
+                    if !path_params.iter().any(|p| p.name == *pname) {
+                        path_params.push(ParamSpec {
+                            name: pname.clone(),
+                            location: ParamLocation::Path,
+                            required: true,
+                            scalar: ScalarType::Any,
+                            is_uuid_format: false,
+                            array: None,
+                            validator: None,
+                            object_slot: true,
+                            pagination: false,
+                            claim_bind: None,
+                        });
+                    }
+                }
+
+                // Collect contract-derived ObjectSlots in deterministic order.
+                let mut object_slots: Vec<ObjectSlot> = Vec::new();
+                for (pname, seg_idx) in &ordered_path_names {
+                    if let Some(ps) = path_params.iter().find(|p| p.name == *pname)
+                        && ps.object_slot
+                    {
+                        object_slots.push(ObjectSlot {
+                            name: ps.name.clone(),
+                            location: ParamLocation::Path,
+                            path_index: Some(*seg_idx),
+                            claim_bind: ps.claim_bind.clone(),
+                        });
+                    }
+                }
+                for ps in query_params
+                    .iter()
+                    .chain(header_params.iter())
+                    .chain(cookie_params.iter())
+                {
+                    if ps.object_slot {
+                        object_slots.push(ObjectSlot {
+                            name: ps.name.clone(),
+                            location: ps.location,
+                            path_index: None,
+                            claim_bind: ps.claim_bind.clone(),
+                        });
+                    }
+                }
+
+                // Request body contract (multi Content-Type + JSON / `*+json` Schema + readOnly BOPLA).
+                let (body_val, body_at) =
+                    resolve_at(doc, &op_val["requestBody"], format!("{op_at}/requestBody"));
+                let mut body_content_types = BTreeSet::new();
+                let mut json_media_key: Option<String> = None;
+                if let Some(content_map) = body_val["content"].as_object() {
+                    for ct in content_map.keys() {
+                        let lower = ct.to_ascii_lowercase();
+                        if lower == "application/json"
+                            || (json_media_key.is_none() && lower.ends_with("+json"))
+                        {
+                            json_media_key = Some(ct.clone());
+                        }
+                        body_content_types.insert(lower);
+                    }
+                }
+                let mut read_only_paths = Vec::new();
+                let body_root = match json_media_key {
+                    Some(ref media_key) if !body_val["content"][media_key]["schema"].is_null() => {
+                        let at = format!("{body_at}/content/{}/schema", token(media_key));
+                        let mut prefix = Vec::new();
+                        collect_flagged_paths(
+                            doc,
+                            &body_val["content"][media_key]["schema"],
+                            "readOnly",
+                            &mut prefix,
+                            &mut read_only_paths,
+                            0,
+                        );
+                        Some(
+                            schemas
+                                .add(&at)
+                                .map_err(|e| anyhow::anyhow!("{method} {template}: {e:#}"))?,
+                        )
+                    }
+                    _ => None,
+                };
+
+                // Response contract (status codes, Content-Types, writeOnly BOPLA, Provenance fields).
+                let mut response_statuses = BTreeSet::new();
+                let mut response_content_types = BTreeSet::new();
+                let mut write_only_paths = Vec::new();
+                if let Some(resps) = op_val["responses"].as_object() {
+                    for (code, raw_resp) in resps {
+                        response_statuses.insert(code.to_ascii_uppercase());
+                        let r = resolve(doc, raw_resp);
+                        if let Some(cmap) = r["content"].as_object() {
+                            for (ct, media) in cmap {
+                                response_content_types.insert(ct.to_ascii_lowercase());
+                                if !media["schema"].is_null() {
+                                    let mut prefix = Vec::new();
+                                    collect_flagged_paths(
+                                        doc,
+                                        &media["schema"],
+                                        "writeOnly",
+                                        &mut prefix,
+                                        &mut write_only_paths,
+                                        0,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Provenance ID fields: object slot names + `"id"` if any slot exists.
+                let mut response_id_fields: Vec<String> =
+                    object_slots.iter().map(|s| s.name.clone()).collect();
+                if !response_id_fields.is_empty()
+                    && !response_id_fields
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case("id"))
+                {
+                    response_id_fields.push("id".to_string());
+                }
+
+                let requires_names: Vec<String> = op_val["x-wafi-requires"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                let bola_override = parse_bola_override(op_val, method, &full);
+
+                if next_id == u16::MAX {
+                    bail!("OpenAPI contract exceeds maximum {} operations", u16::MAX);
+                }
+                let op = Operation {
+                    id: next_id,
+                    method: method.to_ascii_uppercase(),
+                    template: full.clone(),
+                    deprecated,
+                    auth,
+                    path_params,
+                    query_params,
+                    header_params,
+                    cookie_params,
+                    object_slots,
+                    body: None,
+                    body_required: body_val["required"].as_bool().unwrap_or(false),
+                    body_content_types,
+                    read_only_paths,
+                    response_statuses,
+                    response_content_types,
+                    write_only_paths,
+                    response_id_fields,
+                    requires_ops: Vec::new(),
+                    bola_override,
+                };
+                next_id += 1;
+                pending.push(PendingOp {
+                    op,
+                    body_root,
+                    param_roots,
+                    requires_names,
+                });
+            }
+        }
+
+        let validator_fn = schemas.finish();
+
+        // Resolve `x-wafi-requires: ["POST /v1/cart", ...]` to operation IDs.
+        let mut id_lookup: BTreeMap<(String, String), u16> = BTreeMap::new();
+        for p in &pending {
+            id_lookup.insert((p.op.method.clone(), p.op.template.clone()), p.op.id);
+        }
+
+        let mut trie = PathTrie::new();
+        let mut operations: Vec<Arc<Operation>> = Vec::with_capacity(pending.len());
+        for mut item in pending {
+            item.op.body = item.body_root.map(&validator_fn);
+            for (loc, idx, root) in item.param_roots {
+                let target = match loc {
+                    ParamLocation::Path => &mut item.op.path_params[idx],
+                    ParamLocation::Query => &mut item.op.query_params[idx],
+                    ParamLocation::Header => &mut item.op.header_params[idx],
+                    ParamLocation::Cookie => &mut item.op.cookie_params[idx],
+                };
+                target.validator = Some(validator_fn(root));
+            }
+            for req_str in item.requires_names {
+                if let Some((m, p)) = req_str.trim().split_once(' ') {
+                    let key = (m.trim().to_ascii_uppercase(), p.trim().to_string());
+                    if let Some(&req_id) = id_lookup.get(&key) {
+                        item.op.requires_ops.push(req_id);
+                    } else {
+                        let key_base =
+                            (m.trim().to_ascii_uppercase(), format!("{base}{}", p.trim()));
+                        if let Some(&req_id) = id_lookup.get(&key_base) {
+                            item.op.requires_ops.push(req_id);
+                        }
+                    }
+                }
+            }
+            let arc = Arc::new(item.op);
+            trie.insert(&arc.template, arc.clone());
+            operations.push(arc);
+        }
+
+        Ok(Self {
+            trie,
+            operations,
+            security_schemes,
+        })
+    }
+}
+
+/// Load an OpenAPI 3.x document (JSON or YAML) from disk without compiling it yet.
+pub fn load_openapi_doc(path: &Path) -> anyhow::Result<Value> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    parse_openapi_text(&text).with_context(|| format!("OpenAPI description {}", path.display()))
+}
+
+/// Parse an OpenAPI 3.x document from JSON or YAML text.
+pub fn parse_openapi_text(text: &str) -> anyhow::Result<Value> {
+    if text.trim_start().starts_with('{') {
+        Ok(wafi_common::json::from_str(text)?)
+    } else {
+        Ok(wafi_common::yaml::to_json(text)?)
+    }
+}
+
+pub(super) fn empty_openapi_doc(title: &str) -> Value {
+    json!({
+        "openapi": "3.0.3",
+        "info": {"title": title, "version": "runtime"},
+        "paths": {},
+    })
+}
+
+fn doc_server_base_path(doc: &Value) -> String {
+    doc["servers"][0]["url"]
+        .as_str()
+        .map(|url| {
+            let path = match url.find("://") {
+                Some(i) => url[i + 3..].find('/').map_or("", |j| &url[i + 3 + j..]),
+                None => url,
+            };
+            path.trim_end_matches('/').to_string()
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn normalize_path_for_doc(doc: &Value, raw_path: &str) -> String {
+    let base = doc_server_base_path(doc);
+    if !base.is_empty()
+        && let Some(stripped) = raw_path.strip_prefix(&base)
+        && (stripped.is_empty() || stripped.starts_with('/'))
+    {
+        return if stripped.is_empty() {
+            "/".to_string()
+        } else {
+            stripped.to_string()
+        };
+    }
+    raw_path.to_string()
+}
+
+pub(super) fn merge_custom_endpoint(
+    doc: &mut Value,
+    ep: &CustomEndpointSpec,
+) -> anyhow::Result<()> {
+    let (method, raw_path, op_val) = ep.to_openapi_operation()?;
+    if doc["openapi"].as_str().is_none() {
+        *doc = empty_openapi_doc("custom");
+    }
+    let path = normalize_path_for_doc(doc, &raw_path);
+    if doc.get("paths").and_then(Value::as_object).is_none() {
+        doc["paths"] = json!({});
+    }
+    let paths = doc["paths"]
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("contract paths must be an object"))?;
+    let entry = paths.entry(path).or_insert_with(|| json!({}));
+    if !entry.is_object() {
+        *entry = json!({});
+    }
+    if let Some(obj) = entry.as_object_mut() {
+        obj.insert(method, op_val);
+    }
+    if ep.auth_required == Some(true) {
+        if doc.get("components").and_then(Value::as_object).is_none() {
+            doc["components"] = json!({});
+        }
+        if doc["components"]
+            .get("securitySchemes")
+            .and_then(Value::as_object)
+            .is_none()
+        {
+            doc["components"]["securitySchemes"] = json!({});
+        }
+        if let Some(schemes) = doc["components"]["securitySchemes"].as_object_mut()
+            && !schemes.contains_key("customAuth")
+        {
+            schemes.insert(
+                "customAuth".to_string(),
+                json!({"type": "http", "scheme": "bearer"}),
+            );
+        }
+    }
+    Ok(())
+}

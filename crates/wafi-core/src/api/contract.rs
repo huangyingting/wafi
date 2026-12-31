@@ -1,0 +1,591 @@
+//! The compiled contract's types: deviations, parameters, operations,
+//! authentication requirements and the path trie.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use wafi_common::json;
+use wafi_common::json::Value;
+
+use super::BolaEndpointRule;
+use super::inventory::is_uuid;
+
+/// Orthogonal contract deviation classes emitted by the unified API engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviationKind {
+    UnknownEndpoint,
+    DeprecatedOrZombie,
+    AuthViolation,
+    BflaScopeViolation,
+    ClaimBindingMismatch,
+    ParamLocationConflict,
+    ParamValidation,
+    SchemaDrift,
+    ReadOnlyMassAssignment,
+    WriteOnlyDataExposure,
+    SequenceViolation,
+    AuthPostureRegression,
+    BolaAnomaly,
+    /// Contract-free: a JSON Web Token without a signature (`generic`).
+    UnsignedToken,
+    /// Contract-free: a header only an authenticating proxy sets, from a
+    /// client (`generic`).
+    TrustedHeaderSpoofing,
+    /// Contract-free: a write without credentials granting a privileged
+    /// role (`generic`).
+    AnonymousPrivilegeWrite,
+}
+
+impl DeviationKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UnknownEndpoint => "unknown_endpoint",
+            Self::DeprecatedOrZombie => "deprecated_or_zombie",
+            Self::AuthViolation => "auth_violation",
+            Self::BflaScopeViolation => "bfla_scope_violation",
+            Self::ClaimBindingMismatch => "claim_binding_mismatch",
+            Self::ParamLocationConflict => "param_location_conflict",
+            Self::ParamValidation => "param_validation",
+            Self::SchemaDrift => "schema_drift",
+            Self::ReadOnlyMassAssignment => "read_only_mass_assignment",
+            Self::WriteOnlyDataExposure => "write_only_data_exposure",
+            Self::SequenceViolation => "sequence_violation",
+            Self::AuthPostureRegression => "auth_posture_regression",
+            Self::BolaAnomaly => "bola_anomaly",
+            Self::UnsignedToken => "unsigned_token",
+            Self::TrustedHeaderSpoofing => "trusted_header_spoofing",
+            Self::AnonymousPrivilegeWrite => "anonymous_privilege_write",
+        }
+    }
+
+    /// Whether the kind comes from a check that needs no contract
+    /// ([`generic`]).
+    pub fn is_contract_free(self) -> bool {
+        matches!(
+            self,
+            Self::UnsignedToken | Self::TrustedHeaderSpoofing | Self::AnonymousPrivilegeWrite
+        )
+    }
+
+    /// The `error` of the JSON answer refusing a request for it.
+    pub fn refusal_text(self) -> &'static str {
+        if self.is_contract_free() {
+            "request refused by the API protection"
+        } else {
+            "request not in the API description"
+        }
+    }
+
+    /// Default reputation signal for this deviation kind.
+    pub fn signal(self) -> &'static str {
+        match self {
+            Self::ClaimBindingMismatch | Self::ParamLocationConflict | Self::BolaAnomaly => {
+                "bola_suspect"
+            }
+            Self::AuthViolation | Self::UnsignedToken | Self::TrustedHeaderSpoofing => {
+                "auth_failure"
+            }
+            _ => "api_violation",
+        }
+    }
+}
+
+/// A structured deviation from the compiled `ApiContract`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ContractDeviation {
+    pub kind: DeviationKind,
+    pub status: u16,
+    pub reason: String,
+    pub signal: &'static str,
+}
+
+impl ContractDeviation {
+    pub fn new(kind: DeviationKind, status: u16, reason: impl Into<String>) -> Self {
+        Self {
+            kind,
+            status,
+            reason: reason.into(),
+            signal: kind.signal(),
+        }
+    }
+
+    pub fn into_violation(self) -> Violation {
+        Violation {
+            status: self.status,
+            reason: self.reason,
+        }
+    }
+}
+
+/// Where a contract parameter lives in an HTTP request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamLocation {
+    Path,
+    Query,
+    Header,
+    Cookie,
+}
+
+/// Identity-to-object claim binding (`x-wafi-bind` on an OpenAPI parameter).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimBinding {
+    /// `"principal.id"` / `"principal.sub"` or `"claim:<name>"`.
+    pub source: String,
+    /// Scopes/roles allowed to access objects owned by other principals.
+    pub bypass_scopes: Vec<String>,
+}
+
+/// Expected scalar type for coercing URL/header parameter strings before
+/// validating against `wafi_common::json_schema::Validator`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScalarType {
+    String,
+    Integer,
+    Number,
+    Boolean,
+    Any,
+}
+
+/// OpenAPI 3.0 parameter serialization styles for `type: array` (#141).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ArrayStyle {
+    Form,
+    SpaceDelimited,
+    PipeDelimited,
+    Simple,
+}
+
+/// Compiled OpenAPI array parameter metadata (`style`, `explode`, item type).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ArrayMeta {
+    pub(super) style: ArrayStyle,
+    pub(super) explode: bool,
+    pub(super) item_scalar: ScalarType,
+    pub(super) item_is_uuid: bool,
+}
+
+fn coerce_scalar(raw: &str, scalar: ScalarType) -> Value {
+    match scalar {
+        ScalarType::Integer => {
+            if let Ok(n) = raw.parse::<i64>() {
+                json!(n)
+            } else if let Ok(n) = raw.parse::<u64>() {
+                json!(n)
+            } else {
+                Value::String(raw.to_string())
+            }
+        }
+        ScalarType::Number => {
+            if let Ok(n) = raw.parse::<f64>()
+                && n.is_finite()
+            {
+                json!(n)
+            } else {
+                Value::String(raw.to_string())
+            }
+        }
+        ScalarType::Boolean => match raw {
+            "true" => Value::Bool(true),
+            "false" => Value::Bool(false),
+            _ => Value::String(raw.to_string()),
+        },
+        ScalarType::String | ScalarType::Any => Value::String(raw.to_string()),
+    }
+}
+
+/// Compiled OpenAPI parameter contract (`path`, `query`, `header`, `cookie`).
+pub struct ParamSpec {
+    pub name: String,
+    pub location: ParamLocation,
+    pub required: bool,
+    pub(super) scalar: ScalarType,
+    pub(super) is_uuid_format: bool,
+    pub(super) array: Option<ArrayMeta>,
+    pub(super) validator: Option<crate::json_schema::Validator>,
+    pub object_slot: bool,
+    pub pagination: bool,
+    pub claim_bind: Option<ClaimBinding>,
+}
+
+impl ParamSpec {
+    /// Whether repeated query occurrences (`?tag=a&tag=b`) are valid OpenAPI
+    /// exploded array syntax rather than HPP parameter pollution.
+    pub(super) fn allows_repeated_query(&self) -> bool {
+        self.array
+            .is_some_and(|a| a.explode && a.style == ArrayStyle::Form)
+    }
+
+    /// Coerce one or more wire values (`raws`) according to the parameter's
+    /// OpenAPI `schema`, `style`, and `explode`, and validate all JSON Schema
+    /// constraints (`type`, `format: uuid`, `enum`, `minimum`/`maximum`,
+    /// `minItems`/`maxItems`, `uniqueItems`, `pattern`).
+    pub(super) fn validate_values(&self, raws: &[&str]) -> Result<(), String> {
+        let Some(meta) = self.array else {
+            for &raw in raws {
+                self.validate_value(raw)?;
+            }
+            return Ok(());
+        };
+        let mut items_str: Vec<&str> = Vec::new();
+        if meta.explode && meta.style == ArrayStyle::Form {
+            for &raw in raws {
+                items_str.push(raw);
+            }
+        } else {
+            let delim = match meta.style {
+                ArrayStyle::SpaceDelimited => ' ',
+                ArrayStyle::PipeDelimited => '|',
+                ArrayStyle::Form | ArrayStyle::Simple => ',',
+            };
+            for &raw in raws {
+                if raw.is_empty() {
+                    continue;
+                }
+                for part in raw.split(delim) {
+                    items_str.push(part);
+                }
+            }
+        }
+        if meta.item_is_uuid {
+            for item in &items_str {
+                if !is_uuid(item) {
+                    return Err(format!(
+                        "{} array parameter {:?} contains invalid UUID {:?}",
+                        location_label(self.location),
+                        self.name,
+                        item
+                    ));
+                }
+            }
+        }
+        let Some(validator) = &self.validator else {
+            return Ok(());
+        };
+        let coerced: Vec<Value> = items_str
+            .into_iter()
+            .map(|s| coerce_scalar(s, meta.item_scalar))
+            .collect();
+        let instance = Value::Array(coerced);
+        let json_bytes = wafi_common::json::to_vec(&instance).unwrap_or_default();
+        let errors = match validator.errors_json(&json_bytes, 2) {
+            Ok(e) => e,
+            Err(e) => {
+                return Err(format!(
+                    "{} parameter {:?}: {e}",
+                    location_label(self.location),
+                    self.name
+                ));
+            }
+        };
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} parameter {:?}: {}",
+                location_label(self.location),
+                self.name,
+                errors[0]
+            ))
+        }
+    }
+
+    /// Coerce a single wire string to a typed JSON scalar matching the
+    /// parameter's OpenAPI schema and validate all constraints.
+    fn validate_value(&self, raw: &str) -> Result<(), String> {
+        if self.is_uuid_format && !is_uuid(raw) {
+            return Err(format!(
+                "{} parameter {:?} must be a valid UUID",
+                location_label(self.location),
+                self.name
+            ));
+        }
+        let Some(validator) = &self.validator else {
+            return Ok(());
+        };
+        let instance = coerce_scalar(raw, self.scalar);
+        let json_bytes = wafi_common::json::to_vec(&instance).unwrap_or_default();
+        let errors = match validator.errors_json(&json_bytes, 2) {
+            Ok(e) => e,
+            Err(e) => {
+                return Err(format!(
+                    "{} parameter {:?}: {e}",
+                    location_label(self.location),
+                    self.name
+                ));
+            }
+        };
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} parameter {:?}: {}",
+                location_label(self.location),
+                self.name,
+                errors[0]
+            ))
+        }
+    }
+}
+
+fn location_label(loc: ParamLocation) -> &'static str {
+    match loc {
+        ParamLocation::Path => "path",
+        ParamLocation::Query => "query",
+        ParamLocation::Header => "header",
+        ParamLocation::Cookie => "cookie",
+    }
+}
+
+/// Contract-derived object identifier slot for BOLA and Object Provenance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectSlot {
+    pub name: String,
+    pub location: ParamLocation,
+    /// 0-based path segment index when `location == ParamLocation::Path`.
+    pub path_index: Option<usize>,
+    pub claim_bind: Option<ClaimBinding>,
+}
+
+/// One OpenAPI security requirement entry (a single OR branch; all schemes
+/// inside it must be satisfied with their required scopes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecurityRequirement {
+    pub schemes: Vec<(String, Vec<String>)>,
+}
+
+/// Compiled authentication & BFLA scope contract for an operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthContract {
+    Public,
+    Required(Vec<SecurityRequirement>),
+}
+
+/// Security scheme descriptor compiled from `components.securitySchemes`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SecuritySchemeKind {
+    HttpBearer,
+    HttpBasic,
+    ApiKeyHeader(String),
+    ApiKeyQuery(String),
+    ApiKeyCookie(String),
+    OAuth2OrOidc,
+    MutualTls,
+    Unknown,
+}
+
+/// One compiled operation (`EndpointContract`) of the site's `ApiContract`.
+pub struct Operation {
+    pub id: u16,
+    pub method: String,
+    pub template: String,
+    pub deprecated: bool,
+    pub auth: AuthContract,
+    pub path_params: Vec<ParamSpec>,
+    pub query_params: Vec<ParamSpec>,
+    pub header_params: Vec<ParamSpec>,
+    pub cookie_params: Vec<ParamSpec>,
+    pub object_slots: Vec<ObjectSlot>,
+    pub body: Option<crate::json_schema::Validator>,
+    pub body_required: bool,
+    pub body_content_types: BTreeSet<String>,
+    /// JSON property paths marked `readOnly: true` in the request body schema
+    /// (client writes trigger BOPLA Mass Assignment).
+    pub read_only_paths: Vec<Vec<String>>,
+    /// Declared OpenAPI response status codes (`"200"`, `"2XX"`, `"DEFAULT"`).
+    pub response_statuses: BTreeSet<String>,
+    pub response_content_types: BTreeSet<String>,
+    /// JSON property paths marked `writeOnly: true` in response schemas
+    /// (backend emission triggers BOPLA Excessive Data Exposure).
+    pub write_only_paths: Vec<Vec<String>>,
+    /// Field names eligible for Object Provenance Bloom extraction from JSON
+    /// responses.
+    pub response_id_fields: Vec<String>,
+    /// Prerequisite operation IDs (`x-wafi-requires`) that must appear earlier
+    /// in the session's sequence history.
+    pub requires_ops: Vec<u16>,
+    /// Optional per-endpoint BOLA threshold override (`x-wafi-bola`).
+    pub bola_override: Option<BolaEndpointRule>,
+}
+
+impl std::fmt::Debug for Operation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.method, self.template)
+    }
+}
+
+/// Why a request is not in the description (legacy simple struct kept for
+/// caller compatibility).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Violation {
+    pub status: u16,
+    pub reason: String,
+}
+
+/// Request context passed to [`Spec::check_request`].
+pub struct ContractRequest<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    pub query: &'a str,
+    pub headers: &'a [(String, String)],
+    pub principal_id: Option<&'a str>,
+    pub principal_scopes: &'a [String],
+    pub principal_auth: Option<crate::ext::VerifiedAuthMethod>,
+    pub claims: &'a BTreeMap<String, String>,
+    pub require_verified_principal: bool,
+}
+
+/// Result of matching and validating request headers/params against [`Spec`].
+#[derive(Debug)]
+pub struct MatchedOperation {
+    pub operation: Arc<Operation>,
+    /// Extracted `(param_name, value)` pairs from the URL path.
+    pub path_values: Vec<(String, String)>,
+    /// Parsed `(param_name, value)` pairs from the query string.
+    pub query_values: Vec<(String, String)>,
+    /// Non-fatal advisory deviations (e.g. `DeprecatedOrZombie` on a
+    /// `deprecated: true` endpoint).
+    pub advisories: Vec<ContractDeviation>,
+}
+
+/// Full result of [`Spec::evaluate_request`]: carries BOTH the matched
+/// operation (whenever routing succeeded) AND all deviations collected across
+/// auth, parameter-location conflicts, claim bindings, typed params, and
+/// deprecation, so `detect`-mode deviations can never short-circuit downstream
+/// body, sequence, or BOLA enforcement.
+#[derive(Debug)]
+pub struct CheckOutcome {
+    pub matched: Option<MatchedOperation>,
+    pub deviations: Vec<ContractDeviation>,
+}
+
+/// O(path depth) literal-first segment trie for zero-regex OpenAPI routing.
+#[derive(Default)]
+struct TrieNode {
+    literals: BTreeMap<String, usize>,
+    /// `literals` by their ASCII lowercase (literals differing only in case
+    /// share an entry).
+    folded: BTreeMap<String, Vec<usize>>,
+    param_child: Option<usize>,
+    /// Operations anchored at this path node (ordered by method).
+    operations: Vec<Arc<Operation>>,
+}
+
+pub(super) struct PathTrie {
+    nodes: Vec<TrieNode>,
+}
+
+impl PathTrie {
+    pub(super) fn new() -> Self {
+        Self {
+            nodes: vec![TrieNode::default()],
+        }
+    }
+
+    pub(super) fn insert(&mut self, full_template: &str, op: Arc<Operation>) {
+        let mut cur = 0usize;
+        let trimmed = full_template.trim_end_matches('/');
+        if !trimmed.is_empty() && trimmed != "/" {
+            for seg in trimmed.split('/').skip(1) {
+                let is_param = seg.starts_with('{') && seg.ends_with('}') && seg.len() > 2;
+                cur = if is_param {
+                    if let Some(child) = self.nodes[cur].param_child {
+                        child
+                    } else {
+                        let next = self.nodes.len();
+                        self.nodes.push(TrieNode::default());
+                        self.nodes[cur].param_child = Some(next);
+                        next
+                    }
+                } else if let Some(&child) = self.nodes[cur].literals.get(seg) {
+                    child
+                } else {
+                    let next = self.nodes.len();
+                    self.nodes.push(TrieNode::default());
+                    self.nodes[cur].literals.insert(seg.to_string(), next);
+                    self.nodes[cur]
+                        .folded
+                        .entry(seg.to_ascii_lowercase())
+                        .or_default()
+                        .push(next);
+                    next
+                };
+            }
+        }
+        self.nodes[cur].operations.push(op);
+    }
+
+    /// Iterative literal-first lookup (bounded stack depth, zero recursion).
+    /// Returns the matching operations at the most specific matching node plus
+    /// the raw values captured by `{param}` segments along that path. A path
+    /// matching no template exactly is looked up again with literal segments
+    /// compared without regard to ASCII case: many applications route
+    /// `/API/Orders` to the handler of `/api/orders`, and the contract (its
+    /// request body, say) must not be sidestepped that way.
+    pub(super) fn lookup<'a>(&self, path: &'a str) -> Option<(&[Arc<Operation>], Vec<&'a str>)> {
+        self.lookup_with(path, false)
+            .or_else(|| self.lookup_with(path, true))
+    }
+
+    fn lookup_with<'a>(
+        &self,
+        path: &'a str,
+        fold: bool,
+    ) -> Option<(&[Arc<Operation>], Vec<&'a str>)> {
+        let trimmed = path.trim_end_matches('/');
+        let segs: Vec<&'a str> = if trimmed.is_empty() || trimmed == "/" {
+            Vec::new()
+        } else {
+            trimmed.split('/').skip(1).collect()
+        };
+        if segs.len() > 64 {
+            return None;
+        }
+        // Explicit stack: `(node_idx, seg_idx, captured_param_values)`.
+        // Push `param_child` first and `literal` second so `pop()` always
+        // explores literal segments BEFORE parameter segments.
+        let mut stack: Vec<(usize, usize, Vec<&'a str>)> = Vec::with_capacity(8);
+        stack.push((0, 0, Vec::new()));
+        while let Some((node_idx, depth, captured)) = stack.pop() {
+            let node = &self.nodes[node_idx];
+            if depth == segs.len() {
+                if !node.operations.is_empty() {
+                    return Some((&node.operations, captured));
+                }
+                continue;
+            }
+            let seg = segs[depth];
+            if let Some(pchild) = node.param_child {
+                let mut next_cap = captured.clone();
+                next_cap.push(seg);
+                stack.push((pchild, depth + 1, next_cap));
+            }
+            if fold {
+                for &lchild in node
+                    .folded
+                    .get(&seg.to_ascii_lowercase())
+                    .into_iter()
+                    .flatten()
+                {
+                    stack.push((lchild, depth + 1, captured.clone()));
+                }
+            } else if let Some(&lchild) = node.literals.get(seg) {
+                stack.push((lchild, depth + 1, captured));
+            }
+        }
+        None
+    }
+}
+
+/// The site's compiled `ApiContract`.
+pub struct Spec {
+    pub(super) trie: PathTrie,
+    pub(super) operations: Vec<Arc<Operation>>,
+    pub(super) security_schemes: BTreeMap<String, SecuritySchemeKind>,
+}
+
+pub(super) const METHODS: [&str; 8] = [
+    "get", "put", "post", "delete", "options", "head", "patch", "trace",
+];
