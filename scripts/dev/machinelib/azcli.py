@@ -48,11 +48,30 @@ def error_code(stderr: str) -> str:
     return ""
 
 
+# Every call names the machines' subscription, which also selects its
+# tenant: the shared default (`az account set`) may be another agent's.
+# Set once from the inventory (account.py); "" leaves the default.
+SUBSCRIPTION = ""
+# Commands that take no --subscription: the URL names it (rest), or they
+# are not about one (extension, account list, login, ad, bicep).
+_NO_SUBSCRIPTION = {("rest",), ("extension",), ("account", "list"), ("login",), ("logout",), ("ad",),
+                    ("bicep",), ("version",)}
+
+
+def argv_for(args) -> list[str]:
+    """The az arguments as run: the machines' subscription added."""
+    argv = list(args)
+    if SUBSCRIPTION and "--subscription" not in argv and not (
+            tuple(argv[:1]) in _NO_SUBSCRIPTION or tuple(argv[:2]) in _NO_SUBSCRIPTION):
+        argv += ["--subscription", SUBSCRIPTION]
+    return argv
+
+
 def az(*args: str, timeout: float = DEFAULT_TIMEOUT, parse: bool = True, check: bool = True):
     """Runs `az ARGS -o json` and returns the parsed output (None when
     empty). Raises Unavailable when Azure cannot be reached, AzError when
     Azure refused."""
-    argv = list(args)
+    argv = argv_for(args)
     if parse and "-o" not in argv and "--output" not in argv:
         argv += ["-o", "json"]
     argv.append("--only-show-errors")

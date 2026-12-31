@@ -68,6 +68,8 @@ class JobSpec:
     privileged: bool = False
     # The container image the job runs in: its class's, or one it tries.
     image: str = ""
+    # The machine deletes itself when the job ends and nothing else runs.
+    down: bool = False
     # The test data suites the machine fetches for the job (names of
     # scripts/test/testdata/fetch.sh); WAFI_TEST_DATA points at them.
     testdata: list[str] = field(default_factory=list)

@@ -132,6 +132,27 @@ class InventoryTest(unittest.TestCase):
         finally:
             os.unlink(f.name)
 
+    def test_class_idle_and_down(self):
+        inv = config.load()
+        self.assertTrue(inv.classes["fuzz"].down)
+        self.assertFalse(inv.classes["build"].down)
+        self.assertEqual(inv.classes["quiet"].idle_minutes, 5)
+        d = base()
+        d["class"]["build"]["idle_minutes"] = 0
+        self.assertIn("idle_minutes must be 1 to 1440", self.error(d))
+        d = base()
+        d["class"]["build"]["down"] = "yes"
+        self.assertIn("down must be bool", self.error(d))
+
+    def test_no_account_ids_in_the_repository_file(self):
+        with open(config.DEFAULT_PATH) as f:
+            text = f.read()
+        self.assertNotIn("subscription =", text)
+        self.assertNotIn("tenant =", text)
+        d = base()
+        d["defaults"]["subscription"] = "x"
+        self.assertIn("unknown key 'subscription'", self.error(d))
+
     def test_trial_image_allow_list(self):
         ok = ("ghcr.io/huangyingting/wafi-machine-build:try-1",
               "ghcr.io/huangyingting/tools/fuzz:v2.1",

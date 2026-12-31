@@ -3,12 +3,25 @@
 # (docs/development/machines.md, "Setting up"). Idempotent: a second run
 # reports every item as present and changes nothing ("0 changes").
 #
-#   infra/machines/setup.sh [--user <UPN or object id>]... [--github]
+#   infra/machines/setup.sh [--subscription <id>] [--user <UPN or object id>]... [--github]
 #
-#   --user     who may use the machines: the roles of the document's
-#              permission table (default: the signed-in user)
-#   --github   also the GitHub side of the reaper: the `machines`
-#              environment (deployments from dev only) and its variables
+#   --subscription  the Azure subscription of the machines; written, with
+#                   its tenant, to the local file ~/.config/wafi/machines.toml
+#                   (scripts/dev/machinelib/account.py: the ids are not in
+#                   the public repository); without it, that file's (or
+#                   WAFI_MACHINES_SUBSCRIPTION)
+#   --user          who may use the machines: the roles of the document's
+#                   permission table (default: the signed-in user)
+#   --github        also the GitHub side of the reaper: the `machines`
+#                   environment (deployments from dev only) and its secrets
+#   --teardown      delete all of it instead (asks first; --yes does not):
+#                   the resource group with every machine, the storage and
+#                   the reaper's identity; the custom roles and their
+#                   assignments; the environment's secrets; the Network
+#                   Watchers that Azure made only for the machines' VNets
+#
+# Every az call names the subscription (never `az account set`: the
+# default subscription is shared with other work).
 #
 # What it makes, in resource group wafi-machines (infra/machines.toml):
 #   the storage account (shared key off, public blob access off), its
@@ -22,25 +35,89 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO_SLUG=huangyingting/wafi
+ACCOUNT=$HERE/../../scripts/dev/machinelib/account.py
 inv() { python3 "$HERE/inventory.py" get "$@"; }
-SUB=$(inv defaults.subscription) LOC=$(inv defaults.location) RG=$(inv defaults.resource_group)
+
+users=() github=0 SUB= teardown=0 yes=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --subscription) SUB=$2; shift 2 ;;
+    --user) users+=("$2"); shift 2 ;;
+    --github) github=1; shift ;;
+    --teardown) teardown=1; shift ;;
+    --yes) yes=1; shift ;;
+    *) echo "usage: setup.sh [--subscription <id>] [--user <UPN or object id>]... [--github] | --teardown [--yes]" >&2
+       exit 2 ;;
+  esac
+done
+# az with the machines' subscription, for the commands about one (not the
+# directory's `az ad`).
+az() {
+  case "$1" in
+    ad|rest|extension|login) command az "$@" ;;
+    *) command az "$@" --subscription "$SUB" ;;
+  esac
+}
+if [ -n "$SUB" ]; then
+  TENANT=$(command az account show --subscription "$SUB" --query tenantId -o tsv)
+  echo "the machines' account: $(python3 "$ACCOUNT" write "$SUB" "$TENANT")"
+else
+  SUB=$(python3 "$ACCOUNT" get subscription) || exit 1
+  TENANT=$(python3 "$ACCOUNT" get tenant) || exit 1
+fi
+LOC=$(inv defaults.location) RG=$(inv defaults.resource_group)
 SA=$(inv defaults.storage_account)
 RGID=/subscriptions/$SUB/resourceGroups/$RG
 SAID=$RGID/providers/Microsoft.Storage/storageAccounts/$SA
 REAPER=wafi-machines-reaper
 SELF_DELETE=wafi-machine-self-delete
+DEFENDER_FREE=wafi-machine-defender-free
 CONTAINERS=(slots machines tickets jobs cache usage)
-
-users=() github=0
-while [ $# -gt 0 ]; do
-  case $1 in
-    --user) users+=("$2"); shift 2 ;;
-    --github) github=1; shift ;;
-    *) echo "usage: setup.sh [--user <UPN or object id>]... [--github]" >&2; exit 2 ;;
-  esac
-done
-az account set -s "$SUB"
 changes=0
+
+if [ $teardown = 1 ]; then
+  echo "teardown: resource group $RG (every machine, the storage account $SA, the reaper's identity),"
+  echo "  the custom roles $SELF_DELETE and $DEFENDER_FREE and their assignments, the GitHub environment's"
+  echo "  secrets, and the Network Watchers of regions where only the machines had a VNet"
+  if [ $yes = 0 ]; then
+    read -r -p "type the resource group's name to go on: " answer
+    [ "$answer" = "$RG" ] || { echo "setup.sh: nothing deleted" >&2; exit 1; }
+  fi
+  # The regions whose only VNets are the machines' (their Network Watcher,
+  # which Azure made with the first VNet there, goes too).
+  mapfile -t regions < <(inv defaults.regions)
+  only_ours=()
+  for region in "${regions[@]}"; do
+    others=$(az network vnet list --query "[?location=='$region' && resourceGroup!='$RG'] | length(@)" -o tsv)
+    [ "$others" = 0 ] && only_ours+=("$region")
+  done
+  if [ "$(az group exists -n "$RG")" = true ]; then
+    az group delete -n "$RG" --yes; echo "  - resource group $RG"
+  fi
+  for name in "$SELF_DELETE" "$DEFENDER_FREE"; do
+    id=$(az role definition list --custom-role-only true --name "$name" --query '[0].name' -o tsv)
+    [ -n "$id" ] || continue
+    for ra in $(az role assignment list --all --role "$id" --query '[].id' -o tsv); do
+      az role assignment delete --ids "$ra"
+    done
+    az role definition delete --name "$id" --scope "$RGID" -o none 2>/dev/null ||
+      az role definition delete --name "$id" -o none
+    echo "  - custom role $name"
+  done
+  for region in "${only_ours[@]}"; do
+    # Checked again: another project may have made a VNet there meanwhile.
+    others=$(az network vnet list --query "[?location=='$region'] | length(@)" -o tsv)
+    if [ "$others" = 0 ] && az network watcher show -g NetworkWatcherRG -n "NetworkWatcher_$region" -o none 2>/dev/null; then
+      az network watcher configure -g NetworkWatcherRG -l "$region" --enabled false -o none
+      echo "  - Network Watcher $region"
+    fi
+  done
+  for k in AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID; do
+    gh secret delete "$k" --env machines -R "$REPO_SLUG" 2>/dev/null && echo "  - secret $k" || true
+  done
+  echo "setup.sh: torn down (the local $(python3 "$ACCOUNT" path 2>/dev/null || echo "account file") is kept)"
+  exit 0
+fi
 have() { echo "  = $*"; }
 made() { echo "  + $*"; changes=$((changes + 1)); }
 
@@ -68,6 +145,19 @@ if [ "$(az storage account blob-service-properties show -g "$RG" -n "$SA" \
     --query 'lastAccessTimeTrackingPolicy.enable' -o tsv)" = true ]; then have "last access tracking"; else
   az storage account blob-service-properties update -g "$RG" -n "$SA" --enable-last-access-tracking true -o none
   made "last access tracking"
+fi
+# Microsoft Defender for Storage off for this account only (the
+# subscription's plan stays for other projects): it would scan every upload
+# (dependency bundles, logs, results: our own build files) at a price per
+# GB, and adds an Event Grid system topic.
+defender=$SAID/providers/Microsoft.Security/defenderForStorageSettings/current
+if [ "$(az rest --method get --url "https://management.azure.com$defender?api-version=2022-12-01-preview" \
+    --query 'properties.[isEnabled, overrideSubscriptionLevelSettings]' -o tsv 2>/dev/null | tr '\t\n' '  ')" = "false true " ]; then
+  have "Defender for Storage off for $SA"
+else
+  az rest --method put --url "https://management.azure.com$defender?api-version=2022-12-01-preview" \
+    --body '{"properties":{"isEnabled":false,"overrideSubscriptionLevelSettings":true}}' -o none
+  made "Defender for Storage off for $SA"
 fi
 for c in "${CONTAINERS[@]}"; do
   if az storage container-rm show -g "$RG" --storage-account "$SA" -n "$c" -o none 2>/dev/null; then have "container $c"; else
@@ -98,24 +188,36 @@ for region in $(inv defaults.regions); do
   fi
 done
 
-echo "custom role $SELF_DELETE"
-role_json=$(jq --arg scope "$RGID" '.AssignableScopes = [$scope]' "$HERE/self-delete-role.json")
-got=$(az role definition list --custom-role-only true --name "$SELF_DELETE" --scope "$RGID" -o json)
-if [ "$(jq length <<<"$got")" = 0 ]; then
-  az role definition create --role-definition "$role_json" -o none; made "$SELF_DELETE"
-elif [ "$(jq -cS '.[0].permissions[0].actions | sort' <<<"$got")" = "$(jq -cS '.Actions | sort' <<<"$role_json")" ]; then
-  have "$SELF_DELETE"
-else
-  az role definition update --role-definition "$(jq --arg id "$(jq -r '.[0].name' <<<"$got")" '.Id = $id' <<<"$role_json")" -o none
-  made "$SELF_DELETE: actions updated"
-fi
-self_delete_id=""
-for _ in $(seq 30); do # a new role definition takes a moment to be listed
-  self_delete_id=$(az role definition list --custom-role-only true --name "$SELF_DELETE" --scope "$RGID" --query '[0].name' -o tsv)
-  [ -n "$self_delete_id" ] && break
-  sleep 5
-done
-[ -n "$self_delete_id" ] || { echo "setup.sh: $SELF_DELETE not listed" >&2; exit 1; }
+# custom_role <name> <definition file>: made or updated, assignable in the
+# resource group only; its id in role_id.
+role_id=
+custom_role() {
+  local name=$1 file=$2 role_json got id=""
+  echo "custom role $name"
+  role_json=$(jq --arg scope "$RGID" '.AssignableScopes = [$scope]' "$file")
+  got=$(az role definition list --custom-role-only true --name "$name" --scope "$RGID" -o json)
+  if [ "$(jq length <<<"$got")" = 0 ]; then
+    # A role made moments ago may not be listed yet: "already exists" is it.
+    if out=$(az role definition create --role-definition "$role_json" -o none 2>&1); then made "$name"
+    elif grep -q "already exists" <<<"$out"; then have "$name (not listed yet)"
+    else echo "$out" >&2; exit 1; fi
+  elif [ "$(jq -cS '.[0].permissions[0].actions | sort' <<<"$got")" = "$(jq -cS '.Actions | sort' <<<"$role_json")" ]; then
+    have "$name"
+  else
+    az role definition update --role-definition "$(jq --arg id "$(jq -r '.[0].name' <<<"$got")" '.Id = $id' <<<"$role_json")" -o none
+    made "$name: actions updated"
+  fi
+  for _ in $(seq 30); do # a new role definition takes a moment to be listed
+    id=$(az role definition list --custom-role-only true --name "$name" --scope "$RGID" --query '[0].name' -o tsv)
+    [ -n "$id" ] && break
+    sleep 5
+  done
+  [ -n "$id" ] || { echo "setup.sh: $name not listed" >&2; exit 1; }
+  role_id=$id
+}
+custom_role "$SELF_DELETE" "$HERE/self-delete-role.json"
+self_delete_id=$role_id
+custom_role "$DEFENDER_FREE" "$HERE/defender-free-role.json"
 
 # role <principal id> <principal type> <role name or id> <scope> [condition]
 assigned=""
@@ -157,22 +259,29 @@ if [ "$got" = "$subject" ]; then have "federated credential $subject"; else
     --issuer https://token.actions.githubusercontent.com --subject "$subject" --audiences api://AzureADTokenExchange -o none
   made "federated credential $subject"
 fi
+blob_id=ba92f5b4-2d11-453d-a403-e96b0029c9fe # Storage Blob Data Contributor
+# Deleting role assignments of the machines' two roles, and only those (a
+# deleted machine's assignment on the storage account outlives it).
+delete_cond="((!(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})) OR (@Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {$blob_id, $self_delete_id}))"
+# Users also assign them to new machines' identities: those two roles only.
+cond="((!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})) OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {$blob_id, $self_delete_id})) AND $delete_cond"
 role "$reaper_pid" ServicePrincipal "Virtual Machine Contributor" "$RGID"
 role "$reaper_pid" ServicePrincipal "Network Contributor" "$RGID"
 for c in machines slots jobs usage; do
   role "$reaper_pid" ServicePrincipal "Storage Blob Data Contributor" "$SAID/blobServices/default/containers/$c"
 done
+# The reaper deletes the role assignments of machines that are gone; it may
+# make none.
+role "$reaper_pid" ServicePrincipal "Role Based Access Control Administrator" "$RGID" \
+  "((!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'}))) AND $delete_cond"
 
 echo "users"
 [ ${#users[@]} -gt 0 ] || users=("$(az ad signed-in-user show --query id -o tsv)")
-blob_id=ba92f5b4-2d11-453d-a403-e96b0029c9fe # Storage Blob Data Contributor
-# Users assign the machines' identities their two roles, and only those.
-cond="((!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})) OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {$blob_id, $self_delete_id})) AND ((!(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})) OR (@Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {$blob_id, $self_delete_id}))"
 for u in "${users[@]}"; do
   if [[ $u =~ ^[0-9a-f-]{36}$ ]]; then uid=$u; else uid=$(az ad user show --id "$u" --query id -o tsv); fi
   echo " $u"
   for r in "Virtual Machine Contributor" "Network Contributor" "Virtual Machine Administrator Login" \
-      "Storage Blob Data Contributor" "Reader"; do
+      "Storage Blob Data Contributor" "Reader" "$DEFENDER_FREE"; do
     role "$uid" User "$r" "$RGID"
   done
   role "$uid" User "Role Based Access Control Administrator" "$RGID" "$cond"
@@ -193,10 +302,14 @@ if [ $github = 1 ]; then
     gh api -X POST "repos/$REPO_SLUG/environments/machines/deployment-branch-policies" -f name=dev -f type=branch >/dev/null
     made "deployments from dev only"
   fi
-  for kv in "AZURE_CLIENT_ID=$reaper_cid" "AZURE_TENANT_ID=$(az account show --query tenantId -o tsv)" "AZURE_SUBSCRIPTION_ID=$SUB"; do
+  # Secrets, not variables: a public run log masks them. GitHub cannot
+  # show a secret's value, so one that exists is kept (delete it to have it
+  # set again).
+  have_secrets=$(gh secret list --env machines -R "$REPO_SLUG" --json name --jq '.[].name')
+  for kv in "AZURE_CLIENT_ID=$reaper_cid" "AZURE_TENANT_ID=$TENANT" "AZURE_SUBSCRIPTION_ID=$SUB"; do
     k=${kv%%=*} v=${kv#*=}
-    if [ "$(gh variable get "$k" --env machines -R "$REPO_SLUG" 2>/dev/null)" = "$v" ]; then have "variable $k"; else
-      gh variable set "$k" --env machines -R "$REPO_SLUG" --body "$v"; made "variable $k"
+    if grep -qx "$k" <<<"$have_secrets"; then have "secret $k"; else
+      gh secret set "$k" --env machines -R "$REPO_SLUG" --body "$v"; made "secret $k"
     fi
   done
 fi

@@ -4,8 +4,7 @@
 # and the reaper (vms.py reap).
 
 [defaults]
-subscription = "b99b5b7c-8c21-4203-863a-84cce54de7c0"
-location = "southeastasia"               # the storage account
+location = "centralindia"                # the storage account (where most machines run)
 # Where machines may run, cheapest Spot price first: tried in this order
 # (a region without quota or capacity is skipped).
 regions = ["centralindia", "indonesiacentral", "malaysiawest", "koreasouth", "southeastasia"]
@@ -44,6 +43,8 @@ slots = 1                                # exclusive: nothing else runs on a mea
 image = "build"
 region = "centralindia"                  # one region: measurements compare on one platform
 max_hours = 12
+idle_minutes = 5                         # a measurement reuses nothing but the machine
+down = true                              # a job takes its machine down when it ends
 
 [class.rig]
 max = 2
@@ -51,6 +52,8 @@ slots = 1                                # the job runs on the client; proxy and
 roles = { proxy = "Standard_D4ds_v5", client = "Standard_D16ds_v5", backend = "Standard_D8ds_v5" }
 image = "rig"
 max_hours = 12
+idle_minutes = 5
+down = true
 
 [class.fuzz]
 sizes = ["Standard_D48ds_v5", "Standard_D48ads_v5"]
@@ -58,6 +61,8 @@ max = 1
 slots = 1
 image = "build"
 max_hours = 12
+idle_minutes = 5                         # a campaign runs for hours; its fuzz build is minutes of that
+down = true
 
 # Spot prices (US$ per hour, Linux) by size and region, for `machine cost`.
 # Refresh with `scripts/dev/machine cost --prices`, which prints this table

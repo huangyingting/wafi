@@ -49,6 +49,7 @@ jobs:
             infra/machines.toml
             infra/machines/vms.py
             scripts/dev/machine-supervisor/blob.py
+            scripts/dev/machinelib/account.py
           sparse-checkout-cone-mode: false
       - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:

@@ -41,6 +41,17 @@ class Tests(unittest.TestCase):
         self.assertEqual(s.cpu_list(["0-23", "24-47"]), "0-47")
         self.assertEqual(s.cpu_list(["24-47"]), "24-47")
 
+    def test_poll_interval(self):
+        # Every slot busy: nothing can be assigned, no list call.
+        self.assertIsNone(s.poll_interval(0, 0))
+        self.assertIsNone(s.poll_interval(0, 3600))
+        # A free slot: every 5 s while jobs come and go, 15 s after 2
+        # minutes without one.
+        self.assertEqual(s.poll_interval(1, 0), 5)
+        self.assertEqual(s.poll_interval(2, 119), 5)
+        self.assertEqual(s.poll_interval(2, 120), 15)
+        self.assertEqual(s.poll_interval(1, 3600), 15)
+
     def spec(self, **kw):
         base = {"id": "j1", "class": "build", "label": "wt-a", "command": ["cargo", "test"], "image": IMAGE,
                 "lease_id": LEASE, "slot": 1, "source": {"base": "a" * 40, "archive": "jobs/j1/source.tar.gz",
@@ -54,7 +65,8 @@ class Tests(unittest.TestCase):
         self.assertEqual(v["workdir"], ".")
         self.assertEqual(v["results"], ["report.txt", "logs"])
         self.assertEqual(v["timeout"], 24 * 3600)
-        self.assertEqual((v["slots"], v["privileged"], v["testdata"]), ([1], False, ["json", "crs"]))
+        self.assertEqual((v["slots"], v["privileged"], v["testdata"], v["down"]), ([1], False, ["json", "crs"], False))
+        self.assertTrue(s.validate(self.spec(down=True), "j1", FakeMachine)["down"])
         self.assertEqual(s.validate(self.spec(slots=[1, 0], privileged=True), "j1", FakeMachine)["slots"], [0, 1])
         self.assertEqual(s.validate(self.spec(timeout_seconds=10**9), "j1", FakeMachine)["timeout"], 24 * 3600)
         # A resubmission runs the first job's archive.

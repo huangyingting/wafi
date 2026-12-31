@@ -14,6 +14,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 
+from . import account, azcli
 from .azcli import AzError, Unavailable, az
 from .storage import CONTAINERS
 
@@ -44,6 +45,7 @@ NEEDED = [
     ("rg", "Microsoft.Network/publicIPAddresses/delete", False, "Network Contributor"),
     ("rg", "Microsoft.Network/networkSecurityGroups/join/action", False, "Network Contributor"),
     ("rg", "Microsoft.Authorization/roleAssignments/write", False, "Role Based Access Control Administrator"),
+    ("rg", "Microsoft.Security/pricings/write", False, "wafi-machine-defender-free"),
     ("rg", "Microsoft.Network/virtualNetworks/subnets/join/action", False, "Network Contributor"),
     ("storage", "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read", True, "Storage Blob Data Contributor"),
     ("storage", "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write", True, "Storage Blob Data Contributor"),
@@ -80,18 +82,26 @@ def run(inv, store) -> list[Check]:
     if not shutil.which("az"):
         return checks
 
+    if not inv.subscription:
+        checks.append(Check("the machines' Azure account", False, f"no subscription id in {account.path()} "
+                            "or WAFI_MACHINES_SUBSCRIPTION", account.missing_fix()))
+        return checks
+    checks.append(Check("the machines' Azure account", True, f"{account.path()} (or WAFI_MACHINES_*)"))
+    # The default subscription may be anything (another agent's work):
+    # what matters is that this login can use the machines' subscription.
     try:
-        acct = az("account", "show", timeout=60)
+        subs = az("account", "list", "--query", f"[?id=='{inv.subscription}']", timeout=60) or []
     except (AzError, Unavailable) as e:
-        checks.append(Check("Azure login", False, str(e), "az login"))
+        checks.append(Check("Azure login", False, str(e), f"az login --tenant {inv.tenant or '<tenant id>'}"))
         return checks
-    user = (acct.get("user") or {}).get("name", "?")
-    checks.append(Check("Azure login", True, f"{user} ({acct.get('name')})"))
-    if acct.get("id") != inv.subscription:
-        checks.append(Check("subscription", False, f"the default is {acct.get('id')}, the machines are in {inv.subscription}",
-                            f"az account set --subscription {inv.subscription}"))
+    if not subs:
+        checks.append(Check("Azure login", False, "this login has no access to the machines' subscription",
+                            f"az login --tenant {inv.tenant or '<tenant id>'}"))
         return checks
-    checks.append(Check("subscription", True, inv.subscription))
+    azcli.SUBSCRIPTION = inv.subscription
+    user = (subs[0].get("user") or {}).get("name", "?")
+    checks.append(Check("Azure login", True, f"{user}; every call names the machines' subscription "
+                        "(the default does not matter)"))
 
     try:
         az("group", "show", "-n", inv.resource_group)

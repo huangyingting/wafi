@@ -38,8 +38,11 @@ class HttpError(Exception):
 class Tokens:
     """Access tokens per resource, cached until five minutes before expiry."""
 
-    def __init__(self, source=None):
+    def __init__(self, source=None, subscription=None):
         self.source = source or os.environ.get("WAFI_MACHINE_TOKEN", "imds")
+        # With az: the machines' subscription, which also picks its tenant
+        # (the login's default may be another agent's).
+        self.subscription = subscription or os.environ.get("WAFI_MACHINES_SUBSCRIPTION", "")
         self.cache = {}
         self.lock = threading.Lock()
 
@@ -49,9 +52,10 @@ class Tokens:
             if tok and exp - 300 > time.time():
                 return tok
             if self.source == "az":
-                out = subprocess.run(
-                    ["az", "account", "get-access-token", "--resource", resource, "-o", "json"],
-                    check=True, capture_output=True, text=True).stdout
+                argv = ["az", "account", "get-access-token", "--resource", resource, "-o", "json"]
+                if self.subscription:
+                    argv += ["--subscription", self.subscription]
+                out = subprocess.run(argv, check=True, capture_output=True, text=True).stdout
                 data = json.loads(out)
                 tok, exp = data["accessToken"], int(data.get("expires_on") or time.time() + 1800)
             else:
@@ -66,7 +70,10 @@ class Tokens:
 def http(method, url, data=None, headers=None, timeout=60, ok=(200, 201, 202, 204)):
     """One request; returns (status, body bytes, headers). Raises HttpError
     for a status outside `ok`, after retrying throttling and server errors."""
-    for attempt in range(6):
+    rbac_waited = 0
+    attempt = -1
+    while attempt < 5:
+        attempt += 1
         req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -77,6 +84,14 @@ def http(method, url, data=None, headers=None, timeout=60, ok=(200, 201, 202, 20
                 return e.code, body, dict(e.headers)
             if e.code in (429, 500, 502, 503, 504) and attempt < 5:
                 time.sleep(min(2 ** attempt, 20))
+                continue
+            # A role assignment made minutes ago (a new machine's identity)
+            # can be in force for one request and not yet for the next:
+            # give it two minutes more.
+            if e.code == 403 and b"AuthorizationPermissionMismatch" in body and rbac_waited < 120:
+                time.sleep(15)
+                rbac_waited += 15
+                attempt -= 1  # not one of the retries of throttling
                 continue
             raise HttpError(e.code, body, dict(e.headers)) from None
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:

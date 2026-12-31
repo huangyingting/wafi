@@ -10,6 +10,8 @@ import re
 import tomllib
 from dataclasses import dataclass, field
 
+from . import account
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 DEFAULT_PATH = os.path.join(ROOT, "infra", "machines.toml")
 
@@ -41,6 +43,12 @@ class ClassSpec:
     # The class's one region (a quiet machine measures on one known
     # platform); None: any region of the inventory, in its order.
     region: str | None = None
+    # Minutes a machine of the class stays with no job before it deletes
+    # itself; None: the inventory's idle_minutes.
+    idle_minutes: int | None = None
+    # Its jobs take the machine down when they end (one-off work: a
+    # measurement, a fuzz campaign, a rig run); machine run --no-down keeps it.
+    down: bool = False
 
     def size_choices(self, cpu: str | None) -> tuple[str, ...]:
         """The sizes to try, in order, for a machine of this class (one
@@ -80,7 +88,6 @@ class Prices:
 
 @dataclass(frozen=True)
 class Inventory:
-    subscription: str
     # Where the storage account is.
     location: str
     # Where machines may run, cheapest first: tried in this order.
@@ -98,6 +105,9 @@ class Inventory:
     classes: dict[str, ClassSpec]
     prices: Prices = field(default_factory=lambda: Prices())
     path: str = DEFAULT_PATH
+    # The Azure account's ids: not in the repository (account.py).
+    subscription: str = ""
+    tenant: str = ""
 
     def regions_of(self, klass: str) -> tuple[str, ...]:
         spec = self.classes[klass]
@@ -105,19 +115,17 @@ class Inventory:
 
 
 _DEFAULT_KEYS = {
-    "subscription": str, "location": str, "regions": list, "resource_group": str,
+    "location": str, "regions": list, "resource_group": str,
     "storage_account": str, "idle_minutes": int, "lease_seconds": int, "heartbeat_seconds": int,
     "stale_minutes": int, "max_jobs_per_owner": int, "poll_seconds": int,
     "monthly_machine_hours": int,
-    # Read by infra/machines/setup.sh and vms.py, not by the CLI.
-    "vnet": str, "subnet": str, "nsg": str, "gallery": str,
 }
-_IGNORED_DEFAULTS = ("vnet", "subnet", "nsg", "gallery")
 _OPTIONAL_DEFAULTS = {"max_jobs_per_owner": 2, "poll_seconds": 10, "heartbeat_seconds": 60,
                       "stale_minutes": 15, "monthly_machine_hours": 400}
 _CLASS_KEYS = {
     "sizes": list, "sizes_by_cpu": dict, "default_cpu": str, "images_by_cpu": dict, "roles": dict,
-    "max": int, "slots": int, "image": str, "max_hours": (int, float), "region": str,
+    "max": int, "slots": int, "image": str, "max_hours": (int, float), "region": str, "idle_minutes": int,
+    "down": bool,
 }
 _REGION = re.compile(r"^[a-z][a-z0-9]{2,40}$")
 # registry/path@sha256:<digest>: a tag can move, a digest cannot.
@@ -158,7 +166,7 @@ def _check(where: str, table: dict, keys: dict, required: set[str]) -> None:
             raise ConfigError(f"{where}: unknown key {k!r} (known: {', '.join(sorted(keys))})")
         t = keys[k]
         # bool is an int in Python; never accept it for a number.
-        if isinstance(v, bool) or not isinstance(v, t):
+        if (isinstance(v, bool) and t is not bool) or not isinstance(v, t):
             raise ConfigError(f"{where}: {k} must be {_type_name(t)}, not {v!r}")
     for k in sorted(required):
         if k not in table:
@@ -179,9 +187,8 @@ def parse(data: dict, path: str = DEFAULT_PATH) -> Inventory:
     d = data.get("defaults")
     if not isinstance(d, dict):
         raise ConfigError(f"{name}: missing table [defaults]")
-    _check(f"{name} [defaults]", d, _DEFAULT_KEYS,
-           set(_DEFAULT_KEYS) - set(_OPTIONAL_DEFAULTS) - set(_IGNORED_DEFAULTS))
-    d = {**_OPTIONAL_DEFAULTS, **{k: v for k, v in d.items() if k not in _IGNORED_DEFAULTS}}
+    _check(f"{name} [defaults]", d, _DEFAULT_KEYS, set(_DEFAULT_KEYS) - set(_OPTIONAL_DEFAULTS))
+    d = {**_OPTIONAL_DEFAULTS, **d}
     for k in ("idle_minutes", "max_jobs_per_owner", "poll_seconds", "heartbeat_seconds", "stale_minutes",
               "monthly_machine_hours"):
         if d[k] < 1:
@@ -253,6 +260,8 @@ def parse(data: dict, path: str = DEFAULT_PATH) -> Inventory:
             _image(where, f"images_by_cpu.{cpu}", by_cpu[cpu])
         if "region" in c and not _REGION.match(c["region"]):
             raise ConfigError(f"{where}: region {c['region']!r} is not an Azure region name")
+        if "idle_minutes" in c and not 1 <= c["idle_minutes"] <= 24 * 60:
+            raise ConfigError(f"{where}: idle_minutes must be 1 to 1440, not {c['idle_minutes']}")
         mh = c.get("max_hours")
         if mh is not None and mh <= 0:
             raise ConfigError(f"{where}: max_hours must be positive, not {mh}")
@@ -261,8 +270,11 @@ def parse(data: dict, path: str = DEFAULT_PATH) -> Inventory:
             sizes=tuple(c.get("sizes", ())), sizes_by_cpu=dict(c.get("sizes_by_cpu", {})),
             default_cpu=c.get("default_cpu") or (next(iter(c["sizes_by_cpu"])) if kind == "sizes_by_cpu" else None),
             images_by_cpu=by_cpu, roles=dict(c.get("roles", {})),
-            max_hours=float(mh) if mh is not None else None, region=c.get("region"))
-    return Inventory(classes=classes, prices=_prices(name, data.get("prices", {})), path=path, **d)
+            max_hours=float(mh) if mh is not None else None, region=c.get("region"),
+            idle_minutes=c.get("idle_minutes"), down=c.get("down", False))
+    acct = account.load()
+    return Inventory(classes=classes, prices=_prices(name, data.get("prices", {})), path=path,
+                     subscription=acct["subscription"], tenant=acct["tenant"], **d)
 
 
 def _prices(name: str, p) -> Prices:

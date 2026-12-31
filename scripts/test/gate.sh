@@ -28,6 +28,10 @@
 # Every step builds with Cargo.toml's [profile.gate]: the release profile's
 # optimisation level without LTO, built several times faster.
 #
+# Each step prints its start, then every test binary it runs and its
+# result as they happen (so a long step shows progress, on a terminal and
+# in a machine job's log); its whole output is in logs/<step>.log.
+#
 # Environment:
 #   OUT          report.txt and logs/ go here (default target/gate-report)
 #   TESTDATA     the test data, fetched there (default $WAFI_TEST_DATA or
@@ -57,11 +61,18 @@ counts() {
     /^test result:/ { for (i = 1; i <= NF; i++) { if ($i ~ /^passed|^failed|^ignored/) t[$i] += $(i-1) } n++ }
     END { if (n) printf "  %d passed, %d failed, %d ignored (%d test binaries)\n", t["passed;"], t["failed;"], t["ignored;"], n }' "$1"
 }
+# A step's whole output goes to its log; its start, the end of its build,
+# nextest's start and summary (or each cargo test binary and its result),
+# and every failure show on the terminal (and in a machine job's log) as
+# they happen, so a long step shows progress.
 run() { # name, command...
   local name=$1; shift
   local start=$SECONDS
-  "$@" > "$OUT/logs/$name.log" 2>&1
-  local code=$?
+  echo "== $name: started $(date -u +%T)"
+  "$@" 2>&1 | tee "$OUT/logs/$name.log" |
+    grep --line-buffered -E '^(test result:|     Running |error(\[|:)| *(Finished|Starting|Summary|FAIL|TIMEOUT) )' |
+    sed -u "s/^ */   $name: /"
+  local code=${PIPESTATUS[0]}
   say "== $name: exit $code ($((SECONDS - start))s)"
   {
     # How long cargo took to build (the rest of the step ran the tests).
@@ -100,6 +111,7 @@ deps_ready=
 deps() {
   [ -n "$deps_ready" ] && return; deps_ready=1
   local start=$SECONDS log=$OUT/logs/deps.log
+  echo "== deps: started $(date -u +%T)"
   {
     WAFI_TEST_DATA=$TESTDATA scripts/test/testdata/fetch.sh || echo "FAIL: fetch.sh"
     WAFI_TEST_DATA=$TESTDATA scripts/test/testdata/fetch.sh guard_model || echo "FAIL: fetch.sh guard_model"

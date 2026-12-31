@@ -18,7 +18,7 @@ import sys
 import time
 import uuid
 
-from . import alloc, config, cost, doctor, jobs, records, source
+from . import account, alloc, azcli, config, cost, doctor, jobs, leaks, records, source
 from .azcli import AzError, Unavailable
 from .config import PRIORITIES, ConfigError
 from .storage import NotFound
@@ -81,9 +81,17 @@ def owner_of(label: str) -> str:
     return os.environ.get("WAFI_OWNER") or f"{socket.gethostname()}/{label}"
 
 
+def use_account(inv) -> None:
+    """Every az call from here on names the machines' subscription."""
+    if not inv.subscription:
+        raise UsageError(f"no Azure subscription for the machines: {account.missing_fix()}")
+    azcli.SUBSCRIPTION = inv.subscription
+
+
 def services(inv, threads: bool = True) -> jobs.Services:
     from .cloud import AzCloud
     from .storage import AzBlobStore
+    use_account(inv)
     return jobs.Services(inv, AzBlobStore(inv.storage_account), AzCloud(inv, say), say=say, threads=threads)
 
 
@@ -129,7 +137,8 @@ def build_spec(args, inv) -> tuple[jobs.JobSpec, str]:
     spec = jobs.JobSpec(id=records.new_job_id(), klass=args.klass, label=label, owner=owner_of(label),
                         priority=args.priority, command=cmd, env=env, commit=git(tree, "rev-parse", "HEAD"),
                         dirty=dirty, cpu=args.cpu or "", timeout_seconds=timeout, results=list(args.results or []),
-                        cache=cache, privileged=privileged, image=image, testdata=testdata)
+                        cache=cache, privileged=privileged, image=image, testdata=testdata,
+                        down=spec_c.down if args.down is None else args.down)
     return spec, tree
 
 
@@ -441,6 +450,11 @@ def cmd_gc(args, inv) -> int:
     """infra/machines/vms.py reap (the reaper's rules), then the tickets
     whose waiter is gone."""
     svc = services(inv, threads=False)
+    if args.azure:
+        findings = leaks.run(inv)
+        emit(args, {"findings": findings}, "\n".join(findings) or "nothing of the machines outside "
+             f"{inv.resource_group}, and Defender off on all of their resources")
+        return EXIT_FAILED if findings else EXIT_OK
     code, lines = svc.cloud.reap(args.dry_run)
     snap, _ = records.read_snapshot(svc.store, inv)
     tickets = alloc.stale_tickets(snap.tickets, time.time(), inv.lease_seconds)
@@ -517,6 +531,9 @@ def parser() -> argparse.ArgumentParser:
         sp.add_argument("--results", action="append", metavar="PATH",
                         help="a path (relative to the worktree) to keep as the job's results")
         sp.add_argument("--env", action="append", metavar="NAME=VALUE", help="environment of the job")
+        sp.add_argument("--down", action=argparse.BooleanOptionalAction, default=None,
+                        help="the machine deletes itself when the job ends and nothing else runs on it "
+                             "(default: the class's `down`: on for quiet, rig and fuzz)")
         sp.add_argument("--privileged", action="store_true",
                         help="run with the machine's privileges (XDP, network namespaces, kTLS, Docker); "
                              "automatic for scripts/test/gate.sh with its e2e step")
@@ -563,6 +580,8 @@ def parser() -> argparse.ArgumentParser:
                     help="print a [prices] table for infra/machines.toml from the Azure Retail Prices API")
     sp = sub.add_parser("gc", parents=[common], help="what the reaper does, by hand")
     sp.add_argument("--dry-run", action="store_true")
+    sp.add_argument("--azure", action="store_true",
+                    help="only list leaks: machines' resources outside their resource group, Defender not off")
     sub.add_parser("doctor", parents=[common], help="check what tier B needs, with the fixes")
     return p
 

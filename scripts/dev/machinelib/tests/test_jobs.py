@@ -355,7 +355,7 @@ class SpecTest(unittest.TestCase):
 
     def test_spec_round_trip(self):
         spec = jobs.JobSpec(id="j", klass="build", label="l", owner="o", priority="gate",
-                            command=["scripts/test/gate.sh"], privileged=True, testdata=["json"],
+                            command=["scripts/test/gate.sh"], privileged=True, testdata=["json"], down=True,
                             image="ghcr.io/huangyingting/wafi-machine-build:try",
                             source={"repo": "r", "base": "b", "archive": "jobs/j/source.tar.gz", "sha256": "s"})
         data = json.loads(spec.to_json())

@@ -1,0 +1,13 @@
+{
+  "Name": "wafi-machine-defender-free",
+  "IsCustom": true,
+  "Description": "Sets a WaFi machine's Microsoft Defender for Servers pricing to Free, for that VM only, when infra/machines/vms.py creates it (docs/development/machines.md): the subscription's plan stays for other projects.",
+  "Actions": [
+    "Microsoft.Security/pricings/read",
+    "Microsoft.Security/pricings/write"
+  ],
+  "NotActions": [],
+  "DataActions": [],
+  "NotDataActions": [],
+  "AssignableScopes": []
+}

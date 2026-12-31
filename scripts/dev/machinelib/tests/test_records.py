@@ -55,3 +55,19 @@ class RecordsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LeaksTest(unittest.TestCase):
+    def test_outside_the_resource_group(self):
+        from machinelib import leaks
+        res = [
+            {"name": "build-1a2b3c", "type": "vm", "resourceGroup": "wafi-machines"},
+            {"name": "build-1a2b3c-nic", "type": "nic", "resourceGroup": "NetworkWatcherRG"},
+            {"name": "rig-0f0f0f-client", "type": "vm", "resourceGroup": "other"},
+            {"name": "anything", "type": "disk", "resourceGroup": "other", "tags": {"wafi-machine": "build-1"}},
+            {"name": "build-server", "type": "vm", "resourceGroup": "other"},
+            {"name": "build-1a2b3c", "type": "vm", "resourceGroup": "WAFI-MACHINES"},
+        ]
+        got = leaks.outside(res, "wafi-machines", INV.classes)
+        self.assertEqual([g.split(" in ")[0] for g in got],
+                         ["nic build-1a2b3c-nic", "vm rig-0f0f0f-client", "disk anything"])

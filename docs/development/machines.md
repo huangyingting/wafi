@@ -123,13 +123,12 @@ path to the machines, and the machines accept no inbound connection.
 
 Every class, size and limit is in one file in the repository,
 [infra/machines.toml](../../infra/machines.toml), read by the CLI, the
-setup, `vms.py` (machine creation) and the reaper. As of
-2026-12-31:
+setup, `vms.py` (machine creation) and the reaper. It holds no account
+id (see [Azure accounts](#azure-accounts)). As of 2026-12-31:
 
 ```toml
 [defaults]
-subscription = "b99b5b7c-8c21-4203-863a-84cce54de7c0"
-location = "southeastasia"               # the storage account
+location = "centralindia"                # the storage account (where most machines run)
 # Where machines may run, cheapest Spot price first: tried in this order
 # (a region without quota or capacity is skipped).
 regions = ["centralindia", "indonesiacentral", "malaysiawest", "koreasouth", "southeastasia"]
@@ -146,8 +145,8 @@ monthly_machine_hours = 400              # no new machine once this month's mach
 # arm64). The image workflow (images.yml) bumps the digest; a class names
 # its image here.
 [images]
-build = "ghcr.io/huangyingting/wafi-build@sha256:d7956d1b99ae5a426c2e72f20a4d389b9211f19a76d081ba3c331ea07ff0fbb3"
-rig = "ghcr.io/huangyingting/wafi-build@sha256:d7956d1b99ae5a426c2e72f20a4d389b9211f19a76d081ba3c331ea07ff0fbb3"
+build = "ghcr.io/huangyingting/wafi-build@sha256:d8f5caee46a060e76ff3de22180e5830c15721601a06e2d9c9ca38e3f991c1b0"
+rig = "ghcr.io/huangyingting/wafi-build@sha256:d8f5caee46a060e76ff3de22180e5830c15721601a06e2d9c9ca38e3f991c1b0"
 
 # Sizes are tried in order (Spot capacity, quota). Every size listed has a
 # local disk, so the OS disk is ephemeral (on that disk) and /mnt is fast;
@@ -168,6 +167,8 @@ slots = 1                                # exclusive: nothing else runs on a mea
 image = "build"
 region = "centralindia"                  # one region: measurements compare on one platform
 max_hours = 12
+idle_minutes = 5                         # a measurement reuses nothing but the machine
+down = true                              # a job takes its machine down when it ends
 
 [class.rig]
 max = 2
@@ -175,6 +176,8 @@ slots = 1                                # the job runs on the client; proxy and
 roles = { proxy = "Standard_D4ds_v5", client = "Standard_D16ds_v5", backend = "Standard_D8ds_v5" }
 image = "rig"
 max_hours = 12
+idle_minutes = 5
+down = true
 
 [class.fuzz]
 sizes = ["Standard_D48ds_v5", "Standard_D48ads_v5"]
@@ -182,6 +185,8 @@ max = 1
 slots = 1
 image = "build"
 max_hours = 12
+idle_minutes = 5                         # a campaign runs for hours; its fuzz build is minutes of that
+down = true
 
 [prices]  # Spot prices by size and region, for `machine cost`: see the file
 ```
@@ -324,7 +329,7 @@ sequenceDiagram
     A->>S: jobs/ID/source.tar.gz, spec.json, status.json (queued)
     A->>S: allocate (above): list machines, slots, tickets
     A->>S: lease slots/MACHINE/N with the job's lease id, metadata job=ID
-    loop every 5 s
+    loop every 5 s (15 s when idle; not while every slot is busy)
         M->>S: list its slots: a leased slot naming a queued job is an assignment
     end
     M->>S: take the lease over (same lease id), status starting
@@ -413,9 +418,27 @@ stateDiagram-v2
   [job image](#the-job-image) pulled ahead of the first job.
 - **Ready**: the [supervisor](#the-supervisor) registers the machine (state
   `ready`) and rewrites its record every minute (the heartbeat).
-- **Idle**: the supervisor deletes its own VM after `idle_minutes` with no
-  job. Its managed identity has a custom role on that VM (and its NIC and
+- **Idle**: the supervisor deletes its own VM after its class's
+  `idle_minutes` with no job, or as soon as a job submitted with `--down`
+  ends and nothing else runs (the default for the one-off classes, below).
+  Its managed identity has a custom role on that VM (and its NIC and
   public IP) only, which allows deleting them and nothing else.
+- **How long to stay idle.** A new machine is ready about 4 minutes after
+  it is asked for, so staying idle does not save the VM's start; it keeps
+  the machine's target directories warm (`/mnt/target/<label>`), which a
+  new machine does not have (it restores only the third-party crates from a
+  dependency bundle). A class stays idle about as long as that warmth saves
+  its next job: for `build`, the 4 minutes of a new machine plus the time a
+  warm target directory saves on a gate (`idle_minutes` in
+  [the inventory](#the-inventory-inframachinestoml), measured below); 5
+  minutes for `quiet` and `rig`, whose jobs gain little from a warm target
+  directory, and for `fuzz`, whose campaign of hours dwarfs its fuzz
+  build. `quiet`, `rig` and `fuzz` also default to `down = true`: their
+  jobs are one-offs (a measurement, a rig run, a campaign) and take the
+  machine down when they end (`machine run --no-down` keeps it). Each job's
+  log says whether the label's target directory was warm or cold, and the
+  first job of a new machine how many seconds the machine took from its
+  request to ready, so the setting can be checked against real runs.
 - **Spot eviction**: the supervisor watches the instance metadata service's
   scheduled events; on a `Preempt` notice it marks running jobs `evicted`,
   uploads their logs, and marks the machine `evicted`. `machine run`
@@ -456,6 +479,7 @@ ends with `setup.sh: 0 changes`. It needs Owner (or Contributor and User
 Access Administrator) on the subscription.
 
 ```bash
+infra/machines/setup.sh --subscription 00000000-0000-0000-0000-000000000000   # the first time: the account's ids into ~/.config/wafi/machines.toml
 infra/machines/setup.sh                         # Azure; the signed-in user gets the user roles
 infra/machines/setup.sh --user someone@example.com --user <object id>   # more users
 infra/machines/setup.sh --github                # also the reaper's GitHub environment
@@ -463,21 +487,100 @@ infra/machines/setup.sh --github                # also the reaper's GitHub envir
 
 | What | Name | Settings |
 | --- | --- | --- |
-| resource group | `wafi-machines` (southeastasia) | everything below, and the machines |
-| storage account | `wafimachines` (southeastasia) | Standard_LRS, StorageV2; shared-key access **off** (the tenant forbids account keys), anonymous blob access off, HTTPS only, TLS 1.2; last-access tracking on |
+| resource group | `wafi-machines` (`location`, centralindia) | everything below, and the machines |
+| storage account | `wafimachines` (`location`, centralindia, where most machines run: bundles, sources and results stay in the region) | Standard_LRS, StorageV2; shared-key access **off** (the tenant forbids account keys), anonymous blob access off, HTTPS only, TLS 1.2; last-access tracking on; Microsoft Defender for Storage **off for this account** (below) |
 | containers | `slots`, `machines`, `tickets`, `jobs`, `cache`, `usage` | private ([storage layout](#storage-layout)) |
 | lifecycle rules | `jobs-30-days`, `cache-14-days-unread`, `tickets-1-day` | `jobs/` deleted 30 days after the last write; `cache/` 14 days after the last read; `tickets/` 1 day after the last write ([infra/machines/lifecycle.json](../../infra/machines/lifecycle.json)); `usage/` is kept |
 | per region of the inventory | `wafi-machines-<region>-vnet` (10.100.0.0/16 for the first region, 10.101.0.0/16 for the second, ...; subnet `default`, a /20) and `wafi-machines-<region>-nsg` | the security group has no rule of its own: Azure's defaults admit traffic from inside the VNet only; setup.sh fails if someone added an inbound rule. `vms.py network <region>` makes them; `vms.py create` too, for a region added later |
 | custom role | `wafi-machine-self-delete` | read and delete a VM, a NIC, a public IP and a disk, nothing else ([infra/machines/self-delete-role.json](../../infra/machines/self-delete-role.json)); assignable only in `wafi-machines`, assigned per machine on its own resources |
+| custom role | `wafi-machine-defender-free` | read and write Defender pricings ([infra/machines/defender-free-role.json](../../infra/machines/defender-free-role.json)); assignable only in `wafi-machines`, given to users so that `vms.py create` can set each VM's Defender for Servers to Free |
 | managed identity | `wafi-machines-reaper` | the reaper's Azure identity, with a federated credential that trusts GitHub's OIDC tokens for this repository's environment `machines` only ([the reaper](#the-reaper)) |
 | role assignments | see [security and permissions](#security-and-permissions) | for the reaper's identity and each user |
-| GitHub environment (`--github`) | `machines` in `huangyingting/wafi` | deployments from `dev` only; variables `AZURE_CLIENT_ID` (the reaper identity's), `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` (not secrets: identifiers) |
+| GitHub environment (`--github`) | `machines` in `huangyingting/wafi` | deployments from `dev` only; **secrets** `AZURE_CLIENT_ID` (the reaper identity's), `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, so that the public run log masks them (GitHub cannot show a secret, so one that exists is kept; delete it to have it set again) |
 
-The storage account stays in southeastasia for now, while machines run in
-any region: storage traffic between regions is small (specs, logs,
-results, bundles of a few GB). Moving it to centralindia, where most
-machines run, is a follow-up (a new account name in the inventory, then
-`setup.sh`).
+Everything in the storage account is disposable: deleting it and running
+`setup.sh` again brings back an empty one with every setting, container,
+rule and role assignment above (done on 2026-12-31, to move it from
+southeastasia to centralindia, in about two minutes).
+
+**Microsoft Defender is off for the machines' resources.** The
+subscription's Defender for Cloud plans (Storage with malware scanning on
+upload, Servers Plan 2, used by other projects) stay on for the
+subscription; the machines' resources hold nothing but our own build
+files, sources and logs, so they are excluded one by one:
+
+- the storage account: `setup.sh` puts
+  `Microsoft.Security/defenderForStorageSettings/current` at
+  `isEnabled=false`, `overrideSubscriptionLevelSettings=true` (and checks
+  it on every run). Otherwise Defender would bill the account (about
+  US$10 a month) and scan every upload, dependency bundles of several GB
+  included (about US$0.15 per GB), and add an Event Grid system topic for
+  its scans;
+- each VM: `vms.py create` sets the VM's `Microsoft.Security/pricings/VirtualMachines`
+  to `Free`, right after the VM exists (every VM of a rig). Otherwise
+  Defender for Servers would bill about US$15 a server a month (hourly)
+  and put its agent's load on measurements. Checked on 2026-12-31: Azure
+  accepts the exclusion under Plan 2, and the VM had no Defender (MDE) or
+  monitoring (AMA) extension and no data collection rule afterwards.
+
+No Azure Policy assignment of the subscription turns them back on (the
+"Defender for Cloud Default" initiative, the Microsoft cloud security
+benchmark, audits; the others deploy Defender for SQL to SQL servers
+only). `machine gc --azure` reports any Defender setting on the machines'
+resources that is not off.
+
+**Leaving nothing behind.** A machine that deletes itself takes its NIC,
+public IP and OS disk with it, and its role assignments on itself, its
+per-VM Defender pricing and any extension are child resources that go with
+it (checked on 2026-12-31 after a self-delete: nothing named after it
+anywhere in the subscription). What it cannot remove is its identity's
+role assignment on the storage account: `vms.py reap` deletes those (the
+reaper's identity may delete role assignments of the machines' two roles,
+and nothing else). `machine gc --azure` lists anything of the machines
+outside `wafi-machines`, such assignments, and extensions on running VMs,
+without deleting anything.
+
+**Tearing it all down.** `infra/machines/setup.sh --teardown` deletes the
+whole system: the resource group (every machine, the storage account with
+all jobs, bundles and the usage ledger, the reaper's identity, the VNets
+and security groups), the custom roles and every assignment of them, the
+GitHub environment's three secrets, and the Network Watchers that Azure
+made only for the machines' VNets (in the inventory's regions where no
+other VNet exists, checked when it runs: never one in a region where
+another project has a VNet). It asks for the resource group's name first
+(`--yes` does not); the local account file stays.
+
+## Azure accounts
+
+The subscription and tenant ids are not in the repository (it is public).
+`scripts/dev/machine`, `vms.py` and `setup.sh` read them from the
+environment, `WAFI_MACHINES_SUBSCRIPTION` and `WAFI_MACHINES_TENANT` (the
+reaper workflow sets them from its environment's secrets), else from a
+file outside every worktree, `~/.config/wafi/machines.toml`
+(`WAFI_MACHINES_LOCAL` names another), which `setup.sh --subscription`
+writes:
+
+```toml
+subscription = "00000000-0000-0000-0000-000000000000"
+tenant = "00000000-0000-0000-0000-000000000000"
+```
+
+`machine doctor` checks the file and prints the command that writes it
+(`python3 scripts/dev/machinelib/account.py write <subscription> <tenant>`
+also does).
+
+- **The machines need no login**: their supervisor uses each VM's
+  system-assigned identity.
+- **A user needs to be logged in to the tenant** (`az login --tenant
+  <tenant id>`), with the roles of [security and
+  permissions](#security-and-permissions). Which subscription is the
+  default does not matter: every `az` call the CLI, `vms.py`, `setup.sh`
+  and `doctor` make names the machines' subscription (`--subscription`,
+  which also selects its tenant), and so do the access tokens they ask
+  for.
+- **Never `az account set` in a shared session**: other agents' commands
+  use the same default. Name the subscription in each command, or use a
+  separate `AZURE_CONFIG_DIR` for a login of your own.
 
 ## The job image
 
@@ -634,12 +737,14 @@ infra/machines/vms.py reap --dry-run
 4. **The record again**, with the VMs (role, name, resource id, private
    IP), the size and the region, written before the identities can reach
    storage, so the supervisor finds it complete.
-5. **The identities' roles**: Storage Blob Data Contributor on the storage
+5. **Defender for Servers off for each VM** (`Microsoft.Security/pricings/VirtualMachines`
+   at the VM's scope set to Free; [setting up](#setting-up-once) says why).
+6. **The identities' roles**: Storage Blob Data Contributor on the storage
    account, and `wafi-machine-self-delete` on the VM, its NIC and its
    public IP (for a rig, the client's identity on all three VMs'). Each
    assignment's description is `wafi machine <vm>`, which lets a later
    `reap` by a user remove the assignments of deleted machines.
-6. With `--ssh` only: **the Entra SSH extension** (`AADSSHLoginForLinux`),
+7. With `--ssh` only: **the Entra SSH extension** (`AADSSHLoginForLinux`),
    for debugging with `az ssh vm`; nothing needs it. Without it, `az vm
    run-command invoke` reaches a machine for debugging.
 
@@ -669,7 +774,7 @@ sequenceDiagram
     participant G as GitHub, ghcr.io
     participant C as job container
     S->>B: register: machines/NAME (ready), slots/NAME/0..n-1
-    loop every 5 s
+    loop every 5 s, 15 s when idle, none while every slot is busy
         S->>B: list slots/NAME/ (metadata, leases)
     end
     S->>B: a slot leased, naming queued job ID: read spec.json, status.json
@@ -719,7 +824,10 @@ machine with 2 slots: CPUs 0–23 and 24–47), the memory less a reserve for
 the system (2 GiB and 5%) likewise. A whole-machine job holds every slot
 and gets all of them.
 
-**Taking a job.** Every 5 seconds the supervisor lists its slot blobs. A
+**Taking a job.** The supervisor lists its slot blobs every 5 seconds,
+every 15 seconds once it has been 2 minutes without a job, and not at all
+while every slot is busy (nothing could be assigned; a list request is
+priced like a write: [storage requests](#cost)). A
 slot that is leased, with metadata naming a job it does not run, whose
 `status.json` is still `queued` and whose `spec.json` names this machine,
 is an assignment. It checks the spec (anyone who may write to storage can
@@ -828,8 +936,10 @@ metadata service's scheduled events. On a `Preempt` event for its VM
 running job `evicted` with its log so far; `machine run` resubmits it
 elsewhere.
 
-**Idle.** When no job has run for the machine's `idle_minutes` (an
-assignment counts as activity), the supervisor sets the record's state to
+**Idle.** When no job has run for the machine's `idle_minutes` (its
+class's; an assignment counts as activity), or at once when the job that
+ended was submitted with `--down` and nothing else runs, the supervisor
+sets the record's state to
 `deleting`, lists its slots once more (an assignment that arrived meanwhile
 keeps the machine: it goes back to `ready`), moves the usage ledger's
 `last_seen` on, deletes its slot blobs and the record, and deletes its VM
@@ -863,7 +973,7 @@ It is the backstop for a supervisor that died or could not delete its VM.
 | a temporary image-build VM | older than 6 hours |
 | a NIC or public IP | attached to nothing |
 | a managed disk | unattached for 30 minutes |
-| a role assignment `wafi machine <vm>` | its VM is gone (only when a user runs `reap`: the reaper's identity has no right to delete role assignments) |
+| a role assignment `wafi machine <vm>` | its VM is gone (the reaper's identity may delete the assignments of the machines' two roles, and nothing else) |
 
 How it signs in, with no stored secret: the job runs in the GitHub
 environment `machines`, which deploys from `dev` only, and asks GitHub for
@@ -894,11 +1004,13 @@ Roles, as `infra/machines/setup.sh` and `vms.py create` assign them:
 | | Storage Blob Data Contributor | resource group `wafi-machines` (the storage account) | records, leases, jobs, bundles |
 | | Reader | resource group `wafi-machines` | the role definitions |
 | | Role Based Access Control Administrator, **conditioned**: it may only assign or delete the roles Storage Blob Data Contributor and `wafi-machine-self-delete` | resource group `wafi-machines` | giving each new machine's identity its two roles |
+| | `wafi-machine-defender-free` (custom: `Microsoft.Security/pricings/read` and `write`) | resource group `wafi-machines` | setting each new VM's Defender for Servers pricing to Free |
 | a machine's managed identity (system-assigned) | Storage Blob Data Contributor | the storage account | registering, leases, logs, results, bundles |
 | | `wafi-machine-self-delete` (custom: read and delete a VM, NIC, public IP, disk) | its own VM, NIC and public IP (a rig's client: all three VMs') | deleting itself when idle |
 | the reaper (managed identity `wafi-machines-reaper`; GitHub OIDC, environment `machines`, from `dev`) | Virtual Machine Contributor | resource group `wafi-machines` | deleting VMs and disks |
 | | Network Contributor | resource group `wafi-machines` | deleting orphaned NICs and IPs |
 | | Storage Blob Data Contributor | the containers `machines`, `slots`, `jobs` and `usage` only | reading records, deleting stale ones, marking lost jobs failed, ending deleted machines' hours in the usage ledger |
+| | Role Based Access Control Administrator, **conditioned**: it may create none, and delete only assignments of Storage Blob Data Contributor and `wafi-machine-self-delete` | resource group `wafi-machines` | deleting the role assignments of machines that are gone |
 
 - **Jobs are trusted.** Only people with the roles above can submit jobs,
   and a job runs repository code. A job in a container on Docker's bridge
@@ -953,10 +1065,28 @@ Nothing runs or is billed while no job runs, except the storage
 | Spot VMs | while a job runs, and `idle_minutes` after it: a `build` machine (D48ds_v5) US$0.54 an hour in centralindia (US$0.63 in southeastasia), a rig (three VMs) about US$0.32, a `quiet` machine US$0.05–0.09; at most `monthly_machine_hours` (400) machine-hours a month are started (the cost guard); `machine cost` reports the month |
 | public IP, NIC | with their VM only (deleted with it); a Standard public IP is US$0.005 an hour |
 | OS disk | none (ephemeral, on the VM's local disk); a size without a local disk gets a Premium SSD deleted with the VM |
-| storage account `wafimachines` (leases, records, jobs for 30 days, dependency bundles for 14 days after their last use) | about US$1–5 a month, mostly the bundles |
+| storage account `wafimachines` (leases, records, jobs for 30 days, dependency bundles for 14 days after their last use) | about US$1–5 a month, mostly the bundles; the requests well under a cent an hour (below) |
+| Microsoft Defender | none: off for the storage account and each VM ([setting up](#setting-up-once)) |
 | the job image | none (ghcr.io, public) |
 | the reaper | none (GitHub Actions minutes of a public repository; a managed identity) |
 | VNets, network security groups | none |
+
+**Storage requests and cost.** Machines and CLIs coordinate through the
+storage account, so every lease, poll and log line is a request; Azure
+prices list and write requests at about US$0.05 per 10,000 and reads at a
+twelfth of that (Standard LRS, hot tier). Per machine-hour, at most:
+
+| Requests | How many | Why |
+| --- | --- | --- |
+| list slots (priced as writes) | about 700 | the supervisor looks for assignments every 5 s while jobs come and go, every 15 s after 2 minutes without one, and not at all while every slot is busy |
+| lease renewals and record writes | about 400 | each held slot's lease every 20 s; the machine record every 60 s |
+| log appends | up to 1,000 | every 2 s while there is output, every 10 s after a job's first 10 minutes |
+| reads | a few hundred | the cancel check (10 s per job), a following CLI (3 s), status reads |
+
+That is about one US cent per machine-hour at most, and far less when
+idle. The busiest hour measured on 2026-12-31 had 1,777 transactions in
+all. To check: `az monitor metrics list --resource <storage account id>
+--metric Transactions --interval PT1H --aggregation Total`.
 
 ## Command reference: the contract for agents
 
@@ -987,6 +1117,7 @@ command's name) for machine-readable output on stdout; messages and, with
 | `machine image` | the container image each class's jobs run in, as `infra/machines.toml` pins it (each class its own, by digest) |
 | `machine cost [--month YYYY-MM] [--prices]` | the month's machine-hours and their Spot price per class and owner (hours from the usage ledger, prices from `[prices]` in `infra/machines.toml` with their date and source), against the monthly cap; `--prices` prints a fresh `[prices]` table from the Azure Retail Prices API |
 | `machine gc [--dry-run]` | what the reaper does, by hand (see [machine lifecycle](#machine-lifecycle)) |
+| `machine gc --azure` | lists, without deleting, anything of the machines outside their resource group, role assignments of machines that are gone, extensions on machines, and Defender settings on their resources that are not off; exits 1 when it finds any |
 
 Options of `run` and `submit`:
 
@@ -999,6 +1130,7 @@ Options of `run` and `submit`:
 | `--timeout D` | the class's `max_hours`, else 4 h | stop the job after `D` (`90m`, `2h`, `3600`) |
 | `--results PATH` (repeatable) | none | a path relative to the worktree to keep as the job's results |
 | `--env NAME=VALUE` (repeatable) | none | the job's environment |
+| `--down`, `--no-down` | the class's `down`: on for `quiet`, `rig` and `fuzz`, off for `build` | when the job ends and nothing else runs on the machine, the machine deletes itself at once instead of staying `idle_minutes` (`down` in `spec.json`); for one-off work: a measurement, a fuzz campaign, a rig run, a test of the machines themselves |
 | `--privileged` | on for `scripts/test/gate.sh` with its `e2e` step (or no step: all of them), off otherwise | run the job with the machine's privileges: the end-to-end tests load XDP programs, make network namespaces, use kTLS and run Docker (`privileged` in `spec.json`) |
 | `--image REF` | the class's image, pinned by digest in `infra/machines.toml` | run in another container image, to try one before pinning it: a tag or a digest, and only from `ghcr.io/huangyingting/` (anything else is a usage error; the supervisor checks it again) |
 | `--testdata SUITE[,SUITE...]` | none | the test data suites the job needs, by their names in `scripts/test/testdata/fetch.sh` (`json`, `crs`, `guard_model`, ...); the machine fetches only those (`testdata` in `spec.json`) |

@@ -151,6 +151,7 @@ def validate(spec, job_id, machine):
         raise Refused(f"spec.json: source.archive {archive!r}")
     return {"label": label, "command": cmd, "env": env, "workdir": workdir, "results": results, "cache": cache,
             "testdata": testdata, "image": image, "privileged": spec.get("privileged") is True,
+            "down": spec.get("down") is True,
             "timeout": min(timeout, limit), "owner": str(spec.get("owner", "")),
             "priority": str(spec.get("priority", "")), "class": machine.cls, "lease_id": lease,
             "slots": sorted(slots), "base": base, "archive": archive, "sha256": str(src.get("sha256") or "")}
@@ -231,6 +232,20 @@ def slot_resources(slots, cpus=None, mem_kib=None):
     reserve = 2 * 1024 * 1024 + mem_kib // 20
     mem_mb = max(1024, (mem_kib - reserve) // slots // 1024)
     return [(f"{n * per}-{(n + 1) * per - 1}", per, mem_mb) for n in range(slots)]
+
+
+# How often the supervisor lists its slots for assignments: a list call is
+# priced like a write, so not at all while every slot is busy (nothing can
+# be assigned), and less often once the machine has been without a job
+# for a while (docs/development/machines.md, "Storage requests and cost").
+POLL_BUSY_S, POLL_IDLE_S, POLL_IDLE_AFTER_S = 5, 15, 120
+
+
+def poll_interval(free_slots, idle_seconds):
+    """Seconds between two looks for assignments, or None: no free slot."""
+    if free_slots <= 0:
+        return None
+    return POLL_BUSY_S if idle_seconds < POLL_IDLE_AFTER_S else POLL_IDLE_S
 
 
 def cpu_list(ranges):
@@ -500,6 +515,10 @@ class Job:
                           f"slots {self.slots}: CPUs {cpus}; label {self.spec['label']}; image {self.spec['image']}"
                           f"{'; privileged' if self.spec['privileged'] else ''}; "
                           f"command {json.dumps(self.spec['command'])}")
+                warm = os.path.isdir(self.target) and bool(os.listdir(self.target))
+                self.note(f"target directory of {self.spec['label']}: {'warm' if warm else 'cold'}"
+                          + (f"; a new machine, ready {sup.ready_seconds:.0f} s after it was asked for"
+                             if sup.jobs_started == 1 and sup.ready_seconds is not None else ""))
                 self.flush_log()
                 self.pull()
                 self.checkout()
@@ -581,6 +600,13 @@ class Supervisor:
         self.last_activity = time.time()
         self.last_job_end = None
         self.record_base = {}
+        # Seconds from the machine's request (its record's creation) to
+        # registration, and the jobs taken so far: the first job's log
+        # reports both, to check the idle setting against.
+        self.ready_seconds = None
+        self.jobs_started = 0
+        # A job asked for the machine to go once it ends (machine run --down).
+        self.down_now = False
 
     def running(self):
         return {j.id: j for j in self.jobs.values()}
@@ -620,6 +646,13 @@ class Supervisor:
         for n in range(self.m.slots):
             self.blobs.put("slots", f"{self.m.name}/{n}", b"", if_none_match=True)
         self.record("ready")
+        created = self.record_base.get("created") or self.m.instance
+        # A first registration (not a restart): the record is still the creator's.
+        if created and existing.get("state") == "creating":
+            try:
+                self.ready_seconds = max(0.0, time.time() - parse_time(created))
+            except ValueError:
+                pass
         say(f"registered {self.m.name} ({self.m.cls}, {self.m.size}, {self.m.region}, {self.m.slots} slots: "
             f"{self.resources})")
 
@@ -699,6 +732,7 @@ class Supervisor:
             job = Job(self, job_id, spec)
             for n in spec["slots"]:
                 self.jobs[n] = job
+            self.jobs_started += 1
         try:
             self.blobs.append_create("jobs", f"{job_id}/log")
             job.status("starting")
@@ -732,6 +766,9 @@ class Supervisor:
             pass
         self.last_job_end = now()
         self.touch()
+        if job.spec.get("down"):
+            # One-off work: the machine goes as soon as nothing else runs.
+            self.down_now = True
         try:
             self.record()
         except blob.HttpError as e:
@@ -863,7 +900,7 @@ class Supervisor:
     def idle_check(self):
         if self.jobs or self.state != "ready":
             return
-        if time.time() - self.last_activity < self.m.idle_minutes * 60:
+        if not self.down_now and time.time() - self.last_activity < self.m.idle_minutes * 60:
             return
         with self.lock:
             if self.jobs:
@@ -876,8 +913,10 @@ class Supervisor:
                 say(f"an assignment ({md['job']}) arrived while going idle: staying")
                 self.record("ready")
                 self.touch()
+                self.down_now = False
                 return
-        say(f"idle for {self.m.idle_minutes:g} minutes: deleting the machine")
+        say("the last job asked for the machine to go (--down): deleting it" if self.down_now
+            else f"idle for {self.m.idle_minutes:g} minutes: deleting the machine")
         self.delete_machine()
 
     def delete_machine(self):
@@ -960,7 +999,8 @@ class Supervisor:
                     last["record"] = t
                     self.member_check()
                 continue
-            if t - last["poll"] >= 5 and self.state == "ready":
+            every = poll_interval(self.m.slots - len(self.jobs), t - self.last_activity)
+            if every is not None and t - last["poll"] >= every and self.state == "ready":
                 last["poll"] = t
                 try:
                     self.poll()
@@ -981,7 +1021,7 @@ class Supervisor:
                     self.ledger()
                 except blob.HttpError as e:
                     say(f"ledger: {e}")
-            if t - last["idle"] >= 15:
+            if t - last["idle"] >= (1 if self.down_now else 15):
                 last["idle"] = t
                 self.idle_check()
 

@@ -52,12 +52,15 @@ import uuid
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "scripts/dev/machine-supervisor"))
+sys.path.insert(0, str(REPO / "scripts/dev/machinelib"))
+import account  # noqa: E402 (the subscription and tenant: not in the repository)
 import blob  # noqa: E402
 
 COMPUTE_API = "2024-07-01"
 NETWORK_API = "2024-05-01"
 AUTH_API = "2022-04-01"
 SKU_API = "2021-07-01"
+DEFENDER_API = "2024-01-01"
 BLOB_CONTRIBUTOR = "ba92f5b4-2d11-453d-a403-e96b0029c9fe"
 SELF_DELETE = "wafi-machine-self-delete"
 # Errors that mean "try the next size": no Spot capacity, no quota.
@@ -130,8 +133,10 @@ class Inventory:
 class Azure:
     def __init__(self, inv):
         self.inv = inv
-        self.tokens = blob.Tokens(os.environ.get("WAFI_MACHINE_TOKEN", "az"))
-        self.sub = inv.d["subscription"]
+        self.sub = account.load()["subscription"]
+        if not self.sub:
+            raise SystemExit(f"vms.py: no Azure subscription for the machines: {account.missing_fix()}")
+        self.tokens = blob.Tokens(os.environ.get("WAFI_MACHINE_TOKEN", "az"), subscription=self.sub)
         self.rg = f"/subscriptions/{self.sub}/resourceGroups/{inv.d['resource_group']}"
         self.blobs = blob.Blobs(inv.d["storage_account"], self.tokens)
 
@@ -482,6 +487,12 @@ def create(args):
 
         def grant(v):
             desc = f"wafi machine {v['vm']}"
+            # Microsoft Defender for Servers off for this VM only (the
+            # subscription's plan stays for other projects): a build machine
+            # runs our own jobs for an hour, and the plan bills per server
+            # and adds its agent's load to measurements.
+            az.call("PUT", f"{v['id']}/providers/Microsoft.Security/pricings/VirtualMachines", DEFENDER_API,
+                    {"properties": {"pricingTier": "Free"}})
             az.assign(account, BLOB_CONTRIBUTOR, v["principal"], desc)
             # Its own VM; the rig's client deletes the whole rig.
             targets = vms if v is primary else [v]
