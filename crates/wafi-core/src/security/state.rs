@@ -7,7 +7,7 @@
 use super::ipset::client_key;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 use wafi_common::cidr::IpNet;
@@ -201,6 +201,10 @@ pub struct State {
     bans_file: Option<PathBuf>,
     enforcement_file: Option<PathBuf>,
     dirty: AtomicBool,
+    /// Counts the changes to the lists, so that a snapshot fetched from
+    /// Redis is not adopted over a change that arrived while it was fetched
+    /// (`generation`).
+    generation: AtomicU64,
     /// Handed over to a successor process: it owns the state file now.
     retired: AtomicBool,
     changes: tokio::sync::broadcast::Sender<Change>,
@@ -260,6 +264,7 @@ impl State {
             bans_file,
             enforcement_file,
             dirty: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
             retired: AtomicBool::new(false),
             changes: tokio::sync::broadcast::channel(4096).0,
             shared,
@@ -451,7 +456,7 @@ impl State {
     async fn ban_ban(&self, ban: Ban) -> Ban {
         let cidr = ban.network().to_string();
         self.insert_ban(ban.clone());
-        self.dirty.store(true, Ordering::Relaxed);
+        self.changed();
         self.announce(Change::Ban { cidr });
         if let Some(shared) = &self.shared {
             super::shared::attempt(shared, "ban", shared.ban(&ban)).await;
@@ -476,7 +481,7 @@ impl State {
                 .is_some();
         }
         if removed {
-            self.dirty.store(true, Ordering::Relaxed);
+            self.changed();
             self.announce(Change::Unban {
                 cidr: net.to_string(),
             });
@@ -539,7 +544,7 @@ impl State {
             requests_per_second: requests_per_second.max(1),
         };
         self.insert_throttle(throttle.clone());
-        self.dirty.store(true, Ordering::Relaxed);
+        self.changed();
         self.announce(Change::Throttle {
             cidr: client_net(ip).to_string(),
             connections_per_second: throttle.connections_per_second,
@@ -561,7 +566,7 @@ impl State {
                 .is_some();
         }
         if removed {
-            self.dirty.store(true, Ordering::Relaxed);
+            self.changed();
             self.announce(Change::Unthrottle {
                 cidr: client_net(ip).to_string(),
             });
@@ -599,7 +604,7 @@ impl State {
             reason: reason.chars().take(200).collect(),
         };
         self.ja4_bans.insert(ban.ja4.clone(), ban.clone());
-        self.dirty.store(true, Ordering::Relaxed);
+        self.changed();
         if let Some(shared) = &self.shared {
             super::shared::attempt(shared, "ja4 ban", shared.ban_ja4(&ban)).await;
         }
@@ -614,7 +619,7 @@ impl State {
                 .is_some();
         }
         if removed {
-            self.dirty.store(true, Ordering::Relaxed);
+            self.changed();
         }
         removed
     }
@@ -664,7 +669,7 @@ impl State {
         if self.asn_flags.insert(flag.asn, flag.clone()).is_none() {
             self.asn_flag_count.fetch_add(1, Ordering::Relaxed);
         }
-        self.dirty.store(true, Ordering::Relaxed);
+        self.changed();
         if let Some(shared) = &self.shared {
             super::shared::attempt(shared, "asn flag", shared.flag_asn(&flag)).await;
         }
@@ -682,7 +687,7 @@ impl State {
                 .is_some();
         }
         if removed {
-            self.dirty.store(true, Ordering::Relaxed);
+            self.changed();
         }
         removed
     }
@@ -725,7 +730,7 @@ impl State {
         let was = self.under_attack().is_some();
         let now_on = mode.as_ref().is_some_and(|m| m.until > now());
         self.under_attack.store(mode.map(std::sync::Arc::new));
-        self.dirty.store(true, Ordering::Relaxed);
+        self.changed();
         if was != now_on {
             let factor = if now_on {
                 *self.syn_factor.lock().unwrap()
@@ -808,7 +813,21 @@ impl State {
             | Message::Patches
             | Message::ApiContract { .. } => {}
         }
+        self.changed();
+    }
+
+    /// The lists changed: to be persisted, and no older snapshot adopted.
+    fn changed(&self) {
         self.dirty.store(true, Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The number of changes to the lists so far. A snapshot fetched from
+    /// Redis while it moved may lack a change that arrived meanwhile (a ban
+    /// announced over pub/sub): `replace` would drop it until the next
+    /// sync.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     /// Adopt the shared lists.
@@ -842,7 +861,7 @@ impl State {
         if self.under_attack.load_full().as_deref() != shared.under_attack.as_ref() {
             self.store_under_attack(shared.under_attack);
         }
-        self.dirty.store(true, Ordering::Relaxed);
+        self.changed();
         self.announce(Change::Resync);
     }
 
@@ -904,7 +923,7 @@ impl State {
             self.store_under_attack(None);
         }
         if !expired.is_empty() || before != self.ja4_bans.len() + self.asn_flags.len() {
-            self.dirty.store(true, Ordering::Relaxed);
+            self.changed();
         }
         for change in expired {
             self.announce(change);
@@ -1012,6 +1031,34 @@ mod tests {
         state.ban(ip, 0, "expired").await;
         assert!(state.banned(ip).is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Every change to the lists moves the generation, local or from
+    /// another instance, so a sync does not adopt a snapshot of Redis
+    /// fetched before it (a ban announced over pub/sub while the snapshot
+    /// was in flight was dropped until the next sync).
+    #[tokio::test]
+    async fn changes_move_the_generation() {
+        let state = State::new(None);
+        let ip: IpAddr = "198.51.100.7".parse().unwrap();
+        let start = state.generation();
+        state.apply(super::super::shared::Message::Ban {
+            ban: Ban {
+                ip,
+                until: now() + 600,
+                created: now(),
+                reason: "shared".into(),
+                prefix_len: None,
+            },
+        });
+        let after_apply = state.generation();
+        assert!(after_apply > start);
+        assert!(state.unban(ip).await);
+        assert!(state.generation() > after_apply);
+        let before_read = state.generation();
+        let _ = state.snapshot();
+        assert!(state.banned(ip).is_none());
+        assert_eq!(state.generation(), before_read, "reading is no change");
     }
 
     #[tokio::test]

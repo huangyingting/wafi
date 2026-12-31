@@ -1016,9 +1016,7 @@ impl Security {
             let mut tick = tokio::time::interval(Duration::from_secs(30));
             loop {
                 tick.tick().await;
-                if let Some(snapshot) =
-                    shared::attempt(&shared, "sync", shared.snapshot(state::now())).await
-                {
+                if let Some(snapshot) = settled_snapshot(&shared, &this.state).await {
                     this.state.replace(snapshot);
                 }
             }
@@ -1030,9 +1028,7 @@ impl Security {
                 match shared.subscribe().await {
                     Ok(mut pubsub) => {
                         // Catch up on anything missed while disconnected.
-                        if let Some(snapshot) =
-                            shared::attempt(&shared, "sync", shared.snapshot(state::now())).await
-                        {
+                        if let Some(snapshot) = settled_snapshot(&shared, &this.state).await {
                             this.state.replace(snapshot);
                         }
                         let renew = tokio::time::Instant::now() + Duration::from_secs(45 * 60);
@@ -1310,6 +1306,25 @@ impl Security {
             }
         })
     }
+}
+
+/// The shared lists from Redis, fetched while no change reached the local
+/// state: one that arrived meanwhile (a ban announced over pub/sub) would be
+/// missing from the snapshot, and adopting it would drop that change until
+/// the next sync. Up to three tries; `None` when Redis fails or changes kept
+/// arriving (the next sync tries again).
+async fn settled_snapshot(
+    shared: &shared::Shared,
+    state: &state::State,
+) -> Option<shared::Snapshot> {
+    for _ in 0..3 {
+        let before = state.generation();
+        let snapshot = shared::attempt(shared, "sync", shared.snapshot(state::now())).await?;
+        if state.generation() == before {
+            return Some(snapshot);
+        }
+    }
+    None
 }
 
 /// The reputation signal a refusal or detection gives, by its audit source
