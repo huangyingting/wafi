@@ -61,6 +61,15 @@ fn parse_resp_frame(slice: &[u8], start: usize) -> Option<(Vec<&[u8]>, usize)> {
     Some((argv, i))
 }
 
+/// Whether `line`'s first word can be an inline command, which is judged only
+/// in upper case: other lines are skipped without lexing them.
+fn may_start_command(line: &[u8]) -> bool {
+    let word = line
+        .split(|&b| matches!(b, b' ' | b'\t'))
+        .find(|w| !w.is_empty());
+    word.is_some_and(|w| matches!(w[0], b'"' | b'\'') || w.iter().all(u8::is_ascii_uppercase))
+}
+
 /// Tokenize one Redis inline command line into quoted/unquoted arguments.
 fn lex_inline_line(line: &[u8]) -> Option<Vec<Vec<u8>>> {
     let mut argv = Vec::new();
@@ -371,7 +380,8 @@ pub(crate) fn detect_redis(input: &[u8], best: &mut Option<Finding>) {
             {
                 line = &line[1..line.len() - 1];
             }
-            if line.is_empty() || line.len() > 256 {
+            // Only an upper-case command is judged: skip other lines unlexed.
+            if line.len() > 256 || !may_start_command(line) {
                 continue;
             }
             if let Some(argv) = lex_inline_line(line) {
