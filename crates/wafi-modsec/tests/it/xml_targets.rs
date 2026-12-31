@@ -274,3 +274,73 @@ fn xml_root_text_survives_standin_expansion_and_empty_doc_runs_xpath() {
         empty_ns
     ));
 }
+
+// ---------------------------------------------------------------------------
+// Hostile documents: what a selector sees when the XML is made to evade it
+// ---------------------------------------------------------------------------
+
+/// Whether `target` holds a value containing `needle`, in `body`.
+fn sees(target: &str, needle: &str, body: &str) -> bool {
+    blocks(
+        &format!(
+            "SecRuleEngine On\nSecRule {target} \"@contains {needle}\" \
+             \"id:1,phase:2,deny,xmlns:p=http://a.test\""
+        ),
+        body.as_bytes(),
+    )
+}
+
+#[test]
+fn a_selector_that_runs_out_of_budget_sees_the_whole_document() {
+    // A selector that selects nothing, over a document made to cost more
+    // than its budget: the rule then reads all of the text and attributes
+    // rather than nothing.
+    let selector = "XML://*[count(//*)=0]";
+    let document = |wide: usize| {
+        let mut body = "<a>".repeat(60);
+        body.push_str(&"<i n=\"v\"/>".repeat(wide));
+        body.push_str("<q k=\"in-an-attribute\">in-the-text</q>");
+        body.push_str(&"</a>".repeat(60));
+        body
+    };
+    let small = document(10);
+    assert!(!sees(selector, "in-the-text", &small));
+    assert!(!sees(selector, "in-an-attribute", &small));
+    let costly = document(12_000);
+    assert!(sees(selector, "in-the-text", &costly));
+    // Past the attributes listed one by one, too.
+    assert!(sees(selector, "in-an-attribute", &costly));
+}
+
+#[test]
+fn attributes_are_decoded_around_what_cannot_be() {
+    // An unknown reference does not stop the others being decoded.
+    let body = "<o q=\"a &nope; UNION&#32;SELECT&#x21;&amp;\r\nx & y\ty\"/>";
+    assert!(sees("XML:/o/@q", "UNION SELECT!& x & y y", body));
+    assert!(sees("XML:/o/@q", "&nope; UNION", body));
+    // A malformed attribute does not hide the ones after it.
+    for body in [
+        r#"<o a=1 b="hidden-value"/>"#,
+        r#"<o a b="hidden-value"/>"#,
+        r#"<o a="1" a="2" b="hidden-value"/>"#,
+    ] {
+        assert!(sees("XML:/o/@b", "hidden-value", body), "{body}");
+    }
+}
+
+#[test]
+fn namespace_prefixes_are_scoped_to_their_element() {
+    let body = r#"<r xmlns:s="http://a.test">
+        <m xmlns:s="http://b.test"><s:q>inner</s:q></m>
+        <m xmlns:s=""><s:q>unbound</s:q></m>
+        <s:q>outer</s:q>
+    </r>"#;
+    assert!(sees("XML://p:q", "outer", body));
+    assert!(!sees("XML://p:q", "inner", body));
+    assert!(!sees("XML://p:q", "unbound", body));
+    // The parent axis, from an element, an attribute and a text node.
+    let body = r#"<r><m id="7"><q>deep</q></m></r>"#;
+    for target in ["XML://q/..", "XML://@id/..", "XML://q/text()/../.."] {
+        assert!(sees(target, "deep", body), "{target}");
+    }
+}
