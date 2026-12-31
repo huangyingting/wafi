@@ -831,3 +831,106 @@ async fn body_and_content_length_disagreeing_is_a_stream_error() {
         "a handler read past Content-Length: {bodies:?}"
     );
 }
+
+/// Send a POST's headers and `pieces` of its body, `gap` apart, without
+/// ending the stream; the status and body of the answer.
+async fn unfinished_post(conn: &quinn::Connection, pieces: usize, gap: Duration) -> (u16, String) {
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let mut fields = get(b"/upload");
+    fields[0].1 = b"POST".to_vec();
+    send.write_all(&request_bytes(&fields)).await.unwrap();
+    let writer = tokio::spawn(async move {
+        let mut data = Vec::new();
+        frame::encode_header(ty::DATA, 1, &mut data);
+        data.push(b'x');
+        for _ in 0..pieces {
+            if send.write_all(&data).await.is_err() {
+                return send;
+            }
+            tokio::time::sleep(gap).await;
+        }
+        // Held open: the body never ends.
+        send
+    });
+    let mut answer = Vec::new();
+    while let Some(chunk) =
+        tokio::time::timeout(Duration::from_secs(5), recv.read_chunk(4096, true))
+            .await
+            .expect("an answer before the body ends")
+            .unwrap()
+    {
+        answer.extend_from_slice(&chunk.bytes);
+    }
+    writer.abort();
+    let head = frame::decode_header(&answer).unwrap();
+    let block = &answer[head.header_len..head.header_len + head.len as usize];
+    let fields = qpack::decoder::decode(&Bytes::copy_from_slice(block), 1 << 20).unwrap();
+    let status = std::str::from_utf8(&fields[0].value)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let rest = &answer[head.header_len + head.len as usize..];
+    (status, String::from_utf8_lossy(rest).into_owned())
+}
+
+#[tokio::test]
+async fn a_request_body_that_stalls_or_trickles_is_cut_off() {
+    use wafi_http_types::body::util::BodyExt;
+    let limits = h3::Limits {
+        body_read_idle: Duration::from_millis(300),
+        body_read_total: Duration::from_millis(900),
+        ..h3::Limits::default()
+    };
+    let (addr, cert, _endpoint, _drain) = custom_server(
+        limits,
+        |req: wafi_http_types::Request<wafi_http::Body>| async {
+            let (status, text) = match req.into_body().collect().await {
+                Ok(body) => (200, body.to_bytes().len().to_string()),
+                Err(e) => (408, e.to_string()),
+            };
+            wafi_http_types::Response::builder()
+                .status(status)
+                .body(wafi_http::Body::from(text))
+                .unwrap()
+        },
+    )
+    .await;
+    let (_ep, conn) = connect_with_transport(addr, cert, quinn::TransportConfig::default()).await;
+    let _ctrl = control(&conn, &[]).await;
+
+    // Stalled: the idle limit. Trickling within it: the total limit.
+    let (status, why) = unfinished_post(&conn, 1, Duration::ZERO).await;
+    assert_eq!(status, 408);
+    assert!(why.contains("read idle timeout"), "{why}");
+    let started = std::time::Instant::now();
+    let (status, _) = unfinished_post(&conn, 100, Duration::from_millis(100)).await;
+    assert_eq!(status, 408);
+    // No gap reaches the idle limit: only the total one ends it.
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(800) && took < Duration::from_secs(4),
+        "{took:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_idle_connection_is_closed() {
+    let limits = h3::Limits {
+        idle_timeout: Duration::from_millis(300),
+        ..h3::Limits::default()
+    };
+    let (addr, cert, _endpoint, _drain) = custom_server(limits, |_| async {
+        wafi_http_types::Response::new(wafi_http::Body::from("ok"))
+    })
+    .await;
+    let (_ep, conn) = connect_with_transport(addr, cert, quinn::TransportConfig::default()).await;
+    let _ctrl = control(&conn, &[]).await;
+    assert_eq!(
+        exchange(&conn, &request_bytes(&get(b"/"))).await.unwrap().0,
+        200
+    );
+    let started = std::time::Instant::now();
+    // H3_NO_ERROR.
+    assert_eq!(closed_with(&conn).await, 0x100);
+    assert!(started.elapsed() >= Duration::from_millis(200));
+}
