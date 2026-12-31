@@ -313,22 +313,12 @@ fn is_symbol_soup(sample: &[u8]) -> bool {
     mask.count_ones() >= 9 && syms * 100 >= sample.len() * 16 && spaces * 6 <= sample.len()
 }
 
-/// Localized check for dense encrypted telemetry noise around a candidate match
-/// `span`.
-///
-/// Unlike a global prefix check (which an attacker can forge by prepending or
-/// appending 56 bytes of punctuation soup to a real payload), this requires
-/// either the matched span itself to be symbol soup OR dense symbol soup on
-/// BOTH sides immediately framing the candidate span.
+/// Whether the match at `span` is itself dense encrypted-telemetry noise.
+/// What surrounds it is not asked: an attacker writes that.
 pub(crate) fn has_local_telemetry_noise(slice: &[u8], span: std::ops::Range<usize>) -> bool {
     let start = span.start.min(slice.len());
     let end = span.end.min(slice.len()).max(start);
-    if is_symbol_soup(&slice[start..end]) {
-        return true;
-    }
-    let left_start = start.saturating_sub(96);
-    let right_end = (end + 96).min(slice.len());
-    is_symbol_soup(&slice[left_start..start]) && is_symbol_soup(&slice[end..right_end])
+    is_symbol_soup(&slice[start..end])
 }
 
 /// Case-insensitive (ASCII) substring search; `None` for an empty needle.

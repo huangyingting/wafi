@@ -1783,3 +1783,19 @@ fn control_bytes_are_no_prose_words() {
         );
     }
 }
+
+/// Symbol noise on both sides of a command demoted it below the reporting
+/// tier.
+#[test]
+fn noise_around_a_command_does_not_demote_it() {
+    let engine = engine();
+    let soup = "!@#%^*~[]{}?:".repeat(5);
+    for value in [";id;", ";ls;", "|ls|", ";id #"] {
+        let input = format!("{soup} {value} {soup}");
+        assert_eq!(
+            shell_tier(&engine, input.as_bytes()),
+            Some(Tier::Medium),
+            "{value:?}"
+        );
+    }
+}

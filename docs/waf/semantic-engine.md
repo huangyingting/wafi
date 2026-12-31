@@ -284,12 +284,14 @@ stable reason, the bytes read and the length) to the report.
 **Rule 2: an exemption may demote, never drop High.** Some benign content
 looks like an attack: bot-telemetry "symbol soup", CSP reports, transport
 headers. But an attacker writes every byte an exemption looks at. So the
-telemetry-noise check (`has_local_telemetry_noise`) only demotes findings
-below High, and a file header exempts nothing: until 2026-12-31 a value that
-began like a PNG, JPEG, gzip, ZIP or PDF file lost its Medium findings, so
-33 forged bytes let `;id` through (issue #193). That exemption suppressed 2
-Medium findings in 10,680 gzip files read as raw values, and the gateway
-does not run the shell, SQL or XSS analysers on raw bodies.
+telemetry-noise check (`has_local_telemetry_noise`) reads the match alone,
+never what surrounds it, and only demotes findings below High; and a file
+header exempts nothing. Until 2026-12-31 a value that began like a PNG,
+JPEG, gzip, ZIP or PDF file lost its Medium findings, so 33 forged bytes let
+`;id` through (issue #193). What the removal costs, measured: 2 more Medium
+findings in 10,680 gzip files read as raw values, and on the evaluation's
+106,525 benign requests one more refusal (a compressed telemetry beacon
+sent without a Content-Type).
 The invariant test: High samples behind forged file headers, control
 bytes, noise and CSP wrappers stay High.
 
