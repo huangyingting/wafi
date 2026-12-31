@@ -71,12 +71,14 @@ jobs:
     name: fuzz (${{ matrix.name }} ${{ matrix.shard }}/${{ matrix.shards }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: scripts/dev/install-tools.sh nightly fuzz
+      - run: scripts/dev/install-tools.sh nightly
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ${{ matrix.dir }}
           key: fuzz-${{ matrix.name }}
           cache-all-crates: true
+      # cargo-fuzz is built (install-tools.sh); the cache above keeps it.
+      - run: scripts/dev/install-tools.sh fuzz
       - name: The targets of this shard
         id: targets
         working-directory: ${{ matrix.dir }}

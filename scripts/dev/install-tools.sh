@@ -16,7 +16,7 @@
 #   nightly   Rust nightly of a fixed date (NIGHTLY; fuzzing), minimal, as
 #             the toolchain named nightly
 #   nextest   cargo-nextest
-#   fuzz      cargo-fuzz (on arm64 built with rust: no release binary)
+#   fuzz      cargo-fuzz, built (needs rust: see install_fuzz)
 #   deny      cargo-deny
 #   llvm-cov  cargo-llvm-cov and the llvm-tools component (needs rust)
 #   node      Node.js (V8 as the regex oracle, the challenge solver test)
@@ -62,7 +62,6 @@ declare -A SHA=(
   [rustup-init-aarch64]=62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125
   [nextest-x86_64]=57a03a92e0777006803c182d1008645f63970ee1a6ccba205f06ae9971d3ded3
   [nextest-aarch64]=5465383920850ab756b0f60e7fabac597413be404d0dc06eb1019553d8f579e5
-  [fuzz-x86_64]=b5b704018b63e0f151c17a057ac53b5111e1db545d1b9f72fee79f08a545931c
   [deny-x86_64]=98c56e6a408bfa5c3c60744b6015aaa6aa08f743fdeb88386d06fca035bb1786
   [deny-aarch64]=4818d44cdcac285776336504fca722493ab634d3377b94a462e98aad3f41484a
   [llvm-cov-x86_64]=d01fe75620737e7319bedcee93cd3a44d312ed0c0702cff6d4ea3e1a1f98b482
@@ -169,14 +168,13 @@ install_nightly() {
   mv "$home/update-hashes/$NIGHTLY-$host" "$home/update-hashes/nightly-$host"
 }
 
+# Built, not the release binary: cargo-fuzz builds for the target it was
+# itself built for, and the release binary is musl (the sanitizers need
+# glibc). Needs rust (and a C compiler).
 install_fuzz() {
-  if [ "$ARCH" = x86_64 ]; then
-    cargo_tool fuzz cargo-fuzz "$FUZZ" \
-      "https://github.com/rust-fuzz/cargo-fuzz/releases/download/$FUZZ/cargo-fuzz-$FUZZ-x86_64-unknown-linux-musl.tar.gz"
-  elif ! have_cargo cargo-fuzz "$FUZZ"; then
-    say "cargo-fuzz $FUZZ (built)"
-    cargo install -q --locked --root "$CARGO_BIN/.." cargo-fuzz --version "$FUZZ"
-  fi
+  have_cargo cargo-fuzz "$FUZZ" && return
+  say "cargo-fuzz $FUZZ (built)"
+  cargo install -q --locked --root "$CARGO_BIN/.." cargo-fuzz --version "$FUZZ"
 }
 
 install_llvm_cov() {

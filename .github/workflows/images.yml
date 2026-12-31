@@ -3,9 +3,9 @@
 # built natively for linux/amd64 and linux/arm64, pushed to
 # ghcr.io/huangyingting/wafi-build as one multi-architecture manifest with
 # a build provenance attestation, smoke-tested on both architectures (the
-# tools' versions, a release build and test of wafi-common, headless
-# Chrome), and only then pinned by digest in infra/machines.toml on dev,
-# with a commit pushed as a fast-forward.
+# tools' versions, a release build and test of wafi-common, a cargo-fuzz
+# build, headless Chrome), and only then pinned by digest in
+# infra/machines.toml on dev, with a commit pushed as a fast-forward.
 #
 # Runs when a push changes the image's files (on any branch), weekly (the
 # base image's and Ubuntu's updates), and by hand:
@@ -142,7 +142,8 @@ jobs:
           push-to-registry: true
 
   # The new image on each architecture: every tool there at its version, a
-  # release build and test of wafi-common, headless Chrome (amd64).
+  # fuzz target built with cargo-fuzz, a release build and test of
+  # wafi-common, headless Chrome (amd64).
   smoke:
     needs: manifest
     strategy:
@@ -169,6 +170,10 @@ jobs:
         run: |
           docker run --rm "$REF" google-chrome --headless=new --no-sandbox --disable-gpu \
             --dump-dom 'data:text/html,<p>chrome-ok</p>' | grep -q chrome-ok
+      - name: cargo fuzz builds a target (nightly, the address sanitizer, libFuzzer)
+        run: |
+          docker run --rm "$REF" bash -c 'cd /tmp && cargo new -q --lib fz && cd fz &&
+            cargo fuzz init && cargo +nightly fuzz build -O fuzz_target_1'
       - name: cargo test --release -p wafi-common --lib
         run: |
           docker run --rm -v "$PWD:/work/src:ro" -e CARGO_TARGET_DIR=/work/target "$REF" \
