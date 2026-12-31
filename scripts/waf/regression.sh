@@ -174,9 +174,13 @@ if [ -z "$BIN" ]; then
   BIN=${CARGO_TARGET_DIR:-$REPO/target}/release/examples/waf_verdicts
 fi
 mkdir -p "$OUT"
+# waf_verdicts stops on locked_holdout data unless told this is a release's
+# totals.
+HOLDOUT=()
+if [ "$TOTALS" = locked_holdout ]; then HOLDOUT=(--holdout); fi
 start=$(date +%s)
 for s in $SLICES; do
-  "$BIN" --crs "$CRS" --threads "$THREADS" --eval "$SP/$s.jsonl.zst" > "$OUT/${s/\//__}.jsonl" ||
+  "$BIN" --crs "$CRS" --threads "$THREADS" "${HOLDOUT[@]}" --eval "$SP/$s.jsonl.zst" > "$OUT/${s/\//__}.jsonl" ||
     { echo "waf_verdicts failed on $s" >&2; exit 2; }
 done
 echo "measured in $(($(date +%s) - start)) s: $OUT" >&2

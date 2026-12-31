@@ -8,6 +8,8 @@
 //! Usage:
 //!   cargo run --release -p wafi-modsec --example semantic_profile -- \
 //!     --eval $WAFI_DATASETS_DIR/02_splits/val/benign_hard.jsonl.zst --limit 20000
+//!
+//! It never reads `locked_holdout` data (`common/holdout.rs`).
 
 use serde::Deserialize;
 use std::fs::File;
@@ -20,10 +22,15 @@ use wafi_semantic::decode::DecodeConfig;
 use wafi_semantic::profile::ByteProfile;
 use wafi_semantic::{analyser, Language};
 
+#[path = "common/holdout.rs"]
+mod holdout;
+
 const MAX_RAW_BODY_INSPECT: usize = 256 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct EvalRecord {
+    #[serde(default)]
+    eval_split: Option<String>,
     method: String,
     uri: String,
     #[serde(default = "default_http_ver")]
@@ -210,6 +217,7 @@ fn main() -> io::Result<()> {
         i += 1;
     }
     let path = eval_path.expect("--eval required");
+    holdout::check_path(&path);
     let (mut reader, mut child) = open_reader(&path)?;
 
     // Pre-extract all request values so profiling excludes JSONL + HTTP parsing.
@@ -225,6 +233,7 @@ fn main() -> io::Result<()> {
             continue;
         }
         if let Ok(rec) = wafi_common::json::from_str::<EvalRecord>(trimmed) {
+            holdout::check_record(rec.eval_split.as_deref(), &path);
             requests.push(extract_values(&rec));
         }
     }

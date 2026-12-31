@@ -102,8 +102,9 @@ for split in $SPLITS; do
   for slice in ${SLICES//,/ }; do
     extra=(--detect-request)
     case $slice in attacks*) extra+=(--mutations) ;; esac
-    # Nobody looks at locked_holdout records: aggregate counts only.
-    if [ "$split" = locked_holdout ]; then extra+=(--no-samples); fi
+    # Nobody looks at locked_holdout records: aggregate counts only
+    # (semantic_eval stops on them without --holdout, which keeps no sample).
+    if [ "$split" = locked_holdout ]; then extra+=(--holdout); fi
     echo "== $split/$slice" >&2
     "$BIN" --eval "$SP/$split/$slice.jsonl.zst" $DECODE --threads "$THREADS" \
       "${extra[@]}" --json-out "$OUT/${split}_$slice.json" > "$OUT/${split}_$slice.txt"

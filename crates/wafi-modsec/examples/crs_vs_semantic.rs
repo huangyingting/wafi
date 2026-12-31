@@ -6,7 +6,11 @@
 //!   cargo run --release -p wafi-modsec --example crs_vs_semantic -- \
 //!     --eval $WAFI_DATASETS_DIR/02_splits/val/attacks_in_scope.jsonl.zst \
 //!     [--crs-dir third_party/coreruleset] [--threads 40] [--json-out report.json]
+//!
+//! It never reads `locked_holdout` data (`common/holdout.rs`).
 
+#[path = "common/holdout.rs"]
+mod holdout;
 #[path = "common/semantic_rules.rs"]
 mod semantic_rules;
 
@@ -36,6 +40,8 @@ struct EvalRecord {
     construct_grade: String,
     #[serde(default)]
     is_payload_unique: bool,
+    #[serde(default)]
+    eval_split: Option<String>,
     method: String,
     uri: String,
     #[serde(default = "default_http_ver")]
@@ -616,6 +622,7 @@ fn main() {
     }
 
     let eval_path = eval_path.expect("--eval <slice.jsonl.zst> is required");
+    holdout::check_path(&eval_path);
     let t_load = Instant::now();
     let crs_app = load_crs(&crs_dir, true);
     let crs_full = load_crs(&crs_dir, false);
@@ -648,6 +655,7 @@ fn main() {
             let doc_ref = &doc_engine;
             let smuggle_ref = &smuggle_engine;
             let app_ref = &crs_app;
+            let eval_path = &eval_path;
             let full_ref = &crs_full;
             handles.push(s.spawn(move || {
                 let mut local = CompareStats::default();
@@ -668,6 +676,7 @@ fn main() {
                                 continue;
                             }
                         };
+                        holdout::check_record(rec.eval_split.as_deref(), eval_path);
                         let body_bytes = decode_body(&rec);
 
                         let t0 = Instant::now();

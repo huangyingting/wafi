@@ -44,10 +44,11 @@
 //!     [--benign $WAFI_DATASETS_DIR/02_splits/val/benign_full.jsonl.zst]... \
 //!     [--benign-limit 5000]
 //!
-//! A record the dataset assigns to `locked_holdout` (its `eval_split`) is
-//! refused: `cves_api_security` holds 944 of them, so the CVEs to measure
-//! are `cves_api_security_temporal` (docs/benchmarks/evaluation.md,
-//! "Holdout rule").
+//! A `locked_holdout` file, and a record the dataset assigns to
+//! `locked_holdout` (its `eval_split`), stops the run (`common/holdout.rs`):
+//! `cves_api_security` holds 944 such records, so the CVEs to measure are
+//! `cves_api_security_temporal`, and the legitimate requests `val`'s
+//! (docs/benchmarks/evaluation.md, "Holdout rule").
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
@@ -55,6 +56,9 @@ use std::net::IpAddr;
 use std::process::{Child, ChildStdout, Command, Stdio};
 
 use serde::Deserialize;
+
+#[path = "../../wafi-modsec/examples/common/holdout.rs"]
+mod holdout;
 use wafi_common::json::{Map, Value};
 use wafi_core::api::{
     ActorIdentity, ApiConfig, BolaConfig, ContractDeviation, ContractRequest, CustomEndpointSpec,
@@ -260,12 +264,13 @@ impl Split for BenignRecord {
     }
 }
 
-/// The records of `path` (at most `limit`, 0: all); an error on a
-/// `locked_holdout` one, which is never measured.
+/// The records of `path` (at most `limit`, 0: all); the run stops on
+/// `locked_holdout` data, which is never measured here.
 fn read_records<T: serde::de::DeserializeOwned + Split + 'static>(
     path: &str,
     limit: usize,
 ) -> anyhow::Result<Vec<T>> {
+    holdout::check_path(std::path::Path::new(path));
     let (mut child, lines) = zstd_lines(path)?;
     let mut out = Vec::new();
     for line in lines {
@@ -274,13 +279,7 @@ fn read_records<T: serde::de::DeserializeOwned + Split + 'static>(
             continue;
         }
         let rec: T = wafi_common::json::from_str(&line)?;
-        if rec.split() == Some("locked_holdout") {
-            let _ = child.kill();
-            let _ = child.wait();
-            anyhow::bail!(
-                "{path}: a locked_holdout record; it is never measured (use cves_api_security_temporal)"
-            );
-        }
+        holdout::check_record(rec.split(), std::path::Path::new(path));
         out.push(rec);
         if limit != 0 && out.len() >= limit {
             break;
