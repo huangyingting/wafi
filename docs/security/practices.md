@@ -213,7 +213,7 @@ parsed; rule 200002 refuses such bodies.
      (kept out of HTTP/2 header compression tables); never follow
      redirects on outbound requests that carry credentials.
    - The database protocol inspectors (PostgreSQL, MySQL, Redis, SSH,
-     `crates/wafi-core/src/l4_protocols.rs`) must enforce message
+     `crates/wafi-core/src/l4_protocols/`) must enforce message
      synchronization barriers (no pipelined frame slips past a check) and
      normalize character sets and UTF-8 before lexing SQL; most of their
      findings were of these two kinds ([security/findings.md](findings.md) §3).

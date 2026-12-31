@@ -1,5 +1,5 @@
 //! Strict message-format checks for the database protocol inspectors
-//! (`l4_protocols.rs`): a client frame whose fields do not parse as its
+//! (`l4_protocols/`): a client frame whose fields do not parse as its
 //! protocol defines them is refused by the gateway, not forwarded for the
 //! server to refuse (#185). The inspectors build their view of a session
 //! (which portal holds which statement, which reply answers which command)
