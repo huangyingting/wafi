@@ -50,7 +50,7 @@ if [ "${SMOKE:-}" = 1 ]; then
     mutation.sh) : "${N:=2}" ;;
     smuggler.sh) : "${CONFIGS:=default}" ;;
     websocket.sh) : "${AUTOBAHN_CASES:=[\"1.1.1\", \"12.2.1\"]}" ;;
-    garden.sh) : "${ITERATIONS:=20}" "${ORIGINS:=gunicorn nginx}" "${TRANSDUCERS:=wafi haproxy}" ;;
+    garden.sh) : "${ITERATIONS:=20}" "${SEEDS:=1}" "${MAX_SECS:=120}" "${ORIGINS:=gunicorn nginx}" "${TRANSDUCERS:=wafi haproxy envoy caddy}" ;;
     llm.sh) : "${STREAMS:=10}" "${SECS:=3}" ;;
     classifier.sh) : "${STREAMS:=10}" "${SECS:=3}" "${LENGTHS:=32}" ;;
     guardsets.sh) : "${GARAK:=0}" "${REFS:=fmops/distilbert-prompt-injection}" "${SET_LINES:=20}" ;;
