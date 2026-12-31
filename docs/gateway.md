@@ -2367,9 +2367,9 @@ numbers and national IDs are not looked for). It needs neither the CRS nor
 the WAF's mode. Binary, media, font, PDF and event-stream types pass unread;
 the first `response_leak_bytes` (64 KiB) of any other body are scanned,
 whatever its status, and the rest passes. Upstreams are asked for uncompressed responses. The scan costs
-CPU on the connection's thread: about 1.7 ms for 64 KiB of HTML and 1.1 ms
-of JSON, in proportion for shorter bodies, so set it on the routes that can
-leak. Off, it costs nothing.
+CPU on the connection's thread: about 0.15 ms for 64 KiB of HTML or JSON
+(1.3 M instructions), in proportion for shorter bodies, so set it on the
+routes that can leak. Off, it costs nothing.
 
 - `detect`: the body is forwarded as it arrives, scanned on the way, and a
   finding is audited (source `response_leak`, the rule such as
