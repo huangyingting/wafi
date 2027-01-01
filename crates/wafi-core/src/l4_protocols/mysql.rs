@@ -1216,13 +1216,11 @@ impl ProtocolInspector for MysqlInspector {
             let total = 4 + payload_len;
             if total > MAX_INSPECT_FRAME {
                 let avail = self.upstream_buf.len();
-                if !self.seen_server_greeting {
-                    self.seen_server_greeting = true;
-                    if buffering_greeting {
-                        greeting_forward.put_slice(&self.upstream_buf.split());
-                    } else {
-                        self.upstream_buf.clear();
-                    }
+                self.seen_server_greeting = true;
+                // While the greeting is held back, nothing in this read has
+                // reached the client yet, the greeting itself or not.
+                if buffering_greeting {
+                    greeting_forward.put_slice(&self.upstream_buf.split());
                 } else {
                     self.upstream_buf.clear();
                 }
@@ -2075,6 +2073,17 @@ mod tests {
                 .get(),
             1
         );
+    }
+
+    #[test]
+    fn mysql_oversized_packet_read_with_the_greeting_reaches_the_client() {
+        let mut insp = read_only_inspector("mysql-greet-big", 0);
+        let mut read = packet(0, b"\x0a8.0\0");
+        read.extend_from_slice(&[0xff, 0xff, 0xff, 1, b'a', b'b', b'c']);
+        let sent = insp.on_upstream(&read).forward;
+        assert_eq!(sent.len(), read.len());
+        assert!(sent.ends_with(b"abc"));
+        assert_eq!(&insp.on_upstream(b"more").forward[..], b"more");
     }
 
     #[test]

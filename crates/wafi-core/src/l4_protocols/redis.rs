@@ -951,6 +951,12 @@ impl ProtocolInspector for RedisInspector {
         let mut reply = BytesMut::new();
 
         loop {
+            // Passthrough forwards what is left, a command cut short included.
+            if self.passthrough && !self.policy.has_redis_policy() {
+                self.client_scan = None;
+                forward.put_slice(&self.client_buf.split());
+                break;
+            }
             match parse_redis_command_incremental(&self.client_buf, &mut self.client_scan) {
                 Ok(Some((frame_len, maybe_cmd))) => {
                     let frame = self.client_buf.split_to(frame_len);
@@ -1343,6 +1349,7 @@ mod tests {
     fn redis_passthrough_keeps_a_command_cut_short_when_it_started() {
         let mut insp = inspector("redis-cut", &ProtocolPolicy::default());
         let mut sent = insp.on_client(b"SUBSCRIBE c\r\nPI").forward.to_vec();
+        assert_eq!(sent, b"SUBSCRIBE c\r\nPI");
         sent.extend_from_slice(&insp.on_client(b"NG\r\n").forward);
         sent.extend_from_slice(&insp.on_client(b"QUIT\r\n").forward);
         assert_eq!(sent, b"SUBSCRIBE c\r\nPING\r\nQUIT\r\n");

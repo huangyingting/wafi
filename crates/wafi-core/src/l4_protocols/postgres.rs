@@ -1108,7 +1108,30 @@ impl ProtocolInspector for PostgresInspector {
                 self.upstream_buf[4],
             ]) as usize;
             if msg_len < 4 {
+                // The server's framing is lost: where later frames start, and
+                // with them its state, cannot be known however the reads fall.
                 self.upstream_buf.clear();
+                self.upstream_skip = usize::MAX;
+                if self.policy.has_sql_policy() {
+                    self.metrics
+                        .blocked
+                        .with_label_values(&[
+                            self.policy.listener.as_str(),
+                            "postgres",
+                            "bad_frame",
+                        ])
+                        .inc();
+                    return InspectAction {
+                        forward: Bytes::new(),
+                        reply_to_client: pg_error_response(
+                            "FATAL",
+                            "08P01",
+                            "malformed PostgreSQL wire frame from the server",
+                        ),
+                        close: true,
+                        close_outcome: Some("protocol_blocked"),
+                    };
+                }
                 break;
             }
             let total = 1 + msg_len;
@@ -1413,6 +1436,27 @@ mod tests {
         let declared_len = u32::from_be_bytes([err[1], err[2], err[3], err[4]]) as usize;
         assert_eq!(declared_len + 1, err.len());
         assert_eq!(*err.last().unwrap(), 0);
+    }
+
+    #[test]
+    fn postgres_malformed_server_frame_closes_only_under_a_policy() {
+        let bad = b"Z\0\0\0\x01junk";
+        for (read_only, closes) in [(true, true), (false, false)] {
+            let raw = ProtocolPolicy {
+                read_only,
+                ..Default::default()
+            };
+            let policy =
+                CompiledProtocolPolicy::compile("pg-bad-server", TcpProtocol::Postgres, &raw);
+            let mut insp = PostgresInspector::new(
+                "127.0.0.1:1".parse().unwrap(),
+                "app".into(),
+                "shop".into(),
+                policy,
+                ProtocolMetrics::from_metrics(&Metrics::new()),
+            );
+            assert_eq!(insp.on_upstream(bad).close, closes);
+        }
     }
 
     #[test]
