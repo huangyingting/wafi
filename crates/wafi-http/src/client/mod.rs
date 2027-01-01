@@ -1017,6 +1017,8 @@ impl Error {
             h1::Error::Connect(e) => Self::new(Kind::Connect, e),
             h1::Error::Failed(e) if timed_out(e.as_ref()) => Self::new(Kind::Timeout, e),
             h1::Error::Failed(e) => Self::new(Kind::Request, e),
+            h1::Error::Body(e) if timed_out(e.as_ref()) => Self::new(Kind::Timeout, e),
+            h1::Error::Body(e) => Self::new(Kind::Body, e),
         }
     }
 

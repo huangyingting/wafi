@@ -2845,7 +2845,6 @@ where
 
             // 2. Write response DATA frames subject to connection + stream windows.
             let mut frames_written_this_turn = 0usize;
-            let mut eof_window_starved = false;
             while st.headers_sent
                 && !st.local_end_stream
                 && !st.pending_data.is_empty()
@@ -2853,11 +2852,6 @@ where
             {
                 let avail = self.conn_send_window.min(st.send_window);
                 if avail <= 0 {
-                    if self.read_eof {
-                        eof_window_starved = true;
-                        break;
-                    }
-                    st.set_waiting(sid, true, &self.hooks);
                     break;
                 }
                 st.set_waiting(sid, false, &self.hooks);
@@ -2897,6 +2891,16 @@ where
                 }
             }
 
+            // Judged after the loop, which the fairness break may leave with
+            // the window just used up: nothing else would visit the stream.
+            let window_starved = st.headers_sent
+                && !st.local_end_stream
+                && !st.pending_data.is_empty()
+                && self.conn_send_window.min(st.send_window) <= 0;
+            if window_starved && !self.read_eof {
+                st.set_waiting(sid, true, &self.hooks);
+            }
+
             // 3. Write trailers or empty END_STREAM DATA when body finished.
             if st.headers_sent
                 && !st.local_end_stream
@@ -2930,7 +2934,7 @@ where
                 wrote_any = true;
             }
 
-            if eof_window_starved {
+            if window_starved && self.read_eof {
                 self.close_stream(sid, ClosedReason::ClientReset, true);
                 continue;
             }
