@@ -373,7 +373,8 @@ pub fn smoke_test(config: &Config, candidate: &Path) -> anyhow::Result<()> {
     let mut trial = config.clone();
     trial.waf = Some(candidate_rules(config, candidate));
     let (_, waf) = crate::security::Security::check(&trial).context("the new rules do not load")?;
-    let waf: Waf = waf.context("WAF did not load")?;
+    // The probes are no traffic: nothing of them is logged.
+    let waf: Waf = waf.context("WAF did not load")?.quiet();
     let mut headers = wafi_http_types::HeaderMap::new();
     headers.insert("host", "wafi.example".parse()?);
     headers.insert("accept", "*/*".parse()?);

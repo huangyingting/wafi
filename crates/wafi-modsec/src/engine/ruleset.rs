@@ -1233,6 +1233,22 @@ impl CompiledRuleset {
     }
 
     /// The audit log, when one is on.
+    /// Whether the logging phase (`Transaction::process_logging`) can do
+    /// anything a caller that reads only verdicts sees: write the audit log,
+    /// or run phase 5 rules that write a persistent collection.
+    pub fn logging_has_effect(&self) -> bool {
+        self.audit_log.is_some()
+            || self.rules.for_phase(Phase::Logging).iter().any(|rule| {
+                !rule.on_match.collection_ops.is_empty()
+                    || rule
+                        .on_match
+                        .setvar_ops
+                        .iter()
+                        .chain(&rule.full_match_setvars)
+                        .any(|op| !op.collection.eq_ignore_ascii_case("tx"))
+            })
+    }
+
     pub(crate) fn audit_log(&self) -> Option<&super::audit::AuditLog> {
         self.audit_log.as_deref()
     }

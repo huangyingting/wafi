@@ -237,3 +237,117 @@ async fn serves_proxy_sites() {
     drop(_gateway);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Every finished request runs the WAF's logging phase, which writes the
+/// ModSecurity audit log: refused ones, and those whose response status is
+/// relevant.
+#[tokio::test]
+async fn writes_the_modsecurity_audit_log() {
+    let upstream = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let app =
+            wafi_http::router::Router::new().fallback(|uri: wafi_http_types::Uri| async move {
+                let status = match uri.path() {
+                    "/boom" => wafi_http_types::StatusCode::INTERNAL_SERVER_ERROR,
+                    _ => wafi_http_types::StatusCode::OK,
+                };
+                (status, "answer")
+            });
+        tokio::spawn(async move { wafi_http::router::serve(listener, app).await.unwrap() });
+        addr
+    };
+    let dir = temp_dir();
+    let d = dir.display().to_string();
+    std::fs::write(
+        dir.join("audit.conf"),
+        format!(
+            "SecAuditEngine RelevantOnly\nSecAuditLogRelevantStatus \"^5\"\n\
+             SecAuditLogParts ABFHZ\nSecAuditLog {d}/audit.log\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("security.toml"),
+        "[defaults]\nwaf = { mode = \"block\" }\n",
+    )
+    .unwrap();
+    let config = dir.join("edge.toml");
+    let client = reqwest::Client::new();
+    let mut started = None;
+    for _ in 0..3 {
+        let port = free_port();
+        std::fs::write(
+            &config,
+            format!(
+                "listen = \"127.0.0.1:{port}\"\nadmin_listen = \"127.0.0.1:{admin}\"\n\
+                 admin_token_file = \"{d}/admin.token\"\n[security]\nstate_dir = \"{d}/state\"\n\
+                 policy_file = \"{d}/security.toml\"\n[waf]\nrules = [\"{d}/audit.conf\"]\n\
+                 [[sites]]\nname = \"app\"\nupstreams = [\"http://{upstream}\"]\n",
+                admin = free_port(),
+            ),
+        )
+        .unwrap();
+        let mut gateway = Running(
+            Command::new(BIN)
+                .args(["serve", "--config"])
+                .arg(&config)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        for _ in 0..600 {
+            if gateway.0.try_wait().unwrap().is_some() {
+                break;
+            }
+            let url = format!("http://127.0.0.1:{port}/unremarkable");
+            if client.get(&url).send().await.is_ok() {
+                started = Some((gateway, port));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if started.is_some() {
+            break;
+        }
+    }
+    let (_gateway, port) = started.expect("wafi-edge did not start");
+    let base = format!("http://127.0.0.1:{port}");
+    let sqli = "q=1%27%20UNION%20SELECT%20password%20FROM%20users--";
+    let form = "application/x-www-form-urlencoded";
+    for (request, status) in [
+        (client.get(format!("{base}/boom")), 500),
+        (client.get(format!("{base}/refused-get?{sqli}")), 403),
+        (
+            client
+                .post(format!("{base}/refused-post"))
+                .header("content-type", form)
+                .body(sqli),
+            403,
+        ),
+        (client.get(format!("{base}/fine")), 200),
+    ] {
+        assert_eq!(request.send().await.unwrap().status(), status);
+    }
+    // Written as each request is done with, which may follow its response.
+    let mut log = String::new();
+    for _ in 0..100 {
+        log = std::fs::read_to_string(dir.join("audit.log")).unwrap_or_default();
+        if log.matches("-Z--").count() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(log.matches("-A--").count(), 3, "{log}");
+    for expected in ["GET /boom ", "GET /refused-get?", "POST /refused-post "] {
+        assert!(log.contains(expected), "{expected}: {log}");
+    }
+    assert!(log.contains("HTTP/1.1 500"), "{log}");
+    assert!(
+        !log.contains("/fine") && !log.contains("/unremarkable"),
+        "{log}"
+    );
+    drop(_gateway);
+    std::fs::remove_dir_all(dir).unwrap();
+}

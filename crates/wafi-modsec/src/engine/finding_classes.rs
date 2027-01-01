@@ -158,7 +158,7 @@ impl FindingActions {
     /// finding is left to refuse the request as the rules say; else the
     /// strictest of the findings' own.
     pub(super) fn action(&self) -> Option<Option<RuleAction>> {
-        self.seen.then(|| match self.strictest {
+        self.seen.then_some(match self.strictest {
             Some(RuleAction::Block) => Some(RuleAction::Block),
             _ if self.refusing => None,
             strictest => strictest,

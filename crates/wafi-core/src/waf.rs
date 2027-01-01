@@ -30,6 +30,9 @@ use wafi_modsec::engine::phase::Phase;
 pub use crate::mode::Mode;
 use crate::scope::ScopeKey;
 
+mod logging;
+use logging::Tx;
+
 /// The persistent collections (IP, SESSION, ...) outlive a rule reload: every
 /// engine this process loads keeps them in one store, made with the first
 /// rule set's `SecCollectionTimeout`.
@@ -204,6 +207,9 @@ pub struct Waf {
     /// Whether any rule is a virtual patch's: only then is a blocked
     /// request's list of matched rules searched for one.
     patched: bool,
+    /// Whether each request's transaction runs the logging phase
+    /// ([`Waf::logs`]).
+    logs: bool,
     /// Last, so that it drops once the engine above is freed.
     _release: crate::ext::ReleaseOnDrop,
 }
@@ -220,7 +226,7 @@ pub struct PendingHead(Arc<Mutex<Option<Kept>>>);
 
 /// A request's transaction kept between phases: the head's fingerprint, the
 /// transaction, and whether phase 2 (the body) has run on it.
-type Kept = (u64, wafi_modsec::engine::Transaction, bool);
+type Kept = (u64, Tx, bool);
 
 /// Snapshot of the unmodified client wire headers preserved across ingress
 /// `Connection`-nominated header stripping so deferred WAF Phase 2
@@ -456,15 +462,18 @@ impl Waf {
                 .iter()
                 .any(|r| r.id.as_deref().is_some_and(patch_rule))
         });
-        let waf = Self {
+        let mut waf = Self {
             _release: crate::ext::ReleaseOnDrop,
+            logs: false,
             patched,
             engine,
             semantic: config.semantic,
             presets,
             default_preset,
         };
+        // Not the warm-up's requests.
         waf.warm_up();
+        waf.logs = waf.engine.ruleset().logging_has_effect();
         Ok(waf)
     }
 
@@ -596,11 +605,11 @@ impl Waf {
         }
     }
 
-    pub(crate) fn transaction(
-        &self,
-        head: &RequestHead<'_>,
-    ) -> Result<wafi_modsec::engine::Transaction, String> {
-        let mut tx = self.engine.new_transaction_with_preset(self.preset(head));
+    pub(crate) fn transaction(&self, head: &RequestHead<'_>) -> Result<Tx, String> {
+        let mut tx = Tx::new(
+            self.engine.new_transaction_with_preset(self.preset(head)),
+            self.logs,
+        );
         if head.scope.is_some_and(|s| s.tap) {
             // Mirrored traffic counts apart from inline traffic.
             static TAP: std::sync::OnceLock<
@@ -752,6 +761,23 @@ impl Waf {
         self.verdict(tx)
     }
 
+    /// Phases 1 and 2 of a request without a body; the transaction is kept
+    /// where the response phases run (`keep`) or the logging phase needs the
+    /// response.
+    pub(crate) fn check_bodyless(
+        &self,
+        head: &RequestHead<'_>,
+        values: &[(String, String)],
+        keep: bool,
+    ) -> (Option<Verdict>, Option<PendingHead>) {
+        if keep || self.logs {
+            let (verdict, kept) = self.check_body_keeping_with(head, values);
+            (verdict, Some(kept))
+        } else {
+            (self.check_body_with(head, b"", values), None)
+        }
+    }
+
     /// Phase 1 only: request line and headers (a body follows later). An
     /// engine error refuses the request ([`engine_error`]).
     pub fn check_head(&self, head: &RequestHead<'_>) -> Option<Verdict> {
@@ -829,8 +855,14 @@ impl Waf {
     ) -> Option<Verdict> {
         let fingerprint = head_fingerprint(head);
         // A transaction past its body phase is not this one's to go on with.
-        let Some((mut tx, false)) = self.take_kept(pending, fingerprint) else {
-            return self.check_body_with(head, body, values);
+        let mut tx = match self.take_kept(pending, fingerprint) {
+            Some((tx, false)) => tx,
+            done => {
+                if let Some((mut tx, _)) = done {
+                    tx.logs = false;
+                }
+                return self.check_body_with(head, body, values);
+            }
         };
         if let Some(v) = self.intervened(&tx) {
             return Some(v);
@@ -857,14 +889,14 @@ impl Waf {
     /// The transaction `pending` keeps for this request (same head, same
     /// rules), and whether its body phase has run. Taken whatever it is: a
     /// transaction serves one phase once.
-    fn take_kept(
-        &self,
-        pending: Option<&PendingHead>,
-        fingerprint: u64,
-    ) -> Option<(wafi_modsec::engine::Transaction, bool)> {
-        let (f, tx, body_done) = pending?.0.lock().ok()?.take()?;
-        (f == fingerprint && std::ptr::eq(tx.ruleset(), self.engine.ruleset()))
-            .then_some((tx, body_done))
+    fn take_kept(&self, pending: Option<&PendingHead>, fingerprint: u64) -> Option<(Tx, bool)> {
+        let (f, mut tx, body_done) = pending?.0.lock().ok()?.take()?;
+        if f != fingerprint || !std::ptr::eq(tx.ruleset(), self.engine.ruleset()) {
+            // The request is evaluated anew, and that transaction logs it.
+            tx.logs = false;
+            return None;
+        }
+        Some((tx, body_done))
     }
 
     /// Response phases (3 and 4) for a request that was allowed: the request

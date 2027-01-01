@@ -402,23 +402,18 @@ fn try_guard_fast(gw: &Arc<Gateway>, peer: SocketAddr, mut req: Request) -> Fast
         };
         // Kept for the response phases where they run, which then go on
         // with it.
-        let (verdict, kept) = if policy
+        let keep = policy
             .inspection(site.scope_of(route))
-            .is_some_and(|s| s.inspect_responses)
-        {
-            let (verdict, kept) = waf.check_body_keeping(&head);
-            (verdict, Some(kept))
-        } else {
-            (waf.check_body(&head, b""), None)
-        };
+            .is_some_and(|s| s.inspect_responses);
+        let (verdict, kept) = waf.check_bodyless(&head, &[], keep);
+        if let Some(kept) = kept {
+            req.extensions_mut().insert(kept);
+        }
         if let Some(verdict) = verdict {
             // The full guard takes this request's budget itself.
             app.ip_limiter.refund(ip);
             req.extensions_mut().insert(WafVerdictFromFastPath(verdict));
             return FastGuard::Slow(req);
-        }
-        if let Some(kept) = kept {
-            req.extensions_mut().insert(kept);
         }
     }
 
@@ -452,7 +447,13 @@ pub(crate) async fn guarded_direct(
             route,
             ip,
             policy,
-        } => crate::sites::dispatch_fast(gw, peer, peer_ip, site, route, ip, policy, req).await,
+        } => {
+            let logged = Answered::of(&req);
+            let response =
+                crate::sites::dispatch_fast(gw, peer, peer_ip, site, route, ip, policy, req).await;
+            logged.finish(&response);
+            response
+        }
         FastGuard::Slow(req) => Box::pin(guarded_direct_slow(gw, peer, peer_ip, req)).await,
     }
 }
@@ -481,13 +482,16 @@ async fn guarded_direct_slow(
     let observe = !policy.behavior.is_empty();
     let scripts = reports_scripts(&policy, site.as_ref(), route, &req)
         .then(|| client_side_https(&gw.app, &req));
+    let logged = Answered::of(&req);
     // The dispatch's future is boxed apart from the guard's: a refusal, the
     // other way out of this one, then copies only the guard's into its box.
     if track_api.is_none() && !observe && scripts.is_none() {
-        return Box::pin(crate::sites::dispatch_direct(
+        let response = Box::pin(crate::sites::dispatch_direct(
             gw, peer, peer_ip, site, route, ctx, policy, req,
         ))
         .await;
+        logged.finish(&response);
+        return response;
     }
     let ip = ctx.ip;
     let site_name = site
@@ -531,7 +535,26 @@ async fn guarded_direct_slow(
         response.status().as_u16(),
         resp_ct.as_deref(),
     );
+    logged.finish(&response);
     response
+}
+
+/// The WAF's transaction of a request on its way to a handler, to end with
+/// the response ([`crate::waf::PendingHead::finish`]).
+struct Answered(Option<(crate::waf::PendingHead, Version)>);
+
+impl Answered {
+    fn of(req: &Request) -> Self {
+        let kept = req.extensions().get::<crate::waf::PendingHead>();
+        Self(kept.map(|kept| (kept.clone(), req.version())))
+    }
+
+    fn finish(self, response: &Response) {
+        if let Some((kept, version)) = self.0 {
+            let status = response.status().as_u16();
+            kept.finish(http_version(version), status, response.headers());
+        }
+    }
 }
 
 /// Takes a request from the address's budget, which shrinks under attack; or
@@ -1473,17 +1496,15 @@ async fn guarded_inner(
             let (verdict, head) = waf.check_head_keeping(&head);
             pending = Some(head);
             verdict
-        } else if scope
-            .as_ref()
-            .and_then(|s| policy.inspection(s))
-            .is_some_and(|s| s.inspect_responses)
-        {
-            // Kept for the response phases, which then go on with it.
-            let (verdict, kept) = waf.check_body_keeping_with(&head, &kinds);
-            pending = Some(kept);
-            verdict
         } else {
-            waf.check_body_with(&head, b"", &kinds)
+            // Kept for the response phases, which then go on with it.
+            let keep = scope
+                .as_ref()
+                .and_then(|s| policy.inspection(s))
+                .is_some_and(|s| s.inspect_responses);
+            let (verdict, kept) = waf.check_bodyless(&head, &kinds, keep);
+            pending = kept;
+            verdict
         };
         // A challenge the client passed is reported once, by the body phase.
         let verdict =

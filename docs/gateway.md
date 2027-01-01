@@ -2245,6 +2245,17 @@ legitimately contain code and SQL ([LLM protection](#llm-protection) inspects th
 are logged with rule IDs and counted in
 `wafi_gateway_waf_rule_matches_total`.
 
+**Logging phase and the ModSecurity audit log.** Phase 5 runs for each
+request once it is done with, when it has anything to do: a rule file of
+yours turns on ModSecurity's audit log (`SecAuditEngine`, `SecAuditLog`, as
+in `modsecurity.conf-recommended`), or phase-5 rules write a persistent
+collection. The record takes the response's status and headers. It is
+written on the thread serving the request, so prefer `RelevantOnly`, and it
+holds request data: mask secrets with the `sanitise*` actions. Phase-5 rules
+that only set `TX` (CRS's score reporting) do not run without an audit log,
+as nothing would see them. This log is apart from the gateway's own security
+audit log.
+
 ### Authentication
 
 LLM sites always authenticate. Proxy and static sites do with

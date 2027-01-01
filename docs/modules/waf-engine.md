@@ -496,10 +496,12 @@ picked up automatically; list their files in `before_crs` (configuration and
   patches, started in `detect` and promoted to `block`.
 - `wafi_gateway_bulkhead_rejected_total` counts bodies the compute pool had
   no room for (label `waf_pool`).
-- The engine can write ModSecurity's audit log (`SecAuditEngine` and related
-  directives, with `sanitise*` actions to mask values) for callers that run
-  the logging phase. The gateway does not run it; use the gateway's own
-  audit log. The debug log (`SecDebugLog`) is not implemented.
+- The engine writes ModSecurity's audit log (`SecAuditEngine` and related
+  directives, with `sanitise*` actions to mask values) in the logging phase,
+  which the gateway runs when each request's transaction ends, if there is an
+  audit log or a phase-5 rule that writes a persistent collection
+  (`CompiledRuleset::logging_has_effect`, `crates/wafi-core/src/waf/logging.rs`).
+  The debug log (`SecDebugLog`) is not implemented.
 - `wafi-gateway check` loads the whole configuration and reports the
   presets and every rule that can never match
   (`CompiledRuleset::dead_rules`, `--strict` fails on one); `check --explain
