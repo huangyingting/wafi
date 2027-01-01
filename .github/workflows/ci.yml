@@ -1,8 +1,8 @@
 # The gate (layer 1, docs/development/testing.md) on every push to dev and
 # to a hotfix/* branch, on every pull request to dev, and by hand on any
 # branch (gh workflow run ci.yml --ref <branch>): scripts/test/gate.sh's
-# steps, split into jobs that fit a 4-vCPU runner, plus the
-# differential tests against the crates WaFi replaced, a build of the
+# steps, split into jobs that fit a 4-vCPU runner, plus lint and tests on
+# arm64, the differential tests against the crates WaFi replaced, a build of the
 # benchmarks and the dependency policy (cargo-deny). The tests are strict
 # (WAFI_TEST_STRICT=1, set by gate.sh): a missing test dependency fails, so
 # a green run means every test ran. The tools (Rust, Node.js, cargo-deny,
@@ -279,11 +279,49 @@ jobs:
       - run: scripts/dev/install-tools.sh rust deny
       - run: scripts/test/deny.sh
 
+  # aarch64, the release's other architecture, on GitHub's arm64 runners:
+  # every crate lint-clean there (gate.sh clippy), and the tests of the two
+  # groups whose crates have Arm (NEON) kernels. Nothing is cached but the
+  # guard model's restore: the repository's 10 GB of caches is the x86-64
+  # jobs', and the test data holds programs built for their architecture.
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        step: [clippy, "test:base", "test:waf"]
+    name: arm64 (${{ matrix.step }})
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Tools
+        run: |
+          scripts/dev/install-tools.sh rust nextest pcre2 redis
+          sudo modprobe tls
+      - name: The guard model
+        if: matrix.step != 'clippy'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/runner/wafi-testdata/guard-model
+          key: guard-model-${{ hashFiles('crates/wafi-llm/src/guard/injection_model.rs') }}
+      - run: scripts/test/gate.sh "${{ matrix.step }}"
+        env:
+          OUT: ${{ runner.temp }}/gate
+      - name: The logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gate-arm64-${{ strategy.job-index }}
+          path: |
+            ${{ runner.temp }}/gate
+            !${{ runner.temp }}/gate/redis
+          retention-days: 14
+
   # The one check branch protection requires: every job above succeeded.
   # A failed, cancelled or skipped job fails it.
   ci-ok:
     if: always()
-    needs: [lint, test, conformance, e2e, differential, bench-build, deny]
+    needs: [lint, test, conformance, e2e, differential, bench-build, deny, arm64]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
