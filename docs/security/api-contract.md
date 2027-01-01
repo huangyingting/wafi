@@ -175,7 +175,8 @@ sequenceDiagram
    - The parameter location conflict check (one contract parameter name
      with different values across path, query, headers, cookies and body).
    - Typed `path`, `query`, `header` and `cookie` parameters, validated
-     with `wafi_common::json_schema` (issue #141).
+     with `wafi_common::json_schema` (issue #141). However many query
+     parameters are undeclared, a request records one deviation for them.
    - The body: Content-Type, JSON Schema (duplicate JSON keys refused) and
      `readOnly` mass assignment.
    - The sequence prerequisites of tracked sessions.
