@@ -146,6 +146,44 @@ pub struct TcpProxy {
     /// Stream filters (proxy-wasm plugins), in order.
     #[serde(default)]
     pub plugins: Vec<String>,
+    /// Active health checks of the upstreams (none by default; the passive
+    /// circuit breaker applies either way).
+    #[serde(default)]
+    pub health_check: Option<TcpHealthCheck>,
+}
+
+/// Active health checks of a `[[tcp]]` listener's upstreams: each is
+/// connected to (with TLS when `upstream_tls` is set), on a schedule.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TcpHealthCheck {
+    #[serde(default = "default_check_interval")]
+    pub interval_secs: u64,
+    /// For the whole check: connect, handshake, send and reply.
+    #[serde(default = "default_check_timeout")]
+    pub timeout_ms: u64,
+    /// Consecutive failures that take an upstream out.
+    #[serde(default = "default_check_count")]
+    pub fails: u32,
+    /// Consecutive successes that bring it back.
+    #[serde(default = "default_check_count")]
+    pub passes: u32,
+    /// Sent once connected (e.g. "PING\r\n").
+    #[serde(default)]
+    pub send: String,
+    /// The reply must start with this (e.g. "+PONG"); empty: none is read.
+    #[serde(default)]
+    pub expect: String,
+}
+
+fn default_check_interval() -> u64 {
+    10
+}
+fn default_check_timeout() -> u64 {
+    2_000
+}
+fn default_check_count() -> u32 {
+    2
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]

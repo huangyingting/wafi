@@ -51,6 +51,8 @@ struct TcpUpstream {
     consecutive_failures: AtomicU32,
     circuit_open_until: AtomicU64,
     half_open_in_flight: AtomicBool,
+    /// Failing its active health checks.
+    down: AtomicBool,
     bulkhead: Option<Arc<Bulkhead>>,
 }
 
@@ -79,6 +81,7 @@ impl TcpUpstream {
             consecutive_failures: AtomicU32::new(0),
             circuit_open_until: AtomicU64::new(0),
             half_open_in_flight: AtomicBool::new(false),
+            down: AtomicBool::new(false),
             bulkhead,
         })
     }
@@ -200,7 +203,8 @@ impl UpstreamPool {
     /// Ordered candidate list honoring health, circuit-breaker open windows,
     /// per-upstream bulkhead capacity, and the configured LB policy. Actively
     /// open circuits (`now < circuit_open_until`) are strictly excluded until
-    /// their open window expires for a bounded half-open probe.
+    /// their open window expires for a bounded half-open probe. Upstreams
+    /// failing health checks come last (tried when no other is left).
     fn ordered(&self, client_ip: IpAddr) -> Vec<Arc<TcpUpstream>> {
         let n = self.upstreams.len();
         if n == 0 {
@@ -208,9 +212,12 @@ impl UpstreamPool {
         }
         let mut ready: Vec<usize> = Vec::with_capacity(n);
         let mut busy_healthy: Vec<usize> = Vec::new();
+        let mut down: Vec<usize> = Vec::new();
         for (i, u) in self.upstreams.iter().enumerate() {
             if u.is_healthy() {
-                if u.has_capacity() {
+                if u.down.load(Ordering::Acquire) {
+                    down.push(i);
+                } else if u.has_capacity() {
                     ready.push(i);
                 } else {
                     busy_healthy.push(i);
@@ -224,6 +231,9 @@ impl UpstreamPool {
         }
         if !busy_healthy.is_empty() {
             self.append_ordered(&busy_healthy, client_ip, &mut out);
+        }
+        if !down.is_empty() {
+            self.append_ordered(&down, client_ip, &mut out);
         }
         out
     }
@@ -432,7 +442,7 @@ impl UpstreamPool {
             .map(|u| TcpUpstreamSnapshot {
                 spec: u.spec.clone(),
                 active: u.active(),
-                healthy: u.is_healthy(),
+                healthy: u.is_healthy() && !u.down.load(Ordering::Acquire),
                 consecutive_failures: u.consecutive_failures.load(Ordering::Relaxed),
                 bulkhead_in_flight: u.bulkhead.as_ref().map(|b| b.in_flight()),
                 bulkhead_limit: u.bulkhead.as_ref().map(|b| b.limit()),
@@ -549,6 +559,8 @@ pub async fn serve(
         proxy,
     });
     app.tcp_registry.register(&state);
+    // Dropped (and with it the checks) when the listener stops.
+    let _health = health::spawn(&state, shared_upstreams.into_values());
     let name = state.proxy.name.clone();
     tracing::info!(tcp = %name, listen = %bound_addr, "serving TCP");
     let mut connections = tokio::task::JoinSet::new();
@@ -644,6 +656,8 @@ pub async fn serve(
     }
     Ok(())
 }
+
+mod health;
 
 /// One connection, to its end; returns the outcome for metrics.
 async fn connection(
@@ -889,7 +903,7 @@ async fn connect_pool(
         // slow in-flight connects immediately (automatically decremented on
         // error or cancellation via `Drop`).
         let guard = UpstreamSessionGuard::acquire(up.clone(), permit);
-        match connect_one(state, &up.spec, client, local).await {
+        match connect_one(state, &up.spec, Some((client, local))).await {
             Ok(stream) => {
                 up.record_success();
                 return ConnectResult::Connected(stream, guard);
@@ -921,11 +935,12 @@ async fn connect_pool(
     }
 }
 
+/// A connection to `spec`, for a client (`peers`: its address and the
+/// one it connected to) or for a health check (`None`).
 async fn connect_one(
     state: &Listener,
     spec: &str,
-    client: SocketAddr,
-    local: SocketAddr,
+    peers: Option<(SocketAddr, SocketAddr)>,
 ) -> anyhow::Result<Box<dyn Io>> {
     let proxy = &state.proxy;
     let (host, port) = host_port(spec).ok_or_else(|| anyhow!("not host:port"))?;
@@ -956,7 +971,11 @@ async fn connect_one(
     };
     crate::upstream_pool::configure_tcp_socket(&tcp, state.socket_policy);
     if proxy.proxy_protocol {
-        let hdr = proxy_v2(client, local);
+        let hdr = match peers {
+            Some((client, local)) => proxy_v2(client, local),
+            // Version 2, LOCAL: the proxy's own connection.
+            None => b"\r\n\r\n\0\r\nQUIT\n\x20\x00\x00\x00".to_vec(),
+        };
         write_with_timeout(&mut tcp, &hdr, write_timeout_opt(proxy)).await?;
     }
     if !proxy.upstream_tls.enabled() {

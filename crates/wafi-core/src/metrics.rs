@@ -55,6 +55,7 @@ pub struct Metrics {
     pub tcp_active: IntGaugeVec,
     pub tcp_bytes: IntCounterVec,
     pub tcp_upstream_trips: IntCounterVec,
+    pub tcp_upstream_healthy: IntGaugeVec,
     pub tcp_session_duration: HistogramVec,
     pub protocol_commands: IntCounterVec,
     pub protocol_blocked: IntCounterVec,
@@ -338,6 +339,14 @@ impl Metrics {
             &["listener", "direction"],
         )
         .unwrap();
+        let tcp_upstream_healthy = IntGaugeVec::new(
+            Opts::new(
+                "tcp_upstream_healthy",
+                "1 when a TCP upstream passes its health checks",
+            ),
+            &["listener", "upstream"],
+        )
+        .unwrap();
         let tcp_upstream_trips = IntCounterVec::new(
             Opts::new(
                 "tcp_upstream_trips_total",
@@ -517,6 +526,7 @@ impl Metrics {
             Box::new(rejected.clone()) as Box<dyn Collector>,
             Box::new(log_dropped.clone()),
             Box::new(upstream_healthy.clone()),
+            Box::new(tcp_upstream_healthy.clone()),
             Box::new(cache_lookups.clone()),
             Box::new(cache_bytes.clone()),
             Box::new(trace_dropped.clone()),
@@ -622,6 +632,7 @@ impl Metrics {
             tcp_active,
             tcp_bytes,
             tcp_upstream_trips,
+            tcp_upstream_healthy,
             tcp_session_duration,
             protocol_commands,
             protocol_blocked,

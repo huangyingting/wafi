@@ -1734,6 +1734,22 @@ upstreams = ["10.0.0.9:443"]   # for names without a route
   and SSH sessions, `ip_hash` or `first`); an upstream whose connections
   fail `circuit_consecutive_failures` times in a row (3) is skipped for
   `circuit_open_ms` (10 s).
+* **Health checks.** `health_check` checks each upstream on a schedule
+  (none by default): connect (with TLS under `upstream_tls`, and a PROXY
+  `LOCAL` header under `proxy_protocol`), optionally send bytes and read
+  the start of a reply. An upstream that fails `fails` checks in a row is
+  tried only when no other is left; `passes` successes bring it back and
+  close its circuit. `wafi_gateway_tcp_upstream_healthy{listener,upstream}`
+  shows each one.
+  ```toml
+  [tcp.health_check]
+  interval_secs = 10
+  timeout_ms = 2000      # connect, handshake, send and reply together
+  fails = 2
+  passes = 2
+  send = "PING\r\n"      # optional; for a Redis server without a password
+  expect = "+PONG"       # optional: the reply must start with it
+  ```
 * **Reloads.** Listeners are handed over to the new process without
   refusing a connection. Open connections go on in the old process for up
   to `drain_secs` (by default `[timeouts] shutdown_drain_ms`, 30 s; set

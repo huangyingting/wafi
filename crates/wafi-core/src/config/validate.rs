@@ -227,6 +227,20 @@ impl Config {
                     "tcp {name}: upstream {upstream} is not host:port"
                 );
             }
+            if let Some(check) = &tcp.health_check {
+                ensure!(
+                    check.interval_secs >= 1 && check.timeout_ms >= 1,
+                    "tcp {name}: health_check interval_secs and timeout_ms must be at least 1"
+                );
+                ensure!(
+                    check.fails >= 1 && check.passes >= 1,
+                    "tcp {name}: health_check fails and passes must be at least 1"
+                );
+                ensure!(
+                    check.send.len() <= 1024 && check.expect.len() <= 1024,
+                    "tcp {name}: health_check send and expect are at most 1024 bytes"
+                );
+            }
             if let Some(tls) = tcp.upstream_tls.settings() {
                 tls.check().with_context(|| format!("tcp {name}"))?;
             }

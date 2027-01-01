@@ -920,3 +920,83 @@ async fn enforces_max_session_l4_rate_limit_and_fd_budget() {
     recovered.read_exact(&mut b).await.unwrap();
     assert_eq!(&b, b"R");
 }
+
+/// Answers `PING` health checks with `+PONG` while `well` is set (`-ERR`
+/// otherwise) and clients with `tag`. With `proxied`, checks must begin with
+/// a PROXY v2 `LOCAL` header.
+async fn checked_upstream(
+    tag: &'static [u8],
+    well: Arc<std::sync::atomic::AtomicBool>,
+    proxied: bool,
+) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let well = well.clone();
+            tokio::spawn(async move {
+                if proxied {
+                    let mut header = [0u8; 16];
+                    socket.read_exact(&mut header).await.unwrap();
+                    if header[12] == 0x21 {
+                        // A client's connection: skip its addresses.
+                        let mut addresses = [0u8; 12];
+                        socket.read_exact(&mut addresses).await.unwrap();
+                    } else {
+                        assert_eq!(&header[12..], [0x20, 0, 0, 0]);
+                    }
+                }
+                let mut data = [0u8; 6];
+                if socket.read_exact(&mut data).await.is_err() {
+                    return;
+                }
+                let reply: &[u8] = match &data {
+                    b"PING\r\n" if well.load(Ordering::SeqCst) => b"+PONG\r\n",
+                    b"PING\r\n" => b"-ERR\r\n",
+                    _ => tag,
+                };
+                let _ = socket.write_all(reply).await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn health_checks_take_out_and_bring_back_upstreams() {
+    use std::sync::atomic::AtomicBool;
+    for proxied in [false, true] {
+        let first_well = Arc::new(AtomicBool::new(false));
+        let first = checked_upstream(b"first", first_well.clone(), proxied).await;
+        let second = checked_upstream(b"second", Arc::new(AtomicBool::new(true)), proxied).await;
+        let (addr, gw) = proxy(
+            &format!(
+                "upstreams = [\"{first}\", \"{second}\"]\nlb = \"first\"\nproxy_protocol = {proxied}\n\
+                 [health_check]\ninterval_secs = 1\ntimeout_ms = 500\nfails = 1\npasses = 1\n\
+                 send = \"PING\\r\\n\"\nexpect = \"+PONG\""
+            ),
+            |_| {},
+        )
+        .await;
+        let wait_for = async |tag: &[u8]| {
+            for _ in 0..80 {
+                if exchange(addr, b"hello\n").await == tag {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        };
+        assert!(wait_for(b"second").await, "the failing upstream is skipped");
+        let metrics = gw.render_metrics();
+        assert!(
+            metrics.contains(&format!(
+                "wafi_gateway_tcp_upstream_healthy{{listener=\"t\",upstream=\"{first}\"}} 0"
+            )),
+            "{metrics}"
+        );
+        first_well.store(true, Ordering::SeqCst);
+        assert!(wait_for(b"first").await, "the recovered upstream is back");
+    }
+}
