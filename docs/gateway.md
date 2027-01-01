@@ -86,7 +86,7 @@ reference: look up the section you need.
 | **CRS** | The OWASP Core Rule Set, the open rule set ModSecurity-compatible WAFs run (rule IDs 9xxxxx, grouped by attack class: SQL injection 942, XSS 941, ...). The release bundles CRS 4.32. |
 | **Anomaly score, threshold** | CRS rules add points to a request's anomaly score instead of blocking on their own; a request whose score reaches the inbound threshold (CRS's default 5) is blocked. |
 | **Paranoia level** | 1 to 4: how many CRS rules run. Higher levels catch more and refuse more legitimate traffic (false positives). |
-| **Semantic rules** | WaFi's own WAF rules (IDs 210001–210012): they parse values as SQL, HTML and JavaScript, shell, templates and other languages instead of matching patterns ([waf/semantic-engine.md](waf/semantic-engine.md)). |
+| **Semantic rules** | WaFi's own WAF rules (IDs in the 210000 range): they parse values as SQL, HTML and JavaScript, shell, templates and other languages instead of matching patterns ([waf/semantic-engine.md](waf/semantic-engine.md)). |
 | **Mode** | How a protection acts: `off` (not evaluated), `detect` (findings are logged and audited, nothing is refused) or `block` (findings are refused). |
 | **Security policy** | security.toml: how requests are protected. It reloads without a restart. |
 | **Profile** | A named set of protection settings in the security policy (`[profiles.<name>]`). Built-in ones exist for each handler kind. |
@@ -949,8 +949,8 @@ with `content-type: application/grpc`):
   rate limits `RESOURCE_EXHAUSTED` (8), an upstream that cannot be reached
   `UNAVAILABLE` (14), no answer within `timeouts.first_byte_ms`
   `DEADLINE_EXCEEDED` (4). The request log keeps the HTTP status.
-* Each call goes to one upstream, round-robin, and is not retried: its
-  messages are streamed. An unreachable upstream is avoided for
+* Each call goes to one upstream, chosen by the route's `lb` policy, and is
+  not retried: its messages are streamed. An unreachable upstream is avoided for
   `circuit.open_ms`.
 * gRPC calls to sites without `grpc` get `UNIMPLEMENTED` (12).
 * **gRPC-Web** (browsers, over HTTP/1.1 or later) with `grpc_web = true`:
@@ -1939,8 +1939,9 @@ udp_per_second` and `udp_burst` cap each source's datagrams to these ports
 (counter `udp_limited`). Metrics: `wafi_gateway_udp_packets_total`
 (forwarded, returned, banned, rate_limited, full, not_allowed, error, and
 for DNS dns_refused, dns_invalid, dns_truncated),
-`wafi_gateway_udp_sessions`. A reload starts the listener again (UDP
-sessions are not handed over).
+`wafi_gateway_udp_sessions`. UDP sockets are not handed over by a reload, so
+a reload currently fails while a `[[udp]]` proxy is configured: restart the
+service instead.
 
 ### WAF
 
@@ -1974,9 +1975,9 @@ so the order is always right:
    (REQUEST-900: `tx.blocking_paranoia_level`, argument limits, ...);
 5. with the semantic rules, how the CRS and the semantic rules decide
    together (`crs-semantic.conf`, below);
-6. the CRS rules, with the semantic rules (`@detectSemantic`, rules
-   210001–210012, `semantic.conf`) before the CRS's blocking evaluation
-   (REQUEST-949), so their findings count in it;
+6. the CRS rules, with the semantic rules (`@detectSemantic`,
+   `semantic.conf`) before the CRS's blocking evaluation (REQUEST-949), so
+   their findings count in it;
 7. the rules recording what a capability in `detect` would have blocked
    (210101–210114, `modes-*.conf`), after the blocking evaluations;
 8. `rules`, your rule files.
@@ -2426,8 +2427,11 @@ of the gap between tokens; 10 ms gained nothing (2026-12-29;
 #### Embeddings and Responses
 
 `/v1/embeddings` and `/v1/responses` take the same authentication, model
-access, quotas, usage accounting, routing and WAF as chat completions, and
-the same `[llm]` protection:
+access, quotas, usage accounting and routing as chat completions, and the same
+LLM protection. The WAF differs for one of them: on chat completions,
+completions and embeddings the CRS injection rules and the semantic rules do
+not read the prompt arguments; on `/v1/responses` they do, so a prompt holding
+SQL, HTML or shell commands can be refused there.
 
 - **Embeddings**: `input` is a string, a list of strings (at most 2048) or
   token IDs; an answer over 32 MiB is refused (502): send fewer inputs or ask
@@ -2606,7 +2610,7 @@ sequenceDiagram
     participant N as nodes
     O->>G: PUT /admin/v1/nodes {version, nodes}
     G-->>O: 200 {version}, or 409 stale_version
-    Note over G,N: new requests go to ready nodes only;<br/>draining nodes finish what they have
+    Note over G,N: new requests go to ready nodes only,<br/>draining nodes finish what they have
     G->>N: requests
 ```
 
@@ -2812,10 +2816,11 @@ refills at `requests` per `window_secs` and holds `burst` requests
 rate. There are no window edges to double through: after a full burst the
 next request waits `window_secs / requests` (`burst = 1` paces requests
 evenly). A refused request takes nothing; its `Retry-After` is when the next
-one fits. With `[security.redis]` the buckets are shared, on Redis's clock
-(while Redis fails, each instance limits alone). The per-address budget, the
-reputation and under-attack rates, throttles, TCP and UDP rates are the same
-buckets. Auto-ban strikes, escalation and behaviour detectors count events
+one fits. With `[security.redis]` the buckets of `rate_limit` rules are
+shared, on Redis's clock (while Redis fails, each instance limits alone). The
+per-address budget, the reputation and under-attack rates, throttles, TCP and
+UDP rates are the same kind of bucket, but each instance keeps its own. Auto-ban
+strikes, escalation and behaviour detectors count events
 over a sliding window: this window's and as much of the one before as the
 last `window_secs` still covers, so a threshold cannot be doubled by
 straddling a window's edge. A behaviour detector fires at most once per
@@ -2959,7 +2964,8 @@ inspect_responses = true
 profile = "admin-strict"
 
 [sites.app.routes."/cms/"]              # an exclusion for some paths: their route's
-waf = { exclusions = [{ tags = ["attack-xss"], target = "ARGS:html" }] }
+# the CRS's XSS rules, and the semantic parameter rule (all its languages)
+waf = { exclusions = [{ tags = ["attack-xss"], rules = ["210002"], target = "ARGS:html" }] }
 
 [sites.app.routes."/search/"]           # each capability's own mode
 waf = { semantic = { mode = "detect" }, crs = { mode = "block" } }
@@ -3469,8 +3475,9 @@ LLM protection is the `llm` capability of the **security policy**'s
 profiles (`[security] policy_file`, reloaded when it changes): in
 `[defaults]` for every scope the LLM API serves, in a site's or route's
 attachment (or a profile it names) for that one. It starts from the
-built-in `llm` profile, which detects (logs, never refuses) personal data,
-credentials and prompt injection in prompts and does not scan completions;
+built-in `llm` profile, which detects (logs) personal data, credentials and
+prompt injection in prompts and does not scan completions (content the checks
+cannot read is still refused);
 each distinct setting is compiled once (`[limits] llm_guards`). The main
 configuration refuses `[llm]`, and so does the policy at its top level.
 Each finding type takes a mode: `off`, `detect` (log and audit), `redact`
@@ -3552,8 +3559,9 @@ on decoded text are reported as `injection_encoded:<rule>` and
 a window budget of its own (as long as their encoded form, or shorter), so
 they cost at most as much again and never push a prompt over its limit.
 
-**Prompt-injection classifier.** `llm.injection_model` scores user
-messages and tool results with
+**Prompt-injection classifier.** `llm.injection_model` scores every
+message, whatever its role, tool definitions, other request fields and the
+joined conversation with
 [protectai/deberta-v3-base-prompt-injection-v2](https://huggingface.co/protectai/deberta-v3-base-prompt-injection-v2)
 (Apache-2.0) inside the gateway. The `wafi-classifier` crate runs it in pure
 Rust, with no Python, PyTorch or ONNX runtime. At start-up it measures
@@ -3624,8 +3632,8 @@ also uses scratch memory for each thread:
   copy of each product's input (about 6 MB for a 512-token feed-forward
   output).
 
-Where the CPU lacks the instructions, `bf16` and `int8` silently run as
-`f16`. Nothing is logged.
+Where the CPU lacks the instructions, `bf16` and `int8` run as `f16`; the
+line logged when the model loads says so.
 
 Verdicts were compared with the `f32` path on 779 texts on each of five CPU
 families:
