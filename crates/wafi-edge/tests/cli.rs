@@ -134,6 +134,55 @@ fn check_reports_rules_that_cannot_work() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn waf_test_shows_what_the_rules_make_of_a_request() {
+    let dir = temp_dir();
+    let d = dir.display().to_string();
+    std::fs::write(
+        dir.join("security.toml"),
+        "[defaults]\nwaf = { mode = \"block\" }\n",
+    )
+    .unwrap();
+    let crs = concat!(env!("CARGO_MANIFEST_DIR"), "/../../third_party/coreruleset");
+    let config = format!(
+        "[security]\npolicy_file = \"{d}/security.toml\"\n[waf]\ncrs = \"{crs}\"\n\
+         [[sites]]\nname = \"app\"\nhosts = [\"app.test\"]\nupstreams = [\"http://127.0.0.1:9\"]\n"
+    );
+    let (ok, out) = check(&dir, &config);
+    assert!(ok, "{out}");
+    let run = |args: &[&str]| {
+        let out = Command::new(BIN)
+            .args(["waf", "test", "--host", "app.test", "--config"])
+            .arg(dir.join("edge.toml"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let out = run(&["--body", "q=1' UNION SELECT password FROM users--"]);
+    for expected in [
+        "site app",
+        "waf.mode = block",
+        "POST /",
+        "942100",
+        "210002",
+        "ARGS:q = ",
+        "tx.inbound_anomaly_score_pl1 +5",
+        "semantic finding: ARGS:q sql.",
+        "blocking_inbound_anomaly_score: ",
+        "verdict: refused with 403",
+    ] {
+        assert!(out.contains(expected), "{expected}: {out}");
+    }
+    assert!(!out.contains("901001"), "{out}");
+    let out = run(&["--path", "/?q=books", "--header", "User-Agent: curl/8"]);
+    assert!(out.contains("verdict: passes"), "{out}");
+    let all = run(&["--all"]);
+    assert!(all.contains("901001") || all.contains("901"), "{all}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 struct Running(Child);
 
 impl Drop for Running {

@@ -489,6 +489,8 @@ picked up automatically; list their files in `before_crs` (configuration and
 - Security events (audit log, SIEM export, admin event search) carry the
   rule ids, the semantic findings, site, route and profile.
 - `GET /admin/v1/security/rules/stats`: hits per rule.
+- `wafi-gateway waf test`: every rule a supplied request matches on its site
+  and route, and the verdict (`crates/wafi-core/src/waf/trace.rs`).
 - `GET /admin/v1/security/waf/suggestions`: exclusions that would silence
   hits, if they are false positives, for rules whose log data names the
   variable (the CRS rules do) and for semantic findings (by attack class).

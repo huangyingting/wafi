@@ -31,7 +31,9 @@ pub use crate::mode::Mode;
 use crate::scope::ScopeKey;
 
 mod logging;
+mod trace;
 use logging::Tx;
+pub use trace::{Matched, Trace};
 
 /// The persistent collections (IP, SESSION, ...) outlive a rule reload: every
 /// engine this process loads keeps them in one store, made with the first
@@ -606,6 +608,15 @@ impl Waf {
     }
 
     pub(crate) fn transaction(&self, head: &RequestHead<'_>) -> Result<Tx, String> {
+        self.transaction_with(head, |_| {})
+    }
+
+    /// [`transaction`](Self::transaction), `prepare`d before phase 1.
+    fn transaction_with(
+        &self,
+        head: &RequestHead<'_>,
+        prepare: impl FnOnce(&mut Tx),
+    ) -> Result<Tx, String> {
         let mut tx = Tx::new(
             self.engine.new_transaction_with_preset(self.preset(head)),
             self.logs,
@@ -617,6 +628,7 @@ impl Waf {
             > = std::sync::OnceLock::new();
             tx.set_collection_store(std::sync::Arc::clone(TAP.get_or_init(Default::default)));
         }
+        prepare(&mut tx);
         tx.set_client_addr(&head.peer.ip().to_string(), head.peer.port());
         tx.process_uri(head.uri, head.method, head.version)
             .map_err(|e| e.to_string())?;

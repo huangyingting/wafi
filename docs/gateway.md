@@ -5134,6 +5134,26 @@ a site's `api.openapi` and `api.grpc.descriptor_set`), send a
 or change `antivirus.clamd` or an extension's endpoints and files: those
 are the host's to set, in the file.
 
+**Testing a request.** `wafi-gateway waf test` loads what the gateway
+loads and runs a request you supply through the rules of the site and route
+it lands on, without sending or logging it:
+
+```bash
+wafi-gateway waf test --config /etc/wafi/gateway.toml --host www.example.com \
+  --path '/search?q=1%27%20or%201=1--' --header 'User-Agent: curl/8'
+wafi-gateway waf test --config ... --host ... --path /comments --body @body.txt \
+  --header 'Content-Type: application/json'
+```
+
+It prints each matched rule with the variable, its value after
+transformations, message and score changes, then the anomaly scores, the
+semantic findings and the verdict (`--all` adds the rules that only set up
+others; `--method`, `--client <address>`). `--body` is taken as decoded, form
+encoded unless a `Content-Type` is given. Request phases only: responses,
+the API guards, authentication and plugins are not run, and persistent
+collections start empty. A request as a log shows it is redacted, so give
+the values themselves.
+
 **Semantic findings.** The event of a verdict with semantic findings, and
 its `WAF match` log line, name where and what was found, never the value:
 

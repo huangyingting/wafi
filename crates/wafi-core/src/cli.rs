@@ -76,7 +76,26 @@ fn command(product: &Product) -> Command {
         )
         .subcommand(
             Command::new("waf")
-                .about("Manage the OWASP Core Rule Set")
+                .about("Manage the OWASP Core Rule Set, and test requests against the rules")
+                .subcommand(
+                    Command::new("test")
+                        .about(
+                            "Print every rule a request matches on its site and route, and \
+                             the verdict (request phases; nothing is sent or logged)",
+                        )
+                        .arg(config_arg())
+                        .arg(Arg::option("host").required().help("The request's Host"))
+                        .arg(Arg::option("path").default("/").help("Path and query"))
+                        .arg(Arg::option("method").help("Default GET, or POST with --body"))
+                        .arg(
+                            Arg::option("header")
+                                .multiple()
+                                .help("'Name: value'; repeatable"),
+                        )
+                        .arg(Arg::option("body").help("The body as decoded, or @file"))
+                        .arg(Arg::option("client").help("The client's address"))
+                        .arg(Arg::flag("all").help("List rules that only set up others too")),
+                )
                 .subcommand(
                     Command::new("update-crs")
                         .about(
@@ -330,6 +349,10 @@ async fn waf(matches: &Matches) -> anyhow::Result<()> {
     use crate::crs;
     let (action, m) = action(matches);
     let config: PathBuf = m.required("config");
+    if action == "test" {
+        print!("{}", test_request(config, &TestRequest::of(m)?)?);
+        return Ok(());
+    }
     let dir = crs_dir(m.get("dir"), &config)?;
     let message = match action {
         "update-crs" => {
@@ -350,6 +373,145 @@ async fn waf(matches: &Matches) -> anyhow::Result<()> {
     };
     println!("{message}");
     Ok(())
+}
+
+/// `waf test`'s request.
+struct TestRequest {
+    host: String,
+    path: String,
+    method: String,
+    headers: Vec<String>,
+    body: Vec<u8>,
+    client: std::net::IpAddr,
+    all: bool,
+}
+
+impl TestRequest {
+    fn of(m: &Matches) -> anyhow::Result<Self> {
+        use anyhow::Context as _;
+        let body = match m.get::<String>("body") {
+            Some(body) => match body.strip_prefix('@') {
+                Some(file) => std::fs::read(file).with_context(|| format!("reading {file}"))?,
+                None => body.into_bytes(),
+            },
+            None => Vec::new(),
+        };
+        let default_method = if body.is_empty() { "GET" } else { "POST" };
+        Ok(Self {
+            host: m.required("host"),
+            path: m.required("path"),
+            method: m.get("method").unwrap_or_else(|| default_method.into()),
+            headers: m.values("header").unwrap_or_default(),
+            body,
+            client: m
+                .get("client")
+                .unwrap_or_else(|| std::net::Ipv4Addr::new(203, 0, 113, 1).into()),
+            all: m.flag("all"),
+        })
+    }
+}
+
+/// `waf test`: load what the gateway loads, and say what its rules make of
+/// the request on the site and route it lands on.
+fn test_request(path: PathBuf, request: &TestRequest) -> anyhow::Result<String> {
+    use crate::waf::Mode;
+    use anyhow::Context as _;
+    use std::fmt::Write as _;
+    use wafi_http_types::{HeaderMap, HeaderName, HeaderValue};
+
+    let config = Config::load(&path)?;
+    let (policy, waf) = crate::security::Security::check(&config)?;
+    let waf = waf
+        .context("the configuration has no [waf]: no rule is run")?
+        .quiet();
+    let mut headers = HeaderMap::new();
+    headers.insert("host", HeaderValue::from_str(&request.host)?);
+    for header in &request.headers {
+        let (name, value) = header
+            .split_once(':')
+            .with_context(|| format!("--header {header:?} is not 'Name: value'"))?;
+        let name = HeaderName::from_bytes(name.trim().as_bytes())?;
+        let value = HeaderValue::from_str(value.trim())?;
+        if name == "host" {
+            headers.insert(name, value);
+        } else {
+            headers.append(name, value);
+        }
+    }
+    // What a client sends with a body.
+    if !request.body.is_empty() {
+        if !headers.contains_key("content-type") {
+            headers.insert(
+                "content-type",
+                HeaderValue::from_static("application/x-www-form-urlencoded"),
+            );
+        }
+        headers.insert("content-length", request.body.len().into());
+    }
+    let sites = crate::sites::Sites::from_config(&config)?;
+    let scope = request_scope(&sites, &request.host, &request.path);
+    let mode = policy.waf_mode(scope.as_ref());
+
+    let mut out = String::new();
+    match &scope {
+        Some(scope) => write!(out, "site {}", scope.site)?,
+        None => write!(
+            out,
+            "no site takes {} (the gateway refuses it before the WAF)",
+            request.host
+        )?,
+    }
+    if let Some(route) = scope.as_ref().and_then(|s| s.route.as_deref()) {
+        write!(out, ", route {route}")?;
+    }
+    writeln!(
+        out,
+        ", profile {}, waf.mode = {}",
+        policy.profile_of(scope.as_ref()),
+        mode.as_str()
+    )?;
+    writeln!(out, "{} {}", request.method, request.path)?;
+    for (name, value) in &headers {
+        writeln!(
+            out,
+            "  {name}: {}",
+            String::from_utf8_lossy(value.as_bytes())
+        )?;
+    }
+    if mode == Mode::Off {
+        writeln!(out, "verdict: passes, as the WAF is off here")?;
+        return Ok(out);
+    }
+    let head = crate::waf::RequestHead {
+        method: &request.method,
+        uri: &request.path,
+        version: "HTTP/1.1",
+        headers: &headers,
+        authority: None,
+        peer: std::net::SocketAddr::new(request.client, 40_000),
+        scope: scope.as_ref(),
+    };
+    let trace = waf
+        .trace(&head, &request.body)
+        .map_err(|e| anyhow::anyhow!("the rules could not evaluate the request: {e}"))?;
+    out.push_str(&trace.render(request.all));
+    match &trace.verdict {
+        None => writeln!(out, "verdict: passes")?,
+        Some(v) => {
+            let rules = v.rules.join(", ");
+            if v.detect_only || mode != Mode::Block {
+                writeln!(out, "verdict: recorded, not refused (rules {rules})")?;
+            } else if v.challenge {
+                writeln!(
+                    out,
+                    "verdict: challenged, unless the client holds a clearance (rules {rules})"
+                )?;
+            } else {
+                writeln!(out, "verdict: refused with {} (rules {rules})", v.status)?;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// `--dir`, else the `[waf] crs` of the configuration at `config`, else the
