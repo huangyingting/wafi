@@ -74,6 +74,13 @@ until Redis takes it (`wafi_gateway_security_redis_unshared_changes` counts thos
 waiting; they are lost if the process restarts first). Publishing a virtual
 patch or a policy version is refused with 503 instead.
 
+A Redis that comes back without data (restarted without persistence,
+flushed, or failed over to a server behind) lifts nothing. Every removal
+(unban, unthrottle, a flag cleared, the mode turned off, a patch deleted) is
+recorded in Redis for 7 days; an entry an instance holds that Redis lacks
+without such a record stays in force there and is written back. So lift
+through the admin API: a key deleted by hand comes back.
+
 ## Deploying several gateways
 
 spotkeeper's environment file's `gateway` object takes:

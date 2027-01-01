@@ -32,6 +32,8 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
 
 mod discovery;
+#[cfg(test)]
+pub(crate) use discovery::tests as discovery_tests;
 
 pub use discovery::Endpoint;
 

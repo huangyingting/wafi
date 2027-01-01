@@ -221,6 +221,11 @@ pub enum PatchStore {
     Redis(Arc<super::shared::Shared>),
 }
 
+/// A patch among the removals.
+fn removal_key(id: &str) -> String {
+    format!("patch:{id}")
+}
+
 impl PatchStore {
     pub async fn load(&self) -> anyhow::Result<Vec<Patch>> {
         match self {
@@ -240,6 +245,32 @@ impl PatchStore {
                 Ok(patches)
             }
         }
+    }
+
+    /// [`load`](Self::load), keeping those of `held` (the patches in force
+    /// here) that Redis lost without their being removed, and writing them
+    /// back.
+    pub async fn load_keeping(&self, held: &[Patch], now: u64) -> anyhow::Result<Vec<Patch>> {
+        let mut all = self.load().await?;
+        let PatchStore::Redis(shared) = self else {
+            return Ok(all);
+        };
+        let conn = shared.conn().await?;
+        let removed = shared.removals(&conn, now).await?;
+        let lost: Vec<&Patch> = held
+            .iter()
+            .filter(|p| p.live(now) && all.iter().all(|other| other.id != p.id))
+            .filter(|p| removed.get(&removal_key(&p.id)).copied() < Some(p.created))
+            .collect();
+        for patch in lost {
+            tracing::warn!(patch = %patch.id, "Redis no longer holds this virtual patch: kept");
+            if let Err(e) = self.put(patch).await {
+                tracing::warn!(error = %format!("{e:#}"), "virtual patch not written back");
+            }
+            all.push(patch.clone());
+        }
+        all.sort_by_key(|p| p.created);
+        Ok(all)
     }
 
     /// Store one (replacing a patch of its id) and tell the others.
@@ -276,6 +307,7 @@ impl PatchStore {
             }
             PatchStore::Redis(shared) => {
                 let conn = shared.conn().await?;
+                shared.record_removal(&conn, &removal_key(id)).await?;
                 let removed = conn.hdel(&shared.key_for("patches"), &[id]).await?;
                 shared.announce(&super::shared::Message::Patches).await?;
                 Ok(removed > 0)

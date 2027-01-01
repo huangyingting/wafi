@@ -1098,6 +1098,7 @@ impl State {
     /// Everything this instance enforces, for seeding Redis.
     pub fn snapshot(&self) -> super::shared::Snapshot {
         super::shared::Snapshot {
+            removed: Default::default(),
             bans: self.bans(),
             throttles: self.throttles(),
             ja4_bans: self.ja4_bans(),
@@ -1369,6 +1370,7 @@ mod tests {
             prefix_len: None,
         };
         let empty = || super::super::shared::Snapshot {
+            removed: Default::default(),
             bans: vec![],
             throttles: vec![],
             ja4_bans: vec![],

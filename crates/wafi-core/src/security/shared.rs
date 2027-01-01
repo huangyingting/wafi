@@ -73,6 +73,12 @@ fn default_collections_sync() -> u64 {
 /// Changes waiting for Redis beyond this many are not kept.
 const MAX_UNSHARED: usize = 1 << 16;
 
+/// The hash of what was removed on purpose: by change key, when.
+const REMOVED: &str = "removed";
+/// How long a removal is remembered: an instance away longer may bring the
+/// entry back.
+const REMOVAL_KEPT_SECS: u64 = 7 * 86_400;
+
 impl RedisConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         let endpoint = Endpoint::parse(&self.url).context("security.redis.url")?;
@@ -320,6 +326,47 @@ impl Snapshot {
         }
     }
 
+    /// The entries, as the changes that would make them.
+    fn changes(&self) -> impl Iterator<Item = Message> + '_ {
+        let bans = self
+            .bans
+            .iter()
+            .map(|ban| Message::Ban { ban: ban.clone() });
+        let throttles = self.throttles.iter().map(|t| Message::Throttle {
+            throttle: t.clone(),
+        });
+        let ja4 = self
+            .ja4_bans
+            .iter()
+            .map(|ban| Message::Ja4Ban { ban: ban.clone() });
+        let asn = self
+            .asn_flags
+            .iter()
+            .map(|flag| Message::Asn { flag: flag.clone() });
+        let mode = self.under_attack.iter().map(|m| Message::UnderAttack {
+            mode: Some(m.clone()),
+        });
+        bans.chain(throttles).chain(ja4).chain(asn).chain(mode)
+    }
+
+    /// Take into this snapshot (Redis's) what `local` holds and Redis lost:
+    /// neither there, nor removed since it was made. Returns what was taken.
+    pub fn keep_lost(&mut self, local: &Snapshot, now: u64) -> Vec<Message> {
+        let lost: Vec<Message> = local
+            .changes()
+            .filter(|change| !lapsed(change, now))
+            .filter(|change| {
+                change_key(change).is_some_and(|key| {
+                    self.made(&key).is_none() && self.removed.get(&key).copied() < made(change)
+                })
+            })
+            .collect();
+        for change in &lost {
+            self.apply(change);
+        }
+        lost
+    }
+
     /// Make this snapshot show `change`.
     fn apply(&mut self, change: &Message) {
         let client = |ip: &IpAddr| super::ipset::client_key(*ip);
@@ -362,6 +409,8 @@ impl Snapshot {
 /// Everything the instances enforce together.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
+    /// What was removed on purpose (read from Redis): when, by change key.
+    pub removed: BTreeMap<String, u64>,
     pub bans: Vec<Ban>,
     pub throttles: Vec<Throttle>,
     pub ja4_bans: Vec<Ja4Ban>,
@@ -794,9 +843,54 @@ impl Shared {
         self.publish(&conn, message).await
     }
 
+    /// Record that the entry under `key` is removed on purpose, before it
+    /// goes: an instance that still holds it then drops it, rather than
+    /// taking Redis to have lost it.
+    pub(super) async fn record_removal(&self, conn: &Client, key: &str) -> anyhow::Result<()> {
+        let at = super::state::now().to_string();
+        conn.hset(&self.key(REMOVED), key, &at).await
+    }
+
+    /// The removals remembered; older ones are forgotten.
+    pub(super) async fn removals(
+        &self,
+        conn: &Client,
+        now: u64,
+    ) -> anyhow::Result<BTreeMap<String, u64>> {
+        let mut removed = BTreeMap::new();
+        let mut old = Vec::new();
+        for (key, at) in conn.hgetall(&self.key(REMOVED)).await? {
+            match at.parse::<u64>() {
+                Ok(at) if at.saturating_add(REMOVAL_KEPT_SECS) > now => {
+                    removed.insert(key, at);
+                }
+                _ => old.push(key),
+            }
+        }
+        if let Err(e) = conn.hdel(&self.key(REMOVED), &old).await {
+            tracing::debug!(error = %format!("{e:#}"), "old removals not forgotten");
+        }
+        Ok(removed)
+    }
+
+    /// Write what Redis had lost; once one write fails, the rest wait.
+    pub async fn write_back(&self, changes: Vec<Message>) {
+        let mut down = false;
+        for change in changes {
+            if !down {
+                down = !self.share(change).await;
+            } else if let Some(key) = change_key(&change) {
+                self.settle(key, Some(Pending::Change(change)));
+            }
+        }
+    }
+
     /// Remove an entry from a shared table and announce it.
     async fn remove(&self, table: &str, field: &str, message: &Message) -> anyhow::Result<()> {
         let conn = self.connection().await?;
+        if let Some(key) = change_key(message) {
+            self.record_removal(&conn, &key).await?;
+        }
         conn.hdel(&self.key(table), &[field]).await?;
         self.publish(&conn, message).await
     }
@@ -925,7 +1019,10 @@ impl Shared {
                 )
                 .await?;
             }
-            None => conn.del(&self.key("under_attack")).await?,
+            None => {
+                self.record_removal(&conn, "under_attack").await?;
+                conn.del(&self.key("under_attack")).await?;
+            }
         }
         self.publish(
             &conn,
@@ -946,7 +1043,8 @@ impl Shared {
     pub async fn snapshot(&self, now: u64) -> anyhow::Result<Snapshot> {
         let conn = self.connection().await?;
         let under_attack = conn.get(&self.key("under_attack")).await?;
-        Ok(Snapshot {
+        let mut snapshot = Snapshot {
+            removed: BTreeMap::new(),
             bans: self.live(&conn, "bans", now).await?,
             throttles: self.live(&conn, "throttles", now).await?,
             ja4_bans: self.live(&conn, "ja4_bans", now).await?,
@@ -954,45 +1052,10 @@ impl Shared {
             under_attack: under_attack
                 .and_then(|m| wafi_common::json::from_str::<UnderAttack>(&m).ok())
                 .filter(|m| m.until > now),
-        })
-    }
-
-    /// Upload what only this instance knows (e.g. from its state files).
-    pub async fn seed(&self, local: &Snapshot) -> anyhow::Result<()> {
-        let conn = self.connection().await?;
-        for ban in &local.bans {
-            conn.hset_nx(
-                &self.key("bans"),
-                &ban_field(ban),
-                &wafi_common::json::to_string(ban)?,
-            )
-            .await?;
-        }
-        for throttle in &local.throttles {
-            conn.hset_nx(
-                &self.key("throttles"),
-                &super::ipset::client_key(throttle.ip).to_string(),
-                &wafi_common::json::to_string(throttle)?,
-            )
-            .await?;
-        }
-        for ban in &local.ja4_bans {
-            conn.hset_nx(
-                &self.key("ja4_bans"),
-                &ban.ja4,
-                &wafi_common::json::to_string(ban)?,
-            )
-            .await?;
-        }
-        for flag in &local.asn_flags {
-            conn.hset_nx(
-                &self.key("asn_flags"),
-                &flag.asn.to_string(),
-                &wafi_common::json::to_string(flag)?,
-            )
-            .await?;
-        }
-        Ok(())
+        };
+        // After the tables: what went between the reads is then listed here.
+        snapshot.removed = self.removals(&conn, now).await?;
+        Ok(snapshot)
     }
 
     /// Add to a client's shared reputation; its new value. `now_ms` and
