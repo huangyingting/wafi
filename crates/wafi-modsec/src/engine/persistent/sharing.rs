@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::engine::transaction::leading_int;
 
 use super::{
-    Change, CollectionStore, MAX_VALUE, MAX_VARIABLES, Persistent, Record, RecordKey, Variable,
+    Change, CollectionStore, Persistent, Record, RecordKey, Variable, MAX_VALUE, MAX_VARIABLES,
 };
 
 /// The most records waiting to be sent or read.
@@ -141,7 +141,10 @@ impl Sharing {
     pub(super) fn read(&self, key: &RecordKey, record: &Arc<Mutex<Record>>, guard: &mut Record) {
         let now = Instant::now();
         let state = guard.sharing.get_or_insert_default();
-        if state.asked.is_none_or(|at| now.duration_since(at) >= self.refresh) {
+        if state
+            .asked
+            .is_none_or(|at| now.duration_since(at) >= self.refresh)
+        {
             self.queue(key, record, state);
         }
     }
@@ -340,7 +343,10 @@ mod tests {
         // Sent again unchanged; what came since waits for the next batch.
         add(&store, "hits", 1);
         let again = store.take_outgoing(10).pop().unwrap();
-        assert_eq!((again.seq, &again.changes[0].1.write), (seq, &Some(Change::Add(5))));
+        assert_eq!(
+            (again.seq, &again.changes[0].1.write),
+            (seq, &Some(Change::Add(5)))
+        );
         // Another instance added 10: the reply has it, ours on top.
         store.delivered(again, vec![var("hits", "15")]);
         assert_eq!(

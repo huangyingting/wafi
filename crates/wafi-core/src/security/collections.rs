@@ -134,9 +134,10 @@ fn arguments(store: &CollectionStore, out: &Outgoing) -> Vec<String> {
             Some(Change::Delete) => ("d", String::new()),
             None => ("n", String::new()),
         };
-        let left = left
-            .filter(|left| !left.is_zero())
-            .map_or_else(|| "-1".into(), |left| left.as_millis().min(1 << 50).to_string());
+        let left = left.filter(|left| !left.is_zero()).map_or_else(
+            || "-1".into(),
+            |left| left.as_millis().min(1 << 50).to_string(),
+        );
         args.extend([op.to_string(), name.clone(), value, left]);
     }
     args
@@ -254,7 +255,11 @@ mod tests {
             password_file: password.as_ref().map(|f| f.to_path_buf()),
             managed_identity_object_id: None,
             managed_identity_client_id: None,
-            key_prefix: format!("{prefix}-{}-{:x}:", std::process::id(), wafi_common::rand::u64(..)),
+            key_prefix: format!(
+                "{prefix}-{}-{:x}:",
+                std::process::id(),
+                wafi_common::rand::u64(..)
+            ),
             timeout_ms: 2_000,
             resync_secs: 30,
             collections_sync_ms: 100,
