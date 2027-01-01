@@ -45,6 +45,8 @@ fn setup() -> &'static Setup {
             roles_claim: "realm_access.roles".into(),
             allowed_subjects: vec![],
             required_claims: Default::default(),
+            algorithms: Vec::new(),
+            sender_constraint: Default::default(),
             models: None,
             rpm: 0,
             tpm: 0,
