@@ -189,6 +189,7 @@ impl AdminAuthConfig {
             allowed_subjects: vec![],
             required_claims: Default::default(),
             algorithms: Vec::new(),
+            sender_constraint: Default::default(),
             models: None,
             rpm: 0,
             tpm: 0,
@@ -244,6 +245,10 @@ impl AdminAuth {
     /// The operator a token is (any valid token of the provider with a role).
     pub async fn operator(&self, token: &str) -> Option<Operator> {
         let principal = self.validator.validate(token).await.ok()?;
+        // The admin listener proves no sender binding.
+        if !principal.confirmation.is_empty() {
+            return None;
+        }
         let role = self.role(&principal.roles)?;
         Some(Operator {
             id: principal.id,

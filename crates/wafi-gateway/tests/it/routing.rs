@@ -444,6 +444,7 @@ async fn entra_tokens_authenticate_like_azure_openai() {
             max_concurrency: 4,
             jwks_url: issuer.jwks_url().await,
             algorithms: None,
+            sender_constraint: Default::default(),
         }),
         ..Config::default()
     })

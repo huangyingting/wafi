@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use wafi_common::sha256::Sha256;
 use wafi_http_types::{HeaderMap, header};
 
 use crate::Auth;
@@ -54,6 +55,32 @@ impl Methods<'_> {
         self.providers
             .is_none_or(|list| list.iter().any(|p| p == name))
     }
+}
+
+/// What a request proves besides its credentials, for sender-constrained
+/// tokens.
+#[derive(Clone, Copy, Default)]
+pub struct Transport<'a> {
+    /// The leaf of the client certificate the edge verified.
+    pub client_cert: Option<&'a [u8]>,
+}
+
+/// Whether the request proves what the token is bound to.
+fn check_binding(principal: &Principal, transport: &Transport<'_>) -> Result<(), TokenError> {
+    let confirmation = &principal.confirmation;
+    if let Some(expected) = &confirmation.x5t_s256 {
+        let presented = transport
+            .client_cert
+            .map(|der| wafi_common::base64::encode_url(Sha256::digest(der)));
+        if presented.as_deref() != Some(expected.as_str()) {
+            return Err(TokenError::Binding);
+        }
+    }
+    // A DPoP-bound token needs its proof (`Authorization: DPoP`).
+    if confirmation.jkt.is_some() {
+        return Err(TokenError::Binding);
+    }
+    Ok(())
 }
 
 /// Quotas and model access of an OAuth principal come from its provider.
@@ -112,10 +139,21 @@ pub fn strip_credentials(headers: &mut HeaderMap, forward_token: bool) {
     }
 }
 
+/// [`authenticate_request`] for a request that proves nothing more than its
+/// headers: sender-constrained tokens are refused.
 pub async fn authenticate(
     auth: &Auth,
     headers: &HeaderMap,
     methods: Methods<'_>,
+) -> Result<Authenticated, AuthError> {
+    authenticate_request(auth, headers, methods, Transport::default()).await
+}
+
+pub async fn authenticate_request(
+    auth: &Auth,
+    headers: &HeaderMap,
+    methods: Methods<'_>,
+    transport: Transport<'_>,
 ) -> Result<Authenticated, AuthError> {
     let key_auth = |entry: Arc<KeyEntry>, method: wafi_core::ext::VerifiedAuthMethod| {
         let mut claims = BTreeMap::new();
@@ -175,12 +213,15 @@ pub async fn authenticate(
         return Err(AuthError::InvalidKey);
     }
     match oauth.validate_for(token, methods.providers).await {
-        Ok(principal) if methods.allows_provider(&principal.provider) => Ok(Authenticated {
-            entry: principal_entry(auth, &principal),
-            scopes: principal.scopes,
-            claims: principal.claims,
-            method: wafi_core::ext::VerifiedAuthMethod::OAuth2Bearer,
-        }),
+        Ok(principal) if methods.allows_provider(&principal.provider) => {
+            check_binding(&principal, &transport).map_err(AuthError::InvalidToken)?;
+            Ok(Authenticated {
+                entry: principal_entry(auth, &principal),
+                scopes: principal.scopes,
+                claims: principal.claims,
+                method: wafi_core::ext::VerifiedAuthMethod::OAuth2Bearer,
+            })
+        }
         // A provider this site does not accept: as unknown.
         Ok(_) => Err(AuthError::InvalidToken(TokenError::Issuer)),
         Err(TokenError::Unavailable) => Err(AuthError::Unavailable),

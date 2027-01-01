@@ -17,7 +17,7 @@ use wafi_common::current::Current;
 use wafi_common::json::Value;
 use wafi_common::sha256::Sha256;
 
-use crate::config::{Entra, Introspection, OAuth};
+use crate::config::{Entra, Introspection, OAuth, SenderConstraint};
 
 /// Accepted clock skew for `exp` / `nbf`.
 const SKEW_SECS: i64 = 300;
@@ -43,6 +43,43 @@ pub struct Principal {
     pub scopes: Vec<String>,
     /// Bounded scalar string/number claims from the verified token (`sub`, `tid`, …).
     pub claims: BTreeMap<String, String>,
+    /// What the sender must prove for this token (`cnf`).
+    pub confirmation: Confirmation,
+}
+
+/// A token's binding to its sender (RFC 7800 `cnf`), checked per request.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Confirmation {
+    /// The SHA-256 thumbprint of the client certificate (RFC 8705).
+    pub x5t_s256: Option<String>,
+    /// The thumbprint of the DPoP public key (RFC 9449).
+    pub jkt: Option<String>,
+}
+
+impl Confirmation {
+    pub fn is_empty(&self) -> bool {
+        self.x5t_s256.is_none() && self.jkt.is_none()
+    }
+
+    /// The `cnf` claim. A binding this gateway cannot check is an error.
+    fn from_claims(claims: &Value) -> Result<Self, TokenError> {
+        let Some(cnf) = claims.get("cnf") else {
+            return Ok(Self::default());
+        };
+        let thumbprint = |name: &str| match cnf.get(name) {
+            None => Ok(None),
+            Some(Value::String(s)) if s.len() == 43 => Ok(Some(s.clone())),
+            Some(_) => Err(TokenError::Binding),
+        };
+        let confirmation = Self {
+            x5t_s256: thumbprint("x5t#S256")?,
+            jkt: thumbprint("jkt")?,
+        };
+        if confirmation.is_empty() {
+            return Err(TokenError::Binding);
+        }
+        Ok(confirmation)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +100,9 @@ pub enum TokenError {
     SubjectNotAllowed,
     /// Introspection says the token is not active.
     Inactive,
+    /// The token is bound to its sender and the request does not prove it
+    /// (or a bound token is required).
+    Binding,
     /// The introspection endpoint could not be asked.
     Unavailable,
 }
@@ -88,6 +128,7 @@ pub struct Provider {
     pub required_claims: BTreeMap<String, Vec<String>>,
     /// Accepted JWT signature algorithms; every supported one when empty.
     pub algorithms: Vec<String>,
+    pub sender_constraint: SenderConstraint,
     pub models: Option<Vec<String>>,
     pub rpm: u32,
     pub tpm: u64,
@@ -110,6 +151,7 @@ impl Provider {
             allowed_subjects: c.allowed_subjects.clone(),
             required_claims: c.required_claims.clone(),
             algorithms: c.algorithms.clone().unwrap_or_default(),
+            sender_constraint: c.sender_constraint,
             models: c.models.clone(),
             rpm: c.rpm,
             tpm: c.tpm,
@@ -150,6 +192,7 @@ impl Provider {
                 .collect(),
             required_claims: BTreeMap::from([("tid".to_string(), tenants)]),
             algorithms: c.algorithms.clone().unwrap_or_default(),
+            sender_constraint: c.sender_constraint,
             models: c.models.clone(),
             rpm: c.rpm,
             tpm: c.tpm,
@@ -231,6 +274,13 @@ impl Provider {
             .iter()
             .find_map(|c| claim(claims, c).and_then(Value::as_str))
             .unwrap_or(subject);
+        let confirmation = match self.sender_constraint {
+            SenderConstraint::Off => Confirmation::default(),
+            SenderConstraint::Verify => Confirmation::from_claims(claims)?,
+            SenderConstraint::Required => Some(Confirmation::from_claims(claims)?)
+                .filter(|c| !c.is_empty())
+                .ok_or(TokenError::Binding)?,
+        };
         let roles = strings(claim(claims, &self.roles_claim));
         let mut scopes = strings(claims.get("scope"));
         scopes.extend(strings(claims.get("scp")));
@@ -265,6 +315,7 @@ impl Provider {
             roles,
             scopes,
             claims: flat_claims,
+            confirmation,
         })
     }
 }
@@ -977,6 +1028,7 @@ mod tests {
             max_concurrency: 4,
             jwks_url,
             algorithms: None,
+            sender_constraint: SenderConstraint::Verify,
         })
     }
 
@@ -1109,6 +1161,41 @@ mod tests {
                 Err(TokenError::UnsupportedAlgorithm)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn bound_tokens_carry_their_confirmation() {
+        let key = TestKey::p256("e");
+        let server = idp(&[&key], None).await;
+        let thumb = "A".repeat(43);
+        let validator = |sender_constraint| {
+            let mut provider = generic("idp", &server.base);
+            provider.sender_constraint = sender_constraint;
+            Validator::new(vec![provider], wafi_http::client::Client::new()).unwrap()
+        };
+        let v = validator(SenderConstraint::Verify);
+        let plain = claims(&server.base, "u");
+        assert!(v.validate(&key.sign(&plain)).await.unwrap().confirmation.is_empty());
+        let mut bound = plain.clone();
+        bound["cnf"] = json!({"x5t#S256": thumb});
+        let principal = v.validate(&key.sign(&bound)).await.unwrap();
+        assert_eq!(principal.confirmation.x5t_s256.as_deref(), Some(thumb.as_str()));
+        // A binding that cannot be checked is refused, not ignored.
+        for cnf in [
+            json!({"jwk": {}}),
+            json!({"x5t#S256": 7}),
+            json!({"jkt": "short"}),
+            json!("x5t#S256"),
+        ] {
+            let mut c = plain.clone();
+            c["cnf"] = cnf;
+            assert_eq!(v.validate(&key.sign(&c)).await, Err(TokenError::Binding));
+        }
+        let v = validator(SenderConstraint::Required);
+        assert_eq!(v.validate(&key.sign(&plain)).await, Err(TokenError::Binding));
+        assert!(v.validate(&key.sign(&bound)).await.is_ok());
+        let v = validator(SenderConstraint::Off);
+        assert!(v.validate(&key.sign(&bound)).await.unwrap().confirmation.is_empty());
     }
 
     #[tokio::test]

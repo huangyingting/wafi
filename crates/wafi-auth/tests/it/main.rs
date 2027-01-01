@@ -5,6 +5,7 @@
 //! configuration first would otherwise fix to the bare core.
 
 mod admin_signin;
+mod bound_tokens;
 mod common;
 mod credentials;
 mod oauth_tokens;

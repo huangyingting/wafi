@@ -37,7 +37,7 @@ use wafi_core::sites::Site;
 use wafi_http::router::{IntoResponse, Request, Response, Router, State, post};
 use wafi_http_types::{HeaderValue, StatusCode};
 
-use crate::authenticate::{AuthError, Methods};
+use crate::authenticate::{AuthError, Methods, Transport};
 use crate::config::{AuthConfig, CONFIG_KEYS, SiteAuth};
 use crate::keys::{KeyEntry, KeyFile, KeyStore, new_key};
 use crate::lockout::AuthLockoutTracker;
@@ -317,7 +317,18 @@ impl Authenticator for Authenticate {
                     strike: false,
                 });
             }
-            match authenticate::authenticate(auth, req.headers(), methods).await {
+            let tls = req
+                .extensions()
+                .get::<Arc<wafi_core::edge::TlsInfo>>()
+                .cloned();
+            let transport = Transport {
+                client_cert: tls
+                    .as_deref()
+                    .and_then(|t| t.client_cert.as_ref())
+                    .and_then(|c| c.chain.first())
+                    .map(|der| &der[..]),
+            };
+            match authenticate::authenticate_request(auth, req.headers(), methods, transport).await {
                 Ok(verified) => {
                     let entry = verified.entry;
                     if let Some(s) = site_auth {

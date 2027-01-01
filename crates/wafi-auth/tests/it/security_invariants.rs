@@ -317,6 +317,7 @@ fn auth_config_ssrf_scheme_and_validation_matrix() {
         tpm: 10_000,
         max_concurrency: 4,
         algorithms: None,
+        sender_constraint: Default::default(),
     };
 
     for bad_url in hostile_urls {
@@ -357,6 +358,7 @@ fn auth_config_ssrf_scheme_and_validation_matrix() {
                 audiences: vec!["api://app".into()],
                 jwks_url: bad_url.into(),
                 algorithms: None,
+                sender_constraint: Default::default(),
                 required_roles: vec![],
                 allowed_object_ids: vec![],
                 models: None,

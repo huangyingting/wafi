@@ -7,6 +7,21 @@ use std::path::PathBuf;
 use anyhow::ensure;
 use serde::Deserialize;
 
+/// Tokens bound to their sender (the `cnf` claim): to the client certificate
+/// (`x5t#S256`, RFC 8705) or to a DPoP key (`jkt`, RFC 9449).
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SenderConstraint {
+    /// A bound token is accepted only with its proof; unbound ones as bearer
+    /// tokens.
+    #[default]
+    Verify,
+    /// Every token must be bound, and proven.
+    Required,
+    /// `cnf` is ignored: bound tokens are accepted as bearer tokens.
+    Off,
+}
+
 /// The top-level keys this module owns in the gateway configuration.
 pub const CONFIG_KEYS: &[&str] = &["keys_file", "auth_lockout", "entra", "oauth", "admin_auth"];
 
@@ -245,6 +260,8 @@ pub struct Entra {
     /// Signature algorithms accepted on its tokens (`RS256`, `ES256`, ...);
     /// every supported asymmetric one when absent.
     pub algorithms: Option<Vec<String>>,
+    #[serde(default)]
+    pub sender_constraint: SenderConstraint,
 }
 
 /// An OAuth 2.0 / OpenID Connect provider (Okta, Auth0, Keycloak, Amazon
@@ -291,6 +308,9 @@ pub struct OAuth {
     /// Signature algorithms accepted on its JWTs (`RS256`, `ES256`, ...);
     /// every supported asymmetric one when absent.
     pub algorithms: Option<Vec<String>>,
+    /// Whether tokens bound to their sender must be proven.
+    #[serde(default)]
+    pub sender_constraint: SenderConstraint,
     /// Models this provider's callers may use; all when absent.
     pub models: Option<Vec<String>>,
     /// Limits per caller.

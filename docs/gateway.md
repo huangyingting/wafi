@@ -2118,6 +2118,25 @@ How tokens are checked:
 * **Quotas.** Each caller (`<provider>:<subject>`) gets the provider's
   `models`, `rpm`, `tpm` and `max_concurrency`.
 
+**Sender-constrained tokens.** A token whose `cnf` claim binds it to its
+sender is accepted only with the proof:
+
+* `x5t#S256` (certificate-bound, [RFC 8705](https://www.rfc-editor.org/rfc/rfc8705)):
+  the request must come over a connection whose client certificate has that
+  SHA-256 thumbprint. The site needs `client_certs` (client certificates,
+  under [TLS](#tls)), so the edge asks for and verifies one.
+
+A `cnf` the gateway cannot check refuses the token. Per provider (and
+`[entra]`), `sender_constraint` says how strict this is:
+
+| `sender_constraint` | Unbound tokens | Bound tokens |
+| --- | --- | --- |
+| `"verify"` (default) | accepted | accepted with their proof |
+| `"required"` | refused | accepted with their proof |
+| `"off"` | accepted | accepted without proof (`cnf` ignored) |
+
+The admin API and console accept no bound tokens.
+
 `[entra]` above is a preset of the same validator: Entra issuers of the
 listed tenants, Entra's keys, the `tid` claim and the object ID as subject
 (`entra:<oid>`).
