@@ -181,7 +181,7 @@ body callback, for plugins with `request_body = true`, and count against
 `[edge] max_buffered_body_bytes` until the request is served (503 when that is
 full). Response bodies are
 handed over chunk by chunk as they stream, so event streams keep streaming
-unless the plugin pauses.
+unless the plugin pauses; the response's trailers follow the body.
 
 ### Order, and the WAF re-check
 

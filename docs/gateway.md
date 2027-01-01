@@ -1697,7 +1697,8 @@ plugins = []                      # none here
   * Request bodies are handed over whole, up to `max_body_bytes`: the WAF
     reads them whole anyway.
   * Response bodies stream: the plugin gets each chunk as it arrives and
-    may change it, so event streams and LLM completions keep streaming.
+    may change it, so event streams and LLM completions keep streaming. The
+    response's trailers (gRPC's `grpc-status`) follow the body.
   * A plugin that needs the whole body pauses until the last chunk, as in
     Envoy. The data held back is capped at 16 MiB.
   * Once the response has started, a plugin can no longer replace it: an

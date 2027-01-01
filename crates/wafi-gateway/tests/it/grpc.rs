@@ -1106,3 +1106,67 @@ deny_methods = ["test.Echo/Fail"]
         );
     }
 }
+
+/// A plugin that reads response bodies gets the messages; the trailers
+/// (`grpc-status`) still reach the client, after them.
+#[tokio::test]
+async fn trailers_pass_through_plugins_that_read_response_bodies() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let up = grpc_server(seen.clone()).await;
+    let plugin = crate::plugins::sdk_plugin();
+    let sites = format!(
+        r#"
+[[plugins]]
+name = "whole"
+file = "{plugin}"
+response_body = true
+
+[[plugins]]
+name = "stream"
+file = "{plugin}"
+response_body = true
+configuration = "stream=upper"
+
+[[sites]]
+name = "whole"
+hosts = ["whole.test"]
+kind = "proxy"
+upstreams = ["http://{{up}}"]
+grpc = true
+plugins = ["whole"]
+
+[[sites]]
+name = "stream"
+hosts = ["stream.test"]
+kind = "proxy"
+upstreams = ["http://{{up}}"]
+grpc = true
+plugins = ["stream"]
+"#,
+        plugin = plugin.display()
+    );
+    let gw = gateway(&sites, up).await;
+    let none = Duration::ZERO;
+    for (host, reply) in [
+        ("whole.test", "echo:hi:127.0.0.1"),
+        ("stream.test", "ECHO:HI:127.0.0.1"),
+    ] {
+        let out = call(gw.addr, host, "/test.Echo/Unary", &[b"hi"], none, &[]).await;
+        assert_eq!(out.messages, [reply], "{host}: {out:?}");
+        assert_eq!(out.status.as_deref(), Some("0"), "{host}: {out:?}");
+        // A response without a body keeps the status in its headers.
+        let out = call(gw.addr, host, "/test.Echo/Fail", &[b"x"], none, &[]).await;
+        assert_eq!(out.status.as_deref(), Some("3"), "{host}: {out:?}");
+    }
+    let out = call(
+        gw.addr,
+        "stream.test",
+        "/test.Echo/Stream",
+        &[b"a", b"b"],
+        Duration::from_millis(50),
+        &[],
+    )
+    .await;
+    assert_eq!(out.messages, ["A", "B"]);
+    assert_eq!(out.status.as_deref(), Some("0"), "{out:?}");
+}

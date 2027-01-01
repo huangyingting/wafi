@@ -15,7 +15,7 @@ use wafi_gateway::{Settings, build};
 use wafi_mock_llm::{AppState as MockState, Args as MockArgs};
 
 /// wafi-wasm's test plugin (official Rust SDK), built once.
-fn sdk_plugin() -> PathBuf {
+pub(crate) fn sdk_plugin() -> PathBuf {
     static BUILD: Once = Once::new();
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../wafi-wasm/tests/plugin");
     BUILD.call_once(|| {

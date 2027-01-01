@@ -1,7 +1,8 @@
 //! Runs a site's filters (plugins) around it: request filters in order
 //! before the site, response filters in reverse order after it, response
-//! bodies chunk by chunk as they stream. A filter that fails stops the
-//! request (fail closed): a plugin may be a security control.
+//! bodies chunk by chunk as they stream (their trailers after them). A
+//! filter that fails stops the request (fail closed): a plugin may be a
+//! security control.
 //!
 //! Filters run after the WAF has judged the request's head, so what they
 //! change in it is judged again: by the WAF's body phase when that is still
@@ -15,6 +16,8 @@ use bytes::Bytes;
 use wafi_http::Body;
 use wafi_http::router::Request;
 use wafi_http::router::{IntoResponse, Response};
+use wafi_http_types::body::Frame;
+use wafi_http_types::body::util::{BodyExt, StreamBody};
 use wafi_http_types::request::Parts;
 use wafi_http_types::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 
@@ -165,7 +168,8 @@ where
     parts.headers.remove(header::CONTENT_LENGTH);
     let names: Vec<String> = filters.iter().map(|f| f.name().to_string()).collect();
     let state = BodyState {
-        inner: body.into_data_stream(),
+        inner: body,
+        trailers: None,
         streams: streams
             .into_iter()
             .zip(wants)
@@ -175,29 +179,41 @@ where
         request_id: ctx.request_id,
         done: false,
     };
-    Response::from_parts(
-        parts,
-        Body::from_stream(wafi_common::future::stream::unfold(state, next_chunk)),
-    )
+    let frames = wafi_common::future::stream::unfold(state, next_frame);
+    Response::from_parts(parts, Body::new(StreamBody::new(frames)))
 }
 
 /// A response body on its way through the filters. Dropped (and the
 /// filters' views of the request with it) when the body ends.
 struct BodyState {
-    inner: wafi_http::body::BodyDataStream,
+    inner: Body,
+    /// The trailer section, sent after the last data.
+    trailers: Option<HeaderMap>,
     streams: Vec<(Box<dyn crate::ext::FilterStream>, bool, String)>,
     request_id: String,
     done: bool,
 }
 
-async fn next_chunk(mut st: BodyState) -> Option<(Result<Bytes, std::io::Error>, BodyState)> {
-    use wafi_common::future::StreamExt;
+type NextFrame = Option<(Result<Frame<Bytes>, std::io::Error>, BodyState)>;
+
+async fn next_frame(mut st: BodyState) -> NextFrame {
     if st.done {
         return None;
     }
+    if let Some(trailers) = st.trailers.take() {
+        st.done = true;
+        return Some((Ok(Frame::trailers(trailers)), st));
+    }
     loop {
-        let (chunk, end) = match st.inner.next().await {
-            Some(Ok(chunk)) => (chunk, false),
+        let (chunk, end) = match st.inner.frame().await {
+            Some(Ok(frame)) => match frame.into_data() {
+                Ok(data) => (data, false),
+                // The trailer section ends the body.
+                Err(frame) => {
+                    st.trailers = frame.into_trailers().ok();
+                    (Bytes::new(), true)
+                }
+            },
             Some(Err(e)) => {
                 st.done = true;
                 return Some((Err(std::io::Error::other(e)), st));
@@ -218,12 +234,16 @@ async fn next_chunk(mut st: BodyState) -> Option<(Result<Bytes, std::io::Error>,
                 }
             }
         }
-        if end {
+        if end && data.is_empty() {
             st.done = true;
-            return (!data.is_empty()).then_some((Ok(data), st));
+            return st
+                .trailers
+                .take()
+                .map(|trailers| (Ok(Frame::trailers(trailers)), st));
         }
         if !data.is_empty() {
-            return Some((Ok(data), st));
+            st.done = end && st.trailers.is_none();
+            return Some((Ok(Frame::data(data)), st));
         }
     }
 }
