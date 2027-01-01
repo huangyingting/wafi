@@ -645,6 +645,22 @@ mod tests {
     }
 
     #[test]
+    fn sampling_reads_the_cpu_and_takes_the_rest_as_given() {
+        let o = overload(OverloadConfig {
+            cpu_stall: Thresholds::default(),
+            cpu_busy: Thresholds::default(),
+            ..OverloadConfig::default()
+        });
+        for _ in 0..2 {
+            assert_eq!(o.sample(Some(10.0), 10.0, Level::Normal), Level::Normal);
+        }
+        assert_eq!(o.sample(Some(99.0), 10.0, Level::Normal), Level::Critical);
+        let readings = o.snapshot().readings;
+        assert_eq!(readings.fds, Some(99.0));
+        assert!(readings.cpu_stall.is_some() || readings.cpu_busy.is_some());
+    }
+
+    #[test]
     fn reads_pressure_stall_information() {
         let text = "some avg10=12.34 avg60=1.00 avg300=0.50 total=100\n\
                     full avg10=2.00 avg60=0.00 avg300=0.00 total=1\n";

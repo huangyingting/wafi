@@ -788,7 +788,9 @@ where
             },
         );
         self.requests += 1;
-        if self.requests == self.config.max_requests || self.hooks.close_connection() {
+        if self.requests == self.config.max_requests
+            || (matches!(self.drain_state, DrainState::None) && self.hooks.close_connection())
+        {
             self.close_for_cap();
         }
     }
