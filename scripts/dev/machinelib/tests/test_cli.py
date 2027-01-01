@@ -25,7 +25,7 @@ class CliTest(unittest.TestCase):
         self.assertIn("build  ghcr.io/huangyingting/", out)
         code, out, _ = run("image", "--json")
         self.assertEqual(code, 0)
-        self.assertEqual({r["class"] for r in json.loads(out)["classes"]}, {"build", "quiet", "rig", "fuzz"})
+        self.assertEqual({r["class"] for r in json.loads(out)["classes"]}, {"build", "quiet", "rig", "fuzz", "soak"})
 
     def test_usage_errors_exit_2(self):
         cases = [

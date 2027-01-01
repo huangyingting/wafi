@@ -568,6 +568,14 @@ impl Transaction {
         Ok(())
     }
 
+    /// Drop the protocol values, to ask about another message's
+    /// ([`protocol_values_could_match`](Self::protocol_values_could_match)).
+    pub fn clear_protocol_values(&mut self) {
+        self.request.gql_args.clear();
+        self.request.gql_vars.clear();
+        self.request.grpc_fields.clear();
+    }
+
     /// Process request body (Phase 2).
     pub fn process_request_body(&mut self) -> Result<()> {
         self.phase = Phase::RequestBody;
@@ -1040,15 +1048,22 @@ impl Transaction {
         self.matched_rules.as_slice(&self.ruleset)
     }
 
+    /// [`matched_rules`](Self::matched_rules) from index `from` on, without
+    /// building that list (a refusal asks only for a few of them).
+    pub fn matched_rule_ids(&self, from: usize) -> impl Iterator<Item = &str> {
+        self.matched_rules.ids(&self.ruleset).skip(from)
+    }
+
     /// The rules matched from index `from` of
     /// [`matched_rules`](Self::matched_rules) on whose action a
     /// `ctl:wafiRuleAction…` replaced, with it.
     pub fn rule_actions_since(&self, from: usize) -> impl Iterator<Item = (&str, RuleAction)> {
-        let matched = self.matched_rules();
         self.rule_action_matches
             .iter()
             .filter(move |(at, _)| *at >= from)
-            .filter_map(move |(at, action)| Some((matched.get(*at)?.as_str(), *action)))
+            .filter_map(move |(at, action)| {
+                Some((self.matched_rules().get(*at)?.as_str(), *action))
+            })
     }
 
     /// Whether any match so far had the rule action `action`.

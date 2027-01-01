@@ -7,7 +7,6 @@ use super::truncate;
 use crate::App;
 use crate::ext::Category;
 use crate::ext::ErrorInfo;
-use crate::ext::Gateway;
 use crate::ext::SiteHandler;
 use crate::ext::render_error;
 use crate::reqlog::RequestRecord;
@@ -91,7 +90,7 @@ pub(super) fn as_grpc(grpc: bool, response: Response, message: &str) -> Response
 /// Count and log a request refused before its site served it.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn refused(
-    gw: &Gateway,
+    app: &App,
     handler: Option<&dyn SiteHandler>,
     ctx: &RequestContext,
     req: &Request,
@@ -101,7 +100,6 @@ pub(super) fn refused(
     waf: Option<String>,
     started: Option<Instant>,
 ) -> Response {
-    let app = &gw.app;
     if !ctx.tap {
         app.metrics.rejected.with_label_values(&[reason]).inc();
     }

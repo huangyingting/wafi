@@ -355,6 +355,29 @@ impl<K: Hash + Eq, V, S: BuildHasher> ShardedMap<K, V, S> {
         self.shards.iter().map(|s| read(s).entries.len()).sum()
     }
 
+    /// Shows `visit` at most `limit` entries, so that a full map can choose
+    /// one to drop without being read whole. `cursor` says where to start: a
+    /// caller that adds one each time goes round every shard and entry. The
+    /// number shown.
+    pub fn sample(&self, cursor: usize, limit: usize, mut visit: impl FnMut(&K, &V)) -> usize {
+        let shards = self.shards.len();
+        let mut left = limit;
+        for step in 0..shards {
+            if left == 0 {
+                break;
+            }
+            let shard = read(&self.shards[cursor.wrapping_add(step) % shards]);
+            let len = shard.entries.len();
+            let from = (cursor / shards).wrapping_mul(limit);
+            for i in 0..len.min(left) {
+                let slot = &shard.entries[from.wrapping_add(i) % len];
+                visit(&slot.key, &slot.value);
+            }
+            left = left.saturating_sub(len);
+        }
+        limit - left
+    }
+
     pub fn is_empty(&self) -> bool {
         self.shards.iter().all(|s| read(s).entries.is_empty())
     }
@@ -727,6 +750,25 @@ impl<'a, K, V, S> Iterator for IterMut<'a, K, V, S> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn samples_are_bounded_and_go_round_every_entry() {
+        let m: ShardedMap<u32, u32> = ShardedMap::new();
+        m.sample(7, 4, |_, _| panic!("empty"));
+        for i in 0..3000 {
+            m.insert(i, i);
+        }
+        let mut seen = std::collections::HashSet::new();
+        for cursor in 0..20_000 {
+            let mut n = 0;
+            let shown = m.sample(cursor, 8, |k, _| {
+                n += 1;
+                seen.insert(*k);
+            });
+            assert_eq!((n, shown), (8, 8));
+        }
+        assert_eq!(seen.len(), 3000);
+    }
 
     #[test]
     fn behaves_as_a_map() {

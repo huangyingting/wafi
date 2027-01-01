@@ -10,7 +10,7 @@
 //! or a read-only replica) stays in force here and is written again until
 //! Redis takes it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -72,6 +72,12 @@ fn default_collections_sync() -> u64 {
 
 /// Changes waiting for Redis beyond this many are not kept.
 const MAX_UNSHARED: usize = 1 << 16;
+
+/// The hash of what was removed on purpose: by change key, when.
+const REMOVED: &str = "removed";
+/// How long a removal is remembered: an instance away longer may bring the
+/// entry back.
+const REMOVAL_KEPT_SECS: u64 = 7 * 86_400;
 
 impl RedisConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -292,65 +298,88 @@ fn lapsed(change: &Message, now: u64) -> bool {
 }
 
 impl Snapshot {
-    /// When the entry under `key` was made, if it is there.
-    fn made(&self, key: &str) -> Option<u64> {
-        let (kind, name) = key.split_once(':').unwrap_or((key, ""));
-        match kind {
-            "ban" => self
-                .bans
-                .iter()
-                .find(|b| ban_field(b) == name)
-                .map(|b| b.created),
-            "throttle" => self
-                .throttles
-                .iter()
-                .find(|t| super::ipset::client_key(t.ip).to_string() == name)
-                .map(|t| t.created),
-            "ja4" => self
-                .ja4_bans
-                .iter()
-                .find(|b| b.ja4 == name)
-                .map(|b| b.created),
-            "asn" => self
-                .asn_flags
-                .iter()
-                .find(|f| f.asn.to_string() == name)
-                .map(|f| f.created),
-            _ => self.under_attack.as_ref().map(|m| m.since),
+    /// When each entry here was made, by change key: one pass over the
+    /// lists, for a caller that looks up many.
+    fn index(&self) -> HashMap<String, u64> {
+        self.changes()
+            .filter_map(|change| Some((change_key(&change)?, made(&change)?)))
+            .collect()
+    }
+
+    /// The entries, as the changes that would make them.
+    fn changes(&self) -> impl Iterator<Item = Message> + '_ {
+        let bans = self
+            .bans
+            .iter()
+            .map(|ban| Message::Ban { ban: ban.clone() });
+        let throttles = self.throttles.iter().map(|t| Message::Throttle {
+            throttle: t.clone(),
+        });
+        let ja4 = self
+            .ja4_bans
+            .iter()
+            .map(|ban| Message::Ja4Ban { ban: ban.clone() });
+        let asn = self
+            .asn_flags
+            .iter()
+            .map(|flag| Message::Asn { flag: flag.clone() });
+        let mode = self.under_attack.iter().map(|m| Message::UnderAttack {
+            mode: Some(m.clone()),
+        });
+        bans.chain(throttles).chain(ja4).chain(asn).chain(mode)
+    }
+
+    /// Take into this snapshot (Redis's) what `local` holds and Redis lost:
+    /// neither there, nor removed since it was made. Returns what was taken.
+    /// `local` holds one entry for a key at most.
+    pub fn keep_lost(&mut self, local: &Snapshot, now: u64) -> Vec<Message> {
+        let here = self.index();
+        let lost: Vec<Message> = local
+            .changes()
+            .filter(|change| !lapsed(change, now))
+            .filter(|change| {
+                change_key(change).is_some_and(|key| {
+                    !here.contains_key(&key) && self.removed.get(&key).copied() < made(change)
+                })
+            })
+            .collect();
+        for change in &lost {
+            self.add(change);
+        }
+        lost
+    }
+
+    /// Make this snapshot show `changes`, at most one for each key, in one
+    /// pass over its lists.
+    fn apply_all(&mut self, changes: &[&Message]) {
+        let changed: HashSet<String> = changes.iter().filter_map(|c| change_key(c)).collect();
+        let client = super::ipset::client_key;
+        self.bans
+            .retain(|b| !changed.contains(&format!("ban:{}", ban_field(b))));
+        self.throttles
+            .retain(|t| !changed.contains(&format!("throttle:{}", client(t.ip))));
+        self.ja4_bans
+            .retain(|b| !changed.contains(&format!("ja4:{}", b.ja4)));
+        self.asn_flags
+            .retain(|f| !changed.contains(&format!("asn:{}", f.asn)));
+        for change in changes {
+            self.add(change);
         }
     }
 
-    /// Make this snapshot show `change`.
-    fn apply(&mut self, change: &Message) {
-        let client = |ip: &IpAddr| super::ipset::client_key(*ip);
+    /// Add the entry `change` makes, where none is held under its key.
+    fn add(&mut self, change: &Message) {
         match change {
-            Message::Ban { ban } => {
-                let field = ban_field(ban);
-                self.bans.retain(|b| ban_field(b) != field);
-                self.bans.push(ban.clone());
-            }
-            Message::Unban { ip, prefix_len } => {
-                let field = unban_field(*ip, *prefix_len);
-                self.bans.retain(|b| ban_field(b) != field);
-            }
-            Message::Throttle { throttle } => {
-                self.throttles
-                    .retain(|t| client(&t.ip) != client(&throttle.ip));
-                self.throttles.push(throttle.clone());
-            }
-            Message::Unthrottle { ip } => self.throttles.retain(|t| client(&t.ip) != client(ip)),
-            Message::Ja4Ban { ban } => {
-                self.ja4_bans.retain(|b| b.ja4 != ban.ja4);
-                self.ja4_bans.push(ban.clone());
-            }
-            Message::Ja4Unban { ja4 } => self.ja4_bans.retain(|b| b.ja4 != *ja4),
-            Message::Asn { flag } => {
-                self.asn_flags.retain(|f| f.asn != flag.asn);
-                self.asn_flags.push(flag.clone());
-            }
-            Message::AsnClear { asn } => self.asn_flags.retain(|f| f.asn != *asn),
+            Message::Ban { ban } => self.bans.push(ban.clone()),
+            Message::Throttle { throttle } => self.throttles.push(throttle.clone()),
+            Message::Ja4Ban { ban } => self.ja4_bans.push(ban.clone()),
+            Message::Asn { flag } => self.asn_flags.push(flag.clone()),
             Message::UnderAttack { mode } => self.under_attack = mode.clone(),
-            Message::Score { .. }
+            Message::Unban { .. }
+            | Message::Unthrottle { .. }
+            | Message::Ja4Unban { .. }
+            | Message::AsnClear { .. }
+            | Message::Score { .. }
             | Message::Patches
             | Message::Policy { .. }
             | Message::ApiContract { .. }
@@ -362,6 +391,8 @@ impl Snapshot {
 /// Everything the instances enforce together.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
+    /// What was removed on purpose (read from Redis): when, by change key.
+    pub removed: BTreeMap<String, u64>,
     pub bans: Vec<Ban>,
     pub throttles: Vec<Throttle>,
     pub ja4_bans: Vec<Ja4Ban>,
@@ -371,6 +402,8 @@ pub struct Snapshot {
 
 /// The Redis hash field of a ban: the client key, or the network.
 fn ban_field(ban: &Ban) -> String {
+    #[cfg(test)]
+    tests::FIELDS.with(|n| n.set(n.get() + 1));
     match ban.prefix_len {
         Some(_) => ban.network().to_string(),
         None => super::ipset::client_key(ban.ip).to_string(),
@@ -550,18 +583,23 @@ impl Shared {
     /// does not undo them; those a newer entry there replaced are dropped.
     pub fn overlay(&self, snapshot: &mut Snapshot) {
         let now = super::state::now();
+        let there = snapshot.index();
         let mut outbox = self.outbox.lock().unwrap();
         outbox.entries.retain(|key, u| match &u.change {
             Pending::Change(change) => {
-                !lapsed(change, now) && snapshot.made(key).is_none_or(|made| made <= u.at)
+                !lapsed(change, now) && there.get(key).is_none_or(|made| *made <= u.at)
             }
             Pending::Contract { .. } => true,
         });
-        for entry in outbox.entries.values() {
-            if let Pending::Change(change) = &entry.change {
-                snapshot.apply(change);
-            }
-        }
+        let waiting: Vec<&Message> = outbox
+            .entries
+            .values()
+            .filter_map(|entry| match &entry.change {
+                Pending::Change(change) => Some(change),
+                Pending::Contract { .. } => None,
+            })
+            .collect();
+        snapshot.apply_all(&waiting);
         self.unshared.set(outbox.entries.len() as i64);
     }
 
@@ -794,9 +832,54 @@ impl Shared {
         self.publish(&conn, message).await
     }
 
+    /// Record that the entry under `key` is removed on purpose, before it
+    /// goes: an instance that still holds it then drops it, rather than
+    /// taking Redis to have lost it.
+    pub(super) async fn record_removal(&self, conn: &Client, key: &str) -> anyhow::Result<()> {
+        let at = super::state::now().to_string();
+        conn.hset(&self.key(REMOVED), key, &at).await
+    }
+
+    /// The removals remembered; older ones are forgotten.
+    pub(super) async fn removals(
+        &self,
+        conn: &Client,
+        now: u64,
+    ) -> anyhow::Result<BTreeMap<String, u64>> {
+        let mut removed = BTreeMap::new();
+        let mut old = Vec::new();
+        for (key, at) in conn.hgetall(&self.key(REMOVED)).await? {
+            match at.parse::<u64>() {
+                Ok(at) if at.saturating_add(REMOVAL_KEPT_SECS) > now => {
+                    removed.insert(key, at);
+                }
+                _ => old.push(key),
+            }
+        }
+        if let Err(e) = conn.hdel(&self.key(REMOVED), &old).await {
+            tracing::debug!(error = %format!("{e:#}"), "old removals not forgotten");
+        }
+        Ok(removed)
+    }
+
+    /// Write what Redis had lost; once one write fails, the rest wait.
+    pub async fn write_back(&self, changes: Vec<Message>) {
+        let mut down = false;
+        for change in changes {
+            if !down {
+                down = !self.share(change).await;
+            } else if let Some(key) = change_key(&change) {
+                self.settle(key, Some(Pending::Change(change)));
+            }
+        }
+    }
+
     /// Remove an entry from a shared table and announce it.
     async fn remove(&self, table: &str, field: &str, message: &Message) -> anyhow::Result<()> {
         let conn = self.connection().await?;
+        if let Some(key) = change_key(message) {
+            self.record_removal(&conn, &key).await?;
+        }
         conn.hdel(&self.key(table), &[field]).await?;
         self.publish(&conn, message).await
     }
@@ -925,7 +1008,10 @@ impl Shared {
                 )
                 .await?;
             }
-            None => conn.del(&self.key("under_attack")).await?,
+            None => {
+                self.record_removal(&conn, "under_attack").await?;
+                conn.del(&self.key("under_attack")).await?;
+            }
         }
         self.publish(
             &conn,
@@ -946,7 +1032,8 @@ impl Shared {
     pub async fn snapshot(&self, now: u64) -> anyhow::Result<Snapshot> {
         let conn = self.connection().await?;
         let under_attack = conn.get(&self.key("under_attack")).await?;
-        Ok(Snapshot {
+        let mut snapshot = Snapshot {
+            removed: BTreeMap::new(),
             bans: self.live(&conn, "bans", now).await?,
             throttles: self.live(&conn, "throttles", now).await?,
             ja4_bans: self.live(&conn, "ja4_bans", now).await?,
@@ -954,45 +1041,10 @@ impl Shared {
             under_attack: under_attack
                 .and_then(|m| wafi_common::json::from_str::<UnderAttack>(&m).ok())
                 .filter(|m| m.until > now),
-        })
-    }
-
-    /// Upload what only this instance knows (e.g. from its state files).
-    pub async fn seed(&self, local: &Snapshot) -> anyhow::Result<()> {
-        let conn = self.connection().await?;
-        for ban in &local.bans {
-            conn.hset_nx(
-                &self.key("bans"),
-                &ban_field(ban),
-                &wafi_common::json::to_string(ban)?,
-            )
-            .await?;
-        }
-        for throttle in &local.throttles {
-            conn.hset_nx(
-                &self.key("throttles"),
-                &super::ipset::client_key(throttle.ip).to_string(),
-                &wafi_common::json::to_string(throttle)?,
-            )
-            .await?;
-        }
-        for ban in &local.ja4_bans {
-            conn.hset_nx(
-                &self.key("ja4_bans"),
-                &ban.ja4,
-                &wafi_common::json::to_string(ban)?,
-            )
-            .await?;
-        }
-        for flag in &local.asn_flags {
-            conn.hset_nx(
-                &self.key("asn_flags"),
-                &flag.asn.to_string(),
-                &wafi_common::json::to_string(flag)?,
-            )
-            .await?;
-        }
-        Ok(())
+        };
+        // After the tables: what went between the reads is then listed here.
+        snapshot.removed = self.removals(&conn, now).await?;
+        Ok(snapshot)
     }
 
     /// Add to a client's shared reputation; its new value. `now_ms` and
@@ -1172,6 +1224,49 @@ pub async fn attempt<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Ban fields made on this thread: the work of comparing bans.
+        pub(super) static FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn a_resync_reads_each_entry_a_fixed_number_of_times() {
+        const N: usize = 2000;
+        let shared = shared();
+        let now = super::super::state::now();
+        let bans: Vec<Ban> = (0..N as u32)
+            .map(|i| ban(&std::net::Ipv4Addr::from(0x0a00_0000 + i).to_string(), now))
+            .collect();
+        let local = Snapshot {
+            bans: bans.clone(),
+            ..Default::default()
+        };
+        // Redis as it was, holding half, and flushed.
+        for held in [N, N / 2, 0] {
+            let mut redis = Snapshot {
+                bans: bans[..held].to_vec(),
+                ..Default::default()
+            };
+            FIELDS.set(0);
+            assert_eq!(redis.keep_lost(&local, now).len(), N - held);
+            assert_eq!(redis.bans.len(), N);
+            assert!(FIELDS.get() <= 3 * N, "{held} held: {}", FIELDS.get());
+        }
+        // Every ban waiting for Redis, over one that holds them all.
+        for ban in &bans {
+            let change = Message::Ban { ban: ban.clone() };
+            shared.settle(change_key(&change).unwrap(), Some(Pending::Change(change)));
+        }
+        let mut redis = Snapshot {
+            bans,
+            ..Default::default()
+        };
+        FIELDS.set(0);
+        shared.overlay(&mut redis);
+        assert_eq!(redis.bans.len(), N);
+        assert!(FIELDS.get() <= 3 * N, "overlay: {}", FIELDS.get());
+    }
 
     fn shared() -> Shared {
         let config = RedisConfig {

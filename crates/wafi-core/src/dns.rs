@@ -1,7 +1,9 @@
 //! A DNS stub resolver: questions to the system's recursive resolvers
 //! (`/etc/resolv.conf`) or configured ones, for what the gateway looks up
 //! itself (bot verification by reverse and forward DNS, DNS blocklists,
-//! ACME DNS-01 propagation). No cache: callers keep what they need.
+//! ACME DNS-01 propagation). [`Resolver`] keeps no answers;
+//! [`CachingResolver`] adds a cache that follows TTLs and serves stale
+//! addresses for a bounded time during an outage.
 //!
 //! UDP (with EDNS0 for answers up to 1232 bytes), over TCP when an answer
 //! comes truncated. Spoofed answers are refused as a stub resolver can:

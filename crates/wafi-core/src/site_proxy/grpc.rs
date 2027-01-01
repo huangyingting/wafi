@@ -1,5 +1,7 @@
 //! A gRPC call forwarded over HTTP/2, its frames judged on the way.
 
+mod messages;
+
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +12,7 @@ use wafi_http::router::Request;
 use wafi_http::router::Response;
 use wafi_http_types::StatusCode;
 
-use super::body_checks::body_phase;
+use super::body_checks::{Reported, body_phase};
 use super::headers::{
     add_credentials, client_span, forwarded_prefix, prepare, sign_origin, upstream_headers,
 };
@@ -20,6 +22,10 @@ use crate::security::RequestContext;
 use crate::security::audit::SecurityEvent;
 use crate::sites::{ProxyRoute, Site};
 use crate::waf::Mode;
+use messages::LaterMessages;
+
+/// A message refused by the WAF's rules, as the refusal of its call.
+const WAF_RULE: &str = "waf";
 
 /// A gRPC call: to the route's next upstream over HTTP/2, both ways
 /// streamed. A call is not retried elsewhere (its messages may be under
@@ -52,59 +58,70 @@ pub(super) async fn grpc(
             .extensions()
             .get::<crate::edge_guard::WafBodyPending>()
             .is_some();
+    // A blocking WAF refuses the call at a message it cannot be asked about.
+    let waf_blocks = waf_takes_values && waf.is_some_and(|(_, mode)| mode == Mode::Block);
+    // It judges every message of the call, reporting what they match once.
+    if waf_takes_values {
+        req.extensions_mut().insert(Reported::default());
+    }
     // Values are judged semantically only with the WAF's semantic rules on.
     let semantic = waf.is_some_and(|(w, _)| w.semantic);
     let mut waf_values: Vec<(String, String)> = Vec::new();
     if let Some(grpc_guard) = api.and_then(|a| a.grpc.as_ref()) {
         let req_path = req.uri().path().to_string();
         let block = grpc_guard.config.mode == crate::api::Mode::Block;
-        let path_or_enc_err: Result<Option<String>, crate::api::GrpcRefusal> =
-            match grpc_guard.inspect_path(&req_path) {
-                Err(refusal) => Err(refusal),
-                Ok(_) => {
-                    let mut enc_vals = req.headers().get_all("grpc-encoding").iter();
-                    match (enc_vals.next(), enc_vals.next()) {
-                        (None, _) => Ok(None),
-                        (Some(v), None) => match v.to_str() {
-                            Ok(s) => Ok(Some(s.trim().to_string())),
-                            Err(_) => Err(crate::api::GrpcRefusal {
-                                rule: "grpc.malformed_frame".into(),
-                                grpc_status: code::INVALID_ARGUMENT,
-                                message: "non-ASCII grpc-encoding header".into(),
-                                service: None,
-                                method: None,
-                            }),
-                        },
-                        (Some(_), Some(_)) => Err(crate::api::GrpcRefusal {
-                            rule: "grpc.malformed_frame".into(),
-                            grpc_status: code::INVALID_ARGUMENT,
-                            message: "duplicate grpc-encoding headers".into(),
-                            service: None,
-                            method: None,
-                        }),
-                    }
-                }
+        let mut enc_vals = req.headers().get_all("grpc-encoding").iter();
+        let unreadable = |message: &str| crate::api::GrpcRefusal {
+            rule: "grpc.malformed_frame".into(),
+            grpc_status: code::INVALID_ARGUMENT,
+            message: message.into(),
+            service: None,
+            method: None,
+        };
+        let encoding: Result<Option<String>, crate::api::GrpcRefusal> =
+            match (enc_vals.next(), enc_vals.next()) {
+                (None, _) => Ok(None),
+                (Some(v), None) => match v.to_str() {
+                    Ok(s) => Ok(Some(s.trim().to_string())),
+                    Err(_) => Err(unreadable("non-ASCII grpc-encoding header")),
+                },
+                (Some(_), Some(_)) => Err(unreadable("duplicate grpc-encoding headers")),
             };
-        match path_or_enc_err {
-            Err(refusal) => {
-                let event = SecurityEvent::new(
-                    ctx,
-                    req.method().as_str(),
-                    req.uri(),
-                    req.headers(),
-                    if block { "block" } else { "detect" },
-                    "api_grpc",
-                    if block { 403 } else { 0 },
-                )
-                .rule(&refusal.rule)
-                .detail(refusal.message.clone());
-                app.security.refused(event, ip, false).await;
-                if block {
-                    log.finish(app, site, 200, None, "rejected:api_grpc");
-                    return error(refusal.grpc_status, &refusal.message);
-                }
+        let at_head = grpc_guard
+            .inspect_path(&req_path)
+            .err()
+            .or_else(|| encoding.as_ref().err().cloned());
+        // Refused at its head and only observed: reported once, and read on
+        // only for the WAF, which judges every message.
+        let quiet = at_head.is_some();
+        if let Some(refusal) = at_head {
+            let event = SecurityEvent::new(
+                ctx,
+                req.method().as_str(),
+                req.uri(),
+                req.headers(),
+                if block { "block" } else { "detect" },
+                "api_grpc",
+                if block { 403 } else { 0 },
+            )
+            .rule(&refusal.rule)
+            .detail(refusal.message.clone());
+            app.security.refused(event, ip, false).await;
+            if block {
+                log.finish(app, site, 200, None, "rejected:api_grpc");
+                return error(refusal.grpc_status, &refusal.message);
             }
-            Ok(enc) => {
+        }
+        if waf_blocks && encoding.is_err() {
+            let head = (req.method().as_str(), req.uri(), req.headers());
+            let refusal = messages::unjudged(app, ctx, head, ip).await;
+            log.finish(app, site, 200, None, "rejected:waf");
+            return error(refusal.grpc_status, &refusal.message);
+        }
+        let read_on = (!quiet || waf_takes_values).then(|| encoding.unwrap_or(None));
+        match read_on {
+            None => {}
+            Some(enc) => {
                 let limits = &grpc_guard.config.limits;
                 let max_frame_wire = limits.max_message_bytes.saturating_add(5);
                 let max_buf_bytes = limits
@@ -140,10 +157,10 @@ pub(super) async fn grpc(
                 let mut passthrough = false;
 
                 // Pre-buffer synchronously until EOF or at least one complete
-                // gRPC frame is inspected (avoiding bidi-stream deadlocks
+                // gRPC frame is read (avoiding bidi-stream deadlocks
                 // while rejecting malformed/oversized/malicious unary frames
                 // before contacting upstream).
-                while frames_inspected == 0 && !eof && !passthrough {
+                while verified_frames.is_empty() && !eof && !passthrough {
                     match tokio::time::timeout(read_timeout, stream.next()).await {
                         Ok(Some(Ok(chunk))) => {
                             let mut rem: &[u8] = &chunk;
@@ -223,6 +240,13 @@ pub(super) async fn grpc(
                                         log.finish(app, site, 200, None, "rejected:api_grpc");
                                         return error(refusal.grpc_status, &refusal.message);
                                     }
+                                    if waf_blocks {
+                                        let head =
+                                            (parts.method.as_str(), &parts.uri, &parts.headers);
+                                        let refusal = messages::unjudged(app, ctx, head, ip).await;
+                                        log.finish(app, site, 200, None, "rejected:waf");
+                                        return error(refusal.grpc_status, &refusal.message);
+                                    }
                                     passthrough = true;
                                     verified_frames.push_back(buf.split().freeze());
                                     verified_frames.push_back(Bytes::copy_from_slice(rem));
@@ -249,6 +273,7 @@ pub(super) async fn grpc(
                                 rem = &rem[take..];
                                 if buf.len() == frame_wire {
                                     let frame = buf.split_to(frame_wire).freeze();
+                                    let mut read = None;
                                     let inspected = if waf_takes_values || !semantic {
                                         grpc_guard
                                             .extract_single_frame(
@@ -259,12 +284,7 @@ pub(super) async fn grpc(
                                                 &mut fields_decoded,
                                             )
                                             .map(|report| {
-                                                waf_values.extend(
-                                                    report
-                                                        .values
-                                                        .into_iter()
-                                                        .map(|v| (v.name, v.value)),
-                                                );
+                                                read = Some(report);
                                                 None
                                             })
                                     } else {
@@ -283,7 +303,7 @@ pub(super) async fn grpc(
                                         Ok(notice) => (notice, true),
                                         Err(refusal) => (Some(refusal), false),
                                     };
-                                    if let Some(refusal) = refusal {
+                                    if let Some(refusal) = refusal.filter(|_| !quiet) {
                                         // A notice (an incomplete inspection)
                                         // never blocks alone.
                                         let block = block && !notice;
@@ -302,6 +322,31 @@ pub(super) async fn grpc(
                                         if block {
                                             log.finish(app, site, 200, None, "rejected:api_grpc");
                                             return error(refusal.grpc_status, &refusal.message);
+                                        }
+                                    }
+                                    if waf_takes_values {
+                                        match grpc_guard.waf_values(
+                                            &req_path,
+                                            enc.as_deref(),
+                                            (compressed, &frame[5..]),
+                                            read,
+                                        ) {
+                                            Some(values) => waf_values.extend(values),
+                                            None if waf_blocks => {
+                                                let head = (
+                                                    parts.method.as_str(),
+                                                    &parts.uri,
+                                                    &parts.headers,
+                                                );
+                                                let refusal =
+                                                    messages::unjudged(app, ctx, head, ip).await;
+                                                log.finish(app, site, 200, None, "rejected:waf");
+                                                return error(
+                                                    refusal.grpc_status,
+                                                    &refusal.message,
+                                                );
+                                            }
+                                            None => {}
                                         }
                                     }
                                     verified_bytes = verified_bytes.saturating_add(frame.len());
@@ -354,6 +399,12 @@ pub(super) async fn grpc(
                             log.finish(app, site, 200, None, "rejected:api_grpc");
                             return error(refusal.grpc_status, &refusal.message);
                         }
+                        if waf_blocks {
+                            let head = (parts.method.as_str(), &parts.uri, &parts.headers);
+                            let refusal = messages::unjudged(app, ctx, head, ip).await;
+                            log.finish(app, site, 200, None, "rejected:waf");
+                            return error(refusal.grpc_status, &refusal.message);
+                        }
                         verified_frames.push_back(buf.split().freeze());
                     }
                     if verified_frames.is_empty() {
@@ -379,10 +430,13 @@ pub(super) async fn grpc(
                         req_path: String,
                         grpc_encoding: Option<String>,
                         block: bool,
+                        quiet: bool,
+                        waf_blocks: bool,
                         max_buf_bytes: usize,
                         frames_inspected: usize,
                         fields_decoded: usize,
                         mem_permit: crate::bulkhead::MemoryPermit,
+                        later: Option<LaterMessages>,
                         pending: std::collections::VecDeque<Bytes>,
                         buf: bytes::BytesMut,
                         stream: S,
@@ -390,6 +444,32 @@ pub(super) async fn grpc(
                         done: bool,
                         streaming_refusal: Arc<std::sync::Mutex<Option<crate::api::GrpcRefusal>>>,
                     }
+                    /// What the stream of checked frames yields next.
+                    type Next<S> = (Result<Bytes, wafi_http::Error>, GrpcStreamState<S>);
+                    impl<S> GrpcStreamState<S> {
+                        /// End the call with `refusal`.
+                        fn refuse(mut self, refusal: crate::api::GrpcRefusal) -> Next<S> {
+                            let message = refusal.message.clone();
+                            *self.streaming_refusal.lock().unwrap() = Some(refusal);
+                            self.done = true;
+                            let error = std::io::Error::other(message);
+                            (Err(wafi_http::Error::new(error)), self)
+                        }
+
+                        async fn refuse_unjudged(self) -> Next<S> {
+                            let head = (self.method.as_str(), &self.uri, &self.headers);
+                            let refusal =
+                                messages::unjudged(&self.app, &self.ctx, head, self.ip).await;
+                            self.refuse(refusal)
+                        }
+                    }
+                    let later = waf.filter(|_| waf_takes_values).map(|(waf, mode)| {
+                        let mut head = parts.clone();
+                        // The first messages' body phase goes on with the
+                        // head's transaction; each later one starts its own.
+                        head.extensions.remove::<crate::waf::PendingHead>();
+                        LaterMessages::new(waf, mode, head, peer)
+                    });
                     let state = GrpcStreamState {
                         app: Arc::clone(app),
                         api: api.cloned(),
@@ -405,10 +485,13 @@ pub(super) async fn grpc(
                         frames_inspected,
                         fields_decoded,
                         mem_permit,
+                        later,
                         pending: verified_frames,
                         buf,
                         stream,
                         passthrough,
+                        quiet,
+                        waf_blocks,
                         done: false,
                         streaming_refusal: Arc::clone(&streaming_refusal),
                     };
@@ -544,6 +627,9 @@ pub(super) async fn grpc(
                                                         st,
                                                     ));
                                                 }
+                                                if st.waf_blocks {
+                                                    return Some(st.refuse_unjudged().await);
+                                                }
                                                 st.passthrough = true;
                                                 st.pending.push_back(st.buf.split().freeze());
                                                 st.pending.push_back(Bytes::copy_from_slice(rem));
@@ -583,19 +669,29 @@ pub(super) async fn grpc(
                                             rem = &rem[take..];
                                             if st.buf.len() == frame_wire {
                                                 let frame = st.buf.split_to(frame_wire).freeze();
-                                                let (refusal, notice) = match guard
-                                                    .inspect_single_frame(
+                                                // The guard's reading, for the
+                                                // WAF's rules too.
+                                                let mut read = None;
+                                                let judged = guard
+                                                    .extract_single_frame(
                                                         &st.req_path,
                                                         st.grpc_encoding.as_deref(),
-                                                        compressed,
-                                                        &frame[5..],
+                                                        (compressed, &frame[5..]),
                                                         &mut st.frames_inspected,
                                                         &mut st.fields_decoded,
-                                                    ) {
+                                                    )
+                                                    .and_then(|report| {
+                                                        if st.later.is_some() {
+                                                            read = Some(report.clone());
+                                                        }
+                                                        guard.judge(report)
+                                                    });
+                                                let (refusal, notice) = match judged {
                                                     Ok((_, notice)) => (notice, true),
                                                     Err(refusal) => (Some(refusal), false),
                                                 };
-                                                if let Some(refusal) = refusal {
+                                                if let Some(refusal) = refusal.filter(|_| !st.quiet)
+                                                {
                                                     // A notice (an incomplete
                                                     // inspection) never blocks alone.
                                                     let block = st.block && !notice;
@@ -625,6 +721,35 @@ pub(super) async fn grpc(
                                                             )),
                                                             st,
                                                         ));
+                                                    }
+                                                }
+                                                if let Some(later) = &mut st.later {
+                                                    let Some(values) = guard.waf_values(
+                                                        &st.req_path,
+                                                        st.grpc_encoding.as_deref(),
+                                                        (compressed, &frame[5..]),
+                                                        read,
+                                                    ) else {
+                                                        if st.waf_blocks {
+                                                            return Some(
+                                                                st.refuse_unjudged().await,
+                                                            );
+                                                        }
+                                                        st.pending.push_back(frame);
+                                                        continue;
+                                                    };
+                                                    if later
+                                                        .refuses(
+                                                            &st.app,
+                                                            &st.ctx,
+                                                            values,
+                                                            frame.len(),
+                                                        )
+                                                        .await
+                                                    {
+                                                        return Some(st.refuse(messages::refusal(
+                                                            "request blocked by security policy",
+                                                        )));
                                                     }
                                                 }
                                                 st.pending.push_back(frame);
@@ -670,6 +795,9 @@ pub(super) async fn grpc(
                                                     )),
                                                     st,
                                                 ));
+                                            }
+                                            if st.waf_blocks {
+                                                return Some(st.refuse_unjudged().await);
                                             }
                                             return Some((Ok(st.buf.split().freeze()), st));
                                         }
@@ -841,7 +969,11 @@ pub(super) async fn grpc(
         }
         Err((status, message, upstream_failed)) => {
             if let Some(refusal) = streaming_refusal.lock().unwrap().take() {
-                log.finish(app, site, 200, Some(&upstream.base), "rejected:api_grpc");
+                let outcome = match refusal.rule.as_str() {
+                    WAF_RULE => "rejected:waf",
+                    _ => "rejected:api_grpc",
+                };
+                log.finish(app, site, 200, Some(&upstream.base), outcome);
                 return error(refusal.grpc_status, &refusal.message);
             }
             if upstream_failed {

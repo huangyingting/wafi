@@ -14,6 +14,7 @@ use wafi_common::future::StreamExt;
 use wafi_common::json;
 use wafi_common::json::Value;
 use wafi_core::App;
+use wafi_core::bulkhead::BodyReadError;
 use wafi_core::edge_guard::{WafDetected, context, denial_error, http_version, waf_verdict};
 use wafi_core::ext::Principal;
 use wafi_core::reqlog::RequestRecord;
@@ -473,14 +474,21 @@ pub async fn completions(
     let authority = request_uri.authority().map(|a| a.as_str().to_owned());
     let pending_head = req.extensions().get::<PendingHead>().cloned();
     let body_timeout = std::time::Duration::from_millis(app.config.edge.body_read_timeout_ms);
-    let body = match timeout(
-        body_timeout,
-        wafi_http::body::to_bytes(req.into_body(), app.config.max_body_bytes),
-    )
-    .await
-    {
-        Ok(Ok(body)) => body,
-        Ok(Err(_)) => {
+    let limit = site
+        .as_ref()
+        .map_or(app.config.max_body_bytes, |s| s.max_body_bytes);
+    // The concurrency slot first: a body is read only for a request that may
+    // run.
+    let slot = match llm.limiter.slot(&key) {
+        Ok(slot) => slot,
+        Err(rejection) => return rate_limited(fin, rejection),
+    };
+    // `_body_memory` is held until the backend has answered: the body and its
+    // parsed copy live that long.
+    let read = app.body_budget.read_body(req.into_body(), limit);
+    let (body, _body_memory) = match timeout(body_timeout, read).await {
+        Ok(Ok(read)) => read,
+        Ok(Err(BodyReadError::Body)) => {
             return reject(
                 fin,
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -488,6 +496,21 @@ pub async fn completions(
                 "invalid_request_error",
                 "request body too large",
             );
+        }
+        Ok(Err(BodyReadError::Budget)) => {
+            let site = site.as_ref().map_or("", |s| s.name.as_str());
+            app.metrics
+                .bulkhead_rejected
+                .with_label_values(&[site, "memory"])
+                .inc();
+            let response = reject(
+                fin,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "memory_budget",
+                "server_error",
+                "gateway body buffer capacity reached",
+            );
+            return with_retry_after(response, 1);
         }
         Err(_) => {
             return reject(
@@ -618,44 +641,12 @@ pub async fn completions(
     let est_prompt_tokens = estimate_prompt_tokens(&json);
     fin.est_prompt_tokens = est_prompt_tokens;
 
-    match llm.limiter.admit_with_estimate(&key, est_prompt_tokens) {
+    match slot.admit(est_prompt_tokens) {
         Ok(admission) => {
             fin.admission = Some(admission);
             fin.tracked = Some(llm.ledger.start(&key.id, &model));
         }
-        Err(rejection) => {
-            let (status, reason, message, retry) = match rejection {
-                Rejection::RequestRate { retry_after } => (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "rate_limit_requests",
-                    "request rate limit exceeded",
-                    Some(retry_after),
-                ),
-                Rejection::TokenRate { retry_after } => (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "rate_limit_tokens",
-                    "token rate limit exceeded",
-                    Some(retry_after),
-                ),
-                Rejection::KeyConcurrency => (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "concurrency_limit",
-                    "too many concurrent requests for this key",
-                    Some(1),
-                ),
-                Rejection::Overloaded => (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "overloaded",
-                    "the service is overloaded; retry shortly",
-                    Some(1),
-                ),
-            };
-            let response = reject(fin, status, reason, "rate_limit_error", message);
-            return match retry {
-                Some(seconds) => with_retry_after(response, seconds),
-                None => response,
-            };
-        }
+        Err(rejection) => return rate_limited(fin, rejection),
     }
 
     // Prompt protection (sensitive data, injection, Content Safety).
@@ -811,6 +802,41 @@ pub async fn completions(
         guard,
     )
     .await
+}
+
+/// The refusal for a quota or the concurrency cap.
+fn rate_limited(fin: Finalizer, rejection: Rejection) -> Response {
+    let (status, reason, message, retry) = match rejection {
+        Rejection::RequestRate { retry_after } => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_requests",
+            "request rate limit exceeded",
+            Some(retry_after),
+        ),
+        Rejection::TokenRate { retry_after } => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_tokens",
+            "token rate limit exceeded",
+            Some(retry_after),
+        ),
+        Rejection::KeyConcurrency => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "concurrency_limit",
+            "too many concurrent requests for this key",
+            Some(1),
+        ),
+        Rejection::Overloaded => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded",
+            "the service is overloaded; retry shortly",
+            Some(1),
+        ),
+    };
+    let response = reject(fin, status, reason, "rate_limit_error", message);
+    match retry {
+        Some(seconds) => with_retry_after(response, seconds),
+        None => response,
+    }
 }
 
 /// A kept answer: a request in the caller's usage, with no tokens or cost.

@@ -1,0 +1,10 @@
+# Instructions per request (scripts/perf/micro/request-callgrind.py --update).
+plain	48568
+plain_h2	66868
+get	434943
+form	482155
+json	422093
+json_2k	725464
+multipart	526613
+sqli	476048
+xss	516738

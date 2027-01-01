@@ -126,6 +126,23 @@ async fn server(arguments: impl Fn(u16) -> Vec<String>) -> Server {
     panic!("redis-server did not start");
 }
 
+/// For other modules' tests: a server of their own and its port, or `None`
+/// without `redis-server`.
+pub(crate) async fn own_server(dir: &std::path::Path) -> Option<(impl Drop + use<>, u16)> {
+    if Command::new("redis-server")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .status()
+        .is_err()
+    {
+        wafi_common::test_env::missing("redis-server is not installed");
+        return None;
+    }
+    let server = data_server(dir, None).await;
+    let port = server.1;
+    Some((server, port))
+}
+
 async fn data_server(dir: &std::path::Path, replica_of: Option<u16>) -> Server {
     server(|port| {
         let mut args: Vec<String> = [

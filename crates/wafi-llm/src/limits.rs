@@ -45,6 +45,14 @@ pub enum Rejection {
     Overloaded,
 }
 
+/// A request's place among the concurrent ones, before its rate quotas are
+/// charged: held while its body is read.
+pub struct Slot {
+    key: OwnedSemaphorePermit,
+    global: OwnedSemaphorePermit,
+    runtime: Arc<KeyRuntime>,
+}
+
 /// Held for the lifetime of an admitted request.
 pub struct Admission {
     _key: OwnedSemaphorePermit,
@@ -112,9 +120,12 @@ impl Limiter {
         key: &KeyEntry,
         estimated_tokens: u64,
     ) -> Result<Admission, Rejection> {
+        self.slot(key)?.admit(estimated_tokens)
+    }
+
+    pub fn slot(&self, key: &KeyEntry) -> Result<Slot, Rejection> {
         let runtime = self.runtime(key);
         let rt = &runtime;
-        let now = Instant::now();
         let key_permit = rt
             .concurrency
             .clone()
@@ -125,6 +136,19 @@ impl Limiter {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Rejection::Overloaded)?;
+        Ok(Slot {
+            key: key_permit,
+            global: global_permit,
+            runtime,
+        })
+    }
+}
+
+impl Slot {
+    /// Charge the rate quotas, pre-charging `estimated_tokens`.
+    pub fn admit(self, estimated_tokens: u64) -> Result<Admission, Rejection> {
+        let rt = &self.runtime;
+        let now = Instant::now();
         // Check and deduct both TPM and RPM atomically (always locking tokens
         // before requests) so concurrent bursts cannot overdraw either bucket
         // and a rejected request never consumes quota from the other bucket.
@@ -156,9 +180,9 @@ impl Limiter {
             }
         }
         Ok(Admission {
-            _key: key_permit,
-            _global: global_permit,
-            runtime,
+            _key: self.key,
+            _global: self.global,
+            runtime: self.runtime,
             precharged: AtomicU64::new(estimated_tokens),
         })
     }

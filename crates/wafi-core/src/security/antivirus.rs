@@ -1,6 +1,7 @@
 //! Upload scanning with ClamAV's clamd (INSTREAM protocol over a Unix or TCP
 //! socket). Multipart form uploads are split into their file parts; other
-//! binary bodies are scanned whole.
+//! binary bodies are scanned whole. `fail_open` speaks of a scanner that
+//! cannot be reached; a body the scanner will not pass is refused.
 
 use std::time::Duration;
 
@@ -18,8 +19,18 @@ pub struct AntivirusConfig {
     #[serde(default = "default_timeout")]
     pub timeout_ms: u64,
     /// Let uploads through when clamd cannot be reached (default: refuse).
+    /// Not when clamd is there and gives no verdict on this body.
     #[serde(default)]
     pub fail_open: bool,
+    /// The most parts of one upload scanned one by one: more files than this
+    /// are refused, and with more parts the form fields are scanned as one
+    /// body.
+    #[serde(default = "default_max_parts")]
+    pub max_parts: usize,
+}
+
+fn default_max_parts() -> usize {
+    100
 }
 
 fn default_timeout() -> u64 {
@@ -31,6 +42,10 @@ impl AntivirusConfig {
         anyhow::ensure!(
             self.clamd.starts_with("unix:") || self.clamd.starts_with("tcp:"),
             "antivirus.clamd must be unix:<path> or tcp:<host:port>"
+        );
+        anyhow::ensure!(
+            self.max_parts >= 1,
+            "antivirus.max_parts must be at least 1"
         );
         Ok(())
     }
@@ -47,10 +62,45 @@ pub enum Scan {
     },
 }
 
-async fn instream<S: AsyncRead + AsyncWrite + Unpin>(
-    mut stream: S,
-    data: &[u8],
-) -> anyhow::Result<Option<String>> {
+/// Why a scan gave no verdict.
+#[derive(Debug)]
+pub enum ScanError {
+    /// clamd cannot be reached: `fail_open` decides.
+    Unavailable(anyhow::Error),
+    /// The scanner is there and did not pass this body (an error reply, a
+    /// cut connection or no verdict in time, too many files): refused.
+    Refused(anyhow::Error),
+}
+
+impl std::fmt::Display for ScanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Unavailable(e) | Self::Refused(e)) = self;
+        write!(f, "{e:#}")
+    }
+}
+
+impl std::error::Error for ScanError {}
+
+trait Socket: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> Socket for S {}
+
+async fn connect(config: &AntivirusConfig) -> anyhow::Result<Box<dyn Socket>> {
+    if let Some(path) = config.clamd.strip_prefix("unix:") {
+        let stream = tokio::net::UnixStream::connect(path)
+            .await
+            .with_context(|| format!("connecting to clamd at {path}"))?;
+        Ok(Box::new(stream))
+    } else {
+        let addr = config.clamd.strip_prefix("tcp:").unwrap_or(&config.clamd);
+        let stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .with_context(|| format!("connecting to clamd at {addr}"))?;
+        Ok(Box::new(stream))
+    }
+}
+
+/// clamd's reply to `data`, without its terminator.
+async fn instream(mut stream: Box<dyn Socket>, data: &[u8]) -> anyhow::Result<String> {
     stream.write_all(b"zINSTREAM\0").await?;
     for chunk in data.chunks(CHUNK) {
         stream
@@ -72,39 +122,61 @@ async fn instream<S: AsyncRead + AsyncWrite + Unpin>(
             break;
         }
     }
+    if reply.is_empty() {
+        bail!("clamd closed without a reply");
+    }
     let text = String::from_utf8_lossy(&reply);
-    let text = text.trim_end_matches(['\0', '\n']).trim();
-    // "stream: OK" | "stream: Eicar-Signature FOUND" | "... ERROR"
-    let verdict = text.strip_prefix("stream:").unwrap_or(text).trim();
-    if verdict == "OK" {
-        return Ok(None);
-    }
-    if let Some(signature) = verdict.strip_suffix("FOUND") {
-        return Ok(Some(signature.trim().to_string()));
-    }
-    bail!("clamd: {text}")
+    Ok(text.trim_end_matches(['\0', '\n']).trim().to_string())
+}
+
+/// Whether clamd answers `PING`.
+async fn answers(config: &AntivirusConfig) -> bool {
+    let ping = async {
+        let mut stream = connect(config).await.ok()?;
+        stream.write_all(b"zPING\0").await.ok()?;
+        let mut reply = [0u8; 4];
+        stream.read_exact(&mut reply).await.ok()?;
+        (&reply == b"PONG").then_some(())
+    };
+    let wait = Duration::from_millis(config.timeout_ms.min(2_000));
+    matches!(tokio::time::timeout(wait, ping).await, Ok(Some(())))
 }
 
 /// Scan one buffer; Some(signature) when infected.
-pub async fn scan_bytes(config: &AntivirusConfig, data: &[u8]) -> anyhow::Result<Option<String>> {
+pub async fn scan_bytes(
+    config: &AntivirusConfig,
+    data: &[u8],
+) -> Result<Option<String>, ScanError> {
     let deadline = Duration::from_millis(config.timeout_ms);
-    let run = async {
-        if let Some(path) = config.clamd.strip_prefix("unix:") {
-            let stream = tokio::net::UnixStream::connect(path)
-                .await
-                .with_context(|| format!("connecting to clamd at {path}"))?;
-            instream(stream, data).await
-        } else {
-            let addr = config.clamd.strip_prefix("tcp:").unwrap_or(&config.clamd);
-            let stream = tokio::net::TcpStream::connect(addr)
-                .await
-                .with_context(|| format!("connecting to clamd at {addr}"))?;
-            instream(stream, data).await
-        }
-    };
-    tokio::time::timeout(deadline, run)
+    let started = tokio::time::Instant::now();
+    let stream = tokio::time::timeout(deadline, connect(config))
         .await
-        .context("clamd timed out")?
+        .context("clamd timed out")
+        .and_then(|connected| connected)
+        .map_err(ScanError::Unavailable)?;
+    let left = deadline.saturating_sub(started.elapsed());
+    let failed = match tokio::time::timeout(left, instream(stream, data)).await {
+        Ok(Ok(text)) => {
+            // "stream: OK" | "stream: Eicar-Signature FOUND" | "... ERROR"
+            let verdict = text.strip_prefix("stream:").unwrap_or(&text).trim();
+            if verdict == "OK" {
+                return Ok(None);
+            }
+            if let Some(signature) = verdict.strip_suffix("FOUND") {
+                return Ok(Some(signature.trim().to_string()));
+            }
+            return Err(ScanError::Refused(anyhow::anyhow!("clamd: {text}")));
+        }
+        Ok(Err(e)) => e,
+        Err(_) => anyhow::anyhow!("clamd timed out"),
+    };
+    // A clamd still answering was stopped by this body; one that does not
+    // is not there.
+    Err(if answers(config).await {
+        ScanError::Refused(failed)
+    } else {
+        ScanError::Unavailable(failed)
+    })
 }
 
 struct StrictContentTypeParam<'a> {
@@ -318,7 +390,7 @@ pub async fn scan_body(
     config: &AntivirusConfig,
     content_type: Option<&str>,
     body: &bytes::Bytes,
-) -> anyhow::Result<Scan> {
+) -> Result<Scan, ScanError> {
     let media = content_type
         .and_then(|c| c.split(';').next())
         .map(str::trim);
@@ -328,8 +400,18 @@ pub async fn scan_body(
         let dup_boundary = has_duplicate_boundary(content_type);
         // The WAF's parser, so the parts scanned are the parts it inspected.
         let multipart = wafi_modsec::variables::parse_multipart(content_type, body, None);
+        let filled = || multipart.parts.iter().filter(|p| !p.value.is_empty());
+        let files = filled().filter(|p| p.is_file()).count();
+        if files > config.max_parts {
+            return Err(ScanError::Refused(anyhow::anyhow!(
+                "{files} files in one upload (antivirus.max_parts is {})",
+                config.max_parts
+            )));
+        }
+        // Past the cap the fields are left to the whole body's scan below.
+        let one_by_one = filled().count() <= config.max_parts;
         for (index, part) in multipart.parts.iter().enumerate() {
-            if part.value.is_empty() {
+            if part.value.is_empty() || !(one_by_one || part.is_file()) {
                 continue;
             }
             if let Some(signature) = scan_bytes(config, &part.value).await? {
@@ -347,7 +429,8 @@ pub async fn scan_body(
         // Only skip the whole-body fallback when the multipart stream was
         // completely unambiguous, had at least one parsed part, and raised
         // zero strict/boundary/preamble/epilogue anomalies.
-        if !dup_boundary
+        if one_by_one
+            && !dup_boundary
             && multipart.error.is_none()
             && !multipart.flags.strict_error()
             && multipart.flags.unmatched_boundary == 0
@@ -417,6 +500,142 @@ pub const EICAR: &str = r"X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-T
 mod tests {
     use super::*;
 
+    /// A clamd answering `reply` to every scan, counting them.
+    async fn counting_clamd(
+        reply: &'static [u8],
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let scans = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = scans.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let counted = counted.clone();
+                tokio::spawn(async move {
+                    let mut command = [0u8; 10];
+                    if socket.read_exact(&mut command).await.is_err() {
+                        return;
+                    }
+                    loop {
+                        let mut len = [0u8; 4];
+                        if socket.read_exact(&mut len).await.is_err() {
+                            return;
+                        }
+                        let len = u32::from_be_bytes(len) as usize;
+                        if len == 0 {
+                            break;
+                        }
+                        let mut chunk = vec![0u8; len];
+                        if socket.read_exact(&mut chunk).await.is_err() {
+                            return;
+                        }
+                    }
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = socket.write_all(reply).await;
+                });
+            }
+        });
+        (addr, scans)
+    }
+
+    fn multipart_of(parts: usize, file: bool) -> bytes::Bytes {
+        let mut body = String::new();
+        for i in 0..parts {
+            let filename = if file {
+                format!("; filename=\"f{i}\"")
+            } else {
+                String::new()
+            };
+            body.push_str(&format!(
+                "--B\r\nContent-Disposition: form-data; name=\"p{i}\"{filename}\r\n\r\nv{i}\r\n"
+            ));
+        }
+        body.push_str("--B--\r\n");
+        body.into()
+    }
+
+    /// Many tiny parts do not cost a clamd session each.
+    #[tokio::test]
+    async fn a_body_of_many_parts_takes_a_bounded_number_of_scans() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (addr, scans) = counting_clamd(b"stream: OK\0").await;
+        let config = AntivirusConfig {
+            clamd: format!("tcp:{addr}"),
+            timeout_ms: 2000,
+            fail_open: false,
+            max_parts: 100,
+        };
+        let ct = Some("multipart/form-data; boundary=B");
+        for file in [false, true] {
+            scans.store(0, SeqCst);
+            let _ = scan_body(&config, ct, &multipart_of(500, file)).await;
+            let n = scans.load(SeqCst);
+            assert!(n <= 101, "{n} scans for one body (files: {file})");
+        }
+    }
+
+    #[tokio::test]
+    async fn fields_past_the_cap_are_scanned_as_one_body_and_files_refused() {
+        let config = AntivirusConfig {
+            clamd: format!("tcp:{}", fake_clamd().await),
+            timeout_ms: 2000,
+            fail_open: true,
+            max_parts: 3,
+        };
+        let ct = Some("multipart/form-data; boundary=B");
+        let mut body = multipart_of(8, false).to_vec();
+        let at = body.windows(2).position(|w| w == b"v6").unwrap();
+        body.splice(at..at + 2, EICAR.bytes());
+        let found = scan_body(&config, ct, &body.into()).await.unwrap();
+        assert!(matches!(found, Scan::Infected { .. }), "{found:?}");
+        let refused = scan_body(&config, ct, &multipart_of(4, true)).await;
+        assert!(matches!(refused, Err(ScanError::Refused(_))), "{refused:?}");
+    }
+
+    /// Refused when the scanner is there; unavailable when it is not, even
+    /// behind something that still takes connections.
+    #[tokio::test]
+    async fn no_verdict_is_the_bodys_doing_only_while_the_scanner_answers() {
+        for (pings, what) in [(true, "a live scanner"), (false, "no scanner")] {
+            for hangs in [false, true] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                tokio::spawn(async move {
+                    while let Ok((mut socket, _)) = listener.accept().await {
+                        tokio::spawn(async move {
+                            let mut command = [0u8; 6];
+                            if socket.read_exact(&mut command).await.is_err() {
+                                return;
+                            }
+                            if &command == b"zPING\0" {
+                                if pings {
+                                    let _ = socket.write_all(b"PONG\0").await;
+                                }
+                            } else if hangs {
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                            }
+                        });
+                    }
+                });
+                let config = AntivirusConfig {
+                    clamd: format!("tcp:{addr}"),
+                    timeout_ms: 300,
+                    fail_open: true,
+                    max_parts: 100,
+                };
+                let failed = scan_bytes(&config, b"data").await.unwrap_err();
+                assert_eq!(
+                    matches!(failed, ScanError::Refused(_)),
+                    pings,
+                    "{what}, hangs: {hangs}: {failed}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn scans_multipart_parts_and_raw_bodies() {
         let addr = fake_clamd().await;
@@ -424,6 +643,7 @@ mod tests {
             clamd: format!("tcp:{addr}"),
             timeout_ms: 2000,
             fail_open: false,
+            max_parts: 100,
         };
         let multipart = format!(
             "--XyZ\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"invoice.pdf\"\r\nContent-Type: application/pdf\r\n\r\n{EICAR}\r\n--XyZ--\r\n"

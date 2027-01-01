@@ -75,3 +75,32 @@ diff -ru orig/runner/run.go go-ftw-2.7.0/runner/run.go
  	if testResult == Failed && expectedOutput.RetryOnce != nil && *expectedOutput.RetryOnce {
  		return errors.New("retry-once")
  	}
+diff -ru orig/ftwhttp/client.go go-ftw-2.7.0/ftwhttp/client.go
+--- orig/ftwhttp/client.go
++++ go-ftw-2.7.0/ftwhttp/client.go
+@@ -79,9 +79,10 @@
+ // NewConnection creates a new Connection based on a Destination
+ func (c *Client) NewConnection(d Destination) error {
+ 	if c.Transport != nil && c.Transport.connection != nil {
+-		if err := c.Transport.connection.Close(); err != nil {
+-			return err
+-		}
++		// A server may have closed it already (a refused upload): the TLS
++		// close then fails, and the connection is dropped all the same.
++		_ = c.Transport.connection.Close()
++		c.Transport.connection = nil
+ 	}
+ 
+ 	c.Transport = &Connection{
+@@ -104,8 +105,9 @@
+ 	if c.Transport == nil {
+ 		return c.NewConnection(d)
+ 	}
+-	if err := c.Transport.connection.Close(); err != nil {
+-		return err
++	if c.Transport.connection != nil {
++		_ = c.Transport.connection.Close()
++		c.Transport.connection = nil
+ 	}
+ 
+ 	netConn, err := c.dial(d)

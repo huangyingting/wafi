@@ -53,38 +53,71 @@ const MAX_PATTERN_BYTES: usize = 1024;
 /// Whether a parameter, header or field of this name holds a secret. Only
 /// letters and digits count, so `api_key`, `Api-Key` and `apiKey` are one.
 pub(crate) fn is_secret_name(name: &str) -> bool {
-    const PARTS: &[&str] = &[
-        "password",
-        "passwd",
-        "passphrase",
-        "pwd",
-        "secret",
-        "token",
-        "apikey",
-        "accesskey",
-        "privatekey",
-        "authkey",
-        "signature",
-        "credential",
-        "assertion",
-        "jwt",
-        "sessionid",
-        "sessid",
-    ];
-    // Too common inside other words to match anywhere (`monkey`, `design`).
-    const WHOLE: &[&str] = &[
-        "pass",
-        "key",
-        "sig",
-        "auth",
-        "authorization",
-        "cookie",
-        "session",
-        "otp",
-    ];
-    let name = normalized(name);
-    WHOLE.contains(&name.as_str()) || PARTS.iter().any(|p| name.contains(p))
+    // Every audit record asks about every header: no copy on the heap.
+    let mut buf = [0u8; 64];
+    let mut long = Vec::new();
+    let letters = name
+        .bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|b| b.to_ascii_lowercase());
+    let name: &[u8] = if name.len() <= buf.len() {
+        let mut n = 0;
+        for b in letters {
+            buf[n] = b;
+            n += 1;
+        }
+        &buf[..n]
+    } else {
+        long.extend(letters);
+        &long
+    };
+    SECRET_WHOLE.contains(&name)
+        || name.iter().enumerate().any(|(i, &b)| {
+            SECRET_FIRST[usize::from(b)] && SECRET_PARTS.iter().any(|p| name[i..].starts_with(p))
+        })
 }
+
+/// A name holding one of these anywhere names a secret.
+const SECRET_PARTS: &[&[u8]] = &[
+    b"password",
+    b"passwd",
+    b"passphrase",
+    b"pwd",
+    b"secret",
+    b"token",
+    b"apikey",
+    b"accesskey",
+    b"privatekey",
+    b"authkey",
+    b"signature",
+    b"credential",
+    b"assertion",
+    b"jwt",
+    b"sessionid",
+    b"sessid",
+];
+/// A name that is one of these names a secret; they are too common inside
+/// other words to match anywhere (`monkey`, `design`).
+const SECRET_WHOLE: &[&[u8]] = &[
+    b"pass",
+    b"key",
+    b"sig",
+    b"auth",
+    b"authorization",
+    b"cookie",
+    b"session",
+    b"otp",
+];
+/// The bytes [`SECRET_PARTS`] begin with.
+const SECRET_FIRST: [bool; 256] = {
+    let mut first = [false; 256];
+    let mut i = 0;
+    while i < SECRET_PARTS.len() {
+        first[SECRET_PARTS[i][0] as usize] = true;
+        i += 1;
+    }
+    first
+};
 
 /// A name as secrets are compared: its letters and digits, in lower case.
 fn normalized(name: &str) -> String {
@@ -465,12 +498,48 @@ fn tapped(action: &str) -> &str {
     }
 }
 
+fn clipped(s: &str) -> &str {
+    &s[..s.floor_char_boundary(MAX_VALUE)]
+}
+
 fn clip(s: &str) -> String {
-    let mut end = s.len().min(MAX_VALUE);
-    while !s.is_char_boundary(end) {
-        end -= 1;
+    clipped(s).to_string()
+}
+
+fn clip_owned(mut s: String) -> String {
+    s.truncate(s.floor_char_boundary(MAX_VALUE));
+    s
+}
+
+// The event's path, query and URL headers: clipped first, which bounds the
+// work (a value kept by the clip has its name before it), and copied once
+// where nothing could be redacted (only a parameter can: `;` or `=`).
+
+fn event_path(path: &str) -> String {
+    let path = clipped(path);
+    if path.contains(';') {
+        clip_owned(redact_path(path, &is_secret_name))
+    } else {
+        path.to_string()
     }
-    s[..end].to_string()
+}
+
+fn event_query(query: &str) -> String {
+    let query = clipped(query);
+    if query.contains('=') {
+        clip_owned(redact_query(query, &is_secret_name))
+    } else {
+        query.to_string()
+    }
+}
+
+fn event_url(url: &str) -> String {
+    let url = clipped(url);
+    if url.contains([';', '=']) {
+        clip_owned(redact_url(url, &is_secret_name))
+    } else {
+        url.to_string()
+    }
 }
 
 impl SecurityEvent {
@@ -483,17 +552,18 @@ impl SecurityEvent {
         source: &str,
         status: u16,
     ) -> Self {
+        let path = uri.path();
         let mut redacted = BTreeMap::new();
         for (name, value) in headers.iter().take(MAX_HEADERS) {
             let n = name.as_str();
             let v = if REDACTED.contains(&n) || is_secret_name(n) {
                 REDACTION.to_string()
             } else {
-                let v = clip(&String::from_utf8_lossy(value.as_bytes()));
+                let v = String::from_utf8_lossy(value.as_bytes());
                 if URL_HEADERS.contains(&n) {
-                    clip(&redact_url(&v, &is_secret_name))
+                    event_url(&v)
                 } else {
-                    v
+                    clip(&v)
                 }
             };
             redacted
@@ -517,12 +587,8 @@ impl SecurityEvent {
             site: ctx.site.clone(),
             host: ctx.host.clone(),
             method: method.into(),
-            // Clipped first, which bounds the work: a value kept by the
-            // clip has its name before it.
-            path: clip(&redact_path(&clip(uri.path()), &is_secret_name)),
-            query: uri
-                .query()
-                .map(|q| clip(&redact_query(&clip(q), &is_secret_name))),
+            path: event_path(path),
+            query: uri.query().map(event_query),
             user_agent: headers
                 .get(wafi_http_types::header::USER_AGENT)
                 .map(|v| clip(&String::from_utf8_lossy(v.as_bytes()))),
@@ -546,10 +612,10 @@ impl SecurityEvent {
 
 #[derive(Clone)]
 pub struct AuditLog {
-    tx: Option<mpsc::Sender<SecurityEvent>>,
+    tx: Option<mpsc::Sender<Arc<SecurityEvent>>>,
     dropped: wafi_common::metrics::IntCounter,
     /// The latest events, for the console (with or without a log file).
-    recent: Arc<std::sync::Mutex<std::collections::VecDeque<SecurityEvent>>>,
+    recent: Arc<std::sync::Mutex<std::collections::VecDeque<Arc<SecurityEvent>>>>,
     /// The last day's counts and sample, for the console.
     analytics: Arc<std::sync::Mutex<super::analytics::Analytics>>,
     redactor: Option<Arc<Redactor>>,
@@ -601,7 +667,7 @@ impl AuditLog {
             .rev()
             .filter(|e| keep(e))
             .take(limit)
-            .cloned()
+            .map(|e| (**e).clone())
             .collect()
     }
 
@@ -643,7 +709,7 @@ impl AuditLog {
         if let Some(dir) = path.as_ref().and_then(|p| p.parent()) {
             std::fs::create_dir_all(dir)?;
         }
-        let (tx, mut rx) = mpsc::channel::<SecurityEvent>(16_384);
+        let (tx, mut rx) = mpsc::channel::<Arc<SecurityEvent>>(16_384);
         tokio::spawn(async move {
             let mut file = None;
             let mut buf = Vec::with_capacity(64 * 1024);
@@ -652,7 +718,6 @@ impl AuditLog {
                 for event in std::iter::once(first)
                     .chain(std::iter::from_fn(|| rx.try_recv().ok()).take(511))
                 {
-                    let event = Arc::new(event);
                     exporters.send(&event);
                     if path.is_some()
                         && wafi_common::json::to_writer(&mut buf, event.as_ref()).is_ok()
@@ -687,10 +752,17 @@ impl AuditLog {
         })
     }
 
-    pub fn record(&self, mut event: SecurityEvent) {
+    /// Whether [`record`](Self::record) changes what it is given.
+    pub(crate) fn changes_events(&self) -> bool {
+        self.redactor.is_some()
+    }
+
+    /// Record `event`: the copy the console and the writer keep.
+    pub fn record(&self, mut event: SecurityEvent) -> Arc<SecurityEvent> {
         if let Some(redactor) = &self.redactor {
             redactor.apply(&mut event);
         }
+        let event = Arc::new(event);
         {
             let mut recent = self.recent.lock().unwrap();
             if recent.len() == RECENT {
@@ -703,16 +775,110 @@ impl AuditLog {
             self.analytics.lock().unwrap().add(&event);
         }
         if let Some(tx) = &self.tx
-            && tx.try_send(event).is_err()
+            && tx.try_send(event.clone()).is_err()
         {
             self.dropped.inc();
         }
+        event
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The check as first written, on a normalised copy of the name.
+    fn is_secret_name_by_copy(name: &str) -> bool {
+        let name = normalized(name);
+        SECRET_WHOLE.contains(&name.as_bytes())
+            || SECRET_PARTS
+                .iter()
+                .any(|p| name.contains(std::str::from_utf8(p).unwrap()))
+    }
+
+    #[test]
+    fn secret_names_are_found_without_a_copy_as_with_one() {
+        let pieces: Vec<&str> = SECRET_PARTS
+            .iter()
+            .chain(SECRET_WHOLE)
+            .map(|p| std::str::from_utf8(p).unwrap())
+            .chain([
+                "a", "p", "s", "t", "c", "j", "e", "x", "Y", "PASS", "Token", "-", "_", ".", " ",
+                "1", "é", "ſ", "K", "passwor", "toke", "secre", "",
+            ])
+            .collect();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let (mut secret, mut plain) = (0, 0);
+        for i in 0..200_000 {
+            // Some names longer than the buffer on the stack.
+            let count = if i % 100 == 0 { 20 + next(40) } else { next(5) };
+            let mut name = String::new();
+            for _ in 0..count {
+                let piece = pieces[next(pieces.len())];
+                for c in piece.chars() {
+                    let roll = next(6);
+                    if roll == 1 {
+                        name.push(['-', '_', '.', 'é'][next(4)]);
+                    }
+                    name.push(if roll == 0 { c.to_ascii_uppercase() } else { c });
+                }
+            }
+            let expected = is_secret_name_by_copy(&name);
+            assert_eq!(is_secret_name(&name), expected, "{name:?}");
+            if expected {
+                secret += 1;
+            } else {
+                plain += 1;
+            }
+        }
+        assert!(secret > 10_000 && plain > 10_000, "{secret} {plain}");
+    }
+
+    #[test]
+    fn event_redaction_is_as_when_every_value_was_copied() {
+        let pieces = [
+            "a", "/", ";", "=", "?", "#", "&", "%3D", "%", "+", "pwd", "token", "x", "é", " ",
+            "key", "://h", "..",
+        ];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for i in 0..100_000 {
+            // Some longer than a value is kept.
+            let count = if i % 500 == 0 {
+                200 + next(300)
+            } else {
+                next(8)
+            };
+            let text: String = (0..count).map(|_| pieces[next(pieces.len())]).collect();
+            let s: &dyn Fn(&str) -> bool = &is_secret_name;
+            assert_eq!(
+                event_path(&text),
+                clip(&redact_path(&clip(&text), s)),
+                "{text:?}"
+            );
+            assert_eq!(
+                event_query(&text),
+                clip(&redact_query(&clip(&text), s)),
+                "{text:?}"
+            );
+            assert_eq!(
+                event_url(&text),
+                clip(&redact_url(&clip(&text), s)),
+                "{text:?}"
+            );
+        }
+    }
 
     #[test]
     fn redacts_credentials_and_clips_values() {

@@ -8,6 +8,7 @@
 use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::net::TcpListener;
@@ -86,27 +87,44 @@ async fn gateway_with(
     up: SocketAddr,
     limits: &str,
 ) -> (SocketAddr, wafi_common::scratch::Scratch) {
+    gateway_split(mode, mode, up, limits).await
+}
+
+/// [`gateway_with`] with the API protection's mode apart from the WAF's.
+async fn gateway_split(
+    api_mode: &str,
+    waf_mode: &str,
+    up: SocketAddr,
+    limits: &str,
+) -> (SocketAddr, wafi_common::scratch::Scratch) {
     wafi_gateway::install();
     let dir = wafi_common::scratch::Scratch::dir("wafi-grpc-framing");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("policy.toml"),
         format!(
-            "[sites.grpc.api.grpc]\nmode = \"{mode}\"\n{limits}\n[defaults]\nwaf = {{ mode = \"{mode}\" }}\n"
+            "[sites.grpc.api.grpc]\nmode = \"{api_mode}\"\n{limits}\n[defaults]\nwaf = {{ mode = \"{waf_mode}\" }}\n"
         ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("rules.conf"),
+        "SecRule GRPC_FIELDS \"@contains wafi-test-marker\" \"id:1000001,phase:2,deny,status:403\"\n",
     )
     .unwrap();
     let text = format!(
         r#"
 admin_token_file = "/unused"
 keys_file = "/unused"
-max_body_bytes = 65536
+max_body_bytes = 1048576
 
 [waf]
 semantic = true
+rules = ["{dir}/rules.conf"]
 
 [security]
 policy_file = "{dir}/policy.toml"
+audit_log = "{dir}/audit.jsonl"
 
 [[sites]]
 name = "grpc"
@@ -114,6 +132,7 @@ hosts = ["grpc.test"]
 kind = "proxy"
 upstreams = ["http://{up}"]
 grpc = true
+grpc_web = true
 "#,
         dir = dir.display(),
     );
@@ -130,6 +149,16 @@ grpc = true
 /// A call with a raw request body sent in `chunks`; the gRPC status the
 /// gateway (or upstream) answered.
 async fn call(addr: SocketAddr, chunks: &[Vec<u8>], headers: &[(&str, &[u8])]) -> Option<String> {
+    call_paced(addr, chunks, headers, Duration::ZERO).await
+}
+
+/// [`call`] with a pause after each chunk, so that each is read on its own.
+async fn call_paced(
+    addr: SocketAddr,
+    chunks: &[Vec<u8>],
+    headers: &[(&str, &[u8])],
+    pause: Duration,
+) -> Option<String> {
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
     let (client, connection) = h2::client::handshake(tcp).await.unwrap();
     tokio::spawn(connection);
@@ -145,6 +174,7 @@ async fn call(addr: SocketAddr, chunks: &[Vec<u8>], headers: &[(&str, &[u8])]) -
         .unwrap();
     for c in chunks {
         let _ = send.send_data(Bytes::copy_from_slice(c), false);
+        tokio::time::sleep(pause).await;
     }
     let _ = send.send_data(Bytes::new(), true);
     let response = response.await.ok()?;
@@ -438,4 +468,410 @@ async fn an_unreachable_upstream_is_unavailable() {
     let (gw, _dir) = gateway("block", dead).await;
     let status = call(gw, &[frame(0, &message(b"hello"))], &[]).await;
     assert_eq!(status.as_deref(), Some("14"), "UNAVAILABLE");
+}
+
+#[tokio::test]
+async fn the_waf_rules_judge_every_message_of_a_stream() {
+    const MARKER: &[u8] = b"wafi-test-marker";
+    let clean = frame(0, &message(b"hello"));
+    let marked = frame(0, &message(MARKER));
+    let pause = Duration::from_millis(100);
+    for (mode, status, reaches) in [("block", "7", false), ("detect", "0", true)] {
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let up = upstream(bodies.clone()).await;
+        let (gw, dir) = gateway_with(mode, up, "max_frames = 200").await;
+        let first = call(gw, std::slice::from_ref(&marked), &[]).await;
+        assert_eq!(first.as_deref(), Some(status), "{mode}");
+        let mut stream = vec![clean.clone(); 4];
+        stream.extend([marked.clone(), marked.clone()]);
+        let later = call_paced(gw, &stream, &[], pause).await;
+        assert_eq!(later.as_deref(), Some(status), "{mode}");
+        tokio::time::sleep(pause).await;
+        let reached = bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b.windows(MARKER.len()).any(|w| w == MARKER));
+        assert_eq!(reached, reaches, "{mode}");
+        // And one among many messages that arrive together.
+        let mut together = clean.repeat(40);
+        together.extend_from_slice(&marked);
+        together.extend_from_slice(&clean.repeat(40));
+        let many = call_paced(gw, &[clean.clone(), together], &[], pause).await;
+        assert_eq!(many.as_deref(), Some(status), "{mode}");
+        // And one cut across body chunks, each read on its own.
+        let pieces = [
+            clean.clone(),
+            marked[..3].to_vec(),
+            marked[3..12].to_vec(),
+            marked[12..].to_vec(),
+        ];
+        let split = call_paced(gw, &pieces, &[], pause).await;
+        assert_eq!(split.as_deref(), Some(status), "{mode}");
+        // One audit event per call, however many of its messages match.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap_or_default();
+        let events = audit
+            .lines()
+            .filter(|l| l.contains("\"source\":\"waf\""))
+            .count();
+        assert_eq!(events, 4, "{mode}: {audit}");
+    }
+}
+
+const MARKER: &[u8] = b"wafi-test-marker";
+
+/// A case against a blocking WAF behind API protection that only observes:
+/// what it is, the API's settings, the body chunks, the request headers.
+type Observed = (
+    &'static str,
+    &'static str,
+    Vec<Vec<u8>>,
+    Vec<(&'static str, &'static [u8])>,
+);
+
+/// Messages a rule matches, which the API protection's own limits or
+/// refusals would leave out of what it reads.
+fn matching_but_observed() -> Vec<Observed> {
+    let clean = frame(0, &message(b"hello"));
+    let marked = frame(0, &message(MARKER));
+    let gzipped = frame(1, &gzip(&message(MARKER)));
+    let long = frame(0, &message(&[b'a'; 100]));
+    let after = |n: usize, last: &[u8]| {
+        let mut chunks = vec![clean.clone(); n];
+        chunks.push(last.to_vec());
+        chunks
+    };
+    let gz: Vec<(&str, &[u8])> = vec![("grpc-encoding", b"gzip")];
+    vec![
+        ("past the frame cap", "", after(12, &marked), vec![]),
+        (
+            "past the frame cap, all at once",
+            "",
+            vec![after(12, &marked).concat()],
+            vec![],
+        ),
+        (
+            "past the field budget",
+            "max_fields = 4\nmax_frames = 200",
+            after(12, &marked),
+            vec![],
+        ),
+        (
+            "compressed, past the frame cap",
+            "",
+            after(12, &gzipped),
+            gz.clone(),
+        ),
+        (
+            "compressed where the API disallows it",
+            "allow_compressed = false",
+            vec![gzipped.clone()],
+            gz.clone(),
+        ),
+        (
+            "a denied method",
+            "deny_methods = [\"test.Echo/*\"]",
+            vec![marked.clone()],
+            vec![],
+        ),
+        (
+            "a denied method, later",
+            "deny_methods = [\"test.Echo/*\"]",
+            after(3, &marked),
+            vec![],
+        ),
+        (
+            "after a message over the size limit",
+            "max_message_bytes = 64",
+            vec![clean.clone(), long, marked.clone()],
+            vec![],
+        ),
+    ]
+}
+
+/// Messages no rule can be asked about.
+fn unreadable() -> Vec<Observed> {
+    let clean = frame(0, &message(b"hello"));
+    let marked = frame(0, &message(MARKER));
+    let long = frame(0, &message(&[b'a'; 100]));
+    let gz: Vec<(&str, &[u8])> = vec![("grpc-encoding", b"gzip")];
+    let small = "max_message_bytes = 64";
+    vec![
+        ("over the size limit", small, vec![long.clone()], vec![]),
+        (
+            "over the size limit, later",
+            small,
+            vec![clean.clone(), long],
+            vec![],
+        ),
+        ("compressed flag 2", "", vec![frame(2, b"x")], vec![]),
+        (
+            "compressed flag 2, later",
+            "",
+            vec![clean.clone(), frame(2, b"x")],
+            vec![],
+        ),
+        ("not gzip", "", vec![frame(1, b"not gzip")], gz.clone()),
+        (
+            "not gzip, later",
+            "",
+            vec![clean.clone(), frame(1, b"not gzip")],
+            gz,
+        ),
+        (
+            "an encoding the gateway cannot read",
+            "",
+            vec![frame(1, &gzip(&message(b"hello")))],
+            vec![("grpc-encoding", b"deflate")],
+        ),
+        (
+            "two grpc-encoding headers",
+            "",
+            vec![clean.clone()],
+            vec![("grpc-encoding", b"gzip"), ("grpc-encoding", b"identity")],
+        ),
+        (
+            "not a protobuf message",
+            "",
+            vec![frame(0, &[0xff; 8])],
+            vec![],
+        ),
+        (
+            "not a protobuf message, later",
+            "",
+            vec![clean.clone(), frame(0, &[0xff; 8])],
+            vec![],
+        ),
+        (
+            "cut short at the end",
+            "",
+            vec![marked[..12].to_vec()],
+            vec![],
+        ),
+        (
+            "cut short at the end, later",
+            "",
+            vec![clean.clone(), marked[..12].to_vec()],
+            vec![],
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn a_blocking_waf_judges_every_message_the_api_protection_only_observes() {
+    let pause = Duration::from_millis(50);
+    let clean = frame(0, &message(b"hello"));
+    let mut wrong = Vec::new();
+    for (what, limits, chunks, headers) in matching_but_observed().into_iter().chain(unreadable()) {
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let up = upstream(bodies.clone()).await;
+        let (gw, _dir) = gateway_split("detect", "block", up, limits).await;
+        let status = call_paced(gw, &chunks, &headers, pause).await;
+        tokio::time::sleep(pause).await;
+        if status.as_deref() != Some("7") {
+            wrong.push(format!("{what}: grpc-status {status:?}"));
+        }
+        // Nothing but whole clean messages reaches the upstream.
+        for body in &*bodies.lock().unwrap() {
+            let mut rest: &[u8] = body;
+            while let Some(r) = rest.strip_prefix(&clean[..]) {
+                rest = r;
+            }
+            if rest.windows(MARKER.len()).any(|w| w == MARKER)
+                || (what.contains("later") && !rest.is_empty())
+            {
+                wrong.push(format!(
+                    "{what}: the upstream got {} bytes of it",
+                    rest.len()
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn an_observed_call_passes_where_nothing_matches_or_the_waf_observes_too() {
+    let pause = Duration::from_millis(50);
+    let clean = frame(0, &message(b"hello"));
+    // Past every cap of the API protection, and clean: not refused.
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let up = upstream(bodies.clone()).await;
+    let (gw, _dir) = gateway_split("detect", "block", up, "max_fields = 4").await;
+    let mut chunks = vec![clean.clone(); 12];
+    chunks.push(clean.repeat(40));
+    assert_eq!(
+        call_paced(gw, &chunks, &[], pause).await.as_deref(),
+        Some("0")
+    );
+    tokio::time::sleep(pause).await;
+    assert_eq!(bodies.lock().unwrap().last().unwrap(), &chunks.concat());
+    // A WAF that observes passes all of it on.
+    for (what, limits, chunks, headers) in matching_but_observed() {
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let up = upstream(bodies.clone()).await;
+        let (gw, _dir) = gateway_split("detect", "detect", up, limits).await;
+        let status = call_paced(gw, &chunks, &headers, pause).await;
+        assert_eq!(status.as_deref(), Some("0"), "{what}");
+    }
+}
+
+/// A gRPC-Web call over HTTP/1.1; the gRPC status answered.
+async fn web_call(addr: SocketAddr, body: Vec<u8>) -> Option<String> {
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/test.Echo/Unary"))
+        .header("host", "grpc.test")
+        .header("content-type", "application/grpc-web+proto")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    if let Some(status) = response.headers().get("grpc-status") {
+        return Some(status.to_str().unwrap().to_string());
+    }
+    let body = String::from_utf8_lossy(&response.bytes().await.unwrap()).into_owned();
+    let (_, rest) = body.split_once("grpc-status:")?;
+    Some(rest.trim().split('\r').next()?.to_string())
+}
+
+#[tokio::test]
+async fn a_blocking_waf_judges_grpc_web_messages_past_the_frame_cap() {
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let up = upstream(bodies.clone()).await;
+    let (gw, _dir) = gateway_split("detect", "block", up, "").await;
+    let clean = frame(0, &message(b"hello"));
+    assert_eq!(web_call(gw, clean.repeat(12)).await.as_deref(), Some("0"));
+    let mut marked = clean.repeat(12);
+    marked.extend_from_slice(&frame(0, &message(MARKER)));
+    assert_eq!(web_call(gw, marked).await.as_deref(), Some("7"));
+}
+
+/// A call the API protection only reports is not held back whole: its first
+/// message reaches the upstream while the client still streams.
+#[tokio::test]
+async fn an_observed_call_is_not_held_back_until_its_stream_ends() {
+    let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let seen = seen_tx.clone();
+            tokio::spawn(async move {
+                let Ok(mut connection) = h2::server::handshake(socket).await else {
+                    return;
+                };
+                while let Some(Ok((request, respond))) = connection.accept().await {
+                    let seen = seen.clone();
+                    tokio::spawn(async move {
+                        let _respond = respond;
+                        let mut body = request.into_body();
+                        if let Some(Ok(data)) = body.data().await {
+                            let _ = seen.send(data);
+                        }
+                        std::future::pending::<()>().await;
+                    });
+                }
+            });
+        }
+    });
+    let cases: [(&str, Vec<u8>); 2] = [
+        (
+            "deny_methods = [\"test.Echo/*\"]",
+            frame(0, &message(b"hello")),
+        ),
+        (
+            "allow_compressed = false",
+            frame(1, &gzip(&message(b"hello"))),
+        ),
+    ];
+    for (limits, first) in cases {
+        let (gw, _dir) = gateway_split("detect", "block", up, limits).await;
+        let tcp = tokio::net::TcpStream::connect(gw).await.unwrap();
+        let (client, connection) = h2::client::handshake(tcp).await.unwrap();
+        tokio::spawn(connection);
+        let request = http1::Request::post("http://grpc.test/test.Echo/Unary")
+            .header("content-type", "application/grpc")
+            .header("grpc-encoding", "gzip")
+            .body(())
+            .unwrap();
+        let (_response, mut send) = client
+            .ready()
+            .await
+            .unwrap()
+            .send_request(request, false)
+            .unwrap();
+        send.send_data(Bytes::from(first.clone()), false).unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), seen.recv()).await;
+        let got = got.unwrap_or_else(|_| panic!("{limits}: held back"));
+        assert_eq!(got.as_deref(), Some(&first[..]), "{limits}");
+    }
+}
+
+/// Field 1, length-delimited, of any length.
+fn field(value: &[u8]) -> Vec<u8> {
+    let mut out = vec![(1 << 3) | 2];
+    let mut n = value.len();
+    while n >= 0x80 {
+        out.push((n as u8) | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+    out.extend_from_slice(value);
+    out
+}
+
+/// The guard's own limits on a message, which `detect` only reports, do not
+/// make a blocking WAF refuse it: it is read whole and judged.
+#[tokio::test]
+async fn a_blocking_waf_judges_large_messages_the_api_protection_only_observes() {
+    // A string of 108 KiB (past max_string_bytes), and 600 fields (past
+    // max_fields), each ending in `tail`.
+    let long = |tail: &[u8]| {
+        let mut text = b"lorem ipsum ".repeat(9_000);
+        text.extend_from_slice(tail);
+        frame(0, &field(&text))
+    };
+    let many = |tail: &[u8]| {
+        let mut fields: Vec<u8> = (0..600)
+            .flat_map(|i| field(format!("v{i}").as_bytes()))
+            .collect();
+        fields.extend(field(tail));
+        frame(0, &fields)
+    };
+    let pause = Duration::from_millis(50);
+    let clean = frame(0, &message(b"hello"));
+    let mut wrong = Vec::new();
+    let messages = [
+        ("long string", long(b"end"), long(MARKER), long(SQLI)),
+        ("many fields", many(b"end"), many(MARKER), many(SQLI)),
+    ];
+    for (what, harmless, marked, injected) in messages {
+        for (at, first) in [("first", false), ("later", true)] {
+            for (kind, last, status) in [
+                ("harmless", &harmless, "0"),
+                ("marked", &marked, "7"),
+                ("injected", &injected, "7"),
+            ] {
+                let mut chunks = Vec::from_iter(first.then(|| clean.clone()));
+                chunks.push(last.clone());
+                let bodies = Arc::new(Mutex::new(Vec::new()));
+                let up = upstream(bodies.clone()).await;
+                let (gw, _dir) = gateway_split("detect", "block", up, "").await;
+                let got = call_paced(gw, &chunks, &[], pause).await;
+                if got.as_deref() != Some(status) {
+                    wrong.push(format!("{what}, {at}, {kind}: grpc-status {got:?}"));
+                }
+                tokio::time::sleep(pause).await;
+                let reached = bodies.lock().unwrap().contains(&chunks.concat());
+                if reached != (status == "0") {
+                    wrong.push(format!(
+                        "{what}, {at}, {kind}: reached the upstream {reached}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

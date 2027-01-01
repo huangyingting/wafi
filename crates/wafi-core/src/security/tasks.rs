@@ -51,7 +51,6 @@ impl Security {
                     let _ = this.reload(false).await;
                 }
                 if n.is_multiple_of(5) {
-                    this.dns.load().sweep();
                     this.state.sweep();
                     let (rules, events) = this.state.take_evictions();
                     for (table, evicted) in [("rule", rules), ("event", events)] {
@@ -131,7 +130,8 @@ impl Security {
     /// Read the patches again (from Redis, or this instance's file) and
     /// put them in force; the WAF is reloaded when SecLang patches changed.
     pub async fn refresh_patches(self: &Arc<Self>) {
-        let all = match self.patch_store.load().await {
+        let held = self.patches.load().patches.clone();
+        let all = match self.patch_store.load_keeping(&held, state::now()).await {
             Ok(all) => all,
             Err(e) => {
                 tracing::warn!(error = %format!("{e:#}"), "virtual patches unavailable");
@@ -219,7 +219,7 @@ impl Security {
                 .get(version)
                 .await?
                 .with_context(|| format!("no policy version {version}"))?;
-            let text = found.text.context("the version has no text")?;
+            let text = found.text.clone().context("the version has no text")?;
             let _guard = self.reload_lock.lock().await;
             self.validate_policy(&text).await?;
             let digest: [u8; 32] = wafi_common::sha256::Sha256::digest(text.as_bytes());
@@ -229,13 +229,22 @@ impl Security {
                 trusted_refs: trusted_snapshot,
             };
             save_provenance(self.provenance_file.as_ref(), &prov)?;
+            if let Some(edited) = distribution.edited_since_applied() {
+                tracing::warn!(
+                    version,
+                    edited,
+                    "the policy file was edited after version {edited} was applied; replacing it"
+                );
+            }
             let prev_hash = *self.last_api_policy_hash.lock().unwrap();
             *self.last_api_policy_hash.lock().unwrap() = Some(digest);
             if let Err(e) = distribution.write(&text) {
                 *self.last_api_policy_hash.lock().unwrap() = prev_hash;
                 return Err(e);
             }
-            self.reload_locked(false).await
+            self.reload_locked(false).await?;
+            distribution.remember(&found);
+            Ok(())
         }
         .await;
         match &result {
@@ -273,6 +282,17 @@ impl Security {
             .as_ref()
             .and_then(|s| s.version);
         match wanted {
+            // A new process: a version applied before is not written again,
+            // so that a later edit of the file stands.
+            Some(version) if applied.is_none() && distribution.applied_before(version).await => {
+                if distribution.edited_since_applied().is_some() {
+                    tracing::warn!(
+                        version,
+                        "the policy file was edited after this version was applied; the edit stays until another version is published"
+                    );
+                }
+                distribution.report(Some(version), Ok(())).await;
+            }
             Some(version) if Some(version) != applied => {
                 let _ = self.apply_version(version).await;
             }
@@ -424,10 +444,10 @@ impl Security {
         self.audit.record(event);
     }
 
-    /// Keep the local state in step with Redis: an initial sync (which also
-    /// uploads what only this instance knew), pub/sub updates, and a full
-    /// refresh every `resync_secs` in case a message was missed. Changes
-    /// Redis did not take are written again meanwhile.
+    /// Keep the local state in step with Redis: pub/sub updates, and a full
+    /// refresh at once and every `resync_secs` in case a message was missed
+    /// (which also uploads what only this instance knows, e.g. from its
+    /// state files). Changes Redis did not take are written again meanwhile.
     pub(super) fn spawn_sync(self: &Arc<Self>) {
         if let Some(shared) = &self.state.shared
             && let Some(every) = shared.collections_sync()
@@ -437,8 +457,6 @@ impl Security {
         let this = self.clone();
         tokio::spawn(async move {
             let shared = this.state.shared.clone().expect("checked");
-            let local = this.state.snapshot();
-            shared::attempt(&shared, "seed", shared.seed(&local)).await;
             // Waiting changes are tried again sooner than a full refresh.
             let step = shared.resync().min(Duration::from_secs(5));
             let every = shared.resync().as_secs().div_ceil(step.as_secs());
@@ -514,7 +532,9 @@ impl Security {
     }
 
     /// Replace the local state with Redis's, with the changes it has not
-    /// taken yet.
+    /// taken yet and what it lost: entries this instance holds that are
+    /// gone from Redis without having been removed (it restarted empty, was
+    /// flushed, or failed over to a server behind) stay, and are written back.
     pub(super) async fn resync(&self, shared: &shared::Shared) {
         if let Some(mut snapshot) = self
             .state
@@ -522,7 +542,15 @@ impl Security {
             .await
         {
             shared.overlay(&mut snapshot);
+            let lost = snapshot.keep_lost(&self.state.snapshot(), state::now());
             self.state.replace(snapshot);
+            if !lost.is_empty() {
+                tracing::warn!(
+                    entries = lost.len(),
+                    "Redis lacks enforcement entries made here and not removed: kept, and written back"
+                );
+                shared.write_back(lost).await;
+            }
         }
     }
 

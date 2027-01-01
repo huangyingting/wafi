@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use super::contract::{
     AuthContract, CheckOutcome, ClaimBinding, ContractDeviation, ContractRequest, DeviationKind,
-    MatchedOperation, Operation, SecurityRequirement, SecuritySchemeKind, Spec, Violation,
+    MatchedOperation, Operation, ParamSpec, SecurityRequirement, SecuritySchemeKind, Spec,
+    Violation,
 };
 use super::{BolaEndpointRule, Reading, Selector, bola, sensitive};
 use wafi_common::json::Value;
@@ -38,9 +39,15 @@ fn scan_raw_json_body_contract(
         return out;
     }
 
+    // By name, case folded, so that a field is found without reading every
+    // parameter (stable: one name's parameters stay in URL order).
+    let mut by_name = url_params.to_vec();
+    by_name.sort_by(|a, b| cmp_folded(a.0, b.0));
+
     struct Ctx<'a> {
         url_params: &'a [(&'a str, &'a str)],
-        url_match_counts: Vec<usize>,
+        /// Whether the name starting at this parameter was a body field.
+        seen: Vec<bool>,
         flagged_paths: &'a [Vec<String>],
         path: Vec<String>,
         out: &'a mut RawBodyContractFindings,
@@ -51,24 +58,30 @@ fn scan_raw_json_body_contract(
             if self.out.conflict_detail.is_some() {
                 return;
             }
-            for (idx, &(pname, pval)) in self.url_params.iter().enumerate() {
-                if key.eq_ignore_ascii_case(pname) {
-                    self.url_match_counts[idx] += 1;
-                    if self.url_match_counts[idx] > 1 {
-                        self.out.conflict_detail = Some(format!(
-                            "BOLA parameter pollution: duplicate/case-variant body field {pname:?} conflicts with URL parameter"
-                        ));
-                        return;
-                    }
-                    if let Some(bs) = scalar
-                        && bs != pval
-                    {
-                        self.out.conflict_detail = Some(format!(
-                            "BOLA parameter pollution: body field {pname:?} conflicts with URL parameter"
-                        ));
-                        return;
-                    }
-                }
+            let start = self
+                .url_params
+                .partition_point(|(p, _)| cmp_folded(p, key).is_lt());
+            let mut same = self.url_params[start..]
+                .iter()
+                .take_while(|(p, _)| p.eq_ignore_ascii_case(key))
+                .peekable();
+            let Some(&&(first, _)) = same.peek() else {
+                return;
+            };
+            // A name's parameters are compared with its first field only.
+            if std::mem::replace(&mut self.seen[start], true) {
+                self.out.conflict_detail = Some(format!(
+                    "BOLA parameter pollution: duplicate/case-variant body field {first:?} conflicts with URL parameter"
+                ));
+            } else if let Some(bs) = scalar
+                && let Some(&(pname, _)) = same.find(|&&(_, pval)| {
+                    count_work();
+                    pval != bs
+                })
+            {
+                self.out.conflict_detail = Some(format!(
+                    "BOLA parameter pollution: body field {pname:?} conflicts with URL parameter"
+                ));
             }
         }
 
@@ -207,8 +220,8 @@ fn scan_raw_json_body_contract(
     let run_once = |slice: &[u8], out: &mut RawBodyContractFindings| -> bool {
         *out = RawBodyContractFindings::default();
         let mut ctx = Ctx {
-            url_params,
-            url_match_counts: vec![0; url_params.len()],
+            url_params: &by_name,
+            seen: vec![false; by_name.len()],
             flagged_paths,
             path: Vec::new(),
             out,
@@ -234,6 +247,52 @@ fn scan_raw_json_body_contract(
         }
     }
     out
+}
+
+#[cfg(test)]
+thread_local!(static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+/// One comparison of the parameter checks, which their tests count.
+fn count_work() {
+    #[cfg(test)]
+    WORK.with(|work| work.set(work.get() + 1));
+}
+
+/// Names in order, ASCII case folded.
+fn cmp_folded(a: &str, b: &str) -> std::cmp::Ordering {
+    count_work();
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+/// Undeclared query parameters named in their one deviation.
+const NAMED_PARAMETERS: usize = 3;
+
+/// A query parameter given with conflicting values under one name,
+/// case-insensitively (the first such, in query order); a declared exploded
+/// array may repeat its exact name.
+fn conflicting_duplicate<'a>(op: &Operation, values: &'a [(String, String)]) -> Option<&'a str> {
+    if values.len() < 2 {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    // Stable: a group stays in query order.
+    order.sort_by(|&a, &b| cmp_folded(&values[a].0, &values[b].0));
+    order
+        .chunk_by(|&a, &b| values[a].0.eq_ignore_ascii_case(&values[b].0))
+        .filter(|group| {
+            let (name, value) = &values[group[0]];
+            group.iter().any(|&i| values[i].1 != *value)
+                && (group.iter().any(|&i| values[i].0 != *name)
+                    || !op
+                        .query_params
+                        .iter()
+                        .any(|qp| qp.name == *name && qp.allows_repeated_query()))
+        })
+        .map(|group| group[0])
+        .min()
+        .map(|i| values[i].0.as_str())
 }
 
 impl Spec {
@@ -603,74 +662,57 @@ impl Spec {
         }
         //    (b) Case-insensitive duplicate query parameter conflict (`?id=1&ID=2`),
         //        skipping declared exploded array parameters (`?tag=a&tag=b`, #141).
-        'hpp: for (i, (k1, v1)) in query_values.iter().enumerate() {
-            let is_exploded_array = op
-                .query_params
-                .iter()
-                .any(|qp| qp.name == *k1 && qp.allows_repeated_query());
-            for (k2, v2) in &query_values[i + 1..] {
-                if is_exploded_array && k1 == k2 {
-                    continue;
-                }
-                if k1.eq_ignore_ascii_case(k2) && v1 != v2 {
-                    deviations.push(ContractDeviation::new(
-                        DeviationKind::ParamLocationConflict,
-                        400,
-                        format!(
-                            "parameter pollution: duplicate query parameter {k1:?} with conflicting values"
-                        ),
-                    ));
-                    recorded_conflict = true;
-                    break 'hpp;
-                }
-            }
+        if let Some(name) = conflicting_duplicate(&op, &query_values) {
+            deviations.push(ContractDeviation::new(
+                DeviationKind::ParamLocationConflict,
+                400,
+                format!(
+                    "parameter pollution: duplicate query parameter {name:?} with conflicting values"
+                ),
+            ));
+            recorded_conflict = true;
         }
         //    (c) Declared `query` object-slot parameter conflicting with ANY header or cookie.
         if !recorded_conflict {
-            'qconf: for qp in &op.query_params {
-                let header_declared = op
-                    .header_params
+            for qp in &op.query_params {
+                let mut given = query_values
                     .iter()
-                    .any(|h| h.name.eq_ignore_ascii_case(&qp.name));
-                let cookie_declared = op
-                    .cookie_params
-                    .iter()
-                    .any(|c| c.name.eq_ignore_ascii_case(&qp.name));
-                for (qk, qv) in &query_values {
-                    if !qk.eq_ignore_ascii_case(&qp.name) {
-                        continue;
-                    }
-                    if !header_declared {
-                        for (hk, hv) in req.headers {
-                            if hk.eq_ignore_ascii_case(&qp.name) && hv.trim() != qv {
-                                deviations.push(ContractDeviation::new(
-                                    DeviationKind::ParamLocationConflict,
-                                    400,
-                                    format!(
-                                        "BOLA parameter pollution: query parameter {:?} conflicts with header value",
-                                        qp.name
-                                    ),
-                                ));
-                                break 'qconf;
-                            }
-                        }
-                    }
-                    if !cookie_declared {
-                        for &(ck, cv) in &cookie_pairs {
-                            if ck.eq_ignore_ascii_case(&qp.name) && cv != qv {
-                                deviations.push(ContractDeviation::new(
-                                    DeviationKind::ParamLocationConflict,
-                                    400,
-                                    format!(
-                                        "BOLA parameter pollution: query parameter {:?} conflicts with cookie value",
-                                        qp.name
-                                    ),
-                                ));
-                                break 'qconf;
-                            }
-                        }
-                    }
-                }
+                    .filter(|(k, _)| k.eq_ignore_ascii_case(&qp.name))
+                    .map(|(_, v)| v.as_str());
+                let Some(first) = given.next() else {
+                    continue;
+                };
+                // A header or cookie differs from some query value when it
+                // differs from the first, or the query's own values differ
+                // (each side is read once, however many there are).
+                let mixed = given.any(|v| v != first);
+                let declared = |params: &[ParamSpec]| {
+                    params.iter().any(|p| p.name.eq_ignore_ascii_case(&qp.name))
+                };
+                let differs = |name: &str, v: &str| {
+                    count_work();
+                    name.eq_ignore_ascii_case(&qp.name) && (mixed || v != first)
+                };
+                let place = if !declared(&op.header_params)
+                    && req.headers.iter().any(|(k, v)| differs(k, v.trim()))
+                {
+                    "header"
+                } else if !declared(&op.cookie_params)
+                    && cookie_pairs.iter().any(|&(k, v)| differs(k, v))
+                {
+                    "cookie"
+                } else {
+                    continue;
+                };
+                deviations.push(ContractDeviation::new(
+                    DeviationKind::ParamLocationConflict,
+                    400,
+                    format!(
+                        "BOLA parameter pollution: query parameter {:?} conflicts with {place} value",
+                        qp.name
+                    ),
+                ));
+                break;
             }
         }
 
@@ -689,17 +731,44 @@ impl Spec {
         }
 
         // 5. Query parameter presence, schema drift, typed scalar/array validation, and ClaimBinding.
+        // One deviation however many are undeclared, naming a few: each one
+        // is audited and counted against the client.
+        let mut undeclared: Vec<&str> = Vec::new();
         for (qk, _) in &query_values {
             if !op.query_params.iter().any(|qp| qp.name == *qk)
                 && !self.is_security_query_param(qk)
                 && op.selector_param.as_deref() != Some(qk.as_str())
+                && !undeclared.contains(&qk.as_str())
             {
-                deviations.push(ContractDeviation::new(
-                    DeviationKind::SchemaDrift,
-                    400,
-                    format!("query parameter {qk:?} not in the API description"),
-                ));
+                undeclared.push(qk);
+                if undeclared.len() > NAMED_PARAMETERS {
+                    break;
+                }
             }
+        }
+        if !undeclared.is_empty() {
+            let named: Vec<String> = undeclared
+                .iter()
+                .take(NAMED_PARAMETERS)
+                .map(|name| format!("{:?}", name.chars().take(64).collect::<String>()))
+                .collect();
+            let what = match undeclared.len() {
+                1 => "query parameter",
+                _ => "query parameters",
+            };
+            let more = if undeclared.len() > NAMED_PARAMETERS {
+                " and others"
+            } else {
+                ""
+            };
+            deviations.push(ContractDeviation::new(
+                DeviationKind::SchemaDrift,
+                400,
+                format!(
+                    "{what} {}{more} not in the API description",
+                    named.join(", ")
+                ),
+            ));
         }
         for qp in &op.query_params {
             let vals: Vec<&str> = query_values
@@ -1340,5 +1409,108 @@ impl Operation {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::super::{ContractRequest, DeviationKind, Spec};
+    use super::*;
+
+    fn spec() -> Spec {
+        let doc = wafi_common::yaml::to_json(
+            "openapi: 3.0.3\ninfo: {title: q, version: '1'}\npaths:\n  /a:\n    get:\n      \
+             parameters:\n        - {name: q, in: query}\n        \
+             - {name: tag, in: query, schema: {type: array, items: {type: string}}}\n",
+        )
+        .unwrap();
+        Spec::compile(&doc).unwrap()
+    }
+
+    fn check(spec: &Spec, query: &str, cookie: &str) -> Vec<ContractDeviation> {
+        let claims = BTreeMap::new();
+        let headers = [("cookie".to_string(), cookie.to_string())];
+        spec.evaluate_request(&ContractRequest {
+            method: "GET",
+            path: "/a",
+            query,
+            headers: &headers,
+            principal_id: None,
+            principal_scopes: &[],
+            principal_auth: None,
+            claims: &claims,
+            require_verified_principal: false,
+        })
+        .deviations
+    }
+
+    fn kinds(found: &[ContractDeviation]) -> Vec<DeviationKind> {
+        found.iter().map(|d| d.kind).collect()
+    }
+
+    #[test]
+    fn duplicate_parameters_conflict_unless_a_declared_array() {
+        let spec = spec();
+        let conflict = [DeviationKind::ParamLocationConflict];
+        for query in [
+            "q=1&q=2",
+            "q=1&tag=a&Q=2",
+            "tag=a&TAG=b",
+            "tag=a&tag=a&Tag=b",
+        ] {
+            let found = check(&spec, query, "");
+            assert!(kinds(&found).contains(&conflict[0]), "{query}: {found:?}");
+        }
+        for query in ["q=1&q=1", "tag=a&tag=b", "q=1&tag=a&tag=b", "q=1&Q=1"] {
+            let found = check(&spec, query, "");
+            assert!(!kinds(&found).contains(&conflict[0]), "{query}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn undeclared_parameters_are_one_deviation() {
+        let spec = spec();
+        let query: String = (0..2000).map(|i| format!("u{i}=1&")).collect();
+        let found = check(&spec, &query, "");
+        assert_eq!(kinds(&found), [DeviationKind::SchemaDrift]);
+        assert!(found[0].reason.len() < 400, "{}", found[0].reason);
+    }
+
+    /// The comparisons `run` makes.
+    fn work(run: impl FnOnce()) -> usize {
+        WORK.with(|work| work.set(0));
+        run();
+        WORK.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn many_parameters_do_not_cost_their_square() {
+        const N: usize = 20_000;
+        // Sorting costs N log N; a pairwise pass would cost N * N / 2.
+        let bound = 40 * N;
+        let spec = spec();
+        let same = "a=1&".repeat(N);
+        let steps = work(|| {
+            assert_eq!(
+                kinds(&check(&spec, &same, "")),
+                [DeviationKind::SchemaDrift]
+            );
+        });
+        assert!(steps > 0 && steps <= bound, "{steps}");
+        let query = "q=1&".repeat(N);
+        let cookie = "c=1; ".repeat(N);
+        let steps = work(|| assert!(check(&spec, &query, &cookie).is_empty()));
+        assert!(steps > 0 && steps <= bound, "{steps}");
+
+        let operation = spec.find_operation("GET", "/a").unwrap();
+        let url: Vec<(String, String)> =
+            (0..N).map(|i| (format!("p{i}"), "1".to_string())).collect();
+        let body = format!("{{{}\"z\":1}}", "\"z\":1,".repeat(N));
+        let steps = work(|| {
+            operation.evaluate_body_contract(Some("application/json"), body.as_bytes(), &[], &url);
+        });
+        assert!(steps > 0 && steps <= bound * 2, "{steps}");
     }
 }

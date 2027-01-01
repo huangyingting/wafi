@@ -54,7 +54,7 @@ to tier A; a gate run falls back to GitHub by itself (`--fallback github`).
 ## Concepts
 
 - **Class**: a kind of machine with one purpose (`build`, `quiet`, `rig`,
-  `fuzz`), its VM sizes, how many may exist and how many jobs it runs at
+  `fuzz`, `soak`), its VM sizes, how many may exist and how many jobs it runs at
   once. Defined in [the inventory](#the-inventory-inframachinestoml).
 - **Machine**: one Azure Spot VM of a class, or for `rig` a group of VMs
   (proxy, client, backend) handled as one machine. Machines are created
@@ -1184,7 +1184,7 @@ Options of `run` and `submit`:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--class C` | required | `build`, `quiet`, `rig` or `fuzz` |
+| `--class C` | required | `build`, `quiet`, `rig`, `fuzz` or `soak` (one 8-vCPU machine for a day-long soak) |
 | `--label L` | the worktree's directory name, lower-cased | the worktree's label: its directories on the machine and its warm machine |
 | `--priority P` | `interactive` | `gate`, `interactive`, `measure` or `batch` |
 | `--cpu F` | the class's `default_cpu` | the CPU family of a `quiet` machine (`icelake`, `zen4`, `cobalt`) |

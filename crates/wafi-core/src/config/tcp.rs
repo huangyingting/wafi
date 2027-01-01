@@ -23,8 +23,9 @@ pub struct UdpProxy {
     pub idle_timeout_secs: u64,
     #[serde(default = "default_udp_sessions")]
     pub max_sessions: usize,
-    /// Sessions one source may hold (IPv6: per /64): forged sources cannot
-    /// take every session, nor one client all of them.
+    /// Sessions one source may hold (IPv6: per /64), so one client cannot
+    /// take them all. (Forged sources are each their own: a full table
+    /// closes the oldest session never continued after a reply.)
     #[serde(default = "default_udp_sessions_per_source")]
     pub max_sessions_per_source: usize,
     /// Datagrams per second from one source (IPv6: per /64); 0: no limit.

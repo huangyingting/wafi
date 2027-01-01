@@ -1220,6 +1220,88 @@ components:
     assert!(gw.audit().await.iter().any(|e| e["source"] == "api"));
 }
 
+/// `fail_open` is for a scanner that cannot be reached, not for a file the
+/// scanner will not take.
+#[tokio::test]
+async fn a_file_the_scanner_refuses_is_not_let_through_by_fail_open() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Takes 1 KiB, then answers as clamd past `StreamMaxLength` and closes.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let clamd = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut command = [0u8; 6];
+                if socket.read_exact(&mut command).await.is_err() {
+                    return;
+                }
+                if &command == b"zPING\0" {
+                    let _ = socket.write_all(b"PONG\0").await;
+                    return;
+                }
+                let mut rest = [0u8; 4];
+                if socket.read_exact(&mut rest).await.is_err() {
+                    return;
+                }
+                let mut total = 0;
+                loop {
+                    let mut len = [0u8; 4];
+                    if socket.read_exact(&mut len).await.is_err() {
+                        return;
+                    }
+                    let len = u32::from_be_bytes(len) as usize;
+                    total += len;
+                    if total > 1024 {
+                        let _ = socket
+                            .write_all(b"INSTREAM size limit exceeded. ERROR\0")
+                            .await;
+                        return;
+                    }
+                    if len == 0 {
+                        break;
+                    }
+                    let mut chunk = vec![0u8; len];
+                    if socket.read_exact(&mut chunk).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = socket.write_all(b"stream: OK\0").await;
+            });
+        }
+    });
+    let gw = Gateway::start(
+        &format!(
+            "[antivirus]\nclamd = \"tcp:{clamd}\"\nfail_open = true\n\n[sites.app]\nscan_uploads = true\n"
+        ),
+        |_| {},
+    )
+    .await;
+    let upload = |content: String| {
+        gw.http
+            .post(format!("{}/upload", gw.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", "198.51.100.1")
+            .header("user-agent", "Mozilla/5.0")
+            .header("accept", "*/*")
+            .header("content-type", "multipart/form-data; boundary=B0undary")
+            .body(format!(
+                "--B0undary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n\r\n{content}\r\n--B0undary--\r\n"
+            ))
+            .send()
+    };
+    assert_eq!(upload("small".into()).await.unwrap().status(), 200);
+    let status = upload("A".repeat(8 * 1024)).await.unwrap().status();
+    assert_eq!(status, 403, "a file clamd refused went through");
+    // No scanner at all: fail_open lets uploads through.
+    std::fs::write(
+        gw.dir.join("policy.toml"),
+        blocking("[antivirus]\nclamd = \"tcp:127.0.0.1:1\"\nfail_open = true\ntimeout_ms = 500\n\n[sites.app]\nscan_uploads = true\n"),
+    )
+    .unwrap();
+    gw.app.security.reload(false).await.unwrap();
+    assert_eq!(upload("A".repeat(8 * 1024)).await.unwrap().status(), 200);
+}
+
 #[tokio::test]
 async fn uploads_are_scanned_for_malware() {
     use wafi_core::security::antivirus::{EICAR, fake_clamd};

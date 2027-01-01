@@ -11,13 +11,14 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::ensure;
 use serde::Deserialize;
 use wafi_common::json;
 use wafi_common::json::Value;
+use wafi_common::sharded::ShardedMap;
 use wafi_http::router::{IntoResponse, Response};
 use wafi_http_types::{HeaderMap, Method, StatusCode, Uri, header};
 
@@ -265,35 +266,32 @@ struct Entry {
     members: HashSet<u64>,
 }
 
+/// Entries looked at to choose the one a full map drops.
+const EVICTION_SAMPLE: usize = 32;
+
 /// A bounded map of short-lived entries, and when it was last cleared out
 /// for room.
 #[derive(Default)]
-struct Local(Mutex<HashMap<String, Entry>>, AtomicU64);
+struct Local {
+    map: ShardedMap<String, Entry>,
+    swept: AtomicU64,
+    cursor: AtomicUsize,
+}
 
 impl Local {
     /// Change the live entry `key` (made anew, expiring at `until`, when
     /// there is none). A full map first drops the expired, then the single
-    /// counts; a new key that still does not fit is not tracked.
-    fn update<T: Default>(
+    /// counts, then the entry expiring soonest of a few: a new key is always
+    /// tracked.
+    fn update<T>(
         &self,
         key: &str,
         now: u64,
         until: u64,
         change: impl FnOnce(&mut Entry) -> T,
     ) -> T {
-        let mut map = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if !map.contains_key(key) && map.len() >= MAX_ENTRIES {
-            // Once a second at most: a map full of live entries must not
-            // cost every new key a pass over it.
-            if self.1.swap(now, Ordering::Relaxed) != now {
-                map.retain(|_, e| e.until > now);
-                if map.len() >= MAX_ENTRIES {
-                    map.retain(|_, e| e.count != 1);
-                }
-            }
-            if map.len() >= MAX_ENTRIES {
-                return T::default();
-            }
+        if !self.map.contains_key(key) && self.map.len() >= MAX_ENTRIES {
+            self.make_room(now);
         }
         let fresh = || Entry {
             until,
@@ -301,27 +299,55 @@ impl Local {
             value: String::new(),
             members: HashSet::new(),
         };
-        let entry = map.entry(key.to_string()).or_insert_with(fresh);
+        let mut entry = self.map.entry(key.to_string()).or_insert_with(fresh);
         if entry.until <= now {
             *entry = fresh();
         }
-        change(entry)
+        change(&mut entry)
+    }
+
+    fn make_room(&self, now: u64) {
+        // A pass over the whole map once a second at most: a map full of
+        // live entries must not cost every new key one.
+        if self.swept.swap(now, Ordering::Relaxed) != now {
+            self.map.retain(|_, e| e.until > now);
+            if self.map.len() >= MAX_ENTRIES {
+                self.map.retain(|_, e| e.count != 1);
+            }
+            if self.map.len() >= MAX_ENTRIES {
+                tracing::warn!(
+                    entries = MAX_ENTRIES,
+                    "login detection state is full: the entries expiring soonest are dropped"
+                );
+            }
+        }
+        if self.map.len() >= MAX_ENTRIES {
+            let mut soonest: Option<(String, u64)> = None;
+            let cursor = self.cursor.fetch_add(1, Ordering::Relaxed);
+            self.map.sample(cursor, EVICTION_SAMPLE, |key, e| {
+                if soonest.as_ref().is_none_or(|(_, until)| e.until < *until) {
+                    soonest = Some((key.clone(), e.until));
+                }
+            });
+            if let Some((key, _)) = soonest {
+                self.map.remove(&key);
+            }
+        }
     }
 
     fn read<T>(&self, key: &str, now: u64, read: impl FnOnce(&Entry) -> T) -> Option<T> {
-        let map = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        map.get(key).filter(|e| e.until > now).map(read)
+        self.map
+            .get(key)
+            .filter(|e| e.until > now)
+            .map(|e| read(&e))
     }
 
     fn remove(&self, key: &str) {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(key);
+        self.map.remove(key);
     }
 
     fn sweep(&self, now: u64) {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retain(|_, e| e.until > now);
+        self.map.retain(|_, e| e.until > now);
     }
 }
 
@@ -329,6 +355,9 @@ impl Local {
 pub struct Tracker {
     counts: Local,
     flags: Local,
+    /// Where accounts signed in from: long-lived and many, so apart from the
+    /// protective flags, which they would crowd out.
+    known: Local,
     distinct: Local,
     sites: Mutex<HashMap<String, SiteStats>>,
     delayed: tokio::sync::Semaphore,
@@ -339,6 +368,7 @@ impl Default for Tracker {
         Self {
             counts: Local::default(),
             flags: Local::default(),
+            known: Local::default(),
             distinct: Local::default(),
             sites: Mutex::default(),
             delayed: tokio::sync::Semaphore::new(MAX_DELAYED),
@@ -380,6 +410,14 @@ type Head<'a> = (&'a Method, &'a Uri, &'a HeaderMap);
 impl Tracker {
     // ----- storage: Redis when configured, else (or when it fails) local
 
+    fn flag_map(&self, key: &str) -> &Local {
+        if key.starts_with("login:known:") {
+            &self.known
+        } else {
+            &self.flags
+        }
+    }
+
     fn counter_key(kind: &str, key: &str, window: u64) -> String {
         format!("rl:login:{kind}:{key}:{window}")
     }
@@ -398,7 +436,7 @@ impl Tracker {
                 if k.starts_with("rl:") {
                     self.counts.read(k, now, |e| e.count.to_string())
                 } else {
-                    self.flags.read(k, now, |e| e.value.clone())
+                    self.flag_map(k).read(k, now, |e| e.value.clone())
                 }
             })
             .collect()
@@ -482,7 +520,7 @@ impl Tracker {
             return new;
         }
         let now = super::state::now();
-        self.flags.update(key, now, now + ttl, |e| {
+        self.flag_map(key).update(key, now, now + ttl, |e| {
             let new = e.count == 0;
             if new || !keep {
                 e.count = 2;
@@ -498,7 +536,7 @@ impl Tracker {
             attempt(shared, "login forget", shared.forget(keys)).await;
         }
         for key in keys {
-            self.flags.remove(key);
+            self.flag_map(key).remove(key);
             self.counts.remove(key);
         }
     }
@@ -897,6 +935,7 @@ impl Tracker {
     pub(crate) fn sweep(&self, now: u64) {
         self.counts.sweep(now);
         self.flags.sweep(now);
+        self.known.sweep(now);
         self.distinct.sweep(now);
     }
 }
@@ -1023,6 +1062,33 @@ mod tests {
         assert!(!SiteStats::default().observe(&c, 1, 9, 9));
     }
 
+    #[tokio::test]
+    async fn flags_are_still_stored_when_the_maps_are_full() {
+        let tracker = Tracker::default();
+        let month = 30 * 24 * 3600;
+        for i in 0..MAX_ENTRIES {
+            tracker
+                .set(None, &format!("login:known:{i}"), "1", month, false)
+                .await;
+        }
+        for key in ["login:account:a", "login:known:new"] {
+            assert!(tracker.set(None, key, "1", 900, false).await);
+            let stored = tracker.values(None, &[key.to_string()]).await;
+            assert!(stored[0].is_some(), "{key}");
+        }
+        // Full of protective flags: the oldest make room.
+        for i in 0..MAX_ENTRIES {
+            tracker
+                .set(None, &format!("login:refused:{i}"), "1", 900, false)
+                .await;
+        }
+        tracker.set(None, "login:stuffing:s", "1", 900, false).await;
+        let stored = tracker
+            .values(None, &["login:stuffing:s".to_string()])
+            .await;
+        assert!(stored[0].is_some());
+    }
+
     #[test]
     fn local_maps_are_bounded() {
         let map = Local::default();
@@ -1031,9 +1097,9 @@ mod tests {
                 e.count += 1;
             });
         }
-        assert!(map.0.lock().unwrap().len() <= MAX_ENTRIES);
+        assert!(map.map.len() <= MAX_ENTRIES);
         map.sweep(300);
-        assert!(map.0.lock().unwrap().is_empty());
+        assert!(map.map.is_empty());
     }
 
     #[test]

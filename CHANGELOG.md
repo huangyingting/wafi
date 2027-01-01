@@ -7,6 +7,99 @@ form. How a release is made, and how the section of a new version is
 drafted from the commits and edited, is in
 [docs/development/releases.md](docs/development/releases.md).
 
+## [0.2.1] - 2027-01-01
+
+A security release: everyone running 0.2.0 should upgrade. It also carries
+performance work and a few fixes. Most setups need no configuration change;
+check the gRPC and `[[udp]]` items below before upgrading.
+
+### Changed behaviour
+
+- Bot and proof-of-work clearances are asked for once again: each is now
+  bound to the site that issued it.
+- A request whose regular-expression search ends without an answer (the
+  match limit) is refused with 400, as ModSecurity's recommended settings do.
+- A `GET` or `HEAD` with a body is passed to the application and is not
+  served from, or stored in, the response cache.
+- Forwarding, client-certificate and authentication headers that a client
+  sends, names that request header rules set or remove, and the `origin_auth`
+  and `upstream_auth` headers are removed in both spellings (`-` and `_`).
+- Response header rules and CORS are applied to every response served from
+  the cache, with that request's values, not stored with the entry.
+- Antivirus: `fail_open` now applies only when the scanner cannot be reached.
+  A body the scanner does not pass, or does not answer for in time, is
+  refused (so are uploads over clamd's `StreamMaxLength`); uploads of more
+  than 100 files are refused (`max_parts`).
+- A login that fails is counted even when its credentials cannot be read.
+- On gRPC calls every message is judged, not only the first ones; custom
+  rules that count matches count later messages too.
+- gRPC, where the WAF blocks and `api.grpc` is on (even only detecting): a
+  call with a message the WAF cannot read is now refused; 0.2.0 forwarded it.
+  That is a message over 256 KiB (`max_message_bytes`), over 1,000 fields, or
+  nested deeper than 16; one that is not protobuf (including
+  `application/grpc+json`, Thrift and FlatBuffers codecs); compression other
+  than gzip; or a truncated frame. For protobuf, raise the limits under
+  `[sites.<name>.api.grpc]`; for another codec, put the WAF in `detect` on
+  that route, or `api.grpc` off (the WAF then reads no gRPC messages).
+- Tokens whose header declares critical extensions (`crit`) are refused.
+- Request bodies on the LLM API and bodies read for plugins with
+  `request_body = true` count against `max_buffered_body_bytes` (503 with
+  `Retry-After` when it is full), and a site's own `max_body_bytes` applies to
+  its LLM routes.
+- API protection also reads the body of operations that declare only path or
+  query parameters, and flags invalid or conflicting JSON (refused in
+  `block`). With the WAF off, such an upload must arrive within
+  `body_read_timeout_ms`.
+- HTTP/3 connections now have a JA4 fingerprint (`q…`), so JA4 deny lists,
+  bans, rules and rate-limit keys apply to them; a connection that changes
+  address must reconnect.
+- The challenge and threat-intelligence endpoints count against the
+  per-address budget (429).
+- A full UDP session table evicts an old session that never got past one
+  reply instead of refusing new clients.
+- DNS blocklist answers cover a client's IPv6 /64; API quotas count IPv6
+  clients by their /64.
+- A ban, patch or policy removed by hand in Redis is written back; remove it
+  through the admin API. After the upgrade, the first start applies the
+  published policy version once more. During a rolling upgrade, removals
+  made by 0.2.0 instances are not recorded, and a 0.2.1 instance can write
+  back one of their unbans.
+- `waf update-crs`, `rollback` and `version` use the configuration's `[waf]
+  crs` directory; a custom directory needs `ReadWritePaths=` in a drop-in of
+  the updater's unit.
+- A refused upload now receives its refusal: the server reads and discards
+  the rest for a bounded time (`[edge] lingering_close_ms`, default 5000).
+
+### Security
+
+- Memory or CPU exhaustion by a remote client through: bot and DNS blocklist
+  lookups, network bans, API parameter checks, login and abuse tables, UDP
+  sessions, plugins that buffer bodies, LLM request bodies and gRPC streams.
+- Protections that could be skipped: the WAF body phase on answers that read
+  no body, later gRPC messages, HTTP/3 fingerprint rules, the response cache,
+  antivirus scanning, regular-expression limits, shared state after Redis
+  loses data, and a policy file edited after a published version.
+- Authentication and identity: browser sign-in could replace a caller's LLM
+  quotas and model list; some client headers naming the client or the user
+  reached the application; challenge clearances worked across sites; API
+  quotas could be avoided within an IPv6 prefix.
+- The response cache could serve one request's header rule values (such as
+  its request ID or client address) to other clients.
+- The XDP filter stopped when one of its tables was full.
+
+### Fixes
+
+- A reload no longer fails when a `[[udp]]` proxy is configured. Upgrading
+  from 0.2.0 with `[[udp]]` needs a restart, not a reload: 0.2.0 does not hand
+  over its UDP socket.
+- HTTP/3 uploads are no longer cut after `body_read_timeout_ms` while they
+  keep moving.
+
+### Performance
+
+- Refused requests and WAF requests cost about what they did in 0.1.0 again;
+  plain proxying takes fewer instructions than in 0.2.0.
+
 ## [0.2.0] - 2027-01-01
 
 Many new features, and several changes of behaviour that can refuse requests

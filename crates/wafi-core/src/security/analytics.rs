@@ -5,7 +5,9 @@
 //! kept in total, and the sample's events and bytes. Longer histories and
 //! every event go to a SIEM.
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use wafi_common::json;
@@ -50,6 +52,48 @@ impl Dim {
 
 type Site = Option<Arc<str>>;
 
+/// A count's key, borrowed, so that a count already kept is found without
+/// making its key.
+trait CountKey {
+    fn parts(&self) -> (&Site, Dim, &str);
+}
+
+impl CountKey for (Site, Dim, String) {
+    fn parts(&self) -> (&Site, Dim, &str) {
+        (&self.0, self.1, &self.2)
+    }
+}
+
+impl CountKey for (&Site, Dim, &str) {
+    fn parts(&self) -> (&Site, Dim, &str) {
+        (self.0, self.1, self.2)
+    }
+}
+
+impl<'a> Borrow<dyn CountKey + 'a> for (Site, Dim, String) {
+    fn borrow(&self) -> &(dyn CountKey + 'a) {
+        self
+    }
+}
+
+// Hashed as the owned key is, which `Borrow` requires.
+impl Hash for dyn CountKey + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let (site, dim, value) = self.parts();
+        site.hash(state);
+        dim.hash(state);
+        value.hash(state);
+    }
+}
+
+impl PartialEq for dyn CountKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn CountKey + '_ {}
+
 #[derive(Default)]
 struct Minute {
     at: u64,
@@ -63,10 +107,10 @@ pub struct Analytics {
     counts: usize,
     sites: Vec<Arc<str>>,
     /// The sample of past minutes, oldest first, with each event's size.
-    samples: VecDeque<(SecurityEvent, usize)>,
+    samples: VecDeque<(Arc<SecurityEvent>, usize)>,
     sample_bytes: usize,
     /// The current minute's sample and how many events it is drawn from.
-    current: Vec<SecurityEvent>,
+    current: Vec<Arc<SecurityEvent>>,
     seen: u64,
 }
 
@@ -100,7 +144,7 @@ fn size(event: &SecurityEvent) -> usize {
 }
 
 impl Analytics {
-    pub fn add(&mut self, event: &SecurityEvent) {
+    pub fn add(&mut self, event: &Arc<SecurityEvent>) {
         let at = (event.ts.max(0.0) as u64) / 60;
         if self.minutes.back().is_none_or(|m| at > m.at) {
             self.turn(at);
@@ -117,41 +161,59 @@ impl Analytics {
                         s
                     }
                 });
-        let mut values: Vec<(Dim, &str)> =
-            vec![(Dim::Action, &event.action), (Dim::Source, &event.source)];
+        // The action, source, path, country and rules: no more than this.
+        let mut values = [(Dim::Action, ""); 4 + MAX_RULES_PER_EVENT];
+        let mut n = 0;
+        let mut push = |value| {
+            values[n] = value;
+            n += 1;
+        };
+        push((Dim::Action, event.action.as_str()));
+        push((Dim::Source, event.source.as_str()));
         if !event.path.is_empty() {
-            values.push((Dim::Path, path_prefix(&event.path)));
+            push((Dim::Path, path_prefix(&event.path)));
         }
         if let Some(country) = &event.country {
-            values.push((Dim::Country, country));
+            push((Dim::Country, country));
         }
+        let mut rules: [&str; MAX_RULES_PER_EVENT] = [""; MAX_RULES_PER_EVENT];
+        let mut seen_rules = 0;
         for rule in event
             .rule
             .iter()
             .chain(&event.waf_rules)
             .take(MAX_RULES_PER_EVENT)
         {
-            if !values.contains(&(Dim::Rule, clip(rule))) {
-                values.push((Dim::Rule, clip(rule)));
+            let rule = clip(rule);
+            if !rules[..seen_rules].contains(&rule) {
+                rules[seen_rules] = rule;
+                seen_rules += 1;
+                push((Dim::Rule, rule));
             }
         }
         let Some(minute) = self.minutes.back_mut() else {
             return;
         };
-        for (dim, value) in values {
-            let mut key = (site.clone(), dim, clip(value).to_string());
-            if !minute.counts.contains_key(&key) {
-                let used = minute.values.entry((site.clone(), dim)).or_insert(0);
-                if *used >= VALUES_PER_MINUTE {
-                    key.2 = OTHER.into();
-                } else {
-                    *used += 1;
-                }
+        for &(dim, value) in &values[..n] {
+            let value = clip(value);
+            if let Some(count) = minute.counts.get_mut(&(&site, dim, value) as &dyn CountKey) {
+                *count = count.saturating_add(1);
+                continue;
             }
-            let count = minute.counts.entry(key).or_insert_with(|| {
-                self.counts += 1;
-                0
-            });
+            let used = minute.values.entry((site.clone(), dim)).or_insert(0);
+            let value = if *used >= VALUES_PER_MINUTE {
+                OTHER
+            } else {
+                *used += 1;
+                value
+            };
+            let count = minute
+                .counts
+                .entry((site.clone(), dim, value.to_string()))
+                .or_insert_with(|| {
+                    self.counts += 1;
+                    0
+                });
             *count = count.saturating_add(1);
         }
         while self.counts > MAX_COUNTS && self.minutes.len() > 1 {
@@ -213,11 +275,11 @@ impl Analytics {
         keep: impl Fn(&SecurityEvent) -> bool,
     ) -> Vec<SecurityEvent> {
         let since = now - (MINUTES * 60) as f64;
-        let mut current: Vec<&SecurityEvent> = self.current.iter().collect();
+        let mut current: Vec<&SecurityEvent> = self.current.iter().map(|e| &**e).collect();
         current.sort_by(|a, b| b.ts.total_cmp(&a.ts));
         current
             .into_iter()
-            .chain(self.samples.iter().rev().map(|(e, _)| e))
+            .chain(self.samples.iter().rev().map(|(e, _)| &**e))
             .filter(|e| e.ts >= since && keep(e))
             .take(limit)
             .cloned()
@@ -277,8 +339,8 @@ impl Analytics {
 mod tests {
     use super::*;
 
-    fn event(ts: f64, action: &str, site: &str, path: &str) -> SecurityEvent {
-        SecurityEvent {
+    fn event(ts: f64, action: &str, site: &str, path: &str) -> Arc<SecurityEvent> {
+        Arc::new(SecurityEvent {
             ts,
             action: action.into(),
             source: "waf".into(),
@@ -286,7 +348,7 @@ mod tests {
             path: path.into(),
             waf_rules: vec!["942100".into(), "942100".into()],
             ..Default::default()
-        }
+        })
     }
 
     fn top<'a>(report: &'a Value, dim: &str) -> Vec<(&'a str, u64)> {
@@ -316,6 +378,85 @@ mod tests {
         assert_eq!(top(&shop, "action"), [("block", 1)]);
         assert_eq!(a.sampled(now, 10, |e| e.action == "block").len(), 2);
         assert_eq!(a.sampled(now, 10, |_| true)[0].action, "detect");
+    }
+
+    /// Counting as it was first written, a key made for every value.
+    fn counted(
+        counts: &mut HashMap<(Option<String>, Dim, String), u32>,
+        used: &mut HashMap<(Option<String>, Dim), u16>,
+        e: &SecurityEvent,
+    ) {
+        let mut values: Vec<(Dim, &str)> = vec![(Dim::Action, &e.action), (Dim::Source, &e.source)];
+        if !e.path.is_empty() {
+            values.push((Dim::Path, path_prefix(&e.path)));
+        }
+        if let Some(country) = &e.country {
+            values.push((Dim::Country, country));
+        }
+        for rule in e.rule.iter().chain(&e.waf_rules).take(MAX_RULES_PER_EVENT) {
+            if !values.contains(&(Dim::Rule, clip(rule))) {
+                values.push((Dim::Rule, clip(rule)));
+            }
+        }
+        for (dim, value) in values {
+            let mut key = (e.site.clone(), dim, clip(value).to_string());
+            if !counts.contains_key(&key) {
+                let used = used.entry((e.site.clone(), dim)).or_insert(0);
+                if *used >= VALUES_PER_MINUTE {
+                    key.2 = OTHER.into();
+                } else {
+                    *used += 1;
+                }
+            }
+            *counts.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    #[test]
+    fn counts_are_as_when_every_key_was_made() {
+        let mut a = Analytics::default();
+        let (mut counts, mut used) = (HashMap::new(), HashMap::new());
+        let mut seed = 0x0123_4567_89ab_cdefu64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let long = "é".repeat(100);
+        for _ in 0..20_000 {
+            let mut text = |prefix: &str, n: usize| match next(40) {
+                0 => format!("{prefix}{long}"),
+                1 => OTHER.to_string(),
+                _ => format!("{prefix}{}", next(n)),
+            };
+            let (action, source) = (text("a", 4), text("s", 3));
+            let path = text("/p/", 200);
+            let rules: Vec<String> = (0..next(20)).map(|_| format!("9{}", next(120))).collect();
+            let event = Arc::new(SecurityEvent {
+                ts: 6_000_000.0,
+                action,
+                source,
+                path: if next(9) == 0 { String::new() } else { path },
+                country: (next(3) > 0).then(|| format!("C{}", next(80))),
+                rule: (next(4) == 0).then(|| format!("r{}", next(90))),
+                waf_rules: rules,
+                site: (next(5) > 0).then(|| format!("site{}", next(4))),
+                ..Default::default()
+            });
+            a.add(&event);
+            counted(&mut counts, &mut used, &event);
+        }
+        let kept: HashMap<(Option<String>, Dim, String), u32> = a
+            .minutes
+            .iter()
+            .flat_map(|m| &m.counts)
+            .map(|((s, d, v), n)| ((s.as_deref().map(str::to_string), *d, v.clone()), *n))
+            .collect();
+        assert_eq!(a.minutes.len(), 1);
+        assert_eq!(kept, counts);
+        assert_eq!(a.counts, counts.len());
+        assert!(counts.keys().any(|(_, _, v)| v == OTHER));
     }
 
     #[test]

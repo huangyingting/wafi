@@ -9,12 +9,14 @@ protects against.
 flowchart TB
     readme["README.md (the project)"] --> gw["gateway.md: install, configure, operate"]
     readme --> arch["architecture/: how it is built"]
+    arch --> mods["modules/: how each module works"]
     gw --> sec["security/: threats, controls, rules of security work"]
     gw --> waf["waf/: the WAF engine and its detection"]
     arch --> perf["performance/: how it is made fast"]
     waf --> bench["benchmarks/: what was measured and the results"]
     perf --> bench
     dev["development/: testing, machines, decisions, lessons"]
+    dev --> lessons["records/lessons/: one file per incident"]
 ```
 
 ## Running the gateway
@@ -30,6 +32,7 @@ flowchart TB
 | [architecture/http.md](architecture/http.md) | The HTTP/1.1, HTTP/2 and HTTP/3 stack: one message model, three wire versions, the TLS front end |
 | [architecture/extensions.md](architecture/extensions.md) | The extension API: handler kinds, policy parts, modules compiled into each binary |
 | [architecture/high-availability.md](architecture/high-availability.md) | Several gateways sharing state through Redis |
+| [modules/](modules/README.md) | One document per module: how it is implemented, its flows and limits, how it compares, what it lacks |
 
 ## Security
 

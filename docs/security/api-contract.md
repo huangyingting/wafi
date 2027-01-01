@@ -27,7 +27,7 @@ The engine is organised around the OWASP API Security Top 10 (2023):
 | BFLA (API5) | Broken function-level authorization: calling an operation without the scope or role it needs. |
 | Business-flow skipping (API6) | Calling a step of a flow without its prerequisite (`POST /checkout` without a prior `POST /cart`). |
 | Shadow, zombie, drifted APIs (API9) | Endpoints in use that the contract does not describe (shadow), described but deprecated or long unused (zombie), or used differently from their description (drifted). |
-| Contract | The description of a site's API the engine holds requests to: an OpenAPI 3.x document, endpoints declared inline in the policy, or a draft learned from traffic. |
+| Contract | The description of a site's API the engine holds requests to: an OpenAPI 3.x document, endpoints declared inline in the policy, or a draft exported from observed traffic and loaded by the operator. |
 | Deviation | One way a request or response differs from the contract; each has a kind, an HTTP status and a mode. |
 
 ## Where it is configured, and where it runs
@@ -95,10 +95,10 @@ every API check as a **structured diff against one compiled contract**
 (the `ApiContract` representation, `Spec` in the code):
 
 - **Two sources, one form** (as Cloudflare's schema profiles do): an
-  OpenAPI 3.x document and the traffic-learned draft (`ContractLearner`)
-  compile into the same representation, so every check (validation,
-  reconciliation, authentication posture, BOPLA, BOLA, sequence) reads one
-  structure, whether the contract was written or learned.
+  OpenAPI 3.x document someone wrote, and the draft the inventory exports
+  from observed traffic, which is an OpenAPI document an operator can review
+  and load. Both compile into the same representation, so the checks read one
+  structure.
 - **No rules to fit**: object-ID slots, authentication requirements,
   parameter types, `readOnly`/`writeOnly` properties, deprecation and
   prerequisite flows come from the contract, not from tables of parameter
@@ -111,14 +111,14 @@ Compared with Cloudflare API Shield, Salt Security, Akamai API Security
 
 | Capability | Industry pattern | How WaFi implements it in-process |
 | --- | --- | --- |
-| Unified schema profile | Cloudflare: schema learning and OpenAPI validation emit the same profile type | `ContractLearner` and `Spec::compile` produce the same `ApiContract` / `EndpointContract` |
+| Unified schema profile | Cloudflare: schema learning and OpenAPI validation emit the same profile type | The inventory exports OpenAPI, which `Spec::compile` reads like any other document |
 | Fast routing | A radix or segment trie instead of a linear regex scan | `PathTrie`: literal segments win over `{param}` segments, `O(path depth)`, no regex backtracking. A path matching no template exactly is matched again comparing literals without regard to ASCII case, so a case-blind application cannot be reached around an operation's contract |
 | One-request BOLA (API1) | Kong, OPA and Envoy bind claims to parameters; Cloudflare checks parameter-location pollution | OpenAPI `x-wafi-bind` binds a parameter to the caller's identity (`principal.id` or a token claim); the **parameter location conflict** check refuses one parameter name given different values in the path, query, headers, cookies or body |
 | Slow BOLA (API1) | Traceable and Salt track object lineage | A 128-byte Bloom filter per session records hashes of the object IDs responses gave out (no raw IDs stored) and flags requests for IDs the session was never given |
 | Enumeration BOLA (API1) | Cloudflare compares an endpoint against its session baseline; Wallarm's BOLA trigger | Distinct IDs per (actor, endpoint, slot) are counted exactly up to 32 and by a 64-byte HyperLogLog (`MiniHll`) beyond, against an online per-endpoint mean and variance (e.g. 1 card per user on `/users/{id}/cards`, 80 products on `/products/{id}`); plus adjacent numeric stepping (`1 <= |Δ| <= 2`), the share of `401/403/404` answers, and Redis's native HyperLogLog (`PFADD`/`PFCOUNT`) to combine gateways |
-| BOPLA (API3) | Salt, Noname and strict OpenAPI schemas | Requests: `readOnly: true` and `additionalProperties: false` enforced (mass assignment). Responses: `writeOnly: true` and undeclared fields checked (excessive data exposure), with sensitive-data scanning (issue #82) |
+| BOPLA (API3) | Salt, Noname and strict OpenAPI schemas | Requests: `readOnly: true` and `additionalProperties: false` enforced (mass assignment). Responses: `writeOnly: true` checked (excessive data exposure), with sensitive-data scanning (issue #82); undeclared response fields are not checked |
 | Authentication posture and BFLA (API2, API5) | Cloudflare's authentication posture; OpenAPI `security` scopes | OpenAPI `security` requirements and required scopes or roles enforced; each endpoint's history of authenticated calls tracked, so an endpoint normally called with credentials that answers an unauthenticated `200 OK` raises an **authentication posture regression**, even without an OpenAPI document |
-| Sequence integrity (API6) | Cloudflare's sequence mitigation | A 64-bit bitmask per session of the endpoints visited, checked against prerequisites the contract declares (`x-wafi-requires`) or the engine learned |
+| Sequence integrity (API6) | Cloudflare's sequence mitigation | A 64-bit bitmask per session of the endpoints visited, checked against prerequisites the contract declares (`x-wafi-requires`); sequences are not learned |
 | Shadow, zombie and drifted APIs (API9) | All major API security products | Lifecycle reconciliation into `documented_active`, `documented_idle`, `drifted`, `shadow` and `zombie` (`deprecated: true`, an inactivity period, or `/v1` in use beside an active `/v2`); 404 scanner noise filtered; an OpenAPI patch export; one-click blocking by a virtual patch, without a reload |
 
 ## 3. One compiled contract, two planes of execution
@@ -126,7 +126,7 @@ Compared with Cloudflare API Shield, Salt Security, Akamai API Security
 ```text
 OpenAPI 3.x (YAML/JSON) ──┐
                           ├──► ApiContract (immutable, shared)
-ContractLearner (traffic) ┘       ├─ PathTrie (O(depth) segment trie)
+Inline endpoints ─────────┘       ├─ PathTrie (O(depth) segment trie)
                                   └─ EndpointContract (by ID and method)
                                        ├─ AuthContract      (public, or required schemes and scopes)
                                        ├─ ClaimBindings     (parameter -> principal.id or token claim)
@@ -168,21 +168,23 @@ sequenceDiagram
    - The [checks without a contract](#checks-without-a-contract): an
      unsigned JSON Web Token, a header only an authenticating proxy sets
      and, on the body, a privileged role set without credentials.
-   - `PathTrie::match_request(method, path)`: the operation and its path
+   - A `PathTrie` lookup of the method and path: the operation and its path
      parameters.
    - Authentication and BFLA scope checks, and the `x-wafi-bind` claim
      binding (one-request BOLA).
    - The parameter location conflict check (one contract parameter name
      with different values across path, query, headers, cookies and body).
    - Typed `path`, `query`, `header` and `cookie` parameters, validated
-     with `wafi_common::json_schema` (issue #141).
+     with `wafi_common::json_schema` (issue #141). However many query
+     parameters are undeclared, a request records one deviation for them.
    - The body: Content-Type, JSON Schema (duplicate JSON keys refused) and
-     `readOnly` mass assignment.
+     `readOnly` mass assignment. An operation that declares no `requestBody`
+     takes any body, which is still compared with the URL's parameters.
    - The sequence prerequisites of tracked sessions.
    - An active BOLA block for this actor (`check_blocked`, one read of a
      sharded map).
 2. **After the response** (adds no time to the first byte):
-   - The inventory and `ContractLearner` updated (404, 405 and 501 ignored
+   - The inventory updated (404, 405 and 501 ignored
      so scanners cannot invent shadow APIs; distinct sources counted with
      `MiniHll`; the top 5 sources, notable headers, exact statuses, the
      share of authenticated calls).
@@ -263,7 +265,7 @@ rate_limit_exceeded = "block"
 
 - **Quota.** A token bucket (`requests` per `window_secs`, `burst` at once)
   per operation (and selector action) and consumer: the gateway-verified
-  principal, else the client address. Shared between instances through
+  principal, else the client address (IPv6 by /64). Shared between instances through
   `[security.redis]`, as the policy's rate limits are. Every request matched
   to the operation counts, refused or not. Requests that match no operation
   have no quota (policy rules limit those by path).
@@ -376,8 +378,10 @@ CVEs they refuse 8 requests, 7 CVEs ([section 7](#7-what-the-api-protection-catc
 ## 4. Security and memory invariants
 
 - **No raw object IDs or session cookies are stored**: they are hashed at
-  once with a process-local keyed hash before they enter `MiniHll`, Bloom
-  filters or Redis HyperLogLog keys.
+  once with a process-local keyed hash before they enter `MiniHll` or Bloom
+  filters. What goes to Redis (keys and HyperLogLog elements) is an unkeyed
+  SHA-256, so that instances agree: whoever can read that Redis can test
+  guesses of principal IDs, addresses and object IDs against it.
 - **Every structure is bounded**:
   - The inventory: at most `max_endpoints` (default 1,000); 404, 405 and
     501 ignored; single-hit catch-all noise evicted first; at most 32
@@ -387,7 +391,9 @@ CVEs they refuse 8 requests, 7 CVEs ([section 7](#7-what-the-api-protection-catc
     bytes each (a 64-byte `MiniHll` and fixed counters) plus 4 bytes per
     distinct ID up to 33 (132 bytes more at most); expired windows
     evicted first, then the least active entries that have not alerted, so
-    an attacker cannot flood noise to evict their own alert state.
+    an attacker cannot flood noise to evict their own alert state. A full
+    table chooses among a few entries at a time, never reading all of it for
+    one insert.
   - Session state (the provenance Bloom filter and sequence bitmask): at
     most `max_sessions` (default 50,000), about 160 bytes each (a 128-byte
     Bloom filter, a 64-bit mask, an expiry).

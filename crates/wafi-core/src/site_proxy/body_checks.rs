@@ -1,8 +1,9 @@
 //! The checks of a request body (the WAF's body phase, the antivirus, the
 //! API description), its decoding, and where the WAF's inspection runs.
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use wafi_http::router::Response;
@@ -16,9 +17,26 @@ use crate::security::audit::SecurityEvent;
 use crate::sites::Site;
 use crate::waf::{Mode, RequestHead};
 
+/// What a gRPC call's messages were already reported for, shared by their
+/// body phases: a verdict with the same rules again, that refuses nothing, is
+/// not reported again.
+#[derive(Clone, Default)]
+pub(super) struct Reported(Arc<Mutex<BTreeSet<String>>>);
+
+/// The most verdicts reported for one call.
+const MAX_REPORTS: usize = 64;
+
+impl Reported {
+    /// Note a verdict by its rules; whether it is not to be reported.
+    fn repeats(&self, rules: &[String]) -> bool {
+        let mut seen = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        seen.len() >= MAX_REPORTS || !seen.insert(rules.join(","))
+    }
+}
+
 /// The WAF's body phase (with every earlier phase) for a request: the
 /// denial, when it is refused.
-pub(super) async fn body_phase(
+pub(crate) async fn body_phase(
     app: &Arc<App>,
     ctx: &crate::security::RequestContext,
     waf: &Arc<crate::waf::Waf>,
@@ -70,6 +88,12 @@ pub(super) async fn body_phase(
         Ok(verdict) => verdict?,
         Err(crate::compute::Busy(_)) => return waf_busy(app, mode),
     };
+    if let Some(reported) = parts.extensions.get::<Reported>()
+        && reported.repeats(&verdict.rules)
+        && (mode != Mode::Block || verdict.detect_only)
+    {
+        return None;
+    }
     let (tag, denial) = crate::edge_guard::waf_verdict(
         app,
         ctx,
@@ -172,6 +196,11 @@ impl<'a> BodyPlan<'a> {
                 o.operation.body.is_some()
                     || !o.operation.body_content_types.is_empty()
                     || o.max_array_items.is_some()
+                    // A body to any other operation is still compared with
+                    // the URL's parameters. A gRPC stream is not held back.
+                    || has_body
+                        && (!o.path_values.is_empty() || !o.query_values.is_empty())
+                        && !crate::grpc::is_grpc(req.headers())
             })
             .cloned();
         let graphql_guard = api
@@ -501,6 +530,7 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
                 Decision::Allow
             }
             BodyCheck::Antivirus => {
+                use crate::security::antivirus::ScanError;
                 let av = c.antivirus.expect("configured");
                 // If multiple Content-Type headers were supplied, pass `None`
                 // so `scan_body` scans the full raw body instead of trusting
@@ -531,11 +561,32 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
                             "upload rejected: malware detected",
                         ))))
                     }
-                    Err(e) if av.fail_open => {
+                    Err(ScanError::Refused(e)) => {
+                        tracing::warn!(%ip, site = %site.name, error = %format!("{e:#}"), "upload refused: not passed by the antivirus");
+                        let event = SecurityEvent::new(
+                            cx.ctx,
+                            parts.method.as_str(),
+                            &parts.uri,
+                            &parts.headers,
+                            "block",
+                            "antivirus",
+                            403,
+                        );
+                        app.security
+                            .refused(event.detail(format!("not scanned: {e:#}")), ip, false)
+                            .await;
+                        let log = cx.log.take().expect("one refusal finishes the line");
+                        log.finish(app, site, 403, None, "rejected:unscannable");
+                        Decision::Refuse(BodyAnswer::Refused(crate::refusal::mark(status(
+                            StatusCode::FORBIDDEN,
+                            "upload rejected: it could not be scanned",
+                        ))))
+                    }
+                    Err(ScanError::Unavailable(e)) if av.fail_open => {
                         tracing::warn!(error = %format!("{e:#}"), "upload not scanned (antivirus unavailable; failing open)");
                         Decision::Allow
                     }
-                    Err(e) => {
+                    Err(ScanError::Unavailable(e)) => {
                         tracing::error!(error = %format!("{e:#}"), "upload refused: antivirus unavailable");
                         let log = cx.log.take().expect("one refusal finishes the line");
                         log.finish(app, site, 503, None, "rejected:antivirus_unavailable");

@@ -177,11 +177,12 @@ async fn a_repeated_request_is_answered_without_the_backend_or_tokens() {
     assert_eq!(second, (Some("hit".into()), "answer 1".into()));
     assert_eq!(gw.calls(), 1);
 
-    let minute = &gw.usage(0).await["usage"]["minute"];
-    assert_eq!(minute["requests"], 2);
-    assert_eq!(minute["cached_requests"], 1);
-    assert_eq!(minute["prompt_tokens"], 3);
-    assert_eq!(minute["completion_tokens"], 2);
+    // The longest window: a minute may turn over during the test.
+    let month = &gw.usage(0).await["usage"]["month"];
+    assert_eq!(month["requests"], 2);
+    assert_eq!(month["cached_requests"], 1);
+    assert_eq!(month["prompt_tokens"], 3);
+    assert_eq!(month["completion_tokens"], 2);
 
     let input = json!({"model": "m", "input": "hello"});
     let miss = gw.send(0, "/v1/embeddings", &input, None).await;

@@ -185,10 +185,14 @@ being disabled or excluded by default
 | 200004 | `MULTIPART_UNMATCHED_BOUNDARY @eq 1` | v3's permissive mode: a boundary-like line inside a part followed by a delimiter (a PEM file, a `-- ` signature) passes |
 | 200016 | `filename=` inside a quoted part name | v3.0.19's new rule: `name="a; filename=shell.php; "` is a form field to the rules and a file to backends that search the header for `filename=` |
 
-Not loaded: 200005 (`TX:/^MSC_/`), which would refuse .NET's non-ASCII
-uploads (an RFC 2047 `filename` next to `filename*`; both names are
-inspected anyway), and 200007 (`&ARGS @ge 1000`), which LLM request bodies
-exceed. The gateway counts 200002–200016 as detections in verdicts,
+`crates/wafi-core/waf/limits.conf`, loaded after every other rule, adds
+200005 (phase 2) and 200015 (phase 1): `TX:MSC_PCRE_ERROR`, a regex search
+that ended without an answer (past `SecPcreMatchLimit` on the backtracking
+matcher, or a pattern from a macro that does not compile). The CRS never
+reaches that matcher. The rest of v3's 200005 (`TX:/^MSC_/`) is not loaded:
+it would refuse .NET's non-ASCII uploads (an RFC 2047 `filename` next to
+`filename*`; both names are inspected anyway). Not loaded either: 200007
+(`&ARGS @ge 1000`), which LLM request bodies exceed. The gateway counts 200002–200016 as detections in verdicts,
 metrics and audit events.
 
 Legitimate bodies that pass (`crates/wafi-modsec/tests/it/crs_request_bodies.rs`,

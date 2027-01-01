@@ -28,7 +28,7 @@ fn seen(headers: &HeaderMap) -> Seen {
         .collect()
 }
 
-async fn serve(router: wafi_http::router::Router) -> SocketAddr {
+pub(crate) async fn serve(router: wafi_http::router::Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
@@ -191,13 +191,13 @@ fn check(site: &str, got: &Seen, how: &str) {
     }
 }
 
-async fn gateway(config: Config) -> Arc<Gateway> {
+pub(crate) async fn gateway(config: Config) -> Arc<Gateway> {
     build(Settings::new(config, KeyStore::from_entries(vec![]))).unwrap()
 }
 
 /// The gateway's public listener (plain TCP: HTTP/1.1 and, by its preface,
 /// HTTP/2).
-async fn listen(gw: &Arc<Gateway>) -> SocketAddr {
+pub(crate) async fn listen(gw: &Arc<Gateway>) -> SocketAddr {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
@@ -304,7 +304,7 @@ async fn identity_headers_from_clients_never_reach_upstreams() {
 }
 
 /// An HTTP/3 client trusting `cert`.
-async fn h3_client(
+pub(crate) async fn h3_client(
     cert: rustls::pki_types::CertificateDer<'static>,
     server: SocketAddr,
 ) -> h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes> {
@@ -602,4 +602,291 @@ async fn identity_trailers_from_clients_never_reach_upstreams() {
     stream.finish().await.unwrap();
     assert_eq!(stream.recv_response().await.unwrap().status(), 200);
     check_raw(&raw.lock().unwrap().pop().unwrap(), "HTTP/3");
+}
+
+/// Headers only the gateway sets or removes for a backend, spelled with
+/// `_`: CGI, WSGI, Rack and PHP applications read them as the gateway's
+/// own.
+const ALIASES: &[&str] = &[
+    "X_Forwarded_For",
+    "X_Real_IP",
+    "X_Forwarded_Proto",
+    "X-Forwarded_Host",
+    "X_Forwarded_Prefix",
+    "X_Forwarded_Port",
+    "X_Forwarded_Scheme",
+    "X_Forwarded_Ssl",
+    "X_Forwarded_Server",
+    "X_Url_Scheme",
+    "Front_End_Https",
+    "X_Original_URL",
+    "X_Rewrite_URL",
+    "Client_Cert",
+    "Client_Cert_Chain",
+    "X_Forwarded_Client_Cert",
+    "X_SSL_Client_Cert",
+    "X_Client_Cert",
+    "SSL_Client_Cert",
+    "X_WaFi_Principal",
+    "X_WaFi_Principal_Name",
+    // `forward_auth`'s `copy_headers`.
+    "X_User_Role",
+];
+
+/// The same for what only an upstream is sent (the authentication service
+/// sees the client's).
+const UPSTREAM_ALIASES: &[&str] = &[
+    // `upstream_auth`'s header.
+    "X_Api_Key",
+    // `origin_auth`'s header.
+    "X_Origin_Proof",
+    // Request header rules: one set, one removed.
+    "X_Tenant",
+    "X_Debug",
+];
+
+/// Headers with `_` that name nothing of the gateway's.
+const KEPT: &str = "x_custom_name";
+
+fn alias_sites(up: SocketAddr, auth: SocketAddr, dir: &std::path::Path) -> Vec<Site> {
+    let secret = dir.join("secret");
+    std::fs::write(&secret, "0123456789012345678901234567890123456789").unwrap();
+    let key = dir.join("upstream.key");
+    std::fs::write(&key, "upstream-key").unwrap();
+    let site = |name: &str| Site {
+        name: name.into(),
+        hosts: vec![format!("{name}.test")],
+        kind: SiteKind::proxy(),
+        upstreams: vec![format!("http://{up}")],
+        ..Default::default()
+    };
+    vec![Site {
+        forward_auth: Some(ForwardAuth {
+            url: format!("http://{auth}/verify"),
+            copy_headers: vec!["X-User-Role".into()],
+            exclude_paths: vec!["/open".into()],
+            timeout_ms: 2000,
+        }),
+        upstream_auth: Some(
+            toml::from_str(&format!(
+                "kind = \"api_key\"\nkey_file = {key:?}\nheader = \"X-Api-Key\""
+            ))
+            .unwrap(),
+        ),
+        origin_auth: Some(
+            toml::from_str(&format!(
+                "secret_file = {secret:?}\nheader = \"x-origin-proof\""
+            ))
+            .unwrap(),
+        ),
+        headers: toml::from_str("[request]\nset = { X-Tenant = \"a\" }\nremove = [\"X-Debug\"]")
+            .unwrap(),
+        ..site("all")
+    }]
+}
+
+fn check_aliases(got: &Seen, how: &str) {
+    for name in ALIASES.iter().chain(UPSTREAM_ALIASES) {
+        let name = name.to_ascii_lowercase();
+        assert_eq!(got.get(&name), None, "{name} over {how}");
+    }
+    assert_eq!(got.get(KEPT).map(String::as_str), Some("kept"), "{how}");
+}
+
+/// What the gateway itself sent under these names is the only value.
+fn check_gateway_values(got: &Seen, how: &str) {
+    assert_eq!(got["x-forwarded-for"], "127.0.0.1", "{how}");
+    assert_eq!(got["x-api-key"], "upstream-key", "{how}");
+    assert_eq!(got["x-tenant"], "a", "{how}");
+    assert!(got["x-origin-proof"] != FORGED_VALUE, "{how}");
+}
+
+#[tokio::test]
+async fn underscore_spellings_of_gateway_headers_never_reach_upstreams() {
+    let upgrades: Arc<Mutex<Vec<Seen>>> = Arc::default();
+    let asked: Arc<Mutex<Vec<Seen>>> = Arc::default();
+    let up = upstream(upgrades.clone()).await;
+    let auth = auth_service(asked.clone()).await;
+    let dir = wafi_common::scratch::Scratch::dir("wafi-aliases");
+    std::fs::create_dir_all(&dir).unwrap();
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    std::fs::write(dir.join("cert.pem"), generated.cert.pem()).unwrap();
+    std::fs::write(dir.join("key.pem"), generated.signing_key.serialize_pem()).unwrap();
+    let gw = gateway(Config {
+        sites: alias_sites(up, auth, &dir),
+        tls: Some(Tls::Files {
+            cert_file: dir.join("cert.pem"),
+            key_file: dir.join("key.pem"),
+        }),
+        http3: true,
+        ..Config::default()
+    })
+    .await;
+    let addr = listen(&gw).await;
+    // The authentication service is asked with two headers of its own.
+    let auth_only = ["X_Forwarded_Uri", "X_Forwarded_Method"];
+    let forged: Vec<&str> = [ALIASES, UPSTREAM_ALIASES, &auth_only].concat();
+    let check_asked = |how: &str| {
+        for got in asked.lock().unwrap().drain(..) {
+            for name in ALIASES.iter().chain(&auth_only) {
+                let name = name.to_ascii_lowercase();
+                assert_eq!(got.get(&name), None, "{name} asked over {how}");
+            }
+        }
+    };
+
+    let client = reqwest::Client::new();
+    // `/open` is excluded from `forward_auth` and carries them no further.
+    for path in ["/page", "/open"] {
+        let mut request = client
+            .get(format!("http://{addr}{path}"))
+            .header("host", "all.test")
+            .header(KEPT, "kept");
+        for name in &forged {
+            request = request.header(*name, FORGED_VALUE);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        let got: Seen = wafi_common::json::from_slice(&response.bytes().await.unwrap()).unwrap();
+        check_aliases(&got, "HTTP/1.1");
+        check_gateway_values(&got, "HTTP/1.1");
+    }
+    check_asked("HTTP/1.1");
+
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
+    tokio::spawn(connection);
+    let mut request = hyper::Request::get("http://all.test/page").header(KEPT, "kept");
+    for name in &forged {
+        request = request.header(*name, FORGED_VALUE);
+    }
+    let response = sender
+        .send_request(
+            request
+                .body(http_body_util1::Empty::<bytes::Bytes>::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = http_body_util1::BodyExt::collect(response.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let got: Seen = wafi_common::json::from_slice(&body).unwrap();
+    check_aliases(&got, "HTTP/2");
+    check_gateway_values(&got, "HTTP/2");
+    check_asked("HTTP/2");
+
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{addr}/ws"
+        ))
+        .unwrap();
+    let headers = request.headers_mut();
+    headers.insert("host", "all.test".parse().unwrap());
+    headers.insert(KEPT, "kept".parse().unwrap());
+    for name in &forged {
+        headers.insert(
+            http1::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            FORGED_VALUE.parse().unwrap(),
+        );
+    }
+    let (_ws, response) = tokio_tungstenite::connect_async(request).await.unwrap();
+    assert_eq!(response.status(), 101);
+    let got = upgrades.lock().unwrap().pop().unwrap();
+    check_aliases(&got, "a WebSocket upgrade");
+    check_gateway_values(&got, "a WebSocket upgrade");
+    check_asked("a WebSocket upgrade");
+
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp = socket.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    std::mem::forget(stop);
+    let tls = wafi_core::edge::tls_config(&gw.app).unwrap().unwrap();
+    tokio::spawn(wafi_core::http3::serve(
+        gw.app.clone(),
+        wafi_core::public_router(gw.clone()),
+        socket,
+        tls.config,
+        stopped,
+    ));
+    let mut h3 = h3_client(generated.cert.der().clone(), udp).await;
+    let mut request = http1::Request::get("https://all.test/page").header(KEPT, "kept");
+    for name in &forged {
+        request = request.header(*name, FORGED_VALUE);
+    }
+    let mut stream = h3.send_request(request.body(()).unwrap()).await.unwrap();
+    stream.finish().await.unwrap();
+    let response = stream.recv_response().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let mut body = Vec::new();
+    while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+        let length = bytes::Buf::remaining(&chunk);
+        body.extend_from_slice(&bytes::Buf::copy_to_bytes(&mut chunk, length));
+    }
+    let got: Seen = wafi_common::json::from_slice(&body).unwrap();
+    check_aliases(&got, "HTTP/3");
+    check_gateway_values(&got, "HTTP/3");
+    check_asked("HTTP/3");
+}
+
+/// A client's trailers cannot name what the gateway names either (HTTP/2,
+/// whose trailers reach the upstream).
+#[tokio::test]
+async fn gateway_header_names_in_trailers_never_reach_upstreams() {
+    let grpc: Arc<Mutex<Vec<Seen>>> = Arc::default();
+    let h2c = trailer_upstream(grpc.clone()).await;
+    let auth = auth_service(Arc::default()).await;
+    let dir = wafi_common::scratch::Scratch::dir("wafi-alias-trailers");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sites = alias_sites(h2c, auth, &dir)
+        .into_iter()
+        .map(|s| Site { grpc: true, ..s })
+        .collect();
+    let gw = gateway(Config {
+        sites,
+        ..Config::default()
+    })
+    .await;
+    let addr = listen(&gw).await;
+    // Both spellings: trailers carry nothing the gateway set.
+    let names: Vec<String> = [ALIASES, UPSTREAM_ALIASES]
+        .concat()
+        .iter()
+        .flat_map(|n| [n.to_string(), n.replace('_', "-")])
+        .collect();
+    let mut trailers = http1::HeaderMap::new();
+    trailers.insert(KEPT, "kept".parse().unwrap());
+    for name in &names {
+        trailers.insert(
+            http1::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            FORGED_VALUE.parse().unwrap(),
+        );
+    }
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (client, connection) = h2::client::handshake(stream).await.unwrap();
+    tokio::spawn(connection);
+    let mut client = client.ready().await.unwrap();
+    let request = http1::Request::post("http://all.test/test.Echo/Unary")
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(())
+        .unwrap();
+    let (response, mut send) = client.send_request(request, false).unwrap();
+    send.send_data(bytes::Bytes::from_static(&[0; 5]), false)
+        .unwrap();
+    send.send_trailers(trailers).unwrap();
+    assert_eq!(response.await.unwrap().headers()["grpc-status"], "0");
+    let got = grpc.lock().unwrap().pop().unwrap();
+    assert_eq!(got.get(KEPT).map(String::as_str), Some("kept"), "{got:?}");
+    for name in &names {
+        let name = name.to_ascii_lowercase();
+        assert_eq!(got.get(&name), None, "{name} in HTTP/2 trailers");
+    }
 }

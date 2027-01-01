@@ -26,7 +26,7 @@ fn is_rss_shed_exempt(method: &wafi_http_types::Method, site: &Site, path: &str)
 
 /// Why a request is refused before anything is done for it: the RSS hard
 /// watermark, or overload shedding its priority (health checks excepted).
-#[inline]
+#[inline(always)]
 pub(super) fn shed(
     app: &App,
     site: &Site,
@@ -37,6 +37,18 @@ pub(super) fn shed(
     if !rss && !app.overload.shedding() {
         return None;
     }
+    shed_under_pressure(app, site, method, path, rss)
+}
+
+#[cold]
+#[inline(never)]
+fn shed_under_pressure(
+    app: &App,
+    site: &Site,
+    method: &wafi_http_types::Method,
+    path: &str,
+    rss: bool,
+) -> Option<Shed> {
     if is_rss_shed_exempt(method, site, path) {
         return None;
     }

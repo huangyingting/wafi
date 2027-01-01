@@ -9,6 +9,7 @@ mod client_scripts;
 mod client_uploads;
 mod cve_rules;
 mod dns_validation;
+mod gateway_endpoints;
 mod health;
 mod http_redirect;
 mod json_limits;

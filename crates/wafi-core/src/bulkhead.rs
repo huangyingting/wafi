@@ -9,8 +9,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use bytes::{Bytes, BytesMut};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use wafi_common::future::StreamExt;
 use wafi_common::metrics::IntGauge;
+use wafi_http::Body;
+use wafi_http_types::body::Body as _;
 
 /// Per-route or per-upstream concurrency bulkhead.
 pub struct Bulkhead {
@@ -387,7 +391,57 @@ impl Drop for MemoryPermit {
     }
 }
 
+/// Why [`MemoryBudget::read_body`] gave up.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BodyReadError {
+    /// Over the limit, or broken off.
+    Body,
+    /// The budget has no room for it.
+    Budget,
+}
+
 impl MemoryBudget {
+    /// Read `body` whole, up to `limit` bytes, holding what has arrived
+    /// against this budget for as long as the permit lives.
+    pub async fn read_body(
+        self: &Arc<Self>,
+        body: Body,
+        limit: usize,
+    ) -> Result<(Bytes, MemoryPermit), BodyReadError> {
+        if body.size_hint().lower() > limit as u64 {
+            return Err(BodyReadError::Body);
+        }
+        let mut permit = self.try_reserve(0).ok_or(BodyReadError::Budget)?;
+        // A body in one piece is not copied.
+        let (mut first, mut rest) = (Bytes::new(), BytesMut::new());
+        let mut stream = body.into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| BodyReadError::Body)?;
+            let held = first.len() + rest.len();
+            if chunk.len() > limit - held {
+                return Err(BodyReadError::Body);
+            }
+            let len = held + chunk.len();
+            if len > permit.reserved() && !permit.try_grow(len - permit.reserved()) {
+                return Err(BodyReadError::Budget);
+            }
+            if held == 0 {
+                first = chunk;
+            } else {
+                if !first.is_empty() {
+                    rest.extend_from_slice(&std::mem::take(&mut first));
+                }
+                rest.extend_from_slice(&chunk);
+            }
+        }
+        let whole = if rest.is_empty() {
+            first
+        } else {
+            rest.freeze()
+        };
+        Ok((whole, permit))
+    }
+
     pub fn new(max_bytes: usize, gauge: Option<IntGauge>) -> Arc<Self> {
         Arc::new(Self {
             max_bytes,

@@ -59,7 +59,6 @@ async fn server_asked(pressure: h3::PressureFn) -> Server {
                     max_field_section_size: 16 * 1024,
                     header_read_timeout: Duration::from_secs(5),
                     body_read_idle: Duration::from_secs(5),
-                    body_read_total: Duration::from_secs(10),
                     send_timeout: Duration::from_secs(5),
                     idle_timeout: Duration::from_secs(30),
                     ..h3::Limits::default()
@@ -535,7 +534,6 @@ async fn control_stream_open_timeout_closes_stalled_client() {
             max_field_section_size: 16 * 1024,
             header_read_timeout: Duration::from_millis(150),
             body_read_idle: Duration::from_secs(5),
-            body_read_total: Duration::from_secs(10),
             send_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(30),
             ..h3::Limits::default()
@@ -606,7 +604,6 @@ async fn stop_sending_cancels_inflight_handler() {
             max_field_section_size: 16 * 1024,
             header_read_timeout: Duration::from_secs(5),
             body_read_idle: Duration::from_secs(5),
-            body_read_total: Duration::from_secs(10),
             send_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(30),
             ..h3::Limits::default()
@@ -649,7 +646,6 @@ async fn streaming_post_dispatches_without_blocking_on_first_chunk() {
             max_field_section_size: 16 * 1024,
             header_read_timeout: Duration::from_secs(5),
             body_read_idle: Duration::from_secs(5),
-            body_read_total: Duration::from_secs(10),
             send_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(30),
             ..h3::Limits::default()
@@ -703,7 +699,6 @@ async fn options_asterisk_preserves_authority_in_host() {
             max_field_section_size: 16 * 1024,
             header_read_timeout: Duration::from_secs(5),
             body_read_idle: Duration::from_secs(5),
-            body_read_total: Duration::from_secs(10),
             send_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(30),
             ..h3::Limits::default()
@@ -757,7 +752,6 @@ async fn body_and_content_length_disagreeing_is_a_stream_error() {
             max_field_section_size: 16 * 1024,
             header_read_timeout: Duration::from_secs(5),
             body_read_idle: Duration::from_secs(5),
-            body_read_total: Duration::from_secs(10),
             send_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(30),
             ..h3::Limits::default()
@@ -881,11 +875,10 @@ async fn unfinished_post(conn: &quinn::Connection, pieces: usize, gap: Duration)
 }
 
 #[tokio::test]
-async fn a_request_body_that_stalls_or_trickles_is_cut_off() {
+async fn a_request_body_that_stalls_is_cut_off() {
     use wafi_http_types::body::util::BodyExt;
     let limits = h3::Limits {
         body_read_idle: Duration::from_millis(300),
-        body_read_total: Duration::from_millis(900),
         ..h3::Limits::default()
     };
     let (addr, cert, _endpoint, _drain) = custom_server(
@@ -904,19 +897,51 @@ async fn a_request_body_that_stalls_or_trickles_is_cut_off() {
     .await;
     let (_ep, conn) = connect_with_transport(addr, cert, quinn::TransportConfig::default()).await;
     let _ctrl = control(&conn, &[]).await;
-
-    // Stalled: the idle limit. Trickling within it: the total limit.
     let (status, why) = unfinished_post(&conn, 1, Duration::ZERO).await;
     assert_eq!(status, 408);
     assert!(why.contains("read idle timeout"), "{why}");
-    let started = std::time::Instant::now();
-    let (status, _) = unfinished_post(&conn, 100, Duration::from_millis(100)).await;
-    assert_eq!(status, 408);
-    // No gap reaches the idle limit: only the total one ends it.
-    let took = started.elapsed();
+}
+
+#[tokio::test]
+async fn a_steady_upload_may_take_longer_than_any_one_wait() {
+    use wafi_http_types::body::util::BodyExt;
+    let limits = h3::Limits {
+        body_read_idle: Duration::from_millis(500),
+        ..h3::Limits::default()
+    };
+    let (addr, cert, _endpoint, _drain) = custom_server(
+        limits,
+        |req: wafi_http_types::Request<wafi_http::Body>| async {
+            let (status, text) = match req.into_body().collect().await {
+                Ok(body) => (200, body.to_bytes().len().to_string()),
+                Err(e) => (408, e.to_string()),
+            };
+            wafi_http_types::Response::builder()
+                .status(status)
+                .body(wafi_http::Body::from(text))
+                .unwrap()
+        },
+    )
+    .await;
+    let (_ep, conn) = connect_with_transport(addr, cert, quinn::TransportConfig::default()).await;
+    let _ctrl = control(&conn, &[]).await;
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let mut fields = get(b"/upload");
+    fields[0].1 = b"POST".to_vec();
+    send.write_all(&request_bytes(&fields)).await.unwrap();
+    for _ in 0..20 {
+        send.write_all(&data_frame(b"x")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    send.finish().unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(4096))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
-        took >= Duration::from_millis(800) && took < Duration::from_secs(4),
-        "{took:?}"
+        answer.ends_with(b"20"),
+        "{}",
+        String::from_utf8_lossy(&answer)
     );
 }
 

@@ -33,12 +33,14 @@ use wafi_http_types::{HeaderMap, HeaderValue, StatusCode, Version, header};
 
 use crate::App;
 use crate::ext::{
-    AuthOutcome, ErrorInfo, Gateway, PRINCIPAL_HEADER, PRINCIPAL_NAME_HEADER, render_error,
+    AuthOutcome, ErrorInfo, Gateway, PRINCIPAL_HEADER, PRINCIPAL_NAME_HEADER, SiteHandler,
+    render_error,
 };
 use crate::paths::PathCase;
 use crate::scope::ScopeKey;
 use crate::security::audit::SecurityEvent;
-use crate::security::policy::{Facts, normalize_path};
+use crate::security::ja4::QuicJa4;
+use crate::security::policy::{Facts, Policy, normalize_path};
 use crate::security::{Decision, Denial, Notes, RequestContext, challenge, client_scripts};
 use crate::sites::RouteMatch;
 use crate::waf::{Mode, RequestHead};
@@ -269,14 +271,19 @@ pub(crate) fn context_for_fast(
         host: crate::sites::request_host(req).unwrap_or_default(),
         site: Some(site.name.clone()),
         skip_waf: false,
-        ja4: if app.config.tls.is_some() {
-            app.security.ja4.get(&peer)
-        } else {
-            None
-        },
+        ja4: connection_ja4(app, peer, req),
         h2: None,
         trace_id: trace_id(req),
         tap: false,
+    }
+}
+
+/// The JA4 of the connection `req` came on.
+fn connection_ja4(app: &App, peer: SocketAddr, req: &Request) -> Option<Arc<str>> {
+    match req.extensions().get::<QuicJa4>() {
+        Some(quic) => quic.0.clone(),
+        None if app.config.tls.is_some() => app.security.ja4.get(&peer),
+        None => None,
     }
 }
 
@@ -351,7 +358,7 @@ fn try_guard_fast(gw: &Arc<Gateway>, peer: SocketAddr, mut req: Request) -> Fast
     if app.security.ban_decision(ip).is_some()
         || app
             .security
-            .enforce_with_policy(ip, None, req.headers(), &policy)
+            .enforce_with_policy(&site.name, ip, None, req.headers(), &policy)
             .is_some()
         || app.ip_limiter.check_scaled(ip, 1.0).is_err()
     {
@@ -466,9 +473,13 @@ async fn guarded_direct_slow(
     let observe = !policy.behavior.is_empty();
     let scripts = reports_scripts(&policy, site.as_ref(), route, &req)
         .then(|| client_side_https(&gw.app, &req));
+    // The dispatch's future is boxed apart from the guard's: a refusal, the
+    // other way out of this one, then copies only the guard's into its box.
     if track_api.is_none() && !observe && scripts.is_none() {
-        return crate::sites::dispatch_direct(gw, peer, peer_ip, site, route, ctx, policy, req)
-            .await;
+        return Box::pin(crate::sites::dispatch_direct(
+            gw, peer, peer_ip, site, route, ctx, policy, req,
+        ))
+        .await;
     }
     let ip = ctx.ip;
     let site_name = site
@@ -484,8 +495,10 @@ async fn guarded_direct_slow(
         .as_ref()
         .map(|a| capture_api_request_meta(&req, a, ip, ja4.as_deref()));
     let app = gw.app.clone();
-    let mut response =
-        crate::sites::dispatch_direct(gw, peer, peer_ip, site, route, ctx, policy, req).await;
+    let mut response = Box::pin(crate::sites::dispatch_direct(
+        gw, peer, peer_ip, site, route, ctx, policy, req,
+    ))
+    .await;
     if let Some(https) = scripts {
         watch_scripts(&app, &site_name, &method, &path, &mut response, https);
     }
@@ -508,6 +521,29 @@ async fn guarded_direct_slow(
         resp_ct.as_deref(),
     );
     response
+}
+
+/// Takes a request from the address's budget, which shrinks under attack; or
+/// the seconds to wait.
+fn take_budget(app: &App, policy: &Policy, ip: IpAddr) -> Result<(), u64> {
+    let under_attack =
+        app.security.state.has_under_attack() && app.security.state.under_attack().is_some();
+    let factor = if under_attack {
+        policy.under_attack.budget_factor
+    } else {
+        1.0
+    };
+    app.ip_limiter.check_scaled(ip, factor)
+}
+
+fn over_budget_denial(retry_after: u64) -> Decision {
+    Decision::Deny(Denial {
+        status: 429,
+        source: "ip_rate",
+        rule: None,
+        action: "rate_limit",
+        retry_after: Some(retry_after),
+    })
 }
 
 async fn guarded_inner(
@@ -597,10 +633,10 @@ async fn guarded_inner(
         site: site.as_ref().map(|s| s.name.clone()),
         skip_waf: false,
         // A mirrored request's connection is the mirror's, not the client's.
-        ja4: if app.config.tls.is_some() && !tap {
-            app.security.ja4.get(&peer)
-        } else {
+        ja4: if tap {
             None
+        } else {
+            connection_ja4(app, peer, &req)
         },
         h2: None,
         trace_id: trace_id(&req),
@@ -659,13 +695,26 @@ async fn guarded_inner(
         tokio::spawn(async move { security.signal(ip, "client_mismatch").await });
     }
 
+    // The gateway's own endpoints answer before the rules, so their requests
+    // are charged to the address's budget here; over it they are refused
+    // like any request.
+    let origin_ok = app.security.client_ip.origin_ok(req.headers());
+    let intel = policy
+        .intel
+        .as_ref()
+        .filter(|_| req.uri().path() == crate::security::INTEL_PATH);
+    let solving = req.uri().path() == challenge::PATH && origin_ok;
+    let own = !tap && (intel.is_some() || solving) && app.security.state.banned(ip).is_none();
+    let over_budget = if own {
+        take_budget(app, &policy, ip).err()
+    } else {
+        None
+    };
+    let own = own && over_budget.is_none();
+
     // Threat intelligence for other deployments (`[intel]`); banned clients
     // go on to be refused like any request.
-    if req.uri().path() == crate::security::INTEL_PATH
-        && !tap
-        && let Some(intel) = &policy.intel
-        && app.security.state.banned(ip).is_none()
-    {
+    if own && let Some(intel) = intel {
         let presented = req
             .headers()
             .get(header::AUTHORIZATION)
@@ -707,12 +756,7 @@ async fn guarded_inner(
             .into_response());
     }
 
-    let origin_ok = app.security.client_ip.origin_ok(req.headers());
-    if req.uri().path() == challenge::PATH
-        && !tap
-        && origin_ok
-        && app.security.state.banned(ip).is_none()
-    {
+    if own && solving {
         ensure_request_id(&mut ctx);
         return Err(Box::pin(solve_challenge(app, &ctx, req)).await);
     }
@@ -729,43 +773,45 @@ async fn guarded_inner(
     }
 
     let mut notes = Notes::new();
-    let mut decision =
-        if origin_ok && policy.rules.is_empty() && app.security.patches.load().rules.is_empty() {
-            // No rules: bans only, without the rules' machinery.
-            app.security
-                .ban_decision(ip)
-                .unwrap_or(Decision::Pass { skip_waf: false })
-        } else if origin_ok {
-            let path = normalize_path(req.uri().path());
-            let lookups = app.security.lookups();
-            let facts = Facts {
-                ip,
-                geo: &ctx.geo,
-                host: &ctx.host,
-                method: req.method().as_str(),
-                path: &path,
-                path_case: site
-                    .as_ref()
-                    .map_or_else(PathCase::default, |s| s.path_case),
-                query: req.uri().query().unwrap_or(""),
-                headers: req.headers(),
-                ja4: ctx.ja4.as_deref(),
-                lookups: &lookups,
-                mismatch,
-                h2: h2.as_deref(),
-                tap,
-            };
-            // Boxed: a large future, kept out of every request's state.
-            Box::pin(app.security.evaluate(&policy, &facts, &mut notes)).await
-        } else {
-            Decision::Deny(Denial {
-                status: 403,
-                source: "origin",
-                rule: None,
-                action: "block",
-                retry_after: None,
-            })
+    let mut decision = if let Some(retry_after) = over_budget {
+        over_budget_denial(retry_after)
+    } else if origin_ok && policy.rules.is_empty() && app.security.patches.load().rules.is_empty() {
+        // No rules: bans only, without the rules' machinery.
+        app.security
+            .ban_decision(ip)
+            .unwrap_or(Decision::Pass { skip_waf: false })
+    } else if origin_ok {
+        let path = normalize_path(req.uri().path());
+        let lookups = app.security.lookups();
+        let facts = Facts {
+            site: ctx.site.as_deref().unwrap_or_default(),
+            ip,
+            geo: &ctx.geo,
+            host: &ctx.host,
+            method: req.method().as_str(),
+            path: &path,
+            path_case: site
+                .as_ref()
+                .map_or_else(PathCase::default, |s| s.path_case),
+            query: req.uri().query().unwrap_or(""),
+            headers: req.headers(),
+            ja4: ctx.ja4.as_deref(),
+            lookups: &lookups,
+            mismatch,
+            h2: h2.as_deref(),
+            tap,
         };
+        // Boxed: a large future, kept out of every request's state.
+        Box::pin(app.security.evaluate(&policy, &facts, &mut notes)).await
+    } else {
+        Decision::Deny(Denial {
+            status: 403,
+            source: "origin",
+            rule: None,
+            action: "block",
+            retry_after: None,
+        })
+    };
     if !notes.is_empty() {
         ensure_request_id(&mut ctx);
         for (rule, action, source) in notes {
@@ -788,34 +834,24 @@ async fn guarded_inner(
     // networks, the under-attack mode, the reputation ladder.
     if let Decision::Pass { skip_waf: false } = decision
         && !tap
-        && let Some(enforced) =
-            app.security
-                .enforce_with_policy(ip, ctx.geo.asn, req.headers(), &policy)
+        && let Some(enforced) = app.security.enforce_with_policy(
+            ctx.site.as_deref().unwrap_or_default(),
+            ip,
+            ctx.geo.asn,
+            req.headers(),
+            &policy,
+        )
     {
         decision = enforced;
     }
     if let Decision::Pass { skip_waf } = decision {
         ctx.skip_waf = skip_waf;
-        // Allow-listed sources are exempt from the per-IP budget too; under
-        // attack the budget shrinks.
-        let factor = if app.security.state.has_under_attack()
-            && app.security.state.under_attack().is_some()
-        {
-            policy.under_attack.budget_factor
-        } else {
-            1.0
-        };
+        // Allow-listed sources are exempt from the per-IP budget too.
         if !skip_waf
             && !tap
-            && let Err(retry_after) = app.ip_limiter.check_scaled(ip, factor)
+            && let Err(retry_after) = take_budget(app, &policy, ip)
         {
-            decision = Decision::Deny(Denial {
-                status: 429,
-                source: "ip_rate",
-                rule: None,
-                action: "rate_limit",
-                retry_after: Some(retry_after),
-            });
+            decision = over_budget_denial(retry_after);
         }
     }
 
@@ -843,7 +879,7 @@ async fn guarded_inner(
         if let Some((status, reason, message)) = refusal {
             ensure_request_id(&mut ctx);
             let response = refused(
-                gw,
+                &gw.app,
                 handler,
                 &ctx,
                 &req,
@@ -875,7 +911,7 @@ async fn guarded_inner(
     {
         ensure_request_id(&mut ctx);
         let _ = refused(
-            gw,
+            &gw.app,
             handler,
             &ctx,
             &req,
@@ -915,7 +951,7 @@ async fn guarded_inner(
             }
             AuthOutcome::Respond(response) => {
                 return Err(refused(
-                    gw, handler, &ctx, &req, *response, "sign_in", None, None, started,
+                    &gw.app, handler, &ctx, &req, *response, "sign_in", None, None, started,
                 ));
             }
             AuthOutcome::Deny(denial) => {
@@ -939,7 +975,7 @@ async fn guarded_inner(
                 };
                 let response = render_error(handler, &error);
                 let response = refused(
-                    gw,
+                    &gw.app,
                     handler,
                     &ctx,
                     &req,
@@ -1017,7 +1053,7 @@ async fn guarded_inner(
                         Err((status, reason)) => {
                             ensure_request_id(&mut ctx);
                             let response = refused(
-                                gw,
+                                &gw.app,
                                 handler,
                                 &ctx,
                                 &req,
@@ -1118,7 +1154,9 @@ async fn guarded_inner(
                     .headers_mut()
                     .insert(header::RETRY_AFTER, secs.into());
             }
-            let response = refused(gw, handler, &ctx, &req, answer, source, None, None, started);
+            let response = refused(
+                &gw.app, handler, &ctx, &req, answer, source, None, None, started,
+            );
             return Err(as_grpc(grpc, response, text));
         }
         if let Some(matched) = matched {
@@ -1172,7 +1210,7 @@ async fn guarded_inner(
                             "detail": reason,
                         }));
                         let response = refused(
-                            gw,
+                            &gw.app,
                             handler,
                             &ctx,
                             &req,
@@ -1223,7 +1261,7 @@ async fn guarded_inner(
                             "detail": reason,
                         }));
                         let response = refused(
-                            gw,
+                            &gw.app,
                             handler,
                             &ctx,
                             &req,
@@ -1270,7 +1308,7 @@ async fn guarded_inner(
                     "retry_after": blocked.retry_after,
                 }));
                 let response = refused(
-                    gw,
+                    &gw.app,
                     handler,
                     &ctx,
                     &req,
@@ -1439,7 +1477,7 @@ async fn guarded_inner(
     };
     let response = waf_refusal(app, &ctx, (req.uri(), req.headers()), &denial, handler);
     let response = refused(
-        gw,
+        &gw.app,
         handler,
         &ctx,
         &req,
@@ -1449,6 +1487,61 @@ async fn guarded_inner(
         waf_tag,
         started,
     );
+    Err(as_grpc(grpc, response, denial_error(&denial).message))
+}
+
+/// Judge a request the gateway may answer without its body being read (a
+/// redirect, a module's handler that reads none, the cache, a filter's
+/// reply), where the guard left the WAF's body phase pending
+/// ([`WafBodyPending`]: a body is declared, or the stream has not ended).
+/// CRS checks the query in that phase. `body` is what was read of it; `Err`
+/// is the refusal. The marker stays, for a reader of the body to come.
+pub(crate) async fn judge_unread(
+    app: &Arc<App>,
+    handler: Option<&dyn SiteHandler>,
+    ctx: &RequestContext,
+    peer: SocketAddr,
+    req: Request,
+    body: &[u8],
+) -> Result<Request, Response> {
+    if req.extensions().get::<WafBodyPending>().is_none() {
+        return Ok(req);
+    }
+    let policy = app.security.policy.load_full();
+    let mode = policy.waf_mode(req.extensions().get::<ScopeKey>());
+    let Some(waf) = app.waf().filter(|_| !ctx.skip_waf && mode != Mode::Off) else {
+        return Ok(req);
+    };
+    let mut ctx = ctx.clone();
+    ensure_request_id(&mut ctx);
+    let (parts, rest) = req.into_parts();
+    let denied = Box::pin(crate::site_proxy::body_phase(
+        app,
+        &ctx,
+        &waf,
+        mode,
+        &parts,
+        peer,
+        (body, None),
+    ))
+    .await;
+    let req = Request::from_parts(parts, rest);
+    let Some((tag, denial)) = denied else {
+        return Ok(req);
+    };
+    let response = waf_refusal(app, &ctx, (req.uri(), req.headers()), &denial, handler);
+    let response = refused(
+        app,
+        handler,
+        &ctx,
+        &req,
+        response,
+        "waf",
+        None,
+        Some(tag),
+        None,
+    );
+    let grpc = crate::grpc::is_grpc(req.headers());
     Err(as_grpc(grpc, response, denial_error(&denial).message))
 }
 

@@ -190,8 +190,6 @@ pub struct Auth {
     pub keys: Arc<KeyStore>,
     /// OAuth providers (including the Entra preset), when any.
     pub oauth: Option<Arc<oauth::Validator>>,
-    /// Quota identities of OAuth principals, by principal ID.
-    pub principals: wafi_common::sharded::ShardedMap<String, Arc<KeyEntry>>,
     pub lockout: AuthLockoutTracker,
     /// `[sites.auth]` by site name.
     sites: HashMap<String, SiteAuth>,
@@ -246,7 +244,6 @@ impl Auth {
             config,
             keys,
             oauth,
-            principals: wafi_common::sharded::ShardedMap::new(),
             sites,
             me: me.clone(),
         }))
@@ -539,7 +536,7 @@ impl Auth {
             req.headers_mut(),
             site_auth.is_some_and(|s| s.forward_token),
         );
-        let entry = self.session_entry(&user);
+        let entry = session_entry(&user);
         if site_auth.is_some_and(|s| s.identity_headers) {
             set_identity(req.headers_mut(), &entry);
         }
@@ -552,26 +549,23 @@ impl Auth {
             data: entry,
         })
     }
+}
 
-    /// A signed-in user's quota identity.
-    fn session_entry(&self, user: &User) -> Arc<KeyEntry> {
-        if let Some(entry) = self.principals.get(&user.id) {
-            return entry.clone();
-        }
-        let entry = Arc::new(KeyEntry {
-            id: user.id.clone(),
-            name: user.name.clone(),
-            hash: String::new(),
-            enabled: true,
-            models: None,
-            rpm: 600,
-            tpm: 1_000_000,
-            max_concurrency: 32,
-            created_at: wafi_common::util::unix_now(),
-        });
-        self.principals.insert(user.id.clone(), entry.clone());
-        entry
-    }
+/// A signed-in user's quota identity, made for each request: equal IDs
+/// (`sso:<subject>` of two issuers, `entra:<oid>` with a bearer token) share
+/// no name or quota.
+fn session_entry(user: &User) -> Arc<KeyEntry> {
+    Arc::new(KeyEntry {
+        id: user.id.clone(),
+        name: user.name.clone(),
+        hash: String::new(),
+        enabled: true,
+        models: None,
+        rpm: 600,
+        tpm: 1_000_000,
+        max_concurrency: 32,
+        created_at: wafi_common::util::unix_now(),
+    })
 }
 
 fn set_identity(headers: &mut wafi_http_types::HeaderMap, entry: &KeyEntry) {
@@ -631,4 +625,68 @@ fn keys_command(matches: &Matches) -> anyhow::Result<()> {
         }
     }
     keys.write(&file).context("writing the keys file")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entra_auth() -> Arc<Auth> {
+        let config: Config = toml::from_str("admin_token_file = \"/dev/null\"").unwrap();
+        let app = App::new(config, "admin-test-secret".into()).unwrap();
+        let auth: AuthConfig = toml::from_str(
+            "[entra]\ntenants = [\"t\"]\naudiences = [\"a\"]\nmodels = [\"small\"]\n\
+             rpm = 5\ntpm = 50\nmax_concurrency = 1",
+        )
+        .unwrap();
+        let keys = KeyStore::from_entries(Vec::new());
+        Auth::new(app, auth, keys, HashMap::new()).unwrap()
+    }
+
+    fn user(id: &str, name: &str) -> User {
+        User {
+            id: id.into(),
+            subject: "s".into(),
+            name: name.into(),
+            roles: Vec::new(),
+        }
+    }
+
+    fn bearer(id: &str) -> oauth::Principal {
+        oauth::Principal {
+            id: id.into(),
+            provider: "entra".into(),
+            subject: "s".into(),
+            name: "token".into(),
+            roles: Vec::new(),
+            scopes: Vec::new(),
+            claims: Default::default(),
+            confirmation: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_in_and_bearer_quotas_of_one_identity_stay_apart() {
+        for sign_in_first in [true, false] {
+            let auth = entra_auth();
+            let session = || session_entry(&user("entra:oid", "web"));
+            let token = || authenticate::principal_entry(&auth, &bearer("entra:oid"));
+            let (session, token) = if sign_in_first {
+                let s = session();
+                (s, token())
+            } else {
+                let t = token();
+                (session(), t)
+            };
+            assert_eq!(token.models.as_deref(), Some(&["small".to_string()][..]));
+            assert_eq!((token.rpm, token.tpm, token.max_concurrency), (5, 50, 1));
+            assert_eq!((session.models.as_ref(), session.rpm), (None, 600));
+        }
+    }
+
+    #[test]
+    fn equal_subjects_of_two_sites_keep_their_own_names() {
+        assert_eq!(session_entry(&user("sso:1", "ann")).name, "ann");
+        assert_eq!(session_entry(&user("sso:1", "bob")).name, "bob");
+    }
 }

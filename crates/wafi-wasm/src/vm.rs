@@ -9,8 +9,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
@@ -206,17 +207,65 @@ pub struct Props {
     pub server_name: Option<String>,
 }
 
+/// A body, or one direction of a connection, as a plugin reads and edits it.
+/// The stream it belongs to shares it, so it outlives a failed instance.
+#[derive(Clone, Default)]
+pub struct Held(Arc<Mutex<Buffer>>);
+
+#[derive(Default)]
+pub struct Buffer {
+    pub data: Vec<u8>,
+    /// What was there at [`Buffer::mark`]: `data[..keep]`, then the second
+    /// part backwards.
+    undo: Option<(usize, Vec<u8>)>,
+}
+
+impl Held {
+    pub fn new(data: Vec<u8>) -> Self {
+        Self(Arc::new(Mutex::new(Buffer { data, undo: None })))
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, Buffer> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Buffer {
+    /// With `undoable`, let [`Buffer::restore`] bring back the data as it is
+    /// now, copying only what later edits touch.
+    pub fn mark(&mut self, undoable: bool) {
+        self.undo = undoable.then(|| (self.data.len(), Vec::new()));
+    }
+
+    pub fn restore(&mut self) {
+        if let Some((keep, tail)) = self.undo.take() {
+            self.data.truncate(keep);
+            self.data.extend(tail.iter().rev());
+        }
+    }
+
+    fn splice(&mut self, range: Range<usize>, bytes: Vec<u8>) {
+        if let Some((keep, tail)) = &mut self.undo
+            && range.start < *keep
+        {
+            tail.extend(self.data[range.start..*keep].iter().rev());
+            *keep = range.start;
+        }
+        self.data.splice(range, bytes);
+    }
+}
+
 /// A request's state in the instance.
 pub struct Ctx {
     pub request_headers: Pairs,
     pub request_trailers: Pairs,
-    pub request_body: Option<Vec<u8>>,
+    pub request_body: Option<Held>,
     /// TCP: data from the client, and from the upstream.
-    pub downstream_data: Option<Vec<u8>>,
-    pub upstream_data: Option<Vec<u8>>,
+    pub downstream_data: Option<Held>,
+    pub upstream_data: Option<Held>,
     pub response_headers: Pairs,
     pub response_trailers: Pairs,
-    pub response_body: Option<Vec<u8>>,
+    pub response_body: Option<Held>,
     pub local: Option<Local>,
     pub resumed: bool,
     pub closed: bool,
@@ -539,23 +588,30 @@ fn pairs_mut(host: &mut Host, map_type: i32) -> Option<&mut Pairs> {
     }
 }
 
-fn buffer_of(host: &mut Host, buffer_type: i32) -> Option<Vec<u8>> {
+/// The slice of a buffer a plugin asked for: only that is copied.
+fn buffer_slice(host: &mut Host, buffer_type: i32, start: i32, max: i32) -> Option<Vec<u8>> {
+    let cut = |data: &[u8]| {
+        let start = (start as u32 as usize).min(data.len());
+        let end = start.saturating_add(max as u32 as usize).min(data.len());
+        data[start..end].to_vec()
+    };
     match buffer_type {
-        buffer::VM_CONFIGURATION => Some(host.shared.vm_configuration.clone()),
-        buffer::PLUGIN_CONFIGURATION => Some(host.shared.plugin_configuration.clone()),
+        buffer::VM_CONFIGURATION => Some(cut(&host.shared.vm_configuration)),
+        buffer::PLUGIN_CONFIGURATION => Some(cut(&host.shared.plugin_configuration)),
         _ => {
             let ctx = host.ctx()?;
-            match buffer_type {
-                buffer::HTTP_REQUEST_BODY => ctx.request_body.clone(),
-                buffer::HTTP_RESPONSE_BODY => ctx.response_body.clone(),
+            let held = match buffer_type {
                 buffer::HTTP_CALL_RESPONSE_BODY => {
-                    ctx.call_response.as_ref().map(|r| r.body.clone())
+                    return ctx.call_response.as_ref().map(|r| cut(&r.body));
                 }
-                buffer::GRPC_RECEIVE_BUFFER => ctx.grpc_message.clone(),
-                buffer::DOWNSTREAM_DATA => ctx.downstream_data.clone(),
-                buffer::UPSTREAM_DATA => ctx.upstream_data.clone(),
-                _ => None,
-            }
+                buffer::GRPC_RECEIVE_BUFFER => return ctx.grpc_message.as_deref().map(cut),
+                buffer::HTTP_REQUEST_BODY => &ctx.request_body,
+                buffer::HTTP_RESPONSE_BODY => &ctx.response_body,
+                buffer::DOWNSTREAM_DATA => &ctx.downstream_data,
+                buffer::UPSTREAM_DATA => &ctx.upstream_data,
+                _ => return None,
+            };
+            held.as_ref().map(|h| cut(&h.lock().data))
         }
     }
 }
@@ -698,12 +754,10 @@ fn define_host_functions(linker: &mut Linker<Host>) -> anyhow::Result<()> {
         linker,
         "proxy_get_buffer_bytes",
         |caller, kind: i32, start: i32, max: i32, ret_ptr: i32, ret_size: i32| {
-            let Some(data) = buffer_of(caller.data_mut(), kind) else {
+            let Some(data) = buffer_slice(caller.data_mut(), kind, start, max) else {
                 return Ok(status::NOT_FOUND);
             };
-            let start = (start as u32 as usize).min(data.len());
-            let end = start.saturating_add(max as u32 as usize).min(data.len());
-            give(&mut caller, &data[start..end], ret_ptr, ret_size)
+            give(&mut caller, &data, ret_ptr, ret_size)
         }
     );
     host_fn!(
@@ -723,10 +777,13 @@ fn define_host_functions(linker: &mut Linker<Host>) -> anyhow::Result<()> {
                 buffer::UPSTREAM_DATA => &mut ctx.upstream_data,
                 _ => return Ok(status::NOT_FOUND),
             };
-            let buf = target.get_or_insert_with(Vec::new);
-            let start = (start as u32 as usize).min(buf.len());
-            let end = start.saturating_add(size as u32 as usize).min(buf.len());
+            let mut buf = target.get_or_insert_with(Held::default).lock();
+            let start = (start as u32 as usize).min(buf.data.len());
+            let end = start
+                .saturating_add(size as u32 as usize)
+                .min(buf.data.len());
             let new_len = buf
+                .data
                 .len()
                 .saturating_sub(end - start)
                 .saturating_add(bytes.len());
@@ -1780,6 +1837,30 @@ pub fn paused(result: Option<i32>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_undoes_any_edits() {
+        let mut state = 0x9e37_79b9_u64;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % (n as u64 + 1)) as usize
+        };
+        for _ in 0..2000 {
+            let held = Held::new((0..below(40) as u8).collect());
+            let mut buf = held.lock();
+            let before = buf.data.clone();
+            buf.mark(true);
+            for edit in 0..below(8) {
+                let start = below(buf.data.len());
+                let end = start + below(buf.data.len() - start);
+                buf.splice(start..end, vec![100 + edit as u8; below(6)]);
+            }
+            buf.restore();
+            assert_eq!(buf.data, before);
+        }
+    }
 
     fn test_metrics() -> PluginMetrics {
         use wafi_common::metrics::{HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts};

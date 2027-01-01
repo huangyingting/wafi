@@ -166,6 +166,11 @@ impl Credentials {
         Ok(credentials)
     }
 
+    /// The header the credential goes in.
+    pub(crate) fn header(&self) -> &HeaderName {
+        &self.header
+    }
+
     /// The headers for one upstream request (`method` to `url`), values
     /// marked sensitive (never indexed by HTTP/2 header compression).
     pub async fn headers(

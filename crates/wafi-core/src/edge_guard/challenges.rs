@@ -103,6 +103,7 @@ pub(super) fn challenge_answer(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     let token = app.security.challenger.issue(
+        ctx.site.as_deref().unwrap_or_default(),
         ctx.ip,
         user_agent,
         difficulty,
@@ -166,10 +167,11 @@ pub(super) async fn solve_challenge(app: &App, ctx: &RequestContext, req: Reques
     };
     let solution = body.and_then(|b| wafi_common::form::from_bytes::<Solution>(&b).ok());
     let now = crate::security::state::now();
+    let site = ctx.site.as_deref().unwrap_or_default();
     let solved = solution.as_ref().is_some_and(|s| {
         app.security
             .challenger
-            .verify_solution(&s.token, &s.nonce, ctx.ip, &user_agent, now)
+            .verify_solution(&s.token, &s.nonce, site, ctx.ip, &user_agent, now)
     });
     if !solved {
         let event = SecurityEvent::new(
@@ -195,7 +197,7 @@ pub(super) async fn solve_challenge(app: &App, ctx: &RequestContext, req: Reques
     let cookie = app
         .security
         .challenger
-        .clearance(ctx.ip, &user_agent, ttl, now);
+        .clearance(site, ctx.ip, &user_agent, ttl, now);
     let secure = if app.config.tls.is_some() {
         "; Secure"
     } else {

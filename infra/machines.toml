@@ -66,6 +66,18 @@ max_hours = 12
 idle_minutes = 5                         # a campaign runs for hours; its fuzz build is minutes of that
 down = true
 
+# The day-long soak (scripts/eval/ops/soak-day.py): the gateway, its backend
+# and the load on one small machine, longer than the other classes run.
+[class.soak]
+sizes = ["Standard_D8ads_v6", "Standard_D8ds_v5"]
+max = 1
+slots = 1
+image = "build"
+max_hours = 26
+idle_minutes = 5
+down = true
+cache = []
+
 # Spot prices (US$ per hour, Linux) by size and region, for `machine cost`.
 # Refresh with `scripts/dev/machine cost --prices`, which prints this table
 # from the Azure Retail Prices API.

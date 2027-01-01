@@ -255,4 +255,4 @@ fn host_port(text: &str, default_port: u16) -> anyhow::Result<(String, u16)> {
 
 #[cfg(test)]
 #[path = "discovery_tests.rs"]
-mod tests;
+pub(crate) mod tests;

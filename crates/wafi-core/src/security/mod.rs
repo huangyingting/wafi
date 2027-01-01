@@ -267,6 +267,8 @@ pub const INTEL_PATH: &str = "/.wafi/intel";
 
 /// What a request shows the enforcement checks (`Security::enforce`).
 pub struct Client<'a> {
+    /// The site that serves the request (a clearance is a site's own).
+    pub site: &'a str,
     pub ip: IpAddr,
     pub asn: Option<u32>,
     pub headers: &'a HeaderMap,
@@ -732,6 +734,7 @@ impl Security {
                     let cleared = challenge::cookie_value(facts.headers).is_some_and(|cookie| {
                         self.challenger.cleared(
                             cookie,
+                            facts.site,
                             facts.ip,
                             facts.user_agent().unwrap_or(""),
                             state::now(),
@@ -816,7 +819,9 @@ impl Security {
                 self.audit.record(event);
                 return;
             }
-            let template = event.clone();
+            // The ban's event is made from this one as it came: the recorded
+            // one is the same unless `[security.redact]` changes it.
+            let template = self.audit.changes_events().then(|| event.clone());
             let signal = signal_of(&event.source, &event.action);
             if !matches!(
                 event.action.as_str(),
@@ -824,12 +829,12 @@ impl Security {
             ) {
                 self.refusals.add(1);
             }
-            self.audit.record(event);
+            let recorded = self.audit.record(event);
             if let Some(signal) = signal {
                 self.signal(ip, signal).await;
             }
             if counts_as_strike && let Some(ban) = self.strike(ip).await {
-                let mut ban_event = template;
+                let mut ban_event = template.unwrap_or_else(|| (*recorded).clone());
                 ban_event.action = "ban".into();
                 ban_event.source = "auto_ban".into();
                 ban_event.rule = None;
@@ -1053,5 +1058,148 @@ when = { path = ["/operator"] }
         assert!(!restarted.provenance_file.as_ref().unwrap().exists());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A Redis that lost its data (restarted empty, flushed, a stale server
+    /// after a failover) lifts nothing; a removal still removes.
+    #[tokio::test]
+    async fn what_redis_loses_stays_in_force() {
+        let dir = wafi_common::scratch::Scratch::dir("wafi-redis-lost");
+        let Some((_server, port)) = crate::redis::discovery_tests::own_server(&dir).await else {
+            return;
+        };
+        let cfg: Config = toml::from_str(&format!(
+            "admin_token_file = \"unused\"\n[security.redis]\nurl = \"redis://127.0.0.1:{port}\"\ntimeout_ms = 5000\n"
+        ))
+        .unwrap();
+        let instance = || Arc::new(Security::new(&cfg, &crate::metrics::Metrics::new()).unwrap());
+        let (first, second) = (instance(), instance());
+        let shared = first.state.shared.clone().unwrap();
+        let ip: IpAddr = "192.0.2.7".parse().unwrap();
+        let lifted: IpAddr = "192.0.2.8".parse().unwrap();
+        first.state.ban(ip, 600, "t").await;
+        first.state.ban(lifted, 600, "t").await;
+        first
+            .state
+            .ban_net("198.51.100.0/24".parse().unwrap(), 600, "t")
+            .await;
+        first.state.throttle(ip, 600, 1, 1, "t").await;
+        first.state.ban_ja4("t13d", 600, "t").await;
+        first
+            .state
+            .flag_asn(state::AsnFlag {
+                asn: 64_500,
+                until: state::now() + 600,
+                created: state::now(),
+                reason: "t".into(),
+                action: state::FlagAction::Challenge,
+                requests_per_minute: 1,
+            })
+            .await;
+        first
+            .state
+            .set_under_attack(Some(state::UnderAttack {
+                since: state::now(),
+                until: state::now() + 600,
+                reason: "t".into(),
+                auto: false,
+            }))
+            .await;
+        let patch: patches::Patch = wafi_common::json::from_value(wafi_common::json!({
+            "id": "p1", "when": {"path": ["/x"]}, "created": state::now()
+        }))
+        .unwrap();
+        first.patch_store.put(&patch).await.unwrap();
+        first.refresh_patches().await;
+
+        let flush = async || {
+            shared
+                .conn()
+                .await
+                .unwrap()
+                .cmd(&[b"FLUSHALL"])
+                .await
+                .unwrap();
+        };
+        flush().await;
+        first.resync(&shared).await;
+        first.sync_patches().await;
+        let held = |s: &Security| {
+            (
+                s.state.banned(ip).is_some(),
+                s.state.banned("198.51.100.9".parse().unwrap()).is_some(),
+                s.state.throttled(ip).is_some(),
+                s.state.ja4_bans().len(),
+                s.state.asn_flags().len(),
+                s.state.under_attack().is_some(),
+                s.patches.load().patches.len(),
+            )
+        };
+        let all = (true, true, true, 1, 1, true, 1);
+        assert_eq!(held(&first), all, "kept");
+        // Written back: another instance gets them all.
+        second.resync(&shared).await;
+        second.sync_patches().await;
+        assert_eq!(held(&second), all, "shared again");
+
+        // Removals (the first instance missed their announcements) remove.
+        assert!(second.state.unban(lifted).await);
+        second
+            .state
+            .unban_net("198.51.100.0".parse().unwrap(), Some(24))
+            .await;
+        second.state.unthrottle(ip).await;
+        second.state.unban_ja4("t13d").await;
+        second.state.clear_asn(64_500).await;
+        second.state.set_under_attack(None).await;
+        second.patch_store.remove("p1").await.unwrap();
+        first.resync(&shared).await;
+        first.sync_patches().await;
+        assert!(first.state.banned(lifted).is_none());
+        assert_eq!(held(&first), (true, false, false, 0, 0, false, 0));
+    }
+
+    /// A published version is applied once: a restart leaves a later edit of
+    /// the policy file alone, and the next version replaces it.
+    #[tokio::test]
+    async fn a_restart_keeps_a_hand_edit_made_after_a_published_version() {
+        let dir = wafi_common::scratch::Scratch::dir("wafi-policy-edit");
+        let policy = dir.join("security.toml");
+        std::fs::write(&policy, "").unwrap();
+        let cfg: Config = toml::from_str(&format!(
+            "admin_token_file = \"unused\"\n[security]\npolicy_file = {:?}\nstate_dir = {:?}\n",
+            policy.display().to_string(),
+            dir.display().to_string()
+        ))
+        .unwrap();
+        let instance = || Arc::new(Security::new(&cfg, &crate::metrics::Metrics::new()).unwrap());
+        let text = |path: &str| {
+            format!(
+                "[[rules]]\nname = \"r\"\naction = \"block\"\nwhen = {{ path = [\"{path}\"] }}\n"
+            )
+        };
+        let first = instance();
+        let versions = first.distribution.as_ref().unwrap();
+        versions
+            .publish(&text("/one"), "t", "", distribution::Stage::All)
+            .await
+            .unwrap();
+        first.sync_policy().await;
+        assert_eq!(std::fs::read_to_string(&policy).unwrap(), text("/one"));
+
+        std::fs::write(&policy, text("/edited")).unwrap();
+        let restarted = instance();
+        restarted.sync_policy().await;
+        assert_eq!(std::fs::read_to_string(&policy).unwrap(), text("/edited"));
+
+        restarted
+            .distribution
+            .as_ref()
+            .unwrap()
+            .publish(&text("/two"), "t", "", distribution::Stage::All)
+            .await
+            .unwrap();
+        restarted.sync_policy().await;
+        assert_eq!(std::fs::read_to_string(&policy).unwrap(), text("/two"));
     }
 }

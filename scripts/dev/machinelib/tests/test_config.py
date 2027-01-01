@@ -15,7 +15,7 @@ def base() -> dict:
 class InventoryTest(unittest.TestCase):
     def test_repository_inventory_loads(self):
         inv = config.load()
-        self.assertEqual(set(inv.classes), {"build", "quiet", "rig", "fuzz"})
+        self.assertEqual(set(inv.classes), {"build", "quiet", "rig", "fuzz", "soak"})
         self.assertEqual(inv.classes["build"].slots, 2)
         self.assertEqual(inv.classes["build"].sizes[0], "Standard_D48ds_v5")
         self.assertEqual(inv.classes["fuzz"].max_hours, 12)

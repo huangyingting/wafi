@@ -285,7 +285,7 @@ Four parts, each with a clear verdict:
 | --- | --- | --- |
 | fuzz | every target of `fuzz/` and `crates/wafi-http/fuzz` (§3), corpora kept between runs | an input crashes, hangs or exceeds memory and does so again when rerun alone |
 | compare | the `tools/compare` differential tests (§2) at twenty times their inputs, a new seed each night, overflow checks and debug assertions on | a result differs from the replaced crate's, outside the recorded deliberate differences |
-| callgrind | every comparison benchmark runs once; instructions per iteration of key benchmarks against `tools/compare/benches/callgrind-baseline.tsv` (§5) | a benchmark fails, is more than 15% slower, or measured nothing |
+| callgrind | every comparison benchmark runs once; instructions per iteration of key benchmarks against `tools/compare/benches/callgrind-baseline.tsv` (§5); the gateway's instructions per request (plain proxying and CRS requests) against `scripts/perf/micro/request-baseline.tsv` | a benchmark fails, is more than 15% slower, or measured nothing |
 | waf | `scripts/waf/regression.sh`: the gateway's default WAF over the wafi-datasets validation split, against `scripts/waf/baseline.json` ([evaluation.md](../benchmarks/evaluation.md#the-detection-regression-check)) | detection falls or false positives rise beyond the stated tolerance |
 
 **On GitHub** (`nightly.yml`, 02:17 UTC, from the default branch `dev`;
@@ -763,7 +763,12 @@ and [performance/practices.md](../performance/practices.md)):
 - **Use load-independent measures on a shared machine:**
   - instruction counts from `valgrind --tool=callgrind`
     (`scripts/perf/micro/callgrind-check.sh` checks key benchmarks against
-    `tools/compare/benches/callgrind-baseline.tsv`; `--update` rewrites it);
+    `tools/compare/benches/callgrind-baseline.tsv`; `--update` rewrites it;
+    `scripts/perf/micro/request-callgrind.py` counts the gateway's
+    instructions per request, comparing two builds, or one build with
+    `--check scripts/perf/micro/request-baseline.tsv`, where a request more
+    than 3% over its baseline fails the nightly; record a new baseline with
+    `--update` from a `gate` build, with the reason in the commit);
   - CPU time per operation.
 
   Run a null A/B (the same code on both sides) first, to see the noise.

@@ -407,6 +407,11 @@ impl SiteHandler for LlmSite {
         Box::pin(async move { api.oneshot(req).await })
     }
 
+    // The completion routes, the API's only POSTs, run the WAF on their body.
+    fn inspects_body(&self, req: &Request) -> bool {
+        req.method() == wafi_http_types::Method::POST
+    }
+
     fn requires_auth(&self) -> bool {
         true
     }

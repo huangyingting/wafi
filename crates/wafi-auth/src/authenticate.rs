@@ -133,15 +133,14 @@ async fn check_binding(
 }
 
 /// Quotas and model access of an OAuth principal come from its provider.
-fn principal_entry(auth: &Auth, principal: &Principal) -> Arc<KeyEntry> {
-    if let Some(entry) = auth.principals.get(&principal.id) {
-        return entry.clone();
-    }
+/// Made for each request: one identity (`entra:<oid>`) can also sign in at a
+/// web site, whose quotas and name are not this one's.
+pub(crate) fn principal_entry(auth: &Auth, principal: &Principal) -> Arc<KeyEntry> {
     let oauth = auth.oauth.as_ref().expect("oauth configured");
     let provider = oauth
         .provider(&principal.provider)
         .expect("principal of a configured provider");
-    let entry = Arc::new(KeyEntry {
+    Arc::new(KeyEntry {
         id: principal.id.clone(),
         name: principal.name.clone(),
         hash: String::new(),
@@ -151,9 +150,7 @@ fn principal_entry(auth: &Auth, principal: &Principal) -> Arc<KeyEntry> {
         tpm: provider.tpm,
         max_concurrency: provider.max_concurrency,
         created_at: wafi_common::util::unix_now(),
-    });
-    auth.principals.insert(principal.id.clone(), entry.clone());
-    entry
+    })
 }
 
 /// After a web site's authentication: the credentials it checked are not

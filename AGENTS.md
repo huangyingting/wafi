@@ -61,6 +61,12 @@ directory), `semantic` (on by default) and `rules` (extra files).
      flag ambiguous/malformed input (`REQBODY_ERROR` / `IncompleteInspection`)
      and enforce at the policy layer, or fail closed (whole-body redaction on
      malformed bodies) (`docs/development/engineering-lessons.md` §4, #172).
+   - **Work stays linear, tables stay bounded.** On any path fed by untrusted
+     data, total work is linear in the bytes received: never re-copy or
+     re-scan what is already held for each new chunk, compare a client's list
+     pairwise, or scan per request a table that grows with clients. Every
+     table keyed by client data has a capacity and O(1) eviction. Test by
+     counting work (bytes copied, comparisons, entries), not by timing.
    - **Bound audit loops (max 2 rounds).** Separate *must-fix defects*
      (panics, verified `O(N^2)` CPU / unbounded memory DoS, smuggling,
      auth/BOLA/tenant bypasses, secret leaks) from *WAF detection edge cases*
@@ -188,7 +194,7 @@ FUZZ_DIR=crates/wafi-http/fuzz fuzz/run.sh 60    # HTTP/1.1 & HTTP/2 codecs
 | API security contract | `docs/security/api-contract.md` |
 | performance rules & tuning | `docs/performance/practices.md`, `docs/performance/tuning.md` |
 | WAF parity, semantic & grammar engines | `docs/waf/feature-parity.md`, `docs/waf/semantic-engine.md`, `docs/waf/declarative-engine.md` |
-| testing, engineering lessons & decisions | `docs/development/testing.md`, `docs/development/engineering-lessons.md`, `docs/development/decisions.md` |
+| testing, engineering lessons & decisions | `docs/development/testing.md`, `docs/development/engineering-lessons.md`, `docs/records/lessons/` (new lessons, one file each), `docs/development/decisions.md` |
 | benchmarks & component results | `docs/performance/component-results.md`, `docs/benchmarks/proxy-results.md`, `docs/benchmarks/waf-engine.md` |
 
 Other area docs (operations, HA, DDoS, build rigs, eval sets) live in `docs/` (index: `docs/README.md`; scripts: `scripts/README.md`).

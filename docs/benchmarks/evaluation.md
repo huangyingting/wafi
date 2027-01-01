@@ -401,6 +401,7 @@ while the attack runs.
 | O2 | Rule update under load (a rule added, the engine reloaded) | failed requests; seconds to take effect | `ruleupdate.sh` (WaFi and nginx) |
 | O3 | Start-up: time to serve and memory, with and without the full CRS | seconds, MiB | `ops.sh`, `startpoll.py`: timed from the moment the engine starts (`/run/bench-proxy.started`) to the first answered `GET /1k` over TLS, polled every 5 ms on the proxy |
 | O4 | Soak: one hour at 70% of SLO capacity | drift in p99, memory, open files | `soak.sh` (asked for by name: `all.sh soak`) |
+| O5 | Release soak: 24 hours of the released binary, CRS and semantic rules blocking, while rules, policy, configuration and CRS change | every change takes effect; no crash, panic or 5xx; refusals and passes level around changes; memory flat; descriptors back to idle | `soak-day.py` (one machine; below) |
 
 ### LLM gateway (WaFi only)
 
@@ -465,6 +466,10 @@ machine and starts the rig jobs itself.
 R='scripts/dev/machine run --class rig --priority measure --results eval-results'
 $R -- scripts/eval/all.sh                   # every scenario but the soak on one rig, then scorecard.md (about 3 hours)
 $R -- scripts/eval/all.sh soak              # the one-hour soak, wafi and nginx (SOAK_ENGINES)
+# O5, the release soak: a released version, its attestation checked first.
+scripts/dev/machine submit --class soak --timeout 25h30m --results results -- \
+  python3 -I scripts/eval/ops/soak-day.py run --version 0.2.0 --sha256 <the tarball's SHA-256>
+scripts/dev/machine logs JOB > soak.log; python3 -I scripts/eval/ops/soak-day.py report soak.log   # at any time
 $R -- scripts/eval/all.sh gotestwaf evasion # some scenarios
 $R --env PLAIN="wafi nginx" --env WAF="wafi-waf nginx-waf" -- scripts/eval/all.sh slo   # some engines
 $R --env SMOKE=1 -- scripts/eval/all.sh     # the smoke mode, below
@@ -2444,6 +2449,64 @@ On these sets `high` gives up about 10 points of detection and removes few
 false positives: BlazeHTTP's blocked benign requests are mostly the access
 policy's (rule 920420, content type not allowed), which `block_at` does not
 touch.
+
+#### The v0.2.0 release through the external suites (2027-01-01)
+
+The released `wafi-gateway-0.2.0-linux-x86_64.tar.gz` (SHA-256 `c70317a6…`,
+build attestation verified), the CRS 4.32.0 with the semantic rules
+blocking. Two ways:
+
+- the repository's scripts on a rig, as above (`LEVELS=default
+  blazehttp.sh wafi`, `datasets.sh wafi-default`);
+- wafi-datasets' own harness (`wafi-ds benchmark replay`, engine
+  `wafi-crs+semantic`, commit `9f922e5`) on one machine
+  (`scripts/eval/waf/wafids.sh <wafi-gateway> <out>`). Its CVE requests
+  are `attackset.py build cve`'s.
+
+The locked holdout was not used (the release's one use is the release
+workflow's).
+
+| rig scripts | v0.2.0 | `dev` on 2026-12-31 (`default`) |
+| --- | ---: | ---: |
+| E7 BlazeHTTP attacks blocked (658) | **93.16%** (613) | 92.86% |
+| E7 BlazeHTTP benign blocked (33,219) | 4.86% (1,616) | 4.85% (1,611) |
+| E9 payloads stopped (5,548; 403 or refused) | 68.0% | 67.9% |
+| E9 CSIC anomalous stopped (3,000) | 25.7% | 25.7% |
+| E9 CSIC normal blocked (3,000) | 0 | 0 |
+| E10 CVE PoCs stopped (35) / benign look-alikes blocked (6) | **35 / 0** | 35 / 0 (in process) |
+| E16 HttpParams attacks stopped (11,763) / normal blocked (19,304) | 96.8% / 0 | 96.8% / 0 |
+
+- E9 by class: SSTI 99.0%, XXE 91.2% (82 of 102 bodies refused before the
+  rules), NoSQL 82.7%, SQLi 74.0%, path traversal 72.7%, XSS 59.2%, command
+  injection 55.0%, LDAP 38.3%; in a header 50.8%, in a query, form or JSON
+  value 73.1%.
+- E16 by class: SQL injection 98.6%, XSS 79.7%, path traversal 66.2%,
+  command injection 79.8%, each as on 2026-12-31.
+- E7's benign requests blocked are still mostly rule 920420 (1,414: a
+  content type not in the allowed list). BlazeHTTP's official binary, as
+  published, now reports the same numbers: its probe request is answered
+  403.
+
+| `wafi-ds` replay | v0.2.0, sample | v0.2.0, all | leaderboard, 2026-12-30 (`e758735`), sample |
+| --- | ---: | ---: | ---: |
+| BlazeHTTP attacks, 403 / any refusal | 91.19% / 91.64% | 91.19% / 91.64% | 91.03% / 91.49% |
+| BlazeHTTP benign, 403 / any refusal | 5.04% / 5.09% | 4.87% / 4.93% | 5.02% / 5.07% |
+| HttpParams attacks / normal, 403 | 97.16% / 0 | 96.84% / 0 | 97.16% / 0 |
+| CVE PoCs (35) / benign look-alikes (6) | 34 / 0 | | 32 / 0 |
+
+The harness samples 5,000 requests of each set (all BlazeHTTP attacks, and
+2,500 HttpParams attacks and normal values each); "all" is every request.
+
+- It sends every request with its `Connection` header replaced by
+  `close`, which takes the F5 iControl PoC (CVE-2022-1388) apart: the one
+  CVE not blocked there is blocked by the rig, which sends it unaltered.
+  The same rewriting is part of why it blocks fewer BlazeHTTP attacks than
+  the rig's tool.
+- 31 benign BlazeHTTP requests got no answer within its 10 s: each is a
+  recorded `POST` whose `Content-Length` is longer than its body, so the
+  gateway waits for the rest.
+
+No crash or panic in any run.
 
 ### WAFs without the CRS: open-appsec and SafeLine (2026-12-28)
 

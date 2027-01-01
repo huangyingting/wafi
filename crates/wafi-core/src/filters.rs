@@ -20,6 +20,7 @@ use wafi_http_types::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Ur
 
 use crate::App;
 use crate::api::ApiOperation;
+use crate::bulkhead::BodyReadError;
 use crate::edge_guard::{WafBodyPending, WafDetected};
 use crate::ext::{Filter, FilterContext, Principal, SiteHandler};
 use crate::mode::Mode;
@@ -66,15 +67,31 @@ where
     let (mut parts, mut body) = req.into_parts();
     let has_body = crate::edge_guard::declares_body(&parts.headers, &body);
     let wants_body = filters.iter().any(|f| f.wants_request_body());
+    // Held until the request is served.
+    let mut _body_memory = None;
     let mut buffered = if wants_body {
         let body = std::mem::take(&mut body);
         let limit = Duration::from_millis(app.config.edge.body_read_timeout_ms);
-        match tokio::time::timeout(limit, wafi_http::body::to_bytes(body, site.max_body_bytes))
-            .await
-        {
-            Ok(Ok(bytes)) => Some(bytes),
-            Ok(Err(_)) => {
+        let read = app.body_budget.read_body(body, site.max_body_bytes);
+        match tokio::time::timeout(limit, read).await {
+            Ok(Ok((bytes, permit))) => {
+                _body_memory = Some(permit);
+                Some(bytes)
+            }
+            Ok(Err(BodyReadError::Body)) => {
                 return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response();
+            }
+            Ok(Err(BodyReadError::Budget)) => {
+                app.metrics
+                    .bulkhead_rejected
+                    .with_label_values(&[site.name.as_str(), "memory"])
+                    .inc();
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(header::RETRY_AFTER, "1")],
+                    "gateway body buffer capacity reached",
+                )
+                    .into_response();
             }
             Err(_) => {
                 return (
@@ -100,7 +117,13 @@ where
         };
         match stream.request(&mut parts, view).await {
             Ok(None) => {}
-            Ok(Some(response)) => return response,
+            Ok(Some(response)) => {
+                let read = buffered.as_deref().unwrap_or_default();
+                let req = Request::from_parts(parts, Body::empty());
+                let judged =
+                    crate::edge_guard::judge_unread(app, handler, &ctx, peer, req, read).await;
+                return judged.err().unwrap_or(response);
+            }
             Err(e) => return failed(filter.name(), &ctx.request_id, e),
         }
     }

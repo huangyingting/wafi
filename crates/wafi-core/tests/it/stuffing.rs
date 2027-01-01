@@ -186,6 +186,7 @@ impl Gw {
 
     fn clearance(&self, ip: &str) -> String {
         let value = self.app.security.challenger.clearance(
+            "app",
             ip.parse().unwrap(),
             "Mozilla/5.0",
             600,
@@ -250,6 +251,21 @@ async fn an_address_trying_many_accounts_is_refused_and_others_are_not() {
     assert_eq!(gw.detected("stuffing"), 1);
     assert_eq!(gw.status(stuffer, "user9", RIGHT).await, 429);
     assert_eq!(gw.status(HOME, "user0", RIGHT).await, 200);
+}
+
+#[tokio::test]
+async fn failures_with_unreadable_credentials_count_against_the_address() {
+    let gw = gateway("block", "", "", "").await;
+    let ip = "198.51.100.9";
+    for user in ["a", "b", "c"] {
+        assert_eq!(gw.status(ip, user, "wrong").await, 401);
+    }
+    // A field given twice: no credentials can be read.
+    for _ in 0..3 {
+        assert_eq!(gw.status(ip, "d&username=e", "wrong").await, 401);
+    }
+    assert_eq!(gw.status(ip, "f", "wrong").await, 429);
+    assert_eq!(gw.status(ip, "d&username=e", "wrong").await, 429);
 }
 
 #[tokio::test]

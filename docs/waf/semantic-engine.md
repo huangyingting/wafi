@@ -267,7 +267,7 @@ These become the rule's captures (§5.3).
 Hostile input must not make the WAF spend unbounded CPU or memory
 (AGENTS.md §2), so every analyser is linear in its input and every loop
 that could repeat has a cap. A cap is a risk of its own: an attacker who
-pads a payload past it must not get a clean pass. Two rules govern this,
+pads a payload past it must not get a clean pass. Three rules govern this,
 each with invariant tests (`crates/wafi-semantic/tests/it/budget_and_exemption_invariants.rs`)
 and checks in the `semantic_detect` fuzz target.
 

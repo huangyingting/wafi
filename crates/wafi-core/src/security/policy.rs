@@ -406,6 +406,8 @@ fn default_limit_by() -> Vec<String> {
 
 /// What the rules see of a request.
 pub struct Facts<'a> {
+    /// The site that serves the request; empty when none does.
+    pub site: &'a str,
     pub ip: IpAddr,
     pub geo: &'a GeoInfo,
     pub host: &'a str,
@@ -2002,6 +2004,7 @@ mod tests {
 
     fn facts<'a>(ip: &str, path: &'a str, headers: &'a HeaderMap, geo: &'a GeoInfo) -> Facts<'a> {
         Facts {
+            site: "",
             ip: ip.parse().unwrap(),
             geo,
             host: "app.example.com",

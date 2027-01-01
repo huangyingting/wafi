@@ -94,11 +94,12 @@ hand the router a `Request`; the router's `Response` goes back the same way.
    which bytes a request target may hold live once, in `semantics`. Each
    driver calls them. Where the RFCs differ between versions, `semantics`
    holds both rules side by side, named by version.
-3. **One limits struct.** Header bytes, field-section size, number of
-   fields, body size, streams per connection, frame sizes, timeouts:
-   `limits::Limits`, filled once from the gateway's `[edge]` configuration
-   (`edge_limits` in `crates/wafi-core/src/edge/limits.rs`) and passed to every
-   driver. A limit means the same thing in every version.
+3. **One limits struct.** Field-section size, number of fields, streams per
+   connection and timeouts: `limits::Limits`, filled once from the gateway's
+   `[edge]` configuration (`edge_limits` in
+   `crates/wafi-core/src/edge/limits.rs`) and passed to every driver. A limit
+   means the same thing in every version. Body size limits belong to the
+   gateway, and frame and window sizes to each driver.
 4. **One error taxonomy.** A malformed message, a limit exceeded or a
    timeout is one `error::Kind`. Each driver maps it to its wire: a 4xx and
    close for h1, RST_STREAM or GOAWAY with the RFC 9113 code for h2, the
@@ -128,8 +129,8 @@ hand the router a `Request`; the router's `Response` goes back the same way.
      an event stream through the proxy over h1, h2 and h3, whose upstream
      connection closes within a second of its client).
 7. **Extensions sit on the model, not on a version.** WebSocket
-   (`ws`: RFC 6455 over an HTTP/1.1 Upgrade, RFC 8441 extended CONNECT over
-   h2, RFC 9220 over h3), server-sent events (`sse`) and the WHATWG URL
+   (`ws`: RFC 6455 over an HTTP/1.1 Upgrade; extended CONNECT over h2 or h3
+   is not offered), server-sent events (`sse`) and the WHATWG URL
    parser (`url`) use L0 types and L2 rules.
 
 ## Where things are

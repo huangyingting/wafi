@@ -86,6 +86,8 @@ impl Confirmation {
 pub enum TokenError {
     Malformed,
     UnsupportedAlgorithm,
+    /// The header marks extensions critical (`crit`); none is implemented.
+    Critical,
     UnknownKey,
     BadSignature,
     Expired,
@@ -729,6 +731,9 @@ impl Validator {
         };
         let header: Value =
             wafi_common::json::from_slice(&b64(h)?).map_err(|_| TokenError::Malformed)?;
+        if header.get("crit").is_some() {
+            return Err(TokenError::Critical);
+        }
         let alg = header
             .get("alg")
             .and_then(Value::as_str)
@@ -943,6 +948,10 @@ mod tests {
             if let Some(kid) = kid {
                 header["kid"] = kid.into();
             }
+            self.sign_header(alg, &header, claims)
+        }
+
+        fn sign_header(&self, alg: &str, header: &Value, claims: &Value) -> String {
             let input = format!(
                 "{}.{}",
                 wafi_common::base64::encode_url(header.to_string()),
@@ -1159,6 +1168,16 @@ mod tests {
         assert_eq!(v.validate(&hs).await, Err(TokenError::UnsupportedAlgorithm));
         let ec = TestKey::p256("k1");
         assert_eq!(v.validate(&ec.sign(&c)).await, Err(TokenError::UnknownKey));
+        // `crit` names extensions that must be understood (RFC 7515
+        // 4.1.11); none is, so a well-signed token with it is refused.
+        for crit in [json!(["exp"]), json!(["b64"]), json!([]), json!("x")] {
+            let header = json!({"alg": "RS256", "kid": "k1", "crit": crit});
+            assert_eq!(
+                v.validate(&key.sign_header("RS256", &header, &c)).await,
+                Err(TokenError::Critical),
+                "{header}"
+            );
+        }
         // Unknown key IDs and issuers nobody configured.
         assert_eq!(
             v.validate(&TestKey::rsa("k9").sign(&c)).await,

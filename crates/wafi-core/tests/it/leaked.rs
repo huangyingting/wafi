@@ -333,6 +333,7 @@ async fn a_challenge_passes_a_client_with_a_clearance() {
     );
     assert_eq!(seen.lock().unwrap().len(), 0);
     let clearance = gw.app.security.challenger.clearance(
+        "app",
         "127.0.0.1".parse().unwrap(),
         "Mozilla/5.0",
         600,

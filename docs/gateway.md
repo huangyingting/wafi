@@ -86,7 +86,7 @@ reference: look up the section you need.
 | **CRS** | The OWASP Core Rule Set, the open rule set ModSecurity-compatible WAFs run (rule IDs 9xxxxx, grouped by attack class: SQL injection 942, XSS 941, ...). The release bundles CRS 4.32. |
 | **Anomaly score, threshold** | CRS rules add points to a request's anomaly score instead of blocking on their own; a request whose score reaches the inbound threshold (CRS's default 5) is blocked. |
 | **Paranoia level** | 1 to 4: how many CRS rules run. Higher levels catch more and refuse more legitimate traffic (false positives). |
-| **Semantic rules** | WaFi's own WAF rules (IDs 210001–210012): they parse values as SQL, HTML and JavaScript, shell, templates and other languages instead of matching patterns ([waf/semantic-engine.md](waf/semantic-engine.md)). |
+| **Semantic rules** | WaFi's own WAF rules (IDs in the 210000 range): they parse values as SQL, HTML and JavaScript, shell, templates and other languages instead of matching patterns ([waf/semantic-engine.md](waf/semantic-engine.md)). |
 | **Mode** | How a protection acts: `off` (not evaluated), `detect` (findings are logged and audited, nothing is refused) or `block` (findings are refused). |
 | **Security policy** | security.toml: how requests are protected. It reloads without a restart. |
 | **Profile** | A named set of protection settings in the security policy (`[profiles.<name>]`). Built-in ones exist for each handler kind. |
@@ -566,7 +566,10 @@ is over the limit or stops coming is answered to the client (400, 413 or 408)
 and leaves the circuit as it was, as does an upstream that closes on a body
 its client held back for a second or more. While a body streams, the time
 spent waiting on the client is not part of `first_byte_ms`, and the client has
-`edge.body_read_timeout_ms` to send each next piece.
+`edge.body_read_timeout_ms` to send each next piece. A body the gateway
+buffers (to inspect it) has that long to arrive in all; a streamed one may
+take any time while it moves, within the route's total timeout, over
+HTTP/1.1, HTTP/2 and HTTP/3 alike.
 
 **Draining at shutdown and reload.** When the gateway stops (SIGTERM, or
 `systemctl reload` handing its sockets to a new process), it stops
@@ -846,6 +849,13 @@ Proxy behaviour:
   Symfony route on them, past the path the rules saw), and client
   certificate headers (`X-Forwarded-Client-Cert`, `X-SSL-Client-Cert`,
   ...).
+* Every name the gateway sets or removes on the way to a backend is also
+  removed in its `_` spellings (`X_Forwarded_For` beside
+  `X-Forwarded-For`), which CGI, WSGI, Rack and PHP read as the same
+  variable: the headers above, `X-WaFi-Principal` and `-Principal-Name`,
+  `forward_auth`'s `copy_headers`, the `upstream_auth` and `origin_auth`
+  headers and the names `headers.request` sets or removes. HTTP/2 request
+  trailers lose them too.
 * Identity headers, by which an authenticating proxy tells an application
   who the user is (`Remote-User`, `X-Forwarded-User`, ...), are removed
   from client requests; `forward_auth` sets its own after that (see
@@ -949,8 +959,8 @@ with `content-type: application/grpc`):
   rate limits `RESOURCE_EXHAUSTED` (8), an upstream that cannot be reached
   `UNAVAILABLE` (14), no answer within `timeouts.first_byte_ms`
   `DEADLINE_EXCEEDED` (4). The request log keeps the HTTP status.
-* Each call goes to one upstream, round-robin, and is not retried: its
-  messages are streamed. An unreachable upstream is avoided for
+* Each call goes to one upstream, chosen by the route's `lb` policy, and is
+  not retried: its messages are streamed. An unreachable upstream is avoided for
   `circuit.open_ms`.
 * gRPC calls to sites without `grpc` get `UNIMPLEMENTED` (12).
 * **gRPC-Web** (browsers, over HTTP/1.1 or later) with `grpc_web = true`:
@@ -1184,6 +1194,14 @@ in place of nginx's `proxy_cache` or Varnish.
 
 * **What is stored.** GET responses with explicit freshness (`s-maxage`,
   then `max-age`, then `Expires`), or 200s for `default_ttl_secs`.
+* **Requests with a body.** A GET or HEAD that declares or sends a body
+  passes through to the upstream and is neither answered from the cache nor
+  stored: the key holds nothing of a body. An HTTP/2 or HTTP/3 request that
+  has not ended one second after its headers is treated as having one.
+* **Response header rules and CORS** are applied to every response served,
+  with that request's values (`{request_id}`, its `Origin`); entries keep
+  the upstream's own headers, never a `Set-Cookie`. Whether a response may
+  be stored, and what it varies on, is judged with the rules applied.
 * **What is not.** Anything with `no-store`, `private`, `no-cache`,
   `Set-Cookie` or `Vary: *`, and anything larger than `max_entry_bytes`.
   A body is stored only once it has gone through complete.
@@ -1301,7 +1319,8 @@ Security details:
 
 * The check runs before the request body is read. Unauthenticated requests
   are refused before their body is read or inspected.
-* Clients cannot send `copy_headers` themselves; theirs are removed, on
+* Clients cannot send `copy_headers` themselves; theirs are removed, in
+  `-` and `_` spellings, on
   excluded paths too.
 * `exclude_paths` are compared on the decoded, dot-segment-resolved path,
   and only on whole path segments. `/public/../admin` and
@@ -1891,13 +1910,24 @@ it. The router, edge guard, WAF and policy are the same as on TCP.
 
 At the connection level, HTTP/3 has the same protections as TCP:
 
-* banned sources are refused before the QUIC handshake;
+* banned sources are refused before the QUIC handshake, and JA4 refusals
+  before the server answers the ClientHello;
 * connection caps apply per client;
 * idle connections are closed (QUIC PINGs do not keep them);
 * stream and header limits are those of `[edge]`;
 * 0-RTT is off, so requests cannot be replayed;
 * under load, new clients must first prove their address (a stateless
   Retry), so spoofed sources cannot use the gateway to amplify traffic.
+
+Bans, budgets, geo rules and logs speak of the address a connection's
+handshake came from. A new port from the same address (a NAT rebinding) goes
+on; a connection that moves to another address takes no more requests
+(`H3_REQUEST_REJECTED` and GOAWAY), and the client connects again, where
+every check runs on the new address.
+
+A client's JA4 over HTTP/3 begins with `q` and differs from its `t...` over
+TCP: to refuse a client on both, list both (the request and audit logs show
+them), or leave `http3` off.
 
 ### UDP
 
@@ -1926,8 +1956,14 @@ send. Serve TCP on the same port with a `[[tcp]]` listener.
 
 One session per client address, with its own upstream socket so replies
 find their way back. Idle sessions hold no buffer, and one source holds at
-most `max_sessions_per_source`, so a flood from forged sources cannot use
-up memory or every session.
+most `max_sessions_per_source`. Forged sources are each a new one, so a full
+table makes room: it closes the oldest session whose client never sent again
+after a reply (counter `evicted`), and sessions that did hold at most three
+quarters of the table, so a new client always gets in. A forger that sends a
+second datagram on a session after the upstream has answered looks like a
+real client; `allow` or the driver's rates are the defence there. Upstream
+host names are looked up beside the traffic (every 5 s, cached for their
+TTL), never while a datagram waits.
 
 UDP sources are easily forged: a reply goes to whatever address a datagram
 claims, so a UDP service open to everyone can be used to reflect (and,
@@ -1937,10 +1973,10 @@ someone else. Limit `allow` to the clients that need the service, or set
 requests per second as packets per second). In the driver, `[xdp]
 udp_per_second` and `udp_burst` cap each source's datagrams to these ports
 (counter `udp_limited`). Metrics: `wafi_gateway_udp_packets_total`
-(forwarded, returned, banned, rate_limited, full, not_allowed, error, and
+(forwarded, returned, banned, rate_limited, full, evicted, not_allowed, error, and
 for DNS dns_refused, dns_invalid, dns_truncated),
-`wafi_gateway_udp_sessions`. A reload starts the listener again (UDP
-sessions are not handed over).
+`wafi_gateway_udp_sessions`. A reload hands the socket to the new process;
+sessions are not handed over, so a client's next datagram opens one there.
 
 ### WAF
 
@@ -1974,12 +2010,16 @@ so the order is always right:
    (REQUEST-900: `tx.blocking_paranoia_level`, argument limits, ...);
 5. with the semantic rules, how the CRS and the semantic rules decide
    together (`crs-semantic.conf`, below);
-6. the CRS rules, with the semantic rules (`@detectSemantic`, rules
-   210001–210012, `semantic.conf`) before the CRS's blocking evaluation
-   (REQUEST-949), so their findings count in it;
+6. the CRS rules, with the semantic rules (`@detectSemantic`,
+   `semantic.conf`) before the CRS's blocking evaluation (REQUEST-949), so
+   their findings count in it;
 7. the rules recording what a capability in `detect` would have blocked
    (210101–210114, `modes-*.conf`), after the blocking evaluations;
-8. `rules`, your rule files.
+8. `rules`, your rule files;
+9. `limits.conf`: 200015 (phase 1) and 200005 (phase 2) refuse, with 400, a
+   request whose regex search ended without an answer (a pattern with
+   look-arounds or back-references past `SecPcreMatchLimit`, or one a macro
+   made that does not compile).
 
 The built-in files are in `crates/wafi-core/waf/`. `semantic = false`
 leaves the semantic rules out of every scope; one scope leaves them out
@@ -2172,7 +2212,8 @@ PKCE, as oauth2-proxy does:
   Other instances sharing the key accept a copy of it until it expires.
 * **At the upstream** the sign-in cookies are removed; the user is named in
   `X-WaFi-Principal` (`sso:<subject>`, or `entra:<object ID>`) and
-  `X-WaFi-Principal-Name`. Responses to signed-in requests are cached only if
+  `X-WaFi-Principal-Name`. `sso:<subject>` does not name the issuer: give an
+  upstream one issuer's users only. Responses to signed-in requests are cached only if
   the upstream says they may be shared.
 * **Cross-site requests.** A request that changes something (or opens a
   WebSocket) with an `Origin` other than `public_origin`, or
@@ -2283,7 +2324,9 @@ How tokens are checked:
 * **Accepted signatures:** RS256/384/512, PS256/384/512, ES256/384 and
   EdDSA. A key is used only with the algorithm its type (and its JWK `alg`)
   allows. HMAC and `none` tokens are refused. `algorithms = ["ES256",
-  "PS256"]` (on `[[oauth]]`, `[entra]`) narrows a provider to those.
+  "PS256"]` (on `[[oauth]]`, `[entra]`) narrows a provider to those. A header
+  with `crit` is refused: no critical extension is implemented (RFC 7515
+  4.1.11). The same holds for ID tokens and DPoP proofs.
 * **Claim checks** on every token:
   * expiry and not-before, with 5 minutes of clock skew;
   * audience;
@@ -2392,6 +2435,12 @@ at the price of the target that served it: `cost` in the request log and in
 price add nothing. There are no spending limits: quotas are in requests and
 tokens.
 
+**Request bodies.** A body is limited to the site's `max_body_bytes` (413).
+The caller's concurrency slot is taken before the body is read, so a request
+over `max_concurrency` gets 429 at once. Bodies count against
+`[edge] max_buffered_body_bytes` until the backend answers; when that budget
+is full the request gets 503 with `Retry-After`.
+
 Other top-level settings of the LLM API, with their defaults:
 
 ```toml
@@ -2426,8 +2475,11 @@ of the gap between tokens; 10 ms gained nothing (2026-12-29;
 #### Embeddings and Responses
 
 `/v1/embeddings` and `/v1/responses` take the same authentication, model
-access, quotas, usage accounting, routing and WAF as chat completions, and
-the same `[llm]` protection:
+access, quotas, usage accounting and routing as chat completions, and the same
+LLM protection. The WAF differs for one of them: on chat completions,
+completions and embeddings the CRS injection rules and the semantic rules do
+not read the prompt arguments; on `/v1/responses` they do, so a prompt holding
+SQL, HTML or shell commands can be refused there.
 
 - **Embeddings**: `input` is a string, a list of strings (at most 2048) or
   token IDs; an answer over 32 MiB is refused (502): send fewer inputs or ask
@@ -2606,7 +2658,7 @@ sequenceDiagram
     participant N as nodes
     O->>G: PUT /admin/v1/nodes {version, nodes}
     G-->>O: 200 {version}, or 409 stale_version
-    Note over G,N: new requests go to ready nodes only;<br/>draining nodes finish what they have
+    Note over G,N: new requests go to ready nodes only,<br/>draining nodes finish what they have
     G->>N: requests
 ```
 
@@ -2812,10 +2864,11 @@ refills at `requests` per `window_secs` and holds `burst` requests
 rate. There are no window edges to double through: after a full burst the
 next request waits `window_secs / requests` (`burst = 1` paces requests
 evenly). A refused request takes nothing; its `Retry-After` is when the next
-one fits. With `[security.redis]` the buckets are shared, on Redis's clock
-(while Redis fails, each instance limits alone). The per-address budget, the
-reputation and under-attack rates, throttles, TCP and UDP rates are the same
-buckets. Auto-ban strikes, escalation and behaviour detectors count events
+one fits. With `[security.redis]` the buckets of `rate_limit` rules are
+shared, on Redis's clock (while Redis fails, each instance limits alone). The
+per-address budget, the reputation and under-attack rates, throttles, TCP and
+UDP rates are the same kind of bucket, but each instance keeps its own. Auto-ban
+strikes, escalation and behaviour detectors count events
 over a sliding window: this window's and as much of the one before as the
 last `window_secs` still covers, so a threshold cannot be doubled by
 straddling a window's edge. A behaviour detector fires at most once per
@@ -2849,8 +2902,8 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" 127.0.0.1:9101/admin/v1/securit
   (`Sec-Fetch-Mode: navigate`, or without that header `Accept: text/html`)
   gets a page that solves a SHA-256 proof of work (difficulty 16 ≈ 65k
   hashes, well under a second) and receives an HttpOnly clearance cookie
-  bound to its network and User-Agent for `[challenge] ttl_secs`. Every
-  other request without that cookie (scripts, XHR and API calls) is refused
+  bound to the site that issued it, its network and User-Agent for
+  `[challenge] ttl_secs`. Every other request without that cookie (scripts, XHR and API calls) is refused
   with 403 and `X-Wafi-Challenge-Required: pow`, as JSON
   (`{"error":{"code":"challenge_required",...}}`; an LLM site answers in its
   own error format). Neither kind of request passes without the cookie, so
@@ -2931,7 +2984,16 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" 127.0.0.1:9101/admin/v1/securit
   `ja4` conditions and as a rate-limit key.
 
 DNS lookups run only when a rule's other conditions already matched, and
-are cached.
+are cached. Their cost is bounded:
+
+* each cache (verified crawlers, blocklists) holds 100,000 answers, and at
+  most 256 lookups run at once. A check that gets no place within 1.5 s goes
+  without an answer: not verified, not listed;
+* a blocklist is asked once per client (an IPv4 address or an IPv6 /64) in
+  30 minutes, and the answer covers the whole /64;
+* verification is per address. A client whose addresses keep failing it (120
+  a minute, after a burst of 512) is treated as not verified without a
+  lookup. Verified addresses are not counted.
 
 ### Profiles: how each site and route is protected
 
@@ -2959,7 +3021,8 @@ inspect_responses = true
 profile = "admin-strict"
 
 [sites.app.routes."/cms/"]              # an exclusion for some paths: their route's
-waf = { exclusions = [{ tags = ["attack-xss"], target = "ARGS:html" }] }
+# the CRS's XSS rules, and the semantic parameter rule (all its languages)
+waf = { exclusions = [{ tags = ["attack-xss"], rules = ["210002"], target = "ARGS:html" }] }
 
 [sites.app.routes."/search/"]           # each capability's own mode
 waf = { semantic = { mode = "detect" }, crs = { mode = "block" } }
@@ -3150,6 +3213,8 @@ websocket = { max_message_bytes = 65536, max_messages_per_minute = 600, allow_bi
 [antivirus]
 clamd = "unix:/run/clamav/clamd.ctl"   # the wafi user must be allowed to use the socket
 fail_open = false                      # uploads are refused (503) while clamd is down
+# timeout_ms = 15000                   # for each part or body scanned
+# max_parts = 100                      # parts of one upload scanned one by one
 ```
 
 Each key is a capability of profiles and attachments (above): a route
@@ -3165,6 +3230,15 @@ defaults:
 | `response_types` | `text/html`, `text/plain`, `application/json`, `application/xml`, `text/xml` | Response content types inspected |
 | `scan_uploads` | `false` | Multipart files and binary bodies go to ClamAV (`[antivirus]`) |
 | `websocket` | none (messages not inspected) | WebSocket message inspection; its keys: `waf` (`true`: the WAF judges messages), `max_message_bytes` (1 MiB), `max_messages_per_minute` (0: no limit), `allow_binary` (`true`), `binary` (`"waf"`, below), `compression` (`true`: permessage-deflate accepted) |
+
+**Uploads.** Each part of a multipart upload is scanned on its own (the
+whole body too when the multipart is ambiguous). An upload with more than
+`max_parts` files is refused; one with more parts than that in all has its
+files scanned one by one and the rest in one scan of the whole body.
+`fail_open` is for a clamd that cannot be reached: when clamd is there and
+does not pass a body (an error reply, such as a file over its
+`StreamMaxLength`, a cut connection, or no verdict within `timeout_ms` while
+it still answers `PING`), the upload is refused with 403.
 
 **The leak scan** (`response_leaks`) reads upstream responses for what a
 server should not send: database error messages, stack traces, raw server
@@ -3469,8 +3543,9 @@ LLM protection is the `llm` capability of the **security policy**'s
 profiles (`[security] policy_file`, reloaded when it changes): in
 `[defaults]` for every scope the LLM API serves, in a site's or route's
 attachment (or a profile it names) for that one. It starts from the
-built-in `llm` profile, which detects (logs, never refuses) personal data,
-credentials and prompt injection in prompts and does not scan completions;
+built-in `llm` profile, which detects (logs) personal data, credentials and
+prompt injection in prompts and does not scan completions (content the checks
+cannot read is still refused);
 each distinct setting is compiled once (`[limits] llm_guards`). The main
 configuration refuses `[llm]`, and so does the policy at its top level.
 Each finding type takes a mode: `off`, `detect` (log and audit), `redact`
@@ -3552,8 +3627,9 @@ on decoded text are reported as `injection_encoded:<rule>` and
 a window budget of its own (as long as their encoded form, or shorter), so
 they cost at most as much again and never push a prompt over its limit.
 
-**Prompt-injection classifier.** `llm.injection_model` scores user
-messages and tool results with
+**Prompt-injection classifier.** `llm.injection_model` scores every
+message, whatever its role, tool definitions, other request fields and the
+joined conversation with
 [protectai/deberta-v3-base-prompt-injection-v2](https://huggingface.co/protectai/deberta-v3-base-prompt-injection-v2)
 (Apache-2.0) inside the gateway. The `wafi-classifier` crate runs it in pure
 Rust, with no Python, PyTorch or ONNX runtime. At start-up it measures
@@ -3624,8 +3700,8 @@ also uses scratch memory for each thread:
   copy of each product's input (about 6 MB for a 512-token feed-forward
   output).
 
-Where the CPU lacks the instructions, `bf16` and `int8` silently run as
-`f16`. Nothing is logged.
+Where the CPU lacks the instructions, `bf16` and `int8` run as `f16`; the
+line logged when the model loads says so.
 
 Verdicts were compared with the `f32` path on 779 texts on each of five CPU
 families:
@@ -3772,13 +3848,14 @@ Connections are protected in layers, cheapest first.
 [edge]
 max_connections = 20000            # whole listener
 max_connections_per_ip = 256       # per client (IPv6: per /64)
-requests_per_minute_per_ip = 1200  # before authentication (0: no per-IP budget)
+requests_per_minute_per_ip = 1200  # before authentication; /.wafi/challenge and /.wafi/intel too (0: no per-IP budget)
 tls_handshake_timeout_ms = 10000
 header_read_timeout_ms = 10000     # slowloris
-body_read_timeout_ms = 30000       # slow uploads (408)
+body_read_timeout_ms = 30000       # slow uploads (408): a buffered body in all, a streamed one between pieces
 idle_timeout_ms = 60000            # no request in flight (5 s when 80% full)
 send_timeout_ms = 60000            # client stopped reading the response
 min_send_rate = 240                # HTTP/2: bytes a second a client holding a response back must take (0: any progress)
+lingering_close_ms = 5000          # after refusing an upload, read and discard the rest so the client gets the refusal (at most 30000; 0: close at once)
 max_requests_per_connection = 0    # requests before a connection is closed gracefully (0: no cap)
 max_connection_age_ms = 0          # how long a connection takes new requests (0: no cap)
 websocket_idle_timeout_ms = 600000 # no WebSocket traffic either way
@@ -3928,6 +4005,14 @@ rss_hard_limit_bytes = 0           # memory above which new requests (503) and T
     upstream, such as a quiet event stream, is not judged. The admin and
     health listeners do the same with the defaults (60 s, 240 bytes/s).
   * HTTP/1.1 and HTTP/3 bound each write by `send_timeout_ms`.
+* **Refused uploads.** A request refused before its body was read (over the
+  size limit, by the WAF, by a limit) closes an HTTP/1.1 connection. Closing
+  with the client's bytes unread would reset it, and the client could lose the
+  refusal, so the gateway first shuts down its sending side and reads and
+  discards the rest, as nginx's `lingering_close` does: until the client
+  closes or pauses for 2 s, for at most `lingering_close_ms` (5 s; the drain
+  grace while shutting down) and 16 MiB. HTTP/2 and HTTP/3 keep the
+  connection and stop the stream instead.
 * **Connection caps.** After `max_requests_per_connection` requests, or once
   `max_connection_age_ms` old, a connection is closed gracefully: HTTP/1.1
   answers the next response with `Connection: close`, HTTP/2 and HTTP/3 send
@@ -4034,11 +4119,18 @@ sudo wafi-gateway xdp status      # passed, allowed, denied, syn_limited, syn,
   (`/admin/v1/security/geo_networks`). They are read again every 10
   minutes and on reload, and merged into the deny list (up to 262,144
   prefixes per family).
+* **Full tables.** The deny list and the throttle table (65,536 sources) keep
+  what fits and the filter stays attached: bans go in before listed prefixes,
+  newer bans before older ones, and throttles already held stay. What is left
+  out is logged and counted. The gateway still enforces its own bans and
+  throttles.
 * **Metrics.** The service writes its counters every 5 s to `stats_file`,
   and the gateway's `/metrics` shows them:
   * `wafi_gateway_xdp_packets_total{result}`;
   * `wafi_gateway_xdp_attached{mode}` (0 when the filter stopped);
-  * `wafi_gateway_xdp_deny_entries` and `wafi_gateway_xdp_allow_entries`.
+  * `wafi_gateway_xdp_deny_entries` and `wafi_gateway_xdp_allow_entries`;
+  * `wafi_gateway_xdp_deny_dropped` and `wafi_gateway_xdp_throttle_dropped`
+    (entries the full tables left out).
 * **Reload.** `systemctl reload wafi-xdp` (SIGHUP) reads the configuration
   again, and so does a check every 30 s. A broken configuration is
   ignored, keeping the current one. Allowed sources, rates, ports and
@@ -4202,7 +4294,8 @@ asn_secs = 1800
 
 **TLS fingerprints.** `ja4_deny = ["t13d...", ...]` in the policy, and JA4
 bans through the admin API, are refused before the handshake: no
-ServerHello, no signature spent. Refusals are counted, sampled into the
+ServerHello, no signature spent. Over HTTP/3 the fingerprint is another
+(`q13d...`). Refusals are counted, sampled into the
 audit log (five a minute per fingerprint) and signalled.
 
 **The under-attack mode.** On (by an operator or by itself), browsers must
@@ -4414,13 +4507,34 @@ written as clients send the paths. Below, `api.bola` and the like stand for
   `deny_methods`), and with `descriptor_set` (a compiled `.pb`
   FileDescriptorSet) refuses unknown methods and fields and wrong wire
   types; without one it reads the wire format and finds text fields by
-  their UTF-8. Refusals are gRPC statuses. The text fields of the messages
-  read before the request is forwarded go to the WAF's body phase as
-  `GRPC_FIELDS` (key the field path), inspected by the semantic rules as
-  GraphQL values are. Messages that stream after that are judged by the
-  guard itself with the semantic engine, when `[waf] semantic` is on: a
-  finding is refused per `api.grpc`'s `mode`, an incomplete inspection is a
-  detect-mode notice (`grpc.semantic_incomplete`).
+  their UTF-8. Refusals are gRPC statuses. Where the WAF is on, the text
+  fields of every message go to its body phase as `GRPC_FIELDS` (key the
+  field path), with the call's request head, and its rules judge them as
+  GraphQL values are: the messages read before the request is forwarded
+  together, each later one by itself, and a refused message ends the call.
+  This holds in `detect` mode too, past `max_frames`, `max_string_bytes`
+  and the methods and schema it only reports. Where the WAF blocks, a
+  message it cannot read ends the call (rule `grpc.incomplete_inspection`):
+
+  | Refused | Remedy |
+  | --- | --- |
+  | longer than `max_message_bytes` (256 KiB by default), on the wire or decompressed, or than the site's `max_body_bytes` | raise that limit |
+  | nested deeper than `max_depth` (16) | raise `max_depth` |
+  | more than `max_fields` fields, or 1,000 where that is lower (a text field that also reads as a nested message counts its fields too) | raise `max_fields` |
+  | not protobuf, such as `application/grpc+json` | none while `api.grpc` is on for the site |
+  | compressed other than with gzip | have clients send gzip, or no compression |
+  | cut short, a compression flag other than 0 and 1, or an ambiguous `grpc-encoding` | none: the call is malformed |
+  A later message is first tried against only the rules that name
+  `GRPC_FIELDS` (the semantic rules and yours; the CRS has none), and the
+  body phase runs for it only when one of them could match: a call may have
+  64 such evaluations at once and one more per KiB of its messages, then at
+  most 100 a second. (A rule on `GRPC_FIELDS` with a `%{...}` operand or a
+  lookup operator such as `@rbl` gives every message the body phase.) What
+  later messages match without being refused is reported once per set of
+  rules (at most 64 for a call). Messages that stream after the first are
+  also judged by the guard itself with the semantic engine: a finding is
+  refused per `api.grpc`'s `mode`, an incomplete inspection is a detect-mode
+  notice (`grpc.semantic_incomplete`).
 - **Per-deviation modes (`api.policy`)**: each kind of contract deviation
   can have its own mode (`off`, `detect` or `block`): `unknown_endpoint`,
   `deprecated_or_zombie`, `auth_violation`, `bfla_scope_violation`,
@@ -4549,7 +4663,8 @@ log_usernames = false                # default: only HMACs are written
   other checks already hold, else read ahead and then forwarded unchanged.
   A body over 256 KiB (or `max_body_bytes`), of another or no type, in a
   charset other than UTF-8, that does not parse, or that names a field
-  twice has no credentials: the attempt is counted as `unknown`.
+  twice has no credentials: a `failure` answer is still counted (against the
+  address and the site, not an account); any other is `unknown`.
 - **Outcome:** judged from the application's answer (not the gateway's).
   A rule's conditions (`status`, `location`, `set_cookie`, `headers = {
   "x-auth" = "fail*" }`) all hold; a list of rules needs one. `failure` is
@@ -4672,11 +4787,14 @@ login_mode = { failure_ratio = 0.5, min_attempts = 200, factor = 5.0, for_secs =
   succeeded reach the application in a window.
 - **What is counted:** logins and password changes whose outcome matched
   `failure` or `success`; signups are not judged. IPv6 addresses count by
-  /64.
+  /64. An attempt whose credentials cannot be read names no account: its
+  failure counts for the address and the site only.
 - **Several instances:** with `[security.redis]` the counts are shared; give
   every instance the same `[account] key_file`, or an account's HMAC differs
   between them. Without Redis, or while it fails, each instance counts in
-  bounded local maps.
+  bounded local maps; a full one drops the entries expiring soonest (a
+  warning is logged), and where accounts signed in from is kept apart from
+  the protective flags.
 - **Records:** `wafi_gateway_login_detections_total{site,detection}`,
   `wafi_gateway_login_actions_total{site,action,enforced}` (in `detect` mode,
   `enforced="no"` shows what `block` would do), and audit events (source
@@ -4773,6 +4891,11 @@ listener may then listen on a private address (`admin_listen`).
 applied — on every instance through Redis, or on this one with its history
 in the state directory. `stage=canary` reaches instances with
 `[security] policy_channel = "canary"` first; `promote` takes it to all.
+
+An instance applies a version once and remembers it (in `state_dir`, else
+beside the policy file): after a restart or `reload`, a later edit of the
+policy file stays, with a warning in the log, until another version is
+published, which replaces the file.
 
 | | |
 | --- | --- |
@@ -5059,7 +5182,7 @@ Everything else is always logged, and the audit log is not sampled.
 | Apply a configuration change or a new binary | `systemctl reload wafi-gateway`: checks the configuration, then a new process takes over the listening sockets; the old one closes its idle connections at once and finishes the requests in flight (up to `[timeouts] shutdown_drain_ms`, 30 s; see [Draining at shutdown and reload](#global-settings)). No connection is refused, and a configuration that fails to start leaves the old process serving. HTTP/3 clients reconnect. |
 | Restart | `systemctl restart wafi-gateway` (requests in flight get `[timeouts] shutdown_drain_ms`, 30 s, to finish, but new connections are refused while it restarts) |
 | Logs | `journalctl -u wafi-gateway` (text, or one JSON object a line with `WAFI_LOG_FORMAT=json`; `RUST_LOG` takes `level`, `target` and `target=level` directives, e.g. `info,rustls=warn`); requests in `/var/log/wafi/requests.jsonl`; security decisions in `/var/log/wafi/security.jsonl` |
-| Reload policy and WAF only | automatic on file change; `kill -HUP $(systemctl show -p MainPID --value wafi-gateway)` |
+| Reload policy and WAF only | the policy when its file changes; `[waf]` rules files on `kill -HUP $(systemctl show -p MainPID --value wafi-gateway)` |
 | Update the CRS | `sudo -u wafi wafi-gateway waf update-crs` (verify, test, switch, reload); `sudo -u wafi wafi-gateway waf rollback`; weekly: `systemctl enable --now wafi-crs-update.timer`. Root is refused, so the updater (which runs as `wafi`) can manage every version |
 | Metrics | `curl -H "Authorization: Bearer $(cat /etc/wafi/secrets/gateway-admin.token)" 127.0.0.1:9101/metrics` |
 
@@ -5092,6 +5215,12 @@ firewall or security group: it has no authentication.
 | `origin verify --secret-file ... --value ... --host ... --path ...` | Check an `X-WaFi-Origin` header value as an origin would (exit status 1 when it does not prove the request came through the gateway) |
 | `keys create\|list\|revoke\|enable` | Manage API keys ([Authentication](#authentication)) |
 | `guard fetch-model`, `guard score` | Download the prompt-injection model; score text from standard input ([LLM protection](#llm-protection); `wafi-gateway` only) |
+
+The `waf` commands act on the configuration's `[waf] crs` directory (the
+packaged `/usr/share/wafi/coreruleset` when it sets none); `--dir` names
+another. The weekly updater's unit may write only `/usr/share/wafi`: for a
+directory elsewhere, add it with `ReadWritePaths=` in a drop-in for
+`wafi-crs-update.service`.
 
 Key metrics: `wafi_gateway_requests_total`, `wafi_gateway_time_to_first_byte_seconds`,
 `wafi_gateway_tokens_total`, `wafi_gateway_rejected_total{reason}`, `wafi_gateway_waf_matches_total`,

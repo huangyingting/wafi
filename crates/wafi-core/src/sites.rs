@@ -787,6 +787,8 @@ pub struct Sites {
     /// A site has a `refusal_page`: only then do refused requests need
     /// looking at.
     pub(crate) refusal_pages: bool,
+    /// A site takes gRPC-Web: only then is a request looked at for it.
+    pub(crate) grpc_web: bool,
 }
 
 impl Sites {
@@ -1121,10 +1123,12 @@ impl Sites {
             }
         }
         let refusal_pages = config.sites.iter().any(|s| s.refusal_page.is_some());
+        let grpc_web = config.sites.iter().any(|s| s.grpc && s.grpc_web);
         Ok(Self {
             by_host,
             default,
             refusal_pages,
+            grpc_web,
         })
     }
 
@@ -1226,10 +1230,24 @@ pub async fn dispatch(
             .cloned()
             .unwrap_or_else(|| crate::edge_guard::context(&app, peer, &req));
         if let Some(response) = crate::site_rules::apply_redirect(&app, &site, &ctx, &req) {
-            return response;
+            let handler = gw.handler(&site, route).map(AsRef::as_ref);
+            let judged = crate::edge_guard::judge_unread(&app, handler, &ctx, peer, req, b"");
+            return Box::pin(judged).await.err().unwrap_or(response);
         }
     }
     let handler = gw.handler(&site, route).cloned();
+    req = match Box::pin(judge_unread_answer(
+        &app,
+        &site,
+        handler.as_deref(),
+        peer,
+        req,
+    ))
+    .await
+    {
+        Ok(req) => req,
+        Err(refusal) => return refusal,
+    };
     let serve = {
         let (app, site) = (app.clone(), site.clone());
         move |req: wafi_http::router::Request| async move {
@@ -1240,40 +1258,7 @@ pub async fn dispatch(
                     handler.handle(site, req).await
                 }
                 (None, Some(cache)) => {
-                    // A caller the gateway, forward_auth, or mTLS authenticated:
-                    // only responses meant for any caller are shared.
-                    let authenticated = site.forward_auth.is_some()
-                        || site.client_certs.is_some()
-                        || has_verified_client_cert(&req)
-                        || req.extensions().get::<crate::ext::Principal>().is_some();
-                    let mut req = req;
-                    prepare_cached_client_cert(&site, &mut req);
-                    let rule_ctx = site.has_response_rules().then(|| {
-                        crate::site_rules::ResponseRuleContext::capture(&app, peer, &host, &req)
-                    });
-                    let vary_headers =
-                        crate::site_proxy::canonical_cache_headers(&app, &site, peer, &host, &req);
-                    Box::pin(cache.serve_with_vary_headers(
-                        req,
-                        Some(vary_headers),
-                        authenticated,
-                        move |req| async move {
-                            let mut resp = crate::site_proxy::handle(
-                                app,
-                                site.clone(),
-                                route,
-                                peer,
-                                host,
-                                req,
-                            )
-                            .await;
-                            if let Some(rule_ctx) = rule_ctx {
-                                rule_ctx.apply(&site, &mut resp);
-                            }
-                            resp
-                        },
-                    ))
-                    .await
+                    Box::pin(serve_cached(app, site, route, peer, host, cache, req)).await
                 }
                 (None, None) => crate::site_proxy::handle(app, site, route, peer, host, req).await,
             }
@@ -1291,6 +1276,52 @@ pub async fn dispatch(
     };
     if web && site.compress {
         response.extensions_mut().insert(Compress(site.compression));
+    }
+    response
+}
+
+/// A proxy request through the site's cache. Response rules and CORS are
+/// applied to each response served, with this request's values.
+async fn serve_cached(
+    app: Arc<crate::App>,
+    site: Arc<Site>,
+    route: RouteMatch,
+    peer: std::net::SocketAddr,
+    host: String,
+    cache: Arc<crate::cache::Cache>,
+    mut req: wafi_http::router::Request,
+) -> Response {
+    // A caller the gateway, forward_auth, or mTLS authenticated: only
+    // responses meant for any caller are shared.
+    let authenticated = site.forward_auth.is_some()
+        || site.client_certs.is_some()
+        || has_verified_client_cert(&req)
+        || req.extensions().get::<crate::ext::Principal>().is_some();
+    prepare_cached_client_cert(&site, &mut req);
+    let rules = site.has_response_rules().then(|| {
+        Arc::new(crate::site_rules::ResponseRuleContext::capture(
+            &app, peer, &host, &req,
+        ))
+    });
+    let as_sent = rules.clone().map(|rules| {
+        let site = site.clone();
+        Box::new(move |headers: &mut wafi_http_types::HeaderMap| {
+            rules.apply_headers(&site, headers)
+        }) as crate::cache::AsSent
+    });
+    let vary_headers = crate::site_proxy::canonical_cache_headers(&app, &site, peer, &host, &req);
+    let upstream_site = site.clone();
+    let mut response = cache
+        .serve_with_vary_headers(
+            req,
+            Some(vary_headers),
+            authenticated,
+            as_sent,
+            move |req| crate::site_proxy::handle(app, upstream_site, route, peer, host, req),
+        )
+        .await;
+    if let Some(rules) = rules {
+        rules.apply(&site, &mut response);
     }
     response
 }
@@ -1397,7 +1428,9 @@ pub(crate) async fn dispatch_direct(
     if site.rules.has_redirects()
         && let Some(response) = crate::site_rules::apply_redirect(app, &site, &ctx, &req)
     {
-        return response;
+        let handler = gw.handler(&site, route).map(AsRef::as_ref);
+        let judged = crate::edge_guard::judge_unread(app, handler, &ctx, peer, req, b"");
+        return Box::pin(judged).await.err().unwrap_or(response);
     }
     let handler = gw.handler(&site, route).cloned();
     let filters = gw.filters(&site, route);
@@ -1449,6 +1482,18 @@ async fn dispatch_cold(
         req.extensions_mut().insert(site.scope_of(route).clone());
     }
     let app = gw.app.clone();
+    req = match Box::pin(judge_unread_answer(
+        &app,
+        &site,
+        handler.as_deref(),
+        peer,
+        req,
+    ))
+    .await
+    {
+        Ok(req) => req,
+        Err(refusal) => return refusal,
+    };
     let serve = {
         let (app, site) = (app.clone(), site.clone());
         move |req: wafi_http::router::Request| async move {
@@ -1459,38 +1504,7 @@ async fn dispatch_cold(
                     handler.handle(site, req).await
                 }
                 (None, Some(cache)) => {
-                    let authenticated = site.forward_auth.is_some()
-                        || site.client_certs.is_some()
-                        || has_verified_client_cert(&req)
-                        || req.extensions().get::<crate::ext::Principal>().is_some();
-                    let mut req = req;
-                    prepare_cached_client_cert(&site, &mut req);
-                    let rule_ctx = site.has_response_rules().then(|| {
-                        crate::site_rules::ResponseRuleContext::capture(&app, peer, &host, &req)
-                    });
-                    let vary_headers =
-                        crate::site_proxy::canonical_cache_headers(&app, &site, peer, &host, &req);
-                    Box::pin(cache.serve_with_vary_headers(
-                        req,
-                        Some(vary_headers),
-                        authenticated,
-                        move |req| async move {
-                            let mut resp = crate::site_proxy::handle(
-                                app,
-                                site.clone(),
-                                route,
-                                peer,
-                                host,
-                                req,
-                            )
-                            .await;
-                            if let Some(rule_ctx) = rule_ctx {
-                                rule_ctx.apply(&site, &mut resp);
-                            }
-                            resp
-                        },
-                    ))
-                    .await
+                    Box::pin(serve_cached(app, site, route, peer, host, cache, req)).await
                 }
                 (None, None) => crate::site_proxy::handle(app, site, route, peer, host, req).await,
             }
@@ -1509,6 +1523,34 @@ async fn dispatch_cold(
         response.extensions_mut().insert(Compress(site.compression));
     }
     response
+}
+
+/// [`crate::edge_guard::judge_unread`] for a request whose answer may not
+/// read its body: a module's handler that does not inspect it, or the cache.
+async fn judge_unread_answer(
+    app: &Arc<crate::App>,
+    site: &Site,
+    handler: Option<&dyn crate::ext::SiteHandler>,
+    peer: std::net::SocketAddr,
+    req: wafi_http::router::Request,
+) -> Result<wafi_http::router::Request, Response> {
+    use wafi_http_types::Method;
+    let unread = match handler {
+        Some(handler) => !handler.inspects_body(&req),
+        None => site.cache.is_some() && matches!(*req.method(), Method::GET | Method::HEAD),
+    };
+    let ctx = req.extensions().get::<crate::security::RequestContext>();
+    let (true, Some(ctx)) = (unread, ctx.cloned()) else {
+        return Ok(req);
+    };
+    let mut req = crate::edge_guard::judge_unread(app, handler, &ctx, peer, req, b"").await?;
+    // A handler reads no body: no phase is to come, and what a filter then
+    // changes is judged again. The proxy behind the cache still runs its own.
+    if handler.is_some() {
+        req.extensions_mut()
+            .remove::<crate::edge_guard::WafBodyPending>();
+    }
+    Ok(req)
 }
 
 /// A request on a module's route, for its handler: the route's prefix

@@ -250,7 +250,34 @@ pub fn fingerprint(record: &[u8]) -> Option<String> {
     let HelloAssembly::Complete { body, .. } = reassemble_client_hello(record) else {
         return None;
     };
-    let mut r = Reader(&body);
+    of_hello('t', &body)
+}
+
+/// JA4 (`q...`) of the ClientHello opening a QUIC CRYPTO stream, which
+/// carries handshake messages without records; `Ok(None)` while it is not
+/// whole. Anything else is refused.
+pub fn quic_fingerprint(crypto: &[u8]) -> Result<Option<String>, &'static str> {
+    if crypto.first().is_some_and(|&kind| kind != 0x01) {
+        return Err("QUIC handshake does not open with a ClientHello");
+    }
+    let [_, a, b, c, ..] = *crypto else {
+        return Ok(None);
+    };
+    let end = 4 + u32::from_be_bytes([0, a, b, c]) as usize;
+    if end > MAX_HELLO {
+        return Err("TLS ClientHello exceeds inspection limit");
+    }
+    let Some(body) = crypto.get(4..end) else {
+        return Ok(None);
+    };
+    of_hello('q', body)
+        .map(Some)
+        .ok_or("malformed TLS ClientHello")
+}
+
+/// JA4 of a ClientHello's body, sent over `transport` (`t` TCP, `q` QUIC).
+fn of_hello(transport: char, body: &[u8]) -> Option<String> {
+    let mut r = Reader(body);
     let legacy_version = r.u16()?;
     r.take(32)?;
     r.vec8()?;
@@ -308,7 +335,7 @@ pub fn fingerprint(record: &[u8]) -> Option<String> {
         _ => "00",
     };
     let mut fp = String::with_capacity(36);
-    fp.push('t');
+    fp.push(transport);
     fp.push_str(version);
     fp.push(if sni { 'd' } else { 'i' });
     push_count(&mut fp, ciphers.len());
@@ -355,7 +382,13 @@ pub fn fingerprint(record: &[u8]) -> Option<String> {
     Some(fp)
 }
 
-/// Fingerprints of open connections, by peer address.
+/// On an HTTP/3 request: its own connection's JA4. TCP requests look theirs
+/// up by peer address ([`Ja4Registry`]), which a QUIC client may share with
+/// an unrelated TCP connection.
+#[derive(Clone, Debug)]
+pub struct QuicJa4(pub Option<Arc<str>>);
+
+/// Fingerprints of open TCP connections, by peer address.
 #[derive(Clone, Default)]
 pub struct Ja4Registry(Arc<ShardedMap<SocketAddr, Arc<str>>>);
 
@@ -607,6 +640,26 @@ pub(crate) mod tests {
         odd[at + 3] = 0xa7;
         odd[at + 4] = b'-';
         assert!(fingerprint(&odd).unwrap().starts_with("t13d1516ad_"));
+    }
+
+    #[test]
+    fn a_quic_hello_is_read_as_its_pieces_arrive() {
+        let record = chrome_hello();
+        let handshake = &record[5..];
+        let tcp = fingerprint(&record).unwrap();
+        for end in 0..handshake.len() {
+            assert_eq!(quic_fingerprint(&handshake[..end]), Ok(None), "{end}");
+        }
+        let quic = quic_fingerprint(handshake).unwrap().unwrap();
+        assert_eq!(quic, format!("q{}", &tcp[1..]));
+        // What follows the ClientHello changes nothing.
+        let mut more = handshake.to_vec();
+        more.extend([0x14, 0, 0, 1, 0]);
+        assert_eq!(quic_fingerprint(&more), Ok(Some(quic)));
+        // Another message first, one too long, and one that does not parse.
+        assert!(quic_fingerprint(&[0x14, 0, 0, 0]).is_err());
+        assert!(quic_fingerprint(&[0x01, 0xff, 0xff, 0xff]).is_err());
+        assert!(quic_fingerprint(&[0x01, 0, 0, 2, 3, 3]).is_err());
     }
 
     #[test]

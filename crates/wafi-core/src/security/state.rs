@@ -7,6 +7,7 @@
 use super::ipset::client_key;
 use crate::ratelimit::{Buckets, MAX_KEYS, Rate};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -221,6 +222,59 @@ struct Persisted {
     under_attack: Option<UnderAttack>,
 }
 
+/// How many networks of each prefix length are banned.
+#[derive(Default)]
+struct PrefixLengths {
+    counts: std::sync::Mutex<HashMap<(bool, u8), usize>>,
+    /// The lengths counted, as bits: IPv4's in one word, IPv6's in three.
+    present: [AtomicU64; 4],
+}
+
+impl PrefixLengths {
+    fn add(&self, net: IpNet) {
+        self.change(net, true);
+    }
+
+    fn remove(&self, net: IpNet) {
+        self.change(net, false);
+    }
+
+    fn change(&self, net: IpNet, add: bool) {
+        let key = (net.addr().is_ipv4(), net.prefix_len());
+        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = counts.entry(key).or_insert(0);
+        *count = if add {
+            *count + 1
+        } else {
+            count.saturating_sub(1)
+        };
+        let (word, bit) = Self::place(key.0, key.1);
+        if *count > 0 {
+            self.present[word].fetch_or(bit, Ordering::Relaxed);
+        } else {
+            self.present[word].fetch_and(!bit, Ordering::Relaxed);
+        }
+    }
+
+    fn place(v4: bool, len: u8) -> (usize, u64) {
+        let word = usize::from(!v4) + usize::from(len / 64);
+        (word, 1 << (len % 64))
+    }
+
+    /// The lengths present in one address family.
+    fn longest_first(&self, v4: bool) -> impl Iterator<Item = u8> + '_ {
+        let (first, words) = if v4 { (0, 1) } else { (1, 3) };
+        (0..words).rev().flat_map(move |i: u8| {
+            let mut bits = self.present[first + usize::from(i)].load(Ordering::Relaxed);
+            std::iter::from_fn(move || {
+                let top = u8::try_from(bits.checked_ilog2()?).ok()?;
+                bits &= !(1 << top);
+                Some(i * 64 + top)
+            })
+        })
+    }
+}
+
 pub struct State {
     /// Events counted in fixed windows: strikes toward a ban, escalation,
     /// behaviour detectors, and what is logged once.
@@ -233,6 +287,8 @@ pub struct State {
     ban_count: AtomicUsize,
     /// Network bans, by network.
     net_bans: ShardedMap<IpNet, Ban>,
+    /// The prefix lengths `net_bans` has: the ones a lookup tries.
+    net_lengths: PrefixLengths,
     /// Whether there are any network bans (checked on every request).
     net_count: AtomicUsize,
     throttles: ShardedMap<IpAddr, Throttle>,
@@ -301,6 +357,7 @@ impl State {
             bans: ShardedMap::new(),
             ban_count: AtomicUsize::new(0),
             net_bans: ShardedMap::new(),
+            net_lengths: PrefixLengths::default(),
             net_count: AtomicUsize::new(0),
             throttles: ShardedMap::new(),
             throttle_count: AtomicUsize::new(0),
@@ -385,10 +442,17 @@ impl State {
     /// seconds until one is. Shared between instances through Redis (on this
     /// instance alone while it fails).
     pub async fn take(&self, key: &str, rate: Rate) -> Result<(), u64> {
+        // The Redis exchanges' futures are large: boxed, so that every
+        // caller's future (the request paths', copied about) does not hold
+        // one. A round trip dwarfs the allocation.
         if rate.requests != 0
             && let Some(shared) = &self.shared
-            && let Some(wait) =
-                super::shared::attempt(shared, "limit", shared.take(&bounded(key), rate)).await
+            && let Some(wait) = Box::pin(super::shared::attempt(
+                shared,
+                "limit",
+                shared.take(&bounded(key), rate),
+            ))
+            .await
         {
             return match wait {
                 0 => Ok(()),
@@ -420,11 +484,11 @@ impl State {
         let window_secs = window_secs.max(1);
         if let Some(shared) = &self.shared {
             let window = now / window_secs;
-            if let Some((current, previous)) = super::shared::attempt(
+            if let Some((current, previous)) = Box::pin(super::shared::attempt(
                 shared,
                 "count",
                 shared.hit_sliding(&bounded(key), window, window_secs),
-            )
+            ))
             .await
             {
                 return Hit {
@@ -487,8 +551,14 @@ impl State {
     fn insert_ban(&self, ban: Ban) {
         match ban.prefix_len {
             Some(_) => {
-                if self.net_bans.insert(ban.network(), ban).is_none() {
+                let net = ban.network();
+                // The length first: a lookup may try one with no ban yet,
+                // never miss one with.
+                self.net_lengths.add(net);
+                if self.net_bans.insert(net, ban).is_none() {
                     self.net_count.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.net_lengths.remove(net);
                 }
             }
             None => {
@@ -504,6 +574,7 @@ impl State {
             let removed = self.net_bans.remove(&net).map(|(_, b)| b);
             if removed.is_some() {
                 self.net_count.fetch_sub(1, Ordering::Relaxed);
+                self.net_lengths.remove(net);
             }
             removed
         } else {
@@ -532,18 +603,17 @@ impl State {
         if !has_nets {
             return None;
         }
+        // The longest prefix first: one lookup for each length banned.
         let ip = ip.to_canonical();
-        // Drop each shard `Ref` before advancing to the next entry/shard.
-        let mut best: Option<(u8, Ban)> = None;
-        for b in self.net_bans.iter() {
-            if b.until > now && b.key().contains(&ip) {
-                let len = b.key().prefix_len();
-                if best.as_ref().is_none_or(|(best_len, _)| len >= *best_len) {
-                    best = Some((len, b.clone()));
-                }
+        for len in self.net_lengths.longest_first(ip.is_ipv4()) {
+            if let Ok(net) = IpNet::new(ip, len)
+                && let Some(ban) = self.net_bans.get(&net.trunc())
+                && ban.until > now
+            {
+                return Some(ban.clone());
             }
         }
-        best.map(|(_, b)| b)
+        None
     }
 
     /// Whether this network is banned as a whole.
@@ -988,7 +1058,13 @@ impl State {
     pub fn replace(&self, shared: super::shared::Snapshot) {
         let keep: std::collections::HashSet<IpNet> = shared.bans.iter().map(Ban::network).collect();
         self.bans.retain(|_, b| keep.contains(&b.network()));
-        self.net_bans.retain(|net, _| keep.contains(net));
+        self.net_bans.retain(|net, _| {
+            let kept = keep.contains(net);
+            if !kept {
+                self.net_lengths.remove(*net);
+            }
+            kept
+        });
         for ban in shared.bans {
             self.insert_ban(ban);
         }
@@ -1022,6 +1098,7 @@ impl State {
     /// Everything this instance enforces, for seeding Redis.
     pub fn snapshot(&self) -> super::shared::Snapshot {
         super::shared::Snapshot {
+            removed: Default::default(),
             bans: self.bans(),
             throttles: self.throttles(),
             ja4_bans: self.ja4_bans(),
@@ -1049,6 +1126,7 @@ impl State {
         self.net_bans.retain(|net, b| {
             let live = b.until > now;
             if !live {
+                self.net_lengths.remove(*net);
                 expired.push(Change::Unban {
                     cidr: net.to_string(),
                 });
@@ -1292,6 +1370,7 @@ mod tests {
             prefix_len: None,
         };
         let empty = || super::super::shared::Snapshot {
+            removed: Default::default(),
             bans: vec![],
             throttles: vec![],
             ja4_bans: vec![],
@@ -1340,6 +1419,65 @@ mod tests {
         assert!(none.is_none());
         assert_eq!(n, 3);
         assert!(state.banned(ip).is_some());
+    }
+
+    /// Every request asks whether its address is banned: the cost must not
+    /// grow with the number of network bans.
+    #[test]
+    fn a_ban_check_does_not_walk_the_network_bans() {
+        let state = State::new(None);
+        let until = now() + 600;
+        for i in 0..100_000u32 {
+            let [_, a, b, _] = (i << 8).to_be_bytes();
+            state.insert_ban(Ban {
+                ip: IpAddr::from([10, a, b, 0]),
+                until,
+                created: 0,
+                reason: "test".into(),
+                prefix_len: Some(24),
+            });
+        }
+        let started = std::time::Instant::now();
+        for i in 0..20_000u32 {
+            let [_, _, a, b] = i.to_be_bytes();
+            assert!(state.banned(IpAddr::from([192, 0, a, b])).is_none());
+        }
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn the_longest_banned_prefix_wins_until_it_goes() {
+        let state = State::new(None);
+        for (net, reason) in [
+            ("198.51.0.0/16", "wide"),
+            ("198.51.100.0/24", "narrow"),
+            ("2001:db8::/32", "wide6"),
+            ("2001:db8:1::/48", "narrow6"),
+            ("2001:db8:1:2::7/128", "one"),
+        ] {
+            state.ban_net(net.parse().unwrap(), 600, reason).await;
+        }
+        let reason = |ip: &str| state.banned(ip.parse().unwrap()).map(|b| b.reason);
+        assert_eq!(reason("198.51.100.7").as_deref(), Some("narrow"));
+        assert_eq!(reason("::ffff:198.51.100.7").as_deref(), Some("narrow"));
+        assert_eq!(reason("198.51.9.7").as_deref(), Some("wide"));
+        assert_eq!(reason("2001:db8:1:2::7").as_deref(), Some("one"));
+        assert_eq!(reason("2001:db8:1::1").as_deref(), Some("narrow6"));
+        assert_eq!(reason("2001:db8:9::1").as_deref(), Some("wide6"));
+        // Banned again, then lifted once: the length is counted once.
+        state
+            .ban_net("198.51.100.0/24".parse().unwrap(), 600, "again")
+            .await;
+        state.remove_ban("198.51.100.0/24".parse().unwrap(), true);
+        assert_eq!(reason("198.51.100.7").as_deref(), Some("wide"));
+        assert_eq!(state.net_lengths.longest_first(true).count(), 1);
+        state.remove_ban("198.51.0.0/16".parse().unwrap(), true);
+        assert_eq!(reason("198.51.100.7"), None);
+        assert_eq!(
+            state.net_lengths.longest_first(false).collect::<Vec<_>>(),
+            [128, 48, 32]
+        );
     }
 
     #[tokio::test]

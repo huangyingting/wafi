@@ -113,8 +113,10 @@ corpus gate runs with all of them:
 a fresh `UNIQUE_ID` and an empty TX collection. Each `process_*` call runs one
 phase. Phase 2 first runs a request body processor: multipart, XML or JSON by
 `Content-Type`, otherwise form decoding, unless `ctl:requestBodyProcessor`
-forced one or `ctl:requestBodyAccess=Off` turned it off. `REQUEST_BODY` always
-holds the raw body.
+forced one or `ctl:requestBodyAccess=Off` turned it off. `REQUEST_BODY` holds
+the raw body under `SecRequestBodyVariable Always` (the default). Under
+`Processor`, which the gateway sets, it holds it only for the URLENCODED
+processor, or when no processor ran and `ctl:forceRequestBodyVariable=On`.
 
 **A phase** (`Transaction::run_phase`) walks the phase's rules in order. It
 stops early when the transaction already has an intervention or was allowed,

@@ -61,12 +61,10 @@ impl Mirror {
         let mut headers = headers.clone();
         if !self.forward_credentials {
             for name in CREDENTIALS {
-                headers.remove(*name);
+                crate::identity_headers::remove_spellings(&mut headers, name);
             }
             if let Some(auth) = &site.forward_auth {
-                for name in &auth.copy_headers {
-                    headers.remove(name.as_str());
-                }
+                crate::forward_auth::strip_identity(auth, &mut headers);
             }
         }
         headers.remove(header::EXPECT);

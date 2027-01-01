@@ -59,7 +59,7 @@ use crate::abi::Pairs;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
-use crate::vm::{Call, CallResponse, Host, Op, Props, Shared, Vm};
+use crate::vm::{Call, CallResponse, Held, Host, Op, Props, Shared, Vm};
 
 /// The top-level key this module owns.
 pub const CONFIG_KEYS: &[&str] = &["plugins"];
@@ -709,7 +709,7 @@ impl Filter for WasmFilter {
             d: Driver::begin(self.0.clone(), props)?,
             scheme: ctx.scheme,
             failed: false,
-            held: Vec::new(),
+            held: Held::default(),
         }))
     }
 }
@@ -762,7 +762,7 @@ struct WasmStream {
     /// Failed with `fail_open`: out of the way for the rest of the request.
     failed: bool,
     /// Response data the plugin holds back (it paused).
-    held: Vec<u8>,
+    held: Held,
 }
 
 /// What a phase came to.
@@ -905,20 +905,22 @@ impl FilterStream for WasmStream {
 
     fn response_body(&mut self, chunk: Bytes, end: bool) -> BoxFuture<'_, anyhow::Result<Bytes>> {
         Box::pin(async move {
-            if self.failed {
-                let mut out = std::mem::take(&mut self.held);
-                out.extend_from_slice(&chunk);
-                return Ok(Bytes::from(out));
+            {
+                let mut held = self.held.lock();
+                held.data.extend_from_slice(&chunk);
+                if self.failed {
+                    return Ok(Bytes::from(std::mem::take(&mut held.data)));
+                }
+                held.mark(self.d.plugin.config.fail_open);
             }
-            self.held.extend_from_slice(&chunk);
-            let before = self.held.clone();
             match self.response_chunk(end).await {
                 Ok(out) => Ok(out),
                 Err(e) => {
-                    // With fail_open the data goes on as it came.
+                    // With fail_open the data goes on as it was.
                     self.fail(e)?;
-                    self.held.clear();
-                    Ok(Bytes::from(before))
+                    let mut held = self.held.lock();
+                    held.restore();
+                    Ok(Bytes::from(std::mem::take(&mut held.data)))
                 }
             }
         })
@@ -957,10 +959,10 @@ impl WasmStream {
             Outcome::Continue => {}
         }
         if let Some(body) = body {
-            let (len, bytes) = (body.len() as i32, body.to_vec());
+            let (len, held) = (body.len() as i32, Held::new(body.to_vec()));
             self.d.with(|vm, ctx| {
                 if let Some(c) = vm.ctx(ctx) {
-                    c.request_body = Some(bytes);
+                    c.request_body = Some(held);
                 }
                 Ok(())
             })?;
@@ -973,7 +975,7 @@ impl WasmStream {
                 .d
                 .with(|vm, ctx| Ok(vm.ctx(ctx).and_then(|c| c.request_body.take())))?
             {
-                *body = Bytes::from(new);
+                *body = Bytes::from(std::mem::take(&mut new.lock().data));
             }
         }
         let pairs = self.d.with(|vm, ctx| {
@@ -1030,15 +1032,15 @@ impl WasmStream {
     /// The held data (with the new chunk) to the plugin: it lets it go on,
     /// possibly changed, or pauses to hold it until more arrives.
     async fn response_chunk(&mut self, end: bool) -> anyhow::Result<Bytes> {
+        let len = self.held.lock().data.len();
         ensure!(
-            self.held.len() <= MAX_HELD,
+            len <= MAX_HELD,
             "the plugin held back more than {MAX_HELD} bytes of the response"
         );
-        let data = std::mem::take(&mut self.held);
-        let len = data.len() as i32;
+        let (len, held) = (len as i32, self.held.clone());
         self.d.with(|vm, ctx| {
             if let Some(c) = vm.ctx(ctx) {
-                c.response_body = Some(data);
+                c.response_body = Some(held);
             }
             Ok(())
         })?;
@@ -1051,15 +1053,16 @@ impl WasmStream {
             Outcome::Close => bail!("the plugin reset the response"),
             Outcome::Continue => {}
         }
-        let data = self
-            .d
-            .with(|vm, ctx| Ok(vm.ctx(ctx).and_then(|c| c.response_body.take())))?
-            .unwrap_or_default();
+        self.d.with(|vm, ctx| {
+            if let Some(c) = vm.ctx(ctx) {
+                c.response_body = None;
+            }
+            Ok(())
+        })?;
         if paused && !end {
-            self.held = data;
             return Ok(Bytes::new());
         }
-        Ok(Bytes::from(data))
+        Ok(Bytes::from(std::mem::take(&mut self.held.lock().data)))
     }
 }
 
@@ -1085,8 +1088,8 @@ impl StreamFilter for WasmStreamFilter {
         Ok(Box::new(WasmSession {
             d: Driver::begin(self.0.clone(), props)?,
             failed: false,
-            held_down: Vec::new(),
-            held_up: Vec::new(),
+            held_down: Held::default(),
+            held_up: Held::default(),
         }))
     }
 }
@@ -1098,8 +1101,8 @@ struct WasmSession {
     /// connection.
     failed: bool,
     /// Data the plugin holds back, from the client and from the upstream.
-    held_down: Vec<u8>,
-    held_up: Vec<u8>,
+    held_down: Held,
+    held_up: Held,
 }
 
 impl WasmSession {
@@ -1121,47 +1124,48 @@ impl WasmSession {
         end: bool,
     ) -> anyhow::Result<StreamOut> {
         let held = if downstream {
-            &mut self.held_down
+            &self.held_down
         } else {
-            &mut self.held_up
-        };
-        held.extend_from_slice(&data);
-        if self.failed {
-            return Ok(StreamOut::pass(Bytes::from(std::mem::take(held))));
+            &self.held_up
         }
-        let before = held.clone();
-        match self.data_phase(downstream, end).await {
+        .clone();
+        {
+            let mut held = held.lock();
+            held.data.extend_from_slice(&data);
+            if self.failed {
+                return Ok(StreamOut::pass(Bytes::from(std::mem::take(&mut held.data))));
+            }
+            held.mark(self.d.plugin.config.fail_open);
+        }
+        match self.data_phase(downstream, &held, end).await {
             Ok(out) => Ok(out),
             Err(e) => {
                 self.fail(e)?;
-                if downstream {
-                    self.held_down.clear();
-                } else {
-                    self.held_up.clear();
-                }
-                Ok(StreamOut::pass(Bytes::from(before)))
+                let mut held = held.lock();
+                held.restore();
+                Ok(StreamOut::pass(Bytes::from(std::mem::take(&mut held.data))))
             }
         }
     }
 
-    async fn data_phase(&mut self, downstream: bool, end: bool) -> anyhow::Result<StreamOut> {
-        let held = if downstream {
-            &mut self.held_down
-        } else {
-            &mut self.held_up
-        };
+    async fn data_phase(
+        &mut self,
+        downstream: bool,
+        held: &Held,
+        end: bool,
+    ) -> anyhow::Result<StreamOut> {
+        let len = held.lock().data.len();
         ensure!(
-            held.len() <= MAX_HELD,
+            len <= MAX_HELD,
             "the plugin held back more than {MAX_HELD} bytes"
         );
-        let data = std::mem::take(held);
-        let len = data.len() as i32;
+        let (len, shared) = (len as i32, held.clone());
         self.d.with(|vm, ctx| {
             if let Some(c) = vm.ctx(ctx) {
                 if downstream {
-                    c.downstream_data = Some(data);
+                    c.downstream_data = Some(shared);
                 } else {
-                    c.upstream_data = Some(data);
+                    c.upstream_data = Some(shared);
                 }
             }
             Ok(())
@@ -1172,18 +1176,16 @@ impl WasmSession {
             "proxy_on_upstream_data"
         };
         let (outcome, paused) = self.d.phase_paused(callback, [len, i32::from(end)]).await?;
-        let data = self
-            .d
-            .with(|vm, ctx| {
-                Ok(vm.ctx(ctx).and_then(|c| {
-                    if downstream {
-                        c.downstream_data.take()
-                    } else {
-                        c.upstream_data.take()
-                    }
-                }))
-            })?
-            .unwrap_or_default();
+        self.d.with(|vm, ctx| {
+            if let Some(c) = vm.ctx(ctx) {
+                if downstream {
+                    c.downstream_data = None;
+                } else {
+                    c.upstream_data = None;
+                }
+            }
+            Ok(())
+        })?;
         if let Outcome::Close = outcome {
             return Ok(StreamOut {
                 data: Bytes::new(),
@@ -1191,14 +1193,11 @@ impl WasmSession {
             });
         }
         if paused && !end {
-            if downstream {
-                self.held_down = data;
-            } else {
-                self.held_up = data;
-            }
             return Ok(StreamOut::pass(Bytes::new()));
         }
-        Ok(StreamOut::pass(Bytes::from(data)))
+        Ok(StreamOut::pass(Bytes::from(std::mem::take(
+            &mut held.lock().data,
+        ))))
     }
 }
 

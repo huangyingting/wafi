@@ -149,6 +149,12 @@ pub trait SiteHandler: Send + Sync + 'static {
     /// prefix taken off (the URI the edge guard saw is the request's
     /// [`crate::sites::RoutedUri`]).
     fn handle(&self, site: Arc<Site>, req: Request) -> BoxFuture<'static, Response>;
+    /// Whether [`SiteHandler::handle`] runs the WAF's body phase of `req`
+    /// itself, on the body it reads. Where it does not, the gateway judges
+    /// the request before calling it: CRS checks the query in that phase.
+    fn inspects_body(&self, _req: &Request) -> bool {
+        false
+    }
     /// Every request must be authenticated (except `public_paths`).
     fn requires_auth(&self) -> bool {
         false

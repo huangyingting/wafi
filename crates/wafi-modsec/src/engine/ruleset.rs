@@ -456,6 +456,43 @@ pub struct CompiledRuleset {
     cross_generation: u64,
     /// How many rules have a slot in that cache.
     cross_slots: u32,
+    /// The phase 2 rules (chain links) that read protocol values, on those
+    /// targets alone, and whether the ruleset cannot be asked about such a
+    /// value by them alone (`Transaction::protocol_values_could_match`).
+    protocol_rules: Vec<CompiledRule>,
+    protocol_unfiltered: bool,
+}
+
+/// [`CompiledRuleset::protocol_rules`] of the rules of phase 2.
+fn protocol_rules(rules: &[CompiledRule]) -> (Vec<CompiledRule>, bool) {
+    use crate::parser::OperatorName::*;
+    use crate::parser::VariableName::{GqlArgs, GqlVars, GrpcFields};
+    let protocol = |v: &VariableSpec| matches!(v.name, GqlArgs | GqlVars | GrpcFields);
+    let mut asked = Vec::new();
+    let mut unfiltered = false;
+    for rule in rules {
+        // An operand may name them too (`%{grpc_fields.x}`).
+        if rule.operand_has_macro {
+            let argument = rule.operator_spec.argument.to_ascii_lowercase();
+            unfiltered |= ["gql_args", "gql_vars", "grpc_fields"]
+                .iter()
+                .any(|name| argument.contains(name));
+        }
+        if !rule.variables.iter().any(protocol) {
+            continue;
+        }
+        // An operand from the transaction's state, or an operator that
+        // stores or looks something up: only the whole evaluation answers.
+        unfiltered |= rule.operand_has_macro
+            || matches!(
+                rule.operator_spec.name,
+                RestPath | Rbl | GeoLookup | GsbLookup | InspectFile | ValidateDtd | ValidateSchema
+            );
+        let mut rule = rule.clone();
+        rule.variables.retain(protocol);
+        asked.push(rule);
+    }
+    (asked, unfiltered)
 }
 
 /// Whether `rule`'s verdict on a value depends on nothing but the value's
@@ -549,6 +586,8 @@ impl CompiledRuleset {
             dns: std::sync::OnceLock::new(),
             cross_generation: 0,
             cross_slots: 0,
+            protocol_rules: Vec::new(),
+            protocol_unfiltered: false,
             collection_timeout: None,
             pcre_match_limit: None,
             audit_log: None,
@@ -1079,6 +1118,8 @@ impl CompiledRuleset {
                 .map(|(phase, plans)| (rules.for_phase(*phase), plans.as_mut_slice())),
         );
         ruleset.heads = ruleset.phase_heads();
+        (ruleset.protocol_rules, ruleset.protocol_unfiltered) =
+            protocol_rules(ruleset.rules.for_phase(Phase::RequestBody));
 
         Ok(ruleset)
     }
@@ -1086,6 +1127,12 @@ impl CompiledRuleset {
     /// Get rules for a phase.
     pub fn rules_for_phase(&self, phase: Phase) -> &[CompiledRule] {
         self.rules.for_phase(phase)
+    }
+
+    /// The rules to ask about a protocol value, and whether they do not
+    /// suffice.
+    pub(super) fn protocol_rules(&self) -> (&[CompiledRule], bool) {
+        (&self.protocol_rules, self.protocol_unfiltered)
     }
 
     /// The plans of a phase's rules, by position.

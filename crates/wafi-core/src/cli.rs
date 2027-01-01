@@ -18,7 +18,10 @@ fn config_arg() -> Arg {
 }
 
 fn crs_dir_arg() -> Arg {
-    Arg::option("dir").default(CRS_DIR)
+    Arg::option("dir").help(
+        "The CRS directory (default: the configuration's [waf] crs, else \
+         /usr/share/wafi/coreruleset)",
+    )
 }
 
 /// The core's commands and the modules'.
@@ -108,7 +111,8 @@ fn command(product: &Product) -> Command {
                 .subcommand(
                     Command::new("version")
                         .about("Print the installed CRS version")
-                        .arg(crs_dir_arg()),
+                        .arg(crs_dir_arg())
+                        .arg(config_arg()),
                 ),
         )
         .subcommand(
@@ -324,13 +328,14 @@ fn account(matches: &Matches) -> anyhow::Result<()> {
 async fn waf(matches: &Matches) -> anyhow::Result<()> {
     use crate::crs;
     let (action, m) = action(matches);
-    let dir: PathBuf = m.required("dir");
+    let config: PathBuf = m.required("config");
+    let dir = crs_dir(m.get("dir"), &config)?;
     let message = match action {
         "update-crs" => {
             crs::update(&crs::UpdateOptions {
                 version: m.required("version"),
                 dir,
-                config: m.required("config"),
+                config,
                 sha256: m.get("sha256"),
                 file: m.get("file"),
                 api: std::env::var("WAFI_CRS_RELEASES_API").ok(),
@@ -338,14 +343,35 @@ async fn waf(matches: &Matches) -> anyhow::Result<()> {
             })
             .await?
         }
-        "rollback" => {
-            crs::rollback(&dir, &m.required::<PathBuf>("config"), !m.flag("no-reload")).await?
-        }
+        "rollback" => crs::rollback(&dir, &config, !m.flag("no-reload")).await?,
         _ => crs::installed_version(&dir)
             .ok_or_else(|| anyhow::anyhow!("no CRS in {}", dir.display()))?,
     };
     println!("{message}");
     Ok(())
+}
+
+/// `--dir`, else the `[waf] crs` of the configuration at `config`, else the
+/// packaged directory (a configuration with none, or no default file).
+fn crs_dir(given: Option<PathBuf>, config: &Path) -> anyhow::Result<PathBuf> {
+    use anyhow::Context as _;
+    let dir = match given {
+        Some(dir) => dir,
+        None => match std::fs::read_to_string(config) {
+            // Parsed, not validated: `waf version` need not read secrets.
+            Ok(text) => Config::parse(&text)
+                .with_context(|| format!("parsing {}", config.display()))?
+                .waf
+                .and_then(|waf| waf.crs)
+                .unwrap_or_else(|| CRS_DIR.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && config == Path::new(CONFIG) => {
+                CRS_DIR.into()
+            }
+            Err(e) => return Err(e).with_context(|| format!("reading {}", config.display())),
+        },
+    };
+    // A trailing slash would follow the link that is switched.
+    Ok(dir.components().collect())
 }
 
 /// `check`: load everything a gateway would and describe it.
@@ -717,6 +743,13 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
     for (tcp, name) in config.tcp.iter().zip(&tcp_names) {
         tcp_listeners.push((tcp.clone(), handoff::listener(name, tcp.listen)?));
     }
+    let mut udp_sockets = Vec::new();
+    for udp in &config.udp {
+        let name = format!("udp:{}", udp.name);
+        let socket = handoff::udp_socket(&name, udp.listen)
+            .map_err(|e| anyhow::anyhow!("udp {}: binding {}: {e}", udp.name, udp.listen))?;
+        udp_sockets.push((udp.clone(), name, socket));
+    }
     let mut sockets: Vec<(String, std::os::fd::OwnedFd)> = Vec::new();
     for (i, member) in public.iter().enumerate() {
         sockets.push((
@@ -736,6 +769,9 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
     }
     for ((_, listener), name) in tcp_listeners.iter().zip(&tcp_names) {
         sockets.push((name.to_string(), listener.try_clone()?.into()));
+    }
+    for (_, name, socket) in &udp_sockets {
+        sockets.push((name.clone(), socket.try_clone()?.into()));
     }
 
     // Stopping: SIGTERM, or a successor having taken over.
@@ -909,11 +945,9 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
             }
         }));
     }
-    for udp in app.config.udp.clone() {
+    for (udp, _, socket) in udp_sockets {
         let (gw, stop) = (gw.clone(), public_stop.clone());
-        let socket = tokio::net::UdpSocket::bind(udp.listen)
-            .await
-            .map_err(|e| anyhow::anyhow!("udp {}: binding {}: {e}", udp.name, udp.listen))?;
+        let socket = tokio::net::UdpSocket::from_std(socket)?;
         tcp_tasks.push(tokio::spawn(async move {
             let name = udp.name.clone();
             if let Err(e) = crate::udp::serve(gw, udp, socket, stop).await {

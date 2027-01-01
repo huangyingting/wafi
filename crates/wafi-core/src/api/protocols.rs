@@ -265,11 +265,18 @@ fn grpc_refusal(v: protobuf::GrpcViolation) -> GrpcRefusal {
     }
 }
 
+/// The fields, and repeated items, of one message the WAF reads whatever
+/// lower limit the guard is set to.
+const WAF_MIN_ITEMS: usize = 1_000;
+
 /// Compiled per-site gRPC / Protobuf guard.
 pub struct GrpcGuard {
     pub config: GrpcSiteConfig,
     descriptors: Option<DescriptorSet>,
     semantic: DetectSemanticOperator,
+    /// The limits that bound reading one message, without those on methods,
+    /// schema or the call ([`waf_values`](Self::waf_values)).
+    one_message: GrpcConfig,
 }
 
 impl GrpcGuard {
@@ -293,10 +300,25 @@ impl GrpcGuard {
         descriptors: Option<DescriptorSet>,
     ) -> anyhow::Result<Self> {
         let semantic = semantic_operator();
+        // What the guard's per-field limits refuse, the WAF still reads: only
+        // the message's size and depth, and far more fields, bound it.
+        let limits = &config.limits;
+        let one_message = GrpcConfig {
+            max_string_bytes: limits.max_message_bytes,
+            max_fields: limits.max_fields.max(WAF_MIN_ITEMS),
+            max_repeated_items: limits.max_repeated_items.max(WAF_MIN_ITEMS),
+            max_frames: 1,
+            reject_unknown_fields: false,
+            allow_compressed: true,
+            allow_methods: Vec::new(),
+            deny_methods: Vec::new(),
+            ..config.limits.clone()
+        };
         Ok(Self {
             config,
             descriptors,
             semantic,
+            one_message,
         })
     }
 
@@ -327,6 +349,51 @@ impl GrpcGuard {
         )
         .map_err(grpc_refusal)?;
         self.judge(report)
+    }
+
+    /// Every text field of one message, for the WAF's rules, whatever the
+    /// guard's mode made of it: `report`, the guard's own reading, and one
+    /// without a schema where that is missing or skips unknown fields.
+    /// `None`: the message cannot be read, so no rule can be asked about it.
+    pub(crate) fn waf_values(
+        &self,
+        path: &str,
+        grpc_encoding: Option<&str>,
+        (compressed, payload): (u8, &[u8]),
+        report: Option<GrpcReport>,
+    ) -> Option<Vec<(String, String)>> {
+        let read = |path, descriptors| {
+            protobuf::inspect_grpc_single_frame(
+                path,
+                grpc_encoding,
+                compressed,
+                payload,
+                descriptors,
+                &self.one_message,
+                &mut 0,
+                &mut 0,
+            )
+        };
+        let skips_fields = self.descriptors.is_some() && !self.config.limits.reject_unknown_fields;
+        let guard_read = report.is_some();
+        let mut reports = Vec::from_iter(report);
+        if !guard_read || skips_fields {
+            reports.push(read("/waf.Waf/Message", None).ok()?);
+        }
+        // The schema's field names, for the rules that target them.
+        if !guard_read
+            && let Some(descriptors) = &self.descriptors
+            && let Ok(named) = read(path, Some(descriptors))
+        {
+            reports.push(named);
+        }
+        Some(
+            reports
+                .into_iter()
+                .flat_map(|r| r.values)
+                .map(|v| (v.name, v.value))
+                .collect(),
+        )
     }
 
     /// [`inspect_single_frame`](Self::inspect_single_frame) without the
@@ -389,7 +456,7 @@ impl GrpcGuard {
     /// structural budget) refuses; an incomplete inspection (#158) is the
     /// notice beside `Ok`, recorded in `detect` mode and never blocking
     /// alone.
-    fn judge(&self, report: GrpcReport) -> Judged {
+    pub(crate) fn judge(&self, report: GrpcReport) -> Judged {
         let operator = &self.semantic;
         let values = report
             .values
@@ -472,6 +539,76 @@ mod tests {
         GrpcGuard::with_descriptors(GrpcSiteConfig::default(), None)
             .unwrap()
             .inspect_body("/acme.v1.Catalog/Search", None, body)
+    }
+
+    /// Protobuf field `number`, length-delimited, holding `value`.
+    fn entry(number: u8, value: &[u8]) -> Vec<u8> {
+        let mut out = vec![(number << 3) | 2];
+        varint(value.len(), &mut out);
+        out.extend_from_slice(value);
+        out
+    }
+
+    #[test]
+    fn the_wafs_reading_of_a_message_is_not_held_to_the_guards_own_limits() {
+        let guard = GrpcGuard::with_descriptors(GrpcSiteConfig::default(), None).unwrap();
+        // Past max_string_bytes (64 KiB), and past max_fields (512).
+        let long = entry(1, "lorem ipsum ".repeat(9_000).as_bytes());
+        let many: Vec<u8> = (0..600)
+            .flat_map(|i| entry(1, format!("v{i}").as_bytes()))
+            .collect();
+        for (body, last) in [(long, "lorem ipsum "), (many, "v599")] {
+            let guards = guard.extract_single_frame("/t.S/F", None, (0, &body), &mut 0, &mut 0);
+            assert!(guards.is_err());
+            let values = guard.waf_values("/t.S/F", None, (0, &body), None).unwrap();
+            assert!(values.iter().any(|v| v.1.ends_with(last)));
+        }
+        // Each level of nesting takes at most the message's bytes as text.
+        let mut nested = entry(1, "lorem ipsum ".repeat(6_000).as_bytes());
+        for _ in 0..14 {
+            nested = entry(1, &nested);
+        }
+        let values = guard
+            .waf_values("/t.S/F", None, (0, &nested), None)
+            .unwrap();
+        let text: usize = values.iter().map(|v| v.1.len()).sum();
+        assert!(
+            text <= guard.config.limits.max_depth * nested.len(),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_wafs_reading_of_a_message_keeps_the_fields_a_schema_skips() {
+        // Service `t.S`, method `F`, on a message `M` of one string `a`.
+        let field = [entry(1, b"a"), vec![3 << 3, 1, 5 << 3, 9]].concat();
+        let message = [entry(1, b"M"), entry(2, &field)].concat();
+        let method = [entry(1, b"F"), entry(2, b".t.M"), entry(3, b".t.M")].concat();
+        let service = [entry(1, b"S"), entry(2, &method)].concat();
+        let file = [entry(2, b"t"), entry(4, &message), entry(6, &service)].concat();
+        let descriptors = DescriptorSet::from_bytes(&entry(1, &file)).unwrap();
+        let mut config = GrpcSiteConfig::default();
+        config.limits.reject_unknown_fields = false;
+        let guard = GrpcGuard::with_descriptors(config, Some(descriptors)).unwrap();
+        let body = [entry(1, b"declared"), entry(9, b"undeclared")].concat();
+        let guards = guard
+            .extract_single_frame("/t.S/F", None, (0, &body), &mut 0, &mut 0)
+            .unwrap();
+        assert_eq!(guards.values.len(), 1);
+        // With the guard's own reading, and without one.
+        for report in [Some(guards), None] {
+            let values = guard
+                .waf_values("/t.S/F", None, (0, &body), report)
+                .unwrap();
+            for text in ["declared", "undeclared"] {
+                assert!(values.iter().any(|v| v.1 == text), "{values:?}");
+            }
+            assert!(values.iter().any(|v| v.0 == "GRPC_FIELD:a"), "{values:?}");
+        }
+        assert_eq!(
+            guard.waf_values("/t.S/F", None, (0, &[0xff; 4]), None),
+            None
+        );
     }
 
     fn json_string(s: &str) -> String {

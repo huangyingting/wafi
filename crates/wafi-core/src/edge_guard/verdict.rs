@@ -20,9 +20,13 @@ pub(super) fn cleared(app: &App, ctx: &RequestContext, headers: &HeaderMap) -> b
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     crate::security::challenge::cookie_value(headers).is_some_and(|cookie| {
-        app.security
-            .challenger
-            .cleared(cookie, ctx.ip, user_agent, crate::security::state::now())
+        app.security.challenger.cleared(
+            cookie,
+            ctx.site.as_deref().unwrap_or_default(),
+            ctx.ip,
+            user_agent,
+            crate::security::state::now(),
+        )
     })
 }
 

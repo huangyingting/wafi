@@ -3,21 +3,42 @@
 //! forward confirmation, as Google and Bing document) and DNS blocklists.
 //! DNS results are cached; lookups only happen when a rule's other conditions
 //! already matched.
+//!
+//! Clients choose the addresses looked up, so both caches hold at most
+//! [`MAX_CACHED`] answers, at most [`MAX_IN_FLIGHT`] lookups run at once,
+//! a blocklist is asked once per client (an IPv4 address or an IPv6 /64),
+//! and bot verification, which is per address, has a budget per client.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use wafi_common::sharded::ShardedMap;
+use tokio::sync::{Semaphore, SemaphorePermit};
+use wafi_common::cache::Cache;
 
+use super::ipset::client_key;
 use super::policy::IpMatcher;
+use crate::ratelimit::{Buckets, MAX_KEYS, Rate};
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_millis(1500);
 const BOT_TTL: Duration = Duration::from_secs(3600);
 const DNSBL_TTL: Duration = Duration::from_secs(1800);
+
+/// Answers each cache holds, at most.
+const MAX_CACHED: u64 = 100_000;
+/// Lookups that run at once, at most; one more waits as long as a lookup may
+/// take, then goes without an answer.
+const MAX_IN_FLIGHT: usize = 256;
+/// Addresses of one client that may fail bot verification: this many a
+/// minute, and a burst of [`UNVERIFIED_BURST`] (a verified one is not
+/// counted).
+const UNVERIFIED_PER_MINUTE: u64 = 120;
+const UNVERIFIED_BURST: u64 = 512;
+/// Names of one reverse DNS answer that are forward-confirmed, at most.
+const MAX_PTR_NAMES: usize = 4;
 
 /// What a catalogued crawler is for (`bot_category` in rule conditions).
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -353,22 +374,40 @@ fn listed(answers: &[IpAddr]) -> bool {
 pub struct DnsChecks {
     dns: Dns,
     /// (ip, bot) -> verified
-    bots: ShardedMap<(IpAddr, String), (bool, Instant)>,
-    /// (ip, zone) -> listed
-    lists: ShardedMap<(IpAddr, String), (bool, Instant)>,
+    bots: Cache<(IpAddr, String), bool>,
+    /// (client key, zone) -> listed
+    lists: Cache<(IpAddr, String), bool>,
+    /// Each client's budget of bot verifications that fail.
+    unverified: Buckets<IpAddr>,
+    in_flight: Semaphore,
 }
 
 impl DnsChecks {
     pub fn new(dns: Dns) -> Self {
+        Self::with_capacity(dns, MAX_CACHED)
+    }
+
+    fn with_capacity(dns: Dns, capacity: u64) -> Self {
         Self {
             dns,
-            bots: ShardedMap::new(),
-            lists: ShardedMap::new(),
+            bots: Cache::new(capacity),
+            lists: Cache::new(capacity),
+            unverified: Buckets::new(MAX_KEYS),
+            in_flight: Semaphore::new(MAX_IN_FLIGHT),
         }
     }
 
+    /// A place among the lookups in flight.
+    async fn permit(&self) -> Option<SemaphorePermit<'_>> {
+        tokio::time::timeout(LOOKUP_TIMEOUT, self.in_flight.acquire())
+            .await
+            .ok()?
+            .ok()
+    }
+
     /// The address is in the bot's published set, or its reverse DNS ends
-    /// in one of the bot's domains and that name resolves back to it.
+    /// in one of the bot's domains and that name resolves back to it. Not
+    /// verified when no lookup can be made.
     pub async fn verify_bot(&self, ip: IpAddr, bot: &Bot) -> bool {
         let ip = ip.to_canonical();
         // Not cached: feeds are refreshed in place.
@@ -379,17 +418,37 @@ impl DnsChecks {
             return false;
         }
         let key = (ip, bot.name.clone());
-        if let Some(hit) = self.bots.get(&key)
-            && hit.1.elapsed() < BOT_TTL
+        if let Some(hit) = self.bots.get(&key) {
+            return hit;
+        }
+        let Some(_permit) = self.permit().await else {
+            return false;
+        };
+        // Answered while this one waited.
+        if let Some(hit) = self.bots.get(&key) {
+            return hit;
+        }
+        let client = client_key(ip);
+        let rate = Rate {
+            requests: UNVERIFIED_PER_MINUTE,
+            window_secs: 60,
+            burst: UNVERIFIED_BURST,
+        };
+        if self
+            .unverified
+            .take(&client, rate.interval_ns(), rate.tolerance_ns())
+            .is_err()
         {
-            return hit.0;
+            return false;
         }
         let mut verified = false;
-        for name in self.dns.ptr(ip).await {
+        let names = self.dns.ptr(ip).await;
+        let claimed = names.iter().filter_map(|name| {
             let host = name.trim_end_matches('.').to_ascii_lowercase();
-            if !bot.domains.iter().any(|d| host.ends_with(d.as_str())) {
-                continue;
-            }
+            let of_bot = bot.domains.iter().any(|d| host.ends_with(d.as_str()));
+            of_bot.then_some(host)
+        });
+        for host in claimed.take(MAX_PTR_NAMES) {
             if self
                 .dns
                 .ips(&host)
@@ -401,26 +460,31 @@ impl DnsChecks {
                 break;
             }
         }
-        self.bots.insert(key, (verified, Instant::now()));
+        if verified {
+            self.unverified.refund(&client, rate.interval_ns());
+        }
+        self.bots.insert(key, verified, 1, Some(BOT_TTL));
         verified
     }
 
+    /// Whether the blocklist has the client: asked about `ip`, and the
+    /// answer kept for its whole IPv6 /64. Not listed when no lookup can be
+    /// made.
     pub async fn listed(&self, ip: IpAddr, zone: &str) -> bool {
         let ip = ip.to_canonical();
-        let key = (ip, zone.to_string());
-        if let Some(hit) = self.lists.get(&key)
-            && hit.1.elapsed() < DNSBL_TTL
-        {
-            return hit.0;
+        let key = (client_key(ip), zone.to_string());
+        if let Some(hit) = self.lists.get(&key) {
+            return hit;
+        }
+        let Some(_permit) = self.permit().await else {
+            return false;
+        };
+        if let Some(hit) = self.lists.get(&key) {
+            return hit;
         }
         let result = listed(&self.dns.ips(&dnsbl_name(ip, zone)).await);
-        self.lists.insert(key, (result, Instant::now()));
+        self.lists.insert(key, result, 1, Some(DNSBL_TTL));
         result
-    }
-
-    pub fn sweep(&self) {
-        self.bots.retain(|_, v| v.1.elapsed() < BOT_TTL);
-        self.lists.retain(|_, v| v.1.elapsed() < DNSBL_TTL);
     }
 }
 
@@ -593,6 +657,74 @@ mod tests {
             },
         ] {
             assert!(compile_bots(&[bad], &sets).is_err());
+        }
+    }
+
+    /// An IPv6 client can use any address of its /64: rotating them fills
+    /// neither table.
+    #[tokio::test]
+    async fn rotating_addresses_are_bounded() {
+        let bots = compile_bots(&[], &BTreeMap::new()).unwrap();
+        let google = bots.iter().find(|b| b.name == "googlebot").unwrap();
+        let checks = checks();
+        for i in 0..5_000u32 {
+            let ip: IpAddr = format!("2001:db8:0:1::{i:x}").parse().unwrap();
+            assert!(!checks.listed(ip, "zen.example").await);
+            assert!(!checks.verify_bot(ip, google).await);
+        }
+        assert_eq!(checks.lists.len(), 1, "a blocklist is asked once per /64");
+        assert!(checks.bots.len() <= 1024, "{}", checks.bots.len());
+        // The client's budget is spent; other clients have their own.
+        let google_ip = "66.249.66.1".parse().unwrap();
+        assert!(checks.verify_bot(google_ip, google).await);
+    }
+
+    /// Addresses of distinct clients stay within the caches' bound.
+    #[tokio::test]
+    async fn the_caches_are_bounded() {
+        let bots = compile_bots(&[], &BTreeMap::new()).unwrap();
+        let google = bots.iter().find(|b| b.name == "googlebot").unwrap();
+        let checks = DnsChecks::with_capacity(Dns::Unavailable, 64);
+        for i in 0..5_000u32 {
+            let ip: IpAddr = format!("2001:db8:{i:x}::1").parse().unwrap();
+            checks.listed(ip, "zen.example").await;
+            checks.verify_bot(ip, google).await;
+        }
+        assert!(checks.lists.len() <= 64, "{}", checks.lists.len());
+        assert!(checks.bots.len() <= 64, "{}", checks.bots.len());
+    }
+
+    /// With every place taken, a check goes without an answer, and caches
+    /// none.
+    #[tokio::test]
+    async fn lookups_in_flight_are_bounded() {
+        let checks = checks();
+        let ip = "198.51.100.66".parse().unwrap();
+        let all = u32::try_from(MAX_IN_FLIGHT).unwrap();
+        let held = checks.in_flight.acquire_many(all).await.unwrap();
+        assert!(!checks.listed(ip, "zen.example").await);
+        assert!(checks.lists.is_empty());
+        drop(held);
+        assert!(checks.listed(ip, "zen.example").await);
+    }
+
+    /// A verified crawler's addresses are not counted against its budget.
+    #[tokio::test]
+    async fn verified_addresses_keep_their_budget() {
+        let bots = compile_bots(&[], &BTreeMap::new()).unwrap();
+        let google = bots.iter().find(|b| b.name == "googlebot").unwrap();
+        let mut dns = StaticDns::default();
+        let ips: Vec<IpAddr> = (0..2_000u32)
+            .map(|i| format!("2001:db8:0:1::{i:x}").parse().unwrap())
+            .collect();
+        for (i, ip) in ips.iter().enumerate() {
+            let name = format!("crawl-{i}.googlebot.com");
+            dns.ptr.insert(*ip, vec![format!("{name}.")]);
+            dns.ip.insert(name, vec![*ip]);
+        }
+        let checks = DnsChecks::new(Dns::Static(dns));
+        for ip in ips {
+            assert!(checks.verify_bot(ip, google).await, "{ip}");
         }
     }
 

@@ -1,7 +1,7 @@
 //! Browser challenge: a proof-of-work page that ordinary browsers solve in
 //! about a second and that costs scripted clients CPU per attempt. A solved
-//! challenge earns a signed clearance cookie bound to the client's network
-//! (IPv4 /24, IPv6 /64) and User-Agent.
+//! challenge earns a signed clearance cookie bound to the site it was solved
+//! on, the client's network (IPv4 /24, IPv6 /64) and User-Agent.
 //!
 //! Stateless: tokens and cookies carry their expiry and an HMAC. The key is
 //! kept in the state directory, so clearances survive restarts.
@@ -97,7 +97,9 @@ pub struct Challenger {
     key: hmac::Key,
 }
 
-fn binding(ip: IpAddr, user_agent: &str) -> String {
+/// Whom a token or clearance is for. The site, which may hold any character,
+/// comes last.
+fn binding(site: &str, ip: IpAddr, user_agent: &str) -> String {
     let network = match ip.to_canonical() {
         IpAddr::V4(v4) => {
             let o = v4.octets();
@@ -109,7 +111,7 @@ fn binding(ip: IpAddr, user_agent: &str) -> String {
         }
     };
     let ua = wafi_common::hex::encode(&Sha256::digest(user_agent.as_bytes())[..8]);
-    format!("{network}|{ua}")
+    format!("{network}|{ua}|{site}")
 }
 
 /// Leading zero bits of SHA-256(text).
@@ -170,12 +172,19 @@ impl Challenger {
             .is_ok()
     }
 
-    pub fn issue(&self, ip: IpAddr, user_agent: &str, difficulty: u8, now: u64) -> String {
+    pub fn issue(
+        &self,
+        site: &str,
+        ip: IpAddr,
+        user_agent: &str,
+        difficulty: u8,
+        now: u64,
+    ) -> String {
         let expires = now + TOKEN_TTL;
         let seed = format!("{:016x}", wafi_common::rand::u64(..));
         let sig = self.sign(&format!(
             "c|{expires}|{seed}|{difficulty}|{}",
-            binding(ip, user_agent)
+            binding(site, ip, user_agent)
         ));
         format!("{expires}.{seed}.{difficulty}.{sig}")
     }
@@ -185,6 +194,7 @@ impl Challenger {
         &self,
         token: &str,
         nonce: &str,
+        site: &str,
         ip: IpAddr,
         user_agent: &str,
         now: u64,
@@ -202,27 +212,44 @@ impl Challenger {
             && self.check(
                 &format!(
                     "c|{expires}|{seed}|{difficulty}|{}",
-                    binding(ip, user_agent)
+                    binding(site, ip, user_agent)
                 ),
                 sig,
             )
             && work(&format!("{token}{nonce}")) >= bits
     }
 
-    pub fn clearance(&self, ip: IpAddr, user_agent: &str, ttl: u64, now: u64) -> String {
+    pub fn clearance(
+        &self,
+        site: &str,
+        ip: IpAddr,
+        user_agent: &str,
+        ttl: u64,
+        now: u64,
+    ) -> String {
         let expires = now + ttl;
         format!(
             "{expires}.{}",
-            self.sign(&format!("k|{expires}|{}", binding(ip, user_agent)))
+            self.sign(&format!("k|{expires}|{}", binding(site, ip, user_agent)))
         )
     }
 
-    pub fn cleared(&self, cookie: &str, ip: IpAddr, user_agent: &str, now: u64) -> bool {
+    pub fn cleared(
+        &self,
+        cookie: &str,
+        site: &str,
+        ip: IpAddr,
+        user_agent: &str,
+        now: u64,
+    ) -> bool {
         let Some((expires, sig)) = cookie.split_once('.') else {
             return false;
         };
         expires.parse::<u64>().is_ok_and(|e| now <= e)
-            && self.check(&format!("k|{expires}|{}", binding(ip, user_agent)), sig)
+            && self.check(
+                &format!("k|{expires}|{}", binding(site, ip, user_agent)),
+                sig,
+            )
     }
 }
 
@@ -308,31 +335,47 @@ mod tests {
         let c = Challenger::open(None).unwrap();
         let ip: IpAddr = "198.51.100.7".parse().unwrap();
         let ua = "Mozilla/5.0";
-        let token = c.issue(ip, ua, 8, 1_000);
+        let token = c.issue("a", ip, ua, 8, 1_000);
         let nonce = solve(&token);
-        assert!(c.verify_solution(&token, &nonce, ip, ua, 1_100));
+        assert!(c.verify_solution(&token, &nonce, "a", ip, ua, 1_100));
         // Same /24 network is fine; other networks, browsers, expiry, forgery are not.
-        assert!(c.verify_solution(&token, &nonce, "198.51.100.200".parse().unwrap(), ua, 1_100));
-        assert!(!c.verify_solution(&token, &nonce, "198.51.101.7".parse().unwrap(), ua, 1_100));
-        assert!(!c.verify_solution(&token, &nonce, ip, "curl/8", 1_100));
-        assert!(!c.verify_solution(&token, &nonce, ip, ua, 1_400));
+        assert!(c.verify_solution(
+            &token,
+            &nonce,
+            "a",
+            "198.51.100.200".parse().unwrap(),
+            ua,
+            1_100
+        ));
+        assert!(!c.verify_solution(
+            &token,
+            &nonce,
+            "a",
+            "198.51.101.7".parse().unwrap(),
+            ua,
+            1_100
+        ));
+        assert!(!c.verify_solution(&token, &nonce, "a", ip, "curl/8", 1_100));
+        assert!(!c.verify_solution(&token, &nonce, "a", ip, ua, 1_400));
         let easier = token.replacen(".8.", ".1.", 1);
-        assert!(!c.verify_solution(&easier, "0", ip, ua, 1_100));
+        assert!(!c.verify_solution(&easier, "0", "a", ip, ua, 1_100));
         let wrong = (0u64..)
             .map(|n| n.to_string())
             .find(|n| work(&format!("{token}{n}")) < 8)
             .unwrap();
-        assert!(!c.verify_solution(&token, &wrong, ip, ua, 1_100));
+        assert!(!c.verify_solution(&token, &wrong, "a", ip, ua, 1_100));
 
-        let cookie = c.clearance(ip, ua, 3_600, 1_000);
-        assert!(c.cleared(&cookie, ip, ua, 4_000));
-        assert!(!c.cleared(&cookie, ip, ua, 5_000));
-        assert!(!c.cleared(&cookie, "203.0.113.1".parse().unwrap(), ua, 4_000));
-        assert!(!c.cleared(&cookie.replace('.', ".0"), ip, ua, 4_000));
+        let cookie = c.clearance("a", ip, ua, 3_600, 1_000);
+        assert!(c.cleared(&cookie, "a", ip, ua, 4_000));
+        assert!(!c.cleared(&cookie, "a", ip, ua, 5_000));
+        assert!(!c.cleared(&cookie, "b", ip, ua, 4_000), "another site");
+        assert!(!c.verify_solution(&token, &nonce, "b", ip, ua, 1_100));
+        assert!(!c.cleared(&cookie, "a", "203.0.113.1".parse().unwrap(), ua, 4_000));
+        assert!(!c.cleared(&cookie.replace('.', ".0"), "a", ip, ua, 4_000));
         assert!(
             !Challenger::open(None)
                 .unwrap()
-                .cleared(&cookie, ip, ua, 4_000),
+                .cleared(&cookie, "a", ip, ua, 4_000),
             "other keys"
         );
     }
@@ -388,7 +431,8 @@ mod tests {
         let b = Challenger::open(Some(&dir)).unwrap();
         let ip: IpAddr = "2001:db8::1".parse().unwrap();
         assert!(b.cleared(
-            &a.clearance(ip, "ua", 60, 0),
+            &a.clearance("a", ip, "ua", 60, 0),
+            "a",
             "2001:db8::ffff".parse().unwrap(),
             "ua",
             1
