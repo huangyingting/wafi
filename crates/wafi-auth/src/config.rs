@@ -85,6 +85,38 @@ pub struct SiteAuth {
     /// Browser sign-in: requests without credentials are signed in at the
     /// provider and carry a session cookie.
     pub sso: Option<crate::sso::SsoConfig>,
+    /// `[sites.auth.routes."<path>"]`: what the route of that `path` asks
+    /// beyond the site.
+    #[serde(default)]
+    pub routes: BTreeMap<String, RouteAuth>,
+}
+
+/// What one route asks beyond its site's authentication. It narrows only:
+/// nothing here accepts a credential the site does not.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteAuth {
+    /// `false`: no API keys on this route.
+    pub api_keys: Option<bool>,
+    /// The OAuth providers accepted here, among the site's.
+    pub oauth: Option<Vec<String>>,
+    /// `false`: the browser sign-in's session is not accepted here.
+    pub sso: Option<bool>,
+    /// Scopes the caller must all hold.
+    #[serde(default)]
+    pub require_scopes: Vec<String>,
+    /// Roles of which the caller must hold one.
+    #[serde(default)]
+    pub require_roles: Vec<String>,
+}
+
+impl RouteAuth {
+    /// Whether a caller holding `scopes` and `roles` may use the route.
+    pub fn permits(&self, scopes: &[String], roles: &[String]) -> bool {
+        self.require_scopes.iter().all(|s| scopes.contains(s))
+            && (self.require_roles.is_empty()
+                || self.require_roles.iter().any(|r| roles.contains(r)))
+    }
 }
 
 fn default_true() -> bool {
@@ -266,6 +298,65 @@ impl SiteAuth {
                 path.starts_with('/') && !path.trim_end_matches('/').is_empty(),
                 "site {site}: auth.exclude_paths: {path} must be a path below /"
             );
+        }
+        for (path, route) in &self.routes {
+            let at = format!("site {site}: auth.routes.{path:?}");
+            ensure!(
+                route.api_keys != Some(true) || self.api_keys,
+                "{at}: api_keys = true would accept keys the site does not"
+            );
+            ensure!(
+                route.sso != Some(true) || self.sso.is_some(),
+                "{at}: sso = true, but the site has no auth.sso"
+            );
+            for name in route.oauth.iter().flatten() {
+                ensure!(
+                    providers.contains(&name.as_str())
+                        && self.oauth.as_ref().is_none_or(|o| o.contains(name)),
+                    "{at}: oauth names {name}, which the site does not accept"
+                );
+            }
+            let keys = self.api_keys && route.api_keys != Some(false) && auth.keys_file.is_some();
+            let tokens = route
+                .oauth
+                .as_ref()
+                .or(self.oauth.as_ref())
+                .map_or(!providers.is_empty(), |o| !o.is_empty());
+            let session = self.sso.is_some() && route.sso != Some(false);
+            ensure!(keys || tokens || session, "{at}: accepts no credentials");
+            ensure!(
+                !wafi_core::paths::under_any(&self.exclude_paths, path),
+                "{at}: the route is under auth.exclude_paths, so its rules never apply"
+            );
+        }
+        Ok(())
+    }
+
+    /// Check `routes` against the paths of the site's routes: each names
+    /// one, and a route below one with rules has rules of its own (the
+    /// longest route serves a request, with its rules alone).
+    pub fn validate_routes(&self, site: &str, paths: &[&str]) -> anyhow::Result<()> {
+        for path in self.routes.keys() {
+            ensure!(
+                paths.contains(&path.as_str()),
+                "site {site}: auth.routes.{path:?}: the site has no route with this path"
+            );
+        }
+        for path in paths {
+            let below = |parent: &&String| {
+                *parent != path
+                    && path
+                        .strip_prefix(parent.trim_end_matches('/'))
+                        .is_some_and(|rest| rest.starts_with('/'))
+            };
+            if !self.routes.contains_key(*path)
+                && let Some(parent) = self.routes.keys().find(below)
+            {
+                anyhow::bail!(
+                    "site {site}: route {path:?} is below {parent:?}, which has auth rules it \
+                     would not get: give it its own auth.routes entry (empty for none)"
+                );
+            }
         }
         Ok(())
     }
@@ -507,6 +598,62 @@ mod tests {
                 .unwrap_err()
                 .contains("below /")
         );
+    }
+
+    #[test]
+    fn route_rules_only_narrow() {
+        let auth: AuthConfig = toml::from_str(
+            "keys_file = \"/k\"\n[[oauth]]\nname = \"okta\"\nissuer = \"https://o\"\n\
+             audiences = [\"a\"]\n[[oauth]]\nname = \"other\"\nissuer = \"https://p\"\n\
+             audiences = [\"a\"]\n",
+        )
+        .unwrap();
+        let site = |text: &str| -> Result<(), String> {
+            let s: SiteAuth = toml::from_str(text).unwrap();
+            s.validate(&auth, "app").map_err(|e| e.to_string())?;
+            s.validate_routes("app", &["/admin", "/admin/audit", "/shop"])
+                .map_err(|e| e.to_string())
+        };
+        let rule = "[routes.\"/admin\"]\nrequire_roles = [\"admin\"]\n\
+                    [routes.\"/admin/audit\"]\n";
+        assert_eq!(site(rule), Ok(()));
+        for (bad, why) in [
+            (
+                "api_keys = false\noauth = [\"okta\"]\n[routes.\"/shop\"]\napi_keys = true\n",
+                "would accept keys",
+            ),
+            (
+                "oauth = [\"okta\"]\n[routes.\"/shop\"]\noauth = [\"other\"]\n",
+                "does not accept",
+            ),
+            ("[routes.\"/shop\"]\nsso = true\n", "no auth.sso"),
+            (
+                "[routes.\"/shop\"]\napi_keys = false\noauth = []\n",
+                "accepts no credentials",
+            ),
+            (
+                "exclude_paths = [\"/shop\"]\n[routes.\"/shop\"]\n",
+                "never apply",
+            ),
+            ("[routes.\"/none\"]\n", "no route"),
+            (
+                "[routes.\"/admin\"]\nrequire_scopes = [\"x\"]\n",
+                "its own auth.routes entry",
+            ),
+        ] {
+            let err = site(bad).unwrap_err();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+        let rule = RouteAuth {
+            require_scopes: vec!["read".into(), "write".into()],
+            require_roles: vec!["admin".into(), "ops".into()],
+            ..Default::default()
+        };
+        let list = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert!(rule.permits(&list(&["read", "write"]), &list(&["ops"])));
+        assert!(!rule.permits(&list(&["read"]), &list(&["ops"])));
+        assert!(!rule.permits(&list(&["read", "write"]), &list(&["user"])));
+        assert!(!rule.permits(&[], &[]));
     }
 
     #[test]

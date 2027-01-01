@@ -18,7 +18,7 @@ use wafi_http_types::HeaderMap;
 
 const CLIENT: &str = "web";
 
-async fn serve(router: Router) -> SocketAddr {
+pub(crate) async fn serve(router: Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
@@ -27,15 +27,15 @@ async fn serve(router: Router) -> SocketAddr {
 
 /// A provider: its keys, and a token endpoint that answers with the ID token
 /// set by the test, recording what it was sent.
-struct Provider {
-    base: String,
-    key: SigningKey,
+pub(crate) struct Provider {
+    pub(crate) base: String,
+    pub(crate) key: SigningKey,
     id_token: Arc<Mutex<String>>,
     asked: Arc<Mutex<Vec<String>>>,
 }
 
 impl Provider {
-    async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
         let key = SigningKey::generate_p256().unwrap();
         let mut jwk = key.public_jwk().unwrap();
         jwk["kid"] = "k".into();
@@ -79,7 +79,7 @@ impl Provider {
     }
 }
 
-async fn upstream() -> SocketAddr {
+pub(crate) async fn upstream() -> SocketAddr {
     serve(Router::new().fallback(|headers: HeaderMap| async move {
         let seen: wafi_common::json::Map = headers
             .iter()

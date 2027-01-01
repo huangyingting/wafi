@@ -34,6 +34,7 @@ use wafi_core::ext::{
     AuthDenial, AuthOutcome, Authenticator, Category, Extension, Module, PRINCIPAL_HEADER,
     PRINCIPAL_NAME_HEADER, Principal, VerifiedAuthMethod,
 };
+use wafi_core::scope::ScopeKey;
 use wafi_core::security::RequestContext;
 use wafi_core::security::policy::Policy;
 use wafi_core::sites::Site;
@@ -76,6 +77,8 @@ impl Module for AuthModule {
                     site.kind
                 );
                 site_auth.validate(&auth, &site.name)?;
+                let paths: Vec<&str> = site.routes.iter().map(|r| r.path.as_str()).collect();
+                site_auth.validate_routes(&site.name, &paths)?;
             }
         }
         Ok(())
@@ -334,6 +337,12 @@ impl Authenticator for Authenticate {
             // method; the site's settings are for its other requests.
             let site_auth = auth.sites.get(&site.name).filter(|_| !required);
             let sso = site_auth.and_then(|_| auth.sso.get(&site.name));
+            // What the resolved route asks beyond the site, whatever else
+            // applies to it.
+            let rule = auth.sites.get(&site.name).and_then(|s| {
+                let scope = req.extensions().get::<ScopeKey>()?;
+                s.routes.get(scope.route.as_deref()?)
+            });
             if let Some(sso) = sso
                 && !auth.lockout.is_blocked(ctx.ip)
                 && let Some((response, failed)) = sso
@@ -361,6 +370,13 @@ impl Authenticator for Authenticate {
                 None if required => Methods::ALL,
                 None => return AuthOutcome::Skip,
             };
+            let methods = match rule {
+                Some(rule) => Methods {
+                    api_keys: methods.api_keys && rule.api_keys != Some(false),
+                    providers: rule.oauth.as_deref().or(methods.providers),
+                },
+                None => methods,
+            };
             let ip = ctx.ip;
             if auth.lockout.is_blocked(ip) {
                 return AuthOutcome::Deny(AuthDenial {
@@ -377,7 +393,25 @@ impl Authenticator for Authenticate {
             if let Some(sso) = sso
                 && !has_credentials(req.headers(), methods, auth.oauth.is_some())
             {
-                return auth.session(site_auth, sso, req).await;
+                if rule.is_some_and(|r| r.sso == Some(false)) {
+                    return AuthOutcome::Deny(AuthDenial {
+                        status: StatusCode::UNAUTHORIZED,
+                        category: Category::Unauthenticated,
+                        code: "credentials_required",
+                        message: "this path does not accept the sign-in session",
+                        retry_after: None,
+                        strike: false,
+                    });
+                }
+                return match auth.session(site_auth, sso, req).await {
+                    AuthOutcome::Allow(principal)
+                        if rule
+                            .is_some_and(|r| !r.permits(&principal.scopes, &principal.scopes)) =>
+                    {
+                        forbidden()
+                    }
+                    outcome => outcome,
+                };
             }
             if sso.is_some() {
                 Sso::strip_cookies(req.headers_mut());
@@ -404,6 +438,9 @@ impl Authenticator for Authenticate {
             match authenticate::authenticate_request(auth, req.headers(), methods, transport).await
             {
                 Ok(verified) => {
+                    if rule.is_some_and(|r| !r.permits(&verified.scopes, &verified.roles)) {
+                        return forbidden();
+                    }
                     let entry = verified.entry;
                     if let Some(s) = site_auth {
                         authenticate::strip_credentials(req.headers_mut(), s.forward_token);
@@ -452,6 +489,19 @@ impl Authenticator for Authenticate {
             }
         })
     }
+}
+
+/// The refusal of a caller who lacks what the route requires: not a failed
+/// authentication, so no lockout.
+fn forbidden() -> AuthOutcome {
+    AuthOutcome::Deny(AuthDenial {
+        status: StatusCode::FORBIDDEN,
+        category: Category::Blocked,
+        code: "insufficient_permissions",
+        message: "the caller lacks a scope or role this path requires",
+        retry_after: None,
+        strike: false,
+    })
 }
 
 /// The request's URL without query, as the client addressed it: what a DPoP

@@ -104,6 +104,8 @@ pub fn build_parts(settings: Settings) -> anyhow::Result<Running> {
     for site in &app.config.sites {
         if let Some(site_auth) = app.config.site_section::<SiteAuth>(site, "auth")? {
             site_auth.validate(&settings.auth, &site.name)?;
+            let paths: Vec<&str> = site.routes.iter().map(|r| r.path.as_str()).collect();
+            site_auth.validate_routes(&site.name, &paths)?;
             sites.insert(site.name.clone(), site_auth);
         }
     }

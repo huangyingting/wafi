@@ -198,6 +198,14 @@ credentials agree on which one was checked. `exclude_paths` (compared after
 path normalization) skip authentication. LLM routes accept every method,
 whatever the site settings say for its other requests.
 
+`[sites.auth.routes."<path>"]` (`RouteAuth`) narrows the methods and providers
+of one route and requires scopes or roles there, checked after authentication
+against the token's scopes and roles claim (a session's roles). The rule is
+picked by the route the edge guard resolved (`ScopeKey`), the same one the
+handler and the protections use, and applies on LLM routes too. Validation
+refuses anything that would widen the site, an unknown route path, a route
+below a ruled one without its own entry, and a rule under `exclude_paths`.
+
 **Failure handling.**
 
 | Situation | Answer | Counts toward lockout and ban |
@@ -403,6 +411,7 @@ endpoints**.
 | `sender_constraint` | `verify` | `verify`, `required`, `off` |
 | `[dpop]` | 60 s, 100,000 | `max_age_secs`, `replay_entries` |
 | `[sites.auth]` | off | `api_keys` (true), `oauth`, `exclude_paths`, `identity_headers` (true), `forward_token` (false), `public_origin` |
+| `[sites.auth.routes."<path>"]` | none | `api_keys`, `oauth`, `sso` (narrow only), `require_scopes` (all), `require_roles` (any) |
 | `[sites.auth.sso]` | off | `issuer` or `entra_tenant`, `client_id`, `session_hours` (8), roles, subjects |
 | `[sites.forward_auth]` | off | `url`, `copy_headers`, `exclude_paths`, `timeout_ms` |
 | `[client_certs]` | off | `ca_file`, `crl_files`; per site `required` or `optional` |
@@ -466,7 +475,7 @@ it depends on product or tier, or we are not certain.
 | Browser sign-in at the proxy | oauth2-proxy, Pomerium, Cloudflare Access, Envoy OAuth2 | Yes, signed cookie sessions |
 | Refresh, provider logout, central revocation | oauth2-proxy refreshes and can keep sessions in Redis; Cloudflare Access revokes centrally | No refresh, no provider logout, per-instance revocation |
 | SAML | Cloudflare Access, Kong Enterprise | No |
-| Per-route authentication rules | Envoy, Istio, Kong | Per site, plus excluded paths |
+| Per-route authentication rules | Envoy, Istio, Kong | Per route: narrower methods, required scopes and roles |
 | Client certificate as identity | Envoy, Cloudflare | Verified and forwarded, not an identity |
 | External authorization | Envoy `ext_authz`, NGINX `auth_request`, Traefik ForwardAuth | `forward_auth` |
 | Leaked password check at the edge | Cloudflare, AWS (stolen credential database), Akamai | k-anonymity lookup or offline index |
@@ -480,8 +489,8 @@ it depends on product or tier, or we are not certain.
   revokes a session only on the instance that handled it; a copy is valid on
   other instances until it expires.
 - **Token revocation.** A JWT stays valid until it expires. Keep lifetimes short.
-- **Per-route rules.** `[sites.auth]` applies to a whole site; only excluded
-  paths differ. Finer rules need the API contract's scopes or the application.
+- **Per-route rules** are by configured route: requirements per method, or on
+  a path that is no route, need the API contract's scopes or the application.
 - **Identity sources.** `forward_auth` and client certificates do not create a
   principal, so quotas, identity headers and API checks do not see them.
 - **Lockout** is per instance.

@@ -2270,6 +2270,25 @@ upstreams = ["http://127.0.0.1:8000"]
     credentials come from `upstream_auth`.
 * **`exclude_paths`.** Paths are compared like `forward_auth`'s: decoded and
   normalized, and `;` parameters never match.
+* **Per route.** `[sites.auth.routes."<path>"]` narrows what the route of
+  that `path` (`[[sites.routes]]`) accepts, and never widens the site:
+
+  ```toml
+    [sites.auth.routes."/admin"]
+    api_keys = false                   # no API keys here
+    oauth = ["okta"]                   # among the site's providers
+    sso = false                        # no browser sign-in session
+    require_roles = ["admin"]          # one of these roles
+    require_scopes = ["admin:write"]   # and all of these scopes
+  ```
+
+  The request's route is the one that serves it (the longest matching
+  prefix), so its rules apply however the path is spelled. A route below one
+  with rules needs an entry of its own (empty for no requirements), and a
+  rule under `exclude_paths` is a configuration error. A caller lacking a
+  scope or role gets 403 `insufficient_permissions`, without lockout; API
+  keys have neither scopes nor roles, and a sign-in session's scopes are its
+  roles.
 * **Browser sign-in.** For pages people use, `[sites.auth.sso]` (below)
   signs them in at an OpenID Connect provider. Other sign-in services
   (Authelia, Authentik, oauth2-proxy) go behind `forward_auth`.

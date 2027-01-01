@@ -19,6 +19,7 @@ use crate::oauth::{Principal, TokenError};
 pub struct Authenticated {
     pub entry: Arc<KeyEntry>,
     pub scopes: Vec<String>,
+    pub roles: Vec<String>,
     pub claims: BTreeMap<String, String>,
     pub method: wafi_core::ext::VerifiedAuthMethod,
 }
@@ -206,6 +207,7 @@ pub async fn authenticate_request(
         Authenticated {
             entry,
             scopes: Vec::new(),
+            roles: Vec::new(),
             claims,
             method,
         }
@@ -266,6 +268,7 @@ pub async fn authenticate_request(
             Ok(Authenticated {
                 entry: principal_entry(auth, &principal),
                 scopes: principal.scopes,
+                roles: principal.roles,
                 claims: principal.claims,
                 method: wafi_core::ext::VerifiedAuthMethod::OAuth2Bearer,
             })
