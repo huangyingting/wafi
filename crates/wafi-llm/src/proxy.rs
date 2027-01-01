@@ -474,6 +474,9 @@ pub async fn completions(
     let authority = request_uri.authority().map(|a| a.as_str().to_owned());
     let pending_head = req.extensions().get::<PendingHead>().cloned();
     let body_timeout = std::time::Duration::from_millis(app.config.edge.body_read_timeout_ms);
+    let limit = site
+        .as_ref()
+        .map_or(app.config.max_body_bytes, |s| s.max_body_bytes);
     // The concurrency slot first: a body is read only for a request that may
     // run.
     let slot = match llm.limiter.slot(&key) {
@@ -482,9 +485,7 @@ pub async fn completions(
     };
     // `_body_memory` is held until the backend has answered: the body and its
     // parsed copy live that long.
-    let read = app
-        .body_budget
-        .read_body(req.into_body(), app.config.max_body_bytes);
+    let read = app.body_budget.read_body(req.into_body(), limit);
     let (body, _body_memory) = match timeout(body_timeout, read).await {
         Ok(Ok(read)) => read,
         Ok(Err(BodyReadError::Body)) => {

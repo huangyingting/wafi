@@ -1,5 +1,5 @@
-//! Request bodies on the LLM API: the process-wide body memory budget, and
-//! the key's concurrency cap before a body is read.
+//! Request bodies on the LLM API: the site's size limit, the process-wide
+//! body memory budget, and the key's concurrency cap before a body is read.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -189,6 +189,18 @@ async fn answer(mut stream: TcpStream) -> (u16, String) {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     (status, text)
+}
+
+#[tokio::test]
+async fn a_sites_body_limit_holds_on_llm_sites() {
+    let gw = gateway(0, 8, 1).await;
+    assert_eq!(gw.post("small.test", 4096).await.0, 200);
+    let (status, body) = gw.post("small.test", 4097).await;
+    assert_eq!(status, 413, "{body}");
+    // Above the global limit, on the site that allows it.
+    assert_eq!(gw.post("large.test", 2 << 20).await.0, 200);
+    let (status, body) = gw.post("plain.test", 2 << 20).await;
+    assert_eq!(status, 413, "{body}");
 }
 
 #[tokio::test]
