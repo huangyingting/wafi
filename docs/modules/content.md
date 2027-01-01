@@ -139,7 +139,8 @@ back.
 ### 5.1 The response cache
 
 **Which requests use it.** Only GET and HEAD. Other methods and protocol
-upgrades pass straight through.
+upgrades pass straight through; an unsafe one (POST, PUT, DELETE, ...) also
+invalidates (below).
 
 ```mermaid
 flowchart TD
@@ -216,6 +217,15 @@ An entry seen once leaves quickly, so a scan does not push out popular
 entries. The key hash is randomly seeded, so clients cannot choose colliding
 keys. When the process passes `edge.rss_soft_limit_bytes`, every cache is
 emptied.
+
+**Invalidation** (RFC 9111 §4.4). After a 2xx or 3xx answer to an unsafe
+method, the URI and what the response's `Location` and `Content-Location`
+name on the same host are not served from the cache again, in any variant,
+nor is a response that was being fetched meanwhile stored. Nothing is
+searched for, since clients send as many such requests as they like: each
+URI hashes to one of 65536 slots holding the number of its last
+invalidation, and an entry fetched before that is ignored. URIs that share a
+slot cost each other a miss.
 
 **Purging.** By path prefix, by tag (`Cache-Tag` or `Surrogate-Key`), both,
 or everything. Purging walks all entries (linear in their number).

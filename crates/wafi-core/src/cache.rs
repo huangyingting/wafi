@@ -26,10 +26,14 @@
 //! * `Cache-Tag` and `Surrogate-Key` name an entry for purging.
 //! * Concurrent misses for one entry wait for the first (request
 //!   collapsing).
+//! * A non-error response to an unsafe method invalidates the URI and the
+//!   `Location` and `Content-Location` it names (RFC 9111 §4.4).
 //! * Clients' `If-None-Match` / `If-Modified-Since` get 304s from the
 //!   cache. Clients' `Cache-Control` is ignored unless
 //!   `honor_client_no_cache` (as nginx and Varnish).
 //! * `Cache-Status` (RFC 9211) tells what happened.
+
+mod invalidation;
 
 use std::borrow::Cow;
 use std::pin::Pin;
@@ -97,6 +101,7 @@ struct Entry {
     /// May answer authenticated requests.
     shared_with_auth: bool,
     tags: Vec<String>,
+    stamp: invalidation::Stamp,
 }
 
 impl Entry {
@@ -197,6 +202,7 @@ pub struct Cache {
     lookups: wafi_common::metrics::IntCounterVec,
     bytes: wafi_common::metrics::IntGauge,
     revalidations: Arc<tokio::sync::Semaphore>,
+    invalidations: invalidation::Invalidations,
     site: String,
     /// The site's `path_case`: keys and purges fold case with it.
     path_case: crate::paths::PathCase,
@@ -304,6 +310,7 @@ impl Cache {
             config: config.clone(),
             locks: Arc::default(),
             revalidations: Arc::new(tokio::sync::Semaphore::new(MAX_REVALIDATIONS)),
+            invalidations: invalidation::Invalidations::new(),
             lookups,
             bytes,
             site: site.to_string(),
@@ -453,7 +460,11 @@ impl Cache {
             .get(key)?
             .0
             .iter()
-            .find(|e| e.matches(request) && (!authenticated || e.shared_with_auth))
+            .find(|e| {
+                self.invalidations.current(e.stamp)
+                    && e.matches(request)
+                    && (!authenticated || e.shared_with_auth)
+            })
             .cloned()
     }
 
@@ -497,7 +508,10 @@ impl Cache {
         let cacheable_request = (method == Method::GET || method == Method::HEAD)
             && !req.headers().contains_key(header::UPGRADE);
         if !cacheable_request {
-            return inner(req).await;
+            if method.is_safe() {
+                return inner(req).await;
+            }
+            return self.forward_unsafe(req, as_sent, inner).await;
         }
         // The key holds nothing of a body, which an application may read.
         if has_body(&mut req).await {
@@ -695,14 +709,19 @@ impl Cache {
                 revalidating = true;
             }
         }
+        let stamp = self.invalidations.stamp(&key);
         let mut response = inner(req).await;
         let status = response.status();
 
         if let Some(entry) = &stale {
             if revalidating && status == StatusCode::NOT_MODIFIED {
                 let not_modified = response.headers();
-                match self.refresh(entry, not_modified, authenticated, &vary_snapshot, as_sent) {
-                    Ok(refreshed) => {
+                let renewed =
+                    self.refresh(entry, not_modified, authenticated, &vary_snapshot, as_sent);
+                match renewed {
+                    Ok(mut refreshed) => {
+                        refreshed.stamp = stamp;
+                        let refreshed = Arc::new(refreshed);
                         if refreshed.vary != entry.vary {
                             self.evict_variant(&key, &entry.vary);
                         }
@@ -737,6 +756,7 @@ impl Cache {
             }
             if (status.is_server_error() || status == StatusCode::GATEWAY_TIMEOUT)
                 && entry.age() < entry.fresh_for + entry.stale_if_error
+                && self.invalidations.current(entry.stamp)
             {
                 self.count("stale");
                 return self.respond(
@@ -786,6 +806,7 @@ impl Cache {
                         headers: stored_headers(&parts.headers),
                         vary,
                         policy,
+                        stamp,
                         _fill: fill,
                     }),
                 };
@@ -899,13 +920,17 @@ impl Cache {
     }
 
     fn put(&self, key: &str, entry: Arc<Entry>) {
+        if !self.invalidations.current(entry.stamp) {
+            return;
+        }
         let mut variants: Vec<Arc<Entry>> = self
             .entries
             .get(key)
             .map(|v| v.0.as_ref().clone())
             .unwrap_or_default();
-        // The same variant is replaced; the oldest goes beyond the limit.
-        variants.retain(|e| e.vary != entry.vary);
+        // The same variant is replaced, invalidated ones go, and the oldest
+        // goes beyond the limit.
+        variants.retain(|e| e.vary != entry.vary && self.invalidations.current(e.stamp));
         variants.insert(0, entry);
         variants.truncate(MAX_VARIANTS);
         // Kept as long as its longest-kept variant, weighed as all of them.
@@ -926,7 +951,7 @@ impl Cache {
         authenticated: bool,
         request_headers: &HeaderMap,
         as_sent: Option<&(dyn Fn(&mut HeaderMap) + Send + Sync)>,
-    ) -> Result<Arc<Entry>, HeaderMap> {
+    ) -> Result<Entry, HeaderMap> {
         let mut headers = entry.headers.clone();
         for name in [
             header::CACHE_CONTROL,
@@ -996,7 +1021,7 @@ impl Cache {
             .collect();
         let (stale_if_error, stale_while_revalidate) = self.stale_windows(&d);
         drop(judged);
-        Ok(Arc::new(Entry {
+        Ok(Entry {
             status: entry.status,
             headers: stored_headers(&headers),
             body: entry.body.clone(),
@@ -1008,7 +1033,8 @@ impl Cache {
             stale_while_revalidate,
             shared_with_auth,
             tags: entry.tags.clone(),
-        }))
+            stamp: entry.stamp,
+        })
     }
 
     fn answer(&self, entry: &Entry, req: &Request, status: &str) -> Response {
@@ -1319,6 +1345,7 @@ struct Pending {
     headers: HeaderMap,
     vary: Vec<(HeaderName, Option<HeaderValue>)>,
     policy: Policy,
+    stamp: invalidation::Stamp,
     _fill: Option<Fill>,
 }
 
@@ -1359,6 +1386,7 @@ impl FillBody {
             stale_while_revalidate: pending.policy.stale_while_revalidate,
             shared_with_auth: pending.policy.shared_with_auth,
             tags: pending.policy.tags,
+            stamp: pending.stamp,
         });
         pending.cache.put(&pending.key, entry);
     }
@@ -1461,8 +1489,14 @@ mod tests {
         assert!(vary_names(&v).is_none());
     }
 
-    fn test_cache() -> Arc<Cache> {
+    pub(super) fn test_cache() -> Arc<Cache> {
         test_cache_case(crate::paths::PathCase::Sensitive)
+    }
+
+    pub(super) fn test_cache_keyed(headers: &[&str]) -> Arc<Cache> {
+        let mut cache = Arc::into_inner(test_cache()).unwrap();
+        cache.config.key.headers = headers.iter().map(ToString::to_string).collect();
+        Arc::new(cache)
     }
 
     fn test_cache_case(case: crate::paths::PathCase) -> Arc<Cache> {
@@ -1493,7 +1527,7 @@ mod tests {
         ))
     }
 
-    fn make_req(uri: &str, headers: &[(&str, &str)]) -> Request {
+    pub(super) fn make_req(uri: &str, headers: &[(&str, &str)]) -> Request {
         let mut b = wafi_http_types::Request::builder()
             .method(Method::GET)
             .uri(uri)
@@ -1986,6 +2020,7 @@ mod tests {
             stale_while_revalidate: Duration::ZERO,
             shared_with_auth: false,
             tags: Vec::new(),
+            stamp: Default::default(),
         };
         let large_vary_val = HeaderValue::from_bytes(&vec![b'x'; 2048]).unwrap();
         let with_vary_entry = Entry {
@@ -2005,6 +2040,7 @@ mod tests {
                 stale_while_revalidate: Duration::ZERO,
                 shared_with_auth: false,
                 tags: Vec::new(),
+                stamp: Default::default(),
             }
         };
         assert_eq!(
@@ -2031,7 +2067,7 @@ mod tests {
         }
     }
 
-    async fn text(response: Response) -> (StatusCode, String, String) {
+    pub(super) async fn text(response: Response) -> (StatusCode, String, String) {
         let status = response.status();
         let cache = response
             .headers()

@@ -1309,6 +1309,10 @@ in place of nginx's `proxy_cache` or Varnish.
 * **Request collapsing.** Concurrent misses for one entry send one request
   upstream; the others wait (up to `lock_timeout_ms`) and get the stored
   response.
+* **Invalidation** (RFC 9111 §4.4). A 2xx or 3xx answer to a POST, PUT,
+  PATCH, DELETE or other unsafe method drops every variant of that URI,
+  and of the URIs its `Location` and `Content-Location` name on the same
+  host, so the next GET goes to the upstream.
 * **Reporting.** `Cache-Status` (RFC 9211, e.g. `wafi-gateway; hit;
   ttl=42` or `wafi-gateway; fwd=miss; stored`) and `Age` show what
   happened. Metrics: `wafi_gateway_cache_lookups_total{site,result}` and
