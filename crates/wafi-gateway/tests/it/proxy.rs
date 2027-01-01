@@ -42,12 +42,6 @@ async fn spawn_mock(
     (addr, state)
 }
 
-/// An address nothing listens on.
-async fn dead_addr() -> SocketAddr {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap()
-}
-
 struct Gateway {
     url: String,
     admin_url: String,
@@ -310,7 +304,7 @@ async fn unknown_model_and_bad_body() {
 #[tokio::test]
 async fn retries_dead_backend_before_first_byte() {
     let (live, _) = spawn_mock("live", "m", 1000).await;
-    let dead = dead_addr().await;
+    let dead = wafi_http::testing::refusing_addr();
     let gw = spawn_gateway(20).await;
     gw.put_nodes(
         1,

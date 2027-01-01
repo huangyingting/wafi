@@ -26,6 +26,8 @@ pub mod semantics;
 pub mod server;
 pub mod simd;
 pub mod sse;
+#[doc(hidden)]
+pub mod testing;
 pub mod url;
 pub mod verifier;
 pub mod ws;

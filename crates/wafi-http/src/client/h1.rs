@@ -1129,10 +1129,11 @@ pub fn strip_hop_by_hop(headers: &mut wafi_http_types::HeaderMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{refusing_addr, reserve_addr};
     use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpSocket};
 
     fn test_client(policy: PoolPolicy) -> ClientConfig {
         let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -1145,17 +1146,12 @@ mod tests {
         ClientConfig::new(tls, Duration::from_secs(2)).with_pool_policy(policy)
     }
 
-    /// A port nothing listens on yet: bound, its address taken, released.
-    async fn closed_port() -> std::net::SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap()
-    }
-
-    /// Answers "ok" on `addr` from `after` on (the upstream coming back).
-    fn serve_ok_after(addr: std::net::SocketAddr, after: Duration) {
+    /// Answers "ok" on the reserved address from `after` on (the upstream
+    /// coming back).
+    fn serve_ok_after(reserved: TcpSocket, after: Duration) {
         tokio::spawn(async move {
             tokio::time::sleep(after).await;
-            let listener = TcpListener::bind(addr).await.unwrap();
+            let listener = reserved.listen(16).unwrap();
             loop {
                 let Ok((mut tcp, _)) = listener.accept().await else {
                     break;
@@ -1181,7 +1177,7 @@ mod tests {
                 .unwrap()
         };
         // Without patience: refused at once, as before.
-        let addr = closed_port().await;
+        let addr = refusing_addr();
         let origin = Origin::parse(&format!("http://{addr}")).unwrap();
         let client = test_client(PoolPolicy::default());
         let started = std::time::Instant::now();
@@ -1192,18 +1188,18 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(500));
 
         // With patience: the upstream comes back 300 ms later and answers.
-        let addr = closed_port().await;
+        let (reserved, addr) = reserve_addr();
         let origin = Origin::parse(&format!("http://{addr}")).unwrap();
         let client = test_client(PoolPolicy {
             connect_patience: Duration::from_secs(3),
             ..PoolPolicy::default()
         });
-        serve_ok_after(addr, Duration::from_millis(300));
+        serve_ok_after(reserved, Duration::from_millis(300));
         let resp = send(&client, &origin, get()).await.unwrap();
         assert_eq!(resp.status(), 200);
 
         // A dead upstream still fails, once the patience is spent.
-        let addr = closed_port().await;
+        let addr = refusing_addr();
         let origin = Origin::parse(&format!("http://{addr}")).unwrap();
         let client = test_client(PoolPolicy {
             connect_patience: Duration::from_millis(400),

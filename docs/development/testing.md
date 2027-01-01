@@ -665,6 +665,18 @@ flowchart LR
 - A difference that lets an attack through is a vulnerability: report it
   privately (AGENTS.md §3), not in a test or a public issue.
 
+### Ports that refuse, and ports for a child process
+
+A test that needs an address nothing answers on takes
+`wafi_http::testing::refusing_addr()`: a socket that stays bound and never
+listens. Do not bind port 0, read the address and close the listener: the
+port can be given to the next test's server, and "connection refused"
+becomes a connection, by chance and more often under nextest.
+`reserve_addr()` returns the socket too, to start answering there later.
+A port handed to a child process cannot be held this way: pick it, start
+the process, and try again with another port if the process exits (as
+`failover.rs` does).
+
 ### Recursion runs on a 2 MiB stack
 
 tokio's worker threads have 2 MiB stacks, so recursion tests run on a thread

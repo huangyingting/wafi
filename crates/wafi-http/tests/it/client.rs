@@ -251,9 +251,7 @@ async fn timeouts_and_connect_errors() {
     assert!(e.is_timeout(), "{e}");
 
     // Nothing listening.
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = closed.local_addr().unwrap().port();
-    drop(closed);
+    let port = wafi_http::testing::refusing_addr().port();
     let e = direct()
         .get(format!("http://127.0.0.1:{port}/"))
         .send()

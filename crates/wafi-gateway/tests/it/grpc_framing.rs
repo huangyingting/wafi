@@ -434,11 +434,7 @@ async fn messages_past_the_frame_cap_are_refused() {
 
 #[tokio::test]
 async fn an_unreachable_upstream_is_unavailable() {
-    // A port nothing listens on.
-    let dead = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap()
-    };
+    let dead = wafi_http::testing::refusing_addr();
     let (gw, _dir) = gateway("block", dead).await;
     let status = call(gw, &[frame(0, &message(b"hello"))], &[]).await;
     assert_eq!(status.as_deref(), Some("14"), "UNAVAILABLE");

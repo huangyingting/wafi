@@ -35,10 +35,7 @@ async fn echo_upstream(connections: Arc<AtomicUsize>) -> SocketAddr {
 }
 
 fn dead_address() -> SocketAddr {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
+    wafi_http::testing::refusing_addr()
 }
 
 /// A gateway serving one TCP proxy on a free port.

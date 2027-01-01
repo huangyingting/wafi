@@ -126,37 +126,47 @@ async fn serves_proxy_sites() {
         addr
     };
     let dir = temp_dir();
-    let (port, admin) = (free_port(), free_port());
     let config = dir.join("edge.toml");
-    std::fs::write(
-        &config,
-        format!(
-            "listen = \"127.0.0.1:{port}\"\nadmin_listen = \"127.0.0.1:{admin}\"\nadmin_token_file = \"{d}/admin.token\"\nkeys_file = \"{d}/keys.json\"\n\n[security]\nstate_dir = \"{d}/state\"\n\n[[sites]]\nname = \"app\"\nhosts = [\"app.test\"]\nupstreams = [\"http://{upstream}\"]\n\n[[sites]]\nname = \"private\"\nhosts = [\"private.test\"]\nupstreams = [\"http://{upstream}\"]\nauth = {{}}\n",
-            d = dir.display()
-        ),
-    )
-    .unwrap();
-    let _gateway = Running(
-        Command::new(BIN)
-            .args(["serve", "--config"])
-            .arg(&config)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
     let client = reqwest::Client::new();
-    let url = format!("http://127.0.0.1:{port}/hello?x=1");
-    let mut response = None;
-    // A debug binary under a loaded test run may take a while to listen.
-    for _ in 0..300 {
-        if let Ok(r) = client.get(&url).header("host", "app.test").send().await {
-            response = Some(r);
+    let mut started = None;
+    // Another test may take a port before the gateway does: try again.
+    for _ in 0..3 {
+        let (port, admin) = (free_port(), free_port());
+        std::fs::write(
+            &config,
+            format!(
+                "listen = \"127.0.0.1:{port}\"\nadmin_listen = \"127.0.0.1:{admin}\"\nadmin_token_file = \"{d}/admin.token\"\nkeys_file = \"{d}/keys.json\"\n\n[security]\nstate_dir = \"{d}/state\"\n\n[[sites]]\nname = \"app\"\nhosts = [\"app.test\"]\nupstreams = [\"http://{upstream}\"]\n\n[[sites]]\nname = \"private\"\nhosts = [\"private.test\"]\nupstreams = [\"http://{upstream}\"]\nauth = {{}}\n",
+                d = dir.display()
+            ),
+        )
+        .unwrap();
+        let mut gateway = Running(
+            Command::new(BIN)
+                .args(["serve", "--config"])
+                .arg(&config)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let url = format!("http://127.0.0.1:{port}/hello?x=1");
+        // A debug binary under a loaded test run may take a while to listen.
+        for _ in 0..300 {
+            if gateway.0.try_wait().unwrap().is_some() {
+                break;
+            }
+            if let Ok(r) = client.get(&url).header("host", "app.test").send().await {
+                started = Some((gateway, port, admin, r));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if started.is_some() {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let response = response.expect("wafi-edge did not start");
+    let (_gateway, port, admin, response) = started.expect("wafi-edge did not start");
+    let url = format!("http://127.0.0.1:{port}/hello?x=1");
     assert_eq!(response.status(), 200);
     assert_eq!(response.text().await.unwrap(), "upstream saw /hello?x=1");
     let private = client

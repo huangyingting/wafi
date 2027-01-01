@@ -204,10 +204,7 @@ async fn fetches_caches_and_renews_oauth_tokens() {
     let up = serve(echo()).await;
     let seen = Arc::new(Mutex::new(Vec::new()));
     let idp = token_endpoint(seen.clone()).await;
-    let dead = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let dead = wafi_http::testing::refusing_addr();
     let dir = temp_dir();
     let secret = write(&dir, "secret", "s:e&cret");
     let site = |host: &str, auth: &str| {

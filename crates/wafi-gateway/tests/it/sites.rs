@@ -285,10 +285,7 @@ async fn proxies_requests_faithfully() {
 async fn routes_by_path_and_fails_over() {
     let api = upstream("api").await;
     let web = upstream("web").await;
-    let dead = {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        l.local_addr().unwrap()
-    };
+    let dead = wafi_http::testing::refusing_addr();
     let gw = gateway(Config {
         sites: vec![proxy_site(
             "app.test",
@@ -1373,10 +1370,7 @@ async fn forward_auth_guards_sites() {
     }
 
     // The service down: closed, not open.
-    let dead = {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        l.local_addr().unwrap()
-    };
+    let dead = wafi_http::testing::refusing_addr();
     let gw = gateway(Config {
         sites: vec![site(format!("http://{dead}/verify"))],
         ..Config::default()

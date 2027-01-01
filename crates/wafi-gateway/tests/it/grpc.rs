@@ -424,10 +424,7 @@ async fn refuses_in_grpc_form() {
 
 #[tokio::test]
 async fn reports_an_unreachable_upstream() {
-    let dead = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let dead = wafi_http::testing::refusing_addr();
     let gw = gateway(SITES, dead).await;
     let out = call(
         gw.addr,
@@ -543,10 +540,7 @@ async fn calls_upstreams_with_client_certificates_and_credentials() {
     let up = grpc_tls_server(&ca, server, seen.clone()).await;
     let api_key = dir.join("api-key");
     std::fs::write(&api_key, "grpc-key").unwrap();
-    let dead = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let dead = wafi_http::testing::refusing_addr();
     let sites = format!(
         r#"
 [[sites]]
@@ -642,10 +636,7 @@ async fn refuses_in_grpc_form_for_forward_auth() {
     );
     use wafi_http::router::IntoResponse;
     tokio::spawn(async move { wafi_http::router::serve(auth, service).await.unwrap() });
-    let dead = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let dead = wafi_http::testing::refusing_addr();
     let sites = format!(
         r#"
 [[sites]]

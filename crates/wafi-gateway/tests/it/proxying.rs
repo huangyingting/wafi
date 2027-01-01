@@ -30,10 +30,7 @@ async fn serve(router: Router) -> SocketAddr {
 }
 
 fn dead() -> SocketAddr {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
+    wafi_http::testing::refusing_addr()
 }
 
 /// Echoes what it got (named); `/slow` takes a second; `/status/{code}`.
