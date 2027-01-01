@@ -61,6 +61,12 @@ directory), `semantic` (on by default) and `rules` (extra files).
      flag ambiguous/malformed input (`REQBODY_ERROR` / `IncompleteInspection`)
      and enforce at the policy layer, or fail closed (whole-body redaction on
      malformed bodies) (`docs/development/engineering-lessons.md` §4, #172).
+   - **Work stays linear, tables stay bounded.** On any path fed by untrusted
+     data, total work is linear in the bytes received: never re-copy or
+     re-scan what is already held for each new chunk, compare a client's list
+     pairwise, or scan per request a table that grows with clients. Every
+     table keyed by client data has a capacity and O(1) eviction. Test by
+     counting work (bytes copied, comparisons, entries), not by timing.
    - **Bound audit loops (max 2 rounds).** Separate *must-fix defects*
      (panics, verified `O(N^2)` CPU / unbounded memory DoS, smuggling,
      auth/BOLA/tenant bypasses, secret leaks) from *WAF detection edge cases*
