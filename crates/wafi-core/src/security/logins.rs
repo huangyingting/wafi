@@ -96,7 +96,8 @@ impl Kind {
 pub enum Outcome {
     Success,
     Failure,
-    /// Neither rule matched, or the body could not be read.
+    /// Neither rule matched, or the body could not be read and the answer is
+    /// no failure.
     Unknown,
 }
 
@@ -613,15 +614,14 @@ impl LoginRequest {
         }
     }
 
-    /// How the application's answer ends this request.
+    /// How the application's answer ends this request. A failure is judged
+    /// whether or not the credentials could be read: applications accept
+    /// bodies the gateway refuses to read, and such a guess still counts.
     pub fn outcome(&self, status: u16, headers: &HeaderMap) -> Outcome {
-        if self.credentials.is_none() {
-            return Outcome::Unknown;
-        }
         let matches = |rules: &[Rule]| rules.iter().any(|r| r.matches(status, headers));
         if matches(&self.endpoint.failure) {
             Outcome::Failure
-        } else if matches(&self.endpoint.success) {
+        } else if self.credentials.is_some() && matches(&self.endpoint.success) {
             Outcome::Success
         } else {
             Outcome::Unknown
@@ -1219,9 +1219,10 @@ mod tests {
         ] {
             let request = read(BASIC, content_type, body).unwrap();
             assert!(request.credentials.is_none(), "{body}");
+            // The application's answer still says how the attempt ended.
             assert_eq!(
                 request.outcome(401, &HeaderMap::new()),
-                Outcome::Unknown,
+                Outcome::Failure,
                 "{body}"
             );
         }

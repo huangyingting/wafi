@@ -4587,7 +4587,8 @@ log_usernames = false                # default: only HMACs are written
   other checks already hold, else read ahead and then forwarded unchanged.
   A body over 256 KiB (or `max_body_bytes`), of another or no type, in a
   charset other than UTF-8, that does not parse, or that names a field
-  twice has no credentials: the attempt is counted as `unknown`.
+  twice has no credentials: a `failure` answer is still counted (against the
+  address and the site, not an account); any other is `unknown`.
 - **Outcome:** judged from the application's answer (not the gateway's).
   A rule's conditions (`status`, `location`, `set_cookie`, `headers = {
   "x-auth" = "fail*" }`) all hold; a list of rules needs one. `failure` is
@@ -4710,7 +4711,8 @@ login_mode = { failure_ratio = 0.5, min_attempts = 200, factor = 5.0, for_secs =
   succeeded reach the application in a window.
 - **What is counted:** logins and password changes whose outcome matched
   `failure` or `success`; signups are not judged. IPv6 addresses count by
-  /64.
+  /64. An attempt whose credentials cannot be read names no account: its
+  failure counts for the address and the site only.
 - **Several instances:** with `[security.redis]` the counts are shared; give
   every instance the same `[account] key_file`, or an account's HMAC differs
   between them. Without Redis, or while it fails, each instance counts in

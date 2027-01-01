@@ -254,6 +254,21 @@ async fn an_address_trying_many_accounts_is_refused_and_others_are_not() {
 }
 
 #[tokio::test]
+async fn failures_with_unreadable_credentials_count_against_the_address() {
+    let gw = gateway("block", "", "", "").await;
+    let ip = "198.51.100.9";
+    for user in ["a", "b", "c"] {
+        assert_eq!(gw.status(ip, user, "wrong").await, 401);
+    }
+    // A field given twice: no credentials can be read.
+    for _ in 0..3 {
+        assert_eq!(gw.status(ip, "d&username=e", "wrong").await, 401);
+    }
+    assert_eq!(gw.status(ip, "f", "wrong").await, 429);
+    assert_eq!(gw.status(ip, "d&username=e", "wrong").await, 429);
+}
+
+#[tokio::test]
 async fn guesses_sent_at_once_are_held_too() {
     let gw = Arc::new(gateway("block", "", "", "").await);
     let mut guesses = tokio::task::JoinSet::new();
