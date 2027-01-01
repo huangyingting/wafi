@@ -292,7 +292,7 @@ with API protection is read, in `detect` by default:
 ```toml
 [sites.shop.api.responses]
 allowed_origins = ["https://app.example.com", "https://*.example.com"]
-require = { "x-content-type-options" = "nosniff" }   # the default
+require = { "cache-control" = "no-store" }           # none by default
 
 [sites.shop.api.policy]
 cors_misconfiguration = "block"     # withdraw the grant
@@ -307,6 +307,8 @@ security_headers = "block"          # add the missing header
   other origin's script. The gateway's own `[sites.cors]` headers are added
   after this check.
 - `security_headers`: a successful response without a header of `require`.
+  The gateway sets `Strict-Transport-Security` and
+  `X-Content-Type-Options: nosniff` on every response itself.
 - Each is recorded once an hour per endpoint (every response of a
   misconfigured endpoint deviates alike); neither counts against the
   client's reputation.

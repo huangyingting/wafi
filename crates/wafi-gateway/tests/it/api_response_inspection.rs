@@ -79,7 +79,7 @@ fn scripted(path: &str) -> Vec<u8> {
         h
     };
     match path {
-        "/cors" => {
+        p if p == "/cors" || p.starts_with("/cors?") => {
             let b = br#"{"ok":true}"#;
             with(
                 head(
@@ -660,17 +660,18 @@ async fn operations_have_quotas_and_size_limits() {
     assert_ne!(short.status().as_u16(), 400);
 }
 
-/// A credentialed CORS grant to any origin and a missing `nosniff` are
-/// recorded by default, and fixed when enforced.
+/// A credentialed CORS grant to any origin and a missing required header
+/// are recorded by default, and fixed when enforced.
 #[tokio::test]
 async fn response_headers_are_checked() {
     for enforce in [false, true] {
-        let policy = if enforce {
-            "[sites.app.api.policy]\ncors_misconfiguration = \"block\"\nsecurity_headers = \"block\"\n"
-        } else {
-            ""
-        };
-        let gw = limited(policy).await;
+        let mut policy =
+            "[sites.app.api.responses]\nrequire = { \"cache-control\" = \"no-store\" }\n"
+                .to_string();
+        if enforce {
+            policy += "[sites.app.api.policy]\ncors_misconfiguration = \"block\"\nsecurity_headers = \"block\"\n";
+        }
+        let gw = limited(&policy).await;
         let r = gw
             .http
             .get(format!("{}/cors", gw.url))
@@ -685,7 +686,7 @@ async fn response_headers_are_checked() {
             headers.contains_key("access-control-allow-origin"),
             !enforce
         );
-        assert_eq!(headers.contains_key("x-content-type-options"), enforce);
+        assert_eq!(headers.contains_key("cache-control"), enforce);
         assert!(gw.audited("cors_misconfiguration").await);
         assert!(gw.audited("security_headers").await);
     }

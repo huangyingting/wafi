@@ -351,25 +351,17 @@ impl ClientRates {
 
 /// `[sites.<name>.api.responses]`: what a response may allow browsers, and
 /// the headers it must carry.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ResponseHeaders {
     /// Origins a response may grant a credentialed cross-origin read
     /// (`https://app.example.com`, `https://*.example.com`). Empty: only
     /// `*` and `null` with credentials are findings.
     pub allowed_origins: Vec<String>,
-    /// Headers a response must carry, and the value added when it does not
-    /// and `security_headers` is enforced.
+    /// Headers a successful response must carry, and the value added when
+    /// it does not and `security_headers` is enforced. The gateway sets
+    /// HSTS and `nosniff` on every response already.
     pub require: BTreeMap<String, String>,
-}
-
-impl Default for ResponseHeaders {
-    fn default() -> Self {
-        Self {
-            allowed_origins: Vec::new(),
-            require: BTreeMap::from([("x-content-type-options".into(), "nosniff".into())]),
-        }
-    }
 }
 
 /// Something about a response's headers that should not be so.
@@ -640,12 +632,16 @@ mod tests {
 
     #[test]
     fn required_headers_are_added() {
-        let config = ResponseHeaders::default();
+        let config = ResponseHeaders {
+            require: BTreeMap::from([("Cache-Control".into(), "no-store".into())]),
+            ..Default::default()
+        };
+        config.check_config().unwrap();
         let mut h = headers(&[]);
         let found = config.check(&h);
         assert_eq!(found[0].kind, DeviationKind::SecurityHeaders);
         found[0].apply(&mut h);
-        assert_eq!(h.get("x-content-type-options").unwrap(), "nosniff");
+        assert_eq!(h.get("cache-control").unwrap(), "no-store");
         assert!(config.check(&h).is_empty());
         for bad in ["app.test", "https://", "https://a.test/x", "https://*"] {
             let config = ResponseHeaders {
