@@ -414,6 +414,14 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
         Self::with_shards(capacity, shards())
     }
 
+    /// [`new`](Self::new) with at most `max_shards` shards: for values large
+    /// against the capacity, so that each shard still holds several (an
+    /// insertion evicts from its own shard first).
+    pub fn with_max_shards(capacity: u64, max_shards: u64) -> Self {
+        let most = max_shards.clamp(1, shards() as u64) as usize;
+        Self::with_shards(capacity, 1 << most.ilog2())
+    }
+
     /// With `shards` shards (a power of two).
     fn with_shards(capacity: u64, shards: usize) -> Self {
         debug_assert!(shards.is_power_of_two());

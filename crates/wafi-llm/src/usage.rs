@@ -116,22 +116,26 @@ struct Totals {
     completion_tokens: u64,
     /// In millionths of the price table's currency unit.
     cost_micros: u64,
+    /// Requests answered from `[llm_cache]`.
+    cached_requests: u64,
 }
 
-const FIELDS: [&str; 4] = [
+const FIELDS: [&str; 5] = [
     "requests",
     "prompt_tokens",
     "completion_tokens",
     "cost_micros",
+    "cached_requests",
 ];
 
 impl Totals {
-    fn values(&self) -> [u64; 4] {
+    fn values(&self) -> [u64; 5] {
         [
             self.requests,
             self.prompt_tokens,
             self.completion_tokens,
             self.cost_micros,
+            self.cached_requests,
         ]
     }
 
@@ -142,6 +146,7 @@ impl Totals {
             .completion_tokens
             .saturating_add(other.completion_tokens);
         self.cost_micros = self.cost_micros.saturating_add(other.cost_micros);
+        self.cached_requests = self.cached_requests.saturating_add(other.cached_requests);
     }
 
     fn json(&self) -> Map {
@@ -150,6 +155,7 @@ impl Totals {
             map.insert((*name).into(), json!(value));
         }
         map.insert("cost".into(), json!(self.cost_micros as f64 / 1e6));
+        map.insert("cached_requests".into(), json!(self.cached_requests));
         map.insert(
             "total_tokens".into(),
             json!(self.prompt_tokens.saturating_add(self.completion_tokens)),
@@ -188,6 +194,7 @@ fn from_fields(fields: HashMap<String, String>) -> Models {
             "prompt_tokens" => totals.prompt_tokens = value,
             "completion_tokens" => totals.completion_tokens = value,
             "cost_micros" => totals.cost_micros = value,
+            "cached_requests" => totals.cached_requests = value,
             _ => {}
         }
     }
@@ -256,7 +263,17 @@ impl Tracked {
             requests: 0,
             prompt_tokens,
             completion_tokens,
-            cost_micros: 0,
+            ..Totals::default()
+        };
+        self.account
+            .record(&self.model, totals, self.shared, unix_now());
+    }
+
+    /// Count the request as answered from the cache.
+    pub fn cached(&self) {
+        let totals = Totals {
+            cached_requests: 1,
+            ..Totals::default()
         };
         self.account
             .record(&self.model, totals, self.shared, unix_now());

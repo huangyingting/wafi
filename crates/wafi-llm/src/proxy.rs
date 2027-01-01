@@ -25,6 +25,7 @@ use wafi_http::router::{ConnectInfo, IntoResponse, Json, Request, Response, Stat
 use wafi_http_types::{HeaderValue, StatusCode, header};
 
 use crate::Llm;
+use crate::answer_cache;
 use crate::config::Price;
 use crate::error::{openai_error, with_retry_after};
 use crate::guard::LlmGuard;
@@ -49,6 +50,8 @@ struct LlmFields {
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
     cost: Option<f64>,
+    /// `hit`, `miss` or `bypass` for a request the cache applies to.
+    cache: Option<&'static str>,
 }
 
 impl LlmFields {
@@ -60,6 +63,7 @@ impl LlmFields {
         ext.insert("prompt_tokens".into(), json!(self.prompt_tokens));
         ext.insert("completion_tokens".into(), json!(self.completion_tokens));
         ext.insert("cost".into(), json!(self.cost));
+        ext.insert("cache".into(), json!(self.cache));
     }
 
     /// Every record of the gateway carries these keys (null when unset).
@@ -71,6 +75,7 @@ impl LlmFields {
             "prompt_tokens",
             "completion_tokens",
             "cost",
+            "cache",
         ] {
             map.insert(key.into(), Value::Null);
         }
@@ -417,6 +422,11 @@ pub async fn completions(
         return unauthenticated(fin);
     };
     fin.record.key_id = Some(key.id.clone());
+    let auth_method = req
+        .extensions()
+        .get::<Principal>()
+        .map(|p| format!("{:?}", p.auth_method))
+        .unwrap_or_default();
 
     // Azure OpenAI style: /openai/deployments/{name}/... with ?api-version=.
     let azure = path.starts_with("/openai/");
@@ -756,16 +766,75 @@ pub async fn completions(
     }
     drop(body);
 
+    // Every check has passed and the body is as a backend would get it.
+    let mut keep = None;
+    if let Some(cache) = llm.cache.as_ref().filter(|c| c.applies(endpoint, &json)) {
+        let directives = answer_cache::directives(&headers);
+        let cache_key = cache.key(&answer_cache::Request {
+            endpoint,
+            caller: &key.id,
+            method: &auth_method,
+            site: scope.as_ref().map_or("", |s| &s.site),
+            route: scope
+                .as_ref()
+                .and_then(|s| s.route.as_deref())
+                .unwrap_or(""),
+            guard: guard.as_ref().map_or(0, |g| g.generation()),
+            body: &json,
+        });
+        if let Some(cache_key) = cache_key {
+            if directives.lookup {
+                if let Some(answer) = cache.get(&cache_key) {
+                    return cached_answer(fin, answer);
+                }
+                llm.metrics
+                    .cache_misses
+                    .with_label_values(&[model.as_str()])
+                    .inc();
+            }
+            fin.fields.cache = Some(if directives.lookup { "miss" } else { "bypass" });
+            keep = directives.store.then_some(cache_key);
+        }
+    }
+
     forward(
         llm,
         fin,
         endpoint,
         &model,
         json,
-        (stream, client_wants_usage),
+        Delivery {
+            stream,
+            client_wants_usage,
+            keep,
+        },
         guard,
     )
     .await
+}
+
+/// A kept answer: a request in the caller's usage, with no tokens or cost.
+fn cached_answer(mut fin: Finalizer, answer: Bytes) -> Response {
+    fin.refund_precharge = true;
+    fin.fields.cache = Some("hit");
+    fin.record.status = 200;
+    fin.record.outcome = "completed".into();
+    fin.llm
+        .metrics
+        .cache_hits
+        .with_label_values(&[fin.model_label.as_str()])
+        .inc();
+    if let Some(tracked) = &fin.tracked {
+        tracked.cached();
+    }
+    let mut out = Response::builder()
+        .status(200)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-wafi-cache", "hit");
+    if let Ok(id) = HeaderValue::from_str(&fin.record.request_id) {
+        out = out.header("x-request-id", id);
+    }
+    out.body(Body::from(answer)).unwrap()
 }
 
 /// Record an LLM protection finding (kinds only, never the content).
@@ -828,6 +897,16 @@ fn truncate(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
+/// How the backend's answer reaches the client.
+#[derive(Clone, Copy)]
+struct Delivery {
+    stream: bool,
+    /// The client asked for the usage chunk the gateway always asks for.
+    client_wants_usage: bool,
+    /// Under what to keep a whole answer in `[llm_cache]`.
+    keep: Option<answer_cache::Key>,
+}
+
 /// Where one attempt goes.
 enum Upstream {
     Node(InflightGuard),
@@ -873,7 +952,7 @@ async fn forward(
     endpoint: Endpoint,
     model: &str,
     mut json: Value,
-    (stream, client_wants_usage): (bool, bool),
+    delivery: Delivery,
     guard: Option<Arc<LlmGuard>>,
 ) -> Response {
     let preference = llm.preference(endpoint, &json);
@@ -935,7 +1014,7 @@ async fn forward(
                 upstream,
                 endpoint,
                 payload.clone(),
-                (stream, client_wants_usage),
+                delivery,
                 guard.as_ref(),
             )
             .await
@@ -1003,9 +1082,14 @@ async fn attempt(
     upstream: Upstream,
     endpoint: Endpoint,
     payload: Bytes,
-    (stream, client_wants_usage): (bool, bool),
+    delivery: Delivery,
     guard: Option<&Arc<LlmGuard>>,
 ) -> Result<Response, AttemptError> {
+    let Delivery {
+        stream,
+        client_wants_usage,
+        keep,
+    } = delivery;
     let app = &llm.app;
     let label = upstream.label();
     let timeouts = &app.config.timeouts;
@@ -1152,9 +1236,19 @@ async fn attempt(
                     },
                 })
             });
+        // Kept only if whole, and (with output protection) checked and clean.
+        let mut keep = keep.filter(|_| {
+            status.as_u16() == 200
+                && parsed_body
+                    .as_ref()
+                    .is_ok_and(|v| answer_cache::complete(endpoint, v))
+        });
         let body = match guard.filter(|g| g.inspects_output()) {
             Some(guard) => match inspect_output(guard, endpoint, parsed_body, &app.imds).await {
                 Some((value, report)) => {
+                    if !report.repeatable() {
+                        keep = None;
+                    }
                     if !report.is_empty() {
                         let action = if report.findings.iter().any(|f| f.starts_with("block:")) {
                             "block"
@@ -1197,6 +1291,14 @@ async fn attempt(
             .header(header::CONTENT_TYPE, "application/json");
         if let Some(id) = request_id {
             out = out.header("x-request-id", id);
+        }
+        if let (Some(cache), Some(key)) = (&llm.cache, keep) {
+            cache.put(key, &body);
+            llm.metrics.cache_evictions.inc_by(cache.take_evictions());
+            llm.metrics.cache_bytes.set(cache.bytes() as i64);
+        }
+        if let Some(state) = fin.fields.cache {
+            out = out.header("x-wafi-cache", state);
         }
         drop(upstream);
         return Ok(out.body(Body::from(body)).unwrap());

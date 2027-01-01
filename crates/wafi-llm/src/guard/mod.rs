@@ -352,6 +352,8 @@ fn trailing_incomplete_json_escape(s: &str) -> usize {
 pub struct Report {
     /// "<mode>:<kind>" entries, deduplicated.
     pub findings: Vec<String>,
+    /// A check could not run and was let through (`fail_open`).
+    pub unchecked: bool,
 }
 
 impl Report {
@@ -364,6 +366,12 @@ impl Report {
 
     pub fn is_empty(&self) -> bool {
         self.findings.is_empty()
+    }
+
+    /// Whether an answer with these findings may be served again: checked,
+    /// and nothing found but what was redacted from it.
+    pub(crate) fn repeatable(&self) -> bool {
+        !self.unchecked && self.findings.iter().all(|f| f.starts_with("redact:"))
     }
 
     pub fn summary(&self) -> String {
@@ -398,6 +406,7 @@ pub struct LlmGuard {
     injections: InjectionDetector,
     content_safety: Option<ContentSafety>,
     injection_model: Option<InjectionModel>,
+    generation: u64,
 }
 
 trait OutputSink {
@@ -469,7 +478,16 @@ impl LlmGuard {
                 .map(InjectionModel::load)
                 .transpose()
                 .map_err(|e| e.context("llm.injection_model"))?,
+            generation: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
         })
+    }
+
+    /// Which compiled guard this is: a reloaded policy's differs.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn injection_model(&self) -> Option<&InjectionModel> {

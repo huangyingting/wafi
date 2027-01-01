@@ -2,8 +2,8 @@
 //! (`wafi_gateway_*`).
 
 use wafi_common::metrics::{
-    Collector, Histogram, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts,
-    Registry,
+    Collector, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge,
+    IntGaugeVec, Opts, Registry,
 };
 
 /// Prompt-injection model latency (process-wide: models are shared across
@@ -53,6 +53,10 @@ pub struct LlmMetrics {
     /// Cost in millionths of the price table's currency unit.
     pub cost: IntCounterVec,
     pub inflight: IntGauge,
+    pub cache_hits: IntCounterVec,
+    pub cache_misses: IntCounterVec,
+    pub cache_evictions: IntCounter,
+    pub cache_bytes: IntGauge,
     pub upstream_attempts: IntCounterVec,
     pub node_inflight: IntGaugeVec,
     pub node_ready: IntGaugeVec,
@@ -108,6 +112,29 @@ impl LlmMetrics {
             &["model"],
         )
         .unwrap();
+        let cache_hits = IntCounterVec::new(
+            Opts::new(
+                "llm_cache_hits_total",
+                "Answers served from the cache, by model",
+            ),
+            &["model"],
+        )
+        .unwrap();
+        let cache_misses = IntCounterVec::new(
+            Opts::new(
+                "llm_cache_misses_total",
+                "Cacheable requests not found in the cache, by model",
+            ),
+            &["model"],
+        )
+        .unwrap();
+        let cache_evictions = IntCounter::new(
+            "llm_cache_evictions_total",
+            "Cached answers dropped to make room",
+        )
+        .unwrap();
+        let cache_bytes =
+            IntGauge::new("llm_cache_bytes", "Bytes held by the answer cache").unwrap();
         let upstream_attempts = IntCounterVec::new(
             Opts::new(
                 "upstream_attempts_total",
@@ -167,6 +194,10 @@ impl LlmMetrics {
             Box::new(tokens.clone()),
             Box::new(cost.clone()),
             Box::new(inflight.clone()),
+            Box::new(cache_hits.clone()),
+            Box::new(cache_misses.clone()),
+            Box::new(cache_evictions.clone()),
+            Box::new(cache_bytes.clone()),
             Box::new(upstream_attempts.clone()),
             Box::new(node_inflight.clone()),
             Box::new(node_ready.clone()),
@@ -189,6 +220,10 @@ impl LlmMetrics {
             tokens,
             cost,
             inflight,
+            cache_hits,
+            cache_misses,
+            cache_evictions,
+            cache_bytes,
             upstream_attempts,
             node_inflight,
             node_ready,

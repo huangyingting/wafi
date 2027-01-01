@@ -2439,6 +2439,54 @@ the same `[llm]` protection:
 Backends must serve the endpoint (vLLM has `/v1/embeddings` for embedding
 models and `/v1/responses` in recent versions).
 
+#### Response cache
+
+A repeated request can be answered from the gateway's memory, with no
+backend call, tokens or cost. Off unless gateway.toml has `[llm_cache]`:
+
+```toml
+[llm_cache]
+max_bytes = 268435456        # 256 MiB (1 MiB to 64 GiB)
+max_entry_bytes = 65536      # larger answers are not kept; at most a quarter of max_bytes
+ttl_secs = 3600              # 1 to 604800
+endpoints = ["chat", "completions", "responses", "embeddings"]
+nondeterministic = false     # true: also keep answers to requests with another temperature, or none
+```
+
+**What is found.** The match is exact: a SHA-256 of the caller (its key or
+token identity), how it authenticated, the site and route, the protection
+policy in force, and every field of the body as a backend would get it (after
+redaction, with the public model name). No request text is kept. So one
+caller never gets another's answer, a reloaded policy starts over, and any
+changed field is another request. A backend change behind a model name (a
+new node table) is not seen: answers live until `ttl_secs` passes.
+
+**When.** The lookup comes after authentication, quotas, the WAF and input
+protection, so a refused request is never answered from the cache. Only
+requests with `temperature: 0`, and embeddings, are kept unless
+`nondeterministic` is set; streamed requests and `store: true` never are.
+Only a complete 200 answer is kept, as the client got it (after output
+protection): not an error, a truncated or filtered choice, an incomplete
+response, an answer the output protection found anything in but what it
+redacted, or one it could not check (`fail_open`). A client's
+`Cache-Control: no-cache` asks a backend again and replaces the kept answer;
+`no-store` neither reads nor keeps.
+
+**What the client sees.** A request the cache applies to is answered with
+`x-wafi-cache: hit`, `miss` or `bypass`. A hit repeats the kept body (its
+`id`, `created` and `usage` included) and counts against the request quota
+and in `/v1/usage` as a request (and `cached_requests`), but uses no tokens
+and costs nothing.
+
+**Memory.** Each gateway process keeps its own cache, empty after a restart
+or reload. An entry is the answer plus about 300 bytes, so 256 MiB holds
+about 80,000 answers of 3 KB (500 generated tokens) or 8,000 embeddings of
+1,536 dimensions as JSON (about 32 KB each). Expired entries are dropped
+when met or when room is needed. How much it saves depends on how often the
+same request repeats; the request log's `cache` field and the metrics show
+it: `wafi_gateway_llm_cache_hits_total` and `_misses_total` (by model),
+`wafi_gateway_llm_cache_bytes` and `wafi_gateway_llm_cache_evictions_total`.
+
 #### Choosing a pool's node
 
 By default a node is chosen by the power of two choices: two ready nodes at
@@ -2502,9 +2550,10 @@ caller's limits and what it has used, never another caller's:
   "usage": {
     "minute": { "since": 1798759260, "requests": 4, "prompt_tokens": 812,
                 "completion_tokens": 390, "total_tokens": 1202, "cost": 0.000356,
+                "cached_requests": 0,
                 "models": { "chat": { "requests": 4, "prompt_tokens": 812,
                                       "completion_tokens": 390, "total_tokens": 1202,
-                                      "cost": 0.000356 } } },
+                                      "cost": 0.000356, "cached_requests": 0 } } },
     "day": { "...": "as minute" },
     "month": { "...": "as minute" }
   },
@@ -2513,7 +2562,9 @@ caller's limits and what it has used, never another caller's:
 ```
 
 * **Windows** are the current minute, day and month in UTC; `since` is when
-  the window began. Requests count when admitted (refused ones do not);
+  the window began. Each window and model also counts `cached_requests`,
+  those answered from the [response cache](#response-cache). Requests count
+  when admitted (refused ones do not);
   tokens when a request ends, as reported by the backend or, where it
   reports none, estimated as the token quota counts them.
 * **`concurrency`** is the caller's requests in flight.

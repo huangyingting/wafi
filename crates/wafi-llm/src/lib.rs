@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod answer_cache;
 pub mod config;
 pub mod error;
 pub mod guard;
@@ -122,6 +123,14 @@ impl Module for LlmModule {
                 }
             ));
         }
+        if let Some(cache) = &llm.llm_cache {
+            lines.push(format!(
+                "llm cache: up to {} MiB, {} KiB an answer, {} s",
+                cache.max_bytes >> 20,
+                cache.max_entry_bytes >> 10,
+                cache.ttl_secs
+            ));
+        }
         for route in &llm.models {
             lines.push(format!(
                 "model: {} ({} target(s), {:?})",
@@ -190,6 +199,7 @@ pub struct Llm {
     pub ledger: usage::Ledger,
     pub metrics: LlmMetrics,
     pub backend_key: Option<String>,
+    cache: Option<answer_cache::AnswerCache>,
     api: Router,
     me: Weak<Llm>,
 }
@@ -215,6 +225,7 @@ impl Llm {
                 limiter: Limiter::new(config.max_concurrent_requests),
                 ledger: usage::Ledger::new(app.security.state.shared.clone()),
                 metrics: LlmMetrics::register(&app.metrics.registry, &app.metrics.shared),
+                cache: config.llm_cache.clone().map(answer_cache::AnswerCache::new),
                 app,
                 config,
                 backend_key,

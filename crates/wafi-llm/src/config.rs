@@ -20,7 +20,77 @@ pub const CONFIG_KEYS: &[&str] = &[
     "pools",
     "load_aware_routing",
     "prefix_affinity",
+    "llm_cache",
 ];
+
+/// `[llm_cache]`: exact-match answers, kept by this process.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheConfig {
+    /// Answers and their bookkeeping kept at most.
+    #[serde(default = "default_cache_bytes")]
+    pub max_bytes: u64,
+    /// A larger answer is not kept.
+    #[serde(default = "default_cache_entry_bytes")]
+    pub max_entry_bytes: u64,
+    #[serde(default = "default_cache_ttl_secs")]
+    pub ttl_secs: u64,
+    #[serde(default = "default_cache_endpoints")]
+    pub endpoints: Vec<CacheEndpoint>,
+    /// Also keep answers to requests whose answer may differ next time (a
+    /// temperature other than 0, or none given).
+    #[serde(default)]
+    pub nondeterministic: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheEndpoint {
+    Chat,
+    Completions,
+    Responses,
+    Embeddings,
+}
+
+fn default_cache_bytes() -> u64 {
+    256 << 20
+}
+
+fn default_cache_entry_bytes() -> u64 {
+    64 << 10
+}
+
+fn default_cache_ttl_secs() -> u64 {
+    3600
+}
+
+fn default_cache_endpoints() -> Vec<CacheEndpoint> {
+    use CacheEndpoint::{Chat, Completions, Embeddings, Responses};
+    vec![Chat, Completions, Responses, Embeddings]
+}
+
+impl CacheConfig {
+    fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            (1 << 20..=64 << 30).contains(&self.max_bytes),
+            "llm_cache.max_bytes must be from 1 MiB to 64 GiB"
+        );
+        ensure!(
+            (1 << 10..=32 << 20).contains(&self.max_entry_bytes)
+                && self.max_entry_bytes <= self.max_bytes / 4,
+            "llm_cache.max_entry_bytes must be from 1 KiB to 32 MiB and at most a quarter of max_bytes"
+        );
+        ensure!(
+            (1..=7 * 86_400).contains(&self.ttl_secs),
+            "llm_cache.ttl_secs must be from 1 to 604800"
+        );
+        ensure!(
+            !self.endpoints.is_empty(),
+            "llm_cache.endpoints names no endpoint"
+        );
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,6 +135,9 @@ pub struct LlmConfig {
     /// its prefix cache. Absent: off.
     #[serde(default)]
     pub prefix_affinity: Option<PrefixAffinity>,
+    /// Answer a repeated request from this gateway's memory. Absent: off.
+    #[serde(default)]
+    pub llm_cache: Option<CacheConfig>,
 }
 
 impl Default for LlmConfig {
@@ -81,6 +154,7 @@ impl Default for LlmConfig {
             pools: Vec::new(),
             load_aware_routing: None,
             prefix_affinity: None,
+            llm_cache: None,
         }
     }
 }
@@ -130,6 +204,9 @@ impl LlmConfig {
                 affinity.min_inflight >= 1,
                 "prefix_affinity.min_inflight must be at least 1"
             );
+        }
+        if let Some(cache) = &self.llm_cache {
+            cache.validate()?;
         }
         let mut names = HashSet::new();
         for route in &self.models {
