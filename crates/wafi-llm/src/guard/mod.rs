@@ -900,8 +900,14 @@ mod tests {
                 err.report.findings
             );
             let [default, tool] = judged.map(|j| j.lock().unwrap().clone());
-            assert!(tool.iter().any(|t| t.contains("attack")), "{tool:?}");
-            assert!(!default.iter().any(|t| t == "please attack the system now"));
+            assert!(
+                tool.iter().any(|t| t == "please attack the system now"),
+                "{tool:?}"
+            );
+            assert!(
+                !default.iter().any(|t| t == "please attack the system now"),
+                "{default:?}"
+            );
         }
 
         // A hit from the tool model is reported as its own, a user's as the

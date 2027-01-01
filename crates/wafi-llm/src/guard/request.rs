@@ -1130,6 +1130,8 @@ impl LlmGuard {
             }
         }
 
+        // Up to here each text is one part of the request; joins follow.
+        let parts = model_texts.len();
         let combined_users = if user_texts.len() > 1 {
             let s = user_texts.join("\n\n");
             self.scan_readonly_text(&s, &mut report, &mut blocked);
@@ -1173,7 +1175,7 @@ impl LlmGuard {
         }
 
         // Instructions sent encoded are judged as plain ones are.
-        let (encoded, tool_encoded) =
+        let (mut encoded, tool_encoded) =
             if self.injection != Mode::Off || self.injection_model.is_some() {
                 (
                     encoded::decoded_runs(&model_texts),
@@ -1182,6 +1184,12 @@ impl LlmGuard {
             } else {
                 Default::default()
             };
+        // A run the joins repeat out of a tool result alone is the tool
+        // model's to judge.
+        if !tool_encoded.is_empty() {
+            let own = encoded::decoded_runs(&model_texts[..parts]);
+            encoded.retain(|run| own.contains(run) || !tool_encoded.contains(run));
+        }
         if self.injection != Mode::Off {
             for run in encoded.iter().chain(&tool_encoded) {
                 for name in self.injections.check(run) {
