@@ -7,6 +7,26 @@ form. How a release is made, and how the section of a new version is
 drafted from the commits and edited, is in
 [docs/development/releases.md](docs/development/releases.md).
 
+## [0.1.1] - 2027-01-01
+
+Security fixes. Everyone running 0.1.0 should upgrade; no configuration
+changes.
+
+### Security
+
+- HTTP/2: a remote client could hold a connection, and the responses
+  buffered for it, open indefinitely.
+- Reverse proxy and gRPC: a request body that a client aborted, stalled or
+  sent over the limit was counted as the upstream's failure and could open
+  its circuit for everyone. The client is now answered (400, 408 or 413) and
+  the upstream's health is untouched.
+
+### Changed behaviour
+
+- While a request body streams to an upstream, time spent waiting for the
+  client is not part of `first_byte_ms`; the client has
+  `edge.body_read_timeout_ms` to send each next piece.
+
 ## [0.1.0] - 2026-12-31
 
 The first release. WaFi is a self-hosted gateway written in Rust: a reverse

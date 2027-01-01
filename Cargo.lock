@@ -2782,7 +2782,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "wafi-auth"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -2800,7 +2800,7 @@ dependencies = [
 
 [[package]]
 name = "wafi-classifier"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "gemm",
@@ -2813,7 +2813,7 @@ dependencies = [
 
 [[package]]
 name = "wafi-common"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "futures-core",
@@ -2828,7 +2828,7 @@ dependencies = [
 
 [[package]]
 name = "wafi-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -2863,7 +2863,7 @@ dependencies = [
 
 [[package]]
 name = "wafi-edge"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "mimalloc",
@@ -2880,7 +2880,7 @@ dependencies = [
 
 [[package]]
 name = "wafi-gateway"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -2918,11 +2918,11 @@ dependencies = [
 
 [[package]]
 name = "wafi-grammar"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "wafi-http"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "futures-core",
@@ -2941,7 +2941,7 @@ dependencies = [
 
 [[package]]
 name = "wafi-http-types"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "futures-core",
@@ -2953,7 +2953,7 @@ dependencies = [
 
 [[package]]
 name = "wafi-inspect"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "flate2",
@@ -2963,7 +2963,7 @@ dependencies = [
 
 [[package]]
 name = "wafi-llm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2985,14 +2985,14 @@ dependencies = [
 
 [[package]]
 name = "wafi-mem"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "wafi-mock-llm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3006,7 +3006,7 @@ dependencies = [
 
 [[package]]
 name = "wafi-modsec"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "libc",
@@ -3022,7 +3022,7 @@ dependencies = [
 
 [[package]]
 name = "wafi-runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tokio",
  "wafi-common",
@@ -3030,7 +3030,7 @@ dependencies = [
 
 [[package]]
 name = "wafi-semantic"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "wafi-common",
  "wafi-grammar",
@@ -3038,7 +3038,7 @@ dependencies = [
 
 [[package]]
 name = "wafi-wasm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytes",
