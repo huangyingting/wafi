@@ -77,6 +77,7 @@ pub fn builtin_for(kind: &str) -> &'static str {
 pub const APPENDED: &[&str] = &[
     "waf.disable_rules",
     "waf.exclusions",
+    "waf.rule_actions",
     "llm.patterns",
     "api.endpoints",
 ];
@@ -265,6 +266,9 @@ pub struct WafLayer {
     /// Stop rules from inspecting specific variables.
     #[serde(default)]
     pub exclusions: Vec<Exclusion>,
+    /// What a match of some rules does instead of what they say.
+    #[serde(default)]
+    pub rule_actions: Vec<RuleActionSpec>,
     /// Replaces the allowed methods (e.g. ["GET", "POST", "PUT"]).
     pub allowed_methods: Option<Vec<String>>,
     /// Replaces the allowed request content types.
@@ -295,6 +299,23 @@ impl WafLayer {
         if let Some(t) = self.anomaly_threshold {
             ensure!(t >= 1, "anomaly_threshold must be positive");
         }
+        for spec in &self.rule_actions {
+            ensure!(
+                !spec.rules.is_empty() || !spec.tags.is_empty(),
+                "a rule_actions entry needs rules or tags"
+            );
+            for rule in &spec.rules {
+                let Some((lo, hi)) = id_range(rule) else {
+                    bail!("rule_actions: {rule:?} is not a rule ID or ID range");
+                };
+                ensure!(
+                    spec.action == ActionKind::Block
+                        || !BOOKKEEPING.iter().any(|&(a, b)| lo <= b && a <= hi),
+                    "rule_actions: {rule} holds the CRS's setup or blocking rules; \
+                     log and challenge are for detection rules"
+                );
+            }
+        }
         for ext in self
             .uploads
             .iter()
@@ -310,6 +331,50 @@ impl WafLayer {
             );
         }
         Ok(())
+    }
+}
+
+/// The CRS's initialization, blocking and reporting rules: no `log` or
+/// `challenge` rule action takes them.
+const BOOKKEEPING: &[(u32, u32)] = &[
+    (900_000, 910_999),
+    (949_000, 949_999),
+    (959_000, 959_999),
+    (980_000, 999_999),
+];
+
+/// One `waf.rule_actions` entry: rules by ID or range, detection rules by
+/// tag. A rule named by ID takes the ID's action over a tag's; else the
+/// strictest of several (`block`, `challenge`, `log`).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RuleActionSpec {
+    #[serde(default)]
+    pub rules: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub action: ActionKind,
+}
+
+/// What a `waf.rule_actions` rule does when it matches.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum ActionKind {
+    /// Recorded; adds nothing to the anomaly score and refuses nothing.
+    Log,
+    /// As `log`, and the client must pass the browser challenge.
+    Challenge,
+    /// Refuses at once, whatever the anomaly score.
+    Block,
+}
+
+impl ActionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Log => "log",
+            Self::Challenge => "challenge",
+            Self::Block => "block",
+        }
     }
 }
 
@@ -599,6 +664,10 @@ pub struct WafProfile {
     pub anomaly_threshold: Option<u32>,
     pub disable_rules: Vec<String>,
     pub exclusions: Vec<(Vec<String>, Vec<String>, String)>,
+    pub rule_actions: Vec<(Vec<String>, Vec<String>, ActionKind)>,
+    /// The floor's rules, which `log` and `challenge` leave as they are
+    /// (set while `rule_actions` is not empty).
+    pub keep_actions: Vec<(u32, u32)>,
     pub allowed_methods: Option<Vec<String>>,
     pub allowed_content_types: Option<Vec<String>>,
     /// `None`: any file type is accepted.
@@ -640,6 +709,12 @@ impl WafProfile {
                 .into_iter()
                 .map(|e| (e.rules, e.tags, e.target))
                 .collect(),
+            rule_actions: layer
+                .rule_actions
+                .into_iter()
+                .map(|a| (a.rules, a.tags, a.action))
+                .collect(),
+            keep_actions: Vec::new(),
             allowed_methods: layer.allowed_methods,
             allowed_content_types: layer.allowed_content_types,
             uploads: layer.uploads.and_then(|u| {
@@ -929,6 +1004,12 @@ pub fn resolve(att: &Attachments<'_>, config: &Config) -> anyhow::Result<Vec<Res
         )?);
     }
     check_floor(att.floor, config, &out)?;
+    let protected = protected_rules(att.floor, config)?;
+    for resolved in &mut out {
+        if !resolved.waf.profile.rule_actions.is_empty() {
+            resolved.waf.profile.keep_actions = protected.clone();
+        }
+    }
     let presets: std::collections::HashSet<_> = out
         .iter()
         .filter(|r| r.waf.profile.mode != Mode::Off)
@@ -1147,8 +1228,9 @@ fn id_range(spec: &str) -> Option<(u32, u32)> {
     }
 }
 
-/// The floor holds for every scope, or the policy is refused.
-fn check_floor(floor: &Floor, config: &Config, scopes: &[Resolved]) -> anyhow::Result<()> {
+/// The rules the floor keeps: its `rules`, and its CRS classes' where the
+/// CRS is loaded.
+fn protected_rules(floor: &Floor, config: &Config) -> anyhow::Result<Vec<(u32, u32)>> {
     let mut protected: Vec<(u32, u32)> = Vec::new();
     for spec in &floor.rules {
         protected.push(
@@ -1162,6 +1244,13 @@ fn check_floor(floor: &Floor, config: &Config, scopes: &[Resolved]) -> anyhow::R
             protected.extend(class.ranges());
         }
     }
+    Ok(protected)
+}
+
+/// The floor holds for every scope, or the policy is refused.
+fn check_floor(floor: &Floor, config: &Config, scopes: &[Resolved]) -> anyhow::Result<()> {
+    let protected = protected_rules(floor, config)?;
+    let crs = config.waf.as_ref().is_some_and(|w| w.crs.is_some());
     if let Some(max) = floor.max_body_bytes {
         ensure!(
             config.max_body_bytes <= max,
@@ -1266,6 +1355,32 @@ fn check_floor(floor: &Floor, config: &Config, scopes: &[Resolved]) -> anyhow::R
                 "{at}: waf.disable_rules {spec:?} ({}) turns off rules the floor keeps",
                 r.source("waf.disable_rules")
             );
+        }
+        for (rules, tags, action) in &p.rule_actions {
+            if *action == ActionKind::Block {
+                continue;
+            }
+            for rule in rules {
+                let Some((a, b)) = id_range(rule) else {
+                    continue;
+                };
+                ensure!(
+                    !protected.iter().any(|&(lo, hi)| a <= hi && lo <= b),
+                    "{at}: waf.rule_actions {} for rule {rule} ({}) weakens a rule the floor keeps",
+                    action.as_str(),
+                    r.source("waf.rule_actions")
+                );
+            }
+            if crs {
+                for tag in tags {
+                    ensure!(
+                        !floor.crs_classes.iter().any(|c| c.tag() == tag),
+                        "{at}: waf.rule_actions {} for tag {tag} ({}) weakens rules the floor keeps",
+                        action.as_str(),
+                        r.source("waf.rule_actions")
+                    );
+                }
+            }
         }
         for (rules, tags, target) in &p.exclusions {
             for rule in rules {
@@ -1413,6 +1528,14 @@ pub fn explain(resolved: &Resolved, config: &Config, floor: &Floor) -> String {
                     out,
                     "  waf.exclusions: {target} from rules {rules:?} tags {tags:?}    # {}",
                     resolved.source("waf.exclusions")
+                );
+            }
+            for (rules, tags, action) in &p.rule_actions {
+                let _ = writeln!(
+                    out,
+                    "  waf.rule_actions: {} rules {rules:?} tags {tags:?}    # {}",
+                    action.as_str(),
+                    resolved.source("waf.rule_actions")
                 );
             }
             if let Some(prefix) = &resolved.waf.llm {
@@ -1759,6 +1882,19 @@ mod tests {
                 "[sites.app]\nwaf = { exclusions = [{ tags = [\"attack-protocol\"], target = \"ARGS\" }] }",
                 "below the floor",
             ),
+            (
+                "[sites.app]\nwaf = { rule_actions = [{ rules = [\"920350\"], action = \"log\" }] }",
+                "floor keeps",
+            ),
+            (
+                "[sites.app]\nwaf = { rule_actions = [{ tags = [\"attack-protocol\"], action = \"challenge\" }] }",
+                "floor keeps",
+            ),
+            (
+                "[sites.app]\nwaf = { rule_actions = [{ rules = [\"949110\"], action = \"log\" }] }",
+                "detection rules",
+            ),
+            ("[sites.app]\nwaf = { rule_actions = [{ action = \"block\" }] }", "rules or tags"),
         ] {
             let text = format!("{raised}{text}");
             let err = format!(
@@ -1804,6 +1940,20 @@ mod tests {
             "[floor]\ncrs_classes = [\"protocol\"]\n[defaults]\nwaf = { crs = { mode = \"off\" } }",
         )
         .unwrap();
+    }
+
+    /// `waf.rule_actions` append across layers, and carry the floor's
+    /// rules to the engine, which leaves them their actions.
+    #[test]
+    fn rule_actions_append_and_keep_the_floor() {
+        let all = resolved(
+            "[floor]\nrules = [\"942100\"]\n\
+             [defaults]\nwaf = { rule_actions = [{ rules = [\"920350\"], action = \"block\" }] }\n\
+             [sites.app]\nwaf = { rule_actions = [{ tags = [\"attack-xss\"], action = \"log\" }] }",
+        );
+        let p = &of(&all, "app", None).waf.profile;
+        assert_eq!(p.rule_actions.len(), 2);
+        assert!(p.keep_actions.contains(&(942_100, 942_100)));
     }
 
     /// `[floor] response_leaks` holds for every proxy and static scope, and

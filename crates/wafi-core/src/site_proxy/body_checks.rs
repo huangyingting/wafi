@@ -489,7 +489,8 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
                     let response = if c.graphql {
                         graphql_denial(&denial)
                     } else {
-                        crate::edge_guard::denial_response(&denial, None)
+                        let head = (&parts.uri, &parts.headers);
+                        crate::edge_guard::waf_refusal(app, cx.ctx, head, &denial, None)
                     };
                     return Decision::Refuse(BodyAnswer::Refused(response));
                 }

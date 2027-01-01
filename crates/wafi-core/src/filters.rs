@@ -296,7 +296,12 @@ impl Watched {
         ))
         .await;
         match denial {
-            Some(denial) => Some(crate::edge_guard::denial_response(&denial, handler)),
+            Some(denial) => {
+                let head = (&parts.uri, &parts.headers);
+                Some(crate::edge_guard::waf_refusal(
+                    app, ctx, head, &denial, handler,
+                ))
+            }
             None => {
                 parts.extensions.insert(WafDetected(tag));
                 None

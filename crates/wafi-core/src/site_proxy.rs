@@ -736,7 +736,8 @@ async fn handle_inner(
             {
                 log.set_waf(tag);
                 log.finish(&app, &site, denial.status, None, "rejected:waf");
-                return crate::edge_guard::denial_response(&denial, None);
+                let head = (&parts.uri, &parts.headers);
+                return crate::edge_guard::waf_refusal(&app, &ctx, head, &denial, None);
             }
             req = Request::from_parts(parts, body);
         }
@@ -815,7 +816,8 @@ async fn handle_inner(
             {
                 log.set_waf(tag);
                 log.finish(&app, &site, denial.status, None, "rejected:waf");
-                return crate::edge_guard::denial_response(&denial, None);
+                let head = (&parts.uri, &parts.headers);
+                return crate::edge_guard::waf_refusal(&app, &ctx, head, &denial, None);
             }
             req = Request::from_parts(parts, body);
         }

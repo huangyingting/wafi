@@ -38,7 +38,7 @@ use std::fmt::Write;
 
 use anyhow::{Context, bail, ensure};
 
-use super::profiles::{BlockAt, CrsClass, Uploads, WafScope};
+use super::profiles::{ActionKind, BlockAt, CrsClass, Uploads, WafScope};
 use crate::mode::Mode;
 use crate::scope::ScopeKey;
 
@@ -228,6 +228,40 @@ fn exclusion_ctls(rules: &[String], tags: &[String], target: &str) -> anyhow::Re
     Ok(out)
 }
 
+/// `ctl`s replacing rules' actions (`waf.rule_actions`): never `log` or
+/// `challenge` for the floor's rules, never `challenge` or `block` for the
+/// rules of a capability in `detect`.
+fn rule_action_ctls(p: &super::profiles::WafProfile) -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::new();
+    for (rules, tags, action) in &p.rule_actions {
+        let action = action.as_str();
+        for spec in rules {
+            out.push(format!(
+                "ctl:wafiRuleActionById={action};{}",
+                rule_ref(spec)?
+            ));
+        }
+        for t in tags {
+            out.push(format!("ctl:wafiRuleActionByTag={action};{}", tag(t)?));
+        }
+    }
+    if out.is_empty() {
+        return Ok(out);
+    }
+    for (lo, hi) in &p.keep_actions {
+        out.push(format!("ctl:wafiRuleActionKeep={lo}-{hi}"));
+    }
+    if p.rule_actions.iter().any(|(_, _, a)| *a != ActionKind::Log) {
+        if p.crs == Mode::Detect {
+            out.push(format!("ctl:wafiRuleActionRecordOnly={CRS_RULES}"));
+        }
+        if p.semantic == Mode::Detect {
+            out.push(format!("ctl:wafiRuleActionRecordOnly={SEMANTIC_RULES}"));
+        }
+    }
+    Ok(out)
+}
+
 fn target(spec: &str) -> anyhow::Result<&str> {
     ensure!(
         !spec.is_empty()
@@ -363,6 +397,7 @@ impl Body {
         for (rules, tags, target) in &p.exclusions {
             actions.extend(exclusion_ctls(rules, tags, target)?);
         }
+        actions.extend(rule_action_ctls(p)?);
         let mut paths = Vec::new();
         if let Some(prefix) = &scope.llm {
             ensure!(

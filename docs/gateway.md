@@ -378,7 +378,8 @@ later layer winning:
 Each attachment contributes its profile first (after the profiles that
 one starts from), then its own keys. Tables merge key by key. Scalars and
 lists replace what came before, except `waf.disable_rules`,
-`waf.exclusions`, `llm.patterns` and `api.endpoints`, which append. A
+`waf.exclusions`, `waf.rule_actions`, `llm.patterns` and `api.endpoints`,
+which append. A
 route without an attachment of its own has its site's. The site's
 `profile`, though, applies only to its routes of the site's kind: a route
 of another kind (the `llm` route `/ai/` above) starts from its own kind's
@@ -2701,6 +2702,7 @@ rules = ["200002-200016"]               # the default
 | `waf.paranoia`, `waf.anomaly_threshold` | CRS paranoia level 1-4, inbound anomaly threshold |
 | `waf.disable_rules` | rule IDs or ranges turned off (`"942100"`, `"942100-942199"`) |
 | `waf.exclusions` | `{ rules or tags, target }`: a variable (`ARGS:search`, `REQUEST_COOKIES:session`) the listed rules (single IDs) or the rules with the listed CRS tags (`attack-xss`) do not read. No `path`: an exclusion for some paths is set on the route that serves them, so it covers exactly the requests that route serves (add a route, with the site's upstreams, where the paths have none) |
+| `waf.rule_actions` | `{ rules or tags, action }`: what a match does instead of what the rule says ([Rule actions](#rule-actions)); appends across layers |
 | `waf.allowed_methods`, `waf.allowed_content_types` | replace the scope's default lists ([WAF](#waf); gRPC sites keep gRPC's content types) |
 | `waf.uploads` | `{ mode, extensions }`: the file types uploads may have; absent, any ([Uploads and raw bodies](#uploads-and-raw-bodies)) |
 | `waf.raw_body` | `true`: the request body is a file's bytes, not read as fields ([Uploads and raw bodies](#uploads-and-raw-bodies)) |
@@ -2758,6 +2760,41 @@ floor: waf.mode >= detect, CRS classes [protocol], rules ["200002-200016"]
 
 The audit log records the site, route and profile of each WAF decision
 (`site`, `route`, `profile`).
+
+### Rule actions
+
+`waf.rule_actions` gives some rules another action than their own, as a
+managed rule set's per-rule overrides do:
+
+```toml
+[sites.shop]
+waf = { rule_actions = [
+    { tags = ["attack-xss"], action = "challenge" },
+    { rules = ["942100-942199"], action = "log" },
+    { rules = ["920310"], action = "block" },
+] }
+```
+
+| `action` | What a match does |
+| --- | --- |
+| `log` | recorded (audit, metrics, rule statistics, the request log) and nothing else: **it adds nothing to the CRS anomaly score** (its `setvar`s of score variables are skipped) and refuses nothing |
+| `challenge` | as `log`, and the request must hold a browser-challenge clearance ([Bots](#bots)): a page load without one gets the proof-of-work page, any other request 403 `challenge_required`. A request another rule refuses is refused all the same, clearance or not |
+| `block` | refused at once with 403, whatever the anomaly score |
+
+`rules` are IDs or ranges; `tags` reach the detection rules (those with a
+severity) that carry them, not the CRS's setup or blocking rules. A rule
+named by ID takes the ID's action over any tag's; among several, the
+strictest wins (`block`, `challenge`, `log`). `log` and `challenge` weaken
+rules, so the floor refuses them for its `rules` and CRS classes (and a tag
+never reaches a floor rule), and for the CRS's setup and blocking rules.
+Under a capability in `detect` (`waf.crs.mode`, `waf.semantic.mode`) its
+rules' `challenge` and `block` are ignored; under `waf.mode = "detect"`
+every verdict is only recorded. A `challenge` rule of the response phases
+refuses the response (there is no one to challenge once the request has been
+served). There is no condition on a request property (method, header,
+address) for an exclusion or an action: scope them by route, or use
+`[[rules]]` for a client's address. `wafi-gateway check --explain` lists
+each scope's actions.
 
 ### Uploads and raw bodies
 

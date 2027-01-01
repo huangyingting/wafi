@@ -1414,3 +1414,132 @@ async fn websocket_upgrade_with_body_cannot_bypass_waf_phase2() {
         );
     }
 }
+
+/// `waf.rule_actions`: `challenge` asks a browser for a proof of work and
+/// refuses other clients, `log` records without refusing, `block` refuses
+/// below the anomaly threshold; a clearance passes a challenge, not a block.
+#[tokio::test]
+async fn waf_rule_actions_log_challenge_and_block() {
+    let gw = Gateway::start(
+        r#"
+        [challenge]
+        difficulty = 8
+
+        [sites.app]
+        waf = { rule_actions = [
+            { tags = ["attack-sqli"], action = "challenge" },
+            { rules = ["941100-941999"], action = "log" },
+            { rules = ["920310"], action = "block" },
+        ] }
+        "#,
+        |_| {},
+    )
+    .await;
+    const CLIENT: &str = "198.51.100.40";
+    const UA: &str = "Mozilla/5.0 Firefox/130";
+    let request = |method: reqwest::Method, path: &str, navigate: bool, cookie: Option<&str>| {
+        let mut r = gw
+            .http
+            .request(method, format!("{}{path}", gw.url))
+            .header("host", "app.test")
+            .header("x-forwarded-for", CLIENT)
+            .header("user-agent", UA)
+            .header("accept", if navigate { "text/html" } else { "*/*" });
+        if let Some(cookie) = cookie {
+            r = r.header("cookie", cookie);
+        }
+        r
+    };
+    let get = |path: &'static str, navigate, cookie: Option<String>| {
+        request(reqwest::Method::GET, path, navigate, cookie.as_deref()).send()
+    };
+    const XSS: &str = "/search?q=%3Cscript%3Ealert(1)%3C%2Fscript%3E";
+
+    // Logged, not refused.
+    assert_eq!(get(XSS, true, None).await.unwrap().status(), 200);
+
+    // Challenged: a page for a browser, the requirement for others.
+    let page = get(SQLI, true, None).await.unwrap();
+    assert_eq!(page.status(), 403);
+    let html = page.text().await.unwrap();
+    let token = html
+        .split("name=\"token\" value=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("a challenge page")
+        .to_string();
+    let api = get(SQLI, false, None).await.unwrap();
+    assert_eq!(api.status(), 403);
+    assert_eq!(api.headers()["x-wafi-challenge-required"], "pow");
+
+    let solved = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .post(format!("{}/.wafi/challenge", gw.url))
+        .header("host", "app.test")
+        .header("x-forwarded-for", CLIENT)
+        .header("user-agent", UA)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(
+            wafi_common::form::to_string([
+                ("token", token.clone()),
+                ("nonce", solve(&token)),
+                ("return", "/".into()),
+            ])
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(solved.status(), 303);
+    let set_cookie = solved.headers()["set-cookie"].to_str().unwrap().to_string();
+    let cookie = set_cookie.split(';').next().unwrap().to_string();
+
+    let through = get(SQLI, true, Some(cookie.clone())).await.unwrap();
+    assert_eq!(through.status(), 200);
+
+    // The body is inspected all the same after a challenged head: a clearance
+    // passes the challenge, not what else is refused.
+    let post = |body: &'static str, cookie: Option<String>| {
+        request(reqwest::Method::POST, SQLI, true, cookie.as_deref())
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+    };
+    let clean = post("f=report", Some(cookie.clone())).await.unwrap();
+    assert_eq!(clean.status(), 200);
+    let traversal = post("f=..%2F..%2F..%2Fetc%2Fpasswd", Some(cookie.clone()))
+        .await
+        .unwrap();
+    assert_eq!(traversal.status(), 403);
+    assert!(traversal.headers().get("x-wafi-challenge-required").is_none());
+    assert!(!traversal.text().await.unwrap().contains("name=\"token\""));
+    // Without one, the page.
+    let page = post("f=report", None).await.unwrap();
+    assert_eq!(page.status(), 403);
+    assert!(page.text().await.unwrap().contains("name=\"token\""));
+
+    // A block action refuses below the threshold (920310, an empty Accept).
+    let bare = gw
+        .http
+        .get(format!("{}/", gw.url))
+        .header("host", "app.test")
+        .header("x-forwarded-for", CLIENT)
+        .header("user-agent", UA)
+        .header("accept", "")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bare.status(), 403);
+
+    let audit = gw.audit().await;
+    for action in ["challenge", "detect", "block"] {
+        assert!(
+            audit
+                .iter()
+                .any(|e| e["source"] == "waf" && e["action"] == action),
+            "{action}"
+        );
+    }
+}

@@ -106,6 +106,11 @@ pub fn denial_error(denial: &Denial) -> ErrorInfo<'static> {
             "ip_rate_limit",
             "too many requests from this address",
         ),
+        (_, "challenge") => (
+            Category::Blocked,
+            "challenge_required",
+            CHALLENGE_REQUIRED,
+        ),
         (_, "rate_limit") => (
             Category::RateLimited,
             "rate_limited",
@@ -132,13 +137,49 @@ pub fn denial_error(denial: &Denial) -> ErrorInfo<'static> {
 
 /// A refusal of the security layer, in the site's format.
 pub fn denial_response(denial: &Denial, handler: Option<&dyn SiteHandler>) -> Response {
+    if denial.action == "challenge" {
+        return challenge_required(handler);
+    }
     crate::refusal::mark(render_error(handler, &denial_error(denial)))
+}
+
+/// [`denial_response`], with the proof-of-work page for a page load the WAF
+/// challenges.
+pub(crate) fn waf_refusal(
+    app: &App,
+    ctx: &RequestContext,
+    (uri, headers): (&Uri, &HeaderMap),
+    denial: &Denial,
+    handler: Option<&dyn SiteHandler>,
+) -> Response {
+    if denial.action == "challenge" {
+        return challenge_answer(app, ctx, (uri, headers), handler);
+    }
+    denial_response(denial, handler)
+}
+
+/// Whether the request holds a clearance of the browser challenge.
+fn cleared(app: &App, ctx: &RequestContext, headers: &HeaderMap) -> bool {
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    crate::security::challenge::cookie_value(headers).is_some_and(|cookie| {
+        app.security.challenger.cleared(
+            cookie,
+            ctx.ip,
+            user_agent,
+            crate::security::state::now(),
+        )
+    })
 }
 
 /// Count, log and audit a WAF verdict, under the mode and scope of the
 /// request (its site and route, #175). Returns the request log tag and, in
-/// block mode, the denial (already audited and counted toward auto-ban). A
-/// verdict of capabilities in `detect` only is recorded, never refused.
+/// block mode, the denial (already audited and, for a block, counted toward
+/// auto-ban). A verdict of capabilities in `detect` only is recorded, never
+/// refused. A `challenge` verdict is denied (action `challenge`) unless the
+/// request holds a clearance.
 pub async fn waf_verdict(
     app: &App,
     ctx: &RequestContext,
@@ -165,7 +206,9 @@ pub async fn waf_verdict(
     let shown = app.security.audit.redacted_path(uri.path());
     let path = truncate_str(&shown, 200);
     tracing::warn!(%ip, site = ?ctx.site, mode = mode.as_str(), rules = %rules, path = %path, request_id = %ctx.request_id, "WAF match");
-    let block = mode == Mode::Block;
+    let block = mode == Mode::Block && !verdict.challenge;
+    let passed = mode == Mode::Block && verdict.challenge && cleared(app, ctx, headers);
+    let challenged = mode == Mode::Block && verdict.challenge && !passed;
     let site = scope
         .map(|s| &*s.site)
         .or(ctx.site.as_deref())
@@ -195,10 +238,21 @@ pub async fn waf_verdict(
         method,
         uri,
         headers,
-        if block { "block" } else { "detect" },
+        match (block, challenged) {
+            (true, _) => "block",
+            (_, true) => "challenge",
+            _ => "detect",
+        },
         source,
-        if block { verdict.status } else { 0 },
+        match (block, challenged) {
+            (true, _) => verdict.status,
+            (_, true) => 403,
+            _ => 0,
+        },
     );
+    if passed {
+        event = event.detail("challenge passed");
+    }
     event.waf_rules = verdict.rules.clone();
     if let Some(scope) = scope {
         event.route = scope.route.as_deref().map(str::to_string);
@@ -206,14 +260,18 @@ pub async fn waf_verdict(
     }
     event.profile = Some(app.security.policy.load().profile_of(scope).to_string());
     app.security.refused(event, ip, block).await;
-    let denial = block.then_some(Denial {
-        status: verdict.status,
+    if challenged {
+        app.metrics.rejected.with_label_values(&["challenge"]).inc();
+    }
+    let denial = (block || challenged).then_some(Denial {
+        status: if challenged { 403 } else { verdict.status },
         source: "waf",
         rule: None,
-        action: "block",
+        action: if challenged { "challenge" } else { "block" },
         retry_after: None,
     });
-    (format!("{}:{rules}", mode.as_str()), denial)
+    let tag = if challenged { "challenge" } else { mode.as_str() };
+    (format!("{tag}:{rules}"), denial)
 }
 
 /// What a challenged request that is no page load is told.
@@ -273,6 +331,18 @@ pub(crate) fn challenge_response(
         .audit
         .record(policy.with_category(event.rule(rule), ctx.ip));
     app.metrics.rejected.with_label_values(&["challenge"]).inc();
+    challenge_answer(app, ctx, (uri, headers), handler)
+}
+
+/// The proof-of-work page for a page load, a refusal naming the challenge
+/// for anything else.
+fn challenge_answer(
+    app: &App,
+    ctx: &RequestContext,
+    (uri, headers): (&Uri, &HeaderMap),
+    handler: Option<&dyn SiteHandler>,
+) -> Response {
+    let policy = app.security.policy.load();
     if !is_browser_navigation(headers) {
         return challenge_required(handler);
     }
@@ -2105,6 +2175,9 @@ async fn guarded_inner(
         } else {
             waf.check_body_with(&head, b"", &kinds)
         };
+        // A challenge the client passed is reported once, by the body phase.
+        let verdict = verdict
+            .filter(|v| !(has_body && v.challenge && cleared(app, &ctx, req.headers())));
         if let Some(verdict) = verdict {
             ensure_request_id(&mut ctx);
             let (tag, denial) = Box::pin(waf_verdict(
@@ -2189,7 +2262,7 @@ async fn guarded_inner(
         (_, "rate_limit") => "rule_rate_limit",
         _ => "rule",
     };
-    let response = denial_response(&denial, handler);
+    let response = waf_refusal(app, &ctx, (req.uri(), req.headers()), &denial, handler);
     let response = refused(
         gw,
         handler,
