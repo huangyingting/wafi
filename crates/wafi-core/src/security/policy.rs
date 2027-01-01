@@ -1350,9 +1350,11 @@ impl Policy {
         trusted_feed_urls: Option<&HashSet<String>>,
         previous: Option<&Policy>,
     ) -> anyhow::Result<Self> {
+        // Each table is split into shards (eight a core): with only a few
+        // keys in each, a busy key goes when a new one lands beside it.
         ensure!(
-            file.limits.counter_keys >= 1_000,
-            "limits.counter_keys must be at least 1000"
+            file.limits.counter_keys >= 65_536,
+            "limits.counter_keys must be at least 65536"
         );
         let mut watched = Vec::new();
         // The export token file is watched: a rotated token reloads.
@@ -2212,7 +2214,7 @@ mod tests {
         let bursty = rate("{ requests = 5, window_secs = 60, burst = 20 }").unwrap();
         assert_eq!(bursty.burst, 20);
         assert!(rate("{ requests = 5, window_secs = 60, burst = 0 }").is_err());
-        let small: PolicyFile = toml::from_str("[limits]\ncounter_keys = 999\n").unwrap();
+        let small: PolicyFile = toml::from_str("[limits]\ncounter_keys = 65535\n").unwrap();
         assert!(
             Policy::compile(
                 small,

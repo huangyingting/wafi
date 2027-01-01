@@ -2514,7 +2514,7 @@ fixed windows.
 
 Each table of buckets and counters holds a bounded number of keys: those of
 rules (with the reputation, under-attack and throttle rates) and of events
-`[limits] counter_keys` (default 500000, at least 1000), the per-address
+`[limits] counter_keys` (default 500000, at least 65536), the per-address
 budget, TCP and UDP 500000. A key longer than 128 bytes is kept as its start
 and a hash. When a table is full the keys used least go first (a returning key starts with a full
 bucket), counted by `wafi_gateway_counter_evictions_total{table}` (`rule`,

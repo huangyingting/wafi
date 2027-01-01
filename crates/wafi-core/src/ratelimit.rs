@@ -356,11 +356,12 @@ mod tests {
     /// key being limited stays in it.
     #[test]
     fn a_flood_of_keys_is_bounded_and_keeps_the_limited_one() {
-        let buckets: Buckets<String> = Buckets::new(1_000);
+        // The smallest bound the policy accepts.
+        let buckets: Buckets<String> = Buckets::new(65_536);
         let rate = Rate::new(1, 3600);
         assert!(take(&buckets, rate, 0));
         assert!(!take(&buckets, rate, 0));
-        for i in 0..20_000 {
+        for i in 0..200_000 {
             let key = format!("flood{i}");
             assert!(
                 buckets
@@ -371,9 +372,9 @@ mod tests {
                 assert!(!take(&buckets, rate, 0), "evicted after {i} keys");
             }
         }
-        assert!(buckets.len() <= 1_000, "{}", buckets.len());
+        assert!(buckets.len() <= 65_536, "{}", buckets.len());
         let evicted = buckets.take_evictions();
-        assert!(evicted >= 19_000, "{evicted}");
+        assert!(evicted >= 134_000, "{evicted}");
         assert_eq!(buckets.take_evictions(), 0);
     }
 
