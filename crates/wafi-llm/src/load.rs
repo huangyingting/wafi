@@ -275,6 +275,26 @@ pub fn prefix_key(endpoint: Endpoint, body: &Value, max_bytes: usize) -> Option<
             },
             _ => {}
         },
+        Endpoint::Responses => {
+            if let Some(instructions) = body.get("instructions") {
+                prefix.message("system", Some(instructions));
+            }
+            match body.get("input")? {
+                Value::String(text) => prefix.feed(text.as_bytes()),
+                Value::Array(items) => {
+                    for item in items {
+                        let role = item.get("role").and_then(Value::as_str).unwrap_or("");
+                        prefix.message(role, item.get("content"));
+                        if role == "user" || prefix.left == 0 {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // No prefix cache to share: an embedding is one forward pass.
+        Endpoint::Embeddings => return None,
     }
     if !prefix.fed {
         return None;

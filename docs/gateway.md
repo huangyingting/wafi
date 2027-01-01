@@ -1978,11 +1978,12 @@ listed tenants, Entra's keys, the `tid` claim and the object ID as subject
 ### LLM routing
 
 `llm` sites and routes (in `wafi-gateway` only) serve the OpenAI API
-(`/v1/chat/completions`, `/v1/completions`, `/v1/models`) and
+(`/v1/chat/completions`, `/v1/completions`, [`/v1/embeddings` and
+`/v1/responses`](#embeddings-and-responses), `/v1/models`) and
 [`/v1/usage`](#a-callers-limits-and-usage), the same under
 `/openai/v1/`, the Azure OpenAI form
 (`/openai/deployments/{name}/chat/completions?api-version=...`, and
-`.../completions`), and a public `/healthz`. Clients name a public model;
+`.../completions`, `.../embeddings`), and a public `/healthz`. Clients name a public model;
 the gateway sends the request to a pool of your own OpenAI-compatible
 servers or to an external provider:
 
@@ -2041,6 +2042,31 @@ quarter at 1,000 streams (21 against 28 µs; the 99th percentile of the time
 to the first token no worse) and added about 10 ms to the 99th percentile
 of the gap between tokens; 10 ms gained nothing (2026-12-29;
 [evaluation.md](benchmarks/evaluation.md#l1-streamed-completions-and-stream-write-coalescing-2026-12-29)).
+
+#### Embeddings and Responses
+
+`/v1/embeddings` and `/v1/responses` take the same authentication, model
+access, quotas, usage accounting, routing and WAF as chat completions, and
+the same `[llm]` protection:
+
+- **Embeddings**: `input` is a string, a list of strings (at most 2048) or
+  token IDs. With input protection on, token IDs are refused (their text is
+  unknown) and the strings are judged as a batch of prompts, so a large
+  batch can exceed the injection model's window and be refused. With output
+  protection on, an answer that holds anything but vectors is refused.
+- **Responses**: everything the model sees must be in the request. The
+  gateway shares one backend credential between callers, so it refuses what
+  would reach state or tools on the backend: `previous_response_id`,
+  `conversation`, `prompt` (stored templates), `store: true`, `background`,
+  `include`, `item_reference` items, file IDs, and tools other than
+  `function` and `custom` (web and file search, code, MCP servers). It sends
+  `store: false`. With input protection on, images, files and encrypted
+  reasoning are refused; with output protection on, `stream: true` is
+  refused (`streaming_not_inspectable`), as the stream filter reads only
+  completion chunks.
+
+Backends must serve the endpoint (vLLM has `/v1/embeddings` for embedding
+models and `/v1/responses` in recent versions).
 
 #### Choosing a pool's node
 

@@ -12,19 +12,22 @@ pub struct Usage {
 
 impl Usage {
     pub fn from_value(v: &Value) -> Option<Self> {
-        let usage = v.get("usage")?;
+        // The Responses API names the counts differently, and its streams
+        // report them inside the final event's `response`.
+        let usage = v.get("usage").or_else(|| v.pointer("/response/usage"))?;
         if usage.is_null() {
             return None;
         }
+        let count = |a: &str, b: &str| {
+            usage
+                .get(a)
+                .or_else(|| usage.get(b))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        };
         Some(Self {
-            prompt_tokens: usage
-                .get("prompt_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            completion_tokens: usage
-                .get("completion_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
+            prompt_tokens: count("prompt_tokens", "input_tokens"),
+            completion_tokens: count("completion_tokens", "output_tokens"),
         })
     }
 }

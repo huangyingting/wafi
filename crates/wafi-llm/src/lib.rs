@@ -13,6 +13,7 @@ pub mod metrics;
 pub mod node_table;
 pub mod nodes;
 pub mod proxy;
+mod responses;
 pub mod routing;
 pub mod sse;
 pub mod usage;
@@ -278,10 +279,18 @@ fn api_router(llm: Weak<Llm>) -> Router {
         .route("/v1/usage", get(proxy::usage))
         .route("/v1/chat/completions", post(proxy::completions))
         .route("/v1/completions", post(proxy::completions))
+        .route("/v1/embeddings", post(proxy::completions))
+        .route("/v1/responses", post(proxy::completions))
         // Azure OpenAI URL styles, so Azure OpenAI SDKs work unchanged.
         .route("/openai/v1/models", get(proxy::list_models))
         .route("/openai/v1/chat/completions", post(proxy::completions))
         .route("/openai/v1/completions", post(proxy::completions))
+        .route("/openai/v1/embeddings", post(proxy::completions))
+        .route("/openai/v1/responses", post(proxy::completions))
+        .route(
+            "/openai/deployments/{deployment}/embeddings",
+            post(proxy::completions),
+        )
         .route(
             "/openai/deployments/{deployment}/chat/completions",
             post(proxy::completions),

@@ -9,6 +9,7 @@ pub mod injection;
 pub mod injection_model;
 pub mod normalize;
 
+mod api_shapes;
 mod cross_scan;
 mod encoded;
 mod request;

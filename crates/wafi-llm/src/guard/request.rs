@@ -11,7 +11,7 @@ use super::schema::*;
 use super::{Blocked, LlmGuard, Mode, Report, unescape_json_with_map};
 
 impl LlmGuard {
-    fn has_input_guards(&self) -> bool {
+    pub(super) fn has_input_guards(&self) -> bool {
         !self.input.is_empty()
             || self.injection != Mode::Off
             || self.injection_model.is_some()

@@ -164,6 +164,8 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
+        .route("/v1/embeddings", post(embeddings))
+        .route("/v1/responses", post(responses))
         .with_state(state)
 }
 
@@ -235,6 +237,91 @@ async fn completions(
     Json(body): Json<Value>,
 ) -> Response {
     generate(state, headers, body, Kind::Text).await
+}
+
+/// One small vector per input, from its length.
+async fn embeddings(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return error(StatusCode::UNAUTHORIZED, "invalid API key");
+    }
+    if body.get("model").and_then(Value::as_str) != Some(state.args.model.as_str()) {
+        return error(StatusCode::NOT_FOUND, "the model does not exist");
+    }
+    let inputs: Vec<&str> = match body.get("input") {
+        Some(Value::String(s)) => vec![s],
+        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    let tokens: usize = inputs.iter().map(|s| s.split_whitespace().count()).sum();
+    let data: Vec<Value> = inputs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| json!({"object": "embedding", "index": i, "embedding": [s.len(), 0.5, -0.5]}))
+        .collect();
+    state.counters.completed.fetch_add(1, Ordering::Relaxed);
+    Json(json!({
+        "object": "list", "data": data, "model": state.args.model,
+        "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
+    }))
+    .into_response()
+}
+
+/// The Responses API: the input echoed back as the answer.
+async fn responses(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return error(StatusCode::UNAUTHORIZED, "invalid API key");
+    }
+    if body.get("model").and_then(Value::as_str) != Some(state.args.model.as_str()) {
+        return error(StatusCode::NOT_FOUND, "the model does not exist");
+    }
+    // Stored responses would be shared between the gateway's callers.
+    if body.get("store").and_then(Value::as_bool) != Some(false) {
+        return error(StatusCode::BAD_REQUEST, "expected store=false");
+    }
+    let text = match body.get("input") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|i| i.get("content").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    };
+    let tokens = text.split_whitespace().count();
+    let usage = json!({
+        "input_tokens": tokens, "output_tokens": tokens, "total_tokens": 2 * tokens,
+    });
+    let id = format!("resp_{}", state.args.node_id);
+    let response = json!({
+        "id": id, "object": "response", "created_at": wafi_common::util::unix_now() as u64,
+        "status": "completed", "model": state.args.model,
+        "output": [{"type": "message", "id": "msg_1", "status": "completed", "role": "assistant",
+            "content": [{"type": "output_text", "text": text, "annotations": []}]}],
+        "usage": usage,
+    });
+    state.counters.completed.fetch_add(1, Ordering::Relaxed);
+    if body.get("stream").and_then(Value::as_bool) != Some(true) {
+        return Json(response).into_response();
+    }
+    let events = [
+        json!({"type": "response.output_text.delta", "delta": text}),
+        json!({"type": "response.completed", "response": response}),
+    ]
+    .iter()
+    .map(|e| {
+        let name = e.get("type").and_then(Value::as_str).unwrap_or_default();
+        format!("event: {name}\ndata: {e}\n\n")
+    })
+    .collect::<String>();
+    ([(header::CONTENT_TYPE, "text/event-stream")], events).into_response()
 }
 
 /// Approximate token count: whitespace-separated words of all prompt text.

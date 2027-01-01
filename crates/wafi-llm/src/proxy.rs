@@ -162,13 +162,15 @@ fn estimate_prompt_tokens(json: &Value) -> u64 {
         "tools",
         "functions",
         "prediction",
+        "input",
+        "instructions",
     ] {
         if let Some(v) = map.get(key) {
             bytes = bytes.saturating_add(sum_json_string_bytes(v));
         }
     }
     let mut token_ids = 0u64;
-    for key in ["prompt", "prompt_token_ids"] {
+    for key in ["prompt", "prompt_token_ids", "input"] {
         if let Some(v) = map.get(key) {
             token_ids = token_ids.saturating_add(count_token_id_elements(v));
         }
@@ -536,6 +538,10 @@ pub async fn completions(
     }
     let endpoint = if path.ends_with("/chat/completions") {
         Endpoint::Chat
+    } else if path.ends_with("/embeddings") {
+        Endpoint::Embeddings
+    } else if path.ends_with("/responses") {
+        Endpoint::Responses
     } else {
         Endpoint::Completion
     };
@@ -625,7 +631,7 @@ pub async fn completions(
         .part_for::<LlmGuard>("llm", scope.as_ref());
     if let Some(guard) = &guard {
         match guard
-            .inspect_request_for(&mut json, &app.imds, &key.id)
+            .inspect_api_request_for(endpoint, &mut json, &app.imds, &key.id)
             .await
         {
             Ok(report) if !report.is_empty() => {
@@ -675,6 +681,27 @@ pub async fn completions(
         }
     }
 
+    // A stream of Responses events is not one the output filter reads.
+    if stream
+        && endpoint == Endpoint::Responses
+        && guard.as_ref().is_some_and(|g| g.inspects_output())
+    {
+        fin.refund_precharge = true;
+        return reject(
+            fin,
+            StatusCode::BAD_REQUEST,
+            "streaming_not_inspectable",
+            "invalid_request_error",
+            "streamed responses cannot be inspected here: send stream=false, \
+             or use chat completions",
+        );
+    }
+    if endpoint == Endpoint::Responses {
+        // Nothing is kept on the backend: a stored response could be read by
+        // another caller of the same credential.
+        json["store"] = Value::Bool(false);
+    }
+
     // Log probabilities would repeat what output protection takes out.
     if let Some(guard) = &guard
         && guard.strip_logprob_params(&mut json)
@@ -685,7 +712,7 @@ pub async fn completions(
     // Always ask streams for usage so tokens are accounted; remember whether
     // the client wanted to see that chunk.
     let mut client_wants_usage = true;
-    if stream {
+    if stream && matches!(endpoint, Endpoint::Chat | Endpoint::Completion) {
         client_wants_usage = json
             .pointer("/stream_options/include_usage")
             .and_then(Value::as_bool)
@@ -791,10 +818,7 @@ impl Upstream {
     }
 
     fn url(&self, endpoint: Endpoint) -> String {
-        let suffix = match endpoint {
-            Endpoint::Chat => "chat/completions",
-            Endpoint::Completion => "completions",
-        };
+        let suffix = endpoint.path();
         match self {
             Upstream::Node(g) => format!("{}/v1/{suffix}", g.node().base_url),
             Upstream::Provider(p) => format!("{}/{suffix}", p.base_url),
@@ -1083,13 +1107,17 @@ async fn attempt(
             .or_else(|| {
                 Some(Usage {
                     prompt_tokens: fin.est_prompt_tokens,
-                    completion_tokens: (body.len() as u64).div_ceil(4).max(1),
+                    // Vectors are not generated tokens.
+                    completion_tokens: if endpoint == Endpoint::Embeddings {
+                        0
+                    } else {
+                        (body.len() as u64).div_ceil(4).max(1)
+                    },
                 })
             });
         let body = match guard.filter(|g| g.inspects_output()) {
-            Some(guard) => match parsed_body {
-                Ok(mut value @ Value::Object(_)) => {
-                    let report = guard.inspect_completion(&mut value, &app.imds).await;
+            Some(guard) => match inspect_output(guard, endpoint, parsed_body, &app.imds).await {
+                Some((value, report)) => {
                     if !report.is_empty() {
                         let action = if report.findings.iter().any(|f| f.starts_with("block:")) {
                             "block"
@@ -1101,7 +1129,7 @@ async fn attempt(
                     }
                     Bytes::from(wafi_common::json::to_vec(&value).unwrap_or_default())
                 }
-                _ => {
+                None => {
                     // Fail closed when output guardrails are active and the
                     // backend returned non-JSON or a non-object JSON payload.
                     audit_llm(
@@ -1194,6 +1222,29 @@ async fn attempt(
         out = out.header("x-request-id", id);
     }
     Ok(out.body(body).unwrap())
+}
+
+/// A non-streamed answer after output protection; `None` when it is not of
+/// the endpoint's shape, so cannot be inspected.
+async fn inspect_output<E>(
+    guard: &LlmGuard,
+    endpoint: Endpoint,
+    parsed: Result<Value, E>,
+    imds: &wafi_http::client::Client,
+) -> Option<(Value, crate::guard::Report)> {
+    let mut value = parsed.ok().filter(Value::is_object)?;
+    let report = match endpoint {
+        Endpoint::Chat | Endpoint::Completion => guard.inspect_completion(&mut value, imds).await,
+        Endpoint::Responses => guard.inspect_response_object(&mut value, imds).await?,
+        // Vectors hold no generated text; anything else in the answer could.
+        Endpoint::Embeddings => {
+            if !crate::responses::is_embeddings_answer(&value) {
+                return None;
+            }
+            crate::guard::Report::default()
+        }
+    };
+    Some((value, report))
 }
 
 /// The stream copied by a task of its own, through a channel: for Content

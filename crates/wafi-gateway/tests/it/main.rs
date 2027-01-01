@@ -20,6 +20,7 @@ mod grpc;
 mod grpc_framing;
 mod h2_response_framing;
 mod identity_headers;
+mod llm_endpoints;
 mod llm_guard;
 mod modules;
 mod plugins;
