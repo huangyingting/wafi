@@ -167,6 +167,17 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == b"\r\n")
 }
 
+/// Where the line at the start of `buf` ends, once it has all come. One of
+/// `max` bytes or more (without its CRLF) is refused, however it arrived.
+fn line_end(buf: &[u8], max: usize) -> Result<Option<usize>, ()> {
+    match find_crlf(buf) {
+        Some(end) if end < max => Ok(Some(end)),
+        Some(_) => Err(()),
+        None if buf.len() > max => Err(()),
+        None => Ok(None),
+    }
+}
+
 #[inline]
 fn is_redis_inline_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
@@ -319,7 +330,8 @@ enum RedisClientScan {
     },
 }
 
-/// The longest `*N` or `$N` line of a client command, without its CRLF.
+/// A length or count line (`*N`, `$N`), without its CRLF, is shorter than
+/// this, from either side.
 const MAX_LENGTH_LINE: usize = 64;
 
 /// Incrementally parse one complete RESP2 client command (multibulk `*N\r\n...`
@@ -340,17 +352,9 @@ fn parse_redis_command_incremental(
         if buf[0] != b'*' {
             *scan = Some(RedisClientScan::Inline { scanned: 0 });
         } else {
-            let Some(first_crlf) = find_crlf(buf) else {
-                return if buf.len() > MAX_LENGTH_LINE {
-                    Err(())
-                } else {
-                    Ok(None)
-                };
+            let Some(first_crlf) = line_end(buf, MAX_LENGTH_LINE)? else {
+                return Ok(None);
             };
-            // The same bound however the line arrived.
-            if first_crlf >= MAX_LENGTH_LINE {
-                return Err(());
-            }
             let count_str = std::str::from_utf8(&buf[1..first_crlf]).map_err(|_| ())?;
             let count: i64 = count_str.parse().map_err(|_| ())?;
             if count <= 0 {
@@ -425,16 +429,9 @@ fn parse_redis_command_incremental(
                 if buf[*pos] != b'$' {
                     return Err(());
                 }
-                let Some(rel_crlf) = find_crlf(&buf[*pos..]) else {
-                    return if buf.len() - *pos > MAX_LENGTH_LINE {
-                        Err(())
-                    } else {
-                        Ok(None)
-                    };
+                let Some(rel_crlf) = line_end(&buf[*pos..], MAX_LENGTH_LINE)? else {
+                    return Ok(None);
                 };
-                if rel_crlf >= MAX_LENGTH_LINE {
-                    return Err(());
-                }
                 let len_str =
                     std::str::from_utf8(&buf[*pos + 1..*pos + rel_crlf]).map_err(|_| ())?;
                 let bulk_len: i64 = len_str.parse().map_err(|_| ())?;
@@ -617,12 +614,8 @@ impl RedisReplyFramer {
         match prefix {
             // Simple line replies: +OK, -ERR, :123, _ (null), #t/#f, ,1.23, (bignum
             b'+' | b'-' | b':' | b'_' | b'#' | b',' | b'(' => {
-                let Some(crlf) = find_crlf(buf) else {
-                    return if buf.len() > MAX_INSPECT_FRAME {
-                        Err(())
-                    } else {
-                        Ok(RedisReplyStep::NeedMore)
-                    };
+                let Some(crlf) = line_end(buf, MAX_INSPECT_FRAME)? else {
+                    return Ok(RedisReplyStep::NeedMore);
                 };
                 if at_top {
                     self.top_is_err = prefix == b'-';
@@ -638,12 +631,8 @@ impl RedisReplyFramer {
             }
             // Bulk strings ($), blob errors (!), verbatim strings (=)
             b'$' | b'!' | b'=' => {
-                let Some(crlf) = find_crlf(buf) else {
-                    return if buf.len() > 64 {
-                        Err(())
-                    } else {
-                        Ok(RedisReplyStep::NeedMore)
-                    };
+                let Some(crlf) = line_end(buf, MAX_LENGTH_LINE)? else {
+                    return Ok(RedisReplyStep::NeedMore);
                 };
                 let len_str = std::str::from_utf8(&buf[1..crlf]).map_err(|_| ())?;
                 let n: i64 = len_str.parse().map_err(|_| ())?;
@@ -678,12 +667,8 @@ impl RedisReplyFramer {
             }
             // RESP3 attribute prefix (`|N\r\n` + 2*N key/val elements + wrapped reply).
             b'|' => {
-                let Some(crlf) = find_crlf(buf) else {
-                    return if buf.len() > 64 {
-                        Err(())
-                    } else {
-                        Ok(RedisReplyStep::NeedMore)
-                    };
+                let Some(crlf) = line_end(buf, MAX_LENGTH_LINE)? else {
+                    return Ok(RedisReplyStep::NeedMore);
                 };
                 let count_str = std::str::from_utf8(&buf[1..crlf]).map_err(|_| ())?;
                 let count: i64 = count_str.parse().map_err(|_| ())?;
@@ -709,12 +694,8 @@ impl RedisReplyFramer {
             }
             // Aggregate replies: arrays (*), sets (~), pushes (>), maps (% = 2*N)
             b'*' | b'~' | b'>' | b'%' => {
-                let Some(crlf) = find_crlf(buf) else {
-                    return if buf.len() > 64 {
-                        Err(())
-                    } else {
-                        Ok(RedisReplyStep::NeedMore)
-                    };
+                let Some(crlf) = line_end(buf, MAX_LENGTH_LINE)? else {
+                    return Ok(RedisReplyStep::NeedMore);
                 };
                 let count_str = std::str::from_utf8(&buf[1..crlf]).map_err(|_| ())?;
                 let count: i64 = count_str.parse().map_err(|_| ())?;
@@ -880,7 +861,13 @@ impl RedisInspector {
                 .with_label_values(&[self.policy.listener.as_str(), "redis"])
                 .inc();
         }
-        if let Some(RedisReplySlot::Upstream { started, is_auth }) = self.reply_queue.pop_front() {
+        // A reply nobody asked for leaves a queued refusal where it is.
+        if matches!(
+            self.reply_queue.front(),
+            Some(RedisReplySlot::Upstream { .. })
+        ) && let Some(RedisReplySlot::Upstream { started, is_auth }) =
+            self.reply_queue.pop_front()
+        {
             if is_auth {
                 self.pending_auth_cmds = self.pending_auth_cmds.saturating_sub(1);
             }
@@ -984,9 +971,11 @@ impl ProtocolInspector for RedisInspector {
                             "-ERR command '{cmd}' blocked by gateway policy\r\n"
                         ));
                         // Preserve exact pipeline reply ordering: emit immediately
-                        // when in unframed pubsub mode or when no upstream replies
-                        // are still pending ahead of it.
-                        if self.upstream_unframed || self.reply_queue.is_empty() {
+                        // when in unframed pubsub mode, or when no upstream reply
+                        // is pending ahead of it or partly sent to the client.
+                        if self.upstream_unframed
+                            || (self.reply_queue.is_empty() && self.reply_framer.is_idle())
+                        {
                             reply.put_slice(&err);
                         } else if self.reply_queue.len() < MAX_PENDING_TIMESTAMPS {
                             self.reply_queue.push_back(RedisReplySlot::Synthetic(err));
@@ -1395,6 +1384,55 @@ mod tests {
                 long.bytes().any(|b| split.on_client(&[b]).close),
                 "{long:?}"
             );
+        }
+    }
+
+    #[test]
+    fn redis_reply_lines_are_bounded_however_they_arrive() {
+        let raw = ProtocolPolicy {
+            read_only: true,
+            ..Default::default()
+        };
+        for long in [
+            format!("${:070}\r\nPONG\r\n", 4),
+            format!("*{:070}\r\n+a\r\n", 1),
+            format!("|{:070}\r\n+k\r\n+v\r\n+a\r\n", 1),
+            format!("+{}\r\n", "a".repeat(MAX_INSPECT_FRAME)),
+        ] {
+            let mut whole = inspector("redis-reply-long", &raw);
+            assert!(whole.on_upstream(long.as_bytes()).close, "{}", &long[..8]);
+            let mut split = inspector("redis-reply-long", &raw);
+            assert!(
+                long.as_bytes()
+                    .chunks(long.len() / 16 + 1)
+                    .chain([&b""[..]])
+                    .any(|read| split.on_upstream(read).close),
+                "{}",
+                &long[..8]
+            );
+        }
+    }
+
+    #[test]
+    fn redis_refusal_waits_for_a_server_frame_partly_sent() {
+        let raw = ProtocolPolicy {
+            read_only: true,
+            ..Default::default()
+        };
+        // A push, and a reply nobody asked for, cut before their last item.
+        for (head, tail) in [
+            (&b">2\r\n$10\r\ninvalidate\r\n"[..], &b"*-1\r\n"[..]),
+            (&b"*2\r\n+a\r\n"[..], &b"+b\r\n"[..]),
+        ] {
+            let mut insp = inspector("redis-midframe", &raw);
+            let mut out = insp.on_upstream(head).forward.to_vec();
+            let refused = insp.on_client(b"FLUSHALL\r\n");
+            assert!(refused.forward.is_empty());
+            out.extend_from_slice(&refused.reply_to_client);
+            out.extend_from_slice(&insp.on_upstream(tail).forward);
+            let frame = [head, tail].concat();
+            assert!(out.starts_with(&frame), "{out:?}");
+            assert!(out[frame.len()..].starts_with(b"-ERR command 'FLUSHALL'"));
         }
     }
 
