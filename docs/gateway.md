@@ -520,7 +520,7 @@ tcp_user_timeout_ms = 30000            # 0: the system's
 connect_patience_ms = 5000             # waiting for a restarting upstream (Sites, below)
 ```
 
-Only the upstream's own failures count against it. A request body that fails,
+Only an upstream's own failures count against its circuit. A request body that fails,
 is over the limit or stops coming is answered to the client (400, 413 or 408)
 and leaves the circuit as it was, as does an upstream that closes on a body
 its client held back for a second or more. While a body streams, the time
