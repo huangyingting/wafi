@@ -144,13 +144,18 @@ compare() {
   local env=("CARGO_TARGET_DIR=$ROOT/daily-compare" "COMPARE_SCALE=$SCALE" "COMPARE_SEED=$SEED"
     WAFI_TEST_STRICT=1)
   local missing=() var dir db f mmdb=${WAFI_TEST_MMDB:-$PERSIST/mmdb}
-  # DB-IP's free country and ASN databases (CC BY 4.0), this month's, as
-  # the nightly workflow fetches them.
+  # DB-IP's free country and ASN databases (CC BY 4.0), this month's (last
+  # month's until it appears), as the nightly workflow fetches them.
   mkdir -p "$mmdb"
+  local month this
+  this=$(date -u +%Y-%m)
   for db in country asn; do
     f=$mmdb/dbip-$db.mmdb
-    [ -s "$f" ] || curl -sSfL --retry 3 "https://download.db-ip.com/free/dbip-$db-lite-$(date -u +%Y-%m).mmdb.gz" \
-      | gunzip > "$f" || rm -f "$f"
+    for month in "$this" "$(date -u -d "$this-01 -1 day" +%Y-%m)"; do
+      [ -s "$f" ] && break
+      curl -sSfL --retry 3 "https://download.db-ip.com/free/dbip-$db-lite-$month.mmdb.gz" \
+        | gunzip > "$f.part" && mv "$f.part" "$f"
+    done
   done
   for v in "WAFI_TEST_DATA $TESTDATA" \
     "WAFI_TEST_JSON_SCHEMA $TESTDATA/json-schema-test-suite/validation" \

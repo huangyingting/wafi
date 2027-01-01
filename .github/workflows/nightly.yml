@@ -168,9 +168,16 @@ jobs:
           MONTH: ${{ steps.month.outputs.month }}
         run: |
           mkdir -p ~/wafi-mmdb
+          # A month's file appears some time into it: until then, last month's.
+          previous=$(date -u -d "$MONTH-01 -1 day" +%Y-%m)
           for db in country asn; do
             f=~/wafi-mmdb/dbip-$db.mmdb
-            [ -s "$f" ] || curl -sSfL --retry 3 "https://download.db-ip.com/free/dbip-$db-lite-$MONTH.mmdb.gz" | gunzip >"$f"
+            for month in "$MONTH" "$previous"; do
+              [ -s "$f" ] && break
+              curl -sSfL --retry 3 "https://download.db-ip.com/free/dbip-$db-lite-$month.mmdb.gz" |
+                gunzip >"$f.part" && mv "$f.part" "$f"
+            done
+            [ -s "$f" ]
           done
       # The guard model's files at the revision the gateway pins, each
       # checked against its digest in injection_model.rs (fetch.sh
