@@ -5,10 +5,12 @@
 //!   NUL, or a symbolic link that resolves outside it is not found.
 //! - A directory is served by its `index.html` (a path to it without the
 //!   trailing slash is redirected to one with it).
-//! - `Content-Type` by extension; `Last-Modified`, `If-Modified-Since` and
-//!   `If-Unmodified-Since`; one byte range (`Range`, `If-Range`), several
-//!   ignored; pre-compressed `.br` and `.gz` siblings when the client
-//!   accepts them.
+//! - `Content-Type` by extension; `Last-Modified` and a strong `ETag` (from
+//!   the modification time and size, one per encoding) with RFC 9110's
+//!   conditions (`If-Match`, `If-None-Match`, `If-Modified-Since`,
+//!   `If-Unmodified-Since`); one byte range (`Range`, `If-Range`), several
+//!   ignored; pre-compressed `.br`, `.zst` and `.gz` siblings, the one the
+//!   client ranks highest (in that order when it ranks them alike).
 //! - With `spa`, a path that is not found gets the root's `index.html`.
 
 use std::path::{Component, Path, PathBuf};
@@ -121,8 +123,12 @@ impl Files {
     /// a regular file.
     async fn open(&self, file: &Path, headers: &HeaderMap) -> Option<Found> {
         let content_type = content_type(file);
-        for (coding, suffix) in [("br", "br"), ("gzip", "gz")] {
-            if !accepts_encoding(headers, coding) {
+        // Best ratio first, then by the client's ranking (a stable sort).
+        let mut codings = [("br", "br"), ("zstd", "zst"), ("gzip", "gz")]
+            .map(|(coding, suffix)| (quality(headers, coding), coding, suffix));
+        codings.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (q, coding, suffix) in codings {
+            if q <= 0.0 {
                 continue;
             }
             let mut name = file.as_os_str().to_owned();
@@ -172,7 +178,59 @@ async fn open_regular(path: &Path, root: &Path) -> Option<Found> {
     })
 }
 
+/// A strong validator for the file served: its modification time and size,
+/// and its coding (different bytes need different strong tags).
+fn etag(found: &Found) -> Option<String> {
+    let since = found
+        .modified?
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()?;
+    let coding = found.encoding.map(|c| format!("-{c}")).unwrap_or_default();
+    Some(format!(
+        "\"{:x}.{:x}-{:x}{coding}\"",
+        since.as_secs(),
+        since.subsec_nanos(),
+        found.len
+    ))
+}
+
+/// Whether the entity tags of `name` (every field line) include `etag`, or
+/// are `*`; None without the header. `weak` compares ignoring `W/`, else a
+/// weak tag never matches. A malformed list matches nothing further.
+fn tag_matches(
+    headers: &HeaderMap,
+    name: header::HeaderName,
+    etag: Option<&str>,
+    weak: bool,
+) -> Option<bool> {
+    let mut values = headers.get_all(name).iter().peekable();
+    values.peek()?;
+    Some(values.any(|value| {
+        let Ok(mut rest) = value.to_str() else {
+            return false;
+        };
+        loop {
+            rest = rest.trim_start_matches([' ', '\t', ',']);
+            if rest == "*" || rest.starts_with("*,") {
+                return true;
+            }
+            let (is_weak, quoted) = match rest.strip_prefix("W/") {
+                Some(r) => (true, r),
+                None => (false, rest),
+            };
+            let Some(end) = quoted.strip_prefix('"').and_then(|inner| inner.find('"')) else {
+                return false;
+            };
+            if etag == Some(&quoted[..end + 2]) && (weak || !is_weak) {
+                return true;
+            }
+            rest = &quoted[end + 2..];
+        }
+    }))
+}
+
 async fn respond(method: &Method, headers: &HeaderMap, mut found: Found) -> Response {
+    let etag = etag(&found);
     let modified = found.modified.map(|m| {
         // Whole seconds, as HTTP dates have them.
         let secs = m
@@ -186,13 +244,23 @@ async fn respond(method: &Method, headers: &HeaderMap, mut found: Found) -> Resp
             .and_then(|v| v.to_str().ok())
             .and_then(http_date::parse)
     };
-    if let (Some(modified), Some(since)) = (modified, date(header::IF_UNMODIFIED_SINCE))
-        && modified > since
-    {
-        return status(StatusCode::PRECONDITION_FAILED);
+    // RFC 9110 §13.2.2's order: an entity-tag condition takes the place of
+    // the date condition beside it.
+    match tag_matches(headers, header::IF_MATCH, etag.as_deref(), false) {
+        Some(false) => return status(StatusCode::PRECONDITION_FAILED),
+        Some(true) => {}
+        None => {
+            if let (Some(modified), Some(since)) = (modified, date(header::IF_UNMODIFIED_SINCE))
+                && modified > since
+            {
+                return status(StatusCode::PRECONDITION_FAILED);
+            }
+        }
     }
-    let not_modified = !headers.contains_key(header::IF_NONE_MATCH)
-        && matches!((modified, date(header::IF_MODIFIED_SINCE)), (Some(m), Some(since)) if m <= since);
+    let not_modified = tag_matches(headers, header::IF_NONE_MATCH, etag.as_deref(), true)
+        .unwrap_or_else(|| {
+            matches!((modified, date(header::IF_MODIFIED_SINCE)), (Some(m), Some(since)) if m <= since)
+        });
 
     let mut response = wafi_http_types::Response::new(wafi_http::Body::empty());
     let out = response.headers_mut();
@@ -206,6 +274,11 @@ async fn respond(method: &Method, headers: &HeaderMap, mut found: Found) -> Resp
     {
         out.insert(header::LAST_MODIFIED, value);
     }
+    if let Some(etag) = etag.as_deref()
+        && let Ok(value) = HeaderValue::from_str(etag)
+    {
+        out.insert(header::ETAG, value);
+    }
     if let Some(coding) = found.encoding {
         out.insert(header::CONTENT_ENCODING, HeaderValue::from_static(coding));
         out.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
@@ -216,10 +289,18 @@ async fn respond(method: &Method, headers: &HeaderMap, mut found: Found) -> Resp
         return response;
     }
 
-    // One range, unless If-Range names another version.
+    // One range, unless If-Range names another version (a strong tag, or
+    // the exact date).
     let if_range_holds = match headers.get(header::IF_RANGE) {
         None => true,
-        Some(v) => modified.is_some_and(|m| v.to_str().ok().and_then(http_date::parse) == Some(m)),
+        Some(v) => v.to_str().is_ok_and(|v| {
+            let v = v.trim();
+            if v.starts_with('"') || v.starts_with("W/") {
+                etag.as_deref() == Some(v)
+            } else {
+                modified.is_some_and(|m| http_date::parse(v) == Some(m))
+            }
+        }),
     };
     let len = found.len;
     let (start, end) = match headers
@@ -377,12 +458,6 @@ fn byte_range(header: &str, len: u64) -> Range {
     }
 }
 
-/// Whether `Accept-Encoding` takes `coding` (quality above zero, by name
-/// or by `*`).
-pub(crate) fn accepts_encoding(headers: &HeaderMap, coding: &str) -> bool {
-    quality(headers, coding) > 0.0
-}
-
 /// The quality `Accept-Encoding` gives `coding` (its own entry, else `*`'s,
 /// else 0).
 pub(crate) fn quality(headers: &HeaderMap, coding: &str) -> f32 {
@@ -516,11 +591,11 @@ mod tests {
             h.insert(header::ACCEPT_ENCODING, HeaderValue::from_str(v).unwrap());
             h
         };
-        assert!(accepts_encoding(&headers("gzip, br"), "br"));
-        assert!(!accepts_encoding(&headers("gzip;q=0, br"), "gzip"));
-        assert!(accepts_encoding(&headers("*"), "zstd"));
-        assert!(!accepts_encoding(&headers("*, br;q=0"), "br"));
-        assert!(!accepts_encoding(&HeaderMap::new(), "gzip"));
+        assert!(quality(&headers("gzip, br"), "br") > 0.0);
+        assert_eq!(quality(&headers("gzip;q=0, br"), "gzip"), 0.0);
+        assert!(quality(&headers("*"), "zstd") > 0.0);
+        assert_eq!(quality(&headers("*, br;q=0"), "br"), 0.0);
+        assert_eq!(quality(&HeaderMap::new(), "gzip"), 0.0);
         assert_eq!(quality(&headers("gzip;q=0.5, br"), "gzip"), 0.5);
     }
 
@@ -572,6 +647,79 @@ mod tests {
         assert_eq!(r.status(), StatusCode::TEMPORARY_REDIRECT);
         assert_eq!(r.headers()[header::LOCATION], "/sub/");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn entity_tags_and_conditions() {
+        let dir = wafi_common::scratch::Scratch::dir("wafi-files-etag");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "plain text body").unwrap();
+        std::fs::write(dir.join("a.txt.gz"), "gz").unwrap();
+        std::fs::write(dir.join("a.txt.zst"), "zstd!").unwrap();
+        let files = Files::new(&dir, false);
+        let get = |headers: &[(&'static str, &str)]| {
+            let mut map = HeaderMap::new();
+            for (name, value) in headers {
+                map.append(*name, HeaderValue::from_str(value).unwrap());
+            }
+            let files = files.clone();
+            async move { files.serve(&Method::GET, "/a.txt", None, &map).await }
+        };
+        let plain = get(&[]).await;
+        let tag = plain.headers()[header::ETAG].to_str().unwrap().to_owned();
+        assert!(tag.starts_with('"') && tag.ends_with('"'), "{tag}");
+
+        // Each coding is a representation of its own, with its own tag; the
+        // client's ranking picks, zstd before gzip when alike.
+        let zst = get(&[("accept-encoding", "gzip, zstd")]).await;
+        assert_eq!(zst.headers()[header::CONTENT_ENCODING], "zstd");
+        assert_ne!(zst.headers()[header::ETAG].to_str().unwrap(), tag);
+        let gz = get(&[("accept-encoding", "gzip, zstd;q=0.5")]).await;
+        assert_eq!(gz.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_ne!(gz.headers()[header::ETAG], zst.headers()[header::ETAG]);
+
+        let listed = format!("\"other\", W/{tag}");
+        for value in [tag.as_str(), "*", listed.as_str()] {
+            let r = get(&[("if-none-match", value)]).await;
+            assert_eq!(r.status(), StatusCode::NOT_MODIFIED, "{value}");
+            assert_eq!(r.headers()[header::ETAG], *tag);
+        }
+        // An entity tag takes the place of If-Modified-Since.
+        let r = get(&[
+            ("if-none-match", "\"old\""),
+            ("if-modified-since", "Fri, 01 Jan 2100 00:00:00 GMT"),
+        ])
+        .await;
+        assert_eq!(r.status(), StatusCode::OK);
+        for (value, status) in [
+            (tag.as_str(), StatusCode::OK),
+            ("*", StatusCode::OK),
+            ("\"old\"", StatusCode::PRECONDITION_FAILED),
+            ("not-a-tag", StatusCode::PRECONDITION_FAILED),
+        ] {
+            assert_eq!(
+                get(&[("if-match", value)]).await.status(),
+                status,
+                "{value}"
+            );
+        }
+        let weak = format!("W/{tag}");
+        assert_eq!(
+            get(&[("if-match", &weak)]).await.status(),
+            StatusCode::PRECONDITION_FAILED
+        );
+        let r = get(&[("range", "bytes=0-4"), ("if-range", &tag)]).await;
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        for stale in [weak.as_str(), "\"old\""] {
+            let r = get(&[("range", "bytes=0-4"), ("if-range", stale)]).await;
+            assert_eq!(r.status(), StatusCode::OK, "{stale}");
+        }
+
+        // A rewritten file gets another tag.
+        std::fs::write(dir.join("a.txt"), "another body, longer").unwrap();
+        let r = get(&[("if-none-match", &tag)]).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

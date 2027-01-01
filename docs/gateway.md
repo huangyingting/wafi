@@ -33,7 +33,7 @@ reference: look up the section you need.
 | Authentication | WaFi API keys (`Authorization: Bearer` or `api-key`) and OAuth 2.0 / OpenID Connect access tokens from any provider (Okta, Auth0, Keycloak, Cognito, Google, ...): JWTs verified locally, opaque tokens by introspection; Microsoft Entra ID preset compatible with Azure OpenAI clients. Always on LLM sites, opt-in on web sites; checked before the WAF; external services through `forward_auth` |
 | LLM routing | Public model names → pools of your servers or external providers; priority failover or weighted; model rewrite; nodes chosen by load and, optionally, prompt prefix |
 | Reverse proxy | Host and path routing; load balancing (weighted round robin, least connections, random, failover, consistent hashing, sticky sessions) with passive and active health checks and method-aware retries; rewrites, redirects, header rules, CORS; an RFC 9111 response cache; streaming, WebSockets, gRPC (HTTP/2 to upstreams, streams both ways, trailers), credentials to upstreams (keys, OAuth client credentials, managed identity) and mutual TLS,  `X-Forwarded-*`, response compression (zstd, br, gzip) |
-| Static files | Sites or routes served from a directory: ranges, conditional requests, pre-compressed files, single-page apps |
+| Static files | Sites or routes served from a directory: ranges, conditional requests with `ETag`, pre-compressed files, single-page apps |
 | Plugins | proxy-wasm (the Envoy / Istio plugin ABI): filters written with the Rust, Go or C++ SDKs, sandboxed in WebAssembly, on any site and TCP listener |
 | TCP (layer 4) | `[[tcp]]` listeners for databases, brokers or any TLS service: plain, TLS terminated, or TLS passed through by name (SNI); PostgreSQL, MySQL, Redis and SSH inspection (users, databases, commands, read-only); failover, PROXY protocol, bans, allow lists, connection caps, idle limits, zero-downtime reloads |
 | HTTP versions | HTTP/1.1, HTTP/2, and HTTP/3 (QUIC) on the same port, with the same protections |
@@ -876,9 +876,13 @@ Files (`kind = "static"`, or a route with `root`):
 * GET and HEAD only.
 * Paths are percent-decoded, and nothing outside `root` is reachable (`..`,
   encoded slashes and backslashes are refused).
-* Range and conditional requests are supported.
-* `file.br` or `file.gz` is sent instead of `file` when present and the
-  client accepts it.
+* Range and conditional requests are supported: `Last-Modified`, and a
+  strong `ETag` from the file's modification time and size (one per
+  encoding), with `If-Match`, `If-None-Match`, `If-Modified-Since`,
+  `If-Unmodified-Since` and `If-Range` as RFC 9110 has them.
+* `file.br`, `file.zst` or `file.gz` is sent instead of `file` when present
+  and the client accepts it: the one it ranks highest, in that order when it
+  ranks them alike.
 * A route's prefix is taken off the path.
 
 **Headers, redirects, rewrites.** Caddy's `header`, `redir` and `rewrite`;
