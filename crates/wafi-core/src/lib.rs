@@ -4,6 +4,11 @@
 //! files) and the extension API ([`ext`]) through which authentication, the
 //! LLM API and plugins are added.
 
+// Proving the request path's nested futures `Send` (listener, edge guard,
+// proxy) takes more than rustc's default depth of 128, which nightly warns
+// will become an error (rust-lang/rust#159228).
+#![recursion_limit = "256"]
+
 pub mod acme;
 pub mod acme_client;
 pub mod admin;

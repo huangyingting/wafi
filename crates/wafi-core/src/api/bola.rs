@@ -73,9 +73,9 @@ fn keyed_hash_alt(parts: &[&[u8]]) -> u64 {
 /// 64-register (`p = 6`, 64 bytes) HyperLogLog cardinality estimator with
 /// LinearCounting small-range correction.
 ///
-/// Exact for small cardinalities (`1..=20` via LinearCounting) and within
 /// ~10–13% RSE up to millions of distinct items, using exactly 64 bytes and
-/// zero heap allocations.
+/// zero heap allocations. Small counts are close, not exact: two items that
+/// share a register count as one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MiniHll {
     registers: [u8; 64],
@@ -1174,10 +1174,46 @@ impl EndpointBaseline {
     }
 }
 
+/// Distinct IDs an entry counts exactly before it relies on the sketch.
+const EXACT_IDS: usize = 32;
+
+/// The distinct IDs of one window. The sketch alone would let a threshold of
+/// 5 pass 5 IDs about one time in seven (two of them sharing a register).
+#[derive(Clone, Debug, Default)]
+struct Distinct {
+    /// Up to `EXACT_IDS + 1`: one more than that means "ask the sketch".
+    first: Vec<u32>,
+    sketch: MiniHll,
+}
+
+impl Distinct {
+    fn insert(&mut self, hash: u64) {
+        self.sketch.insert_hash(hash);
+        let short = (hash >> 32) as u32;
+        if self.first.len() <= EXACT_IDS && !self.first.contains(&short) {
+            self.first.push(short);
+        }
+    }
+
+    fn count(&self) -> u64 {
+        let first = self.first.len() as u64;
+        if first <= EXACT_IDS as u64 {
+            first
+        } else {
+            first.max(self.sketch.estimate())
+        }
+    }
+
+    fn clear(&mut self) {
+        self.first.clear();
+        self.sketch.clear();
+    }
+}
+
 #[derive(Clone, Debug)]
 struct BolaEntry {
     window_end: u64,
-    hll: MiniHll,
+    ids: Distinct,
     last_numeric_id: Option<u64>,
     sequential_steps: u64,
     total: u64,
@@ -1193,7 +1229,7 @@ impl BolaEntry {
     fn new(window_end: u64) -> Self {
         Self {
             window_end,
-            hll: MiniHll::default(),
+            ids: Distinct::default(),
             last_numeric_id: None,
             sequential_steps: 0,
             total: 0,
@@ -1208,7 +1244,7 @@ impl BolaEntry {
 
     fn reset(&mut self, window_end: u64) {
         self.window_end = window_end;
-        self.hll.clear();
+        self.ids.clear();
         self.last_numeric_id = None;
         self.sequential_steps = 0;
         self.total = 0;
@@ -1616,7 +1652,7 @@ impl BolaTracker {
                     "BOLA traversal blocked ({why}): {} {} (~{} distinct IDs)",
                     access.method,
                     access.resource,
-                    entry.hll.estimate()
+                    entry.ids.count()
                 ),
                 retry_after: entry.window_end.saturating_sub(now).max(1),
             });
@@ -1658,12 +1694,12 @@ impl BolaTracker {
             .or_insert_with(|| BolaEntry::new(next_window_end));
         if now >= entry.window_end {
             if !entry.alerted && entry.total > 0 {
-                rolled_clean_sample = Some(entry.hll.estimate());
+                rolled_clean_sample = Some(entry.ids.count());
             }
             entry.reset(next_window_end);
         }
 
-        entry.hll.insert_hash(access.id_hash);
+        entry.ids.insert(access.id_hash);
         entry.total = entry.total.saturating_add(1);
         if (200..300).contains(&status) {
             entry.ok_2xx = entry.ok_2xx.saturating_add(1);
@@ -1681,7 +1717,7 @@ impl BolaTracker {
             entry.last_numeric_id = Some(num);
         }
 
-        let local_distinct = entry.hll.estimate();
+        let local_distinct = entry.ids.count();
         let distinct = cluster_distinct.map_or(local_distinct, |c| local_distinct.max(c));
         let denied_ratio = if entry.total > 0 {
             entry.denied as f64 / entry.total as f64
@@ -1833,7 +1869,7 @@ impl BolaTracker {
         self.entries.retain(|(_, res), e| {
             if e.window_end <= now {
                 if !e.alerted && e.total > 0 {
-                    clean_samples.push((res.clone(), e.hll.estimate()));
+                    clean_samples.push((res.clone(), e.ids.count()));
                 }
                 false
             } else {

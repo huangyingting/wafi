@@ -115,7 +115,7 @@ Compared with Cloudflare API Shield, Salt Security, Akamai API Security
 | Fast routing | A radix or segment trie instead of a linear regex scan | `PathTrie`: literal segments win over `{param}` segments, `O(path depth)`, no regex backtracking. A path matching no template exactly is matched again comparing literals without regard to ASCII case, so a case-blind application cannot be reached around an operation's contract |
 | One-request BOLA (API1) | Kong, OPA and Envoy bind claims to parameters; Cloudflare checks parameter-location pollution | OpenAPI `x-wafi-bind` binds a parameter to the caller's identity (`principal.id` or a token claim); the **parameter location conflict** check refuses one parameter name given different values in the path, query, headers, cookies or body |
 | Slow BOLA (API1) | Traceable and Salt track object lineage | A 128-byte Bloom filter per session records hashes of the object IDs responses gave out (no raw IDs stored) and flags requests for IDs the session was never given |
-| Enumeration BOLA (API1) | Cloudflare compares an endpoint against its session baseline; Wallarm's BOLA trigger | A 64-byte HyperLogLog (`MiniHll`) counts distinct IDs per (actor, endpoint, slot), against an online per-endpoint mean and variance (e.g. 1 card per user on `/users/{id}/cards`, 80 products on `/products/{id}`); plus adjacent numeric stepping (`1 <= |Δ| <= 2`), the share of `401/403/404` answers, and Redis's native HyperLogLog (`PFADD`/`PFCOUNT`) to combine gateways |
+| Enumeration BOLA (API1) | Cloudflare compares an endpoint against its session baseline; Wallarm's BOLA trigger | Distinct IDs per (actor, endpoint, slot) are counted exactly up to 32 and by a 64-byte HyperLogLog (`MiniHll`) beyond, against an online per-endpoint mean and variance (e.g. 1 card per user on `/users/{id}/cards`, 80 products on `/products/{id}`); plus adjacent numeric stepping (`1 <= |Δ| <= 2`), the share of `401/403/404` answers, and Redis's native HyperLogLog (`PFADD`/`PFCOUNT`) to combine gateways |
 | BOPLA (API3) | Salt, Noname and strict OpenAPI schemas | Requests: `readOnly: true` and `additionalProperties: false` enforced (mass assignment). Responses: `writeOnly: true` and undeclared fields checked (excessive data exposure), with sensitive-data scanning (issue #82) |
 | Authentication posture and BFLA (API2, API5) | Cloudflare's authentication posture; OpenAPI `security` scopes | OpenAPI `security` requirements and required scopes or roles enforced; each endpoint's history of authenticated calls tracked, so an endpoint normally called with credentials that answers an unauthenticated `200 OK` raises an **authentication posture regression**, even without an OpenAPI document |
 | Sequence integrity (API6) | Cloudflare's sequence mitigation | A 64-bit bitmask per session of the endpoints visited, checked against prerequisites the contract declares (`x-wafi-requires`) or the engine learned |
@@ -298,7 +298,8 @@ CVEs they refuse 8 requests, 7 CVEs ([section 7](#7-what-the-api-protection-catc
     `params`, 16 `headers`, 8 `content_types`, 16 `exact_statuses` and 5
     `top_sources` per endpoint.
   - The BOLA tracker: at most `max_entries` (default 50,000), about 160
-    bytes each (a 64-byte `MiniHll` and fixed counters); expired windows
+    bytes each (a 64-byte `MiniHll` and fixed counters) plus 4 bytes per
+    distinct ID up to 33 (132 bytes more at most); expired windows
     evicted first, then the least active entries that have not alerted, so
     an attacker cannot flood noise to evict their own alert state.
   - Session state (the provenance Bloom filter and sequence bitmask): at

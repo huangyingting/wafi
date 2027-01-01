@@ -1946,25 +1946,27 @@ paths:
             let _ = bola.observe(&normal_actor, &acc, 200, None, now);
         }
     }
-    let attacker = ActorIdentity::resolve(Some("attacker"), None, &[], ip, None);
-    let mut fired = false;
-    for id in 1..=7u64 {
-        let acc = extract_object_access(
-            "GET",
-            &format!("/items/{id}"),
-            "",
-            &[],
-            None,
-            Some("attacker"),
-            &[],
-        )
-        .unwrap();
-        if bola.observe(&attacker, &acc, 200, None, 10_000).is_some() {
-            fired = true;
-            break;
-        }
+    // Every actor, not most: the IDs are counted exactly at this size. A
+    // sketch alone counts two IDs in one of its 64 registers as one, which
+    // its process-random keys decide, so this assertion failed by chance.
+    for n in 0..200u32 {
+        let name = format!("attacker-{n}");
+        let attacker = ActorIdentity::resolve(Some(&name), None, &[], ip, None);
+        let fired_at = (1..=7u64).find(|i| {
+            let acc = extract_object_access(
+                "GET",
+                &format!("/items/{}", i * 100),
+                "",
+                &[],
+                None,
+                Some(&name),
+                &[],
+            )
+            .unwrap();
+            bola.observe(&attacker, &acc, 200, None, 10_000).is_some()
+        });
+        assert_eq!(fired_at, Some(5), "static distinct_ids=5, {name}");
     }
-    assert!(fired, "BOLA must fire at/before static distinct_ids=5");
 }
 
 #[test]
