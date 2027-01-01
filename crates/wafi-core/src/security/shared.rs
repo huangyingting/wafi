@@ -90,6 +90,15 @@ const COUNTER: &str = "local c = redis.call('INCR', KEYS[1]) \
      if c == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end \
      return c";
 
+/// Count one event in a window of a key's hash: ARGV, the window, the one
+/// before, the one before that (no longer needed) and the key's lifetime.
+/// Replies the window's count and the one before's. One key, so a cluster's
+/// hash slots do not matter.
+const SLIDING: &str = "local c = redis.call('HINCRBY', KEYS[1], ARGV[1], 1) \
+     if c == 1 then redis.call('HDEL', KEYS[1], ARGV[3]) end \
+     redis.call('EXPIRE', KEYS[1], ARGV[4]) \
+     return {c, tonumber(redis.call('HGET', KEYS[1], ARGV[2]) or '0')}";
+
 /// Take one request from a token bucket (GCRA) kept as the time, in
 /// microseconds on Redis's clock (so instances agree), at which it is full
 /// again: ARGV, a request's microseconds and the bucket's. Replies 0, or the
@@ -696,6 +705,35 @@ impl Shared {
         Ok(count.max(0) as u64)
     }
 
+    /// Count one event of `key` in `window`: that window's count and the
+    /// one before's.
+    pub async fn hit_sliding(
+        &self,
+        key: &str,
+        window: u64,
+        window_secs: u64,
+    ) -> anyhow::Result<(u64, u64)> {
+        let conn = self.connection().await?;
+        let key = format!("{}sw:{key}", self.config.key_prefix);
+        let args = [
+            window.to_string(),
+            window.saturating_sub(1).to_string(),
+            window.saturating_sub(2).to_string(),
+            window_secs.saturating_mul(2).to_string(),
+        ];
+        let reply = conn
+            .eval(SLIDING, &[&key], &[&args[0], &args[1], &args[2], &args[3]])
+            .await?;
+        let crate::redis::Value::Array(counts) = reply else {
+            anyhow::bail!("Redis: counter reply is not an array");
+        };
+        let mut counts = counts.into_iter();
+        let (Some(current), Some(previous)) = (counts.next(), counts.next()) else {
+            anyhow::bail!("Redis: counter reply is short");
+        };
+        Ok((current.int()?.max(0) as u64, previous.int()?.max(0) as u64))
+    }
+
     /// Take one request of `rate` from `key`'s bucket: 0, or the
     /// microseconds until one may be taken.
     pub async fn take(&self, key: &str, rate: Rate) -> anyhow::Result<u64> {
@@ -1236,6 +1274,12 @@ mod tests {
         assert!((1..=100_000).contains(&wait), "{wait}");
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert_eq!(shared.take("edge", rate).await.unwrap(), 0);
+        // Sliding counts: this window's and the one before's, whatever the
+        // older ones held.
+        for (window, want) in [(5, (1, 0)), (5, (2, 0)), (6, (1, 2)), (7, (1, 1))] {
+            assert_eq!(shared.hit_sliding("s", window, 60).await.unwrap(), want);
+        }
+        assert_eq!(shared.hit_sliding("s", 9, 60).await.unwrap(), (1, 0));
         // Long windows keep their precision and expiry.
         let slow = Rate::new(2, 86_400 * 365);
         assert_eq!(shared.take("slow", slow).await.unwrap(), 0);

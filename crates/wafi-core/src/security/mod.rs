@@ -737,6 +737,10 @@ impl Security {
             loop {
                 tick.tick().await;
                 this.client_scripts.sweep();
+                this.metrics
+                    .counter_evictions
+                    .with_label_values(&["report"])
+                    .inc_by(this.client_scripts.take_evictions());
                 if let Some(shared) = &this.state.shared {
                     this.client_scripts.flush(shared).await;
                 }
@@ -1872,7 +1876,7 @@ impl Security {
                         .state
                         .hit(&format!("bh|{}|{key}", detector.name), detector.window_secs)
                         .await;
-                    (hit.count == threshold)
+                    (hit.count >= threshold)
                         .then(|| format!("{} in {}s", hit.count, detector.window_secs))
                 }
                 (None, Some(limit)) => {
@@ -1886,11 +1890,20 @@ impl Security {
                         limit,
                         state::now(),
                     );
-                    (n == limit).then(|| format!("{n} distinct paths in {}s", detector.window_secs))
+                    (n >= limit).then(|| format!("{n} distinct paths in {}s", detector.window_secs))
                 }
                 (None, None) => None,
             };
             let Some(detail) = fired else { continue };
+            // Once per window for a client, however long it stays over.
+            let once = Rate::new(1, detector.window_secs);
+            if self
+                .state
+                .take_local(&format!("bh-fired|{}|{key}", detector.name), once)
+                .is_err()
+            {
+                continue;
+            }
             tracing::warn!(%ip, detector = %detector.name, %detail, "behaviour detector fired");
             self.metrics
                 .enforcement

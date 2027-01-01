@@ -134,10 +134,15 @@ impl Detector {
     }
 }
 
+#[derive(Default)]
 struct Seen {
     /// Unix second the window ends.
     end: u64,
+    window: u64,
     paths: HashSet<u64>,
+    /// The paths of the window before, and how many of them came again.
+    previous: HashSet<u64>,
+    repeated: u64,
 }
 
 /// Distinct paths per client and detector (this instance).
@@ -165,25 +170,37 @@ impl DistinctPaths {
         let hash = KEY
             .get_or_init(std::collections::hash_map::RandomState::new)
             .hash_one(path);
+        let window = window.max(1);
         let mut entry = self
             .seen
             .entry((detector.to_string(), client))
-            .or_insert(Seen {
-                end: 0,
-                paths: HashSet::new(),
-            });
+            .or_insert_with(Seen::default);
         if now >= entry.end {
-            entry.end = (now / window.max(1) + 1) * window.max(1);
-            entry.paths.clear();
+            let end = (now / window + 1) * window;
+            let paths = std::mem::take(&mut entry.paths);
+            entry.previous = if end == entry.end + window {
+                paths
+            } else {
+                HashSet::new()
+            };
+            entry.repeated = 0;
+            entry.end = end;
+            entry.window = window;
         }
-        if (entry.paths.len() as u64) <= limit {
-            entry.paths.insert(hash);
+        if (entry.paths.len() as u64) <= limit
+            && entry.paths.insert(hash)
+            && entry.previous.contains(&hash)
+        {
+            entry.repeated += 1;
         }
-        entry.paths.len() as u64
+        // The window before counts as far as the last `window` seconds
+        // still cover it, less what was asked for again.
+        let carried = (entry.previous.len() as u64).saturating_sub(entry.repeated);
+        entry.paths.len() as u64 + carried * (window - now % window) / window
     }
 
     pub fn sweep(&self, now: u64) {
-        self.seen.retain(|_, s| s.end > now);
+        self.seen.retain(|_, s| s.end + s.window > now);
     }
 }
 
@@ -242,8 +259,12 @@ mod tests {
         assert_eq!(seen.add("s", ip, "/d", 60, 3, 124), 4);
         // Capped just past the limit.
         assert_eq!(seen.add("s", ip, "/e", 60, 3, 125), 4);
-        // A new window starts over.
-        assert_eq!(seen.add("s", ip, "/a", 60, 3, 180), 1);
+        // A window's edge does not start over: the paths of the last
+        // window count as far as 60 seconds still cover them, once.
+        assert_eq!(seen.add("s", ip, "/a", 60, 3, 180), 4);
+        assert_eq!(seen.add("s", ip, "/z", 60, 3, 210), 3);
+        // Two windows later none of them do.
+        assert_eq!(seen.add("s", ip, "/a", 60, 3, 300), 1);
         seen.sweep(500);
         assert!(seen.seen.is_empty());
     }

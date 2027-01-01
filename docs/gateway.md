@@ -2631,8 +2631,11 @@ evenly). A refused request takes nothing; its `Retry-After` is when the next
 one fits. With `[security.redis]` the buckets are shared, on Redis's clock
 (while Redis fails, each instance limits alone). The per-address budget, the
 reputation and under-attack rates, throttles, TCP and UDP rates are the same
-buckets. Auto-ban strikes, escalation and behaviour detectors count events in
-fixed windows.
+buckets. Auto-ban strikes, escalation and behaviour detectors count events
+over a sliding window: this window's and as much of the one before as the
+last `window_secs` still covers, so a threshold cannot be doubled by
+straddling a window's edge. A behaviour detector fires at most once per
+window for a client.
 
 Each table of buckets and counters holds a bounded number of keys: those of
 rules (with the reputation, under-attack and throttle rates) and of events
@@ -2640,8 +2643,8 @@ rules (with the reputation, under-attack and throttle rates) and of events
 budget, TCP and UDP 500000. A key longer than 128 bytes is kept as its start
 and a hash. When a table is full the keys used least go first (a returning key starts with a full
 bucket), counted by `wafi_gateway_counter_evictions_total{table}` (`rule`,
-`event`, `client`, `tcp`, `udp`); a steadily rising count means more active
-keys than the table holds.
+`event`, `client`, `report`, `tcp`, `udp`); a steadily rising count means
+more active keys than the table holds.
 
 Bans (automatic, `ban` rules, or yours) apply everywhere and survive
 restarts:

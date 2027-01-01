@@ -775,6 +775,11 @@ impl Inventory {
     pub fn sweep(&self) {
         self.limiter.sweep();
     }
+
+    /// Report budgets dropped from a full table since last asked.
+    pub fn take_evictions(&self) -> u64 {
+        self.limiter.take_evictions()
+    }
 }
 
 /// Audit one alert and keep it for the summary.

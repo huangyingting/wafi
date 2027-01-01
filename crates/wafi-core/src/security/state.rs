@@ -195,6 +195,17 @@ fn bounded(key: &str) -> Cow<'_, str> {
 struct Window {
     end: u64,
     count: u64,
+    /// The count of the window before `end`'s.
+    previous: u64,
+}
+
+/// The events of the last `window_secs`, estimated from those of the
+/// current window and of the one before, as much of it as that span still
+/// covers: a threshold cannot be doubled by straddling a window's edge.
+fn sliding(current: u64, previous: u64, window_secs: u64, now: u64) -> u64 {
+    let left = window_secs - now % window_secs;
+    let carried = u128::from(previous) * u128::from(left) / u128::from(window_secs);
+    current.saturating_add(u64::try_from(carried).unwrap_or(u64::MAX))
 }
 
 /// What is persisted besides bans.
@@ -406,23 +417,23 @@ impl State {
     /// Count one event for `key` in a fixed window of `window_secs`.
     pub async fn hit(&self, key: &str, window_secs: u64) -> Hit {
         let now = now();
+        let window_secs = window_secs.max(1);
         if let Some(shared) = &self.shared {
-            let window_secs = window_secs.max(1);
             let window = now / window_secs;
-            if let Some(count) = super::shared::attempt(
+            if let Some((current, previous)) = super::shared::attempt(
                 shared,
                 "count",
-                shared.hit(&bounded(key), window, window_secs),
+                shared.hit_sliding(&bounded(key), window, window_secs),
             )
             .await
             {
                 return Hit {
-                    count,
+                    count: sliding(current, previous, window_secs, now),
                     retry_after: ((window + 1) * window_secs).saturating_sub(now).max(1),
                 };
             }
         }
-        self.hit_at(key, window_secs, now)
+        self.count_at(key, window_secs, now, true)
     }
 
     /// [`hit`](Self::hit) on this instance only (counts that need no
@@ -432,21 +443,41 @@ impl State {
     }
 
     fn hit_at(&self, key: &str, window_secs: u64, now: u64) -> Hit {
+        self.count_at(key, window_secs, now, false)
+    }
+
+    /// One event of `key` in its window; `slide` counts what of the window
+    /// before is within `window_secs` too.
+    fn count_at(&self, key: &str, window_secs: u64, now: u64, slide: bool) -> Hit {
         let window_secs = window_secs.max(1);
         let key = bounded(key);
         let window = self.windows.get(key.as_ref()).unwrap_or_else(|| {
             self.windows.get_or_insert_with(key.into_owned(), 1, || {
-                Arc::new(Mutex::new(Window { end: 0, count: 0 }))
+                Arc::new(Mutex::new(Window {
+                    end: 0,
+                    count: 0,
+                    previous: 0,
+                }))
             })
         });
         let mut entry = window.lock().unwrap_or_else(PoisonError::into_inner);
         if now >= entry.end {
-            entry.end = (now / window_secs + 1) * window_secs;
+            let end = (now / window_secs + 1) * window_secs;
+            entry.previous = if end == entry.end + window_secs {
+                entry.count
+            } else {
+                0
+            };
+            entry.end = end;
             entry.count = 0;
         }
         entry.count += 1;
         Hit {
-            count: entry.count,
+            count: if slide {
+                sliding(entry.count, entry.previous, window_secs, now)
+            } else {
+                entry.count
+            },
             retry_after: entry.end.saturating_sub(now).max(1),
         }
     }
@@ -1127,6 +1158,24 @@ mod tests {
                 retry_after: 60
             }
         );
+    }
+
+    /// Ten events before a window's edge and ten after are nineteen or so
+    /// of the last minute, not ten.
+    #[test]
+    fn a_window_edge_does_not_double_a_threshold() {
+        let state = State::new(None);
+        let count = |at| state.count_at("k", 60, at, true).count;
+        for _ in 0..9 {
+            count(179);
+        }
+        assert_eq!(count(179), 10);
+        assert_eq!(count(180), 11);
+        assert_eq!(count(181), 11);
+        // Half the window later half of them are within the last minute.
+        assert_eq!(count(210), 8);
+        // Two windows later none are.
+        assert_eq!(count(300), 1);
     }
 
     /// Long keys (a long path or header) are kept at a bounded size and
