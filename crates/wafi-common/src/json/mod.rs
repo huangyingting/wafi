@@ -26,6 +26,25 @@ pub use read::{
     from_str_unique,
 };
 pub use ser::{to_string, to_string_pretty, to_value, to_vec, to_vec_pretty, to_writer};
+
+/// A float as `ryu` writes it (what `serde_urlencoded` sends): the JSON
+/// writer's digits without the `+` of an exponent, `NaN` and `inf` by name.
+pub(crate) fn ryu_f64(v: f64) -> String {
+    if v.is_finite() {
+        ser::format_f64(v).replace("e+", "e")
+    } else {
+        v.to_string()
+    }
+}
+
+/// [`ryu_f64`] for an `f32`.
+pub(crate) fn ryu_f32(v: f32) -> String {
+    if v.is_finite() {
+        ser::format_f32(v).replace("e+", "e")
+    } else {
+        v.to_string()
+    }
+}
 pub use value::{Map, Number, Value};
 
 /// Builds a [`Value`] from JSON-like syntax: `null`, arrays, objects with string-literal or `(expression)` keys, and

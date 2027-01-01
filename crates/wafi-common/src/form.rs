@@ -410,13 +410,13 @@ impl ser::Serializer for Scalar<'_> {
     );
     refuse_compound!("a nested value");
 
-    // (Floats print `.` and maybe `e`, `inf`, `NaN`: through the encoding.)
+    // Floats as `serde_urlencoded` writes them (`1.0`, `1e30`, `NaN`).
     fn serialize_f32(self, v: f32) -> Result<bool, Error> {
-        push_form_value(self.out, v.to_string().as_bytes());
+        push_form_value(self.out, crate::json::ryu_f32(v).as_bytes());
         Ok(true)
     }
     fn serialize_f64(self, v: f64) -> Result<bool, Error> {
-        push_form_value(self.out, v.to_string().as_bytes());
+        push_form_value(self.out, crate::json::ryu_f64(v).as_bytes());
         Ok(true)
     }
     fn serialize_char(self, v: char) -> Result<bool, Error> {

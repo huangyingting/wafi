@@ -119,3 +119,56 @@ fn writing_agrees() {
         },
     );
 }
+
+/// Floats of every shape: whole, huge, tiny, signed zero, not finite, and
+/// any bit pattern.
+#[test]
+fn writing_floats_agrees() {
+    const SPECIAL: &[f64] = &[
+        0.0,
+        -0.0,
+        1.0,
+        -300.0,
+        1.5,
+        1e-5,
+        1e-6,
+        7.383419988837674e-6,
+        1e13,
+        1e15,
+        1e16,
+        1e17,
+        1e30,
+        -2.5e-40,
+        f64::MAX,
+        f64::MIN_POSITIVE,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    each(
+        "form floats",
+        100_000,
+        |rng: &mut Rng, i| {
+            let v = match SPECIAL.get(i as usize) {
+                Some(&v) => v,
+                None if rng.bool() => f64::from_bits(rng.u64(..)),
+                None => (rng.u32(..2_000) as f64) * 10f64.powi(rng.i32(-40..40)),
+            };
+            v
+        },
+        |&v: &f64| {
+            let pairs = [("d", v)];
+            same(
+                "f64",
+                wafi_common::form::to_string(pairs).ok(),
+                serde_urlencoded::to_string(pairs).ok(),
+            )?;
+            let pairs = [("f", v as f32)];
+            same(
+                "f32",
+                wafi_common::form::to_string(pairs).ok(),
+                serde_urlencoded::to_string(pairs).ok(),
+            )
+        },
+    );
+}
