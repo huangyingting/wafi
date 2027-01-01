@@ -257,6 +257,8 @@ claim checks apply to the answer. Results are cached by SHA-256 of the token:
 active tokens for `cache_secs` (never past expiry), refused ones for 10 s, at
 most 10,000 entries per provider. Failures to reach the endpoint are not cached.
 A token shaped like a JWT is always checked locally and never introspected.
+With `introspection.token_prefix`, a provider is sent only the tokens that
+start with it, and those go to no other provider.
 
 ### Sender-constrained tokens
 

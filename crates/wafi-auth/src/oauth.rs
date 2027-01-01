@@ -785,6 +785,13 @@ impl Validator {
     ) -> Result<Principal, TokenError> {
         let key: [u8; 32] = Sha256::digest(token.as_bytes());
         let mut result = Err(TokenError::Malformed);
+        // A token with a provider's prefix is that provider's alone, whether
+        // or not this request accepts it.
+        let prefixed = self
+            .entries
+            .iter()
+            .filter_map(|e| e.introspector.as_ref()?.config.token_prefix.as_deref())
+            .any(|prefix| token.starts_with(prefix));
         for entry in self
             .entries
             .iter()
@@ -793,6 +800,11 @@ impl Validator {
             let Some(introspector) = &entry.introspector else {
                 continue;
             };
+            match introspector.config.token_prefix.as_deref() {
+                Some(prefix) if !token.starts_with(prefix) => continue,
+                None if prefixed => continue,
+                _ => {}
+            }
             let cached = introspector
                 .cache
                 .lock()
@@ -1447,6 +1459,33 @@ mod tests {
             "disallowed provider_a must NEVER receive provider_b's opaque token"
         );
         assert_eq!(srv_b.introspections.load(Ordering::SeqCst), 1);
+
+        // A provider with a prefix is sent the tokens that start with it,
+        // and those go to no other provider.
+        let (plain, named) = (idp(&[], None).await, idp(&[], None).await);
+        let mut prefixed = make("named", &format!("{}/introspect", named.base));
+        prefixed.introspection.as_mut().unwrap().token_prefix = Some("go".into());
+        let v = Validator::new(
+            vec![
+                make("plain", &format!("{}/introspect", plain.base)),
+                prefixed,
+            ],
+            wafi_http::client::Client::new(),
+        )
+        .unwrap();
+        let calls = || {
+            (
+                plain.introspections.load(Ordering::SeqCst),
+                named.introspections.load(Ordering::SeqCst),
+            )
+        };
+        assert_eq!(v.validate("good").await.unwrap().provider, "named");
+        assert_eq!(calls(), (0, 1));
+        let only_plain = vec!["plain".to_string()];
+        assert!(v.validate_for("good-2", Some(&only_plain)).await.is_err());
+        assert_eq!(calls(), (0, 1), "a prefixed token is sent to no other");
+        assert!(v.validate("revoked").await.is_err());
+        assert_eq!(calls(), (1, 1), "without the prefix, not to the prefixed");
 
         std::fs::remove_dir_all(dir).unwrap();
     }

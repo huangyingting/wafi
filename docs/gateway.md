@@ -2523,7 +2523,8 @@ required_claims = { org = ["acme"] }    # exact values of other claims
 name = "corp"
 audiences = ["https://llm.example.com"]
 introspection = { url = "https://idp.example.com/oauth2/introspect", client_id = "wafi-gateway",
-                  client_secret_file = "/etc/wafi/secrets/introspection.secret", cache_secs = 60 }
+                  client_secret_file = "/etc/wafi/secrets/introspection.secret", cache_secs = 60,
+                  token_prefix = "corp_" }   # optional: how its tokens start
 ```
 
 How tokens are checked:
@@ -2546,7 +2547,14 @@ How tokens are checked:
   `required_scopes`. Otherwise a token the provider issued for any other
   application would also work here.
 * **Opaque tokens** go to the introspection endpoint, authenticated with
-  `client_secret_basic`. The same claim checks apply to its answer.
+  `client_secret_basic`. The same claim checks apply to its answer. An opaque
+  token names no issuer, so a site accepting several introspecting providers
+  asks each in turn: give each a `token_prefix` and a token is sent only to
+  the provider whose prefix it starts with (unchanged, prefix included), and
+  a token with none only to providers without one. A prefix is visible ASCII,
+  may not overlap another's, or start as a JWT (`eyJ`) or an API key
+  (`sk-wafi-`) does. `wafi-gateway check` warns about a site that accepts two
+  or more introspecting providers while one has no prefix.
 * **Introspection caching:**
   * an active token's answer is reused for `cache_secs`, never past the
     token's expiry;

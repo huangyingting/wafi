@@ -341,6 +341,7 @@ fn auth_config_ssrf_scheme_and_validation_matrix() {
                     client_id: "cid".into(),
                     client_secret_file: std::path::PathBuf::from("/nonexistent-secret"),
                     cache_secs: 60,
+                    token_prefix: None,
                 }),
                 vec!["api"],
             )],

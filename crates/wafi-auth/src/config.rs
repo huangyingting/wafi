@@ -241,6 +241,21 @@ impl AuthConfig {
                 o.name
             );
             validate_algorithms(o.algorithms.as_deref(), &format!("oauth {}", o.name))?;
+            if let Some(prefix) = o.token_prefix() {
+                check_token_prefix(prefix, &o.name)?;
+                let other = self.oauth.iter().find(|p| {
+                    p.name != o.name
+                        && p.token_prefix()
+                            .is_some_and(|q| q.starts_with(prefix) || prefix.starts_with(q))
+                });
+                if let Some(other) = other {
+                    anyhow::bail!(
+                        "oauth {}: introspection.token_prefix overlaps that of oauth {}",
+                        o.name,
+                        other.name
+                    );
+                }
+            }
             for url in o
                 .issuer
                 .iter()
@@ -461,6 +476,33 @@ pub struct Introspection {
     /// How long an active token's answer is reused (never past its expiry).
     #[serde(default = "default_introspection_cache")]
     pub cache_secs: u64,
+    /// How this provider's opaque tokens start: it is then sent those alone,
+    /// and no other provider is.
+    pub token_prefix: Option<String>,
+}
+
+impl OAuth {
+    pub(crate) fn token_prefix(&self) -> Option<&str> {
+        self.introspection.as_ref()?.token_prefix.as_deref()
+    }
+}
+
+/// A prefix must be text an opaque token can start with: neither a JWT (read
+/// here, by its issuer) nor an API key.
+fn check_token_prefix(prefix: &str, provider: &str) -> anyhow::Result<()> {
+    ensure!(
+        !prefix.is_empty() && prefix.len() <= 64 && prefix.bytes().all(|b| b.is_ascii_graphic()),
+        "oauth {provider}: introspection.token_prefix must be 1 to 64 visible ASCII characters"
+    );
+    ensure!(
+        !prefix.starts_with("eyJ") && !"eyJ".starts_with(prefix),
+        "oauth {provider}: introspection.token_prefix {prefix:?} is how JWTs start"
+    );
+    ensure!(
+        !prefix.starts_with(crate::keys::KEY_PREFIX),
+        "oauth {provider}: introspection.token_prefix {prefix:?} is how API keys start"
+    );
+    Ok(())
 }
 
 /// Temporarily block client IPs that repeatedly fail authentication.
@@ -654,6 +696,37 @@ mod tests {
         assert!(!rule.permits(&list(&["read"]), &list(&["ops"])));
         assert!(!rule.permits(&list(&["read", "write"]), &list(&["user"])));
         assert!(!rule.permits(&[], &[]));
+    }
+
+    #[test]
+    fn token_prefixes_are_checked() {
+        let provider = |name: &str, prefix: &str| {
+            format!(
+                "[[oauth]]\nname = \"{name}\"\naudiences = [\"a\"]\nintrospection = {{ url = \
+                 \"https://{name}.example/i\", client_id = \"c\", client_secret_file = \"/s\", \
+                 token_prefix = \"{prefix}\" }}\n"
+            )
+        };
+        let check = |text: String| {
+            let auth: AuthConfig = toml::from_str(&text).unwrap();
+            auth.validate().map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            check(provider("a", "ory_at_") + &provider("b", "gho_")),
+            Ok(())
+        );
+        for (bad, why) in [
+            (provider("a", ""), "1 to 64"),
+            (provider("a", "a b"), "1 to 64"),
+            (provider("a", "eyJ"), "JWTs"),
+            (provider("a", "e"), "JWTs"),
+            (provider("a", "sk-wafi-x"), "API keys"),
+            (provider("a", "ab") + &provider("b", "abc"), "overlaps"),
+            (provider("a", "ab") + &provider("b", "ab"), "overlaps"),
+        ] {
+            let err = check(bad.clone()).unwrap_err();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
     }
 
     #[test]

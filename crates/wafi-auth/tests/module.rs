@@ -219,6 +219,31 @@ required_scopes = ["s"]
             "{text}[[sites]]\nname = \"a\"\nhosts = [\"a.test\"]\nkind = \"proxy\"\nupstreams = [\"http://127.0.0.1:1\"]\nauth = {auth}\n"
         )
     };
+    // A site taking two introspecting providers is warned about while one
+    // has no token_prefix, as its tokens may reach the other.
+    let warnings = |text: &str| -> Vec<String> {
+        MODULE
+            .check(&Config::parse(text).unwrap(), &policy)
+            .unwrap()
+            .into_iter()
+            .filter(|l| l.starts_with("warning:"))
+            .collect()
+    };
+    let both = site("{ oauth = [\"okta\", \"opaque\"] }");
+    let found = warnings(&both);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("site a: oauth okta, opaque"), "{found:?}");
+    assert!(warnings(&site("{ oauth = [\"okta\"] }")).is_empty());
+    let prefix = |text: &str, url: &str, prefix: &str| {
+        text.replace(
+            &format!("url = \"{url}\", "),
+            &format!("url = \"{url}\", token_prefix = \"{prefix}\", "),
+        )
+    };
+    let one = prefix(&both, "https://example.okta.com/introspect", "ok_");
+    assert!(warnings(&one)[0].contains("oauth opaque has no"), "{one}");
+    let all = prefix(&one, "https://idp.example.com/introspect", "op_");
+    assert!(warnings(&all).is_empty());
     assert!(
         MODULE
             .validate(&Config::parse(&site("{ oauth = [\"okta\"] }")).unwrap())

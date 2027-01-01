@@ -121,7 +121,9 @@ impl Module for AuthModule {
             ));
         }
         for site in &config.sites {
-            let Some(site_auth) = config.site_section::<SiteAuth>(site, "auth")? else {
+            let site_auth = config.site_section::<SiteAuth>(site, "auth")?;
+            lines.extend(unprefixed_warning(&auth, site, site_auth.as_ref()));
+            let Some(site_auth) = site_auth else {
                 continue;
             };
             let Some(sso) = &site_auth.sso else { continue };
@@ -185,6 +187,46 @@ impl Module for AuthModule {
     fn run_command<'a>(&'a self, matches: &'a Matches) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move { keys_command(matches) })
     }
+}
+
+/// The `check` line for a site where an opaque token may be sent to more than
+/// the provider that issued it: it accepts several introspecting providers
+/// and one has no `token_prefix`.
+fn unprefixed_warning(
+    auth: &AuthConfig,
+    site: &wafi_core::config::Site,
+    site_auth: Option<&SiteAuth>,
+) -> Option<String> {
+    // Routes of a kind a module adds (the LLM API) take every provider.
+    let any = !site.kind.is_web()
+        || site
+            .routes
+            .iter()
+            .any(|r| !wafi_core::config::SiteKind::new(r.kind_in(site.kind.resolved())).is_web());
+    let accepted = |name: &String| {
+        any || site_auth.is_some_and(|s| s.oauth.as_ref().is_none_or(|list| list.contains(name)))
+    };
+    let introspecting: Vec<_> = auth
+        .oauth
+        .iter()
+        .filter(|o| o.introspection.is_some() && accepted(&o.name))
+        .collect();
+    if introspecting.len() < 2 {
+        return None;
+    }
+    let bare: Vec<&str> = introspecting
+        .iter()
+        .filter(|o| o.token_prefix().is_none())
+        .map(|o| o.name.as_str())
+        .collect();
+    (!bare.is_empty()).then(|| {
+        format!(
+            "warning: site {}: oauth {} has no introspection.token_prefix, so an opaque token of \
+             another provider is sent to it too",
+            site.name,
+            bare.join(", ")
+        )
+    })
 }
 
 /// The running extension.
