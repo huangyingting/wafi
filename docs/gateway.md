@@ -1956,8 +1956,14 @@ send. Serve TCP on the same port with a `[[tcp]]` listener.
 
 One session per client address, with its own upstream socket so replies
 find their way back. Idle sessions hold no buffer, and one source holds at
-most `max_sessions_per_source`, so a flood from forged sources cannot use
-up memory or every session.
+most `max_sessions_per_source`. Forged sources are each a new one, so a full
+table makes room: it closes the oldest session whose client never sent again
+after a reply (counter `evicted`), and sessions that did hold at most three
+quarters of the table, so a new client always gets in. A forger that sends a
+second datagram on a session after the upstream has answered looks like a
+real client; `allow` or the driver's rates are the defence there. Upstream
+host names are looked up beside the traffic (every 5 s, cached for their
+TTL), never while a datagram waits.
 
 UDP sources are easily forged: a reply goes to whatever address a datagram
 claims, so a UDP service open to everyone can be used to reflect (and,
@@ -1967,7 +1973,7 @@ someone else. Limit `allow` to the clients that need the service, or set
 requests per second as packets per second). In the driver, `[xdp]
 udp_per_second` and `udp_burst` cap each source's datagrams to these ports
 (counter `udp_limited`). Metrics: `wafi_gateway_udp_packets_total`
-(forwarded, returned, banned, rate_limited, full, not_allowed, error, and
+(forwarded, returned, banned, rate_limited, full, evicted, not_allowed, error, and
 for DNS dns_refused, dns_invalid, dns_truncated),
 `wafi_gateway_udp_sessions`. UDP sockets are not handed over by a reload, so
 a reload currently fails while a `[[udp]]` proxy is configured: restart the

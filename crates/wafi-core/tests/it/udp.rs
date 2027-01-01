@@ -20,6 +20,10 @@ async fn echo_upstream() -> SocketAddr {
             let (n, from) = socket.recv_from(&mut buf).await.unwrap();
             let mut out = b"echo:".to_vec();
             out.extend_from_slice(&buf[..n]);
+            // "port?": which session asked.
+            if &buf[..n] == b"port?" {
+                out = from.port().to_string().into_bytes();
+            }
             let _ = socket.send_to(&out, from).await;
         }
     });
@@ -271,4 +275,136 @@ async fn dns_listeners_pass_queries_refuse_any_and_truncate_large_replies() {
             1
         );
     }
+}
+
+/// A client at another loopback address.
+async fn client_at(last: u8) -> UdpSocket {
+    UdpSocket::bind(format!("127.0.0.{last}:0")).await.unwrap()
+}
+
+/// Sources that send one datagram each (as forged ones do) do not keep
+/// new clients out of a full table, nor push out a conversation.
+#[tokio::test]
+async fn one_off_sources_do_not_lock_out_new_clients() {
+    let (addr, gw) = proxy("max_sessions = 4").await;
+    let talking = client().await;
+    let session = ask(&talking, addr, b"port?").await.unwrap();
+    assert_eq!(ask(&talking, addr, b"port?").await.unwrap(), session);
+    for i in 0..20u8 {
+        let one_off = client_at(2 + i).await;
+        assert!(
+            ask(&one_off, addr, b"x").await.is_some(),
+            "new client {i} refused"
+        );
+    }
+    assert_eq!(ask(&talking, addr, b"port?").await.unwrap(), session);
+    assert_eq!(metric(&gw, "wafi_gateway_udp_sessions{listener=\"u\"}"), 4);
+}
+
+/// Sources that go on after a reply cannot take the whole table either.
+#[tokio::test]
+async fn conversations_leave_room_for_new_clients() {
+    let (addr, gw) = proxy("max_sessions = 4").await;
+    for i in 0..8u8 {
+        let c = client_at(2 + i).await;
+        assert!(ask(&c, addr, b"one").await.is_some(), "client {i}");
+        assert!(ask(&c, addr, b"two").await.is_some(), "client {i}");
+    }
+    assert!(ask(&client().await, addr, b"new").await.is_some());
+    assert!(metric(&gw, "wafi_gateway_udp_sessions{listener=\"u\"}") <= 4);
+}
+
+/// A gateway serving one UDP proxy that looks names up at `dns`.
+async fn proxy_resolving(upstreams: &str, dns: SocketAddr) -> SocketAddr {
+    let udp: UdpProxy = toml::from_str(&format!(
+        "name = \"u\"\nlisten = \"127.0.0.1:0\"\nupstreams = [{upstreams}]\n"
+    ))
+    .unwrap();
+    let config = Config {
+        udp: vec![udp.clone()],
+        ..Config::default()
+    };
+    config.validate().unwrap();
+    let app = App::new(config, "admin".into()).unwrap();
+    let gw = Gateway::new(app, vec![]).unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    std::mem::forget(stop);
+    let resolver = wafi_core::dns::CachingResolver::with_resolver(
+        wafi_core::dns::Resolver::new(vec![dns])
+            .with_timeout(Duration::from_secs(3))
+            .with_attempts(1),
+        Duration::from_secs(1),
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        None,
+    );
+    tokio::spawn(wafi_core::udp::serve_resolving(
+        gw, udp, socket, stopped, resolver,
+    ));
+    addr
+}
+
+/// A DNS server giving every name the address 127.0.0.1.
+async fn loopback_dns() -> SocketAddr {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 512];
+        loop {
+            let (n, from) = socket.recv_from(&mut buf).await.unwrap();
+            // The question: the name, its type and class.
+            let Some(end) = buf[12..n].iter().position(|&b| b == 0) else {
+                continue;
+            };
+            let end = 12 + end + 5;
+            let a = buf[end - 3] == 1;
+            let mut reply = buf[..2].to_vec();
+            reply.extend_from_slice(&[0x81, 0x80, 0, 1, 0, u8::from(a), 0, 0, 0, 0]);
+            reply.extend_from_slice(&buf[12..end]);
+            if a {
+                reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+            }
+            let _ = socket.send_to(&reply, from).await;
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn named_upstreams_are_resolved() {
+    let upstream = echo_upstream().await;
+    let dns = loopback_dns().await;
+    let addr = proxy_resolving(&format!("\"game.test:{}\"", upstream.port()), dns).await;
+    let c = client().await;
+    assert_eq!(ask(&c, addr, b"hi").await.unwrap(), b"echo:hi");
+}
+
+/// A name that takes long to look up holds up no one else's datagrams.
+#[tokio::test]
+async fn a_slow_lookup_does_not_stop_the_listener() {
+    let upstream = echo_upstream().await;
+    // Takes queries and never answers.
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = proxy_resolving(
+        &format!("\"slow.test:53\", \"{upstream}\""),
+        silent.local_addr().unwrap(),
+    )
+    .await;
+    // Past the first lookup, before the listener receives.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let started = std::time::Instant::now();
+    let mut answered = 0;
+    for _ in 0..6 {
+        // In turn: every other session's upstream has no address yet.
+        answered += usize::from(ask(&client().await, addr, b"hi").await.is_some());
+    }
+    assert_eq!(answered, 3);
+    // Three half-second waits for the ones with nowhere to go.
+    assert!(
+        started.elapsed() < Duration::from_millis(2500),
+        "{:?}",
+        started.elapsed()
+    );
 }
