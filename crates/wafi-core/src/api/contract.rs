@@ -529,6 +529,8 @@ pub struct Operation {
     pub body: Option<crate::json_schema::Validator>,
     /// The schemas of the declared form media types.
     pub(super) forms: Vec<super::form::FormBody>,
+    /// A `requestBody` is declared, or the selector reads the body.
+    pub(super) body_declared: bool,
     pub body_required: bool,
     pub body_content_types: BTreeSet<String>,
     /// Property paths marked `readOnly: true` in the request body schemas,
@@ -569,6 +571,12 @@ pub struct Operation {
 }
 
 impl Operation {
+    /// Whether the operation takes a request body at all: one sent to an
+    /// operation that declares none is schema drift.
+    pub fn takes_body(&self) -> bool {
+        self.body_declared
+    }
+
     /// `METHOD template`, with the action where there is one.
     pub(super) fn label(&self) -> String {
         match &self.action {

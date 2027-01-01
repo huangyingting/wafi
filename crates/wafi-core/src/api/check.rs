@@ -1222,6 +1222,17 @@ impl Operation {
                 .trim()
                 .to_ascii_lowercase()
         });
+        if !self.takes_body()
+            && !ct_essence
+                .as_deref()
+                .is_some_and(|ct| ct.starts_with("application/grpc"))
+        {
+            deviations.push(ContractDeviation::new(
+                DeviationKind::SchemaDrift,
+                400,
+                format!("{} takes no request body", self.label()),
+            ));
+        }
         let mut ct_drift_recorded = false;
         if !self.body_content_types.is_empty() {
             let allowed = ct_essence.as_deref().is_some_and(|ct| {
@@ -1507,6 +1518,42 @@ mod tests {
         WORK.with(|work| work.set(0));
         run();
         WORK.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn a_body_where_none_is_declared_is_drift() {
+        let doc = wafi_common::yaml::to_json(
+            "openapi: 3.0.3
+info: {title: b, version: '1'}
+paths:
+  /none: {post: {}}
+  /declared: {post: {requestBody: {content: {}}}}
+  /rpc: {post: {x-wafi-selector: {in: json, name: /method, operations: {a: {}}}}}
+  /query: {post: {x-wafi-selector: {in: query, name: do, operations: {a: {}}}}}
+",
+        )
+        .unwrap();
+        let spec = Spec::compile(&doc).unwrap();
+        let found = |operation: &Operation, content_type: &str| {
+            kinds(&operation.evaluate_body_contract(Some(content_type), b"{}", &[], &[]))
+        };
+        let op = |path: &str| spec.find_operation("POST", path).unwrap();
+        let drift = [DeviationKind::SchemaDrift];
+        assert_eq!(found(&op("/none"), "application/json"), drift);
+        assert_eq!(found(&op("/declared"), "application/json"), []);
+        assert_eq!(found(&op("/none"), "application/grpc+proto"), []);
+        // A selector that reads the body declares that there is one.
+        for (path, expected) in [("/rpc", &[][..]), ("/query", &drift[..])] {
+            let base = op(path);
+            let action = &base.selector.as_ref().unwrap().operations["a"];
+            assert_eq!(found(&base, "application/json"), expected, "{path}");
+            assert_eq!(found(action, "application/json"), expected, "{path}");
+        }
+        assert!(
+            op("/none")
+                .evaluate_body_contract(Some("application/json"), b"", &[], &[])
+                .is_empty()
+        );
     }
 
     #[test]

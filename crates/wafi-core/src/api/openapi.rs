@@ -357,6 +357,11 @@ struct PendingSelector {
 }
 
 impl PendingSelector {
+    /// Whether the action is named in the body.
+    fn reads_body(&self) -> bool {
+        !matches!(self.location, SelectorIn::Query | SelectorIn::Header)
+    }
+
     fn query_param(&self) -> Option<String> {
         matches!(self.location, SelectorIn::Query | SelectorIn::QueryOrForm)
             .then(|| self.name.clone())
@@ -796,6 +801,7 @@ impl<'a> Endpoint<'a> {
             object_slots,
             body: None,
             forms: Vec::new(),
+            body_declared: !body_raw.is_null(),
             body_required: body_val["required"].as_bool().unwrap_or(false),
             body_content_types,
             read_only_paths,
@@ -891,6 +897,7 @@ impl<'a> Endpoint<'a> {
         };
         let param = compiled.query_param();
         let batch = matches!(compiled.location, SelectorIn::Json(_));
+        let reads_body = compiled.reads_body();
         for op in compiled
             .operations
             .values_mut()
@@ -898,6 +905,7 @@ impl<'a> Endpoint<'a> {
         {
             op.op.selector_param.clone_from(&param);
             op.op.batch = batch;
+            op.op.body_declared |= reads_body;
         }
         Ok(compiled)
     }
@@ -1062,6 +1070,7 @@ impl Spec {
                 // operations; a query selector adds its parameter.
                 if let Some(sel) = &selector {
                     op.op.selector_param = sel.query_param();
+                    op.op.body_declared |= sel.reads_body();
                 }
                 pending.push(PendingEndpoint { op, selector });
             }

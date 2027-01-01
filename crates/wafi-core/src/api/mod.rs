@@ -543,9 +543,10 @@ components:
             400
         );
         assert_eq!(post.check_body(None, b"").unwrap_err().status, 400);
-        // No schema: anything.
+        // No body declared: sending one is drift.
         let get = s.check("GET", "/v1/orders/1", "").unwrap();
-        assert_eq!(get.check_body(None, b"anything"), Ok(()));
+        assert_eq!(get.check_body(None, b""), Ok(()));
+        assert_eq!(get.check_body(None, b"anything").unwrap_err().status, 400);
     }
 
     /// A refusal quotes the refused value to its sender, and to the audit log

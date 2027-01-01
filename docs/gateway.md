@@ -4754,6 +4754,11 @@ written as clients send the paths. Below, `api.bola` and the like stand for
     form fields are refused, and a `readOnly: true` property sent by the
     client is refused (mass assignment). How form fields are typed:
     [Form and multipart bodies](modules/api-protection.md#form-and-multipart-bodies).
+    A body sent to an operation that declares none is `schema_drift` (400 in
+    `block` mode): give every operation that takes one its `requestBody`, and
+    an inline or admin-added endpoint its `content_types` (or
+    `request_body_schema`). An endpoint whose selector reads the body
+    declares one by that; gRPC calls are not held to this.
   - *Responses* are checked within a size bound: their status, their
     `Content-Type`, and `writeOnly: true` properties that must never be
     returned (decoding gzip, deflate, br and zstd JSON responses first).

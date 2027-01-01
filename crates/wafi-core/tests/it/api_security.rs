@@ -3114,9 +3114,25 @@ fn documentation_fields_are_suggested_a_kind() {
 }
 
 #[tokio::test]
-async fn a_body_for_an_operation_that_declares_none_is_still_checked() {
+async fn a_body_for_an_operation_that_declares_none_is_drift_and_still_checked() {
+    let blocking = no_body_gateway("").await;
+    assert_eq!(activate(&blocking, "").await, 200);
+    for body in ["{}", r#"{"note":"x"}"#, "note=x"] {
+        assert_eq!(activate(&blocking, body).await, 400, "{body}");
+    }
+    // With drift only recorded, the body is still compared with the URL.
+    let detecting = no_body_gateway("[sites.app.api.policy]\nschema_drift = \"detect\"\n").await;
+    for body in ["", "{}", r#"{"note":"x"}"#, r#"{"id":"7"}"#] {
+        assert_eq!(activate(&detecting, body).await, 200, "{body}");
+    }
+    // Naming another object than the URL does.
+    assert_eq!(activate(&detecting, r#"{"id":"8"}"#).await, 400);
+}
+
+/// A gateway holding `POST /items/{id}/activate`, which declares no body, to
+/// its contract in `block` mode, with `policy` added.
+async fn no_body_gateway(policy: &str) -> (std::net::SocketAddr, wafi_common::scratch::Scratch) {
     use crate::proxy_refusals::{Script, site, start, upstream};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let dir = wafi_common::scratch::Scratch::dir("wafi-api-no-body");
     let contract = dir.join("openapi.yaml");
@@ -3129,7 +3145,7 @@ async fn a_body_for_an_operation_that_declares_none_is_still_checked() {
     std::fs::write(
         dir.join("policy.toml"),
         format!(
-            "[sites.app.api]\nmode = \"block\"\nopenapi = \"{}\"\n",
+            "[sites.app.api]\nmode = \"block\"\nopenapi = \"{}\"\n{policy}",
             contract.display()
         ),
     )
@@ -3142,22 +3158,24 @@ async fn a_body_for_an_operation_that_declares_none_is_still_checked() {
         site(&[up], "")
     );
     let (gateway, _) = start(&config).await;
-    let post = async |body: &str| -> u16 {
-        let mut stream = tokio::net::TcpStream::connect(gateway).await.unwrap();
-        let request = format!(
-            "POST /items/7/activate HTTP/1.1\r\nHost: app.test\r\nAuthorization: Bearer t\r\n\
-             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(request.as_bytes()).await.unwrap();
-        let mut answer = Vec::new();
-        stream.read_to_end(&mut answer).await.unwrap();
-        String::from_utf8_lossy(&answer[9..12]).parse().unwrap()
-    };
-    assert_eq!(post("").await, 200);
-    assert_eq!(post("{}").await, 200);
-    assert_eq!(post(r#"{"note":"x"}"#).await, 200);
-    assert_eq!(post(r#"{"id":"7"}"#).await, 200);
-    // Naming another object than the URL does.
-    assert_eq!(post(r#"{"id":"8"}"#).await, 400);
+    (gateway, dir)
+}
+
+/// The status of that operation, sent `body`.
+async fn activate(
+    gateway: &(std::net::SocketAddr, wafi_common::scratch::Scratch),
+    body: &str,
+) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::net::TcpStream::connect(gateway.0).await.unwrap();
+    let request = format!(
+        "POST /items/7/activate HTTP/1.1\r\nHost: app.test\r\nAuthorization: Bearer t\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    String::from_utf8_lossy(&answer[9..12]).parse().unwrap()
 }

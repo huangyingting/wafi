@@ -297,7 +297,9 @@ when the name looks secret, or is listed in `[security.redact]`.
 `Operation::evaluate_body_contract` checks a request body against what its
 operation declares, on the compute pool when the body is long:
 
-1. a required body must be present;
+1. a required body must be present, and a body sent to an operation that
+   declares none (no `requestBody`, and no selector that reads the body) is
+   `schema_drift`, gRPC calls excepted;
 2. the content type must be declared (`application/*+json` counts as JSON);
 3. JSON must parse, with no duplicate object keys;
 4. a second, token-level pass sees every key, including duplicates and keys

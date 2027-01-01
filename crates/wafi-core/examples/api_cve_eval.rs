@@ -974,7 +974,9 @@ fn main() -> anyhow::Result<()> {
             if refusing(&block, &devs).is_none() {
                 let content_type = rec.header("content-type");
                 if let Some(m) = &outcome.matched
-                    && (m.operation.body.is_some() || !m.operation.body_content_types.is_empty())
+                    && (m.operation.body.is_some()
+                        || !m.operation.body_content_types.is_empty()
+                        || !m.operation.takes_body())
                 {
                     devs.extend(m.operation.evaluate_body_contract(
                         content_type,

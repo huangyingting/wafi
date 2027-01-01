@@ -194,8 +194,9 @@ sequenceDiagram
    - The body: Content-Type, JSON Schema (duplicate JSON keys refused; form
      and multipart fields read into an object for their schema, see
      [Form and multipart bodies](../modules/api-protection.md#form-and-multipart-bodies))
-     and `readOnly` mass assignment. An operation that declares no `requestBody`
-     takes any body, which is still compared with the URL's parameters.
+     and `readOnly` mass assignment. A body sent to an operation that declares
+     no `requestBody` is `schema_drift` (unless its selector reads the body;
+     gRPC calls excepted), and is still compared with the URL's parameters.
    - The sequence prerequisites of tracked sessions.
    - An active BOLA block for this actor (`check_blocked`, one read of a
      sharded map).

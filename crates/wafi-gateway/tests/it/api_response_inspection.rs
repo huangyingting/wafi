@@ -608,6 +608,7 @@ paths:
     post:
       parameters:
         - {name: id, in: path, required: true}
+      requestBody: {content: {application/json: {}}}
   /cors:
     get:
       parameters:
