@@ -253,6 +253,21 @@ impl Module for WasmModule {
     }
 }
 
+/// A failure to compile a plugin, with what to change when the process may
+/// not make the code executable (systemd's `MemoryDenyWriteExecute=yes`).
+fn compile_error(error: String) -> anyhow::Error {
+    if error.contains("make memory executable") {
+        anyhow!(
+            "{error}: plugins are compiled to native code, which MemoryDenyWriteExecute=yes \
+             forbids; install the release's systemd/wafi-plugins.conf as \
+             /etc/systemd/system/wafi-gateway.service.d/wafi-plugins.conf, then \
+             systemctl daemon-reload and restart (a reload keeps the old sandbox)"
+        )
+    } else {
+        anyhow!(error)
+    }
+}
+
 /// Wasmtime, with time limits by epochs: one tick a millisecond, from one
 /// thread for the process.
 fn engine() -> anyhow::Result<Engine> {
@@ -480,7 +495,7 @@ impl Plugin {
     ) -> anyhow::Result<Self> {
         let bytes = config.read()?;
         let module = wasmtime::Module::new(engine, &bytes)
-            .map_err(|e| anyhow!("{e:#}"))
+            .map_err(|e| compile_error(format!("{e:#}")))
             .with_context(|| {
                 format!(
                     "plugin {}: compiling {}",

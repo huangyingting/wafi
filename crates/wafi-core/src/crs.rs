@@ -63,6 +63,45 @@ fn previous_marker(dir: &Path) -> PathBuf {
     dir.with_file_name(format!("{name}.previous"))
 }
 
+/// Root does not write into a CRS directory another user owns (`wafi`, which
+/// `wafi-crs-update` runs as): it would leave versions the updater cannot
+/// prune, and would follow whatever links that user put there.
+fn ensure_owner(parent: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let probe = parent.join(format!(".crs-owner-{:016x}", wafi_common::rand::u64(..)));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .with_context(|| format!("writing to {}", parent.display()))?;
+    let mine = std::fs::symlink_metadata(&probe).map(|m| m.uid());
+    let _ = std::fs::remove_file(&probe);
+    owner_may_write(mine?, std::fs::metadata(parent)?.uid(), parent)
+}
+
+fn owner_may_write(mine: u32, owner: u32, parent: &Path) -> anyhow::Result<()> {
+    ensure!(
+        mine != 0 || owner == 0,
+        "{} belongs to uid {owner}: run as its owner, not root \
+         (sudo -u wafi wafi-gateway waf ...)",
+        parent.display()
+    );
+    Ok(())
+}
+
+/// Record the version in use before a switch, replacing the file (never
+/// writing through a link, or into a file another user made).
+fn record_previous(dir: &Path, previous: &Path) -> anyhow::Result<()> {
+    let temp = dir.with_file_name(format!(".crs-marker-{:016x}", wafi_common::rand::u64(..)));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    std::io::Write::write_all(&mut file, previous.to_string_lossy().as_bytes())?;
+    std::fs::rename(&temp, previous_marker(dir)).context("recording the previous CRS")?;
+    Ok(())
+}
+
 /// (download URL, sha256) of a release's minimal tarball.
 async fn resolve(
     http: &wafi_http::client::Client,
@@ -134,6 +173,7 @@ fn unpack(tarball: &[u8], dir: &Path) -> anyhow::Result<(PathBuf, String)> {
     const MAX_ENTRIES: usize = 4096;
 
     let parent = dir.parent().context("CRS directory has no parent")?;
+    ensure_owner(parent)?;
     let staging = parent.join(format!(".crs-staging-{:016x}", wafi_common::rand::u64(..)));
     std::fs::create_dir_all(&staging)?;
     let result = (|| {
@@ -480,10 +520,7 @@ pub async fn update(opts: &UpdateOptions) -> anyhow::Result<String> {
         } else {
             opts.dir.with_file_name(previous)
         };
-        std::fs::write(
-            previous_marker(&opts.dir),
-            absolute.to_string_lossy().as_bytes(),
-        )?;
+        record_previous(&opts.dir, &absolute)?;
     }
     if opts.reload {
         match reload(&config).await {
@@ -538,12 +575,10 @@ pub async fn rollback(
     );
     ensure!(previous.is_dir(), "{} no longer exists", previous.display());
     smoke_test(&config, &previous)?;
+    ensure_owner(dir.parent().context("CRS directory has no parent")?)?;
     let replaced = switch(dir, &previous)?;
     if let Some(replaced) = replaced {
-        std::fs::write(
-            &marker,
-            dir.with_file_name(replaced).to_string_lossy().as_bytes(),
-        )?;
+        record_previous(dir, &dir.with_file_name(replaced))?;
     }
     if reload_gateway {
         reload(&config).await?;
@@ -565,6 +600,31 @@ mod tests {
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         std::io::Write::write_all(&mut gz, &tar_bytes).unwrap();
         gz.finish().unwrap()
+    }
+
+    #[test]
+    fn root_does_not_write_into_another_users_directory() {
+        let dir = Path::new("/usr/share/wafi");
+        assert!(owner_may_write(0, 0, dir).is_ok());
+        assert!(owner_may_write(998, 998, dir).is_ok());
+        assert!(owner_may_write(998, 0, dir).is_ok());
+        assert!(owner_may_write(0, 998, dir).is_err());
+    }
+
+    #[test]
+    fn previous_marker_replaces_a_link_instead_of_writing_through_it() {
+        let root = wafi_common::scratch::Scratch::dir("wafi-crs-marker");
+        let target = root.join("victim");
+        std::fs::write(&target, "untouched").unwrap();
+        let dir = root.join("crs");
+        std::os::unix::fs::symlink(&target, previous_marker(&dir)).unwrap();
+        record_previous(&dir, Path::new("/x/crs-4.0.0")).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+        assert_eq!(
+            std::fs::read_to_string(previous_marker(&dir)).unwrap(),
+            "/x/crs-4.0.0"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

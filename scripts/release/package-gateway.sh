@@ -61,7 +61,7 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE"/{bin,systemd,logrotate}
 install -m 0755 "$TARGET/release/wafi-gateway" "$TARGET/release/wafi-edge" "$STAGE/bin/"
 cp -r "$ROOT/third_party/coreruleset" "$STAGE/coreruleset"
-cp "$ROOT"/deploy/gateway/systemd/{wafi-gateway.service,wafi-crs-update.service,wafi-crs-update.timer,wafi-xdp.service} "$STAGE/systemd/"
+cp "$ROOT"/deploy/gateway/systemd/{wafi-gateway.service,wafi-crs-update.service,wafi-crs-update.timer,wafi-xdp.service,wafi-plugins.conf} "$STAGE/systemd/"
 cp "$ROOT/deploy/gateway/logrotate-wafi" "$STAGE/logrotate/wafi"
 cp "$ROOT/deploy/gateway/logrotate-hourly.conf" "$STAGE/logrotate/hourly.conf"
 cp "$ROOT"/deploy/standalone/{gateway.example.toml,security.example.toml} "$STAGE/"
