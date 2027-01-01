@@ -39,6 +39,15 @@ pub enum DeviationKind {
     /// Contract-free: a write without credentials granting a privileged
     /// role (`generic`).
     AnonymousPrivilegeWrite,
+    /// A consumer over an operation's quota (`resources`).
+    RateLimitExceeded,
+    /// A larger page or array than the operation takes (`resources`).
+    ResourceLimit,
+    /// A response granting a credentialed cross-origin read it should not
+    /// (`resources`).
+    CorsMisconfiguration,
+    /// A response without a header it must carry (`resources`).
+    SecurityHeaders,
 }
 
 impl DeviationKind {
@@ -60,6 +69,10 @@ impl DeviationKind {
             Self::UnsignedToken => "unsigned_token",
             Self::TrustedHeaderSpoofing => "trusted_header_spoofing",
             Self::AnonymousPrivilegeWrite => "anonymous_privilege_write",
+            Self::RateLimitExceeded => "rate_limit_exceeded",
+            Self::ResourceLimit => "resource_limit",
+            Self::CorsMisconfiguration => "cors_misconfiguration",
+            Self::SecurityHeaders => "security_headers",
         }
     }
 
@@ -74,7 +87,11 @@ impl DeviationKind {
 
     /// The `error` of the JSON answer refusing a request for it.
     pub fn refusal_text(self) -> &'static str {
-        if self.is_contract_free() {
+        if self == Self::RateLimitExceeded {
+            "too many requests"
+        } else if self == Self::ResourceLimit {
+            "request exceeds the API's limits"
+        } else if self.is_contract_free() {
             "request refused by the API protection"
         } else {
             "request not in the API description"
@@ -102,6 +119,9 @@ pub struct ContractDeviation {
     pub status: u16,
     pub reason: String,
     pub signal: &'static str,
+    /// Seconds a consumer over its quota waits (`Retry-After`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<u64>,
     /// `reason` for the audit log, where `reason` quotes a secret's value.
     log_reason: Option<String>,
     /// The parts of `reason` that name what they quote, so that the
@@ -139,6 +159,7 @@ impl ContractDeviation {
             status,
             reason: reason.into(),
             signal: kind.signal(),
+            retry_after: None,
             log_reason: None,
             quotes: Vec::new(),
         }
@@ -526,6 +547,8 @@ pub struct Operation {
     pub requires_ops: Vec<u16>,
     /// Optional per-endpoint BOLA threshold override (`x-wafi-bola`).
     pub bola_override: Option<BolaEndpointRule>,
+    /// Its own quota and size limits (`x-wafi-rate-limit` and the like).
+    pub limits: super::resources::ResourceLimits,
     /// `x-wafi-selector` on this endpoint: the request's operation is one of
     /// the selector's, never this one.
     pub selector: Option<Arc<Selector>>,

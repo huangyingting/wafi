@@ -1890,6 +1890,24 @@ async fn guarded_inner(
             deviations.extend(outcome.deviations);
             matched = outcome.matched;
         }
+        let limits = matched
+            .as_ref()
+            .map(|m| m.operation.limits.or(api_ref.config.resources));
+        if let (Some(matched), Some(limits)) = (&matched, limits) {
+            let name = site.as_ref().map_or("", |s| s.name.as_str());
+            deviations.extend(
+                crate::api::resources::check_request(
+                    &app.security.state,
+                    name,
+                    &matched.operation,
+                    limits,
+                    &query,
+                    (principal_id.as_deref(), ip),
+                    tap,
+                )
+                .await,
+            );
+        }
         // Process ALL collected deviations without short-circuiting detect-only
         // items: block on the first `Mode::Block`, audit all `Detect`s,
         // and keep `ApiOperation` attached whenever the request is not refused.
@@ -1936,17 +1954,13 @@ async fn guarded_inner(
                 "kind": violation.kind.as_str(),
                 "detail": violation.reason,
             }));
-            let response = refused(
-                gw,
-                handler,
-                &ctx,
-                &req,
-                (status, body).into_response(),
-                source,
-                None,
-                None,
-                started,
-            );
+            let mut answer = (status, body).into_response();
+            if let Some(secs) = violation.retry_after {
+                answer
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, secs.into());
+            }
+            let response = refused(gw, handler, &ctx, &req, answer, source, None, None, started);
             return Err(as_grpc(grpc, response, text));
         }
         if let Some(matched) = matched {
@@ -1955,6 +1969,7 @@ async fn guarded_inner(
                 operation: matched.operation,
                 path_values: matched.path_values,
                 query_values: matched.query_values,
+                max_array_items: limits.and_then(|l| l.max_array_items),
             });
         }
 

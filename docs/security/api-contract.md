@@ -225,11 +225,95 @@ and the reputation `signal` it feeds to the client's score):
 | `UnsignedToken` (no contract needed: a JSON Web Token without a signature) | the site's `mode` | `auth_failure` |
 | `TrustedHeaderSpoofing` (no contract needed: a header only an authenticating proxy sets, from a client) | the site's `mode` | `auth_failure` |
 | `AnonymousPrivilegeWrite` (no contract needed: a write without credentials granting a privileged role) | the site's `mode` | `api_violation` |
+| `RateLimitExceeded` (a consumer over an operation's quota; 429 with `Retry-After`) | the site's `mode` | `api_violation` |
+| `ResourceLimit` (a page or JSON array larger than allowed) | the site's `mode` | `api_violation` |
+| `CorsMisconfiguration` (a response, [Responses](#responses-cors-and-required-headers)) | `detect` | none: the upstream's fault |
+| `SecurityHeaders` (a response without a required header) | `detect` | none: the upstream's fault |
 
 The site's `mode` defaults to `detect`. An operator can override any kind
 in `[sites.api.policy]` (`off | detect | block`, by the kind's snake-case
 name, e.g. `schema_drift`) without turning off the rest of the contract
 (`ApiConfig::action_for` in `crates/wafi-core/src/api/config.rs`).
+
+### Quotas and size limits
+
+OWASP API4 (unrestricted resource consumption). An operation states its
+limits in the contract, and `[sites.<name>.api.resources]` gives the ones
+it states none of (`crates/wafi-core/src/api/resources.rs`):
+
+```yaml
+paths:
+  /orders:
+    get:
+      x-wafi-rate-limit: {requests: 100, window_secs: 60, burst: 20}
+      x-wafi-max-page-size: 200
+    post:
+      x-wafi-max-array-items: 50
+```
+
+```toml
+[sites.shop.api.resources]
+rate_limit = { requests = 600, window_secs = 60 }   # per operation and consumer
+max_page_size = 100
+max_array_items = 1000
+
+[sites.shop.api.policy]                             # in detect mode, enforce these alone
+rate_limit_exceeded = "block"
+```
+
+- **Quota.** A token bucket (`requests` per `window_secs`, `burst` at once)
+  per operation (and selector action) and consumer: the gateway-verified
+  principal, else the client address. Shared between instances through
+  `[security.redis]`, as the policy's rate limits are. Every request matched
+  to the operation counts, refused or not. Requests that match no operation
+  have no quota (policy rules limit those by path).
+- **Page size.** A query parameter named `limit`, `page_size`, `pagesize`,
+  `per_page`, `perpage`, `max_results`, `maxresults`, `page[size]` or
+  `page[limit]`, or marked `x-wafi-pagination` (other than `page`, `offset`,
+  `cursor`, `after`, `before`, `skip` and `start`), whose value is a number
+  above the limit, or a negative one. Every occurrence is judged.
+- **Arrays.** No array of a JSON body (a batch included) has more than
+  `max_array_items` elements, and nothing is nested deeper than 128.
+- The largest body an operation takes is the site's or route's
+  `max_body_bytes`.
+
+Only operations of the contract have these limits: with none (discovery
+alone), there are none. With `discover = true` the inventory's
+`rate_per_client` shows, per endpoint, how often one client address calls it
+in a minute (the first 64 clients of each minute are sampled) and, after 100
+client-minutes, a suggested `x-wafi-rate-limit`: twice what 99 in 100 of
+them stayed within. Nothing is applied.
+
+### Responses: CORS and required headers
+
+OWASP API8 (security misconfiguration). Every upstream response of a site
+with API protection is read, in `detect` by default:
+
+```toml
+[sites.shop.api.responses]
+allowed_origins = ["https://app.example.com", "https://*.example.com"]
+require = { "x-content-type-options" = "nosniff" }   # the default
+
+[sites.shop.api.policy]
+cors_misconfiguration = "block"     # withdraw the grant
+security_headers = "block"          # add the missing header
+```
+
+- `cors_misconfiguration`: `Access-Control-Allow-Credentials: true` with
+  `Access-Control-Allow-Origin` `*` or `null`, or, when `allowed_origins`
+  lists any, an origin not in it (how a reflected `Origin` shows). Without
+  the list a reflected origin cannot be told from an allowed one. Enforced,
+  both headers are removed, so browsers do not hand the response to the
+  other origin's script. The gateway's own `[sites.cors]` headers are added
+  after this check.
+- `security_headers`: a successful response without a header of `require`.
+- Each is recorded once an hour per endpoint (every response of a
+  misconfigured endpoint deviates alike); neither counts against the
+  client's reputation.
+
+Not covered: **API10** (unsafe consumption of APIs) is about what the
+application does with the APIs it calls; a reverse proxy does not see those
+calls, so it is out of scope.
 
 ### Checks without a contract
 
@@ -330,6 +414,9 @@ All are optional; standard OpenAPI 3.0 and 3.1 documents work as they are:
   actions, below.
 - `x-wafi-kind: plain | code | richtext | url | querydsl` on a query
   parameter or a request body schema: what the field holds, below.
+- `x-wafi-rate-limit`, `x-wafi-max-page-size`, `x-wafi-max-array-items` on
+  an operation: its limits ([Quotas and size
+  limits](#quotas-and-size-limits)).
 
 ### Field kinds from the contract
 
@@ -511,7 +598,8 @@ media type) or writes a `kind=` rule.
   (`documented_active`, `drifted`, `shadow`, `zombie`, `documented_idle`),
   drift diffs, authentication posture, distinct and top sources, a BOLA
   tracker summary, the older `endpoints` and `not_recorded` fields, and
-  each endpoint's `kind_suggestions` (below).
+  each endpoint's `kind_suggestions` (below) and `rate_per_client`
+  ([Quotas and size limits](#quotas-and-size-limits)).
 - `GET /admin/v1/api/openapi?site=<name>`: the full discovered OpenAPI
   3.0.3 draft (inferred parameter types, `x-wafi-object-id` annotations).
 - `GET /admin/v1/api/openapi/patch?site=<name>`: a minimal OpenAPI 3.0.3

@@ -281,6 +281,8 @@ struct Endpoint {
     /// The password field (and user name field) a request body had: a login
     /// endpoint the operator may declare (#65).
     login_fields: Option<(String, Option<String>)>,
+    /// Calls per client and minute, for quota suggestions.
+    rates: super::resources::ClientRates,
     first: u64,
     last: u64,
 }
@@ -466,6 +468,9 @@ impl Inventory {
 
         entry.calls = entry.calls.saturating_add(1);
         entry.last = now;
+        if let Some(ip) = client_ip {
+            entry.rates.observe(ip, now);
+        }
         if authenticated {
             entry.auth_calls = entry.auth_calls.saturating_add(1);
         } else if (200..300).contains(&status) {
@@ -855,6 +860,9 @@ impl Inventory {
                 }),
                 "distinct_sources": distinct_sources,
                 "top_sources": top_sources_json,
+                // A suggestion: an operator sets `x-wafi-rate-limit`, or
+                // nothing changes.
+                "rate_per_client": v.rates.report(),
                 "first_seen": v.first,
                 "last_seen": v.last,
                 "drift": drift,

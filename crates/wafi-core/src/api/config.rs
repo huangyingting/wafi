@@ -10,7 +10,10 @@ use wafi_common::json;
 use wafi_common::json::Value;
 
 use super::contract::{DeviationKind, METHODS};
-use super::{BolaConfig, GraphQlSiteConfig, GrpcSiteConfig, Mode, SensitiveDataConfig};
+use super::{
+    BolaConfig, GraphQlSiteConfig, GrpcSiteConfig, Mode, ResourceLimits, ResponseHeaders,
+    SensitiveDataConfig,
+};
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -62,6 +65,13 @@ pub struct ApiConfig {
     /// gRPC / Protobuf deep protocol protection (`[sites.<name>.api.grpc]`, Issue #151).
     #[serde(default)]
     pub grpc: Option<GrpcSiteConfig>,
+    /// Quotas and size limits per operation (`[sites.<name>.api.resources]`).
+    #[serde(default)]
+    pub resources: Option<ResourceLimits>,
+    /// What responses may grant browsers and must carry
+    /// (`[sites.<name>.api.responses]`).
+    #[serde(default)]
+    pub responses: ResponseHeaders,
 }
 
 impl ApiConfig {
@@ -146,6 +156,8 @@ impl Default for ApiConfig {
             sensitive_data: None,
             graphql: None,
             grpc: None,
+            resources: None,
+            responses: ResponseHeaders::default(),
         }
     }
 }
@@ -375,7 +387,9 @@ impl ApiConfig {
             DeviationKind::DeprecatedOrZombie
             | DeviationKind::WriteOnlyDataExposure
             | DeviationKind::SequenceViolation
-            | DeviationKind::AuthPostureRegression => Mode::Detect,
+            | DeviationKind::AuthPostureRegression
+            | DeviationKind::CorsMisconfiguration
+            | DeviationKind::SecurityHeaders => Mode::Detect,
             DeviationKind::BolaAnomaly => self.bola.as_ref().map_or(Mode::Off, |b| b.mode),
             _ => self.mode,
         }

@@ -168,7 +168,11 @@ impl<'a> BodyPlan<'a> {
         let api_operation = req
             .extensions()
             .get::<crate::api::ApiOperation>()
-            .filter(|o| o.operation.body.is_some() || !o.operation.body_content_types.is_empty())
+            .filter(|o| {
+                o.operation.body.is_some()
+                    || !o.operation.body_content_types.is_empty()
+                    || o.max_array_items.is_some()
+            })
             .cloned();
         let graphql_guard = api
             .and_then(|a| a.graphql.as_ref())
@@ -553,6 +557,7 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
                         op.query_values.clone(),
                     )
                 });
+                let max_items = c.api_operation.and_then(|op| op.max_array_items);
                 let generic = c.api_generic_body.then(|| parts.method.as_str().to_owned());
                 let (content_type, owned) = (c.content_type.map(str::to_owned), body.clone());
                 let check = crate::compute::Offload::new(
@@ -570,6 +575,13 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
                                 &query,
                             )
                         });
+                        if let Some(max) = max_items {
+                            violations.extend(crate::api::resources::check_arrays(
+                                content_type.as_deref(),
+                                &owned,
+                                max,
+                            ));
+                        }
                         if let Some(method) = generic {
                             // Without credentials, by construction.
                             violations.extend(crate::api::generic::check_body(

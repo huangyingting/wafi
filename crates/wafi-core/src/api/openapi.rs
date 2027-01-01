@@ -234,13 +234,16 @@ struct PendingEndpoint {
 
 /// The fields a selector's operation may set; the rest it takes from the
 /// endpoint.
-const ACTION_KEYS: [&str; 9] = [
+const ACTION_KEYS: [&str; 12] = [
     "security",
     "parameters",
     "requestBody",
     "responses",
     "deprecated",
     "x-wafi-requires",
+    "x-wafi-rate-limit",
+    "x-wafi-max-page-size",
+    "x-wafi-max-array-items",
     "summary",
     "description",
     "operationId",
@@ -589,6 +592,8 @@ impl<'a> Endpoint<'a> {
             .map(str::to_string)
             .collect();
         let bola_override = parse_bola_override(layers[0].0, method, full);
+        let limits = super::resources::ResourceLimits::from_operation(|name| field(name).0)
+            .with_context(|| format!("{method} {template}"))?;
 
         let mut kinds: Vec<_> = query_kinds.into_values().flatten().collect();
         if let Some(ref media_key) = json_media_key {
@@ -625,6 +630,7 @@ impl<'a> Endpoint<'a> {
             kinds_key,
             requires_ops: Vec::new(),
             bola_override,
+            limits,
             selector: None,
             action: None,
             selector_param: None,

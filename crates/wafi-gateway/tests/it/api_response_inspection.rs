@@ -79,6 +79,17 @@ fn scripted(path: &str) -> Vec<u8> {
         h
     };
     match path {
+        "/cors" => {
+            let b = br#"{"ok":true}"#;
+            with(
+                head(
+                    "application/json",
+                    "access-control-allow-origin: *\r\naccess-control-allow-credentials: true\r\n",
+                    b.len(),
+                ),
+                b,
+            )
+        }
         "/small" => {
             let b = json_with_email(10);
             with(head("application/json", "", b.len()), b.as_bytes())
@@ -582,5 +593,100 @@ async fn object_ids_are_learned_from_responses() {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         assert_eq!(status, after, "provenance = {provenance}");
+    }
+}
+
+const LIMITED_API: &str = r#"
+openapi: 3.0.3
+info: {title: limited, version: "1"}
+paths:
+  /orders/{id}:
+    get:
+      x-wafi-rate-limit: {requests: 2, window_secs: 600}
+      parameters:
+        - {name: id, in: path, required: true}
+    post:
+      parameters:
+        - {name: id, in: path, required: true}
+  /cors:
+    get:
+      parameters:
+        - {name: limit, in: query}
+"#;
+
+async fn limited(extra: &str) -> Gateway {
+    let file = Scratch::file("wafi-api-limited", "yaml");
+    std::fs::write(file.path(), LIMITED_API).unwrap();
+    let policy = format!(
+        "[sites.app.api]\nmode = \"block\"\nopenapi = \"{}\"\n{extra}",
+        file.path().display()
+    );
+    gateway_with(&policy, None).await
+}
+
+/// Quotas per operation and consumer, page sizes and array lengths.
+#[tokio::test]
+async fn operations_have_quotas_and_size_limits() {
+    let gw = limited("[sites.app.api.resources]\nmax_page_size = 10\nmax_array_items = 3\n").await;
+    for _ in 0..2 {
+        assert_eq!(gw.get("/orders/1").await.0, 200);
+    }
+    let over = gw
+        .http
+        .get(format!("{}/orders/2", gw.url))
+        .header("host", "app.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over.status().as_u16(), 429);
+    assert!(over.headers().contains_key("retry-after"));
+    assert!(gw.audited("rate_limit_exceeded").await);
+    // Another operation has its own quota.
+    assert_eq!(gw.get("/cors?limit=10").await.0, 200);
+    assert_eq!(gw.get("/cors?limit=11").await.0, 400);
+    assert_eq!(gw.get("/cors?limit=-1").await.0, 400);
+    let post = |body: &'static str| {
+        gw.http
+            .post(format!("{}/orders/1", gw.url))
+            .header("host", "app.test")
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+    };
+    let long = post(r#"{"ids":[1,2,3,4]}"#).await.unwrap();
+    assert_eq!(long.status().as_u16(), 400);
+    assert!(gw.audited("resource_limit").await);
+    let short = post(r#"{"ids":[1,2,3]}"#).await.unwrap();
+    assert_ne!(short.status().as_u16(), 400);
+}
+
+/// A credentialed CORS grant to any origin and a missing `nosniff` are
+/// recorded by default, and fixed when enforced.
+#[tokio::test]
+async fn response_headers_are_checked() {
+    for enforce in [false, true] {
+        let policy = if enforce {
+            "[sites.app.api.policy]\ncors_misconfiguration = \"block\"\nsecurity_headers = \"block\"\n"
+        } else {
+            ""
+        };
+        let gw = limited(policy).await;
+        let r = gw
+            .http
+            .get(format!("{}/cors", gw.url))
+            .header("host", "app.test")
+            .header("origin", "https://evil.test")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        let headers = r.headers();
+        assert_eq!(
+            headers.contains_key("access-control-allow-origin"),
+            !enforce
+        );
+        assert_eq!(headers.contains_key("x-content-type-options"), enforce);
+        assert!(gw.audited("cors_misconfiguration").await);
+        assert!(gw.audited("security_headers").await);
     }
 }

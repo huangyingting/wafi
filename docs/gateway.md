@@ -4188,7 +4188,20 @@ detectors = ["default"]
 mode = "detect"
 [sites.shop.api.policy]
 unknown_endpoint = "detect"
+[sites.shop.api.resources]                    # per operation of the contract
+rate_limit = { requests = 600, window_secs = 60 }
+max_page_size = 100
+max_array_items = 1000
+[sites.shop.api.responses]
+allowed_origins = ["https://app.example.com"]
 ```
+
+- **Limits and responses**: an operation's quota per consumer, page size and
+  array length (`x-wafi-rate-limit` and the like, or `api.resources`), and
+  checks of credentialed CORS grants and required security headers on
+  responses (`api.responses`; detect by default). See
+  [security/api-contract.md](security/api-contract.md), **Quotas and size
+  limits** and **Responses**.
 
 **Reloads.** A site's API protection reloads with the policy (a changed
 file, a version published over the admin API, the `openapi` file or

@@ -60,6 +60,64 @@ impl ApiInspectedBody {
     }
 }
 
+/// `[api.responses]`: an upstream response's CORS grant and required headers,
+/// fixed where the deviation is enforced, and recorded once an hour per
+/// endpoint (every response of a misconfigured one deviates alike).
+fn check_response_headers(
+    app: &App,
+    api: &crate::api::SiteApi,
+    (site, ip): (&str, std::net::IpAddr),
+    (method, endpoint, path): (&str, Option<&str>, &str),
+    code: StatusCode,
+    headers: &mut HeaderMap,
+) {
+    for finding in api.config.responses.check(headers) {
+        let act = api.config.action_for(finding.kind);
+        let headers_only = finding.kind == crate::api::DeviationKind::SecurityHeaders;
+        // An upstream's error pages are not its API's responses.
+        if act == crate::api::Mode::Off || (headers_only && !code.is_success()) {
+            continue;
+        }
+        if act == crate::api::Mode::Block {
+            finding.apply(headers);
+        }
+        let endpoint = endpoint.map_or_else(
+            || crate::api::template(path),
+            std::string::ToString::to_string,
+        );
+        // The CORS detail quotes the request's origin: not part of the key.
+        let what = if headers_only {
+            finding.detail.as_str()
+        } else {
+            ""
+        };
+        let key = format!(
+            "api-response:{site}:{method} {endpoint}:{}:{what}",
+            finding.kind.as_str()
+        );
+        if app.security.state.hit_local(&key, 3600).count > 1 {
+            continue;
+        }
+        app.security.audit.record(SecurityEvent {
+            ts: wafi_common::util::unix_now(),
+            action: if act == crate::api::Mode::Block {
+                "block".into()
+            } else {
+                "detect".into()
+            },
+            source: "api".into(),
+            rule: Some(finding.kind.as_str().into()),
+            client_ip: ip.to_string(),
+            site: Some(site.to_owned()),
+            method: method.to_owned(),
+            path: path.chars().take(200).collect(),
+            status: code.as_u16(),
+            detail: Some(finding.detail),
+            ..Default::default()
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn api_response_fail_closed(
     app: &App,
@@ -144,6 +202,15 @@ pub(super) async fn inspect_api_response(
     let Some(api) = api else {
         return Ok((log, ApiInspectedBody::Upstream(response_body), headers));
     };
+    let endpoint = api_matched.map(|m| m.operation.template.as_str());
+    check_response_headers(
+        app,
+        api,
+        (&site.name, ctx.ip),
+        (req_method, endpoint, norm_path),
+        code,
+        &mut headers,
+    );
 
     // Inspect ALL Content-Type headers lossily so non-ASCII params or duplicate
     // Content-Type headers cannot mask JSON / NDJSON responses.

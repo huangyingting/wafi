@@ -35,6 +35,7 @@ mod inventory;
 pub(crate) mod kinds;
 mod openapi;
 pub mod protocols;
+pub(crate) mod resources;
 pub(crate) mod selector;
 pub mod sensitive;
 mod shapes;
@@ -48,6 +49,7 @@ pub use kinds::{FieldKind, Kind};
 pub use protocols::{
     GraphQlGuard, GraphQlRefusal, GraphQlSiteConfig, GrpcGuard, GrpcRefusal, GrpcSiteConfig,
 };
+pub use resources::{Quota, ResourceLimits, ResponseHeaders};
 pub use sensitive::{
     ExcessiveDataAlert, ResponseScanOutcome, SensitiveDataConfig, SensitiveDataMode,
     SensitiveDataScanner, SensitiveFieldHit, SensitiveScanResult, is_json_content_type,
@@ -176,6 +178,12 @@ impl SiteApi {
         doc: Option<Value>,
         persist_path: Option<PathBuf>,
     ) -> anyhow::Result<Self> {
+        if let Some(limits) = &config.resources
+            && let Some(quota) = &limits.rate_limit
+        {
+            quota.check().context("api.resources.rate_limit")?;
+        }
+        config.responses.check_config().context("api.responses")?;
         let bola = match config.bola.clone().filter(|b| b.mode.is_on()) {
             Some(bcfg) => {
                 let tracker = BolaTracker::compile(bcfg)?;
@@ -332,6 +340,8 @@ pub struct ApiOperation {
     pub operation: Arc<Operation>,
     pub path_values: Vec<(String, String)>,
     pub query_values: Vec<(String, String)>,
+    /// The longest array its JSON body may hold (`resources`).
+    pub max_array_items: Option<usize>,
 }
 
 impl ApiOperation {
