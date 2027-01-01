@@ -354,8 +354,8 @@ pub(crate) fn analyze_directive(body: &[u8], engine: &'static str) -> ExprVerdic
     verdict
 }
 
-struct ExprParser<'a> {
-    tokens: &'a [ExprTok],
+struct ExprParser<'a, 'e> {
+    tokens: &'a [ExprTok<'e>],
     pos: usize,
     depth: usize,
     strong_delim: bool,
@@ -363,12 +363,12 @@ struct ExprParser<'a> {
     verdict: &'a mut ExprVerdict,
 }
 
-impl<'a> ExprParser<'a> {
-    fn peek(&self) -> Option<&'a ExprTok> {
+impl<'a, 'e> ExprParser<'a, 'e> {
+    fn peek(&self) -> Option<&'a ExprTok<'e>> {
         self.tokens.get(self.pos)
     }
 
-    fn bump(&mut self) -> Option<&'a ExprTok> {
+    fn bump(&mut self) -> Option<&'a ExprTok<'e>> {
         let t = self.tokens.get(self.pos)?;
         self.pos += 1;
         Some(t)
@@ -442,7 +442,7 @@ impl<'a> ExprParser<'a> {
 
         // Check SpEL `T(java.lang.Runtime)` type expression (strictly bounded).
         if let ExprTokKind::Ident(ref id) = first.kind
-            && id.as_slice() == b"T"
+            && *id == b"T"
             && self
                 .tokens
                 .get(self.pos + 1)
@@ -478,7 +478,7 @@ impl<'a> ExprParser<'a> {
                 if is_python_dunder(s) {
                     self.verdict.record(Tier::High, "template.gadget_chain");
                 }
-                state.last_str = Some(s.clone());
+                state.last_str = Some(s.to_vec());
                 self.bump();
             }
             ExprTokKind::LBracket => {
@@ -531,9 +531,9 @@ impl<'a> ExprParser<'a> {
                         kind: ExprTokKind::Ident(prop),
                     }) = self.peek()
                     {
-                        let p = strip_dollar(prop).to_vec();
+                        let p = strip_dollar(prop);
                         self.bump();
-                        state.push_member(&p, self.strong_delim, self.engine, self.verdict);
+                        state.push_member(p, self.strong_delim, self.engine, self.verdict);
                     } else {
                         break;
                     }
@@ -551,9 +551,9 @@ impl<'a> ExprParser<'a> {
                         kind: ExprTokKind::Ident(prop),
                     }) = self.peek()
                     {
-                        let p = strip_dollar(prop).to_vec();
+                        let p = strip_dollar(prop);
                         self.bump();
-                        state.push_member(&p, self.strong_delim, self.engine, self.verdict);
+                        state.push_member(p, self.strong_delim, self.engine, self.verdict);
                     } else {
                         break;
                     }
@@ -607,7 +607,7 @@ impl<'a> ExprParser<'a> {
                         kind: ExprTokKind::Ident(flt),
                     }) = self.peek()
                     {
-                        let fname = flt.clone();
+                        let fname: &[u8] = flt;
                         self.bump();
                         let first_arg =
                             if self.peek().is_some_and(|t| t.kind == ExprTokKind::LParen) {
@@ -633,7 +633,7 @@ impl<'a> ExprParser<'a> {
                         kind: ExprTokKind::Ident(bi),
                     }) = self.peek()
                     {
-                        let bname = bi.clone();
+                        let bname: &[u8] = bi;
                         self.bump();
                         let has_call = if self.peek().is_some_and(|t| t.kind == ExprTokKind::LParen)
                         {
@@ -663,7 +663,7 @@ impl<'a> ExprParser<'a> {
             kind: ExprTokKind::String(s),
         }) = self.peek()
         {
-            Some(s.clone())
+            Some(s.to_vec())
         } else {
             None
         };

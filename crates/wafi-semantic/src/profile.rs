@@ -492,8 +492,21 @@ pub(crate) fn find_each_ci<const N: usize>(
             .iter()
             .all(|n| n.first().is_some_and(|b| b.eq_ignore_ascii_case(lead)))
     );
+    // The needles' second bytes: most places a common lead byte is at are
+    // ruled out by the byte after it, before any needle is compared.
+    let mut second = [needles.iter().any(|n| n.len() < 2); 256];
+    for &b in needles.iter().filter_map(|n| n.get(1)) {
+        second[usize::from(b.to_ascii_lowercase())] = true;
+        second[usize::from(b.to_ascii_uppercase())] = true;
+    }
     let mut left = N;
     for at in either_case(*lead, haystack) {
+        if haystack
+            .get(at + 1)
+            .is_some_and(|&b| !second[usize::from(b)])
+        {
+            continue;
+        }
         let rest = &haystack[at..];
         for (slot, needle) in found.iter_mut().zip(needles) {
             if slot.is_none()
@@ -680,6 +693,11 @@ mod tests {
             let naive = hay.windows(n).position(|w| w == &needle[..]);
             assert_eq!(find_ci(&hay, &needle), naive_ci, "{hay:?} {needle:?}");
             assert_eq!(find(&hay, &needle), naive, "{hay:?} {needle:?}");
+            let lead = needle[0];
+            let mut other = vec![lead.to_ascii_uppercase()];
+            other.extend((0..rand(4)).map(|_| alphabet[rand(alphabet.len())]));
+            let each = find_each_ci(&hay, &[&needle, &other]);
+            assert_eq!(each, [find_ci(&hay, &needle), find_ci(&hay, &other)]);
         }
     }
 }
