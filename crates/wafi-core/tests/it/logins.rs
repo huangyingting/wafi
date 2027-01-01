@@ -176,10 +176,14 @@ struct Gw {
 }
 
 async fn gateway(upstream: SocketAddr, waf: bool, account: &str) -> Gw {
+    gateway_of(upstream, waf, &format!("{account}{POLICY}")).await
+}
+
+async fn gateway_of(upstream: SocketAddr, waf: bool, policy: &str) -> Gw {
     let dir = Scratch::dir("wafi-logins");
     let path = |name: &str| format!("{:?}", dir.join(name).display().to_string());
     std::fs::create_dir(dir.join("state")).unwrap();
-    std::fs::write(dir.join("policy.toml"), format!("{account}{POLICY}")).unwrap();
+    std::fs::write(dir.join("policy.toml"), policy).unwrap();
     let cfg = format!(
         "admin_token_file = \"unused\"\nrequest_log = {}\n[security]\npolicy_file = {}\nstate_dir = {}\naudit_log = {}\n{}{}",
         path("requests.jsonl"),
@@ -363,4 +367,78 @@ async fn log_usernames_writes_the_name_but_never_the_password() {
     let audit = lines(&gw.dir.join("audit.jsonl"), "\"login\"", 1).await;
     assert!(audit.contains(USER), "{audit}");
     assert!(!audit.contains(WRONG), "{audit}");
+}
+
+/// `unreadable`: `block` refuses what the gateway cannot read before the
+/// application sees it, `detect` records it, and by default it passes.
+async fn unreadable_logins_are_refused_where_asked(waf: bool) {
+    let (up, seen) = application().await;
+    let policy = POLICY
+        .replacen(
+            "password = \"$.password\"\n",
+            "password = \"$.password\"\nunreadable = \"block\"\n",
+            1,
+        )
+        .replacen(
+            "path = \"/form-login\"\n",
+            "path = \"/form-login\"\nunreadable = \"detect\"\n",
+            1,
+        );
+    let gw = gateway_of(up, waf, &policy).await;
+    const JSON: &str = "application/json";
+    let good = format!("{{\"email\":\"{USER}\",\"password\":\"{PASSWORD}\"}}");
+    assert_eq!(
+        send(gw.addr, "/api/login", JSON, good.as_bytes(), false).await,
+        200
+    );
+    let twice = good.replacen('{', "{\"password\":\"x\",", 1);
+    let no_password = format!("{{\"email\":\"{USER}\"}}");
+    for (path, content_type, body) in [
+        ("/api/login", JSON, twice.as_str()),
+        ("/api/login", "text/plain", good.as_str()),
+        ("/api/login", JSON, no_password.as_str()),
+        ("/api/login", JSON, "{"),
+        ("/api/login?password=x", JSON, good.as_str()),
+    ] {
+        let status = send(gw.addr, path, content_type, body.as_bytes(), false).await;
+        assert_eq!(status, 400, "{path} {content_type} {body}");
+    }
+    // A POST without a body.
+    let mut stream = TcpStream::connect(gw.addr).await.unwrap();
+    stream
+        .write_all(
+            b"POST /api/login?email=a&password=b HTTP/1.1\r\nHost: app.test\r\n\
+              Content-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    assert_eq!(&answer[9..12], b"400");
+    assert_eq!(seen.lock().unwrap().len(), 1, "only the readable one");
+
+    // Detect and off forward what they cannot read.
+    for path in ["/form-login", "/signup"] {
+        let status = send(gw.addr, path, "text/plain", b"nonsense", false).await;
+        assert!(status == 302 || status == 201, "{path}: {status}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 3);
+
+    let events = gw
+        .app
+        .security
+        .audit
+        .recent(100, |e| e.rule.as_deref() == Some("login.unreadable"));
+    let of = |action: &str| events.iter().filter(|e| e.action == action).count();
+    assert_eq!((of("block"), of("detect")), (6, 1), "{events:?}");
+}
+
+#[tokio::test]
+async fn unreadable_logins_without_the_waf() {
+    unreadable_logins_are_refused_where_asked(false).await;
+}
+
+#[tokio::test]
+async fn unreadable_logins_with_the_waf() {
+    unreadable_logins_are_refused_where_asked(true).await;
 }

@@ -36,6 +36,7 @@ use super::leaked::{Action, LeakCheck, LeakedConfig, NewPassword};
 use super::stuffing::DetectionConfig;
 use crate::App;
 use crate::api::selector::{is_json, media, multipart_ambiguous, strip_bom};
+use crate::mode::Mode;
 use crate::paths::PathCase;
 
 /// The most of a request body read for credentials; a longer one is not
@@ -115,6 +116,10 @@ fn post() -> String {
     "POST".into()
 }
 
+fn off() -> Mode {
+    Mode::Off
+}
+
 /// One `[[sites.<name>.logins]]` entry as written.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -140,6 +145,11 @@ pub struct LoginConfig {
     /// conditions all hold. Failure is judged first.
     pub success: Option<toml::Value>,
     pub failure: Option<toml::Value>,
+    /// A request whose credentials cannot be read: `detect` records it,
+    /// `block` refuses it (400). Off by default: it is forwarded, and only
+    /// its outcome is counted.
+    #[serde(default = "off")]
+    pub unreadable: Mode,
 }
 
 /// One success or failure rule.
@@ -176,6 +186,7 @@ pub struct Endpoint {
     oauth: bool,
     success: Vec<Rule>,
     failure: Vec<Rule>,
+    pub(crate) unreadable: Mode,
 }
 
 /// The policy's login endpoints by site, with the key usernames are hashed
@@ -189,6 +200,8 @@ pub struct Logins {
     log_usernames: bool,
     leaks: Option<Arc<LeakCheck>>,
     detection: Option<Arc<DetectionConfig>>,
+    /// Some endpoint acts on unreadable credentials.
+    judges_unreadable: bool,
 }
 
 /// A password, held for the account checks; its `Debug` shows nothing.
@@ -221,6 +234,8 @@ pub struct LoginRequest {
     user_hmac: Option<String>,
     log_username: bool,
     leaked: bool,
+    /// Why the credentials could not be read, if they could not.
+    unread: Option<&'static str>,
 }
 
 /// A login as the application answered it: what the account checks consume.
@@ -327,7 +342,11 @@ impl Logins {
                 "account.detection shares Redis without account.key_file: gateways whose state_dir differs count accounts apart"
             );
         }
+        let judges_unreadable = compiled
+            .values()
+            .any(|(_, list)| list.iter().any(|e| e.unreadable.is_on()));
         Ok(Logins {
+            judges_unreadable,
             sites: compiled,
             key,
             key_file,
@@ -367,6 +386,20 @@ impl Logins {
             .find(|e| e.method == *method && case.same(path, &e.path))
     }
 
+    /// Whether any endpoint has `unreadable` on: a request without a body
+    /// then needs looking at too.
+    pub(crate) fn judges_unreadable(&self) -> bool {
+        self.judges_unreadable
+    }
+
+    /// Whether the endpoint `(method, path)` of `site` has `unreadable` on.
+    pub(crate) fn judges_request(&self, site: &str, method: &Method, path: &str) -> bool {
+        self.judges_unreadable
+            && self
+                .find(site, method, path)
+                .is_some_and(|e| e.unreadable.is_on())
+    }
+
     /// Whether `path` of `site` is declared, for any method.
     fn declares(&self, site: &str, method: &str, path: &str) -> bool {
         self.sites.get(site).is_some_and(|(case, endpoints)| {
@@ -396,8 +429,13 @@ impl Logins {
             user_hmac: None,
             log_username: self.log_usernames,
             leaked: false,
+            unread: None,
         };
         let Some(mut found) = found else {
+            request.unread = Some(match body {
+                None => "the body was not read",
+                Some(_) => "the body cannot be read one way",
+            });
             return Some(request);
         };
         if endpoint.oauth && found.pop().flatten().as_deref() != Some("password") {
@@ -405,6 +443,12 @@ impl Logins {
         }
         let password = found.pop().flatten().map(Password);
         let username = found.pop().flatten();
+        // A password change names its user by the session.
+        let named = endpoint.kind == Kind::ChangePassword
+            || username.as_deref().and_then(normalise).is_some();
+        if password.is_none() || !named {
+            request.unread = Some("no readable username and password");
+        }
         if let (Some(username), Some(key)) = (username, &self.key)
             && let Some(normalised) = normalise(&username)
         {
@@ -516,6 +560,50 @@ impl LoginRequest {
 
     pub fn user_hmac(&self) -> Option<&str> {
         self.user_hmac.as_deref()
+    }
+
+    /// The endpoint's `unreadable` action on a request whose credentials
+    /// could not be read: recorded, and in `block` mode refused (`Some`).
+    /// A credential field in the query counts: applications may take it for
+    /// the body's.
+    pub(crate) fn judge_unreadable(
+        &mut self,
+        app: &App,
+        ctx: &mut RequestContext,
+        (method, uri, request_headers): (&Method, &Uri, &HeaderMap),
+    ) -> Option<Response> {
+        let mode = self.endpoint.unreadable;
+        if !mode.is_on() {
+            return None;
+        }
+        if self.unread.is_none() && self.endpoint.in_query(uri.query()) {
+            self.unread = Some("a credential field is also in the query");
+        }
+        let why = self.unread?;
+        crate::edge_guard::ensure_request_id(ctx);
+        let (action, status) = if mode.blocks() {
+            ("block", 400)
+        } else {
+            ("detect", 0)
+        };
+        let event = SecurityEvent::new(
+            ctx,
+            method.as_str(),
+            uri,
+            request_headers,
+            action,
+            "login",
+            status,
+        )
+        .rule("login.unreadable")
+        .detail(why);
+        app.security.audit.record(event);
+        mode.blocks().then(|| {
+            refusal(
+                StatusCode::BAD_REQUEST,
+                "This sign-in request could not be read.\n",
+            )
+        })
     }
 
     /// Look the password up before the request is forwarded. A leaked one is
@@ -774,6 +862,22 @@ impl Endpoint {
             oauth: config.oauth_password_grant,
             success,
             failure,
+            unreadable: config.unreadable,
+        })
+    }
+}
+
+impl Endpoint {
+    /// Whether the query has a parameter named as the username or password
+    /// field (a top-level name).
+    fn in_query(&self, query: Option<&str>) -> bool {
+        query.is_some_and(|query| {
+            query.split(['&', ';']).any(|pair| {
+                let name = decode_form_part(pair.split('=').next().unwrap_or_default().as_bytes());
+                [&self.username, &self.password].into_iter().any(|selector| {
+                    matches!(&selector[..], [field] if name.eq_ignore_ascii_case(field.as_bytes()))
+                })
+            })
         })
     }
 }
@@ -1236,6 +1340,35 @@ mod tests {
                 .credentials
                 .is_none()
         );
+    }
+
+    #[test]
+    fn what_cannot_be_read_says_why() {
+        let unread = |body: &str| read(BASIC, FORM, body).unwrap().unread;
+        assert_eq!(unread("username=ann&password=x"), None);
+        assert_eq!(unread("username=ann&password="), None);
+        for body in ["username=ann", "password=x", "username=+&password=x"] {
+            assert_eq!(
+                unread(body),
+                Some("no readable username and password"),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            unread("username=ann&username=bob&password=x"),
+            Some("the body cannot be read one way")
+        );
+        // A password change names no user.
+        let change = "path = \"/p\"\nkind = \"change_password\"\nfailure = { status = [401] }";
+        assert_eq!(read(change, FORM, "password=x").unwrap().unread, None);
+        let endpoint = endpoint(BASIC).unwrap();
+        for query in ["password=x", "a=1&USERNAME=b", "a=1;pass%77ord=x"] {
+            assert!(endpoint.in_query(Some(query)), "{query}");
+        }
+        for query in [None, Some("next=/password"), Some("passwords=1")] {
+            assert!(!endpoint.in_query(query), "{query:?}");
+        }
+        assert!(!endpoint.unreadable.is_on(), "off by default");
     }
 
     #[test]

@@ -351,6 +351,10 @@ not guess at a body that could be read in more than one way. The username
 leaves this code only as an HMAC-SHA256 (keyed per deployment) of its trimmed,
 NFKC, lower-case form. The password stays in memory for the request.
 
+What cannot be read is forwarded and only its outcome counted, unless the
+endpoint sets `unreadable`: `detect` records it (`login.unreadable`), `block`
+refuses it with 400 before anything reaches the application.
+
 API discovery can suggest an undeclared login (it saw a password field); nothing
 is applied.
 
@@ -420,7 +424,7 @@ endpoints**.
 | `client_cert_principal` (per site) | none | `san-uri`, `san-dns`, `san-email` or `subject` as the principal |
 | `[client_certs]` | off | `ca_file`, `crl_files`; per site `required` or `optional` |
 | `[admin_auth]` | off | Operator sign-in and role names |
-| `[[sites.<name>.logins]]` | none | Login endpoints and outcome rules |
+| `[[sites.<name>.logins]]` | none | Login endpoints, outcome rules and `unreadable` (`off`) |
 | `[account]` | | `key_file`, `log_usernames` (false) |
 | `[account.leaked_passwords]` | off | `source`, `action`, `new_password` |
 | `[account.detection]` | off | `mode` (detect), thresholds, `api`, `login_mode` |

@@ -62,7 +62,10 @@ pub(crate) async fn handle_fast(
                 .get::<crate::trace::TraceContext>()
                 .is_none()
             && !is_websocket(&req)
-            && !crate::edge_guard::declares_body(req.headers(), req.body());
+            && !crate::edge_guard::declares_body(req.headers(), req.body())
+            && !policy
+                .logins
+                .judges_request(&site.name, req.method(), req.uri().path());
         if !can_fast {
             Prepared::Slow(req)
         } else {

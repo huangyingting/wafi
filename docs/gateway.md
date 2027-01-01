@@ -4917,9 +4917,10 @@ other instances through Redis):
 
 A site's login, signup and password-change endpoints, declared in the
 security policy, so that the gateway knows a request is a login, who tried
-and how the application answered. Nothing is refused: each attempt is
-counted and audited, for the account checks to build on. Off unless
-declared; proxy sites only, per site (not per route).
+and how the application answered. Each attempt is counted and audited, for
+the account checks to build on; nothing is refused unless `unreadable` or an
+account check says so. Off unless declared; proxy sites only, per site (not
+per route).
 
 ```toml
 [[sites.app.logins]]
@@ -4930,6 +4931,7 @@ username = "$.email"                 # $.a.b: a JSON member; a name: a form fiel
 password = "$.password"              # defaults "username", "password"
 success = { status = [200], set_cookie = "session" }
 failure = [{ status = [401, 403] }, { location = "/login?error*" }]
+unreadable = "block"                 # off (default) | detect | block
 
 [[sites.app.logins]]                 # an OAuth token endpoint:
 path = "/oauth/token"                # only grant_type=password counts
@@ -4953,6 +4955,18 @@ log_usernames = false                # default: only HMACs are written
   charset other than UTF-8, that does not parse, or that names a field
   twice has no credentials: a `failure` answer is still counted (against the
   address and the site, not an account); any other is `unknown`.
+- **`unreadable`:** what a request to the endpoint does when the gateway
+  cannot read its credentials: a body not read or not readable one way (as
+  above, including one over the limit, or not read within
+  `body_read_timeout_ms` or the memory budget), no username or no password
+  (`change_password`: no password), a top-level credential field also in the
+  query, or no body at all. `detect` records an audit event (source `login`,
+  rule `login.unreadable`, with the reason) and forwards it; `block` records
+  it and answers 400 before the application sees it; `off` (the default)
+  does neither. Set `block` once `detect` shows only requests the
+  application may lose: a field name that does not match the form makes
+  every login unreadable. An OAuth endpoint's unreadable request is one
+  whatever its grant.
 - **Outcome:** judged from the application's answer (not the gateway's).
   A rule's conditions (`status`, `location`, `set_cookie`, `headers = {
   "x-auth" = "fail*" }`) all hold; a list of rules needs one. `failure` is

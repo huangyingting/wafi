@@ -573,9 +573,16 @@ async fn handle_inner(
     // body stream itself knows whether anything follows the headers.
     let has_body = crate::edge_guard::declares_body(req.headers(), req.body());
     // A declared login endpoint (`security::logins`): its credentials are
-    // read before the request is forwarded.
-    let login_endpoint = has_body
-        .then(|| policy.logins.find(&site.name, req.method(), path).cloned())
+    // read before the request is forwarded. One without a body is looked at
+    // only where unreadable credentials are acted on.
+    let login_endpoint = (has_body || policy.logins.judges_unreadable())
+        .then(|| {
+            policy
+                .logins
+                .find(&site.name, req.method(), path)
+                .filter(|e| has_body || e.unreadable.is_on())
+                .cloned()
+        })
         .flatten();
     // The responses of every matched operation are inspected, with a request
     // body or not.
@@ -1036,6 +1043,21 @@ async fn handle_inner(
         crate::edge_guard::ensure_request_id(&mut ctx);
     }
     prepare(&app, &site, route, &ctx, &ctx.host, &parts, &mut headers);
+    // A login whose credentials cannot be read (`unreadable`). One without a
+    // body is no attempt the account checks count.
+    let mut bodiless = (!has_body)
+        .then(|| {
+            let endpoint = login_endpoint.as_ref()?;
+            policy.logins.read(endpoint, &parts.headers, None)
+        })
+        .flatten();
+    if let Some(request) = login.as_mut().or(bodiless.as_mut())
+        && let Some(refused) =
+            request.judge_unreadable(&app, &mut ctx, (&parts.method, &parts.uri, &parts.headers))
+    {
+        log.finish(&app, &site, 400, None, "rejected:login_unreadable");
+        return refused;
+    }
     // A login to an account or from an address under attack is challenged,
     // delayed or refused (`account.detection`).
     if let Some(login) = &login
