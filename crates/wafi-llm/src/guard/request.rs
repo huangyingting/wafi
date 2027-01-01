@@ -26,6 +26,43 @@ impl LlmGuard {
                 .is_some_and(|c| c.config.prompt_shields != Mode::Off || c.config.harm != Mode::Off)
     }
 
+    /// Whether some input check redacts or blocks. Content the checks cannot
+    /// read is then refused; when every check only detects, it is recorded
+    /// and passed on.
+    pub(super) fn enforces_on_input(&self) -> bool {
+        let enforces = |mode| matches!(mode, Mode::Redact | Mode::Block);
+        self.input.detectors.iter().any(|&(_, mode)| enforces(mode))
+            || enforces(self.injection)
+            || self
+                .injection_model
+                .as_ref()
+                .is_some_and(|m| enforces(m.config.mode))
+            || self
+                .content_safety
+                .as_ref()
+                .is_some_and(|c| enforces(c.config.prompt_shields) || enforces(c.config.harm))
+    }
+
+    /// Record content the input checks cannot read, and refuse it when one of
+    /// them enforces.
+    fn uninspectable(
+        &self,
+        report: &mut Report,
+        kind: &str,
+        reason: impl Into<String>,
+    ) -> Result<(), Blocked> {
+        if !self.enforces_on_input() {
+            report.add(Mode::Detect, kind);
+            return Ok(());
+        }
+        report.add(Mode::Block, kind);
+        Err(Blocked {
+            status: 400,
+            reason: reason.into(),
+            report: report.clone(),
+        })
+    }
+
     fn scan_and_redact_text(
         &self,
         text: &mut String,
@@ -360,26 +397,22 @@ impl LlmGuard {
                 .and_then(Value::as_array)
                 .is_some_and(|items| items.iter().any(|v| !v.is_string()))
             {
-                report.add(Mode::Block, "uninspectable_prompt");
-                return Err(Blocked {
-                    status: 400,
-                    reason: "pre-tokenized prompts cannot be inspected by guardrails".into(),
-                    report,
-                });
+                self.uninspectable(
+                    &mut report,
+                    "uninspectable_prompt",
+                    "pre-tokenized prompts cannot be inspected by guardrails",
+                )?;
             }
-            // Reject uninspectable vendor/vLLM parameters (raw token IDs,
+            // Vendor/vLLM parameters the checks cannot read (raw token IDs,
             // embeddings, Jinja chat templates, constrained grammars, raw
-            // multimodal blobs) fail-closed whenever input guards are on.
+            // multimodal blobs).
             for &field in UNINSPECTABLE_TOP_LEVEL_FIELDS {
                 if fields.get(field).is_some_and(|v| !v.is_null()) {
-                    report.add(Mode::Block, "uninspectable_request_field");
-                    return Err(Blocked {
-                        status: 400,
-                        reason: format!(
-                            "request field '{field}' cannot be inspected by guardrails"
-                        ),
-                        report,
-                    });
+                    self.uninspectable(
+                        &mut report,
+                        "uninspectable_request_field",
+                        format!("request field '{field}' cannot be inspected by guardrails"),
+                    )?;
                 }
             }
             if exceeds_max_depth(json, MAX_SCHEMA_DEPTH) {
@@ -405,12 +438,7 @@ impl LlmGuard {
                 }
                 for part in parts {
                     if let Err(reason) = inspectable_content_part_field(part) {
-                        report.add(Mode::Block, "uninspectable_content_part");
-                        return Err(Blocked {
-                            status: 400,
-                            reason: reason.into(),
-                            report,
-                        });
+                        self.uninspectable(&mut report, "uninspectable_content_part", reason)?;
                     }
                 }
             }
@@ -429,12 +457,11 @@ impl LlmGuard {
                         }
                         for part in parts {
                             if let Err(reason) = inspectable_content_part_field(part) {
-                                report.add(Mode::Block, "uninspectable_content_part");
-                                return Err(Blocked {
-                                    status: 400,
-                                    reason: reason.into(),
-                                    report,
-                                });
+                                self.uninspectable(
+                                    &mut report,
+                                    "uninspectable_content_part",
+                                    reason,
+                                )?;
                             }
                         }
                     }

@@ -68,8 +68,13 @@ fn chat_content(content: Option<&Value>) -> Value {
     }
 }
 
+fn has_encrypted_reasoning(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("reasoning")
+        && item.get("encrypted_content").is_some_and(|v| !v.is_null())
+}
+
 /// A validated Responses input item as a chat message.
-fn as_message(item: &Value) -> Result<Value, Blocked> {
+fn as_message(item: &Value) -> Value {
     let field = |name: &str| item.get(name).cloned().unwrap_or(Value::Null);
     let kind = item.get("type").and_then(Value::as_str);
     let mut message = match kind.unwrap_or("message") {
@@ -87,11 +92,6 @@ fn as_message(item: &Value) -> Result<Value, Blocked> {
             "content": chat_content(item.get("output")),
         }),
         "reasoning" => {
-            if !field("encrypted_content").is_null() {
-                return Err(uninspectable(
-                    "encrypted reasoning cannot be inspected by guardrails",
-                ));
-            }
             let texts: Vec<Value> = ["summary", "content"]
                 .iter()
                 .filter_map(|f| item.get(f).and_then(Value::as_array))
@@ -107,7 +107,7 @@ fn as_message(item: &Value) -> Result<Value, Blocked> {
     {
         message["name"] = id.clone();
     }
-    Ok(message)
+    message
 }
 
 fn write_text(target: Option<&mut Value>, source: Option<&Value>) {
@@ -229,12 +229,16 @@ impl LlmGuard {
             Some(Value::Array(items)) => items.iter().all(Value::is_string),
             _ => false,
         };
-        if !text {
+        if !text && self.enforces_on_input() {
             return Err(uninspectable(
                 "token IDs cannot be inspected by guardrails: send text",
             ));
         }
-        self.inspect_request_for(json, imds, client).await
+        let mut report = self.inspect_request_for(json, imds, client).await?;
+        if !text {
+            report.add(Mode::Detect, "uninspectable_prompt");
+        }
+        Ok(report)
     }
 
     /// A Responses request, as a chat conversation.
@@ -259,18 +263,30 @@ impl LlmGuard {
             messages.push(json!({"role": "system", "content": text}));
         }
         let first_item = messages.len();
+        let mut unread = false;
         match fields.get("input") {
             Some(Value::String(text)) => messages.push(json!({"role": "user", "content": text})),
             Some(Value::Array(items)) => {
                 for item in items {
-                    messages.push(as_message(item)?);
+                    if has_encrypted_reasoning(item) {
+                        if self.enforces_on_input() {
+                            return Err(uninspectable(
+                                "encrypted reasoning cannot be inspected by guardrails",
+                            ));
+                        }
+                        unread = true;
+                    }
+                    messages.push(as_message(item));
                 }
             }
             _ => return Err(uninspectable("'input' cannot be inspected")),
         }
         view.insert("messages".into(), Value::Array(messages));
         let mut view = Value::Object(view);
-        let report = self.inspect_request_for(&mut view, imds, client).await?;
+        let mut report = self.inspect_request_for(&mut view, imds, client).await?;
+        if unread {
+            report.add(Mode::Detect, "uninspectable_prompt");
+        }
         let Value::Object(mut view) = view else {
             return Err(uninspectable("the request is not an object"));
         };

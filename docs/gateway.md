@@ -2641,8 +2641,8 @@ SQL, HTML or shell commands can be refused there.
 
 - **Embeddings**: `input` is a string, a list of strings (at most 2048) or
   token IDs; an answer over 32 MiB is refused (502): send fewer inputs or ask
-  for `base64`. With input protection on, token IDs are refused (their text is
-  unknown) and the strings are judged as a batch of prompts, so a large
+  for `base64`. With an input check that redacts or blocks, token IDs are refused
+  (their text is unknown), and the strings are judged as a batch of prompts, so a large
   batch can exceed the injection model's window and be refused. With output
   protection on, an answer that holds anything but vectors is refused.
 - **Responses**: everything the model sees must be in the request. The
@@ -3721,8 +3721,12 @@ profiles (`[security] policy_file`, reloaded when it changes): in
 `[defaults]` for every scope the LLM API serves, in a site's or route's
 attachment (or a profile it names) for that one. It starts from the
 built-in `llm` profile, which detects (logs) personal data, credentials and
-prompt injection in prompts and does not scan completions (content the checks
-cannot read is still refused);
+prompt injection in prompts and does not scan completions. Content the checks
+cannot read as text (images, audio, files, token-ID prompts,
+`chat_template_kwargs`, `guided_*`, `extra_body` and the like) is passed on and
+recorded (`detect:uninspectable_*`) while every input check only detects, and
+refused once one redacts or blocks (a `[llm.injection_model]` blocks unless its
+`mode` is `detect`);
 each distinct setting is compiled once (`[limits] llm_guards`). The main
 configuration refuses `[llm]`, and so does the policy at its top level.
 Each finding type takes a mode: `off`, `detect` (log and audit), `redact`

@@ -322,7 +322,7 @@ SAS, connection-string passwords.
 
 ```mermaid
 flowchart TD
-    A["request JSON"] --> B{"anything that cannot be read as text?"}
+    A["request JSON"] --> B{"cannot be read as text, and a check redacts or blocks?"}
     B -- yes --> X["400"]
     B -- no --> C["walk every key and value: messages, tool calls, tools, any other field"]
     C --> D["detect and redact each text"]
@@ -334,11 +334,16 @@ flowchart TD
     G --> OK["forward the redacted body"]
 ```
 
-- With any input check on, **including in `detect` mode**, content the checks
-  cannot read is refused: images, audio and files, pre-tokenised prompts, and
-  backend-specific fields that change the prompt (`chat_template_kwargs`,
-  `guided_*`, `extra_body` and others). The built-in profile has checks on.
-  Nesting is limited to 64 levels and a message to 64 parts.
+- Some content cannot be read as text: images, audio and files, pre-tokenised
+  prompts and token-ID inputs, encrypted reasoning, and backend-specific fields
+  that change the prompt (`chat_template_kwargs`, `guided_*`, `extra_body` and
+  others). While every input check only detects (the built-in profile), it is
+  passed on and recorded (`detect:uninspectable_prompt`,
+  `detect:uninspectable_content_part`, `detect:uninspectable_request_field`),
+  and the text beside it is still judged. Once any input check redacts or
+  blocks (the classifier blocks unless its `mode` says otherwise), it is
+  refused. Nesting is limited to 64 levels and a message to 64 parts in every
+  mode.
 - A secret split between parts or messages is found by scanning joined texts.
   What cannot be redacted in place there is blocked instead.
 - Embeddings and Responses requests are mapped onto the chat shape, checked,
