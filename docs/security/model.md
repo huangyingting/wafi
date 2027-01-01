@@ -346,7 +346,8 @@ flowchart TD
    semantic rules decide injection, and the CRS's rules for it only score
    and log (their anomaly threshold is out of reach unless the operator set
    one, or the scope's semantic rules are not blocking); the CRS rules of
-   classes the semantic engine does not parse (913, 922, 930, 931, 944),
+   classes the semantic engine does not parse (913, 921160, 922, 930, 931,
+   944),
    the PHP upload file names (933110, 933111, 933220) and the access
    policy block alone ([evaluation.md](../benchmarks/evaluation.md),
    "Combining the CRS and the semantic rules").

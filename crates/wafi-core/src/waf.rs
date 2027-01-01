@@ -1138,9 +1138,14 @@ mod tests {
             }
         }
 
-        // The CRS's LFI rules (930130, a restricted file) and the access
-        // policy (911100, a method the settings do not allow) block alone.
-        for (method, uri, rule) in [("GET", "/.git/", "930130"), ("PUT", "/", "911100")] {
+        // The CRS's LFI rules (930130, a restricted file), its header
+        // injection in a query parameter (921160) and the access policy
+        // (911100, a method the settings do not allow) block alone.
+        for (method, uri, rule) in [
+            ("GET", "/.git/", "930130"),
+            ("GET", "/logout?to=%0d%0aSet-Cookie:%20a=1", "921160"),
+            ("PUT", "/", "911100"),
+        ] {
             for waf in [&combined, &crs_alone] {
                 let verdict = blocked(waf, method, uri);
                 assert!(has(&verdict, rule), "{method} {uri}: {verdict:?}");

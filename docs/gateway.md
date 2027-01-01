@@ -1839,6 +1839,7 @@ its OWASP score do):
 | --- | --- | --- |
 | Injection (SQL, XSS, shell, PHP, code, generic) and protocol anomalies | 911, 920, 921, 932–934, 941–943 | the semantic rules; these CRS rules score and log |
 | Classes the semantic engine does not parse: scanners, multipart attacks, local and remote file inclusion, Java | 913, 922100–922130, 930, 931, 944 | the CRS rule alone blocks |
+| Header injection in a query parameter: CR or LF before a header name (no semantic analyser) | 921160 | the CRS rule alone blocks |
 | Uploads named as PHP scripts or session files (the semantic engine reads no file names) | 933110, 933111 (paranoia level 3), 933220 | the CRS rule alone blocks |
 | Uploads named as a web server configuration file (`.htaccess`, `.htpasswd`, `.user.ini`, `web.config`, `php.ini`) | 932180 scores only: it also matches names such as `version.txt` | WaFi's rule 210014, with the semantic rules |
 | The access policy: allowed methods, content types and charsets, HTTP versions, restricted extensions and headers | 911100, 920420, 920430, 920440, 920450, 920480 | the CRS rule alone blocks |
