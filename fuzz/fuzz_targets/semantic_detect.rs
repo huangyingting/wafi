@@ -50,8 +50,10 @@ fn is_first_byte_union(language: Language, context: &str, construct: &str) -> bo
 fn substitution_around<'a>(data: &'a [u8], span: &std::ops::Range<usize>) -> Option<&'a [u8]> {
     let ticks: Vec<usize> = (0..data.len()).filter(|&i| data[i] == b'`').collect();
     let backticks = ticks
-        .chunks_exact(2)
-        .map(|p| (p[0], p[1]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[open, close]| (open, close))
         .filter(|&(open, close)| open < span.start && span.end <= close);
     let dollars = (0..span.start.min(data.len()))
         .filter(|&i| data[i..].starts_with(b"$("))
@@ -201,7 +203,7 @@ fuzz_target!(|data: &[u8]| {
         && !(b.language == Language::Shell
             && data[0] == b'<'
             && b.finding.span.start == 0
-            && [b'\'', b'"']
+            && b"'\""
                 .iter()
                 .any(|&q| data.iter().filter(|&&c| c == q).count() % 2 == 1))
         && data.len() <= 2048
