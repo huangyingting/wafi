@@ -19,6 +19,8 @@
 //! * A `Range` is answered from a fresh entry; without one the request
 //!   passes through and nothing is stored.
 //! * A GET or HEAD with a body passes through: the key holds none of it.
+//! * Response header rules and CORS are applied to every response served,
+//!   not stored ([`AsSent`]).
 //! * `key` drops query parameters (also from the upstream's request) and
 //!   adds headers or cookies to the key.
 //! * `Cache-Tag` and `Surrogate-Key` name an entry for purging.
@@ -29,6 +31,7 @@
 //!   `honor_client_no_cache` (as nginx and Varnish).
 //! * `Cache-Status` (RFC 9211) tells what happened.
 
+use std::borrow::Cow;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -41,6 +44,27 @@ use wafi_http::router::Request;
 use wafi_http::router::Response;
 use wafi_http_types::body::Frame;
 use wafi_http_types::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+
+/// The changes a caller makes to the headers of every response the cache
+/// hands it (response header rules, CORS). The cache judges storability and
+/// `Vary` with them applied, and keeps the upstream's own headers: what the
+/// rules take from one request never reaches another.
+pub type AsSent = Box<dyn Fn(&mut HeaderMap) + Send + Sync>;
+
+/// `headers` as the caller will send them.
+fn sent<'a>(
+    as_sent: Option<&(dyn Fn(&mut HeaderMap) + Send + Sync)>,
+    headers: &'a HeaderMap,
+) -> Cow<'a, HeaderMap> {
+    match as_sent {
+        Some(apply) => {
+            let mut headers = headers.clone();
+            apply(&mut headers);
+            Cow::Owned(headers)
+        }
+        None => Cow::Borrowed(headers),
+    }
+}
 
 const MAX_VARIANTS: usize = 8;
 /// Bounds on a response's tags; one with more is not stored, since purging
@@ -246,6 +270,26 @@ struct Fill {
     _slot: LockSlot,
 }
 
+/// A request's place in the cache, on its way to the upstream.
+struct Lookup {
+    key: String,
+    /// The entry to revalidate.
+    stale: Option<Arc<Entry>>,
+    fill: Option<Fill>,
+    vary_headers: Option<HeaderMap>,
+    authenticated: bool,
+    as_sent: Option<AsSent>,
+}
+
+/// A stale entry to refresh behind its answer.
+struct Refresh {
+    key: String,
+    entry: Arc<Entry>,
+    vary_headers: Option<HeaderMap>,
+    authenticated: bool,
+    as_sent: Option<AsSent>,
+}
+
 impl Cache {
     pub fn new(
         config: &crate::config::Cache,
@@ -425,7 +469,7 @@ impl Cache {
         F: FnOnce(Request) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Response> + Send + 'static,
     {
-        self.serve_with_vary_headers(req, None, authenticated, inner)
+        self.serve_with_vary_headers(req, None, authenticated, None, inner)
             .await
     }
 
@@ -434,11 +478,15 @@ impl Cache {
     /// sanitization, `X-Forwarded-*` synthesis, and request header rules)
     /// when supplied, preventing cache poisoning via spoofed headers that are
     /// stripped or rewritten before reaching the origin.
+    ///
+    /// `as_sent` is what the caller does to the headers of every response it
+    /// is handed (see [`AsSent`]).
     pub async fn serve_with_vary_headers<F, Fut>(
         self: &Arc<Self>,
         mut req: Request,
         vary_headers: Option<HeaderMap>,
         authenticated: bool,
+        as_sent: Option<AsSent>,
         inner: F,
     ) -> Response
     where
@@ -497,7 +545,14 @@ impl Cache {
         {
             self.count("stale");
             let response = self.answer(entry, &req, "hit; fwd=stale");
-            self.revalidate_behind(&req, key, entry.clone(), vary_headers, authenticated, inner);
+            let refresh = Refresh {
+                key,
+                entry: entry.clone(),
+                vary_headers,
+                authenticated,
+                as_sent,
+            };
+            self.revalidate_behind(&req, refresh, inner);
             return response;
         }
         // One miss at a time per entry; the others wait for its response.
@@ -527,27 +582,34 @@ impl Cache {
             // `lock` / the `lock_owned()` future drops before `slot`, so
             // `LockSlot::drop` reclaims the ShardedMap entry when nobody else waits.
         }
-        self.fetch(req, key, stale, fill, vary_headers, authenticated, inner)
-            .await
+        let lookup = Lookup {
+            key,
+            stale,
+            fill,
+            vary_headers,
+            authenticated,
+            as_sent,
+        };
+        self.fetch(req, lookup, inner).await
     }
 
     /// Refresh a stale entry without anyone waiting: one refresh per entry
     /// at a time, and a bounded number per site.
-    fn revalidate_behind<F, Fut>(
-        self: &Arc<Self>,
-        req: &Request,
-        key: String,
-        entry: Arc<Entry>,
-        vary_headers: Option<HeaderMap>,
-        authenticated: bool,
-        inner: F,
-    ) where
+    fn revalidate_behind<F, Fut>(self: &Arc<Self>, req: &Request, refresh: Refresh, inner: F)
+    where
         F: FnOnce(Request) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Response> + Send + 'static,
     {
         let Ok(permit) = self.revalidations.clone().try_acquire_owned() else {
             return;
         };
+        let Refresh {
+            key,
+            entry,
+            vary_headers,
+            authenticated,
+            as_sent,
+        } = refresh;
         // `slot` is declared first so the lock's handle goes before it.
         let slot = LockSlot {
             key: key.clone(),
@@ -578,17 +640,15 @@ impl Cache {
         let cache = self.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let response = cache
-                .fetch(
-                    request,
-                    key,
-                    Some(entry),
-                    Some(fill),
-                    vary_headers,
-                    authenticated,
-                    inner,
-                )
-                .await;
+            let lookup = Lookup {
+                key,
+                stale: Some(entry),
+                fill: Some(fill),
+                vary_headers,
+                authenticated,
+                as_sent,
+            };
+            let response = cache.fetch(request, lookup, inner).await;
             // Read to the end: that is what stores it.
             let mut body = response.into_body();
             while let Some(Ok(_)) = wafi_http_types::body::util::BodyExt::frame(&mut body).await {}
@@ -596,21 +656,20 @@ impl Cache {
     }
 
     /// Go to the upstream (revalidating `stale`), and store what may be.
-    #[allow(clippy::too_many_arguments)]
-    async fn fetch<F, Fut>(
-        self: &Arc<Self>,
-        mut req: Request,
-        key: String,
-        stale: Option<Arc<Entry>>,
-        fill: Option<Fill>,
-        vary_headers: Option<HeaderMap>,
-        authenticated: bool,
-        inner: F,
-    ) -> Response
+    async fn fetch<F, Fut>(self: &Arc<Self>, mut req: Request, lookup: Lookup, inner: F) -> Response
     where
         F: FnOnce(Request) -> Fut,
         Fut: std::future::Future<Output = Response>,
     {
+        let Lookup {
+            key,
+            stale,
+            fill,
+            vary_headers,
+            authenticated,
+            as_sent,
+        } = lookup;
+        let as_sent = as_sent.as_deref();
         let method = req.method().clone();
         // The client's own headers (conditional validators go by them) and
         // canonical upstream-visible headers (Vary variants go by them).
@@ -641,7 +700,8 @@ impl Cache {
 
         if let Some(entry) = &stale {
             if revalidating && status == StatusCode::NOT_MODIFIED {
-                match self.refresh(entry, response.headers(), authenticated, &vary_snapshot) {
+                let not_modified = response.headers();
+                match self.refresh(entry, not_modified, authenticated, &vary_snapshot, as_sent) {
                     Ok(refreshed) => {
                         if refreshed.vary != entry.vary {
                             self.evict_variant(&key, &entry.vary);
@@ -671,8 +731,6 @@ impl Cache {
                         *out.status_mut() = entry.status;
                         *out.headers_mut() = merged_headers;
                         mark(&mut out, "fwd=stale; fwd-status=304");
-                        out.extensions_mut()
-                            .insert(crate::site_rules::ResponseRulesApplied);
                         return out;
                     }
                 }
@@ -694,7 +752,10 @@ impl Cache {
             mark(&mut response, "fwd=miss");
             return response;
         }
-        match self.storable(&response, authenticated) {
+        let judged = sent(as_sent, response.headers());
+        let policy = self.storable(status, &judged, authenticated);
+        drop(judged);
+        match policy {
             Some(policy) => {
                 self.count("miss");
                 mark(&mut response, "fwd=miss; stored");
@@ -746,9 +807,13 @@ impl Cache {
     }
 
     /// Freshness of a response that may be stored, or None.
-    fn storable(&self, response: &Response, authenticated: bool) -> Option<Policy> {
-        let headers = response.headers();
-        let status = response.status().as_u16();
+    fn storable(
+        &self,
+        status: StatusCode,
+        headers: &HeaderMap,
+        authenticated: bool,
+    ) -> Option<Policy> {
+        let status = status.as_u16();
         let d = directives(headers);
         if d.no_store || d.private || d.no_cache || headers.contains_key(header::SET_COOKIE) {
             return None;
@@ -860,6 +925,7 @@ impl Cache {
         not_modified: &HeaderMap,
         authenticated: bool,
         request_headers: &HeaderMap,
+        as_sent: Option<&(dyn Fn(&mut HeaderMap) + Send + Sync)>,
     ) -> Result<Arc<Entry>, HeaderMap> {
         let mut headers = entry.headers.clone();
         for name in [
@@ -879,15 +945,19 @@ impl Cache {
                 }
             }
         }
-        let d = directives(&headers);
-        if d.no_store || d.private || d.no_cache || headers.contains_key(header::SET_COOKIE) {
+        let judged = sent(as_sent, &headers);
+        let d = directives(&judged);
+        if d.no_store || d.private || d.no_cache || judged.contains_key(header::SET_COOKIE) {
+            drop(judged);
             return Err(headers);
         }
-        let Some(vary_list) = vary_names(&headers) else {
+        let Some(vary_list) = vary_names(&judged) else {
+            drop(judged);
             return Err(headers);
         };
         let shared_with_auth = d.public || d.s_maxage.is_some() || d.must_revalidate;
         if authenticated && !shared_with_auth {
+            drop(judged);
             return Err(headers);
         }
         let fresh_for = d
@@ -895,8 +965,8 @@ impl Cache {
             .or(d.max_age)
             .map(Duration::from_secs)
             .or_else(|| {
-                let expires = date(&headers, header::EXPIRES)?;
-                let now = date(&headers, header::DATE).unwrap_or_else(SystemTime::now);
+                let expires = date(&judged, header::EXPIRES)?;
+                let now = date(&judged, header::DATE).unwrap_or_else(SystemTime::now);
                 Some(expires.duration_since(now).unwrap_or_default())
             })
             .unwrap_or_else(|| {
@@ -907,12 +977,13 @@ impl Cache {
                 }
             });
         if fresh_for.is_zero()
-            && !headers.contains_key(header::ETAG)
-            && !headers.contains_key(header::LAST_MODIFIED)
+            && !judged.contains_key(header::ETAG)
+            && !judged.contains_key(header::LAST_MODIFIED)
         {
+            drop(judged);
             return Err(headers);
         }
-        let initial_age = headers
+        let initial_age = judged
             .get(header::AGE)
             .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
             .map_or(Duration::ZERO, Duration::from_secs);
@@ -924,6 +995,7 @@ impl Cache {
             })
             .collect();
         let (stale_if_error, stale_while_revalidate) = self.stale_windows(&d);
+        drop(judged);
         Ok(Arc::new(Entry {
             status: entry.status,
             headers: stored_headers(&headers),
@@ -1000,9 +1072,6 @@ impl Cache {
         if let Ok(v) = HeaderValue::from_str(&format!("{NAME}; {status}; ttl={ttl}")) {
             headers.insert("cache-status", v);
         }
-        response
-            .extensions_mut()
-            .insert(crate::site_rules::ResponseRulesApplied);
         response
     }
 }
@@ -1215,7 +1284,8 @@ fn vary_names(headers: &HeaderMap) -> Option<Vec<HeaderName>> {
 fn stored_headers(headers: &HeaderMap) -> HeaderMap {
     let mut filtered = headers.clone();
     crate::upstream_pool::strip_hop_by_hop(&mut filtered);
-    for name in ["cache-status", "age"] {
+    // No entry holds a cookie, even one a response rule takes out.
+    for name in ["cache-status", "age", "set-cookie"] {
         filtered.remove(name);
     }
     let mut detached = HeaderMap::with_capacity(filtered.len());

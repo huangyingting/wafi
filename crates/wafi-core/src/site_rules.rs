@@ -569,14 +569,13 @@ fn safe_path(target: String) -> String {
 }
 
 /// Extension marker indicating site/route response headers and CORS were
-/// already applied (e.g. inside the cache miss/revalidation path before
-/// `Cache::storable`/`Cache::refresh`), preventing double application in
-/// `site_rules`.
+/// already applied (to a cached site's response, per request served),
+/// preventing double application in `site_rules`.
 #[derive(Clone, Copy)]
 pub(crate) struct ResponseRulesApplied;
 
 /// Snapshot of request metadata needed to evaluate site/route response header
-/// rules and CORS before `Cache::serve` decides whether a response is storable.
+/// rules and CORS once `Cache::serve` has consumed the request.
 pub(crate) struct ResponseRuleContext {
     client_ip: String,
     host: String,
@@ -631,13 +630,11 @@ impl ResponseRuleContext {
     }
 
     pub(crate) fn apply(&self, site: &crate::sites::Site, response: &mut Response) {
-        if response
-            .extensions()
-            .get::<ResponseRulesApplied>()
-            .is_some()
-        {
-            return;
-        }
+        self.apply_headers(site, response.headers_mut());
+        response.extensions_mut().insert(ResponseRulesApplied);
+    }
+
+    pub(crate) fn apply_headers(&self, site: &crate::sites::Site, headers: &mut HeaderMap) {
         let vars = Vars {
             client_ip: self.client_ip.clone(),
             host: &self.host,
@@ -649,7 +646,6 @@ impl ResponseRuleContext {
             trace_id: &self.trace_id,
             principal: "",
         };
-        let headers = response.headers_mut();
         site.rules.headers.response.apply(headers, &vars);
         let route = match self.route {
             Some(route) => site.route_at(route),
@@ -661,7 +657,6 @@ impl ResponseRuleContext {
         if let Some(cors) = &site.rules.cors {
             cors.decorate(self.origin.as_deref(), headers);
         }
-        response.extensions_mut().insert(ResponseRulesApplied);
     }
 }
 

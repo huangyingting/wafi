@@ -1,6 +1,7 @@
 //! What the shared response cache stores and serves, over HTTP/1.1,
 //! HTTP/2 and HTTP/3: a request with a body never fills it (the key holds
-//! none of the body).
+//! none of the body), and response header rules and CORS are computed for
+//! each request served, never stored.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -333,5 +334,56 @@ async fn a_get_with_a_body_does_not_fill_the_shared_cache() {
         clients.get(version, &path, &[], Sent::EndsLater).await;
         let next = clients.get(version, &path, &[], Sent::EndsLater).await;
         assert!(next.hit(), "{path}: {:?}", next.headers);
+    }
+}
+
+#[tokio::test]
+async fn response_rules_are_computed_for_each_request_served() {
+    let (_gw, mut clients) = start(|site| {
+        site.headers = toml::from_str(
+            "[response]\n\
+             set = { x-request = \"{request_id}\", x-method = \"{method}\" }\n\
+             default = { cache-control = \"max-age=60\" }\n\
+             add = { x-added = \"once\" }\n",
+        )
+        .unwrap();
+        site.cors = Some(toml::from_str("allow_origins = [\"*\"]").unwrap());
+    })
+    .await;
+    for version in VERSIONS {
+        // Stored, revalidated (`/etag`), and stored because of a rule
+        // (`/bare`).
+        for path in ["/page", "/etag", "/bare"] {
+            let path = format!("{path}/{version}");
+            let first = clients.get(version, &path, &[], Sent::Nothing).await;
+            let second = clients
+                .get(
+                    version,
+                    &path,
+                    &[("origin", "https://a.example")],
+                    Sent::Nothing,
+                )
+                .await;
+            let third = clients.get(version, &path, &[], Sent::Nothing).await;
+            assert!(second.hit() && third.hit(), "{path}: {:?}", second.headers);
+            let ids: Vec<_> = [&first, &second, &third]
+                .map(|a| a.header("x-request").unwrap())
+                .into();
+            assert!(
+                ids[0] != ids[1] && ids[1] != ids[2],
+                "{path}: another request's id served: {ids:?}"
+            );
+            assert_eq!(first.header("access-control-allow-origin"), None, "{path}");
+            assert_eq!(
+                second.header("access-control-allow-origin"),
+                Some("*"),
+                "{path}: CORS headers of the request that filled the cache"
+            );
+            assert_eq!(third.header("access-control-allow-origin"), None, "{path}");
+            for answer in [&first, &second, &third] {
+                assert_eq!(answer.header("x-added"), Some("once"), "{path}");
+                assert_eq!(answer.body, "body=", "{path}");
+            }
+        }
     }
 }

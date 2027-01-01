@@ -1195,6 +1195,10 @@ in place of nginx's `proxy_cache` or Varnish.
   passes through to the upstream and is neither answered from the cache nor
   stored: the key holds nothing of a body. An HTTP/2 or HTTP/3 request that
   has not ended one second after its headers is treated as having one.
+* **Response header rules and CORS** are applied to every response served,
+  with that request's values (`{request_id}`, its `Origin`); entries keep
+  the upstream's own headers, never a `Set-Cookie`. Whether a response may
+  be stored, and what it varies on, is judged with the rules applied.
 * **What is not.** Anything with `no-store`, `private`, `no-cache`,
   `Set-Cookie` or `Vary: *`, and anything larger than `max_entry_bytes`.
   A body is stored only once it has gone through complete.
