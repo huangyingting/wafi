@@ -500,6 +500,9 @@ impl Security {
         security
             .state
             .set_max_keys(security.policy.load().limits.counter_keys);
+        security
+            .distinct
+            .set_max_keys(security.policy.load().limits.counter_keys);
         Ok(security)
     }
 
@@ -604,6 +607,8 @@ impl Security {
                 let rules = loaded.policy.rules.len();
                 *self.state.syn_factor.lock().unwrap() = loaded.policy.under_attack.syn_factor;
                 self.state.set_max_keys(loaded.policy.limits.counter_keys);
+                self.distinct
+                    .set_max_keys(loaded.policy.limits.counter_keys);
                 self.feeds.retain(&loaded.policy.feed_urls);
                 // A site's API protection built anew takes the contract its
                 // peers share (Redis), as at startup.
@@ -719,6 +724,10 @@ impl Security {
                         this.reputation.sweep(rep.half_life_ms(), rep.max_clients);
                     }
                     this.distinct.sweep(state::now());
+                    this.metrics
+                        .counter_evictions
+                        .with_label_values(&["path"])
+                        .inc_by(this.distinct.take_evictions());
                     let now = state::now();
                     this.stuffing.sweep(now);
                     if this.patches.load().patches.iter().any(|p| !p.live(now)) {

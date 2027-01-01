@@ -11,6 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::ensure;
@@ -143,6 +144,11 @@ impl DetectionConfig {
             self.address_failures >= 2 && self.stuffing_failures >= 2,
             "address_failures and stuffing_failures must be at least 2"
         );
+        // Each is a set kept per account or address.
+        ensure!(
+            self.username_ips <= 10_000 && self.ip_usernames <= 10_000,
+            "username_ips and ip_usernames must be at most 10000"
+        );
         ensure!(
             (1..=7 * 86_400).contains(&self.protect_secs),
             "protect_secs must be 1 to 604800"
@@ -259,9 +265,10 @@ struct Entry {
     members: HashSet<u64>,
 }
 
-/// A bounded map of short-lived entries.
+/// A bounded map of short-lived entries, and when it was last cleared out
+/// for room.
 #[derive(Default)]
-struct Local(Mutex<HashMap<String, Entry>>);
+struct Local(Mutex<HashMap<String, Entry>>, AtomicU64);
 
 impl Local {
     /// Change the live entry `key` (made anew, expiring at `until`, when
@@ -276,9 +283,13 @@ impl Local {
     ) -> T {
         let mut map = self.0.lock().unwrap_or_else(|p| p.into_inner());
         if !map.contains_key(key) && map.len() >= MAX_ENTRIES {
-            map.retain(|_, e| e.until > now);
-            if map.len() >= MAX_ENTRIES {
-                map.retain(|_, e| e.count != 1);
+            // Once a second at most: a map full of live entries must not
+            // cost every new key a pass over it.
+            if self.1.swap(now, Ordering::Relaxed) != now {
+                map.retain(|_, e| e.until > now);
+                if map.len() >= MAX_ENTRIES {
+                    map.retain(|_, e| e.count != 1);
+                }
             }
             if map.len() >= MAX_ENTRIES {
                 return T::default();

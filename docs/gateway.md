@@ -2651,8 +2651,10 @@ rules (with the reputation, under-attack and throttle rates) and of events
 budget, TCP and UDP 500000. A key longer than 128 bytes is kept as its start
 and a hash. When a table is full the keys used least go first (a returning key starts with a full
 bucket), counted by `wafi_gateway_counter_evictions_total{table}` (`rule`,
-`event`, `client`, `report`, `tcp`, `udp`); a steadily rising count means
-more active keys than the table holds.
+`event`, `client`, `report`, `path`, `tcp`, `udp`); a steadily rising count
+means more active keys than the table holds. The clients of
+`distinct_paths` detectors have a table of `counter_keys` too (`path`),
+where a client takes one place for every 16 paths of the detector's limit.
 
 Bans (automatic, `ban` rules, or yours) apply everywhere and survive
 restarts:
@@ -4060,7 +4062,7 @@ points = 10
 
 [[behavior]]
 name = "scraping"
-distinct_paths = 300               # distinct paths in window_secs
+distinct_paths = 300               # distinct paths in window_secs (at most 10000)
 points = 10
 ```
 
@@ -4426,8 +4428,8 @@ only an address that has itself failed is refused.
 mode = "block"            # detect (default): record only | block | off
 window_secs = 600         # failures are counted over this window
 username_failures = 10    # failures of one account, from anywhere
-username_ips = 5          # addresses that failed for one account
-ip_usernames = 5          # accounts one address failed for
+username_ips = 5          # addresses that failed for one account (at most 10000)
+ip_usernames = 5          # accounts one address failed for (at most 10000)
 address_failures = 10     # one address at one account, then refused
 stuffing_failures = 50    # an address trying many accounts, then refused
 protect_secs = 900        # how long an account or address stays flagged
