@@ -336,6 +336,10 @@ unreachable service refuses with 503. Timeout 5 s by default. Client copies of
 service is asked in the edge guard, so the API checks see it; dispatch then
 applies the stored answer (`forward_auth::Answered`) without asking again.
 
+The service is sent the query string (`X-Forwarded-Uri`) before the WAF's body
+phase, where CRS checks it, on any request with a body, and before both WAF
+phases with `principal_header`: to it the query is unfiltered input.
+
 ### Client certificates
 
 Certificates must chain to `[client_certs] ca_file` and pass revocation lists,

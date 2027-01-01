@@ -1449,6 +1449,13 @@ Security details:
 
 * The check runs before the request body is read. Unauthenticated requests
   are refused before their body is read or inspected.
+* **The service sees the query before the WAF has judged all of it.**
+  `X-Forwarded-Uri` carries the query string, and CRS checks it in the WAF's
+  body phase. For a request with a body that phase comes after the service
+  has answered, so it can be sent a query the WAF then refuses; a request
+  without a body has had both phases first. With `principal_header` the
+  service is asked before either. Treat what it receives as unfiltered
+  input: parse it safely, and log it as untrusted.
 * Clients cannot send `copy_headers` themselves; theirs are removed, in
   `-` and `_` spellings, on
   excluded paths too.
