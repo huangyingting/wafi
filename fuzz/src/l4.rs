@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use wafi_common::work::{assert_split, measure};
 use wafi_core::config::{ProtocolPolicy, TcpProtocol};
 use wafi_core::l4_protocols::{
     CompiledProtocolPolicy, PreConnectOutcome, ProtocolInspector, ProtocolMetrics, pre_connect,
@@ -107,6 +108,23 @@ pub fn drive(inspector: &mut dyn ProtocolInspector, events: &[Event<'_>], chunk:
         }
     }
     traffic
+}
+
+/// [`drive`] of `events` through `whole` as they are and through `split` in
+/// reads of `chunk` bytes, which may cost only a bounded multiple of the work.
+pub fn drive_both(
+    whole: &mut dyn ProtocolInspector,
+    split: &mut dyn ProtocolInspector,
+    events: &[Event<'_>],
+    chunk: usize,
+) -> (Traffic, Traffic) {
+    let (mut a, mut b) = (Traffic::default(), Traffic::default());
+    let one = measure(|| a = drive(whole, events, usize::MAX));
+    let many = measure(|| b = drive(split, events, chunk));
+    // Each event may end in a short read of its own.
+    let len: usize = events.iter().map(|e| e.data.len() + chunk).sum();
+    assert_split("split reads", len, chunk, one, many);
+    (a, b)
 }
 
 /// Splitting the reads must change nothing: both close or neither, and the

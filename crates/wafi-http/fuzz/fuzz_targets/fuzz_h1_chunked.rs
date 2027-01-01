@@ -1,7 +1,11 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use wafi_common::work::{CountingAllocator, assert_split, measure};
 use wafi_http::proto::h1::{ChunkDecoder, ChunkStep};
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
@@ -94,13 +98,24 @@ fuzz_target!(|data: &[u8]| {
     let split = ((data[0] as usize) % 13) + 1;
     let payload = &data[1..];
 
-    let whole = run_whole(payload);
+    let (mut whole, mut split_n) = (Outcome::Err, Outcome::Err);
+    let one = measure(|| whole = run_whole(payload));
+    let many = measure(|| split_n = run_split(payload, split));
+    assert_split("split reads", payload.len(), split, one, many);
     let split_1 = run_split(payload, 1);
-    let split_n = run_split(payload, split);
 
     // Every TCP packetization boundary MUST agree on Done vs Err and exact payload + consumed bytes!
     match (&whole, &split_1) {
-        (Outcome::Done { out: a, consumed: ca }, Outcome::Done { out: b, consumed: cb }) => {
+        (
+            Outcome::Done {
+                out: a,
+                consumed: ca,
+            },
+            Outcome::Done {
+                out: b,
+                consumed: cb,
+            },
+        ) => {
             assert_eq!(a, b);
             assert_eq!(ca, cb);
         }
@@ -111,7 +126,16 @@ fuzz_target!(|data: &[u8]| {
         _ => panic!("chunked whole vs 1-byte split diverged: whole={whole:?}, split_1={split_1:?}"),
     }
     match (&whole, &split_n) {
-        (Outcome::Done { out: a, consumed: ca }, Outcome::Done { out: b, consumed: cb }) => {
+        (
+            Outcome::Done {
+                out: a,
+                consumed: ca,
+            },
+            Outcome::Done {
+                out: b,
+                consumed: cb,
+            },
+        ) => {
             assert_eq!(a, b);
             assert_eq!(ca, cb);
         }
@@ -119,6 +143,8 @@ fuzz_target!(|data: &[u8]| {
         (Outcome::NeedMore { out: a, .. }, Outcome::NeedMore { out: b, .. }) => {
             assert_eq!(a, b);
         }
-        _ => panic!("chunked whole vs {split}-byte split diverged: whole={whole:?}, split_n={split_n:?}"),
+        _ => panic!(
+            "chunked whole vs {split}-byte split diverged: whole={whole:?}, split_n={split_n:?}"
+        ),
     }
 });

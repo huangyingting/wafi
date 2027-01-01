@@ -40,6 +40,9 @@ mod unicode_data;
 #[allow(unsafe_code)]
 pub mod unix_sys;
 pub mod util;
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub mod work;
 pub mod yaml;
 pub mod zstd;
 

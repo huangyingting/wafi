@@ -35,4 +35,5 @@ mod stuffing;
 mod tap;
 mod tcp;
 mod udp;
+mod work;
 mod zstd_frames;

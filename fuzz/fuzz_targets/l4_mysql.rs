@@ -8,7 +8,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use wafi_core::config::TcpProtocol;
-use wafi_fuzz::l4::{Event, drive, events, open, policy, same};
+use wafi_fuzz::l4::{Event, drive, drive_both, events, open, policy, same};
 
 fn packet(seq: u8, payload: &[u8]) -> Vec<u8> {
     let len = (payload.len() as u32).to_le_bytes();
@@ -76,8 +76,7 @@ fuzz_target!(|data: &[u8]| {
     }
     let before = seen.len();
     seen.extend(events(rest));
-    let a = drive(&mut *whole.inspector, &seen, usize::MAX);
-    let b = drive(&mut *split.inspector, &seen, chunk);
+    let (a, b) = drive_both(&mut *whole.inspector, &mut *split.inspector, &seen, chunk);
     same(&a, &b);
 
     // The login passes whatever the policy that names `app` and `shop`.

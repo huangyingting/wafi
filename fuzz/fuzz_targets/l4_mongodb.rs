@@ -6,7 +6,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use wafi_core::config::TcpProtocol;
-use wafi_fuzz::l4::{drive, events, open, policy, same};
+use wafi_fuzz::l4::{drive_both, events, open, policy, same};
 
 /// The first element's name of each forwarded `OP_MSG` body.
 fn commands(mut wire: &[u8]) -> Vec<&[u8]> {
@@ -39,8 +39,7 @@ fuzz_target!(|data: &[u8]| {
     let mut whole = open(policy.clone(), b"", usize::MAX).expect("MongoDB opens");
     let mut split = open(policy, b"", chunk).expect("MongoDB opens");
     let seen = events(rest);
-    let a = drive(&mut *whole.inspector, &seen, usize::MAX);
-    let b = drive(&mut *split.inspector, &seen, chunk);
+    let (a, b) = drive_both(&mut *whole.inspector, &mut *split.inspector, &seen, chunk);
     same(&a, &b);
     let blocked: &[&[u8]] = match (bits & 1 != 0, bits & 2 != 0) {
         (true, _) => &[b"insert", b"update", b"delete", b"drop"],

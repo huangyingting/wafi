@@ -12,6 +12,8 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 wafi-http = { path = ".." }
+# Counts the work of split delivery (wafi_common::work).
+wafi-common = { path = "../../wafi-common" }
 bytes = "1"
 # WaFi's HTTP message model and body traits.
 wafi-http-types = { path = "../../wafi-http-types" }

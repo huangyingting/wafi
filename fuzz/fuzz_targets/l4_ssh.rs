@@ -9,7 +9,7 @@
 use libfuzzer_sys::fuzz_target;
 use wafi_core::config::{ProtocolPolicy, TcpProtocol};
 use wafi_core::l4_protocols::CompiledProtocolPolicy;
-use wafi_fuzz::l4::{drive, events, open, same};
+use wafi_fuzz::l4::{drive_both, events, open, same};
 
 fuzz_target!(|data: &[u8]| {
     let [bits, chunk, hi, lo, rest @ ..] = data else {
@@ -50,7 +50,6 @@ fuzz_target!(|data: &[u8]| {
     assert!(bits & 4 == 0 || lower.contains("openssh"));
 
     let seen = events(rest);
-    let a = drive(&mut *whole.inspector, &seen, usize::MAX);
-    let b = drive(&mut *split.inspector, &seen, chunk);
+    let (a, b) = drive_both(&mut *whole.inspector, &mut *split.inspector, &seen, chunk);
     same(&a, &b);
 });

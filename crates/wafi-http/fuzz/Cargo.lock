@@ -1145,6 +1145,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "tokio",
+ "wafi-common",
  "wafi-http",
  "wafi-http-types",
 ]

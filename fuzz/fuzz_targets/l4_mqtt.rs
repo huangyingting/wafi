@@ -8,7 +8,7 @@
 use libfuzzer_sys::fuzz_target;
 use wafi_core::config::{ProtocolPolicy, TcpProtocol};
 use wafi_core::l4_protocols::CompiledProtocolPolicy;
-use wafi_fuzz::l4::{drive, events, open, same};
+use wafi_fuzz::l4::{drive_both, events, open, same};
 
 /// The topics of the whole PUBLISH packets that reached the server.
 fn published(mut wire: &[u8]) -> Vec<&[u8]> {
@@ -55,8 +55,7 @@ fuzz_target!(|data: &[u8]| {
     let mut whole = open(policy.clone(), b"", usize::MAX).expect("MQTT opens");
     let mut split = open(policy, b"", chunk).expect("MQTT opens");
     let seen = events(rest);
-    let a = drive(&mut *whole.inspector, &seen, usize::MAX);
-    let b = drive(&mut *split.inspector, &seen, chunk);
+    let (a, b) = drive_both(&mut *whole.inspector, &mut *split.inspector, &seen, chunk);
     same(&a, &b);
     for run in [&a, &b] {
         for topic in published(&run.to_upstream) {

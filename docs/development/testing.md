@@ -704,6 +704,28 @@ and `bodies_grow_linearly` in `crates/wafi-modsec/tests/it/hostile_bodies.rs`,
 Punycode decoding was quadratic: 3 s for a 50 KB label, reachable from a
 request body (fixed in `d1df19a`). §6 lists what else the sweep found.
 
+### Work stays linear, however the input is cut
+
+A decoder fed as bytes arrive has a second way to grow too fast: searching or
+copying what it already holds with every read, so that a message sent a few
+bytes at a time costs far more than the same message sent whole.
+`wafi_common::work` measures both. A test binary installs its
+`CountingAllocator`, and `assert_linear` feeds a shape of input in one piece
+and in small pieces, at one size and at 16 times it, counting the bytes
+allocated and the CPU time of the thread (a rescan allocates nothing). It
+fails when 16 times the input costs much more than 16 times as much, or when
+small pieces cost more than a bounded multiple of one piece.
+
+These tests are `tests/it/work.rs` in wafi-core (the layer-4 inspectors),
+wafi-http (WebSocket frames, chunked bodies), wafi-llm (the streamed-completion
+processor) and wafi-semantic (the streaming response scanner). A new decoder
+of data that arrives in pieces gets a case there. The fuzz targets that
+compare split with whole delivery assert the same (`assert_split`).
+
+For a table keyed by what clients send (addresses, users, tokens), the shared
+flood test is `wafi_common::work::assert_bounded`: ten times the capacity in
+keys, never more entries than the capacity.
+
 ### Tests on the shared compute pool
 
 The gateway runs CPU work too long for a connection's core (the WAF on a

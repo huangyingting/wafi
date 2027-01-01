@@ -53,7 +53,11 @@ cargo +nightly fuzz run yaml fuzz/corpus/yaml fuzz/seeds/yaml   # one, by hand
 ## Targets
 
 Every target asserts that nothing panics (and, through libFuzzer's limits, that
-nothing hangs or exhausts memory). Each also checks:
+nothing hangs or exhausts memory). The targets that compare split with whole
+delivery (`l4_*`, and `fuzz_h1_chunked` of the HTTP workspace) also fail when
+the split reads cost more than a bounded multiple of the whole one
+(`wafi_common::work`, [testing.md](../docs/development/testing.md#work-stays-linear-however-the-input-is-cut)).
+Each also checks:
 
 | target | what it reads | also checks |
 | --- | --- | --- |

@@ -170,7 +170,13 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
 /// Where the line at the start of `buf` ends, once it has all come. One of
 /// `max` bytes or more (without its CRLF) is refused, however it arrived.
 fn line_end(buf: &[u8], max: usize) -> Result<Option<usize>, ()> {
-    match find_crlf(buf) {
+    line_end_from(buf, 0, max)
+}
+
+/// [`line_end`] when no CRLF begins in the first `seen` bytes.
+fn line_end_from(buf: &[u8], seen: usize, max: usize) -> Result<Option<usize>, ()> {
+    let seen = seen.min(buf.len());
+    match find_crlf(&buf[seen..]).map(|end| seen + end) {
         Some(end) if end < max => Ok(Some(end)),
         Some(_) => Err(()),
         None if buf.len() > max => Err(()),
@@ -530,6 +536,9 @@ struct RedisReplyFramer {
     /// Top-level reply error (`-` / `!`) and push (`>`) classification.
     top_is_err: bool,
     top_is_push: bool,
+    /// How much of an unfinished status line has been searched for its end,
+    /// so that a line arriving in pieces is searched once.
+    line_seen: usize,
 }
 
 impl RedisReplyFramer {
@@ -630,9 +639,12 @@ impl RedisReplyFramer {
         match prefix {
             // Simple line replies: +OK, -ERR, :123, _ (null), #t/#f, ,1.23, (bignum
             b'+' | b'-' | b':' | b'_' | b'#' | b',' | b'(' => {
-                let Some(crlf) = line_end(buf, MAX_INSPECT_FRAME)? else {
+                let Some(crlf) = line_end_from(buf, self.line_seen, MAX_INSPECT_FRAME)? else {
+                    // The last byte may be the CR of the ending still coming.
+                    self.line_seen = buf.len().saturating_sub(1);
                     return Ok(RedisReplyStep::NeedMore);
                 };
+                self.line_seen = 0;
                 if at_top {
                     self.top_is_err = prefix == b'-';
                     self.top_is_push = false;

@@ -10,7 +10,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use wafi_core::config::TcpProtocol;
-use wafi_fuzz::l4::{Event, drive, events, open, policy, same};
+use wafi_fuzz::l4::{Event, drive_both, events, open, policy, same};
 
 const READY: &[u8] = b"Z\0\0\0\x05I";
 
@@ -79,8 +79,7 @@ fuzz_target!(|data: &[u8]| {
         data: &whole.unread,
     });
     seen.extend(events(rest));
-    let a = drive(&mut *whole.inspector, &seen, usize::MAX);
-    let b = drive(&mut *split.inspector, &seen, chunk);
+    let (a, b) = drive_both(&mut *whole.inspector, &mut *split.inspector, &seen, chunk);
     same(&a, &b);
 
     if bits & 2 != 0 {

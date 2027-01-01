@@ -253,6 +253,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_flood_of_keys_stays_within_the_table() {
+        let buckets = Buckets::<u64>::new(1000);
+        wafi_common::work::assert_bounded(
+            "rate limit buckets",
+            1000,
+            |i| {
+                let _ = buckets.take(&i, 1, 1);
+            },
+            || buckets.len(),
+        );
+    }
+
+    #[test]
     fn per_ip_budget() {
         let limiter = IpRateLimiter::new(2);
         let a: IpAddr = "198.51.100.1".parse().unwrap();

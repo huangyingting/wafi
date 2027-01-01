@@ -7,7 +7,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use wafi_core::config::TcpProtocol;
-use wafi_fuzz::l4::{drive, events, open, policy, same};
+use wafi_fuzz::l4::{drive_both, events, open, policy, same};
 
 /// The names of the commands in `wire`, read the plainest way: multibulk
 /// requests and inline lines' first words.
@@ -57,7 +57,12 @@ fn commands(mut wire: &[u8]) -> Vec<&[u8]> {
 fn value_end(wire: &[u8], depth: u8) -> Option<usize> {
     let line = wire.windows(2).position(|w| w == b"\r\n")?;
     let head = line + 2;
-    let number = || std::str::from_utf8(&wire[1..line]).ok()?.parse::<i64>().ok();
+    let number = || {
+        std::str::from_utf8(&wire[1..line])
+            .ok()?
+            .parse::<i64>()
+            .ok()
+    };
     match wire.first()? {
         b'+' | b'-' | b':' => Some(head),
         b'$' => match usize::try_from(number()?) {
@@ -98,8 +103,7 @@ fuzz_target!(|data: &[u8]| {
     let mut whole = open(policy.clone(), b"", usize::MAX).expect("Redis opens");
     let mut split = open(policy, b"", chunk).expect("Redis opens");
     let seen = events(rest);
-    let a = drive(&mut *whole.inspector, &seen, usize::MAX);
-    let b = drive(&mut *split.inspector, &seen, chunk);
+    let (a, b) = drive_both(&mut *whole.inspector, &mut *split.inspector, &seen, chunk);
     same(&a, &b);
     // A refusal goes between the server's messages, never inside one.
     let server: Vec<u8> = seen

@@ -9,6 +9,10 @@ use tokio::io::{AsyncRead, ReadBuf};
 
 pub mod l4;
 
+/// Counts what each target allocates, for the work checks of split delivery.
+#[global_allocator]
+static ALLOCATOR: wafi_common::work::CountingAllocator = wafi_common::work::CountingAllocator;
+
 /// `data` split at the first `sep`: (before, after), after empty if none.
 pub fn split(data: &[u8], sep: u8) -> (&[u8], &[u8]) {
     match data.iter().position(|&b| b == sep) {
