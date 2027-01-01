@@ -15,7 +15,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -311,11 +311,19 @@ pub enum Error {
     Connect(io::Error),
     /// The connection or HTTP protocol failed after sending (or while sending).
     Failed(Box<dyn std::error::Error + Send + Sync>),
+    /// The request body failed, or the exchange ended while its sender was
+    /// holding it back: not a failure of the server's.
+    Body(Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl Error {
     pub fn is_connect(&self) -> bool {
         matches!(self, Self::Connect(_))
+    }
+
+    /// Whether the request body's sender, not the server, is at fault.
+    pub fn is_body(&self) -> bool {
+        matches!(self, Self::Body(_))
     }
 }
 
@@ -324,6 +332,7 @@ impl fmt::Display for Error {
         match self {
             Self::Connect(e) => write!(f, "connect: {e}"),
             Self::Failed(e) => e.fmt(f),
+            Self::Body(e) => write!(f, "request body: {e}"),
         }
     }
 }
@@ -1128,7 +1137,7 @@ where
         let mut single: Option<Bytes> = None;
         let mut multi: Option<Vec<u8>> = None;
         while let Some(frame) = body.frame().await {
-            let frame = frame.map_err(|e| Error::Failed(e.into()))?;
+            let frame = frame.map_err(|e| Error::Body(e.into()))?;
             if let Ok(data) = frame.into_data() {
                 if data.is_empty() {
                     continue;
@@ -1183,7 +1192,7 @@ where
                 // transparently redial once for idempotent methods (RFC 9110 §9.2.2).
                 drop(conn);
             }
-            Err(e) => return Err(Error::Failed(e.into_boxed())),
+            Err(e) => return Err(e.into_error()),
         }
     }
 
@@ -1237,7 +1246,7 @@ where
         strip_hop_by_hop,
     )
     .await
-    .map_err(|e| Error::Failed(e.into_boxed()))?;
+    .map_err(SendConnError::into_error)?;
     Ok(finish_response(conn, pool_key, client.pool, resp))
 }
 
@@ -1306,6 +1315,7 @@ async fn write_streaming_body<B>(
     conn: &mut UpstreamConn,
     stream: &mut B,
     streaming_len: Option<u64>,
+    pace: &SenderPace,
 ) -> Result<(), SendConnError>
 where
     B: HttpBody<Data = Bytes> + Unpin,
@@ -1319,8 +1329,8 @@ where
     conn.write_buf.release();
     let use_chunked = streaming_len.is_none();
     let mut written: u64 = 0;
-    while let Some(frame) = stream.frame().await {
-        let frame = frame.map_err(|e| SendConnError::Fatal(e.into()))?;
+    while let Some(frame) = pace.waiting_for(stream.frame()).await {
+        let frame = frame.map_err(|e| SendConnError::Body(e.into()))?;
         if let Ok(data) = frame.into_data()
             && !data.is_empty()
         {
@@ -1387,13 +1397,56 @@ struct ParsedUpstreamResponse {
 enum SendConnError {
     Retryable(io::Error),
     Fatal(Box<dyn std::error::Error + Send + Sync>),
+    /// The request body's sender is at fault.
+    Body(Box<dyn std::error::Error + Send + Sync>),
+}
+
+/// A body's sender kept waiting this long in all is what ends an exchange
+/// that fails: servers bound how long a request may take to arrive.
+const SENDER_HELD_BACK: Duration = Duration::from_secs(1);
+
+/// How a streamed request body's sender kept up.
+#[derive(Default)]
+struct SenderPace {
+    /// Waiting for the sender now.
+    waiting: AtomicBool,
+    waited_us: AtomicU64,
+}
+
+impl SenderPace {
+    async fn waiting_for<T>(&self, next: impl Future<Output = T>) -> T {
+        self.waiting.store(true, Ordering::Relaxed);
+        let from = tokio::time::Instant::now();
+        let next = next.await;
+        self.waiting.store(false, Ordering::Relaxed);
+        let waited = u64::try_from(from.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.waited_us.fetch_add(waited, Ordering::Relaxed);
+        next
+    }
+
+    /// `e`, as the sender's when it held the exchange back.
+    fn attribute(&self, e: SendConnError) -> SendConnError {
+        let waited = Duration::from_micros(self.waited_us.load(Ordering::Relaxed));
+        if self.waiting.load(Ordering::Relaxed) || waited >= SENDER_HELD_BACK {
+            SendConnError::Body(e.into_boxed())
+        } else {
+            e
+        }
+    }
 }
 
 impl SendConnError {
+    fn into_error(self) -> Error {
+        match self {
+            Self::Body(e) => Error::Body(e),
+            e => Error::Failed(e.into_boxed()),
+        }
+    }
+
     fn into_boxed(self) -> Box<dyn std::error::Error + Send + Sync> {
         match self {
             Self::Retryable(e) => e.into(),
-            Self::Fatal(e) => e,
+            Self::Fatal(e) | Self::Body(e) => e,
         }
     }
 }
@@ -1427,6 +1480,7 @@ where
     write_request_head(&mut conn.write_buf, origin, parts, streaming_len)
         .map_err(SendConnError::Fatal)?;
 
+    let pace = SenderPace::default();
     // Fast path: coalesce tiny buffered bodies (<= 2 KiB) into `write_buf`, or
     // send larger bodies zero-copy via `poll_write_vectored` in a single write.
     if let Some(body) = buffered_body {
@@ -1458,28 +1512,39 @@ where
                 .map_err(SendConnError::Retryable)?;
         }
     } else if let Some(stream) = streaming_body.as_mut() {
-        if let Some(wt) = write_timeout {
-            tokio::time::timeout(
+        let written = match write_timeout {
+            Some(wt) => tokio::time::timeout(
                 wt,
-                Box::pin(write_streaming_body(conn, stream, streaming_len)),
+                Box::pin(write_streaming_body(conn, stream, streaming_len, &pace)),
             )
             .await
-            .map_err(|_| {
-                SendConnError::Fatal(
+            .unwrap_or_else(|_| {
+                Err(SendConnError::Fatal(
                     io::Error::new(io::ErrorKind::TimedOut, "upstream request write timeout")
                         .into(),
-                )
-            })??;
-        } else {
-            Box::pin(write_streaming_body(conn, stream, streaming_len)).await?;
-        }
+                ))
+            }),
+            None => Box::pin(write_streaming_body(conn, stream, streaming_len, &pace)).await,
+        };
+        written.map_err(|e| pace.attribute(e))?;
     }
 
-    // Read response head, skipping any `1xx` interim responses (except `101`,
-    // which is rejected on ordinary non-upgrade requests). The request is
-    // out: while the upstream thinks, the connection holds no buffer (the
-    // read buffer is released in `read_more_lazy`).
+    // The request is out: while the upstream thinks, the connection holds
+    // no buffer (the read buffer is released in `read_more_lazy`).
     conn.write_buf.release();
+    read_response_head(conn, is_head, limits, strip_hop_by_hop)
+        .await
+        .map_err(|e| pace.attribute(e))
+}
+
+/// The final response's head, skipping `1xx` interim responses (`101` is
+/// refused: no upgrade was asked for).
+async fn read_response_head(
+    conn: &mut UpstreamConn,
+    is_head: bool,
+    limits: Limits,
+    strip_hop_by_hop: bool,
+) -> Result<ParsedUpstreamResponse, SendConnError> {
     let mut first_read = true;
     loop {
         if !conn.read_buf.is_empty() {
