@@ -23,7 +23,14 @@ pub enum SenderConstraint {
 }
 
 /// The top-level keys this module owns in the gateway configuration.
-pub const CONFIG_KEYS: &[&str] = &["keys_file", "auth_lockout", "entra", "oauth", "admin_auth"];
+pub const CONFIG_KEYS: &[&str] = &[
+    "keys_file",
+    "auth_lockout",
+    "entra",
+    "oauth",
+    "admin_auth",
+    "dpop",
+];
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,6 +48,9 @@ pub struct AuthConfig {
     /// Operators of the admin API and console, signed in with an identity
     /// provider.
     pub admin_auth: Option<crate::admin::AdminAuthConfig>,
+    /// How DPoP proofs are checked.
+    #[serde(default)]
+    pub dpop: crate::dpop::DpopConfig,
 }
 
 /// `[sites.auth]`: authentication on a proxy or static site. LLM sites
@@ -68,6 +78,10 @@ pub struct SiteAuth {
     /// are never passed on.
     #[serde(default)]
     pub forward_token: bool,
+    /// The site's address as clients use it (`https://app.example.com`),
+    /// when the gateway cannot tell (behind a terminator that changes the
+    /// host or scheme): DPoP proofs name it.
+    pub public_origin: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -116,6 +130,16 @@ pub(crate) fn validate_auth_url(raw: &str, label: &str) -> anyhow::Result<wafi_h
     Ok(parsed)
 }
 
+/// A scheme, host and port and nothing else: `https`, or `http` on loopback.
+pub(crate) fn validate_origin(origin: &str, label: &str) -> anyhow::Result<()> {
+    let url = validate_auth_url(origin, label)?;
+    ensure!(
+        url.path() == "/" && !origin.ends_with('/') && !origin.contains(['?', '#']),
+        "{label} must be an origin such as https://app.example.com (no path, query or slash)"
+    );
+    Ok(())
+}
+
 /// A signature algorithm allow-list: not empty, only algorithms tokens are
 /// verified with.
 pub(crate) fn validate_algorithms(list: Option<&[String]>, label: &str) -> anyhow::Result<()> {
@@ -136,6 +160,7 @@ pub(crate) fn validate_algorithms(list: Option<&[String]>, label: &str) -> anyho
 
 impl AuthConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
+        self.dpop.validate()?;
         if let Some(entra) = &self.entra {
             ensure!(!entra.tenants.is_empty(), "entra.tenants must not be empty");
             ensure!(
@@ -223,6 +248,9 @@ impl SiteAuth {
             (self.api_keys && auth.keys_file.is_some()) || any_oauth,
             "site {site}: auth accepts no credentials (set keys_file, or [[oauth]] providers)"
         );
+        if let Some(origin) = &self.public_origin {
+            validate_origin(origin, &format!("site {site}: auth.public_origin"))?;
+        }
         for path in &self.exclude_paths {
             ensure!(
                 path.starts_with('/') && !path.trim_end_matches('/').is_empty(),

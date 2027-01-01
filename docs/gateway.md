@@ -1962,6 +1962,7 @@ upstreams = ["http://127.0.0.1:8000"]
   exclude_paths = ["/health", "/public/"]
   identity_headers = true              # X-WaFi-Principal, X-WaFi-Principal-Name (default)
   forward_token = false                # pass verified OAuth tokens on (default: no)
+  # public_origin = "https://api.example.com"   # the site as clients address it
 ```
 
 * **Order.** Authentication runs after bans, policy rules and the
@@ -2125,6 +2126,24 @@ sender is accepted only with the proof:
   the request must come over a connection whose client certificate has that
   SHA-256 thumbprint. The site needs `client_certs` (client certificates,
   under [TLS](#tls)), so the edge asks for and verifies one.
+* `jkt` (DPoP, [RFC 9449](https://www.rfc-editor.org/rfc/rfc9449)): the
+  client sends `Authorization: DPoP <token>` and one `DPoP` header, a proof
+  signed with the key the token names. The proof must name the request's
+  method and URL (`htu`, query aside), hash the token (`ath`), be at most
+  `max_age_secs` from now and carry an ID not used before. The URL is the
+  site's `auth.public_origin` with the request's path, or else the `Host` with
+  the edge's scheme (or a terminator's `X-Forwarded-Proto`). Used IDs are kept
+  on the instance, and in Redis when `[security.redis]` is set (on the instance
+  alone while Redis fails). A `DPoP` token that is not bound to a key is
+  refused, and the proof stays at the gateway with the token unless
+  `forward_token` is set. Server nonces are not used.
+
+  ```toml
+  [dpop]
+  max_age_secs = 60          # a proof's iat, either way (1-600)
+  replay_entries = 100000    # proof IDs remembered; one key may hold a quarter,
+                             # further proofs get 503 until some expire
+  ```
 
 A `cnf` the gateway cannot check refuses the token. Per provider (and
 `[entra]`), `sender_constraint` says how strict this is:

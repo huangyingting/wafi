@@ -9,6 +9,8 @@ use wafi_common::sha256::Sha256;
 use wafi_http_types::{HeaderMap, header};
 
 use crate::Auth;
+use crate::config::SenderConstraint;
+use crate::dpop::ReplayError;
 use crate::keys::{KEY_PREFIX, KeyEntry};
 use crate::oauth::{Principal, TokenError};
 
@@ -63,24 +65,71 @@ impl Methods<'_> {
 pub struct Transport<'a> {
     /// The leaf of the client certificate the edge verified.
     pub client_cert: Option<&'a [u8]>,
+    /// The request's method and URL, for DPoP proofs.
+    pub method: &'a str,
+    pub url: Option<&'a str>,
 }
 
-/// Whether the request proves what the token is bound to.
-fn check_binding(principal: &Principal, transport: &Transport<'_>) -> Result<(), TokenError> {
+/// Whether the request proves what the token is bound to. `dpop` is set for
+/// `Authorization: DPoP`, which needs a DPoP-bound token and its proof.
+async fn check_binding(
+    auth: &Auth,
+    headers: &HeaderMap,
+    token: &str,
+    dpop: bool,
+    principal: &Principal,
+    transport: &Transport<'_>,
+) -> Result<(), AuthError> {
+    let binding = || AuthError::InvalidToken(TokenError::Binding);
+    let proof = || AuthError::InvalidToken(TokenError::Proof);
     let confirmation = &principal.confirmation;
     if let Some(expected) = &confirmation.x5t_s256 {
         let presented = transport
             .client_cert
             .map(|der| wafi_common::base64::encode_url(Sha256::digest(der)));
         if presented.as_deref() != Some(expected.as_str()) {
-            return Err(TokenError::Binding);
+            return Err(binding());
         }
     }
-    // A DPoP-bound token needs its proof (`Authorization: DPoP`).
-    if confirmation.jkt.is_some() {
-        return Err(TokenError::Binding);
+    // `cnf` is ignored: a DPoP token counts as a bearer token.
+    let constraint = auth
+        .oauth
+        .as_ref()
+        .and_then(|o| o.provider(&principal.provider))
+        .map(|p| p.sender_constraint);
+    if constraint == Some(SenderConstraint::Off) {
+        return Ok(());
     }
-    Ok(())
+    let Some(jkt) = &confirmation.jkt else {
+        return if dpop { Err(binding()) } else { Ok(()) };
+    };
+    // A DPoP-bound token is not a bearer token (RFC 9449 §7.1).
+    if !dpop {
+        return Err(binding());
+    }
+    let mut proofs = headers.get_all("dpop").iter();
+    let (Some(value), None) = (proofs.next(), proofs.next()) else {
+        return Err(proof());
+    };
+    let verified = transport
+        .url
+        .and_then(|url| {
+            crate::dpop::verify(
+                value.to_str().ok()?,
+                transport.method,
+                url,
+                token,
+                auth.proofs.max_age_secs(),
+                wafi_common::util::unix_now() as i64,
+            )
+        })
+        .filter(|p| &p.jkt == jkt)
+        .ok_or_else(proof)?;
+    match auth.proofs.record(&auth.app, &verified).await {
+        Ok(()) => Ok(()),
+        Err(ReplayError::Used) => Err(proof()),
+        Err(ReplayError::Full) => Err(AuthError::Unavailable),
+    }
 }
 
 /// Quotas and model access of an OAuth principal come from its provider.
@@ -122,11 +171,9 @@ pub fn strip_credentials(headers: &mut HeaderMap, forward_token: bool) {
     let mut has_any_bearer = false;
     let mut has_wafi_key_bearer = false;
     for value in headers.get_all(header::AUTHORIZATION) {
-        if let Some(token) = value
-            .to_str()
-            .ok()
-            .and_then(wafi_common::util::bearer_token)
-        {
+        if let Some(token) = value.to_str().ok().and_then(|v| {
+            wafi_common::util::bearer_token(v).or_else(|| crate::dpop::authorization_token(v))
+        }) {
             has_any_bearer = true;
             if token.starts_with(KEY_PREFIX) {
                 has_wafi_key_bearer = true;
@@ -136,6 +183,7 @@ pub fn strip_credentials(headers: &mut HeaderMap, forward_token: bool) {
     let strip = has_wafi_key_bearer || (has_any_bearer && !valid_single_api_key && !forward_token);
     if strip {
         headers.remove(header::AUTHORIZATION);
+        headers.remove("dpop");
     }
 }
 
@@ -189,15 +237,18 @@ pub async fn authenticate_request(
     if auth_headers.next().is_some() {
         return Err(AuthError::InvalidKey);
     }
-    let token = first_auth
-        .to_str()
-        .ok()
-        .and_then(wafi_common::util::bearer_token)
-        .ok_or(AuthError::Missing)?;
+    let value = first_auth.to_str().map_err(|_| AuthError::Missing)?;
+    let (token, dpop) = match wafi_common::util::bearer_token(value) {
+        Some(token) => (token, false),
+        None => (
+            crate::dpop::authorization_token(value).ok_or(AuthError::Missing)?,
+            true,
+        ),
+    };
     // WaFi keys are recognisable by their prefix; any other bearer token
     // belongs to an OAuth provider.
     if token.starts_with(KEY_PREFIX) {
-        if !methods.api_keys {
+        if !methods.api_keys || dpop {
             return Err(AuthError::InvalidKey);
         }
         return auth
@@ -214,7 +265,7 @@ pub async fn authenticate_request(
     }
     match oauth.validate_for(token, methods.providers).await {
         Ok(principal) if methods.allows_provider(&principal.provider) => {
-            check_binding(&principal, &transport).map_err(AuthError::InvalidToken)?;
+            check_binding(auth, headers, token, dpop, &principal, &transport).await?;
             Ok(Authenticated {
                 entry: principal_entry(auth, &principal),
                 scopes: principal.scopes,
@@ -269,6 +320,11 @@ mod tests {
         assert!(stripped(&[("authorization", "BEARER eyJ")], false).is_empty());
         let kept = stripped(&[("authorization", "Bearer eyJ")], true);
         assert_eq!(kept["authorization"], "Bearer eyJ");
+        // DPoP tokens and their proofs stay like bearer tokens.
+        let dpop = [("authorization", "DPoP eyJ"), ("dpop", "proof")];
+        assert!(stripped(&dpop, false).is_empty());
+        assert_eq!(stripped(&dpop, true).len(), 2);
+        assert!(stripped(&[("authorization", "dpop sk-wafi-abc")], true).is_empty());
         // A key in api-key was what was checked: Authorization is the
         // upstream's business.
         let kept = stripped(

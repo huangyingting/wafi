@@ -103,6 +103,8 @@ pub enum TokenError {
     /// The token is bound to its sender and the request does not prove it
     /// (or a bound token is required).
     Binding,
+    /// The DPoP proof is missing, invalid or used before.
+    Proof,
     /// The introspection endpoint could not be asked.
     Unavailable,
 }
@@ -345,7 +347,7 @@ fn strings(value: Option<&Value>) -> Vec<String> {
     }
 }
 
-fn b64(part: &str) -> Result<Vec<u8>, TokenError> {
+pub(crate) fn b64(part: &str) -> Result<Vec<u8>, TokenError> {
     wafi_common::base64::decode_url(part.trim_end_matches('=')).map_err(|_| TokenError::Malformed)
 }
 
@@ -372,7 +374,7 @@ enum KeyKind {
 }
 
 #[derive(Debug)]
-struct Key {
+pub(crate) struct Key {
     kid: Option<String>,
     /// The JWK's `alg`, when it pins one.
     alg: Option<String>,
@@ -382,7 +384,7 @@ struct Key {
 impl Key {
     /// A signing key from a JWK; encryption keys and unknown types are
     /// skipped.
-    fn from_jwk(jwk: &Value) -> Option<Self> {
+    pub(crate) fn from_jwk(jwk: &Value) -> Option<Self> {
         let field = |name: &str| jwk.get(name).and_then(Value::as_str);
         if field("use").is_some_and(|u| u != "sig") {
             return None;
@@ -418,7 +420,7 @@ impl Key {
 
     /// Verify with this key, if it can make signatures of `alg` (a key is
     /// never used with another algorithm than its type and `alg` allow).
-    fn verify(&self, alg: &str, input: &[u8], sig: &[u8]) -> Option<bool> {
+    pub(crate) fn verify(&self, alg: &str, input: &[u8], sig: &[u8]) -> Option<bool> {
         if self.alg.as_deref().is_some_and(|a| a != alg) {
             return None;
         }

@@ -14,6 +14,7 @@
 pub mod admin;
 pub mod authenticate;
 pub mod config;
+pub mod dpop;
 pub mod keys;
 pub mod lockout;
 pub mod oauth;
@@ -172,6 +173,9 @@ pub struct Auth {
     pub lockout: AuthLockoutTracker,
     /// `[sites.auth]` by site name.
     sites: HashMap<String, SiteAuth>,
+    /// DPoP proofs used.
+    pub(crate) proofs: dpop::ReplayCache,
+    pub(crate) app: Arc<App>,
     /// `[admin_auth]`.
     pub admin: Option<Arc<admin::AdminAuth>>,
     me: std::sync::Weak<Auth>,
@@ -201,6 +205,8 @@ impl Auth {
             .map(|c| admin::AdminAuth::new(app.clone(), c))
             .transpose()?;
         Ok(Arc::new_cyclic(|me| Self {
+            proofs: dpop::ReplayCache::new(config.dpop.clone()),
+            app: app.clone(),
             admin,
             lockout: AuthLockoutTracker::new(config.auth_lockout.clone()),
             config,
@@ -321,12 +327,20 @@ impl Authenticator for Authenticate {
                 .extensions()
                 .get::<Arc<wafi_core::edge::TlsInfo>>()
                 .cloned();
+            let method = req.method().clone();
+            let origin = auth
+                .sites
+                .get(&site.name)
+                .and_then(|s| s.public_origin.as_deref());
+            let url = request_url(&auth.app, req, origin);
             let transport = Transport {
                 client_cert: tls
                     .as_deref()
                     .and_then(|t| t.client_cert.as_ref())
                     .and_then(|c| c.chain.first())
                     .map(|der| &der[..]),
+                method: method.as_str(),
+                url: url.as_deref(),
             };
             match authenticate::authenticate_request(auth, req.headers(), methods, transport).await {
                 Ok(verified) => {
@@ -384,6 +398,27 @@ impl Authenticator for Authenticate {
             }
         })
     }
+}
+
+/// The request's URL without query, as the client addressed it: what a DPoP
+/// proof names. The scheme is the edge's, or a terminator's
+/// `X-Forwarded-Proto`.
+fn request_url(app: &App, req: &Request, origin: Option<&str>) -> Option<String> {
+    let path = req.uri().path();
+    if let Some(origin) = origin {
+        return Some(format!("{origin}{path}"));
+    }
+    let secure = app.config.tls.is_some()
+        || req
+            .headers()
+            .get("x-forwarded-proto")
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"https"));
+    let host = match req.headers().get(wafi_http_types::header::HOST) {
+        Some(host) => host.to_str().ok()?,
+        None => req.uri().authority()?.as_str(),
+    };
+    let scheme = if secure { "https" } else { "http" };
+    Some(format!("{scheme}://{host}{path}"))
 }
 
 fn keys_command(matches: &Matches) -> anyhow::Result<()> {
