@@ -93,6 +93,13 @@ nothing hangs or exhausts memory). Each also checks:
 | `tar` | the tar reader (`wafi_common::tar`, for CRS releases) | an entry's data never exceeds its size |
 | `x509` | DER certificates (`wafi_core::x509`, ACME renewals and client certificates) | a parsed certificate answers every question |
 | `http_uri` | request targets: wafi-http-types' `Uri` against the `http` crate | equal parts and text, but for the one deliberate difference (`"<>` percent-encoded) |
+| `l4_postgres`, `l4_mysql`, `l4_redis`, `l4_ssh` | client and server reads through the layer-4 proxies' pre-connect stage and inspectors (`wafi_core::l4_protocols`), under a fuzz-chosen policy | splitting the reads changes nothing that reaches either peer; a blocked statement or command never reaches the server; an accepted SSH banner is one line the policy allows |
+| `sql_lex` | SQL text, by the proxies' statement lexer in both dialects | the same verbs each time, upper case, no more than one per byte |
+| `proxy_proto` | PROXY protocol v1 and v2 headers (`proxy_proto::read_header`) in fuzz-chosen reads | exactly the header is consumed; parsed alone it gives the same answer; a v1 address written again reads back |
+| `jwt` | bearer JWTs through `wafi_auth`'s validator (keys preloaded, `--features test-hooks`) and the unsigned-token detector | only a token the provider's key signed passes, unexpired and with its scope; an accepted token is not called unsigned |
+| `csp_report` | browser CSP violation reports, both formats (`security::client_scripts::parse`) | bounded; no query, fragment or credentials kept |
+| `login_fields` | usernames and passwords from form, JSON and multipart login bodies (`--features test-hooks`) | what is read is what a plain form or JSON reader reads; a field given twice reads as nothing |
+| `selector` | `x-wafi-selector` readers (query, form, header, JSON, XML-RPC, SOAP) with any Content-Type | at most 8 bounded values; a clean reading holds every occurrence |
 | `diff_codecs` | against hex, base64, percent-encoding, form_urlencoded | |
 | `diff_json` | against serde_json | |
 | `diff_yaml` | against serde_yaml | |
@@ -109,7 +116,7 @@ nothing hangs or exhausts memory). Each also checks:
 The HTTP/1.1 and HTTP/2 codecs and drivers have their own cargo-fuzz
 workspace, `crates/wafi-http/fuzz` (`fuzz_h1_request`, `fuzz_h1_response`,
 `fuzz_h1_chunked`, `fuzz_h1_server`, `fuzz_h2_frame`, `fuzz_hpack`,
-`fuzz_h2_server`, `fuzz_h2_client`, `fuzz_router_sse_simd`), run by the
+`fuzz_h2_server`, `fuzz_h2_client`, `fuzz_h3_server`, `fuzz_router_sse_simd`), run by the
 same script: `FUZZ_DIR=crates/wafi-http/fuzz fuzz/run.sh <seconds>
 [target...]`. The nightly run fuzzes both workspaces.
 
