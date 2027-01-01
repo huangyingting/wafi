@@ -723,6 +723,7 @@ fn benign(path: &str, limit: usize) -> anyhow::Result<()> {
                 principal_auth: None,
                 claims: &claims,
                 require_verified_principal: false,
+                verified_client_cert: false,
             };
             checked += 1;
             if let Err(dev) = spec.check_request(&req) {
@@ -958,6 +959,7 @@ fn main() -> anyhow::Result<()> {
                     principal_auth: None,
                     claims: &claims,
                     require_verified_principal: true,
+                    verified_client_cert: false,
                 },
                 reading.as_ref(),
             );

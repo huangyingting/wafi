@@ -239,6 +239,11 @@ pub async fn forward_auth(
     if excluded(auth, &path) {
         return None;
     }
+    // Asked already, in the edge guard.
+    if let Some(crate::forward_auth::Answered(identity)) = req.extensions_mut().remove() {
+        req.headers_mut().extend(identity);
+        return None;
+    }
     let log = if app.reqlog.enabled() {
         Logged::enabled(RequestRecord {
             ts: wafi_common::util::unix_now(),
@@ -255,7 +260,7 @@ pub async fn forward_auth(
     let grpc = crate::grpc::is_grpc(req.headers());
     let request = (req.method(), req.uri(), req.headers());
     match check(app, auth, request, host, ctx.ip).await {
-        Ok(Decision::Allow(identity)) => {
+        Ok(Decision::Allow(identity, _)) => {
             req.headers_mut().extend(identity);
             None
         }

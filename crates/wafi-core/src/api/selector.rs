@@ -863,6 +863,7 @@ paths:
             principal_auth: None,
             claims: &claims,
             require_verified_principal: false,
+            verified_client_cert: false,
         };
         let selector = spec.selector(method, path).expect("a dispatcher");
         let reading = selector.read(query, &headers, body.as_bytes());

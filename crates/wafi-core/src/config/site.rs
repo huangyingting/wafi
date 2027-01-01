@@ -118,6 +118,11 @@ pub struct Site {
     /// Ask TLS clients for a certificate (`[client_certs]`): `required`
     /// refuses requests without one.
     pub client_certs: Option<ClientCertMode>,
+    /// Make a verified client certificate the request's principal
+    /// (`cert:<name>`), unless the request has one already. Needs
+    /// `client_certs`.
+    #[serde(default)]
+    pub client_cert_principal: Option<CertificateName>,
     /// Proxy sites: pass the client certificate to the upstream in
     /// `Client-Cert` and `Client-Cert-Chain` (RFC 9440).
     #[serde(default)]
@@ -174,6 +179,15 @@ impl Default for Compression {
 #[serde(deny_unknown_fields)]
 pub struct ForwardAuth {
     pub url: String,
+    /// The header of the service's answer naming the caller: the request's
+    /// principal (`fwd:<value>`), which API checks, quotas and identity
+    /// headers then see. The service is then asked before the API checks.
+    #[serde(default)]
+    pub principal_header: Option<String>,
+    /// The header of the answer listing the principal's scopes, separated by
+    /// spaces or commas.
+    #[serde(default)]
+    pub scopes_header: Option<String>,
     /// Headers of the service's answer passed to the upstream (the
     /// signed-in user, say). Clients cannot send them themselves.
     #[serde(default)]
@@ -187,6 +201,20 @@ pub struct ForwardAuth {
 
 fn default_forward_auth_timeout() -> u64 {
     5_000
+}
+
+/// The name of a client certificate that is the caller's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CertificateName {
+    /// The first URI subjectAltName (a SPIFFE ID, say).
+    SanUri,
+    /// The first DNS subjectAltName.
+    SanDns,
+    /// The first email subjectAltName.
+    SanEmail,
+    /// The subject, as `CN=..., O=...`.
+    Subject,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

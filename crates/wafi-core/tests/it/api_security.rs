@@ -114,6 +114,7 @@ paths:
         principal_auth: None,
         claims: &claims,
         require_verified_principal: true,
+        verified_client_cert: false,
     };
     let matched = spec.check_request(&ok_req).expect("valid typed params");
     // Contract-native ObjectSlots: `account_uuid` and `order_id` are slots;
@@ -222,6 +223,7 @@ paths:
             principal_auth: None,
             claims: &claims,
             require_verified_principal: true,
+            verified_client_cert: false,
         })
         .is_ok()
     );
@@ -238,6 +240,7 @@ paths:
             principal_auth: None,
             claims: &claims,
             require_verified_principal: true,
+            verified_client_cert: false,
         })
         .unwrap_err();
     assert_eq!(err.kind, DeviationKind::AuthViolation);
@@ -255,6 +258,7 @@ paths:
             principal_auth: None,
             claims: &claims,
             require_verified_principal: true,
+            verified_client_cert: false,
         })
         .unwrap_err();
     assert_eq!(cve_err.kind, DeviationKind::UnknownEndpoint);
@@ -272,6 +276,7 @@ paths:
             principal_auth: None,
             claims: &claims,
             require_verified_principal: true,
+            verified_client_cert: false,
         })
         .unwrap_err();
     assert_eq!(bfla.kind, DeviationKind::BflaScopeViolation);
@@ -289,6 +294,7 @@ paths:
             principal_auth: None,
             claims: &claims,
             require_verified_principal: true,
+            verified_client_cert: false,
         })
         .is_ok()
     );
@@ -349,6 +355,7 @@ paths:
             principal_auth: None,
             claims: &claims,
             require_verified_principal: true,
+            verified_client_cert: false,
         })
         .expect("own userId allowed");
 
@@ -364,6 +371,7 @@ paths:
             principal_auth: None,
             claims: &claims,
             require_verified_principal: true,
+            verified_client_cert: false,
         })
         .unwrap_err();
     assert_eq!(oneshot.kind, DeviationKind::ClaimBindingMismatch);
@@ -382,6 +390,7 @@ paths:
             principal_auth: None,
             claims: &claims,
             require_verified_principal: true,
+            verified_client_cert: false,
         })
         .is_ok()
     );
@@ -399,6 +408,7 @@ paths:
             principal_auth: None,
             claims: &claims,
             require_verified_principal: true,
+            verified_client_cert: false,
         })
         .unwrap_err();
     assert_eq!(polluted_q.kind, DeviationKind::ParamLocationConflict);
@@ -416,6 +426,7 @@ paths:
             principal_auth: None,
             claims: &claims,
             require_verified_principal: true,
+            verified_client_cert: false,
         })
         .unwrap_err();
     assert_eq!(polluted_hpp.kind, DeviationKind::ParamLocationConflict);
@@ -1235,6 +1246,7 @@ paths:
         principal_auth: None,
         claims: &claims,
         require_verified_principal: true,
+        verified_client_cert: false,
     });
     assert!(
         outcome
@@ -1293,6 +1305,7 @@ paths:
         principal_auth: None,
         claims: &claims,
         require_verified_principal: true,
+        verified_client_cert: false,
     });
     assert!(
         hpp.deviations
@@ -1312,6 +1325,7 @@ paths:
         principal_auth: None,
         claims: &claims,
         require_verified_principal: true,
+        verified_client_cert: false,
     });
     assert!(
         cconf
@@ -1526,6 +1540,7 @@ paths:
         principal_auth: None,
         claims: &claims,
         require_verified_principal: true,
+        verified_client_cert: false,
     });
     assert!(
         dup.deviations
@@ -1736,6 +1751,7 @@ paths:
         principal_auth: Some(VerifiedAuthMethod::OAuth2Bearer),
         claims: &claims,
         require_verified_principal: true,
+        verified_client_cert: false,
     });
     assert!(
         amp_path
@@ -1757,6 +1773,7 @@ paths:
         principal_auth: Some(VerifiedAuthMethod::OAuth2Bearer),
         claims: &claims,
         require_verified_principal: true,
+        verified_client_cert: false,
     });
     assert!(
         amp_query
@@ -1784,6 +1801,7 @@ paths:
         principal_auth: Some(VerifiedAuthMethod::OAuth2Bearer),
         claims: &claims,
         require_verified_principal: true,
+        verified_client_cert: false,
     });
     assert!(
         dup_res
@@ -1809,6 +1827,7 @@ paths:
         principal_auth: Some(VerifiedAuthMethod::OAuth2Bearer),
         claims: &claims,
         require_verified_principal: true,
+        verified_client_cert: false,
     });
     assert!(
         bfla_res
@@ -1829,6 +1848,7 @@ paths:
         principal_auth: Some(VerifiedAuthMethod::ApiKeyHeader),
         claims: &claims,
         require_verified_principal: true,
+        verified_client_cert: false,
     });
     assert!(
         wrong_scheme
@@ -1849,6 +1869,7 @@ paths:
         principal_auth: Some(VerifiedAuthMethod::ApiKeyHeader),
         claims: &claims,
         require_verified_principal: true,
+        verified_client_cert: false,
     });
     assert!(
         apikey_ok.deviations.is_empty(),
@@ -2057,6 +2078,7 @@ paths:
         principal_auth: Some(VerifiedAuthMethod::OAuth2Bearer),
         claims: &empty_claims,
         require_verified_principal: true,
+        verified_client_cert: false,
     });
     assert!(
         r1.deviations
@@ -2077,6 +2099,7 @@ paths:
         principal_auth: Some(VerifiedAuthMethod::OAuth2Bearer),
         claims: &empty_claims,
         require_verified_principal: true,
+        verified_client_cert: false,
     });
     assert!(
         r2.deviations
@@ -2097,6 +2120,7 @@ paths:
         principal_auth: Some(VerifiedAuthMethod::ApiKeyHeader),
         claims: &empty_claims,
         require_verified_principal: true,
+        verified_client_cert: false,
     });
     assert!(
         r3.deviations
@@ -2115,6 +2139,7 @@ paths:
         principal_auth: Some(VerifiedAuthMethod::OAuth2Bearer),
         claims: &empty_claims,
         require_verified_principal: true,
+        verified_client_cert: false,
     });
     assert!(
         r4.deviations
@@ -2138,6 +2163,7 @@ paths:
         principal_auth: Some(VerifiedAuthMethod::OAuth2Bearer),
         claims: &empty_claims,
         require_verified_principal: true,
+        verified_client_cert: false,
     });
     assert!(
         r5.deviations
@@ -2290,6 +2316,7 @@ paths:
             principal_auth: None,
             claims: &empty_claims,
             require_verified_principal: false,
+            verified_client_cert: false,
         })
         .matched
         .unwrap();
@@ -2631,6 +2658,7 @@ paths:
             principal_auth: None,
             claims: &claims,
             require_verified_principal: false,
+            verified_client_cert: false,
         })
         .map(|_| ())
         .map_err(|e| e.kind)

@@ -6,6 +6,7 @@
 
 mod api_record;
 mod challenges;
+mod identity;
 mod refusals;
 mod reports;
 mod selector;
@@ -333,6 +334,10 @@ fn try_guard_fast(gw: &Arc<Gateway>, peer: SocketAddr, mut req: Request) -> Fast
         return FastGuard::Slow(req);
     };
     if site.client_certs.is_some()
+        || site
+            .forward_auth
+            .as_ref()
+            .is_some_and(|f| f.principal_header.is_some())
         || policy.api(&site.name).is_some()
         || gw.authenticator().is_some_and(|auth| auth.covers(&site))
         || site.rules.has_redirects()
@@ -996,6 +1001,79 @@ async fn guarded_inner(
         }
     }
 
+    // A `forward_auth` service that names the caller is asked now, so that
+    // what follows sees the principal.
+    if let (Decision::Pass { .. }, Some(site)) = (&decision, &site)
+        && !tap
+        && let Some(auth) = &site.forward_auth
+        && auth.principal_header.is_some()
+        && site.kind_of(route).is_web()
+        && !crate::forward_auth::excluded(auth, req.uri().path())
+    {
+        ensure_request_id(&mut ctx);
+        let mut sent = req.headers().clone();
+        crate::forward_auth::strip_identity(auth, &mut sent);
+        let request = (req.method(), req.uri(), &sent);
+        use crate::forward_auth::Decision as Answer;
+        match crate::forward_auth::check(app, auth, request, &ctx.host, ip).await {
+            Ok(Answer::Allow(identity, caller)) => {
+                req.extensions_mut()
+                    .insert(crate::forward_auth::Answered(identity));
+                if let Some(caller) = caller
+                    && req.extensions().get::<crate::ext::Principal>().is_none()
+                {
+                    let principal = identity::forwarded(req.headers_mut(), caller);
+                    req.extensions_mut().insert(principal);
+                }
+            }
+            Ok(Answer::Deny(response)) => {
+                let message = "denied by the authentication service";
+                // A login redirect means the same to a gRPC client as a 401.
+                let response = if grpc && response.status().is_redirection() {
+                    (StatusCode::UNAUTHORIZED, message).into_response()
+                } else {
+                    response
+                };
+                let response = refused(
+                    &gw.app,
+                    handler,
+                    &ctx,
+                    &req,
+                    response,
+                    "forward_auth_denied",
+                    None,
+                    None,
+                    started,
+                );
+                return Err(as_grpc(grpc, response, message));
+            }
+            Err(e) => {
+                tracing::warn!(site = %site.name, error = %format!("{e:#}"), "forward_auth failed");
+                let message = "authentication unavailable";
+                let response = refused(
+                    &gw.app,
+                    handler,
+                    &ctx,
+                    &req,
+                    (StatusCode::SERVICE_UNAVAILABLE, message).into_response(),
+                    "forward_auth_unavailable",
+                    None,
+                    None,
+                    started,
+                );
+                return Err(as_grpc(grpc, response, message));
+            }
+        }
+    }
+    if let (Decision::Pass { .. }, Some(site)) = (&decision, &site)
+        && !tap
+        && let Some(name) = site.client_cert_principal
+        && req.extensions().get::<crate::ext::Principal>().is_none()
+        && let Some(principal) = identity::certificate(&mut req, name)
+    {
+        req.extensions_mut().insert(principal);
+    }
+
     // Unified Contract-Driven API evaluation (the policy's
     // `[sites.<name>.api]`): PathTrie routing,
     // Auth/BFLA/ClaimBinding, Parameter Location Conflict, typed params (#141),
@@ -1085,6 +1163,7 @@ async fn guarded_inner(
                 principal_auth,
                 claims: &principal_claims,
                 require_verified_principal: api_ref.config.require_verified_principal,
+                verified_client_cert: identity::has_client_cert(&req),
             };
             let outcome = spec.evaluate_request_read(&creq, reading.as_ref());
             deviations.extend(outcome.deviations);

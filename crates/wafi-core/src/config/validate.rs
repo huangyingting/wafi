@@ -741,6 +741,7 @@ fn validate_tap_site(site: &Site) -> anyhow::Result<()> {
             && site.bulkhead.is_none()
             && site.cache.is_none()
             && site.client_certs.is_none()
+            && site.client_cert_principal.is_none()
             && !site.forward_client_cert
             && site.origin_auth.is_none(),
         "a tap site serves nothing: only name, hosts, path_case, max_body_bytes, \
@@ -1004,6 +1005,22 @@ fn validate_site_rules(config: &Config, site: &Site, kind: &str) -> anyhow::Resu
         !site.forward_client_cert || site.client_certs.is_some(),
         "forward_client_cert needs client_certs"
     );
+    ensure!(
+        site.client_cert_principal.is_none() || site.client_certs.is_some(),
+        "client_cert_principal needs client_certs"
+    );
+    if let Some(auth) = &site.forward_auth {
+        ensure!(
+            auth.scopes_header.is_none() || auth.principal_header.is_some(),
+            "forward_auth.scopes_header needs forward_auth.principal_header"
+        );
+        for name in auth.principal_header.iter().chain(&auth.scopes_header) {
+            ensure!(
+                wafi_http_types::HeaderName::from_bytes(name.as_bytes()).is_ok(),
+                "forward_auth: {name:?} is not a header name"
+            );
+        }
+    }
     Ok(())
 }
 

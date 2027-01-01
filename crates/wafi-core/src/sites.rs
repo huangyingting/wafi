@@ -677,6 +677,7 @@ pub struct Site {
     pub rules: crate::site_rules::SiteRules,
     pub cache: Option<Arc<crate::cache::Cache>>,
     pub client_certs: Option<crate::config::ClientCertMode>,
+    pub client_cert_principal: Option<crate::config::CertificateName>,
     pub forward_client_cert: bool,
     pub early_hints: bool,
     /// Its requests' worth when overload sheds, for paths no route takes.
@@ -1135,6 +1136,7 @@ impl Sites {
                 )?,
                 cache,
                 client_certs: site.client_certs,
+                client_cert_principal: site.client_cert_principal,
                 forward_client_cert: site.forward_client_cert,
                 early_hints: site.early_hints,
                 priority: site.priority,

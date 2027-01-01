@@ -327,7 +327,10 @@ The gateway sends the request's method, path and headers (not the body) to an
 external service. A 2xx lets it through and `copy_headers` are added to the
 upstream request; any other answer goes to the client (at most 64 KiB). An
 unreachable service refuses with 503. Timeout 5 s by default. Client copies of
-`copy_headers` are removed first.
+`copy_headers` are removed first. With `principal_header` (and optionally
+`scopes_header`) the answer also makes the principal `fwd:<value>`, and the
+service is asked in the edge guard, so the API checks see it; dispatch then
+applies the stored answer (`forward_auth::Answered`) without asking again.
 
 ### Client certificates
 
@@ -413,7 +416,8 @@ endpoints**.
 | `[sites.auth]` | off | `api_keys` (true), `oauth`, `exclude_paths`, `identity_headers` (true), `forward_token` (false), `public_origin` |
 | `[sites.auth.routes."<path>"]` | none | `api_keys`, `oauth`, `sso` (narrow only), `require_scopes` (all), `require_roles` (any) |
 | `[sites.auth.sso]` | off | `issuer` or `entra_tenant`, `client_id`, `session_hours` (8), roles, subjects |
-| `[sites.forward_auth]` | off | `url`, `copy_headers`, `exclude_paths`, `timeout_ms` |
+| `[sites.forward_auth]` | off | `url`, `copy_headers`, `exclude_paths`, `timeout_ms`, `principal_header`, `scopes_header` |
+| `client_cert_principal` (per site) | none | `san-uri`, `san-dns`, `san-email` or `subject` as the principal |
 | `[client_certs]` | off | `ca_file`, `crl_files`; per site `required` or `optional` |
 | `[admin_auth]` | off | Operator sign-in and role names |
 | `[[sites.<name>.logins]]` | none | Login endpoints and outcome rules |
@@ -476,7 +480,7 @@ it depends on product or tier, or we are not certain.
 | Refresh, provider logout, central revocation | oauth2-proxy refreshes and can keep sessions in Redis; Cloudflare Access revokes centrally | No refresh, no provider logout, per-instance revocation |
 | SAML | Cloudflare Access, Kong Enterprise | No |
 | Per-route authentication rules | Envoy, Istio, Kong | Per route: narrower methods, required scopes and roles |
-| Client certificate as identity | Envoy, Cloudflare | Verified and forwarded, not an identity |
+| Client certificate as identity | Envoy, Cloudflare | Per site, opt-in (`client_cert_principal`) |
 | External authorization | Envoy `ext_authz`, NGINX `auth_request`, Traefik ForwardAuth | `forward_auth` |
 | Leaked password check at the edge | Cloudflare, AWS (stolen credential database), Akamai | k-anonymity lookup or offline index |
 | Account takeover detection with login response inspection | AWS ATP (response inspection on CloudFront), Akamai | Declared outcome rules and failure counters |
@@ -491,8 +495,9 @@ it depends on product or tier, or we are not certain.
 - **Token revocation.** A JWT stays valid until it expires. Keep lifetimes short.
 - **Per-route rules** are by configured route: requirements per method, or on
   a path that is no route, need the API contract's scopes or the application.
-- **Identity sources.** `forward_auth` and client certificates do not create a
-  principal, so quotas, identity headers and API checks do not see them.
+- **Identity sources.** `forward_auth` (`principal_header`) and client
+  certificates (`client_cert_principal`) create principals only when set, with
+  no per-principal quota settings of their own beyond the API's.
 - **Lockout** is per instance.
 - **Login protection** covers only declared endpoints, not HTTP Basic or GET
   logins. Distributed guessing by non-browser clients

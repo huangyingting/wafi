@@ -603,6 +603,9 @@ pub struct ContractRequest<'a> {
     pub principal_auth: Option<crate::ext::VerifiedAuthMethod>,
     pub claims: &'a BTreeMap<String, String>,
     pub require_verified_principal: bool,
+    /// The connection presented a client certificate the edge verified
+    /// (`mutualTLS`).
+    pub verified_client_cert: bool,
 }
 
 /// Result of matching and validating request headers/params against [`Spec`].

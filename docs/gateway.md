@@ -1363,6 +1363,13 @@ forward_client_cert = true       # Client-Cert / Client-Cert-Chain to the upstre
 * **Upstream headers.** `Client-Cert` and `Client-Cert-Chain` carry the
   DER certificates as RFC 9440 byte sequences. Clients cannot send these
   headers themselves, on any site.
+* **Identity.** `client_cert_principal = "san-uri"` (or `"san-dns"`,
+  `"san-email"`, `"subject"`) makes a verified certificate the request's
+  principal, `cert:<name>` (the first such name; none: no principal), unless
+  authentication or `forward_auth` already named one. API checks (an OpenAPI
+  `mutualTLS` scheme, `x-wafi-bind` on `claim:sub`), per-principal quotas and
+  the identity headers see it. `mutualTLS` is also satisfied beside another
+  credential when the connection has a verified certificate.
 * **TCP proxies** with `tls = "terminate"` can set
   `require_client_cert = true`.
 
@@ -1376,7 +1383,18 @@ url = "http://127.0.0.1:9091/api/authz/forward-auth"
 copy_headers = ["Remote-User", "Remote-Groups", "Remote-Email"]
 exclude_paths = ["/public/", "/healthz"]
 # timeout_ms = 5000
+# principal_header = "Remote-User"    # the answer's header naming the caller
+# scopes_header = "Remote-Groups"     # its scopes, split at spaces and commas
 ```
+
+With `principal_header`, the caller the service names is the request's
+principal, `fwd:<value>` (claim `sub` is the value), which API checks,
+per-principal quotas and the identity headers see, as they see one
+`[sites.auth]` authenticated (which keeps precedence). So the service is then
+asked in the edge guard, before the API checks and the WAF, instead of just
+before the upstream. A missing, repeated or empty header, or one over 256
+bytes, names nobody. Clients cannot send `principal_header` or
+`scopes_header` themselves.
 
 The service gets a GET with the request's headers (cookies, Authorization)
 and `X-Forwarded-Method`, `-Uri`, `-Host`, `-Proto`, `-For`.

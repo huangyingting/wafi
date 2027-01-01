@@ -154,6 +154,8 @@ fn sites(up: SocketAddr, auth: SocketAddr) -> Vec<Site> {
         Site {
             forward_auth: Some(ForwardAuth {
                 url: format!("http://{auth}/verify"),
+                principal_header: None,
+                scopes_header: None,
                 copy_headers: vec!["Remote-User".into(), "X-Forwarded-Email".into()],
                 exclude_paths: vec![],
                 timeout_ms: 2000,
@@ -665,6 +667,8 @@ fn alias_sites(up: SocketAddr, auth: SocketAddr, dir: &std::path::Path) -> Vec<S
     vec![Site {
         forward_auth: Some(ForwardAuth {
             url: format!("http://{auth}/verify"),
+            principal_header: None,
+            scopes_header: None,
             copy_headers: vec!["X-User-Role".into()],
             exclude_paths: vec!["/open".into()],
             timeout_ms: 2000,

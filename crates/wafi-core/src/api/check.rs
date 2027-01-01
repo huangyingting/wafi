@@ -385,6 +385,7 @@ impl Spec {
             principal_auth: None,
             claims: &empty_claims,
             require_verified_principal: true,
+            verified_client_cert: false,
         };
         self.check_request(&req)
             .map(|m| m.operation)
@@ -915,7 +916,11 @@ impl Spec {
     ) -> bool {
         if req.principal_id.is_none() {
             return !req.require_verified_principal
-                && self.headers_satisfy_scheme_presence(branch, req.headers, req.query);
+                && branch.schemes.iter().all(|(name, _)| {
+                    let kind = self.security_schemes.get(name);
+                    matches!(kind, Some(SecuritySchemeKind::MutualTls)) && req.verified_client_cert
+                        || single_scheme_present(kind, req.headers, req.query)
+                });
         }
         if branch.schemes.is_empty() {
             return true;
@@ -926,17 +931,19 @@ impl Spec {
                 // authentication method; never allow unverified header presence
                 // to satisfy a secondary factor in strict mode.
                 return branch.schemes.iter().all(|(name, _)| {
-                    scheme_matches_verified_method(
-                        self.security_schemes.get(name),
-                        method,
-                        allow_oauth_on_http_bearer,
-                    )
+                    let kind = self.security_schemes.get(name);
+                    // A certificate is verified beside whatever else the
+                    // caller presented.
+                    matches!(kind, Some(SecuritySchemeKind::MutualTls)) && req.verified_client_cert
+                        || scheme_matches_verified_method(kind, method, allow_oauth_on_http_bearer)
                 });
             }
             let mut matched_verified = false;
             for (name, _) in &branch.schemes {
                 let kind = self.security_schemes.get(name);
-                if scheme_matches_verified_method(kind, method, allow_oauth_on_http_bearer) {
+                if matches!(kind, Some(SecuritySchemeKind::MutualTls)) && req.verified_client_cert
+                    || scheme_matches_verified_method(kind, method, allow_oauth_on_http_bearer)
+                {
                     matched_verified = true;
                 } else if branch.schemes.len() == 1
                     || !single_scheme_present(kind, req.headers, req.query)
@@ -1009,6 +1016,7 @@ fn scheme_matches_verified_method(
     allow_oauth_on_http_bearer: bool,
 ) -> bool {
     use crate::ext::VerifiedAuthMethod;
+    // `mutualTLS` is matched by the connection's certificate, not here.
     match (method, kind) {
         (_, None) | (_, Some(SecuritySchemeKind::MutualTls | SecuritySchemeKind::Unknown)) => false,
         (VerifiedAuthMethod::Other, Some(_)) => true,
@@ -1457,6 +1465,7 @@ mod tests {
             principal_auth: None,
             claims: &claims,
             require_verified_principal: false,
+            verified_client_cert: false,
         })
         .deviations
     }

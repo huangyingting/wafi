@@ -261,10 +261,12 @@ it and the caller holds every scope (`*` holds all).
 | API key as bearer token | `http` bearer |
 | OAuth or OpenID Connect token | `oauth2`, `openIdConnect`; also `http` bearer when the contract declares no OAuth scheme and does not mix several scoped alternatives |
 | Browser sign-in session | `apiKey` in cookie, `oauth2`, `openIdConnect` |
+| `forward_auth` answer (`principal_header`) | any but `mutualTLS` and unknown types |
+| Client certificate (`client_cert_principal`) | `mutualTLS` only; `mutualTLS` is also met by a verified certificate beside another method |
 
 With `require_verified_principal = true` (default), a request without a
 principal fails every secured operation, whatever headers it carries.
-`mutualTLS` and unknown scheme types are never satisfied.
+Unknown scheme types are never satisfied.
 
 `x-wafi-bind` on a parameter ties it to the caller: `principal.id`,
 `principal.sub` or `claim:<name>`. A different or missing value is a
@@ -670,7 +672,7 @@ AWS API Gateway and F5 NGINX App Protect (schema enforcement); Kong.
 | Sensitive data in responses | Cloudflare and others detect; some mask | Detect, redact or block |
 | GraphQL depth and cost limits | Cloudflare, Kong, Apollo Router; some use the schema for cost | Structural limits without a schema |
 | gRPC inspection | Varies | Framing, method lists, optional descriptor checks |
-| Identity from client certificates | Common (Cloudflare mTLS, Envoy) | Certificates are verified but are not an API identity |
+| Identity from client certificates | Common (Cloudflare mTLS, Envoy) | Yes, per site (`client_cert_principal`) |
 
 ## 10. Not done yet and known limitations
 
@@ -686,9 +688,9 @@ AWS API Gateway and F5 NGINX App Protect (schema enforcement); Kong.
 - **Bodies.** XML bodies are not validated against schemas. Learning from form,
   XML and gRPC traffic is not built.
 - **Identity.** The gateway's API keys, tokens and browser sessions give a
-  principal. Identity established by `forward_auth` or by a client certificate
-  does not reach these checks, so operations that require `security` refuse such
-  requests in `block` mode.
+  principal, as do `forward_auth` with `principal_header` and certificates with
+  `client_cert_principal`. Without those settings, operations that require
+  `security` refuse such requests in `block` mode.
 - **Flaws inside public operations** (a reset token not checked, say) are the
   application's; no gateway can know.
 - **GraphQL** has no schema, so no field-level authorization and no per-field

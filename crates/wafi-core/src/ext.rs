@@ -236,7 +236,9 @@ pub enum VerifiedAuthMethod {
     OAuth2Bearer,
     /// A browser session from a site's OpenID Connect sign-in.
     Session,
-    /// Other authenticator-verified scheme (e.g. mTLS / forward-auth).
+    /// A verified client certificate (`client_cert_principal`).
+    ClientCertificate,
+    /// Other authenticator-verified scheme (e.g. forward-auth).
     Other,
 }
 

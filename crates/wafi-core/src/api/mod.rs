@@ -579,6 +579,7 @@ components:
                 principal_auth: None,
                 claims: &claims,
                 require_verified_principal: false,
+                verified_client_cert: false,
             })
             .unwrap_err()
         };

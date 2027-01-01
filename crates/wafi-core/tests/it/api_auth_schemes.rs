@@ -65,6 +65,7 @@ fn anonymous(
         principal_auth: None,
         claims: &claims,
         require_verified_principal: false,
+        verified_client_cert: false,
     })
     .err()
     .map(|d| d.kind)
@@ -187,6 +188,7 @@ fn without_a_verified_principal_nothing_passes_when_one_is_required() {
             principal_auth: None,
             claims: &claims,
             require_verified_principal: true,
+            verified_client_cert: false,
         });
         assert_eq!(
             r.err().map(|d| d.kind),
@@ -212,6 +214,7 @@ fn a_verified_method_stands_only_for_matching_schemes() {
             principal_auth: Some(method),
             claims: &claims,
             require_verified_principal: true,
+            verified_client_cert: false,
         })
         .err()
         .map(|d| d.kind)

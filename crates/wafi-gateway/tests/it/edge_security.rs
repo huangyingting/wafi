@@ -1718,8 +1718,8 @@ async fn api_inventory(edge: &Edge2) -> Vec<String> {
 /// API protection is the security policy's (`[sites.<name>] api`) and
 /// is hot-reloaded with it. A policy published over the admin API that
 /// keeps a site's `api` keeps its state (the inventory, runtime contract
-/// edits); one that changes it builds it anew, from the contract edits
-/// persisted under `state_dir`; one naming a new file (an OpenAPI
+/// edits); one that changes it builds it anew, with the inventory carried
+/// over and the contract edits persisted under `state_dir`; one naming a new file (an OpenAPI
 /// description, a gRPC descriptor set) is refused, as other filesystem
 /// paths are.
 #[tokio::test]
@@ -1764,11 +1764,11 @@ async fn api_protection_is_hot_reloaded_with_the_policy() {
     assert_eq!(edge.get(ip, "/v2/invoices", false).await.status(), 200);
     assert_eq!(edge.get(ip, "/v1/users", false).await.status(), 404);
 
-    // A changed `api`: built anew (a fresh inventory), the contract edit
-    // kept from `state_dir`, the new mode in force.
+    // A changed `api`: built anew, what was learned carried over, the
+    // contract edit kept from `state_dir`, the new mode in force.
     let (status, published) = publish(&edge, "", &api("detect", rule)).await;
     assert_eq!(status, 200, "{published}");
-    assert!(api_inventory(&edge).await.is_empty());
+    assert_eq!(api_inventory(&edge).await, seen);
     assert_eq!(edge.get(ip, "/v1/users", false).await.status(), 200);
     let (_, contract) = edge
         .admin(

@@ -226,6 +226,20 @@ impl Certificate<'_> {
     /// The subjectAltName's DNS names (`None` without the extension, or
     /// when it is malformed, as x509-parser had it).
     pub fn dns_names(&self) -> Option<Vec<&str>> {
+        self.alt_names(0x82)
+    }
+
+    /// The subjectAltName's URIs, as [`Self::dns_names`].
+    pub fn uri_names(&self) -> Option<Vec<&str>> {
+        self.alt_names(0x86)
+    }
+
+    /// The subjectAltName's email addresses, as [`Self::dns_names`].
+    pub fn email_names(&self) -> Option<Vec<&str>> {
+        self.alt_names(0x81)
+    }
+
+    fn alt_names(&self, tag: u8) -> Option<Vec<&str>> {
         // 2.5.29.17
         let (_, value) = self
             .extensions
@@ -237,7 +251,7 @@ impl Certificate<'_> {
         let mut out = Vec::new();
         while !names.is_empty() {
             let name = names.next().ok()?;
-            if name.tag == 0x82 {
+            if name.tag == tag {
                 if !name.contents.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
                     return None;
                 }

@@ -85,6 +85,7 @@ fn operation(spec: &Spec, path: &str, query: &str) -> Result<Arc<Operation>, Dev
         principal_auth: None,
         claims: &claims,
         require_verified_principal: false,
+        verified_client_cert: false,
     })
     .map(|m| m.operation)
     .map_err(|d| d.kind)

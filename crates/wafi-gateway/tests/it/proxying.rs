@@ -1076,6 +1076,160 @@ upstreams = ["http://{up}"]
     std::fs::remove_dir_all(&pki.dir).unwrap();
 }
 
+/// A certificate (`client_cert_principal`) and a `forward_auth` answer
+/// (`principal_header`) name the caller to the API checks: `mutualTLS`,
+/// scopes and `x-wafi-bind` are judged by them, and upstreams are told.
+#[tokio::test]
+async fn forwarded_and_certificate_identities_are_principals() {
+    let pki = pki();
+    let up = serve(upstream("a")).await;
+    let auth = serve(Router::new().fallback(|headers: HeaderMap| async move {
+        let named = |user: &'static str, scopes: &'static str| {
+            (StatusCode::OK, [("x-user", user), ("x-scopes", scopes)]).into_response()
+        };
+        match headers.get("authorization").and_then(|v| v.to_str().ok()) {
+            Some("Bearer ann") => named("ann", "read write"),
+            Some("Bearer bob") => named("bob", ""),
+            _ => StatusCode::UNAUTHORIZED.into_response(),
+        }
+    }))
+    .await;
+    let contract = |file: &str, scheme: &str, scopes: &str| {
+        let path = pki.dir.join(file);
+        std::fs::write(
+            &path,
+            format!(
+                "openapi: 3.1.0\ninfo: {{title: t, version: '1'}}\npaths:\n  /me/{{id}}:\n    get:\n      \
+                 security: [{{s: [{scopes}]}}]\n      parameters:\n        \
+                 - {{name: id, in: path, required: true, x-wafi-bind: 'claim:sub'}}\n\
+                 components:\n  securitySchemes:\n    s: {scheme}\n"
+            ),
+        )
+        .unwrap();
+        path.display().to_string()
+    };
+    let policy = pki.dir.join("security.toml");
+    std::fs::write(
+        &policy,
+        format!(
+            "[sites.mtls.api]\nmode = \"block\"\nopenapi = {:?}\n\
+             [sites.opt.api]\nmode = \"block\"\nopenapi = {:?}\n",
+            contract("mtls.yaml", "{type: mutualTLS}", ""),
+            contract("fwd.yaml", "{type: http, scheme: bearer}", "read"),
+        ),
+    )
+    .unwrap();
+    let (cert, key, ca) = (&pki.server.0, &pki.server.1, &pki.ca);
+    wafi_gateway::install();
+    let config = Config::parse(&format!(
+        r#"
+admin_token_file = "/unused"
+listen = "127.0.0.1:0"
+
+[tls]
+mode = "files"
+cert_file = "{cert}"
+key_file = "{key}"
+
+[client_certs]
+ca_file = "{ca}"
+
+[security]
+policy_file = "{policy}"
+
+[[sites]]
+name = "mtls"
+hosts = ["mtls.test"]
+kind = "proxy"
+upstreams = ["http://{up}"]
+client_certs = "optional"
+client_cert_principal = "san-dns"
+
+[[sites]]
+name = "opt"
+hosts = ["opt.test"]
+kind = "proxy"
+upstreams = ["http://{up}"]
+
+  [sites.forward_auth]
+  url = "http://{auth}/verify"
+  principal_header = "X-User"
+  scopes_header = "X-Scopes"
+"#,
+        policy = policy.display()
+    ))
+    .unwrap();
+    config.validate().unwrap();
+    let gw = build(Settings::new(config, KeyStore::from_entries(vec![]))).unwrap();
+    let app = gw.app.clone();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    std::mem::forget(stop);
+    tokio::spawn(async move {
+        let tls = wafi_core::edge::tls_config(&app).unwrap();
+        wafi_core::edge::serve_public(app, wafi_core::public_service(gw), listener, tls, stopped)
+            .await
+            .unwrap()
+    });
+    let client = |identity: Option<&(String, String)>| {
+        let mut builder = reqwest::Client::builder()
+            .tls_certs_only(
+                reqwest::Certificate::from_pem_bundle(&std::fs::read(&pki.ca).unwrap()).unwrap(),
+            )
+            .resolve("mtls.test", addr)
+            .resolve("opt.test", addr);
+        if let Some((cert, key)) = identity {
+            builder = builder.identity(
+                reqwest::Identity::from_pem(format!("{cert}\n{key}").as_bytes()).unwrap(),
+            );
+        }
+        builder.build().unwrap()
+    };
+    let call = |c: reqwest::Client, host: &str, path: &str, token: Option<&str>| {
+        let mut request = c
+            .get(format!("https://{host}:{}{path}", addr.port()))
+            .header("x-wafi-principal", "forged")
+            .header("x-user", "ann");
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        async move {
+            let response = request.send().await.unwrap();
+            let status = response.status().as_u16();
+            let body = response.json::<Value>().await.unwrap_or(Value::Null);
+            let principal = body["headers"]["x-wafi-principal"].to_string();
+            (status, principal)
+        }
+    };
+
+    let with_cert = client(Some(&pki.client));
+    let (status, principal) = call(with_cert.clone(), "mtls.test", "/me/alice", None).await;
+    assert_eq!(status, 200);
+    assert!(principal.contains("cert:alice"), "{principal}");
+    assert!(!principal.contains("forged"), "{principal}");
+    assert_eq!(call(with_cert, "mtls.test", "/me/bob", None).await.0, 403);
+    assert_eq!(
+        call(client(None), "mtls.test", "/me/alice", None).await.0,
+        401
+    );
+
+    let plain = client(None);
+    let (status, principal) = call(plain.clone(), "opt.test", "/me/ann", Some("ann")).await;
+    assert_eq!(status, 200);
+    assert!(principal.contains("fwd:ann"), "{principal}");
+    for (path, token, expected) in [
+        ("/me/bob", Some("ann"), 403),
+        ("/me/bob", Some("bob"), 403),
+        ("/me/ann", None, 401),
+    ] {
+        let (status, _) = call(plain.clone(), "opt.test", path, token).await;
+        assert_eq!(status, expected, "{path} {token:?}");
+    }
+    std::fs::remove_dir_all(&pki.dir).unwrap();
+}
+
 #[tokio::test]
 async fn response_header_rules_apply_before_cache_and_mtls_not_shared() {
     wafi_gateway::install();

@@ -1500,6 +1500,8 @@ async fn forward_auth_guards_sites() {
     let site = |auth_url: String| Site {
         forward_auth: Some(wafi_core::config::ForwardAuth {
             url: auth_url,
+            principal_header: None,
+            scopes_header: None,
             copy_headers: vec!["Remote-User".into()],
             exclude_paths: vec!["/public/".into()],
             timeout_ms: 2000,
