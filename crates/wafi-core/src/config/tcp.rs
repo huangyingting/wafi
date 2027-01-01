@@ -195,6 +195,8 @@ pub enum TcpProtocol {
     Mysql,
     Redis,
     Ssh,
+    Mongodb,
+    Mqtt,
 }
 
 impl TcpProtocol {
@@ -205,6 +207,8 @@ impl TcpProtocol {
             Self::Mysql => "mysql",
             Self::Redis => "redis",
             Self::Ssh => "ssh",
+            Self::Mongodb => "mongodb",
+            Self::Mqtt => "mqtt",
         }
     }
 }
@@ -263,6 +267,15 @@ pub struct ProtocolPolicy {
     /// SSH: tarpit delay in milliseconds before closing a rejected SSH client (`0` = immediate).
     #[serde(default)]
     pub ssh_tarpit_ms: u64,
+    /// MongoDB: the largest client message read (a larger one is refused).
+    #[serde(default = "default_mongodb_max_message")]
+    pub mongodb_max_message_bytes: u64,
+    /// MQTT: topic filters clients may publish to (empty = any).
+    #[serde(default)]
+    pub mqtt_publish_topics: Vec<String>,
+    /// MQTT: topic filters clients may subscribe to (empty = any).
+    #[serde(default)]
+    pub mqtt_subscribe_topics: Vec<String>,
 }
 
 impl Default for ProtocolPolicy {
@@ -281,8 +294,15 @@ impl Default for ProtocolPolicy {
             ssh_blocked_clients: Vec::new(),
             ssh_banner_timeout_ms: default_ssh_banner_timeout_ms(),
             ssh_tarpit_ms: 0,
+            mongodb_max_message_bytes: default_mongodb_max_message(),
+            mqtt_publish_topics: Vec::new(),
+            mqtt_subscribe_topics: Vec::new(),
         }
     }
+}
+
+fn default_mongodb_max_message() -> u64 {
+    16 * 1024 * 1024
 }
 
 fn default_ssh_banner_timeout_ms() -> u64 {

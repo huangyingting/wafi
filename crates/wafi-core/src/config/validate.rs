@@ -227,6 +227,27 @@ impl Config {
                     "tcp {name}: upstream {upstream} is not host:port"
                 );
             }
+            let policy = &tcp.protocol_policy;
+            ensure!(
+                (1024..=48_000_000).contains(&policy.mongodb_max_message_bytes),
+                "tcp {name}: mongodb_max_message_bytes must be 1024 to 48000000"
+            );
+            ensure!(
+                tcp.protocol == TcpProtocol::Mqtt
+                    || policy.mqtt_publish_topics.is_empty()
+                        && policy.mqtt_subscribe_topics.is_empty(),
+                "tcp {name}: mqtt_publish_topics and mqtt_subscribe_topics are for protocol = \"mqtt\""
+            );
+            for filter in policy
+                .mqtt_publish_topics
+                .iter()
+                .chain(&policy.mqtt_subscribe_topics)
+            {
+                ensure!(
+                    crate::l4_protocols::mqtt_filter_valid(filter),
+                    "tcp {name}: {filter:?} is not an MQTT topic filter"
+                );
+            }
             if let Some(check) = &tcp.health_check {
                 ensure!(
                     check.interval_secs >= 1 && check.timeout_ms >= 1,

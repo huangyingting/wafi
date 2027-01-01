@@ -1000,3 +1000,46 @@ async fn health_checks_take_out_and_bring_back_upstreams() {
         assert!(wait_for(b"first").await, "the recovered upstream is back");
     }
 }
+
+#[tokio::test]
+async fn mongodb_and_mqtt_refusals_never_reach_the_upstream() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let up = echo_upstream(connections.clone()).await;
+    // {find: "c", filter: {$where: "1"}}
+    let mut filter = vec![0; 4];
+    filter.extend_from_slice(b"\x02$where\0\x02\0\0\x001\0\0");
+    let len = filter.len() as i32;
+    filter[..4].copy_from_slice(&len.to_le_bytes());
+    let mut doc = vec![0; 4];
+    doc.extend_from_slice(b"\x02find\0\x02\0\0\0c\0\x03filter\0");
+    doc.extend_from_slice(&filter);
+    doc.push(0);
+    let len = doc.len() as i32;
+    doc[..4].copy_from_slice(&len.to_le_bytes());
+    let mut message = Vec::new();
+    for word in [(21 + doc.len()) as i32, 5, 0, 2013, 0] {
+        message.extend_from_slice(&word.to_le_bytes());
+    }
+    message.push(0);
+    message.extend_from_slice(&doc);
+    let (addr, _gw) = proxy(
+        &format!("upstreams = [\"{up}\"]\nprotocol = \"mongodb\""),
+        |_| {},
+    )
+    .await;
+    let reply = exchange(addr, &message).await;
+    let text = String::from_utf8_lossy(&reply);
+    assert!(text.contains("server-side JavaScript"), "{text}");
+    assert!(!text.contains("$where"), "the upstream saw it: {text}");
+
+    // CONNECT as a user who is not allowed.
+    let connect = b"\x10\x13\0\x04MQTT\x04\x82\0\x3c\0\x01c\0\x04evil";
+    let (addr, _gw) = proxy(
+        &format!(
+            "upstreams = [\"{up}\"]\nprotocol = \"mqtt\"\n[protocol_policy]\nallowed_users = [\"sensor\"]"
+        ),
+        |_| {},
+    )
+    .await;
+    assert_eq!(exchange(addr, connect).await, [0x20, 2, 0, 5]);
+}

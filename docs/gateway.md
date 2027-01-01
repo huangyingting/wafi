@@ -35,7 +35,7 @@ reference: look up the section you need.
 | Reverse proxy | Host and path routing; load balancing (weighted round robin, least connections, random, failover, consistent hashing, sticky sessions) with passive and active health checks and method-aware retries; rewrites, redirects, header rules, CORS; an RFC 9111 response cache; streaming, WebSockets, gRPC (HTTP/2 to upstreams, streams both ways, trailers), credentials to upstreams (keys, OAuth client credentials, managed identity) and mutual TLS,  `X-Forwarded-*`, response compression (zstd, br, gzip); gRPC-Web for browsers |
 | Static files | Sites or routes served from a directory: ranges, conditional requests with `ETag`, pre-compressed files, single-page apps |
 | Plugins | proxy-wasm (the Envoy / Istio plugin ABI): filters written with the Rust, Go or C++ SDKs, sandboxed in WebAssembly, on any site and TCP listener |
-| TCP (layer 4) | `[[tcp]]` listeners for databases, brokers or any TLS service: plain, TLS terminated, or TLS passed through by name (SNI); PostgreSQL, MySQL, Redis and SSH inspection (users, databases, commands, read-only); failover, PROXY protocol, bans, allow lists, connection caps, idle limits, zero-downtime reloads |
+| TCP (layer 4) | `[[tcp]]` listeners for databases, brokers or any TLS service: plain, TLS terminated, or TLS passed through by name (SNI); PostgreSQL, MySQL, Redis, MongoDB, MQTT and SSH inspection (users, databases, commands, topics, read-only); health checks; failover, PROXY protocol, bans, allow lists, connection caps, idle limits, zero-downtime reloads |
 | HTTP versions | HTTP/1.1, HTTP/2, and HTTP/3 (QUIC) on the same port, with the same protections |
 | Operations | `wafi-gateway check`; zero-downtime reloads and upgrades (`systemctl reload`: a new process takes over the sockets, bad configurations leave the old one serving); Prometheus metrics; JSON request log |
 
@@ -1782,7 +1782,7 @@ command leaves the client's session usable:
 [[tcp]]
 name = "postgres"
 listen = "0.0.0.0:5432"
-protocol = "postgres"                  # raw (default), postgres, mysql, redis or ssh
+protocol = "postgres"                  # raw (default), postgres, mysql, redis, mongodb, mqtt or ssh
 upstreams = ["10.0.0.5:5432"]
   [tcp.protocol_policy]
   allowed_users = ["app", "reporting"]  # PostgreSQL and MySQL; empty: any
@@ -1797,6 +1797,9 @@ upstreams = ["10.0.0.5:5432"]
   # ssh_blocked_clients = ["libssh"]    # SSH: client banners refused
   # ssh_banner_timeout_ms = 5000
   # ssh_tarpit_ms = 0                   # SSH: delay before closing a refused client
+  # mongodb_max_message_bytes = 16777216   # MongoDB: largest client message read
+  # mqtt_publish_topics = []            # MQTT: topic filters clients may publish to (empty: any)
+  # mqtt_subscribe_topics = []          # MQTT: topic filters clients may subscribe to (empty: any)
 ```
 
 * **PostgreSQL** sees the startup message (user and database) only when
@@ -1841,6 +1844,35 @@ upstreams = ["10.0.0.5:5432"]
 * **SSH** is inspected before any upstream connection is made: the
   client's version banner is checked and a refused client never reaches
   the server.
+* **MongoDB.** With `protocol = "mongodb"`, server-side JavaScript
+  (`$where`, `$function`, `$accumulator`, code values, `mapReduce`,
+  `eval`, `group`) is refused unless `allow_scripts`: it is how injected
+  query text runs code in the database. Query operators themselves
+  (`$ne`, `$gt`, ...) pass, since applications send them. Also:
+  `blocked_commands`, `read_only` (reads only; no `$out` or `$merge`),
+  `allowed_databases` (the command's `$db`, and databases named by
+  pipeline stages), `allowed_users` (SCRAM, PLAIN and X.509; other
+  commands wait until an allowed user starts to authenticate, and the
+  server checks the password) and `max_auth_failures`. A refused command
+  gets an error and the session goes on. Compression is taken out of the
+  handshake, since a compressed message cannot be read; anything not
+  understood (an unknown opcode or section, a malformed document, a
+  repeated field, legacy operations other than the handshake, a message
+  over `mongodb_max_message_bytes`) closes the connection. A client that
+  uses TLS to the server passes unreadable: terminate TLS at the gateway
+  (`tls = "terminate"`, with `upstream_tls` if the server needs it). With
+  `allow_scripts = true` and nothing else set, bytes pass as they are.
+* **MQTT** 3.1.1 and 5.0 (`protocol = "mqtt"`). The client must start
+  with CONNECT and every packet is parsed; anything malformed closes the
+  connection. `allowed_users` refuses other CONNECT user names
+  (CONNACK). `mqtt_publish_topics` limits PUBLISH topics (MQTT 5 topic
+  aliases followed) and the will message; a refused publish closes the
+  connection, MQTT 3.1.1 having no way to refuse one.
+  `mqtt_subscribe_topics` limits what subscriptions may match
+  (`commands/#` covers `commands/+` but not `#`); a refused SUBSCRIBE
+  gets SUBACK failures and the session goes on. `read_only` refuses
+  publishes and wills. Publish payloads stream through. The broker checks
+  passwords; limit attempts with `connections_per_minute_per_ip`.
 
 **HTTP/3.** Set `http3 = true` (with `[tls]`) and open UDP on the `listen`
 port. Responses then advertise HTTP/3 (`Alt-Svc`), and browsers switch to

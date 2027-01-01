@@ -445,3 +445,17 @@ path = "fuzz_targets/selector.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "l4_mongodb"
+path = "fuzz_targets/l4_mongodb.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "l4_mqtt"
+path = "fuzz_targets/l4_mqtt.rs"
+test = false
+doc = false
+bench = false

@@ -94,6 +94,7 @@ nothing hangs or exhausts memory). Each also checks:
 | `x509` | DER certificates (`wafi_core::x509`, ACME renewals and client certificates) | a parsed certificate answers every question |
 | `http_uri` | request targets: wafi-http-types' `Uri` against the `http` crate | equal parts and text, but for the one deliberate difference (`"<>` percent-encoded) |
 | `l4_postgres`, `l4_mysql`, `l4_redis`, `l4_ssh` | client and server reads through the layer-4 proxies' pre-connect stage and inspectors (`wafi_core::l4_protocols`), under a fuzz-chosen policy | splitting the reads changes nothing that reaches either peer; a blocked statement or command never reaches the server; an accepted SSH banner is one line the policy allows |
+| `l4_mongodb`, `l4_mqtt` | the same, through the MongoDB and MQTT inspectors | splitting the reads changes nothing that reaches either peer; a blocked or read-only command and a publish outside the topic list never reach the server |
 | `sql_lex` | SQL text, by the proxies' statement lexer in both dialects | the same verbs each time, upper case, no more than one per byte |
 | `proxy_proto` | PROXY protocol v1 and v2 headers (`proxy_proto::read_header`) in fuzz-chosen reads | exactly the header is consumed; parsed alone it gives the same answer; a v1 address written again reads back |
 | `jwt` | bearer JWTs through `wafi_auth`'s validator (keys preloaded, `--features test-hooks`) and the unsigned-token detector | only a token the provider's key signed passes, unexpired and with its scope; an accepted token is not called unsigned |

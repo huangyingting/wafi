@@ -1,4 +1,5 @@
-//! Protocol-aware Layer-4.5 proxy engines for PostgreSQL, MySQL, Redis, and SSH.
+//! Protocol-aware Layer-4.5 proxy engines for PostgreSQL, MySQL, Redis,
+//! MongoDB, MQTT and SSH.
 //!
 //! When a `[[tcp]]` listener configures `protocol = "raw"` (the default), this
 //! module is never invoked and raw L4 relays pay zero overhead. When set to
@@ -27,16 +28,21 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::config::{ProtocolPolicy, TcpProtocol};
 use crate::metrics::Metrics;
 
+mod mongodb;
+mod mqtt;
 mod mysql;
 mod postgres;
 mod redis;
 mod sql_lex;
 mod ssh;
 
+pub(crate) use mqtt::filter_valid as mqtt_filter_valid;
 pub use mysql::mysql_err_packet;
 pub use postgres::pg_error_response;
 pub use sql_lex::{SqlDialect, sql_statement_verbs, sql_statement_verbs_for};
 
+use mongodb::MongoInspector;
+use mqtt::MqttInspector;
 use mysql::MysqlInspector;
 use postgres::pre_connect_postgres;
 use redis::{RedisInspector, is_redis_read_only};
@@ -74,6 +80,9 @@ pub struct CompiledProtocolPolicy {
     pub ssh_blocked_clients: Vec<String>,
     pub ssh_banner_timeout: Duration,
     pub ssh_tarpit: Duration,
+    pub mongodb_max_message: usize,
+    pub mqtt_publish_topics: Vec<String>,
+    pub mqtt_subscribe_topics: Vec<String>,
 }
 
 impl CompiledProtocolPolicy {
@@ -117,6 +126,10 @@ impl CompiledProtocolPolicy {
                 .collect(),
             ssh_banner_timeout: Duration::from_millis(raw.ssh_banner_timeout_ms.max(100)),
             ssh_tarpit: Duration::from_millis(raw.ssh_tarpit_ms),
+            mongodb_max_message: usize::try_from(raw.mongodb_max_message_bytes)
+                .unwrap_or(usize::MAX),
+            mqtt_publish_topics: raw.mqtt_publish_topics.clone(),
+            mqtt_subscribe_topics: raw.mqtt_subscribe_topics.clone(),
         })
     }
 
@@ -154,6 +167,18 @@ impl CompiledProtocolPolicy {
     #[inline]
     fn has_redis_policy(&self) -> bool {
         self.read_only || !self.blocked_commands.is_empty() || self.max_auth_failures > 0
+    }
+
+    /// Whether the MongoDB inspector has anything to enforce (without it,
+    /// bytes pass as they are).
+    #[inline]
+    fn has_mongodb_policy(&self) -> bool {
+        !self.allow_scripts
+            || self.read_only
+            || !self.blocked_commands.is_empty()
+            || !self.allowed_users.is_empty()
+            || !self.allowed_databases.is_empty()
+            || self.max_auth_failures > 0
     }
 
     #[inline]
@@ -326,6 +351,20 @@ where
             inspector: Box::new(RedisInspector::new(peer, policy, metrics)),
         }),
         TcpProtocol::Ssh => pre_connect_ssh(client, peer, policy, metrics).await,
+        TcpProtocol::Mongodb => Ok(PreConnectOutcome::Continue {
+            route_key: None,
+            prefetched: Bytes::new(),
+            inspector: if policy.has_mongodb_policy() {
+                Box::new(MongoInspector::new(peer, policy, metrics))
+            } else {
+                Box::new(PassthroughInspector)
+            },
+        }),
+        TcpProtocol::Mqtt => Ok(PreConnectOutcome::Continue {
+            route_key: None,
+            prefetched: Bytes::new(),
+            inspector: Box::new(MqttInspector::new(peer, policy, metrics)),
+        }),
     }
 }
 
