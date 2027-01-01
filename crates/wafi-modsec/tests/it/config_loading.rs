@@ -10,7 +10,7 @@ fn continued_loading_after_comments_and_indented_lines() {
     let last = r#"SecAction "id:702,phase:1,pass""#;
     for middle in [
         "SecComponentSignature sample # component metadata\r\n",
-        "SecFutureOption value # an ignored directive\n# another comment\n",
+        "SecStatusEngine On # an ignored directive\n# another comment\n",
         "# a full-line comment\n",
     ] {
         let engine = ModSecurity::from_string(&format!("{first}\n{middle}{last}")).unwrap();

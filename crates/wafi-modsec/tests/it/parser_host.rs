@@ -108,10 +108,11 @@ fn the_host_takes_the_directives_that_are_its_own() {
     assert!(matches!(parser.directives()[0], Directive::Unknown(_)));
     assert_eq!(parser.directives().len(), 2);
 
-    // Without a host an unknown directive is skipped, as before.
-    let mut plain = Parser::new();
-    plain.parse("SecOwnSetting first second\n").unwrap();
-    assert!(matches!(plain.directives()[0], Directive::Unknown(_)));
+    // Without a host an unknown directive fails the parse.
+    let error = Parser::new()
+        .parse("SecOwnSetting first second\n")
+        .unwrap_err();
+    assert!(error.to_string().contains("SecOwnSetting"), "{error}");
 }
 
 #[test]
@@ -132,7 +133,7 @@ fn directive_only_host_inherits_file_resolution() {
     )
     .unwrap();
     let root = dir.path().join("root.conf");
-    std::fs::write(&root, "SecOwnSetting yes\nInclude child.conf").unwrap();
+    std::fs::write(&root, "SecStatusEngine On\nInclude child.conf").unwrap();
     for hosted in [false, true] {
         let mut parser = Parser::new();
         if hosted {

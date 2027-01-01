@@ -23,8 +23,11 @@ use super::{control, persistent};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+mod dead;
 mod prepare;
 mod updates;
+
+pub use dead::DeadRule;
 
 use prepare::{
     compile_operator_reporting, extract_id, extract_transformations, has_chain, load_unicode_map,
@@ -437,6 +440,9 @@ pub struct CompiledRuleset {
     chains: u32,
     /// The `SecComponentSignature` names, in the order written.
     components: Vec<String>,
+    /// The directives written whose rules are not loaded
+    /// ([`CompiledRuleset::dead_rules`]).
+    unloaded: Vec<String>,
     /// `SecWebAppId` (empty unless set, as in v3).
     web_app_id: Arc<str>,
     /// `SecCollectionTimeout`, if set.
@@ -580,6 +586,7 @@ impl CompiledRuleset {
             chain_literals: Vec::new(),
             chains: 0,
             components: Vec::new(),
+            unloaded: Vec::new(),
             web_app_id: Arc::from(""),
             geo_db: None,
             httpbl_key: None,
@@ -1025,6 +1032,12 @@ impl CompiledRuleset {
                 Directive::SecMarker(marker) => {
                     pending_chain = None;
                     ruleset.rules.add_marker(marker.name);
+                }
+                Directive::Unknown(name)
+                    if name.eq_ignore_ascii_case("SecRuleScript")
+                        || name.eq_ignore_ascii_case("SecRemoteRules") =>
+                {
+                    ruleset.unloaded.push(name);
                 }
                 _ => {
                     // Other directives handled elsewhere

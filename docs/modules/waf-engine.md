@@ -501,7 +501,12 @@ picked up automatically; list their files in `before_crs` (configuration and
   the logging phase. The gateway does not run it; use the gateway's own
   audit log. The debug log (`SecDebugLog`) is not implemented.
 - `wafi-gateway check` loads the whole configuration and reports the
-  presets; `check --explain <host> <path>` shows which settings apply there.
+  presets and every rule that can never match
+  (`CompiledRuleset::dead_rules`, `--strict` fails on one); `check --explain
+  <host> <path>` shows which settings apply there. A directive no ModSecurity
+  engine has fails the load; the ones of other engines that are not
+  implemented are skipped with a warning (`IGNORED_DIRECTIVES` in
+  `src/parser/mod.rs`).
 
 ## 8. Testing
 

@@ -42,6 +42,7 @@ fn command(product: &Product) -> Command {
                      of a request for that host and path, each setting with where it comes from",
                 ))
                 .arg(Arg::positional("path").help("The request path `--explain` explains"))
+                .arg(Arg::flag("strict").help("Fail if a WAF rule can never match"))
                 .arg(Arg::option("against").help(
                     "With the gateway.toml now serving: also print every setting that \
                      differs from it (secrets not shown)",
@@ -249,12 +250,12 @@ pub fn main(product: Product) -> anyhow::Result<()> {
                     &host,
                     &m.get::<String>("path").unwrap_or_else(|| "/".into()),
                 ),
-                None => {
-                    check(m.required("config")).and_then(|()| match m.get::<String>("against") {
+                None => check(m.required("config"), m.flag("strict")).and_then(|()| {
+                    match m.get::<String>("against") {
                         Some(old) => against(&old, m.required("config")),
                         None => Ok(()),
-                    })
-                }
+                    }
+                }),
             },
             "reload" => {
                 let pid: i32 = m.required("pid");
@@ -269,7 +270,7 @@ pub fn main(product: Product) -> anyhow::Result<()> {
                         Ok(())
                     }
                     Err(e) => {
-                        match check(m.required("config")) {
+                        match check(m.required("config"), false) {
                             Err(reason) => Err(reason
                                 .context("reload failed, the gateway keeps running as before")),
                             Ok(()) => Err(e),
@@ -374,7 +375,6 @@ fn crs_dir(given: Option<PathBuf>, config: &Path) -> anyhow::Result<PathBuf> {
     Ok(dir.components().collect())
 }
 
-/// `check`: load everything a gateway would and describe it.
 /// `check --against <old>`: what the configuration at `new` changes.
 fn against(old: &str, new: PathBuf) -> anyhow::Result<()> {
     use anyhow::Context as _;
@@ -389,7 +389,9 @@ fn against(old: &str, new: PathBuf) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn check(path: PathBuf) -> anyhow::Result<()> {
+/// `check`: load everything a gateway would and describe it; `strict` fails
+/// it when a WAF rule can never match.
+pub fn check(path: PathBuf, strict: bool) -> anyhow::Result<()> {
     let config = Config::load(&path)?;
     wafi_common::util::read_secret(&config.admin_token_file)?;
     let (policy, waf) = crate::security::Security::check(&config)?;
@@ -610,6 +612,13 @@ pub fn check(path: PathBuf) -> anyhow::Result<()> {
         }
         None => println!("waf: off (no [waf])"),
     }
+    let dead = waf
+        .as_ref()
+        .map(crate::waf::Waf::dead_rules)
+        .unwrap_or_default();
+    for rule in &dead {
+        println!("waf: {rule}");
+    }
     if let Some(path) = &config.security.policy_file {
         println!(
             "security policy: {} ({} rule(s){}{})",
@@ -647,6 +656,11 @@ pub fn check(path: PathBuf) -> anyhow::Result<()> {
             println!("{line}");
         }
     }
+    anyhow::ensure!(
+        !strict || dead.is_empty(),
+        "{} WAF rule(s) can never match",
+        dead.len()
+    );
     println!("configuration OK");
     Ok(())
 }

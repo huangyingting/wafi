@@ -61,7 +61,7 @@ pub mod variables;
 pub use wafi_inspect::xml;
 
 // Re-export main types at crate root
-pub use engine::ruleset::{CompiledRuleset, Rules};
+pub use engine::ruleset::{CompiledRuleset, DeadRule, Rules};
 pub use engine::{Intervention, ModSecurity, Transaction};
 pub use error::{Error, Result};
 pub use parser::validate_inline_secrule;

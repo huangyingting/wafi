@@ -2143,6 +2143,12 @@ so the order is always right:
    look-arounds or back-references past `SecPcreMatchLimit`, or one a macro
    made that does not compile).
 
+A directive no ModSecurity engine has (a mistyped `SecRul`) fails the load;
+those of other engines that WaFi does not implement are warned about and
+skipped. A rule that can never match (a regular expression that does not
+compile, an operator or macro WaFi does not have) is warned about at load
+and listed by `wafi-gateway check`; `check --strict` fails when there is one.
+
 The built-in files are in `crates/wafi-core/waf/`. `semantic = false`
 leaves the semantic rules out of every scope; one scope leaves them out
 with its profile's `waf.semantic.mode = "off"`. A semantic finding refuses

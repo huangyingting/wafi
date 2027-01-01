@@ -98,6 +98,42 @@ fn checks_what_the_edge_serves() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn check_reports_rules_that_cannot_work() {
+    let dir = temp_dir();
+    let rules = dir.join("custom.conf");
+    let config = format!(
+        "[waf]\nsemantic = false\nrules = [\"{}\"]\n",
+        rules.display()
+    );
+    std::fs::write(
+        &rules,
+        "SecRul ARGS \"@contains a\" \"id:1001,phase:2,deny\"\n",
+    )
+    .unwrap();
+    let (ok, out) = check(&dir, &config);
+    assert!(!ok && out.contains("unknown directive SecRul"), "{out}");
+    std::fs::write(
+        &rules,
+        "SecRule ARGS \"@rx (?<=a\" \"id:1002,phase:2,deny\"\n",
+    )
+    .unwrap();
+    let (ok, out) = check(&dir, &config);
+    assert!(ok, "{out}");
+    assert!(
+        out.contains("rule 1002") && out.contains("can never match"),
+        "{out}"
+    );
+    let file = dir.join("edge.toml");
+    let strict = Command::new(BIN)
+        .args(["check", "--strict", "--config"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(!strict.status.success(), "{strict:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 struct Running(Child);
 
 impl Drop for Running {

@@ -49,6 +49,48 @@ use std::sync::Arc;
 // sibling includes stays loadable.
 const MAX_INCLUDE_DEPTH: usize = 100;
 
+/// Directives of ModSecurity v2, v3 and Coraza that this engine accepts and
+/// ignores: each tunes something it does not have.
+const IGNORED_DIRECTIVES: &[&str] = &[
+    "SecCacheTransformations",
+    "SecChrootDir",
+    "SecConnEngine",
+    "SecConnReadStateLimit",
+    "SecConnWriteStateLimit",
+    "SecContentInjection",
+    "SecCookieFormat",
+    "SecCookieV0Separator",
+    "SecDataDir",
+    "SecDebugLog",
+    "SecDebugLogLevel",
+    "SecDisableBackendCompression",
+    "SecGsbLookupDb",
+    "SecGuardianLog",
+    "SecHashEngine",
+    "SecHashKey",
+    "SecHashMethodPm",
+    "SecHashMethodRx",
+    "SecHashParam",
+    "SecInterceptOnError",
+    "SecReadStateLimit",
+    "SecRemoteRules",
+    "SecRemoteRulesFailAction",
+    "SecRequestBodyInMemoryLimit",
+    "SecRequestEncoding",
+    "SecRuleInheritance",
+    "SecRulePerfTime",
+    "SecRuleScript",
+    "SecSensorId",
+    "SecServerSignature",
+    "SecStatusEngine",
+    "SecStreamInBodyInspection",
+    "SecStreamOutBodyInspection",
+    "SecTmpDir",
+    "SecUnicodeCodePage",
+    "SecWriteStateLimit",
+    "SecXmlExternalEntity",
+];
+
 /// What the application that loads a configuration decides about it: where
 /// the files it names are, and what a directive that is the application's
 /// own means. Called only while a configuration is parsed.
@@ -56,7 +98,7 @@ const MAX_INCLUDE_DEPTH: usize = 100;
 /// An application that keeps its rules somewhere other than under the
 /// paths they are written with, in an archive or a staging directory,
 /// resolves them here, and one with directives of its own takes them
-/// instead of having them skipped with a warning.
+/// instead of having the parse fail on them.
 pub trait ParserHost: Send + Sync {
     /// A file is about to be parsed with these contents: one given to
     /// [`Parser::parse_file`] or [`Parser::parse_glob`], or included. An
@@ -84,7 +126,7 @@ pub trait ParserHost: Send + Sync {
         Ok(resolve_data_file(declaring_file, operand))
     }
 
-    /// A directive the parser does not know, with the rest of its line.
+    /// A directive the parser does not implement, with the rest of its line.
     /// `Ok` accepts it as the application's own; an error fails the parse,
     /// and should name `location`. As the parser learns additional directives,
     /// they stop reaching this callback; it only receives unrecognized names.
@@ -664,11 +706,21 @@ impl Parser {
                     host.unknown_directive(name, &lexer.remaining_argument(), &self.location)?;
                     return Ok(Directive::Unknown(name.to_string()));
                 }
-                // Skip unknown directives with a warning
+                // A mistyped name would drop the rule or setting it stands
+                // for, so only a directive another engine has is skipped.
+                if !IGNORED_DIRECTIVES
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(name))
+                {
+                    return Err(Error::parse(
+                        format!("unknown directive {name}"),
+                        self.location.to_string(),
+                    ));
+                }
                 tracing::warn!(
                     directive = name,
                     location = %self.location,
-                    "unknown directive, skipping"
+                    "directive is not implemented and has no effect"
                 );
                 self.skip_to_end_of_line(lexer);
                 Ok(Directive::Unknown(name.to_string()))

@@ -36,6 +36,7 @@ mod ctl_by_tag;
 mod ctl_coraza;
 mod ctl_target_removal_scope;
 mod ctl_target_warnings;
+mod dead_rules;
 mod detect_sqli_libinjection;
 mod detect_xss_libinjection;
 mod deterministic_evaluation;

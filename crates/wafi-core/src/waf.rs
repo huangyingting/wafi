@@ -412,6 +412,11 @@ impl Waf {
         Ok(waf)
     }
 
+    /// The loaded rules that can never match.
+    pub fn dead_rules(&self) -> Vec<wafi_modsec::DeadRule> {
+        self.engine.ruleset().dead_rules()
+    }
+
     /// The engine presets in use (each distinct effective WAF profile is
     /// one), and the rules each one's transactions take over prepared.
     pub fn presets(&self) -> Vec<(String, usize)> {
@@ -1078,6 +1083,19 @@ mod tests {
             &tuning,
         )
         .unwrap()
+    }
+
+    /// `check --strict` passes what the gateway ships.
+    #[test]
+    fn the_gateways_own_rules_can_all_match() {
+        let config = WafConfig {
+            crs: Some(repo_root().join("third_party/coreruleset")),
+            semantic: true,
+            before_crs: Vec::new(),
+            rules: vec![],
+        };
+        let waf = Waf::load(&config, 1 << 20, "").unwrap();
+        assert_eq!(waf.dead_rules(), []);
     }
 
     /// The operator's rule files come after the CRS and leave the tuning

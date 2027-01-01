@@ -33,7 +33,7 @@ mod values;
 
 pub use control::{CtlDirective, RuleAction, TransactionControls};
 pub use intervention::{Intervention, RuleMessage};
-pub use ruleset::{CompiledRuleset, Rules};
+pub use ruleset::{CompiledRuleset, DeadRule, Rules};
 pub use transaction::{SetVarChange, SetVarEffect, Transaction};
 
 use crate::error::Result;

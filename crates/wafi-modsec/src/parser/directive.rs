@@ -135,7 +135,9 @@ pub enum Directive {
     SecUnicodeMapFile(UnicodeMapFile),
     /// Include directive - include another file.
     Include(PathBuf),
-    /// Unknown directive (logged and skipped).
+    /// A directive that has no effect, or one the [`ParserHost`] took.
+    ///
+    /// [`ParserHost`]: super::ParserHost
     Unknown(String),
 }
 

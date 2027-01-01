@@ -108,6 +108,12 @@ pub trait Operator: Send + Sync {
         false
     }
 
+    /// Why the operator can never match, if it cannot be built: what is
+    /// built at first use is built now.
+    fn compile_error(&self) -> Option<String> {
+        None
+    }
+
     /// Whether a search may end without an answer (crate::pcre's match
     /// limit), which the transaction records in `TX` (MSC_PCRE_ERROR): only
     /// a pattern that runs on the backtracking matcher.

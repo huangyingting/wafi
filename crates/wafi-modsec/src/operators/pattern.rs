@@ -550,6 +550,15 @@ fn byte_escapes(pattern: &str) -> std::borrow::Cow<'_, str> {
 }
 
 impl Operator for RxOperator {
+    fn compile_error(&self) -> Option<String> {
+        if self.get_regex().is_some() {
+            return None;
+        }
+        compile(&self.pattern_str, self.syntax, self.anchors)
+            .err()
+            .map(|error| error.to_string())
+    }
+
     fn may_report_regex_error(&self) -> bool {
         self.compiled
             .get()
@@ -781,6 +790,10 @@ impl RxGlobalOperator {
 }
 
 impl Operator for RxGlobalOperator {
+    fn compile_error(&self) -> Option<String> {
+        self.rx.compile_error()
+    }
+
     fn may_report_regex_error(&self) -> bool {
         self.rx.may_report_regex_error()
     }
