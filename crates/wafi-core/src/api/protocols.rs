@@ -265,6 +265,10 @@ fn grpc_refusal(v: protobuf::GrpcViolation) -> GrpcRefusal {
     }
 }
 
+/// The fields, and repeated items, of one message the WAF reads whatever
+/// lower limit the guard is set to.
+const WAF_MIN_ITEMS: usize = 1_000;
+
 /// Compiled per-site gRPC / Protobuf guard.
 pub struct GrpcGuard {
     pub config: GrpcSiteConfig,
@@ -296,7 +300,13 @@ impl GrpcGuard {
         descriptors: Option<DescriptorSet>,
     ) -> anyhow::Result<Self> {
         let semantic = semantic_operator();
+        // What the guard's per-field limits refuse, the WAF still reads: only
+        // the message's size and depth, and far more fields, bound it.
+        let limits = &config.limits;
         let one_message = GrpcConfig {
+            max_string_bytes: limits.max_message_bytes,
+            max_fields: limits.max_fields.max(WAF_MIN_ITEMS),
+            max_repeated_items: limits.max_repeated_items.max(WAF_MIN_ITEMS),
             max_frames: 1,
             reject_unknown_fields: false,
             allow_compressed: true,
@@ -531,14 +541,45 @@ mod tests {
             .inspect_body("/acme.v1.Catalog/Search", None, body)
     }
 
+    /// Protobuf field `number`, length-delimited, holding `value`.
+    fn entry(number: u8, value: &[u8]) -> Vec<u8> {
+        let mut out = vec![(number << 3) | 2];
+        varint(value.len(), &mut out);
+        out.extend_from_slice(value);
+        out
+    }
+
+    #[test]
+    fn the_wafs_reading_of_a_message_is_not_held_to_the_guards_own_limits() {
+        let guard = GrpcGuard::with_descriptors(GrpcSiteConfig::default(), None).unwrap();
+        // Past max_string_bytes (64 KiB), and past max_fields (512).
+        let long = entry(1, "lorem ipsum ".repeat(9_000).as_bytes());
+        let many: Vec<u8> = (0..600)
+            .flat_map(|i| entry(1, format!("v{i}").as_bytes()))
+            .collect();
+        for (body, last) in [(long, "lorem ipsum "), (many, "v599")] {
+            let guards = guard.extract_single_frame("/t.S/F", None, (0, &body), &mut 0, &mut 0);
+            assert!(guards.is_err());
+            let values = guard.waf_values("/t.S/F", None, (0, &body), None).unwrap();
+            assert!(values.iter().any(|v| v.1.ends_with(last)));
+        }
+        // Each level of nesting takes at most the message's bytes as text.
+        let mut nested = entry(1, "lorem ipsum ".repeat(6_000).as_bytes());
+        for _ in 0..14 {
+            nested = entry(1, &nested);
+        }
+        let values = guard
+            .waf_values("/t.S/F", None, (0, &nested), None)
+            .unwrap();
+        let text: usize = values.iter().map(|v| v.1.len()).sum();
+        assert!(
+            text <= guard.config.limits.max_depth * nested.len(),
+            "{text}"
+        );
+    }
+
     #[test]
     fn the_wafs_reading_of_a_message_keeps_the_fields_a_schema_skips() {
-        fn entry(number: u8, value: &[u8]) -> Vec<u8> {
-            let mut out = vec![(number << 3) | 2];
-            varint(value.len(), &mut out);
-            out.extend_from_slice(value);
-            out
-        }
         // Service `t.S`, method `F`, on a message `M` of one string `a`.
         let field = [entry(1, b"a"), vec![3 << 3, 1, 5 << 3, 9]].concat();
         let message = [entry(1, b"M"), entry(2, &field)].concat();

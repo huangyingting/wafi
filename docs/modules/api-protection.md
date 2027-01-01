@@ -502,8 +502,11 @@ Defaults: 256 KiB per message, 16 levels, 512 fields, 64 KiB per string,
 bound), and `max_frames = 8`. **In `block` mode a call that sends more than
 `max_frames` messages is ended**, so raise it for client-streaming methods. In
 `detect` mode the guard only reports. Where the WAF is on it judges every
-message all the same, and where it blocks, a message it cannot read (over a
-per-message limit, not protobuf, cut short) ends the call.
+message all the same, past `max_frames` and `max_string_bytes`, and where it
+blocks, a message it cannot read ends the call: longer than
+`max_message_bytes`, deeper than `max_depth`, more than `max_fields` fields
+(1,000 where that is lower), not protobuf, compressed other than with gzip,
+or malformed. [gateway.md](../gateway.md) lists the remedy for each.
 
 ### Discovery
 

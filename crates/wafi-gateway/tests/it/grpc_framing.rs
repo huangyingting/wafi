@@ -116,7 +116,7 @@ async fn gateway_split(
         r#"
 admin_token_file = "/unused"
 keys_file = "/unused"
-max_body_bytes = 65536
+max_body_bytes = 1048576
 
 [waf]
 semantic = true
@@ -807,4 +807,71 @@ async fn an_observed_call_is_not_held_back_until_its_stream_ends() {
         let got = got.unwrap_or_else(|_| panic!("{limits}: held back"));
         assert_eq!(got.as_deref(), Some(&first[..]), "{limits}");
     }
+}
+
+/// Field 1, length-delimited, of any length.
+fn field(value: &[u8]) -> Vec<u8> {
+    let mut out = vec![(1 << 3) | 2];
+    let mut n = value.len();
+    while n >= 0x80 {
+        out.push((n as u8) | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+    out.extend_from_slice(value);
+    out
+}
+
+/// The guard's own limits on a message, which `detect` only reports, do not
+/// make a blocking WAF refuse it: it is read whole and judged.
+#[tokio::test]
+async fn a_blocking_waf_judges_large_messages_the_api_protection_only_observes() {
+    // A string of 108 KiB (past max_string_bytes), and 600 fields (past
+    // max_fields), each ending in `tail`.
+    let long = |tail: &[u8]| {
+        let mut text = b"lorem ipsum ".repeat(9_000);
+        text.extend_from_slice(tail);
+        frame(0, &field(&text))
+    };
+    let many = |tail: &[u8]| {
+        let mut fields: Vec<u8> = (0..600)
+            .flat_map(|i| field(format!("v{i}").as_bytes()))
+            .collect();
+        fields.extend(field(tail));
+        frame(0, &fields)
+    };
+    let pause = Duration::from_millis(50);
+    let clean = frame(0, &message(b"hello"));
+    let mut wrong = Vec::new();
+    let messages = [
+        ("long string", long(b"end"), long(MARKER), long(SQLI)),
+        ("many fields", many(b"end"), many(MARKER), many(SQLI)),
+    ];
+    for (what, harmless, marked, injected) in messages {
+        for (at, first) in [("first", false), ("later", true)] {
+            for (kind, last, status) in [
+                ("harmless", &harmless, "0"),
+                ("marked", &marked, "7"),
+                ("injected", &injected, "7"),
+            ] {
+                let mut chunks = Vec::from_iter(first.then(|| clean.clone()));
+                chunks.push(last.clone());
+                let bodies = Arc::new(Mutex::new(Vec::new()));
+                let up = upstream(bodies.clone()).await;
+                let (gw, _dir) = gateway_split("detect", "block", up, "").await;
+                let got = call_paced(gw, &chunks, &[], pause).await;
+                if got.as_deref() != Some(status) {
+                    wrong.push(format!("{what}, {at}, {kind}: grpc-status {got:?}"));
+                }
+                tokio::time::sleep(pause).await;
+                let reached = bodies.lock().unwrap().contains(&chunks.concat());
+                if reached != (status == "0") {
+                    wrong.push(format!(
+                        "{what}, {at}, {kind}: reached the upstream {reached}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
