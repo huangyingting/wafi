@@ -151,15 +151,28 @@ from source with profile-guided optimisation, taking turns on one rig
 | WAF: XSS, refused | 20,062 | 22,134 | 196.9 | 178.9 |
 
 The fixes are confirmed: requests through the WAF cost 4 to 5% less CPU, and
-refused attacks 9 to 11% less. Plain HTTP/1.1 at 1 KiB is worse on `dev` in
-every round (38.8–39.9 against 35.6–38.4 µs). Instruction counts of the
-same two commits, without profile-guided optimisation
-(`scripts/perf/micro/request-callgrind.py`), say the opposite: `dev` runs
-1.8% fewer instructions for a plain HTTP/1.1 request (45,809 → 44,996), 1.5%
-fewer for HTTP/2 and 5–13% fewer through the WAF. So the plain difference on
-the rig is not more work in the code; the likely cause is how each build's
-own profile-guided training laid out its code, which the next release's
-measurement should check.
+refused attacks 9 to 11% less. Plain HTTP/1.1 at 1 KiB came out about 5%
+worse on `dev` in this run, against instruction counts that say the opposite
+(without profile-guided optimisation, `dev` runs 1.8% fewer for a plain
+request). Measured again, the difference was noise of that run: `dev`
+(`d3a5147`) and v0.2.0, both with profile-guided optimisation, seven rounds
+of 12 s taking turns in random order on another rig (Xeon Platinum 8370C,
+nginx calibration 103,815 requests/s), the proxy at 100% CPU in every run:
+
+| HTTP/1.1, 1 KiB | req/s | CPU µs | user | system | softirq | CPU µs, range |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| v0.2.0 | 119,662 | 33.43 | 11.46 | 11.15 | 10.80 | 33.31 to 33.50 |
+| `dev` | 119,303 | 33.49 | 11.59 | 11.05 | 10.85 | 33.37 to 33.65 |
+| `dev`, built again | 120,438 | 33.18 | 11.36 | 11.19 | 10.56 | 33.03 to 33.25 |
+
+`dev` differs from v0.2.0 by 0.3%, and two builds of the same `dev` code,
+each with its own training run, differ from each other by 0.9%: about 1%
+between builds is what profile-guided optimisation alone produces. A plain
+request takes the same system calls in both (two receives, two sends), and
+in the optimised builds about the same instructions (v0.2.0 42,313, `dev`
+42,086). Training also with the WAF off, which is how the rig's plain
+configuration runs and no training pass did, changed nothing beyond the
+noise (0.3% less than v0.2.0) and was not kept.
 
 ## Why WaFi comes out ahead
 
