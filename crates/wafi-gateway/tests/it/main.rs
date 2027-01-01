@@ -21,6 +21,7 @@ mod grpc_framing;
 mod grpc_web;
 mod h2_response_framing;
 mod identity_headers;
+mod llm_body_limits;
 mod llm_cache;
 mod llm_endpoints;
 mod llm_guard;
