@@ -269,6 +269,7 @@ pub(super) fn h1_server_config(
         idle_timeout: (edge.idle_timeout_ms < 2000)
             .then(|| Duration::from_millis(edge.idle_timeout_ms)),
         drain_grace,
+        linger_time: Duration::from_millis(edge.lingering_close_ms),
         ..wafi_http::server::h1::ServerConfig::from_limits(&edge_limits(edge, false))
     }
 }

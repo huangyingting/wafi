@@ -356,6 +356,11 @@ pub struct Edge {
     /// control windows or socket); a window opened a byte at a time fails
     /// it. 0: any progress will do.
     pub min_send_rate: u32,
+    /// HTTP/1.1: after refusing a request before its body was read (an upload
+    /// over the limit, a WAF refusal), how long the rest is read and discarded
+    /// before the close, so that the client gets the response instead of a
+    /// reset (nginx's `lingering_time`); at most 30 s, 0: close at once.
+    pub lingering_close_ms: u64,
     /// Requests a connection serves before it is closed gracefully (HTTP/1.1
     /// `Connection: close`, HTTP/2 and HTTP/3 GOAWAY; requests in flight
     /// finish), so long-lived clients spread over gateways again; 0: no cap.
@@ -418,6 +423,7 @@ impl Default for Edge {
             tls_prefer_aes128: true,
             send_timeout_ms: 60_000,
             min_send_rate: 240,
+            lingering_close_ms: 5_000,
             max_requests_per_connection: 0,
             max_connection_age_ms: 0,
             websocket_idle_timeout_ms: 600_000,

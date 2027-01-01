@@ -3779,6 +3779,7 @@ body_read_timeout_ms = 30000       # slow uploads (408)
 idle_timeout_ms = 60000            # no request in flight (5 s when 80% full)
 send_timeout_ms = 60000            # client stopped reading the response
 min_send_rate = 240                # HTTP/2: bytes a second a client holding a response back must take (0: any progress)
+lingering_close_ms = 5000          # after refusing an upload, read and discard the rest so the client gets the refusal (at most 30000; 0: close at once)
 max_requests_per_connection = 0    # requests before a connection is closed gracefully (0: no cap)
 max_connection_age_ms = 0          # how long a connection takes new requests (0: no cap)
 websocket_idle_timeout_ms = 600000 # no WebSocket traffic either way
@@ -3928,6 +3929,14 @@ rss_hard_limit_bytes = 0           # memory above which new requests (503) and T
     upstream, such as a quiet event stream, is not judged. The admin and
     health listeners do the same with the defaults (60 s, 240 bytes/s).
   * HTTP/1.1 and HTTP/3 bound each write by `send_timeout_ms`.
+* **Refused uploads.** A request refused before its body was read (over the
+  size limit, by the WAF, by a limit) closes an HTTP/1.1 connection. Closing
+  with the client's bytes unread would reset it, and the client could lose the
+  refusal, so the gateway first shuts down its sending side and reads and
+  discards the rest, as nginx's `lingering_close` does: until the client
+  closes or pauses for 2 s, for at most `lingering_close_ms` (5 s; the drain
+  grace while shutting down) and 16 MiB. HTTP/2 and HTTP/3 keep the
+  connection and stop the stream instead.
 * **Connection caps.** After `max_requests_per_connection` requests, or once
   `max_connection_age_ms` old, a connection is closed gracefully: HTTP/1.1
   answers the next response with `Connection: close`, HTTP/2 and HTTP/3 send

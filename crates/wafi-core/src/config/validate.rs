@@ -32,6 +32,10 @@ impl Config {
                 || self.edge.rss_soft_limit_bytes <= self.edge.rss_hard_limit_bytes,
             "edge.rss_soft_limit_bytes must be <= edge.rss_hard_limit_bytes"
         );
+        ensure!(
+            self.edge.lingering_close_ms <= 30_000,
+            "edge.lingering_close_ms must be at most 30000"
+        );
         if let Some(overload) = &self.edge.overload {
             overload.check()?;
         }

@@ -3193,3 +3193,48 @@ async fn dropped_response_bodies_give_back_the_connection_window() {
     drop(conn);
     server.await.unwrap();
 }
+
+/// HTTP/2 keeps the connection after refusing an upload it did not read
+/// (the stream is stopped, not the socket): the refusal arrives, and the
+/// connection serves the next request.
+#[tokio::test]
+async fn a_refused_upload_keeps_the_http2_connection() {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (_tx, drain) = tokio::sync::watch::channel(false);
+    let handler = |_req: wafi_http_types::Request<wafi_http::server::h2::H2RecvBody>| async {
+        wafi_http_types::Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .body(Body::from("refused"))
+            .unwrap()
+    };
+    tokio::spawn(async move {
+        let _ = wafi_http::server::h2::serve(
+            server_io,
+            &[],
+            wafi_http::server::h2::H2ServerConfig::default(),
+            drain,
+            wafi_http::server::h2::NoopH2Hooks,
+            handler,
+        )
+        .await;
+    });
+    let conn = connect_io(client_io, H2ClientConfig::default());
+    for _ in 0..2 {
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            conn.request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("http://app.test/upload")
+                    .body(Body::from(vec![b'x'; 1024 * 1024]))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("answered")
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"refused");
+    }
+}

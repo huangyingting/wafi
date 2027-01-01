@@ -1343,3 +1343,96 @@ async fn rejects_malformed_http10_absolute_form_and_connect_targets() {
         );
     }
 }
+
+/// A handler that refuses every request without reading its body.
+async fn refuse_unread(
+    _: wafi_http_types::Request<wafi_http::server::h1::ServerBody>,
+) -> wafi_http_types::Response<wafi_http_types::body::util::Full<Bytes>> {
+    wafi_http_types::Response::builder()
+        .status(403)
+        .body(wafi_http_types::body::util::Full::new(Bytes::from_static(b"refused")))
+        .unwrap()
+}
+
+fn upload_head(len: u64) -> String {
+    format!("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {len}\r\n\r\n")
+}
+
+/// Reads until the server closes; the response.
+async fn response_of(read: &mut tokio::net::tcp::OwnedReadHalf) -> String {
+    let mut got = Vec::new();
+    read.read_to_end(&mut got).await.expect("no reset");
+    String::from_utf8(got).unwrap()
+}
+
+#[tokio::test]
+async fn a_refused_upload_still_delivers_the_refusal() {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let addr = spawn_test_server(Default::default(), rx, refuse_unread).await;
+    let (mut read, mut write) = tokio::net::TcpStream::connect(addr).await.unwrap().into_split();
+    let body = vec![b'x'; 4 * 1024 * 1024];
+    write.write_all(upload_head(body.len() as u64).as_bytes()).await.unwrap();
+    // The whole body goes out: the server takes it rather than resetting.
+    write.write_all(&body).await.expect("no reset while sending");
+    let response = response_of(&mut read).await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    assert!(response.ends_with("refused"), "{response}");
+}
+
+/// A client that keeps sending is cut off: after `linger_time` when it
+/// trickles, and after the byte budget when it floods.
+#[tokio::test]
+async fn lingering_is_bounded_in_time_and_bytes() {
+    let cfg = wafi_http::server::h1::ServerConfig {
+        linger_time: Duration::from_millis(500),
+        ..Default::default()
+    };
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let addr = spawn_test_server(cfg, rx, refuse_unread).await;
+    let (mut read, mut write) = tokio::net::TcpStream::connect(addr).await.unwrap().into_split();
+    write.write_all(upload_head(1 << 40).as_bytes()).await.unwrap();
+    assert!(response_of(&mut read).await.starts_with("HTTP/1.1 403"));
+    let started = std::time::Instant::now();
+    while write.write_all(&[b'x'; 1024]).await.is_ok() {
+        assert!(started.elapsed() < Duration::from_secs(5), "never cut off");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let cfg = wafi_http::server::h1::ServerConfig {
+        linger_time: Duration::from_secs(30),
+        ..Default::default()
+    };
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let addr = spawn_test_server(cfg, rx, refuse_unread).await;
+    let (_read, mut write) = tokio::net::TcpStream::connect(addr).await.unwrap().into_split();
+    write.write_all(upload_head(1 << 40).as_bytes()).await.unwrap();
+    let chunk = vec![b'x'; 64 * 1024];
+    let mut sent = 0;
+    let started = std::time::Instant::now();
+    while write.write_all(&chunk).await.is_ok() {
+        sent += chunk.len();
+        assert!(sent < 64 * 1024 * 1024, "no byte budget");
+        assert!(started.elapsed() < Duration::from_secs(10), "never cut off");
+    }
+}
+
+/// A drain cuts the linger to its grace.
+#[tokio::test]
+async fn a_drain_ends_the_linger() {
+    let cfg = wafi_http::server::h1::ServerConfig {
+        linger_time: Duration::from_secs(30),
+        drain_grace: Duration::from_millis(200),
+        ..Default::default()
+    };
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let addr = spawn_test_server(cfg, rx, refuse_unread).await;
+    let (mut read, mut write) = tokio::net::TcpStream::connect(addr).await.unwrap().into_split();
+    write.write_all(upload_head(1 << 40).as_bytes()).await.unwrap();
+    assert!(response_of(&mut read).await.starts_with("HTTP/1.1 403"));
+    tx.send(true).unwrap();
+    let started = std::time::Instant::now();
+    while write.write_all(&[b'x'; 1024]).await.is_ok() {
+        assert!(started.elapsed() < Duration::from_secs(5), "the drain was ignored");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

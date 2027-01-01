@@ -15,6 +15,8 @@
 //!   + body into a single `write_all` syscall.
 //! - Protocol errors always reply with the RFC status code (`400`/`408`/`414`/
 //!   `417`/`431`/`505`) + `Connection: close` and immediately close the socket.
+//! - A response sent before its request body was read is followed by a bounded
+//!   linger ([`ServerConfig::linger_time`]), so that the close does not lose it.
 
 use std::cell::RefCell;
 use std::future::Future;
@@ -25,7 +27,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use wafi_http_types::body::util::BodyExt;
 use wafi_http_types::body::{Body as HttpBody, Frame, SizeHint};
@@ -52,6 +54,10 @@ const STREAM_BODY_CHANNEL_CAP: usize = 4;
 /// request is read ahead ([`client_gone`]); past it the client's side is
 /// left unread until the response is written.
 const WATCH_READ_CAP: usize = 64 * 1024;
+/// While lingering, the longest wait for the client's next bytes.
+const LINGER_IDLE: Duration = Duration::from_secs(2);
+/// While lingering, at most this much is read and discarded.
+const LINGER_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Type-erased bidirectional upgraded stream (`101 Switching Protocols`).
 pub trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -128,6 +134,11 @@ pub struct ServerConfig {
     pub max_requests: u64,
     /// A response after this long closes the connection; zero: no cap.
     pub max_age: Duration,
+    /// After a response to a request whose body was not read whole, how long
+    /// what the client still sends is read and discarded before the close
+    /// (RFC 9112 §9.6: closing with unread data resets the connection, and the
+    /// client can lose the response); zero closes at once.
+    pub linger_time: Duration,
 }
 
 impl Default for ServerConfig {
@@ -140,6 +151,7 @@ impl Default for ServerConfig {
             drain_grace: Duration::from_secs(3),
             max_requests: 0,
             max_age: Duration::ZERO,
+            linger_time: Duration::from_secs(5),
         }
     }
 }
@@ -557,6 +569,9 @@ where
                     write_error_response(&mut io, &mut write_buf, StatusCode::BAD_GATEWAY).await;
                 hooks.on_request_end();
                 let _ = io.shutdown().await;
+                if !body_clean {
+                    Box::pin(linger(&mut io, cfg, drain_wait.as_mut(), drain_deadline)).await;
+                }
                 return Ok(());
             }
 
@@ -590,7 +605,58 @@ where
 
             if !keep_alive {
                 let _ = io.shutdown().await;
+                if !body_clean {
+                    // Boxed: kept out of every connection's state.
+                    Box::pin(linger(&mut io, cfg, drain_wait.as_mut(), drain_deadline)).await;
+                }
                 return Ok(());
+            }
+        }
+    }
+}
+
+/// Reads and discards what the client still sends, once the write side is
+/// shut: closing a socket with unread data resets it, and the client can lose
+/// the response (RFC 9112 §9.6; nginx's `lingering_close`). Ends when the
+/// client closes or pauses for [`LINGER_IDLE`], and at the latest after
+/// [`ServerConfig::linger_time`] (the drain grace once draining) or
+/// [`LINGER_MAX_BYTES`].
+async fn linger<S, DW, R>(
+    io: &mut S,
+    cfg: ServerConfig,
+    mut drain_wait: Pin<&mut DW>,
+    drain_deadline: Option<tokio::time::Instant>,
+) where
+    S: AsyncRead + Unpin,
+    DW: Future<Output = Result<R, watch::error::RecvError>>,
+{
+    if cfg.linger_time.is_zero() {
+        return;
+    }
+    let mut deadline = tokio::time::Instant::now() + cfg.linger_time;
+    // A drain deadline means the signal was seen: the waiter is not polled
+    // again.
+    let mut draining = drain_deadline.is_some();
+    if let Some(at) = drain_deadline {
+        deadline = deadline.min(at);
+    }
+    let mut sink = vec![0u8; 16 * 1024];
+    let mut left = LINGER_MAX_BYTES;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        tokio::select! {
+            read = tokio::time::timeout_at(deadline.min(now + LINGER_IDLE), io.read(&mut sink)) => {
+                match read {
+                    Ok(Ok(n)) if n > 0 && n < left => left -= n,
+                    _ => return,
+                }
+            }
+            _ = drain_wait.as_mut(), if !draining => {
+                draining = true;
+                deadline = deadline.min(tokio::time::Instant::now() + cfg.drain_grace);
             }
         }
     }
