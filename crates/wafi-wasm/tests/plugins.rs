@@ -399,6 +399,142 @@ fn plugins_are_checked_before_serving() {
     );
     let err = Config::parse(&text).unwrap().validate().unwrap_err();
     assert!(format!("{err:#}").contains("no plugin named q"), "{err:#}");
+    let text = text.replace(
+        "plugins = [\"q\"]\n",
+        "[[sites.routes]]\npath = \"/r\"\nupstreams = [\"http://x\"]\nplugins = [\"q\"]\n",
+    );
+    let err = Config::parse(&text).unwrap().validate().unwrap_err();
+    assert!(
+        format!("{err:#}").contains("route /r: no plugin named q"),
+        "{err:#}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn routes_name_their_own_plugins() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let up = upstream(seen.clone()).await;
+    let route = |path: &str, plugins: &str| {
+        format!("[[sites.routes]]\npath = \"{path}\"\nupstreams = [\"http://{up}\"]\n{plugins}")
+    };
+    // A site with a plugin: one route without it, one that says nothing.
+    let with_site = gateway(
+        &sdk_section(""),
+        &format!(
+            "[\"test\"]\n{}{}",
+            route("/plain", "plugins = []\n"),
+            route("/inherits", "")
+        ),
+        up,
+    )
+    .await;
+    // A site without one: a single route with it.
+    let on_route = gateway(
+        &sdk_section(""),
+        &format!("[]\n{}", route("/only", "plugins = [\"test\"]\n")),
+        up,
+    )
+    .await;
+    for (gw, path, filtered) in [
+        (&with_site, "/", true),
+        (&with_site, "/inherits/x", true),
+        (&with_site, "/plain", false),
+        (&with_site, "/plain/x", false),
+        (&on_route, "/only/x", true),
+        (&on_route, "/", false),
+    ] {
+        let response = gw.get(path).send().await.unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        assert_eq!(
+            response.headers().contains_key("x-plugin-response"),
+            filtered,
+            "{path}"
+        );
+        let record = seen.lock().unwrap().pop().unwrap();
+        assert_eq!(
+            record["headers"]["x-plugin-request"].as_str().is_some(),
+            filtered,
+            "{path}"
+        );
+    }
+}
+
+/// The plugin adds `x-plugin-request: yes` to every request; the rule stands
+/// for anything a plugin can put there that the WAF refuses.
+#[tokio::test]
+async fn the_waf_judges_what_plugins_change() {
+    install();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let up = upstream(seen.clone()).await;
+    let dir = wafi_common::scratch::Scratch::dir("wafi-wasm-waf");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rules = dir.join("rules.conf");
+    std::fs::write(
+        &rules,
+        "SecRuleEngine On\nSecRequestBodyAccess On\n\
+         SecRule REQUEST_HEADERS:x-plugin-request \"@streq yes\" \"id:100001,phase:2,deny,status:403\"\n",
+    )
+    .unwrap();
+    let policy = dir.join("policy.toml");
+    std::fs::write(&policy, "[sites.app]\nwaf = { mode = \"block\" }\n").unwrap();
+    let text = format!(
+        "admin_token_file = \"/unused\"\n{}\n[waf]\nrules = [{:?}]\n[security]\npolicy_file = {:?}\n\
+         [[sites]]\nname = \"app\"\nhosts = [\"app.test\"]\nupstreams = [\"http://{up}\"]\nplugins = [\"test\"]\n\
+         [[sites.routes]]\npath = \"/plain\"\nupstreams = [\"http://{up}\"]\nplugins = []\n",
+        sdk_section(""),
+        rules.display().to_string(),
+        policy.display().to_string(),
+    );
+    let config = Config::parse(&text).unwrap();
+    config.validate().unwrap();
+    let app = App::new(config, "admin".into()).unwrap();
+    let gw = Gateway::start(app).unwrap();
+    gw.spawn_tasks();
+    let addr = serve(public_router(gw.clone())).await;
+
+    let status = |request: String| async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        String::from_utf8_lossy(&answer)
+            .split(' ')
+            .nth(1)
+            .unwrap()
+            .to_string()
+    };
+    let head = "Host: app.test\r\nUser-Agent: test\r\nConnection: close\r\n";
+    // Without the plugin, the same requests pass.
+    assert_eq!(
+        status(format!("GET /plain HTTP/1.1\r\n{head}\r\n")).await,
+        "200"
+    );
+    seen.lock().unwrap().clear();
+    // A request without a body: judged again after the plugin.
+    assert_eq!(
+        status(format!("GET /x HTTP/1.1\r\n{head}\r\n")).await,
+        "403"
+    );
+    // With a body: the body phase judges the head as the plugin left it ...
+    let body = "Content-Type: text/plain\r\nContent-Length: 2\r\n";
+    assert_eq!(
+        status(format!("POST /x HTTP/1.1\r\n{head}{body}\r\nhi")).await,
+        "403"
+    );
+    // ... also when it keeps the headers as they came off the wire (a header
+    // the client named in `Connection` is stripped before forwarding).
+    let named =
+        "Host: app.test\r\nUser-Agent: test\r\nConnection: close, x-named\r\nx-named: 1\r\n";
+    assert_eq!(
+        status(format!("POST /x HTTP/1.1\r\n{named}{body}\r\nhi")).await,
+        "403"
+    );
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "nothing reached the upstream"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 

@@ -2,6 +2,10 @@
 //! before the site, response filters in reverse order after it, response
 //! bodies chunk by chunk as they stream. A filter that fails stops the
 //! request (fail closed): a plugin may be a security control.
+//!
+//! Filters run after the WAF has judged the request's head, so what they
+//! change in it is judged again: by the WAF's body phase when that is still
+//! to come, here otherwise.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -11,11 +15,18 @@ use bytes::Bytes;
 use wafi_http::Body;
 use wafi_http::router::Request;
 use wafi_http::router::{IntoResponse, Response};
-use wafi_http_types::{HeaderValue, StatusCode, header};
+use wafi_http_types::request::Parts;
+use wafi_http_types::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 
 use crate::App;
-use crate::ext::{Filter, FilterContext, Principal};
+use crate::api::ApiOperation;
+use crate::edge_guard::{WafBodyPending, WafDetected};
+use crate::ext::{Filter, FilterContext, Principal, SiteHandler};
+use crate::mode::Mode;
+use crate::scope::ScopeKey;
+use crate::security::RequestContext;
 use crate::sites::Site;
+use crate::waf::{RequestHead, Waf, WafWireHeaders};
 
 pub async fn run<F, Fut>(
     app: &Arc<App>,
@@ -23,6 +34,7 @@ pub async fn run<F, Fut>(
     filters: &[Arc<dyn Filter>],
     peer: SocketAddr,
     req: Request,
+    handler: Option<&dyn SiteHandler>,
     serve: F,
 ) -> Response
 where
@@ -79,6 +91,7 @@ where
     parts
         .extensions
         .insert(crate::ext::RequestHasBody(has_body));
+    let watched = Watched::of(app, &ctx, &parts);
     for (filter, stream) in filters.iter().zip(streams.iter_mut()) {
         let view = if filter.wants_request_body() {
             buffered.as_mut()
@@ -92,6 +105,13 @@ where
         }
     }
     parts.extensions.remove::<crate::ext::RequestHasBody>();
+    if let Some(watched) = watched
+        && let Some(refusal) = watched
+            .recheck(app, &ctx, peer, &mut parts, buffered.as_deref(), handler)
+            .await
+    {
+        return refusal;
+    }
     let body = match buffered {
         Some(bytes) => {
             set_length(&mut parts.headers, bytes.len());
@@ -182,6 +202,136 @@ async fn next_chunk(mut st: BodyState) -> Option<(Result<Bytes, std::io::Error>,
         }
     }
 }
+/// The head the WAF passed, kept to see what the filters make of it.
+struct Watched {
+    waf: Arc<Waf>,
+    mode: Mode,
+    scope: Option<ScopeKey>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+}
+
+impl Watched {
+    /// None when the WAF does not inspect this request.
+    fn of(app: &App, ctx: &RequestContext, parts: &Parts) -> Option<Self> {
+        if ctx.skip_waf {
+            return None;
+        }
+        let waf = app.waf()?;
+        let scope = parts.extensions.get::<ScopeKey>().cloned();
+        let mode = app.security.policy.load().waf_mode(scope.as_ref());
+        (mode != Mode::Off).then(|| Self {
+            waf,
+            mode,
+            scope,
+            method: parts.method.clone(),
+            uri: parts.uri.clone(),
+            headers: parts.headers.clone(),
+        })
+    }
+
+    /// The refusal of a request the filters changed into one the WAF
+    /// blocks. `body` is the one the filters saw, as they left it.
+    async fn recheck(
+        self,
+        app: &Arc<App>,
+        ctx: &RequestContext,
+        peer: SocketAddr,
+        parts: &mut Parts,
+        body: Option<&[u8]>,
+        handler: Option<&dyn SiteHandler>,
+    ) -> Option<Response> {
+        let changed = changed_headers(
+            &self.headers,
+            &parts.headers,
+            parts.uri.authority().map(|a| a.as_str()),
+        );
+        // A body phase to come reads the request as it is then, but for the
+        // headers it keeps from the wire: those take the filters' changes.
+        if parts.extensions.get::<WafBodyPending>().is_some() {
+            if let Some(WafWireHeaders(wire)) = parts.extensions.get_mut::<WafWireHeaders>() {
+                for name in &changed {
+                    wire.remove(name);
+                    for value in parts.headers.get_all(name) {
+                        wire.append(name.clone(), value.clone());
+                    }
+                }
+            }
+            return None;
+        }
+        // Otherwise the WAF judged the request whole: judge it again if it
+        // is another one now (a filter may give a bodyless request a body).
+        let body = body.unwrap_or_default();
+        if changed.is_empty()
+            && body.is_empty()
+            && self.method == parts.method
+            && self.uri == parts.uri
+        {
+            return None;
+        }
+        let kinds: Vec<(String, String)> = parts
+            .extensions
+            .get::<ApiOperation>()
+            .and_then(ApiOperation::kinds_value)
+            .into_iter()
+            .collect();
+        let head = RequestHead {
+            method: parts.method.as_str(),
+            uri: parts.uri.path_and_query().map_or("/", |p| p.as_str()),
+            version: crate::edge_guard::http_version(parts.version),
+            headers: &parts.headers,
+            authority: parts.uri.authority().map(|a| a.as_str()),
+            peer: SocketAddr::new(ctx.ip, peer.port()),
+            scope: self.scope.as_ref(),
+        };
+        let verdict = self.waf.check_body_with(&head, body, &kinds)?;
+        let (tag, denial) = Box::pin(crate::edge_guard::waf_verdict(
+            app,
+            ctx,
+            (self.mode, self.scope.as_ref()),
+            &verdict,
+            (parts.method.as_str(), &parts.uri, &parts.headers),
+            "waf",
+        ))
+        .await;
+        match denial {
+            Some(denial) => Some(crate::edge_guard::denial_response(&denial, handler)),
+            None => {
+                parts.extensions.insert(WafDetected(tag));
+                None
+            }
+        }
+    }
+}
+
+/// The names whose values differ. A `Host` made from `:authority` (which the
+/// WAF is given as it is) is no change.
+fn changed_headers(
+    before: &HeaderMap,
+    after: &HeaderMap,
+    authority: Option<&str>,
+) -> Vec<HeaderName> {
+    if before == after {
+        return Vec::new();
+    }
+    let made_host = |name: &HeaderName| {
+        *name == header::HOST
+            && !before.contains_key(name)
+            && after
+                .get_all(name)
+                .iter()
+                .map(HeaderValue::as_bytes)
+                .eq(authority.map(str::as_bytes))
+    };
+    before
+        .keys()
+        .chain(after.keys().filter(|name| !before.contains_key(*name)))
+        .filter(|name| before.get_all(*name) != after.get_all(*name) && !made_host(name))
+        .cloned()
+        .collect()
+}
+
 fn set_length(headers: &mut wafi_http_types::HeaderMap, len: usize) {
     headers.remove(header::TRANSFER_ENCODING);
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
@@ -194,4 +344,40 @@ fn failed(filter: &str, request_id: &str, error: anyhow::Error) -> Response {
         "request could not be processed",
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        pairs
+            .iter()
+            .map(|(k, v)| (HeaderName::from_static(k), HeaderValue::from_static(v)))
+            .collect()
+    }
+
+    #[test]
+    fn changed_headers_are_those_the_waf_has_not_seen() {
+        let before = headers(&[("a", "1"), ("b", "2"), ("c", "3")]);
+        let after = headers(&[("c", "3"), ("a", "9"), ("d", "4")]);
+        let mut names: Vec<_> = changed_headers(&before, &after, None)
+            .iter()
+            .map(|n| n.as_str().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a", "b", "d"]);
+        assert!(changed_headers(&before, &before, None).is_empty());
+        // The Host made from `:authority` is not a change; another one is.
+        let bare = headers(&[]);
+        assert!(changed_headers(&bare, &headers(&[("host", "a.test")]), Some("a.test")).is_empty());
+        assert_eq!(
+            changed_headers(&bare, &headers(&[("host", "b.test")]), Some("a.test")).len(),
+            1
+        );
+        assert_eq!(
+            changed_headers(&bare, &headers(&[("host", "a.test")]), None).len(),
+            1
+        );
+    }
 }

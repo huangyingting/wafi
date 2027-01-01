@@ -56,6 +56,10 @@ pub trait Module: Sync + Send + 'static {
     fn site_keys(&self) -> &'static [&'static str] {
         &[]
     }
+    /// Keys it owns in `[[sites.routes]]` tables.
+    fn route_keys(&self) -> &'static [&'static str] {
+        &[]
+    }
     /// Site kinds it serves (`llm`, ...).
     fn site_kinds(&self) -> &'static [&'static str] {
         &[]
@@ -107,6 +111,15 @@ pub trait Extension: Send + Sync + 'static {
     /// Filters for a site, in order.
     fn filters(&self, _site: &Site) -> anyhow::Result<Vec<Arc<dyn Filter>>> {
         Ok(Vec::new())
+    }
+    /// Filters for the route `path` of a site, when the route names its own:
+    /// they run instead of the site's ([`Extension::filters`]).
+    fn route_filters(
+        &self,
+        _site: &Site,
+        _path: &str,
+    ) -> anyhow::Result<Option<Vec<Arc<dyn Filter>>>> {
+        Ok(None)
     }
     /// Stream filters for a TCP listener, in order.
     fn stream_filters(
@@ -463,13 +476,52 @@ pub fn known_kinds() -> Vec<&'static str> {
     kinds
 }
 
+/// A site's filter chain, and those of its routes that name their own.
+struct SiteFilters {
+    site: Vec<Arc<dyn Filter>>,
+    /// By index in [`Site::routes`].
+    routes: Vec<Option<Vec<Arc<dyn Filter>>>>,
+}
+
+fn site_filters(
+    extensions: &[Arc<dyn Extension>],
+    site: &Site,
+) -> anyhow::Result<Option<SiteFilters>> {
+    let mut chain = Vec::new();
+    for ext in extensions {
+        chain.extend(ext.filters(site)?);
+    }
+    let mut routes = Vec::with_capacity(site.routes.len());
+    for route in &site.routes {
+        let mut own = Vec::new();
+        let mut overridden = false;
+        if let Some(path) = &route.scope.route {
+            for ext in extensions {
+                match ext.route_filters(site, path)? {
+                    Some(filters) => {
+                        overridden = true;
+                        own.extend(filters);
+                    }
+                    None => own.extend(ext.filters(site)?),
+                }
+            }
+        }
+        routes.push(overridden.then_some(own));
+    }
+    let any = !chain.is_empty() || routes.iter().flatten().any(|c| !c.is_empty());
+    Ok(any.then_some(SiteFilters {
+        site: chain,
+        routes,
+    }))
+}
+
 /// A running gateway: the core and its extensions.
 pub struct Gateway {
     pub app: Arc<App>,
     pub extensions: Vec<Arc<dyn Extension>>,
     handlers: HashMap<String, Arc<dyn SiteHandler>>,
     authenticator: Option<Arc<dyn Authenticator>>,
-    filters: HashMap<String, Vec<Arc<dyn Filter>>>,
+    filters: HashMap<String, SiteFilters>,
     stream_filters: HashMap<String, Vec<Arc<dyn StreamFilter>>>,
 }
 
@@ -517,12 +569,8 @@ impl Gateway {
                 );
                 handlers.insert(kind.to_string(), handler);
             }
-            let mut chain = Vec::new();
-            for ext in &extensions {
-                chain.extend(ext.filters(&site)?);
-            }
-            if !chain.is_empty() {
-                filters.insert(site.name.clone(), chain);
+            if let Some(chains) = site_filters(&extensions, &site)? {
+                filters.insert(site.name.clone(), chains);
             }
         }
         let mut stream_filters = HashMap::new();
@@ -566,8 +614,16 @@ impl Gateway {
         self.authenticator.as_ref()
     }
 
-    pub fn filters(&self, site: &Site) -> &[Arc<dyn Filter>] {
-        self.filters.get(&site.name).map_or(&[], Vec::as_slice)
+    /// The filters of a route resolved: its own, or the site's.
+    pub fn filters(&self, site: &Site, route: crate::sites::RouteMatch) -> &[Arc<dyn Filter>] {
+        let Some(chains) = self.filters.get(&site.name) else {
+            return &[];
+        };
+        route
+            .0
+            .and_then(|i| chains.routes.get(i))
+            .and_then(Option::as_ref)
+            .unwrap_or(&chains.site)
     }
 
     pub fn stream_filters(&self, listener: &str) -> &[Arc<dyn StreamFilter>] {

@@ -1343,10 +1343,20 @@ hosts = ["app.example.com"]
 kind = "proxy"
 upstreams = ["http://127.0.0.1:3000"]
 plugins = ["coraza"]             # in order; responses pass them in reverse
+
+[[sites.routes]]
+path = "/upload"                  # a route may name its own, instead of the site's
+upstreams = ["http://127.0.0.1:3001"]
+plugins = []                      # none here
 ```
 
+* **Which plugins run.** The site's `plugins`, except on a route that has
+  `plugins` of its own: that list replaces the site's, so name every plugin
+  the route needs (an authorization plugin, say). The route is the one the
+  edge guard resolved. `check` lists the routes with their own list.
 * **Where plugins run.** After the edge guard, authentication, the WAF on
-  headers and `forward_auth`; before the site. A plugin can:
+  headers and `forward_auth`; before the site, in the listed order (there
+  is no separate phase setting). A plugin can:
   * rewrite the request (headers, `:path`, `:method`, body); a new path
     goes to the upstream of the route the edge guard resolved (routes are
     not resolved again);
@@ -1355,6 +1365,15 @@ plugins = ["coraza"]             # in order; responses pass them in reverse
     gRPC (`dispatch_grpc_call`, `open_grpc_stream`), for services such as
     Envoy's external authorization or rate limit protocol;
   * rewrite the response.
+* **The WAF sees what plugins change.** A changed method, path, header or
+  body of a request is judged before it goes on: by the WAF's body phase, or,
+  for a request without a body (the WAF has judged it already), once more
+  after the plugins. A plugin that adds a value the rules refuse gets the
+  request refused like the client's own (403, counted against the client):
+  add a WAF exclusion if the value is legitimate.
+* **Reload.** `systemctl reload` starts a new process that reads the plugin
+  files again, without dropping connections; a module that does not load or
+  refuses its configuration leaves the old process serving.
 * **Bodies.**
   * Request bodies are handed over whole, up to `max_body_bytes`: the WAF
     reads them whole anyway.
@@ -1391,9 +1410,12 @@ plugins = ["coraza"]             # in order; responses pass them in reverse
   listeners (`plugins = [...]`). They see each new connection, which they
   can refuse, and the data both ways, which they can change, hold back
   (for example until a message is complete) or answer by closing the
-  connection.
-* **Not supported.** Foreign functions (Envoy-specific extensions). A plugin
-  that calls one fails; it is not given a fake answer.
+  connection. UDP proxies run no plugins (the ABI has no datagram
+  callbacks).
+* **Not supported.** Foreign functions (Envoy-specific extensions): a plugin
+  that calls one fails; it is not given a fake answer. Fetching modules
+  from an OCI registry: the gateway loads local files, pinned by `sha256`.
+  Shared data and queues are per gateway process (as in Envoy).
 
 ### Mirrored traffic (tap sites)
 

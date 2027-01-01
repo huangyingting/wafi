@@ -109,13 +109,7 @@ pub fn build_parts(settings: Settings) -> anyhow::Result<Running> {
     }
     let auth = wafi_auth::Auth::new(app.clone(), settings.auth, settings.keys, sites)?;
     let llm = wafi_llm::Llm::new(app.clone(), settings.llm, settings.backend_key)?;
-    let mut plugins = HashMap::new();
-    for site in &app.config.sites {
-        if let Some(names) = app.config.site_section::<Vec<String>>(site, "plugins")? {
-            plugins.insert(site.name.clone(), names);
-        }
-    }
-    let wasm = wafi_wasm::Wasm::new(&app, settings.wasm, plugins)?;
+    let wasm = wafi_wasm::Wasm::new(&app, settings.wasm)?;
     let gateway = Gateway::new(app, vec![auth.clone(), llm.clone(), wasm])?;
     Ok(Running { gateway, auth, llm })
 }

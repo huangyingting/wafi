@@ -588,7 +588,8 @@ fn validate_tap_site(site: &Site) -> anyhow::Result<()> {
                 && route.lb.is_none()
                 && route.retries.is_none()
                 && route.timeouts.is_none()
-                && route.bulkhead.is_none(),
+                && route.bulkhead.is_none()
+                && route.ext.is_empty(),
             "route {}: a tap route takes only its path",
             route.path
         );

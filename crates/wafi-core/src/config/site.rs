@@ -169,6 +169,10 @@ pub struct SiteRoute {
     pub timeouts: Option<RouteTimeouts>,
     /// Instead of the site's `bulkhead`.
     pub bulkhead: Option<BulkheadConfig>,
+    /// Settings of extension modules in this route (`plugins`); read with
+    /// [`Config::route_section`].
+    #[serde(skip)]
+    pub ext: BTreeMap<String, Spanned<DeValue<'static>>>,
 }
 
 impl SiteRoute {

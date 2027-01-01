@@ -270,20 +270,31 @@ impl Config {
             .flat_map(|m| m.site_keys())
             .copied()
             .collect();
+        let route_keys: Vec<&str> = modules
+            .iter()
+            .flat_map(|m| m.route_keys())
+            .copied()
+            .collect();
         let mut site_sections = Vec::new();
         if let Some(sites) = root.get_mut().get_mut("sites")
             && let DeValue::Array(sites) = sites.get_mut()
         {
             for site in sites.iter_mut() {
-                let mut own = BTreeMap::new();
+                let (mut own, mut routes) = (BTreeMap::new(), Vec::new());
                 if let DeValue::Table(table) = site.get_mut() {
-                    for key in &site_keys {
-                        if let Some(value) = table.remove(*key) {
-                            own.insert(key.to_string(), value);
+                    own = take_keys(table, &site_keys);
+                    if let Some(list) = table.get_mut("routes")
+                        && let DeValue::Array(list) = list.get_mut()
+                    {
+                        for route in list.iter_mut() {
+                            routes.push(match route.get_mut() {
+                                DeValue::Table(table) => take_keys(table, &route_keys),
+                                _ => BTreeMap::new(),
+                            });
                         }
                     }
                 }
-                site_sections.push(own);
+                site_sections.push((own, routes));
             }
         }
         let mut config = Config::deserialize(toml::de::Deserializer::from(root))
@@ -292,8 +303,11 @@ impl Config {
             source: text,
             values: sections,
         };
-        for (site, own) in config.sites.iter_mut().zip(site_sections) {
+        for (site, (own, routes)) in config.sites.iter_mut().zip(site_sections) {
             site.ext = own;
+            for (route, own) in site.routes.iter_mut().zip(routes) {
+                route.ext = own;
+            }
         }
         config.resolve_kinds();
         Ok(config)
@@ -335,14 +349,46 @@ impl Config {
         site: &Site,
         key: &str,
     ) -> anyhow::Result<Option<T>> {
-        let Some(value) = site.ext.get(key) else {
+        self.own_section(site.ext.get(key), "sites", key)
+    }
+
+    /// A module's setting in a route (`[[sites.routes]]`), if present.
+    pub fn route_section<T: serde::de::DeserializeOwned>(
+        &self,
+        route: &SiteRoute,
+        key: &str,
+    ) -> anyhow::Result<Option<T>> {
+        self.own_section(route.ext.get(key), "sites.routes", key)
+    }
+
+    fn own_section<T: serde::de::DeserializeOwned>(
+        &self,
+        value: Option<&Spanned<DeValue<'static>>>,
+        table: &str,
+        key: &str,
+    ) -> anyhow::Result<Option<T>> {
+        let Some(value) = value else {
             return Ok(None);
         };
         T::deserialize(toml::de::ValueDeserializer::from(value.clone()))
             .map(Some)
             .map_err(|e| with_input(e, self.ext.source))
-            .with_context(|| format!("sites.{key}"))
+            .with_context(|| format!("{table}.{key}"))
     }
+}
+
+/// Take the modules' keys out of a table, for them to read.
+fn take_keys(
+    table: &mut DeTable<'static>,
+    keys: &[&str],
+) -> BTreeMap<String, Spanned<DeValue<'static>>> {
+    let mut own = BTreeMap::new();
+    for key in keys {
+        if let Some(value) = table.remove(*key) {
+            own.insert(key.to_string(), value);
+        }
+    }
+    own
 }
 
 /// Settings of extension modules, with the text they came from (for error

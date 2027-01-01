@@ -1229,11 +1229,15 @@ pub async fn dispatch(
             }
         }
     };
-    let filters = gw.filters(&site);
+    let filters = gw.filters(&site, route);
     let mut response = if filters.is_empty() {
         serve(req).await
     } else {
-        Box::pin(crate::filters::run(&app, &site, filters, peer, req, serve)).await
+        let handler = gw.handler(&site, route).map(AsRef::as_ref);
+        Box::pin(crate::filters::run(
+            &app, &site, filters, peer, req, handler, serve,
+        ))
+        .await
     };
     if web && site.compress {
         response.extensions_mut().insert(Compress);
@@ -1271,7 +1275,7 @@ pub(crate) async fn dispatch_fast(
     if (web && site.forward_auth.is_some())
         || site.cache.is_some()
         || gw.handler(&site, route).is_some()
-        || !gw.filters(&site).is_empty()
+        || !gw.filters(&site, route).is_empty()
     {
         let ctx = crate::edge_guard::context_for_fast(&gw.app, peer, ip, &site, &req);
         return Box::pin(dispatch_direct(
@@ -1346,7 +1350,7 @@ pub(crate) async fn dispatch_direct(
         return response;
     }
     let handler = gw.handler(&site, route).cloned();
-    let filters = gw.filters(&site);
+    let filters = gw.filters(&site, route);
     if handler.is_none() && site.cache.is_none() && filters.is_empty() {
         let mut response = crate::site_proxy::handle_direct(
             gw.app.clone(),
@@ -1380,7 +1384,7 @@ async fn dispatch_cold(
     mut req: wafi_http::router::Request,
 ) -> Response {
     let web = site.kind_of(route).is_web();
-    let filters = gw.filters(&site);
+    let filters = gw.filters(&site, route);
     // Cold/optional path (custom SiteHandler, cache, or WASM filters): populate
     // ConnectInfo + request_id + extensions identically to the Router path.
     crate::edge_guard::ensure_request_id(&mut ctx);
@@ -1445,7 +1449,11 @@ async fn dispatch_cold(
     let mut response = if filters.is_empty() {
         serve(req).await
     } else {
-        Box::pin(crate::filters::run(&app, &site, filters, peer, req, serve)).await
+        let handler = gw.handler(&site, route).map(AsRef::as_ref);
+        Box::pin(crate::filters::run(
+            &app, &site, filters, peer, req, handler, serve,
+        ))
+        .await
     };
     if web && site.compress {
         response.extensions_mut().insert(Compress);
