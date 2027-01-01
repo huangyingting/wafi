@@ -81,6 +81,10 @@ async fn serve_redirect_inner(
             (cfg, limiter)
         }
     };
+    let send_timeout = app.as_ref().map_or_else(
+        || edge_send_timeout(&Edge::default()),
+        |app| edge_send_timeout(&app.config.edge),
+    );
     tokio::pin!(stop);
 
     loop {
@@ -132,6 +136,8 @@ async fn serve_redirect_inner(
                 conns.spawn(async move {
                     let _permit = permit;
                     let _fd_permit = fd_permit;
+                    // No sweep here: a client that takes nothing is cut off.
+                    let tcp = wafi_http::server::stall::WriteStall::new(tcp, send_timeout);
                     let _ = wafi_http::server::h1::serve(
                         tcp,
                         wafi_http::buf::ConnBuf::new(),
@@ -202,6 +208,10 @@ async fn serve_redirect_inner(
     })
     .await;
     Ok(())
+}
+
+fn edge_send_timeout(edge: &Edge) -> Duration {
+    Duration::from_millis(edge.send_timeout_ms.max(1_000))
 }
 
 #[cfg(test)]

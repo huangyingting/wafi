@@ -211,6 +211,16 @@ The streams of one connection share its thread. The gateway runs one
 single-threaded runtime per core (`edge.per_core_runtime`, on by default),
 where a spawned stream task ran on the connection's thread anyway.
 
+## Connections: stalls, caps and early hints
+
+- **A client holding a response back** (`server/h2/stall.rs`): while a
+  stream's window, the connection's window or the socket keeps response
+  bytes from going out, a clock runs, and each `send_timeout` the client
+  must have taken `min_send_rate` bytes a second. Only the client's part is
+  timed, so event streams need no exemption. HTTP/1.1 (the edge's
+  connection sweep; `server/stall.rs` on the router and redirect listeners)
+  and HTTP/3 bound each write instead: their flow control gives the server
+  no finer grain that a trickling client could exploit.
 ## How it is proven
 
 - L0: differential tests against the replaced `http`, `http-body` and

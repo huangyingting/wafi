@@ -235,6 +235,7 @@ pub(super) fn h2_server_config(
         keepalive_interval: Some(Duration::from_secs(30)),
         keepalive_timeout: Duration::from_secs(20),
         drain_grace: drain,
+        min_send_rate: edge.min_send_rate,
         ..wafi_http::server::h2::H2ServerConfig::from_limits(&edge_limits(edge, false))
     }
 }

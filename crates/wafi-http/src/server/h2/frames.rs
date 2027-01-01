@@ -724,7 +724,7 @@ where
                 pending_trailers: None,
                 body_finished: false,
                 queued_for_write: false,
-                waiting_hook_active: false,
+                stall: None,
                 send_sem: None,
                 driver: Some(slot),
             },

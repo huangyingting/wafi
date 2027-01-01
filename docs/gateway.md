@@ -3306,6 +3306,7 @@ header_read_timeout_ms = 10000     # slowloris
 body_read_timeout_ms = 30000       # slow uploads (408)
 idle_timeout_ms = 60000            # no request in flight (5 s when 80% full)
 send_timeout_ms = 60000            # client stopped reading the response
+min_send_rate = 240                # HTTP/2: bytes a second a client holding a response back must take (0: any progress)
 websocket_idle_timeout_ms = 600000 # no WebSocket traffic either way
 max_header_bytes = 32768           # request line + headers (431 beyond)
 http2_max_concurrent_streams = 128
@@ -3443,6 +3444,15 @@ rss_hard_limit_bytes = 0           # memory above which new requests (503) and T
   `send_timeout_ms` is cut off. This includes HTTP/2 clients that keep their
   flow-control window closed, which would otherwise hold the upstream
   connection.
+  * HTTP/2 also asks for a rate: while the client is what holds a response
+    back (a stream's window, the connection's window, or the socket), it
+    must take `min_send_rate` bytes a second over each `send_timeout_ms`, so
+    a window opened a byte at a time does not keep a stream. A stream held
+    back by its own window is reset (`stream_stall`); a connection held by
+    its window or socket is closed (`send_stall`). A response waiting on its
+    upstream, such as a quiet event stream, is not judged. The admin and
+    health listeners do the same with the defaults (60 s, 240 bytes/s).
+  * HTTP/1.1 and HTTP/3 bound each write by `send_timeout_ms`.
 * **Bans before TLS.** Banned addresses are refused before the TLS
   handshake, which costs the gateway about 0.5 ms of CPU each.
 * **IPv6 clients are counted per /64.** That is what one subscriber gets,
@@ -4446,7 +4456,7 @@ firewall or security group: it has no authentication.
 Key metrics: `wafi_gateway_requests_total`, `wafi_gateway_time_to_first_byte_seconds`,
 `wafi_gateway_tokens_total`, `wafi_gateway_rejected_total{reason}`, `wafi_gateway_waf_matches_total`,
 `wafi_gateway_site_requests_total{site,status}`, `wafi_gateway_connections_rejected_total`,
-`wafi_gateway_connections_closed_total{reason}` (idle, send_stall, websocket_idle,
+`wafi_gateway_connections_closed_total{reason}` (idle, send_stall, stream_stall (an HTTP/2 response stream reset), websocket_idle,
 banned, h2_flood), `wafi_gateway_upstream_healthy{site,upstream}`,
 `wafi_gateway_security_decisions_total{source,action}`,
 `wafi_gateway_security_rule_matches_total{rule,action}`, `wafi_gateway_security_reloads_total`,

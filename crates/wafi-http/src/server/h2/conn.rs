@@ -27,7 +27,7 @@ use super::body::{ConnCmd, H2RecvBody, RecvBodyItem};
 use super::limits::{ClosedReason, H2FingerprintExtractor, RecentlyClosed, TokenBucket};
 use super::{
     DRAIN_PING_OPAQUE, DrainState, GOAWAY_FLUSH_TIMEOUT, H2ServerConfig, H2ServerHooks,
-    IDLE_RELEASE_AFTER, PendingHeaderBlock, StreamEvent, StreamState, TerminalGoAway,
+    IDLE_RELEASE_AFTER, PendingHeaderBlock, StallClock, StreamEvent, StreamState, TerminalGoAway,
     WRITE_BUF_HARD_CAP,
 };
 
@@ -137,11 +137,13 @@ where
     pub(super) read_buf: ConnBuf,
     pub(super) write_buf: PooledBuf,
     pub(super) write_pos: usize,
-    needs_flush: bool,
-    /// Stream IDs currently blocked waiting on a pending socket write.
-    socket_write_waiting: Vec<u32>,
-    /// Stream IDs that contributed response bytes currently queued in `write_buf`.
-    pub(super) streams_in_write_buf: Vec<u32>,
+    pub(super) needs_flush: bool,
+    /// Runs while the socket takes no more of what is to be sent.
+    pub(super) socket_stall: Option<StallClock>,
+    /// Runs while the connection's send window holds responses back.
+    pub(super) window_stall: Option<StallClock>,
+    /// When the earliest stall clock is to be judged.
+    pub(super) stall_deadline: Option<Instant>,
 
     pub(super) config: H2ServerConfig,
     pub(super) hooks: S,
@@ -216,13 +218,8 @@ where
     S: H2ServerHooks,
 {
     fn drop(&mut self) {
-        self.socket_write_waiting.clear();
         // The drivers (handlers) are dropped with the connection.
-        for (sid, mut st) in self.active_streams.drain() {
-            if st.waiting_hook_active {
-                st.waiting_hook_active = false;
-                self.hooks.on_stream_waiting(sid, false);
-            }
+        for _ in self.active_streams.drain() {
             self.hooks.on_stream_end();
         }
     }
@@ -275,8 +272,9 @@ where
             write_buf: PooledBuf::unallocated(),
             write_pos: 0,
             needs_flush: false,
-            socket_write_waiting: Vec::new(),
-            streams_in_write_buf: Vec::new(),
+            socket_stall: None,
+            window_stall: None,
+            stall_deadline: None,
 
             config,
             hooks,
@@ -380,8 +378,6 @@ where
         }
         self.active_streams.shrink_to(0);
         self.write_queue.shrink_to(0);
-        self.socket_write_waiting.shrink_to(0);
-        self.streams_in_write_buf.shrink_to(0);
         if self.pending_headers.is_none() {
             self.decoded_fields.clear();
             self.decoded_fields.shrink_to(0);
@@ -580,7 +576,7 @@ where
                 self.io.flush().await
             };
             let _ = tokio::time::timeout(GOAWAY_FLUSH_TIMEOUT, flush_fut).await;
-            let _ = self.io.shutdown().await;
+            self.shutdown_io().await;
             return Ok(());
         }
 
@@ -596,14 +592,20 @@ where
                     self.write_pos = 0;
                 }
                 let _ = tokio::time::timeout(GOAWAY_FLUSH_TIMEOUT, self.io.flush()).await;
-                let _ = self.io.shutdown().await;
+                self.shutdown_io().await;
                 Ok(())
             }
             Err(e) => {
-                let _ = self.io.shutdown().await;
+                self.shutdown_io().await;
                 Err(e)
             }
         }
+    }
+
+    /// Shuts the transport down, not waiting on a peer that reads nothing
+    /// (TLS writes its close there).
+    async fn shutdown_io(&mut self) {
+        let _ = tokio::time::timeout(GOAWAY_FLUSH_TIMEOUT, self.io.shutdown()).await;
     }
 
     fn desired_read_spare(&self) -> usize {
@@ -628,7 +630,6 @@ where
         while self.write_pos < self.write_buf.len() {
             match Pin::new(&mut self.io).poll_write(cx, &self.write_buf[self.write_pos..]) {
                 Poll::Ready(Ok(0)) => {
-                    self.clear_socket_write_waiting();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "write zero bytes to HTTP/2 transport",
@@ -638,13 +639,13 @@ where
                     self.write_pos += n;
                     self.needs_flush = true;
                     wrote_any = true;
+                    if let Some(clock) = &mut self.socket_stall {
+                        clock.sent += n as u64;
+                    }
                 }
-                Poll::Ready(Err(e)) => {
-                    self.clear_socket_write_waiting();
-                    return Poll::Ready(Err(e));
-                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => {
-                    self.mark_socket_write_waiting();
+                    self.hold_socket_stall();
                     return if wrote_any {
                         Poll::Ready(Ok(true))
                     } else {
@@ -657,18 +658,18 @@ where
         if self.write_pos > 0 {
             self.write_buf.clear();
             self.write_pos = 0;
-            self.streams_in_write_buf.clear();
-            self.clear_socket_write_waiting();
         }
 
         if self.needs_flush {
             match Pin::new(&mut self.io).poll_flush(cx) {
                 Poll::Ready(Ok(())) => {
                     self.needs_flush = false;
+                    self.socket_stall = None;
                     return Poll::Ready(Ok(true));
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => {
+                    self.hold_socket_stall();
                     return if wrote_any {
                         Poll::Ready(Ok(true))
                     } else {
@@ -681,28 +682,12 @@ where
         Poll::Ready(Ok(wrote_any))
     }
 
-    fn mark_socket_write_waiting(&mut self) {
-        for &sid in &self.streams_in_write_buf {
-            if let Some(st) = self.active_streams.get_mut(&sid)
-                && !st.waiting_hook_active
-            {
-                st.set_waiting(sid, true, &self.hooks);
-                self.socket_write_waiting.push(sid);
-            }
-        }
-    }
-
-    pub(super) fn clear_socket_write_waiting(&mut self) {
-        for sid in self.socket_write_waiting.drain(..) {
-            if let Some(st) = self.active_streams.get_mut(&sid) {
-                // Only clear if not also blocked on flow-control window.
-                let fc_blocked = !st.pending_data.is_empty()
-                    && (self.conn_send_window <= 0 || st.send_window <= 0);
-                if !fc_blocked {
-                    st.set_waiting(sid, false, &self.hooks);
-                }
-            }
-        }
+    fn hold_socket_stall(&mut self) {
+        StallClock::hold(
+            &mut self.socket_stall,
+            &mut self.stall_deadline,
+            &self.config,
+        );
     }
 
     fn should_exit_cleanly(&self) -> bool {
@@ -803,6 +788,9 @@ where
         if let Some(since) = self.idle_since {
             consider(since + IDLE_RELEASE_AFTER);
         }
+        if let Some(deadline) = self.stall_deadline {
+            consider(deadline);
+        }
         earliest
     }
 
@@ -852,6 +840,13 @@ where
                     self.done = true;
                     return;
                 }
+            }
+        }
+
+        if self.stall_deadline.is_some_and(|deadline| now >= deadline) {
+            self.judge_stalls(now);
+            if self.terminal_goaway.is_some() || self.done {
+                return;
             }
         }
 

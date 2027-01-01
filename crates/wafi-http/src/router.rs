@@ -26,6 +26,7 @@ use crate::body::{Body, to_bytes};
 use crate::buf::ConnBuf;
 use crate::server::h1::{NoopHooks, ServerConfig};
 use crate::server::h2::{H2ServerConfig, NoopH2Hooks};
+use crate::server::stall::WriteStall;
 use crate::sse::{Event, Sse};
 
 /// HTTP request with WaFi's zero-boxing [`Body`].
@@ -1946,6 +1947,7 @@ where
                         )
                         .await;
                     } else {
+                        let tcp = WriteStall::new(tcp, h2_cfg.send_timeout);
                         let _ = crate::server::h1::serve(
                             tcp,
                             buf,

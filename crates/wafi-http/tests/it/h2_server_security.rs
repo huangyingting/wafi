@@ -30,8 +30,8 @@ struct RecordingHooks {
     stream_starts: AtomicUsize,
     stream_ends: AtomicUsize,
     floods: AtomicUsize,
-    waiting_true: AtomicUsize,
-    waiting_false: AtomicUsize,
+    connection_stalls: AtomicUsize,
+    stream_stalls: AtomicUsize,
     fingerprints: Mutex<Vec<String>>,
 }
 
@@ -55,12 +55,12 @@ impl SharedHooks {
         self.0.floods.load(Ordering::SeqCst)
     }
 
-    fn waiting_true(&self) -> usize {
-        self.0.waiting_true.load(Ordering::SeqCst)
+    fn connection_stalls(&self) -> usize {
+        self.0.connection_stalls.load(Ordering::SeqCst)
     }
 
-    fn waiting_false(&self) -> usize {
-        self.0.waiting_false.load(Ordering::SeqCst)
+    fn stream_stalls(&self) -> usize {
+        self.0.stream_stalls.load(Ordering::SeqCst)
     }
 
     fn fingerprints(&self) -> Vec<String> {
@@ -77,11 +77,11 @@ impl H2ServerHooks for SharedHooks {
         self.0.stream_ends.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn on_stream_waiting(&self, _stream_id: u32, waiting: bool) {
-        if waiting {
-            self.0.waiting_true.fetch_add(1, Ordering::SeqCst);
+    fn on_send_stall(&self, connection: bool) {
+        if connection {
+            self.0.connection_stalls.fetch_add(1, Ordering::SeqCst);
         } else {
-            self.0.waiting_false.fetch_add(1, Ordering::SeqCst);
+            self.0.stream_stalls.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -1054,7 +1054,7 @@ async fn invalid_preface_and_first_frame_not_settings() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Large Streaming Bodies + Flow-Control Backpressure + on_stream_waiting
+// 2. Large Streaming Bodies + Flow-Control Backpressure
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1230,15 +1230,7 @@ async fn large_streaming_request_and_response_with_small_windows() {
         "server must send stream WINDOW_UPDATE"
     );
     assert!(saw_server_conn_wu, "server must send conn WINDOW_UPDATE");
-    assert!(
-        hooks.waiting_true() > 0,
-        "server should report on_stream_waiting(true) when blocked on client window"
-    );
-    assert_eq!(
-        hooks.waiting_true(),
-        hooks.waiting_false(),
-        "on_stream_waiting true/false must be balanced"
-    );
+    assert_eq!(hooks.stream_stalls() + hooks.connection_stalls(), 0);
 
     drop(client);
     task.await.unwrap().unwrap();
@@ -3371,11 +3363,6 @@ async fn deterministic_wire_fuzzing_zero_panics() {
             hooks.ends(),
             "fuzz trial {trial}: unbalanced stream hooks"
         );
-        assert_eq!(
-            hooks.waiting_true(),
-            hooks.waiting_false(),
-            "fuzz trial {trial}: unbalanced waiting hooks"
-        );
     }
 }
 
@@ -3705,25 +3692,226 @@ async fn two_requests_with_a_tiny_window(client: &mut RawH2Client<tokio::io::Dup
     client.send_raw(&out).await;
 }
 
-#[tokio::test]
-async fn every_window_starved_stream_is_reported_waiting() {
-    let hooks = SharedHooks::new();
-    let (io, _drain, server_task) = spawn_server(
-        H2ServerConfig::default(),
-        vec![],
-        hooks.clone(),
-        echo_handler,
-    );
-    let mut client = RawH2Client::new(io);
-    two_requests_with_a_tiny_window(&mut client).await;
-    let mut data_frames = 0;
-    while data_frames < 2 {
-        if let Frame::Data { .. } = client.read_frame().await.expect("response") {
-            data_frames += 1;
+/// A stall clock short enough to test.
+fn stall_config(min_send_rate: u32) -> H2ServerConfig {
+    H2ServerConfig {
+        send_timeout: Duration::from_millis(400),
+        min_send_rate,
+        ..H2ServerConfig::default()
+    }
+}
+
+fn large_handler(
+    len: usize,
+) -> impl Fn(Request<H2RecvBody>) -> std::future::Ready<Response<Body>> + Clone {
+    move |_req| std::future::ready(Response::new(Body::from(vec![b'a'; len])))
+}
+
+fn get_headers(path: &'static [u8]) -> [(&'static [u8], &'static [u8]); 4] {
+    [
+        (b":method", b"GET"),
+        (b":scheme", b"https"),
+        (b":authority", b"stall.test"),
+        (b":path", path),
+    ]
+}
+
+/// The next stream reset, passing other frames by.
+async fn next_reset(client: &mut RawH2Client<tokio::io::DuplexStream>) -> (u32, ErrorCode) {
+    loop {
+        if let Frame::RstStream {
+            stream_id,
+            error_code,
+        } = client.read_frame().await.expect("a reset before EOF")
+        {
+            return (stream_id, error_code);
         }
     }
-    // The stall sweep only closes what is reported.
-    assert_eq!(hooks.waiting_true(), 2);
+}
+
+#[tokio::test]
+async fn every_window_starved_stream_is_ended_at_the_send_timeout() {
+    // Regression: the fairness break could leave a stream just as it used up
+    // its window, and nothing judged it again.
+    let hooks = SharedHooks::new();
+    let (io, _drain, server_task) =
+        spawn_server(stall_config(0), vec![], hooks.clone(), echo_handler);
+    let mut client = RawH2Client::new(io);
+    two_requests_with_a_tiny_window(&mut client).await;
+    let mut reset = vec![next_reset(&mut client).await, next_reset(&mut client).await];
+    reset.sort_by_key(|r| r.0);
+    assert_eq!(reset, vec![(1, ErrorCode::Cancel), (3, ErrorCode::Cancel)]);
+    assert_eq!(hooks.stream_stalls(), 2);
+    assert_eq!(hooks.connection_stalls(), 0);
+    drop(client);
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn a_window_opened_a_byte_at_a_time_ends_the_stream() {
+    let hooks = SharedHooks::new();
+    let (io, _drain, server_task) = spawn_server(
+        stall_config(10_000),
+        vec![],
+        hooks.clone(),
+        large_handler(100_000),
+    );
+    let mut client = RawH2Client::new(io);
+    client
+        .send_preface_and_settings(&[Setting::InitialWindowSize(0)])
+        .await;
+    client.send_headers(1, &get_headers(b"/"), true).await;
+    // A byte of credit every 40 ms: progress, but not at the rate asked.
+    let reset = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            client.send_window_update(1, 1).await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            while let Ok(frame) =
+                tokio::time::timeout(Duration::from_millis(5), client.read_frame()).await
+            {
+                if let Frame::RstStream { error_code, .. } = frame.expect("frame before EOF") {
+                    return error_code;
+                }
+            }
+        }
+    })
+    .await
+    .expect("a trickled stream was not ended");
+    assert_eq!(reset, ErrorCode::Cancel);
+    assert_eq!(hooks.stream_stalls(), 1);
+    drop(client);
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn a_window_opened_above_the_rate_is_served_whole() {
+    let hooks = SharedHooks::new();
+    let (io, _drain, server_task) = spawn_server(
+        stall_config(1_000),
+        vec![],
+        hooks.clone(),
+        large_handler(3_000),
+    );
+    let mut client = RawH2Client::new(io);
+    client
+        .send_preface_and_settings(&[Setting::InitialWindowSize(0)])
+        .await;
+    client.send_headers(1, &get_headers(b"/"), true).await;
+    // 200 bytes every 60 ms (over 3 000 a second) for longer than one period.
+    let mut body = Vec::new();
+    loop {
+        client.send_window_update(1, 200).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let mut ended = false;
+        while let Ok(Some(frame)) =
+            tokio::time::timeout(Duration::from_millis(5), client.read_frame()).await
+        {
+            match frame {
+                Frame::Data {
+                    data, end_stream, ..
+                } => {
+                    body.extend_from_slice(&data);
+                    ended |= end_stream;
+                }
+                Frame::RstStream { error_code, .. } => panic!("reset: {error_code:?}"),
+                _ => {}
+            }
+        }
+        if ended {
+            break;
+        }
+    }
+    assert_eq!(body.len(), 3_000);
+    assert_eq!(hooks.stream_stalls() + hooks.connection_stalls(), 0);
+    drop(client);
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn a_connection_window_left_closed_ends_the_connection() {
+    let hooks = SharedHooks::new();
+    let (io, _drain, server_task) = spawn_server(
+        stall_config(240),
+        vec![],
+        hooks.clone(),
+        large_handler(200_000),
+    );
+    let mut client = RawH2Client::new(io);
+    // Wide stream windows, the connection window never replenished.
+    client
+        .send_preface_and_settings(&[Setting::InitialWindowSize(1_000_000)])
+        .await;
+    client.send_headers(1, &get_headers(b"/"), true).await;
+    let mut code = None;
+    let mut body = 0;
+    while let Some(frame) = client.read_frame().await {
+        match frame {
+            Frame::Data { data, .. } => body += data.len(),
+            Frame::GoAway { error_code, .. } => code = Some(error_code),
+            _ => {}
+        }
+    }
+    assert_eq!(body, 65_535);
+    assert_eq!(code, Some(ErrorCode::NoError));
+    assert_eq!(hooks.connection_stalls(), 1);
+    server_task.await.unwrap().unwrap();
+    assert_eq!(hooks.starts(), hooks.ends());
+}
+
+#[tokio::test]
+async fn a_socket_left_unread_ends_the_connection() {
+    let hooks = SharedHooks::new();
+    let (io, _drain, server_task) = spawn_server(
+        stall_config(240),
+        vec![],
+        hooks.clone(),
+        large_handler(1_000_000),
+    );
+    let mut client = RawH2Client::new(io);
+    let mut out = CONNECTION_PREFACE.to_vec();
+    frame::write_settings(&mut out, &[Setting::InitialWindowSize(MAX_WINDOW_SIZE)]);
+    frame::write_window_update(&mut out, 0, MAX_WINDOW_SIZE - 65_535);
+    let block = client.encode_headers_block(&get_headers(b"/"));
+    frame::write_headers_frame(&mut out, 1, &block, true, true);
+    client.send_raw(&out).await;
+    // Nothing is read: the socket fills and stays full.
+    tokio::time::timeout(Duration::from_secs(8), server_task)
+        .await
+        .expect("an unread connection was kept")
+        .unwrap()
+        .unwrap();
+    assert_eq!(hooks.connection_stalls(), 1);
+    assert_eq!(hooks.starts(), hooks.ends());
+}
+
+#[tokio::test]
+async fn a_response_waiting_on_its_handler_is_not_judged() {
+    // Server-sent events: long quiet spells between chunks, each taken.
+    let hooks = SharedHooks::new();
+    let (io, _drain, server_task) = spawn_server(
+        stall_config(1_000_000),
+        vec![],
+        hooks.clone(),
+        |_req: Request<H2RecvBody>| async {
+            let (tx, rx) = mpsc::channel::<Result<BodyFrame<Bytes>, BodyError>>(1);
+            tokio::spawn(async move {
+                for _ in 0..3 {
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    let chunk = Bytes::from_static(b"data: tick\n\n");
+                    if tx.send(Ok(BodyFrame::data(chunk))).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            Response::new(Body::from_frame_channel(rx))
+        },
+    );
+    let mut client = RawH2Client::new(io);
+    client.handshake().await;
+    client.send_headers(1, &get_headers(b"/events"), true).await;
+    let (_, body, _) = client.read_complete_response(1).await;
+    assert_eq!(body.len(), 3 * b"data: tick\n\n".len());
+    assert_eq!(hooks.stream_stalls() + hooks.connection_stalls(), 0);
     drop(client);
     let _ = server_task.await;
 }

@@ -20,8 +20,8 @@ use super::body::{H2RecvBody, RecvBodyItem};
 use super::conn::{Connection, DriverShared, lock};
 use super::limits::ClosedReason;
 use super::{
-    DrainState, H2ServerHooks, RESPONSE_CHUNK_PERMITS, ResponseHead, StreamEvent, TerminalGoAway,
-    WRITE_BUF_HIGH_WATER, encode_response_headers, encode_response_trailers,
+    DrainState, H2ServerHooks, RESPONSE_CHUNK_PERMITS, ResponseHead, StallClock, StreamEvent,
+    TerminalGoAway, WRITE_BUF_HIGH_WATER, encode_response_headers, encode_response_trailers,
 };
 
 impl<IO, S, F, Fut, B, D> Connection<IO, S, F, Fut, B, D>
@@ -244,8 +244,6 @@ where
                 continue;
             }
 
-            let mut stream_wrote = false;
-
             // 1. Write response HEADERS (coalesced with END_STREAM if empty body).
             if !st.headers_sent
                 && let Some(head) = st.pending_head.take()
@@ -268,7 +266,6 @@ where
                     self.peer_max_frame_size,
                 );
                 st.headers_sent = true;
-                stream_wrote = true;
                 wrote_any = true;
                 if end_stream_on_headers {
                     st.local_end_stream = true;
@@ -286,8 +283,6 @@ where
                 if avail <= 0 {
                     break;
                 }
-                st.set_waiting(sid, false, &self.hooks);
-
                 let max_send = (avail as usize).min(max_frame).max(1);
                 let (chunk, releases_permit) = st.pending_data.pop_front().unwrap();
                 let send_bytes = if chunk.len() <= max_send {
@@ -308,7 +303,12 @@ where
                 frame::write_data_frame(&mut self.write_buf, sid, &send_bytes, is_last);
                 self.conn_send_window -= send_bytes.len() as i64;
                 st.send_window -= send_bytes.len() as i64;
-                stream_wrote = true;
+                if let Some(clock) = &mut st.stall {
+                    clock.sent += send_bytes.len() as u64;
+                }
+                if let Some(clock) = &mut self.window_stall {
+                    clock.sent += send_bytes.len() as u64;
+                }
                 wrote_any = true;
                 frames_written_this_turn += 1;
 
@@ -329,8 +329,19 @@ where
                 && !st.local_end_stream
                 && !st.pending_data.is_empty()
                 && self.conn_send_window.min(st.send_window) <= 0;
-            if window_starved && !self.read_eof {
-                st.set_waiting(sid, true, &self.hooks);
+            if st.pending_data.is_empty() {
+                st.stall = None;
+            } else if window_starved && !self.read_eof {
+                if st.send_window <= 0 {
+                    StallClock::hold(&mut st.stall, &mut self.stall_deadline, &self.config);
+                }
+                if self.conn_send_window <= 0 {
+                    StallClock::hold(
+                        &mut self.window_stall,
+                        &mut self.stall_deadline,
+                        &self.config,
+                    );
+                }
             }
 
             // 3. Write trailers or empty END_STREAM DATA when body finished.
@@ -339,7 +350,6 @@ where
                 && st.pending_data.is_empty()
                 && st.body_finished
             {
-                st.set_waiting(sid, false, &self.hooks);
                 if let Some(trailers) = st.pending_trailers.take() {
                     self.hpack_encode_buf.clear();
                     encode_response_trailers(
@@ -362,7 +372,6 @@ where
                     frame::write_data_frame(&mut self.write_buf, sid, &[], true);
                 }
                 st.local_end_stream = true;
-                stream_wrote = true;
                 wrote_any = true;
             }
 
@@ -380,14 +389,6 @@ where
                 && st.has_pending_write()
                 && (st.pending_data.is_empty()
                     || (self.conn_send_window > 0 && st.send_window > 0));
-
-            if stream_wrote
-                && !both_ended
-                && !reset_dropped_upload
-                && !self.streams_in_write_buf.contains(&sid)
-            {
-                self.streams_in_write_buf.push(sid);
-            }
 
             if both_ended {
                 self.close_stream(sid, ClosedReason::RemoteEnded, false);
@@ -465,7 +466,6 @@ where
                 }
                 self.abort_driver(st.driver.take());
             }
-            st.set_waiting(stream_id, false, &self.hooks);
             self.hooks.on_stream_end();
         }
         // Only server-reset reasons are ever queried on late client frames;
@@ -480,9 +480,8 @@ where
     }
 
     pub(super) fn abort_all_active_streams(&mut self) {
-        self.clear_socket_write_waiting();
         let mut streams = std::mem::take(&mut self.active_streams);
-        for (sid, mut st) in streams.drain() {
+        for (_, mut st) in streams.drain() {
             if let Some(tx) = st.body_tx.take() {
                 let _ = tx.send(RecvBodyItem::Error(BodyError::new(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
@@ -490,10 +489,6 @@ where
                 ))));
             }
             self.abort_driver(st.driver.take());
-            if st.waiting_hook_active {
-                st.waiting_hook_active = false;
-                self.hooks.on_stream_waiting(sid, false);
-            }
             self.hooks.on_stream_end();
         }
         self.active_streams = streams;

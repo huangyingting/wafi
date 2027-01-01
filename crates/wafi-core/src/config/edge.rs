@@ -321,6 +321,11 @@ pub struct Edge {
     /// Close connections whose client has not taken response data for this
     /// long (slow-read attacks hold upstream connections otherwise).
     pub send_timeout_ms: u64,
+    /// HTTP/2: the response bytes a second a client must take, over each
+    /// `send_timeout_ms`, while it is what holds a response back (its flow
+    /// control windows or socket); a window opened a byte at a time fails
+    /// it. 0: any progress will do.
+    pub min_send_rate: u32,
     /// Close WebSockets with no traffic either way for this long.
     pub websocket_idle_timeout_ms: u64,
     /// Proxies or CDNs in front of the gateway (addresses or CIDRs). For
@@ -371,6 +376,7 @@ impl Default for Edge {
             tls_tickets_per_connection: 2,
             tls_prefer_aes128: true,
             send_timeout_ms: 60_000,
+            min_send_rate: 240,
             websocket_idle_timeout_ms: 600_000,
             trusted_proxies: Vec::new(),
             client_ip_header: "x-forwarded-for".into(),

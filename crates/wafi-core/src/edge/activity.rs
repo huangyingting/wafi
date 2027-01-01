@@ -1,11 +1,9 @@
 //! What each connection is doing, and closing those that only hold a slot.
 
-use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
@@ -176,10 +174,9 @@ pub struct Activity {
     last_io: AtomicU64,
     /// Upgraded to a WebSocket: judged by traffic, not by requests.
     pub(super) upgraded: AtomicBool,
-    /// Per HTTP/2 stream waiting on client flow control or socket write:
-    /// timestamp (ms) when the stall began.
-    pub(super) h2_waiting: Mutex<HashMap<u32, u64>>,
-    /// The same for the HTTP/1 response (one at a time).
+    /// When the HTTP/1 response's current write began (one at a time), 0
+    /// between writes. HTTP/2 judges its own stalls
+    /// (`wafi_http::server::h2`).
     pub(super) handed: AtomicU64,
     closed: AtomicBool,
     waker: wafi_common::future::AtomicWaker,
@@ -197,7 +194,6 @@ impl Activity {
             idle_since: AtomicU64::new(now),
             last_io: AtomicU64::new(now),
             upgraded: AtomicBool::new(false),
-            h2_waiting: Mutex::new(HashMap::new()),
             handed: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             waker: wafi_common::future::AtomicWaker::new(),
@@ -287,15 +283,8 @@ impl Connections {
                     .then_some(2)
             } else if a.active.load(Ordering::Acquire) == 0 {
                 (now.saturating_sub(a.idle_since.load(Ordering::Relaxed)) > idle_limit).then_some(0)
-            } else if stalled(a.handed.load(Ordering::Relaxed)) {
-                Some(1)
             } else {
-                a.h2_waiting
-                    .lock()
-                    .unwrap()
-                    .values()
-                    .any(|&since| stalled(since))
-                    .then_some(1)
+                stalled(a.handed.load(Ordering::Relaxed)).then_some(1)
             };
             if let Some(reason) = reason {
                 a.close();

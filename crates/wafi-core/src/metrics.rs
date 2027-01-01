@@ -154,7 +154,7 @@ impl Metrics {
         let connections_closed = IntCounterVec::new(
             Opts::new(
                 "connections_closed_total",
-                "Connections closed by the gateway: idle, send_stall, websocket_idle, banned (refused before TLS), h2_flood",
+                "Connections closed by the gateway: idle, send_stall, websocket_idle, banned (refused before TLS), h2_flood; stream_stall counts HTTP/2 response streams reset",
             ),
             &["reason"],
         )

@@ -48,11 +48,13 @@ mod conn;
 mod frames;
 mod limits;
 mod send;
+mod stall;
 
 pub use body::H2RecvBody;
 use body::RecvBodyItem;
 use conn::Connection;
 use send::drive_handler;
+use stall::StallClock;
 
 /// Soft write-buffer high-water mark before pausing new DATA framing.
 const WRITE_BUF_HIGH_WATER: usize = 64 * 1024;
@@ -113,6 +115,13 @@ pub struct H2ServerConfig {
     pub keepalive_timeout: Duration,
     pub header_read_timeout: Duration,
     pub drain_grace: Duration,
+    /// How long a response may be held back by its client without the
+    /// progress `min_send_rate` asks before its stream (or, when the socket
+    /// or connection window is the cause, the connection) is ended.
+    pub send_timeout: Duration,
+    /// Response bytes a second the client must take while it holds a
+    /// response back, over each `send_timeout`; 0: any progress will do.
+    pub min_send_rate: u32,
 }
 
 impl Default for H2ServerConfig {
@@ -134,6 +143,8 @@ impl Default for H2ServerConfig {
             keepalive_timeout: Duration::from_secs(20),
             header_read_timeout: Duration::from_secs(15),
             drain_grace: Duration::from_secs(30),
+            send_timeout: Duration::from_secs(60),
+            min_send_rate: 240,
         }
     }
 }
@@ -148,6 +159,7 @@ impl H2ServerConfig {
             max_header_list_size: limits.max_field_section_size,
             max_fields: limits.max_fields,
             header_read_timeout: limits.header_read_timeout,
+            send_timeout: limits.send_timeout,
             ..Self::default()
         }
     }
@@ -180,7 +192,9 @@ impl H2ServerConfig {
 pub trait H2ServerHooks: Send + Sync + 'static {
     fn on_stream_start(&self) {}
     fn on_stream_end(&self) {}
-    fn on_stream_waiting(&self, _stream_id: u32, _waiting: bool) {}
+    /// A response its client held back was ended: the connection, or one
+    /// stream.
+    fn on_send_stall(&self, _connection: bool) {}
     fn on_h2_flood(&self) {}
     /// A request or the connection refused (`crate::error::Kind`).
     fn on_refused(&self, _kind: crate::error::Kind) {}
@@ -352,7 +366,8 @@ struct StreamState {
     pending_trailers: Option<HeaderMap>,
     body_finished: bool,
     queued_for_write: bool,
-    waiting_hook_active: bool,
+    /// Runs while the stream's own send window holds its response back.
+    stall: Option<StallClock>,
     /// The response's chunk permits (a streamed response only).
     send_sem: Option<Arc<Semaphore>>,
     /// The slot of the stream's driver while it runs (`Connection::drivers`).
@@ -400,14 +415,6 @@ impl ChunkQueue {
 }
 
 impl StreamState {
-    #[inline]
-    fn set_waiting(&mut self, stream_id: u32, waiting: bool, hooks: &impl H2ServerHooks) {
-        if self.waiting_hook_active != waiting {
-            self.waiting_hook_active = waiting;
-            hooks.on_stream_waiting(stream_id, waiting);
-        }
-    }
-
     #[inline]
     fn has_pending_write(&self) -> bool {
         if self.local_end_stream {

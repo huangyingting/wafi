@@ -12,6 +12,8 @@ use super::activity::now_ms;
 #[derive(Clone)]
 pub(crate) struct EdgeCounters {
     flooded: wafi_common::metrics::IntCounter,
+    send_stall: wafi_common::metrics::IntCounter,
+    stream_stall: wafi_common::metrics::IntCounter,
     refused: Arc<[(&'static str, wafi_common::metrics::IntCounter)]>,
 }
 
@@ -33,6 +35,12 @@ impl EdgeCounters {
         ];
         Self {
             flooded: metrics.connections_closed.with_label_values(&["h2_flood"]),
+            send_stall: metrics
+                .connections_closed
+                .with_label_values(&["send_stall"]),
+            stream_stall: metrics
+                .connections_closed
+                .with_label_values(&["stream_stall"]),
             refused: kinds
                 .iter()
                 .map(|kind| {
@@ -129,13 +137,11 @@ impl wafi_http::server::h2::H2ServerHooks for EdgeH2Hooks {
         }
     }
 
-    #[inline]
-    fn on_stream_waiting(&self, stream_id: u32, waiting: bool) {
-        let mut map = self.activity.h2_waiting.lock().unwrap();
-        if waiting {
-            map.insert(stream_id, now_ms());
+    fn on_send_stall(&self, connection: bool) {
+        if connection {
+            self.counters.send_stall.inc();
         } else {
-            map.remove(&stream_id);
+            self.counters.stream_stall.inc();
         }
     }
 
