@@ -1980,7 +1980,11 @@ so the order is always right:
    their findings count in it;
 7. the rules recording what a capability in `detect` would have blocked
    (210101–210114, `modes-*.conf`), after the blocking evaluations;
-8. `rules`, your rule files.
+8. `rules`, your rule files;
+9. `limits.conf`: 200015 (phase 1) and 200005 (phase 2) refuse, with 400, a
+   request whose regex search ended without an answer (a pattern with
+   look-arounds or back-references past `SecPcreMatchLimit`, or one a macro
+   made that does not compile).
 
 The built-in files are in `crates/wafi-core/waf/`. `semantic = false`
 leaves the semantic rules out of every scope; one scope leaves them out

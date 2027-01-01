@@ -86,6 +86,9 @@ pub mod builtin {
     /// Engine settings: body access and processors, and the body-error
     /// rules of modsecurity.conf-recommended (200002-200016).
     pub const ENGINE: &str = include_str!("../waf/engine.conf");
+    /// 200005 and 200015, refusing a request a regex search gave up on:
+    /// after every other rule.
+    pub const LIMITS: &str = include_str!("../waf/limits.conf");
     /// The semantic engine's rules (210001-210033, the ids of engine.conf's
     /// CSP report rules among them).
     pub const SEMANTIC: &str = include_str!("../waf/semantic.conf");
@@ -242,8 +245,9 @@ pub struct RequestHead<'a> {
 /// Real detections are CRS rules 911100–944999 (requests) and 950100–956999
 /// (responses) whose last three digits are at least 100; lower suffixes are
 /// paranoia-level markers, 949xxx/959xxx the scoring bookkeeping. The
-/// request-body checks of engine.conf (200002–200016, the ids of
-/// modsecurity.conf-recommended) and the semantic rules' verdicts
+/// request-body checks of engine.conf and the regex limits of limits.conf
+/// (200002–200016, the ids of modsecurity.conf-recommended) and the
+/// semantic rules' verdicts
 /// (210004/210005: a finding, 210101/210102 the same in `detect`; with
 /// `block_at = "high"`, 210015/210016 for a budget hit and 210103/210104
 /// recording a Medium finding; their inspection rules 210001–210003 also log incomplete inspections, which
@@ -482,6 +486,7 @@ impl Waf {
         for path in &config.rules {
             include(&mut out, path)?;
         }
+        push(&mut out, builtin::LIMITS);
         Ok(out)
     }
 
@@ -1632,6 +1637,37 @@ mod tests {
             assert_eq!(kept.is_some(), blocked, "x-skip {skip}");
             assert_eq!(kept, replayed);
         }
+    }
+
+    /// A search the backtracking matcher gives up on refuses the request, in
+    /// either request phase and after the operator's own rules.
+    #[test]
+    fn a_pattern_past_its_step_limit_refuses_the_request() {
+        let rules = wafi_common::scratch::Scratch::file("wafi-pcre-limit", "conf");
+        std::fs::write(
+            &rules,
+            "SecPcreMatchLimit 1000\n\
+             SecRule REQUEST_HEADERS:X-Probe \"@rx (?<!x)attack\" \"id:1,phase:1,deny,status:403\"\n\
+             SecRule ARGS:q \"@rx (?<!x)attack\" \"id:2,phase:2,deny,status:403\"\n",
+        )
+        .unwrap();
+        let waf = Waf::load(&WafConfig::bare(vec![rules.to_path_buf()]), 1 << 20, "").unwrap();
+        let form = headers(&[("content-type", "application/x-www-form-urlencoded")]);
+        let post = head("POST", "/submit", &form);
+        let refused = |v: Option<Verdict>| v.map(|v| (v.status, v.rules, v.detect_only));
+        assert_eq!(waf.check_body(&post, b"q=xattack"), None);
+        let long = format!("q={}attack", "a".repeat(5000));
+        assert_eq!(
+            refused(waf.check_body(&post, long.as_bytes())),
+            Some((400, vec!["200005".to_string()], false))
+        );
+        let probe = format!("{}attack", "a".repeat(5000));
+        let mut h = headers(&[]);
+        h.insert("x-probe", probe.parse().unwrap());
+        assert_eq!(
+            refused(waf.check_head(&head("GET", "/", &h))),
+            Some((400, vec!["200015".to_string()], false))
+        );
     }
 
     #[test]

@@ -322,6 +322,7 @@ flowchart TD
     BC --> CS["5 crs-semantic.conf: how the CRS and the semantic rules decide together"]
     CS --> CRS["6 CRS rule files, semantic.conf just before REQUEST-949, detect-mode markers after"]
     CRS --> OR["7 Operator's rules files"]
+    OR --> LIM["8 limits.conf: regex searches without an answer"]
 ```
 
 1. `crates/wafi-core/waf/engine.conf` (built in): engine settings, body
@@ -359,6 +360,9 @@ flowchart TD
    `detect` mode would have blocked (`waf/modes-*.conf`, 210101, 210102
    and 210111–210114).
 7. The operator's `rules` files.
+8. `crates/wafi-core/waf/limits.conf` (built in, last): 200015 (phase 1)
+   and 200005 (phase 2) refuse a request whose regex search ended without an
+   answer.
 
 Rule 210011 is the fallback for bodies the parsers could not read: when
 `REQBODY_ERROR` is set, it runs the semantic engine over the raw
