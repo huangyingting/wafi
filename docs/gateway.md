@@ -295,9 +295,9 @@ Docker lets a non-root user bind ports below 1024 inside the container;
 Kubernetes does not by default (set the `net.ipv4.ip_unprivileged_port_start`
 sysctl to 0, or listen on high ports behind a Service). The CRS in the image
 changes with the image (`waf update-crs` is for installs on a host), and
-`/usr/share/doc/wafi` holds the example configurations and licences. `wafi-xdp`
-and plugins' `.wasm` files are used as on a host; the XDP filter needs the
-host network and capabilities and is meant for host installs.
+`/usr/share/doc/wafi` holds the example configurations and licences. Plugins
+work as on a host (mount their `.wasm` files); the XDP filter (`wafi-xdp`)
+needs the host's network and capabilities and is meant for host installs.
 
 ## Configuration
 
