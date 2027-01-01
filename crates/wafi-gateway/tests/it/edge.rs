@@ -182,6 +182,40 @@ async fn tls_with_certificate_files() {
             .await
             .is_err()
     );
+    // Handshakes are counted by outcome, and the certificate's expiry shown.
+    let sample = |metrics: &str, parts: &[&str]| -> Option<i64> {
+        let line = metrics
+            .lines()
+            .find(|l| !l.starts_with('#') && parts.iter().all(|p| l.contains(p)))?;
+        line.rsplit(' ').next()?.parse().ok()
+    };
+    let ok = [
+        "wafi_gateway_tls_handshakes_total",
+        "listener=\"https\"",
+        "result=\"ok\"",
+        "resumed=\"no\"",
+        "version=\"1.3\"",
+    ];
+    let failed = [
+        "wafi_gateway_tls_handshakes_total",
+        "listener=\"https\"",
+        "result=\"failed\"",
+    ];
+    for _ in 0..100 {
+        if sample(&running._app.metrics.render(), &failed) > Some(0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let metrics = running._app.metrics.render();
+    assert!(sample(&metrics, &ok) >= Some(1), "{metrics}");
+    assert!(sample(&metrics, &failed) >= Some(1), "{metrics}");
+    let expiry = [
+        "wafi_gateway_tls_certificate_expiry_seconds",
+        "name=\"localhost\"",
+        "source=\"files\"",
+    ];
+    assert!(sample(&metrics, &expiry) > Some(86_400), "{metrics}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

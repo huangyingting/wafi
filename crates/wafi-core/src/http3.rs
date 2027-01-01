@@ -89,6 +89,7 @@ pub async fn serve(
         .metrics
         .connections_closed
         .with_label_values(&["banned"]);
+    let handshakes = crate::edge::Handshakes::new(&app.metrics, "http3");
     tracing::info!(listen = %endpoint.local_addr()?, "serving HTTP/3");
     let (drain_tx, drain_rx) = tokio::sync::watch::channel(false);
     let mut connections = tokio::task::JoinSet::new();
@@ -124,9 +125,10 @@ pub async fn serve(
                 };
                 let (app, router, drain, limiter) = (app.clone(), router.clone(), drain_rx.clone(), limiter.clone());
                 let (server, refused) = (server.clone(), refused.clone());
+                let handshakes = handshakes.clone();
                 connections.spawn(async move {
                     let _guard = guard;
-                    if let Err(e) = connection(app, router, server, incoming, remote, drain, limiter, refused).await {
+                    if let Err(e) = connection(app, router, server, incoming, remote, drain, limiter, refused, handshakes).await {
                         tracing::debug!(%remote, error = %format!("{e:#}"), "HTTP/3 connection ended");
                     }
                 });
@@ -159,6 +161,7 @@ async fn connection(
     drain: tokio::sync::watch::Receiver<bool>,
     limiter: Arc<ConnectionLimiter>,
     refused: h3::RefusedFn,
+    handshakes: crate::edge::Handshakes,
 ) -> anyhow::Result<()> {
     let edge = &app.config.edge;
     let address = remote.ip().to_canonical();
@@ -171,11 +174,18 @@ async fn connection(
         incoming.accept_with(fingerprint::fingerprinting(&server, hello.clone()))?,
     );
     // A handshake unfinished when draining starts ends there.
-    let conn = tokio::select! {
+    let outcome = tokio::select! {
         biased;
-        conn = handshake => conn.context("QUIC handshake timed out")??,
+        outcome = handshake => outcome,
         () = crate::edge::until_set(drain.clone()) => return Ok(()),
     };
+    match &outcome {
+        // QUIC is TLS 1.3; quinn does not tell whether it resumed.
+        Ok(Ok(_)) => handshakes.ok(Some(rustls::ProtocolVersion::TLSv1_3), None),
+        Ok(Err(_)) => handshakes.failed(),
+        Err(_) => handshakes.timed_out(),
+    }
+    let conn = outcome.context("QUIC handshake timed out")??;
     // Read for each request: when the listener is nearly full, idle reads
     // and idle connections get 5 s at most, as on TCP. The numbers are the
     // ones HTTP/1.1 and HTTP/2 use (crate::edge::edge_limits).

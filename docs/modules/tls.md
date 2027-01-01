@@ -28,6 +28,7 @@ and HTTP itself ([http.md](http.md)).
 | Path | Holds |
 | --- | --- |
 | `crates/wafi-core/src/edge/tls.rs` | rustls configuration, handshake, session resumption, hand-over to kTLS |
+| `crates/wafi-core/src/edge/observe.rs` | handshake and issuance counters, certificate expiry gauge and events |
 | `crates/wafi-core/src/tls_stream.rs` | TLS stream whose buffers an idle connection gives back |
 | `crates/wafi-core/src/edge/client_certs.rs` | client certificate verification and revocation lists |
 | `crates/wafi-core/src/ktls.rs` | kernel TLS |
@@ -295,15 +296,21 @@ There is no setting for the minimum protocol version or the suite list.
 ## 7. Observability
 
 - Logs: certificate loaded, issued, renewal not allowed, issuance failed
-  (error level), revocation lists reloaded, not reloaded, or near or past
-  their next update.
+  (error level), near expiry, revocation lists reloaded, not reloaded, or
+  near or past their next update.
 - `wafi-gateway check` validates certificate files and client certificate
-  settings, and warns about outdated lists.
-- `wafi_gateway_connections_closed_total{reason="banned"}` counts sources
+  settings, and warns about outdated lists and certificates near expiry.
+- `wafi_gateway_tls_handshakes_total{listener,result,version,resumed}` for
+  HTTPS, HTTP/3 and TLS-terminating TCP listeners;
+  `wafi_gateway_connections_closed_total{reason="banned"}` counts sources
   refused before TLS.
-- Failed handshakes are logged at debug level only. There are **no** metrics
-  for handshakes, TLS versions, resumption, certificate expiry or ACME
-  failures, and no admin endpoint that lists certificates.
+- `wafi_gateway_tls_certificate_expiry_seconds{name,source}` and
+  `wafi_gateway_acme_issuance_total{result}` (`src/edge/observe.rs`). A
+  certificate near expiry (14 days, or a sixth of a short lifetime), or
+  issuance failing 3 times in a row, makes a `certificate` security event,
+  which an `alert_webhook` sends at once.
+- Failed handshakes are logged at debug level only. There is no admin
+  endpoint that lists certificates.
 
 ## 8. Testing
 
@@ -334,14 +341,12 @@ There is no setting for the minimum protocol version or the suite list.
 | Kernel TLS | nginx, HAProxy | optional, TLS 1.3 |
 | Post-quantum key exchange | available in recent OpenSSL-based and Go-based servers and CDNs | on by default |
 | Ticket keys shared across instances | nginx `ssl_session_ticket_key` | per process |
-| Certificate expiry metrics | Envoy and Traefik publish them | none |
+| Certificate expiry metrics | Envoy and Traefik publish them | gauge, counters and alerts |
 
 ## 10. Not done yet and known limitations
 
 - **One manual certificate only**, read at start. Several certificates chosen
   by name need ACME.
-- **No metrics or alert for certificate expiry or failed issuance.** Watch the
-  log.
 - **No setting for the minimum TLS version.**
 - **OCSP stapling** is not built: Let's Encrypt has ended OCSP. **ECH** is not
   offered: rustls has no server side for it. Both can be reconsidered if a

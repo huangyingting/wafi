@@ -56,6 +56,8 @@ struct Managed {
     /// Which CA knows the certificate, and when to ask it again.
     ca: Option<usize>,
     next_check: i64,
+    /// On demand and no longer allowed: served until it expires, not renewed.
+    retired: bool,
 }
 
 impl Managed {
@@ -128,6 +130,7 @@ pub struct Acme {
     /// HTTP-01 key authorizations, by token.
     tokens: ShardedMap<String, String>,
     default: Option<String>,
+    report: std::sync::OnceLock<crate::edge::AcmeReport>,
 }
 
 impl std::fmt::Debug for Acme {
@@ -244,6 +247,7 @@ impl Acme {
             managed: ShardedMap::new(),
             alpn: ShardedMap::new(),
             tokens: ShardedMap::new(),
+            report: std::sync::OnceLock::new(),
         };
         acme.load_cache();
         Ok(Arc::new(acme))
@@ -295,6 +299,7 @@ impl Acme {
             suggested: None,
             ca: None,
             next_check: 0,
+            retired: false,
         };
         let certified = Arc::new(CertifiedKey::from_der(chain, key, &self.provider)?);
         for name in &names {
@@ -370,9 +375,22 @@ impl Acme {
             .await
     }
 
+    /// Count issuances and report renewals that keep failing there.
+    pub(crate) fn report_to(&self, report: crate::edge::AcmeReport) {
+        let _ = self.report.set(report);
+    }
+
     /// Order, validate and install one certificate for `names`, from the
     /// first CA that will.
     pub async fn issue(&self, names: &[String]) -> anyhow::Result<()> {
+        let outcome = self.issue_from_cas(names).await;
+        if let Some(report) = self.report.get() {
+            report.issuance(outcome.is_ok());
+        }
+        outcome
+    }
+
+    async fn issue_from_cas(&self, names: &[String]) -> anyhow::Result<()> {
         // The certificate being replaced, known to one of the CAs.
         let previous = self
             .managed
@@ -679,7 +697,13 @@ impl Acme {
                     if !configured.contains(&key)
                         && let Some(on_demand) = &acme.on_demand
                     {
-                        match acme.allowed(on_demand, &names[0]).await {
+                        let allowed = acme.allowed(on_demand, &names[0]).await;
+                        if let Ok(&allowed) = allowed.as_ref()
+                            && let Some(mut managed) = acme.managed.get_mut(&key)
+                        {
+                            managed.retired = !allowed;
+                        }
+                        match allowed {
                             Ok(true) => {}
                             Ok(false) => {
                                 // Served until it expires; asked again
@@ -711,6 +735,9 @@ impl Acme {
                             // 1 min, 2, 4, ... up to an hour.
                             next = next.min(Duration::from_secs(60 << (*n - 1).min(6)));
                             tracing::error!(names = %names.join(","), error = %format!("{e:#}"), "certificate issuance failed");
+                            if let Some(report) = acme.report.get() {
+                                report.keeps_failing(&names[0], *n);
+                            }
                         }
                     }
                 }
@@ -858,6 +885,34 @@ fn acme_http(ca_file: Option<&std::path::Path>) -> anyhow::Result<wafi_http::cli
         None => builder,
     };
     Ok(builder.build()?)
+}
+
+impl crate::edge::Inventory for Acme {
+    fn served(&self) -> Vec<crate::edge::Served> {
+        let served = |name: &str, source, m: &Managed| crate::edge::Served {
+            name: name.to_string(),
+            source,
+            not_before: m.not_before,
+            not_after: m.not_after,
+        };
+        let mut out = Vec::new();
+        let mut configured = std::collections::HashSet::new();
+        for group in &self.groups {
+            let key = group_key(group);
+            if let (Some(first), Some(m)) = (group.first(), self.managed.get(&key)) {
+                out.push(served(first, "acme", &m));
+            }
+            configured.insert(key);
+        }
+        if self.on_demand.is_some() {
+            for m in self.managed.iter() {
+                if m.names.len() == 1 && !m.retired && !configured.contains(m.key()) {
+                    out.push(served(&m.names[0], "on_demand", &m));
+                }
+            }
+        }
+        out
+    }
 }
 
 impl rustls::server::ResolvesServerCert for Acme {
@@ -2287,6 +2342,13 @@ mod issuance_tests {
             first.lookup("a.example.com").is_some(),
             "the certificate serves"
         );
+        let served = crate::edge::Inventory::served(&*first);
+        assert_eq!(served.len(), 1);
+        assert_eq!(
+            (served[0].name.as_str(), served[0].source),
+            ("a.example.com", "acme")
+        );
+        assert!(served[0].not_after > served[0].not_before);
         assert!(
             first.http01("tok-1").is_none(),
             "the challenge answer is withdrawn"
@@ -2319,6 +2381,17 @@ mod issuance_tests {
         let (ca, directory) = fake_ca().await;
         let dir = wafi_common::scratch::Scratch::dir("wafi-acme-refused");
         let refused = acme(&dir, &directory);
+        let outcomes = wafi_common::metrics::IntCounterVec::new(
+            wafi_common::metrics::Opts::new("issuance", "help"),
+            &["result"],
+        )
+        .unwrap();
+        refused.report_to(crate::edge::AcmeReport::new(
+            crate::security::audit::AuditLog::disabled(
+                wafi_common::metrics::IntCounter::new("dropped", "help").unwrap(),
+            ),
+            &outcomes,
+        ));
         // The CA checks against another Acme, which serves no answer.
         let other_dir = wafi_common::scratch::Scratch::dir("wafi-acme-other");
         ca.lock().unwrap().acme = Some(acme(&other_dir, &directory));
@@ -2333,6 +2406,7 @@ mod issuance_tests {
             "the CA's reasons are named: {error}"
         );
         assert!(refused.lookup("a.example.com").is_none());
+        assert_eq!(outcomes.with_label_values(&["failed"]).get(), 1);
     }
 
     const MAC_KEY: &[u8] = b"a MAC key the CA handed out, 32+";

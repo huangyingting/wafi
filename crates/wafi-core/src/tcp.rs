@@ -326,6 +326,7 @@ struct Listener {
     ip_limiter: Option<IpRateLimiter>,
     /// TLS termination (ALPN cleared: no HTTP here).
     tls: Option<Arc<rustls::ServerConfig>>,
+    handshakes: Option<crate::edge::Handshakes>,
     /// TLS to upstreams with settings (client certificate, private CA).
     upstream_tls: Option<crate::upstream_tls::TlsClients>,
     default_pool: UpstreamPool,
@@ -603,6 +604,9 @@ pub async fn serve(
         ),
         ip_limiter,
         gw: gw.clone(),
+        handshakes: tls
+            .is_some()
+            .then(|| crate::edge::Handshakes::new(&app.metrics, &format!("tcp:{}", proxy.name))),
         tls,
         default_pool,
         route_pools,
@@ -822,10 +826,17 @@ async fn connection(
     };
     let mut client: Box<dyn Io> = match tls {
         Some(config) => {
-            let (stream, name) =
+            let outcome =
                 tokio::time::timeout(handshake, crate::tls_stream::accept(tcp, config.clone()))
-                    .await
-                    .context("TLS handshake timed out")??;
+                    .await;
+            if let Some(handshakes) = &state.handshakes {
+                match &outcome {
+                    Ok(Ok((stream, _))) => handshakes.completed(stream.connection()),
+                    Ok(Err(e)) => handshakes.error(e),
+                    Err(_) => handshakes.timed_out(),
+                }
+            }
+            let (stream, name) = outcome.context("TLS handshake timed out")??;
             if proxy.require_client_cert && stream.connection().peer_certificates().is_none() {
                 return Ok(state.refuse(ip, Kind::Policy, "no_client_cert").await);
             }

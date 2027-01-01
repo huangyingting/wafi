@@ -51,6 +51,8 @@ pub struct Metrics {
     pub leaked_check_errors: IntCounterVec,
     pub login_detections: IntCounterVec,
     pub login_actions: IntCounterVec,
+    pub tls_handshakes: IntCounterVec,
+    pub acme_issuance: IntCounterVec,
     pub tcp_connections: IntCounterVec,
     pub tcp_active: IntGaugeVec,
     pub tcp_bytes: IntCounterVec,
@@ -318,6 +320,22 @@ impl Metrics {
             &["site", "action", "enforced"],
         )
         .unwrap();
+        let tls_handshakes = IntCounterVec::new(
+            Opts::new(
+                "tls_handshakes_total",
+                "TLS handshakes by listener, result (ok, failed, timeout, refused), version and resumption",
+            ),
+            &["listener", "result", "version", "resumed"],
+        )
+        .unwrap();
+        let acme_issuance = IntCounterVec::new(
+            Opts::new(
+                "acme_issuance_total",
+                "Certificates ordered from an ACME CA, by result",
+            ),
+            &["result"],
+        )
+        .unwrap();
         let tcp_connections = IntCounterVec::new(
             Opts::new(
                 "tcp_connections_total",
@@ -557,6 +575,8 @@ impl Metrics {
             Box::new(login_detections.clone()),
             Box::new(login_actions.clone()),
             Box::new(leaked_check_errors.clone()),
+            Box::new(tls_handshakes.clone()),
+            Box::new(acme_issuance.clone()),
             Box::new(tcp_connections.clone()),
             Box::new(tcp_active.clone()),
             Box::new(tcp_bytes.clone()),
@@ -628,6 +648,8 @@ impl Metrics {
             login_detections,
             login_actions,
             leaked_check_errors,
+            tls_handshakes,
+            acme_issuance,
             tcp_connections,
             tcp_active,
             tcp_bytes,

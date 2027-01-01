@@ -23,6 +23,7 @@ mod activity;
 mod client_certs;
 mod hooks;
 mod limits;
+mod observe;
 mod redirect;
 mod tls;
 
@@ -31,10 +32,12 @@ pub use client_certs::check_client_certs;
 pub(crate) use hooks::EdgeCounters;
 pub(crate) use limits::edge_limits;
 pub use limits::{ConnectionGuard, ConnectionLimiter, EdgeAcceptor};
+pub(crate) use observe::{AcmeReport, Handshakes};
+pub use observe::{Inventory, Served};
 pub use redirect::{serve_redirect, serve_redirect_with_app};
 pub use tls::{
-    ClientAuthSetup, ClientCert, TlsAcceptor, TlsConn, TlsInfo, TlsSetup, check_certificate_files,
-    server_provider, tls_config,
+    ClientAuthSetup, ClientCert, TlsAcceptor, TlsConn, TlsInfo, TlsSetup, check_certificate_files, server_provider,
+    tls_config,
 };
 
 use activity::Sweep;
@@ -173,7 +176,7 @@ pub async fn serve_public_group(
     let listen = listeners[0].local_addr()?;
     let counters = EdgeCounters::new(&app.metrics, app.overload.clone());
     macro_rules! edge_acceptor {
-        ($inner:expr, $ja4:expr) => {
+        ($inner:expr, $ja4:expr, $handshakes:expr) => {
             EdgeAcceptor {
                 inner: $inner,
                 limiter,
@@ -181,6 +184,7 @@ pub async fn serve_public_group(
                 fd_rejected: app.metrics.fd_rejected.with_label_values(&["public"]),
                 handshake_timeout,
                 ja4: $ja4,
+                handshakes: $handshakes,
                 connections: app.connections.clone(),
                 refuse,
                 refuse_ja4,
@@ -191,7 +195,7 @@ pub async fn serve_public_group(
     match tls {
         None => {
             tracing::warn!(%listen, "serving plain HTTP; configure [tls] for production");
-            let acceptor = edge_acceptor!(DefaultAcceptor, None);
+            let acceptor = edge_acceptor!(DefaultAcceptor, None, None);
             accept_loops(
                 app,
                 service.clone(),
@@ -224,7 +228,8 @@ pub async fn serve_public_group(
                     wait: handshake_timeout.saturating_sub(Duration::from_secs(2)),
                     ktls: edge.ktls,
                 },
-                Some(app.security.ja4.clone())
+                Some(app.security.ja4.clone()),
+                Some(Handshakes::new(&app.metrics, "https"))
             );
             accept_loops(
                 app,

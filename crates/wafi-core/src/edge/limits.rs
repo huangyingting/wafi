@@ -106,6 +106,8 @@ pub struct EdgeAcceptor<A> {
     pub(super) handshake_timeout: Duration,
     /// TLS listeners record each connection's JA4 fingerprint here.
     pub(super) ja4: Option<crate::security::ja4::Ja4Registry>,
+    /// TLS listeners count their handshakes.
+    pub(super) handshakes: Option<super::observe::Handshakes>,
     pub(super) connections: Connections,
     /// Peers refused before the TLS handshake (banned addresses).
     pub(super) refuse: Arc<dyn Fn(IpAddr) -> bool + Send + Sync>,
@@ -132,6 +134,7 @@ where
         let inner = self.inner.clone();
         let handshake_timeout = self.handshake_timeout;
         let ja4 = self.ja4.clone();
+        let handshakes = self.handshakes.clone();
         let connections = self.connections.clone();
         let refuse = self.refuse.clone();
         let refuse_ja4 = self.refuse_ja4.clone();
@@ -182,11 +185,23 @@ where
                 let (stream, service) = inner.accept(stream, service).await?;
                 Ok::<_, io::Error>((stream, service, fingerprint))
             };
-            let (stream, service, fingerprint) = tokio::time::timeout(handshake_timeout, handshake)
-                .await
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out")
-                })??;
+            let outcome = tokio::time::timeout(handshake_timeout, handshake).await;
+            if let Some(handshakes) = &handshakes {
+                match &outcome {
+                    Ok(Ok((stream, ..))) => {
+                        let tls = stream.tls_info();
+                        handshakes.ok(
+                            tls.as_ref().and_then(|t| t.version),
+                            tls.as_ref().map(|t| t.resumed),
+                        );
+                    }
+                    Ok(Err(e)) => handshakes.error(e),
+                    Err(_) => handshakes.timed_out(),
+                }
+            }
+            let (stream, service, fingerprint) = outcome.map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out")
+            })??;
             Ok((
                 GuardedStream {
                     tls: stream.tls_info(),

@@ -630,6 +630,25 @@ than a sixth of its lifetime before it expires, nor in the first hour (a tenth
 of a short lifetime) after it was issued. Without renewal information,
 certificates are renewed when a third of their lifetime is left.
 
+**Expiry and failures.** Each served certificate has a gauge,
+`wafi_gateway_tls_certificate_expiry_seconds{name,source}` (`source` is
+`files`, `acme` or `on_demand`, whose single series is the soonest of all
+on-demand certificates; negative once expired). A certificate within 14 days
+of expiry (a sixth of its lifetime, if that is shorter), or whose issuance
+failed 3 times in a row, makes a security event (`source: "certificate"`,
+`action: "expiring"` or `"renewal_failed"`, repeated about daily), which the
+audit log, exporters and an [`alert_webhook`](#siem-export-and-alerts) get.
+`wafi_gateway_acme_issuance_total{result}` counts orders (`issued`,
+`failed`), and `wafi-gateway check` warns about a certificate file near
+expiry.
+
+**Handshakes** are counted in
+`wafi_gateway_tls_handshakes_total{listener,result,version,resumed}`:
+`listener` is `https`, `http3` or `tcp:<name>`; `result` is `ok`, `failed`
+(a scanner or health probe that sends no TLS counts here), `timeout` or
+`refused` (a refused JA4 fingerprint); `version` is `1.2`, `1.3` or `none`;
+`resumed` is `yes`, `no` or `unknown` (HTTP/3, and unfinished handshakes).
+
 **Challenges.** The CA has to check that the gateway controls each name.
 `challenge` picks how:
 
@@ -5109,11 +5128,11 @@ counted (`wafi_gateway_security_exported_total{exporter,result}`,
 
 An `alert_webhook` does not forward events: it counts them by source, action
 and site, and posts one alert when a count reaches `threshold` within
-`window_secs`. Four things alert at once (within about a second), whatever
+`window_secs`. Five things alert at once (within about a second), whatever
 `actions` and `threshold` say: under-attack mode going on or off, a suspected
-volumetric attack, a security policy reload that failed, and virtual-patch
+volumetric attack, a security policy reload that failed, virtual-patch
 matches (policy patches, and SecLang patches by their rule ids 9100000 to
-9999999). Alerts of one kind, site and action are `cooldown_secs` apart and
+9999999), and a [certificate](#tls) near expiry or failing to renew. Alerts of one kind, site and action are `cooldown_secs` apart and
 at most `max_per_minute` are made; an urgent alert held back is sent when it
 may be, the others add to the next alert's `suppressed_events`. The body:
 
@@ -5126,8 +5145,8 @@ may be, the others add to the next alert's `suppressed_events`. The body:
  "top_rules":[{"rule":"942100","events":412}],"request_ids":["req_..."]}
 ```
 
-`kind` is `events`, `under_attack`, `volumetric`, `policy_reload_failed` or
-`virtual_patch`; `distinct_clients` counts up to 256. An alert carries no
+`kind` is `events`, `under_attack`, `volumetric`, `policy_reload_failed`,
+`virtual_patch` or `certificate` (its `detail` says which and why); `distinct_clients` counts up to 256. An alert carries no
 paths, queries or headers. Check that it came from the gateway:
 `x-wafi-signature` is `sha256=` and the hex HMAC-SHA256, keyed with the
 contents of `secret_file` (surrounding whitespace removed), of the
@@ -5259,6 +5278,9 @@ Key metrics: `wafi_gateway_requests_total`, `wafi_gateway_time_to_first_byte_sec
 `wafi_gateway_site_requests_total{site,status}`, `wafi_gateway_connections_rejected_total`,
 `wafi_gateway_connections_closed_total{reason}` (idle, send_stall, stream_stall (an HTTP/2 response stream reset), websocket_idle,
 banned, h2_flood), `wafi_gateway_upstream_healthy{site,upstream}`,
+`wafi_gateway_tls_handshakes_total{listener,result,version,resumed}`,
+`wafi_gateway_tls_certificate_expiry_seconds{name,source}`,
+`wafi_gateway_acme_issuance_total{result}`,
 `wafi_gateway_security_decisions_total{source,action}`,
 `wafi_gateway_security_rule_matches_total{rule,action}`, `wafi_gateway_security_reloads_total`,
 `wafi_gateway_security_exported_total{exporter,result}`, `wafi_gateway_security_redis_errors_total`,

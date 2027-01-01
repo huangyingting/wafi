@@ -429,8 +429,11 @@ pub fn check(path: PathBuf) -> anyhow::Result<()> {
             cert_file,
             key_file,
         }) => {
-            crate::edge::check_certificate_files(cert_file, key_file)?;
+            let warning = crate::edge::check_certificate_files(cert_file, key_file)?;
             println!("tls: certificate files {}", cert_file.display());
+            if let Some(warning) = warning {
+                println!("warning: {warning}");
+            }
         }
         Some(Tls::Acme {
             domains,

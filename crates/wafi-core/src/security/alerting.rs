@@ -1,11 +1,12 @@
 //! Alerts to a webhook (`[[security.exporters]] kind = "alert_webhook"`).
 //! Security events are counted by source, action and site; a count reaching
 //! the threshold within the window makes one alert. Under-attack changes,
-//! volumetric attacks, failed policy reloads and virtual-patch matches are
-//! alerted at once. An alert is not repeated within its cooldown, and alerts
-//! per minute are capped; urgent ones held back are sent later, others are
-//! counted in the next alert. An alert carries counts, client addresses, rule ids
-//! and request ids, never paths, queries or headers. It is signed:
+//! volumetric attacks, failed policy reloads, virtual-patch matches and
+//! certificates near expiry or failing to renew are alerted at once. An alert
+//! is not repeated within its cooldown, and alerts per minute are capped;
+//! urgent ones held back are sent later, others are counted in the next alert.
+//! An alert carries counts, client addresses, rule ids and request ids, never
+//! paths, queries or headers. It is signed:
 //! `x-wafi-signature: sha256=<hex of HMAC-SHA256(key, timestamp "." body)>`
 //! with `x-wafi-timestamp` in Unix seconds.
 
@@ -191,6 +192,7 @@ fn key_of(options: &AlertOptions, event: &SecurityEvent) -> Option<Key> {
         "under_attack" => return key("under_attack", None),
         "volumetric_suspected" => return key("volumetric", None),
         "policy_reload" if event.action == "error" => return key("policy_reload_failed", None),
+        "certificate" => return key("certificate", event.rule.clone()),
         "patch" => return key("virtual_patch", event.rule.clone()),
         _ => {}
     }
@@ -293,7 +295,7 @@ impl Aggregator {
         }
         // The gateway's or an operator's own words; other events' details
         // may quote requests.
-        if matches!(kind, "under_attack" | "volumetric") {
+        if matches!(kind, "under_attack" | "volumetric" | "certificate") {
             bucket.detail.clone_from(&event.detail);
         }
     }
@@ -502,6 +504,34 @@ mod tests {
                 Due::RateLimited => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_certificate_event_alerts_at_once_with_its_words() {
+        let options = AlertOptions::new(None, None, None, None, None).unwrap();
+        let mut aggregator = Aggregator::new(options, "gw".into());
+        let start = Instant::now();
+        for name in ["a.example.com", "b.example.com"] {
+            let mut expiring = event("certificate", "expiring", "");
+            expiring.rule = Some(name.into());
+            expiring.detail = Some(format!("certificate for {name} (files) expires in 3 days"));
+            aggregator.add(&expiring, start);
+        }
+        let due = aggregator.due(start);
+        let mut details: Vec<String> = due
+            .iter()
+            .filter_map(|d| match d {
+                Due::Alert(body) => {
+                    let alert: Value = wafi_common::json::from_slice(body).unwrap();
+                    assert_eq!(alert["kind"].as_str(), Some("certificate"));
+                    alert["detail"].as_str().map(String::from)
+                }
+                Due::RateLimited => None,
+            })
+            .collect();
+        details.sort();
+        assert_eq!(details.len(), 2);
+        assert!(details[0].starts_with("certificate for a.example.com"));
     }
 
     #[test]
