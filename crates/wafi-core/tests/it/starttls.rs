@@ -84,6 +84,7 @@ impl Certs {
                 c.tls = Some(Tls::Files {
                     cert_file,
                     key_file,
+                    certificates: Vec::new(),
                 });
             }
         };

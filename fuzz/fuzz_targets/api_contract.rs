@@ -125,6 +125,7 @@ fn dispatch(data: &[u8]) {
         principal_auth: None,
         claims: &claims,
         require_verified_principal: true,
+        verified_client_cert: data[0] & 2 != 0,
     };
     let selector = spec.selector("POST", path).expect("a dispatcher");
     let reading = selector.read(&query, &headers, body);
@@ -194,6 +195,7 @@ fuzz_target!(|data: &[u8]| {
         principal_auth: None,
         claims: &claims,
         require_verified_principal: true,
+        verified_client_cert: data[0] & 2 != 0,
     };
     let outcome = spec.evaluate_request(&creq);
     if let Some(matched) = outcome.matched {
