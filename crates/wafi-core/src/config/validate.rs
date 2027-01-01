@@ -825,9 +825,7 @@ fn validate_site_rules(config: &Config, site: &Site, kind: &str) -> anyhow::Resu
         .any(|r| {
             r.discovery.or(site.discovery).is_some() && weighted(r.lb.as_ref().or(site.lb.as_ref()))
         })
-        || (!site.upstreams.is_empty()
-            && site.discovery.is_some()
-            && weighted(site.lb.as_ref()));
+        || (!site.upstreams.is_empty() && site.discovery.is_some() && weighted(site.lb.as_ref()));
     ensure!(
         !discovered_weights,
         "lb.weights cannot be used with discovery (addresses weigh the same)"

@@ -31,8 +31,8 @@ pub use site::{
 };
 pub use tcp::{ProtocolPolicy, TcpLbPolicy, TcpProtocol, TcpProxy, TcpTls, UdpProxy, host_port};
 pub use upstream::{
-    Circuit, ClientAuth, Discovery, HealthCheck, SIGNING_ALGS, TcpUpstreamTls, Timeouts, UpstreamAuth,
-    UpstreamPoolConfig, UpstreamTls,
+    Circuit, ClientAuth, Discovery, HealthCheck, SIGNING_ALGS, TcpUpstreamTls, Timeouts,
+    UpstreamAuth, UpstreamPoolConfig, UpstreamTls,
 };
 
 #[derive(Clone, Debug, Deserialize)]

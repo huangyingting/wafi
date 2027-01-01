@@ -381,7 +381,7 @@ pub(crate) async fn handle_fast(
                 return status(StatusCode::NOT_FOUND, "not found");
             };
             let single_attempt = route.retries.on.is_empty()
-                || route.retries.tries.unwrap_or(route.upstreams.load().len()).max(1) <= 1;
+                || route.retries.tries.unwrap_or(route.upstreams.len()).max(1) <= 1;
             if route.files.is_some()
                 || route.auth.is_some()
                 || route.tls.is_some()
@@ -459,7 +459,7 @@ pub(crate) async fn handle_fast(
                                     *request.headers_mut() = parts.headers;
                                     carry_early_hints(&site, &parts.extensions, &mut request);
                                     let track_in_flight =
-                                        route.balancer.tracks_in_flight(route.upstreams.load().len());
+                                        route.balancer.tracks_in_flight(route.upstreams.len());
                                     let in_flight =
                                         crate::balance::InFlight::maybe(&upstream, track_in_flight);
                                     let first_byte = route
@@ -476,7 +476,7 @@ pub(crate) async fn handle_fast(
                                         idle_timeout: route.idle_timeout,
                                         total_timeout: route.total_timeout,
                                         request,
-                                        timed: route.balancer.times_requests(route.upstreams.load().len()),
+                                        timed: route.balancer.times_requests(route.upstreams.len()),
                                     }
                                 }
                             }
@@ -1191,7 +1191,7 @@ async fn handle_inner(
     // (cookie, header, ip_hash) always see the client's original headers.
     let tls = route.tls.as_ref().map(|t| t.current());
     let retries = &route.retries;
-    let tries = retries.tries.unwrap_or(route.upstreams.load().len()).max(1);
+    let tries = retries.tries.unwrap_or(route.upstreams.len()).max(1);
     // Sent again after reaching an upstream: idempotent requests only,
     // unless allowed (nginx's proxy_next_upstream non_idempotent).
     let resend_allowed = retries.non_idempotent
@@ -1233,7 +1233,7 @@ async fn handle_inner(
             ip,
             headers: &parts.headers,
         };
-        if (!may_retry && !route.has_upstream_bulkhead) || route.upstreams.load().len() <= 1 {
+        if (!may_retry && !route.has_upstream_bulkhead) || route.upstreams.len() <= 1 {
             let Some(upstream) = route.first_for(&pick) else {
                 log.finish(&app, &site, 502, None, "upstream_error");
                 return status(StatusCode::BAD_GATEWAY, "upstream unavailable");
@@ -1344,7 +1344,7 @@ async fn handle_inner(
         );
     }
 
-    let track_in_flight = route.balancer.tracks_in_flight(route.upstreams.load().len());
+    let track_in_flight = route.balancer.tracks_in_flight(route.upstreams.len());
     let first_byte = route.first_byte.unwrap_or(app.config.timeouts.first_byte());
     let first_byte = match route.total_timeout {
         Some(tot) => first_byte.min(tot),
@@ -1620,9 +1620,16 @@ async fn handle_inner(
                 if can_retry && resend_allowed && listed && may_spend_retry() {
                     if matches!(code, 502..=504) {
                         let tripped = if app.config.circuit.consecutive_5xx > 0 {
-                            upstream.record_failure(&app.config.circuit, &route.upstreams.load(), true)
+                            upstream.record_failure(
+                                &app.config.circuit,
+                                &route.upstreams.load(),
+                                true,
+                            )
                         } else {
-                            upstream.trip_within_ejection_cap(&app.config.circuit, &route.upstreams.load())
+                            upstream.trip_within_ejection_cap(
+                                &app.config.circuit,
+                                &route.upstreams.load(),
+                            )
                         };
                         if tripped {
                             app.metrics

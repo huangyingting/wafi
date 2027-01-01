@@ -374,8 +374,7 @@ impl Balancer {
             && upstreams
                 .iter()
                 .any(|u| u.slow_start_factor(self.slow_start_ms) < 100);
-        if !slow_active
-            && (self.equal_weights || (0..n).all(|i| self.weight(i) == self.weight(0)))
+        if !slow_active && (self.equal_weights || (0..n).all(|i| self.weight(i) == self.weight(0)))
         {
             return self.next.fetch_add(1, Ordering::Relaxed) % n;
         }

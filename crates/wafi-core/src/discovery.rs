@@ -37,6 +37,17 @@ impl RouteUpstreams {
         }
     }
 
+    /// How many upstreams there are now.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.load().len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.load().is_empty()
+    }
+
     pub fn discovered(&self) -> Option<&Arc<Discovered>> {
         match self {
             Self::Fixed(_) => None,

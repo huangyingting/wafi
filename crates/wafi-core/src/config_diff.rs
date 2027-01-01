@@ -50,13 +50,7 @@ fn tables(at: &str, old: &Table, new: &Table, hide: bool, out: &mut Vec<String>)
     }
 }
 
-fn values(
-    path: &str,
-    old: Option<&Value>,
-    new: Option<&Value>,
-    hide: bool,
-    out: &mut Vec<String>,
-) {
+fn values(path: &str, old: Option<&Value>, new: Option<&Value>, hide: bool, out: &mut Vec<String>) {
     match (old, new) {
         (Some(Value::Table(a)), Some(Value::Table(b))) => tables(path, a, b, hide, out),
         (Some(Value::Array(a)), Some(Value::Array(b))) => match (named(a), named(b)) {

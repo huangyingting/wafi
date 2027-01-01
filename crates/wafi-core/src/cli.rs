@@ -245,10 +245,12 @@ pub fn main(product: Product) -> anyhow::Result<()> {
                     &host,
                     &m.get::<String>("path").unwrap_or_else(|| "/".into()),
                 ),
-                None => check(m.required("config")).and_then(|()| match m.get::<String>("against") {
-                    Some(old) => against(&old, m.required("config")),
-                    None => Ok(()),
-                }),
+                None => {
+                    check(m.required("config")).and_then(|()| match m.get::<String>("against") {
+                        Some(old) => against(&old, m.required("config")),
+                        None => Ok(()),
+                    })
+                }
             },
             "reload" => {
                 let pid: i32 = m.required("pid");
