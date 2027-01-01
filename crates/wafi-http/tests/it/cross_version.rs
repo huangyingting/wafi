@@ -90,7 +90,6 @@ fn limits() -> Limits {
         header_read_timeout: Duration::from_secs(5),
         idle_timeout: Duration::from_secs(5),
         body_read_idle: Duration::from_secs(5),
-        body_read_total: Duration::from_secs(5),
         send_timeout: Duration::from_secs(5),
         ..Limits::default()
     }

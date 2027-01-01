@@ -105,7 +105,6 @@ async fn accept(server: quinn::Endpoint, done: mpsc::UnboundedSender<()>) {
                 max_concurrent_streams: 8,
                 header_read_timeout: Duration::from_millis(50),
                 body_read_idle: Duration::from_millis(50),
-                body_read_total: Duration::from_millis(100),
                 send_timeout: Duration::from_millis(100),
                 idle_timeout: Duration::from_secs(1),
                 ..h3::Limits::default()

@@ -24,10 +24,10 @@ pub struct Limits {
     pub header_read_timeout: Duration,
     /// How long a connection may wait for its next request.
     pub idle_timeout: Duration,
-    /// The longest silence while a request body is read.
+    /// The longest silence while a request body is read. What bounds a whole
+    /// body is the reader's: whoever buffers one sets a time for it, and a
+    /// streamed one may go on while it moves.
     pub body_read_idle: Duration,
-    /// The longest a whole request body may take.
-    pub body_read_total: Duration,
     /// The longest a response write may wait for the client.
     pub send_timeout: Duration,
     /// Requests one connection serves before it is closed gracefully (GOAWAY,
@@ -50,7 +50,6 @@ impl Default for Limits {
             header_read_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(60),
             body_read_idle: Duration::from_secs(30),
-            body_read_total: Duration::from_secs(300),
             send_timeout: Duration::from_secs(60),
             max_requests_per_connection: 0,
             max_connection_age: Duration::ZERO,

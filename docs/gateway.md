@@ -566,7 +566,10 @@ is over the limit or stops coming is answered to the client (400, 413 or 408)
 and leaves the circuit as it was, as does an upstream that closes on a body
 its client held back for a second or more. While a body streams, the time
 spent waiting on the client is not part of `first_byte_ms`, and the client has
-`edge.body_read_timeout_ms` to send each next piece.
+`edge.body_read_timeout_ms` to send each next piece. A body the gateway
+buffers (to inspect it) has that long to arrive in all; a streamed one may
+take any time while it moves, within the route's total timeout, over
+HTTP/1.1, HTTP/2 and HTTP/3 alike.
 
 **Draining at shutdown and reload.** When the gateway stops (SIGTERM, or
 `systemctl reload` handing its sockets to a new process), it stops
@@ -3832,7 +3835,7 @@ max_connections_per_ip = 256       # per client (IPv6: per /64)
 requests_per_minute_per_ip = 1200  # before authentication; /.wafi/challenge and /.wafi/intel too (0: no per-IP budget)
 tls_handshake_timeout_ms = 10000
 header_read_timeout_ms = 10000     # slowloris
-body_read_timeout_ms = 30000       # slow uploads (408)
+body_read_timeout_ms = 30000       # slow uploads (408): a buffered body in all, a streamed one between pieces
 idle_timeout_ms = 60000            # no request in flight (5 s when 80% full)
 send_timeout_ms = 60000            # client stopped reading the response
 min_send_rate = 240                # HTTP/2: bytes a second a client holding a response back must take (0: any progress)
