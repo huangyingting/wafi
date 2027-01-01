@@ -1894,7 +1894,10 @@ mod tests {
                 "[sites.app]\nwaf = { rule_actions = [{ rules = [\"949110\"], action = \"log\" }] }",
                 "detection rules",
             ),
-            ("[sites.app]\nwaf = { rule_actions = [{ action = \"block\" }] }", "rules or tags"),
+            (
+                "[sites.app]\nwaf = { rule_actions = [{ action = \"block\" }] }",
+                "rules or tags",
+            ),
         ] {
             let text = format!("{raised}{text}");
             let err = format!(

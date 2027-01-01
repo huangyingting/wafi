@@ -1513,7 +1513,12 @@ async fn waf_rule_actions_log_challenge_and_block() {
         .await
         .unwrap();
     assert_eq!(traversal.status(), 403);
-    assert!(traversal.headers().get("x-wafi-challenge-required").is_none());
+    assert!(
+        traversal
+            .headers()
+            .get("x-wafi-challenge-required")
+            .is_none()
+    );
     assert!(!traversal.text().await.unwrap().contains("name=\"token\""));
     // Without one, the page.
     let page = post("f=report", None).await.unwrap();

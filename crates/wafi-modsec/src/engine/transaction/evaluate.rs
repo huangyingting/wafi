@@ -560,7 +560,11 @@ impl Transaction {
                         && self.is_silenced(
                             rules,
                             heads,
-                            pending_chain_links.first().copied().filter(|_| chain_state.in_chain).unwrap_or(idx),
+                            pending_chain_links
+                                .first()
+                                .copied()
+                                .filter(|_| chain_state.in_chain)
+                                .unwrap_or(idx),
                         );
                     for (n, op) in on_match.setvar_ops.iter().enumerate() {
                         if !(silent && scores(op)) {

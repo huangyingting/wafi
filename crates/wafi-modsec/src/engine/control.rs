@@ -225,9 +225,10 @@ impl CtlDirective {
                 ),
             },
 
-            "wafiruleactionbyid" => match value.split_once(';').and_then(|(action, ids)| {
-                Some((RuleAction::parse(action)?, parse_id_ranges(ids)?))
-            }) {
+            "wafiruleactionbyid" => match value
+                .split_once(';')
+                .and_then(|(action, ids)| Some((RuleAction::parse(action)?, parse_id_ranges(ids)?)))
+            {
                 Some((action, ranges)) if !ranges.is_empty() => {
                     CtlDirective::RuleActionById(action, ranges)
                 }
@@ -237,9 +238,10 @@ impl CtlDirective {
                     "wafiRuleActionById expects log|challenge|block;IDS",
                 ),
             },
-            "wafiruleactionbytag" => match value.split_once(';').and_then(|(action, tag)| {
-                Some((RuleAction::parse(action)?, tag.trim()))
-            }) {
+            "wafiruleactionbytag" => match value
+                .split_once(';')
+                .and_then(|(action, tag)| Some((RuleAction::parse(action)?, tag.trim())))
+            {
                 Some((action, tag)) if !tag.is_empty() => {
                     CtlDirective::RuleActionByTag(action, tag.to_string())
                 }
@@ -578,16 +580,27 @@ impl TransactionControls {
             }
             CtlDirective::RuleActionById(action, ranges) => {
                 let actions = self.rule_actions.get_or_insert_default();
-                actions.by_id.extend(ranges.into_iter().map(|r| (r, action)));
+                actions
+                    .by_id
+                    .extend(ranges.into_iter().map(|r| (r, action)));
             }
             CtlDirective::RuleActionByTag(action, tag) => {
-                self.rule_actions.get_or_insert_default().by_tag.push((tag, action));
+                self.rule_actions
+                    .get_or_insert_default()
+                    .by_tag
+                    .push((tag, action));
             }
             CtlDirective::RuleActionKeep(mut ranges) => {
-                self.rule_actions.get_or_insert_default().keep.append(&mut ranges);
+                self.rule_actions
+                    .get_or_insert_default()
+                    .keep
+                    .append(&mut ranges);
             }
             CtlDirective::RuleActionRecordOnly(mut ranges) => {
-                self.rule_actions.get_or_insert_default().record_only.append(&mut ranges);
+                self.rule_actions
+                    .get_or_insert_default()
+                    .record_only
+                    .append(&mut ranges);
             }
             CtlDirective::RuleRemoveByTag(tag) => {
                 if !self.removed_tags.contains(&tag) {

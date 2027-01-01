@@ -106,11 +106,7 @@ pub fn denial_error(denial: &Denial) -> ErrorInfo<'static> {
             "ip_rate_limit",
             "too many requests from this address",
         ),
-        (_, "challenge") => (
-            Category::Blocked,
-            "challenge_required",
-            CHALLENGE_REQUIRED,
-        ),
+        (_, "challenge") => (Category::Blocked, "challenge_required", CHALLENGE_REQUIRED),
         (_, "rate_limit") => (
             Category::RateLimited,
             "rate_limited",
@@ -165,12 +161,9 @@ fn cleared(app: &App, ctx: &RequestContext, headers: &HeaderMap) -> bool {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     crate::security::challenge::cookie_value(headers).is_some_and(|cookie| {
-        app.security.challenger.cleared(
-            cookie,
-            ctx.ip,
-            user_agent,
-            crate::security::state::now(),
-        )
+        app.security
+            .challenger
+            .cleared(cookie, ctx.ip, user_agent, crate::security::state::now())
     })
 }
 
@@ -270,7 +263,11 @@ pub async fn waf_verdict(
         action: if challenged { "challenge" } else { "block" },
         retry_after: None,
     });
-    let tag = if challenged { "challenge" } else { mode.as_str() };
+    let tag = if challenged {
+        "challenge"
+    } else {
+        mode.as_str()
+    };
     (format!("{tag}:{rules}"), denial)
 }
 
@@ -2176,8 +2173,8 @@ async fn guarded_inner(
             waf.check_body_with(&head, b"", &kinds)
         };
         // A challenge the client passed is reported once, by the body phase.
-        let verdict = verdict
-            .filter(|v| !(has_body && v.challenge && cleared(app, &ctx, req.headers())));
+        let verdict =
+            verdict.filter(|v| !(has_body && v.challenge && cleared(app, &ctx, req.headers())));
         if let Some(verdict) = verdict {
             ensure_request_id(&mut ctx);
             let (tag, denial) = Box::pin(waf_verdict(

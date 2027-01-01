@@ -1,8 +1,8 @@
 //! `ctl:wafiRuleAction…` (WaFi): a matched rule's action replaced with `log`
 //! (no score, no refusal), `challenge` (the same, reported) or `block`.
 
-use wafi_modsec::ModSecurity;
 use wafi_modsec::engine::{RuleAction, Transaction};
+use wafi_modsec::ModSecurity;
 
 const RULES: &str = r#"
 SecRuleEngine On
@@ -22,7 +22,11 @@ fn run(ctls: &str, q: &str) -> Transaction {
     } else {
         format!("SecAction \"id:9000100,phase:1,pass,nolog,{ctls}\"\n")
     };
-    let text = RULES.replacen("SecRuleEngine On\n", &format!("SecRuleEngine On\n{preset}"), 1);
+    let text = RULES.replacen(
+        "SecRuleEngine On\n",
+        &format!("SecRuleEngine On\n{preset}"),
+        1,
+    );
     let engine = ModSecurity::from_string(&text).unwrap();
     // Twice: the second transaction takes the prepared state.
     let mut out = None;
@@ -51,16 +55,25 @@ fn log_adds_no_score_and_others_still_count() {
     assert_eq!(actions(&tx), [("942100".to_string(), RuleAction::Log)]);
     assert!(tx.matched_rules().iter().any(|id| id == "942100"));
     // The rules not named still add theirs: 3 + 5 from the chain.
-    let tx = run("ctl:wafiRuleActionById=log;942100", "attack+other+chained+chain");
+    let tx = run(
+        "ctl:wafiRuleActionById=log;942100",
+        "attack+other+chained+chain",
+    );
     assert!(tx.intervention().is_some());
 }
 
 #[test]
 fn challenge_by_tag_and_chain() {
-    let tx = run("ctl:wafiRuleActionByTag=challenge;attack-lfi", "chained+chain");
+    let tx = run(
+        "ctl:wafiRuleActionByTag=challenge;attack-lfi",
+        "chained+chain",
+    );
     assert!(tx.intervention().is_none());
     assert!(tx.has_rule_action(RuleAction::Challenge));
-    assert_eq!(actions(&tx), [("930100".to_string(), RuleAction::Challenge)]);
+    assert_eq!(
+        actions(&tx),
+        [("930100".to_string(), RuleAction::Challenge)]
+    );
     // A tag reaches detection rules (those with a severity) only; an id any.
     let tx = run("ctl:wafiRuleActionByTag=log;attack-sqli", "plain");
     assert!(tx.intervention().is_some());
@@ -74,7 +87,10 @@ fn block_refuses_below_the_threshold() {
     assert!(run("", "other").intervention().is_none());
     let tx = run("ctl:wafiRuleActionById=block;941100", "other");
     let i = tx.intervention().expect("refused");
-    assert_eq!((i.status, i.rule_ids.as_slice()), (403, &["941100".to_string()][..]));
+    assert_eq!(
+        (i.status, i.rule_ids.as_slice()),
+        (403, &["941100".to_string()][..])
+    );
 }
 
 #[test]
