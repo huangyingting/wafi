@@ -138,7 +138,8 @@ pub(crate) async fn check_request(
     };
     let consumer = match principal {
         Some(id) => format!("principal:{id}"),
-        None => format!("ip:{ip}"),
+        // An IPv6 subscriber has a whole /64 of addresses.
+        None => format!("ip:{}", crate::security::ipset::client_key(ip)),
     };
     let key = format!(
         "{}:{site}:{} {}#{}:{consumer}",
@@ -481,6 +482,29 @@ impl ResponseHeaders {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_ipv6_subscriber_prefix_shares_one_quota() {
+        let doc = wafi_common::yaml::to_json(
+            "openapi: 3.0.3\ninfo: {title: q, version: '1'}\npaths:\n  /a:\n    get:\n      \
+             x-wafi-rate-limit: {requests: 1, window_secs: 600}\n",
+        )
+        .unwrap();
+        let spec = crate::api::Spec::compile(&doc).unwrap();
+        let op = spec.find_operation("GET", "/a").unwrap();
+        let state = crate::security::state::State::new(None);
+        let ask = async |ip: &str| {
+            let ip: IpAddr = ip.parse().unwrap();
+            check_request(&state, "s", &op, op.limits, "", (None, ip), false)
+                .await
+                .len()
+        };
+        assert_eq!(ask("2001:db8:1:2::1").await, 0);
+        assert_eq!(ask("2001:db8:1:2::2").await, 1);
+        assert_eq!(ask("2001:db8:1:3::1").await, 0);
+        assert_eq!(ask("198.51.100.1").await, 0);
+        assert_eq!(ask("::ffff:198.51.100.1").await, 1);
+    }
 
     fn operation(query: &str) -> std::sync::Arc<Operation> {
         let doc = wafi_common::json!({"openapi": "3.0.3", "paths": {"/a": {"get": {

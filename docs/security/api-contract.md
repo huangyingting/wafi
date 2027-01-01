@@ -263,7 +263,7 @@ rate_limit_exceeded = "block"
 
 - **Quota.** A token bucket (`requests` per `window_secs`, `burst` at once)
   per operation (and selector action) and consumer: the gateway-verified
-  principal, else the client address. Shared between instances through
+  principal, else the client address (IPv6 by /64). Shared between instances through
   `[security.redis]`, as the policy's rate limits are. Every request matched
   to the operation counts, refused or not. Requests that match no operation
   have no quota (policy rules limit those by path).
