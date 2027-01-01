@@ -27,7 +27,7 @@ pub use sketch::{EndpointBaseline, MiniHll, ProvenanceBloom};
 pub(crate) use sketch::{cluster_hash, keyed_hash};
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use anyhow::ensure;
 use serde::Serialize;
@@ -227,6 +227,9 @@ impl SessionState {
     }
 }
 
+/// Entries looked at to choose the one a full table drops.
+const EVICTION_SAMPLE: usize = 32;
+
 /// Bounded per-site BOLA / Provenance / Sequence tracker.
 pub struct BolaTracker {
     pub config: BolaConfig,
@@ -237,6 +240,9 @@ pub struct BolaTracker {
     entries: ShardedMap<(u64, String), BolaEntry>,
     baselines: ShardedMap<String, EndpointBaseline>,
     sessions: ShardedMap<u64, SessionState>,
+    /// Where the next eviction from each full table looks.
+    entry_cursor: AtomicUsize,
+    session_cursor: AtomicUsize,
     alerts_total: AtomicU64,
     blocks_total: AtomicU64,
     evictions_total: AtomicU64,
@@ -307,6 +313,8 @@ impl BolaTracker {
             entries: ShardedMap::new(),
             baselines: ShardedMap::new(),
             sessions: ShardedMap::new(),
+            entry_cursor: AtomicUsize::new(0),
+            session_cursor: AtomicUsize::new(0),
             alerts_total: AtomicU64::new(0),
             blocks_total: AtomicU64::new(0),
             evictions_total: AtomicU64::new(0),
@@ -401,7 +409,7 @@ impl BolaTracker {
         if !self.sessions.contains_key(&actor.hash)
             && self.sessions.len() >= self.config.max_sessions
         {
-            self.evict_one_session(now);
+            self.evict_one_session();
             if self.sessions.len() >= self.config.max_sessions {
                 return;
             }
@@ -431,7 +439,7 @@ impl BolaTracker {
         if !self.sessions.contains_key(&actor.hash)
             && self.sessions.len() >= self.config.max_sessions
         {
-            self.evict_one_session(now);
+            self.evict_one_session();
             if self.sessions.len() >= self.config.max_sessions {
                 return;
             }
@@ -474,7 +482,7 @@ impl BolaTracker {
         if !self.sessions.contains_key(&actor.hash)
             && self.sessions.len() >= self.config.max_sessions
         {
-            self.evict_one_session(now);
+            self.evict_one_session();
             if self.sessions.len() >= self.config.max_sessions {
                 return;
             }
@@ -737,44 +745,45 @@ impl BolaTracker {
         alert
     }
 
-    fn evict_one_entry(&self, now: u64) {
-        let mut expired: Option<(u64, String)> = None;
+    /// Make room among a few entries (the whole table is never read for
+    /// one insert): an expired one, else the quietest that has neither
+    /// alerted nor blocked. The number of entries looked at.
+    fn evict_one_entry(&self, now: u64) -> usize {
         let mut victim: Option<((u64, String), u64)> = None;
-        for e in self.entries.iter() {
-            if e.window_end <= now {
-                expired = Some(e.key().clone());
-                break;
+        let cursor = self.entry_cursor.fetch_add(1, Ordering::Relaxed);
+        let looked = self.entries.sample(cursor, EVICTION_SAMPLE, |key, e| {
+            let score = if e.window_end <= now {
+                0
+            } else if e.alerted || e.blocked {
+                return;
+            } else {
+                e.total.saturating_add(1)
+            };
+            if victim.as_ref().is_none_or(|(_, best)| score < *best) {
+                victim = Some((key.clone(), score));
             }
-            if !e.alerted && !e.blocked {
-                let score = e.total;
-                if victim.as_ref().is_none_or(|(_, best)| score < *best) {
-                    victim = Some((e.key().clone(), score));
-                    if score <= 1 {
-                        break;
-                    }
-                }
-            }
-        }
-        if let Some(k) = expired.or_else(|| victim.map(|(k, _)| k)) {
-            self.entries.remove(&k);
+        });
+        if let Some((key, _)) = victim {
+            self.entries.remove(&key);
             self.evictions_total.fetch_add(1, Ordering::Relaxed);
         }
+        looked
     }
 
-    fn evict_one_session(&self, now: u64) {
-        let mut victim: Option<u64> = None;
-        for s in self.sessions.iter() {
-            if s.window_end <= now {
-                victim = Some(*s.key());
-                break;
+    /// As [`Self::evict_one_entry`]: of a few sessions, the one whose window
+    /// ends first (an expired one before any live one).
+    fn evict_one_session(&self) -> usize {
+        let mut victim: Option<(u64, u64)> = None;
+        let cursor = self.session_cursor.fetch_add(1, Ordering::Relaxed);
+        let looked = self.sessions.sample(cursor, EVICTION_SAMPLE, |key, s| {
+            if victim.is_none_or(|(_, end)| s.window_end < end) {
+                victim = Some((*key, s.window_end));
             }
-            if victim.is_none() {
-                victim = Some(*s.key());
-            }
+        });
+        if let Some((key, _)) = victim {
+            self.sessions.remove(&key);
         }
-        if let Some(k) = victim {
-            self.sessions.remove(&k);
-        }
+        looked
     }
 
     /// Sweep expired BOLA windows (feeding clean windows into per-endpoint
@@ -842,5 +851,31 @@ impl BolaTracker {
             "blocks_total": self.blocks_total.load(Ordering::Relaxed),
             "evictions_total": self.evictions_total.load(Ordering::Relaxed),
         })
+    }
+}
+
+#[cfg(test)]
+mod eviction_tests {
+    use super::*;
+
+    const FULL: usize = 50_000;
+
+    #[test]
+    fn making_room_in_a_full_table_does_not_read_all_of_it() {
+        let tracker = BolaTracker::compile(BolaConfig::default()).unwrap();
+        for i in 0..FULL as u64 {
+            tracker.sessions.insert(i, SessionState::new(100));
+            let mut entry = BolaEntry::new(100);
+            entry.total = 5;
+            tracker
+                .entries
+                .insert((i, "GET /a/{id}".to_string()), entry);
+        }
+        for _ in 0..1000 {
+            assert_eq!(tracker.evict_one_session(), EVICTION_SAMPLE);
+            assert_eq!(tracker.evict_one_entry(1), EVICTION_SAMPLE);
+        }
+        assert_eq!(tracker.sessions.len(), FULL - 1000);
+        assert_eq!(tracker.entries.len(), FULL - 1000);
     }
 }

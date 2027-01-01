@@ -388,7 +388,9 @@ CVEs they refuse 8 requests, 7 CVEs ([section 7](#7-what-the-api-protection-catc
     bytes each (a 64-byte `MiniHll` and fixed counters) plus 4 bytes per
     distinct ID up to 33 (132 bytes more at most); expired windows
     evicted first, then the least active entries that have not alerted, so
-    an attacker cannot flood noise to evict their own alert state.
+    an attacker cannot flood noise to evict their own alert state. A full
+    table chooses among a few entries at a time, never reading all of it for
+    one insert.
   - Session state (the provenance Bloom filter and sequence bitmask): at
     most `max_sessions` (default 50,000), about 160 bytes each (a 128-byte
     Bloom filter, a 64-bit mask, an expiry).
