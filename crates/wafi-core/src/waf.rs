@@ -226,6 +226,17 @@ fn add_protocol_values(
     Ok(())
 }
 
+/// Asks, message by message, whether a gRPC message's text fields could
+/// matter to a rule, running only the rules that read them.
+pub(crate) struct MessageProbe(wafi_modsec::engine::Transaction);
+
+impl MessageProbe {
+    pub(crate) fn could_match(&mut self, values: &[(String, String)]) -> bool {
+        self.0.clear_protocol_values();
+        add_protocol_values(&mut self.0, values).is_err() || self.0.protocol_values_could_match()
+    }
+}
+
 /// The request line and headers as seen on the wire.
 pub struct RequestHead<'a> {
     pub method: &'a str,
@@ -692,6 +703,10 @@ impl Waf {
             }
             Err(e) => (Some(engine_error(&e)), PendingHead(Arc::default())),
         }
+    }
+
+    pub(crate) fn message_probe(&self) -> MessageProbe {
+        MessageProbe(self.engine.new_transaction())
     }
 
     /// [`check_body`](Self::check_body) of a request without a body, keeping

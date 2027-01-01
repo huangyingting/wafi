@@ -39,6 +39,45 @@ impl Transaction {
         result
     }
 
+    /// Whether a phase 2 rule that reads protocol values (`GQL_ARGS`,
+    /// `GQL_VARS`, `GRPC_FIELDS`) could match those added. Only those rules
+    /// (chain links) are asked, on those targets alone, and no action runs:
+    /// when none could, no rule answers differently with these values than
+    /// without them, so a request already evaluated without them needs no
+    /// evaluation again.
+    pub fn protocol_values_could_match(&mut self) -> bool {
+        let ruleset = Arc::clone(&self.ruleset);
+        let (rules, unfiltered) = ruleset.protocol_rules();
+        if unfiltered {
+            return true;
+        }
+        crate::pcre::set_match_limit(ruleset.pcre_match_limit());
+        crate::pcre::take_error();
+        self.vars.regex_error.set(false);
+        self.widths = Widths::of(&self.request);
+        let mut matches = Vec::new();
+        let mut fresh = crate::engine::text::arena();
+        let mut values = ValueCache::take();
+        values.start(ruleset.chains());
+        let could = rules.iter().any(|rule| {
+            let evaluated = self.evaluate_rule(
+                rule,
+                rule,
+                None,
+                None,
+                (&mut matches, &mut fresh),
+                &mut values,
+            );
+            // A search cut short is an answer only the whole evaluation gives.
+            evaluated.is_err()
+                || !matches.is_empty()
+                || crate::pcre::take_error().is_some()
+                || self.vars.regex_error.get()
+        });
+        values.give_back();
+        could
+    }
+
     /// A rule (or a chain, links and all) is over: as ModSecurity v3 clears
     /// MATCHED_VAR, MATCHED_VARS and their names after each rule
     /// (`RulesSet::cleanMatchedVars`), the rule's record takes its first

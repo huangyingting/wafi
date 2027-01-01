@@ -692,3 +692,35 @@ fn canonical_semantic_rules_inspect_protocol_values() {
         "valid JSON must skip 210011: {valid:?}"
     );
 }
+
+#[test]
+fn protocol_values_are_probed_by_the_rules_that_read_them() {
+    let engine = ModSecurity::from_string(
+        r#"
+        SecRuleEngine On
+        SecRule REQUEST_HEADERS:x-a "@streq 1" "id:1,phase:2,deny,chain"
+            SecRule GRPC_FIELDS "@contains bad" "t:none"
+        SecRule GRPC_FIELDS "!@rx ^[a-z ]*$" "id:2,phase:2,deny"
+        SecRule ARGS "@contains other" "id:3,phase:2,deny"
+        "#,
+    )
+    .unwrap();
+    let mut probe = engine.new_transaction();
+    let mut could = |value: &str| {
+        probe.clear_protocol_values();
+        probe.add_protocol_value("GRPC_FIELD:1", value).unwrap();
+        probe.protocol_values_could_match()
+    };
+    assert!(!could("hello"));
+    // A chain's later link counts, whatever its first link says.
+    assert!(could("very bad"));
+    assert!(could("x9"));
+    assert!(!could("other"));
+
+    // An operand from the transaction's state cannot be asked by itself.
+    let engine = ModSecurity::from_string(
+        "SecRuleEngine On\nSecRule GRPC_FIELDS \"@streq %{tx.v}\" \"id:1,phase:2,deny\"",
+    )
+    .unwrap();
+    assert!(engine.new_transaction().protocol_values_could_match());
+}

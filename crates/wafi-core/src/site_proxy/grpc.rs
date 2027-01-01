@@ -1,5 +1,7 @@
 //! A gRPC call forwarded over HTTP/2, its frames judged on the way.
 
+mod messages;
+
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,18 +22,10 @@ use crate::security::RequestContext;
 use crate::security::audit::SecurityEvent;
 use crate::sites::{ProxyRoute, Site};
 use crate::waf::Mode;
+use messages::LaterMessages;
 
 /// A message refused by the WAF's rules, as the refusal of its call.
 const WAF_RULE: &str = "waf";
-
-/// The WAF's body phase for the messages that stream after the call's first:
-/// its request head, and what judges it.
-struct LaterMessages {
-    waf: Arc<crate::waf::Waf>,
-    mode: Mode,
-    head: wafi_http_types::request::Parts,
-    peer: SocketAddr,
-}
 
 /// A gRPC call: to the route's next upstream over HTTP/2, both ways
 /// streamed. A call is not retried elsewhere (its messages may be under
@@ -412,12 +406,7 @@ pub(super) async fn grpc(
                         // The first messages' body phase goes on with the
                         // head's transaction; each later one starts its own.
                         head.extensions.remove::<crate::waf::PendingHead>();
-                        LaterMessages {
-                            waf: Arc::clone(waf),
-                            mode,
-                            head,
-                            peer,
-                        }
+                        LaterMessages::new(waf, mode, head, peer)
                     });
                     let state = GrpcStreamState {
                         app: Arc::clone(app),
@@ -676,43 +665,35 @@ pub(super) async fn grpc(
                                                         ));
                                                     }
                                                 }
-                                                if let Some(later) = &st.later
-                                                    && !values.is_empty()
+                                                if let Some(later) = &mut st.later
+                                                    && later
+                                                        .refuses(
+                                                            &st.app,
+                                                            &st.ctx,
+                                                            values,
+                                                            frame.len(),
+                                                        )
+                                                        .await
                                                 {
-                                                    let values: crate::waf::ProtocolValues =
-                                                        values.into();
-                                                    if Box::pin(body_phase(
-                                                        &st.app,
-                                                        &st.ctx,
-                                                        &later.waf,
-                                                        later.mode,
-                                                        &later.head,
-                                                        later.peer,
-                                                        (b"", Some(&values)),
-                                                    ))
-                                                    .await
-                                                    .is_some()
-                                                    {
-                                                        let refusal = crate::api::GrpcRefusal {
-                                                            rule: WAF_RULE.into(),
-                                                            grpc_status: code::PERMISSION_DENIED,
-                                                            message:
-                                                                "request blocked by security policy"
-                                                                    .into(),
-                                                            service: None,
-                                                            method: None,
-                                                        };
-                                                        let msg = refusal.message.clone();
-                                                        *st.streaming_refusal.lock().unwrap() =
-                                                            Some(refusal);
-                                                        st.done = true;
-                                                        return Some((
-                                                            Err(wafi_http::Error::new(
-                                                                std::io::Error::other(msg),
-                                                            )),
-                                                            st,
-                                                        ));
-                                                    }
+                                                    let refusal = crate::api::GrpcRefusal {
+                                                        rule: WAF_RULE.into(),
+                                                        grpc_status: code::PERMISSION_DENIED,
+                                                        message:
+                                                            "request blocked by security policy"
+                                                                .into(),
+                                                        service: None,
+                                                        method: None,
+                                                    };
+                                                    let msg = refusal.message.clone();
+                                                    *st.streaming_refusal.lock().unwrap() =
+                                                        Some(refusal);
+                                                    st.done = true;
+                                                    return Some((
+                                                        Err(wafi_http::Error::new(
+                                                            std::io::Error::other(msg),
+                                                        )),
+                                                        st,
+                                                    ));
                                                 }
                                                 st.pending.push_back(frame);
                                             }

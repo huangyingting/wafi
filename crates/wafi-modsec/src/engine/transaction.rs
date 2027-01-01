@@ -568,6 +568,14 @@ impl Transaction {
         Ok(())
     }
 
+    /// Drop the protocol values, to ask about another message's
+    /// ([`protocol_values_could_match`](Self::protocol_values_could_match)).
+    pub fn clear_protocol_values(&mut self) {
+        self.request.gql_args.clear();
+        self.request.gql_vars.clear();
+        self.request.grpc_fields.clear();
+    }
+
     /// Process request body (Phase 2).
     pub fn process_request_body(&mut self) -> Result<()> {
         self.phase = Phase::RequestBody;

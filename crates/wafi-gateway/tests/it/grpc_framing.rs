@@ -468,10 +468,11 @@ async fn the_waf_rules_judge_every_message_of_a_stream() {
     for (mode, status, reaches) in [("block", "7", false), ("detect", "0", true)] {
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let up = upstream(bodies.clone()).await;
-        let (gw, dir) = gateway(mode, up).await;
+        let (gw, dir) = gateway_with(mode, up, "max_frames = 200").await;
         let first = call(gw, std::slice::from_ref(&marked), &[]).await;
         assert_eq!(first.as_deref(), Some(status), "{mode}");
-        let stream = [clean.clone(), clean.clone(), marked.clone(), marked.clone()];
+        let mut stream = vec![clean.clone(); 4];
+        stream.extend([marked.clone(), marked.clone()]);
         let later = call_paced(gw, &stream, &[], pause).await;
         assert_eq!(later.as_deref(), Some(status), "{mode}");
         tokio::time::sleep(pause).await;
@@ -482,12 +483,18 @@ async fn the_waf_rules_judge_every_message_of_a_stream() {
             .any(|b| b.windows(MARKER.len()).any(|w| w == MARKER));
         assert_eq!(reached, reaches, "{mode}");
         // One audit event per call, however many of its messages match.
+        // And one among many messages that arrive together.
+        let mut together = clean.repeat(40);
+        together.extend_from_slice(&marked);
+        together.extend_from_slice(&clean.repeat(40));
+        let many = call_paced(gw, &[clean.clone(), together], &[], pause).await;
+        assert_eq!(many.as_deref(), Some(status), "{mode}");
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap_or_default();
         let events = audit
             .lines()
             .filter(|l| l.contains("\"source\":\"waf\""))
             .count();
-        assert_eq!(events, 2, "{mode}: {audit}");
+        assert_eq!(events, 3, "{mode}: {audit}");
     }
 }

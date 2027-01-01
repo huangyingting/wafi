@@ -4512,8 +4512,14 @@ written as clients send the paths. Below, `api.bola` and the like stand for
   field path), with the call's request head, and its rules judge them as
   GraphQL values are: the messages read before the request is forwarded
   together, each later one by itself, and a refused message ends the call.
-  What later messages match without being refused is reported once per set
-  of rules (at most 64 for a call). Messages that stream after the first are
+  A later message is first tried against only the rules that name
+  `GRPC_FIELDS` (the semantic rules and yours; the CRS has none), and the
+  body phase runs for it only when one of them could match: a call may have
+  64 such evaluations at once and one more per KiB of its messages, then at
+  most 100 a second. (A rule on `GRPC_FIELDS` with a `%{...}` operand or a
+  lookup operator such as `@rbl` gives every message the body phase.) What
+  later messages match without being refused is reported once per set of
+  rules (at most 64 for a call). Messages that stream after the first are
   also judged by the guard itself with the semantic engine: a finding is
   refused per `api.grpc`'s `mode`, an incomplete inspection is a detect-mode
   notice (`grpc.semantic_incomplete`).
