@@ -274,7 +274,8 @@ jobs:
 
   # Key benchmarks' instructions per iteration, ours and the replaced
   # crate's, within 15% of tools/compare/benches/callgrind-baseline.tsv
-  # (portable code on both sides).
+  # (portable code on both sides); and the gateway's instructions per request
+  # within 3% of scripts/perf/micro/request-baseline.tsv.
   callgrind:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -284,7 +285,9 @@ jobs:
         run: scripts/dev/install-tools.sh rust valgrind
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: tools/compare
+          workspaces: |
+            tools/compare
+            .
           key: nightly-callgrind
       # The YAML benchmark reads the CRS regression tests where
       # scripts/test/crs-conformance.sh checks the CRS out.
@@ -306,6 +309,17 @@ jobs:
         run: WAFI_BENCH_QUICK=1 cargo bench
       - name: Instruction counts against the baseline
         run: scripts/perf/micro/callgrind-check.sh | tee -a "$GITHUB_STEP_SUMMARY"
+      # Plain proxying (HTTP/1.1 and HTTP/2) and the CRS's requests through
+      # the gateway itself; the gate profile is release's without LTO.
+      - name: Instructions per request against the baseline
+        env:
+          CARGO_PROFILE_GATE_STRIP: "false"
+          CARGO_PROFILE_GATE_DEBUG: line-tables-only
+        run: |
+          cargo build --profile gate -p wafi-gateway
+          python3 scripts/perf/micro/request-callgrind.py --check \
+            scripts/perf/micro/request-baseline.tsv "$RUNNER_TEMP/requests" \
+            target/gate/wafi-gateway | tee -a "$GITHUB_STEP_SUMMARY"
 
   # The WAF's detection and false-positive rates on wafi-datasets'
   # validation slices (the public Hugging Face dataset, at the revision
