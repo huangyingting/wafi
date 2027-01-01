@@ -4578,10 +4578,12 @@ written as clients send the paths. Below, `api.bola` and the like stand for
     `pipeDelimited` styles). Encodings the gateway does not validate
     (`type: object` parameters, `content:` parameter maps) get a warning at
     load, so they are not silently unchecked.
-  - *Request bodies.* JSON and `*+json` bodies are checked against their
-    schema (400, or 415 for another content type); duplicate keys are
-    refused, and a `readOnly: true` property sent by the client is refused
-    (mass assignment).
+  - *Request bodies.* JSON, `*+json`, `application/x-www-form-urlencoded`
+    and `multipart/form-data` bodies are checked against their schema (400,
+    or 415 for a content type not declared); duplicate JSON keys and repeated
+    form fields are refused, and a `readOnly: true` property sent by the
+    client is refused (mass assignment). How form fields are typed:
+    [Form and multipart bodies](modules/api-protection.md#form-and-multipart-bodies).
   - *Responses* are checked within a size bound: their status, their
     `Content-Type`, and `writeOnly: true` properties that must never be
     returned (decoding gzip, deflate, br and zstd JSON responses first).

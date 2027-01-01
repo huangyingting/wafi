@@ -305,8 +305,33 @@ operation declares, on the compute pool when the body is long:
 A body that merely *looks* like JSON is checked the same way even under another
 content type, so relabelling it does not skip the property checks. The limits:
 64 levels for the raw pass, 12 levels and 64 properties for collecting
-`readOnly`/`writeOnly`. Only JSON bodies are validated against schemas; form,
-multipart and XML schemas are not.
+`readOnly`/`writeOnly`. XML bodies are not validated against schemas.
+
+### Form and multipart bodies
+
+A body declared as `application/x-www-form-urlencoded` or
+`multipart/form-data` with a schema is read into an object and validated
+against that schema (`api/form.rs`):
+
+- each field is converted to its property's type, as query parameters are;
+  an `object` property is read as a JSON document; arrays are repeated fields
+  (`tags` or `tags[]`), split further when `encoding` sets `explode: false`,
+  `spaceDelimited` or `pipeDelimited`;
+- a file part is accepted only where the property is `format: binary` (or has
+  a `contentMediaType`, or no `type`); `maxLength` then bounds its bytes;
+- a declared property that is not an array and comes twice is refused
+  (`param_location_conflict`), as is a field contradicting a path or query
+  parameter;
+- `readOnly` properties are refused in every form body, whatever the operation
+  declares, including as `user[role]`, `user.role` and after a `;`. On an
+  operation that declares a form, a body of an undeclared type is searched
+  the same way;
+- a charset other than UTF-8, a multipart body applications may read
+  differently, and more than 10,000 fields are `param_validation`.
+
+The type of a field that the schema gives only through `oneOf` or `anyOf`
+branches that disagree is checked as text, and booleans are `true` or `false`
+(an HTML checkbox's `on` is not).
 
 ### Field kinds
 
@@ -605,8 +630,8 @@ AWS API Gateway and F5 NGINX App Protect (schema enforcement); Kong.
 
 | Capability | Industry | WaFi |
 | --- | --- | --- |
-| Request validation against OpenAPI | Common | Yes, JSON bodies and typed parameters |
-| Form and multipart schema validation | Varies | No |
+| Request validation against OpenAPI | Common | Yes, JSON and form bodies and typed parameters |
+| Form and multipart schema validation | Varies | Yes |
 | Response schema validation | Azure API Management and 42Crunch offer it | Only status, content type and `writeOnly` |
 | Schema learning from traffic | Cloudflare and traffic-analysis products | Paths, parameter types; no body schemas |
 | Endpoint discovery and shadow APIs | Common in API security products, usually central and persistent | Yes, in memory per instance |
@@ -630,8 +655,8 @@ AWS API Gateway and F5 NGINX App Protect (schema enforcement); Kong.
   them in `detect`.
 - **BOLA acts after the fact** and is a heuristic. It cannot decide ownership;
   `x-wafi-bind` can, when the object ID equals an identity claim.
-- **Bodies.** Only JSON is validated against schemas. Learning from form, XML
-  and gRPC traffic is not built.
+- **Bodies.** XML bodies are not validated against schemas. Learning from form,
+  XML and gRPC traffic is not built.
 - **Identity.** The gateway's API keys, tokens and browser sessions give a
   principal. Identity established by `forward_auth` or by a client certificate
   does not reach these checks, so operations that require `security` refuse such

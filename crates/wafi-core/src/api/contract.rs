@@ -282,7 +282,7 @@ pub(super) struct ArrayMeta {
     pub(super) item_is_uuid: bool,
 }
 
-fn coerce_scalar(raw: &str, scalar: ScalarType) -> Value {
+pub(super) fn coerce_scalar(raw: &str, scalar: ScalarType) -> Value {
     match scalar {
         ScalarType::Integer => {
             if let Ok(n) = raw.parse::<i64>() {
@@ -524,10 +524,12 @@ pub struct Operation {
     pub cookie_params: Vec<ParamSpec>,
     pub object_slots: Vec<ObjectSlot>,
     pub body: Option<crate::json_schema::Validator>,
+    /// The schemas of the declared form media types.
+    pub(super) forms: Vec<super::form::FormBody>,
     pub body_required: bool,
     pub body_content_types: BTreeSet<String>,
-    /// JSON property paths marked `readOnly: true` in the request body schema
-    /// (client writes trigger BOPLA Mass Assignment).
+    /// Property paths marked `readOnly: true` in the request body schemas,
+    /// JSON and form (client writes trigger BOPLA Mass Assignment).
     pub read_only_paths: Vec<Vec<String>>,
     /// Declared OpenAPI response status codes (`"200"`, `"2XX"`, `"DEFAULT"`).
     pub response_statuses: BTreeSet<String>,

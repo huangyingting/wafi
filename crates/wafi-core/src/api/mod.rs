@@ -30,6 +30,7 @@ pub mod bola;
 mod check;
 mod config;
 mod contract;
+mod form;
 pub mod generic;
 mod inventory;
 pub(crate) mod kinds;

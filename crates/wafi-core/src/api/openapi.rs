@@ -209,6 +209,7 @@ fn parse_bola_override(op: &Value, method: &str, full_template: &str) -> Option<
 struct PendingOp {
     op: Operation,
     body_root: Option<crate::json_schema::Root>,
+    form_roots: Vec<(&'static str, crate::json_schema::Root, super::form::Shape)>,
     param_roots: Vec<(ParamLocation, usize, crate::json_schema::Root)>,
     requires_names: Vec<String>,
 }
@@ -556,6 +557,31 @@ impl<'a> Endpoint<'a> {
             _ => None,
         };
 
+        // Form bodies: a schema per declared media type, their `readOnly`
+        // properties with the JSON body's.
+        let mut form_roots = Vec::new();
+        for (key, content) in body_val["content"].as_object().into_iter().flatten() {
+            let (essence, _) = super::selector::media(key);
+            let Some(media) = super::form::form_media(&essence) else {
+                continue;
+            };
+            let schema = &content["schema"];
+            if schema.is_null() {
+                continue;
+            }
+            // Its own list: each schema has its own cap.
+            let mut flagged = Vec::new();
+            collect_flagged_paths(doc, schema, "readOnly", &mut Vec::new(), &mut flagged, 0);
+            read_only_paths.append(&mut flagged);
+            let root = schemas
+                .add(&format!("{body_at}/content/{}/schema", token(key)))
+                .map_err(|e| anyhow::anyhow!("{method} {template}: {e:#}"))?;
+            let shape = super::form::shape(schema, &content["encoding"], &|v| resolve(doc, v));
+            form_roots.push((media, root, shape));
+        }
+        read_only_paths.sort();
+        read_only_paths.dedup();
+
         // Response contract (status codes, Content-Types, writeOnly BOPLA, Provenance fields).
         let mut response_statuses = BTreeSet::new();
         let mut response_content_types = BTreeSet::new();
@@ -618,6 +644,7 @@ impl<'a> Endpoint<'a> {
             cookie_params,
             object_slots,
             body: None,
+            forms: Vec::new(),
             body_required: body_val["required"].as_bool().unwrap_or(false),
             body_content_types,
             read_only_paths,
@@ -639,6 +666,7 @@ impl<'a> Endpoint<'a> {
         Ok(PendingOp {
             op,
             body_root,
+            form_roots,
             param_roots,
             requires_names,
         })
@@ -886,6 +914,15 @@ impl Spec {
         let finish = |mut item: PendingOp| -> Operation {
             item.op.response_id_fields.clone_from(&id_fields);
             item.op.body = item.body_root.map(&validator_fn);
+            item.op.forms = item
+                .form_roots
+                .into_iter()
+                .map(|(media, root, shape)| super::form::FormBody {
+                    media,
+                    validator: validator_fn(root),
+                    shape,
+                })
+                .collect();
             for (loc, idx, root) in item.param_roots {
                 let target = match loc {
                     ParamLocation::Path => &mut item.op.path_params[idx],

@@ -1237,13 +1237,23 @@ impl Operation {
         let is_json_ct = ct_essence
             .as_deref()
             .is_some_and(sensitive::is_json_content_type);
-        if self.body.is_some() && !is_json_ct && !ct_drift_recorded {
+        let declared_form = ct_essence.as_deref().is_some_and(|ct| {
+            super::form::form_media(ct).is_some() && self.body_content_types.contains(ct)
+        });
+        if self.body.is_some() && !is_json_ct && !declared_form && !ct_drift_recorded {
             deviations.push(ContractDeviation::new(
                 DeviationKind::SchemaDrift,
                 415,
                 "the API takes application/json",
             ));
         }
+
+        let url_params: Vec<(&str, &str)> = path_values
+            .iter()
+            .chain(query_values.iter())
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        deviations.extend(super::form::check(self, content_type, body, &url_params));
 
         // Attempt JSON parsing whenever the Content-Type is JSON, a body schema
         // is declared, or the payload looks like a JSON object/array (so sending
@@ -1283,11 +1293,6 @@ impl Operation {
             ));
         }
 
-        let url_params: Vec<(&str, &str)> = path_values
-            .iter()
-            .chain(query_values.iter())
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
         let raw_scan =
             scan_raw_json_body_contract(trimmed_body, &url_params, &self.read_only_paths);
         if let Some(conflict_msg) = raw_scan.conflict_detail {
@@ -1297,7 +1302,11 @@ impl Operation {
                 conflict_msg,
             ));
         }
-        if let Some(field) = raw_scan.flagged_field {
+        if let Some(field) = raw_scan.flagged_field
+            && !deviations
+                .iter()
+                .any(|d| d.kind == DeviationKind::ReadOnlyMassAssignment)
+        {
             deviations.push(ContractDeviation::new(
                 DeviationKind::ReadOnlyMassAssignment,
                 400,

@@ -177,8 +177,10 @@ sequenceDiagram
    - Typed `path`, `query`, `header` and `cookie` parameters, validated
      with `wafi_common::json_schema` (issue #141). However many query
      parameters are undeclared, a request records one deviation for them.
-   - The body: Content-Type, JSON Schema (duplicate JSON keys refused) and
-     `readOnly` mass assignment. An operation that declares no `requestBody`
+   - The body: Content-Type, JSON Schema (duplicate JSON keys refused; form
+     and multipart fields read into an object for their schema, see
+     [Form and multipart bodies](../modules/api-protection.md#form-and-multipart-bodies))
+     and `readOnly` mass assignment. An operation that declares no `requestBody`
      takes any body, which is still compared with the URL's parameters.
    - The sequence prerequisites of tracked sessions.
    - An active BOLA block for this actor (`check_blocked`, one read of a
