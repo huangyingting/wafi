@@ -184,16 +184,21 @@ mode answers 503 and `detect` mode lets it through.
 
 ```mermaid
 flowchart TD
-    A["estimate prompt tokens: text bytes / 4 plus token ids"] --> B{"free slot for this caller and globally?"}
+    B{"free slot for this caller and globally?"}
     B -- "caller full" --> R1["429 concurrency_limit"]
     B -- "gateway full" --> R2["503 overloaded"]
-    B -- yes --> C{"token bucket covers the estimate?"}
+    B -- yes --> A["read the body (413 over the site's limit, 503 if the body budget is full), check it, estimate prompt tokens: text bytes / 4 plus token ids"]
+    A --> C{"token bucket covers the estimate?"}
     C -- no --> R3["429 rate_limit_tokens, Retry-After"]
     C -- yes --> D{"request bucket has one?"}
     D -- no --> R4["429 rate_limit_requests, Retry-After"]
     D -- yes --> E["take both, admit"]
     E --> F["at the end: replace the estimate with the real usage"]
 ```
+
+The slot is taken before the body is read. The body is limited to the site's
+`max_body_bytes` and counts against `[edge] max_buffered_body_bytes` until the
+backend answers.
 
 Each bucket holds one minute's allowance and refills continuously. The two are
 checked and taken together, so a refusal consumes nothing. Charging the

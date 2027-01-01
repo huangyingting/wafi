@@ -177,7 +177,9 @@ A callback returns *Continue* or *Pause*.
   the body or TCP data back, up to 16 MiB, until the plugin lets it go.
 
 Request bodies are read whole (up to `max_body_bytes`) before the
-body callback, for plugins with `request_body = true`. Response bodies are
+body callback, for plugins with `request_body = true`, and count against
+`[edge] max_buffered_body_bytes` until the request is served (503 when that is
+full). Response bodies are
 handed over chunk by chunk as they stream, so event streams keep streaming
 unless the plugin pauses.
 
