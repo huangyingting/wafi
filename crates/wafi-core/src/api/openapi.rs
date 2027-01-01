@@ -18,6 +18,123 @@ use super::kinds::{body_fields, finish as finish_kinds, query_param};
 use super::selector::MAX_ACTIONS;
 use super::{BolaEndpointRule, Mode, Selector, SelectorIn};
 
+/// The schema compilers of one contract: requests', and responses' when they
+/// are checked.
+struct Schemas<'a> {
+    requests: crate::json_schema::Document<'a>,
+    responses: Option<crate::json_schema::Document<'a>>,
+}
+
+/// Keys whose value is data, not a schema, unless the object holding them is a
+/// map of names.
+const DATA_KEYS: [&str; 5] = ["enum", "const", "default", "example", "examples"];
+const NAME_MAPS: [&str; 10] = [
+    "properties",
+    "patternProperties",
+    "definitions",
+    "$defs",
+    "schemas",
+    "parameters",
+    "responses",
+    "requestBodies",
+    "content",
+    "paths",
+];
+
+/// `doc` with the OpenAPI meaning of its schemas written as JSON Schema: in
+/// 3.0, `nullable: true` admits `null`; and a property marked `flag`
+/// (`readOnly` in requests, `writeOnly` in responses) is not `required` in
+/// that direction.
+fn normalized(doc: &Value, flag: &str) -> Value {
+    let openapi30 = doc["openapi"]
+        .as_str()
+        .is_some_and(|v| v.starts_with("3.0"));
+    let mut out = doc.clone();
+    normalize(doc, &mut out, flag, openapi30, &BTreeSet::new(), false);
+    out
+}
+
+/// The names of `schema`'s properties marked `flag`, through `allOf`.
+fn flagged_names(
+    doc: &Value,
+    schema: &Value,
+    flag: &str,
+    out: &mut BTreeSet<String>,
+    depth: usize,
+) {
+    if depth >= 8 {
+        return;
+    }
+    let schema = resolve(doc, schema);
+    for (name, property) in schema["properties"].as_object().into_iter().flatten() {
+        if resolve(doc, property)[flag].as_bool() == Some(true) {
+            out.insert(name.clone());
+        }
+    }
+    for sub in schema["allOf"].as_array().into_iter().flatten() {
+        flagged_names(doc, sub, flag, out, depth + 1);
+    }
+}
+
+fn normalize(
+    doc: &Value,
+    value: &mut Value,
+    flag: &str,
+    openapi30: bool,
+    inherited: &BTreeSet<String>,
+    names: bool,
+) {
+    if let Value::Array(items) = value {
+        for item in items {
+            normalize(doc, item, flag, openapi30, &BTreeSet::new(), false);
+        }
+        return;
+    }
+    let mut flagged = inherited.clone();
+    if value.get("required").is_some_and(Value::is_array) || value.get("allOf").is_some() {
+        flagged_names(doc, value, flag, &mut flagged, 0);
+    }
+    let Value::Object(map) = value else {
+        return;
+    };
+    if !names {
+        if !flagged.is_empty()
+            && let Some(Value::Array(required)) = map.get_mut("required")
+        {
+            required.retain(|r| !r.as_str().is_some_and(|r| flagged.contains(r)));
+        }
+        if openapi30
+            && map.get("nullable").and_then(Value::as_bool) == Some(true)
+            && let Some(Value::String(t)) = map.get("type")
+        {
+            let types = Value::Array(vec![Value::String(t.clone()), "null".into()]);
+            map.insert("type".into(), types);
+            if let Some(Value::Array(allowed)) = map.get_mut("enum")
+                && !allowed.contains(&Value::Null)
+            {
+                allowed.push(Value::Null);
+            }
+        }
+    }
+    let keys: Vec<String> = map.keys().cloned().collect();
+    for key in keys {
+        if !names && DATA_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        let Some(child) = map.get_mut(&key) else {
+            continue;
+        };
+        if key == "allOf" && !names {
+            for item in child.as_array_mut().into_iter().flatten() {
+                normalize(doc, item, flag, openapi30, &flagged, false);
+            }
+        } else {
+            let child_names = !names && NAME_MAPS.contains(&key.as_str());
+            normalize(doc, child, flag, openapi30, &BTreeSet::new(), child_names);
+        }
+    }
+}
+
 /// A local `$ref` (`#/components/...`) resolved.
 fn resolve<'a>(doc: &'a Value, value: &'a Value) -> &'a Value {
     resolve_at(doc, value, String::new()).0
@@ -205,11 +322,29 @@ fn parse_bola_override(op: &Value, method: &str, full_template: &str) -> Option<
     })
 }
 
+/// The media type and schema of a response's JSON content.
+fn json_schema_of(response: &Value) -> Option<(&String, &Value)> {
+    let content = response["content"].as_object()?;
+    let mut found = None;
+    for (media, value) in content {
+        let (essence, _) = super::selector::media(media);
+        if essence == "application/json" || (found.is_none() && essence.ends_with("+json")) {
+            found = Some((media, &value["schema"]));
+        }
+    }
+    found.filter(|(_, schema)| !schema.is_null())
+}
+
 /// One compiled operation and what `Schemas::finish` still has to attach.
 struct PendingOp {
     op: Operation,
     body_root: Option<crate::json_schema::Root>,
     form_roots: Vec<(&'static str, crate::json_schema::Root, super::form::Shape)>,
+    response_roots: Vec<(
+        String,
+        crate::json_schema::Root,
+        super::response_schema::Shape,
+    )>,
     param_roots: Vec<(ParamLocation, usize, crate::json_schema::Root)>,
     requires_names: Vec<String>,
 }
@@ -268,7 +403,7 @@ impl<'a> Endpoint<'a> {
     /// field wins; parameters add up).
     fn compile(
         &self,
-        schemas: &mut crate::json_schema::Document,
+        schemas: &mut Schemas<'_>,
         layers: &[(&'a Value, String)],
     ) -> anyhow::Result<PendingOp> {
         static NULL: Value = Value::Null;
@@ -430,6 +565,7 @@ impl<'a> Endpoint<'a> {
             {
                 Some(
                     schemas
+                        .requests
                         .add(&sat)
                         .map_err(|e| anyhow::anyhow!("{method} {template} param {name}: {e:#}"))?,
                 )
@@ -550,6 +686,7 @@ impl<'a> Endpoint<'a> {
                 );
                 Some(
                     schemas
+                        .requests
                         .add(&at)
                         .map_err(|e| anyhow::anyhow!("{method} {template}: {e:#}"))?,
                 )
@@ -574,6 +711,7 @@ impl<'a> Endpoint<'a> {
             collect_flagged_paths(doc, schema, "readOnly", &mut Vec::new(), &mut flagged, 0);
             read_only_paths.append(&mut flagged);
             let root = schemas
+                .requests
                 .add(&format!("{body_at}/content/{}/schema", token(key)))
                 .map_err(|e| anyhow::anyhow!("{method} {template}: {e:#}"))?;
             let shape = super::form::shape(schema, &content["encoding"], &|v| resolve(doc, v));
@@ -586,10 +724,23 @@ impl<'a> Endpoint<'a> {
         let mut response_statuses = BTreeSet::new();
         let mut response_content_types = BTreeSet::new();
         let mut write_only_paths = Vec::new();
-        if let Some(resps) = field("responses").0.as_object() {
+        let mut response_roots = Vec::new();
+        let (resps_raw, resps_at) = field("responses");
+        if let Some(resps) = resps_raw.as_object() {
             for (code, raw_resp) in resps {
                 response_statuses.insert(code.to_ascii_uppercase());
-                let r = resolve(doc, raw_resp);
+                let (r, r_at) = resolve_at(doc, raw_resp, format!("{resps_at}/{}", token(code)));
+                if let Some(responses) = &mut schemas.responses
+                    && let Some((media, schema)) = json_schema_of(r)
+                {
+                    let root = responses
+                        .add(&format!("{r_at}/content/{}/schema", token(media)))
+                        .map_err(|e| {
+                            anyhow::anyhow!("{method} {template} response {code}: {e:#}")
+                        })?;
+                    let shape = super::response_schema::Shape::new(schema, |v| resolve(doc, v));
+                    response_roots.push((code.to_ascii_uppercase(), root, shape));
+                }
                 if let Some(cmap) = r["content"].as_object() {
                     for (ct, media) in cmap {
                         response_content_types.insert(ct.to_ascii_lowercase());
@@ -650,6 +801,7 @@ impl<'a> Endpoint<'a> {
             read_only_paths,
             response_statuses,
             response_content_types,
+            response_schemas: Vec::new(),
             write_only_paths,
             // The whole contract's, filled once every slot is known.
             response_id_fields: Vec::new(),
@@ -667,6 +819,7 @@ impl<'a> Endpoint<'a> {
             op,
             body_root,
             form_roots,
+            response_roots,
             param_roots,
             requires_names,
         })
@@ -675,7 +828,7 @@ impl<'a> Endpoint<'a> {
     /// Compile `x-wafi-selector` over the endpoint's object `base`.
     fn compile_selector(
         &self,
-        schemas: &mut crate::json_schema::Document,
+        schemas: &mut Schemas<'_>,
         base: (&'a Value, String),
         (selector, at): (&'a Value, String),
     ) -> anyhow::Result<PendingSelector> {
@@ -808,6 +961,12 @@ impl Spec {
     }
 
     pub fn compile(doc: &Value) -> anyhow::Result<Self> {
+        Self::compile_with(doc, false)
+    }
+
+    /// [`Self::compile`], with the response schemas compiled too when
+    /// `response_schemas` (`api.response_schemas`).
+    pub fn compile_with(doc: &Value, response_schemas: bool) -> anyhow::Result<Self> {
         let version = doc["openapi"].as_str().unwrap_or("");
         if !version.starts_with("3.") {
             bail!("an OpenAPI 3 description is needed (openapi: 3.x)");
@@ -829,7 +988,15 @@ impl Spec {
         let root_auth =
             parse_security_requirements(&doc["security"]).unwrap_or(AuthContract::Public);
         let security_schemes = parse_security_schemes(doc);
-        let mut schemas = crate::json_schema::Document::new(doc)?;
+        let request_doc = normalized(doc, "readOnly");
+        let response_doc = response_schemas.then(|| normalized(doc, "writeOnly"));
+        let mut schemas = Schemas {
+            requests: crate::json_schema::Document::new(&request_doc)?,
+            responses: response_doc
+                .as_ref()
+                .map(crate::json_schema::Document::new)
+                .transpose()?,
+        };
 
         let mut pending: Vec<PendingEndpoint> = Vec::new();
         let mut next_id: u16 = 0;
@@ -900,7 +1067,8 @@ impl Spec {
             }
         }
 
-        let validator_fn = schemas.finish();
+        let validator_fn = schemas.requests.finish();
+        let response_validator_fn = schemas.responses.map(crate::json_schema::Document::finish);
 
         // Resolve `x-wafi-requires: ["POST /v1/cart", ...]` to operation IDs.
         let mut id_lookup: BTreeMap<(String, String), u16> = BTreeMap::new();
@@ -923,6 +1091,19 @@ impl Spec {
                     shape,
                 })
                 .collect();
+            if let Some(validator_fn) = &response_validator_fn {
+                item.op.response_schemas = item
+                    .response_roots
+                    .into_iter()
+                    .map(
+                        |(status, root, shape)| super::response_schema::ResponseSchema {
+                            status,
+                            validator: validator_fn(root),
+                            shape,
+                        },
+                    )
+                    .collect();
+            }
             for (loc, idx, root) in item.param_roots {
                 let target = match loc {
                     ParamLocation::Path => &mut item.op.path_params[idx],

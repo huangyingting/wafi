@@ -28,6 +28,8 @@ pub enum DeviationKind {
     SchemaDrift,
     ReadOnlyMassAssignment,
     WriteOnlyDataExposure,
+    /// A response that does not match its schema.
+    ResponseSchemaViolation,
     SequenceViolation,
     AuthPostureRegression,
     BolaAnomaly,
@@ -63,6 +65,7 @@ impl DeviationKind {
             Self::SchemaDrift => "schema_drift",
             Self::ReadOnlyMassAssignment => "read_only_mass_assignment",
             Self::WriteOnlyDataExposure => "write_only_data_exposure",
+            Self::ResponseSchemaViolation => "response_schema_violation",
             Self::SequenceViolation => "sequence_violation",
             Self::AuthPostureRegression => "auth_posture_regression",
             Self::BolaAnomaly => "bola_anomaly",
@@ -534,6 +537,8 @@ pub struct Operation {
     /// Declared OpenAPI response status codes (`"200"`, `"2XX"`, `"DEFAULT"`).
     pub response_statuses: BTreeSet<String>,
     pub response_content_types: BTreeSet<String>,
+    /// The response schemas by status, when `api.response_schemas` is set.
+    pub(super) response_schemas: Vec<super::response_schema::ResponseSchema>,
     /// JSON property paths marked `writeOnly: true` in response schemas
     /// (backend emission triggers BOPLA Excessive Data Exposure).
     pub write_only_paths: Vec<Vec<String>>,

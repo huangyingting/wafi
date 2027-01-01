@@ -23,6 +23,11 @@ pub struct ApiConfig {
     pub discover: bool,
     /// OpenAPI 3 description (YAML or JSON) requests are held to.
     pub openapi: Option<PathBuf>,
+    /// Check JSON responses against the schema the contract declares for
+    /// their status (`response_schema_violation`, detect by default; per
+    /// kind: `policy`).
+    #[serde(default)]
+    pub response_schemas: bool,
     /// `off`, `detect` (default) or `block`: what a contract deviation does
     /// (per kind: `policy`); `off` turns the site's API protection off,
     /// BOLA, sensitive data, GraphQL and gRPC included.
@@ -144,6 +149,7 @@ impl Default for ApiConfig {
         Self {
             discover: false,
             openapi: None,
+            response_schemas: false,
             mode: Mode::Detect,
             max_endpoints: default_max(),
             zombie_after_secs: default_zombie_after_secs(),
@@ -386,6 +392,7 @@ impl ApiConfig {
             // Advisory/statistical deviations default to detect unless explicitly overridden.
             DeviationKind::DeprecatedOrZombie
             | DeviationKind::WriteOnlyDataExposure
+            | DeviationKind::ResponseSchemaViolation
             | DeviationKind::SequenceViolation
             | DeviationKind::AuthPostureRegression
             | DeviationKind::CorsMisconfiguration

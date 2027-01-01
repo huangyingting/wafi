@@ -514,3 +514,58 @@ async fn detect_mode_passes_a_response_over_the_budget_whole() {
     }
     assert_eq!(app.metrics.body_budget_bytes.get(), 0, "permits returned");
 }
+
+/// The gateway with `api.response_schemas`, refusing violations when `block`,
+/// over an upstream answering `/ok` as declared and `/bad` with a field no
+/// schema declares.
+async fn schema_checked(block: bool) -> SocketAddr {
+    let (up, _) = upstream(|_, path| {
+        let body = if path == "/ok" {
+            r#"{"id":1}"#
+        } else {
+            r#"{"id":1,"password_hash":"h4sh"}"#
+        };
+        Script::reply(response(
+            "application/json",
+            "",
+            body.len(),
+            body.as_bytes(),
+        ))
+    })
+    .await;
+    let dir = Scratch::dir("wafi-response-schema");
+    let operation = "get: {responses: {'200': {content: {application/json: {schema: \
+                     {type: object, properties: {id: {type: integer}}}}}}}}";
+    let contract = dir.join("openapi.yaml");
+    std::fs::write(
+        &contract,
+        format!(
+            "openapi: 3.0.3\ninfo: {{title: t, version: '1'}}\npaths:\n  /ok:\n    {operation}\n  \
+             /bad:\n    {operation}\n"
+        ),
+    )
+    .unwrap();
+    let enforce = if block {
+        "[sites.app.api.policy]\nresponse_schema_violation = \"block\"\n"
+    } else {
+        ""
+    };
+    let policy = format!(
+        "[sites.app.api]\nopenapi = {:?}\nresponse_schemas = true\n{enforce}",
+        contract.display().to_string()
+    );
+    inspecting(up, &policy, "").await.0
+}
+
+#[tokio::test]
+async fn a_response_outside_its_schema_is_refused_when_enforced() {
+    let gw = schema_checked(true).await;
+    assert_eq!(get(gw, "/ok").await.status, 200);
+    let bad = get(gw, "/bad").await;
+    assert_eq!(bad.status, 502);
+    assert!(!bad.contains("h4sh"));
+    let gw = schema_checked(false).await;
+    let bad = get(gw, "/bad").await;
+    assert_eq!(bad.status, 200);
+    assert!(bad.contains("h4sh"));
+}

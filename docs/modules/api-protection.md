@@ -239,6 +239,7 @@ flowchart TD
 | `unsigned_token`, `trusted_header_spoofing`, `anonymous_privilege_write` | 401, 403, 403 | site mode |
 | `deprecated_or_zombie` | 410 | detect |
 | `write_only_data_exposure` | 502 | detect |
+| `response_schema_violation` | 502 | detect (only with `response_schemas`) |
 | `sequence_violation` | 403 | detect |
 | `auth_posture_regression` | none (after the response) | detect |
 | `cors_misconfiguration`, `security_headers` | none (headers fixed) | detect |
@@ -300,7 +301,9 @@ operation declares, on the compute pool when the body is long:
 4. a second, token-level pass sees every key, including duplicates and keys
    differing only in case. It finds body values that contradict a path or query
    parameter, and `readOnly: true` properties sent by the client;
-5. the JSON schema is validated (the first 5 errors are reported).
+5. the JSON schema is validated (the first 5 errors are reported). As OpenAPI
+   means it, a `readOnly` property is not `required` of a request, and 3.0's
+   `nullable: true` admits `null`.
 
 A body that merely *looks* like JSON is checked the same way even under another
 content type, so relabelling it does not skip the property checks. The limits:
@@ -384,8 +387,8 @@ twice the 99th percentile, sampling 64 clients per minute.
 
 Status and content type are compared with the contract after the response, with
 no buffering. The body is buffered only when the operation has `writeOnly`
-properties, sensitive-data scanning is on, or provenance is on, and only for
-JSON and NDJSON.
+properties or a response schema that is checked, sensitive-data scanning is
+on, or provenance is on, and only for JSON and NDJSON.
 
 - The cap is `sensitive_data.max_bytes` (default 256 KiB, at most 4 MiB),
   charged against the gateway's body memory budget. `gzip`, `deflate`, `br` and
@@ -395,6 +398,24 @@ JSON and NDJSON.
   and the response is too large, undecodable, malformed, too deep or the
   compute pool is full, the client gets 502 or 503 instead of the response.
 - In `detect` mode the response passes unchanged.
+
+With `response_schemas = true` (off by default) a JSON response is held to the
+schema its operation declares for its status (the exact code, then `2XX`,
+then `default`; NDJSON and statuses without a schema are not checked):
+
+- the schema is validated as a request's is, so a mistyped or missing field is
+  reported. A `writeOnly` property is not required in a response, and OpenAPI
+  3.0's `nullable` admits `null`;
+- a property that no schema declares is reported (excessive data exposure),
+  although JSON Schema itself allows it. `additionalProperties` (`true` or a
+  schema), `patternProperties`, an object schema with no `properties` and a
+  free-form `oneOf`/`anyOf` branch allow any name;
+- a finding names paths and types, never a value. It is a
+  `response_schema_violation`: `detect` records one an hour per endpoint and
+  status (the client is not scored for it); `policy.response_schema_violation
+  = "block"` answers 502 instead.
+
+A response schema that does not compile then fails the load.
 
 CORS: a response granting credentials to `*`, `null`, or an origin outside
 `allowed_origins` is reported, and in `block` mode the two CORS headers are
@@ -574,6 +595,7 @@ All keys live under `[sites.<name>.api]` in `security.toml`.
 | `mode` | `detect` | Site switch; `off` disables every part |
 | `discover` | false | Record endpoints |
 | `openapi`, `endpoints` | none | The contract |
+| `response_schemas` | false | Hold JSON responses to their schema |
 | `require_verified_principal` | true | Never trust unverified credential headers |
 | `policy.<kind>` | see table above | Per-deviation mode |
 | `max_endpoints`, `zombie_after_secs` | 1000, 30 days | Inventory bounds |
@@ -632,7 +654,7 @@ AWS API Gateway and F5 NGINX App Protect (schema enforcement); Kong.
 | --- | --- | --- |
 | Request validation against OpenAPI | Common | Yes, JSON and form bodies and typed parameters |
 | Form and multipart schema validation | Varies | Yes |
-| Response schema validation | Azure API Management and 42Crunch offer it | Only status, content type and `writeOnly` |
+| Response schema validation | Azure API Management and 42Crunch offer it | Yes, opt-in (`response_schemas`) |
 | Schema learning from traffic | Cloudflare and traffic-analysis products | Paths, parameter types; no body schemas |
 | Endpoint discovery and shadow APIs | Common in API security products, usually central and persistent | Yes, in memory per instance |
 | BOLA detection | Machine-learned behaviour models over long history | Fixed signals plus a per-endpoint baseline, 5-minute windows |

@@ -37,6 +37,7 @@ pub(crate) mod kinds;
 mod openapi;
 pub mod protocols;
 pub(crate) mod resources;
+mod response_schema;
 pub(crate) mod selector;
 pub mod sensitive;
 mod shapes;
@@ -151,7 +152,7 @@ impl SiteApi {
         }
         let compiled = doc_opt
             .as_ref()
-            .map(Spec::compile)
+            .map(|doc| Spec::compile_with(doc, config.response_schemas))
             .transpose()?
             .map(Arc::new);
         Self::build(config, compiled, doc_opt, persist_path)
@@ -162,7 +163,7 @@ impl SiteApi {
         for ep in &config.endpoints {
             merge_custom_endpoint(&mut doc, ep)?;
         }
-        let compiled = Arc::new(Spec::compile(&doc)?);
+        let compiled = Arc::new(Spec::compile_with(&doc, config.response_schemas)?);
         Self::build(config, Some(compiled), Some(doc), None)
     }
 
@@ -228,6 +229,10 @@ impl SiteApi {
         })
     }
 
+    fn compile(&self, doc: &Value) -> anyhow::Result<Spec> {
+        Spec::compile_with(doc, self.config.response_schemas)
+    }
+
     fn persist_doc(&self, doc: &Value) -> anyhow::Result<()> {
         let Some(path) = &self.persist_path else {
             return Ok(());
@@ -254,7 +259,7 @@ impl SiteApi {
     /// Atomically validate, compile, persist (when configured), and hot-swap
     /// the site's entire OpenAPI 3.x contract at runtime (zero restart).
     pub fn replace_contract(&self, doc: Value) -> anyhow::Result<usize> {
-        let compiled = Arc::new(Spec::compile(&doc)?);
+        let compiled = Arc::new(self.compile(&doc)?);
         let count = compiled.operations().len();
         self.persist_doc(&doc)?;
         if let Some(bola) = &self.bola {
@@ -273,7 +278,7 @@ impl SiteApi {
             .clone()
             .unwrap_or_else(|| empty_openapi_doc("runtime"));
         merge_custom_endpoint(&mut next_doc, ep)?;
-        let compiled = Arc::new(Spec::compile(&next_doc)?);
+        let compiled = Arc::new(self.compile(&next_doc)?);
         let count = compiled.operations().len();
         self.persist_doc(&next_doc)?;
         if let Some(bola) = &self.bola {
@@ -323,7 +328,7 @@ impl SiteApi {
         if !removed {
             return Ok(false);
         }
-        let compiled = Arc::new(Spec::compile(&next_doc)?);
+        let compiled = Arc::new(self.compile(&next_doc)?);
         self.persist_doc(&next_doc)?;
         if let Some(bola) = &self.bola {
             bola.refresh_contract_overrides(&compiled.bola_overrides())?;

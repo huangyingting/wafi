@@ -1,5 +1,5 @@
 //! Inspection of an upstream's response: the API's checks (sensitive data,
-//! `writeOnly` fields, object provenance), the WAF's response phases and the
+//! `writeOnly` fields, response schemas, object provenance), the WAF's response phases and the
 //! leak scan (`response_leaks`).
 
 use std::pin::Pin;
@@ -25,8 +25,14 @@ use crate::security::audit::SecurityEvent;
 use crate::sites::Site;
 use crate::waf::{Mode, RequestHead};
 
-/// Whether API response inspection (`sensitive`, `writeOnly` BOPLA, or BOLA
-/// provenance) may inspect the upstream response on this request, so we force
+/// The action on a response that does not match its schema.
+fn schema_action(api: &crate::api::SiteApi) -> crate::api::Mode {
+    api.config
+        .action_for(crate::api::DeviationKind::ResponseSchemaViolation)
+}
+
+/// Whether API response inspection (`sensitive`, `writeOnly` BOPLA, response
+/// schemas, or BOLA provenance) may inspect the upstream response on this request, so we force
 /// `Accept-Encoding: identity` upstream before forwarding.
 pub(super) fn api_wants_response_inspection(
     api: Option<&crate::api::SiteApi>,
@@ -36,6 +42,8 @@ pub(super) fn api_wants_response_inspection(
         a.sensitive.is_some()
             || api_matched.is_some_and(|m| {
                 !m.operation.write_only_paths.is_empty()
+                    || (schema_action(a) != crate::api::Mode::Off
+                        && m.operation.declares_response_schemas())
                     || (a.bola.as_ref().is_some_and(|b| b.config.provenance)
                         && !m.operation.response_id_fields.is_empty())
             })
@@ -228,8 +236,17 @@ pub(super) async fn inspect_api_response(
     }
 
     let api_want_sensitive = api.sensitive.as_ref().is_some_and(|s| s.should_sample());
+    let schema_checked = api_matched.filter(|m| {
+        schema_action(api) != crate::api::Mode::Off
+            && m.operation.has_response_schema(code.as_u16())
+            && api_resp_ct
+                .as_deref()
+                .is_some_and(crate::api::is_json_content_type)
+    });
+    let schema_blocking = schema_checked.is_some() && schema_action(api) == crate::api::Mode::Block;
     let api_want_contract_resp = api_matched.is_some_and(|m| {
         !m.operation.write_only_paths.is_empty()
+            || schema_checked.is_some()
             || (api.bola.as_ref().is_some_and(|b| b.config.provenance)
                 && !m.operation.response_id_fields.is_empty()
                 && code.is_success())
@@ -251,7 +268,7 @@ pub(super) async fn inspect_api_response(
             .config
             .action_for(crate::api::DeviationKind::WriteOnlyDataExposure)
             == crate::api::Mode::Block;
-    let fail_closed = sensitive_enforcing || write_only_blocking;
+    let fail_closed = sensitive_enforcing || write_only_blocking || schema_blocking;
 
     let max_api_resp_bytes = api
         .sensitive
@@ -686,6 +703,97 @@ pub(super) async fn inspect_api_response(
                     )
                     .await;
             });
+        }
+    }
+
+    // 2b. The response's schema.
+    if let Some(matched) = schema_checked {
+        let refused = match &normalized_utf8 {
+            Err(()) => Err((
+                StatusCode::BAD_GATEWAY,
+                "unsupported or malformed JSON character encoding on a schema-checked endpoint"
+                    .to_string(),
+            )),
+            Ok(utf8) => {
+                let operation = Arc::clone(&matched.operation);
+                let owned = Bytes::copy_from_slice(utf8);
+                let status = code.as_u16();
+                let check = crate::compute::Offload::new(
+                    &app.compute.check,
+                    app.config.edge.waf_offload_bytes,
+                    app.compute.client_key(ip),
+                );
+                match check
+                    .run(owned.len(), move || {
+                        operation.check_response_schema(status, &owned)
+                    })
+                    .await
+                {
+                    Ok(None) => Ok(()),
+                    Ok(Some(dev)) if schema_blocking => Err((StatusCode::BAD_GATEWAY, dev.reason)),
+                    Ok(Some(dev)) => {
+                        // Every response of a drifting endpoint deviates
+                        // alike: one record an hour, and none of it counts
+                        // against the client.
+                        let key = format!(
+                            "api-response-schema:{}:{req_method} {}:{status}",
+                            site.name, matched.operation.template
+                        );
+                        if app.security.state.hit_local(&key, 3600).count <= 1 {
+                            app.security.audit.record(SecurityEvent {
+                                ts: wafi_common::util::unix_now(),
+                                action: "detect".into(),
+                                source: "api".into(),
+                                rule: Some(dev.kind.as_str().into()),
+                                client_ip: ip.to_string(),
+                                site: Some(site.name.clone()),
+                                method: req_method.to_owned(),
+                                path: norm_path.chars().take(200).collect(),
+                                status,
+                                detail: Some(dev.reason),
+                                ..Default::default()
+                            });
+                        }
+                        Ok(())
+                    }
+                    Err(crate::compute::Busy(_)) => {
+                        app.metrics
+                            .bulkhead_rejected
+                            .with_label_values(&[site.name.as_str(), "waf_pool"])
+                            .inc();
+                        if schema_blocking {
+                            Err((
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "API response schema compute pool overloaded".to_string(),
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }
+            }
+        };
+        if let Err((status, detail)) = refused
+            && schema_blocking
+        {
+            let kind = crate::api::DeviationKind::ResponseSchemaViolation.as_str();
+            return Err(api_response_fail_closed(
+                app,
+                site,
+                upstream_base,
+                ctx,
+                log,
+                req_method,
+                req_uri,
+                req_headers,
+                status,
+                kind,
+                "rejected:api_response",
+                detail,
+                "response violates the API contract",
+                kind,
+            )
+            .await);
         }
     }
 

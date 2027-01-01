@@ -4587,6 +4587,9 @@ written as clients send the paths. Below, `api.bola` and the like stand for
   - *Responses* are checked within a size bound: their status, their
     `Content-Type`, and `writeOnly: true` properties that must never be
     returned (decoding gzip, deflate, br and zstd JSON responses first).
+    With `response_schemas = true`, a JSON response is also held to the
+    schema of its status, and a field no schema declares is reported
+    (`response_schema_violation`, `detect` unless `policy` says `block`).
 - **BOLA (`api.bola`)**: broken object-level authorization, a client
   reading objects that are not its own by changing an ID (also called
   IDOR). Per endpoint and client, the gateway counts the distinct object IDs
@@ -4661,6 +4664,7 @@ written as clients send the paths. Below, `api.bola` and the like stand for
   `deprecated_or_zombie`, `auth_violation`, `bfla_scope_violation`,
   `claim_binding_mismatch`, `param_location_conflict`, `param_validation`,
   `schema_drift`, `read_only_mass_assignment`, `write_only_data_exposure`,
+  `response_schema_violation`,
   `sequence_violation`, `auth_posture_regression`, `bola_anomaly`, and the
   three that need no contract (below): `unsigned_token`,
   `trusted_header_spoofing`, `anonymous_privilege_write`.
