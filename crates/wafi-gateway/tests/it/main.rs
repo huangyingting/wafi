@@ -35,6 +35,7 @@ mod security;
 mod shared_state;
 mod shipped;
 mod shutdown;
+mod site_sso;
 mod sites;
 mod upstream_auth;
 mod usage;

@@ -14,13 +14,13 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use wafi_common::future::BoxFuture;
-use wafi_common::sha256::Sha256;
 use wafi_core::App;
 use wafi_core::admin_auth::{AdminAuthenticator, COOKIE, Operator, Role};
 use wafi_http::router::{IntoResponse, Query, Response, Router, State, get, post};
 use wafi_http_types::{HeaderMap, HeaderValue, StatusCode, header};
 
 use crate::oauth::{Provider, Validator};
+use crate::oidc::{Authorize, OidcClient, ProviderSettings, random, redirect};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,69 +100,32 @@ impl AdminAuthConfig {
         if is_http_loopback { "" } else { "; Secure" }
     }
 
-    pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.entra_tenant.is_some() != self.issuer.is_some(),
-            "admin_auth: entra_tenant or issuer, one of them"
-        );
-        if let Some(tenant) = &self.entra_tenant {
-            anyhow::ensure!(
-                !tenant.is_empty()
-                    && tenant
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')),
-                "admin_auth.entra_tenant has invalid characters"
-            );
+    fn settings(&self) -> ProviderSettings<'_> {
+        ProviderSettings {
+            entra_tenant: self.entra_tenant.as_deref(),
+            issuer: self.issuer.as_deref(),
+            authorization_endpoint: self.authorization_endpoint.as_deref(),
+            token_endpoint: self.token_endpoint.as_deref(),
+            jwks_url: self.jwks_url.as_deref(),
         }
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        self.settings().validate("admin_auth")?;
         anyhow::ensure!(!self.client_id.is_empty(), "admin_auth.client_id is empty");
         anyhow::ensure!(
             (1..=24 * 7).contains(&self.session_hours),
             "admin_auth.session_hours must be 1-168"
         );
-        if let Some(url) = &self.issuer {
-            crate::config::validate_auth_url(url, "admin_auth.issuer")?;
-        }
-        if let Some(url) = &self.authorization_endpoint {
-            crate::config::validate_auth_url(url, "admin_auth.authorization_endpoint")?;
-        }
-        if let Some(url) = &self.token_endpoint {
-            crate::config::validate_auth_url(url, "admin_auth.token_endpoint")?;
-        }
-        if let Some(url) = &self.jwks_url {
-            crate::config::validate_auth_url(url, "admin_auth.jwks_url")?;
-        }
         if let Some(url) = &self.redirect_url {
             crate::config::validate_auth_url(url, "admin_auth.redirect_url")?;
         }
         Ok(())
     }
 
-    fn entra_base(&self) -> Option<String> {
-        self.entra_tenant
-            .as_ref()
-            .map(|t| format!("https://login.microsoftonline.com/{t}"))
-    }
-
     /// The provider as the token validator applies it.
     fn provider(&self) -> Provider {
-        let (issuers, jwks_url, subject) = match self.entra_base() {
-            Some(base) => (
-                vec![
-                    format!("{base}/v2.0"),
-                    format!(
-                        "https://sts.windows.net/{}/",
-                        self.entra_tenant.as_deref().unwrap_or_default()
-                    ),
-                ],
-                Some(format!("{base}/discovery/v2.0/keys")),
-                "oid",
-            ),
-            None => (
-                self.issuer.iter().cloned().collect(),
-                self.jwks_url.clone(),
-                "sub",
-            ),
-        };
+        let (issuers, jwks_url, subject) = self.settings().token_facts();
         let audiences = if self.audiences.is_empty() {
             vec![self.client_id.clone(), format!("api://{}", self.client_id)]
         } else {
@@ -202,7 +165,7 @@ impl AdminAuthConfig {
 pub struct AdminAuth {
     config: AdminAuthConfig,
     validator: Arc<Validator>,
-    secret: Option<String>,
+    oidc: OidcClient,
     app: Arc<App>,
 }
 
@@ -215,10 +178,16 @@ impl AdminAuth {
             .map(wafi_common::util::read_secret)
             .transpose()?;
         let validator = Validator::new(vec![config.provider()], app.client.clone())?;
+        let oidc = OidcClient::new(
+            &config.settings(),
+            config.client_id.clone(),
+            secret,
+            app.client.clone(),
+        );
         Ok(Arc::new(Self {
             config,
             validator,
-            secret,
+            oidc,
             app,
         }))
     }
@@ -255,58 +224,6 @@ impl AdminAuth {
             name: principal.name,
             role,
         })
-    }
-
-    /// The provider's endpoints (from discovery for a generic issuer).
-    async fn endpoints(&self) -> anyhow::Result<(String, String)> {
-        if let Some(base) = self.config.entra_base() {
-            return Ok((
-                format!("{base}/oauth2/v2.0/authorize"),
-                format!("{base}/oauth2/v2.0/token"),
-            ));
-        }
-        if let (Some(a), Some(t)) = (
-            &self.config.authorization_endpoint,
-            &self.config.token_endpoint,
-        ) {
-            return Ok((a.clone(), t.clone()));
-        }
-        let issuer = self.config.issuer.as_deref().unwrap_or_default();
-        let doc: wafi_common::json::Value = self
-            .app
-            .client
-            .get(format!(
-                "{}/.well-known/openid-configuration",
-                issuer.trim_end_matches('/')
-            ))
-            .timeout(std::time::Duration::from_secs(10))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        anyhow::ensure!(
-            doc.get("issuer").and_then(wafi_common::json::Value::as_str) == Some(issuer),
-            "{issuer}: discovery document issuer {:?} does not match configured issuer",
-            doc.get("issuer")
-        );
-        let field = |name: &str| -> anyhow::Result<String> {
-            let value = doc[name]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("{issuer}: no {name}"))?;
-            crate::config::validate_auth_url(value, &format!("discovered {name}"))?;
-            Ok(value.to_string())
-        };
-        Ok((
-            self.config
-                .authorization_endpoint
-                .clone()
-                .map_or_else(|| field("authorization_endpoint"), Ok)?,
-            self.config
-                .token_endpoint
-                .clone()
-                .map_or_else(|| field("token_endpoint"), Ok)?,
-        ))
     }
 
     fn secure(&self) -> &'static str {
@@ -347,24 +264,10 @@ struct Pending {
 
 const LOGIN_COOKIE: &str = "wafi_login";
 
-fn random(bytes: usize) -> String {
-    let mut buf = vec![0u8; bytes];
-    getrandom::fill(&mut buf).expect("random bytes");
-    wafi_common::base64::encode_url(buf)
-}
-
-fn redirect(to: &str) -> Response {
-    let mut response = StatusCode::FOUND.into_response();
-    if let Ok(v) = HeaderValue::from_str(to) {
-        response.headers_mut().insert(header::LOCATION, v);
-    }
-    response
-}
-
 /// `GET /admin/ui/login`: off to the provider, with a state and a PKCE
 /// challenge.
 async fn login(State(auth): State<Arc<AdminAuth>>) -> Response {
-    let (authorize, _) = match auth.endpoints().await {
+    let (authorize, _) = match auth.oidc.endpoints().await {
         Ok(endpoints) => endpoints,
         Err(e) => {
             tracing::warn!(error = %format!("{e:#}"), "admin sign-in: provider unavailable");
@@ -376,26 +279,21 @@ async fn login(State(auth): State<Arc<AdminAuth>>) -> Response {
         verifier: random(32),
         exp: wafi_common::util::unix_now() as u64 + 600,
     };
-    let challenge = wafi_common::base64::encode_url(Sha256::digest(pending.verifier.as_bytes()));
-    let query = wafi_common::form::to_string([
-        ("client_id", auth.config.client_id.as_str()),
-        ("response_type", "code"),
-        (
-            "redirect_uri",
-            auth.config.redirect_url.as_deref().unwrap_or_default(),
-        ),
-        ("response_mode", "query"),
-        ("scope", "openid profile email"),
-        ("state", pending.state.as_str()),
-        ("code_challenge", challenge.as_str()),
-        ("code_challenge_method", "S256"),
-    ])
-    .unwrap_or_default();
+    let url = auth.oidc.authorize_url(
+        &authorize,
+        &Authorize {
+            redirect_uri: auth.config.redirect_url.as_deref().unwrap_or_default(),
+            scope: "openid profile email",
+            state: &pending.state,
+            verifier: &pending.verifier,
+            nonce: None,
+        },
+    );
     let signed = auth.app.admin_sessions.sign(
         "login",
         &wafi_common::json::to_string(&pending).unwrap_or_default(),
     );
-    let mut response = redirect(&format!("{authorize}?{query}"));
+    let mut response = redirect(&url);
     // Lax: the provider sends the browser back with a top-level navigation.
     if let Ok(v) = HeaderValue::from_str(&format!(
         "{LOGIN_COOKIE}={signed}; Path=/admin/ui; HttpOnly; SameSite=Lax; Max-Age=600{}",
@@ -442,44 +340,18 @@ async fn callback(
     {
         return refuse("state mismatch");
     }
-    let token_endpoint = match auth.endpoints().await {
+    let token_endpoint = match auth.oidc.endpoints().await {
         Ok((_, token)) => token,
         Err(_) => {
             return (StatusCode::BAD_GATEWAY, "identity provider unavailable").into_response();
         }
     };
-    let mut form = vec![
-        ("grant_type", "authorization_code".to_string()),
-        ("code", code),
-        (
-            "redirect_uri",
-            auth.config.redirect_url.clone().unwrap_or_default(),
-        ),
-        ("client_id", auth.config.client_id.clone()),
-        ("code_verifier", pending.verifier),
-    ];
-    if let Some(secret) = &auth.secret {
-        form.push(("client_secret", secret.clone()));
-    }
-    let body = wafi_common::form::to_string(&form).unwrap_or_default();
-    let tokens: Result<wafi_common::json::Value, _> = async {
-        auth.app
-            .client
-            .post(&token_endpoint)
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(body)
-            .timeout(std::time::Duration::from_secs(15))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await
-    }
-    .await;
-    let Some(id_token) = tokens
-        .ok()
-        .and_then(|t| t["id_token"].as_str().map(str::to_string))
-    else {
+    let redirect_uri = auth.config.redirect_url.as_deref().unwrap_or_default();
+    let id_token = auth
+        .oidc
+        .exchange(&token_endpoint, &code, redirect_uri, &pending.verifier)
+        .await;
+    let Some(id_token) = id_token else {
         return refuse("the provider returned no ID token");
     };
     let Some(operator) = auth.operator(&id_token).await else {

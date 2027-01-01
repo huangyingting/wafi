@@ -27,7 +27,13 @@ fn auth_for(idp: &Idp, extra: &str) -> Arc<Auth> {
     .unwrap();
     let app_config: Config = toml::from_str("admin_token_file = \"/dev/null\"").unwrap();
     let app = App::new(app_config, "admin-test-secret".into()).unwrap();
-    Auth::new(app, config, KeyStore::from_entries(Vec::new()), HashMap::new()).unwrap()
+    Auth::new(
+        app,
+        config,
+        KeyStore::from_entries(Vec::new()),
+        HashMap::new(),
+    )
+    .unwrap()
 }
 
 fn bearer(token: &str) -> HeaderMap {
@@ -123,11 +129,7 @@ fn presented(scheme: &str, token: &str, proofs: &[&str]) -> HeaderMap {
 
 #[tokio::test]
 async fn a_dpop_bound_token_needs_a_fresh_proof_of_its_key() {
-    let (issuer, client, thief) = (
-        TestKey::p256("k"),
-        TestKey::p256("c"),
-        TestKey::p256("t"),
-    );
+    let (issuer, client, thief) = (TestKey::p256("k"), TestKey::p256("c"), TestKey::p256("t"));
     let idp = Idp::start(&[&issuer]).await;
     let auth = auth_for(&idp, "");
     let mut claims = idp.claims("alice");
@@ -190,7 +192,12 @@ async fn a_dpop_bound_token_needs_a_fresh_proof_of_its_key() {
     // An unbound token is not a DPoP token.
     let plain = issuer.sign(&idp.claims("bob"));
     assert_eq!(
-        check(presented("DPoP", &plain, &[&proof(&client, &plain, "POST", "6")])).await,
+        check(presented(
+            "DPoP",
+            &plain,
+            &[&proof(&client, &plain, "POST", "6")]
+        ))
+        .await,
         refused(TokenError::Binding)
     );
 }

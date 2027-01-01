@@ -226,6 +226,8 @@ pub enum VerifiedAuthMethod {
     ApiKeyBearer,
     /// OAuth 2.0 / OIDC bearer token verified via `Authorization: Bearer <jwt>`.
     OAuth2Bearer,
+    /// A browser session from a site's OpenID Connect sign-in.
+    Session,
     /// Other authenticator-verified scheme (e.g. mTLS / forward-auth).
     Other,
 }
@@ -274,6 +276,9 @@ pub enum AuthOutcome {
     Skip,
     Allow(Principal),
     Deny(AuthDenial),
+    /// The authenticator answers the request itself (a browser sign-in's
+    /// redirects and callback).
+    Respond(Box<wafi_http::router::Response>),
 }
 
 pub struct AuthDenial {

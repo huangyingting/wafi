@@ -937,6 +937,10 @@ fn scheme_matches_verified_method(
     match (method, kind) {
         (_, None) | (_, Some(SecuritySchemeKind::MutualTls | SecuritySchemeKind::Unknown)) => false,
         (VerifiedAuthMethod::Other, Some(_)) => true,
+        (
+            VerifiedAuthMethod::Session,
+            Some(SecuritySchemeKind::ApiKeyCookie(_) | SecuritySchemeKind::OAuth2OrOidc),
+        ) => true,
         (VerifiedAuthMethod::ApiKeyHeader, Some(SecuritySchemeKind::ApiKeyHeader(_))) => true,
         (VerifiedAuthMethod::ApiKeyBearer, Some(SecuritySchemeKind::HttpBearer)) => true,
         (VerifiedAuthMethod::OAuth2Bearer, Some(SecuritySchemeKind::OAuth2OrOidc)) => true,

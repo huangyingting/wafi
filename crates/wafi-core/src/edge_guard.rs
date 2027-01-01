@@ -1755,6 +1755,11 @@ async fn guarded_inner(
             AuthOutcome::Allow(principal) => {
                 req.extensions_mut().insert(principal);
             }
+            AuthOutcome::Respond(response) => {
+                return Err(refused(
+                    gw, handler, &ctx, &req, *response, "sign_in", None, None, started,
+                ));
+            }
             AuthOutcome::Deny(denial) => {
                 let event = SecurityEvent::new(
                     &ctx,

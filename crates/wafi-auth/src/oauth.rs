@@ -1177,11 +1177,20 @@ mod tests {
         };
         let v = validator(SenderConstraint::Verify);
         let plain = claims(&server.base, "u");
-        assert!(v.validate(&key.sign(&plain)).await.unwrap().confirmation.is_empty());
+        assert!(
+            v.validate(&key.sign(&plain))
+                .await
+                .unwrap()
+                .confirmation
+                .is_empty()
+        );
         let mut bound = plain.clone();
         bound["cnf"] = json!({"x5t#S256": thumb});
         let principal = v.validate(&key.sign(&bound)).await.unwrap();
-        assert_eq!(principal.confirmation.x5t_s256.as_deref(), Some(thumb.as_str()));
+        assert_eq!(
+            principal.confirmation.x5t_s256.as_deref(),
+            Some(thumb.as_str())
+        );
         // A binding that cannot be checked is refused, not ignored.
         for cnf in [
             json!({"jwk": {}}),
@@ -1194,10 +1203,19 @@ mod tests {
             assert_eq!(v.validate(&key.sign(&c)).await, Err(TokenError::Binding));
         }
         let v = validator(SenderConstraint::Required);
-        assert_eq!(v.validate(&key.sign(&plain)).await, Err(TokenError::Binding));
+        assert_eq!(
+            v.validate(&key.sign(&plain)).await,
+            Err(TokenError::Binding)
+        );
         assert!(v.validate(&key.sign(&bound)).await.is_ok());
         let v = validator(SenderConstraint::Off);
-        assert!(v.validate(&key.sign(&bound)).await.unwrap().confirmation.is_empty());
+        assert!(
+            v.validate(&key.sign(&bound))
+                .await
+                .unwrap()
+                .confirmation
+                .is_empty()
+        );
     }
 
     #[tokio::test]

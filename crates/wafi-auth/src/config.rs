@@ -82,6 +82,9 @@ pub struct SiteAuth {
     /// when the gateway cannot tell (behind a terminator that changes the
     /// host or scheme): DPoP proofs name it.
     pub public_origin: Option<String>,
+    /// Browser sign-in: requests without credentials are signed in at the
+    /// provider and carry a session cookie.
+    pub sso: Option<crate::sso::SsoConfig>,
 }
 
 fn default_true() -> bool {
@@ -245,9 +248,16 @@ impl SiteAuth {
             .as_ref()
             .map_or(!providers.is_empty(), |o| !o.is_empty());
         ensure!(
-            (self.api_keys && auth.keys_file.is_some()) || any_oauth,
-            "site {site}: auth accepts no credentials (set keys_file, or [[oauth]] providers)"
+            (self.api_keys && auth.keys_file.is_some()) || any_oauth || self.sso.is_some(),
+            "site {site}: auth accepts no credentials (set keys_file, [[oauth]] providers or sso)"
         );
+        if let Some(sso) = &self.sso {
+            sso.validate(&format!("site {site}: auth.sso"))?;
+            ensure!(
+                self.public_origin.is_some(),
+                "site {site}: auth.sso needs auth.public_origin"
+            );
+        }
         if let Some(origin) = &self.public_origin {
             validate_origin(origin, &format!("site {site}: auth.public_origin"))?;
         }
@@ -445,7 +455,10 @@ mod tests {
                 .contains("https")
         );
         assert!(check(&format!("{ok}{ok}")).unwrap_err().contains("twice"));
-        assert_eq!(check(&format!("{ok}algorithms = [\"ES256\", \"PS256\"]\n")), Ok(()));
+        assert_eq!(
+            check(&format!("{ok}algorithms = [\"ES256\", \"PS256\"]\n")),
+            Ok(())
+        );
         for bad in ["[]", "[\"HS256\"]", "[\"none\"]", "[\"es256\"]"] {
             assert!(
                 check(&format!("{ok}algorithms = {bad}\n"))

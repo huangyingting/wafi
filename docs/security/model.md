@@ -232,7 +232,7 @@ for exceptions.
 
 | Threat | Controls |
 | --- | --- |
-| Stolen or forged OAuth / Entra tokens | Signature against the provider's published keys (RSA, RSA-PSS, ECDSA, Ed25519; a key only with its own algorithm; HMAC and `none` refused), expiry (5 min skew), issuer, audience or scope (one of them required); optional roles, required claims (e.g. tenant) and subject allow-list; opaque tokens by introspection |
+| Stolen or forged OAuth / Entra tokens | Signature against the provider's published keys (RSA, RSA-PSS, ECDSA, Ed25519; a key only with its own algorithm; HMAC and `none` refused), expiry (5 min skew), issuer, audience or scope (one of them required); optional roles, required claims (e.g. tenant) and subject allow-list; opaque tokens by introspection; a per-provider algorithm allow-list; tokens bound to a client certificate (RFC 8705) or a DPoP key (RFC 9449) accepted only with that proof |
 | Credential guessing | Keys are 192-bit random secrets stored as SHA-256; per-IP lockout after repeated failures, each failure audited and counted toward automatic bans; per-IP request budget before authentication |
 | Unauthenticated attack traffic on authenticated sites | Authentication (keys, JWTs) runs before the WAF and the site: requests without valid credentials are refused at the cost of a key lookup or signature check; identity headers to upstreams are set only by the gateway (clients' removed from every request) |
 | Unauthenticated access to proxied apps | `forward_auth` to an external service (Authelia, Authentik, oauth2-proxy) before the body is read; fails closed (503); identity headers only from the service (clients' removed); exclusions compared on normalized paths (`..`, encoded dots, `;` parameters cannot reach a protected path) |
@@ -477,6 +477,13 @@ provider's keys.
   working within `cache_secs`.
 * **Provider outages.** An unreachable introspection endpoint refuses
   requests with 503 and does not lock clients out.
+* **Sender-constrained tokens.** A `cnf` the gateway cannot check refuses the
+  token; DPoP proofs are single-use within their window (a bounded cache per
+  instance, and Redis when configured).
+* **Browser sign-in** (`[sites.auth.sso]`): PKCE, state and nonce kept in a
+  signed cookie; session cookies signed per site and never sent upstream;
+  redirects only to paths of the site; cross-site requests that change
+  something may not use a session.
 
 `[entra]` is the Microsoft Entra preset. It accepts Microsoft Entra access
 tokens as Azure OpenAI does. Keys are fetched from Entra's JWKS endpoint,

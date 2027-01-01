@@ -376,13 +376,15 @@ mod tests {
         let other = SigningKey::generate_p256().unwrap();
         let now = 1_800_000_000;
         let check = |proof: &str| verify(proof, "POST", URL, TOKEN, 60, now);
-        let sign = |key: &SigningKey, header: Value| {
-            key.sign("ES256", header, &claims(now)).unwrap()
-        };
+        let sign =
+            |key: &SigningKey, header: Value| key.sign("ES256", header, &claims(now)).unwrap();
         let jwk = key.public_jwk().unwrap();
         // Signed by a key other than the one it carries.
         assert_eq!(
-            check(&sign(&other, json!({"typ": "dpop+jwt", "jwk": jwk.clone()}))),
+            check(&sign(
+                &other,
+                json!({"typ": "dpop+jwt", "jwk": jwk.clone()})
+            )),
             None
         );
         // Another token type, no key, a private key, an unknown extension.

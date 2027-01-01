@@ -30,7 +30,7 @@ reference: look up the section you need.
 | Edge protection | Connection caps (global, per IP), TLS/header/body timeouts, idle and slow-read cut-offs (sooner when nearly full), bans enforced before the TLS handshake, IPv6 clients counted per /64, per-IP request budget, HTTP/2 stream limits, size limits, trusted proxies / CDN origin lock |
 | Kernel packet filter | Optional XDP program in the network driver: bans and block lists dropped, per-source SYN rate cap; a separate privileged service, detached (fail-open) whenever it stops |
 | LLM API | `/v1/...` and Azure OpenAI `/openai/deployments/{name}/...?api-version=`, streaming, usage accounting |
-| Authentication | WaFi API keys (`Authorization: Bearer` or `api-key`) and OAuth 2.0 / OpenID Connect access tokens from any provider (Okta, Auth0, Keycloak, Cognito, Google, ...): JWTs verified locally, opaque tokens by introspection; Microsoft Entra ID preset compatible with Azure OpenAI clients. Always on LLM sites, opt-in on web sites; checked before the WAF; external services through `forward_auth` |
+| Authentication | WaFi API keys (`Authorization: Bearer` or `api-key`) and OAuth 2.0 / OpenID Connect access tokens from any provider (Okta, Auth0, Keycloak, Cognito, Google, ...): JWTs verified locally, opaque tokens by introspection, certificate-bound and DPoP tokens; browser sign-in (OpenID Connect with PKCE) for web sites; Microsoft Entra ID preset compatible with Azure OpenAI clients. Always on LLM sites, opt-in on web sites; checked before the WAF; external services through `forward_auth` |
 | LLM routing | Public model names → pools of your servers or external providers; priority failover or weighted; model rewrite; nodes chosen by load and, optionally, prompt prefix |
 | Reverse proxy | Host and path routing; load balancing (weighted round robin, least connections, random, failover, consistent hashing, sticky sessions) with passive and active health checks and method-aware retries; rewrites, redirects, header rules, CORS; an RFC 9111 response cache; streaming, WebSockets, gRPC (HTTP/2 to upstreams, streams both ways, trailers), credentials to upstreams (keys, OAuth client credentials, managed identity) and mutual TLS,  `X-Forwarded-*`, response compression (zstd, br, gzip); gRPC-Web for browsers |
 | Static files | Sites or routes served from a directory: ranges, conditional requests with `ETag`, pre-compressed files, single-page apps |
@@ -193,7 +193,7 @@ The gateway is a core (reverse proxy and WAF) with modules compiled in:
 | Crate | What it adds |
 | --- | --- |
 | `wafi-core` | Listeners (HTTP/1, 2, 3), TLS and certificates, XDP, the edge guard (bans, policy, rate limits, WAF), `proxy` and `static` sites, `forward_auth`, metrics, admin API, zero-downtime reloads |
-| `wafi-auth` | API keys (`keys_file`, the `keys` command), OAuth / OpenID Connect (`[[oauth]]`), Entra ID (`[entra]`), lockout (`[auth_lockout]`), per-site authentication (`[sites.auth]`), operator sign-in to the admin API and console (`[admin_auth]`) |
+| `wafi-auth` | API keys (`keys_file`, the `keys` command), OAuth / OpenID Connect (`[[oauth]]`), DPoP (`[dpop]`), Entra ID (`[entra]`), lockout (`[auth_lockout]`), per-site authentication and browser sign-in (`[sites.auth]`), operator sign-in to the admin API and console (`[admin_auth]`) |
 | `wafi-llm` | `llm` sites and routes (the OpenAI-compatible API), model routing, quotas, the policy's `llm` capability, `guard` command |
 | `wafi-wasm` | proxy-wasm plugins (`[[plugins]]`, per-site `plugins`) |
 
@@ -545,7 +545,7 @@ plus those 5 s. `0` closes everything at once.
 The other top-level keys belong to their own sections: `[tls]`, `[edge]`,
 `[waf]`, `[security]`, `[[sites]]`, `[[tcp]]`, `[[udp]]`, `[xdp]`,
 `[volumetric]`, `[client_certs]` and `[tracing]` (core); `keys_file`,
-`[auth_lockout]`, `[entra]`, `[[oauth]]` and `[admin_auth]` (authentication);
+`[auth_lockout]`, `[entra]`, `[[oauth]]`, `[admin_auth]` and `[dpop]` (authentication);
 `[[plugins]]` (plugins); and in `wafi-gateway` the LLM API's
 `[[pools]]`, `[[providers]]`, `[[models]]` and the keys in
 [LLM routing](#llm-routing).
@@ -1993,9 +1993,59 @@ upstreams = ["http://127.0.0.1:8000"]
     credentials come from `upstream_auth`.
 * **`exclude_paths`.** Paths are compared like `forward_auth`'s: decoded and
   normalized, and `;` parameters never match.
-* **Browser sign-in.** This checks credentials sent by API clients. For
-  browser sign-in (login pages, sessions), put Authelia, Authentik or
-  oauth2-proxy behind `forward_auth`.
+* **Browser sign-in.** For pages people use, `[sites.auth.sso]` (below)
+  signs them in at an OpenID Connect provider. Other sign-in services
+  (Authelia, Authentik, oauth2-proxy) go behind `forward_auth`.
+
+#### Browser sign-in
+
+A web site can sign people in itself, with the authorization-code flow and
+PKCE, as oauth2-proxy does:
+
+```toml
+  [sites.auth]
+  api_keys = false
+  public_origin = "https://app.example.com"   # required with sso
+
+  [sites.auth.sso]
+  issuer = "https://example.okta.com/oauth2/default"   # or entra_tenant = "<tenant id>"
+  client_id = "app-web"
+  client_secret_file = "/etc/wafi/secrets/app-sso.secret"  # omit for a public client
+  # required_roles = ["staff"]           # any one; roles_claim = "roles"
+  # allowed_subjects = ["00u1..."]
+  # required_claims = { hd = ["example.com"] }
+  # scopes = ["openid", "profile", "email"]
+  # session_hours = 8
+  # callback_path = "/.wafi/sso/callback"   # register <public_origin><callback_path>
+  # logout_path = "/.wafi/sso/logout"
+  # session_key_file = "/etc/wafi/secrets/app-sso.key"   # 64 hex characters, same on every instance
+```
+
+* **Who is asked to sign in.** A request with a credential the site accepts
+  (an API key, a bearer or DPoP token) is checked as that; any other needs the
+  session. A page load without one is sent to the provider (302), and comes
+  back to the path it asked for; other requests get 401
+  `sso_session_required`. `exclude_paths` need nothing.
+* **The callback** checks the `state` and PKCE verifier kept in a short-lived
+  signed cookie, then the ID token: signature, issuer, audience, expiry,
+  `nonce`, `azp` and the role and claim rules above (`algorithms` narrows the
+  signatures). Failures get 403 and count toward the caller's authentication
+  lockout.
+* **Sessions** are signed cookies (`__Host-wafi_sso_<site>`, `Secure`,
+  `HttpOnly`, `SameSite=Lax`) that work on this site only, for
+  `session_hours`. They are signed with the instance's key in `state_dir`, so
+  several instances need `session_key_file`. `POST` to `logout_path` signs
+  out: the session stops working on that instance, and the cookie is cleared.
+  Other instances sharing the key accept a copy of it until it expires.
+* **At the upstream** the sign-in cookies are removed; the user is named in
+  `X-WaFi-Principal` (`sso:<subject>`, or `entra:<object ID>`) and
+  `X-WaFi-Principal-Name`. Responses to signed-in requests are cached only if
+  the upstream says they may be shared.
+* **Cross-site requests.** A request that changes something (or opens a
+  WebSocket) with an `Origin` other than `public_origin`, or
+  `Sec-Fetch-Site` other than same-origin, may not use the session (403).
+* **Entra ID.** Register `<public_origin><callback_path>` as a Web redirect
+  URI.
 
 **API keys.** WaFi's own keys (`sk-wafi-...`) live in the file named by
 the top-level `keys_file` (`/var/lib/wafi/gateway/keys.json` in the example
