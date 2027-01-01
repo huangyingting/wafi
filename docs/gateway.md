@@ -962,7 +962,7 @@ redirects = [
 
 ```toml
 lb = { policy = "least_conn" }                 # round_robin (default), least_conn, random, first,
-                                               # ip_hash, header, cookie
+                                               # ip_hash, header, cookie, least_latency
 # lb = { policy = "round_robin", weights = [3, 1] }
 # lb = { policy = "header", header = "x-user-id" }
 # lb = { policy = "cookie", cookie = "wafi_upstream", cookie_max_age_secs = 3600 }
@@ -980,6 +980,11 @@ timeouts = { connect_ms = 2000, first_byte_ms = 30000 }
 | `ip_hash` | By client address (IPv6 by /64), with weighted rendezvous hashing: when an upstream leaves, only its clients move. The same on every gateway instance. |
 | `header` | By a header's value, likewise; round robin without it. |
 | `cookie` | Sticky sessions. A new client gets an upstream in turn and a cookie (HttpOnly, SameSite=Lax, Secure over TLS) naming it by an opaque ID, not its address. If that upstream fails, the client moves and the cookie is renewed. |
+| `least_latency` | Of two upstreams at random, the one with the lower average time to response headers times requests in flight, per unit of weight (power of two choices). A 5xx answer counts as at least a second, and a measurement fades (halved each 10 s), so a slow or failing upstream is tried again without drawing the traffic. |
+
+**Canary releases** need no route of their own: weigh the new version
+among the others, `lb = { weights = [95, 5] }`, or with `ip_hash`,
+`header` or `cookie` so that each client stays on one version.
 
 * Unhealthy upstreams (failed checks, or avoided after errors) come last
   under every policy, and are tried only when nothing else is left.
@@ -994,8 +999,15 @@ timeouts = { connect_ms = 2000, first_byte_ms = 30000 }
     `proxy_next_upstream`: a POST that reached an upstream is not sent
     twice.
   * Streamed bodies are never sent again.
-  * `wafi_gateway_upstream_retries_total{site,reason}` counts retries; the
-    request log's `attempts` shows them per request.
+  * **Retry budget.** When a whole pool is slow or failing, retries would
+    multiply its load, so the retries in flight on a route are at most
+    `budget_percent` (20) of its requests in flight, and always at least
+    `budget_min` (10). Past that the request is not retried: the client gets
+    the upstream's answer, or 502/504. `budget_percent = 100` lifts the
+    limit.
+  * `wafi_gateway_upstream_retries_total{site,reason}` counts retries,
+    `wafi_gateway_upstream_retries_refused_total{site}` those the budget
+    refused; the request log's `attempts` shows them per request.
 * **Waiting for an upstream that is restarting.** When the last upstream
   left refuses, resets or does not answer the connection (nothing was sent,
   so any method may wait), the connection is tried again with backoff
@@ -1028,6 +1040,29 @@ timeouts = { connect_ms = 2000, first_byte_ms = 30000 }
 
   Every limit is 0 (none) by default. A route's `bulkhead` replaces its
   site's.
+
+**Mirroring.** A copy of each request, or `percent` of them, also goes to a
+shadow upstream whose answers are discarded (nginx's `mirror`), to try a
+new version on live traffic. Per site, or per route instead:
+
+```toml
+mirror = { upstream = "http://shadow:8080" }
+# percent = 100, max_in_flight = 64, max_body_bytes = 65536,
+# forward_credentials = false
+```
+
+The copy is made after every check has passed, so refused requests are not
+mirrored, and the request never waits for it. Copies are bounded: past
+`max_in_flight`, or with a body over `max_body_bytes` or a streamed one
+(bodies are buffered when inspected), a request is not copied.
+`Authorization`, `Cookie`, `Proxy-Authorization`, API key and access token
+headers, and what `forward_auth` adds, are left out unless
+`forward_credentials`; credentials in the query string or body are copied
+as they are, so point a mirror only at a system that may see them. The
+gateway's own upstream credentials and client certificates are never sent
+to it. gRPC, WebSockets and responses served from the cache are not
+mirrored. `wafi_gateway_mirrored_requests_total{site,result}` counts
+copies (`sent`, `error`, `timeout`, `skipped_busy`, `skipped_body`).
 
 **Response cache.** An in-memory shared cache (RFC 9111) per proxy site,
 in place of nginx's `proxy_cache` or Varnish.
@@ -4523,7 +4558,9 @@ banned, h2_flood), `wafi_gateway_upstream_healthy{site,upstream}`,
 `wafi_gateway_security_redis_unshared_changes`,
 `wafi_gateway_response_leak_scans_total{result}`,
 `wafi_gateway_response_leak_findings_total{rule,action}`,
-`wafi_gateway_upstream_retries_total{site,reason}`, `wafi_gateway_cache_lookups_total{site,result}`,
+`wafi_gateway_upstream_retries_total{site,reason}`,
+`wafi_gateway_upstream_retries_refused_total{site}`,
+`wafi_gateway_mirrored_requests_total{site,result}`, `wafi_gateway_cache_lookups_total{site,result}`,
 `wafi_gateway_cache_bytes{site}`, `wafi_gateway_trace_spans_dropped_total{reason}`.
 
 ## Migrating from Caddy
@@ -4542,7 +4579,8 @@ banned, h2_flood), `wafi_gateway_upstream_healthy{site,upstream}`,
 | `redir`, `rewrite`, `uri replace` | `redirects`, `rewrites` |
 | `@cors` matchers + `header Access-Control-*` | `[sites.cors]` |
 | `lb_policy least_conn / ip_hash / header / cookie / first / weighted_round_robin` | `lb = { policy = ... , weights = [...] }` |
-| `lb_retries`, `lb_try_duration` | `retries = { tries, on }` |
+| `lb_retries`, `lb_try_duration` | `retries = { tries, on }` (with a retry budget) |
+| `request_shadowing`, nginx `mirror` | `mirror = { upstream = "..." }` |
 | `transport http { dial_timeout; response_header_timeout }` | `timeouts = { connect_ms, first_byte_ms }` |
 | cache-handler (Souin) | `[sites.cache]` |
 | `tls { client_auth { mode require_and_verify; trust_pool file ca.pem } }` | `[client_certs]` + `client_certs = "required"` |

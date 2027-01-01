@@ -9,7 +9,9 @@ use toml::Spanned;
 use toml::de::DeValue;
 
 use super::SiteKind;
-use super::route::{BulkheadConfig, Cache, ClientCertMode, LoadBalancing, Retries, RouteTimeouts};
+use super::route::{
+    BulkheadConfig, Cache, ClientCertMode, LoadBalancing, Mirror, Retries, RouteTimeouts,
+};
 use super::upstream::{HealthCheck, UpstreamAuth, UpstreamTls};
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -88,6 +90,8 @@ pub struct Site {
     pub lb: Option<LoadBalancing>,
     /// Proxy sites: when a request goes to another upstream.
     pub retries: Option<Retries>,
+    /// Proxy sites: requests copied to a shadow upstream.
+    pub mirror: Option<Mirror>,
     /// Proxy sites: instead of the global `[timeouts]`.
     pub timeouts: Option<RouteTimeouts>,
     /// Proxy sites: per-site and per-upstream concurrency bulkhead isolation.
@@ -171,6 +175,8 @@ pub struct SiteRoute {
     /// Instead of the site's.
     pub lb: Option<LoadBalancing>,
     pub retries: Option<Retries>,
+    /// Instead of the site's.
+    pub mirror: Option<Mirror>,
     pub timeouts: Option<RouteTimeouts>,
     /// Instead of the site's `bulkhead`.
     pub bulkhead: Option<BulkheadConfig>,

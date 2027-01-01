@@ -473,10 +473,11 @@ impl Config {
                             && route.upstream_tls.is_none()
                             && route.lb.is_none()
                             && route.retries.is_none()
+                            && route.mirror.is_none()
                             && route.timeouts.is_none()
                             && route.bulkhead.is_none()
                             && route.headers.request.is_empty(),
-                        "route {path}: {route_kind} routes are served by their module; upstreams, root, upstream_auth, upstream_tls, lb, retries, timeouts, bulkhead and headers.request are for proxy and static routes"
+                        "route {path}: {route_kind} routes are served by their module; upstreams, root, upstream_auth, upstream_tls, lb, retries, mirror, timeouts, bulkhead and headers.request are for proxy and static routes"
                     );
                 }
             }
@@ -589,6 +590,7 @@ fn validate_tap_site(site: &Site) -> anyhow::Result<()> {
             && site.redirects.is_empty()
             && site.lb.is_none()
             && site.retries.is_none()
+            && site.mirror.is_none()
             && site.timeouts.is_none()
             && site.bulkhead.is_none()
             && site.cache.is_none()
@@ -612,6 +614,7 @@ fn validate_tap_site(site: &Site) -> anyhow::Result<()> {
                 && no_headers(&route.headers)
                 && route.lb.is_none()
                 && route.retries.is_none()
+                && route.mirror.is_none()
                 && route.timeouts.is_none()
                 && route.bulkhead.is_none()
                 && route.ext.is_empty(),
@@ -680,18 +683,50 @@ fn validate_site_rules(config: &Config, site: &Site, kind: &str) -> anyhow::Resu
             .context("rewrites")?;
         crate::site_rules::check_target(&rewrite.to, false).context("rewrites.to")?;
     }
+    for retries in site
+        .retries
+        .iter()
+        .chain(site.routes.iter().filter_map(|r| r.retries.as_ref()))
+    {
+        ensure!(
+            retries.budget_percent <= 100,
+            "retries.budget_percent: 0 to 100"
+        );
+    }
+    for mirror in site
+        .mirror
+        .iter()
+        .chain(site.routes.iter().filter_map(|r| r.mirror.as_ref()))
+    {
+        ensure!(
+            mirror.upstream.starts_with("http://") || mirror.upstream.starts_with("https://"),
+            "mirror.upstream {} must be an http(s) URL",
+            mirror.upstream
+        );
+        ensure!(
+            (1..=100).contains(&mirror.percent),
+            "mirror.percent: 1 to 100"
+        );
+        ensure!(
+            mirror.max_in_flight >= 1,
+            "mirror.max_in_flight must be at least 1"
+        );
+    }
     let proxy_only = site.lb.is_some()
         || site.retries.is_some()
+        || site.mirror.is_some()
         || site.timeouts.is_some()
         || site.cache.is_some()
         || site.forward_client_cert
         || site
             .routes
             .iter()
-            .any(|r| r.lb.is_some() || r.retries.is_some() || r.timeouts.is_some());
+            .any(|r| {
+                r.lb.is_some() || r.retries.is_some() || r.mirror.is_some() || r.timeouts.is_some()
+            });
     ensure!(
         proxy || !proxy_only,
-        "lb, retries, timeouts, cache and forward_client_cert are for proxy sites"
+        "lb, retries, mirror, timeouts, cache and forward_client_cert are for proxy sites"
     );
     let mut balanced: Vec<(&LoadBalancing, usize)> = Vec::new();
     if let Some(lb) = &site.lb {

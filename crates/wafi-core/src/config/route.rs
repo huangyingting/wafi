@@ -26,6 +26,9 @@ pub enum LbPolicy {
     Header,
     /// Sticky sessions: a cookie names the upstream a client was given.
     Cookie,
+    /// Of two at random, the one with the lower latency times requests in
+    /// flight, by weight.
+    LeastLatency,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -74,6 +77,14 @@ pub struct Retries {
     pub on: Vec<RetryOn>,
     #[serde(default)]
     pub non_idempotent: bool,
+    /// Retries in flight at once are at most this share (%) of the route's
+    /// requests in flight (as Envoy's retry budget), so an upstream that
+    /// fails does not get its load multiplied. 100 lifts the limit.
+    #[serde(default = "default_budget_percent")]
+    pub budget_percent: u8,
+    /// Retries in flight always allowed, whatever the share.
+    #[serde(default = "default_budget_min")]
+    pub budget_min: u32,
 }
 
 impl Default for Retries {
@@ -82,8 +93,51 @@ impl Default for Retries {
             tries: None,
             on: default_retry_on(),
             non_idempotent: false,
+            budget_percent: default_budget_percent(),
+            budget_min: default_budget_min(),
         }
     }
+}
+
+fn default_budget_percent() -> u8 {
+    20
+}
+
+fn default_budget_min() -> u32 {
+    10
+}
+
+/// Copies of a route's requests sent to another upstream, whose answers are
+/// discarded (nginx's `mirror`, Envoy's request mirroring).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Mirror {
+    pub upstream: String,
+    /// The share (%) of requests copied.
+    #[serde(default = "default_mirror_percent")]
+    pub percent: u8,
+    /// Copies in flight at once; beyond it requests are not copied.
+    #[serde(default = "default_mirror_in_flight")]
+    pub max_in_flight: usize,
+    /// Requests with larger bodies are not copied.
+    #[serde(default = "default_mirror_body")]
+    pub max_body_bytes: usize,
+    /// Copy the client's credentials (`Authorization`, `Cookie`, API keys
+    /// and what `forward_auth` adds) too.
+    #[serde(default)]
+    pub forward_credentials: bool,
+}
+
+fn default_mirror_percent() -> u8 {
+    100
+}
+
+fn default_mirror_in_flight() -> usize {
+    64
+}
+
+fn default_mirror_body() -> usize {
+    64 << 10
 }
 
 fn default_retry_on() -> Vec<RetryOn> {

@@ -22,7 +22,7 @@ pub use edge::{
     RequiredHeader, SecurityConfig, Tls, Xdp, XdpAttach,
 };
 pub use route::{
-    BulkheadConfig, Cache, ClientCertMode, ClientCerts, LbPolicy, LoadBalancing, Retries, RetryOn,
+    BulkheadConfig, Cache, ClientCertMode, ClientCerts, LbPolicy, LoadBalancing, Mirror, Retries, RetryOn,
     RouteTimeouts, Tracing,
 };
 pub use site::{

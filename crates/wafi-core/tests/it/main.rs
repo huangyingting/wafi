@@ -18,6 +18,7 @@ mod mysql_policy;
 mod operational_hardening;
 mod postgres_policy;
 mod protocols;
+mod proxy_features;
 mod proxy_refusals;
 mod redis_limits;
 mod redis_policy;

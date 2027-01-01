@@ -20,6 +20,8 @@ pub struct Metrics {
     pub cache_bytes: IntGaugeVec,
     pub trace_dropped: IntCounterVec,
     pub upstream_retries: IntCounterVec,
+    pub upstream_retries_refused: IntCounterVec,
+    pub mirrored: IntCounterVec,
     pub bulkhead_rejected: IntCounterVec,
     /// Mirrored requests of tap sites, by site and what they would have met
     /// inline.
@@ -123,6 +125,22 @@ impl Metrics {
                 "Requests sent again to an upstream, by reason",
             ),
             &["site", "reason"],
+        )
+        .unwrap();
+        let upstream_retries_refused = IntCounterVec::new(
+            Opts::new(
+                "upstream_retries_refused_total",
+                "Retries not made because the route's retry budget was spent",
+            ),
+            &["site"],
+        )
+        .unwrap();
+        let mirrored = IntCounterVec::new(
+            Opts::new(
+                "mirrored_requests_total",
+                "Requests copied to a mirror upstream, or not, by result",
+            ),
+            &["site", "result"],
         )
         .unwrap();
         let bulkhead_rejected = IntCounterVec::new(
@@ -479,6 +497,8 @@ impl Metrics {
             Box::new(cache_bytes.clone()),
             Box::new(trace_dropped.clone()),
             Box::new(upstream_retries.clone()),
+            Box::new(upstream_retries_refused.clone()),
+            Box::new(mirrored.clone()),
             Box::new(bulkhead_rejected.clone()),
             Box::new(upstream_circuit_trips.clone()),
             Box::new(body_budget_bytes.clone()),
@@ -545,6 +565,8 @@ impl Metrics {
             cache_bytes,
             trace_dropped,
             upstream_retries,
+            upstream_retries_refused,
+            mirrored,
             bulkhead_rejected,
             upstream_circuit_trips,
             body_budget_bytes,

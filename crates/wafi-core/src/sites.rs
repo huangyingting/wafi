@@ -57,6 +57,8 @@ pub struct Upstream {
     consecutive_5xx: AtomicU32,
     /// Exponentially weighted moving average upstream latency in microseconds.
     ewma_latency_us: AtomicU64,
+    /// When the latest latency was measured (ms since `epoch`).
+    latency_at_ms: AtomicU64,
     epoch: Instant,
     /// Failed its health checks.
     down: AtomicBool,
@@ -90,6 +92,7 @@ impl Upstream {
             consecutive_failures: AtomicU32::new(0),
             consecutive_5xx: AtomicU32::new(0),
             ewma_latency_us: AtomicU64::new(0),
+            latency_at_ms: AtomicU64::new(0),
             epoch: Instant::now(),
             down: AtomicBool::new(false),
             active: AtomicUsize::new(0),
@@ -103,6 +106,19 @@ impl Upstream {
 
     pub fn ewma_latency_us(&self) -> u64 {
         self.ewma_latency_us.load(Ordering::Relaxed)
+    }
+
+    /// The latency (µs) `least_latency` goes by: the average, halved for
+    /// each 10 s without a measurement, so a slow upstream is tried again;
+    /// None before the first.
+    pub(crate) fn latency_estimate(&self) -> Option<u64> {
+        let ewma = self.ewma_latency_us.load(Ordering::Relaxed);
+        if ewma == 0 {
+            return None;
+        }
+        let age = (self.epoch.elapsed().as_millis() as u64)
+            .saturating_sub(self.latency_at_ms.load(Ordering::Relaxed));
+        Some((ewma >> (age / 10_000).min(63)).max(1))
     }
 
     pub fn is_circuit_open(&self) -> bool {
@@ -258,6 +274,8 @@ impl Upstream {
                 (prev * 3 + sample) / 4
             };
             self.ewma_latency_us.store(next, Ordering::Relaxed);
+            self.latency_at_ms
+                .store(self.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
         }
     }
 
@@ -359,6 +377,9 @@ pub struct ProxyRoute {
     pub tls: Option<Arc<crate::upstream_tls::TlsClients>>,
     pub balancer: crate::balance::Balancer,
     pub retries: crate::config::Retries,
+    pub retry_budget: crate::balance::RetryBudget,
+    /// Where copies of its requests go.
+    pub(crate) mirror: Option<Arc<crate::site_proxy::Mirror>>,
     /// Instead of the global first-byte timeout.
     pub first_byte: Option<Duration>,
     /// Effective idle read timeout for streaming upstream responses.
@@ -880,6 +901,10 @@ impl Sites {
                         Upstream::with_bulkhead(u, ubh)
                     })
                     .collect();
+                let retries = route
+                    .and_then(|r| r.retries.clone())
+                    .or_else(|| site.retries.clone())
+                    .unwrap_or_default();
                 Ok(ProxyRoute {
                     prefix: prefix.into(),
                     kind,
@@ -894,10 +919,17 @@ impl Sites {
                         upstreams.len(),
                         config.circuit.slow_start_ms,
                     ),
-                    retries: route
-                        .and_then(|r| r.retries.clone())
-                        .or_else(|| site.retries.clone())
-                        .unwrap_or_default(),
+                    retry_budget: crate::balance::RetryBudget::new(&retries),
+                    retries,
+                    mirror: match route
+                        .and_then(|r| r.mirror.as_ref())
+                        .or(site.mirror.as_ref())
+                    {
+                        Some(mirror) if has_upstreams => {
+                            Some(Arc::new(crate::site_proxy::Mirror::new(mirror)?))
+                        }
+                        _ => None,
+                    },
                     first_byte,
                     idle_timeout,
                     total_timeout,

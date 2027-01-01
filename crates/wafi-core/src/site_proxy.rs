@@ -26,12 +26,14 @@ use crate::waf::{Mode, RequestHead};
 mod body_checks;
 mod grpc;
 mod headers;
+mod mirror;
 mod response;
 mod tap;
 mod websocket;
 
 pub(crate) use crate::waf::WafWireHeaders;
 pub use body_checks::waf_offload;
+pub(crate) use mirror::Mirror;
 pub(crate) use headers::{
     HOP_BY_HOP, canonical_cache_headers, strip_client_headers_for_dispatch, upstream_headers,
 };
@@ -386,6 +388,7 @@ pub(crate) async fn handle_fast(
             idle_timeout: Option<Duration>,
             total_timeout: Option<Duration>,
             request: wafi_http_types::Request<Body>,
+            timed: bool,
         },
         Immediate(Response),
         Slow(Request),
@@ -429,6 +432,7 @@ pub(crate) async fn handle_fast(
                 || route.has_upstream_bulkhead
                 || !route.headers.request.is_empty()
                 || route.balancer.is_cookie()
+                || route.mirror.is_some()
                 || !single_attempt
             {
                 Prepared::Slow(req)
@@ -515,6 +519,9 @@ pub(crate) async fn handle_fast(
                                         idle_timeout: route.idle_timeout,
                                         total_timeout: route.total_timeout,
                                         request,
+                                        timed: route
+                                            .balancer
+                                            .times_requests(route.upstreams.len()),
                                     }
                                 }
                             }
@@ -525,7 +532,8 @@ pub(crate) async fn handle_fast(
         }
     };
 
-    let (upstream, in_flight, first_byte, idle_timeout, total_timeout, request) = match prepared {
+    let (upstream, in_flight, first_byte, idle_timeout, total_timeout, request, timed) = match prepared
+    {
         Prepared::Ready {
             upstream,
             in_flight,
@@ -533,6 +541,7 @@ pub(crate) async fn handle_fast(
             idle_timeout,
             total_timeout,
             request,
+            timed,
         } => (
             upstream,
             in_flight,
@@ -540,6 +549,7 @@ pub(crate) async fn handle_fast(
             idle_timeout,
             total_timeout,
             request,
+            timed,
         ),
         Prepared::Immediate(response) => return response,
         Prepared::Slow(req) => {
@@ -561,6 +571,7 @@ pub(crate) async fn handle_fast(
         return shed_503(1, "upstream circuit recovering");
     };
     let req_start = total_timeout.map(|_| tokio::time::Instant::now());
+    let sent_at = timed.then(Instant::now);
     match timeout(
         first_byte,
         crate::upstream_pool::send_raw_proxied(&app.upstream, origin, request),
@@ -572,7 +583,8 @@ pub(crate) async fn handle_fast(
             if matches!(code.as_u16(), 502..=504) && app.config.circuit.consecutive_5xx > 0 {
                 record_fast_failure(&app, &site, route, &upstream, "5xx");
             } else {
-                upstream.record_success(observed_gen, None, app.config.circuit.slow_start_ms);
+                let latency = sent_at.map(|at| latency_sample(code, at));
+                upstream.record_success(observed_gen, latency, app.config.circuit.slow_start_ms);
             }
             let (response_parts, response_body) = resp.into_parts();
             let out_body = match response_body {
@@ -614,6 +626,17 @@ pub(crate) async fn handle_fast(
             site.inc_request_status(504, &app.metrics.site_requests);
             status(StatusCode::GATEWAY_TIMEOUT, "upstream timed out")
         }
+    }
+}
+
+/// The latency (µs) an answer counts for: an error is no faster than a
+/// second, or a server failing at once would draw the traffic.
+fn latency_sample(code: StatusCode, sent_at: Instant) -> u64 {
+    let elapsed = sent_at.elapsed().as_micros() as u64;
+    if code.is_server_error() {
+        elapsed.max(1_000_000)
+    } else {
+        elapsed
     }
 }
 
@@ -1224,6 +1247,20 @@ async fn handle_inner(
         && !retries.on.is_empty()
         && (resend_allowed || retry_on(crate::config::RetryOn::ConnectFailure));
     let tries = if may_retry { tries } else { 1 };
+    let _counted = may_retry.then(|| route.retry_budget.request());
+    // Held while a retry is under way.
+    let mut retry_permit: Option<crate::balance::Counted> = None;
+    let mut may_spend_retry = || {
+        retry_permit = None;
+        retry_permit = route.retry_budget.retry();
+        if retry_permit.is_none() {
+            app.metrics
+                .upstream_retries_refused
+                .with_label_values(&[site.name.as_str()])
+                .inc();
+        }
+        retry_permit.is_some()
+    };
     enum Upstreams {
         One(Arc<crate::sites::Upstream>),
         Many(Vec<Arc<crate::sites::Upstream>>),
@@ -1350,6 +1387,18 @@ async fn handle_inner(
         Some(tot) => first_byte.min(tot),
         None => first_byte,
     };
+    if let Some(mirror) = &route.mirror {
+        mirror.send(
+            &app,
+            &site,
+            &parts.method,
+            &target,
+            &parts.uri,
+            &headers,
+            buffered.as_ref(),
+            first_byte,
+        );
+    }
     let trace = parts
         .extensions
         .get::<crate::trace::TraceContext>()
@@ -1593,7 +1642,7 @@ async fn handle_inner(
                     || code == 502 && retry_on(crate::config::RetryOn::Status502)
                     || code == 503 && retry_on(crate::config::RetryOn::Status503)
                     || code == 504 && retry_on(crate::config::RetryOn::Status504);
-                if can_retry && resend_allowed && listed {
+                if can_retry && resend_allowed && listed && may_spend_retry() {
                     if matches!(code, 502..=504) {
                         let tripped = if app.config.circuit.consecutive_5xx > 0 {
                             upstream.record_failure(&app.config.circuit, &route.upstreams, true)
@@ -1622,10 +1671,10 @@ async fn handle_inner(
                             .inc();
                     }
                 } else {
-                    let elapsed_us = attempt_start.elapsed().as_micros() as u64;
+                    let latency = latency_sample(resp.status(), attempt_start);
                     upstream.record_success(
                         observed_gen,
-                        Some(elapsed_us),
+                        Some(latency),
                         app.config.circuit.slow_start_ms,
                     );
                     if let Some(p) = route_permit.as_mut() {
@@ -1858,7 +1907,8 @@ async fn handle_inner(
                 // Dropped after connecting: idempotent ones only.
                 let again = can_retry
                     && retry_on(crate::config::RetryOn::ConnectFailure)
-                    && (e.is_connect() || resend_allowed);
+                    && (e.is_connect() || resend_allowed)
+                    && may_spend_retry();
                 if again {
                     retried("connect_failure");
                     continue;
@@ -1872,7 +1922,11 @@ async fn handle_inner(
                         .with_label_values(&[site.name.as_str(), upstream.base.as_str(), "timeout"])
                         .inc();
                 }
-                if can_retry && resend_allowed && retry_on(crate::config::RetryOn::Timeout) {
+                if can_retry
+                    && resend_allowed
+                    && retry_on(crate::config::RetryOn::Timeout)
+                    && may_spend_retry()
+                {
                     retried("timeout");
                     continue;
                 }
