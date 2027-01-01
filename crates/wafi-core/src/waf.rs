@@ -24,9 +24,20 @@ use serde::Deserialize;
 use wafi_http_types::HeaderMap;
 use wafi_modsec::ModSecurity;
 use wafi_modsec::engine::RuleAction;
+use wafi_modsec::engine::persistent::CollectionStore;
 
 pub use crate::mode::Mode;
 use crate::scope::ScopeKey;
+
+/// The persistent collections (IP, SESSION, ...) outlive a rule reload: every
+/// engine this process loads keeps them in one store, made with the first
+/// rule set's `SecCollectionTimeout`.
+static COLLECTIONS: OnceLock<Arc<CollectionStore>> = OnceLock::new();
+
+/// The process's persistent collections, once rules have loaded.
+pub(crate) fn collection_store() -> Option<Arc<CollectionStore>> {
+    COLLECTIONS.get().cloned()
+}
 
 /// `[waf]`: the rules loaded. How each site and route uses them (modes,
 /// tuning) is the security policy's.
@@ -309,12 +320,6 @@ impl Waf {
         // with the allocator until handed back (16 MiB of resident memory
         // with CRS).
         crate::ext::release_memory();
-        // The persistent collections (IP, SESSION, ...) outlive a rule
-        // reload: every engine this process loads keeps them in one store,
-        // made with the first rule set's SecCollectionTimeout.
-        static COLLECTIONS: std::sync::OnceLock<
-            std::sync::Arc<wafi_modsec::engine::persistent::CollectionStore>,
-        > = std::sync::OnceLock::new();
         let store = COLLECTIONS.get_or_init(|| std::sync::Arc::clone(engine.collections()));
         let engine = engine.with_collections(std::sync::Arc::clone(store));
         // `@rbl`, answered from a cache that never waits on DNS.

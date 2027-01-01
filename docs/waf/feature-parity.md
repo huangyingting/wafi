@@ -146,7 +146,7 @@ v3's `test/` directory, as v3's runner does), XPath. Left:
 
 - **`exec` / SecRuleScript (Lua):** v3 runs Lua; Coraza accepts and ignores it. It would need an embedded interpreter on the request path; WASM plugins (`wafi-wasm`) cover custom logic.
 - **SecRemoteRules:** v3 fetches rules over HTTPS at load; Coraza refuses it. The gateway's CRS updater fetches and verifies rule sets instead.
-- **SecDataDir:** v3's on-disk (LMDB) collections. Collections are in memory per process today; a store shared across gateway processes or hosts (Redis, which the gateway already speaks) is the useful next step.
+- **SecDataDir:** v3's on-disk (LMDB) collections. Collections are in memory; with `[security.redis]` they are also kept in Redis and shared by every gateway (docs/gateway.md, "WAF collections across instances"). They do not survive on disk without it.
 - **Not implemented by either engine:** `append`, `prepend`, `proxy`, `pause`, `deprecatevar`, `@validateHash`, `@gsbLookup` and `@rsub`. v3 marks them "not yet supported" and Coraza lacks them.
 
 ## Different on purpose

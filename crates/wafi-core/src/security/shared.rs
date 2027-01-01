@@ -51,6 +51,10 @@ pub struct RedisConfig {
     /// announcement stays missed.
     #[serde(default = "default_resync")]
     pub resync_secs: u64,
+    /// How often the WAF's persistent collections (IP, SESSION, ...) are
+    /// synced; 0 keeps them on this instance alone.
+    #[serde(default = "default_collections_sync")]
+    pub collections_sync_ms: u64,
 }
 
 fn default_prefix() -> String {
@@ -61,6 +65,9 @@ fn default_timeout() -> u64 {
 }
 fn default_resync() -> u64 {
     30
+}
+fn default_collections_sync() -> u64 {
+    100
 }
 
 /// Changes waiting for Redis beyond this many are not kept.
@@ -80,6 +87,10 @@ impl RedisConfig {
         anyhow::ensure!(
             (1..=3600).contains(&self.resync_secs),
             "security.redis.resync_secs must be between 1 and 3600"
+        );
+        anyhow::ensure!(
+            self.collections_sync_ms == 0 || (10..=10_000).contains(&self.collections_sync_ms),
+            "security.redis.collections_sync_ms must be 0 or between 10 and 10000"
         );
         Ok(())
     }
@@ -440,6 +451,12 @@ impl Shared {
 
     pub fn resync(&self) -> Duration {
         Duration::from_secs(self.config.resync_secs)
+    }
+
+    /// How often the WAF's collections are synced, if they are.
+    pub fn collections_sync(&self) -> Option<Duration> {
+        (self.config.collections_sync_ms > 0)
+            .then(|| Duration::from_millis(self.config.collections_sync_ms))
     }
 
     /// Write a change and announce it. One Redis does not take is kept, to
@@ -1166,6 +1183,7 @@ mod tests {
             key_prefix: default_prefix(),
             timeout_ms: 100,
             resync_secs: default_resync(),
+            collections_sync_ms: 0,
         };
         let errors = wafi_common::metrics::IntCounter::new("e", "e").unwrap();
         let unshared = wafi_common::metrics::IntGauge::new("u", "u").unwrap();
@@ -1252,6 +1270,7 @@ mod tests {
             key_prefix: format!("wafi-test-{}:", std::process::id()),
             timeout_ms: 2_000,
             resync_secs: default_resync(),
+            collections_sync_ms: 0,
         };
         let errors = wafi_common::metrics::IntCounter::new("e", "e").unwrap();
         let unshared = wafi_common::metrics::IntGauge::new("u", "u").unwrap();

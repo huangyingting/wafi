@@ -11,6 +11,7 @@ pub mod behavior;
 pub mod bots;
 pub mod challenge;
 pub mod client_scripts;
+pub mod collections;
 pub mod consistency;
 pub mod counter;
 pub mod detectors;
@@ -1089,6 +1090,11 @@ impl Security {
     /// refresh every `resync_secs` in case a message was missed. Changes
     /// Redis did not take are written again meanwhile.
     fn spawn_sync(self: &Arc<Self>) {
+        if let Some(shared) = &self.state.shared
+            && let Some(every) = shared.collections_sync()
+        {
+            collections::spawn(Arc::clone(shared), every);
+        }
         let this = self.clone();
         tokio::spawn(async move {
             let shared = this.state.shared.clone().expect("checked");

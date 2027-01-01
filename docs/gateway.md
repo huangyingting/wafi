@@ -4676,6 +4676,7 @@ in [high-availability.md](architecture/high-availability.md).
 url = "rediss://my-redis.japaneast.redis.azure.net:10000"   # Azure Managed Redis (Enterprise clustering policy)
 managed_identity_object_id = "<the VM identity's principal id>"  # or password_file = "/etc/wafi/secrets/redis.key"
 resync_secs = 30                        # everything shared is read again this often
+# collections_sync_ms = 100             # the WAF's IP, SESSION, ... collections; 0 keeps them here
 
 [[security.exporters]]                  # Azure Monitor Logs Ingestion (Sentinel)
 kind = "azure_monitor"
@@ -4716,6 +4717,25 @@ For Azure Managed Redis, give the VM's identity data access:
 `az redisenterprise database access-policy-assignment create --cluster-name my-redis -g <rg> --database-name default --access-policy-name default --access-policy-assignment-name gateway --object-id <principal id>`.
 Use the Enterprise clustering policy (the gateway is not a cluster-aware
 client, and does not speak Redis Cluster).
+
+**WAF collections across instances.** Rules that count over requests
+(`initcol`, `setsid`, `setuid`, then `setvar` on `IP`, `SESSION`, `USER`,
+`GLOBAL` or `RESOURCE`) are shared, so a threshold counts a client's requests
+to every instance. No request waits on Redis: each instance works on its own
+records and, every `collections_sync_ms`, applies what changed to the shared
+ones (`setvar` additions add up; of two `setvar` values the later one stays;
+`expirevar` and deletions carry over) and reads them back. So:
+
+* instances agree within about that interval (a record only read is fetched
+  again at most once a second), and a threshold can be passed by what arrives
+  within it;
+* a key an instance has never met is judged on an empty record until the
+  read returns, so a block flag set elsewhere applies from the next request;
+* while Redis is unavailable each instance counts alone, keeps its changes
+  and sends them later (counted in the Redis error metric).
+
+A record expires `SecCollectionTimeout` after its last write. Mirrored (tap)
+traffic's collections stay on their instance.
 
 **A Redis that fails over.** `url` takes one of:
 

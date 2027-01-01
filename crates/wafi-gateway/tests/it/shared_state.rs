@@ -112,6 +112,7 @@ async fn instances_share_rate_limits_and_bans() {
         key_prefix: format!("wafi-test-{}:", wafi_common::rand::u64(..)),
         timeout_ms: 1000,
         resync_secs: 30,
+        collections_sync_ms: 0,
     };
     let upstream = serve(wafi_http::router::Router::new().fallback(|| async { "ok" })).await;
     let a = instance(&dir, "a", &redis, upstream).await;
@@ -259,6 +260,7 @@ connections_per_second = 5
         key_prefix: format!("wafi-test-{}:", wafi_common::rand::u64(..)),
         timeout_ms: 1000,
         resync_secs: 30,
+        collections_sync_ms: 0,
     };
     let upstream = serve(wafi_http::router::Router::new().fallback(|| async { "ok" })).await;
     let a = instance(&dir, "a", &redis, upstream).await;
@@ -450,6 +452,7 @@ async fn redis_outage_falls_back_to_local_state() {
         key_prefix: "wafi:".into(),
         timeout_ms: 200,
         resync_secs: 30,
+        collections_sync_ms: 0,
     };
     let upstream = serve(wafi_http::router::Router::new().fallback(|| async { "ok" })).await;
     let a = instance(&dir, "a", &redis, upstream).await;
@@ -502,6 +505,7 @@ async fn policies_reach_canaries_first_then_everyone() {
         key_prefix: format!("wafi-test-{}:", wafi_common::rand::u64(..)),
         timeout_ms: 1000,
         resync_secs: 30,
+        collections_sync_ms: 0,
     };
     // Each instance has its own policy file (as on separate machines).
     for name in ["stable", "canary"] {
