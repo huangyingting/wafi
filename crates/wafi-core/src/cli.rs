@@ -2,7 +2,7 @@
 //! `waf`, `xdp`, `version`, plus the commands of its modules (`keys`,
 //! `guard`, ...).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use wafi_common::cli::{Arg, Command, Matches};
 
@@ -38,7 +38,11 @@ fn command(product: &Product) -> Command {
                     "With a path after it (`--explain <host> <path>`): print the protection \
                      of a request for that host and path, each setting with where it comes from",
                 ))
-                .arg(Arg::positional("path").help("The request path `--explain` explains")),
+                .arg(Arg::positional("path").help("The request path `--explain` explains"))
+                .arg(Arg::option("against").help(
+                    "With the gateway.toml now serving: also print every setting that \
+                     differs from it (secrets not shown)",
+                )),
         )
         .subcommand(
             Command::new("reload")
@@ -241,7 +245,10 @@ pub fn main(product: Product) -> anyhow::Result<()> {
                     &host,
                     &m.get::<String>("path").unwrap_or_else(|| "/".into()),
                 ),
-                None => check(m.required("config")),
+                None => check(m.required("config")).and_then(|()| match m.get::<String>("against") {
+                    Some(old) => against(&old, m.required("config")),
+                    None => Ok(()),
+                }),
             },
             "reload" => {
                 let pid: i32 = m.required("pid");
@@ -340,6 +347,20 @@ async fn waf(matches: &Matches) -> anyhow::Result<()> {
 }
 
 /// `check`: load everything a gateway would and describe it.
+/// `check --against <old>`: what the configuration at `new` changes.
+fn against(old: &str, new: PathBuf) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let read = |path: &Path| {
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+    };
+    let changes = crate::config_diff::diff(&read(Path::new(old))?, &read(&new)?)?;
+    match changes.as_slice() {
+        [] => println!("no setting differs from {old}"),
+        _ => println!("changes from {old}:\n{}", changes.join("\n")),
+    }
+    Ok(())
+}
+
 pub fn check(path: PathBuf) -> anyhow::Result<()> {
     let config = Config::load(&path)?;
     wafi_common::util::read_secret(&config.admin_token_file)?;

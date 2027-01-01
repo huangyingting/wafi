@@ -306,7 +306,13 @@ needs the host's network and capabilities and is meant for host installs.
 (installed as `/etc/wafi/security.toml`) are annotated; start from them.
 Unknown keys are refused, with their line and column, so a typo never
 passes silently. `wafi-gateway check --config <file>` validates both files
-(and every file they name) without serving.
+(and every file they name) without serving. Before a reload, `wafi-gateway
+check --config <new> --against <the file serving now>` also prints every
+gateway.toml setting added (`+`), removed (`-`) or changed (`~`), sites and
+routes matched by `name` and `path`; secret values, and passwords in URLs,
+are shown as `<secret>`. gateway.toml has no versions of its own: keep it in
+version control, and reload the earlier file to go back (the security policy
+has versions, canary and rollback through the admin API).
 
 ### Configuration model
 

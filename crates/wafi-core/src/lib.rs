@@ -29,6 +29,7 @@ pub mod coding;
 pub mod compress;
 pub mod compute;
 pub mod config;
+mod config_diff;
 pub mod crs;
 pub mod discovery;
 pub mod dns;
