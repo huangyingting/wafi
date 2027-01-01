@@ -221,6 +221,8 @@ pub(crate) fn edge_limits(edge: &Edge, loaded: bool) -> wafi_http::limits::Limit
         }),
         body_read_total: Duration::from_millis(edge.body_read_timeout_ms.max(1_000)),
         send_timeout: Duration::from_millis(edge.send_timeout_ms.max(1_000)),
+        max_requests_per_connection: edge.max_requests_per_connection,
+        max_connection_age: Duration::from_millis(edge.max_connection_age_ms),
     }
 }
 

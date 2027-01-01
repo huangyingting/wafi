@@ -3946,3 +3946,83 @@ async fn half_closed_client_with_no_window_does_not_hold_the_connection() {
         .unwrap();
     assert_eq!(hooks.ends(), 2);
 }
+
+/// Reads to EOF, acknowledging the drain PING: the streams answered whole
+/// and each GOAWAY's last stream and code.
+async fn until_goaway_and_eof(
+    client: &mut RawH2Client<tokio::io::DuplexStream>,
+) -> (Vec<u32>, Vec<(u32, ErrorCode)>) {
+    let (mut answered, mut goaways) = (Vec::new(), Vec::new());
+    while let Some(frame) = client.read_frame().await {
+        match frame {
+            Frame::Data {
+                stream_id,
+                end_stream: true,
+                ..
+            }
+            | Frame::Headers {
+                stream_id,
+                end_stream: true,
+                ..
+            } => answered.push(stream_id),
+            Frame::GoAway {
+                last_stream_id,
+                error_code,
+                ..
+            } => goaways.push((last_stream_id, error_code)),
+            Frame::Ping {
+                ack: false,
+                opaque_data,
+            } => client.send_ping(opaque_data, true).await,
+            Frame::RstStream { stream_id, .. } => panic!("stream {stream_id} reset"),
+            _ => {}
+        }
+    }
+    answered.sort_unstable();
+    (answered, goaways)
+}
+
+#[tokio::test]
+async fn the_request_cap_closes_gracefully_after_its_last_request() {
+    let config = H2ServerConfig {
+        max_requests: 2,
+        ..H2ServerConfig::default()
+    };
+    let (io, _drain, server_task) =
+        spawn_server(config, vec![], SharedHooks::new(), large_handler(10));
+    let mut client = RawH2Client::new(io);
+    client.handshake().await;
+    client.send_headers(1, &get_headers(b"/"), true).await;
+    client.send_headers(3, &get_headers(b"/"), true).await;
+    let (answered, goaways) = until_goaway_and_eof(&mut client).await;
+    assert_eq!(answered, [1, 3]);
+    assert_eq!(goaways.len(), 2);
+    assert_eq!(goaways[1], (3, ErrorCode::NoError));
+    server_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn the_age_cap_lets_requests_in_flight_finish() {
+    let config = H2ServerConfig {
+        max_age: Duration::from_millis(200),
+        // A process drain would end them after this; a cap does not.
+        drain_grace: Duration::from_millis(100),
+        ..H2ServerConfig::default()
+    };
+    let (io, _drain, server_task) = spawn_server(
+        config,
+        vec![],
+        SharedHooks::new(),
+        |_req: Request<H2RecvBody>| async {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            Response::new(Body::from("late"))
+        },
+    );
+    let mut client = RawH2Client::new(io);
+    client.handshake().await;
+    client.send_headers(1, &get_headers(b"/"), true).await;
+    let (answered, goaways) = until_goaway_and_eof(&mut client).await;
+    assert_eq!(answered, [1]);
+    assert_eq!(goaways.last(), Some(&(1, ErrorCode::NoError)));
+    server_task.await.unwrap().unwrap();
+}

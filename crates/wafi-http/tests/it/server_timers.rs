@@ -287,3 +287,27 @@ async fn http2_serves_again_after_releasing_an_idle_connections_state() {
     client.get(3).await;
     client.response(3).await;
 }
+
+#[tokio::test]
+async fn http1_request_and_age_caps_close_after_a_response() {
+    let by_count = h1::ServerConfig {
+        max_requests: 2,
+        ..Default::default()
+    };
+    let by_age = h1::ServerConfig {
+        max_age: Duration::from_millis(200),
+        ..Default::default()
+    };
+    for (cfg, pause) in [
+        (by_count, Duration::ZERO),
+        (by_age, Duration::from_millis(300)),
+    ] {
+        let (_drain, drained) = watch::channel(false);
+        let addr = h1_server(cfg, drained).await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        assert!(!exchange(&mut stream).await.contains("connection: close"));
+        tokio::time::sleep(pause).await;
+        assert!(exchange(&mut stream).await.contains("connection: close"));
+        assert_eq!(until_closed(&mut stream, Duration::from_secs(5)).await, "");
+    }
+}

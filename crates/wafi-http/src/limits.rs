@@ -30,6 +30,12 @@ pub struct Limits {
     pub body_read_total: Duration,
     /// The longest a response write may wait for the client.
     pub send_timeout: Duration,
+    /// Requests one connection serves before it is closed gracefully (GOAWAY,
+    /// `Connection: close`); 0: no cap.
+    pub max_requests_per_connection: u64,
+    /// How long a connection takes new requests before it is closed
+    /// gracefully; zero: no cap. Requests in flight run on.
+    pub max_connection_age: Duration,
 }
 
 impl Default for Limits {
@@ -43,6 +49,8 @@ impl Default for Limits {
             body_read_idle: Duration::from_secs(30),
             body_read_total: Duration::from_secs(300),
             send_timeout: Duration::from_secs(60),
+            max_requests_per_connection: 0,
+            max_connection_age: Duration::ZERO,
         }
     }
 }

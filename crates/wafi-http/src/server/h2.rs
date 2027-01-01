@@ -77,6 +77,9 @@ const MAX_SERVER_ENCODER_TABLE_SIZE: usize = 65_536;
 const IDLE_RELEASE_AFTER: Duration = Duration::from_secs(1);
 /// Timeout for flushing a terminal `GOAWAY` frame before closing the socket.
 const GOAWAY_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+/// The final deadline of a drain that only stops new streams (a connection
+/// cap): those in flight run on.
+const NO_DRAIN_DEADLINE: Duration = Duration::from_secs(365 * 24 * 3600);
 /// Opaque payload for the 2-phase graceful drain `PING`.
 const DRAIN_PING_OPAQUE: [u8; 8] = *b"WAFIDRN1";
 /// Non-`END_STREAM` `DATA` frames smaller than this threshold are metered
@@ -122,6 +125,11 @@ pub struct H2ServerConfig {
     /// Response bytes a second the client must take while it holds a
     /// response back, over each `send_timeout`; 0: any progress will do.
     pub min_send_rate: u32,
+    /// Requests accepted before a graceful GOAWAY; 0: no cap.
+    pub max_requests: u64,
+    /// How long after its preface a connection takes new requests before a
+    /// graceful GOAWAY; zero: no cap. Streams in flight run on.
+    pub max_age: Duration,
 }
 
 impl Default for H2ServerConfig {
@@ -145,6 +153,8 @@ impl Default for H2ServerConfig {
             drain_grace: Duration::from_secs(30),
             send_timeout: Duration::from_secs(60),
             min_send_rate: 240,
+            max_requests: 0,
+            max_age: Duration::ZERO,
         }
     }
 }
@@ -160,6 +170,8 @@ impl H2ServerConfig {
             max_fields: limits.max_fields,
             header_read_timeout: limits.header_read_timeout,
             send_timeout: limits.send_timeout,
+            max_requests: limits.max_requests_per_connection,
+            max_age: limits.max_connection_age,
             ..Self::default()
         }
     }

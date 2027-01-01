@@ -333,6 +333,11 @@ where
 
     let active = Arc::new(AtomicUsize::new(0));
     let mut idle_since = tokio::time::Instant::now();
+    let age_deadline =
+        (!first.max_connection_age.is_zero()).then(|| idle_since + first.max_connection_age);
+    let mut requests: u64 = 0;
+    // A GOAWAY for a cap rather than a drain.
+    let mut capped = false;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut draining = drain;
     let mut goaway: Option<u64> = None;
@@ -360,22 +365,34 @@ where
                     let _in_flight = in_flight;
                     request(shared, send, recv, limits, handler).await;
                 });
+                requests += 1;
+                if requests == first.max_requests_per_connection && goaway.is_none() {
+                    capped = true;
+                    goaway = Some(send_goaway(&mut control, &next_id).await);
+                }
             }
-            changed = draining.changed(), if goaway.is_none() => {
+            changed = draining.changed(), if goaway.is_none() || capped => {
                 if changed.is_err() || *draining.borrow() {
-                    let id = next_id.load(Ordering::Relaxed);
-                    goaway = Some(id);
-                    let mut out = Vec::with_capacity(10);
-                    frame::encode_id(ty::GOAWAY, id, &mut out);
-                    let _ = tokio::time::timeout(GOAWAY_WRITE_TIMEOUT, control.write_all(&out)).await;
+                    capped = false;
+                    if goaway.is_none() {
+                        goaway = Some(send_goaway(&mut control, &next_id).await);
+                    }
                 }
             }
             _ = tick.tick() => {
+                if goaway.is_none()
+                    && age_deadline.is_some_and(|at| tokio::time::Instant::now() >= at)
+                {
+                    capped = true;
+                    goaway = Some(send_goaway(&mut control, &next_id).await);
+                }
                 if active.load(Ordering::Acquire) > 0 {
                     idle_since = tokio::time::Instant::now();
                     continue;
                 }
-                if goaway.is_some() {
+                // After a cap, a moment for the last responses to be
+                // acknowledged: closing discards what is in flight.
+                if goaway.is_some() && (!capped || idle_since.elapsed() >= Duration::from_secs(1)) {
                     conn.close(code(H3_NO_ERROR), b"going away");
                     return Ok(());
                 }
@@ -386,6 +403,16 @@ where
             }
         }
     }
+}
+
+/// Says on the control stream that requests from the next one on are refused;
+/// returns that ID.
+async fn send_goaway(control: &mut quinn::SendStream, next_id: &AtomicU64) -> u64 {
+    let id = next_id.load(Ordering::Relaxed);
+    let mut out = Vec::with_capacity(10);
+    frame::encode_id(ty::GOAWAY, id, &mut out);
+    let _ = tokio::time::timeout(GOAWAY_WRITE_TIMEOUT, control.write_all(&out)).await;
+    id
 }
 
 /// How the connection ended, once `accept_bi` fails.

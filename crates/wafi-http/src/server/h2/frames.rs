@@ -729,6 +729,10 @@ where
                 driver: Some(slot),
             },
         );
+        self.requests += 1;
+        if self.requests == self.config.max_requests {
+            self.close_for_cap();
+        }
     }
 
     fn handle_data(

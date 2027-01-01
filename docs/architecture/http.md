@@ -221,6 +221,9 @@ where a spawned stream task ran on the connection's thread anyway.
   connection sweep; `server/stall.rs` on the router and redirect listeners)
   and HTTP/3 bound each write instead: their flow control gives the server
   no finer grain that a trickling client could exploit.
+- **Caps per connection** (`limits.max_requests_per_connection`,
+  `max_connection_age`): a graceful close in each version's own form, with
+  no deadline on the requests in flight (a process drain still has one).
 ## How it is proven
 
 - L0: differential tests against the replaced `http`, `http-body` and

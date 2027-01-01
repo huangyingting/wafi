@@ -934,3 +934,34 @@ async fn an_idle_connection_is_closed() {
     assert_eq!(closed_with(&conn).await, 0x100);
     assert!(started.elapsed() >= Duration::from_millis(200));
 }
+
+fn capped(max_requests: u64, max_age: Duration) -> h3::Limits {
+    h3::Limits {
+        max_requests_per_connection: max_requests,
+        max_connection_age: max_age,
+        ..h3::Limits::default()
+    }
+}
+
+#[tokio::test]
+async fn request_and_age_caps_send_goaway_and_close() {
+    for (limits, requests) in [
+        (capped(2, Duration::ZERO), 2),
+        (capped(0, Duration::from_millis(300)), 1),
+    ] {
+        let (addr, cert, _ep, _drain) = custom_server(limits, |_req| async {
+            wafi_http_types::Response::new(wafi_http::Body::from("ok"))
+        })
+        .await;
+        let (_cep, conn) =
+            connect_with_transport(addr, cert, quinn::TransportConfig::default()).await;
+        let _ctrl = control(&conn, &[]).await;
+        for _ in 0..requests {
+            assert_eq!(
+                exchange(&conn, &request_bytes(&get(b"/"))).await,
+                Ok((200, b"ok".to_vec()))
+            );
+        }
+        assert_eq!(closed_with(&conn).await, H3_NO_ERROR);
+    }
+}

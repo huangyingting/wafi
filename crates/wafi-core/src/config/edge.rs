@@ -326,6 +326,14 @@ pub struct Edge {
     /// control windows or socket); a window opened a byte at a time fails
     /// it. 0: any progress will do.
     pub min_send_rate: u32,
+    /// Requests a connection serves before it is closed gracefully (HTTP/1.1
+    /// `Connection: close`, HTTP/2 and HTTP/3 GOAWAY; requests in flight
+    /// finish), so long-lived clients spread over gateways again; 0: no cap.
+    /// nginx's `keepalive_requests` is 1000.
+    pub max_requests_per_connection: u64,
+    /// How long a connection takes new requests before it is closed the same
+    /// way; 0: no cap. nginx's `keepalive_time` is 1 h.
+    pub max_connection_age_ms: u64,
     /// Close WebSockets with no traffic either way for this long.
     pub websocket_idle_timeout_ms: u64,
     /// Proxies or CDNs in front of the gateway (addresses or CIDRs). For
@@ -377,6 +385,8 @@ impl Default for Edge {
             tls_prefer_aes128: true,
             send_timeout_ms: 60_000,
             min_send_rate: 240,
+            max_requests_per_connection: 0,
+            max_connection_age_ms: 0,
             websocket_idle_timeout_ms: 600_000,
             trusted_proxies: Vec::new(),
             client_ip_header: "x-forwarded-for".into(),

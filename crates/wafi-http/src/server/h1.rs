@@ -119,6 +119,10 @@ pub struct ServerConfig {
     /// Grace period after shutdown signal during which responses carry
     /// `Connection: close` before idle connections are closed.
     pub drain_grace: Duration,
+    /// The response to this many requests closes the connection; 0: no cap.
+    pub max_requests: u64,
+    /// A response after this long closes the connection; zero: no cap.
+    pub max_age: Duration,
 }
 
 impl Default for ServerConfig {
@@ -129,6 +133,8 @@ impl Default for ServerConfig {
             idle_timeout: Some(Duration::from_secs(60)),
             body_read_idle_timeout: Some(Duration::from_secs(30)),
             drain_grace: Duration::from_secs(3),
+            max_requests: 0,
+            max_age: Duration::ZERO,
         }
     }
 }
@@ -145,6 +151,8 @@ impl ServerConfig {
             header_read_timeout: limits.header_read_timeout,
             idle_timeout: Some(limits.idle_timeout),
             body_read_idle_timeout: Some(limits.body_read_idle),
+            max_requests: limits.max_requests_per_connection,
+            max_age: limits.max_connection_age,
             ..Self::default()
         }
     }
@@ -275,6 +283,8 @@ where
         let mut write_buf = PooledBuf::new();
         let mut parsed_headers = ParsedHeaders::with_capacity(32);
         let mut requests_served: u64 = 0;
+        let age_deadline =
+            (!cfg.max_age.is_zero()).then(|| tokio::time::Instant::now() + cfg.max_age);
         let mut drain_deadline: Option<tokio::time::Instant> = None;
         // Register a single waiter on the shared `watch` channel for the lifetime
         // of this connection instead of linking/unlinking on every keep-alive read.
@@ -505,6 +515,11 @@ where
                 if drain_deadline.is_none() {
                     drain_deadline = Some(tokio::time::Instant::now() + cfg.drain_grace);
                 }
+                keep_alive = false;
+            }
+            if (cfg.max_requests != 0 && requests_served >= cfg.max_requests)
+                || age_deadline.is_some_and(|at| tokio::time::Instant::now() >= at)
+            {
                 keep_alive = false;
             }
 

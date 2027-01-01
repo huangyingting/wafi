@@ -27,8 +27,8 @@ use super::body::{ConnCmd, H2RecvBody, RecvBodyItem};
 use super::limits::{ClosedReason, H2FingerprintExtractor, RecentlyClosed, TokenBucket};
 use super::{
     DRAIN_PING_OPAQUE, DrainState, GOAWAY_FLUSH_TIMEOUT, H2ServerConfig, H2ServerHooks,
-    IDLE_RELEASE_AFTER, PendingHeaderBlock, StallClock, StreamEvent, StreamState, TerminalGoAway,
-    WRITE_BUF_HARD_CAP,
+    IDLE_RELEASE_AFTER, NO_DRAIN_DEADLINE, PendingHeaderBlock, StallClock, StreamEvent,
+    StreamState, TerminalGoAway, WRITE_BUF_HARD_CAP,
 };
 
 // ---------------------------------------------------------------------------
@@ -173,6 +173,10 @@ where
     pub(super) peer_max_frame_size: u32,
 
     pub(super) max_client_stream_id: u32,
+    /// Requests accepted, against `max_requests`.
+    pub(super) requests: u64,
+    /// When the connection's age cap closes it.
+    age_deadline: Option<Instant>,
     pub(super) active_streams: HashMap<u32, StreamState>,
     pub(super) recently_closed: RecentlyClosed,
     pub(super) write_queue: VecDeque<u32>,
@@ -302,6 +306,8 @@ where
             peer_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
 
             max_client_stream_id: 0,
+            requests: 0,
+            age_deadline: (!config.max_age.is_zero()).then(|| now + config.max_age),
             active_streams: HashMap::new(),
             recently_closed: RecentlyClosed::new(),
             write_queue: VecDeque::new(),
@@ -335,7 +341,7 @@ where
         };
 
         if already_draining {
-            conn.start_drain_phase1();
+            conn.start_drain_phase1(config.drain_grace);
         }
         conn
     }
@@ -424,7 +430,7 @@ where
             {
                 self.drain_fut = None;
                 if should_drain {
-                    self.start_drain_phase1();
+                    self.start_drain_phase1(self.config.drain_grace);
                     progressed = true;
                 }
             }
@@ -791,6 +797,9 @@ where
         if let Some(deadline) = self.stall_deadline {
             consider(deadline);
         }
+        if let Some(deadline) = self.age_deadline {
+            consider(deadline);
+        }
         earliest
     }
 
@@ -817,6 +826,10 @@ where
             self.hooks.on_h2_flood();
             self.set_terminal_goaway(ErrorCode::EnhanceYourCalm, b"header block timeout");
             return;
+        }
+
+        if self.age_deadline.is_some_and(|deadline| now >= deadline) {
+            self.close_for_cap();
         }
 
         match self.drain_state {
@@ -867,14 +880,27 @@ where
         }
     }
 
-    fn start_drain_phase1(&mut self) {
-        if !matches!(self.drain_state, DrainState::None) {
-            return;
-        }
+    /// A graceful GOAWAY for a connection cap: no new streams, those in
+    /// flight run to their end.
+    pub(super) fn close_for_cap(&mut self) {
+        self.age_deadline = None;
+        self.start_drain_phase1(NO_DRAIN_DEADLINE);
+    }
+
+    fn start_drain_phase1(&mut self, grace: Duration) {
         let now = Instant::now();
-        let phase2_wait = (self.config.drain_grace / 4).min(Duration::from_secs(1));
+        match &mut self.drain_state {
+            DrainState::None => {}
+            DrainState::Phase1 { final_deadline, .. }
+            | DrainState::Phase2 { final_deadline, .. } => {
+                // The process draining tightens a cap's open-ended drain.
+                *final_deadline = (*final_deadline).min(now + grace);
+                return;
+            }
+        }
+        let phase2_wait = (grace / 4).min(Duration::from_secs(1));
         let phase2_deadline = now + phase2_wait;
-        let final_deadline = now + self.config.drain_grace;
+        let final_deadline = now + grace;
 
         frame::write_goaway(
             &mut self.write_buf,
