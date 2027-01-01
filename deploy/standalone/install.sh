@@ -94,11 +94,11 @@ Installed wafi-gateway $(/usr/local/bin/wafi-gateway version | awk '{print $2}')
 Next steps:
   1. Edit $CONFIG (sites, TLS contact, upstreams) and /etc/wafi/security.toml.
   2. Validate:  wafi-gateway check --config $CONFIG
+     With [[plugins]]: then run this script again, before starting (it installs
+     wafi-gateway.service.d/wafi-plugins.conf, without which they cannot load).
   3. Start:     systemctl enable --now wafi-gateway
   4. API keys:  runuser -u wafi -- wafi-gateway keys create --name <client>
   5. Optional:  systemctl enable --now wafi-crs-update.timer   (weekly CRS updates)
-     With [[plugins]]: run this script again once they are configured (it
-     installs wafi-gateway.service.d/wafi-plugins.conf).
      Optional:  kernel packet filter (bans, block lists, SYN floods): set [xdp]
                 in $CONFIG, then systemctl enable --now wafi-xdp
   6. Optional:  prompt-injection classifier (~740 MB):

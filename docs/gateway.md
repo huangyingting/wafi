@@ -236,6 +236,7 @@ cd wafi-gateway-<version>-linux-<arch>
 sudo ./install.sh                      # first run: installs, writes /etc/wafi/gateway.toml and security.toml
 sudo $EDITOR /etc/wafi/gateway.toml /etc/wafi/security.toml
 sudo wafi-gateway check --config /etc/wafi/gateway.toml
+sudo ./install.sh                      # only with [[plugins]]: again, for the systemd drop-in they need
 sudo systemctl enable --now wafi-gateway
 sudo runuser -u wafi -- wafi-gateway keys create --name <client>   # an API key, for LLM sites
 ```
@@ -251,7 +252,9 @@ Running `install.sh` again upgrades in place: it replaces the binaries (the
 WAF's own rule files are built in) and the bundled CRS (unless a newer one
 was installed with `waf update-crs`), validates the existing configuration
 and reloads the running service, which hands its connections over to the
-new binary without dropping one.
+new binary without dropping one. The exception: when plugins were added or
+removed since the last run, it restarts the service instead (the unit's
+sandbox changes, see below), which closes the open connections.
 
 Requirements: x86_64 or aarch64 Linux with systemd; ports 443 (and 80 for the
 redirect) reachable; DNS for every site host pointing at the VM before
