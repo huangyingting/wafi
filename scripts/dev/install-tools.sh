@@ -138,7 +138,7 @@ say() { echo "install-tools: $*"; }
 # fetch <name> <url>: download to $DL/<name>, checked against
 # SHA[<name>-<arch>], or SHA[<name>-any] for a source archive.
 fetch() {
-  curl -sSfL --retry 3 -o "$DL/$1" "$2"
+  curl -sSfL --retry 3 --connect-timeout 20 --speed-limit 1024 --speed-time 60 -o "$DL/$1" "$2"
   echo "${SHA[$1-$ARCH]:-${SHA[$1-any]}}  $DL/$1" | sha256sum -c --quiet
 }
 # have <command> <version>: the command is there and says this version.
@@ -160,8 +160,8 @@ install_apt() {
   for p in "$@"; do dpkg -s "$p" >/dev/null 2>&1 || missing+=("$p"); done
   [ ${#missing[@]} -gt 0 ] || return 0
   say "apt ${missing[*]}"
-  $SUDO apt-get update -qq
-  $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${missing[@]}" >/dev/null
+  $SUDO apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=60 update -qq
+  $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=60 install -y -qq --no-install-recommends "${missing[@]}" >/dev/null
 }
 
 install_rust() {

@@ -64,7 +64,8 @@ jobs:
         run: |
           python3 -m unittest discover -s scripts/dev/machinelib/tests -t scripts/dev
           python3 -m unittest discover -s scripts/dev/machine-supervisor
-      - run: scripts/dev/install-tools.sh rust
+      - timeout-minutes: 20
+        run: scripts/dev/install-tools.sh rust
       # Build caches are saved by runs on dev only (the repository's 10 GB
       # of cache would otherwise churn); every branch restores dev's.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -100,7 +101,8 @@ jobs:
       # Rust (with wasm32-wasip1: wafi-wasm's tests build a proxy-wasm
       # plugin with the Rust SDK), cargo-nextest, libpcre2 for the regex
       # reference, Redis; the kernel TLS module.
-      - name: Tools
+      - timeout-minutes: 20
+        name: Tools
         run: |
           scripts/dev/install-tools.sh rust nextest pcre2 redis
           sudo modprobe tls
@@ -151,7 +153,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Rust; for suites libpcre2 (the regex reference program, built with
       # the data).
-      - run: scripts/dev/install-tools.sh rust ${{ matrix.step == 'suites' && 'pcre2' || '' }}
+      - timeout-minutes: 20
+        run: scripts/dev/install-tools.sh rust ${{ matrix.step == 'suites' && 'pcre2' || '' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.step }}
@@ -193,7 +196,8 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: scripts/dev/install-tools.sh rust
+      - timeout-minutes: 20
+        run: scripts/dev/install-tools.sh rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: e2e
@@ -220,7 +224,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Rust, and Node.js: V8, the oracle for ECMA-262 pattern syntax
       # (RegExp modifiers and duplicate group names need a recent one).
-      - run: scripts/dev/install-tools.sh rust node
+      - timeout-minutes: 20
+        run: scripts/dev/install-tools.sh rust node
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: tools/compare
@@ -255,7 +260,8 @@ jobs:
       CARGO_PROFILE_BENCH_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: scripts/dev/install-tools.sh rust
+      - timeout-minutes: 20
+        run: scripts/dev/install-tools.sh rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
@@ -276,7 +282,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: scripts/dev/install-tools.sh rust deny
+      - timeout-minutes: 20
+        run: scripts/dev/install-tools.sh rust deny
       - run: scripts/test/deny.sh
 
   # aarch64, the release's other architecture, on GitHub's arm64 runners:
@@ -294,7 +301,8 @@ jobs:
     name: arm64 (${{ matrix.step }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Tools
+      - timeout-minutes: 20
+        name: Tools
         run: |
           scripts/dev/install-tools.sh rust nextest pcre2 redis
           sudo modprobe tls

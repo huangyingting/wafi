@@ -289,14 +289,16 @@ Four parts, each with a clear verdict:
 | waf | `scripts/waf/regression.sh`: the gateway's default WAF over the wafi-datasets validation split, against `scripts/waf/baseline.json` ([evaluation.md](../benchmarks/evaluation.md#the-detection-regression-check)) | detection falls or false positives rise beyond the stated tolerance |
 
 **On GitHub** (`nightly.yml`, 02:17 UTC, from the default branch `dev`;
-also by hand with the seconds per fuzz target): fuzzing in eight shards,
-ten minutes per target; failing inputs are uploaded as artefacts. A fifth
+also by hand with the seconds per fuzz target): fuzzing in eight shards of
+about as many targets each, ten minutes per target (failing inputs are
+uploaded as artefacts), and `compare` in three jobs. A fifth
 part, `advisories`, checks every workspace's dependencies against
 RustSec's advisory database fetched that night (`scripts/test/deny.sh
 advisories`), so that a vulnerability published for a dependency shows the
 next morning rather than at the next push. A sixth, `dev-latest`,
 publishes the static package of the commit tested (without PGO) as the
-pre-release `dev-latest`, replaced every night: a build of `dev` to try
+pre-release `dev-latest`, replaced each night that every other part passed:
+a build of `dev` to try
 without a release ([releases.md](releases.md#the-nightly-build-dev-latest)).
 
 **On a fuzz machine** (`scripts/dev/daily.sh`, by hand): the same parts

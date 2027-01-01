@@ -277,8 +277,9 @@ gh attestation verify wafi-gateway-X.Y.Z-linux-x86_64.tar.gz --repo huangyingtin
 ## The nightly build: dev-latest
 
 Every night `nightly.yml` also builds the static package of the `dev`
-commit it tests, without PGO (about 12 minutes), and publishes it as the
-pre-release `dev-latest`: the previous one is deleted with its tag, and
+commit it tests, without PGO (about 12 minutes), and, when every other job
+of the run passed, publishes it as the pre-release `dev-latest` (after a
+red night the previous one stays): the previous one is deleted with its tag, and
 the new one is marked as a pre-release and never as the latest release.
 Its files are named `wafi-gateway-<version>-dev.<date>.<commit>-linux-x86_64.tar.gz`
 with a `SHA256SUMS`. It is a build of `dev` to try without making a
