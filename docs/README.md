@@ -16,6 +16,7 @@ flowchart TB
     waf --> bench["benchmarks/: what was measured and the results"]
     perf --> bench
     dev["development/: testing, machines, decisions, lessons"]
+    dev --> lessons["records/lessons/: one file per incident"]
 ```
 
 ## Running the gateway

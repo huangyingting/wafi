@@ -194,7 +194,7 @@ FUZZ_DIR=crates/wafi-http/fuzz fuzz/run.sh 60    # HTTP/1.1 & HTTP/2 codecs
 | API security contract | `docs/security/api-contract.md` |
 | performance rules & tuning | `docs/performance/practices.md`, `docs/performance/tuning.md` |
 | WAF parity, semantic & grammar engines | `docs/waf/feature-parity.md`, `docs/waf/semantic-engine.md`, `docs/waf/declarative-engine.md` |
-| testing, engineering lessons & decisions | `docs/development/testing.md`, `docs/development/engineering-lessons.md`, `docs/development/decisions.md` |
+| testing, engineering lessons & decisions | `docs/development/testing.md`, `docs/development/engineering-lessons.md`, `docs/records/lessons/` (new lessons, one file each), `docs/development/decisions.md` |
 | benchmarks & component results | `docs/performance/component-results.md`, `docs/benchmarks/proxy-results.md`, `docs/benchmarks/waf-engine.md` |
 
 Other area docs (operations, HA, DDoS, build rigs, eval sets) live in `docs/` (index: `docs/README.md`; scripts: `scripts/README.md`).
