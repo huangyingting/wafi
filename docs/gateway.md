@@ -251,6 +251,24 @@ new binary without dropping one.
 Requirements: x86_64 Linux with systemd; ports 443 (and 80 for the redirect)
 reachable; DNS for every site host pointing at the VM before enabling ACME.
 
+**What each unit may do.**
+
+| Unit | Runs as | Capabilities | May write |
+| --- | --- | --- | --- |
+| `wafi-gateway.service` | `wafi` | `CAP_NET_BIND_SERVICE` | `/var/lib/wafi/gateway`, `/var/log/wafi` |
+| `wafi-crs-update.service` | `wafi` | none | `/usr/share/wafi` (which `wafi` owns) |
+| `wafi-xdp.service` | root | `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_PERFMON`, `CAP_SYS_RESOURCE` | `/sys/fs/bpf` |
+
+All three have a read-only system (`ProtectSystem=strict`), no home
+directories, no new privileges and no memory that is both written and
+executed (`MemoryDenyWriteExecute`). The one exception is plugins, which are
+compiled to native code: with `[[plugins]]`, `install.sh` adds
+`wafi-gateway.service.d/wafi-plugins.conf` (`MemoryDenyWriteExecute=no`), and
+removes it when the configuration has none. When you add the first plugin to
+a running install, run `install.sh` again or copy that file there yourself,
+then `systemctl daemon-reload && systemctl restart wafi-gateway`: a reload
+keeps the running process's sandbox, and fails saying so.
+
 ## Configuration
 
 `deploy/standalone/gateway.example.toml` (installed as
@@ -1287,7 +1305,8 @@ upstreams = ["https://orders.internal:8443"]
 **Plugins.** Filters written for Envoy and Istio, in the proxy-wasm ABI
 (0.2.1), run on any site, in WebAssembly. They can be written with the Rust,
 Go (TinyGo) or C++ SDKs, or be existing plugins such as Coraza (OWASP CRS),
-header rewriting or authentication filters.
+header rewriting or authentication filters. Plugins are compiled to native
+code, so the systemd unit needs the plugin drop-in (see [Install](#install)).
 
 ```toml
 [[plugins]]
@@ -4293,7 +4312,7 @@ accept_incoming = true                      # continue the client's traceparent
 | Restart | `systemctl restart wafi-gateway` (requests in flight get `[timeouts] shutdown_drain_ms`, 30 s, to finish, but new connections are refused while it restarts) |
 | Logs | `journalctl -u wafi-gateway` (text, or one JSON object a line with `WAFI_LOG_FORMAT=json`; `RUST_LOG` takes `level`, `target` and `target=level` directives, e.g. `info,rustls=warn`); requests in `/var/log/wafi/requests.jsonl`; security decisions in `/var/log/wafi/security.jsonl` |
 | Reload policy and WAF only | automatic on file change; `kill -HUP $(systemctl show -p MainPID --value wafi-gateway)` |
-| Update the CRS | `sudo wafi-gateway waf update-crs` (verify, test, switch, reload); `waf rollback`; weekly: `systemctl enable --now wafi-crs-update.timer` |
+| Update the CRS | `sudo -u wafi wafi-gateway waf update-crs` (verify, test, switch, reload); `sudo -u wafi wafi-gateway waf rollback`; weekly: `systemctl enable --now wafi-crs-update.timer`. Root is refused, so the updater (which runs as `wafi`) can manage every version |
 | Metrics | `curl -H "Authorization: Bearer $(cat /etc/wafi/secrets/gateway-admin.token)" 127.0.0.1:9101/metrics` |
 
 **Health endpoint.** With `health_listen`, `GET /health` on that address

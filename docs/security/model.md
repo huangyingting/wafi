@@ -419,6 +419,10 @@ crates/wafi-core/src/waf.rs).
 SHA-256 digest; the new rules must load with the live tuning, block a
 known attack and pass an ordinary request before the CRS symlink is
 switched; then the gateway is reloaded (and switched back if it refuses).
+It parses an archive from the internet, so the weekly unit runs it as `wafi`
+with no capabilities and the gateway's sandbox; `wafi` owns the CRS directory
+(the gateway's own sandbox keeps it read-only), and running it as root into a
+directory another user owns is refused.
 The smoke test is what caught CRS 4.31's change to `allowed_methods`,
 which would otherwise have blocked every request.
 
