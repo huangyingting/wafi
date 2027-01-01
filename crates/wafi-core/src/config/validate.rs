@@ -277,7 +277,10 @@ impl Config {
         {
             let fallback_eab = fallback.as_ref().and_then(|f| f.eab.as_ref());
             ensure!(
-                eab.iter().chain(fallback_eab).all(|e| !e.kid.is_empty()),
+                eab.as_deref()
+                    .into_iter()
+                    .chain(fallback_eab)
+                    .all(|e| !e.kid.is_empty()),
                 "tls.eab: kid must not be empty"
             );
             let fallback_profile = fallback.as_ref().and_then(|f| f.profile.as_ref());

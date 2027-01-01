@@ -106,6 +106,8 @@ fn default_xdp_sync() -> u64 {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, tag = "mode", rename_all = "snake_case")]
+// One per process, read at start: boxing ACME's settings would buy nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum Tls {
     /// Certificates from an ACME CA (Let's Encrypt by default). Every
     /// site's hostnames get their own certificate; `domains` adds one more
@@ -142,7 +144,7 @@ pub enum Tls {
         on_demand: Option<OnDemandTls>,
         /// External account binding, for CAs that require one (ZeroSSL,
         /// Google Trust Services, most commercial CAs).
-        eab: Option<ExternalAccountBinding>,
+        eab: Option<Box<ExternalAccountBinding>>,
         /// A certificate profile the CA offers (Let's Encrypt:
         /// `classic`, `tlsserver`, `shortlived`).
         profile: Option<String>,

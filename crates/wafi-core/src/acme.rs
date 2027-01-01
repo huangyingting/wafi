@@ -205,7 +205,7 @@ impl Acme {
         let mut cas = vec![Ca::new(
             directory,
             directory_ca_file.clone(),
-            eab.clone(),
+            eab.as_deref().cloned(),
             profile.clone(),
         )];
         if let Some(fallback) = fallback {
@@ -2380,7 +2380,7 @@ mod issuance_tests {
         // Right after issue a window in the past is held back.
         let now = first.not_before + 100;
         acme.refresh_renewal_info(&key, now).await;
-        assert_eq!(ca.lock().unwrap().asked, [id.clone()]);
+        assert_eq!(ca.lock().unwrap().asked, std::slice::from_ref(&id));
         let asked = acme.managed.get(&key).unwrap().clone();
         assert_eq!(asked.next_check, now + 7200);
         assert!(!asked.due(now) && asked.due(first.not_before + 3600));
