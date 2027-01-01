@@ -23,7 +23,8 @@ before you upgrade. Coming from 0.1.0, the 0.1.1 notes below apply too.
   `sudo -u wafi wafi-gateway waf update-crs` (as root they are refused).
 - With Proxy-Wasm plugins, run `install.sh` with your configuration in
   place: it adds a systemd drop-in that plugins need and restarts the
-  service. (Under the 0.1.x unit a plugin could not load.)
+  service, which cuts open connections. (Under the 0.1.x unit a plugin
+  could not load.)
 - Before switching, run the new `wafi-gateway check` on your configuration.
   The 0.1.0 example configurations pass unchanged. New error: a file in
   `client_certs.crl_files` that holds no revocation list. A list past its
@@ -175,7 +176,9 @@ Fixed since 0.1.1:
   `gateway.toml` changes.
 - **LLM:** `/v1/embeddings`, `/v1/responses`, `/v1/usage`, prices and cost,
   an exact-match response cache (`[llm_cache]`, off by default), node choice
-  by load and prompt prefix.
+  by load and prompt prefix, and a second prompt-injection model for tool
+  results (`tool_model_dir`, off by default; its weights are in a private
+  repository).
 - **Layer 4:** TCP health checks, MongoDB and MQTT inspection, DNS checks on
   `[[udp]]`.
 - **Shared state:** Redis Sentinel and lists of addresses.
