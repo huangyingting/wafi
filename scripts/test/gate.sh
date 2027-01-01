@@ -229,9 +229,12 @@ for step in "$@"; do
       exec {e2e_lock}>&- ;;
     clippy) run clippy cargo clippy --workspace --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
       # The fuzz targets are workspaces of their own: only the nightly builds
-      # them otherwise.
-      run fuzz-check cargo check --manifest-path fuzz/Cargo.toml --all-targets
-      run fuzz-http-check cargo check --manifest-path crates/wafi-http/fuzz/Cargo.toml --all-targets ;;
+      # them otherwise. They are fuzzed on x86-64 only (diff_mem compares
+      # wafi-mem, which has no other code).
+      if [ "$(uname -m)" = x86_64 ]; then
+        run fuzz-check cargo check --manifest-path fuzz/Cargo.toml --all-targets
+        run fuzz-http-check cargo check --manifest-path crates/wafi-http/fuzz/Cargo.toml --all-targets
+      fi ;;
     fmt) run fmt cargo fmt --all --check; run ids scripts/test/check-ids.sh ;;
     *) say "unknown step $step" ;;
   esac
