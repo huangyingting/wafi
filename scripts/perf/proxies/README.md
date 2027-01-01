@@ -46,6 +46,12 @@ scripts/perf/proxies/profile.sh out/ wafi-gateway-with-symbols
 scripts/perf/proxies/comparators.sh install           # open-appsec and SafeLine in Docker on the proxy
 ```
 
+A published release is measured the same way by `release.sh` (it downloads
+the tag's package, checks it against its `SHA256SUMS` and runs `all.sh`
+with its binary):
+`scripts/dev/machine run --class rig --priority measure --results proxies --
+scripts/perf/proxies/release.sh proxies v0.2.0`.
+
 `all.sh` runs `ENGINES` (`wafi nginx haproxy envoy caddy`) on the job's
 rig, one after another; `WAFI_BIN` names another wafi-gateway binary in
 the tree than its release build.
