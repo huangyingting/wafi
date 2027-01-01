@@ -117,7 +117,13 @@ where
         };
         match stream.request(&mut parts, view).await {
             Ok(None) => {}
-            Ok(Some(response)) => return response,
+            Ok(Some(response)) => {
+                let read = buffered.as_deref().unwrap_or_default();
+                let req = Request::from_parts(parts, Body::empty());
+                let judged =
+                    crate::edge_guard::judge_unread(app, handler, &ctx, peer, req, read).await;
+                return judged.err().unwrap_or(response);
+            }
             Err(e) => return failed(filter.name(), &ctx.request_id, e),
         }
     }

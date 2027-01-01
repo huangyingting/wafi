@@ -36,7 +36,7 @@ impl Reported {
 
 /// The WAF's body phase (with every earlier phase) for a request: the
 /// denial, when it is refused.
-pub(super) async fn body_phase(
+pub(crate) async fn body_phase(
     app: &Arc<App>,
     ctx: &crate::security::RequestContext,
     waf: &Arc<crate::waf::Waf>,

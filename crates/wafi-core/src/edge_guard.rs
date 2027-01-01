@@ -33,7 +33,8 @@ use wafi_http_types::{HeaderMap, HeaderValue, StatusCode, Version, header};
 
 use crate::App;
 use crate::ext::{
-    AuthOutcome, ErrorInfo, Gateway, PRINCIPAL_HEADER, PRINCIPAL_NAME_HEADER, render_error,
+    AuthOutcome, ErrorInfo, Gateway, PRINCIPAL_HEADER, PRINCIPAL_NAME_HEADER, SiteHandler,
+    render_error,
 };
 use crate::paths::PathCase;
 use crate::scope::ScopeKey;
@@ -878,7 +879,7 @@ async fn guarded_inner(
         if let Some((status, reason, message)) = refusal {
             ensure_request_id(&mut ctx);
             let response = refused(
-                gw,
+                &gw.app,
                 handler,
                 &ctx,
                 &req,
@@ -910,7 +911,7 @@ async fn guarded_inner(
     {
         ensure_request_id(&mut ctx);
         let _ = refused(
-            gw,
+            &gw.app,
             handler,
             &ctx,
             &req,
@@ -950,7 +951,7 @@ async fn guarded_inner(
             }
             AuthOutcome::Respond(response) => {
                 return Err(refused(
-                    gw, handler, &ctx, &req, *response, "sign_in", None, None, started,
+                    &gw.app, handler, &ctx, &req, *response, "sign_in", None, None, started,
                 ));
             }
             AuthOutcome::Deny(denial) => {
@@ -974,7 +975,7 @@ async fn guarded_inner(
                 };
                 let response = render_error(handler, &error);
                 let response = refused(
-                    gw,
+                    &gw.app,
                     handler,
                     &ctx,
                     &req,
@@ -1052,7 +1053,7 @@ async fn guarded_inner(
                         Err((status, reason)) => {
                             ensure_request_id(&mut ctx);
                             let response = refused(
-                                gw,
+                                &gw.app,
                                 handler,
                                 &ctx,
                                 &req,
@@ -1153,7 +1154,9 @@ async fn guarded_inner(
                     .headers_mut()
                     .insert(header::RETRY_AFTER, secs.into());
             }
-            let response = refused(gw, handler, &ctx, &req, answer, source, None, None, started);
+            let response = refused(
+                &gw.app, handler, &ctx, &req, answer, source, None, None, started,
+            );
             return Err(as_grpc(grpc, response, text));
         }
         if let Some(matched) = matched {
@@ -1207,7 +1210,7 @@ async fn guarded_inner(
                             "detail": reason,
                         }));
                         let response = refused(
-                            gw,
+                            &gw.app,
                             handler,
                             &ctx,
                             &req,
@@ -1258,7 +1261,7 @@ async fn guarded_inner(
                             "detail": reason,
                         }));
                         let response = refused(
-                            gw,
+                            &gw.app,
                             handler,
                             &ctx,
                             &req,
@@ -1305,7 +1308,7 @@ async fn guarded_inner(
                     "retry_after": blocked.retry_after,
                 }));
                 let response = refused(
-                    gw,
+                    &gw.app,
                     handler,
                     &ctx,
                     &req,
@@ -1474,7 +1477,7 @@ async fn guarded_inner(
     };
     let response = waf_refusal(app, &ctx, (req.uri(), req.headers()), &denial, handler);
     let response = refused(
-        gw,
+        &gw.app,
         handler,
         &ctx,
         &req,
@@ -1484,6 +1487,61 @@ async fn guarded_inner(
         waf_tag,
         started,
     );
+    Err(as_grpc(grpc, response, denial_error(&denial).message))
+}
+
+/// Judge a request the gateway may answer without its body being read (a
+/// redirect, a module's handler that reads none, the cache, a filter's
+/// reply), where the guard left the WAF's body phase pending
+/// ([`WafBodyPending`]: a body is declared, or the stream has not ended).
+/// CRS checks the query in that phase. `body` is what was read of it; `Err`
+/// is the refusal. The marker stays, for a reader of the body to come.
+pub(crate) async fn judge_unread(
+    app: &Arc<App>,
+    handler: Option<&dyn SiteHandler>,
+    ctx: &RequestContext,
+    peer: SocketAddr,
+    req: Request,
+    body: &[u8],
+) -> Result<Request, Response> {
+    if req.extensions().get::<WafBodyPending>().is_none() {
+        return Ok(req);
+    }
+    let policy = app.security.policy.load_full();
+    let mode = policy.waf_mode(req.extensions().get::<ScopeKey>());
+    let Some(waf) = app.waf().filter(|_| !ctx.skip_waf && mode != Mode::Off) else {
+        return Ok(req);
+    };
+    let mut ctx = ctx.clone();
+    ensure_request_id(&mut ctx);
+    let (parts, rest) = req.into_parts();
+    let denied = Box::pin(crate::site_proxy::body_phase(
+        app,
+        &ctx,
+        &waf,
+        mode,
+        &parts,
+        peer,
+        (body, None),
+    ))
+    .await;
+    let req = Request::from_parts(parts, rest);
+    let Some((tag, denial)) = denied else {
+        return Ok(req);
+    };
+    let response = waf_refusal(app, &ctx, (req.uri(), req.headers()), &denial, handler);
+    let response = refused(
+        app,
+        handler,
+        &ctx,
+        &req,
+        response,
+        "waf",
+        None,
+        Some(tag),
+        None,
+    );
+    let grpc = crate::grpc::is_grpc(req.headers());
     Err(as_grpc(grpc, response, denial_error(&denial).message))
 }
 

@@ -42,9 +42,8 @@ pub(crate) use shed::check_rss_shed;
 use shed::shed;
 pub(crate) use tap::{judge_tapped, refuse_tapped_size};
 
-use body_checks::{
-    ApiRefusal, BodyChecks, BodyPlan, api_verdicts, body_phase, decode_offloaded, read_graphql,
-};
+pub(crate) use body_checks::body_phase;
+use body_checks::{ApiRefusal, BodyChecks, BodyPlan, api_verdicts, decode_offloaded, read_graphql};
 use grpc::grpc;
 use headers::{
     add_credentials, client_span, forwarded_prefix, is_websocket, origin_form, prepare,

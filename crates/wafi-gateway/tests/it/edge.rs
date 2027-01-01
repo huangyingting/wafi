@@ -608,7 +608,8 @@ struct Http3 {
     _dir: wafi_common::scratch::Scratch,
 }
 
-/// A gateway serving HTTPS and HTTP/3, its policy blocking `/blocked`.
+/// A gateway serving HTTPS and HTTP/3, the WAF blocking, its policy
+/// blocking `/blocked`.
 async fn start_h3() -> Http3 {
     let dir = wafi_common::scratch::Scratch::dir("wafi-h3-edge");
     std::fs::create_dir_all(&dir).unwrap();
@@ -621,13 +622,13 @@ async fn start_h3() -> Http3 {
             cert_file: dir.join("cert.pem"),
             key_file: dir.join("key.pem"),
         }),
-        None,
+        Some(waf_config()),
     );
     cfg.http3 = true;
     let policy = dir.join("policy.toml");
     std::fs::write(
         &policy,
-        "[[rules]]\nname = \"blocked\"\naction = \"block\"\nwhen = { path = [\"/blocked\"] }\n",
+        "[defaults]\nwaf = { mode = \"block\" }\n[[rules]]\nname = \"blocked\"\naction = \"block\"\nwhen = { path = [\"/blocked\"] }\n",
     )
     .unwrap();
     cfg.security.policy_file = Some(policy);
@@ -672,6 +673,32 @@ async fn http3_clients_carry_a_ja4_that_can_be_banned() {
         h3_client(h3s.cert.clone(), h3s.udp).await.is_err(),
         "a banned fingerprint got a QUIC connection"
     );
+}
+
+/// A stream not ended yet defers the WAF's body phase; a route that reads no
+/// body judges the query all the same.
+#[tokio::test]
+async fn an_unended_http3_request_is_judged_by_its_query() {
+    let h3s = start_h3().await;
+    let mut h3 = h3_client(h3s.cert.clone(), h3s.udp).await.unwrap();
+    for (query, status) in [
+        ("q=1", 200),
+        (
+            "id=1%27%20OR%20%271%27%3D%271%20UNION%20SELECT%20password%20FROM%20users--",
+            403,
+        ),
+    ] {
+        let uri = format!("https://localhost:{}/healthz?{query}", h3s.udp.port());
+        let request = http1::Request::get(uri).body(()).unwrap();
+        // The headers only: the stream stays open.
+        let mut stream = h3.send_request(request).await.unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(10), stream.recv_response())
+            .await
+            .expect("answered without the body")
+            .unwrap();
+        assert_eq!(response.status().as_u16(), status, "{query}");
+        stream.finish().await.ok();
+    }
 }
 
 #[tokio::test]

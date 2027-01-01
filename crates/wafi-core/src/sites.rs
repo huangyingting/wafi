@@ -1230,10 +1230,24 @@ pub async fn dispatch(
             .cloned()
             .unwrap_or_else(|| crate::edge_guard::context(&app, peer, &req));
         if let Some(response) = crate::site_rules::apply_redirect(&app, &site, &ctx, &req) {
-            return response;
+            let handler = gw.handler(&site, route).map(AsRef::as_ref);
+            let judged = crate::edge_guard::judge_unread(&app, handler, &ctx, peer, req, b"");
+            return Box::pin(judged).await.err().unwrap_or(response);
         }
     }
     let handler = gw.handler(&site, route).cloned();
+    req = match Box::pin(judge_unread_answer(
+        &app,
+        &site,
+        handler.as_deref(),
+        peer,
+        req,
+    ))
+    .await
+    {
+        Ok(req) => req,
+        Err(refusal) => return refusal,
+    };
     let serve = {
         let (app, site) = (app.clone(), site.clone());
         move |req: wafi_http::router::Request| async move {
@@ -1414,7 +1428,9 @@ pub(crate) async fn dispatch_direct(
     if site.rules.has_redirects()
         && let Some(response) = crate::site_rules::apply_redirect(app, &site, &ctx, &req)
     {
-        return response;
+        let handler = gw.handler(&site, route).map(AsRef::as_ref);
+        let judged = crate::edge_guard::judge_unread(app, handler, &ctx, peer, req, b"");
+        return Box::pin(judged).await.err().unwrap_or(response);
     }
     let handler = gw.handler(&site, route).cloned();
     let filters = gw.filters(&site, route);
@@ -1466,6 +1482,18 @@ async fn dispatch_cold(
         req.extensions_mut().insert(site.scope_of(route).clone());
     }
     let app = gw.app.clone();
+    req = match Box::pin(judge_unread_answer(
+        &app,
+        &site,
+        handler.as_deref(),
+        peer,
+        req,
+    ))
+    .await
+    {
+        Ok(req) => req,
+        Err(refusal) => return refusal,
+    };
     let serve = {
         let (app, site) = (app.clone(), site.clone());
         move |req: wafi_http::router::Request| async move {
@@ -1495,6 +1523,34 @@ async fn dispatch_cold(
         response.extensions_mut().insert(Compress(site.compression));
     }
     response
+}
+
+/// [`crate::edge_guard::judge_unread`] for a request whose answer may not
+/// read its body: a module's handler that does not inspect it, or the cache.
+async fn judge_unread_answer(
+    app: &Arc<crate::App>,
+    site: &Site,
+    handler: Option<&dyn crate::ext::SiteHandler>,
+    peer: std::net::SocketAddr,
+    req: wafi_http::router::Request,
+) -> Result<wafi_http::router::Request, Response> {
+    use wafi_http_types::Method;
+    let unread = match handler {
+        Some(handler) => !handler.inspects_body(&req),
+        None => site.cache.is_some() && matches!(*req.method(), Method::GET | Method::HEAD),
+    };
+    let ctx = req.extensions().get::<crate::security::RequestContext>();
+    let (true, Some(ctx)) = (unread, ctx.cloned()) else {
+        return Ok(req);
+    };
+    let mut req = crate::edge_guard::judge_unread(app, handler, &ctx, peer, req, b"").await?;
+    // A handler reads no body: no phase is to come, and what a filter then
+    // changes is judged again. The proxy behind the cache still runs its own.
+    if handler.is_some() {
+        req.extensions_mut()
+            .remove::<crate::edge_guard::WafBodyPending>();
+    }
+    Ok(req)
 }
 
 /// A request on a module's route, for its handler: the route's prefix
