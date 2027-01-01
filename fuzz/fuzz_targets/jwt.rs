@@ -21,6 +21,7 @@ const ISSUER: &str = "https://issuer.example";
 struct Setup {
     key: Ed25519KeyPair,
     validator: Arc<Validator>,
+    jwks: String,
 }
 
 fn b64(bytes: &[u8]) -> String {
@@ -54,8 +55,11 @@ fn setup() -> &'static Setup {
             r#"{{"keys":[{{"kty":"OKP","crv":"Ed25519","kid":"k1","use":"sig","x":"{}"}}]}}"#,
             b64(key.public_key().as_ref())
         );
-        assert_eq!(validator.fuzz_set_keys("fuzz", jwks.as_bytes()), 1);
-        Setup { key, validator }
+        Setup {
+            key,
+            validator,
+            jwks,
+        }
     })
 }
 
@@ -84,6 +88,11 @@ fuzz_target!(|data: &[u8]| {
         }
     };
 
+    // Loaded for each input, so that a refresh is never due (no network).
+    assert_eq!(
+        setup.validator.fuzz_set_keys("fuzz", setup.jwks.as_bytes()),
+        1
+    );
     let first = block_on(setup.validator.validate(&token));
     let second = block_on(setup.validator.validate(&token));
     assert_eq!(first, second, "the same token, two answers");
