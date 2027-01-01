@@ -1350,7 +1350,9 @@ async fn refuse_unread(
 ) -> wafi_http_types::Response<wafi_http_types::body::util::Full<Bytes>> {
     wafi_http_types::Response::builder()
         .status(403)
-        .body(wafi_http_types::body::util::Full::new(Bytes::from_static(b"refused")))
+        .body(wafi_http_types::body::util::Full::new(Bytes::from_static(
+            b"refused",
+        )))
         .unwrap()
 }
 
@@ -1369,11 +1371,20 @@ async fn response_of(read: &mut tokio::net::tcp::OwnedReadHalf) -> String {
 async fn a_refused_upload_still_delivers_the_refusal() {
     let (_tx, rx) = tokio::sync::watch::channel(false);
     let addr = spawn_test_server(Default::default(), rx, refuse_unread).await;
-    let (mut read, mut write) = tokio::net::TcpStream::connect(addr).await.unwrap().into_split();
+    let (mut read, mut write) = tokio::net::TcpStream::connect(addr)
+        .await
+        .unwrap()
+        .into_split();
     let body = vec![b'x'; 4 * 1024 * 1024];
-    write.write_all(upload_head(body.len() as u64).as_bytes()).await.unwrap();
+    write
+        .write_all(upload_head(body.len() as u64).as_bytes())
+        .await
+        .unwrap();
     // The whole body goes out: the server takes it rather than resetting.
-    write.write_all(&body).await.expect("no reset while sending");
+    write
+        .write_all(&body)
+        .await
+        .expect("no reset while sending");
     let response = response_of(&mut read).await;
     assert!(response.starts_with("HTTP/1.1 403"), "{response}");
     assert!(response.ends_with("refused"), "{response}");
@@ -1389,8 +1400,14 @@ async fn lingering_is_bounded_in_time_and_bytes() {
     };
     let (_tx, rx) = tokio::sync::watch::channel(false);
     let addr = spawn_test_server(cfg, rx, refuse_unread).await;
-    let (mut read, mut write) = tokio::net::TcpStream::connect(addr).await.unwrap().into_split();
-    write.write_all(upload_head(1 << 40).as_bytes()).await.unwrap();
+    let (mut read, mut write) = tokio::net::TcpStream::connect(addr)
+        .await
+        .unwrap()
+        .into_split();
+    write
+        .write_all(upload_head(1 << 40).as_bytes())
+        .await
+        .unwrap();
     assert!(response_of(&mut read).await.starts_with("HTTP/1.1 403"));
     let started = std::time::Instant::now();
     while write.write_all(&[b'x'; 1024]).await.is_ok() {
@@ -1404,8 +1421,14 @@ async fn lingering_is_bounded_in_time_and_bytes() {
     };
     let (_tx, rx) = tokio::sync::watch::channel(false);
     let addr = spawn_test_server(cfg, rx, refuse_unread).await;
-    let (_read, mut write) = tokio::net::TcpStream::connect(addr).await.unwrap().into_split();
-    write.write_all(upload_head(1 << 40).as_bytes()).await.unwrap();
+    let (_read, mut write) = tokio::net::TcpStream::connect(addr)
+        .await
+        .unwrap()
+        .into_split();
+    write
+        .write_all(upload_head(1 << 40).as_bytes())
+        .await
+        .unwrap();
     let chunk = vec![b'x'; 64 * 1024];
     let mut sent = 0;
     let started = std::time::Instant::now();
@@ -1426,13 +1449,22 @@ async fn a_drain_ends_the_linger() {
     };
     let (tx, rx) = tokio::sync::watch::channel(false);
     let addr = spawn_test_server(cfg, rx, refuse_unread).await;
-    let (mut read, mut write) = tokio::net::TcpStream::connect(addr).await.unwrap().into_split();
-    write.write_all(upload_head(1 << 40).as_bytes()).await.unwrap();
+    let (mut read, mut write) = tokio::net::TcpStream::connect(addr)
+        .await
+        .unwrap()
+        .into_split();
+    write
+        .write_all(upload_head(1 << 40).as_bytes())
+        .await
+        .unwrap();
     assert!(response_of(&mut read).await.starts_with("HTTP/1.1 403"));
     tx.send(true).unwrap();
     let started = std::time::Instant::now();
     while write.write_all(&[b'x'; 1024]).await.is_ok() {
-        assert!(started.elapsed() < Duration::from_secs(5), "the drain was ignored");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the drain was ignored"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
