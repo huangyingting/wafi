@@ -8,6 +8,7 @@ static IMDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 mod admin_auth;
 mod admin_contract;
+mod admin_tls;
 mod admin_xdp_feeds;
 mod api_response_inspection;
 mod body_phase;

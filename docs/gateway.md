@@ -529,6 +529,7 @@ The top level of gateway.toml, with the defaults:
 listen = "0.0.0.0:443"                 # the public listener (default 127.0.0.1:8080); HTTPS with [tls]
 http_redirect_listen = "0.0.0.0:80"    # optional: plain HTTP redirected to HTTPS (and ACME http-01)
 admin_listen = "127.0.0.1:9101"        # admin API, console and /metrics (the default); keep it private
+# [admin_tls]                          # TLS for admin_listen (see Admin TLS)
 admin_token_file = "/etc/wafi/secrets/gateway-admin.token"   # required: the admin API's bearer token
 health_listen = "0.0.0.0:9102"         # optional: GET /health for DNS failover probes (Operations)
 request_log = "/var/log/wafi/requests.jsonl"   # one JSON line per request; none when absent
@@ -4919,6 +4920,26 @@ and their token's role claim decides what they may do: `WaFi.Reader`
 under-attack mode), `WaFi.SecurityAdmin` (also policies, virtual patches,
 JA4 bans, reputation resets). Every write is audited with who made it
 (`source = "admin"`, `operator`).
+
+**Admin TLS.** The admin listener serves plain HTTP unless `[admin_tls]`
+gives it a certificate; use it (or a TLS proxy) whenever `admin_listen` is
+not loopback. `check` and the start-up log warn otherwise.
+
+```toml
+[admin_tls]
+cert_file = "/etc/wafi/tls/admin.pem"          # chain; read again when it changes
+key_file = "/etc/wafi/tls/admin.key"
+# client_ca_file = "/etc/wafi/tls/admin-ca.pem"   # require a client certificate
+# client_cert_file = "/etc/wafi/tls/local.pem"    # what xdp run and waf
+# client_key_file = "/etc/wafi/tls/local.key"     #   update-crs present then
+```
+
+The versions are those of `[edge] tls_min_version`. Client certificates come
+on top of the token or sign-in, not instead. The gateway's own commands
+(`xdp run`, `waf update-crs`) connect to `admin_listen` and accept exactly
+the certificate in `cert_file`, whatever names it has; Prometheus needs
+`scheme: https` and the CA. The certificate's expiry is in
+`wafi_gateway_tls_certificate_expiry_seconds{source="admin"}`.
 
 **Tokens for automation.** `[[admin_tokens]]` adds tokens beside the admin
 token, each with a role, and optionally an expiry and the sites it is limited

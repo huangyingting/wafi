@@ -437,16 +437,25 @@ fn switch(dir: &Path, target: &Path) -> anyhow::Result<Option<PathBuf>> {
 /// Ask the running gateway to reload; Ok(false) when it is not running.
 async fn reload(config: &Config) -> anyhow::Result<bool> {
     let token = wafi_common::util::read_secret(&config.admin_token_file)?;
-    let url = format!("http://{}/admin/v1/security/reload", config.admin_listen);
-    let response = match wafi_http::client::Client::new()
-        .post(url)
+    // Over TLS a failed handshake is a connect error too: only a listener
+    // that is not there means the gateway is not running.
+    if config.admin_tls.is_some()
+        && tokio::net::TcpStream::connect(config.admin_listen)
+            .await
+            .is_err()
+    {
+        return Ok(false);
+    }
+    let (client, base) = crate::admin_tls::client(config, wafi_http::client::Client::builder())?;
+    let response = match client
+        .post(format!("{base}/admin/v1/security/reload"))
         .bearer_auth(token)
         .timeout(std::time::Duration::from_secs(120))
         .send()
         .await
     {
         Ok(r) => r,
-        Err(e) if e.is_connect() => return Ok(false),
+        Err(e) if e.is_connect() && config.admin_tls.is_none() => return Ok(false),
         Err(e) => return Err(e.into()),
     };
     let status = response.status();

@@ -739,9 +739,11 @@ pub async fn run(path: &std::path::Path) -> anyhow::Result<()> {
     );
 
     wafi_common::util::read_secret(&config.admin_token_file)?;
+    let (http, base) =
+        crate::admin_tls::client(&config, wafi_http::client::Client::builder().no_proxy())?;
     let gateway = std::sync::Arc::new(Gateway {
-        http: wafi_http::client::Client::builder().no_proxy().build()?,
-        base: format!("http://{}", config.admin_listen),
+        http,
+        base,
         token_file: config.admin_token_file.clone(),
     });
     let (stream_tx, mut stream) = tokio::sync::mpsc::channel(1024);

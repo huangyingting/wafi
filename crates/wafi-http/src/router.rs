@@ -1870,6 +1870,24 @@ pub async fn serve_with_graceful_shutdown<F>(
 where
     F: Future<Output = ()> + Send,
 {
+    let plain = |tcp| std::future::ready(Ok::<tokio::net::TcpStream, io::Error>(tcp));
+    serve_accepted(listener, router, plain, shutdown).await
+}
+
+/// [`serve_with_graceful_shutdown`] with each connection passed through
+/// `accept` (a TLS handshake) before HTTP, within the header read timeout.
+pub async fn serve_accepted<A, Accepting, S, F>(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    accept: A,
+    shutdown: F,
+) -> io::Result<()>
+where
+    A: Fn(tokio::net::TcpStream) -> Accepting + Clone + Send + 'static,
+    Accepting: Future<Output = io::Result<S>> + Send + 'static,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    F: Future<Output = ()> + Send,
+{
     let (drain_tx, drain_rx) = tokio::sync::watch::channel(false);
     let mut conns = tokio::task::JoinSet::new();
     let permits = Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_CONNECTIONS));
@@ -1896,10 +1914,23 @@ where
                 };
                 let _ = tcp.set_nodelay(true);
                 let router = router.clone();
+                let accept = accept.clone();
                 let mut drain = drain_rx.clone();
                 conns.spawn(async move {
                     let _permit = permit;
-                    let mut tcp = tcp;
+                    let accepted = tokio::select! {
+                        biased;
+                        _ = drain.changed() => return,
+                        accepted = tokio::time::timeout(h1_cfg.header_read_timeout, accept(tcp)) => accepted,
+                    };
+                    let mut tcp = match accepted {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(e)) => {
+                            tracing::debug!(%peer, error = %e, "handshake failed");
+                            return;
+                        }
+                        Err(_) => return,
+                    };
                     let mut buf = ConnBuf::new();
                     // Sniff up to the 24-byte HTTP/2 preface under a single
                     // cumulative deadline bounded by `header_read_timeout` so a

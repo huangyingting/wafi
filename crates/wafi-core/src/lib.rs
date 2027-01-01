@@ -17,6 +17,7 @@ pub mod acme_client;
 pub mod admin;
 pub mod admin_auth;
 mod admin_events;
+pub mod admin_tls;
 pub mod admin_tokens;
 pub mod api;
 pub mod azure;

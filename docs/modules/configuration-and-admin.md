@@ -358,7 +358,8 @@ and secrets in paths redacted.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `listen` | `127.0.0.1:8080` | public listener, HTTPS when `[tls]` is set |
-| `admin_listen` | `127.0.0.1:9101` | admin API, console, `/metrics` (plain HTTP) |
+| `admin_listen` | `127.0.0.1:9101` | admin API, console, `/metrics` |
+| `[admin_tls]` | none (plain HTTP) | certificate for `admin_listen`, optionally requiring client certificates (`src/admin_tls.rs`) |
 | `admin_token_file` | required | the admin token |
 | `health_listen` | none | `GET /health` for traffic managers |
 | `request_log` | none | JSON lines file |
@@ -428,7 +429,7 @@ unhealthy.
 | Per-route security policy | Azure Application Gateway per-listener and per-path WAF policies, F5 NGINX App Protect per location, Kong plugins per route | profiles attached by site and route, with a floor |
 | Staged policy rollout | cloud WAFs offer count or preview modes; staged rollout is usually done by the deployment tool | built-in versions with a canary channel, promote and rollback |
 | Admin access control | cloud IAM; Kong and APISIX role-based access (editions differ) | three roles, OpenID Connect sign-in, scoped tokens |
-| Admin transport security | Kong's admin API can listen on TLS; Envoy's admin interface is plain and meant for localhost | plain HTTP, meant for localhost or a private network behind TLS |
+| Admin transport security | Kong's admin API can listen on TLS; Caddy's remote admin has TLS with client identities; Envoy's admin interface is plain | optional TLS with client certificates; plain HTTP is meant for localhost |
 | Metrics | Prometheus and OTLP are common | both |
 | Tracing | Envoy supports several tracers and tail sampling is done in the collector | OTLP/HTTP JSON, head sampling |
 | Long-term analytics | Cloudflare and other cloud WAFs keep days to months of events | 24 hours in memory per instance; export to a SIEM for more |
@@ -443,8 +444,9 @@ unhealthy.
 - No tenants or approval workflow for policy changes. Deferred until a
   second team uses one deployment
   ([decisions.md](../development/decisions.md)).
-- The admin listener speaks plain HTTP. On a non-loopback address, put TLS
-  in front of it.
+- The admin listener speaks plain HTTP unless `[admin_tls]` is set; on a
+  non-loopback address use it, or TLS in front. Its client CA is read at
+  start only.
 - Analytics, recent events and rule statistics are per instance and in
   memory; there is no merged view across instances in the console.
 - Request logs have one format for all sites; sampling is global.

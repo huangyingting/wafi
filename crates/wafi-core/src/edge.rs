@@ -35,8 +35,10 @@ pub(crate) use hooks::EdgeCounters;
 pub(crate) use limits::edge_limits;
 pub use limits::{ConnectionGuard, ConnectionLimiter, EdgeAcceptor};
 pub(crate) use observe::{AcmeReport, Handshakes};
+pub(crate) use observe::{Inventories, expiry_gauge, watch as watch_certificates};
 pub use observe::{Inventory, Served};
 pub use redirect::{serve_redirect, serve_redirect_with_app};
+pub(crate) use tls::rustls_config as listener_config;
 pub use tls::{
     ClientAuthSetup, ClientCert, TlsAcceptor, TlsConn, TlsInfo, TlsSetup, server_provider,
     tls_config,

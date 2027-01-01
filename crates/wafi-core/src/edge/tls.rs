@@ -351,7 +351,9 @@ impl rustls::server::StoresServerSessions for ExpiringSessionCache {
     }
 }
 
-fn rustls_config(
+/// A listener's configuration with these certificates; with `clients`, a
+/// client certificate it accepts.
+pub(crate) fn rustls_config(
     resolver: Arc<dyn rustls::server::ResolvesServerCert>,
     clients: Option<Arc<dyn rustls::server::danger::ClientCertVerifier>>,
     edge: &crate::config::Edge,
@@ -546,7 +548,7 @@ pub fn tls_config(app: &App) -> anyhow::Result<Option<TlsSetup>> {
     }))
 }
 
-pub(crate) fn resumed(connection: &rustls::CommonState) -> bool {
+fn resumed(connection: &rustls::CommonState) -> bool {
     connection.handshake_kind() == Some(rustls::HandshakeKind::Resumed)
 }
 

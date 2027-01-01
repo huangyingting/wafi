@@ -51,6 +51,8 @@ pub struct Config {
     /// Admin API and Prometheus metrics; keep on loopback.
     #[serde(default = "default_admin_listen")]
     pub admin_listen: SocketAddr,
+    /// TLS for the admin listener; plain HTTP when absent.
+    pub admin_tls: Option<crate::admin_tls::AdminTls>,
     /// `GET /health` for a DNS traffic manager's probes (`crate::health`);
     /// none when absent. Open it to the probes only.
     pub health_listen: Option<SocketAddr>,
@@ -221,6 +223,7 @@ impl Default for Config {
             tls: None,
             http_redirect_listen: None,
             admin_listen: default_admin_listen(),
+            admin_tls: None,
             health_listen: None,
             admin_token_file: PathBuf::new(),
             admin_tokens: Vec::new(),

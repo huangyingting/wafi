@@ -51,6 +51,8 @@ pub struct Metrics {
     pub leaked_check_errors: IntCounterVec,
     pub login_detections: IntCounterVec,
     pub login_actions: IntCounterVec,
+    /// The listeners' certificates, for their expiry gauge.
+    pub(crate) certificates: std::sync::Arc<crate::edge::Inventories>,
     pub tls_handshakes: IntCounterVec,
     pub acme_issuance: IntCounterVec,
     pub tcp_connections: IntCounterVec,
@@ -539,6 +541,10 @@ impl Metrics {
             "Share of the link capacity in use, incoming",
         )
         .unwrap();
+        let certificates = std::sync::Arc::new(crate::edge::Inventories::default());
+        registry
+            .register(crate::edge::expiry_gauge(certificates.clone()))
+            .unwrap();
         let shared = Registry::new();
         for collector in [
             Box::new(rejected.clone()) as Box<dyn Collector>,
@@ -648,6 +654,7 @@ impl Metrics {
             login_detections,
             login_actions,
             leaked_check_errors,
+            certificates,
             tls_handshakes,
             acme_issuance,
             tcp_connections,

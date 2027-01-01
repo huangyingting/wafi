@@ -46,6 +46,17 @@ pub trait Inventory: Send + Sync {
     fn served(&self) -> Vec<Served>;
 }
 
+/// Every listener's certificates, for the expiry gauge.
+#[derive(Default)]
+pub(crate) struct Inventories(Mutex<Vec<Arc<dyn Inventory>>>);
+
+impl Inventory for Inventories {
+    fn served(&self) -> Vec<Served> {
+        let inventories = self.0.lock().unwrap();
+        inventories.iter().flat_map(|i| i.served()).collect()
+    }
+}
+
 /// Whether a certificate is close enough to expiry to report.
 pub(crate) fn near_expiry(not_before: i64, not_after: i64, now: i64) -> bool {
     let lifetime = not_after.saturating_sub(not_before).max(0);
@@ -135,8 +146,8 @@ impl Collector for Expiry {
     }
 }
 
-/// Export `inventory`'s expiry gauge and report certificates near expiry.
-pub(crate) fn watch(app: &App, inventory: Arc<dyn Inventory>) {
+/// The gauge of seconds to expiry of `inventory`'s certificates.
+pub(crate) fn expiry_gauge(inventory: Arc<dyn Inventory>) -> Box<dyn Collector> {
     let gauges = IntGaugeVec::new(
         Opts::new(
             "tls_certificate_expiry_seconds",
@@ -145,12 +156,22 @@ pub(crate) fn watch(app: &App, inventory: Arc<dyn Inventory>) {
         &["name", "source"],
     )
     .expect("a valid metric");
-    // A second TLS setup of one App (tests) keeps the first one's.
-    let _ = app.metrics.registry.register(Box::new(Expiry {
+    Box::new(Expiry {
         gauges,
-        inventory: inventory.clone(),
+        inventory,
         rendering: Mutex::new(()),
-    }));
+    })
+}
+
+/// Show `inventory`'s certificates in the expiry gauge and report those near
+/// expiry.
+pub(crate) fn watch(app: &App, inventory: Arc<dyn Inventory>) {
+    app.metrics
+        .certificates
+        .0
+        .lock()
+        .unwrap()
+        .push(inventory.clone());
     let audit = app.security.audit.clone();
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;

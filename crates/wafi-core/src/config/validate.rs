@@ -164,6 +164,9 @@ impl Config {
             );
         }
         ensure!(!self.http3 || self.tls.is_some(), "http3 needs [tls]");
+        if let Some(admin_tls) = &self.admin_tls {
+            admin_tls.validate()?;
+        }
         let mut tcp_names = HashSet::new();
         let mut taken = vec![self.listen, self.admin_listen];
         taken.extend(self.http_redirect_listen);

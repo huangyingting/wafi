@@ -420,6 +420,9 @@ pub fn check(path: PathBuf) -> anyhow::Result<()> {
                 .collect::<String>()
         );
     }
+    for warning in crate::admin_tls::check(&config)? {
+        println!("warning: {warning}");
+    }
     if let Some(certs) = &config.client_certs {
         println!("{}", crate::edge::check_client_certs(certs)?);
     }
@@ -798,8 +801,23 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
     let admin_listener = tokio::net::TcpListener::from_std(admin)?;
     let admin_app = admin_router(gw.clone());
     let admin_stop = stopped();
+    let admin_tls = crate::admin_tls::acceptor(&app)?;
     let admin_task = tokio::spawn(async move {
-        wafi_http::router::serve_with_graceful_shutdown(admin_listener, admin_app, admin_stop).await
+        match admin_tls {
+            None => {
+                wafi_http::router::serve_with_graceful_shutdown(
+                    admin_listener,
+                    admin_app,
+                    admin_stop,
+                )
+                .await
+            }
+            Some(tls) => {
+                let accept = move |tcp| tls.accept(tcp);
+                wafi_http::router::serve_accepted(admin_listener, admin_app, accept, admin_stop)
+                    .await
+            }
+        }
     });
     // The health endpoint answers through a drain (unhealthy), but stops
     // once a successor serves it.

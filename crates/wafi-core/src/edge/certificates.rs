@@ -36,7 +36,11 @@ fn read(pair: &CertificateFiles) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
     Ok((file(&pair.cert_file)?, file(&pair.key_file)?))
 }
 
-fn parse(pair: &CertificateFiles, contents: (Vec<u8>, Vec<u8>)) -> anyhow::Result<Loaded> {
+fn parse(
+    pair: &CertificateFiles,
+    contents: (Vec<u8>, Vec<u8>),
+    source: &'static str,
+) -> anyhow::Result<Loaded> {
     let certs = CertificateDer::pem_slice_iter(&contents.0)
         .collect::<Result<Vec<_>, _>>()
         .with_context(|| format!("reading {}", pair.cert_file.display()))?;
@@ -64,7 +68,7 @@ fn parse(pair: &CertificateFiles, contents: (Vec<u8>, Vec<u8>)) -> anyhow::Resul
                     .first()
                     .cloned()
                     .unwrap_or_else(|| leaf.subject().to_string()),
-                source: "files",
+                source,
                 not_before: leaf.not_before,
                 not_after: leaf.not_after,
             };
@@ -137,6 +141,8 @@ pub(crate) fn configured(tls: &Tls) -> Vec<CertificateFiles> {
 /// any.
 pub(crate) struct Certificates {
     files: Vec<CertificateFiles>,
+    /// Their `source` in the expiry gauge.
+    source: &'static str,
     table: Current<Table>,
     reloading: Mutex<()>,
     /// Serves the names no file certificate has.
@@ -154,9 +160,17 @@ impl std::fmt::Debug for Certificates {
 impl Certificates {
     /// Read every pair; one that cannot be used fails the start.
     pub(crate) fn load(files: Vec<CertificateFiles>) -> anyhow::Result<Arc<Self>> {
+        Self::load_as(files, "files")
+    }
+
+    /// [`load`](Self::load), reported under `source`.
+    pub(crate) fn load_as(
+        files: Vec<CertificateFiles>,
+        source: &'static str,
+    ) -> anyhow::Result<Arc<Self>> {
         let pairs = files
             .iter()
-            .map(|pair| Ok(Arc::new(parse(pair, read(pair)?)?)))
+            .map(|pair| Ok(Arc::new(parse(pair, read(pair)?, source)?)))
             .collect::<anyhow::Result<Vec<_>>>()?;
         let mut named = HashSet::new();
         for (i, (pair, loaded)) in files.iter().zip(&pairs).enumerate() {
@@ -168,6 +182,7 @@ impl Certificates {
         }
         Ok(Arc::new(Self {
             files,
+            source,
             table: Current::from_pointee(Table::new(pairs)),
             reloading: Mutex::new(()),
             acme: std::sync::OnceLock::new(),
@@ -232,7 +247,7 @@ impl Certificates {
                     if contents == old.contents {
                         return Ok(None);
                     }
-                    parse(pair, contents).map(Some)
+                    parse(pair, contents, self.source).map(Some)
                 });
                 match new {
                     Ok(Some(new)) => {
