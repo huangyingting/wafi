@@ -501,7 +501,9 @@ Defaults: 256 KiB per message, 16 levels, 512 fields, 64 KiB per string,
 `reject_unknown_fields` and `allow_compressed` on (gzip only, with a size
 bound), and `max_frames = 8`. **In `block` mode a call that sends more than
 `max_frames` messages is ended**, so raise it for client-streaming methods. In
-`detect` mode, the first refusal stops inspection of that stream.
+`detect` mode the guard only reports. Where the WAF is on it judges every
+message all the same, and where it blocks, a message it cannot read (over a
+per-message limit, not protobuf, cut short) ends the call.
 
 ### Discovery
 

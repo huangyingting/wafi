@@ -3,15 +3,19 @@
 //! rules that read its fields, and evaluated in full only when one could
 //! match. Full evaluations are rationed by the bytes the call has sent.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use wafi_http_types::request::Parts;
+use wafi_http_types::{HeaderMap, Uri};
 
 use super::super::body_checks::body_phase;
+use super::WAF_RULE;
 use crate::App;
+use crate::api::GrpcRefusal;
 use crate::security::RequestContext;
+use crate::security::audit::SecurityEvent;
 use crate::waf::{MessageProbe, Mode, ProtocolValues, Waf};
 
 /// Full evaluations a call may have without waiting...
@@ -27,6 +31,33 @@ enum Needed {
     Nothing,
     Evaluation,
     EvaluationAfterWait,
+}
+
+/// The refusal of a call at a message the WAF's rules matched or could not
+/// be asked about.
+pub(super) fn refusal(message: &str) -> GrpcRefusal {
+    GrpcRefusal {
+        rule: WAF_RULE.into(),
+        grpc_status: crate::grpc::code::PERMISSION_DENIED,
+        message: message.into(),
+        service: None,
+        method: None,
+    }
+}
+
+/// Record that a blocking WAF refuses a call at a message it cannot read.
+pub(super) async fn unjudged(
+    app: &Arc<App>,
+    ctx: &RequestContext,
+    (method, uri, headers): (&str, &Uri, &HeaderMap),
+    ip: IpAddr,
+) -> GrpcRefusal {
+    let refusal = refusal("request blocked: a message could not be inspected");
+    let event = SecurityEvent::new(ctx, method, uri, headers, "block", "waf", 403)
+        .rule("grpc.incomplete_inspection")
+        .detail(refusal.message.clone());
+    app.security.refused(event, ip, false).await;
+    refusal
 }
 
 pub(super) struct LaterMessages {

@@ -4512,6 +4512,12 @@ written as clients send the paths. Below, `api.bola` and the like stand for
   field path), with the call's request head, and its rules judge them as
   GraphQL values are: the messages read before the request is forwarded
   together, each later one by itself, and a refused message ends the call.
+  This holds in `detect` mode too, past `max_frames` and the methods and
+  schema it only reports. Where the WAF blocks, a message that cannot be
+  read ends the call (rule `grpc.incomplete_inspection`): over
+  `max_message_bytes` or another per-message limit, not protobuf (another
+  codec), compressed other than with gzip, cut short, or behind an ambiguous
+  `grpc-encoding`.
   A later message is first tried against only the rules that name
   `GRPC_FIELDS` (the semantic rules and yours; the CRS has none), and the
   body phase runs for it only when one of them could match: a call may have
