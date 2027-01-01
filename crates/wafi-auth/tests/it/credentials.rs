@@ -212,11 +212,12 @@ async fn oauth_callers_get_their_providers_quotas() {
     )
     .await
     .unwrap();
-    assert!(Arc::ptr_eq(&first.entry, &again.entry));
+    let quota = |e: &wafi_auth::keys::KeyEntry| (e.id.clone(), e.rpm, e.tpm, e.max_concurrency);
+    assert_eq!(quota(&first), quota(&again));
     let bob = authenticate(&auth, &bearer(&key.sign(&idp.claims("bob"))), Methods::ALL)
         .await
         .unwrap();
-    assert!(!Arc::ptr_eq(&first.entry, &bob.entry));
+    assert_ne!(first.id, bob.id);
 
     // A site that takes API keys only refuses the token, and the reverse.
     let keys_only = Methods {

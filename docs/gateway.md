@@ -2177,7 +2177,8 @@ PKCE, as oauth2-proxy does:
   Other instances sharing the key accept a copy of it until it expires.
 * **At the upstream** the sign-in cookies are removed; the user is named in
   `X-WaFi-Principal` (`sso:<subject>`, or `entra:<object ID>`) and
-  `X-WaFi-Principal-Name`. Responses to signed-in requests are cached only if
+  `X-WaFi-Principal-Name`. `sso:<subject>` does not name the issuer: give an
+  upstream one issuer's users only. Responses to signed-in requests are cached only if
   the upstream says they may be shared.
 * **Cross-site requests.** A request that changes something (or opens a
   WebSocket) with an `Origin` other than `public_origin`, or
