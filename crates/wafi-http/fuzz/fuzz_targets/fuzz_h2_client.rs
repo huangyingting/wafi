@@ -3,14 +3,14 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use wafi_http_types::Request;
+use wafi_http_types::body::util::BodyExt;
 use libfuzzer_sys::fuzz_target;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::runtime::Runtime;
 use wafi_http::Body;
 use wafi_http::client::h2::{H2ClientConfig, connect_io};
 use wafi_http::proto::h2::frame::write_settings;
-use wafi_http_types::Request;
-use wafi_http_types::body::util::BodyExt;
 
 fn rt() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();

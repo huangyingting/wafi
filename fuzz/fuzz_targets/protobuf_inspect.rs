@@ -2,7 +2,9 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use wafi_inspect::protobuf::{DescriptorSet, GrpcConfig, inspect_grpc_request_with_encoding};
+use wafi_inspect::protobuf::{
+    DescriptorSet, GrpcConfig, inspect_grpc_request_with_encoding,
+};
 
 fuzz_target!(|data: &[u8]| {
     if data.is_empty() || data.len() > 32 * 1024 {

@@ -3,6 +3,8 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use wafi_http_types::Response;
+use wafi_http_types::body::util::BodyExt;
 use libfuzzer_sys::fuzz_target;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::runtime::Runtime;
@@ -10,8 +12,6 @@ use tokio::sync::watch;
 use wafi_http::Body;
 use wafi_http::proto::h2::frame::CONNECTION_PREFACE;
 use wafi_http::server::h2::{H2ServerConfig, NoopH2Hooks, serve};
-use wafi_http_types::Response;
-use wafi_http_types::body::util::BodyExt;
 
 fn rt() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();

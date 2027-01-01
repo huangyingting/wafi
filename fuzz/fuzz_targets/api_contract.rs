@@ -88,8 +88,9 @@ paths:
 
 fn dispatch(data: &[u8]) {
     static SPEC: std::sync::OnceLock<Spec> = std::sync::OnceLock::new();
-    let spec = SPEC
-        .get_or_init(|| Spec::compile(&parse_openapi_text(DISPATCH_CONTRACT).unwrap()).unwrap());
+    let spec = SPEC.get_or_init(|| {
+        Spec::compile(&parse_openapi_text(DISPATCH_CONTRACT).unwrap()).unwrap()
+    });
     let [pick, rest @ ..] = data else {
         return;
     };
@@ -162,10 +163,7 @@ fuzz_target!(|data: &[u8]| {
 
     let headers = vec![
         ("x-req".to_string(), hdr_val.clone()),
-        (
-            "cookie".to_string(),
-            format!("region={hdr_val}; orderId={hdr_val}"),
-        ),
+        ("cookie".to_string(), format!("region={hdr_val}; orderId={hdr_val}")),
     ];
     // The checks without a contract, on the same parts: the header value as
     // a bearer token, a cookie and an arbitrary header; the body as JSON,
@@ -205,10 +203,9 @@ fuzz_target!(|data: &[u8]| {
             &matched.path_values,
             &matched.query_values,
         );
-        let _ =
-            matched
-                .operation
-                .check_response_contract(200, Some("application/json"), Some(body));
+        let _ = matched
+            .operation
+            .check_response_contract(200, Some("application/json"), Some(body));
     }
 
     // 3. Fuzz Inventory reconciliation invariants & BOLA / MiniHll / ProvenanceBloom.
@@ -235,7 +232,7 @@ fuzz_target!(|data: &[u8]| {
     let sa = SiteApi::with_spec(
         ApiConfig {
             bola: Some(BolaConfig {
-                provenance: true,
+                                provenance: true,
                 max_entries: 8,
                 max_sessions: 8,
                 ..Default::default()
@@ -248,15 +245,9 @@ fuzz_target!(|data: &[u8]| {
     let bola = sa.bola.as_ref().unwrap();
     let actor = ActorIdentity::resolve(Some("u-1"), Some(&hdr_val), &["sid".into()], ip, None);
     let op = sa.current_spec().unwrap().find_operation("PUT", &path);
-    if let Some(acc) = extract_object_access(
-        "PUT",
-        &path,
-        &query,
-        &headers,
-        op.as_deref(),
-        Some("u-1"),
-        &[],
-    ) {
+    if let Some(acc) =
+        extract_object_access("PUT", &path, &query, &headers, op.as_deref(), Some("u-1"), &[])
+    {
         let _ = bola.observe(&actor, &acc, 200, None, 1_700_000_010);
     }
     bola.record_issued_from_json(&actor, &["orderId".to_string()], body, 1_700_000_010);

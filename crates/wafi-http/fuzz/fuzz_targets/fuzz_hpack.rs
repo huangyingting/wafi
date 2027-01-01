@@ -46,10 +46,7 @@ fuzz_target!(|data: &[u8]| {
         pos += 1;
         let end = (pos + len).min(data.len());
         headers.clear();
-        if multi_dec
-            .decode(&data[pos..end], MAX_LIST, &mut headers)
-            .is_err()
-        {
+        if multi_dec.decode(&data[pos..end], MAX_LIST, &mut headers).is_err() {
             break;
         }
         let total_size: usize = headers

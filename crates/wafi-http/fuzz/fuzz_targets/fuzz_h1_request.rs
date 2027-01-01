@@ -1,8 +1,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use wafi_http::headers::ParsedHeaders;
 use wafi_http::proto::h1::{BodyFraming, Limits, ParseStatus, parse_request_head};
+use wafi_http::headers::ParsedHeaders;
 
 fuzz_target!(|data: &[u8]| {
     if data.len() > 65_536 {
@@ -35,10 +35,7 @@ fuzz_target!(|data: &[u8]| {
             }
         }
         // RFC 9112 §6.3 smuggling invariant: NEVER accept both CL and TE.
-        assert!(
-            !(saw_cl && saw_te),
-            "accepted both Content-Length and Transfer-Encoding"
-        );
+        assert!(!(saw_cl && saw_te), "accepted both Content-Length and Transfer-Encoding");
         if saw_te {
             assert_eq!(head.framing, BodyFraming::Chunked);
         }

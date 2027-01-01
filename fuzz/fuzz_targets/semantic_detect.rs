@@ -159,11 +159,7 @@ fuzz_target!(|data: &[u8]| {
                     assert!(w[0].end < w[1].start, "changes sorted and disjoint");
                 }
                 assert!(c.all.last().is_none_or(|r| r.end <= v.bytes.len()));
-                assert!(
-                    c.last
-                        .iter()
-                        .all(|l| c.all.iter().any(|r| r.start <= l.start && l.end <= r.end))
-                );
+                assert!(c.last.iter().all(|l| c.all.iter().any(|r| r.start <= l.start && l.end <= r.end)));
             }
         }
     }
@@ -317,9 +313,7 @@ fuzz_target!(|data: &[u8]| {
         && b.finding.construct == "shell.command_substitution"
         && b.decode_path.is_empty()
         && data.len() <= 2048
-        && !data
-            .iter()
-            .any(|&c| matches!(c, b'\'' | b'"' | b'\\' | b'#'))
+        && !data.iter().any(|&c| matches!(c, b'\'' | b'"' | b'\\' | b'#'))
         && let Some(substitution) = substitution_around(data, &b.finding.span)
         && engine.detect(substitution).is_some_and(|s| {
             s.finding.tier == wafi_semantic::Tier::High

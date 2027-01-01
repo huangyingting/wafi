@@ -16,19 +16,16 @@ fuzz_target!(|data: &[u8]| {
     let mut off = 0usize;
     let mut frames_parsed = 0usize;
     while off + FRAME_HEADER_LEN <= data.len() && frames_parsed < 64 {
-        let hdr_bytes: [u8; FRAME_HEADER_LEN] =
-            data[off..off + FRAME_HEADER_LEN].try_into().unwrap();
+        let hdr_bytes: [u8; FRAME_HEADER_LEN] = data[off..off + FRAME_HEADER_LEN]
+            .try_into()
+            .unwrap();
         let hdr = FrameHeader::parse(&hdr_bytes);
         off += FRAME_HEADER_LEN;
 
         let len = hdr.length as usize;
         if len > data.len() - off {
             // Still feed truncated payload to verify FrameSizeError rejection without panic.
-            let _ = parse_frame(
-                hdr,
-                Bytes::copy_from_slice(&data[off..]),
-                DEFAULT_MAX_FRAME_SIZE,
-            );
+            let _ = parse_frame(hdr, Bytes::copy_from_slice(&data[off..]), DEFAULT_MAX_FRAME_SIZE);
             break;
         }
         let payload = Bytes::copy_from_slice(&data[off..off + len]);
@@ -54,10 +51,7 @@ fuzz_target!(|data: &[u8]| {
                 Frame::Settings { ack: true, .. } => {
                     write_settings_ack(&mut wire);
                 }
-                Frame::Settings {
-                    ack: false,
-                    settings,
-                } => {
+                Frame::Settings { ack: false, settings } => {
                     write_settings(&mut wire, settings);
                 }
                 Frame::Ping { ack, opaque_data } => {

@@ -4,17 +4,17 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use bytes::Bytes;
+use wafi_http_types::{Request, Response, StatusCode};
+use wafi_http_types::body::util::BodyExt;
 use libfuzzer_sys::fuzz_target;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
 use wafi_http::Body;
 use wafi_http::buf::ConnBuf;
-use wafi_http::headers::ParsedHeaders;
 use wafi_http::proto::h1::{Limits, ParseStatus, parse_response_head};
 use wafi_http::server::h1::{NoopHooks, ServerBody, ServerConfig, serve};
-use wafi_http_types::body::util::BodyExt;
-use wafi_http_types::{Request, Response, StatusCode};
+use wafi_http::headers::ParsedHeaders;
 
 fn rt() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
@@ -146,10 +146,7 @@ fuzz_target!(|data: &[u8]| {
                 }
                 Ok(ParseStatus::Incomplete) => {
                     // Only possible if output was truncated at our 32 KiB cap.
-                    assert!(
-                        out.len() >= 32 * 1024,
-                        "server emitted truncated response head"
-                    );
+                    assert!(out.len() >= 32 * 1024, "server emitted truncated response head");
                 }
                 Err(e) => {
                     panic!(

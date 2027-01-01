@@ -40,11 +40,7 @@ fuzz_target!(|data: &[u8]| {
     let ct = TYPES[(sel & 7) as usize];
     let config = Config {
         json_v2_names: sel & 8 != 0,
-        xml_args: if sel & 16 != 0 {
-            XmlArgsMode::On
-        } else {
-            XmlArgsMode::Off
-        },
+        xml_args: if sel & 16 != 0 { XmlArgsMode::On } else { XmlArgsMode::Off },
         unknown_body_args: sel & 32 == 0,
         limits: if sel & 64 != 0 {
             BodyLimits {
