@@ -38,6 +38,7 @@ use crate::ext::{
 use crate::paths::PathCase;
 use crate::scope::ScopeKey;
 use crate::security::audit::SecurityEvent;
+use crate::security::ja4::QuicJa4;
 use crate::security::policy::{Facts, Policy, normalize_path};
 use crate::security::{Decision, Denial, Notes, RequestContext, challenge, client_scripts};
 use crate::sites::RouteMatch;
@@ -269,14 +270,19 @@ pub(crate) fn context_for_fast(
         host: crate::sites::request_host(req).unwrap_or_default(),
         site: Some(site.name.clone()),
         skip_waf: false,
-        ja4: if app.config.tls.is_some() {
-            app.security.ja4.get(&peer)
-        } else {
-            None
-        },
+        ja4: connection_ja4(app, peer, req),
         h2: None,
         trace_id: trace_id(req),
         tap: false,
+    }
+}
+
+/// The JA4 of the connection `req` came on.
+fn connection_ja4(app: &App, peer: SocketAddr, req: &Request) -> Option<Arc<str>> {
+    match req.extensions().get::<QuicJa4>() {
+        Some(quic) => quic.0.clone(),
+        None if app.config.tls.is_some() => app.security.ja4.get(&peer),
+        None => None,
     }
 }
 
@@ -626,10 +632,10 @@ async fn guarded_inner(
         site: site.as_ref().map(|s| s.name.clone()),
         skip_waf: false,
         // A mirrored request's connection is the mirror's, not the client's.
-        ja4: if app.config.tls.is_some() && !tap {
-            app.security.ja4.get(&peer)
-        } else {
+        ja4: if tap {
             None
+        } else {
+            connection_ja4(app, peer, &req)
         },
         h2: None,
         trace_id: trace_id(&req),

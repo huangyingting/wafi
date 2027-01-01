@@ -260,10 +260,12 @@ where
     .await
 }
 
-/// What an overloaded server asks of a connection.
+/// What the server asks of a connection, when overloaded or for its own
+/// reasons.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Pressure {
-    /// End it gracefully (GOAWAY) once its requests finish.
+    /// End it gracefully (GOAWAY) once its requests finish; with `refuse`,
+    /// say so at once.
     pub close: bool,
     /// Refuse new requests (H3_REQUEST_REJECTED, which may be retried).
     pub refuse: bool,
@@ -389,7 +391,9 @@ where
                     let _ = recv.stop(code(H3_REQUEST_REJECTED));
                     shed = shed.saturating_add(1);
                     // A connection that keeps asking is told to go away.
-                    if shed >= first.max_concurrent_streams.saturating_mul(2) && goaway.is_none() {
+                    if (asked.close || shed >= first.max_concurrent_streams.saturating_mul(2))
+                        && goaway.is_none()
+                    {
                         capped = true;
                         goaway = Some(send_goaway(&mut control, &next_id).await);
                     }

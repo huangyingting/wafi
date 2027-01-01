@@ -2,7 +2,10 @@
 //! through the same router, so the edge guard, WAF, security policy, sites
 //! and LLM API apply unchanged. At the connection level:
 //!
-//! * banned sources are refused before any handshake;
+//! * banned sources are refused before any handshake, and refused JA4
+//!   fingerprints (`q...`) before the server answers their ClientHello;
+//! * requests are judged by the address the handshake proved: a client that
+//!   moves to another address is refused there and connects again;
 //! * connections are capped globally and per client (IPv6 per /64);
 //! * under load, new clients must prove their address first (a stateless
 //!   Retry), so spoofed sources cannot use the server to amplify traffic;
@@ -26,6 +29,9 @@ use wafi_http::server::h3;
 
 use crate::App;
 use crate::edge::ConnectionLimiter;
+use crate::security::ja4::QuicJa4;
+
+mod fingerprint;
 
 /// The longest HTTP/3 requests may go on once draining starts.
 const H3_DRAIN: Duration = Duration::from_secs(5);
@@ -66,9 +72,10 @@ pub async fn serve(
         ));
     server.transport_config(Arc::new(transport));
     server.max_incoming(edge.max_connections);
+    let server = Arc::new(server);
     let endpoint = quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
-        Some(server),
+        Some((*server).clone()),
         socket,
         Arc::new(quinn::TokioRuntime),
     )?;
@@ -116,10 +123,10 @@ pub async fn serve(
                     continue;
                 };
                 let (app, router, drain, limiter) = (app.clone(), router.clone(), drain_rx.clone(), limiter.clone());
-                let refused = refused.clone();
+                let (server, refused) = (server.clone(), refused.clone());
                 connections.spawn(async move {
                     let _guard = guard;
-                    if let Err(e) = connection(app, router, incoming, remote, drain, limiter, refused).await {
+                    if let Err(e) = connection(app, router, server, incoming, remote, drain, limiter, refused).await {
                         tracing::debug!(%remote, error = %format!("{e:#}"), "HTTP/3 connection ended");
                     }
                 });
@@ -142,9 +149,11 @@ pub async fn serve(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connection(
     app: Arc<App>,
     router: Router,
+    server: Arc<quinn::ServerConfig>,
     incoming: quinn::Incoming,
     remote: SocketAddr,
     drain: tokio::sync::watch::Receiver<bool>,
@@ -152,9 +161,14 @@ async fn connection(
     refused: h3::RefusedFn,
 ) -> anyhow::Result<()> {
     let edge = &app.config.edge;
+    let address = remote.ip().to_canonical();
+    let hello = {
+        let security = app.security.clone();
+        fingerprint::Hello::new(move |ja4| security.refuse_ja4(ja4, address))
+    };
     let handshake = tokio::time::timeout(
         Duration::from_millis(edge.tls_handshake_timeout_ms),
-        incoming.accept()?,
+        incoming.accept_with(fingerprint::fingerprinting(&server, hello.clone()))?,
     );
     // A handshake unfinished when draining starts ends there.
     let conn = tokio::select! {
@@ -180,7 +194,17 @@ async fn connection(
         limits
     });
     let overload = app.overload.clone();
+    let path = conn.clone();
     let pressure: h3::PressureFn = Arc::new(move || {
+        // Bans, budgets, rules and logs speak of the handshake's address.
+        // From another one the connection takes no more requests (a new
+        // port, as a NAT rebinding gives, is the same client).
+        if path.remote_address().ip().to_canonical() != address {
+            return h3::Pressure {
+                close: true,
+                refuse: true,
+            };
+        }
         let pressure = h3::Pressure {
             close: overload.close_connections(),
             refuse: overload.refuse_streams(),
@@ -192,9 +216,11 @@ async fn connection(
         }
         pressure
     });
+    let ja4 = QuicJa4(hello.ja4());
     let handler = move |mut req: wafi_http::router::Request| {
         req.extensions_mut()
             .insert(wafi_http::router::ConnectInfo(remote));
+        req.extensions_mut().insert(ja4.clone());
         router.clone().oneshot(req)
     };
     h3::serve_connection_with(conn, limits, drain, handler, refused, pressure).await?;

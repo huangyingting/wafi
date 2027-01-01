@@ -39,6 +39,7 @@ libc = "0.2"
 socket2 = { version = "0.6", features = ["all"] }
 # HTTP/3 (QUIC).
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
+quinn-proto = { version = "0.11", default-features = false }
 # Static files (ServeDir) and response compression.
 regex = "1"
 # The response cache (cache.rs): size-bounded, per-entry expiry.

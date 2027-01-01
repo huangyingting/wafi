@@ -2840,6 +2840,7 @@ dependencies = [
  "getrandom 0.3.4",
  "libc",
  "quinn",
+ "quinn-proto",
  "rcgen",
  "regex",
  "rustls",

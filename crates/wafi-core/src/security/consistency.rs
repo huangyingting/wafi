@@ -57,6 +57,8 @@ pub fn claimed_browser(ua: &str) -> Option<Browser> {
 /// What a JA4 fingerprint (`t13d1516h2_...`) says of the client.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Ja4 {
+    /// Over QUIC, whose ClientHello lists TLS 1.3's cipher suites only.
+    pub quic: bool,
     pub tls13: bool,
     pub ciphers: u32,
     pub extensions: u32,
@@ -70,6 +72,7 @@ pub fn parse_ja4(ja4: &str) -> Option<Ja4> {
         return None;
     }
     Some(Ja4 {
+        quic: a.starts_with('q'),
         tls13: &a[1..3] == "13",
         ciphers: a[4..6].parse().ok()?,
         extensions: a[6..8].parse().ok()?,
@@ -100,10 +103,10 @@ pub fn mismatch(
         }
         // Browsers offer 15-20 cipher suites and 13-20 extensions; OpenSSL
         // and Python clients 30 and more.
-        if fp.ciphers > 24 {
+        if !fp.quic && fp.ciphers > 24 {
             return Some("tls: too many cipher suites");
         }
-        if fp.ciphers < 8 || fp.extensions < 9 {
+        if !fp.quic && (fp.ciphers < 8 || fp.extensions < 9) {
             return Some("tls: too few ciphers or extensions");
         }
     }
@@ -311,11 +314,24 @@ mod tests {
     }
 
     #[test]
+    fn a_browser_over_quic_is_not_judged_by_tcp_suite_counts() {
+        let ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", ua.parse().unwrap());
+        // Chromium's QUIC hello: TLS 1.3's three suites.
+        let quic = "q13d0310h3_55b375c5d22e_cd85d2d88918";
+        assert_eq!(mismatch(&headers, Some(quic), false, None), None);
+        let tcp = "t13d0310h2_55b375c5d22e_cd85d2d88918";
+        assert!(mismatch(&headers, Some(tcp), false, None).is_some());
+    }
+
+    #[test]
     fn ja4_parts() {
         let fp = parse_ja4("t13d1516h2_8daaf6152771_02713d6af862").unwrap();
         assert_eq!(
             fp,
             Ja4 {
+                quic: false,
                 tls13: true,
                 ciphers: 15,
                 extensions: 16,

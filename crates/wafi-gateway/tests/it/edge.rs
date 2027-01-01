@@ -556,6 +556,20 @@ async fn h3_client(
     cert: rustls::pki_types::CertificateDer<'static>,
     server: SocketAddr,
 ) -> Result<h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>, String> {
+    Ok(h3_connect(cert, server).await?.0)
+}
+
+/// [`h3_client`], with its endpoint (to move it to another address).
+async fn h3_connect(
+    cert: rustls::pki_types::CertificateDer<'static>,
+    server: SocketAddr,
+) -> Result<
+    (
+        h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
+        quinn::Endpoint,
+    ),
+    String,
+> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert).unwrap();
     let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -579,11 +593,115 @@ async fn h3_client(
     let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn))
         .await
         .map_err(|e| e.to_string())?;
+    let held = endpoint.clone();
     tokio::spawn(async move {
         let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
-        drop(endpoint);
+        drop(held);
     });
-    Ok(send)
+    Ok((send, endpoint))
+}
+
+struct Http3 {
+    running: Running,
+    udp: SocketAddr,
+    cert: rustls::pki_types::CertificateDer<'static>,
+    _dir: wafi_common::scratch::Scratch,
+}
+
+/// A gateway serving HTTPS and HTTP/3, its policy blocking `/blocked`.
+async fn start_h3() -> Http3 {
+    let dir = wafi_common::scratch::Scratch::dir("wafi-h3-edge");
+    std::fs::create_dir_all(&dir).unwrap();
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    std::fs::write(dir.join("cert.pem"), generated.cert.pem()).unwrap();
+    std::fs::write(dir.join("key.pem"), generated.signing_key.serialize_pem()).unwrap();
+    let mut cfg = config(
+        Edge::default(),
+        Some(Tls::Files {
+            cert_file: dir.join("cert.pem"),
+            key_file: dir.join("key.pem"),
+        }),
+        None,
+    );
+    cfg.http3 = true;
+    let policy = dir.join("policy.toml");
+    std::fs::write(
+        &policy,
+        "[[rules]]\nname = \"blocked\"\naction = \"block\"\nwhen = { path = [\"/blocked\"] }\n",
+    )
+    .unwrap();
+    cfg.security.policy_file = Some(policy);
+    let running = start(cfg).await;
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp = socket.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    std::mem::forget(stop);
+    let tls = wafi_core::edge::tls_config(&running._app).unwrap().unwrap();
+    tokio::spawn(wafi_core::http3::serve(
+        running._app.clone(),
+        public_router(running.gw.clone()),
+        socket,
+        tls.config,
+        stopped,
+    ));
+    Http3 {
+        running,
+        udp,
+        cert: generated.cert.der().clone(),
+        _dir: dir,
+    }
+}
+
+#[tokio::test]
+async fn http3_clients_carry_a_ja4_that_can_be_banned() {
+    let h3s = start_h3().await;
+    let app = &h3s.running._app;
+    let mut h3 = h3_client(h3s.cert.clone(), h3s.udp).await.unwrap();
+    let request = http1::Request::get(format!("https://localhost:{}/blocked", h3s.udp.port()))
+        .body(())
+        .unwrap();
+    assert_eq!(h3_request(&mut h3, request, None).await.0, 403);
+    let events = app.security.audit.recent(10, |e| e.action == "block");
+    let ja4 = events[0]
+        .ja4
+        .clone()
+        .expect("an HTTP/3 request has a JA4 fingerprint");
+    assert!(ja4.starts_with("q13d"), "{ja4}");
+    app.security.state.ban_ja4(&ja4, 60, "test").await;
+    assert!(
+        h3_client(h3s.cert.clone(), h3s.udp).await.is_err(),
+        "a banned fingerprint got a QUIC connection"
+    );
+}
+
+#[tokio::test]
+async fn a_client_that_moves_address_connects_again() {
+    let h3s = start_h3().await;
+    let (mut h3, endpoint) = h3_connect(h3s.cert.clone(), h3s.udp).await.unwrap();
+    let get = || {
+        http1::Request::get(format!("https://localhost:{}/healthz", h3s.udp.port()))
+            .body(())
+            .unwrap()
+    };
+    assert_eq!(h3_request(&mut h3, get(), None).await.0, 200);
+    // Another port of the same address (a NAT rebinding): it goes on.
+    endpoint
+        .rebind(std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+        .unwrap();
+    assert_eq!(h3_request(&mut h3, get(), None).await.0, 200);
+    // Another address: no request is taken as the handshake's address's;
+    // the client makes a new connection, which is checked as any.
+    endpoint
+        .rebind(std::net::UdpSocket::bind("127.0.0.2:0").unwrap())
+        .unwrap();
+    let served = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut stream = h3.send_request(get()).await.ok()?;
+        stream.finish().await.ok()?;
+        Some(stream.recv_response().await.ok()?.status().as_u16())
+    })
+    .await
+    .expect("refused, not left waiting");
+    assert_eq!(served, None, "served under the old address");
 }
 
 async fn h3_request(

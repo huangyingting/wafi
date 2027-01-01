@@ -1907,13 +1907,24 @@ it. The router, edge guard, WAF and policy are the same as on TCP.
 
 At the connection level, HTTP/3 has the same protections as TCP:
 
-* banned sources are refused before the QUIC handshake;
+* banned sources are refused before the QUIC handshake, and JA4 refusals
+  before the server answers the ClientHello;
 * connection caps apply per client;
 * idle connections are closed (QUIC PINGs do not keep them);
 * stream and header limits are those of `[edge]`;
 * 0-RTT is off, so requests cannot be replayed;
 * under load, new clients must first prove their address (a stateless
   Retry), so spoofed sources cannot use the gateway to amplify traffic.
+
+Bans, budgets, geo rules and logs speak of the address a connection's
+handshake came from. A new port from the same address (a NAT rebinding) goes
+on; a connection that moves to another address takes no more requests
+(`H3_REQUEST_REJECTED` and GOAWAY), and the client connects again, where
+every check runs on the new address.
+
+A client's JA4 over HTTP/3 begins with `q` and differs from its `t...` over
+TCP: to refuse a client on both, list both (the request and audit logs show
+them), or leave `http3` off.
 
 ### UDP
 
@@ -4264,7 +4275,8 @@ asn_secs = 1800
 
 **TLS fingerprints.** `ja4_deny = ["t13d...", ...]` in the policy, and JA4
 bans through the admin API, are refused before the handshake: no
-ServerHello, no signature spent. Refusals are counted, sampled into the
+ServerHello, no signature spent. Over HTTP/3 the fingerprint is another
+(`q13d...`). Refusals are counted, sampled into the
 audit log (five a minute per fingerprint) and signalled.
 
 **The under-attack mode.** On (by an operator or by itself), browsers must
