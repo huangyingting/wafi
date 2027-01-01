@@ -16,6 +16,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -183,27 +184,60 @@ fn deepen_backlog(listener: &TcpListener) {
     }
 }
 
-/// The UDP socket `name` (HTTP/3), inherited or bound like [`listener`].
+/// The UDP socket `name` (HTTP/3, a `[[udp]]` proxy), inherited or bound
+/// like [`listener`]; non-blocking.
 pub fn udp_socket(name: &str, addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     if let Some(fd) = inherited(name) {
         // SAFETY: as in `listener`.
         let socket = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
-        if socket.local_addr()? == addr {
+        let bound = socket.local_addr()?;
+        if bound == addr || (addr.port() == 0 && bound.ip() == addr.ip()) {
+            socket.set_nonblocking(true)?;
             tracing::info!(socket = name, %addr, "UDP socket taken over from the previous process");
             return Ok(socket);
         }
+        tracing::info!(socket = name, from = %bound, to = %addr, "listener moved");
     }
-    std::net::UdpSocket::bind(addr)
+    let socket = std::net::UdpSocket::bind(addr)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
 }
 
+/// The names and descriptors the predecessor passed.
+fn passed() -> Vec<(String, RawFd)> {
+    let list = std::env::var(LISTEN_FDS).unwrap_or_default();
+    list.split(',')
+        .filter_map(|pair| {
+            let (name, fd) = pair.split_once('=')?;
+            Some((name.to_string(), fd.parse().ok()?))
+        })
+        .collect()
+}
+
+/// The passed descriptors a listener has taken.
+static TAKEN: Mutex<Vec<RawFd>> = Mutex::new(Vec::new());
+
+/// The descriptor passed for `name`, now the caller's.
 fn inherited(name: &str) -> Option<RawFd> {
-    std::env::var(LISTEN_FDS).ok()?.split(',').find_map(|pair| {
-        pair.split_once('=')
-            .filter(|(n, _)| *n == name)?
-            .1
-            .parse()
-            .ok()
-    })
+    let fd = passed().into_iter().find(|(n, _)| n == name)?.1;
+    TAKEN.lock().unwrap().push(fd);
+    // It came through an exec without close-on-exec; the next successor
+    // gets the copies `start_successor` is given, not this one too.
+    // SAFETY: fcntl(2) sets a flag on a descriptor.
+    unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    Some(fd)
+}
+
+/// Close the sockets passed for listeners the configuration no longer has:
+/// left open, their ports stay bound and what arrives waits for no one.
+fn close_untaken() {
+    let taken = TAKEN.lock().unwrap();
+    for (_, fd) in passed() {
+        if !taken.contains(&fd) {
+            // SAFETY: passed to this process, and no listener owns it.
+            unsafe { libc::close(fd) };
+        }
+    }
 }
 
 /// Tell the predecessor (if any) that this process is serving.
@@ -215,6 +249,7 @@ pub fn announce_ready() {
         notify("READY=1");
         return;
     };
+    close_untaken();
     // SAFETY: the predecessor passed the write end of its pipe; only this
     // function uses it, once.
     let mut pipe = unsafe { std::fs::File::from_raw_fd(fd) };

@@ -117,10 +117,9 @@ sequenceDiagram
 
 The sockets handed over are the public listener (a group with one socket
 per CPU, bound with `SO_REUSEPORT`), the admin, health, HTTP-redirect,
-HTTP/3 and `[[tcp]]` listeners. Because the kernel keeps queueing
+HTTP/3, `[[tcp]]` and `[[udp]]` listeners. Because the kernel keeps queueing
 connections on an inherited socket, none is refused during the switch.
-`[[udp]]` sockets are not handed over, so a reload currently fails when one is
-configured; restart the service instead.
+UDP sessions are not handed over.
 
 Draining is bounded by `[timeouts] shutdown_drain_ms`. A separate thread
 ends the process 5 s after the longest drain bound (`hard_stop_after`), so

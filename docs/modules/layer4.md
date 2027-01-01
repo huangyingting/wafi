@@ -291,10 +291,9 @@ flowchart TD
 - A connection the policy cannot understand is closed (fail closed).
 - A failed upstream dial moves to the next candidate.
 - The Proxy-Wasm filters of a listener may refuse a connection.
-- A reload hands TCP listeners to the new process and lets open connections go
-  on for `drain_secs`. UDP listeners are not handed over: with a `[[udp]]`
-  proxy configured a reload currently fails (the new process cannot bind the
-  address), so restart the service instead.
+- A reload hands TCP and UDP listeners to the new process and lets open TCP
+  connections go on for `drain_secs`. UDP sessions are not handed over: a
+  client's next datagram opens one in the new process.
 
 ## 6. Configuration
 

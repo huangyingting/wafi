@@ -743,6 +743,13 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
     for (tcp, name) in config.tcp.iter().zip(&tcp_names) {
         tcp_listeners.push((tcp.clone(), handoff::listener(name, tcp.listen)?));
     }
+    let mut udp_sockets = Vec::new();
+    for udp in &config.udp {
+        let name = format!("udp:{}", udp.name);
+        let socket = handoff::udp_socket(&name, udp.listen)
+            .map_err(|e| anyhow::anyhow!("udp {}: binding {}: {e}", udp.name, udp.listen))?;
+        udp_sockets.push((udp.clone(), name, socket));
+    }
     let mut sockets: Vec<(String, std::os::fd::OwnedFd)> = Vec::new();
     for (i, member) in public.iter().enumerate() {
         sockets.push((
@@ -762,6 +769,9 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
     }
     for ((_, listener), name) in tcp_listeners.iter().zip(&tcp_names) {
         sockets.push((name.to_string(), listener.try_clone()?.into()));
+    }
+    for (_, name, socket) in &udp_sockets {
+        sockets.push((name.clone(), socket.try_clone()?.into()));
     }
 
     // Stopping: SIGTERM, or a successor having taken over.
@@ -935,11 +945,9 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
             }
         }));
     }
-    for udp in app.config.udp.clone() {
+    for (udp, _, socket) in udp_sockets {
         let (gw, stop) = (gw.clone(), public_stop.clone());
-        let socket = tokio::net::UdpSocket::bind(udp.listen)
-            .await
-            .map_err(|e| anyhow::anyhow!("udp {}: binding {}: {e}", udp.name, udp.listen))?;
+        let socket = tokio::net::UdpSocket::from_std(socket)?;
         tcp_tasks.push(tokio::spawn(async move {
             let name = udp.name.clone();
             if let Err(e) = crate::udp::serve(gw, udp, socket, stop).await {

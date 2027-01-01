@@ -40,6 +40,7 @@ mod shipped;
 mod shutdown;
 mod site_sso;
 mod sites;
+mod udp_reload;
 mod upstream_auth;
 mod usage;
 mod waf_reencode;

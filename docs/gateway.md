@@ -1975,9 +1975,8 @@ udp_per_second` and `udp_burst` cap each source's datagrams to these ports
 (counter `udp_limited`). Metrics: `wafi_gateway_udp_packets_total`
 (forwarded, returned, banned, rate_limited, full, evicted, not_allowed, error, and
 for DNS dns_refused, dns_invalid, dns_truncated),
-`wafi_gateway_udp_sessions`. UDP sockets are not handed over by a reload, so
-a reload currently fails while a `[[udp]]` proxy is configured: restart the
-service instead.
+`wafi_gateway_udp_sessions`. A reload hands the socket to the new process;
+sessions are not handed over, so a client's next datagram opens one there.
 
 ### WAF
 
