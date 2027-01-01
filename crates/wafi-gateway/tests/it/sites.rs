@@ -825,6 +825,44 @@ async fn proxies_websockets() {
     ws.close(None).await.unwrap();
 }
 
+/// `max_upstream_in_flight` holds for WebSockets for as long as they are
+/// open.
+#[tokio::test]
+async fn websockets_hold_a_place_under_the_upstream_limit() {
+    let up = upstream("app").await;
+    let mut site = proxy_site("app.test", vec![format!("http://{up}")], vec![]);
+    site.bulkhead = Some(toml::from_str("max_upstream_in_flight = 1").unwrap());
+    let gw = gateway(Config {
+        sites: vec![site],
+        ..Config::default()
+    })
+    .await;
+    let connect = || async {
+        let mut request =
+            tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+                format!("ws://{gw}/ws"),
+            )
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("host", "app.test".parse().unwrap());
+        tokio_tungstenite::connect_async(request).await
+    };
+    let (mut first, _) = connect().await.unwrap();
+    let Err(tokio_tungstenite::tungstenite::Error::Http(refused)) = connect().await else {
+        panic!("a second connection was let through");
+    };
+    assert_eq!(refused.status(), 503);
+    assert!(refused.headers().contains_key("retry-after"));
+    first.close(None).await.unwrap();
+    drop(first);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while connect().await.is_err() {
+        assert!(std::time::Instant::now() < deadline, "the place was kept");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn websocket_waf_sees_connection_nominated_headers_on_messages() {
     // H18-1: After an accepted 101 WebSocket upgrade, per-message WAF

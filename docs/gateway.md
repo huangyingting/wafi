@@ -1204,8 +1204,10 @@ among the others, `lb = { weights = [95, 5] }`, or with `ip_hash`,
   # adaptive = true          # lower the cap while latency rises (between adaptive_min_limit, 4, and max_in_flight)
   ```
 
-  Every limit is 0 (none) by default. A route's `bulkhead` replaces its
-  site's.
+  A gRPC call and a WebSocket keep their places for as long as they are
+  open, so count them in the limits; a gRPC call refused so gets
+  `RESOURCE_EXHAUSTED`. Every limit is 0 (none) by default. A route's
+  `bulkhead` replaces its site's.
 
 **Mirroring.** A copy of each request, or `percent` of them, also goes to a
 shadow upstream whose answers are discarded (nginx's `mirror`), to try a

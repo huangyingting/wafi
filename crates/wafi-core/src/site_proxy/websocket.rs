@@ -13,6 +13,7 @@ use wafi_http::router::Response;
 use wafi_http_types::{HeaderMap, HeaderValue, StatusCode, header};
 
 use super::body_checks::{waf_busy, waf_offload};
+use super::claim::{Claim, Unclaimed, claim};
 use super::headers::{
     HOP_BY_HOP, add_credentials, extract_websocket_key, forwarded_prefix, has_connection_upgrade,
     is_strict_websocket_upgrade, origin_form, prepare, sign_origin, strip_hop_by_hop,
@@ -69,17 +70,36 @@ pub(super) async fn websocket(
         ip,
         headers: req.headers(),
     };
-    let Some(upstream) = route.first_for(&pick) else {
-        log.finish(&app, &site, 502, None, "upstream_error");
-        return status(StatusCode::BAD_GATEWAY, "no upstream");
-    };
-    let (observed_gen, _half_open) = match upstream.try_begin_attempt() {
-        Some(pair) => pair,
-        None => {
+    let upstreams = route.upstreams.load();
+    let Claim {
+        upstream,
+        permit: upstream_permit,
+        generation: observed_gen,
+        half_open: _half_open,
+    } = match claim(route, &upstreams, &pick).await {
+        Ok(claim) => claim,
+        Err(Unclaimed::NoUpstream) => {
+            log.finish(&app, &site, 502, None, "upstream_error");
+            return status(StatusCode::BAD_GATEWAY, "no upstream");
+        }
+        Err(Unclaimed::HalfOpen(upstream)) => {
             log.finish(&app, &site, 503, Some(&upstream.base), "rejected:half_open");
             return shed_503(1, "upstream circuit recovering");
         }
+        Err(Unclaimed::Saturated {
+            upstream,
+            retry_after_secs,
+        }) => {
+            app.metrics
+                .bulkhead_rejected
+                .with_label_values(&[site.name.as_str(), "upstream"])
+                .inc();
+            let base = Some(upstream.base.as_str());
+            log.finish(&app, &site, 503, base, "rejected:upstream_bulkhead");
+            return shed_503(retry_after_secs, "upstream concurrency limit reached");
+        }
     };
+    let in_flight = crate::balance::InFlight::new(upstream);
     let Some(origin) = upstream.origin.as_ref() else {
         log.finish(
             &app,
@@ -185,7 +205,7 @@ pub(super) async fn websocket(
     sign_origin(&site, &mut headers, "GET", target_str);
 
     let upgrade_result = match timeout(
-        app.config.timeouts.first_byte(),
+        route.first_byte.unwrap_or(app.config.timeouts.first_byte()),
         crate::upstream_pool::upgrade(connector, origin, target_str, &headers),
     )
     .await
@@ -359,6 +379,12 @@ pub(super) async fn websocket(
                 Some(&upstream.base),
                 "completed",
             );
+            // A refusal streams from the upstream: it keeps its place until
+            // it has been sent.
+            let out_body = Body::new(super::Held {
+                inner: out_body,
+                _held: (in_flight, route_permit, upstream_permit),
+            });
             let mut out = Response::new(out_body);
             *out.status_mut() = code;
             *out.headers_mut() = resp_headers;
@@ -431,7 +457,7 @@ pub(super) async fn websocket(
         req.extensions().get::<ScopeKey>().cloned(),
     );
     tokio::spawn(async move {
-        let _route_permit = route_permit;
+        let _held = (in_flight, route_permit, upstream_permit);
         match client_upgrade.upgraded().await {
             Ok(mut client) => {
                 let outcome = match inspect {

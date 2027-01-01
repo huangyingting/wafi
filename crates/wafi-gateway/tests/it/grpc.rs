@@ -513,6 +513,33 @@ async fn calls_are_bounded_by_timeouts_and_grpc_timeout() {
     assert!(took < Duration::from_millis(2500), "{took:?}");
 }
 
+/// `max_upstream_in_flight` holds for calls for as long as they stream.
+#[tokio::test]
+async fn calls_hold_a_place_under_the_upstream_limit() {
+    let up = grpc_server(Arc::default()).await;
+    let site = "[[sites]]\nname = \"grpc\"\nhosts = [\"grpc.test\"]\nkind = \"proxy\"\n\
+         upstreams = [\"http://{up}\"]\ngrpc = true\n\
+         timeouts = { idle_ms = 2000 }\nbulkhead = { max_upstream_in_flight = 1 }\n";
+    let gw = gateway(site, up).await;
+    let addr = gw.addr;
+    let held =
+        tokio::spawn(
+            async move { timed(addr, "/test.Echo/Quiet", &[b"x"], Duration::ZERO, &[]).await },
+        );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (out, _) = timed(addr, "/test.Echo/Unary", &[b"x"], Duration::ZERO, &[]).await;
+    assert_eq!(out.status.as_deref(), Some("8"), "{out:?}");
+    assert_eq!(
+        out.message.as_deref(),
+        Some("upstream concurrency limit reached")
+    );
+    // The stream ends (idle), and its place is free again.
+    let (first, _) = held.await.unwrap();
+    assert_eq!(first.status.as_deref(), Some("4"), "{first:?}");
+    let (out, _) = timed(addr, "/test.Echo/Unary", &[b"x"], Duration::ZERO, &[]).await;
+    assert_eq!(out.status.as_deref(), Some("0"), "{out:?}");
+}
+
 #[tokio::test]
 async fn reports_an_unreachable_upstream() {
     let dead = wafi_http::testing::refusing_addr();

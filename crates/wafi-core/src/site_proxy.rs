@@ -24,6 +24,7 @@ use crate::upload;
 use crate::waf::{Mode, RequestHead};
 
 mod body_checks;
+mod claim;
 mod grpc;
 mod headers;
 mod mirror;

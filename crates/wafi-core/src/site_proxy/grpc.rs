@@ -13,6 +13,7 @@ use wafi_http::router::Response;
 use wafi_http_types::StatusCode;
 
 use super::body_checks::{Reported, body_phase};
+use super::claim::{Claim, Unclaimed, claim};
 use super::headers::{
     add_credentials, client_span, forwarded_prefix, prepare, sign_origin, upstream_headers,
 };
@@ -884,15 +885,33 @@ pub(super) async fn grpc(
         ip,
         headers: req.headers(),
     };
-    let Some(upstream) = route.first_for(&pick) else {
-        log.finish(app, site, 200, None, "rejected:no_upstream");
-        return error(code::UNAVAILABLE, "no upstream");
-    };
-    let (observed_gen, _half_open) = match upstream.try_begin_attempt() {
-        Some(pair) => pair,
-        None => {
+    let upstreams = route.upstreams.load();
+    let Claim {
+        upstream,
+        permit: upstream_permit,
+        generation: observed_gen,
+        half_open: _half_open,
+    } = match claim(route, &upstreams, &pick).await {
+        Ok(claim) => claim,
+        Err(Unclaimed::NoUpstream) => {
+            log.finish(app, site, 200, None, "rejected:no_upstream");
+            return error(code::UNAVAILABLE, "no upstream");
+        }
+        Err(Unclaimed::HalfOpen(upstream)) => {
             log.finish(app, site, 200, Some(&upstream.base), "rejected:half_open");
             return error(code::UNAVAILABLE, "upstream circuit half-open");
+        }
+        Err(Unclaimed::Saturated { upstream, .. }) => {
+            app.metrics
+                .bulkhead_rejected
+                .with_label_values(&[site.name.as_str(), "upstream"])
+                .inc();
+            let base = Some(upstream.base.as_str());
+            log.finish(app, site, 200, base, "rejected:upstream_bulkhead");
+            return error(
+                code::RESOURCE_EXHAUSTED,
+                "upstream concurrency limit reached",
+            );
         }
     };
     let path_and_query = req
@@ -921,7 +940,7 @@ pub(super) async fn grpc(
         &url,
         &mut headers,
     );
-    let in_flight = crate::balance::InFlight::new(&upstream);
+    let in_flight = crate::balance::InFlight::new(upstream);
     let sent = forward(client, &url, req, headers, site.max_body_bytes, limits).await;
     if let Some((tracer, span)) = span {
         tracer.finish_client(span, sent.as_ref().ok().map(|r| r.status().as_u16()), 0);
@@ -959,7 +978,7 @@ pub(super) async fn grpc(
                 parts,
                 Body::new(Held {
                     inner: body,
-                    _held: (in_flight, route_permit),
+                    _held: (in_flight, route_permit, upstream_permit),
                 }),
             )
         }

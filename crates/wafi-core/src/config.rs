@@ -578,7 +578,10 @@ mod tests {
         assert_eq!(check(false, "path = \"/healthz\""), Ok(Http));
         assert_eq!(check(true, ""), Ok(Grpc));
         assert_eq!(check(true, "service = \"a.B\""), Ok(Grpc));
-        assert_eq!(check(true, "type = \"http\", path = \"/healthz\""), Ok(Http));
+        assert_eq!(
+            check(true, "type = \"http\", path = \"/healthz\""),
+            Ok(Http)
+        );
         for (grpc, text, error) in [
             (true, "path = \"/healthz\"", "type = \"http\""),
             (false, "type = \"grpc\"", "grpc = true"),

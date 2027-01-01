@@ -380,7 +380,9 @@ its addresses are tried one after another within `connect_ms`.
 ### 5.9 Concurrency limits
 
 `bulkhead` caps requests in flight per route and per upstream. A permit is
-held until the response body has ended. Past the cap a request waits up to
+held until the response body has ended; a gRPC call or a WebSocket, which is
+not retried (`site_proxy/claim.rs`), holds its permits until the stream or
+connection ends. Past the cap a request waits up to
 `queue_timeout_ms`, then gets 503 with `Retry-After`. The route permit is
 taken before the body is read, so a flood against a slow site cannot fill
 memory.
@@ -583,9 +585,7 @@ Limitations:
   sockets, no FastCGI, no PROXY protocol towards HTTP upstreams.
 - `X-Forwarded-For` carries only the resolved client address, no
   `Forwarded` or `Via` header is added, and `Host` is sent without its port.
-- WebSockets are HTTP/1.1 only, are not retried or mirrored, and do not
-  count for `least_conn` or the per-upstream limit; per-upstream limits do
-  not apply to gRPC either.
+- WebSockets are HTTP/1.1 only and are not retried or mirrored.
 - Streamed request bodies are sent once.
 - Circuit and health state, balancer counters and limits are per gateway
   process and start fresh after a reload.
