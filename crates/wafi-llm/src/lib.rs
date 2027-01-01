@@ -122,6 +122,12 @@ impl Module for LlmModule {
                     ""
                 }
             ));
+            if let Some(dir) = &model.tool_model_dir {
+                lines.push(format!(
+                    "prompt-injection model for tool results: {}",
+                    dir.display()
+                ));
+            }
         }
         if let Some(cache) = &llm.llm_cache {
             lines.push(format!(
