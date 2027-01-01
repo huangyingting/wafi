@@ -14,6 +14,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
+use super::client_certs::ClientVerifier;
 use super::{Accept, ConnInfo};
 use crate::App;
 use crate::config::Tls;
@@ -71,12 +72,42 @@ impl ClientCert {
 pub struct TlsConn {
     inner: TlsIo,
     info: Arc<TlsInfo>,
+    /// For a connection with a client certificate.
+    revocation: Option<Revocation>,
+}
+
+/// An open connection's client certificate is judged again when the
+/// revocation lists change.
+struct Revocation {
+    verifier: Arc<ClientVerifier>,
+    seen: u64,
 }
 
 impl TlsConn {
     /// Whether the kernel does this connection's TLS (`edge.ktls`).
     pub fn is_kernel(&self) -> bool {
         matches!(self.inner, TlsIo::Kernel { .. })
+    }
+
+    /// Fails once the client certificate is no longer accepted.
+    fn check_revocation(&mut self) -> io::Result<()> {
+        let Some(revocation) = &mut self.revocation else {
+            return Ok(());
+        };
+        let generation = revocation.verifier.generation();
+        if generation == revocation.seen {
+            return Ok(());
+        }
+        if let Some(cert) = &self.info.client_cert
+            && !revocation.verifier.accepts(&cert.chain)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the client certificate is no longer accepted",
+            ));
+        }
+        revocation.seen = generation;
+        Ok(())
     }
 }
 
@@ -130,20 +161,22 @@ macro_rules! tls_io {
 
 impl AsyncRead for TlsConn {
     fn poll_read(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        self.check_revocation()?;
         tls_io!(self, s => s.poll_read(cx, buf))
     }
 }
 
 impl AsyncWrite for TlsConn {
     fn poll_write(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        self.check_revocation()?;
         tls_io!(self, s => s.poll_write(cx, buf))
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -153,10 +186,11 @@ impl AsyncWrite for TlsConn {
         tls_io!(self, s => s.poll_shutdown(cx))
     }
     fn poll_write_vectored(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        self.check_revocation()?;
         tls_io!(self, s => s.poll_write_vectored(cx, bufs))
     }
     fn is_write_vectored(&self) -> bool {
@@ -439,6 +473,7 @@ pub struct TlsSetup {
 #[derive(Clone)]
 pub struct ClientAuthSetup {
     pub config: Arc<rustls::ServerConfig>,
+    verifier: Arc<ClientVerifier>,
     /// Names whose handshake asks for a certificate.
     hosts: std::collections::HashSet<String>,
     /// Every site name (others go to the default site).
@@ -456,40 +491,6 @@ impl ClientAuthSetup {
     }
 }
 
-/// Client certificates must chain to `[client_certs]` CAs (and not be
-/// revoked); clients without one are let through the handshake, and sites
-/// decide (`required` or `optional`), as nginx's `ssl_verify_client`.
-fn client_verifier(
-    certs: &crate::config::ClientCerts,
-) -> anyhow::Result<Arc<dyn rustls::server::danger::ClientCertVerifier>> {
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in CertificateDer::pem_file_iter(&certs.ca_file)
-        .with_context(|| format!("client_certs: {}", certs.ca_file.display()))?
-    {
-        roots.add(cert?)?;
-    }
-    anyhow::ensure!(
-        !roots.is_empty(),
-        "client_certs: no CA in {}",
-        certs.ca_file.display()
-    );
-    let mut crls = Vec::new();
-    for file in &certs.crl_files {
-        for crl in rustls::pki_types::CertificateRevocationListDer::pem_file_iter(file)
-            .with_context(|| format!("client_certs: {}", file.display()))?
-        {
-            crls.push(crl?);
-        }
-    }
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    Ok(
-        rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
-            .with_crls(crls)
-            .allow_unauthenticated()
-            .build()?,
-    )
-}
-
 fn client_auth(
     app: &App,
     resolver: Arc<dyn rustls::server::ResolvesServerCert>,
@@ -498,8 +499,13 @@ fn client_auth(
         return Ok(None);
     };
     let sites = &app.config.sites;
+    // Clients without a certificate are let through the handshake, and
+    // sites decide (`required` or `optional`), as nginx's `ssl_verify_client`.
+    let verifier = ClientVerifier::new(certs)?;
+    verifier.watch();
     Ok(Some(ClientAuthSetup {
-        config: rustls_config(resolver, Some(client_verifier(certs)?), &app.config.edge)?,
+        config: rustls_config(resolver, Some(verifier.clone()), &app.config.edge)?,
+        verifier,
         hosts: sites
             .iter()
             .filter(|s| s.client_certs.is_some())
@@ -669,6 +675,12 @@ impl<S: Send + 'static> Accept<TcpStream, S> for TlsAcceptor {
     fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
         let acceptor = self.clone();
         Box::pin(async move {
+            // Taken before the handshake: a list changed during it is
+            // checked again.
+            let revocation = acceptor.client_auth.as_ref().map(|auth| Revocation {
+                seen: auth.verifier.generation(),
+                verifier: auth.verifier.clone(),
+            });
             let (inner, info) = if acceptor.ktls {
                 acceptor.kernel_handshake(stream).await?
             } else {
@@ -677,6 +689,7 @@ impl<S: Send + 'static> Accept<TcpStream, S> for TlsAcceptor {
             Ok((
                 TlsConn {
                     inner,
+                    revocation: revocation.filter(|_| info.client_cert.is_some()),
                     info: Arc::new(info),
                 },
                 service,
@@ -1132,6 +1145,105 @@ mod tests {
                 "mTLS must never resume sessions ({version:?})"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_revocation_refuses_handshakes_and_open_connections() {
+        use super::super::client_certs::tests::Ca;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let ca = Ca::new("clients");
+        let client = ca.client(5);
+        let dir = wafi_common::scratch::Scratch::dir("wafi-crl-conn");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ca.pem"), &ca.pem).unwrap();
+        std::fs::write(dir.join("ca.crl"), ca.crl(&[], (2090, 1, 1))).unwrap();
+        let verifier = ClientVerifier::new(&crate::config::ClientCerts {
+            ca_file: dir.join("ca.pem"),
+            crl_files: vec![dir.join("ca.crl")],
+        })
+        .unwrap();
+
+        let cert = rcgen::generate_simple_self_signed(vec!["a.test".to_string()]).unwrap();
+        let key =
+            PrivateKeyDer::from_pem_slice(cert.signing_key.serialize_pem().as_bytes()).unwrap();
+        let certified = rustls::sign::CertifiedKey::from_der(
+            vec![cert.cert.der().clone()],
+            key,
+            &rustls::crypto::aws_lc_rs::default_provider(),
+        )
+        .unwrap();
+        let resolver = Arc::new(FixedCert(Arc::new(certified)));
+        let edge = crate::config::Edge::default();
+        let config = rustls_config(resolver, Some(verifier.clone()), &edge).unwrap();
+        let names = std::collections::HashSet::from(["a.test".to_string()]);
+        let acceptor = TlsAcceptor {
+            config: config.clone(),
+            acme: None,
+            client_auth: Some(ClientAuthSetup {
+                config,
+                verifier: verifier.clone(),
+                hosts: names.clone(),
+                known: names,
+                default: false,
+            }),
+            wait: Duration::from_secs(1),
+            ktls: false,
+        };
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![client.der.clone()],
+            PrivateKeyDer::from_pem_slice(client.key.serialize_pem().as_bytes()).unwrap(),
+        )
+        .unwrap();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connect = || async {
+            let client = async {
+                let tcp = TcpStream::connect(addr).await.unwrap();
+                let name = "a.test".try_into().unwrap();
+                connector.connect(name, tcp).await
+            };
+            let server = async {
+                let (tcp, _) = listener.accept().await.unwrap();
+                Accept::<TcpStream, ()>::accept(&acceptor, tcp, ()).await
+            };
+            let (client, server) = tokio::join!(client, server);
+            (client, server.map(|(conn, ())| conn))
+        };
+
+        let (client_a, server_a) = connect().await;
+        let (mut client_a, mut reading) = (client_a.unwrap(), server_a.unwrap());
+        let (client_b, server_b) = connect().await;
+        let (_client_b, mut writing) = (client_b.unwrap(), server_b.unwrap());
+        let mut got = [0u8; 3];
+        client_a.write_all(b"one").await.unwrap();
+        reading.read_exact(&mut got).await.unwrap();
+        writing.write_all(b"one").await.unwrap();
+
+        // Another certificate's revocation leaves the connections alone.
+        std::fs::write(dir.join("ca.crl"), ca.crl(&[9], (2090, 1, 1))).unwrap();
+        verifier.reload();
+        client_a.write_all(b"two").await.unwrap();
+        reading.read_exact(&mut got).await.unwrap();
+        writing.write_all(b"two").await.unwrap();
+
+        std::fs::write(dir.join("ca.crl"), ca.crl(&[5], (2090, 1, 1))).unwrap();
+        verifier.reload();
+        client_a.write_all(b"six").await.unwrap();
+        let denied = reading.read_exact(&mut got).await.unwrap_err();
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        let denied = writing.write_all(b"six").await.unwrap_err();
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
+        assert!(connect().await.1.is_err(), "a new handshake is refused");
     }
 
     #[test]

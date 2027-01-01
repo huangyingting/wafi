@@ -178,6 +178,19 @@ pub fn parse(der: &[u8]) -> Result<Certificate<'_>> {
     })
 }
 
+/// A DER revocation list's `nextUpdate`, as Unix seconds.
+pub fn crl_next_update(der: &[u8]) -> Result<i64> {
+    let mut outer = Reader::new(der);
+    let list = outer.expect(SEQUENCE)?;
+    outer.end()?;
+    let mut tbs = Reader::new(Reader::new(list).expect(SEQUENCE)?);
+    tbs.optional(0x02)?; // version
+    tbs.expect(SEQUENCE)?; // signature
+    tbs.expect(SEQUENCE)?; // issuer
+    time(tbs.next()?)?; // thisUpdate
+    time(tbs.next()?)
+}
+
 impl Certificate<'_> {
     /// The subject, as x509-parser wrote it.
     pub fn subject(&self) -> &str {

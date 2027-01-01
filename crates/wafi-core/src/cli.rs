@@ -371,6 +371,9 @@ pub fn check(path: PathBuf) -> anyhow::Result<()> {
                 .collect::<String>()
         );
     }
+    if let Some(certs) = &config.client_certs {
+        println!("{}", crate::edge::check_client_certs(certs)?);
+    }
     match &config.tls {
         None => println!("tls: off (plain HTTP on {})", config.listen),
         Some(Tls::Files {

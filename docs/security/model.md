@@ -92,6 +92,7 @@ flowchart TD
 | Security policy | `require_header` (the CDN's header), ordered `[[rules]]` on IP sets, countries, ASNs, paths, headers, JA4; bans; rate-limit rules; challenges | 403, 429, or a proof-of-work challenge |
 | Enforcement | Throttled clients, flagged networks, the under-attack mode, the reputation ladder; the per-IP request budget (allow-listed sources exempt) | 403, 429 or a challenge |
 | Client certificates | A site with `client_certs` on a connection that was not asked for one (HTTP/2 reused for another name, HTTP/3) | 421; 403 when `required` and none was sent |
+| Revoked client certificates | `[client_certs] crl_files`: a revoked certificate, one no list covers, or one whose list is past its next update; lists read again on change | Handshake refused; an open HTTPS connection is closed |
 | Authentication (`wafi-auth`) | API keys, OAuth/OIDC and Entra tokens, before the WAF, so unauthenticated traffic costs a key lookup or a signature check | 401 or 403 |
 | API contract (`api/`) | The site's OpenAPI or inline contract: unknown endpoints, parameter types, claim binding, sequence prerequisites, an active BOLA block | 4xx in JSON, per the contract's mode |
 | WAF head phase (`waf.rs`) | CRS and semantic rules on the method, URI, query, headers and cookies, with the scope's preset and mode | 403 (or the rule's status) |

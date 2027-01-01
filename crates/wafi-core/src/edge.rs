@@ -19,12 +19,14 @@ use tokio::net::TcpStream;
 use crate::App;
 
 mod activity;
+mod client_certs;
 mod hooks;
 mod limits;
 mod redirect;
 mod tls;
 
 pub use activity::{Activity, Connections, GuardedStream, H2Fingerprint};
+pub use client_certs::check_client_certs;
 pub(crate) use hooks::EdgeCounters;
 pub(crate) use limits::edge_limits;
 pub use limits::{ConnectionGuard, ConnectionLimiter, EdgeAcceptor};

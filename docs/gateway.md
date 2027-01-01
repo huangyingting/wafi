@@ -1062,6 +1062,19 @@ forward_client_cert = true       # Client-Cert / Client-Cert-Chain to the upstre
   prompt.
 * **Bad certificates.** A certificate that does not chain to `ca_file`,
   is expired or is revoked fails the handshake.
+* **Revocation.** `crl_files` are PEM revocation lists from your CA (or
+  CAs). With any of them configured, every certificate in the client's
+  chain must be covered by a list from its issuer: a certificate whose
+  status is unknown is refused, and so is one whose list is past its
+  `nextUpdate` (as nginx's `ssl_crl`), so publish a new list before then.
+  The gateway warns hourly from a day before. Each file must hold at least
+  one list.
+* **Reloading the lists.** The files are read again every 30 seconds and on
+  SIGHUP; replace a file by renaming a complete one over it. A file that
+  cannot be used is logged and the lists in force stay. New handshakes use
+  the new lists at once, and an open HTTPS connection whose certificate is
+  now refused is closed at its next read or write. Connections of TCP
+  proxies already open are not closed. `ca_file` is read at start.
 * **No certificate.** A request without one gets 403 on `required` sites.
 * **Coalesced connections.** A request arriving on a connection made for
   another name (HTTP/2 reuse) gets 421, so the browser opens a connection
