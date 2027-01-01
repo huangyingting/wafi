@@ -142,6 +142,11 @@ checked by the old rules and whose body arrives after the swap has its
 headers checked again. Changes to `gateway.toml` (the CRS directory, rule
 files) take effect when the gateway reloads as a new process.
 
+Each thread keeps the rule set it last used until it reads the current one, so
+a replaced rule set is freed some time after the swap, by its last holder. Its
+memory goes back to the system then: a second and again 15 seconds after the
+drop (`ext::ReleaseOnDrop`, the allocator's `mi_collect`).
+
 ### 4.2 A request through the gateway
 
 ```mermaid

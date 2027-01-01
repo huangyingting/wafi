@@ -28,7 +28,9 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use bytes::Bytes;
 use wafi_common::future::BoxFuture;
@@ -450,6 +452,43 @@ pub fn set_memory_release(release: fn()) {
 pub fn release_memory() {
     if let Some(release) = RELEASE_MEMORY.get() {
         release();
+    }
+}
+
+/// When the memory of a dropped value is released, after it: once what else
+/// is being dropped with it is gone, and again once the runtime's idle
+/// blocking thread that built it (10 s) has exited, which leaves its freed
+/// pages to be collected.
+const RELEASE_AFTER: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(15)];
+
+/// [`release_memory`] a while after it is dropped. As the last field of a
+/// value that holds much memory and is replaced as a whole (a rule set, which
+/// each thread keeps until it next reads the current one), it hands that
+/// memory back when the last holder lets go, whichever thread that is.
+pub(crate) struct ReleaseOnDrop;
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        /// One thread waits at a time; it releases for every drop before it.
+        static PENDING: AtomicBool = AtomicBool::new(false);
+        if RELEASE_MEMORY.get().is_none() || PENDING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("memory-release".into())
+            .spawn(|| {
+                let mut waited = Duration::ZERO;
+                for at in RELEASE_AFTER {
+                    std::thread::sleep(at - waited);
+                    waited = at;
+                    // A drop from here on starts a thread of its own.
+                    PENDING.store(false, Ordering::Release);
+                    release_memory();
+                }
+            });
+        if spawned.is_err() {
+            PENDING.store(false, Ordering::Release);
+        }
     }
 }
 

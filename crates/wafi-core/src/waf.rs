@@ -149,6 +149,8 @@ pub struct Waf {
     /// Whether any rule is a virtual patch's: only then is a blocked
     /// request's list of matched rules searched for one.
     patched: bool,
+    /// Last, so that it drops once the engine above is freed.
+    _release: crate::ext::ReleaseOnDrop,
 }
 
 /// Phase 1 of a request whose body is inspected later
@@ -399,6 +401,7 @@ impl Waf {
                 .any(|r| r.id.as_deref().is_some_and(patch_rule))
         });
         let waf = Self {
+            _release: crate::ext::ReleaseOnDrop,
             patched,
             engine,
             semantic: config.semantic,
