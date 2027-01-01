@@ -7,6 +7,8 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, ReadBuf};
 
+pub mod l4;
+
 /// `data` split at the first `sep`: (before, after), after empty if none.
 pub fn split(data: &[u8], sep: u8) -> (&[u8], &[u8]) {
     match data.iter().position(|&b| b == sep) {

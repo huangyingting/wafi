@@ -9,6 +9,10 @@ publish.workspace = true
 
 # Authentication for any site: API keys, OAuth 2.0 / OpenID Connect bearer
 # tokens (JWTs, introspection), the Entra ID preset, failure lockout.
+[features]
+# Hooks for the fuzz targets (fuzz/).
+test-hooks = []
+
 [dependencies]
 wafi-core = { path = "../wafi-core" }
 wafi-http.workspace = true

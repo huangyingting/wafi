@@ -16,6 +16,10 @@ bytes = "1"
 # WaFi's HTTP message model and body traits.
 wafi-http-types = { path = "../../wafi-http-types" }
 tokio = { version = "1", features = ["rt", "io-util", "sync", "time", "macros"] }
+# The QUIC client and server of fuzz_h3_server, and its certificate.
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rcgen = "0.14"
 
 [[bin]]
 name = "fuzz_h1_request"
@@ -76,6 +80,13 @@ bench = false
 [[bin]]
 name = "fuzz_h1_server"
 path = "fuzz_targets/fuzz_h1_server.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_h3_server"
+path = "fuzz_targets/fuzz_h3_server.rs"
 test = false
 doc = false
 bench = false

@@ -926,6 +926,19 @@ fn fields(headers: &HeaderMap, body: &[u8], wanted: &[&[String]]) -> Option<Vec<
     Some(found)
 }
 
+/// For the fuzz targets: what [`fields`] reads at two selectors.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn fuzz_fields(
+    headers: &HeaderMap,
+    body: &[u8],
+    username: &str,
+    password: &str,
+) -> anyhow::Result<Option<Vec<Option<String>>>> {
+    let (username, password) = (selector(username)?, selector(password)?);
+    Ok(fields(headers, body, &[&username, &password]))
+}
+
 /// The string (or number) at `path` of a JSON document, keys compared without
 /// case (as some decoders do): `Some(None)` absent, `None` unreadable.
 fn member(root: &Value, path: &[String]) -> Option<Option<String>> {

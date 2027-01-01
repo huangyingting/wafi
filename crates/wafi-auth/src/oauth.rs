@@ -530,6 +530,29 @@ impl Validator {
         Ok(Arc::new(Self { entries, http }))
     }
 
+    /// For the fuzz targets: gives provider `name` the keys of a JWKS
+    /// document, as a fetch would, and holds off refreshing.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn fuzz_set_keys(&self, name: &str, jwks: &[u8]) -> usize {
+        let Some(set) = self
+            .entries
+            .iter()
+            .find(|e| e.provider.name == name)
+            .and_then(|e| e.keys.as_ref())
+        else {
+            return 0;
+        };
+        let Ok(jwks) = wafi_common::json::from_slice::<Jwks>(jwks) else {
+            return 0;
+        };
+        let keys: Vec<Key> = jwks.keys.iter().filter_map(Key::from_jwk).collect();
+        let count = keys.len();
+        *set.last_refresh.lock().unwrap() = Some(Instant::now());
+        set.keys.store(Arc::new(keys));
+        count
+    }
+
     pub fn providers(&self) -> impl Iterator<Item = &Provider> {
         self.entries.iter().map(|e| &e.provider)
     }
