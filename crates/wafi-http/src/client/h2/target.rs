@@ -88,6 +88,7 @@ pub(super) fn parse_client_uri(
         is_https,
         host: raw_host.to_ascii_lowercase(),
         port,
+        address: None,
     };
     let target = RequestTarget {
         scheme: if is_https {

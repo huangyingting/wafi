@@ -952,8 +952,10 @@ Proxy behaviour:
   fails or answers nothing keeps the addresses found last; after
   `max_stale_secs` of that the name is resolved per connection again.
   Link-local, cloud-metadata and other addresses the gateway never connects
-  to are left out. Addresses weigh the same (`lb.weights` is refused), and
-  gRPC sites cannot use it. DNS SRV records are not read.
+  to are left out. Addresses weigh the same (`lb.weights` is refused). On a
+  `grpc` site each call goes to one of the addresses, over an HTTP/2
+  connection of that address (so a headless service's calls are balanced
+  call by call). DNS SRV records are not read.
   `GET /admin/v1/debug/upstreams` lists the addresses; the health gauge stays per
   configured upstream (1 while any of its addresses passes).
 * A route's path is kept unless the route sets `strip_prefix`. An upstream

@@ -1,6 +1,7 @@
 //! Active health checks of proxy sites' upstreams.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -68,6 +69,7 @@ async fn route_checks(
                 (
                     tls.as_ref().map_or(grpc, |t| &t.grpc),
                     format!("{}/grpc.health.v1.Health/Check", upstream.base),
+                    upstream.address(),
                     question.clone(),
                 )
             });
@@ -83,8 +85,8 @@ async fn route_checks(
             async move {
                 let probe = async {
                     match (grpc, http) {
-                        (Some((client, url, question)), _) => {
-                            grpc_health(client, url, question).await
+                        (Some((client, url, address, question)), _) => {
+                            grpc_health(client, url, address, question).await
                         }
                         (None, Some(probe)) => probe.run(&check.expected_status).await,
                         (None, None) => Err("no probe".to_string()),
@@ -230,7 +232,12 @@ const SERVING: [u8; 7] = [0, 0, 0, 0, 2, 0x08, 0x01];
 
 /// `grpc.health.v1.Health/Check`: passes when the call succeeds and the
 /// answer is `SERVING`.
-async fn grpc_health(client: &GrpcClient, url: String, question: Bytes) -> Result<(), String> {
+async fn grpc_health(
+    client: &GrpcClient,
+    url: String,
+    address: Option<IpAddr>,
+    question: Bytes,
+) -> Result<(), String> {
     let request = wafi_http_types::Request::post(url)
         .version(Version::HTTP_2)
         .header(header::CONTENT_TYPE, "application/grpc")
@@ -238,7 +245,10 @@ async fn grpc_health(client: &GrpcClient, url: String, question: Bytes) -> Resul
         .header(header::USER_AGENT, AGENT)
         .body(Body::from(question))
         .map_err(|e| e.to_string())?;
-    let response = client.request(request).await.map_err(|e| e.to_string())?;
+    let response = client
+        .request_at(request, address)
+        .await
+        .map_err(|e| e.to_string())?;
     let (head, mut body) = response.into_parts();
     if head.status != 200 {
         return Err(format!("status {}", head.status));

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -30,6 +31,8 @@ pub(super) struct PoolKey {
     pub(super) is_https: bool,
     pub(super) host: String,
     pub(super) port: u16,
+    /// Dialled instead of resolving `host` ([`H2Client::request_at`]).
+    pub(super) address: Option<IpAddr>,
 }
 
 #[derive(Clone)]
@@ -112,9 +115,44 @@ impl H2Client {
         B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        let (key, connect_host, target) = parse_client_uri(req.uri())?;
+        self.request_at(req, None).await
+    }
+
+    /// [`request`](Self::request) on a connection to `address`, the server
+    /// still named by the URI (TLS name and `:authority`), as
+    /// [`Origin::at`](crate::client::h1::Origin::at) does for HTTP/1.1.
+    /// Connections are pooled per address, and a resolver is still asked
+    /// about it.
+    pub async fn request_at<B>(
+        &self,
+        req: Request<B>,
+        address: Option<IpAddr>,
+    ) -> Result<Response<H2ClientBody>, H2ClientError>
+    where
+        B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let (mut key, connect_host, target) = parse_client_uri(req.uri())?;
+        key.address = address;
         let (conn, permit) = self.acquire_connection(&key, &connect_host).await?;
         conn.send_with_permit(req, target, permit).await
+    }
+
+    /// Drops the connections (idle ones close) and entries nothing uses any
+    /// more, such as those of addresses that have gone.
+    fn forget_unused(&self) {
+        let idle_timeout = self.inner.config.pool_idle_timeout;
+        let mut pool = self
+            .inner
+            .pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.retain(|_, entry| {
+            entry
+                .conns
+                .retain(|c| c.is_usable() && !c.shared.is_idle_expired(idle_timeout));
+            entry.dialing.is_some() || !entry.conns.is_empty()
+        });
     }
 
     async fn acquire_connection(
@@ -207,6 +245,8 @@ impl H2Client {
                     }
                 },
                 Action::Dial(tx) => {
+                    // A new connection is rare: the time to tidy.
+                    self.forget_unused();
                     let mut guard = DialGuard {
                         inner: self.inner.clone(),
                         key: key.clone(),
@@ -244,11 +284,14 @@ impl H2Client {
         let tls = self.inner.tls.clone();
         let resolver = self.inner.resolver.clone();
         let host_owned = connect_host.to_string();
+        let dialled = key
+            .address
+            .map_or_else(|| host_owned.clone(), |address| address.to_string());
 
         let fut = async move {
             let tcp = if let Some(resolver) = resolver {
                 let ips = resolver
-                    .resolve(&host_owned)
+                    .resolve(&dialled)
                     .await
                     .map_err(H2ClientError::Connect)?;
                 let mut last_err = None;
@@ -271,7 +314,7 @@ impl H2Client {
                     }
                 }
             } else {
-                TcpStream::connect((host_owned.as_str(), port))
+                TcpStream::connect((dialled.as_str(), port))
                     .await
                     .map_err(H2ClientError::Connect)?
             };

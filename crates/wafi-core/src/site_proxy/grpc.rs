@@ -941,7 +941,16 @@ pub(super) async fn grpc(
         &mut headers,
     );
     let in_flight = crate::balance::InFlight::new(upstream);
-    let sent = forward(client, &url, req, headers, site.max_body_bytes, limits).await;
+    let sent = forward(
+        client,
+        &url,
+        upstream.address(),
+        req,
+        headers,
+        site.max_body_bytes,
+        limits,
+    )
+    .await;
     if let Some((tracer, span)) = span {
         tracer.finish_client(span, sent.as_ref().ok().map(|r| r.status().as_u16()), 0);
     }

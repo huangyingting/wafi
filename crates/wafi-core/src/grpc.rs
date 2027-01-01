@@ -10,6 +10,7 @@
 //! `max_body_bytes`. With `grpc_web`, gRPC-Web is translated to all this
 //! ([`web`]).
 
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -151,13 +152,14 @@ const CLIENT_HELD_BACK: Duration = Duration::from_secs(1);
 /// A wait that never runs out.
 const NO_LIMIT: Duration = Duration::from_secs(365 * 24 * 3600);
 
-/// Send `req` to `url` (the upstream's base and the request's path) and
-/// stream the answer back. `max_message`: the largest message accepted
+/// Send `req` to `url` (the upstream's base and the request's path), at
+/// `address` when discovery found it, and stream the answer back. `max_message`: the largest message accepted
 /// from the client. The answer is cut with `DEADLINE_EXCEEDED` when
 /// `limits` run out.
 pub async fn forward(
     client: &GrpcClient,
     url: &str,
+    address: Option<IpAddr>,
     req: Request,
     mut headers: HeaderMap,
     max_message: usize,
@@ -195,7 +197,7 @@ pub async fn forward(
         ));
     }
     let response = crate::upload::within(
-        client.request(upstream),
+        client.request_at(upstream, address),
         &upload,
         limits.first_byte,
         limits.idle.unwrap_or(NO_LIMIT),
@@ -400,6 +402,7 @@ mod tests {
         forward(
             &client,
             url,
+            None,
             Request::new(body),
             HeaderMap::new(),
             1024,
@@ -526,6 +529,7 @@ mod tests {
         let (code, message, _) = forward(
             &client,
             &url,
+            None,
             req,
             HeaderMap::new(),
             1024,
@@ -563,6 +567,7 @@ mod tests {
             let (code, message, upstream_failed) = forward(
                 &default_client(Duration::from_secs(5)).unwrap(),
                 &url,
+                None,
                 Request::new(Body::new(Held(pieces))),
                 HeaderMap::new(),
                 1024,

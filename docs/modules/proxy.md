@@ -399,7 +399,9 @@ Adaptive refusals do not queue.
 
 With `discovery`, each address of an upstream's name is an upstream of its
 own, with its own health, circuit and limits. TLS and `Host` still use the
-name.
+name. gRPC calls and health checks dial the address too
+(`H2Client::request_at`), with an HTTP/2 connection pool per address; a dial
+drops the pooled connections of addresses that are gone.
 
 ```mermaid
 flowchart TD

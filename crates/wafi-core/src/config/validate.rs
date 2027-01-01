@@ -594,8 +594,6 @@ impl Config {
         for discovery in found {
             discovery.check()?;
             ensure!(kind == SiteKind::PROXY, "discovery is for proxy sites");
-            // gRPC dials by name, and weights are per configured upstream.
-            ensure!(!site.grpc, "discovery is not for grpc sites");
         }
         ensure!(
             site.routes

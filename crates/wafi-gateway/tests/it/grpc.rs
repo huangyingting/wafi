@@ -563,8 +563,8 @@ async fn reports_an_unreachable_upstream() {
 /// An h2c server that answers `grpc.health.v1.Health/Check` for `test.Echo`
 /// with `status` (0: the health service is not implemented) and any other
 /// call with `name`.
-async fn health_server(name: &'static str, status: Arc<AtomicU8>) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+async fn health_server(listen: &str, name: &'static str, status: Arc<AtomicU8>) -> SocketAddr {
+    let listener = TcpListener::bind(listen).await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         loop {
@@ -618,8 +618,8 @@ async fn health_server(name: &'static str, status: Arc<AtomicU8>) -> SocketAddr 
 #[tokio::test]
 async fn grpc_sites_are_checked_with_the_health_protocol() {
     let (one, two) = (Arc::new(AtomicU8::new(1)), Arc::new(AtomicU8::new(2)));
-    let first = health_server("one", one.clone()).await;
-    let second = health_server("two", two.clone()).await;
+    let first = health_server("127.0.0.1:0", "one", one.clone()).await;
+    let second = health_server("127.0.0.1:0", "two", two.clone()).await;
     let site = format!(
         "[[sites]]\nname = \"grpc\"\nhosts = [\"grpc.test\"]\nkind = \"proxy\"\n\
          upstreams = [\"http://{first}\", \"http://{second}\"]\ngrpc = true\n\
@@ -657,6 +657,82 @@ async fn grpc_sites_are_checked_with_the_health_protocol() {
     until(&["one", "two"]).await;
     one.store(0, Ordering::SeqCst);
     until(&["two"]).await;
+}
+
+/// A DNS server answering A queries with 127.0.0.1 and 127.0.0.2.
+async fn two_addresses() -> SocketAddr {
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = udp.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, from)) = udp.recv_from(&mut buf).await {
+            let mut end = 12;
+            while end < n && buf[end] != 0 {
+                end += 1 + usize::from(buf[end]);
+            }
+            let a = u16::from_be_bytes([buf[end + 1], buf[end + 2]]) == 1;
+            let count = if a { 2 } else { 0 };
+            let mut out = buf[..2].to_vec();
+            out.extend_from_slice(&[0x81, 0x80, 0, 1, 0, count, 0, 0, 0, 0]);
+            out.extend_from_slice(&buf[12..end + 5]);
+            for last in 1..=count {
+                out.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 127, 0, 0, last]);
+            }
+            let _ = udp.send_to(&out, from).await;
+        }
+    });
+    addr
+}
+
+/// A gRPC site's calls are spread over every address of an upstream's name,
+/// each checked and dialled on its own.
+#[tokio::test]
+async fn calls_are_balanced_over_the_addresses_of_one_name() {
+    let (one, two) = (Arc::new(AtomicU8::new(1)), Arc::new(AtomicU8::new(1)));
+    let first = health_server("127.0.0.1:0", "one", one.clone()).await;
+    let second = format!("127.0.0.2:{}", first.port());
+    health_server(&second, "two", two.clone()).await;
+    let site = format!(
+        "[[sites]]\nname = \"grpc\"\nhosts = [\"grpc.test\"]\nkind = \"proxy\"\n\
+         upstreams = [\"http://svc.internal:{}\"]\ngrpc = true\ndiscovery = {{}}\n\
+         health_check = {{ interval_secs = 1, fails = 1, passes = 1, service = \"test.Echo\" }}\n",
+        first.port()
+    );
+    let gw = gateway(&site, first).await;
+    let dns = wafi_core::dns::CachingResolver::with_resolver(
+        wafi_core::dns::Resolver::new(vec![two_addresses().await]),
+        Duration::from_secs(1),
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        None,
+    );
+    let site = gw.app.sites.all().into_iter().next().unwrap();
+    let found = site.routes[0].upstreams.discovered().unwrap();
+    found.refresh(&dns).await;
+    assert_eq!(site.routes[0].upstreams.len(), 2);
+    tokio::spawn(wafi_core::probes::health_checks(
+        gw.app.proxy_client.clone(),
+        gw.app.upstream.clone(),
+        gw.app.grpc.clone(),
+        site.clone(),
+        gw.app.metrics.upstream_healthy.clone(),
+    ));
+    let answers = || async {
+        let mut names = std::collections::BTreeSet::new();
+        for _ in 0..4 {
+            let (out, _) = timed(gw.addr, "/test.Echo/Name", &[b"x"], Duration::ZERO, &[]).await;
+            names.extend(out.messages);
+        }
+        names.into_iter().collect::<Vec<_>>()
+    };
+    assert_eq!(answers().await, ["one", "two"]);
+    // The address that fails its checks is left out.
+    two.store(2, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while answers().await != ["one"] {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 /// A private CA (file), a server certificate for 127.0.0.1 and a client
