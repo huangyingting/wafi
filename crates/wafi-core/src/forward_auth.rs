@@ -31,11 +31,11 @@ pub fn excluded(auth: &ForwardAuth, raw_path: &str) -> bool {
     crate::paths::under_any(&auth.exclude_paths, raw_path)
 }
 
-/// Remove the headers only the service may set: a client must not pass as
-/// a signed-in user by sending them.
+/// Remove the headers only the service may set, in any spelling: a client
+/// must not pass as a signed-in user by sending them.
 pub fn strip_identity(auth: &ForwardAuth, headers: &mut HeaderMap) {
     for name in &auth.copy_headers {
-        headers.remove(name.as_str());
+        crate::identity_headers::remove_spellings(headers, name);
     }
 }
 
@@ -69,6 +69,10 @@ pub async fn check(
         header::EXPECT,
     ] {
         headers.remove(name);
+    }
+    // The service is told these by the gateway alone.
+    for name in ["x-forwarded-method", "x-forwarded-uri"] {
+        crate::identity_headers::remove_spellings(&mut headers, name);
     }
     headers.insert(
         HeaderName::from_static("x-forwarded-method"),

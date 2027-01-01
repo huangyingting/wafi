@@ -309,6 +309,14 @@ impl Ops {
             && self.remove.is_empty()
     }
 
+    /// Drop what a client sent under any spelling (`_` and `-` alike) of a
+    /// name these rules set or remove.
+    pub(crate) fn drop_spellings(&self, headers: &mut HeaderMap) {
+        for name in self.set.iter().map(|(name, _)| name).chain(&self.remove) {
+            crate::identity_headers::remove_spellings(headers, name.as_str());
+        }
+    }
+
     /// Remove, then set, add, and set what is missing.
     pub fn apply(&self, headers: &mut HeaderMap, vars: &Vars) {
         for name in &self.remove {
@@ -856,6 +864,8 @@ pub fn apply_request(
     headers: &mut HeaderMap,
     vars: &Vars,
 ) {
+    site.rules.headers.request.drop_spellings(headers);
+    route.headers.request.drop_spellings(headers);
     site.rules.headers.request.apply(headers, vars);
     route.headers.request.apply(headers, vars);
 }

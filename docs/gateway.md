@@ -846,6 +846,13 @@ Proxy behaviour:
   Symfony route on them, past the path the rules saw), and client
   certificate headers (`X-Forwarded-Client-Cert`, `X-SSL-Client-Cert`,
   ...).
+* Every name the gateway sets or removes on the way to a backend is also
+  removed in its `_` spellings (`X_Forwarded_For` beside
+  `X-Forwarded-For`), which CGI, WSGI, Rack and PHP read as the same
+  variable: the headers above, `X-WaFi-Principal` and `-Principal-Name`,
+  `forward_auth`'s `copy_headers`, the `upstream_auth` and `origin_auth`
+  headers and the names `headers.request` sets or removes. HTTP/2 request
+  trailers lose them too.
 * Identity headers, by which an authenticating proxy tells an application
   who the user is (`Remote-User`, `X-Forwarded-User`, ...), are removed
   from client requests; `forward_auth` sets its own after that (see
@@ -1301,7 +1308,8 @@ Security details:
 
 * The check runs before the request body is read. Unauthenticated requests
   are refused before their body is read or inspected.
-* Clients cannot send `copy_headers` themselves; theirs are removed, on
+* Clients cannot send `copy_headers` themselves; theirs are removed, in
+  `-` and `_` spellings, on
   excluded paths too.
 * `exclude_paths` are compared on the decoded, dot-segment-resolved path,
   and only on whole path segments. `/public/../admin` and

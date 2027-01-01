@@ -126,6 +126,27 @@ pub(crate) fn same_name(name: &[u8], entry: &[u8]) -> bool {
         })
 }
 
+/// Remove `name` under every spelling a CGI application reads as it (any
+/// case, `_` and `-` alike), so that what the gateway then sets, or leaves
+/// out, under `name` is all a backend sees.
+pub(crate) fn remove_spellings(headers: &mut HeaderMap, name: &str) {
+    let fold = |c: u8| match c {
+        b'_' => b'-',
+        c => c.to_ascii_lowercase(),
+    };
+    let found: Vec<HeaderName> = headers
+        .keys()
+        .filter(|k| {
+            let k = k.as_str().as_bytes();
+            k.len() == name.len() && k.iter().zip(name.bytes()).all(|(&a, b)| fold(a) == fold(b))
+        })
+        .cloned()
+        .collect();
+    for name in &found {
+        headers.remove(name);
+    }
+}
+
 /// Whether `name` is an identity header that `trusted` does not name.
 #[inline]
 pub fn is_untrusted(name: &str, trusted: &[HeaderName]) -> bool {

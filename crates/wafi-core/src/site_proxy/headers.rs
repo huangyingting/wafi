@@ -27,7 +27,6 @@ pub(crate) const HOP_BY_HOP: &[&str] = &[
     "upgrade",
 ];
 /// Client-supplied forwarding headers are replaced, never trusted.
-#[cfg(test)]
 const FORWARDING: &[&str] = &[
     "forwarded",
     "x-forwarded-for",
@@ -96,9 +95,12 @@ fn is_hop_by_hop(n: &str) -> bool {
     }
 }
 
+/// Whether a client's header `n` must not reach a backend: a forwarding
+/// header, or a `_` spelling of one or of the principal's headers (CGI,
+/// WSGI, Rack and PHP read both spellings as one variable).
 #[inline]
 fn is_forwarding(n: &str) -> bool {
-    match n.as_bytes().first().copied() {
+    let exact = match n.as_bytes().first().copied() {
         Some(b'x') => matches!(
             n,
             "x-forwarded-for"
@@ -120,8 +122,22 @@ fn is_forwarding(n: &str) -> bool {
         Some(b'c') => matches!(n, "client-cert" | "client-cert-chain"),
         Some(b'f') => matches!(n, "forwarded" | "front-end-https"),
         Some(b's') => n == "ssl-client-cert",
-        _ => false,
-    }
+        _ => return false,
+    };
+    exact || (n.as_bytes().contains(&b'_') && is_gateway_name(n))
+}
+
+/// Whether `n`, in either spelling, is a header only the gateway sends to a
+/// backend on any site: a forwarding header or the principal's.
+#[cold]
+fn is_gateway_name(n: &str) -> bool {
+    FORWARDING
+        .iter()
+        .chain(&[
+            crate::ext::PRINCIPAL_HEADER,
+            crate::ext::PRINCIPAL_NAME_HEADER,
+        ])
+        .any(|name| crate::identity_headers::same_name(n.as_bytes(), name.as_bytes()))
 }
 
 #[inline]
@@ -199,7 +215,8 @@ pub(crate) fn strip_client_headers_for_dispatch(
 }
 
 /// Trailers follow the body, so they are filtered as it is read: the
-/// untrusted identity names and what `forward_auth` sets. HTTP/2 passes
+/// untrusted identity names and those the gateway sets or removes
+/// ([`strip_gateway_names`]). HTTP/2 passes
 /// trailers on; HTTP/3 drops them today and is filtered all the same; an
 /// HTTP/1.1 body yields none.
 fn strip_client_trailers(req: &mut Request, site: &Arc<Site>, mark: Option<&Arc<LeakCheck>>) {
@@ -213,13 +230,37 @@ fn strip_client_trailers(req: &mut Request, site: &Arc<Site>, mark: Option<&Arc<
     let body = std::mem::take(req.body_mut());
     *req.body_mut() = body.map_trailers(move |trailers| {
         crate::identity_headers::strip_untrusted(trailers, &site.trusted_identity_headers);
-        if let Some(auth) = &site.forward_auth {
-            crate::forward_auth::strip_identity(auth, trailers);
-        }
+        strip_gateway_names(&site, trailers);
         if let Some(mark) = &mark {
             mark.unmark(trailers);
         }
     });
+}
+
+/// Remove, in any spelling, every name the gateway sets or removes for a
+/// backend of `site`.
+fn strip_gateway_names(site: &Site, trailers: &mut HeaderMap) {
+    let found: Vec<HeaderName> = trailers
+        .keys()
+        .filter(|n| is_gateway_name(n.as_str()))
+        .cloned()
+        .collect();
+    for name in &found {
+        trailers.remove(name);
+    }
+    if let Some(auth) = &site.forward_auth {
+        crate::forward_auth::strip_identity(auth, trailers);
+    }
+    if let Some(origin) = &site.origin_auth {
+        crate::identity_headers::remove_spellings(trailers, origin.header.as_str());
+    }
+    site.rules.headers.request.drop_spellings(trailers);
+    for route in &site.routes {
+        if let Some(auth) = &route.auth {
+            crate::identity_headers::remove_spellings(trailers, auth.header().as_str());
+        }
+        route.headers.request.drop_spellings(trailers);
+    }
 }
 
 /// Strip client-nominated hop-by-hop headers listed in `Connection` at ingress,
@@ -521,6 +562,7 @@ pub(super) async fn add_credentials(
     match credentials.headers(app, method, url).await {
         Ok(credentials) => {
             for (name, value) in credentials {
+                crate::identity_headers::remove_spellings(headers, name.as_str());
                 headers.insert(name, value);
             }
             true
@@ -689,6 +731,7 @@ pub(super) fn sign_origin(site: &Site, headers: &mut HeaderMap, method: &str, ta
         .unwrap_or("")
         .to_string();
     let value = origin.value(method, &host, path, crate::security::state::now());
+    crate::identity_headers::remove_spellings(headers, origin.header.as_str());
     headers.insert(origin.header.clone(), value);
 }
 
@@ -732,6 +775,11 @@ mod tests {
         }
         for &h in FORWARDING {
             assert!(is_forwarding(h), "missing forwarding: {h}");
+            let underscored = h.replace('-', "_");
+            assert!(is_forwarding(&underscored), "missing: {underscored}");
+        }
+        for h in ["x_wafi_principal", "x-wafi_principal-name"] {
+            assert!(is_forwarding(h), "missing: {h}");
         }
         for normal in [
             "host",
@@ -743,6 +791,11 @@ mod tests {
             "authorization",
             "x-request-id",
             "cache-control",
+            "x_request_id",
+            "x_forwarded_fors",
+            // The gateway's own, set before these are filtered.
+            "x-wafi-principal",
+            "x-wafi-principal-name",
         ] {
             assert!(
                 !is_hop_by_hop(normal),
