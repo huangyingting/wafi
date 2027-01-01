@@ -5,11 +5,11 @@ come out as they do. It is for readers who want the current standing of
 WaFi against the mainstream reverse proxies and WAFs without reading every
 scenario.
 
-- The latest full run is **2026-12-29** (build `53cf06c`): [the current
-  results](#current-the-evaluation-of-2026-12-29).
-- Earlier runs (2026-12-28 and the first comparison of 2026-12-27) are kept
-  under [History](#history) for comparison; their builds predate changes
-  described below.
+- The latest proxy comparison is **v0.2.0, 2027-01-01**: [the current
+  results](#current-v020-the-proxy-comparison-of-2027-01-01).
+- The latest full evaluation (28 scenarios) is **2026-12-29** (build
+  `53cf06c`). It and earlier runs are kept under [History](#history); their
+  builds predate changes described below.
 
 Related documents: what each scenario measures, how to run it and every
 scenario's detailed results: [evaluation.md](evaluation.md). How to repeat
@@ -20,7 +20,7 @@ own, against libmodsecurity and Coraza:
 
 **How to read the numbers.** Each run measures every engine of a scenario
 on one *rig* (three Azure Spot VMs: a client, the proxy under test on a
-D4s_v5 with 4 vCPU Xeon Platinum 8370C, and a backend; evaluation.md,
+D4s_v5 or D4ds_v5 with 4 vCPU Xeon Platinum 8370C, and a backend; evaluation.md,
 "Where measurements run"). Rigs of the same size differ by up to about 20%,
 so compare engines within a scenario, and compare runs through the
 calibration rows or `report.py --compare` (evaluation.md, "Comparing two
@@ -29,7 +29,254 @@ OpenSSL 3.0.13), Envoy 1.40 (release binary), Caddy 2.11 (built with
 coraza-caddy); with a WAF, every engine runs OWASP CRS 4.32 at paranoia
 level 1 (Envoy's Coraza WebAssembly filter carries its own CRS 4.14).
 
-## Current: the evaluation of 2026-12-29
+## Current: v0.2.0, the proxy comparison of 2027-01-01
+
+The released `wafi-gateway` 0.2.0 (the x86-64 package: static musl, built
+with profile-guided optimisation; checksum and attestation verified) against
+nginx 1.24, HAProxy 2.8, Envoy 1.40 and Caddy 2.11, every engine on one rig
+(D4ds_v5 proxy, Xeon Platinum 8370C; nginx calibration 91,356 requests/s),
+30 s a measurement after 5 s of warm-up. It is the proxy comparison's
+workloads, not the 28-scenario evaluation (the latest of those is
+[2026-12-29](#the-evaluation-of-2026-12-29-53cf06c), under History).
+Repeat it with `scripts/perf/proxies/release.sh proxies v0.2.0`. Results:
+`~/wafi-work/machines/20270101-125527-5d21/`.
+
+**Plain proxying**, requests/s (CPU µs a request):
+
+| workload | WaFi | nginx | HAProxy | Envoy | Caddy |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| HTTP/1.1, 1 KiB, 256 connections | **109,127** (37) | 81,394 (49) | 94,252 (42) | 33,149 (121) | 20,880 (189) |
+| HTTP/1.1, 16 KiB | **65,583** (61) | 45,461 (88) | 45,850 (87) | 24,688 (162) | 16,126 (246) |
+| new TLS connection a request, 1 KiB | **11,427** (320) | 5,656 (679) | 5,580 (715) | 7,406 (512) | 5,910 (668) |
+| HTTP/2, 1 KiB, 64 connections | **126,879** (32) | 108,407 (37) | 123,926 (32) | 35,074 (114) | 13,908 (285) |
+
+**Large and slow:** downloads of 1 and 16 MiB are limited by the network for
+every engine (about 1,411 and 88 requests/s; WaFi spends the least CPU a
+request). 1 MiB uploads: WaFi 1,413/s, Envoy 1,407, HAProxy 1,412, Caddy
+1,409, nginx 1,246. With 10,000 connections on a 1 s upstream every engine
+keeps up (8,400–8,800/s); peak memory: HAProxy 299 MiB, WaFi 370, nginx
+399, Envoy 564, Caddy 1,458.
+
+**Latency at a fixed rate** (wrk2, p99 ms):
+
+| requests/s | WaFi | nginx | HAProxy | Envoy | Caddy |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 5,000 | 2.62 | 3.05 | 2.69 | 3.06 | 3.04 |
+| 20,000 | 2.78 | 2.71 | 2.77 | 6.35 | 26.5 |
+| 50,000 | 3.16 | 3.29 | 3.33 | saturated at 31k | saturated at 22k |
+| 80,000 | **4.44** | 958 | 11.99 | saturated | saturated |
+
+**With the WAF** (CRS 4.32 at paranoia level 1, blocking; WaFi's semantic
+rules off), requests/s (CPU µs a request):
+
+| request | WaFi | nginx + ModSecurity | Envoy + Coraza | Caddy + Coraza |
+| --- | ---: | ---: | ---: | ---: |
+| GET | **32,084** (125) | 909 (4,400) | 1,038 (3,850) | 995 (4,016) |
+| form | **25,496** (157) | 917 (4,362) | 1,023 (3,910) | 890 (4,485) |
+| JSON | **29,257** (137) | 945 (4,233) | 975 (4,098) | 902 (4,430) |
+| JSON 2 KB | **19,047** (210) | 185 (21,622) | 258 (15,504) | 123 (31,935) |
+| multipart | **21,414** (187) | 1,274 (3,140) | 991 (4,036) | 1,034 (3,861) |
+| SQL injection, refused | **21,658** (182) | 1,369 (2,922) | 1,466 (2,660) | 1,331 (2,999) |
+| XSS, refused | **20,684** (191) | 1,161 (3,445) | 1,043 (3,758) | 1,175 (3,397) |
+
+p99 at 256 connections: WaFi 10–16 ms, the others 0.2–2 s. Idle memory with
+the CRS loaded: Caddy 94 MiB, WaFi 95, nginx 329, Envoy 384.
+
+**1 MiB bodies through the WAF:**
+
+- A multipart file, inspected and forwarded: WaFi 1,217/s, Caddy 182,
+  nginx 73. Envoy refused every one (1,126/s), so its number is not
+  comparable.
+- A raw body over the WAF's limit, refused: WaFi 4,170/s, Envoy 1,601,
+  nginx 77 (it reads the body first), Caddy completed none. On about a
+  third of WaFi's requests the load tool saw a connection error instead of
+  the refusal: WaFi answers and closes while the client is still sending
+  (nginx waits: lingering close). Earlier builds did the same.
+
+**Detection** (the CRS 4.32 regression corpus, paranoia level 4 with the
+corpus's settings, anomaly threshold 1; Envoy carries CRS 4.14):
+
+| engine | attack tests blocked | benign tests passed |
+| --- | ---: | ---: |
+| WaFi | **4,203 / 4,225 (99.48%)** | 404 / 1,118 (36.14%) |
+| Caddy + Coraza | 4,200 / 4,225 (99.41%) | 402 / 1,118 (35.96%) |
+| nginx + ModSecurity | 4,199 / 4,225 (99.38%) | 342 / 1,118 (30.59%) |
+| Envoy + Coraza | 3,193 / 3,233 (98.76%) | 183 / 643 (28.46%) |
+
+At this setting any matching rule blocks, so most benign tests are refused by
+every engine; the benign column compares engines, not a deployment's false
+positives. (WaFi's first replay was lost to a fault in the test tool, fixed
+since: go-ftw treated a connection the server had closed after refusing a
+large upload as a failure of every later request.)
+
+**Under attack**: 1,000 legitimate requests/s, each on a new connection;
+requests served per second and their p99:
+
+| attack | WaFi | nginx | HAProxy | Envoy | Caddy |
+| --- | --- | --- | --- | --- | --- |
+| HTTP/1.1 flood | 999, 5 ms | 999, 8 ms | 999, 7 ms | 999, 15 ms | 995, 643 ms |
+| new-TLS flood | **766**, 9.5 s | 333, 20 s | 310, 21 s | 424, 17 s | 284, 22 s |
+| slowloris / slow POST | 999, 3 ms | 999, 3 ms | 999, 3–56 ms | 999, 3–8 ms | 999, 5–431 ms |
+| HTTP/2 rapid reset | **999, 3 ms** | 305, 22 s | 999, 10 ms | 391, 18 s | 175, 25 s |
+| HPACK bomb | **999, 17 ms** | 908, 3.7 s | 999, 29 ms | 115, 26 s | 991, 4 ms |
+| CONTINUATION / PING / SETTINGS | 999, 3 ms | 993–998, 0.2–0.7 s | 991–999, 3–22 ms | 999, 3 ms | 240–999, up to 23 s |
+
+**Against v0.1.0** (the same kit on another rig on 2026-12-31, nginx
+calibration 93,695): WaFi's plain CPU a request is level on HTTP/1.1 (37.0 →
+36.6 µs at 1 KiB, 61.6 → 61.0 at 16 KiB) and 5–6% higher on new TLS
+connections and HTTP/2 (305 → 320, 29.8 → 31.5; one run each). With the WAF
+it is 2–13% higher (GET 122 → 125, form 146 → 157, JSON 127 → 137, SQL
+injection 162 → 183 µs): the features measured before the release
+([dev against v0.1.0](#dev-against-v010-2027-01-01)), whose fixes landed
+after it.
+
+### `dev` after v0.2.0
+
+`dev` at `4753955` (with those fixes) against the v0.2.0 tag, both built
+from source with profile-guided optimisation, taking turns on one rig
+(`scripts/perf/proxies/ab.sh ab v0.2.0`; medians of four 20 s runs each):
+
+| workload | v0.2.0 req/s | dev req/s | v0.2.0 CPU µs | dev CPU µs |
+| --- | ---: | ---: | ---: | ---: |
+| HTTP/1.1, 1 KiB | 107,576 | 102,512 | 37.2 | 39.0 |
+| HTTP/1.1, 16 KiB | 62,584 | 60,106 | 63.9 | 66.0 |
+| new TLS connection a request | 10,857 | 10,774 | 308.0 | 312.1 |
+| HTTP/2, 1 KiB | 131,810 | 129,178 | 30.1 | 30.7 |
+| WAF: GET | 29,708 | 31,270 | 134.6 | 127.9 |
+| WAF: form | 24,177 | 25,314 | 165.4 | 158.0 |
+| WAF: JSON | 26,998 | 28,220 | 148.2 | 141.8 |
+| WAF: JSON 2 KB | 18,251 | 19,198 | 219.2 | 208.4 |
+| WAF: multipart | 20,928 | 22,052 | 191.1 | 181.4 |
+| WAF: SQLi, refused | 21,795 | 24,646 | 181.5 | 161.0 |
+| WAF: XSS, refused | 20,062 | 22,134 | 196.9 | 178.9 |
+
+The fixes are confirmed: requests through the WAF cost 4 to 5% less CPU, and
+refused attacks 9 to 11% less. Plain HTTP/1.1 at 1 KiB is worse on `dev` in
+every round (38.8–39.9 against 35.6–38.4 µs). Instruction counts of the
+same two commits, without profile-guided optimisation
+(`scripts/perf/micro/request-callgrind.py`), say the opposite: `dev` runs
+1.8% fewer instructions for a plain HTTP/1.1 request (45,809 → 44,996), 1.5%
+fewer for HTTP/2 and 5–13% fewer through the WAF. So the plain difference on
+the rig is not more work in the code; the likely cause is how each build's
+own profile-guided training laid out its code, which the next release's
+measurement should check.
+
+## Why WaFi comes out ahead
+
+The analysis below was made on the 2026-12-27 comparison (its numbers are
+under [History](#the-comparison-of-2026-12-27)); the later runs did not
+change its conclusions.
+
+### The WAF: 10–20×, by doing less work
+
+The engine runs the same rules with the same verdicts (CRS regression
+corpus 5,463/5,463, the ModSecurity v3 suites). It avoids most of the work
+the others repeat for every request
+([benchmarks/waf-engine.md](waf-engine.md#where-the-difference-comes-from)):
+
+- **A literal prefilter.** The strings each rule's regex needs are found
+  for all rules in one pass over a value. A rule whose strings are absent
+  never runs its regex, which settles most CRS rules.
+- **A byte profile per value** (length, which bytes occur), worked out
+  once, rules values out for a regex in constant time.
+- **Transformation chains computed once per value** and shared by every
+  rule with that chain. libmodsecurity v3 re-transforms for every rule; it
+  does not implement SecCacheTransformations.
+- **Linear-time automata** instead of PCRE backtracking or Go's `regexp`.
+- **Setup rules evaluated at load**, rules skipped when the request lacks
+  their targets, and few allocations: Rust reads values in place, where
+  libmodsecurity copies into `std::string`s and Coraza pays for Go's
+  garbage collector. Envoy's filter adds the cost of running Coraza as
+  WebAssembly.
+
+### TLS: about 1.8× nginx and HAProxy
+
+WaFi terminates TLS with rustls on **aws-lc**, whose P-256 and X25519 code
+is hand-optimised assembly. nginx and HAProxy use Ubuntu's OpenSSL 3.0,
+whose provider architecture is widely reported to have made handshakes
+slower than OpenSSL 1.1.1; Envoy uses BoringSSL and sits between them.
+
+The cheaper handshake is also why WaFi stayed at 62% CPU through the
+handshake flood while the others reached 100%. nginx or HAProxy built
+against BoringSSL, aws-lc or a newer OpenSSL would narrow this gap; the WAF
+gap would not move.
+
+### Plain proxying: at nginx's level, because the kernel dominates
+
+Flame graphs of every workload: [flamegraphs/](../performance/flamegraphs/README.md).
+
+A WaFi profile of HTTP/1.1 at 97k requests/s (2026-12-27) put 63% of the
+CPU in the kernel (TCP, network softirq) and about 25% in WaFi's own code
+(HTTP 8%, proxy 6%, tokio 4%, TLS 4%). Neither nginx nor WaFi can go much
+below the kernel's share, which is why they finish within 10%.
+
+The wider gap at 16 KiB (69k against 53k) likely comes from writing
+responses in fewer system calls: WaFi coalesced up to 32 KiB of a
+response, while nginx's default proxy buffers are 4–8 KiB. This has not
+been checked with strace.
+
+Envoy (a long filter chain and per-request objects) and Caddy (Go's
+`net/http`, goroutines, garbage collection) spend 3–5× more CPU per
+request.
+
+### Attacks: limits that act early
+
+The HTTP/2 server (`crates/wafi-http/src/server/h2.rs`; the token buckets are in `server/h2/limits.rs`) meters abuse per
+connection and ends an abusive one with GOAWAY:
+- **Rapid Reset and MadeYouReset:** a token bucket over the resets the
+  client sends and the ones it provokes. In the test, an attack connection
+  lasted about 1.5 ms (some 600 streams). nginx, Envoy and Caddy kept
+  serving the reset streams until their CPU was full.
+- **CONTINUATION:** caps on frame count, encoded bytes and time.
+- **HPACK:** a bounded decoder.
+- **Control frames** (PING, SETTINGS, PRIORITY, tiny DATA frames): a
+  metered bucket. Flood connections lasted about 1 ms.
+
+Header and body read deadlines cover slowloris and slow POST. The rig
+raised every engine's per-IP connection limits out of the way, so these
+runs test the deadlines alone.
+
+## History
+
+These runs predate the current results. Quote them
+only with their date and build.
+
+### `dev` against v0.1.0 (2027-01-01)
+
+Before the second release, `dev` (`47643386`) was measured against the
+v0.1.0 tag on one rig (D4ds_v5 proxy, Xeon Platinum 8370C; nginx
+calibration 85,600 requests/s), both built with profile-guided optimisation
+from their own training run, taking turns (`scripts/perf/proxies/ab.sh ab
+v0.1.0`). Medians of four runs of 20 s each. The runs of one build spread by
+3 to 19%, so a change of a few percent in one row is noise.
+
+| workload | v0.1.0 req/s | dev req/s | v0.1.0 CPU µs | dev CPU µs |
+| --- | ---: | ---: | ---: | ---: |
+| HTTP/1.1, 1 KiB | 94,244 | 97,746 | 42.4 | 40.9 |
+| HTTP/1.1, 16 KiB | 54,958 | 56,450 | 72.8 | 70.9 |
+| new TLS connection a request | 11,887 | 11,808 | 323.8 | 324.9 |
+| HTTP/2, 1 KiB | 118,698 | 117,927 | 33.4 | 33.9 |
+| WAF: GET | 28,170 | 28,275 | 142.1 | 141.5 |
+| WAF: form | 23,674 | 22,526 | 169.0 | 177.6 |
+| WAF: JSON | 26,663 | 24,849 | 150.0 | 161.0 |
+| WAF: JSON 2 KB | 18,424 | 17,078 | 217.1 | 234.2 |
+| WAF: multipart | 20,518 | 19,878 | 195.0 | 201.2 |
+| WAF: SQLi, refused | 23,348 | 20,664 | 169.4 | 191.7 |
+| WAF: XSS, refused | 21,438 | 18,652 | 184.4 | 212.2 |
+
+Plain proxying is unchanged. With the WAF, request bodies cost 3 to 8% more
+CPU and refused attacks 13 to 15% more. Instruction counts without
+profile-guided optimisation (`scripts/perf/micro/request-callgrind.py`)
+agree: 3 to 6% more for allowed requests (421,594 to 435,931 for a GET) and
+16 to 17% more for refused ones (439,767 to 510,357 for the SQL injection).
+The causes are features added since v0.1.0:
+
+- every request evaluates three more rules (four with a body): the ones that
+  keep Content Security Policy reports from being refused as attacks;
+- a refused request now redacts secret headers in its audit record, counts
+  itself into the console's analytics and records more about the refusal.
+
+### The evaluation of 2026-12-29 (`53cf06c`)
 
 wafi-gateway built from `dev` at `53cf06c`. That is the
 2026-12-28 build plus:
@@ -127,121 +374,6 @@ positives per 10,000 benign requests.
   (10,998 ms against Envoy's 10,001 ms). For the errors case: 5.8 ms
   against nginx's 4 ms.
 - R2 slow read: legitimate p99 3.1 ms against nginx's 2.4 ms.
-
-## The development branch against v0.1.0 (2027-01-01)
-
-Before the second release, `dev` (`47643386`) was measured against the
-v0.1.0 tag on one rig (D4ds_v5 proxy, Xeon Platinum 8370C; nginx
-calibration 85,600 requests/s), both built with profile-guided optimisation
-from their own training run, taking turns (`scripts/perf/proxies/ab.sh ab
-v0.1.0`). Medians of four runs of 20 s each. The runs of one build spread by
-3 to 19%, so a change of a few percent in one row is noise.
-
-| workload | v0.1.0 req/s | dev req/s | v0.1.0 CPU µs | dev CPU µs |
-| --- | ---: | ---: | ---: | ---: |
-| HTTP/1.1, 1 KiB | 94,244 | 97,746 | 42.4 | 40.9 |
-| HTTP/1.1, 16 KiB | 54,958 | 56,450 | 72.8 | 70.9 |
-| new TLS connection a request | 11,887 | 11,808 | 323.8 | 324.9 |
-| HTTP/2, 1 KiB | 118,698 | 117,927 | 33.4 | 33.9 |
-| WAF: GET | 28,170 | 28,275 | 142.1 | 141.5 |
-| WAF: form | 23,674 | 22,526 | 169.0 | 177.6 |
-| WAF: JSON | 26,663 | 24,849 | 150.0 | 161.0 |
-| WAF: JSON 2 KB | 18,424 | 17,078 | 217.1 | 234.2 |
-| WAF: multipart | 20,518 | 19,878 | 195.0 | 201.2 |
-| WAF: SQLi, refused | 23,348 | 20,664 | 169.4 | 191.7 |
-| WAF: XSS, refused | 21,438 | 18,652 | 184.4 | 212.2 |
-
-Plain proxying is unchanged. With the WAF, request bodies cost 3 to 8% more
-CPU and refused attacks 13 to 15% more. Instruction counts without
-profile-guided optimisation (`scripts/perf/micro/request-callgrind.py`)
-agree: 3 to 6% more for allowed requests (421,594 to 435,931 for a GET) and
-16 to 17% more for refused ones (439,767 to 510,357 for the SQL injection).
-The causes are features added since v0.1.0:
-
-- every request evaluates three more rules (four with a body): the ones that
-  keep Content Security Policy reports from being refused as attacks;
-- a refused request now redacts secret headers in its audit record, counts
-  itself into the console's analytics and records more about the refusal.
-
-## Why WaFi comes out ahead
-
-The analysis below was made on the 2026-12-27 comparison (its numbers are
-under [History](#the-comparison-of-2026-12-27)); the later runs did not
-change its conclusions.
-
-### The WAF: 10–20×, by doing less work
-
-The engine runs the same rules with the same verdicts (CRS regression
-corpus 5,463/5,463, the ModSecurity v3 suites). It avoids most of the work
-the others repeat for every request
-([benchmarks/waf-engine.md](waf-engine.md#where-the-difference-comes-from)):
-
-- **A literal prefilter.** The strings each rule's regex needs are found
-  for all rules in one pass over a value. A rule whose strings are absent
-  never runs its regex, which settles most CRS rules.
-- **A byte profile per value** (length, which bytes occur), worked out
-  once, rules values out for a regex in constant time.
-- **Transformation chains computed once per value** and shared by every
-  rule with that chain. libmodsecurity v3 re-transforms for every rule; it
-  does not implement SecCacheTransformations.
-- **Linear-time automata** instead of PCRE backtracking or Go's `regexp`.
-- **Setup rules evaluated at load**, rules skipped when the request lacks
-  their targets, and few allocations: Rust reads values in place, where
-  libmodsecurity copies into `std::string`s and Coraza pays for Go's
-  garbage collector. Envoy's filter adds the cost of running Coraza as
-  WebAssembly.
-
-### TLS: about 1.8× nginx and HAProxy
-
-WaFi terminates TLS with rustls on **aws-lc**, whose P-256 and X25519 code
-is hand-optimised assembly. nginx and HAProxy use Ubuntu's OpenSSL 3.0,
-whose provider architecture is widely reported to have made handshakes
-slower than OpenSSL 1.1.1; Envoy uses BoringSSL and sits between them.
-
-The cheaper handshake is also why WaFi stayed at 62% CPU through the
-handshake flood while the others reached 100%. nginx or HAProxy built
-against BoringSSL, aws-lc or a newer OpenSSL would narrow this gap; the WAF
-gap would not move.
-
-### Plain proxying: at nginx's level, because the kernel dominates
-
-Flame graphs of every workload: [flamegraphs/](../performance/flamegraphs/README.md).
-
-A WaFi profile of HTTP/1.1 at 97k requests/s (2026-12-27) put 63% of the
-CPU in the kernel (TCP, network softirq) and about 25% in WaFi's own code
-(HTTP 8%, proxy 6%, tokio 4%, TLS 4%). Neither nginx nor WaFi can go much
-below the kernel's share, which is why they finish within 10%.
-
-The wider gap at 16 KiB (69k against 53k) likely comes from writing
-responses in fewer system calls: WaFi coalesced up to 32 KiB of a
-response, while nginx's default proxy buffers are 4–8 KiB. This has not
-been checked with strace.
-
-Envoy (a long filter chain and per-request objects) and Caddy (Go's
-`net/http`, goroutines, garbage collection) spend 3–5× more CPU per
-request.
-
-### Attacks: limits that act early
-
-The HTTP/2 server (`crates/wafi-http/src/server/h2.rs`; the token buckets are in `server/h2/limits.rs`) meters abuse per
-connection and ends an abusive one with GOAWAY:
-- **Rapid Reset and MadeYouReset:** a token bucket over the resets the
-  client sends and the ones it provokes. In the test, an attack connection
-  lasted about 1.5 ms (some 600 streams). nginx, Envoy and Caddy kept
-  serving the reset streams until their CPU was full.
-- **CONTINUATION:** caps on frame count, encoded bytes and time.
-- **HPACK:** a bounded decoder.
-- **Control frames** (PING, SETTINGS, PRIORITY, tiny DATA frames): a
-  metered bucket. Flood connections lasted about 1 ms.
-
-Header and body read deadlines cover slowloris and slow POST. The rig
-raised every engine's per-IP connection limits out of the way, so these
-runs test the deadlines alone.
-
-## History
-
-These runs predate the changes listed under the current run. Quote them
-only with their date and build.
 
 ### The evaluation of 2026-12-28 (`b432894`)
 
