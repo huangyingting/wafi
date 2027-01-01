@@ -862,7 +862,7 @@ Each route is served by its `kind`: `proxy` (its `upstreams`), `static`
 wafi-edge refuses it). Without `kind`, a route with `upstreams` proxies,
 one with `root` serves files, and one with neither has its site's kind. A
 module's route has no `upstreams`, `root`, `upstream_auth`, `upstream_tls`,
-`lb`, `retries`, `timeouts`, `bulkhead` or `headers.request`; with
+`lb`, `retries`, `timeouts`, `health_check`, `circuit`, `bulkhead` or `headers.request`; with
 `strip_prefix` its handler gets the path without the prefix, as a proxy
 route's upstream does (`/ai/v1/chat/completions` reaches the LLM API as
 `/v1/chat/completions`). It authenticates, refuses and logs as a site of
@@ -914,12 +914,16 @@ Proxy behaviour:
   upstream that refuses connections or times out, or answers 502–504 to a
   request that is then retried, is taken out of rotation for
   `circuit.open_ms` (10 s; `[circuit]` in [Global settings](#global-settings)).
+  A site's or route's `circuit = { open_ms, consecutive_failures,
+  consecutive_5xx, max_ejection_percent, slow_start_ms }` sets any of these
+  for its own upstreams, over the site's and `[circuit]`'s.
 * Retries follow `retries` (below). By default, requests whose body was
   buffered (no body, or inspected by the WAF) go to the next upstream when
   one cannot be reached; idempotent ones also on a timeout or a 502–504.
   Streamed bodies are sent once.
-* With `health_check`, every upstream is probed (GET of `path`, any 2xx/3xx
-  passes; over HTTP/1.1). A `grpc` site is instead asked
+* With `health_check` (a site's, or a route's instead), every upstream is
+  probed (GET of `path` over HTTP/1.1; any 2xx/3xx passes, or only the
+  `expected_status` ones, such as `[200, 204]`). A `grpc` site is instead asked
   `grpc.health.v1.Health/Check` over HTTP/2 about `service` (default `""`, the
   server as a whole) and passes when the answer is `SERVING`; a server without
   the health service fails, so give one that speaks HTTP/1.1 too

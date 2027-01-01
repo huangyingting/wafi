@@ -362,7 +362,6 @@ pub(crate) async fn handle_fast(
             return shed_503(5, shed.text);
         }
         let can_fast = !policy.inspects_any()
-            && app.config.circuit.is_simple()
             && !site.forward_client_cert
             && site.origin_auth.is_none()
             && site.rules.headers.request.is_empty()
@@ -383,6 +382,7 @@ pub(crate) async fn handle_fast(
             let single_attempt = route.retries.on.is_empty()
                 || route.retries.tries.unwrap_or(route.upstreams.len()).max(1) <= 1;
             if route.files.is_some()
+                || !route.circuit.is_simple()
                 || route.auth.is_some()
                 || route.tls.is_some()
                 || route.bulkhead.is_some()
@@ -535,12 +535,10 @@ pub(crate) async fn handle_fast(
     {
         Ok(Ok(resp)) => {
             let code = resp.status();
-            if matches!(code.as_u16(), 502..=504) && app.config.circuit.consecutive_5xx > 0 {
-                record_fast_failure(&app, &site, route, &upstream, "5xx");
-            } else {
-                let latency = sent_at.map(|at| latency_sample(code, at));
-                upstream.record_success(observed_gen, latency, app.config.circuit.slow_start_ms);
-            }
+            // A simple circuit (the fast path's): 5xx answers do not count
+            // and there is no slow start.
+            let latency = sent_at.map(|at| latency_sample(code, at));
+            upstream.record_success(observed_gen, latency, 0);
             let (response_parts, response_body) = resp.into_parts();
             let out_body = match response_body {
                 crate::upstream_pool::ResponseBody::Complete(Some(bytes)) if !bytes.is_empty() => {
@@ -606,9 +604,10 @@ fn record_fast_failure(
     upstream: &crate::sites::Upstream,
     reason: &str,
 ) {
-    let siblings = site.route_at(route).map(|r| r.upstreams.load());
-    let siblings = siblings.as_deref().unwrap_or_default();
-    if upstream.record_failure(&app.config.circuit, siblings, reason == "5xx") {
+    let Some(route) = site.route_at(route) else {
+        return;
+    };
+    if upstream.record_failure(&route.circuit, &route.upstreams.load(), false) {
         app.metrics
             .upstream_circuit_trips
             .with_label_values(&[site.name.as_str(), upstream.base.as_str(), reason])
@@ -1620,10 +1619,10 @@ async fn handle_inner(
                 if can_retry && resend_allowed && listed && may_spend_retry() {
                     if matches!(code, 502..=504) {
                         let all = route.upstreams.load();
-                        let tripped = if app.config.circuit.consecutive_5xx > 0 {
-                            upstream.record_failure(&app.config.circuit, &all, true)
+                        let tripped = if route.circuit.consecutive_5xx > 0 {
+                            upstream.record_failure(&route.circuit, &all, true)
                         } else {
-                            upstream.trip_within_ejection_cap(&app.config.circuit, &all)
+                            upstream.trip_within_ejection_cap(&route.circuit, &all)
                         };
                         if tripped {
                             app.metrics
@@ -1639,8 +1638,8 @@ async fn handle_inner(
                     retried(&code.to_string());
                     continue;
                 }
-                if matches!(code, 502..=504) && app.config.circuit.consecutive_5xx > 0 {
-                    if upstream.record_failure(&app.config.circuit, &route.upstreams.load(), true) {
+                if matches!(code, 502..=504) && route.circuit.consecutive_5xx > 0 {
+                    if upstream.record_failure(&route.circuit, &route.upstreams.load(), true) {
                         app.metrics
                             .upstream_circuit_trips
                             .with_label_values(&[site.name.as_str(), upstream.base.as_str(), "5xx"])
@@ -1652,7 +1651,7 @@ async fn handle_inner(
                     upstream.record_success(
                         observed_gen,
                         Some(latency),
-                        app.config.circuit.slow_start_ms,
+                        route.circuit.slow_start_ms,
                     );
                     if let Some(p) = route_permit.as_mut() {
                         p.record_completion_excluding(waited);
@@ -1893,7 +1892,7 @@ async fn handle_inner(
                 return status(code, "request body was not received in time");
             }
             Ok(Err(e)) => {
-                if upstream.record_failure(&app.config.circuit, &route.upstreams.load(), false) {
+                if upstream.record_failure(&route.circuit, &route.upstreams.load(), false) {
                     let reason = if e.is_connect() { "connect" } else { "error" };
                     app.metrics
                         .upstream_circuit_trips
@@ -1914,7 +1913,7 @@ async fn handle_inner(
                 break;
             }
             Err(upload::Late::Upstream) => {
-                if upstream.record_failure(&app.config.circuit, &route.upstreams.load(), false) {
+                if upstream.record_failure(&route.circuit, &route.upstreams.load(), false) {
                     app.metrics
                         .upstream_circuit_trips
                         .with_label_values(&[site.name.as_str(), upstream.base.as_str(), "timeout"])

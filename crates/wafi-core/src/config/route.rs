@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 
 use super::default_true;
+use super::upstream::Circuit;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -162,6 +163,34 @@ pub struct RouteTimeouts {
     pub total_ms: Option<u64>,
     /// Maximum time allowed to write the upstream request body (`Some(0)` disables).
     pub write_ms: Option<u64>,
+}
+
+/// A site's or route's `circuit`: what it sets holds, the rest is the
+/// site's, then `[circuit]`'s.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct RouteCircuit {
+    pub open_ms: Option<u64>,
+    pub consecutive_failures: Option<u32>,
+    pub consecutive_5xx: Option<u32>,
+    pub max_ejection_percent: Option<u8>,
+    pub slow_start_ms: Option<u64>,
+}
+
+impl RouteCircuit {
+    pub fn over(&self, base: Circuit) -> Circuit {
+        Circuit {
+            open_ms: self.open_ms.unwrap_or(base.open_ms),
+            consecutive_failures: self
+                .consecutive_failures
+                .unwrap_or(base.consecutive_failures),
+            consecutive_5xx: self.consecutive_5xx.unwrap_or(base.consecutive_5xx),
+            max_ejection_percent: self
+                .max_ejection_percent
+                .unwrap_or(base.max_ejection_percent),
+            slow_start_ms: self.slow_start_ms.unwrap_or(base.slow_start_ms),
+        }
+    }
 }
 
 /// Concurrency bulkhead and optional adaptive concurrency limiter isolating

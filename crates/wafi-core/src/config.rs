@@ -23,7 +23,7 @@ pub use edge::{
 };
 pub use route::{
     BulkheadConfig, Cache, ClientCertMode, ClientCerts, LbPolicy, LoadBalancing, Mirror, Retries,
-    RetryOn, RouteTimeouts, Tracing,
+    RetryOn, RouteCircuit, RouteTimeouts, Tracing,
 };
 pub use site::{
     Compression, Cors, ForwardAuth, HeaderOps, HeaderRules, Redirect, Rewrite, Site, SiteRoute,
@@ -559,6 +559,61 @@ mod tests {
                 .unwrap_err()
                 .contains("per_minute")
         );
+    }
+
+    /// A route's health check replaces its site's; its circuit settings go
+    /// over the site's and `[circuit]`'s.
+    #[test]
+    fn routes_set_their_own_health_checks_and_circuits() {
+        let config = Config::parse(
+            "admin_token_file = \"/unused\"\n[circuit]\nopen_ms = 7000\n\
+             [[sites]]\nname = \"a\"\nhosts = [\"a.test\"]\nupstreams = [\"http://u\"]\n\
+             health_check = { path = \"/s\" }\ncircuit = { consecutive_failures = 5, max_ejection_percent = 50 }\n\
+             [[sites.routes]]\npath = \"/r/\"\nupstreams = [\"http://v\"]\n\
+             health_check = { path = \"/r\", expected_status = [204] }\ncircuit = { consecutive_failures = 2 }\n\
+             [[sites.routes]]\npath = \"/files/\"\nroot = \"/tmp\"\n",
+        )
+        .unwrap();
+        config.validate().unwrap();
+        let sites = crate::sites::Sites::from_config(&config).unwrap();
+        let site = sites.all().into_iter().next().unwrap();
+        let route = |prefix: &str| site.routes.iter().find(|r| r.prefix == prefix).unwrap();
+        let settings = |prefix: &str| {
+            let route = route(prefix);
+            let c = &route.circuit;
+            (
+                route.health_check.as_ref().map(|h| h.path.as_str()),
+                (c.open_ms, c.consecutive_failures, c.max_ejection_percent),
+            )
+        };
+        assert_eq!(settings("/"), (Some("/s"), (7000, 5, 50)));
+        assert_eq!(settings("/r/"), (Some("/r"), (7000, 2, 50)));
+        assert_eq!(settings("/files/"), (None, (7000, 5, 50)));
+        let refused = |text: &str| {
+            Config::parse(&format!(
+                "admin_token_file = \"/unused\"\n[[sites]]\nname = \"a\"\nhosts = [\"a.test\"]\n{text}"
+            ))
+            .and_then(|c| c.validate())
+            .map_err(|e| format!("{e:#}"))
+            .unwrap_err()
+        };
+        for (text, error) in [
+            (
+                "upstreams = [\"http://u\"]\ncircuit = { max_ejection_percent = 101 }\n",
+                "max_ejection_percent",
+            ),
+            (
+                "upstreams = [\"http://u\"]\nhealth_check = { expected_status = [99] }\n",
+                "expected_status",
+            ),
+            (
+                "root = \"/tmp\"\nkind = \"static\"\n[[sites.routes]]\npath = \"/x/\"\nroot = \"/tmp\"\nhealth_check = {}\n",
+                "needs upstreams",
+            ),
+        ] {
+            let refused = refused(text);
+            assert!(refused.contains(error), "{text}: {refused}");
+        }
     }
 
     /// A gRPC site is checked with the health protocol, which takes no path;

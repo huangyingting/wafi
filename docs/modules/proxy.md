@@ -286,8 +286,8 @@ gets from 10% to 100% of its weight, rising linearly over that time.
 
 There are two independent signals.
 
-- **Active checks** (`probes.rs`, per site): every `interval_secs` a GET of
-  `path` goes to each upstream (2xx or 3xx passes), or, for gRPC sites,
+- **Active checks** (`probes.rs`, per route): every `interval_secs` a GET of
+  `path` goes to each upstream (2xx or 3xx passes, or an `expected_status`), or, for gRPC sites,
   `grpc.health.v1.Health/Check` over HTTP/2 (`SERVING` passes; `type =
   "http"` keeps the GET). `fails` failures in a row mark it down, `passes`
   successes bring it back. Probes carry no credentials.
@@ -478,7 +478,8 @@ site's):
 | `lb = { policy, weights, header, cookie, cookie_max_age_secs }` | `round_robin`; cookie name `wafi_upstream` |
 | `retries = { tries, on, non_idempotent, budget_percent, budget_min }` | one try per upstream; `connect_failure`, `timeout`, `502`, `503`, `504`; `false`; 20; 10 |
 | `timeouts = { connect_ms, first_byte_ms, idle_ms, total_ms, write_ms }` | the global values |
-| `health_check = { type, path, service, interval_secs, timeout_ms, fails, passes }` (site only) | off; `grpc` for gRPC sites, else `http`; `/`, `""`, 10, 2000, 2, 2 |
+| `health_check = { type, path, service, expected_status, interval_secs, timeout_ms, fails, passes }` | off; `grpc` for gRPC sites, else `http`; `/`, `""`, any 2xx/3xx, 10, 2000, 2, 2 |
+| `circuit = { open_ms, consecutive_failures, consecutive_5xx, max_ejection_percent, slow_start_ms }` | `[circuit]` |
 | `bulkhead = { max_in_flight, max_upstream_in_flight, queue_timeout_ms, retry_after_secs, adaptive, adaptive_min_limit }` | unlimited; 0, 0, 0, 1, `false`, 4 |
 | `discovery = { min_refresh_secs, max_refresh_secs, max_addresses, max_stale_secs }` | off; 5, 300, 32, 3600 |
 | `mirror = { upstream, percent, max_in_flight, max_body_bytes, forward_credentials }` | off; 100, 64, 64 KiB, `false` |
@@ -550,10 +551,10 @@ product does it in its standard distribution, as far as we know.
 | Weighted round robin, least connections, hashing, sticky | all four (support for cookie stickiness varies) | yes |
 | Power of two choices by latency | Envoy (by request count), HAProxy (`random(2)`), Caddy | `least_latency` |
 | Ring or Maglev hashing | Envoy, HAProxy (consistent), nginx (`hash ... consistent`) | rendezvous hashing |
-| Active health checks | Envoy, HAProxy, Caddy; nginx Plus | yes, HTTP GET or gRPC health, one check per site |
+| Active health checks | Envoy, HAProxy, Caddy; nginx Plus | yes, HTTP GET or gRPC health, per route |
 | TCP health check type | Envoy, HAProxy | not for HTTP sites |
 | Outlier detection | Envoy (consecutive errors, success rate), HAProxy `observe` | consecutive errors, ejection cap |
-| Circuit limits | Envoy per cluster, HAProxy per server | bulkheads per route and upstream; breaker settings are global |
+| Circuit limits | Envoy per cluster, HAProxy per server | bulkheads per route and upstream; breaker settings per route |
 | Adaptive concurrency | Envoy filter | yes, per route |
 | Retry budget | Envoy | yes |
 | Hedged requests | Envoy | no |
@@ -580,8 +581,6 @@ Decided against, for now:
 
 Limitations:
 
-- Circuit breaker settings are global, and a site has one health check for
-  all its routes' upstreams.
 - Upstreams are reached over HTTP/1.1 (gRPC over HTTP/2); no HTTP/3, no Unix
   sockets, no FastCGI, no PROXY protocol towards HTTP upstreams.
 - `X-Forwarded-For` carries only the resolved client address, no

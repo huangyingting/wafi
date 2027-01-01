@@ -10,7 +10,8 @@ use toml::de::DeValue;
 
 use super::SiteKind;
 use super::route::{
-    BulkheadConfig, Cache, ClientCertMode, LoadBalancing, Mirror, Retries, RouteTimeouts,
+    BulkheadConfig, Cache, ClientCertMode, LoadBalancing, Mirror, Retries, RouteCircuit,
+    RouteTimeouts,
 };
 use super::upstream::{Discovery, HealthCheck, UpstreamAuth, UpstreamTls};
 
@@ -58,7 +59,11 @@ pub struct Site {
     /// `{{request_id}}` and `{{status}}` are filled in.
     pub refusal_page: Option<PathBuf>,
     /// Proxy sites: probe every upstream; failing ones get no traffic.
+    /// Routes may set their own.
     pub health_check: Option<HealthCheck>,
+    /// Proxy sites: instead of the global `[circuit]`; routes may set their
+    /// own.
+    pub circuit: Option<RouteCircuit>,
     /// Proxy sites: forward gRPC (HTTP/2 to upstreams, streaming both
     /// ways, trailers). Messages are read only by the security policy's
     /// `[sites.<name>.api.grpc]` guard, which gives their text fields to
@@ -223,6 +228,10 @@ pub struct SiteRoute {
     /// Instead of the site's.
     pub mirror: Option<Mirror>,
     pub timeouts: Option<RouteTimeouts>,
+    /// Instead of the site's `health_check`.
+    pub health_check: Option<HealthCheck>,
+    /// Over the site's `circuit` and `[circuit]`.
+    pub circuit: Option<RouteCircuit>,
     /// Instead of the site's `bulkhead`.
     pub bulkhead: Option<BulkheadConfig>,
     /// Settings of extension modules in this route (`plugins`); read with

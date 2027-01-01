@@ -326,7 +326,7 @@ impl App {
                     self.dns_cache.clone(),
                 ));
             }
-            if site.health_check.is_some() {
+            if site.routes.iter().any(|r| r.health_check.is_some()) {
                 tokio::spawn(probes::health_checks(
                     self.proxy_client.clone(),
                     self.upstream.clone(),

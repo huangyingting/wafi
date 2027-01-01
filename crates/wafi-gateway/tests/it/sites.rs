@@ -825,6 +825,57 @@ async fn proxies_websockets() {
     ws.close(None).await.unwrap();
 }
 
+/// Each route is checked its own way, and an `expected_status` is the only
+/// one that passes.
+#[tokio::test]
+async fn routes_are_checked_with_their_own_health_checks() {
+    let up = upstream("app").await;
+    let mut site = proxy_site("app.test", vec![], vec![]);
+    let route = |path: &str, check: &str| SiteRoute {
+        path: path.into(),
+        upstreams: vec![format!("http://{up}")],
+        health_check: Some(toml::from_str(check).unwrap()),
+        ..Default::default()
+    };
+    site.routes = vec![
+        // The echo upstream answers 200 to any path.
+        route("/a/", "path = \"/ok\"\ninterval_secs = 1\nfails = 1"),
+        route(
+            "/b/",
+            "path = \"/ok\"\ninterval_secs = 1\nfails = 1\nexpected_status = [204]",
+        ),
+    ];
+    let gw = build(Settings::new(
+        Config {
+            sites: vec![site],
+            ..Config::default()
+        },
+        KeyStore::from_entries(vec![]),
+    ))
+    .unwrap();
+    let app = gw.app.clone();
+    for site in app.sites.all() {
+        tokio::spawn(wafi_core::probes::health_checks(
+            wafi_http::client::Client::new(),
+            app.upstream.clone(),
+            app.grpc.clone(),
+            site,
+            app.metrics.upstream_healthy.clone(),
+        ));
+    }
+    let site = app.sites.all().into_iter().next().unwrap();
+    let down = |prefix: &str| {
+        let route = site.routes.iter().find(|r| r.prefix == prefix).unwrap();
+        route.upstreams.load()[0].is_down()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !down("/b/") {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(!down("/a/"));
+}
+
 /// `max_upstream_in_flight` holds for WebSockets for as long as they are
 /// open.
 #[tokio::test]

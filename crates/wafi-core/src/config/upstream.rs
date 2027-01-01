@@ -222,6 +222,9 @@ pub struct HealthCheck {
     /// gRPC checks: the service asked about (empty: the server).
     #[serde(default)]
     pub service: String,
+    /// HTTP checks: the statuses that pass (default: any 2xx or 3xx).
+    #[serde(default)]
+    pub expected_status: Vec<u16>,
     #[serde(default = "default_health_interval")]
     pub interval_secs: u64,
     #[serde(default = "default_health_timeout")]
@@ -269,11 +272,22 @@ impl HealthCheck {
                     self.service.len() <= 256,
                     "health_check.service is at most 256 bytes"
                 );
+                ensure!(
+                    self.expected_status.is_empty(),
+                    "health_check.expected_status is for HTTP checks"
+                );
             }
-            HealthProtocol::Http => ensure!(
-                self.service.is_empty(),
-                "health_check.service is for gRPC checks"
-            ),
+            HealthProtocol::Http => {
+                ensure!(
+                    self.service.is_empty(),
+                    "health_check.service is for gRPC checks"
+                );
+                ensure!(
+                    self.expected_status.len() <= 64
+                        && self.expected_status.iter().all(|s| (200..=599).contains(s)),
+                    "health_check.expected_status: at most 64 statuses from 200 to 599"
+                );
+            }
         }
         Ok(())
     }

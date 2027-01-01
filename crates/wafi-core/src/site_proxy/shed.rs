@@ -18,10 +18,11 @@ fn is_rss_shed_exempt(method: &wafi_http_types::Method, site: &Site, path: &str)
     matches!(
         path,
         "/health" | "/healthz" | "/livez" | "/ready" | "/readyz"
-    ) || site
-        .health_check
-        .as_ref()
-        .is_some_and(|hc| hc.path != "/" && hc.path == path)
+    ) || site.routes.iter().any(|r| {
+        r.health_check
+            .as_ref()
+            .is_some_and(|hc| hc.path != "/" && hc.path == path)
+    })
 }
 
 /// Why a request is refused before anything is done for it: the RSS hard

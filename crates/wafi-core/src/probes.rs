@@ -11,18 +11,18 @@ use wafi_http_types::{HeaderValue, Version, header};
 
 use crate::config::{HealthCheck, HealthProtocol};
 use crate::grpc::GrpcClient;
-use crate::sites::{Site, Upstream};
+use crate::sites::{ProxyRoute, Site, Upstream};
 use crate::upstream_pool::Connector;
 
 const AGENT: &str = "wafi-gateway-health-check";
 
-/// Active health checks of one proxy site: every upstream is probed each
-/// `interval_secs`; `fails` failures in a row take it out of rotation,
-/// `passes` successes bring it back. When every upstream is out, requests
-/// still try them (in rotation order): checks never take a site down by
-/// themselves. Probes carry no credentials: health endpoints are expected to
-/// be open. A gRPC site is probed with gRPC's health protocol unless its
-/// check says `type = "http"`.
+/// Active health checks of one proxy site: every upstream of each route with
+/// a check is probed each `interval_secs`; `fails` failures in a row take it
+/// out of rotation, `passes` successes bring it back. When every upstream is
+/// out, requests still try them (in rotation order): checks never take a site
+/// down by themselves. Probes carry no credentials: health endpoints are
+/// expected to be open. A gRPC site is probed with gRPC's health protocol
+/// unless its check says `type = "http"`.
 pub async fn health_checks(
     client: wafi_http::client::Client,
     connector: Connector,
@@ -30,9 +30,25 @@ pub async fn health_checks(
     site: Arc<Site>,
     gauge: wafi_common::metrics::IntGaugeVec,
 ) {
-    let Some(check) = site.health_check.clone() else {
-        return;
-    };
+    let routes = site.routes.iter().filter_map(|route| {
+        let check = route.health_check.as_ref()?;
+        Some(route_checks(
+            &client, &connector, &grpc, &site, route, check, &gauge,
+        ))
+    });
+    wafi_common::future::join_all(routes).await;
+}
+
+/// The checks of one route's upstreams.
+async fn route_checks(
+    client: &wafi_http::client::Client,
+    connector: &Connector,
+    grpc: &GrpcClient,
+    site: &Site,
+    route: &ProxyRoute,
+    check: &HealthCheck,
+    gauge: &wafi_common::metrics::IntGaugeVec,
+) {
     let protocol = check.protocol(site.grpc);
     let question = health_request(&check.service);
     let timeout = Duration::from_millis(check.timeout_ms);
@@ -43,35 +59,25 @@ pub async fn health_checks(
     let mut tick = tokio::time::interval(Duration::from_secs(check.interval_secs));
     loop {
         tick.tick().await;
-        // The upstreams now (discovery changes them), each with its route's
-        // clients (`upstream_tls`).
-        let upstreams: Vec<_> = site
-            .routes
-            .iter()
-            .flat_map(|r| {
-                let tls = r.tls.as_ref();
-                r.upstreams
-                    .load()
-                    .iter()
-                    .map(|u| (u.clone(), tls.map(|t| t.current())))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let probes = upstreams.iter().map(|(upstream, tls)| {
+        // The upstreams now (discovery changes them), and the route's clients
+        // (`upstream_tls`).
+        let upstreams: Vec<_> = route.upstreams.load().to_vec();
+        let tls = route.tls.as_ref().map(|t| t.current());
+        let probes = upstreams.iter().map(|upstream| {
             let grpc = (protocol == HealthProtocol::Grpc).then(|| {
                 (
-                    tls.as_ref().map_or(&grpc, |t| &t.grpc),
+                    tls.as_ref().map_or(grpc, |t| &t.grpc),
                     format!("{}/grpc.health.v1.Health/Check", upstream.base),
                     question.clone(),
                 )
             });
             let http = grpc.is_none().then(|| {
                 http_request(
-                    &check,
+                    check,
                     host.as_deref(),
                     upstream,
-                    tls.as_ref().map_or(&client, |t| &t.http),
-                    tls.as_ref().map_or(&connector, |t| &t.upstream),
+                    tls.as_ref().map_or(client, |t| &t.http),
+                    tls.as_ref().map_or(connector, |t| &t.upstream),
                 )
             });
             async move {
@@ -80,7 +86,7 @@ pub async fn health_checks(
                         (Some((client, url, question)), _) => {
                             grpc_health(client, url, question).await
                         }
-                        (None, Some(probe)) => probe.run().await,
+                        (None, Some(probe)) => probe.run(&check.expected_status).await,
                         (None, None) => Err("no probe".to_string()),
                     }
                 };
@@ -91,7 +97,7 @@ pub async fn health_checks(
         });
         let results = wafi_common::future::join_all(probes).await;
         let mut seen = HashMap::with_capacity(upstreams.len());
-        for ((upstream, _), result) in upstreams.iter().zip(results) {
+        for (upstream, result) in upstreams.iter().zip(results) {
             let key = Arc::as_ptr(upstream) as usize;
             let (_, mut fails, mut passes) = counts
                 .remove(&key)
@@ -115,10 +121,16 @@ pub async fn health_checks(
             seen.insert(key, (upstream.clone(), fails, passes));
         }
         counts = seen;
-        // Per configured upstream: healthy while any of its addresses is.
-        let mut up: HashMap<&str, bool> = HashMap::new();
-        for (upstream, _) in &upstreams {
-            *up.entry(upstream.base.as_str()).or_default() |= !upstream.is_down();
+        // Per configured upstream: healthy while any of its addresses is, in
+        // any route that checks it.
+        let mut up: HashMap<&str, bool> =
+            upstreams.iter().map(|u| (u.base.as_str(), false)).collect();
+        for checked in site.routes.iter().filter(|r| r.health_check.is_some()) {
+            for other in checked.upstreams.load().iter() {
+                if let Some(up) = up.get_mut(other.base.as_str()) {
+                    *up |= !other.is_down();
+                }
+            }
         }
         for (base, up) in up {
             gauge
@@ -165,8 +177,8 @@ fn http_request(
 }
 
 impl HttpProbe {
-    /// A 2xx or 3xx passes.
-    async fn run(self) -> Result<(), String> {
+    /// A status of `expected` passes; without any, a 2xx or 3xx.
+    async fn run(self, expected: &[u16]) -> Result<(), String> {
         let status = match self {
             Self::Pinned(connector, origin, request) => {
                 let request = request.map_err(|e| e.to_string())?;
@@ -177,7 +189,12 @@ impl HttpProbe {
             }
             Self::Named(request) => request.send().await.map_err(|e| e.to_string())?.status(),
         };
-        if status.is_success() || status.is_redirection() {
+        let passes = if expected.is_empty() {
+            status.is_success() || status.is_redirection()
+        } else {
+            expected.contains(&status.as_u16())
+        };
+        if passes {
             Ok(())
         } else {
             Err(format!("status {status}"))

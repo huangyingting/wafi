@@ -508,7 +508,10 @@ pub fn check(path: PathBuf) -> anyhow::Result<()> {
             site.hosts.join(", ")
         };
         let extras: String = [
-            (site.health_check.is_some(), ", health checks"),
+            (
+                site.health_check.is_some() || site.routes.iter().any(|r| r.health_check.is_some()),
+                ", health checks",
+            ),
             (site.compress, ", compressed"),
             (site.forward_auth.is_some(), ", forward auth"),
         ]

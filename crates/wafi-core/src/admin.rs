@@ -1434,7 +1434,6 @@ pub async fn policy_status(State(gw): State<Arc<Gateway>>) -> Response {
 /// EWMA latencies, slow-start windows, and concurrency bulkheads.
 pub async fn debug_upstreams(State(gw): State<Arc<Gateway>>) -> Response {
     let app = &gw.app;
-    let slow_start_ms = app.config.circuit.slow_start_ms;
     let sites: Vec<wafi_common::json::Value> = app
         .sites
         .all()
@@ -1460,7 +1459,7 @@ pub async fn debug_upstreams(State(gw): State<Arc<Gateway>>) -> Response {
                                 "ewma_latency_us": u.ewma_latency_us(),
                                 "consecutive_failures": u.consecutive_failures(),
                                 "consecutive_5xx": u.consecutive_5xx(),
-                                "slow_start_factor_pct": u.slow_start_factor(slow_start_ms),
+                                "slow_start_factor_pct": u.slow_start_factor(route.circuit.slow_start_ms),
                                 "bulkhead": u.bulkhead.as_ref().map(|b| json!({
                                     "in_flight": b.in_flight(),
                                     "limit": b.limit(),

@@ -436,6 +436,10 @@ pub struct ProxyRoute {
     pub has_upstream_bulkhead: bool,
     /// The route's header changes (after the site's).
     pub headers: crate::site_rules::Headers,
+    /// When its upstreams are taken out after failures.
+    pub circuit: crate::config::Circuit,
+    /// Their active health check.
+    pub health_check: Option<crate::config::HealthCheck>,
     /// How its site compares paths: its prefix too.
     pub path_case: PathCase,
     /// What its requests are worth when overload sheds.
@@ -656,7 +660,6 @@ pub struct Site {
     pub compression: crate::config::Compression,
     /// The page a browser gets for a security refusal.
     pub refusal_page: Option<crate::refusal::Page>,
-    pub health_check: Option<crate::config::HealthCheck>,
     pub forward_auth: Option<crate::config::ForwardAuth>,
     /// Identity headers client requests keep (`trusted_identity_headers`,
     /// lowercase); the others are removed before forwarding
@@ -960,6 +963,18 @@ impl Sites {
                         Upstream::with_bulkhead(u, ubh)
                     })
                     .collect();
+                let mut circuit = config.circuit.clone();
+                for own in [site.circuit, route.and_then(|r| r.circuit)]
+                    .into_iter()
+                    .flatten()
+                {
+                    circuit = own.over(circuit);
+                }
+                let health_check = route
+                    .and_then(|r| r.health_check.as_ref())
+                    .or(site.health_check.as_ref())
+                    .filter(|_| has_upstreams)
+                    .cloned();
                 let retries = route
                     .and_then(|r| r.retries.clone())
                     .or_else(|| site.retries.clone())
@@ -997,7 +1012,7 @@ impl Sites {
                     balancer: crate::balance::Balancer::new_with_slow_start(
                         route.and_then(|r| r.lb.as_ref()).or(site.lb.as_ref()),
                         upstreams.len(),
-                        config.circuit.slow_start_ms,
+                        circuit.slow_start_ms,
                     ),
                     retry_budget: crate::balance::RetryBudget::new(&retries),
                     retries,
@@ -1019,6 +1034,8 @@ impl Sites {
                         Some(r) => crate::site_rules::Headers::new(&r.headers)?,
                         None => crate::site_rules::Headers::default(),
                     },
+                    circuit,
+                    health_check,
                     path_case: site.path_case,
                 })
             };
@@ -1097,7 +1114,6 @@ impl Sites {
                     .map(crate::refusal::Page::load)
                     .transpose()
                     .map_err(|e| e.context(format!("site {}", site.name)))?,
-                health_check: site.health_check.clone(),
                 forward_auth: site.forward_auth.clone(),
                 trusted_identity_headers: site
                     .trusted_identity_headers

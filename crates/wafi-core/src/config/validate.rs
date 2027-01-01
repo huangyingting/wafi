@@ -566,9 +566,11 @@ impl Config {
                             && route.retries.is_none()
                             && route.mirror.is_none()
                             && route.timeouts.is_none()
+                            && route.health_check.is_none()
+                            && route.circuit.is_none()
                             && route.bulkhead.is_none()
                             && route.headers.request.is_empty(),
-                        "route {path}: {route_kind} routes are served by their module; upstreams, root, upstream_auth, upstream_tls, lb, retries, mirror, timeouts, bulkhead and headers.request are for proxy and static routes"
+                        "route {path}: {route_kind} routes are served by their module; upstreams, root, upstream_auth, upstream_tls, lb, retries, mirror, timeouts, health_check, circuit, bulkhead and headers.request are for proxy and static routes"
                     );
                 }
             }
@@ -617,6 +619,26 @@ impl Config {
         if let Some(check) = &site.health_check {
             ensure!(kind == SiteKind::PROXY, "health_check is for proxy sites");
             check.check(site.grpc)?;
+        }
+        for route in &site.routes {
+            if let Some(check) = &route.health_check {
+                ensure!(
+                    !route.upstreams.is_empty(),
+                    "route {}: a health_check needs upstreams",
+                    route.path
+                );
+                check.check(site.grpc)?;
+            }
+        }
+        for circuit in site
+            .circuit
+            .iter()
+            .chain(site.routes.iter().filter_map(|r| r.circuit.as_ref()))
+        {
+            ensure!(
+                circuit.max_ejection_percent.is_none_or(|p| p <= 100),
+                "circuit.max_ejection_percent must be 0..=100"
+            );
         }
         if let Some(auth) = &site.forward_auth {
             ensure!(
@@ -695,6 +717,7 @@ fn validate_tap_site(site: &Site) -> anyhow::Result<()> {
             && !site.grpc
             && !site.grpc_web
             && site.health_check.is_none()
+            && site.circuit.is_none()
             && site.forward_auth.is_none()
             && site.upstream_auth.is_none()
             && site.upstream_tls.is_none()
@@ -731,6 +754,8 @@ fn validate_tap_site(site: &Site) -> anyhow::Result<()> {
                 && route.retries.is_none()
                 && route.mirror.is_none()
                 && route.timeouts.is_none()
+                && route.health_check.is_none()
+                && route.circuit.is_none()
                 && route.bulkhead.is_none()
                 && route.ext.is_empty(),
             "route {}: a tap route takes only its path",
@@ -848,14 +873,19 @@ fn validate_site_rules(config: &Config, site: &Site, kind: &str) -> anyhow::Resu
         || site.retries.is_some()
         || site.mirror.is_some()
         || site.timeouts.is_some()
+        || site.circuit.is_some()
         || site.cache.is_some()
         || site.forward_client_cert
         || site.routes.iter().any(|r| {
-            r.lb.is_some() || r.retries.is_some() || r.mirror.is_some() || r.timeouts.is_some()
+            r.lb.is_some()
+                || r.retries.is_some()
+                || r.mirror.is_some()
+                || r.timeouts.is_some()
+                || r.circuit.is_some()
         });
     ensure!(
         proxy || !proxy_only,
-        "lb, retries, mirror, timeouts, cache and forward_client_cert are for proxy sites"
+        "lb, retries, mirror, timeouts, circuit, cache and forward_client_cert are for proxy sites"
     );
     let weighted = |lb: Option<&LoadBalancing>| lb.is_some_and(|lb| !lb.weights.is_empty());
     let discovered_weights = site

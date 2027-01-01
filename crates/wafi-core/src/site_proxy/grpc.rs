@@ -947,7 +947,7 @@ pub(super) async fn grpc(
     }
     match sent {
         Ok(response) => {
-            upstream.record_success(observed_gen, None, app.config.circuit.slow_start_ms);
+            upstream.record_success(observed_gen, None, route.circuit.slow_start_ms);
             if let Some(p) = route_permit.as_mut() {
                 p.record_completion();
             }
@@ -992,7 +992,7 @@ pub(super) async fn grpc(
                 return error(refusal.grpc_status, &refusal.message);
             }
             if upstream_failed {
-                upstream.record_failure(&app.config.circuit, &route.upstreams.load(), false);
+                upstream.record_failure(&route.circuit, &route.upstreams.load(), false);
             }
             tracing::warn!(site = %site.name, upstream = %upstream.base, %message, "gRPC call failed");
             log.finish(app, site, 200, Some(&upstream.base), "upstream_error");
