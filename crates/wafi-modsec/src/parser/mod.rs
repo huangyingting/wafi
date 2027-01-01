@@ -52,6 +52,7 @@ const MAX_INCLUDE_DEPTH: usize = 100;
 /// Directives of ModSecurity v2, v3 and Coraza that this engine accepts and
 /// ignores: each tunes something it does not have.
 const IGNORED_DIRECTIVES: &[&str] = &[
+    "SecAuditLogDir",
     "SecCacheTransformations",
     "SecChrootDir",
     "SecConnEngine",
@@ -80,6 +81,7 @@ const IGNORED_DIRECTIVES: &[&str] = &[
     "SecRuleInheritance",
     "SecRulePerfTime",
     "SecRuleScript",
+    "SecRxPreFilter",
     "SecSensorId",
     "SecServerSignature",
     "SecStatusEngine",
