@@ -3688,3 +3688,73 @@ async fn stream_drivers_interleave_contain_panics_and_cancel_on_reset() {
     drop(client);
     let _ = server_task.await;
 }
+
+/// Preface, a 1-byte stream window and two requests, in one write.
+async fn two_requests_with_a_tiny_window(client: &mut RawH2Client<tokio::io::DuplexStream>) {
+    let mut out = CONNECTION_PREFACE.to_vec();
+    frame::write_settings(&mut out, &[Setting::InitialWindowSize(1)]);
+    for sid in [1, 3] {
+        let block = client.encode_headers_block(&[
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":authority", b"window.example"),
+            (b":path", b"/"),
+        ]);
+        frame::write_headers_frame(&mut out, sid, &block, true, true);
+    }
+    client.send_raw(&out).await;
+}
+
+#[tokio::test]
+async fn every_window_starved_stream_is_reported_waiting() {
+    let hooks = SharedHooks::new();
+    let (io, _drain, server_task) = spawn_server(
+        H2ServerConfig::default(),
+        vec![],
+        hooks.clone(),
+        echo_handler,
+    );
+    let mut client = RawH2Client::new(io);
+    two_requests_with_a_tiny_window(&mut client).await;
+    let mut data_frames = 0;
+    while data_frames < 2 {
+        if let Frame::Data { .. } = client.read_frame().await.expect("response") {
+            data_frames += 1;
+        }
+    }
+    // The stall sweep only closes what is reported.
+    assert_eq!(hooks.waiting_true(), 2);
+    drop(client);
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn half_closed_client_with_no_window_does_not_hold_the_connection() {
+    let hooks = SharedHooks::new();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = release.clone();
+    let (io, _drain, server_task) = spawn_server(
+        H2ServerConfig::default(),
+        vec![],
+        hooks.clone(),
+        move |_req: Request<H2RecvBody>| {
+            let gate = gate.clone();
+            async move {
+                gate.acquire().await.unwrap().forget();
+                Response::new(Body::from("ok"))
+            }
+        },
+    );
+    let mut client = RawH2Client::new(io);
+    two_requests_with_a_tiny_window(&mut client).await;
+    client.io.shutdown().await.unwrap();
+    // Both responses become ready together, after the server has seen EOF.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    release.add_permits(2);
+    tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("connection held by a stream that can never be written")
+        .unwrap()
+        .unwrap();
+    assert_eq!(hooks.ends(), 2);
+}
