@@ -945,13 +945,27 @@ impl InjectionModel {
     /// [`check_all`](Self::check_all) for `client` (an API key), whose
     /// share of the queue is kept apart from other clients'.
     pub async fn check_all_for<S: AsRef<str>>(&self, texts: &[S], client: &str) -> Vec<Verdict> {
+        self.check_within(texts, client, 1).await
+    }
+
+    /// [`check_all_for`](Self::check_all_for) with an aggregate budget of
+    /// `budgets` texts' windows.
+    pub(super) async fn check_within<S: AsRef<str>>(
+        &self,
+        texts: &[S],
+        client: &str,
+        budgets: usize,
+    ) -> Vec<Verdict> {
         let client: Arc<str> = Arc::from(client);
         if texts.is_empty() {
             return Vec::new();
         }
         let deadline = Instant::now() + Duration::from_millis(self.config.timeout_ms);
         let latin_only = self.config.latin_only;
-        let max_model_tokens_per_request = self.classifier.max_model_tokens_per_text();
+        let max_model_tokens_per_request = self
+            .classifier
+            .max_model_tokens_per_text()
+            .saturating_mul(budgets);
         let prepared: Vec<Option<(String, [u8; 32])>> = texts
             .iter()
             .map(|t| {

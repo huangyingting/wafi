@@ -10,7 +10,7 @@ use wafi_semantic::decode::{DecodeConfig, DecodeStep, span_map};
 const MIN_ENCODED_RUN: usize = 24;
 
 /// The readable content of every encoded run in `texts`, each once.
-pub(super) fn decoded_runs(texts: &[String]) -> Vec<String> {
+pub(super) fn decoded_runs<'a>(texts: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let config = DecodeConfig {
         min_encoded_run: MIN_ENCODED_RUN,
         ..DecodeConfig::default()
@@ -19,7 +19,7 @@ pub(super) fn decoded_runs(texts: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut runs = Vec::new();
     for text in texts {
-        if text.len() < MIN_ENCODED_RUN || !read.insert(text.as_str()) {
+        if text.len() < MIN_ENCODED_RUN || !read.insert(text) {
             continue;
         }
         for step in [DecodeStep::Base64, DecodeStep::Hex] {
@@ -57,7 +57,7 @@ mod tests {
     use super::*;
 
     fn runs(text: &str) -> Vec<String> {
-        decoded_runs(&[text.to_string()])
+        decoded_runs([text])
     }
 
     #[test]

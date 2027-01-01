@@ -420,13 +420,19 @@ flowchart TD
 | no verdict, `fail_open = true` | passes, recorded | passes, recorded |
 | no verdict, `fail_open = false` | 503 | 503 |
 
-- **Budget.** All texts scored for one request share `max_windows × 512` model
-  tokens (2,048 by default; verdicts already cached cost nothing), and a request
-  may have at most 256 texts. Joined copies count too, so a request with several
-  messages or parameters has only about half of the budget for its own content
-  (roughly 1,000 tokens). Text over the budget is *truncated*: the unread part
-  could hide an injection. So is a request whose texts would take more than 85%
-  of `timeout_ms` to score, once the speed has been measured.
+- **Budget.** The texts of one request (each message, tool definition and other
+  field) share `max_windows × 512` model tokens (2,048 by default; verdicts
+  already cached cost nothing), and a request may have at most 256 texts.
+  Parameters that hold only numbers are not texts. Text over the budget is
+  *truncated*: the unread part could hide an injection. So is a request whose
+  texts would take more than 85% of `timeout_ms` to score, once the speed has
+  been measured.
+- **Joined texts.** All the user turns, the whole transcript, the documents and
+  a message's parts joined with spaces are judged only where their texts meet
+  (1,024 bytes either side, in pieces of at most 1,800 bytes), since each text
+  is judged on its own already. A payload split across texts is read there. The
+  pieces have a budget of their own, four times the texts', so they take nothing
+  from it, and a long conversation is not refused for its length.
 - **Cache.** 4,096 recent verdicts by text digest, so a conversation's history
   is not scored again.
 - **Batching.** Queued texts share one pass through the weights, up to

@@ -3805,14 +3805,16 @@ a window budget of its own (as long as their encoded form, or shorter), so
 they cost at most as much again and never push a prompt over its limit.
 
 **Prompt-injection classifier.** `llm.injection_model` scores every
-message, whatever its role, tool definitions, other request fields and the
-joined conversation with
+message, whatever its role, tool definitions, other request fields with text,
+and the places where they meet in the joined conversation, with
 [protectai/deberta-v3-base-prompt-injection-v2](https://huggingface.co/protectai/deberta-v3-base-prompt-injection-v2)
 (Apache-2.0) inside the gateway. The `wafi-classifier` crate runs it in pure
 Rust, with no Python, PyTorch or ONNX runtime. At start-up it measures
 which of its kernels is fastest on the CPU (AVX-512, AVX2, NEON or
 portable, and the reduced-precision instructions below) and uses those.
-Download the model once:
+The uncached texts of one request share `max_windows` × 512 model tokens
+(text beyond them is refused in `block` mode); what joining them adds is
+counted apart, so the conversation's length does not halve that budget. Download the model once:
 
 ```bash
 runuser -u wafi -- wafi-gateway guard fetch-model --dir /var/lib/wafi/models/prompt-injection

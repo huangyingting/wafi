@@ -7,8 +7,13 @@ use super::cross_scan::scan_cross_segment_spans;
 use super::detectors::{self, Finding};
 use super::encoded;
 use super::injection_model::{self, Verdict};
+use super::join::Join;
 use super::schema::*;
 use super::{Blocked, LlmGuard, Mode, Report, unescape_json_with_map};
+
+/// The window budget for what joins add to their texts, in budgets of the
+/// texts themselves: up to three joins repeat them, their pieces overlapping.
+const JOIN_BUDGET: usize = 4;
 
 impl LlmGuard {
     pub(super) fn has_input_guards(&self) -> bool {
@@ -146,13 +151,14 @@ impl LlmGuard {
     /// Scan and redact a multi-part text sequence (`messages[].content` array
     /// or `prediction.content` array), checking both direct concatenation
     /// (catches subword/character splits) and space-separated joining (catches
-    /// word-level splits without whitespace). Returns `(concat, optional_spaced)`.
+    /// word-level splits without whitespace). Returns the concatenation and,
+    /// where it differs, the spaced join.
     fn inspect_text_parts(
         &self,
         parts: &mut [&mut String],
         report: &mut Report,
         blocked: &mut Option<String>,
-    ) -> (String, Option<String>) {
+    ) -> (String, Option<Join>) {
         if parts.is_empty() {
             return (String::new(), None);
         }
@@ -172,13 +178,9 @@ impl LlmGuard {
             self.scan_and_redact_joined_parts(parts, " ", report, blocked);
         }
         let concat: String = parts.iter().map(|p| p.as_str()).collect();
-        let spaced: String = parts
-            .iter()
-            .filter(|p| !p.is_empty())
-            .map(|p| p.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let extra = (!spaced.is_empty() && spaced != concat).then_some(spaced);
+        let texts: Vec<&str> = parts.iter().map(|p| p.as_str()).collect();
+        let spaced = Join::new(&texts, " ");
+        let extra = (!spaced.whole.is_empty() && spaced.whole != concat).then_some(spaced);
         (concat, extra)
     }
 
@@ -450,6 +452,9 @@ impl LlmGuard {
         // how many entries of the transcript and documents are theirs.
         let mut tool_texts: Vec<String> = Vec::new();
         let mut tool_entries = 0usize;
+        // Texts made of the ones above; each model judges only where they meet.
+        let mut joins: Vec<Join> = Vec::new();
+        let mut tool_joins: Vec<Join> = Vec::new();
         let has_fim = json.as_object().is_some_and(|fields| {
             matches!(
                 fields.get("prompt"),
@@ -583,7 +588,7 @@ impl LlmGuard {
                                 .to_string();
                             let mut msg_segments: Vec<String> = Vec::new();
                             let mut msg_cross_segments: Vec<String> = Vec::new();
-                            let mut msg_spaced_extra: Option<String> = None;
+                            let mut msg_spaced_extra: Option<Join> = None;
 
                             // Inspect non-standard keys on each message object.
                             let mut msg_key_renames: Vec<(String, String)> = Vec::new();
@@ -730,19 +735,20 @@ impl LlmGuard {
                             if !combined.is_empty() {
                                 let tool_result = self.tool_model.is_some()
                                     && matches!(role.as_str(), "tool" | "function");
-                                let judged = if tool_result {
+                                let (judged, judged_joins) = if tool_result {
                                     tool_entries += 1;
-                                    &mut tool_texts
+                                    (&mut tool_texts, &mut tool_joins)
                                 } else {
-                                    &mut model_texts
+                                    (&mut model_texts, &mut joins)
                                 };
                                 judged.push(combined.clone());
-                                if let Some(extra) = &msg_spaced_extra {
-                                    judged.push(extra.clone());
-                                    all_cross_segments.push(extra.clone());
-                                }
                                 let cs_entry = match msg_spaced_extra {
-                                    Some(extra) => format!("{combined}\n{extra}"),
+                                    Some(extra) => {
+                                        all_cross_segments.push(extra.whole.clone());
+                                        let entry = format!("{combined}\n{}", extra.whole);
+                                        judged_joins.push(extra);
+                                        entry
+                                    }
                                     None => combined,
                                 };
                                 all_transcript.push(cs_entry.clone());
@@ -792,12 +798,13 @@ impl LlmGuard {
                                     }
                                 }
                                 model_texts.push(concat.clone());
-                                if let Some(extra) = &extra_spaced {
-                                    model_texts.push(extra.clone());
-                                    all_cross_segments.push(extra.clone());
-                                }
                                 let cs_entry = match extra_spaced {
-                                    Some(extra) => format!("{concat}\n{extra}"),
+                                    Some(extra) => {
+                                        all_cross_segments.push(extra.whole.clone());
+                                        let entry = format!("{concat}\n{}", extra.whole);
+                                        joins.push(extra);
+                                        entry
+                                    }
                                     None => concat,
                                 };
                                 all_transcript.push(cs_entry.clone());
@@ -982,12 +989,13 @@ impl LlmGuard {
                                     }
                                     if !concat.is_empty() {
                                         model_texts.push(concat.clone());
-                                        if let Some(extra) = &extra_spaced {
-                                            model_texts.push(extra.clone());
-                                            all_cross_segments.push(extra.clone());
-                                        }
                                         let entry = match extra_spaced {
-                                            Some(extra) => format!("{concat}\n{extra}"),
+                                            Some(extra) => {
+                                                all_cross_segments.push(extra.whole.clone());
+                                                let entry = format!("{concat}\n{}", extra.whole);
+                                                joins.push(extra);
+                                                entry
+                                            }
                                             None => concat,
                                         };
                                         all_transcript.push(entry.clone());
@@ -1073,9 +1081,13 @@ impl LlmGuard {
                                 );
                             }
                             all_cross_segments.extend(collected);
-                            model_texts.push(joined.clone());
-                            all_transcript.push(joined.clone());
-                            documents.push(joined);
+                            // Numbers alone (`temperature`, `logit_bias`) are
+                            // not prose for a model or a document.
+                            if joined.chars().any(char::is_alphabetic) {
+                                model_texts.push(joined.clone());
+                                all_transcript.push(joined.clone());
+                                documents.push(joined);
+                            }
                         }
                     }
                 }
@@ -1115,12 +1127,13 @@ impl LlmGuard {
                     }
                     if !concat.is_empty() {
                         model_texts.push(concat.clone());
-                        if let Some(extra) = &extra_spaced {
-                            model_texts.push(extra.clone());
-                            all_cross_segments.push(extra.clone());
-                        }
                         let entry = match extra_spaced {
-                            Some(extra) => format!("{concat}\n{extra}"),
+                            Some(extra) => {
+                                all_cross_segments.push(extra.whole.clone());
+                                let entry = format!("{concat}\n{}", extra.whole);
+                                joins.push(extra);
+                                entry
+                            }
                             None => concat,
                         };
                         all_transcript.push(entry.clone());
@@ -1130,64 +1143,69 @@ impl LlmGuard {
             }
         }
 
-        // Up to here each text is one part of the request; joins follow.
-        let parts = model_texts.len();
-        let combined_users = if user_texts.len() > 1 {
-            let s = user_texts.join("\n\n");
-            self.scan_readonly_text(&s, &mut report, &mut blocked);
-            model_texts.push(s.clone());
-            Some(s)
-        } else {
-            None
-        };
+        // The texts of the request as a whole: all the user turns, the
+        // transcript, the documents.
+        let combined_users = (user_texts.len() > 1).then(|| Join::new(&user_texts, "\n\n"));
+        if let Some(users) = &combined_users {
+            self.scan_readonly_text(&users.whole, &mut report, &mut blocked);
+        }
+        let users_whole = |whole: &str| combined_users.as_ref().is_some_and(|u| u.whole == whole);
         // Cross-role and cross-document transcript aggregation catches
         // payloads split across `system`/`assistant`/`tool` + `user` or across
         // multiple `documents` entries.
-        let combined_all = if all_transcript.len() > 1 {
-            let s = all_transcript.join("\n\n");
-            if combined_users.as_deref() != Some(s.as_str()) {
-                self.scan_readonly_text(&s, &mut report, &mut blocked);
-                if all_transcript.len() == tool_entries {
-                    tool_texts.push(s.clone());
-                } else {
-                    model_texts.push(s.clone());
-                }
+        let combined_all = (all_transcript.len() > 1).then(|| Join::new(&all_transcript, "\n\n"));
+        let mut new_all = false;
+        if let Some(all) = &combined_all {
+            if !users_whole(&all.whole) {
+                self.scan_readonly_text(&all.whole, &mut report, &mut blocked);
+                new_all = true;
             }
             if blocked.is_none() && all_cross_segments.len() > 1 {
                 self.scan_input_cross_segments(&all_cross_segments, &mut report, &mut blocked);
             }
-            Some(s)
-        } else {
-            None
-        };
-        if documents.len() > 1 {
-            let combined_docs = documents.join("\n\n");
-            if combined_all.as_deref() != Some(combined_docs.as_str())
-                && combined_users.as_deref() != Some(combined_docs.as_str())
+        }
+        let mut combined_docs = (documents.len() > 1).then(|| Join::new(&documents, "\n\n"));
+        if let Some(docs) = &combined_docs {
+            if combined_all.as_ref().is_some_and(|a| a.whole == docs.whole)
+                || users_whole(&docs.whole)
             {
-                self.scan_readonly_text(&combined_docs, &mut report, &mut blocked);
-                if documents.len() == tool_entries {
-                    tool_texts.push(combined_docs);
-                } else {
-                    model_texts.push(combined_docs);
-                }
+                combined_docs = None;
+            } else {
+                self.scan_readonly_text(&docs.whole, &mut report, &mut blocked);
             }
         }
+        if let Some(all) = combined_all.filter(|_| new_all) {
+            if all_transcript.len() == tool_entries {
+                tool_joins.push(all);
+            } else {
+                joins.push(all);
+            }
+        }
+        if let Some(docs) = combined_docs {
+            if documents.len() == tool_entries {
+                tool_joins.push(docs);
+            } else {
+                joins.push(docs);
+            }
+        }
+        joins.extend(combined_users);
 
         // Instructions sent encoded are judged as plain ones are.
         let (mut encoded, tool_encoded) =
             if self.injection != Mode::Off || self.injection_model.is_some() {
-                (
-                    encoded::decoded_runs(&model_texts),
-                    encoded::decoded_runs(&tool_texts),
-                )
+                let runs = |texts: &[String], joins: &[Join]| {
+                    let texts = texts.iter().map(String::as_str);
+                    let joins = joins.iter().map(|j| j.whole.as_str());
+                    encoded::decoded_runs(texts.chain(joins))
+                };
+                (runs(&model_texts, &joins), runs(&tool_texts, &tool_joins))
             } else {
                 Default::default()
             };
         // A run the joins repeat out of a tool result alone is the tool
         // model's to judge.
         if !tool_encoded.is_empty() {
-            let own = encoded::decoded_runs(&model_texts[..parts]);
+            let own = encoded::decoded_runs(model_texts.iter().map(String::as_str));
             encoded.retain(|run| own.contains(run) || !tool_encoded.contains(run));
         }
         if self.injection != Mode::Off {
@@ -1210,7 +1228,7 @@ impl LlmGuard {
         }
 
         if let Some(model) = &self.injection_model {
-            let texts = model_texts.len() + tool_texts.len();
+            let texts = model_texts.len() + tool_texts.len() + joins.len() + tool_joins.len();
             if texts > injection_model::InjectionModel::MAX_TEXTS_PER_REQUEST {
                 report.add(model.config.mode, "injection_model_limit_exceeded");
                 if model.config.mode == Mode::Block {
@@ -1237,21 +1255,35 @@ impl LlmGuard {
                 };
                 let decoded = [join(&encoded)];
                 let tool_decoded = [join(&tool_encoded)];
+                let pieces = |joins: &[Join]| joins.iter().flat_map(Join::pieces).collect();
+                let met: Vec<String> = pieces(&joins);
+                let tool_met: Vec<String> = pieces(&tool_joins);
                 let mut calls = Vec::new();
                 let mut judged = Vec::new();
                 let jobs = [
-                    (Some(model), &model_texts, &decoded),
-                    (self.tool_model.as_ref(), &tool_texts, &tool_decoded),
+                    (Some(model), &model_texts, &met, &decoded),
+                    (
+                        self.tool_model.as_ref(),
+                        &tool_texts,
+                        &tool_met,
+                        &tool_decoded,
+                    ),
                 ];
-                for (of_tool, (judge, texts, decoded)) in jobs.into_iter().enumerate() {
+                for (of_tool, (judge, texts, met, decoded)) in jobs.into_iter().enumerate() {
+                    // (Without a tool model there are no tool texts.)
                     let Some(judge) = judge else { continue };
-                    if !texts.is_empty() {
-                        calls.push(judge.check_all_for(texts.as_slice(), client));
-                        judged.push((of_tool > 0, false));
-                    }
-                    if !decoded[0].is_empty() {
-                        calls.push(judge.check_all_for(decoded.as_slice(), client));
-                        judged.push((of_tool > 0, true));
+                    // The texts, what their joins add to them, and their
+                    // decoded runs each have a window budget of their own.
+                    let sets = [
+                        (texts.as_slice(), 1, false),
+                        (met.as_slice(), JOIN_BUDGET, false),
+                        (decoded.as_slice(), 1, true),
+                    ];
+                    for (set, budget, from_encoded) in sets {
+                        if set.iter().any(|t| !t.is_empty()) {
+                            calls.push(judge.check_within(set, client, budget));
+                            judged.push((of_tool > 0, from_encoded));
+                        }
                     }
                 }
                 let verdicts = wafi_common::future::join_all(calls).await;

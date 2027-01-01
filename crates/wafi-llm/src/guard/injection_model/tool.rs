@@ -70,7 +70,8 @@ impl InjectionModel {
     }
 
     /// A stand-in that records the texts it judges and calls those saying
-    /// "attack" injections.
+    /// "attack" injections. A word is a token, against the default four
+    /// windows.
     #[cfg(test)]
     pub(crate) fn stand_in(judged: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Self {
         struct Recording(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
@@ -91,11 +92,12 @@ impl InjectionModel {
             }
             fn prepare_tokens(&self, text: &str) -> wafi_classifier::PreparedTokens {
                 self.0.lock().unwrap().push(text.to_string());
+                let words = text.split_whitespace().count();
                 wafi_classifier::PreparedTokens {
                     tokens: vec![u32::from(text.to_ascii_lowercase().contains("attack"))],
-                    windows: 1,
-                    model_tokens: 3,
-                    truncated: false,
+                    windows: 1 + words / 510,
+                    model_tokens: words + 2,
+                    truncated: words > 4 * 510,
                 }
             }
             fn max_model_tokens_per_text(&self) -> usize {
