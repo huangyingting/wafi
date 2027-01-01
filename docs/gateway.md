@@ -564,9 +564,18 @@ production = true              # false = Let's Encrypt staging
 manage. Without `[tls]` the gateway serves plain HTTP (development only).
 
 Each site gets one certificate for its `hosts`; `domains` adds one more. The
-certificates and the ACME account are cached in `cache_dir`. Certificates are
-renewed when a third of their lifetime is left; checks run hourly, and failures
-are retried after 1, 2, 4, … minutes.
+certificates and the ACME account are cached in `cache_dir`. Checks run hourly,
+and failures are retried after 1, 2, 4, … minutes.
+
+**Renewal.** A CA with renewal information (ACME ARI, RFC 9773; Let's Encrypt
+has it) says in which window to renew each certificate, and can move that
+window earlier when certificates must be replaced (a mass revocation). The
+gateway picks a random time in the window, asks again as often as the CA says
+(between 10 minutes and a day; 6 hours when it says nothing), and tells the CA
+which certificate the new order replaces. A certificate is never renewed later
+than a sixth of its lifetime before it expires, nor in the first hour (a tenth
+of a short lifetime) after it was issued. Without renewal information,
+certificates are renewed when a third of their lifetime is left.
 
 **Challenges.** The CA has to check that the gateway controls each name.
 `challenge` picks how:
@@ -633,8 +642,31 @@ so the configuration is refused. Other limits:
 * HTTP/3 uses the certificates already issued; the first connection for a
   new name arrives over TCP anyway.
 
+**Other CAs.** Most commercial CAs, ZeroSSL and Google Trust Services among
+them, want a new ACME account bound to an account you already have with them
+(external account binding). They give you a key identifier and a MAC key:
+
+```toml
+[tls]
+mode = "acme"
+cache_dir = "/var/lib/wafi/gateway/acme"
+directory_url = "https://acme.zerossl.com/v2/DV90"
+eab = { kid = "<key id>", hmac_key_file = "/etc/wafi/secrets/eab.key" }  # the key as the CA shows it (base64url)
+# profile = "shortlived"        # a certificate profile the CA offers (Let's Encrypt: classic, tlsserver, shortlived)
+
+[tls.fallback]                  # tried when issuance at the CA above fails
+directory_url = "https://acme-v02.api.letsencrypt.org/directory"
+# directory_ca_file, eab and profile as above
+```
+
+The binding is used when the account is created; the account is then cached.
+An order with a `profile` the CA does not list fails. With `fallback`, an
+outage or rate limit at the first CA does not stop renewals; each CA has its
+own account.
+
 `scripts/test/acme-pebble-check.sh` runs every challenge, wildcards, on-demand
-issuance and the certificate cache against Pebble, Let's Encrypt's test CA.
+issuance, the certificate cache, a profile, renewal on the CA's say-so and
+external account binding against Pebble, Let's Encrypt's test CA.
 
 ### Sites
 

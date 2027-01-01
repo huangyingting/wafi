@@ -269,9 +269,31 @@ impl Config {
             challenge,
             dns,
             on_demand,
+            eab,
+            profile,
+            fallback,
             ..
         }) = &self.tls
         {
+            let fallback_eab = fallback.as_ref().and_then(|f| f.eab.as_ref());
+            ensure!(
+                eab.iter().chain(fallback_eab).all(|e| !e.kid.is_empty()),
+                "tls.eab: kid must not be empty"
+            );
+            let fallback_profile = fallback.as_ref().and_then(|f| f.profile.as_ref());
+            ensure!(
+                profile
+                    .iter()
+                    .chain(fallback_profile)
+                    .all(|p| !p.is_empty()),
+                "tls: profile must not be empty"
+            );
+            if let Some(fallback) = fallback {
+                ensure!(
+                    fallback.directory_url.starts_with("https://"),
+                    "tls.fallback.directory_url must be an https URL"
+                );
+            }
             for name in domains {
                 ensure!(
                     crate::acme::valid_hostname(&name.to_ascii_lowercase()),

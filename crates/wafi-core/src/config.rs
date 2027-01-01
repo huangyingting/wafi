@@ -18,8 +18,8 @@ mod upstream;
 mod validate;
 
 pub use edge::{
-    AcmeChallenge, DnsProvider, Edge, OnDemandTls, RequiredHeader, SecurityConfig, Tls, Xdp,
-    XdpAttach,
+    AcmeChallenge, DnsProvider, Edge, ExternalAccountBinding, FallbackCa, OnDemandTls,
+    RequiredHeader, SecurityConfig, Tls, Xdp, XdpAttach,
 };
 pub use route::{
     BulkheadConfig, Cache, ClientCertMode, ClientCerts, LbPolicy, LoadBalancing, Retries, RetryOn,

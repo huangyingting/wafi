@@ -9,16 +9,20 @@
 //! * on-demand certificates: a name not known in advance gets one during
 //!   its first TLS handshake, if `allow` or the `ask` service approves it
 //!   (as Caddy's on-demand TLS), at a bounded rate;
-//! * certificates and the account are cached in `cache_dir`.
+//! * certificates and the account are cached in `cache_dir`;
+//! * renewal follows the CA's renewal information (RFC 9773) where it has
+//!   any; a second CA is tried when the first fails; external account
+//!   binding and certificate profiles.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::acme_ari::{self, Window};
 use crate::acme_client::{
-    Account, AuthorizationStatus, Credentials, LETS_ENCRYPT_PRODUCTION, LETS_ENCRYPT_STAGING,
-    OrderStatus,
+    Account, AuthorizationStatus, Credentials, ExternalAccount, LETS_ENCRYPT_PRODUCTION,
+    LETS_ENCRYPT_STAGING, OrderOptions, OrderStatus, ProblemError,
 };
 use anyhow::{Context, bail, ensure};
 use rustls::crypto::CryptoProvider;
@@ -27,7 +31,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
 use wafi_common::sharded::ShardedMap;
 
-use crate::config::{AcmeChallenge, DnsProvider, OnDemandTls, Tls};
+use crate::config::{AcmeChallenge, DnsProvider, ExternalAccountBinding, OnDemandTls, Tls};
 
 /// The ALPN protocol of TLS-ALPN-01 validation (RFC 8737).
 pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
@@ -45,13 +49,52 @@ struct Managed {
     names: Vec<String>,
     not_before: i64,
     not_after: i64,
+    /// Its name in renewal information (RFC 9773).
+    cert_id: Option<String>,
+    /// The CA's window and the time picked in it.
+    suggested: Option<(Window, i64)>,
+    /// Which CA knows the certificate, and when to ask it again.
+    ca: Option<usize>,
+    next_check: i64,
 }
 
 impl Managed {
+    fn renew_at(&self) -> i64 {
+        let suggested = self.suggested.map(|(_, at)| at);
+        acme_ari::renew_at(self.not_before, self.not_after, suggested)
+    }
+
     fn due(&self, now: i64) -> bool {
-        // Renew with a third of the lifetime left (30 days of Let's
-        // Encrypt's 90; two of a 6-day certificate).
-        now >= self.not_after - (self.not_after - self.not_before) / 3
+        now >= self.renew_at()
+    }
+}
+
+/// A CA certificates are ordered from.
+struct Ca {
+    directory: String,
+    ca_file: Option<PathBuf>,
+    eab: Option<ExternalAccountBinding>,
+    profile: Option<String>,
+    account: tokio::sync::OnceCell<Account>,
+    /// Its renewal information URL, if it has one.
+    renewal_info: tokio::sync::OnceCell<Option<String>>,
+}
+
+impl Ca {
+    fn new(
+        directory: String,
+        ca_file: Option<PathBuf>,
+        eab: Option<ExternalAccountBinding>,
+        profile: Option<String>,
+    ) -> Self {
+        Self {
+            directory,
+            ca_file,
+            eab,
+            profile,
+            account: tokio::sync::OnceCell::new(),
+            renewal_info: tokio::sync::OnceCell::new(),
+        }
     }
 }
 
@@ -64,8 +107,8 @@ struct OnDemand {
 }
 
 pub struct Acme {
-    directory: String,
-    ca_file: Option<PathBuf>,
+    /// The CA, then the fallback.
+    cas: Vec<Ca>,
     contact: Option<String>,
     cache_dir: PathBuf,
     challenge: AcmeChallenge,
@@ -76,7 +119,6 @@ pub struct Acme {
     /// Groups of names configured to get one certificate each.
     groups: Vec<Vec<String>>,
     provider: Arc<CryptoProvider>,
-    account: tokio::sync::OnceCell<Account>,
     /// Certificates by name (wildcards as `*.example.com`).
     certs: ShardedMap<String, Arc<CertifiedKey>>,
     /// Issued certificates, by their first name.
@@ -91,7 +133,7 @@ pub struct Acme {
 impl std::fmt::Debug for Acme {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Acme")
-            .field("directory", &self.directory)
+            .field("directory", &self.cas[0].directory)
             .finish()
     }
 }
@@ -143,6 +185,9 @@ impl Acme {
             dns_resolvers,
             dns_propagation_timeout_secs,
             on_demand,
+            eab,
+            profile,
+            fallback,
             ..
         } = tls
         else {
@@ -157,9 +202,26 @@ impl Acme {
         });
         std::fs::create_dir_all(cache_dir.join("certs"))
             .with_context(|| format!("creating {}", cache_dir.display()))?;
-        let acme = Self {
+        let mut cas = vec![Ca::new(
             directory,
-            ca_file: directory_ca_file.clone(),
+            directory_ca_file.clone(),
+            eab.clone(),
+            profile.clone(),
+        )];
+        if let Some(fallback) = fallback {
+            cas.push(Ca::new(
+                fallback.directory_url.clone(),
+                fallback.directory_ca_file.clone(),
+                fallback.eab.clone(),
+                fallback.profile.clone(),
+            ));
+        }
+        // A key that cannot be read stops the start, not the first order.
+        for eab in cas.iter().filter_map(|ca| ca.eab.as_ref()) {
+            external_account(eab)?;
+        }
+        let acme = Self {
+            cas,
             contact: contact.clone(),
             cache_dir: cache_dir.clone(),
             challenge: *challenge,
@@ -178,7 +240,6 @@ impl Acme {
             default: groups.first().and_then(|g| g.first()).cloned(),
             groups,
             provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
-            account: tokio::sync::OnceCell::new(),
             certs: ShardedMap::new(),
             managed: ShardedMap::new(),
             alpn: ShardedMap::new(),
@@ -230,6 +291,10 @@ impl Acme {
             names: names.clone(),
             not_before: parsed.not_before,
             not_after: parsed.not_after,
+            cert_id: acme_ari::cert_id(leaf),
+            suggested: None,
+            ca: None,
+            next_check: 0,
         };
         let certified = Arc::new(CertifiedKey::from_der(chain, key, &self.provider)?);
         for name in &names {
@@ -274,12 +339,12 @@ impl Acme {
         self.tokens.get(token).map(|k| k.clone())
     }
 
-    async fn account(&self) -> anyhow::Result<&Account> {
-        self.account
+    async fn account<'a>(&self, ca: &'a Ca) -> anyhow::Result<&'a Account> {
+        ca.account
             .get_or_try_init(|| async {
-                let http = acme_http(self.ca_file.as_deref())?;
+                let http = acme_http(ca.ca_file.as_deref())?;
                 let digest = wafi_common::hex::encode(
-                    &wafi_common::sha256::Sha256::digest(self.directory.as_bytes())[..8],
+                    &wafi_common::sha256::Sha256::digest(ca.directory.as_bytes())[..8],
                 );
                 let file = self.cache_dir.join(format!("account-{digest}.json"));
                 if let Ok(text) = std::fs::read_to_string(&file) {
@@ -289,24 +354,71 @@ impl Acme {
                 }
                 let contacts: Vec<String> =
                     self.contact.iter().map(|c| format!("mailto:{c}")).collect();
-                let (account, credentials) = Account::create(http, &self.directory, &contacts)
-                    .await
-                    .with_context(|| format!("creating an ACME account at {}", self.directory))?;
+                let external = ca.eab.as_ref().map(external_account).transpose()?;
+                let (account, credentials) =
+                    Account::create(http, &ca.directory, &contacts, external.as_ref())
+                        .await
+                        .with_context(|| format!("creating an ACME account at {}", ca.directory))?;
                 wafi_common::util::atomic_write(
                     &file,
                     wafi_common::json::to_string(&credentials)?.as_bytes(),
                     0o600,
                 )?;
-                tracing::info!(directory = %self.directory, "ACME account created");
+                tracing::info!(directory = %ca.directory, "ACME account created");
                 Ok(account)
             })
             .await
     }
 
-    /// Order, validate and install one certificate for `names`.
+    /// Order, validate and install one certificate for `names`, from the
+    /// first CA that will.
     pub async fn issue(&self, names: &[String]) -> anyhow::Result<()> {
-        let account = self.account().await?;
-        let mut order = account.new_order(names).await?;
+        // The certificate being replaced, known to one of the CAs.
+        let previous = self
+            .managed
+            .get(&group_key(names))
+            .and_then(|m| Some((m.ca?, m.cert_id.clone()?)));
+        let mut failures = Vec::new();
+        for (index, ca) in self.cas.iter().enumerate() {
+            let replaces = previous
+                .as_ref()
+                .filter(|(known_by, _)| *known_by == index)
+                .map(|(_, id)| id.as_str());
+            match self.issue_at(ca, names, replaces).await {
+                Ok(()) => return Ok(()),
+                Err(e) if self.cas.len() == 1 => return Err(e),
+                Err(e) => {
+                    tracing::warn!(names = %names.join(","), directory = %ca.directory, error = %format!("{e:#}"), "certificate issuance failed at this CA");
+                    failures.push(format!("{}: {e:#}", ca.directory));
+                }
+            }
+        }
+        bail!("{}", failures.join("; "))
+    }
+
+    async fn issue_at(
+        &self,
+        ca: &Ca,
+        names: &[String],
+        replaces: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let account = self.account(ca).await?;
+        let options = OrderOptions {
+            profile: ca.profile.as_deref(),
+            replaces,
+        };
+        let mut order = match account.new_order(names, options).await {
+            // A CA may refuse the replacement (replaced already, say): the
+            // certificate is still wanted.
+            Err(e) if replaces.is_some() && refused(&e) => {
+                let options = OrderOptions {
+                    replaces: None,
+                    ..options
+                };
+                account.new_order(names, options).await?
+            }
+            order => order?,
+        };
         let mut cleanup = Cleanup::default();
         // The answers stay up until the CA has checked them.
         let outcome = match self.validate(account, &order, &mut cleanup).await {
@@ -332,8 +444,80 @@ impl Acme {
         let pem = format!("{key}\n{chain}");
         self.install(pem.as_bytes())?;
         wafi_common::util::atomic_write(&self.cache_file(names), pem.as_bytes(), 0o600)?;
-        tracing::info!(names = %names.join(","), "certificate issued");
+        tracing::info!(names = %names.join(","), directory = %ca.directory, "certificate issued");
         Ok(())
+    }
+
+    /// Ask the CAs when the certificate under `key` should be renewed, if it
+    /// is time to ask.
+    async fn refresh_renewal_info(&self, key: &str, now: i64) {
+        let Some((id, next_check)) = self
+            .managed
+            .get(key)
+            .and_then(|m| Some((m.cert_id.clone()?, m.next_check)))
+        else {
+            return;
+        };
+        if now < next_check {
+            return;
+        }
+        let mut answer = None;
+        let mut failed = false;
+        for (index, ca) in self.cas.iter().enumerate() {
+            match self.renewal_info(ca, &id).await {
+                Ok(Some((window, retry_after))) => {
+                    answer = Some((index, window, retry_after));
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    failed = true;
+                    tracing::warn!(directory = %ca.directory, error = %format!("{e:#}"), "no renewal information");
+                }
+            }
+        }
+        let Some(mut managed) = self.managed.get_mut(key) else {
+            return;
+        };
+        // A certificate installed meanwhile is asked about on its own.
+        if managed.cert_id.as_deref() != Some(&id) {
+            return;
+        }
+        match answer {
+            Some((index, window, retry_after)) => {
+                if managed.suggested.map(|(known, _)| known) != Some(window) {
+                    let at = window.pick(wafi_common::rand::u64(..));
+                    managed.suggested = Some((window, at));
+                    tracing::info!(
+                        name = %managed.names[0],
+                        from = window.start,
+                        to = window.end,
+                        renew_at = managed.renew_at(),
+                        "the CA's renewal window (Unix seconds)"
+                    );
+                }
+                managed.ca = Some(index);
+                managed.next_check = acme_ari::next_check(now, retry_after);
+            }
+            // After an error what was suggested stands, asked again soon.
+            None => managed.next_check = now + if failed { 3600 } else { 86_400 },
+        }
+    }
+
+    async fn renewal_info(
+        &self,
+        ca: &Ca,
+        id: &str,
+    ) -> anyhow::Result<Option<(Window, Option<Duration>)>> {
+        let http = acme_http(ca.ca_file.as_deref())?;
+        let url = ca
+            .renewal_info
+            .get_or_try_init(|| crate::acme_client::renewal_info_url(&http, &ca.directory))
+            .await?;
+        match url {
+            Some(url) => crate::acme_client::renewal_info(&http, url, id).await,
+            None => Ok(None),
+        }
     }
 
     /// Answer every pending authorization's challenge.
@@ -480,8 +664,14 @@ impl Acme {
                 let mut next = Duration::from_secs(3600);
                 for names in wanted {
                     let key = group_key(&names);
+                    acme.refresh_renewal_info(&key, now).await;
                     let due = acme.managed.get(&key).is_none_or(|m| m.due(now));
                     if !due {
+                        // A CA's window may open before the hourly round.
+                        if let Some(at) = acme.managed.get(&key).map(|m| m.renew_at()) {
+                            let wait = u64::try_from(at - now).unwrap_or(0).max(60);
+                            next = next.min(Duration::from_secs(wait));
+                        }
                         continue;
                     }
                     // A certificate obtained on demand is renewed while the
@@ -611,6 +801,29 @@ impl Acme {
             .context("on_demand.ask")?;
         Ok(response.status().is_success())
     }
+}
+
+/// Whether the CA refused a request as made (not a rate limit or a fault of
+/// its own).
+fn refused(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ProblemError>().is_some_and(|e| {
+        e.status.is_client_error() && e.status != wafi_http_types::StatusCode::TOO_MANY_REQUESTS
+    })
+}
+
+/// The external account binding with its MAC key read.
+fn external_account(eab: &ExternalAccountBinding) -> anyhow::Result<ExternalAccount> {
+    let file = &eab.hmac_key_file;
+    let text = wafi_common::util::read_secret(file)
+        .with_context(|| format!("tls.eab: {}", file.display()))?;
+    let hmac_key = wafi_common::codec::base64::decode_url(text.trim_end_matches('='))
+        .ok()
+        .filter(|key| !key.is_empty())
+        .with_context(|| format!("tls.eab: {} is not base64url", file.display()))?;
+    Ok(ExternalAccount {
+        kid: eab.kid.clone(),
+        hmac_key,
+    })
 }
 
 /// The HTTP client of ACME requests (crate::acme_client): the platform's
@@ -1716,6 +1929,15 @@ mod issuance_tests {
         answer_ok: Option<bool>,
         certificate: Option<String>,
         acme: Option<Arc<Acme>>,
+        /// Require external account binding with this kid and MAC key.
+        eab: Option<(&'static str, &'static [u8])>,
+        /// Offer renewal information with this window.
+        window: Option<(&'static str, &'static str)>,
+        /// Certificates asked about, and `replaces` and `profile` of orders.
+        asked: Vec<String>,
+        replaced: Vec<Option<String>>,
+        profiles: Vec<Option<String>>,
+        refuse_replaces: bool,
     }
 
     fn thumbprint(jwk: &Value) -> String {
@@ -1793,13 +2015,25 @@ mod issuance_tests {
         let ca_state = &mut *guard;
         let base = ca_state.base.clone();
         if path == "/dir" {
+            let ari = if ca_state.window.is_some() {
+                format!(r#","renewalInfo":"{base}/ari""#)
+            } else {
+                String::new()
+            };
+            let required = ca_state.eab.is_some();
             let dir = format!(
-                r#"{{"newNonce":"{base}/nonce","newAccount":"{base}/acct","newOrder":"{base}/order","revokeCert":"{base}/revoke"}}"#
+                r#"{{"newNonce":"{base}/nonce","newAccount":"{base}/acct","newOrder":"{base}/order","revokeCert":"{base}/revoke"{ari},"meta":{{"externalAccountRequired":{required},"profiles":{{"shortlived":"six days"}}}}}}"#
             );
             return reply(ca_state, 200, &[], dir);
         }
         if path == "/nonce" {
             return reply(ca_state, 200, &[], String::new());
+        }
+        if let Some(id) = path.strip_prefix("/ari/") {
+            let (start, end) = ca_state.window.expect("renewal information offered");
+            ca_state.asked.push(id.to_string());
+            let body = format!(r#"{{"suggestedWindow":{{"start":"{start}","end":"{end}"}}}}"#);
+            return reply(ca_state, 200, &[("retry-after", "7200".into())], body);
         }
         assert_eq!(method, wafi_http_types::Method::POST, "{path}");
         // The JWS.
@@ -1836,6 +2070,15 @@ mod issuance_tests {
         match path.as_str() {
             "/acct" => {
                 assert_eq!(payload["termsOfServiceAgreed"], Value::Bool(true));
+                if let Some((kid, key)) = ca_state.eab {
+                    check_binding(
+                        &payload["externalAccountBinding"],
+                        kid,
+                        key,
+                        &format!("{base}/acct"),
+                        &jwk,
+                    );
+                }
                 ca_state.accounts += 1;
                 reply(
                     ca_state,
@@ -1850,6 +2093,12 @@ mod issuance_tests {
                     ca_state.bad_nonce_sent = true;
                     return problem(ca_state, 400, "badNonce", "stale");
                 }
+                let text = |k: &str| payload[k].as_str().map(str::to_string);
+                if ca_state.refuse_replaces && text("replaces").is_some() {
+                    return problem(ca_state, 409, "alreadyReplaced", "replaced before");
+                }
+                ca_state.replaced.push(text("replaces"));
+                ca_state.profiles.push(text("profile"));
                 let names: Vec<String> = payload["identifiers"]
                     .as_array()
                     .unwrap()
@@ -1913,7 +2162,7 @@ mod issuance_tests {
             }
             "/fin/1" => {
                 let csr = base64::decode_url(payload["csr"].as_str().unwrap()).unwrap();
-                let csr = rcgen::CertificateSigningRequestParams::from_der(
+                let mut csr = rcgen::CertificateSigningRequestParams::from_der(
                     &rustls::pki_types::CertificateSigningRequestDer::from(csr),
                 )
                 .unwrap();
@@ -1932,6 +2181,7 @@ mod issuance_tests {
                 params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
                 let ca_cert = params.self_signed(&ca_key).unwrap();
                 let issuer = rcgen::Issuer::new(params, &ca_key);
+                csr.params.use_authority_key_identifier_extension = true;
                 let leaf = csr.signed_by(&issuer).unwrap();
                 ca_state.certificate = Some(format!("{}{}", leaf.pem(), ca_cert.pem()));
                 ca_state.orders.last_mut().unwrap().1 = "valid";
@@ -1949,6 +2199,27 @@ mod issuance_tests {
             }
             other => problem(ca_state, 404, "malformed", &format!("no {other}")),
         }
+    }
+
+    /// RFC 8555 §7.3.4: HS256 with the CA's key, over the account's JWK.
+    fn check_binding(binding: &Value, kid: &str, key: &[u8], url: &str, jwk: &Value) {
+        let field = |k: &str| binding[k].as_str().expect("an external account binding");
+        let protected: Value =
+            wafi_common::json::from_slice(&base64::decode_url(field("protected")).unwrap())
+                .unwrap();
+        assert_eq!(protected["alg"].as_str(), Some("HS256"));
+        assert_eq!(protected["kid"].as_str(), Some(kid));
+        assert_eq!(protected["url"].as_str(), Some(url));
+        assert!(protected["nonce"].is_null());
+        let bound: Value =
+            wafi_common::json::from_slice(&base64::decode_url(field("payload")).unwrap()).unwrap();
+        assert_eq!(&bound, jwk, "the account's key is bound");
+        aws_lc_rs::hmac::verify(
+            &aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key),
+            format!("{}.{}", field("protected"), field("payload")).as_bytes(),
+            &base64::decode_url(field("signature")).unwrap(),
+        )
+        .expect("the binding's MAC");
     }
 
     fn order_json(ca: &Ca) -> String {
@@ -1985,8 +2256,12 @@ mod issuance_tests {
     }
 
     fn acme(dir: &std::path::Path, directory: &str) -> Arc<Acme> {
+        acme_with(dir, directory, "")
+    }
+
+    fn acme_with(dir: &std::path::Path, directory: &str, more: &str) -> Arc<Acme> {
         let tls: Tls = toml::from_str(&format!(
-            "mode = \"acme\"\ncache_dir = \"{}\"\ndirectory_url = \"{directory}\"\nchallenge = \"http-01\"\ncontact = \"ops@example.com\"\n",
+            "mode = \"acme\"\ncache_dir = \"{}\"\ndirectory_url = \"{directory}\"\nchallenge = \"http-01\"\ncontact = \"ops@example.com\"\n{more}",
             dir.display()
         ))
         .unwrap();
@@ -2058,5 +2333,106 @@ mod issuance_tests {
             "the CA's reasons are named: {error}"
         );
         assert!(refused.lookup("a.example.com").is_none());
+    }
+
+    const MAC_KEY: &[u8] = b"a MAC key the CA handed out, 32+";
+
+    /// An `eab` setting with its key file.
+    fn eab_setting(dir: &std::path::Path) -> String {
+        let file = dir.join("eab.key");
+        std::fs::write(&file, format!("{}\n", base64::encode_url(MAC_KEY))).unwrap();
+        format!(
+            "eab = {{ kid = \"kid-1\", hmac_key_file = \"{}\" }}\n",
+            file.display()
+        )
+    }
+
+    #[tokio::test]
+    async fn an_account_is_bound_to_the_external_account() {
+        let (ca, directory) = fake_ca().await;
+        ca.lock().unwrap().eab = Some(("kid-1", MAC_KEY));
+        let names = vec!["a.example.com".to_string()];
+        let dir = wafi_common::scratch::Scratch::dir("wafi-acme-eab");
+        let unbound = acme(&dir, &directory);
+        let error = format!("{:#}", unbound.issue(&names).await.unwrap_err());
+        assert!(error.contains("tls.eab"), "{error}");
+        assert_eq!(ca.lock().unwrap().accounts, 0);
+
+        let bound = acme_with(&dir, &directory, &eab_setting(&dir));
+        ca.lock().unwrap().acme = Some(bound.clone());
+        bound.issue(&names).await.unwrap();
+        assert_eq!(ca.lock().unwrap().accounts, 1);
+    }
+
+    #[tokio::test]
+    async fn renewal_follows_the_cas_window_and_replaces_the_certificate() {
+        let (ca, directory) = fake_ca().await;
+        // Long past: renew now.
+        ca.lock().unwrap().window = Some(("1970-01-01T00:00:00Z", "1970-01-02T00:00:00Z"));
+        let dir = wafi_common::scratch::Scratch::dir("wafi-acme-ari");
+        let names = vec!["a.example.com".to_string()];
+        let key = group_key(&names);
+        let acme = acme(&dir, &directory);
+        ca.lock().unwrap().acme = Some(acme.clone());
+        acme.issue(&names).await.unwrap();
+        let first = acme.managed.get(&key).unwrap().clone();
+        let id = first.cert_id.clone().expect("a certificate identifier");
+        // Right after issue a window in the past is held back.
+        let now = first.not_before + 100;
+        acme.refresh_renewal_info(&key, now).await;
+        assert_eq!(ca.lock().unwrap().asked, [id.clone()]);
+        let asked = acme.managed.get(&key).unwrap().clone();
+        assert_eq!(asked.next_check, now + 7200);
+        assert!(!asked.due(now) && asked.due(first.not_before + 3600));
+        // Not asked again before the CA said to.
+        acme.refresh_renewal_info(&key, now + 60).await;
+        assert_eq!(ca.lock().unwrap().asked.len(), 1);
+
+        acme.issue(&names).await.unwrap();
+        assert_eq!(ca.lock().unwrap().replaced, [None, Some(id.clone())]);
+        let second = acme.managed.get(&key).unwrap().clone();
+        assert_ne!(second.cert_id, Some(id));
+        assert_eq!(second.suggested, None);
+
+        // A CA that will not have the replacement still gets the order.
+        acme.refresh_renewal_info(&key, second.not_before + 100)
+            .await;
+        ca.lock().unwrap().refuse_replaces = true;
+        acme.issue(&names).await.unwrap();
+        assert_eq!(ca.lock().unwrap().replaced.last(), Some(&None));
+    }
+
+    #[tokio::test]
+    async fn a_profile_is_ordered_when_the_ca_offers_it() {
+        let (ca, directory) = fake_ca().await;
+        let dir = wafi_common::scratch::Scratch::dir("wafi-acme-profile");
+        let names = vec!["a.example.com".to_string()];
+        let short = acme_with(&dir, &directory, "profile = \"shortlived\"\n");
+        ca.lock().unwrap().acme = Some(short.clone());
+        short.issue(&names).await.unwrap();
+        assert_eq!(
+            ca.lock().unwrap().profiles,
+            [Some("shortlived".to_string())]
+        );
+        let unknown = acme_with(&dir, &directory, "profile = \"none\"\n");
+        let error = format!("{:#}", unknown.issue(&names).await.unwrap_err());
+        assert!(error.contains("no certificate profile"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_fallback_ca_issues_when_the_first_fails() {
+        let (down, down_directory) = fake_ca().await;
+        down.lock().unwrap().eab = Some(("kid-1", MAC_KEY));
+        let (ca, directory) = fake_ca().await;
+        let dir = wafi_common::scratch::Scratch::dir("wafi-acme-fallback");
+        let acme = acme_with(
+            &dir,
+            &down_directory,
+            &format!("[fallback]\ndirectory_url = \"{directory}\"\n"),
+        );
+        ca.lock().unwrap().acme = Some(acme.clone());
+        acme.issue(&["a.example.com".to_string()]).await.unwrap();
+        assert_eq!(ca.lock().unwrap().accounts, 1);
+        assert!(acme.lookup("a.example.com").is_some());
     }
 }

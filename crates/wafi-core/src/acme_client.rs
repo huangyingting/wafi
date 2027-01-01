@@ -11,8 +11,11 @@
 //! P-384 as before) and the certificate chain. Problem documents
 //! (`urn:ietf:params:acme:error:*`) become errors that name the type and
 //! the detail; polling honours `Retry-After`; every response body is
-//! capped, every wait bounded.
+//! capped, every wait bounded. Also: external account binding (RFC 8555
+//! §7.3.4), certificate profiles (`draft-ietf-acme-profiles`) and renewal
+//! information (RFC 9773).
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,7 +40,7 @@ const NONCES_KEPT: usize = 8;
 const JOSE_JSON: &str = "application/jose+json";
 
 /// The directory's URLs (RFC 8555 §7.1.1).
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Directory {
     pub new_nonce: String,
@@ -49,6 +52,38 @@ pub struct Directory {
     pub revoke_cert: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_change: Option<String>,
+    /// Where renewal information is asked for (RFC 9773).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal_info: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Meta>,
+}
+
+/// The directory's metadata, as far as it is used.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Meta {
+    #[serde(default)]
+    pub external_account_required: bool,
+    /// Certificate profiles the CA offers: name, description.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, String>,
+}
+
+/// The CA account that new ACME accounts are bound to (external account
+/// binding): the identifier and MAC key the CA handed out.
+pub struct ExternalAccount {
+    pub kid: String,
+    pub hmac_key: Vec<u8>,
+}
+
+/// What an order asks for beyond its names.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OrderOptions<'a> {
+    /// A certificate profile the directory lists.
+    pub profile: Option<&'a str>,
+    /// The certificate (RFC 9773 identifier) this one replaces.
+    pub replaces: Option<&'a str>,
 }
 
 /// A stored account, in `instant-acme`'s format: the account URL, its
@@ -290,12 +325,22 @@ impl Account {
         http: wafi_http::client::Client,
         directory_url: &str,
         contacts: &[String],
+        external: Option<&ExternalAccount>,
     ) -> anyhow::Result<(Self, Credentials)> {
         let inner = Arc::new(Inner {
             directory: fetch_directory(&http, directory_url).await?,
             http,
             nonces: Mutex::new(Vec::new()),
         });
+        anyhow::ensure!(
+            external.is_some()
+                || !inner
+                    .directory
+                    .meta
+                    .as_ref()
+                    .is_some_and(|m| m.external_account_required),
+            "this CA requires external account binding (tls.eab)"
+        );
         let (key, der) = Key::generate()?;
         let mut payload = wafi_common::json::Map::new();
         payload.insert("termsOfServiceAgreed".into(), true.into());
@@ -306,6 +351,10 @@ impl Account {
                     contacts.iter().map(|c| c.as_str().into()).collect(),
                 ),
             );
+        }
+        if let Some(external) = external {
+            let binding = bind(external, &key.jwk, &inner.directory.new_account)?;
+            payload.insert("externalAccountBinding".into(), binding);
         }
         let payload = wafi_common::json::to_string(&wafi_common::json::Value::Object(payload))?;
         let mut account = Self {
@@ -357,7 +406,11 @@ impl Account {
     }
 
     /// A new order for DNS names.
-    pub async fn new_order(&self, names: &[String]) -> anyhow::Result<Order<'_>> {
+    pub async fn new_order(
+        &self,
+        names: &[String],
+        options: OrderOptions<'_>,
+    ) -> anyhow::Result<Order<'_>> {
         let identifiers: Vec<wafi_common::json::Value> = names
             .iter()
             .map(|n| {
@@ -372,6 +425,20 @@ impl Account {
             "identifiers".into(),
             wafi_common::json::Value::Array(identifiers),
         );
+        if let Some(profile) = options.profile {
+            let offered = self.inner.directory.meta.as_ref().map(|m| &m.profiles);
+            anyhow::ensure!(
+                offered.is_some_and(|p| p.contains_key(profile)),
+                "the CA offers no certificate profile {profile:?}"
+            );
+            payload.insert("profile".into(), profile.into());
+        }
+        // Only a CA with renewal information knows what "replaces" means.
+        if let Some(replaces) = options.replaces
+            && self.inner.directory.renewal_info.is_some()
+        {
+            payload.insert("replaces".into(), replaces.into());
+        }
         let payload = wafi_common::json::to_string(&wafi_common::json::Value::Object(payload))?;
         let url = self.inner.directory.new_order.clone();
         let reply = self.post(&url, Some(&payload), Signer::Kid).await?;
@@ -469,6 +536,15 @@ enum Signer {
 }
 
 impl Inner {
+    /// For requests that need no directory.
+    fn plain(http: &wafi_http::client::Client) -> Self {
+        Self {
+            http: http.clone(),
+            directory: Directory::default(),
+            nonces: Mutex::new(Vec::new()),
+        }
+    }
+
     async fn send(
         &self,
         method: Method,
@@ -519,20 +595,59 @@ impl Inner {
     }
 }
 
+/// The external account binding: the new account's key, signed with the
+/// CA-issued MAC key (RFC 8555 §7.3.4).
+fn bind(
+    external: &ExternalAccount,
+    jwk: &str,
+    new_account: &str,
+) -> anyhow::Result<wafi_common::json::Value> {
+    let protected = base64::encode_url(format!(
+        r#"{{"alg":"HS256","kid":{},"url":{}}}"#,
+        json_string(&external.kid)?,
+        json_string(new_account)?
+    ));
+    let payload = base64::encode_url(jwk);
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &external.hmac_key);
+    let tag = aws_lc_rs::hmac::sign(&key, format!("{protected}.{payload}").as_bytes());
+    let mut binding = wafi_common::json::Map::new();
+    binding.insert("protected".into(), protected.into());
+    binding.insert("payload".into(), payload.into());
+    binding.insert("signature".into(), base64::encode_url(tag.as_ref()).into());
+    Ok(wafi_common::json::Value::Object(binding))
+}
+
+/// The renewal information URL of a directory, if the CA has one.
+pub async fn renewal_info_url(
+    http: &wafi_http::client::Client,
+    directory_url: &str,
+) -> anyhow::Result<Option<String>> {
+    Ok(fetch_directory(http, directory_url).await?.renewal_info)
+}
+
+/// The renewal window a CA suggests for a certificate (RFC 9773 §4.2), with
+/// when it wants to be asked again; `None` when it does not know the
+/// certificate (another CA issued it).
+pub async fn renewal_info(
+    http: &wafi_http::client::Client,
+    url: &str,
+    cert_id: &str,
+) -> anyhow::Result<Option<(crate::acme_ari::Window, Option<Duration>)>> {
+    let url = format!("{}/{cert_id}", url.trim_end_matches('/'));
+    let reply = Inner::plain(http).send(Method::GET, &url, None, "").await?;
+    if reply.status == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !reply.status.is_success() {
+        return Err(problem(&reply).into());
+    }
+    let window = crate::acme_ari::Window::parse(&reply.body)
+        .with_context(|| format!("the renewal information at {url}"))?;
+    Ok(Some((window, reply.retry_after)))
+}
+
 async fn fetch_directory(http: &wafi_http::client::Client, url: &str) -> anyhow::Result<Directory> {
-    let inner = Inner {
-        http: http.clone(),
-        directory: Directory {
-            new_nonce: String::new(),
-            new_account: String::new(),
-            new_order: String::new(),
-            new_authz: None,
-            revoke_cert: None,
-            key_change: None,
-        },
-        nonces: Mutex::new(Vec::new()),
-    };
-    let reply = inner.send(Method::GET, url, None, "").await?;
+    let reply = Inner::plain(http).send(Method::GET, url, None, "").await?;
     if !reply.status.is_success() {
         return Err(problem(&reply).into());
     }

@@ -12,6 +12,7 @@
 
 #[allow(unsafe_code)]
 pub mod acme;
+pub mod acme_ari;
 pub mod acme_client;
 pub mod admin;
 pub mod admin_auth;

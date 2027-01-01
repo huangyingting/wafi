@@ -140,6 +140,14 @@ pub enum Tls {
         /// in advance (customers' own domains, say), as Caddy's on-demand
         /// TLS.
         on_demand: Option<OnDemandTls>,
+        /// External account binding, for CAs that require one (ZeroSSL,
+        /// Google Trust Services, most commercial CAs).
+        eab: Option<ExternalAccountBinding>,
+        /// A certificate profile the CA offers (Let's Encrypt:
+        /// `classic`, `tlsserver`, `shortlived`).
+        profile: Option<String>,
+        /// A second CA, tried when issuance at the first fails.
+        fallback: Option<Box<FallbackCa>>,
     },
     /// Certificate and key from PEM files.
     Files {
@@ -185,6 +193,26 @@ pub enum DnsProvider {
     /// Any other DNS: a command run as `<command...> present|cleanup <fqdn>
     /// <value>` (an RFC 2136 nsupdate script, a lego or acme.sh hook, ...).
     Exec { command: Vec<String> },
+}
+
+/// The account at the CA that a new ACME account is bound to (RFC 8555
+/// §7.3.4): the key identifier and MAC key the CA handed out.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalAccountBinding {
+    pub kid: String,
+    /// A file with the MAC key, base64url as CAs give it.
+    pub hmac_key_file: PathBuf,
+}
+
+/// Another ACME CA, for when the first fails.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FallbackCa {
+    pub directory_url: String,
+    pub directory_ca_file: Option<PathBuf>,
+    pub eab: Option<ExternalAccountBinding>,
+    pub profile: Option<String>,
 }
 
 /// Who may get a certificate on demand: names matching `allow`
