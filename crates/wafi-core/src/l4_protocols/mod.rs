@@ -76,6 +76,9 @@ pub struct CompiledProtocolPolicy {
     /// (e.g., PostgreSQL database routing), requiring inspection of startup
     /// handshakes rather than fail-open native SSL passthrough.
     pub has_routes: bool,
+    /// PostgreSQL: the client's side is in the clear and the server's is TLS,
+    /// so the server's offer of SCRAM channel binding is taken out.
+    pub(crate) hide_channel_binding: bool,
     pub ssh_require_v2: bool,
     pub ssh_allowed_clients: Vec<String>,
     pub ssh_blocked_clients: Vec<String>,
@@ -114,6 +117,7 @@ impl CompiledProtocolPolicy {
             max_auth_failures: raw.max_auth_failures,
             postgres_reject_ssl: raw.postgres_reject_ssl,
             has_routes,
+            hide_channel_binding: false,
             ssh_require_v2: raw.ssh_require_v2,
             ssh_allowed_clients: raw
                 .ssh_allowed_clients

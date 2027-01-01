@@ -39,6 +39,7 @@ use crate::ratelimit::IpRateLimiter;
 use crate::security::ipset::{IpSet, client_key};
 use crate::upstream_pool::PoolPolicy;
 use refusals::{Kind, Refusals};
+use starttls::{MysqlClient, PgOpening, Prefixed};
 
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
@@ -501,6 +502,10 @@ pub async fn serve(
         (TcpTls::Terminate, Some(config)) => {
             let mut config = (*config).clone();
             config.alpn_protocols.clear();
+            // What libpq asks for when it begins with TLS at once.
+            if proxy.protocol == TcpProtocol::Postgres {
+                config.alpn_protocols.push(b"postgresql".to_vec());
+            }
             Some(Arc::new(config))
         }
         (TcpTls::Terminate, None) => bail!("tcp {}: TLS termination without [tls]", proxy.name),
@@ -557,12 +562,23 @@ pub async fn serve(
     let ip_limiter = (proxy.connections_per_minute_per_ip > 0)
         .then(|| IpRateLimiter::new(proxy.connections_per_minute_per_ip));
     let protocol_policy = (proxy.protocol != TcpProtocol::Raw).then(|| {
-        CompiledProtocolPolicy::compile_with_routes(
+        let mut policy = proxy.protocol_policy.clone();
+        // The gateway negotiates TLS on each side itself, so a client's
+        // SSLRequest read by the inspector is answered, not passed on.
+        policy.postgres_reject_ssl |= tls.is_some() || proxy.upstream_tls.enabled();
+        let mut compiled = CompiledProtocolPolicy::compile_with_routes(
             &proxy.name,
             proxy.protocol,
-            &proxy.protocol_policy,
+            &policy,
             !proxy.routes.is_empty(),
-        )
+        );
+        if proxy.upstream_tls.enabled()
+            && tls.is_none()
+            && let Some(compiled) = Arc::get_mut(&mut compiled)
+        {
+            compiled.hide_channel_binding = true;
+        }
+        compiled
     });
     let listener = tokio::net::TcpListener::from_std(listener)?;
     let bound_addr = listener.local_addr()?;
@@ -696,6 +712,7 @@ pub async fn serve(
 
 mod health;
 pub(crate) mod refusals;
+mod starttls;
 
 /// One connection, to its end; returns the outcome for metrics.
 async fn connection(
@@ -784,7 +801,26 @@ async fn connection(
         _ => None,
     };
 
-    let mut client: Box<dyn Io> = match &state.tls {
+    // PostgreSQL asks for TLS inside its protocol (or begins with it at once).
+    let opening = match (&state.tls, proxy.protocol) {
+        (Some(_), TcpProtocol::Postgres) => Some(
+            tokio::time::timeout(handshake, starttls::postgres_client(&mut tcp))
+                .await
+                .context("PostgreSQL startup timed out")??,
+        ),
+        _ => None,
+    };
+    let tls = match opening {
+        // MySQL's server speaks first: its TLS begins after the greeting.
+        _ if proxy.protocol == TcpProtocol::Mysql => None,
+        None | Some(PgOpening::Tls) => state.tls.as_ref(),
+        // libpq before 17 cancels a query over a connection in the clear.
+        Some(PgOpening::Cancel(_)) if !proxy.require_client_cert => None,
+        Some(PgOpening::Cancel(_) | PgOpening::Plain) => {
+            return Ok(state.refuse(ip, Kind::Policy, "tls_required").await);
+        }
+    };
+    let mut client: Box<dyn Io> = match tls {
         Some(config) => {
             let (stream, name) =
                 tokio::time::timeout(handshake, crate::tls_stream::accept(tcp, config.clone()))
@@ -796,7 +832,10 @@ async fn connection(
             server_name = name;
             Box::new(stream)
         }
-        None => Box::new(tcp),
+        None => match opening {
+            Some(PgOpening::Cancel(request)) => Box::new(Prefixed::new(request, tcp)),
+            _ => Box::new(tcp),
+        },
     };
 
     // Optional protocol-aware pre-connect inspection (Postgres StartupMessage /
@@ -858,11 +897,40 @@ async fn connection(
         sessions.push(session);
     }
 
-    let (mut upstream, _up_guard) = match connect_pool(state, pool, ctx.client, local).await {
+    let (mut upstream, up_guard) = match connect_pool(state, pool, ctx.client, local).await {
         ConnectResult::Connected(stream, guard) => (stream, guard),
         ConnectResult::Saturated => return Ok("upstream_saturated"),
         ConnectResult::Unavailable => return Ok("upstream_unavailable"),
     };
+
+    // A MySQL login with TLS on either side is passed on packet by packet.
+    if proxy.protocol == TcpProtocol::Mysql
+        && (state.tls.is_some() || proxy.upstream_tls.enabled())
+        && let Some(inspector) = inspector.as_mut()
+    {
+        let upstream_tls = match proxy.upstream_tls.enabled() {
+            true => Some(upstream_tls_for(state, &up_guard.upstream.spec)?),
+            false => None,
+        };
+        let login = starttls::MysqlLogin {
+            tls: state.tls.clone(),
+            require_client_cert: proxy.require_client_cert,
+            upstream_tls,
+            inspector: inspector.as_mut(),
+            sessions: &mut sessions,
+        };
+        let done = tokio::time::timeout(handshake, login.run(client, upstream)).await;
+        let refused = state.refused_by_inspector(ip, &metrics).await;
+        (client, upstream) = match done.context("MySQL login timed out")?? {
+            MysqlClient::Relay(client, upstream) => (client, upstream),
+            MysqlClient::Closed(outcome) if refused || outcome == "completed" => {
+                return Ok(outcome);
+            }
+            MysqlClient::Closed(outcome) => {
+                return Ok(state.refuse(ip, Kind::Policy, outcome).await);
+            }
+        };
+    }
 
     if !prefetched.is_empty() {
         match write_with_timeout(&mut upstream, &prefetched, write_timeout_opt(proxy)).await {
@@ -1028,16 +1096,24 @@ async fn connect_one(
         };
         write_with_timeout(&mut tcp, &hdr, write_timeout_opt(proxy)).await?;
     }
-    if !proxy.upstream_tls.enabled() {
+    // A MySQL client's login says how to ask its server for TLS
+    // (`starttls::MysqlLogin`).
+    if !proxy.upstream_tls.enabled() || (proxy.protocol == TcpProtocol::Mysql && peers.is_some()) {
         return Ok(Box::new(tcp));
     }
-    let name =
-        rustls::pki_types::ServerName::try_from(host.to_string()).context("upstream name")?;
-    let config = match &state.upstream_tls {
-        Some(clients) => clients.current().tcp.clone(),
-        None => upstream_tls()?,
-    };
     let handshake = Duration::from_millis(state.gw.app.config.edge.tls_handshake_timeout_ms);
+    // The databases that ask for TLS inside their protocol; a MySQL server's
+    // greeting, read to do so, is read again from the TLS stream.
+    let greeting = tokio::time::timeout(handshake, async {
+        match proxy.protocol {
+            TcpProtocol::Postgres => starttls::postgres_upstream(&mut tcp).await.map(|()| None),
+            TcpProtocol::Mysql => starttls::mysql_probe(&mut tcp).await.map(Some),
+            _ => Ok(None),
+        }
+    })
+    .await
+    .context("upstream TLS negotiation timed out")??;
+    let (config, name) = upstream_tls_for(state, spec)?;
     let stream = tokio::time::timeout(
         handshake,
         tokio_rustls::TlsConnector::from(config).connect(name, tcp),
@@ -1045,7 +1121,28 @@ async fn connect_one(
     .await
     .context("upstream TLS handshake timed out")?
     .context("TLS to the upstream")?;
-    Ok(Box::new(stream))
+    Ok(match greeting {
+        Some(greeting) => Box::new(Prefixed::new(greeting, stream)),
+        None => Box::new(stream),
+    })
+}
+
+/// The TLS settings for upstream `spec`, and the name its certificate is for.
+fn upstream_tls_for(
+    state: &Listener,
+    spec: &str,
+) -> anyhow::Result<(
+    Arc<rustls::ClientConfig>,
+    rustls::pki_types::ServerName<'static>,
+)> {
+    let (host, _) = host_port(spec).ok_or_else(|| anyhow!("not host:port"))?;
+    let name =
+        rustls::pki_types::ServerName::try_from(host.to_string()).context("upstream name")?;
+    let config = match &state.upstream_tls {
+        Some(clients) => clients.current().tcp.clone(),
+        None => upstream_tls()?,
+    };
+    Ok((config, name))
 }
 
 fn upstream_tls() -> anyhow::Result<Arc<rustls::ClientConfig>> {

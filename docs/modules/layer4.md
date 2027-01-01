@@ -35,6 +35,7 @@ All paths are under `crates/wafi-core/src/`.
 | TCP listener, upstream pools, relay, PROXY v2 output | `tcp.rs` |
 | TCP active health checks | `tcp/health.rs` |
 | Refusals to the security log, reputation and auto-ban | `tcp/refusals.rs` |
+| PostgreSQL and MySQL TLS negotiation | `tcp/starttls.rs` |
 | UDP listener and sessions | `udp.rs` |
 | Inspector framework and policy | `l4_protocols/mod.rs` |
 | PostgreSQL, MySQL, Redis | `l4_protocols/postgres.rs`, `mysql.rs`, `redis.rs` |
@@ -54,7 +55,7 @@ flowchart TB
     PP --> G["Bans, allow list, rate and connection caps"]
     G --> T{"tls mode"}
     T -->|"none"| I
-    T -->|"terminate"| TT["TLS handshake at the gateway"] --> I
+    T -->|"terminate"| TT["TLS handshake at the gateway (PostgreSQL: on SSLRequest; MySQL: after the server's greeting)"] --> I
     T -->|"passthrough"| SNI["Peek the ClientHello for the server name"] --> F
     I{"protocol"} -->|"raw"| F
     I -->|"postgres, ssh"| PRE["Check the opening handshake before any upstream is contacted"] --> F
@@ -92,6 +93,36 @@ sequenceDiagram
     G->>DB: forwarded
     DB-->>C: result
 ```
+
+### A database login with TLS on both sides
+
+PostgreSQL and MySQL begin in the clear and upgrade, so the gateway answers
+and sends SSLRequest itself (`tcp/starttls.rs`) and the inspector reads the
+plaintext in between. A MySQL server speaks first, so its client-side
+handshake happens after the upstream is connected; when only one side has
+TLS, the packet numbers of the login differ by one and are translated.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant G as Gateway
+    participant DB as MySQL
+    G->>DB: connect
+    DB-->>G: greeting (offers TLS)
+    G->>DB: SSLRequest, TLS handshake
+    G-->>C: greeting (offers TLS under tls = terminate)
+    C->>G: SSLRequest, TLS handshake
+    C->>G: login
+    G->>G: check user and database
+    G->>DB: login
+    DB-->>C: method switch, result (through the gateway)
+    C->>G: statements, inspected as below
+```
+
+For PostgreSQL the gateway answers the client's SSLRequest before connecting
+upstream, and sends its own to the upstream after connecting (a server that
+answers `N` is not used). A client's bytes after its SSLRequest are left to
+the TLS handshake, so plaintext cannot be slipped in before it.
 
 ### TLS passed through by name
 
@@ -310,7 +341,7 @@ flowchart TD
 | --- | --- | --- |
 | `name`, `listen`, `upstreams` | required | listener and targets (`host:port`) |
 | `tls` | `none` | `terminate` (with `hosts`, `require_client_cert`) or `passthrough` (with `routes`) |
-| `upstream_tls` | off | `true`, or certificate, key and CA files; TLS starts right after connect |
+| `upstream_tls` | off | `true`, or certificate, key and CA files; TLS starts right after connect, for PostgreSQL and MySQL after the protocol's SSLRequest |
 | `lb` | `round_robin` | see above |
 | `proxy_protocol`, `accept_proxy_protocol` | false | PROXY protocol out and in |
 | `allow` | everyone | client addresses |
@@ -377,7 +408,7 @@ recorded only, since a datagram's source may be forged.
 | Connection limits and bans | nginx `limit_conn`, HAProxy stick tables, Envoy local rate limit | caps, rate, shared bans, driver filter |
 | Database protocol awareness | Envoy PostgreSQL, MySQL and MongoDB filters (mostly statistics and routing); ProxySQL and database firewalls (query rules) | verb, user and database policy with protocol errors |
 | Connection pooling and multiplexing | PgBouncer, ProxySQL | none |
-| Negotiated TLS for databases (SSLRequest) | PgBouncer, ProxySQL on both sides | not negotiated (see below) |
+| Negotiated TLS for databases (SSLRequest) | PgBouncer, ProxySQL on both sides | PostgreSQL and MySQL, on both sides |
 | Redis | Envoy `redis_proxy` (routing and command splitting) | policy only |
 | UDP | nginx `stream` UDP, Envoy UDP proxy with a DNS filter | sessions, per-source limits, DNS checks |
 | Kafka | Envoy broker filter | none |
@@ -387,12 +418,10 @@ before relying on a difference.
 
 ## 10. Not done yet and known limitations
 
-- **No SSLRequest-style TLS.** `tls = "terminate"` expects the client to start
-  with a TLS handshake, and `upstream_tls` starts TLS as soon as it connects.
-  PostgreSQL and MySQL clients and servers usually begin in the clear and then
-  upgrade, so encrypted database traffic through an inspecting listener needs
-  clients and servers that support starting with TLS (PostgreSQL 17 direct TLS,
-  for example); MySQL usually cannot.
+- **Logins are passed on, not performed**, which costs two things with TLS:
+  PostgreSQL clients need `channel_binding=disable` when both sides are TLS,
+  and MySQL `caching_sha2_password` with TLS on one side only fails its full
+  authentication.
 - **An SSH login that fails is not seen**: the session is encrypted, so only
   the banner and admission refusals count.
 - **Throttles, JA4 refusals and under-attack mode do not act on `[[tcp]]`.**

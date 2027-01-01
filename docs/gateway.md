@@ -1752,7 +1752,24 @@ upstreams = ["10.0.0.9:443"]   # for names without a route
   checked against the system's roots. With settings, as for sites, it
   presents a client certificate and trusts a private CA:
   `upstream_tls = { cert_file = "...", key_file = "...", ca_file = "..." }`.
-  The files are reloaded when they change. `lb` chooses among them
+  The files are reloaded when they change.
+* **Database TLS.** PostgreSQL and MySQL negotiate TLS inside their
+  protocols, and so does a listener with `protocol = "postgres"` or
+  `"mysql"`. With `tls = "terminate"` it accepts the client's SSLRequest
+  (PostgreSQL also `sslnegotiation=direct`), and refuses a client that stays
+  in the clear; with `upstream_tls` it asks the server for TLS the same way,
+  and an upstream that offers none is not used. The inspector reads the
+  decrypted stream. Clients connect with `sslmode=require` or better
+  (libpq), `--ssl` (MySQL, MariaDB). SCRAM channel binding cannot pass a
+  proxy that ends TLS: with TLS on both sides, libpq clients set
+  `channel_binding=disable` (the default, `prefer`, fails the login); with
+  a client in the clear and `upstream_tls`, the gateway takes the server's
+  offer of it out. With MySQL's `caching_sha2_password`,
+  use TLS on both sides or on neither: the server's full authentication
+  (the first login after it restarts) checks that its own connection is
+  encrypted, and fails when only one side is. A PostgreSQL cancel request in
+  the clear is still taken, as libpq before 17 sends it, unless the listener
+  requires client certificates. `lb` chooses among them
   (`round_robin`, the default, `least_conn`, best for long-lived database
   and SSH sessions, `ip_hash` or `first`); an upstream whose connections
   fail `circuit_consecutive_failures` times in a row (3) is skipped for
@@ -1839,11 +1856,11 @@ upstreams = ["10.0.0.5:5432"]
 ```
 
 * **PostgreSQL** sees the startup message (user and database) only when
-  the client does not encrypt to the gateway, so with any policy, or with
-  `[tcp.routes]` keyed by database name, the gateway answers the client's
-  request for TLS with "no" (`postgres_reject_ssl` forces this otherwise).
-  The client's traffic to the gateway is then unencrypted: use it only
-  where that network is trusted.
+  the client does not encrypt to the server itself, so with any policy, or
+  with `[tcp.routes]` keyed by database name, or with `upstream_tls`, the
+  gateway answers a client's request for TLS with "no"
+  (`postgres_reject_ssl` forces this otherwise) unless the listener
+  terminates TLS (**Database TLS** above).
 * **Redis scripts.** A Lua script or function runs commands inside the
   server, where the gateway cannot see them: `EVAL "return
   redis.call('FLUSH'..'ALL')" 0` would run a blocked `FLUSHALL`. So when

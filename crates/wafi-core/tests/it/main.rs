@@ -30,6 +30,7 @@ mod schema_recursion;
 mod security_invariants;
 mod shared_bola;
 mod slow_upstream_resilience;
+mod starttls;
 mod structured_bodies;
 mod stuffing;
 mod tap;

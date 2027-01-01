@@ -39,7 +39,10 @@ fn dead_address() -> SocketAddr {
 }
 
 /// A gateway serving one TCP proxy on a free port.
-async fn proxy(tcp: &str, customize: impl FnOnce(&mut Config)) -> (SocketAddr, Arc<Gateway>) {
+pub(crate) async fn proxy(
+    tcp: &str,
+    customize: impl FnOnce(&mut Config),
+) -> (SocketAddr, Arc<Gateway>) {
     let tcp: TcpProxy =
         toml::from_str(&format!("name = \"t\"\nlisten = \"127.0.0.1:0\"\n{tcp}")).unwrap();
     let mut config = Config {
@@ -189,7 +192,7 @@ async fn closes_idle_connections() {
     assert!(started.elapsed() >= Duration::from_millis(900));
 }
 
-fn cert(names: &[&str]) -> (String, String) {
+pub(crate) fn cert(names: &[&str]) -> (String, String) {
     let cert =
         rcgen::generate_simple_self_signed(names.iter().map(|n| n.to_string()).collect::<Vec<_>>())
             .unwrap();

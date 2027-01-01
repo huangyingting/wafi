@@ -449,6 +449,9 @@ pub(super) struct PostgresInspector {
     /// `ReadyForQuery` (`'Z'`). Rejects premature client queries under active
     /// SQL policy and prevents the startup `'Z'` from decrementing barriers.
     seen_startup_ready: bool,
+    /// The server's bytes not yet sent on, while its first authentication
+    /// request is still to come and loses its channel binding offer.
+    binding_held: Option<BytesMut>,
     /// Exact count of forwarded `Simple Query` (`'Q'`) and `Sync` (`'S'`)
     /// frames awaiting a server `ReadyForQuery` (`'Z'`).
     in_flight_ready: usize,
@@ -519,6 +522,7 @@ impl PostgresInspector {
         policy: Arc<CompiledProtocolPolicy>,
         metrics: ProtocolMetrics,
     ) -> Self {
+        let binding_held = policy.hide_channel_binding.then(BytesMut::new);
         Self {
             peer,
             user,
@@ -532,6 +536,7 @@ impl PostgresInspector {
             queued: BytesMut::new(),
             pending_queries: VecDeque::new(),
             seen_startup_ready: false,
+            binding_held,
             in_flight_ready: 0,
             client_ready_epoch: 0,
             upstream_ready_epoch: 0,
@@ -666,6 +671,61 @@ impl PostgresInspector {
             close: true,
             close_outcome: Some("protocol_blocked"),
         }
+    }
+}
+
+/// `message`, an `AuthenticationSASL`, without `SCRAM-SHA-256-PLUS`: a client
+/// in the clear refuses to be offered it.
+fn without_scram_plus(message: &[u8]) -> Bytes {
+    const SASL: [u8; 4] = 10u32.to_be_bytes();
+    let Some(mechanisms) = message.get(9..).filter(|_| message[5..9] == SASL) else {
+        return Bytes::copy_from_slice(message);
+    };
+    let mut body = SASL.to_vec();
+    for name in mechanisms.split(|&b| b == 0) {
+        if !name.is_empty() && name != b"SCRAM-SHA-256-PLUS" {
+            body.extend_from_slice(name);
+            body.push(0);
+        }
+    }
+    body.push(0);
+    let mut out = BytesMut::with_capacity(5 + body.len());
+    out.put_u8(b'R');
+    out.put_u32(4 + body.len() as u32);
+    out.put_slice(&body);
+    out.freeze()
+}
+
+impl PostgresInspector {
+    /// What goes on to the client of `data` while the server's first
+    /// authentication request is awaited: whole messages, that one without
+    /// its offer of channel binding.
+    fn without_channel_binding(&mut self, data: &[u8]) -> Bytes {
+        let Some(held) = self.binding_held.as_mut() else {
+            return Bytes::copy_from_slice(data);
+        };
+        held.put_slice(data);
+        let mut out = BytesMut::new();
+        while held.len() >= 5 {
+            let len = u32::from_be_bytes([held[1], held[2], held[3], held[4]]) as usize;
+            let total = len.saturating_add(1);
+            let framed = (4..=MAX_INSPECT_FRAME).contains(&len);
+            if framed && held.len() < total {
+                break;
+            }
+            // Notices and version negotiation may come first.
+            if framed && matches!(held[0], b'N' | b'v') {
+                out.put_slice(&held.split_to(total));
+                continue;
+            }
+            if framed && held[0] == b'R' {
+                out.put_slice(&without_scram_plus(&held.split_to(total)));
+            }
+            out.put_slice(held);
+            self.binding_held = None;
+            break;
+        }
+        out.freeze()
     }
 }
 
@@ -1135,6 +1195,7 @@ impl ProtocolInspector for PostgresInspector {
         // Upstream bytes are always forwarded immediately for minimum latency;
         // we inspect framing on the side for errors and slow-query latency.
         let forward = match self.message_end(data) {
+            _ if self.binding_held.is_some() => self.without_channel_binding(data),
             Some(end) if !self.queued.is_empty() => {
                 let mut out = BytesMut::with_capacity(data.len() + self.queued.len());
                 out.put_slice(&data[..end]);
