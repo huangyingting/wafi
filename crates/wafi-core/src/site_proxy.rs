@@ -1619,17 +1619,11 @@ async fn handle_inner(
                     || code == 504 && retry_on(crate::config::RetryOn::Status504);
                 if can_retry && resend_allowed && listed && may_spend_retry() {
                     if matches!(code, 502..=504) {
+                        let all = route.upstreams.load();
                         let tripped = if app.config.circuit.consecutive_5xx > 0 {
-                            upstream.record_failure(
-                                &app.config.circuit,
-                                &route.upstreams.load(),
-                                true,
-                            )
+                            upstream.record_failure(&app.config.circuit, &all, true)
                         } else {
-                            upstream.trip_within_ejection_cap(
-                                &app.config.circuit,
-                                &route.upstreams.load(),
-                            )
+                            upstream.trip_within_ejection_cap(&app.config.circuit, &all)
                         };
                         if tripped {
                             app.metrics
