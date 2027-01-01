@@ -209,7 +209,7 @@ answer is checked with `ROLE`. Redis Cluster is not spoken.
 | Situation | Behaviour |
 | --- | --- |
 | Redis refuses connections | operations fail at once; each instance counts locally |
-| Redis does not answer | each shared operation waits up to `timeout_ms` (default 250 ms) before falling back |
+| Redis does not answer | operations wait up to `timeout_ms` (default 250 ms) before falling back; after 3 in a row, none waits until a probe is answered |
 | Read-only replica | limits and counters are local; bans wait in the outbox |
 | Announcement missed | repaired by the next full read |
 | Redis comes back without data | bans, flags and patches that instances hold stay and are written back; lifts are recorded for 7 days, so lift through the admin API |
@@ -254,6 +254,7 @@ instances that should accept each other's challenge clearances need the same
 | Metric (prefix `wafi_gateway_`) | Meaning |
 | --- | --- |
 | `security_redis_errors_total` | failed or timed-out operations |
+| `security_redis_circuit_open` | 1 while Redis is not waited for (`src/security/circuit.rs`) |
 | `security_redis_unshared_changes` | changes waiting in the outbox |
 
 `GET /admin/v1/security/policy/status` lists each instance, its channel, the
@@ -284,7 +285,7 @@ it, except in strict mode.
 | Sharing without an external store | nginx Plus zone synchronisation and HAProxy peers replicate tables between instances | not offered; Redis is needed |
 | Cheap global limits | Kong's advanced limiter and several CDNs count locally and synchronise periodically, trading accuracy for latency | one round trip per decision (collections alone are synchronised periodically) |
 | Behaviour when the store fails | Envoy and Kong make open or closed selectable | always falls back to local counting |
-| Avoiding repeated waits on a dead store | client libraries and proxies commonly use circuit breaking or back-off | per-operation timeout only |
+| Avoiding repeated waits on a dead store | client libraries and proxies commonly use circuit breaking or back-off | circuit opens after 3 timeouts in a row; a background probe closes it |
 | Redis topologies | mature clients (Lettuce, redis-rs) support Sentinel and Cluster | Sentinel and address lists; no Cluster |
 | Multi-region | Redis Enterprise offers active-active replication; CDNs count per location | one Redis per region, manual standby |
 
@@ -295,8 +296,6 @@ it, except in strict mode.
 - **LLM per-key quotas** and the per-address and throttle budgets are per
   instance, so a caller behind N gateways can use up to N times the limit.
   Shared LLM quotas were deferred.
-- **No circuit breaker** in front of Redis: while it hangs, operations that
-  need it pay the timeout each time.
 - Nothing replicates state between two Redis servers in different regions.
 - The failure mode is fixed to local fallback; there is no "refuse when the
   store is down" option for strict limits.

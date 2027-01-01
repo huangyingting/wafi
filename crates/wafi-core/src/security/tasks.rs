@@ -472,6 +472,17 @@ impl Security {
                 n += 1;
             }
         });
+        // While Redis does not answer it is probed here; once it does, what
+        // was missed is read and what waited is written.
+        let this = self.clone();
+        tokio::spawn(async move {
+            let shared = this.state.shared.clone().expect("checked");
+            loop {
+                shared.recovered().await;
+                shared.flush().await;
+                this.resync(&shared).await;
+            }
+        });
         let this = self.clone();
         tokio::spawn(async move {
             let shared = this.state.shared.clone().expect("checked");

@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::ratelimit::Rate;
 use crate::redis::{Client, Endpoint, Subscription};
 
+use super::circuit::Circuit;
 use super::state::{AsnFlag, Ban, Expiring, Ja4Ban, Throttle, UnderAttack};
 
 #[derive(Clone, Debug, Deserialize)]
@@ -85,6 +86,8 @@ const REMOVED: &str = "removed";
 /// How long a removal is remembered: an instance away longer may bring the
 /// entry back.
 const REMOVAL_KEPT_SECS: u64 = 7 * 86_400;
+/// How often a Redis that stopped answering is probed.
+const PROBE_EVERY: Duration = Duration::from_secs(1);
 
 impl RedisConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -438,6 +441,8 @@ pub struct Shared {
     pub errors: wafi_common::metrics::IntCounter,
     outbox: Mutex<Outbox>,
     unshared: wafi_common::metrics::IntGauge,
+    /// Open while Redis does not answer.
+    circuit: Circuit,
     /// Unix time of the last warning, so an outage does not flood the log.
     last_warning: std::sync::atomic::AtomicU64,
 }
@@ -476,8 +481,48 @@ impl Shared {
             errors,
             outbox: Mutex::default(),
             unshared,
+            circuit: Circuit::default(),
             last_warning: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Show the circuit's state in `gauge`.
+    pub(super) fn reporting(mut self, gauge: wafi_common::metrics::IntGauge) -> Self {
+        self.circuit.gauge = gauge;
+        self
+    }
+
+    /// An operation got no answer in time.
+    fn stalled(&self) {
+        if self.circuit.timed_out() {
+            tracing::warn!(
+                "Redis does not answer: using local state without waiting until it does"
+            );
+        }
+    }
+
+    /// Wait until the circuit has opened and Redis answers a probe again.
+    /// Without this running, the circuit never opens.
+    pub(super) async fn recovered(&self) {
+        self.circuit.tripped().await;
+        loop {
+            tokio::time::sleep(PROBE_EVERY).await;
+            // Each probe on a connection of its own: one that stopped
+            // answering may still owe replies.
+            self.conn.store(None);
+            let probe = async {
+                let conn = self.connect().await?;
+                conn.cmd(&[b"PING"]).await
+            };
+            match probe.await {
+                Ok(_) => break,
+                Err(e) => {
+                    tracing::debug!(error = %format!("{e:#}"), "Redis still does not answer")
+                }
+            }
+        }
+        self.circuit.close();
+        tracing::info!("Redis answers again");
     }
 
     fn warn(&self, what: &str, error: &str) {
@@ -754,8 +799,16 @@ impl Shared {
     }
 
     /// The shared connection: a new one if it failed (or, with tokens,
-    /// before they expire).
+    /// before they expire). Refused while the circuit is open.
     async fn connection(&self) -> anyhow::Result<Client> {
+        anyhow::ensure!(
+            !self.circuit.is_open(),
+            "Redis does not answer; using local state"
+        );
+        self.connect().await
+    }
+
+    async fn connect(&self) -> anyhow::Result<Client> {
         if let Some(conn) = self.usable_connection() {
             return Ok(conn);
         }
@@ -1242,13 +1295,25 @@ pub async fn attempt<T>(
     what: &str,
     op: impl Future<Output = anyhow::Result<T>>,
 ) -> Option<T> {
+    // Not waited for while Redis does not answer.
+    if shared.circuit.is_open() {
+        return None;
+    }
     match tokio::time::timeout(shared.timeout(), op).await {
-        Ok(Ok(value)) => Some(value),
+        Ok(Ok(value)) => {
+            shared.circuit.answered();
+            Some(value)
+        }
         Ok(Err(e)) => {
+            // A command's own timeout.
+            if e.chain().any(|c| c.is::<tokio::time::error::Elapsed>()) {
+                shared.stalled();
+            }
             shared.warn(what, &format!("{e:#}"));
             None
         }
         Err(_) => {
+            shared.stalled();
             shared.warn(what, "timed out");
             None
         }
@@ -1320,6 +1385,81 @@ mod tests {
         let errors = wafi_common::metrics::IntCounter::new("e", "e").unwrap();
         let unshared = wafi_common::metrics::IntGauge::new("u", "u").unwrap();
         Shared::new(config, errors, unshared).unwrap()
+    }
+
+    /// A server that reads and answers PING only once told to.
+    async fn silent_server() -> (String, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let answering = std::sync::Arc::new(AtomicBool::new(false));
+        let answers = answering.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let answers = answers.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n @ 1..) = stream.read(&mut buf).await {
+                        if answers.load(Ordering::Relaxed)
+                            && buf[..n].windows(4).any(|w| w == b"PING")
+                            && stream.write_all(b"+PONG\r\n").await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (url, answering)
+    }
+
+    #[tokio::test]
+    async fn a_redis_that_does_not_answer_is_not_waited_for() {
+        let (url, answering) = silent_server().await;
+        let config: RedisConfig =
+            toml::from_str(&format!("url = \"{url}\"\ntimeout_ms = 100")).unwrap();
+        let errors = wafi_common::metrics::IntCounter::new("e", "e").unwrap();
+        let unshared = wafi_common::metrics::IntGauge::new("u", "u").unwrap();
+        let gauge = wafi_common::metrics::IntGauge::new("open", "open").unwrap();
+        let shared = std::sync::Arc::new(
+            Shared::new(config, errors, unshared)
+                .unwrap()
+                .reporting(gauge.clone()),
+        );
+        let probing = shared.clone();
+        let recovered = tokio::spawn(async move { probing.recovered().await });
+        tokio::task::yield_now().await;
+        let take = async || {
+            let rate = Rate {
+                requests: 10,
+                window_secs: 1,
+                burst: 3,
+            };
+            let started = Instant::now();
+            let taken = attempt(&shared, "take", shared.take("k", rate)).await;
+            (taken, started.elapsed())
+        };
+        for _ in 0..3 {
+            let (taken, waited) = take().await;
+            assert!(taken.is_none() && waited >= Duration::from_millis(100));
+        }
+        assert_eq!(gauge.get(), 1);
+        let started = Instant::now();
+        for _ in 0..100 {
+            assert!(take().await.0.is_none());
+        }
+        // 100 operations without one timeout's wait between them.
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert!(shared.conn().await.is_err());
+
+        answering.store(true, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(10), recovered)
+            .await
+            .expect("the probe closes the circuit")
+            .unwrap();
+        assert_eq!(gauge.get(), 0);
+        assert!(shared.conn().await.is_ok());
     }
 
     #[test]

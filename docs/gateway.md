@@ -5152,6 +5152,13 @@ traffic's collections stay on their instance.
 | `redis://a:6379,b:6379` | whichever of them is the primary (asked with `ROLE`); all are tried at once |
 | `redis-sentinel://s1,s2,s3#mymaster` | the primary that Redis Sentinel names for `mymaster` (port 26379 unless given) |
 
+Each operation has `timeout_ms`, then uses this instance's state. A Redis
+that accepts but does not answer would add that wait to every request, so
+after three operations time out in a row the gateway stops waiting for it:
+local state is used at once, a background probe tries every second, and what
+was missed is read when it answers
+(`wafi_gateway_security_redis_circuit_open` is 1 meanwhile).
+
 `rediss://` and `rediss-sentinel://` use TLS. A user, password (or
 `password_file`) and database in the URL are the data servers'; sentinels that
 require a password of their own take `sentinel_password_file`. With a list or

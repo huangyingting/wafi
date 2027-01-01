@@ -42,6 +42,7 @@ pub struct Metrics {
     pub audit_dropped: IntCounter,
     pub redis_errors: IntCounter,
     pub redis_unshared: IntGauge,
+    pub redis_circuit_open: IntGauge,
     pub security_exported: IntCounterVec,
     pub response_leak_scans: IntCounterVec,
     pub response_leak_findings: IntCounterVec,
@@ -248,6 +249,11 @@ impl Metrics {
         let redis_unshared = IntGauge::new(
             "security_redis_unshared_changes",
             "Bans and other changes made here that Redis has not taken yet",
+        )
+        .unwrap();
+        let redis_circuit_open = IntGauge::new(
+            "security_redis_circuit_open",
+            "1 while Redis does not answer and is not waited for (local state used)",
         )
         .unwrap();
         let security_exported = IntCounterVec::new(
@@ -571,6 +577,7 @@ impl Metrics {
             Box::new(audit_dropped.clone()),
             Box::new(redis_errors.clone()),
             Box::new(redis_unshared.clone()),
+            Box::new(redis_circuit_open.clone()),
             Box::new(security_exported.clone()),
             Box::new(response_leak_scans.clone()),
             Box::new(tap_requests.clone()),
@@ -644,6 +651,7 @@ impl Metrics {
             audit_dropped,
             redis_errors,
             redis_unshared,
+            redis_circuit_open,
             security_exported,
             response_leak_scans,
             tap_requests,

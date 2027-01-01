@@ -3,6 +3,7 @@
 //! tuning and a security audit log. The policy file and WAF rules reload
 //! while the gateway runs.
 
+mod circuit;
 mod client_ip;
 mod enforcement;
 mod observation;
@@ -349,7 +350,8 @@ impl Security {
             .clone()
             .map(|r| {
                 let errors = metrics.redis_errors.clone();
-                shared::Shared::new(r, errors, metrics.redis_unshared.clone()).map(Arc::new)
+                shared::Shared::new(r, errors, metrics.redis_unshared.clone())
+                    .map(|s| Arc::new(s.reporting(metrics.redis_circuit_open.clone())))
             })
             .transpose()?;
         let distribution = config.security.policy_file.clone().and_then(|file| {
