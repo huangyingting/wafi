@@ -61,7 +61,7 @@ async fn unhealthy_when_a_site_has_no_usable_upstream_or_it_drains() {
             .unwrap()
             .routes
             .iter()
-            .flat_map(|route| route.upstreams.clone())
+            .flat_map(|route| route.upstreams.load().to_vec())
             .collect::<Vec<_>>()
     };
     let (pair, single) = (upstreams("app"), upstreams("other"));

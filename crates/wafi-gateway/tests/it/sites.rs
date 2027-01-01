@@ -1224,8 +1224,9 @@ async fn health_checks_take_failing_upstreams_out() {
     .unwrap();
     let app = gw.app.clone();
     for site in app.sites.all() {
-        tokio::spawn(wafi_core::sites::health_checks(
+        tokio::spawn(wafi_core::probes::health_checks(
             wafi_http::client::Client::new(),
+            app.upstream.clone(),
             site,
             app.metrics.upstream_healthy.clone(),
         ));
@@ -1449,4 +1450,71 @@ async fn rejects_forged_websocket_101_accept_and_framing() {
             "host={host}: expected 502 on forged/framed 101, got: {head:?}"
         );
     }
+}
+
+/// With `discovery`, a request goes to the address its upstream's name has
+/// in DNS, under the name (which only the test's DNS server knows).
+#[tokio::test]
+async fn discovered_addresses_are_dialled_under_their_name() {
+    let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dns_addr = dns.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, from)) = dns.recv_from(&mut buf).await {
+            let mut end = 12;
+            while end < n && buf[end] != 0 {
+                end += 1 + usize::from(buf[end]);
+            }
+            let a = buf[end + 2] == 1;
+            let mut out = buf[..2].to_vec();
+            out.extend_from_slice(&[0x81, 0x80, 0, 1, 0, u8::from(a), 0, 0, 0, 0]);
+            out.extend_from_slice(&buf[12..end + 5]);
+            if a {
+                out.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 127, 0, 0, 1]);
+            }
+            let _ = dns.send_to(&out, from).await;
+        }
+    });
+    let backend = upstream("found").await;
+    let name = "backend.wafi-test.internal";
+    let mut site = proxy_site(
+        "sd.test",
+        vec![format!("http://{name}:{}", backend.port())],
+        vec![],
+    );
+    site.discovery = Some(Default::default());
+    let gw = build(Settings::new(
+        Config {
+            sites: vec![site],
+            ..Config::default()
+        },
+        KeyStore::from_entries(vec![]),
+    ))
+    .unwrap();
+    let resolver = wafi_core::dns::CachingResolver::with_resolver(
+        wafi_core::dns::Resolver::new(vec![dns_addr]),
+        Duration::from_secs(1),
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        None,
+    );
+    let sites = gw.app.sites.all();
+    let found = sites
+        .iter()
+        .flat_map(|s| s.routes.iter())
+        .find_map(|r| r.upstreams.discovered())
+        .unwrap();
+    found.refresh(&resolver).await;
+    let gw = serve(public_router(gw)).await;
+    let r: Value = client()
+        .get(format!("http://{gw}/x"))
+        .header("host", "sd.test")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r["upstream"], "found");
+    assert_eq!(r["headers"]["x-forwarded-host"], "sd.test");
 }

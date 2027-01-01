@@ -1446,10 +1446,12 @@ pub async fn debug_upstreams(State(gw): State<Arc<Gateway>>) -> Response {
                 .map(|route| {
                     let upstreams: Vec<wafi_common::json::Value> = route
                         .upstreams
+                        .load()
                         .iter()
                         .map(|u| {
                             json!({
                                 "base": u.base,
+                                "address": u.address().map(|ip| ip.to_string()),
                                 "id": u.id,
                                 "healthy": u.healthy(),
                                 "down": u.is_down(),

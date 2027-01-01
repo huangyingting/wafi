@@ -313,9 +313,24 @@ impl Balancer {
         }
     }
 
+    /// Upstreams found by discovery beyond the configured ones weigh 1.
+    #[inline]
+    fn weight(&self, idx: usize) -> u32 {
+        self.weights.get(idx).copied().unwrap_or(1)
+    }
+
+    /// The smooth round robin's state for `n` upstreams.
+    fn current_for(&self, n: usize) -> std::sync::MutexGuard<'_, Vec<i64>> {
+        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        if current.len() < n {
+            current.resize(n, 0);
+        }
+        current
+    }
+
     #[inline]
     fn effective_weight(&self, upstreams: &[Arc<Upstream>], idx: usize) -> i64 {
-        let base = i64::from(self.weights[idx].max(1));
+        let base = i64::from(self.weight(idx).max(1));
         if self.slow_start_ms == 0 {
             return base;
         }
@@ -332,13 +347,13 @@ impl Balancer {
             && (self.equal_weights
                 || candidates
                     .iter()
-                    .all(|&i| self.weights[i] == self.weights[candidates[0]]))
+                    .all(|&i| self.weight(i) == self.weight(candidates[0])))
         {
             return candidates[self.next.fetch_add(1, Ordering::Relaxed) % candidates.len()];
         }
         // nginx's smooth weighted round robin (with slow-start weight scaling
         // when recovering upstreams are ramping up).
-        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        let mut current = self.current_for(upstreams.len());
         let mut total = 0i64;
         let mut best = candidates[0];
         for &i in candidates {
@@ -360,11 +375,11 @@ impl Balancer {
                 .iter()
                 .any(|u| u.slow_start_factor(self.slow_start_ms) < 100);
         if !slow_active
-            && (self.equal_weights || self.weights[..n].iter().all(|&w| w == self.weights[0]))
+            && (self.equal_weights || (0..n).all(|i| self.weight(i) == self.weight(0)))
         {
             return self.next.fetch_add(1, Ordering::Relaxed) % n;
         }
-        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        let mut current = self.current_for(n);
         let mut total = 0i64;
         let mut best = 0;
         for i in 0..n {
@@ -384,7 +399,7 @@ impl Balancer {
             && candidates
                 .iter()
                 .any(|&i| upstreams[i].slow_start_factor(self.slow_start_ms) < 100);
-        if !slow_active && self.equal_weights && self.weights[candidates[0]] > 0 {
+        if !slow_active && self.equal_weights && self.weight(candidates[0]) > 0 {
             return candidates[wafi_common::rand::u64(0..candidates.len() as u64) as usize];
         }
         let total: u64 = candidates
@@ -408,7 +423,7 @@ impl Balancer {
             && upstreams
                 .iter()
                 .any(|u| u.slow_start_factor(self.slow_start_ms) < 100);
-        if !slow_active && self.equal_weights && self.weights[0] > 0 {
+        if !slow_active && self.equal_weights && self.weight(0) > 0 {
             return wafi_common::rand::u64(0..n as u64) as usize;
         }
         let total: u64 = (0..n)
@@ -490,7 +505,7 @@ impl Balancer {
     }
 
     fn rendezvous_score(&self, upstream: &Upstream, weight: u32, key: &[u8]) -> f64 {
-        let h = hash(key, upstream.base.as_bytes());
+        let h = hash(key, upstream.label().as_bytes());
         // A uniform value in (0, 1).
         let u = ((h >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
         -f64::from(weight) / u.ln()
@@ -501,9 +516,9 @@ impl Balancer {
     fn rendezvous(&self, upstreams: &[Arc<Upstream>], candidates: &[usize], key: &[u8]) -> usize {
         let mut iter = candidates.iter().copied();
         let mut best = iter.next().expect("candidates");
-        let mut best_score = self.rendezvous_score(&upstreams[best], self.weights[best], key);
+        let mut best_score = self.rendezvous_score(&upstreams[best], self.weight(best), key);
         for i in iter {
-            let s = self.rendezvous_score(&upstreams[i], self.weights[i], key);
+            let s = self.rendezvous_score(&upstreams[i], self.weight(i), key);
             if s.total_cmp(&best_score) != std::cmp::Ordering::Less {
                 best = i;
                 best_score = s;
@@ -514,9 +529,9 @@ impl Balancer {
 
     fn rendezvous_all(&self, upstreams: &[Arc<Upstream>], key: &[u8]) -> usize {
         let mut best = 0;
-        let mut best_score = self.rendezvous_score(&upstreams[0], self.weights[0], key);
+        let mut best_score = self.rendezvous_score(&upstreams[0], self.weight(0), key);
         for (i, u) in upstreams.iter().enumerate().skip(1) {
-            let s = self.rendezvous_score(u, self.weights[i], key);
+            let s = self.rendezvous_score(u, self.weight(i), key);
             if s.total_cmp(&best_score) != std::cmp::Ordering::Less {
                 best = i;
                 best_score = s;

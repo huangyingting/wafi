@@ -124,6 +124,8 @@ pub(super) struct UpstreamConn {
 impl UpstreamConn {
     pub(super) async fn connect(client: &ClientConfig, origin: &Origin) -> Result<Self, Error> {
         let host = origin.connect_host();
+        let pinned = origin.dial.map(|ip| ip.to_string());
+        let dial_host = pinned.as_deref().unwrap_or(host);
         let timed_out = |what| Error::Connect(io::Error::new(io::ErrorKind::TimedOut, what));
         let tcp = match &origin.proxy {
             None if client.resolve.is_empty()
@@ -132,12 +134,13 @@ impl UpstreamConn {
             {
                 tokio::time::timeout(
                     client.connect_timeout,
-                    TcpStream::connect((host, origin.port)),
+                    TcpStream::connect((dial_host, origin.port)),
                 )
                 .await
             }
             None => {
-                tokio::time::timeout(client.connect_timeout, dial(client, host, origin.port)).await
+                tokio::time::timeout(client.connect_timeout, dial(client, dial_host, origin.port))
+                    .await
             }
             Some(proxy) => {
                 let proxy_host = proxy

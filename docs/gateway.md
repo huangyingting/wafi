@@ -730,6 +730,7 @@ early_hints = true            # pass the upstream's 103 `Link` preloads to HTTP/
 health_check = { path = "/healthz", interval_secs = 10, timeout_ms = 2000, fails = 2, passes = 2 }
 # path_case = "insensitive"   # the upstreams ignore case (IIS); default "sensitive"
 # priority = "low"            # shed first under load ([edge.overload]); a route may set its own
+# discovery = {}              # every address of an upstream's name is an upstream (below)
 
   [[sites.routes]]             # longest path prefix wins
   path = "/api/"
@@ -862,6 +863,21 @@ Proxy behaviour:
   successes (`wafi_gateway_upstream_healthy{site,upstream}`). If every
   upstream fails, requests still try them: checks never take a site down by
   themselves.
+* Without `discovery`, a hostname is one upstream, resolved per connection.
+  With `discovery = { min_refresh_secs = 5, max_refresh_secs = 300,
+  max_addresses = 32, max_stale_secs = 3600 }` (a site's, or a route's
+  instead; `{}` takes these defaults), every A and AAAA address of each
+  upstream's name is an upstream of its own, with its own health checks,
+  circuit, `bulkhead` limit and place in load balancing. Connections go to
+  the address; TLS and the `Host` header still use the name. Names are looked
+  up again as their records expire, within the two bounds. A lookup that
+  fails or answers nothing keeps the addresses found last; after
+  `max_stale_secs` of that the name is resolved per connection again.
+  Link-local, cloud-metadata and other addresses the gateway never connects
+  to are left out. Addresses weigh the same (`lb.weights` is refused), and
+  gRPC sites cannot use it. DNS SRV records are not read.
+  `GET /admin/v1/debug/upstreams` lists the addresses; the health gauge stays per
+  configured upstream (1 while any of its addresses passes).
 * A route's path is kept unless the route sets `strip_prefix`. An upstream
   URL with a path puts that path in front of the request path. Together they
   rewrite prefixes, WebSocket upgrades included.

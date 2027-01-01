@@ -196,7 +196,7 @@ pub(super) async fn websocket(
         }
         Ok(Err(e)) => {
             if e.is_connect() {
-                upstream.record_failure(&app.config.circuit, &route.upstreams, false);
+                upstream.record_failure(&app.config.circuit, &route.upstreams.load(), false);
             }
             log.finish(&app, &site, 502, Some(&upstream.base), "upstream_error");
             return status(
@@ -205,7 +205,7 @@ pub(super) async fn websocket(
             );
         }
         Err(_) => {
-            upstream.record_failure(&app.config.circuit, &route.upstreams, false);
+            upstream.record_failure(&app.config.circuit, &route.upstreams.load(), false);
             log.finish(&app, &site, 502, Some(&upstream.base), "upstream_error");
             return status(
                 StatusCode::BAD_GATEWAY,

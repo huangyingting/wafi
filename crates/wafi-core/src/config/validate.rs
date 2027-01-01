@@ -534,6 +534,22 @@ impl Config {
             "grpc is for proxy sites"
         );
         ensure!(!site.grpc_web || site.grpc, "grpc_web needs grpc = true");
+        let found = site
+            .discovery
+            .iter()
+            .chain(site.routes.iter().filter_map(|r| r.discovery.as_ref()));
+        for discovery in found {
+            discovery.check()?;
+            ensure!(kind == SiteKind::PROXY, "discovery is for proxy sites");
+            // gRPC dials by name, and weights are per configured upstream.
+            ensure!(!site.grpc, "discovery is not for grpc sites");
+        }
+        ensure!(
+            site.routes
+                .iter()
+                .all(|r| r.discovery.is_none() || !r.upstreams.is_empty()),
+            "a route's discovery needs upstreams"
+        );
         if let Some(c) = &site.compression {
             ensure!(site.compress, "compression needs compress = true");
             ensure!(
@@ -645,6 +661,7 @@ fn validate_tap_site(site: &Site) -> anyhow::Result<()> {
             && no_headers(&site.headers)
             && site.cors.is_none()
             && site.redirects.is_empty()
+            && site.discovery.is_none()
             && site.lb.is_none()
             && site.retries.is_none()
             && site.mirror.is_none()
@@ -669,6 +686,7 @@ fn validate_tap_site(site: &Site) -> anyhow::Result<()> {
                 && route.upstream_auth.is_none()
                 && route.upstream_tls.is_none()
                 && no_headers(&route.headers)
+                && route.discovery.is_none()
                 && route.lb.is_none()
                 && route.retries.is_none()
                 && route.mirror.is_none()
@@ -798,6 +816,21 @@ fn validate_site_rules(config: &Config, site: &Site, kind: &str) -> anyhow::Resu
     ensure!(
         proxy || !proxy_only,
         "lb, retries, mirror, timeouts, cache and forward_client_cert are for proxy sites"
+    );
+    let weighted = |lb: Option<&LoadBalancing>| lb.is_some_and(|lb| !lb.weights.is_empty());
+    let discovered_weights = site
+        .routes
+        .iter()
+        .filter(|r| !r.upstreams.is_empty())
+        .any(|r| {
+            r.discovery.or(site.discovery).is_some() && weighted(r.lb.as_ref().or(site.lb.as_ref()))
+        })
+        || (!site.upstreams.is_empty()
+            && site.discovery.is_some()
+            && weighted(site.lb.as_ref()));
+    ensure!(
+        !discovered_weights,
+        "lb.weights cannot be used with discovery (addresses weigh the same)"
     );
     let mut balanced: Vec<(&LoadBalancing, usize)> = Vec::new();
     if let Some(lb) = &site.lb {

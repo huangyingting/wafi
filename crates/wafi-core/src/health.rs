@@ -25,7 +25,7 @@ fn healthy(app: &App) -> bool {
             let mut upstreams = site
                 .routes
                 .iter()
-                .flat_map(|route| &route.upstreams)
+                .flat_map(|route| route.upstreams.load().to_vec())
                 .peekable();
             upstreams.peek().is_none() || upstreams.any(|upstream| upstream.healthy())
         })

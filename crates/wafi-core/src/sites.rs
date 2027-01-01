@@ -43,6 +43,9 @@ pub struct Upstream {
     pub(crate) origin: Option<Arc<crate::upstream_pool::Origin>>,
     /// Names it in sticky-session cookies without revealing its address.
     pub id: String,
+    /// `base`, with the address for one found by discovery: what tells
+    /// upstreams apart.
+    label: String,
     circuit_open_until: AtomicU64,
     /// Monotonic generation incremented on every `trip()`; prevents stale
     /// in-flight responses from clearing a newer circuit trip.
@@ -78,12 +81,48 @@ impl Upstream {
         base: &str,
         bulkhead: Option<Arc<crate::bulkhead::Bulkhead>>,
     ) -> Arc<Self> {
+        Self::build(base, None, bulkhead)
+    }
+
+    /// `base` at one of its addresses (`discovery`).
+    pub(crate) fn at(
+        base: &str,
+        address: std::net::IpAddr,
+        bulkhead: Option<Arc<crate::bulkhead::Bulkhead>>,
+    ) -> Arc<Self> {
+        Self::build(base, Some(address), bulkhead)
+    }
+
+    /// The address it connects to, if discovery found it.
+    pub fn address(&self) -> Option<std::net::IpAddr> {
+        self.origin.as_ref().and_then(|o| o.address())
+    }
+
+    pub(crate) fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn build(
+        base: &str,
+        address: Option<std::net::IpAddr>,
+        bulkhead: Option<Arc<crate::bulkhead::Bulkhead>>,
+    ) -> Arc<Self> {
         let base = base.trim_end_matches('/').to_string();
+        let label = match address {
+            Some(ip) => format!("{base}@{ip}"),
+            None => base.clone(),
+        };
         let id =
-            wafi_common::hex::encode(&wafi_common::sha256::Sha256::digest(base.as_bytes())[..8]);
+            wafi_common::hex::encode(&wafi_common::sha256::Sha256::digest(label.as_bytes())[..8]);
+        let origin = crate::upstream_pool::Origin::parse(&base);
         Arc::new(Self {
-            origin: crate::upstream_pool::Origin::parse(&base).map(Arc::new),
+            origin: match address {
+                Some(ip) => origin.map(|o| o.at(ip)),
+                None => origin,
+            }
+            .map(Arc::new),
             base,
+            label,
             id,
             circuit_open_until: AtomicU64::new(0),
             circuit_gen: AtomicU64::new(0),
@@ -367,7 +406,7 @@ pub struct ProxyRoute {
     pub scope: ScopeKey,
     /// Upstreams get the path without the prefix.
     pub strip: bool,
-    pub upstreams: Vec<Arc<Upstream>>,
+    pub upstreams: crate::discovery::RouteUpstreams,
     /// Instead of upstreams: files.
     pub files: Option<Files>,
     /// Credentials for the upstreams (`upstream_auth`).
@@ -519,17 +558,17 @@ impl ProxyRoute {
     /// Upstreams in the order to try (by the route's `lb`), healthy
     /// first.
     pub fn order(&self) -> Vec<Arc<Upstream>> {
-        self.balancer.order(&self.upstreams, None)
+        self.balancer.order(&self.upstreams.load(), None)
     }
 
     /// As [`order`](Self::order), for a request (hashing, sticky sessions).
     pub fn order_for(&self, pick: &crate::balance::Pick) -> Vec<Arc<Upstream>> {
-        self.balancer.order(&self.upstreams, Some(pick))
+        self.balancer.order(&self.upstreams.load(), Some(pick))
     }
 
     /// The first upstream to try for a request, without allocating an ordered list.
     pub fn first_for(&self, pick: &crate::balance::Pick) -> Option<Arc<Upstream>> {
-        self.balancer.first(&self.upstreams, Some(pick))
+        self.balancer.first(&self.upstreams.load(), Some(pick))
     }
 }
 
@@ -924,7 +963,27 @@ impl Sites {
                     kind,
                     scope,
                     strip,
-                    upstreams: built_upstreams,
+                    upstreams: match route.and_then(|r| r.discovery).or(site.discovery) {
+                        Some(settings) if has_upstreams => {
+                            crate::discovery::RouteUpstreams::Discovered(
+                                crate::discovery::Discovered::new(
+                                    &name,
+                                    settings,
+                                    built_upstreams,
+                                    eff_bulkhead_cfg
+                                        .filter(|b| b.max_upstream_in_flight > 0)
+                                        .map(|b| crate::discovery::PerUpstreamLimit {
+                                            max_in_flight: b.max_upstream_in_flight,
+                                            queue_timeout: Duration::from_millis(
+                                                b.queue_timeout_ms,
+                                            ),
+                                            retry_after_secs: b.retry_after_secs,
+                                        }),
+                                ),
+                            )
+                        }
+                        _ => crate::discovery::RouteUpstreams::Fixed(built_upstreams),
+                    },
                     files,
                     auth,
                     tls,
@@ -1091,77 +1150,6 @@ impl Sites {
         }
         host.and_then(|h| self.by_host.get(h))
             .or(self.default.as_ref())
-    }
-}
-
-/// Active health checks of one proxy site: every upstream is probed each
-/// `interval_secs`; `fails` failures in a row take it out of rotation,
-/// `passes` successes bring it back. When every upstream is out, requests
-/// still try them (in rotation order): checks never take a site down by
-/// themselves.
-pub async fn health_checks(
-    client: wafi_http::client::Client,
-    site: Arc<Site>,
-    gauge: wafi_common::metrics::IntGaugeVec,
-) {
-    let Some(check) = site.health_check.clone() else {
-        return;
-    };
-    // Each with its route's client (`upstream_tls`). Probes carry no
-    // credentials: health endpoints are expected to be open.
-    type Tls = Option<Arc<crate::upstream_tls::TlsClients>>;
-    let upstreams: Vec<(Arc<Upstream>, Tls)> = site
-        .routes
-        .iter()
-        .flat_map(|r| r.upstreams.iter().map(|u| (u.clone(), r.tls.clone())))
-        .collect();
-    let mut fails = vec![0u32; upstreams.len()];
-    let mut passes = vec![0u32; upstreams.len()];
-    // The site's first host; the default site's probes name the upstream's.
-    let host = site.hosts.first().cloned();
-    let mut tick = tokio::time::interval(Duration::from_secs(check.interval_secs));
-    loop {
-        tick.tick().await;
-        let probes = upstreams.iter().map(|(u, tls)| {
-            let client = tls
-                .as_ref()
-                .map_or(client.clone(), |t| t.current().http.clone());
-            let mut request = client
-                .get(format!("{}{}", u.base, check.path))
-                .header(header::USER_AGENT, "wafi-gateway-health-check")
-                .timeout(Duration::from_millis(check.timeout_ms));
-            if let Some(host) = &host {
-                request = request.header(header::HOST, host.as_str());
-            }
-            async move {
-                request
-                    .send()
-                    .await
-                    .is_ok_and(|r| r.status().is_success() || r.status().is_redirection())
-            }
-        });
-        let results = wafi_common::future::join_all(probes).await;
-        for (i, ok) in results.into_iter().enumerate() {
-            let upstream = &upstreams[i].0;
-            if ok {
-                fails[i] = 0;
-                passes[i] += 1;
-                if upstream.is_down() && passes[i] >= check.passes {
-                    upstream.set_down(false);
-                    tracing::info!(site = %site.name, upstream = %upstream.base, "upstream passes its health checks again");
-                }
-            } else {
-                passes[i] = 0;
-                fails[i] += 1;
-                if !upstream.is_down() && fails[i] >= check.fails {
-                    upstream.set_down(true);
-                    tracing::warn!(site = %site.name, upstream = %upstream.base, "upstream fails its health checks: out of rotation");
-                }
-            }
-            gauge
-                .with_label_values(&[site.name.as_str(), upstream.base.as_str()])
-                .set(i64::from(!upstream.is_down()));
-        }
     }
 }
 
@@ -1762,7 +1750,7 @@ mod tests {
             first,
             ["http://api1", "http://api2", "http://api1", "http://api2"]
         );
-        route.upstreams[0].trip(Duration::from_secs(60));
+        route.upstreams.load()[0].trip(Duration::from_secs(60));
         for _ in 0..4 {
             assert_eq!(route.order()[0].base, "http://api2");
         }

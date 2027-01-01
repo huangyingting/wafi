@@ -159,6 +159,45 @@ pub struct UpstreamTls {
     pub ca_file: Option<PathBuf>,
 }
 
+/// `discovery`: every address of each upstream's name is an upstream of its
+/// own, looked up again as the records expire (`crate::discovery`).
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Discovery {
+    /// Bounds on the wait between lookups, around the records' TTL.
+    pub min_refresh_secs: u64,
+    pub max_refresh_secs: u64,
+    /// Addresses used per name.
+    pub max_addresses: usize,
+    /// How long the addresses found last are kept while lookups fail.
+    pub max_stale_secs: u64,
+}
+
+impl Default for Discovery {
+    fn default() -> Self {
+        Self {
+            min_refresh_secs: 5,
+            max_refresh_secs: 300,
+            max_addresses: 32,
+            max_stale_secs: 3600,
+        }
+    }
+}
+
+impl Discovery {
+    pub(super) fn check(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.min_refresh_secs >= 1 && self.max_refresh_secs >= self.min_refresh_secs,
+            "discovery: 1 <= min_refresh_secs <= max_refresh_secs"
+        );
+        anyhow::ensure!(
+            (1..=256).contains(&self.max_addresses),
+            "discovery.max_addresses: 1 to 256"
+        );
+        Ok(())
+    }
+}
+
 /// Active health checks of a proxy site's upstreams.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

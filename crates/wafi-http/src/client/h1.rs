@@ -238,6 +238,9 @@ pub struct Origin {
     pub path: String,
     /// The forward proxy the origin is reached through, if any.
     proxy: Option<Arc<ProxyRoute>>,
+    /// The address connections go to, instead of resolving `host` (which
+    /// still names the server for TLS); not used through a proxy.
+    dial: Option<IpAddr>,
 }
 
 /// An HTTP forward proxy: `https` origins are tunnelled through it with
@@ -282,7 +285,21 @@ impl Origin {
             authority,
             path: uri.path().trim_end_matches('/').to_string(),
             proxy: None,
+            dial: None,
         })
+    }
+
+    /// The same origin at one of its addresses, with a pool identity of its
+    /// own. The client's resolver policy is still applied to the address.
+    pub fn at(mut self, address: IpAddr) -> Self {
+        self.dial = Some(address);
+        self.id = NEXT_ORIGIN_ID.fetch_add(1, Ordering::Relaxed);
+        self
+    }
+
+    /// The address it is pinned to ([`at`](Self::at)).
+    pub fn address(&self) -> Option<IpAddr> {
+        self.dial
     }
 
     /// The same origin reached through `proxy`, with a pool identity of its

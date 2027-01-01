@@ -30,6 +30,7 @@ pub mod compress;
 pub mod compute;
 pub mod config;
 pub mod crs;
+pub mod discovery;
 pub mod dns;
 pub mod edge;
 pub mod edge_guard;
@@ -60,6 +61,7 @@ pub mod otlp;
 #[allow(unsafe_code)]
 pub mod overload;
 pub mod paths;
+pub mod probes;
 pub mod proxy_proto;
 pub mod ratelimit;
 pub mod redis;
@@ -312,9 +314,16 @@ impl App {
             otlp.spawn(self);
         }
         for site in self.sites.all() {
+            for found in site.routes.iter().filter_map(|r| r.upstreams.discovered()) {
+                tokio::spawn(discovery::run(
+                    Arc::downgrade(found),
+                    self.dns_cache.clone(),
+                ));
+            }
             if site.health_check.is_some() {
-                tokio::spawn(sites::health_checks(
+                tokio::spawn(probes::health_checks(
                     self.proxy_client.clone(),
+                    self.upstream.clone(),
                     site,
                     self.metrics.upstream_healthy.clone(),
                 ));

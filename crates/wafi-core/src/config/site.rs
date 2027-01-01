@@ -12,7 +12,7 @@ use super::SiteKind;
 use super::route::{
     BulkheadConfig, Cache, ClientCertMode, LoadBalancing, Mirror, Retries, RouteTimeouts,
 };
-use super::upstream::{HealthCheck, UpstreamAuth, UpstreamTls};
+use super::upstream::{Discovery, HealthCheck, UpstreamAuth, UpstreamTls};
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,6 +96,8 @@ pub struct Site {
     /// Path rewrites, in order, before anything else sees the request.
     #[serde(default)]
     pub rewrites: Vec<Rewrite>,
+    /// Proxy sites: upstreams from DNS; routes may set their own.
+    pub discovery: Option<Discovery>,
     /// Proxy sites: how upstreams are chosen; routes may set their own.
     pub lb: Option<LoadBalancing>,
     /// Proxy sites: when a request goes to another upstream.
@@ -211,6 +213,8 @@ pub struct SiteRoute {
     /// After the site's.
     #[serde(default)]
     pub headers: HeaderRules,
+    /// Instead of the site's.
+    pub discovery: Option<Discovery>,
     /// Instead of the site's.
     pub lb: Option<LoadBalancing>,
     pub retries: Option<Retries>,
