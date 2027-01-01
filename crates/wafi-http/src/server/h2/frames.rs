@@ -748,13 +748,10 @@ where
             lock(&d.wake.shared.ready).push(slot);
         }
 
-        let mut priority = match (!self.early_priorities.is_empty())
+        let mut priority = (!self.early_priorities.is_empty())
             .then(|| self.early_priorities.remove(&stream_id))
             .flatten()
-        {
-            Some(early) => early,
-            None => Priority::default(),
-        };
+            .unwrap_or_default();
         if let Some(value) = req_priority {
             priority = priority.merge(value.as_bytes());
         }
