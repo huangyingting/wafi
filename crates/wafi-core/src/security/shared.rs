@@ -32,6 +32,13 @@ pub struct RedisConfig {
     /// (`redis://a:6379,b:6379`) use the primary among them;
     /// `redis-sentinel://s1,s2,s3#<master>` asks Redis Sentinel for it.
     pub url: String,
+    /// With `rediss://`, CA certificates (PEM) trusted instead of the
+    /// system's roots, for servers and sentinels alike.
+    pub ca_file: Option<PathBuf>,
+    /// With `rediss://`, the client certificate (PEM, with its chain) and
+    /// key presented to servers and sentinels.
+    pub cert_file: Option<PathBuf>,
+    pub key_file: Option<PathBuf>,
     /// The sentinels' password, if they require one.
     pub sentinel_password_file: Option<PathBuf>,
     /// Password or access key.
@@ -89,6 +96,14 @@ impl RedisConfig {
         anyhow::ensure!(
             !(self.password_file.is_some() && self.managed_identity_object_id.is_some()),
             "security.redis: use password_file or managed identity, not both"
+        );
+        anyhow::ensure!(
+            self.cert_file.is_some() == self.key_file.is_some(),
+            "security.redis: cert_file and key_file go together"
+        );
+        anyhow::ensure!(
+            endpoint.target.tls || (self.ca_file.is_none() && self.cert_file.is_none()),
+            "security.redis: ca_file, cert_file and key_file need a rediss:// url"
         );
         anyhow::ensure!(
             (1..=3600).contains(&self.resync_secs),
@@ -434,6 +449,12 @@ impl Shared {
         unshared: wafi_common::metrics::IntGauge,
     ) -> anyhow::Result<Self> {
         config.validate()?;
+        // Files that cannot be used stop the start.
+        let client = config.cert_file.as_deref().zip(config.key_file.as_deref());
+        if config.ca_file.is_some() || client.is_some() {
+            crate::redis::tls_config(config.ca_file.as_deref(), client)
+                .context("security.redis")?;
+        }
         let password = config
             .password_file
             .as_deref()
@@ -714,6 +735,19 @@ impl Shared {
         Ok(endpoint)
     }
 
+    /// TLS with the configured files, read at each connection so that a
+    /// renewed certificate is used; None for the system's roots alone.
+    fn tls(&self) -> anyhow::Result<Option<std::sync::Arc<rustls::ClientConfig>>> {
+        let config = &self.config;
+        let client = config.cert_file.as_deref().zip(config.key_file.as_deref());
+        if config.ca_file.is_none() && client.is_none() {
+            return Ok(None);
+        }
+        crate::redis::tls_config(config.ca_file.as_deref(), client)
+            .context("security.redis")
+            .map(Some)
+    }
+
     /// Whether connections must be renewed (token-based authentication).
     pub fn renews(&self) -> bool {
         self.config.managed_identity_object_id.is_some()
@@ -731,7 +765,7 @@ impl Shared {
         }
         let conn = Client::discover(
             &self.target().await?,
-            None,
+            self.tls()?,
             Duration::from_secs(5),
             self.timeout(),
         )
@@ -1194,7 +1228,7 @@ impl Shared {
     pub async fn subscribe(&self) -> anyhow::Result<Subscription> {
         Subscription::discover(
             &self.target().await?,
-            None,
+            self.tls()?,
             Duration::from_secs(5),
             &[&self.channel()],
         )
@@ -1271,6 +1305,9 @@ mod tests {
     fn shared() -> Shared {
         let config = RedisConfig {
             url: "redis://127.0.0.1:1".into(),
+            ca_file: None,
+            cert_file: None,
+            key_file: None,
             sentinel_password_file: None,
             password_file: None,
             managed_identity_object_id: None,
@@ -1283,6 +1320,45 @@ mod tests {
         let errors = wafi_common::metrics::IntCounter::new("e", "e").unwrap();
         let unshared = wafi_common::metrics::IntGauge::new("u", "u").unwrap();
         Shared::new(config, errors, unshared).unwrap()
+    }
+
+    #[test]
+    fn redis_tls_files_need_rediss_and_go_together() {
+        let parse = |toml: &str| {
+            let config: RedisConfig = toml::from_str(toml).unwrap();
+            config.validate()
+        };
+        assert!(parse("url = \"rediss://h:1\"\nca_file = \"ca\"").is_ok());
+        assert!(parse("url = \"redis://h:1\"\nca_file = \"ca\"").is_err());
+        assert!(parse("url = \"rediss://h:1\"\ncert_file = \"c\"").is_err());
+        assert!(
+            parse("url = \"rediss-sentinel://h:1#m\"\ncert_file = \"c\"\nkey_file = \"k\"").is_ok()
+        );
+    }
+
+    /// Shared state over TLS with a private CA and a client certificate, as
+    /// `[security.redis]` names them.
+    #[tokio::test]
+    async fn shared_state_over_tls_with_a_client_certificate() {
+        use wafi_common::test_env::require;
+        let (Some(url), Some(ca), Some(cert), Some(key)) = (
+            require("WAFI_TEST_REDIS_TLS_URL"),
+            require("WAFI_TEST_REDIS_CA"),
+            require("WAFI_TEST_REDIS_CLIENT_CERT"),
+            require("WAFI_TEST_REDIS_CLIENT_KEY"),
+        ) else {
+            return;
+        };
+        let config: RedisConfig = toml::from_str(&format!(
+            "url = \"{url}\"\nca_file = \"{ca}\"\ncert_file = \"{cert}\"\nkey_file = \"{key}\"\nkey_prefix = \"wafi-test-tls-{}:\"\ntimeout_ms = 2000",
+            std::process::id()
+        ))
+        .unwrap();
+        let errors = wafi_common::metrics::IntCounter::new("e", "e").unwrap();
+        let unshared = wafi_common::metrics::IntGauge::new("u", "u").unwrap();
+        let shared = Shared::new(config, errors, unshared).unwrap();
+        assert_eq!(shared.hit("tls", 1, 60).await.unwrap(), 1);
+        shared.subscribe().await.unwrap();
     }
 
     fn ban(ip: &str, created: u64) -> Ban {
@@ -1358,6 +1434,9 @@ mod tests {
         });
         let config = RedisConfig {
             url,
+            ca_file: None,
+            cert_file: None,
+            key_file: None,
             password_file: password_file.as_ref().map(|f| f.to_path_buf()),
             sentinel_password_file: None,
             managed_identity_object_id: None,

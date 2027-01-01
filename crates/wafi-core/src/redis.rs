@@ -21,6 +21,7 @@
 //! Protocol: <https://redis.io/docs/latest/develop/reference/protocol-spec/>.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,6 +29,8 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use anyhow::{Context as _, bail, ensure};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
 
@@ -388,15 +391,52 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
 /// The TLS configuration for `rediss://`: the system's roots.
 pub fn default_tls() -> anyhow::Result<Arc<rustls::ClientConfig>> {
+    tls_config(None, None)
+}
+
+/// TLS for `rediss://`: the CAs in `ca_file` instead of the system's roots
+/// (a private CA), and the client certificate (chain) and key files
+/// (`tls-auth-clients`).
+pub fn tls_config(
+    ca_file: Option<&Path>,
+    client: Option<(&Path, &Path)>,
+) -> anyhow::Result<Arc<rustls::ClientConfig>> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let verifier = wafi_http::verifier::platform()?;
-    Ok(Arc::new(
-        rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()?
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?;
+    let chain = |file: &Path| -> anyhow::Result<Vec<CertificateDer<'static>>> {
+        let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(file)
+            .and_then(Iterator::collect)
+            .with_context(|| format!("reading {}", file.display()))?;
+        if chain.is_empty() {
+            bail!("no certificate in {}", file.display());
+        }
+        Ok(chain)
+    };
+    let builder = match ca_file {
+        Some(file) => {
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in chain(file)? {
+                roots
+                    .add(cert)
+                    .with_context(|| format!("reading {}", file.display()))?;
+            }
+            builder.with_root_certificates(roots)
+        }
+        None => builder
             .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth(),
-    ))
+            .with_custom_certificate_verifier(wafi_http::verifier::platform()?),
+    };
+    Ok(Arc::new(match client {
+        Some((cert_file, key_file)) => {
+            let key = PrivateKeyDer::from_pem_file(key_file)
+                .with_context(|| format!("reading {}", key_file.display()))?;
+            builder
+                .with_client_auth_cert(chain(cert_file)?, key)
+                .with_context(|| format!("{}", cert_file.display()))?
+        }
+        None => builder.with_no_client_auth(),
+    }))
 }
 
 /// A connected, authenticated stream.
@@ -1046,7 +1086,8 @@ mod tests {
     /// Authentication (a password; a user and password, as Entra tokens
     /// are) and TLS, against servers where at hand: WAFI_TEST_REDIS_AUTH_URL
     /// and WAFI_TEST_REDIS_ACL_URL (with credentials), WAFI_TEST_REDIS_TLS_URL
-    /// with WAFI_TEST_REDIS_CA (its CA, PEM).
+    /// (a server requiring client certificates) with WAFI_TEST_REDIS_CA
+    /// (its CA), WAFI_TEST_REDIS_CLIENT_CERT and _KEY, all PEM.
     #[tokio::test]
     async fn authenticates_and_speaks_tls() {
         let timeout = Duration::from_secs(5);
@@ -1071,25 +1112,23 @@ mod tests {
                 "{var}"
             );
         }
-        if let (Some(url), Some(ca)) = (
+        if let (Some(url), Some(ca), Some(cert), Some(key)) = (
             wafi_common::test_env::require("WAFI_TEST_REDIS_TLS_URL"),
             wafi_common::test_env::require("WAFI_TEST_REDIS_CA"),
+            wafi_common::test_env::require("WAFI_TEST_REDIS_CLIENT_CERT"),
+            wafi_common::test_env::require("WAFI_TEST_REDIS_CLIENT_KEY"),
         ) {
-            use rustls::pki_types::pem::PemObject;
             let target = Target::parse(&url).unwrap();
-            let mut roots = rustls::RootCertStore::empty();
-            for cert in rustls::pki_types::CertificateDer::pem_file_iter(&ca).unwrap() {
-                roots.add(cert.unwrap()).unwrap();
-            }
-            let tls = Arc::new(
-                rustls::ClientConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::aws_lc_rs::default_provider(),
-                ))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-            );
+            let (ca, cert, key) = (Path::new(&ca), Path::new(&cert), Path::new(&key));
+            let tls = tls_config(Some(ca), Some((cert, key))).unwrap();
+            // Without a client certificate the server refuses (TLS 1.3 tells
+            // the client after its handshake).
+            let anonymous = tls_config(Some(ca), None).unwrap();
+            let refused = async {
+                let client = Client::connect(&target, Some(anonymous), timeout, timeout).await?;
+                client.cmd(&[b"PING"]).await
+            };
+            assert!(refused.await.is_err());
             let client = Client::connect(&target, Some(tls.clone()), timeout, timeout)
                 .await
                 .unwrap();

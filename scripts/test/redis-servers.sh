@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Redis servers for the gated tests: plain, with a password (AUTH), with
-# an ACL user, and over TLS (a CA and a server certificate made here for
-# localhost), all on 127.0.0.1. Writes the WAFI_TEST_REDIS_* variables the
+# an ACL user, and over TLS requiring client certificates (a CA, a server
+# certificate for localhost and a client certificate made here), all on
+# 127.0.0.1. Writes the WAFI_TEST_REDIS_* variables the
 # tests read to <dir>/env (and env.sh, with `export`s) and, on GitHub
 # Actions, to $GITHUB_ENV; <dir>/auth.env has the AUTH server as a URL and
 # a password apart.
@@ -34,13 +35,18 @@ openssl req -newkey rsa:2048 -nodes -subj "/CN=localhost" \
 printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\n' >ext.cnf
 openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
   -days 2 -extfile ext.cnf -out server.pem 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -subj "/CN=wafi test client" \
+  -keyout client.key -out client.csr 2>/dev/null
+printf 'extendedKeyUsage=clientAuth\n' >client.cnf
+openssl x509 -req -in client.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+  -days 2 -extfile client.cnf -out client.pem 2>/dev/null
 
 common=(--daemonize yes --bind 127.0.0.1 --save "" --appendonly no --dir "$DIR")
 redis-server "${common[@]}" --port "$PLAIN" --logfile plain.log --pidfile "$DIR/plain.pid"
 redis-server "${common[@]}" --port "$AUTH" --requirepass "$PASSWORD" --logfile auth.log --pidfile "$DIR/auth.pid"
 redis-server "${common[@]}" --port "$ACL" --logfile acl.log --pidfile "$DIR/acl.pid"
 redis-server "${common[@]}" --port 0 --tls-port "$TLS" --tls-cert-file server.pem \
-  --tls-key-file server.key --tls-ca-cert-file ca.pem --tls-auth-clients no \
+  --tls-key-file server.key --tls-ca-cert-file ca.pem --tls-auth-clients yes \
   --logfile tls.log --pidfile "$DIR/tls.pid"
 
 up() { # redis-cli arguments
@@ -54,7 +60,7 @@ up() { # redis-cli arguments
 up -p "$PLAIN"
 up -p "$AUTH" -a "$PASSWORD" --no-auth-warning
 up -p "$ACL"
-up --tls --cacert ca.pem -h localhost -p "$TLS"
+up --tls --cacert ca.pem --cert client.pem --key client.key -h localhost -p "$TLS"
 # An ACL user (as Entra users are on Azure Managed Redis), and the default
 # user switched off.
 redis-cli -p "$ACL" ACL SETUSER wafi on ">$ACL_PASSWORD" '~*' '&*' '+@all' >/dev/null
@@ -66,6 +72,8 @@ WAFI_TEST_REDIS_AUTH_URL=redis://:$PASSWORD@127.0.0.1:$AUTH
 WAFI_TEST_REDIS_ACL_URL=redis://wafi:$ACL_PASSWORD@127.0.0.1:$ACL
 WAFI_TEST_REDIS_TLS_URL=rediss://localhost:$TLS
 WAFI_TEST_REDIS_CA=$DIR/ca.pem
+WAFI_TEST_REDIS_CLIENT_CERT=$DIR/client.pem
+WAFI_TEST_REDIS_CLIENT_KEY=$DIR/client.key
 VARS
 # For tests that take a URL and a password apart (WAFI_TEST_REDIS_URL,
 # WAFI_TEST_REDIS_PASSWORD): the AUTH server so.

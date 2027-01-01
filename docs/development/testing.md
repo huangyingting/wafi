@@ -548,12 +548,14 @@ two are gaps, tracked in issue #107.)
 ### Redis tests
 
 The Redis client tests need real servers: one plain, one with a password and
-an ACL user, and one over TLS. `scripts/test/redis-servers.sh <dir>` starts
+an ACL user, and one over TLS requiring client certificates.
+`scripts/test/redis-servers.sh <dir>` starts
 such a set. Point the tests at them with:
 - `WAFI_TEST_REDIS_URL`
 - `WAFI_TEST_REDIS_AUTH_URL`
 - `WAFI_TEST_REDIS_ACL_URL`
-- `WAFI_TEST_REDIS_TLS_URL`, with `WAFI_TEST_REDIS_CA`
+- `WAFI_TEST_REDIS_TLS_URL`, with `WAFI_TEST_REDIS_CA`,
+  `WAFI_TEST_REDIS_CLIENT_CERT` and `WAFI_TEST_REDIS_CLIENT_KEY`
 - `WAFI_TEST_REDIS_PASSWORD` (`crates/wafi-gateway/tests/it/shared_state.rs`)
 
 ### ACME

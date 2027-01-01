@@ -5162,6 +5162,20 @@ the `role` command. Sentinels may answer with addresses: with TLS, the data
 servers' certificates must cover them (or set Sentinel's
 `announce-hostnames`).
 
+Certificates are verified against the system's roots. For a private CA set
+`ca_file` (trusted instead of them), and for a server that requires client
+certificates (Redis's default with TLS, `tls-auth-clients yes`) `cert_file`
+and `key_file`; servers and sentinels get the same. The files are read again
+at each connection.
+
+```toml
+[security.redis]
+url = "rediss://redis.internal:6379"
+ca_file = "/etc/wafi/tls/redis-ca.pem"
+cert_file = "/etc/wafi/tls/redis-client.pem"
+key_file = "/etc/wafi/tls/redis-client.key"
+```
+
 A syslog collector gets one message an event, facility `local0`, severity
 warning for `block` and `ban`, notice for `rate_limit` and `challenge`, info
 for the rest, the action as the message ID, and as the message CEF

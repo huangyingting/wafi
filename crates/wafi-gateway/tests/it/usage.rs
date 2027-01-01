@@ -153,6 +153,9 @@ async fn gateways_sharing_redis_report_the_same_totals() {
     });
     let redis = RedisConfig {
         url,
+        ca_file: None,
+        cert_file: None,
+        key_file: None,
         password_file,
         sentinel_password_file: None,
         managed_identity_object_id: None,
@@ -213,6 +216,9 @@ async fn a_gateway_that_cannot_reach_redis_reports_its_own() {
     reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let redis = RedisConfig {
         url: format!("redis://{}", reserved.local_addr().unwrap()),
+        ca_file: None,
+        cert_file: None,
+        key_file: None,
         password_file: None,
         sentinel_password_file: None,
         managed_identity_object_id: None,

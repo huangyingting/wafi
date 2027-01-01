@@ -251,6 +251,9 @@ mod tests {
         });
         let config = super::super::shared::RedisConfig {
             url,
+            ca_file: None,
+            cert_file: None,
+            key_file: None,
             sentinel_password_file: None,
             password_file: password.as_ref().map(|f| f.to_path_buf()),
             managed_identity_object_id: None,
@@ -371,6 +374,9 @@ mod tests {
     async fn without_redis_the_instance_counts_alone() {
         let config = super::super::shared::RedisConfig {
             url: format!("redis://{}", wafi_http::testing::refusing_addr()),
+            ca_file: None,
+            cert_file: None,
+            key_file: None,
             sentinel_password_file: None,
             password_file: None,
             managed_identity_object_id: None,

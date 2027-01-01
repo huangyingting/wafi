@@ -194,7 +194,8 @@ An in-house client for the subset needed (RESP2 protocol).
   make the gateway allocate without bound. The parser is fuzzed.
 - A connection with requests waiting and no reply for four command timeouts
   (at least 1 s) is dropped.
-- TLS (`rediss://`) verifies the server against the system's roots.
+- TLS (`rediss://`) verifies the server against the system's roots, or the CAs
+  in `ca_file`, and presents the client certificate in `cert_file`/`key_file`.
 - Authentication: password, user and password, or a Microsoft Entra token of
   a managed identity (the connection is renewed after 45 minutes).
 
@@ -236,6 +237,8 @@ operator promotes it by hand. The measured behaviour of that layout is in
 | `url` | required | `redis://`, `rediss://`, a comma list, or `redis-sentinel://...#master` |
 | `password_file` | none | password or access key |
 | `sentinel_password_file` | none | password of the Sentinels |
+| `ca_file` | system's roots | CAs for `rediss://` servers and Sentinels |
+| `cert_file`, `key_file` | none | client certificate for them |
 | `managed_identity_object_id`, `managed_identity_client_id` | none | Entra authentication (not with `password_file`) |
 | `key_prefix` | `wafi:` | separates deployments sharing one Redis |
 | `timeout_ms` | 250 | per operation, then local fallback |
@@ -294,8 +297,6 @@ it, except in strict mode.
   Shared LLM quotas were deferred.
 - **No circuit breaker** in front of Redis: while it hangs, operations that
   need it pay the timeout each time.
-- **No custom CA or client certificate** for `rediss://`: the server must be
-  trusted by the system store and must not require client certificates.
 - Nothing replicates state between two Redis servers in different regions.
 - The failure mode is fixed to local fallback; there is no "refuse when the
   store is down" option for strict limits.

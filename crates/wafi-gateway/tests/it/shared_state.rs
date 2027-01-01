@@ -104,6 +104,9 @@ async fn instances_share_rate_limits_and_bans() {
     )
     .unwrap();
     let redis = RedisConfig {
+        ca_file: None,
+        cert_file: None,
+        key_file: None,
         url,
         password_file,
         sentinel_password_file: None,
@@ -252,6 +255,9 @@ connections_per_second = 5
     )
     .unwrap();
     let redis = RedisConfig {
+        ca_file: None,
+        cert_file: None,
+        key_file: None,
         url,
         password_file,
         sentinel_password_file: None,
@@ -444,6 +450,9 @@ async fn redis_outage_falls_back_to_local_state() {
     )
     .unwrap();
     let redis = RedisConfig {
+        ca_file: None,
+        cert_file: None,
+        key_file: None,
         url: "redis://127.0.0.1:1".into(),
         password_file: None,
         sentinel_password_file: None,
@@ -497,6 +506,9 @@ async fn policies_reach_canaries_first_then_everyone() {
         dir.join("redis.pass")
     });
     let redis = RedisConfig {
+        ca_file: None,
+        cert_file: None,
+        key_file: None,
         url,
         password_file,
         sentinel_password_file: None,
