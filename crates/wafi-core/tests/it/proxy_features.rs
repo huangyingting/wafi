@@ -53,7 +53,11 @@ async fn read_request(socket: &mut TcpStream) -> Option<String> {
 async fn upstream(
     status: u16,
     delay: Duration,
-) -> (SocketAddr, Arc<AtomicUsize>, mpsc::UnboundedReceiver<String>) {
+) -> (
+    SocketAddr,
+    Arc<AtomicUsize>,
+    mpsc::UnboundedReceiver<String>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));

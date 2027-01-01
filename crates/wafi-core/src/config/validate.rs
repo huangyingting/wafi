@@ -735,12 +735,9 @@ fn validate_site_rules(config: &Config, site: &Site, kind: &str) -> anyhow::Resu
         || site.timeouts.is_some()
         || site.cache.is_some()
         || site.forward_client_cert
-        || site
-            .routes
-            .iter()
-            .any(|r| {
-                r.lb.is_some() || r.retries.is_some() || r.mirror.is_some() || r.timeouts.is_some()
-            });
+        || site.routes.iter().any(|r| {
+            r.lb.is_some() || r.retries.is_some() || r.mirror.is_some() || r.timeouts.is_some()
+        });
     ensure!(
         proxy || !proxy_only,
         "lb, retries, mirror, timeouts, cache and forward_client_cert are for proxy sites"

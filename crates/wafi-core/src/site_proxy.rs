@@ -33,10 +33,10 @@ mod websocket;
 
 pub(crate) use crate::waf::WafWireHeaders;
 pub use body_checks::waf_offload;
-pub(crate) use mirror::Mirror;
 pub(crate) use headers::{
     HOP_BY_HOP, canonical_cache_headers, strip_client_headers_for_dispatch, upstream_headers,
 };
+pub(crate) use mirror::Mirror;
 pub(crate) use tap::{judge_tapped, refuse_tapped_size};
 
 use body_checks::{
@@ -519,9 +519,7 @@ pub(crate) async fn handle_fast(
                                         idle_timeout: route.idle_timeout,
                                         total_timeout: route.total_timeout,
                                         request,
-                                        timed: route
-                                            .balancer
-                                            .times_requests(route.upstreams.len()),
+                                        timed: route.balancer.times_requests(route.upstreams.len()),
                                     }
                                 }
                             }
@@ -532,33 +530,33 @@ pub(crate) async fn handle_fast(
         }
     };
 
-    let (upstream, in_flight, first_byte, idle_timeout, total_timeout, request, timed) = match prepared
-    {
-        Prepared::Ready {
-            upstream,
-            in_flight,
-            first_byte,
-            idle_timeout,
-            total_timeout,
-            request,
-            timed,
-        } => (
-            upstream,
-            in_flight,
-            first_byte,
-            idle_timeout,
-            total_timeout,
-            request,
-            timed,
-        ),
-        Prepared::Immediate(response) => return response,
-        Prepared::Slow(req) => {
-            return Box::pin(handle_slow_from_fast(
-                app, site, route, peer, peer_ip, ip, policy, req,
-            ))
-            .await;
-        }
-    };
+    let (upstream, in_flight, first_byte, idle_timeout, total_timeout, request, timed) =
+        match prepared {
+            Prepared::Ready {
+                upstream,
+                in_flight,
+                first_byte,
+                idle_timeout,
+                total_timeout,
+                request,
+                timed,
+            } => (
+                upstream,
+                in_flight,
+                first_byte,
+                idle_timeout,
+                total_timeout,
+                request,
+                timed,
+            ),
+            Prepared::Immediate(response) => return response,
+            Prepared::Slow(req) => {
+                return Box::pin(handle_slow_from_fast(
+                    app, site, route, peer, peer_ip, ip, policy, req,
+                ))
+                .await;
+            }
+        };
 
     let Some(origin) = upstream.origin.as_ref() else {
         site.inc_request_status(502, &app.metrics.site_requests);

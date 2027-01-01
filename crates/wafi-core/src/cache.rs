@@ -283,9 +283,8 @@ impl Cache {
             self.entries.retain(|key, variants| {
                 let path = key.split('\0').nth(1).unwrap_or("");
                 let in_prefix = norm.as_ref().is_none_or(|p| path.starts_with(p.as_str()));
-                let tagged = tag.is_none_or(|tag| {
-                    variants.0.iter().any(|e| e.tags.iter().any(|t| t == tag))
-                });
+                let tagged = tag
+                    .is_none_or(|tag| variants.0.iter().any(|e| e.tags.iter().any(|t| t == tag)));
                 !(in_prefix && tagged)
             });
         }
@@ -300,10 +299,12 @@ impl Cache {
         let query = uri.query().filter(|_| !ignored.is_empty())?;
         let is_ignored = |pair: &str| {
             let name = pair.split_once('=').map_or(pair, |(name, _)| name);
-            ignored.iter().any(|pattern| match pattern.strip_suffix('*') {
-                Some(prefix) => name.starts_with(prefix),
-                None => name == pattern,
-            })
+            ignored
+                .iter()
+                .any(|pattern| match pattern.strip_suffix('*') {
+                    Some(prefix) => name.starts_with(prefix),
+                    None => name == pattern,
+                })
         };
         if !query.split('&').any(is_ignored) {
             return None;
@@ -321,12 +322,7 @@ impl Cache {
 
     /// The entry's key: host, path, query, and the headers and cookies
     /// `key` adds. None when one of those is too long to keep.
-    fn key(
-        &self,
-        host: &str,
-        uri: &wafi_http_types::Uri,
-        headers: &HeaderMap,
-    ) -> Option<String> {
+    fn key(&self, host: &str, uri: &wafi_http_types::Uri, headers: &HeaderMap) -> Option<String> {
         let mut key = Self::cache_key(host, uri, self.path_case);
         // `\u{1}` cannot start a query, so added parts never pass for one.
         let mut add = |kind: &str, name: &str, value: &[u8]| {
@@ -493,14 +489,7 @@ impl Cache {
         {
             self.count("stale");
             let response = self.answer(entry, &req, "hit; fwd=stale");
-            self.revalidate_behind(
-                &req,
-                key,
-                entry.clone(),
-                vary_headers,
-                authenticated,
-                inner,
-            );
+            self.revalidate_behind(&req, key, entry.clone(), vary_headers, authenticated, inner);
             return response;
         }
         // One miss at a time per entry; the others wait for its response.
@@ -1914,9 +1903,18 @@ mod tests {
     async fn stale_while_revalidate_answers_at_once_and_refreshes_behind() {
         let cache = test_cache();
         let swr = "max-age=0, stale-while-revalidate=60";
-        text(cache.serve(make_req("/a", &[]), false, answering(swr, "one", "")).await).await;
-        let (_, status, body) =
-            text(cache.serve(make_req("/a", &[]), false, answering(swr, "two", "")).await).await;
+        text(
+            cache
+                .serve(make_req("/a", &[]), false, answering(swr, "one", ""))
+                .await,
+        )
+        .await;
+        let (_, status, body) = text(
+            cache
+                .serve(make_req("/a", &[]), false, answering(swr, "two", ""))
+                .await,
+        )
+        .await;
         assert_eq!(body, "one");
         assert!(status.contains("fwd=stale"), "{status}");
         // The refresh stores the new body.
@@ -1938,9 +1936,18 @@ mod tests {
 
         // Not for `must-revalidate`: the client waits for the upstream.
         let strict = "max-age=0, stale-while-revalidate=60, must-revalidate";
-        text(cache.serve(make_req("/b", &[]), false, answering(strict, "one", "")).await).await;
-        let (_, _, body) =
-            text(cache.serve(make_req("/b", &[]), false, answering(strict, "two", "")).await).await;
+        text(
+            cache
+                .serve(make_req("/b", &[]), false, answering(strict, "one", ""))
+                .await,
+        )
+        .await;
+        let (_, _, body) = text(
+            cache
+                .serve(make_req("/b", &[]), false, answering(strict, "two", ""))
+                .await,
+        )
+        .await;
         assert_eq!(body, "two");
     }
 
@@ -1959,9 +1966,20 @@ mod tests {
                 .await,
         )
         .await;
-        assert!(status.contains("fwd=miss") && !status.contains("stored"), "{status}");
-        text(cache.serve(make_req("/r", &[]), false, answering(fresh, "0123456789", "")).await)
-            .await;
+        assert!(
+            status.contains("fwd=miss") && !status.contains("stored"),
+            "{status}"
+        );
+        text(
+            cache
+                .serve(
+                    make_req("/r", &[]),
+                    false,
+                    answering(fresh, "0123456789", ""),
+                )
+                .await,
+        )
+        .await;
         for (range, status, body) in [
             ("bytes=2-4", 206, "234"),
             ("bytes=7-", 206, "789"),
@@ -2009,7 +2027,11 @@ mod tests {
         for (path, tag) in [("/x", "red, blue"), ("/y", "green")] {
             text(
                 cache
-                    .serve(make_req(path, &[]), false, answering("max-age=60", "b", tag))
+                    .serve(
+                        make_req(path, &[]),
+                        false,
+                        answering("max-age=60", "b", tag),
+                    )
                     .await,
             )
             .await;
@@ -2047,7 +2069,10 @@ mod tests {
         config.cookies = vec!["lang".into()];
         let first = cache
             .serve(
-                make_req("/k?id=1&utm_source=a&fbclid=b", &[("cookie", "lang=en; s=1")]),
+                make_req(
+                    "/k?id=1&utm_source=a&fbclid=b",
+                    &[("cookie", "lang=en; s=1")],
+                ),
                 false,
                 |req: Request| {
                     // The upstream does not see what the key leaves out.
@@ -2086,6 +2111,9 @@ mod tests {
                 answering("max-age=60", "long", ""),
             )
             .await;
-        assert_eq!(text(bypass).await, (StatusCode::OK, String::new(), "long".into()));
+        assert_eq!(
+            text(bypass).await,
+            (StatusCode::OK, String::new(), "long".into())
+        );
     }
 }

@@ -294,9 +294,7 @@ impl Balancer {
             (LbPolicy::First, _) => 0,
             (LbPolicy::Random, _) => self.random_all(upstreams),
             (LbPolicy::LeastConn, _) => self.least_conn_all(upstreams),
-            (LbPolicy::LeastLatency, _) => {
-                self.least_latency(upstreams, upstreams.len(), |i| i)
-            }
+            (LbPolicy::LeastLatency, _) => self.least_latency(upstreams, upstreams.len(), |i| i),
             (LbPolicy::IpHash, Some(pick)) => {
                 let key = ip_key(pick.ip);
                 self.rendezvous_all(upstreams, key.as_slice())
@@ -476,7 +474,10 @@ impl Balancer {
             second += 1;
         }
         let (a, b) = (candidate(first), candidate(second));
-        let (la, lb) = (upstreams[a].latency_estimate(), upstreams[b].latency_estimate());
+        let (la, lb) = (
+            upstreams[a].latency_estimate(),
+            upstreams[b].latency_estimate(),
+        );
         let cost = |i: usize, latency: Option<u64>| {
             u128::from(latency.unwrap_or(1)) * (upstreams[i].in_flight() as u128 + 1) * 1_000
                 / self.effective_weight(upstreams, i).max(1) as u128
@@ -658,8 +659,8 @@ impl RetryBudget {
     /// Leave to retry, unless as many retries are in flight as allowed.
     pub fn retry(&self) -> Option<Counted<'_>> {
         let requests = self.requests.load(Ordering::Relaxed) as u64;
-        let share = usize::try_from(requests.saturating_mul(self.percent) / 100)
-            .unwrap_or(usize::MAX);
+        let share =
+            usize::try_from(requests.saturating_mul(self.percent) / 100).unwrap_or(usize::MAX);
         let limit = share.max(self.min);
         self.retries
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
