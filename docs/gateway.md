@@ -3789,7 +3789,7 @@ Connections are protected in layers, cheapest first.
 [edge]
 max_connections = 20000            # whole listener
 max_connections_per_ip = 256       # per client (IPv6: per /64)
-requests_per_minute_per_ip = 1200  # before authentication (0: no per-IP budget)
+requests_per_minute_per_ip = 1200  # before authentication; /.wafi/challenge and /.wafi/intel too (0: no per-IP budget)
 tls_handshake_timeout_ms = 10000
 header_read_timeout_ms = 10000     # slowloris
 body_read_timeout_ms = 30000       # slow uploads (408)

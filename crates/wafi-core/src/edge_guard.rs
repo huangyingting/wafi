@@ -38,7 +38,7 @@ use crate::ext::{
 use crate::paths::PathCase;
 use crate::scope::ScopeKey;
 use crate::security::audit::SecurityEvent;
-use crate::security::policy::{Facts, normalize_path};
+use crate::security::policy::{Facts, Policy, normalize_path};
 use crate::security::{Decision, Denial, Notes, RequestContext, challenge, client_scripts};
 use crate::sites::RouteMatch;
 use crate::waf::{Mode, RequestHead};
@@ -516,6 +516,29 @@ async fn guarded_direct_slow(
     response
 }
 
+/// Takes a request from the address's budget, which shrinks under attack; or
+/// the seconds to wait.
+fn take_budget(app: &App, policy: &Policy, ip: IpAddr) -> Result<(), u64> {
+    let under_attack =
+        app.security.state.has_under_attack() && app.security.state.under_attack().is_some();
+    let factor = if under_attack {
+        policy.under_attack.budget_factor
+    } else {
+        1.0
+    };
+    app.ip_limiter.check_scaled(ip, factor)
+}
+
+fn over_budget_denial(retry_after: u64) -> Decision {
+    Decision::Deny(Denial {
+        status: 429,
+        source: "ip_rate",
+        rule: None,
+        action: "rate_limit",
+        retry_after: Some(retry_after),
+    })
+}
+
 async fn guarded_inner(
     gw: &Arc<Gateway>,
     peer: SocketAddr,
@@ -665,13 +688,26 @@ async fn guarded_inner(
         tokio::spawn(async move { security.signal(ip, "client_mismatch").await });
     }
 
+    // The gateway's own endpoints answer before the rules, so their requests
+    // are charged to the address's budget here; over it they are refused
+    // like any request.
+    let origin_ok = app.security.client_ip.origin_ok(req.headers());
+    let intel = policy
+        .intel
+        .as_ref()
+        .filter(|_| req.uri().path() == crate::security::INTEL_PATH);
+    let solving = req.uri().path() == challenge::PATH && origin_ok;
+    let own = !tap && (intel.is_some() || solving) && app.security.state.banned(ip).is_none();
+    let over_budget = if own {
+        take_budget(app, &policy, ip).err()
+    } else {
+        None
+    };
+    let own = own && over_budget.is_none();
+
     // Threat intelligence for other deployments (`[intel]`); banned clients
     // go on to be refused like any request.
-    if req.uri().path() == crate::security::INTEL_PATH
-        && !tap
-        && let Some(intel) = &policy.intel
-        && app.security.state.banned(ip).is_none()
-    {
+    if own && let Some(intel) = intel {
         let presented = req
             .headers()
             .get(header::AUTHORIZATION)
@@ -713,12 +749,7 @@ async fn guarded_inner(
             .into_response());
     }
 
-    let origin_ok = app.security.client_ip.origin_ok(req.headers());
-    if req.uri().path() == challenge::PATH
-        && !tap
-        && origin_ok
-        && app.security.state.banned(ip).is_none()
-    {
+    if own && solving {
         ensure_request_id(&mut ctx);
         return Err(Box::pin(solve_challenge(app, &ctx, req)).await);
     }
@@ -735,43 +766,44 @@ async fn guarded_inner(
     }
 
     let mut notes = Notes::new();
-    let mut decision =
-        if origin_ok && policy.rules.is_empty() && app.security.patches.load().rules.is_empty() {
-            // No rules: bans only, without the rules' machinery.
-            app.security
-                .ban_decision(ip)
-                .unwrap_or(Decision::Pass { skip_waf: false })
-        } else if origin_ok {
-            let path = normalize_path(req.uri().path());
-            let lookups = app.security.lookups();
-            let facts = Facts {
-                ip,
-                geo: &ctx.geo,
-                host: &ctx.host,
-                method: req.method().as_str(),
-                path: &path,
-                path_case: site
-                    .as_ref()
-                    .map_or_else(PathCase::default, |s| s.path_case),
-                query: req.uri().query().unwrap_or(""),
-                headers: req.headers(),
-                ja4: ctx.ja4.as_deref(),
-                lookups: &lookups,
-                mismatch,
-                h2: h2.as_deref(),
-                tap,
-            };
-            // Boxed: a large future, kept out of every request's state.
-            Box::pin(app.security.evaluate(&policy, &facts, &mut notes)).await
-        } else {
-            Decision::Deny(Denial {
-                status: 403,
-                source: "origin",
-                rule: None,
-                action: "block",
-                retry_after: None,
-            })
+    let mut decision = if let Some(retry_after) = over_budget {
+        over_budget_denial(retry_after)
+    } else if origin_ok && policy.rules.is_empty() && app.security.patches.load().rules.is_empty() {
+        // No rules: bans only, without the rules' machinery.
+        app.security
+            .ban_decision(ip)
+            .unwrap_or(Decision::Pass { skip_waf: false })
+    } else if origin_ok {
+        let path = normalize_path(req.uri().path());
+        let lookups = app.security.lookups();
+        let facts = Facts {
+            ip,
+            geo: &ctx.geo,
+            host: &ctx.host,
+            method: req.method().as_str(),
+            path: &path,
+            path_case: site
+                .as_ref()
+                .map_or_else(PathCase::default, |s| s.path_case),
+            query: req.uri().query().unwrap_or(""),
+            headers: req.headers(),
+            ja4: ctx.ja4.as_deref(),
+            lookups: &lookups,
+            mismatch,
+            h2: h2.as_deref(),
+            tap,
         };
+        // Boxed: a large future, kept out of every request's state.
+        Box::pin(app.security.evaluate(&policy, &facts, &mut notes)).await
+    } else {
+        Decision::Deny(Denial {
+            status: 403,
+            source: "origin",
+            rule: None,
+            action: "block",
+            retry_after: None,
+        })
+    };
     if !notes.is_empty() {
         ensure_request_id(&mut ctx);
         for (rule, action, source) in notes {
@@ -802,26 +834,12 @@ async fn guarded_inner(
     }
     if let Decision::Pass { skip_waf } = decision {
         ctx.skip_waf = skip_waf;
-        // Allow-listed sources are exempt from the per-IP budget too; under
-        // attack the budget shrinks.
-        let factor = if app.security.state.has_under_attack()
-            && app.security.state.under_attack().is_some()
-        {
-            policy.under_attack.budget_factor
-        } else {
-            1.0
-        };
+        // Allow-listed sources are exempt from the per-IP budget too.
         if !skip_waf
             && !tap
-            && let Err(retry_after) = app.ip_limiter.check_scaled(ip, factor)
+            && let Err(retry_after) = take_budget(app, &policy, ip)
         {
-            decision = Decision::Deny(Denial {
-                status: 429,
-                source: "ip_rate",
-                rule: None,
-                action: "rate_limit",
-                retry_after: Some(retry_after),
-            });
+            decision = over_budget_denial(retry_after);
         }
     }
 
