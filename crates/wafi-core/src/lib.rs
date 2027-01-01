@@ -267,6 +267,10 @@ impl App {
                     break;
                 };
                 app.ip_limiter.sweep();
+                app.metrics
+                    .counter_evictions
+                    .with_label_values(&["client"])
+                    .inc_by(app.ip_limiter.take_evictions());
                 let now = crate::security::state::now();
                 let policy = app.security.policy.load_full();
                 for site in policy.sites.values() {

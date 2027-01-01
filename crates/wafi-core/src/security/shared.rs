@@ -1,8 +1,8 @@
 //! State shared by several gateway instances through Redis (Azure Managed
 //! Redis with the Enterprise clustering policy, or any Redis 6+): rate-limit
-//! and auto-ban counters, and the ban list.
+//! buckets, auto-ban counters, and the ban list.
 //!
-//! Counters are one round trip (a Lua INCR + EXPIRE) with a short timeout;
+//! Limits and counters are one round trip (a Lua script) with a short timeout;
 //! when Redis is unavailable each instance counts locally. Bans live in a
 //! hash and are announced over pub/sub; every instance keeps a local copy,
 //! refreshed periodically in case a message was missed, so ban checks never
@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
+use crate::ratelimit::Rate;
 use crate::redis::{Client, Subscription, Target};
 
 use super::state::{AsnFlag, Ban, Expiring, Ja4Ban, Throttle, UnderAttack};
@@ -83,6 +84,26 @@ impl RedisConfig {
 const COUNTER: &str = "local c = redis.call('INCR', KEYS[1]) \
      if c == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end \
      return c";
+
+/// Take one request from a token bucket (GCRA) kept as the time, in
+/// microseconds on Redis's clock (so instances agree), at which it is full
+/// again: ARGV, a request's microseconds and the bucket's. Replies 0, or the
+/// microseconds until a request may be taken. Both paths write, so a
+/// read-only replica (another region's) refuses the script and the instance
+/// counts on its own, rather than judging by what was copied to it.
+const BUCKET: &str = "local t = redis.call('TIME') \
+     local now = tonumber(t[1]) * 1000000 + tonumber(t[2]) \
+     local tat = tonumber(redis.call('GET', KEYS[1]) or now) \
+     if tat < now then tat = now end \
+     local new = tat + tonumber(ARGV[1]) \
+     local wait = new - now - tonumber(ARGV[2]) \
+     if wait > 0 then \
+       redis.call('PEXPIRE', KEYS[1], math.ceil((tat - now) / 1000) + 1) \
+       return math.ceil(wait) \
+     end \
+     redis.call('SET', KEYS[1], string.format('%.0f', new), \
+                'PX', math.ceil((new - now) / 1000) + 1) \
+     return 0";
 
 /// Decay, add and return a score atomically; a string, as Redis truncates
 /// Lua numbers to integers.
@@ -661,6 +682,26 @@ impl Shared {
         Ok(count.max(0) as u64)
     }
 
+    /// Take one request of `rate` from `key`'s bucket: 0, or the
+    /// microseconds until one may be taken.
+    pub async fn take(&self, key: &str, rate: Rate) -> anyhow::Result<u64> {
+        // Lua's numbers are doubles: exact below 2^53 microseconds.
+        const LONGEST: u64 = 1 << 50;
+        let interval = rate.interval_ns().div_ceil(1_000).clamp(1, LONGEST);
+        let bucket = interval.saturating_mul(rate.burst.max(1)).min(LONGEST);
+        let conn = self.connection().await?;
+        let key = format!("{}tb:{key}", self.config.key_prefix);
+        let wait = conn
+            .eval(
+                BUCKET,
+                &[&key],
+                &[&interval.to_string(), &bucket.to_string()],
+            )
+            .await?
+            .int()?;
+        Ok(wait.max(0) as u64)
+    }
+
     async fn publish(&self, conn: &Client, message: &Message) -> anyhow::Result<()> {
         conn.publish(&self.channel(), &wafi_common::json::to_string(message)?)
             .await
@@ -1135,5 +1176,55 @@ mod tests {
         let mut empty = Snapshot::default();
         shared.overlay(&mut empty);
         assert!(empty.bans.is_empty(), "{:?}", banned(&empty));
+    }
+
+    /// The bucket script against a server (WAFI_TEST_REDIS_URL): as many at
+    /// once as the burst, then one per interval, the key expiring once full.
+    #[tokio::test]
+    async fn buckets_in_redis_take_a_burst_then_the_rate() {
+        let Some(url) = wafi_common::test_env::require("WAFI_TEST_REDIS_URL") else {
+            return;
+        };
+        let password_file = std::env::var("WAFI_TEST_REDIS_PASSWORD").ok().map(|p| {
+            let file = wafi_common::scratch::Scratch::file("wafi-redis-password", "txt");
+            std::fs::write(&file, p).unwrap();
+            file
+        });
+        let config = RedisConfig {
+            url,
+            password_file: password_file.as_ref().map(|f| f.to_path_buf()),
+            managed_identity_object_id: None,
+            managed_identity_client_id: None,
+            key_prefix: format!("wafi-test-{}:", std::process::id()),
+            timeout_ms: 2_000,
+            resync_secs: default_resync(),
+        };
+        let errors = wafi_common::metrics::IntCounter::new("e", "e").unwrap();
+        let unshared = wafi_common::metrics::IntGauge::new("u", "u").unwrap();
+        let shared = Shared::new(config, errors, unshared).unwrap();
+        let rate = Rate {
+            requests: 10,
+            window_secs: 1,
+            burst: 3,
+        };
+        let mut taken = 0;
+        let mut wait = 0;
+        for _ in 0..10 {
+            match shared.take("edge", rate).await.unwrap() {
+                0 => taken += 1,
+                micros => wait = micros,
+            }
+        }
+        // The burst, and at most what refilled while asking.
+        assert!((3..=5).contains(&taken), "{taken}");
+        assert!((1..=100_000).contains(&wait), "{wait}");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(shared.take("edge", rate).await.unwrap(), 0);
+        // Long windows keep their precision and expiry.
+        let slow = Rate::new(2, 86_400 * 365);
+        assert_eq!(shared.take("slow", slow).await.unwrap(), 0);
+        assert_eq!(shared.take("slow", slow).await.unwrap(), 0);
+        let wait = shared.take("slow", slow).await.unwrap();
+        assert!(wait > 86_400 * 180 * 1_000_000, "{wait}");
     }
 }

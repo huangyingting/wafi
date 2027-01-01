@@ -548,7 +548,7 @@ fn floor_rules() -> Vec<String> {
     vec!["200002-200016".into()]
 }
 
-/// `[limits]`: what profiles may cost.
+/// `[limits]`: what profiles and counting may cost.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
@@ -560,6 +560,10 @@ pub struct Limits {
     /// classifier queue).
     #[serde(default = "default_llm_guards")]
     pub llm_guards: usize,
+    /// Keys each table of rate limits and event counters keeps; when full,
+    /// those used least go first. At least 1000.
+    #[serde(default = "default_counter_keys")]
+    pub counter_keys: u64,
 }
 
 impl Default for Limits {
@@ -567,6 +571,7 @@ impl Default for Limits {
         Self {
             waf_presets: default_presets(),
             llm_guards: default_llm_guards(),
+            counter_keys: default_counter_keys(),
         }
     }
 }
@@ -576,6 +581,9 @@ fn default_presets() -> usize {
 }
 fn default_llm_guards() -> usize {
     8
+}
+fn default_counter_keys() -> u64 {
+    crate::ratelimit::MAX_KEYS
 }
 
 /// The effective WAF settings of a scope.

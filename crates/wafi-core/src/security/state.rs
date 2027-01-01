@@ -1,15 +1,19 @@
-//! Security state: rate-limit counters (fixed windows) and what the edge
-//! enforces: address and network bans, throttles, JA4 bans, flagged
+//! Security state: rate-limit buckets and event counters (both in tables of
+//! bounded size) and what the edge enforces: address and network bans, throttles, JA4 bans, flagged
 //! networks (ASNs) and the under-attack mode. Enforcement survives restarts
 //! through JSON files, and every change is announced on a broadcast channel
 //! (`changes`), which the XDP guard follows (`admin::enforcement_stream`).
 
 use super::ipset::client_key;
+use crate::ratelimit::{Buckets, MAX_KEYS, Rate};
+use std::borrow::Cow;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
+use wafi_common::cache::Cache;
 use wafi_common::cidr::IpNet;
 use wafi_common::current::CurrentOption;
 use wafi_common::sharded::ShardedMap;
@@ -156,10 +160,36 @@ pub enum Change {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hit {
-    /// Requests counted in the current window, including this one.
+    /// Events counted in the current window, including this one.
     pub count: u64,
     /// Seconds until the window resets.
     pub retry_after: u64,
+}
+
+/// Counter keys longer than this are kept as their start and their SHA-256,
+/// so that a request (a long path or header in a limit's `by`) cannot make
+/// an entry large. Longer than any kept as it is, so the two cannot collide.
+const MAX_KEY: usize = 128;
+
+fn bounded(key: &str) -> Cow<'_, str> {
+    if key.len() <= MAX_KEY {
+        return Cow::Borrowed(key);
+    }
+    let start = (0..=MAX_KEY / 2)
+        .rev()
+        .find(|&i| key.is_char_boundary(i))
+        .unwrap_or(0);
+    let digest = wafi_common::sha256::Sha256::digest(key);
+    let mut out = String::with_capacity(MAX_KEY + 1);
+    out.push_str(&key[..start]);
+    // Padded to one length: the start may be cut at a character.
+    out.extend(std::iter::repeat_n('~', MAX_KEY / 2 - start));
+    out.push('#');
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    Cow::Owned(out)
 }
 
 struct Window {
@@ -181,7 +211,11 @@ struct Persisted {
 }
 
 pub struct State {
-    counters: ShardedMap<String, Window>,
+    /// Events counted in fixed windows: strikes toward a ban, escalation,
+    /// behaviour detectors, and what is logged once.
+    windows: Cache<String, Arc<Mutex<Window>>>,
+    /// Rate limits' token buckets.
+    buckets: Buckets<String>,
     /// Client bans, by client key.
     bans: ShardedMap<IpAddr, Ban>,
     /// Number of entries in `bans` (checked on every request).
@@ -208,6 +242,8 @@ pub struct State {
     /// Handed over to a successor process: it owns the state file now.
     retired: AtomicBool,
     changes: tokio::sync::broadcast::Sender<Change>,
+    /// Window evictions already reported.
+    windows_reported: AtomicU64,
     /// Redis, when several instances share counters and enforcement.
     pub shared: Option<std::sync::Arc<super::shared::Shared>>,
 }
@@ -249,7 +285,8 @@ impl State {
             .as_ref()
             .map(|f| f.with_file_name("enforcement.json"));
         let state = Self {
-            counters: ShardedMap::new(),
+            windows: Cache::new(MAX_KEYS),
+            buckets: Buckets::new(MAX_KEYS),
             bans: ShardedMap::new(),
             ban_count: AtomicUsize::new(0),
             net_bans: ShardedMap::new(),
@@ -267,6 +304,7 @@ impl State {
             generation: AtomicU64::new(0),
             retired: AtomicBool::new(false),
             changes: tokio::sync::broadcast::channel(4096).0,
+            windows_reported: AtomicU64::new(0),
             shared,
         };
         let now = now();
@@ -315,14 +353,68 @@ impl State {
         let _ = self.changes.send(change);
     }
 
+    /// Keys each of the tables of buckets and of windows keeps at most.
+    pub fn set_max_keys(&self, max_keys: u64) {
+        self.windows.set_capacity(max_keys);
+        self.buckets.set_max_keys(max_keys);
+    }
+
+    /// Keys dropped to make room since the last call: (rate limits', event
+    /// windows').
+    pub fn take_evictions(&self) -> (u64, u64) {
+        let total = self.windows.evictions();
+        let reported = self.windows_reported.swap(total, Ordering::Relaxed);
+        (
+            self.buckets.take_evictions(),
+            total.saturating_sub(reported),
+        )
+    }
+
+    /// Takes one request of `rate` for `key`: or, when none is left, the
+    /// seconds until one is. Shared between instances through Redis (on this
+    /// instance alone while it fails).
+    pub async fn take(&self, key: &str, rate: Rate) -> Result<(), u64> {
+        if rate.requests != 0
+            && let Some(shared) = &self.shared
+            && let Some(wait) =
+                super::shared::attempt(shared, "limit", shared.take(&bounded(key), rate)).await
+        {
+            return match wait {
+                0 => Ok(()),
+                micros => Err(micros.div_ceil(1_000_000)),
+            };
+        }
+        self.take_local(key, rate)
+    }
+
+    /// [`take`](Self::take) on this instance only (limits that need no
+    /// agreement, such as per-second throttles).
+    pub fn take_local(&self, key: &str, rate: Rate) -> Result<(), u64> {
+        // Nothing is allowed: no bucket to keep.
+        if rate.requests == 0 {
+            return Err(rate.window_secs.max(1));
+        }
+        self.buckets
+            .take(
+                bounded(key).as_ref(),
+                rate.interval_ns(),
+                rate.tolerance_ns(),
+            )
+            .map_err(|wait| wait.div_ceil(1_000_000_000).max(1))
+    }
+
     /// Count one event for `key` in a fixed window of `window_secs`.
     pub async fn hit(&self, key: &str, window_secs: u64) -> Hit {
         let now = now();
         if let Some(shared) = &self.shared {
             let window_secs = window_secs.max(1);
             let window = now / window_secs;
-            if let Some(count) =
-                super::shared::attempt(shared, "count", shared.hit(key, window, window_secs)).await
+            if let Some(count) = super::shared::attempt(
+                shared,
+                "count",
+                shared.hit(&bounded(key), window, window_secs),
+            )
+            .await
             {
                 return Hit {
                     count,
@@ -334,17 +426,20 @@ impl State {
     }
 
     /// [`hit`](Self::hit) on this instance only (counts that need no
-    /// agreement, such as per-second throttles).
+    /// agreement, such as what is logged once).
     pub fn hit_local(&self, key: &str, window_secs: u64) -> Hit {
         self.hit_at(key, window_secs, now())
     }
 
     fn hit_at(&self, key: &str, window_secs: u64, now: u64) -> Hit {
         let window_secs = window_secs.max(1);
-        let mut entry = self
-            .counters
-            .entry(key.to_string())
-            .or_insert(Window { end: 0, count: 0 });
+        let key = bounded(key);
+        let window = self.windows.get(key.as_ref()).unwrap_or_else(|| {
+            self.windows.get_or_insert_with(key.into_owned(), 1, || {
+                Arc::new(Mutex::new(Window { end: 0, count: 0 }))
+            })
+        });
+        let mut entry = window.lock().unwrap_or_else(PoisonError::into_inner);
         if now >= entry.end {
             entry.end = (now / window_secs + 1) * window_secs;
             entry.count = 0;
@@ -907,7 +1002,9 @@ impl State {
     /// Drop expired windows and enforcement.
     pub fn sweep(&self) {
         let now = now();
-        self.counters.retain(|_, w| w.end > now);
+        self.windows
+            .retain(|_, w| w.lock().unwrap_or_else(PoisonError::into_inner).end > now);
+        self.buckets.sweep();
         let mut expired = Vec::new();
         self.bans.retain(|_, b| {
             let live = b.until > now;
@@ -1030,6 +1127,47 @@ mod tests {
                 retry_after: 60
             }
         );
+    }
+
+    /// Long keys (a long path or header) are kept at a bounded size and
+    /// still counted apart.
+    #[test]
+    fn long_keys_are_hashed() {
+        let state = State::new(None);
+        let a = format!("rule|{}a", "é".repeat(100_000));
+        let b = format!("rule|{}b", "é".repeat(100_000));
+        assert_eq!(bounded(&a).len(), MAX_KEY / 2 + 1 + 64);
+        assert!(bounded(&a).len() > MAX_KEY);
+        assert_ne!(bounded(&a), bounded(&b));
+        assert_eq!(bounded("rule|1"), "rule|1");
+        let rate = Rate::new(1, 3600);
+        assert!(state.take_local(&a, rate).is_ok());
+        assert!(state.take_local(&a, rate).is_err());
+        assert!(state.take_local(&b, rate).is_ok());
+        assert_eq!(state.hit_at(&a, 60, 0).count, 1);
+        assert_eq!(state.hit_at(&a, 60, 1).count, 2);
+        assert_eq!(state.hit_at(&b, 60, 1).count, 1);
+    }
+
+    #[test]
+    fn tables_are_bounded() {
+        let state = State::new(None);
+        state.set_max_keys(100);
+        for i in 0..5_000 {
+            state.hit_at(&format!("w{i}"), 60, 0);
+            let _ = state.take_local(&format!("b{i}"), Rate::new(1, 60));
+        }
+        assert!(state.windows.len() <= 100 && state.buckets.len() <= 100);
+        let (buckets, windows) = state.take_evictions();
+        assert!(buckets >= 4_900 && windows >= 4_900, "{buckets} {windows}");
+        assert_eq!(state.take_evictions(), (0, 0));
+    }
+
+    #[test]
+    fn a_zero_rate_takes_nothing() {
+        let state = State::new(None);
+        assert_eq!(state.take_local("k", Rate::new(0, 60)), Err(60));
+        assert!(state.buckets.is_empty());
     }
 
     #[tokio::test]

@@ -2347,6 +2347,27 @@ Actions:
 asn, ja4, `header:<name>`), `ban` (`ban_secs`), `challenge`. `dry_run = true`
 records what a rule would do.
 
+**How limits count.** A `rate_limit` is a token bucket per key (`by`): it
+refills at `requests` per `window_secs` and holds `burst` requests
+(`requests` if unset), so at most `burst` arrive at once and then the steady
+rate. There are no window edges to double through: after a full burst the
+next request waits `window_secs / requests` (`burst = 1` paces requests
+evenly). A refused request takes nothing; its `Retry-After` is when the next
+one fits. With `[security.redis]` the buckets are shared, on Redis's clock
+(while Redis fails, each instance limits alone). The per-address budget, the
+reputation and under-attack rates, throttles, TCP and UDP rates are the same
+buckets. Auto-ban strikes, escalation and behaviour detectors count events in
+fixed windows.
+
+Each table of buckets and counters holds a bounded number of keys: those of
+rules (with the reputation, under-attack and throttle rates) and of events
+`[limits] counter_keys` (default 500000, at least 1000), the per-address
+budget, TCP and UDP 500000. A key longer than 128 bytes is kept as its start
+and a hash. When a table is full the keys used least go first (a returning key starts with a full
+bucket), counted by `wafi_gateway_counter_evictions_total{table}` (`rule`,
+`event`, `client`, `tcp`, `udp`); a steadily rising count means more active
+keys than the table holds.
+
 Bans (automatic, `ban` rules, or yours) apply everywhere and survive
 restarts:
 
@@ -2518,6 +2539,8 @@ them) once per preset when the rules load, rather than for every request,
 so many presets cost memory at load, not time per request.
 `wafi-gateway check` reports the presets; `[limits] waf_presets` (default
 64) caps them, `llm_guards` (default 8) the distinct LLM protections.
+(`[limits] counter_keys` bounds the tables of rate limits, see
+[How limits count](#security-policy).)
 
 **Per-capability modes.** The engine makes one decision per request, so a
 capability in `detect` loses only its blocking rules in its scopes'
@@ -4180,7 +4203,7 @@ in [high-availability.md](architecture/high-availability.md).
 ### Several instances, SIEM, CDNs
 
 ```toml
-[security.redis]                        # shared rate limits and bans
+[security.redis]                        # shared rate limits, counters and bans
 url = "rediss://my-redis.japaneast.redis.azure.net:10000"   # Azure Managed Redis (Enterprise clustering policy)
 managed_identity_object_id = "<the VM identity's principal id>"  # or password_file = "/etc/wafi/secrets/redis.key"
 resync_secs = 30                        # everything shared is read again this often

@@ -55,6 +55,7 @@ use self::state::State;
 use crate::config::Config;
 use crate::metrics::Metrics;
 use crate::paths::PathCase;
+use crate::ratelimit::Rate;
 use crate::waf::Waf;
 
 /// What the edge learned about a request, available to later stages as a
@@ -375,6 +376,7 @@ struct SecurityMetrics {
     signals: wafi_common::metrics::IntCounterVec,
     clients: wafi_common::metrics::IntGauge,
     enforcement: wafi_common::metrics::IntCounterVec,
+    counter_evictions: wafi_common::metrics::IntCounterVec,
     entries: wafi_common::metrics::IntGaugeVec,
     under_attack: wafi_common::metrics::IntGauge,
     nic_rx_bits: wafi_common::metrics::IntGauge,
@@ -483,6 +485,7 @@ impl Security {
                 signals: metrics.reputation_signals.clone(),
                 clients: metrics.reputation_clients.clone(),
                 enforcement: metrics.enforcement.clone(),
+                counter_evictions: metrics.counter_evictions.clone(),
                 entries: metrics.enforcement_entries.clone(),
                 under_attack: metrics.under_attack.clone(),
                 nic_rx_bits: metrics.nic_rx_bits.clone(),
@@ -493,6 +496,9 @@ impl Security {
             config,
         };
         *security.state.syn_factor.lock().unwrap() = security.policy.load().under_attack.syn_factor;
+        security
+            .state
+            .set_max_keys(security.policy.load().limits.counter_keys);
         Ok(security)
     }
 
@@ -596,6 +602,7 @@ impl Security {
             Ok(loaded) => {
                 let rules = loaded.policy.rules.len();
                 *self.state.syn_factor.lock().unwrap() = loaded.policy.under_attack.syn_factor;
+                self.state.set_max_keys(loaded.policy.limits.counter_keys);
                 self.feeds.retain(&loaded.policy.feed_urls);
                 // A site's API protection built anew takes the contract its
                 // peers share (Redis), as at startup.
@@ -699,6 +706,13 @@ impl Security {
                 if n.is_multiple_of(5) {
                     this.dns.load().sweep();
                     this.state.sweep();
+                    let (rules, events) = this.state.take_evictions();
+                    for (table, evicted) in [("rule", rules), ("event", events)] {
+                        this.metrics
+                            .counter_evictions
+                            .with_label_values(&[table])
+                            .inc_by(evicted);
+                    }
                     this.state.persist().await;
                     if let Some(rep) = &this.policy.load().reputation {
                         this.reputation.sweep(rep.half_life_ms(), rep.max_clients);
@@ -1283,23 +1297,18 @@ impl Security {
                         retry_after: Some(*secs),
                     })
                 }
-                Action::RateLimit {
-                    requests,
-                    window_secs,
-                    status,
-                    ..
-                } => {
+                Action::RateLimit { rate, status, .. } => {
                     // Rate counters are inline traffic's alone.
                     if facts.tap {
                         continue;
                     }
-                    let hit = self.state.hit(&rule.limit_key(facts), *window_secs).await;
-                    (hit.count > *requests).then(|| Denial {
+                    let taken = self.state.take(&rule.limit_key(facts), *rate).await;
+                    taken.err().map(|retry_after| Denial {
                         status: *status,
                         source: "rule",
                         rule: Some(rule.name.clone()),
                         action: "rate_limit",
-                        retry_after: Some(hit.retry_after),
+                        retry_after: Some(retry_after),
                     })
                 }
                 Action::Challenge => {
@@ -1725,9 +1734,9 @@ impl Security {
         }
         let key = ipset::client_key(ip);
         if has_throttles && let Some(throttle) = self.state.throttled(ip) {
-            let hit = self.state.hit_local(&format!("thr|{key}"), 1);
-            if hit.count > u64::from(throttle.requests_per_second) {
-                return Some(self.limited("throttle", throttle.reason, hit.retry_after));
+            let rate = Rate::new(u64::from(throttle.requests_per_second), 1);
+            if let Err(retry_after) = self.state.take_local(&format!("thr|{key}"), rate) {
+                return Some(self.limited("throttle", throttle.reason, retry_after));
             }
         }
         let is_browser = || browser.unwrap_or_else(|| is_browser_navigation(headers));
@@ -1749,9 +1758,9 @@ impl Security {
                 if challenge && is_browser() {
                     return Some(self.challenged("asn"));
                 }
-                let hit = self.state.hit_local(&format!("asn|{key}"), 60);
-                if hit.count > u64::from(flag.requests_per_minute) {
-                    return Some(self.limited("asn", flag.reason, hit.retry_after));
+                let rate = Rate::new(u64::from(flag.requests_per_minute), 60);
+                if let Err(retry_after) = self.state.take_local(&format!("asn|{key}"), rate) {
+                    return Some(self.limited("asn", flag.reason, retry_after));
                 }
             }
         }
@@ -1759,9 +1768,9 @@ impl Security {
             if is_browser() {
                 return Some(self.challenged("under_attack"));
             }
-            let hit = self.state.hit_local(&format!("ua|{key}"), 60);
-            if hit.count > u64::from(policy.under_attack.api_requests_per_minute) {
-                return Some(self.limited("under_attack", "under attack".into(), hit.retry_after));
+            let rate = Rate::new(u64::from(policy.under_attack.api_requests_per_minute), 60);
+            if let Err(retry_after) = self.state.take_local(&format!("ua|{key}"), rate) {
+                return Some(self.limited("under_attack", "under attack".into(), retry_after));
             }
         }
         let rep = policy.reputation.as_ref()?;
@@ -1782,9 +1791,13 @@ impl Security {
         }
         let step = rep.step(score)?;
         let rate_limit = |rpm: u32| {
-            let hit = self.state.hit_local(&format!("rep|{key}"), 60);
-            (hit.count > u64::from(rpm))
-                .then(|| self.limited("reputation", format!("score {score:.0}"), hit.retry_after))
+            let rate = Rate::new(u64::from(rpm), 60);
+            self.state
+                .take_local(&format!("rep|{key}"), rate)
+                .err()
+                .map(|retry_after| {
+                    self.limited("reputation", format!("score {score:.0}"), retry_after)
+                })
         };
         match step.action {
             reputation::StepAction::Challenge if cleared() => None,

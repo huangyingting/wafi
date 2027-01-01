@@ -15,13 +15,14 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::net::UdpSocket;
 use wafi_common::sharded::ShardedMap;
 
 use crate::config::UdpProxy;
 use crate::ext::Gateway;
+use crate::ratelimit::{Buckets, MAX_KEYS, Rate};
 use crate::security::ipset::{IpSet, client_key};
 
 fn now_ms() -> u64 {
@@ -34,12 +35,6 @@ struct Session {
     last: AtomicU64,
 }
 
-/// A token bucket per source: packets per second.
-struct Bucket {
-    tokens: f64,
-    at: Instant,
-}
-
 struct Listener {
     gw: Arc<Gateway>,
     config: UdpProxy,
@@ -48,7 +43,8 @@ struct Listener {
     sessions: ShardedMap<SocketAddr, Arc<Session>>,
     /// Sessions per source (IPv6 per /64).
     per_source: ShardedMap<IpAddr, usize>,
-    buckets: ShardedMap<IpAddr, Bucket>,
+    /// Datagrams per second per source (bounded: sources can be forged).
+    buckets: Buckets<IpAddr>,
     next: AtomicUsize,
     packets: wafi_common::metrics::IntCounterVec,
     active: wafi_common::metrics::IntGauge,
@@ -66,21 +62,10 @@ impl Listener {
         if per_second == 0 {
             return true;
         }
-        let rate = f64::from(per_second);
-        let now = Instant::now();
-        let mut bucket = self.buckets.entry(client_key(ip)).or_insert(Bucket {
-            tokens: rate,
-            at: now,
-        });
-        let elapsed = now.duration_since(bucket.at).as_secs_f64();
-        bucket.tokens = (bucket.tokens + elapsed * rate).min(rate);
-        bucket.at = now;
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
+        let rate = Rate::new(u64::from(per_second), 1);
+        self.buckets
+            .take(&client_key(ip), rate.interval_ns(), rate.tolerance_ns())
+            .is_ok()
     }
 
     /// Whether a datagram from `client` goes on.
@@ -240,7 +225,7 @@ pub async fn serve(
         socket: Arc::new(socket),
         sessions: ShardedMap::new(),
         per_source: ShardedMap::new(),
-        buckets: ShardedMap::new(),
+        buckets: Buckets::new(MAX_KEYS),
         next: AtomicUsize::new(0),
         config,
     });
@@ -252,9 +237,12 @@ pub async fn serve(
             let mut tick = tokio::time::interval(Duration::from_secs(30));
             loop {
                 tick.tick().await;
-                let now = Instant::now();
-                l.buckets
-                    .retain(|_, b| now.duration_since(b.at) < Duration::from_secs(60));
+                l.buckets.sweep();
+                l.gw.app
+                    .metrics
+                    .counter_evictions
+                    .with_label_values(&["udp"])
+                    .inc_by(l.buckets.take_evictions());
             }
         })
     };

@@ -562,6 +562,11 @@ pub async fn serve(
             _ = sweep.tick(), if state.ip_limiter.is_some() => {
                 if let Some(lim) = &state.ip_limiter {
                     lim.sweep();
+                    gw.app
+                        .metrics
+                        .counter_evictions
+                        .with_label_values(&["tcp"])
+                        .inc_by(lim.take_evictions());
                 }
             }
             Some(_) = connections.join_next(), if !connections.is_empty() => {}

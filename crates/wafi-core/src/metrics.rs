@@ -66,6 +66,8 @@ pub struct Metrics {
     pub reputation_signals: IntCounterVec,
     pub reputation_clients: IntGauge,
     pub enforcement: IntCounterVec,
+    /// Keys dropped from the bounded tables of limits and counters.
+    pub counter_evictions: IntCounterVec,
     pub enforcement_entries: IntGaugeVec,
     pub under_attack: IntGauge,
     pub udp_packets: IntCounterVec,
@@ -424,6 +426,14 @@ impl Metrics {
         )
         .unwrap();
         let enforcement = IntCounterVec::new(Opts::new("enforcement_total", "Responses the edge escalated to (challenge, rate_limit, throttle, ban, net_ban, asn_flag, ja4_refused)"), &["action", "source"]).unwrap();
+        let counter_evictions = IntCounterVec::new(
+            Opts::new(
+                "counter_evictions_total",
+                "Keys dropped from a full table of limits or counters, by table (rule, event, client, tcp, udp)",
+            ),
+            &["table"],
+        )
+        .unwrap();
         let enforcement_entries = IntGaugeVec::new(
             Opts::new(
                 "enforcement_entries",
@@ -513,6 +523,7 @@ impl Metrics {
             Box::new(reputation_signals.clone()),
             Box::new(reputation_clients.clone()),
             Box::new(enforcement.clone()),
+            Box::new(counter_evictions.clone()),
             Box::new(enforcement_entries.clone()),
             Box::new(under_attack.clone()),
             Box::new(udp_packets.clone()),
@@ -578,6 +589,7 @@ impl Metrics {
             reputation_signals,
             reputation_clients,
             enforcement,
+            counter_evictions,
             enforcement_entries,
             under_attack,
             udp_packets,

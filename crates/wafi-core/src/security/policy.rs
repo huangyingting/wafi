@@ -257,8 +257,11 @@ pub struct RuleConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RateLimitConfig {
+    /// On average `requests` every `window_secs` (a token bucket).
     pub requests: u64,
     pub window_secs: u64,
+    /// How many may come at once (the bucket's size); `requests` if unset.
+    pub burst: Option<u64>,
     /// What a counter is kept per: any of ip, host, path, method, country,
     /// asn, header:<name>. Empty: one counter for all matching requests.
     #[serde(default = "default_limit_by")]
@@ -553,8 +556,7 @@ pub enum Action {
     },
     Log,
     RateLimit {
-        requests: u64,
-        window_secs: u64,
+        rate: crate::ratelimit::Rate,
         by: Vec<LimitPart>,
         status: u16,
     },
@@ -792,6 +794,8 @@ pub struct Policy {
     profile_names: HashMap<ScopeKey, Arc<str>>,
     default_profile: Arc<str>,
     pub floor: super::profiles::Floor,
+    /// `[limits]`.
+    pub limits: super::profiles::Limits,
     /// The rules for the field kinds the sites' API contracts declare
     /// (`crate::api::kinds`), as the floor lets them apply.
     pub(crate) api_kind_rules: String,
@@ -1346,6 +1350,10 @@ impl Policy {
         trusted_feed_urls: Option<&HashSet<String>>,
         previous: Option<&Policy>,
     ) -> anyhow::Result<Self> {
+        ensure!(
+            file.limits.counter_keys >= 1_000,
+            "limits.counter_keys must be at least 1000"
+        );
         let mut watched = Vec::new();
         // The export token file is watched: a rotated token reloads.
         let file_intel_path = file.intel.as_ref().map(|i| i.export_token_file.clone());
@@ -1568,7 +1576,7 @@ impl Policy {
                         bail!("rule {name}: rate_limit needs limit = {{ requests, window_secs }}");
                     };
                     ensure!(
-                        limit.requests >= 1 && limit.window_secs >= 1,
+                        limit.requests >= 1 && limit.window_secs >= 1 && limit.burst != Some(0),
                         "rule {name}: limit must be positive"
                     );
                     let by = limit
@@ -1595,8 +1603,11 @@ impl Policy {
                         })
                         .collect::<anyhow::Result<Vec<_>>>()?;
                     Action::RateLimit {
-                        requests: limit.requests,
-                        window_secs: limit.window_secs,
+                        rate: crate::ratelimit::Rate {
+                            requests: limit.requests,
+                            window_secs: limit.window_secs,
+                            burst: limit.burst.unwrap_or(limit.requests),
+                        },
                         by,
                         status: rule.status.unwrap_or(429),
                     }
@@ -1941,6 +1952,7 @@ impl Policy {
             default_profile,
             api_kind_rules,
             floor: file.floor,
+            limits: file.limits,
             watched,
             feed_urls,
             ip_sets: sets,
@@ -2181,6 +2193,34 @@ mod tests {
 
     #[tokio::test]
     async fn geo_conditions_and_rate_limit_keys() {
+        let rate = |limit: &str| {
+            let toml =
+                format!("[[rules]]\nname = \"r\"\naction = \"rate_limit\"\nlimit = {limit}\n");
+            let file: PolicyFile = toml::from_str(&toml).unwrap();
+            Policy::compile(
+                file,
+                &super::super::feeds::Feeds::new(None),
+                &Default::default(),
+            )
+            .map(|p| match p.rules[0].action {
+                Action::RateLimit { rate, .. } => rate,
+                _ => unreachable!(),
+            })
+        };
+        let plain = rate("{ requests = 5, window_secs = 60 }").unwrap();
+        assert_eq!((plain.requests, plain.window_secs, plain.burst), (5, 60, 5));
+        let bursty = rate("{ requests = 5, window_secs = 60, burst = 20 }").unwrap();
+        assert_eq!(bursty.burst, 20);
+        assert!(rate("{ requests = 5, window_secs = 60, burst = 0 }").is_err());
+        let small: PolicyFile = toml::from_str("[limits]\ncounter_keys = 999\n").unwrap();
+        assert!(
+            Policy::compile(
+                small,
+                &super::super::feeds::Feeds::new(None),
+                &Default::default()
+            )
+            .is_err()
+        );
         let dir = wafi_common::scratch::Scratch::dir("wafi-policy");
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("geo.mmdb");
