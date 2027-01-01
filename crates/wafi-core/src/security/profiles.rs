@@ -425,7 +425,7 @@ impl BlockAt {
 
 /// A CRS exclusion. Paths are routes' (#175): an exclusion for some paths
 /// is set on the route that serves them.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
 pub struct Exclusion {
     /// Rule IDs (single IDs, not ranges).
@@ -436,6 +436,12 @@ pub struct Exclusion {
     pub tags: Vec<String>,
     /// A ModSecurity target such as `ARGS:password` or `REQUEST_COOKIES:session`.
     pub target: String,
+    /// Only for requests with one of these methods; any when empty.
+    #[serde(default)]
+    pub methods: Vec<String>,
+    /// Only for clients at these addresses or CIDRs; any when empty.
+    #[serde(default)]
+    pub ips: Vec<String>,
 }
 
 /// The CRS's request rules by class: its rule files.
@@ -663,7 +669,7 @@ pub struct WafProfile {
     pub paranoia: Option<u8>,
     pub anomaly_threshold: Option<u32>,
     pub disable_rules: Vec<String>,
-    pub exclusions: Vec<(Vec<String>, Vec<String>, String)>,
+    pub exclusions: Vec<Exclusion>,
     pub rule_actions: Vec<(Vec<String>, Vec<String>, ActionKind)>,
     /// The floor's rules, which `log` and `challenge` leave as they are
     /// (set while `rule_actions` is not empty).
@@ -704,11 +710,7 @@ impl WafProfile {
             paranoia: layer.paranoia,
             anomaly_threshold: layer.anomaly_threshold,
             disable_rules: layer.disable_rules,
-            exclusions: layer
-                .exclusions
-                .into_iter()
-                .map(|e| (e.rules, e.tags, e.target))
-                .collect(),
+            exclusions: layer.exclusions,
             rule_actions: layer
                 .rule_actions
                 .into_iter()
@@ -1382,7 +1384,13 @@ fn check_floor(floor: &Floor, config: &Config, scopes: &[Resolved]) -> anyhow::R
                 }
             }
         }
-        for (rules, tags, target) in &p.exclusions {
+        for Exclusion {
+            rules,
+            tags,
+            target,
+            ..
+        } in &p.exclusions
+        {
             for rule in rules {
                 let Some((n, _)) = id_range(rule) else {
                     continue;
@@ -1523,10 +1531,20 @@ pub fn explain(resolved: &Resolved, config: &Config, floor: &Floor) -> String {
                     format!("{:?}", p.disable_rules),
                 );
             }
-            for (rules, tags, target) in &p.exclusions {
+            for e in &p.exclusions {
+                let mut when = String::new();
+                if !e.methods.is_empty() {
+                    let _ = write!(when, " methods {:?}", e.methods);
+                }
+                if !e.ips.is_empty() {
+                    let _ = write!(when, " ips {:?}", e.ips);
+                }
                 let _ = writeln!(
                     out,
-                    "  waf.exclusions: {target} from rules {rules:?} tags {tags:?}    # {}",
+                    "  waf.exclusions: {} from rules {:?} tags {:?}{when}    # {}",
+                    e.target,
+                    e.rules,
+                    e.tags,
                     resolved.source("waf.exclusions")
                 );
             }

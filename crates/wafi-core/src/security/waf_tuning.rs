@@ -262,6 +262,31 @@ fn rule_action_ctls(p: &super::profiles::WafProfile) -> anyhow::Result<Vec<Strin
     Ok(out)
 }
 
+/// The request conditions of an exclusion, as rules' (variable, operator).
+fn conditions(methods: &[String], ips: &[String]) -> anyhow::Result<Vec<(&'static str, String)>> {
+    let mut out = Vec::new();
+    if !methods.is_empty() {
+        for m in methods {
+            ensure!(
+                !m.is_empty() && m.bytes().all(|b| b.is_ascii_uppercase() || b == b'-'),
+                "exclusion method {m:?} must be an upper-case method name"
+            );
+        }
+        out.push(("REQUEST_METHOD", format!("@rx ^(?:{})$", methods.join("|"))));
+    }
+    if !ips.is_empty() {
+        for ip in ips {
+            ensure!(
+                ip.parse::<std::net::IpAddr>().is_ok()
+                    || ip.parse::<wafi_common::cidr::IpNet>().is_ok(),
+                "exclusion ips: {ip:?} is not an address or CIDR"
+            );
+        }
+        out.push(("REMOTE_ADDR", format!("@ipMatch {}", ips.join(","))));
+    }
+    Ok(out)
+}
+
 fn target(spec: &str) -> anyhow::Result<&str> {
     ensure!(
         !spec.is_empty()
@@ -291,13 +316,20 @@ fn token_list(values: &[String], what: &str) -> anyhow::Result<()> {
 struct Body {
     actions: Vec<String>,
     paths: Vec<(String, String)>,
+    /// Exclusions with conditions: their `ctl`s, and the conditions as
+    /// (variable, operator).
+    conditional: Vec<(String, Vec<(&'static str, String)>)>,
     raw_body: bool,
     uploads: Option<Uploads>,
 }
 
 impl Body {
     fn is_empty(&self) -> bool {
-        self.actions.is_empty() && self.paths.is_empty() && !self.raw_body && self.uploads.is_none()
+        self.actions.is_empty()
+            && self.paths.is_empty()
+            && self.conditional.is_empty()
+            && !self.raw_body
+            && self.uploads.is_none()
     }
 
     /// The preset of a scope's settings.
@@ -394,8 +426,15 @@ impl Body {
         for spec in &p.disable_rules {
             actions.push(format!("ctl:ruleRemoveById={}", rule_ref(spec)?));
         }
-        for (rules, tags, target) in &p.exclusions {
-            actions.extend(exclusion_ctls(rules, tags, target)?);
+        let mut conditional = Vec::new();
+        for e in &p.exclusions {
+            let ctls = exclusion_ctls(&e.rules, &e.tags, &e.target)?;
+            let conditions = conditions(&e.methods, &e.ips)?;
+            if conditions.is_empty() {
+                actions.extend(ctls);
+            } else {
+                conditional.push((ctls.join(","), conditions));
+            }
         }
         actions.extend(rule_action_ctls(p)?);
         let mut paths = Vec::new();
@@ -424,6 +463,7 @@ impl Body {
         Ok(Self {
             actions,
             paths,
+            conditional,
             raw_body: p.raw_body,
             uploads: p.uploads.clone(),
         })
@@ -578,6 +618,21 @@ fn render_body(out: &mut String, id: &mut u32, body: &Body, tag: &str) {
     }
     if let Some(uploads) = &body.uploads {
         render_uploads(out, &mut next, uploads, tag);
+    }
+    for (ctls, conditions) in &body.conditional {
+        let last = conditions.len() - 1;
+        for (i, (variable, operator)) in conditions.iter().enumerate() {
+            let chain = if i < last { ",chain" } else { "" };
+            let _ = if i == 0 {
+                writeln!(
+                    out,
+                    "SecRule {variable} \"{operator}\" \"id:{},phase:1,pass,nolog,t:none{tag}{chain},{ctls}\"",
+                    next()
+                )
+            } else {
+                writeln!(out, "  SecRule {variable} \"{operator}\" \"t:none{chain}\"")
+            };
+        }
     }
     for (ctls, pat) in &body.paths {
         // `REQUEST_FILENAME` is already single-decoded by `wafi-modsec`'s
@@ -1192,6 +1247,39 @@ mod tests {
         assert_eq!(
             rules("/collect?v=2&tid=UA-1&dl=https%3A%2F%2Fshop.example%2Fcart%3F"),
             ["931120"]
+        );
+    }
+
+    /// An exclusion with conditions applies to the requests that meet them
+    /// all: its methods and its clients' addresses.
+    #[test]
+    fn conditional_exclusions() {
+        let config = config(false);
+        let (waf, _) = waf_for(
+            &config,
+            r#"
+            [defaults]
+            waf = { mode = "block" }
+            [sites.app]
+            waf = { exclusions = [{ tags = ["attack-sqli"], target = "ARGS:q", methods = ["GET"], ips = ["203.0.113.0/24"] }] }
+            [sites.twin]
+            waf = { exclusions = [{ tags = ["attack-sqli"], target = "ARGS:q", ips = ["198.51.100.1"] }] }
+            "#,
+        );
+        let sqli = "/?q=1%27%20UNION%20SELECT%20password%20FROM%20users--";
+        let refused = |site: &str, method: &str| {
+            verdict(&waf, Some(&scope(site, None)), method, sqli, None, b"").is_some()
+        };
+        assert!(!refused("app", "GET"));
+        assert!(refused("app", "POST"));
+        assert!(refused("twin", "GET"));
+        assert!(
+            compile(
+                &config,
+                "[sites.app]\nwaf = { exclusions = [{ rules = [\"942100\"], target = \"ARGS\", ips = [\"x\"] }] }"
+            )
+            .and_then(|p| generate(&p.waf))
+            .is_err()
         );
     }
 

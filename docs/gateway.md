@@ -2701,7 +2701,7 @@ rules = ["200002-200016"]               # the default
 | `waf.semantic` | `{ mode, block_at }`: the semantic rules' mode (`block` by default) and the least confidence they refuse at in `block`: `medium` (default: every finding they report) or `high` (Medium findings only recorded) |
 | `waf.paranoia`, `waf.anomaly_threshold` | CRS paranoia level 1-4, inbound anomaly threshold |
 | `waf.disable_rules` | rule IDs or ranges turned off (`"942100"`, `"942100-942199"`) |
-| `waf.exclusions` | `{ rules or tags, target }`: a variable (`ARGS:search`, `REQUEST_COOKIES:session`) the listed rules (single IDs) or the rules with the listed CRS tags (`attack-xss`) do not read. No `path`: an exclusion for some paths is set on the route that serves them, so it covers exactly the requests that route serves (add a route, with the site's upstreams, where the paths have none) |
+| `waf.exclusions` | `{ rules or tags, target, methods, ips }`: a variable (`ARGS:search`, `REQUEST_COOKIES:session`) the listed rules (single IDs) or the rules with the listed CRS tags (`attack-xss`) do not read; with `methods` (`["POST"]`) or `ips` (addresses and CIDRs, the client's as the gateway resolves it), only for requests meeting them. No `path`: an exclusion for some paths is set on the route that serves them, so it covers exactly the requests that route serves (add a route, with the site's upstreams, where the paths have none) |
 | `waf.rule_actions` | `{ rules or tags, action }`: what a match does instead of what the rule says ([Rule actions](#rule-actions)); appends across layers |
 | `waf.allowed_methods`, `waf.allowed_content_types` | replace the scope's default lists ([WAF](#waf); gRPC sites keep gRPC's content types) |
 | `waf.uploads` | `{ mode, extensions }`: the file types uploads may have; absent, any ([Uploads and raw bodies](#uploads-and-raw-bodies)) |
@@ -2791,10 +2791,9 @@ Under a capability in `detect` (`waf.crs.mode`, `waf.semantic.mode`) its
 rules' `challenge` and `block` are ignored; under `waf.mode = "detect"`
 every verdict is only recorded. A `challenge` rule of the response phases
 refuses the response (there is no one to challenge once the request has been
-served). There is no condition on a request property (method, header,
-address) for an exclusion or an action: scope them by route, or use
+served). Actions take no request conditions: scope them by route, or use
 `[[rules]]` for a client's address. `wafi-gateway check --explain` lists
-each scope's actions.
+each scope's actions and exclusions.
 
 ### Uploads and raw bodies
 
