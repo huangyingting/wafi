@@ -310,8 +310,10 @@ stateDiagram-v2
 State, nonce, PKCE verifier (S256) and the return path live for 10 minutes in a
 signed cookie. The return path must be on the same site. The session is a signed
 cookie (`__Host-wafi_sso_<site tag>`, `Secure`, `HttpOnly`, `SameSite=Lax`) holding
-subject, name, roles (at most 2,048 bytes) and expiry (1 to 168 hours, default
-8). It is signed with the instance key, or `session_key_file` shared by several
+issuer, subject, name, roles (at most 2,048 bytes) and expiry (1 to 168 hours,
+default 8). The principal is `sso:<issuer>#<subject>` (`entra:<object ID>` with
+`entra_tenant`), and a session of another issuer than the configured one is not
+accepted. It is signed with the instance key, or `session_key_file` shared by several
 instances. Requests that change something, or open a WebSocket, are refused when
 `Origin` is not `public_origin` or `Sec-Fetch-Site` says another site. Sign-out
 (`POST`) revokes the session in memory on that instance.

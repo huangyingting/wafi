@@ -91,6 +91,14 @@ impl SsoConfig {
 
     pub(crate) fn validate(&self, label: &str) -> anyhow::Result<()> {
         self.settings().validate(label)?;
+        // Part of principal IDs (`sso:<issuer>#<subject>`) and of identity
+        // headers. OpenID Connect allows an issuer no query or fragment.
+        anyhow::ensure!(
+            self.issuer.as_deref().is_none_or(|i| i
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && b != b'#' && b != b'?')),
+            "{label}.issuer must be a URL without query or fragment"
+        );
         anyhow::ensure!(!self.client_id.is_empty(), "{label}.client_id is empty");
         anyhow::ensure!(
             self.scopes.iter().any(|s| s == "openid"),
@@ -157,6 +165,15 @@ fn safe_path(path: &str) -> bool {
             .all(|b| (0x21..=0x7e).contains(&b) && b != b'\\')
 }
 
+/// A signed-in user's principal ID. Two issuers' equal subjects are two
+/// users; the issuer holds no `#`, so the ID reads one way.
+fn principal_id(issuer: Option<&str>, subject: &str) -> String {
+    match issuer {
+        Some(issuer) => format!("sso:{issuer}#{subject}"),
+        None => format!("entra:{subject}"),
+    }
+}
+
 /// The roles that fit a session.
 fn kept_roles(roles: &[String]) -> Vec<String> {
     let mut bytes = 0;
@@ -193,6 +210,9 @@ struct Pending {
 
 #[derive(Serialize, Deserialize)]
 struct Session {
+    /// The configured issuer (`None` with `entra_tenant`).
+    #[serde(default)]
+    iss: Option<String>,
     sub: String,
     name: String,
     roles: Vec<String>,
@@ -203,7 +223,7 @@ struct Session {
 /// The signed-in user of a request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct User {
-    /// `sso:<subject>`, or `entra:<object ID>`.
+    /// `sso:<issuer>#<subject>`, or `entra:<object ID>`.
     pub id: String,
     pub subject: String,
     pub name: String,
@@ -460,6 +480,7 @@ impl Sso {
         }
         let ttl = self.config.session_hours * 3600;
         let session = Session {
+            iss: self.config.issuer.clone(),
             sub: principal.subject.clone(),
             name: principal
                 .name
@@ -515,6 +536,8 @@ impl Sso {
         )
         .ok()?;
         if session.exp <= now()
+            // A subject means something to its issuer alone.
+            || session.iss != self.config.issuer
             || self
                 .revoked
                 .lock()
@@ -529,13 +552,8 @@ impl Sso {
     /// The user of the request's session, if it has a valid one.
     pub fn user(&self, app: &App, headers: &HeaderMap) -> Option<User> {
         let session = self.session_of(app, headers)?;
-        let provider = if self.config.entra_tenant.is_some() {
-            "entra"
-        } else {
-            "sso"
-        };
         Some(User {
-            id: format!("{provider}:{}", session.sub),
+            id: principal_id(session.iss.as_deref(), &session.sub),
             subject: session.sub,
             name: session.name,
             roles: session.roles,
@@ -665,6 +683,31 @@ mod tests {
             assert!(!safe_path(bad), "{bad:?}");
         }
         assert!(!safe_path(&format!("/{}", "a".repeat(2048))));
+    }
+
+    #[test]
+    fn principals_of_two_issuers_differ() {
+        assert_eq!(
+            principal_id(Some("https://a.example"), "u#1"),
+            "sso:https://a.example#u#1"
+        );
+        assert_ne!(
+            principal_id(Some("https://a.example"), "u"),
+            principal_id(Some("https://b.example"), "u")
+        );
+        assert_eq!(principal_id(None, "oid"), "entra:oid");
+        let config = |issuer: &str| -> SsoConfig {
+            toml::from_str(&format!("client_id = \"c\"\nissuer = \"{issuer}\"")).unwrap()
+        };
+        assert!(config("https://a.example/x").validate("sso").is_ok());
+        for bad in [
+            "https://a.example/#x",
+            "https://a.example/?x",
+            "https://a.example/ x",
+        ] {
+            let err = config(bad).validate("sso").unwrap_err().to_string();
+            assert!(err.contains("issuer"), "{bad}: {err}");
+        }
     }
 
     #[test]

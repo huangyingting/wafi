@@ -644,8 +644,7 @@ impl Auth {
 }
 
 /// A signed-in user's quota identity, made for each request: equal IDs
-/// (`sso:<subject>` of two issuers, `entra:<oid>` with a bearer token) share
-/// no name or quota.
+/// (`entra:<oid>` signed in and with a bearer token) share no name or quota.
 fn session_entry(user: &User) -> Arc<KeyEntry> {
     Arc::new(KeyEntry {
         id: user.id.clone(),

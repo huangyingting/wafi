@@ -259,7 +259,8 @@ async fn a_browser_signs_in_and_the_session_is_its_own() {
         .await;
     assert_eq!(response.status(), 200);
     let seen: Value = wafi_common::json::from_slice(&response.bytes().await.unwrap()).unwrap();
-    assert_eq!(seen["x-wafi-principal"].as_str(), Some("sso:alice"));
+    let id = format!("sso:{}#alice", idp.base);
+    assert_eq!(seen["x-wafi-principal"].as_str(), Some(id.as_str()));
     assert_eq!(
         seen["x-wafi-principal-name"].as_str(),
         Some("alice@example.com")

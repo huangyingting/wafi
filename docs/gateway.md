@@ -2422,9 +2422,10 @@ PKCE, as oauth2-proxy does:
   out: the session stops working on that instance, and the cookie is cleared.
   Other instances sharing the key accept a copy of it until it expires.
 * **At the upstream** the sign-in cookies are removed; the user is named in
-  `X-WaFi-Principal` (`sso:<subject>`, or `entra:<object ID>`) and
-  `X-WaFi-Principal-Name`. `sso:<subject>` does not name the issuer: give an
-  upstream one issuer's users only. Responses to signed-in requests are cached only if
+  `X-WaFi-Principal` (`sso:<issuer>#<subject>`, the issuer as configured,
+  or `entra:<object ID>`) and `X-WaFi-Principal-Name`, so equal subjects of
+  two issuers are two users. The same ID is what `api.bola.allow_actors`
+  lists. An `issuer` has no query or fragment. Responses to signed-in requests are cached only if
   the upstream says they may be shared.
 * **Cross-site requests.** A request that changes something (or opens a
   WebSocket) with an `Origin` other than `public_origin`, or
@@ -4775,7 +4776,7 @@ written as clients send the paths. Below, `api.bola` and the like stand for
   request for an ID the gateway has not seen in that session's earlier
   responses is flagged, and `x-wafi-requires` makes an endpoint require
   another to have been called first in the session. `allow_actors` exempts
-  service accounts. With Redis, the counts are shared between instances.
+  service accounts (principal IDs or client networks). With Redis, the counts are shared between instances.
 - **Sensitive data in responses (`api.sensitive_data`)**: the personal-data
   and credential detectors of LLM protection (contact details, payment
   cards, IBANs, Asian national IDs, keys and tokens) run over a `sample` of

@@ -299,6 +299,12 @@ impl BolaTracker {
             } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
                 allow_nets.push(IpNet::from(ip.to_canonical()));
             } else {
+                if trimmed.starts_with("sso:") && !trimmed.contains('#') {
+                    tracing::warn!(
+                        actor = trimmed,
+                        "api.bola.allow_actors: a signed-in user's ID is sso:<issuer>#<subject>"
+                    );
+                }
                 allow_principals.push(trimmed.to_string());
             }
         }
