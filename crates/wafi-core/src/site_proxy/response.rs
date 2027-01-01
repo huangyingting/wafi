@@ -618,12 +618,14 @@ pub(super) async fn inspect_api_response(
             ip,
             ctx.ja4.as_deref(),
         );
-        bola.record_issued_from_json(
+        let issued = bola.record_issued_from_json(
             &actor,
             &matched.operation.response_id_fields,
             utf8_json.as_ref(),
             crate::security::state::now(),
         );
+        app.security
+            .share_issued(&site.name, &actor, issued, bola.session_secs());
     }
 
     // 2. Check BOPLA `writeOnly: true` Excessive Data Exposure.

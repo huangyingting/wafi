@@ -171,6 +171,17 @@ const BOLA_HLL: &str = "redis.call('PFADD', KEYS[1], ARGV[1]) \
      if redis.call('TTL', KEYS[1]) < 0 then redis.call('EXPIRE', KEYS[1], ARGV[2]) end \
      return redis.call('PFCOUNT', KEYS[1])";
 
+/// A set, and a bit string, that live `ARGV[1]` seconds from their first
+/// write.
+const SET_ADD: &str = "redis.call('SADD', KEYS[1], unpack(ARGV, 2)) \
+     if redis.call('TTL', KEYS[1]) < 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end \
+     return 0";
+const SET_HAS: &str = "for i = 1, #ARGV do \
+     if redis.call('SISMEMBER', KEYS[1], ARGV[i]) == 0 then return 0 end end return 1";
+const BITS_SET: &str = "for i = 2, #ARGV do redis.call('SETBIT', KEYS[1], ARGV[i], 1) end \
+     if redis.call('TTL', KEYS[1]) < 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end \
+     return 0";
+
 /// Entra tokens last at least an hour; reconnect well before.
 const TOKEN_CONNECTION_TTL: Duration = Duration::from_secs(45 * 60);
 const RESOURCE: &str = "https://redis.azure.com";
@@ -1180,6 +1191,58 @@ impl Shared {
         match val {
             crate::redis::Value::Int(n) => Ok(n.max(0) as u64),
             other => Ok(other.text()?.unwrap_or_default().parse().unwrap_or(0)),
+        }
+    }
+
+    /// Add `members` to the set at `suffix`, which lives `ttl` seconds.
+    pub async fn add_members(
+        &self,
+        suffix: &str,
+        members: &[&str],
+        ttl: u64,
+    ) -> anyhow::Result<()> {
+        self.script_on(SET_ADD, suffix, ttl, members).await
+    }
+
+    /// Whether the set at `suffix` holds every one of `members`.
+    pub async fn has_members(&self, suffix: &str, members: &[&str]) -> anyhow::Result<bool> {
+        let conn = self.connection().await?;
+        let key = self.key(suffix);
+        let found = conn.eval(SET_HAS, &[&key], members).await?;
+        Ok(matches!(found, crate::redis::Value::Int(1)))
+    }
+
+    /// Set the bits at `offsets` of `suffix`, which lives `ttl` seconds.
+    pub async fn set_bits(&self, suffix: &str, offsets: &[u16], ttl: u64) -> anyhow::Result<()> {
+        let offsets: Vec<String> = offsets.iter().map(ToString::to_string).collect();
+        let offsets: Vec<&str> = offsets.iter().map(String::as_str).collect();
+        self.script_on(BITS_SET, suffix, ttl, &offsets).await
+    }
+
+    async fn script_on(
+        &self,
+        script: &str,
+        suffix: &str,
+        ttl: u64,
+        args: &[&str],
+    ) -> anyhow::Result<()> {
+        let conn = self.connection().await?;
+        let key = self.key(suffix);
+        let ttl = ttl.max(1).to_string();
+        let mut all = vec![ttl.as_str()];
+        all.extend_from_slice(args);
+        conn.eval(script, &[&key], &all).await?;
+        Ok(())
+    }
+
+    /// The bytes at `suffix`, if any.
+    pub async fn bytes(&self, suffix: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let conn = self.connection().await?;
+        let key = self.key(suffix);
+        match conn.cmd(&[b"GET", key.as_bytes()]).await? {
+            crate::redis::Value::Nil => Ok(None),
+            crate::redis::Value::Bulk(bytes) => Ok(Some(bytes)),
+            other => anyhow::bail!("GET gave {other:?}"),
         }
     }
 

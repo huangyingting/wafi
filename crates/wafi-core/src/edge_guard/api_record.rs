@@ -90,6 +90,23 @@ pub(super) fn capture_api_request_meta(
     }
 }
 
+/// Ask the instances sharing Redis about the object IDs a request names
+/// (`api.bola.provenance`), before it is forwarded.
+pub(super) async fn consult_shared(
+    app: &App,
+    site: &str,
+    api: &crate::api::SiteApi,
+    meta: Option<&mut ApiRequestMeta>,
+) {
+    if let (Some(bola), Some(meta)) = (&api.bola, meta)
+        && let Some(access) = &mut meta.access
+    {
+        app.security
+            .consult_provenance(site, bola, &meta.actor, access)
+            .await;
+    }
+}
+
 /// Feed a tap site's API inventory a request alone: no response, so status 0
 /// (counted in no status class).
 pub(crate) fn discover_tapped(api: &crate::api::SiteApi, req: &Request, ip: IpAddr) {
@@ -203,6 +220,10 @@ pub(super) fn record_post_response(
                 && (200..400).contains(&status)
             {
                 bola.record_visit(&meta.actor, op.id, now);
+                if api.current_spec().is_some_and(|s| s.is_prerequisite(op.id)) {
+                    app.security
+                        .share_visit(site_name, &meta.actor, op.id, bola.session_secs());
+                }
             }
             if let Some(access) = meta.access.clone() {
                 let security = app.security.clone();

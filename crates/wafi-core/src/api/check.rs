@@ -301,6 +301,12 @@ impl Spec {
         &self.operations
     }
 
+    /// Whether some operation requires `id` to have been called first
+    /// (`x-wafi-requires`).
+    pub(crate) fn is_prerequisite(&self, id: u16) -> bool {
+        self.prerequisites.contains(&id)
+    }
+
     /// Collect all OpenAPI `x-wafi-bola` overrides declared across operations.
     pub fn bola_overrides(&self) -> Vec<BolaEndpointRule> {
         self.operations

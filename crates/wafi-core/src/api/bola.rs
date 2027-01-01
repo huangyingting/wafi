@@ -407,6 +407,28 @@ impl BolaTracker {
         requires.iter().all(|&req_id| sess.has_visited(req_id))
     }
 
+    /// The prerequisites of `requires` this instance did not see `actor`
+    /// visit.
+    pub(crate) fn missing_prerequisites(
+        &self,
+        actor: &ActorIdentity,
+        requires: &[u16],
+        now: u64,
+    ) -> Vec<u16> {
+        let seen = self.sessions.get(&actor.hash);
+        let seen = seen.as_ref().filter(|s| s.window_end > now);
+        requires
+            .iter()
+            .copied()
+            .filter(|&id| !seen.is_some_and(|s| s.has_visited(id)))
+            .collect()
+    }
+
+    /// Seconds a session's sequence and provenance state lives.
+    pub(crate) fn session_secs(&self) -> u64 {
+        self.config.window_secs.max(1) * 4
+    }
+
     /// Record a successful (`2xx`/`3xx`) visit to `op_id` for `actor`.
     pub fn record_visit(&self, actor: &ActorIdentity, op_id: u16, now: u64) {
         let window_end = now.saturating_add(self.config.window_secs.max(1) * 4);
@@ -462,25 +484,26 @@ impl BolaTracker {
     /// Extract object ID values for `field_names` from a JSON response body and
     /// insert their hashes into the actor's [`ProvenanceBloom`] (bounded to at
     /// most 256 values per response to prevent CPU amplification).
+    /// Returns the filter's bits the IDs set, for other instances.
     pub fn record_issued_from_json(
         &self,
         actor: &ActorIdentity,
         field_names: &[String],
         json_body: &[u8],
         now: u64,
-    ) {
+    ) -> Vec<u16> {
         if !self.config.provenance || field_names.is_empty() || json_body.is_empty() {
-            return;
+            return Vec::new();
         }
         let Ok(val) = wafi_common::json::from_slice::<Value>(json_body) else {
-            return;
+            return Vec::new();
         };
         let names: std::collections::BTreeSet<String> =
             field_names.iter().map(|f| fold_id_name(f)).collect();
         let mut extracted: Vec<(String, String)> = Vec::new();
         collect_json_id_values(&val, &names, 0, &mut extracted, 256);
         if extracted.is_empty() {
-            return;
+            return Vec::new();
         }
         let window_end = now.saturating_add(self.config.window_secs.max(1) * 4);
         if !self.sessions.contains_key(&actor.hash)
@@ -488,7 +511,7 @@ impl BolaTracker {
         {
             self.evict_one_session();
             if self.sessions.len() >= self.config.max_sessions {
-                return;
+                return Vec::new();
             }
         }
         let mut sess = self
@@ -498,11 +521,14 @@ impl BolaTracker {
         if now >= sess.window_end {
             sess.reset(window_end);
         }
+        let mut issued = ProvenanceBloom::default();
         for (slot, id_val) in extracted {
             let canon = canonicalize_object_id(&id_val);
             sess.provenance.insert_object(&slot, canon.as_bytes());
+            issued.insert_object(&slot, canon.as_bytes());
             sess.issued_count = sess.issued_count.saturating_add(1);
         }
+        issued.positions_set()
     }
 
     /// Returns `true` if provenance is enabled, this session has previously
@@ -514,12 +540,54 @@ impl BolaTracker {
         access: &ObjectAccess,
         now: u64,
     ) -> bool {
+        self.is_unissued_with(actor, access, None, now)
+    }
+
+    /// Whether what other instances issued could change the local verdict
+    /// on `access`: it names an unissued object, or this instance gave its
+    /// client none.
+    pub(crate) fn asks_others(
+        &self,
+        actor: &ActorIdentity,
+        access: &ObjectAccess,
+        now: u64,
+    ) -> bool {
+        self.config.provenance
+            && (!access.required.is_empty() || access.too_many_ids)
+            && !self.is_allowlisted(actor)
+            && (access.unissued == Some(true)
+                || !self
+                    .sessions
+                    .get(&actor.hash)
+                    .is_some_and(|s| s.window_end > now && s.issued_count > 0))
+    }
+
+    /// [`Self::is_unissued_object`] with what other instances issued to the
+    /// actor (`shared`).
+    pub(crate) fn is_unissued_with(
+        &self,
+        actor: &ActorIdentity,
+        access: &ObjectAccess,
+        shared: Option<&ProvenanceBloom>,
+        now: u64,
+    ) -> bool {
         if !self.config.provenance
             || (access.required.is_empty() && !access.too_many_ids)
             || self.is_allowlisted(actor)
         {
             return false;
         }
+        let shared = shared.filter(|bloom| **bloom != ProvenanceBloom::default());
+        let unissued = |local: Option<&ProvenanceBloom>| {
+            let issued = |keys: &IssuedKeys| {
+                keys.iter().flatten().any(|&(h1, h2)| {
+                    local.is_some_and(|b| b.contains_pair(h1, h2))
+                        || shared.is_some_and(|b| b.contains_pair(h1, h2))
+                })
+            };
+            access.too_many_ids || !access.required.iter().all(issued)
+        };
+        let mut local = false;
         for hash in std::iter::once(actor.hash).chain(actor.alt_hashes.iter().copied()) {
             let Some(sess) = self.sessions.get(&hash) else {
                 continue;
@@ -527,16 +595,12 @@ impl BolaTracker {
             if sess.window_end <= now || sess.issued_count == 0 {
                 continue;
             }
-            let issued = |keys: &IssuedKeys| {
-                keys.iter()
-                    .flatten()
-                    .any(|&(h1, h2)| sess.provenance.contains_pair(h1, h2))
-            };
-            if access.too_many_ids || !access.required.iter().all(issued) {
+            local = true;
+            if unissued(Some(&sess.provenance)) {
                 return true;
             }
         }
-        false
+        !local && shared.is_some() && unissued(None)
     }
 
     /// Seed or update an endpoint's normal per-actor baseline (also called

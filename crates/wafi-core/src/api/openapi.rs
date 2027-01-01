@@ -1151,10 +1151,23 @@ impl Spec {
             operations.push(arc);
         }
 
+        let prerequisites = operations
+            .iter()
+            .flat_map(|op| {
+                let actions = op
+                    .selector
+                    .iter()
+                    .flat_map(|sel| sel.operations.values().chain(sel.default.as_ref()));
+                std::iter::once(op).chain(actions)
+            })
+            .flat_map(|op| op.requires_ops.iter().copied())
+            .collect();
+
         Ok(Self {
             trie,
             operations,
             security_schemes,
+            prerequisites,
         })
     }
 }

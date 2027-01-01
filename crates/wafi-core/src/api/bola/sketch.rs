@@ -177,6 +177,28 @@ impl ProvenanceBloom {
         ]
     }
 
+    /// The filter Redis holds as the bit string `bytes` (`SETBIT` order:
+    /// offset 0 is the top bit of the first byte).
+    pub(crate) fn from_bit_string(bytes: &[u8]) -> Self {
+        let mut bloom = Self::default();
+        for (at, byte) in bytes.iter().take(128).enumerate() {
+            for bit in 0..8 {
+                if byte & (0x80 >> bit) != 0 {
+                    let position = at * 8 + bit;
+                    bloom.bits[position >> 6] |= 1u64 << (position & 63);
+                }
+            }
+        }
+        bloom
+    }
+
+    /// The offsets of the bits set.
+    pub(crate) fn positions_set(&self) -> Vec<u16> {
+        (0..1024u16)
+            .filter(|&p| self.bits[usize::from(p >> 6)] & (1u64 << (p & 63)) != 0)
+            .collect()
+    }
+
     #[inline]
     pub fn insert_pair(&mut self, h1: u64, h2: u64) {
         for bit in Self::positions(h1, h2) {

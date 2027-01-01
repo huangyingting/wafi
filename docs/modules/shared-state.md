@@ -116,6 +116,7 @@ the new primary.
 | Reputation score | hash with decaying value (Lua) | crossing a step is published |
 | Login detection (failures, flagged names and addresses) | keys with expiry | read on each use |
 | Distinct objects for broken-object-authorisation detection | HyperLogLog of hashes | read on each use |
+| API sequence steps (`x-wafi-requires`) and issued object IDs (provenance) | set and bit string with expiry | read only when the local state cannot answer |
 | WAF collections (`IP`, `SESSION`, `USER`, ...) | one hash per record | batched every `collections_sync_ms` |
 | Policy versions and stage pointers | hash, counter, pointer key | published, and polled |
 | Virtual patches | hash `patches` | published, and compared on resync |

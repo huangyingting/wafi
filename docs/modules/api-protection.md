@@ -483,8 +483,14 @@ The tables do not grow past these bounds: older and quieter entries make way,
 and `evictions_total` in the BOLA summary shows the pressure.
 
 **Across gateways.** With Redis, distinct-ID counts are merged (`PFADD`,
-`PFCOUNT`). Sequential steps, denied ratios, baselines, provenance, sequences
-and blocks are per instance.
+`PFCOUNT`), and sequences and provenance are shared: a visit to an operation
+some `x-wafi-requires` names is added to a per-client set, asked only when the
+local session lacks it; the issued object IDs go into a per-client bit string
+(the local Bloom filter's bits), read before a request is forwarded only when
+this instance would call an ID unissued or gave the client none. Both expire
+with the session (`4 * window_secs`), and instances must run the same
+contract. Without Redis answering, each instance decides alone. Sequential
+steps, denied ratios, baselines and blocks are per instance.
 
 ### Sensitive data in responses
 
@@ -672,9 +678,9 @@ AWS API Gateway and F5 NGINX App Protect (schema enforcement); Kong.
   sequences live in memory and empty on a restart or a change to the site's
   `api`. The inventory and baselines are kept over both, over a restart only
   with `state_dir`, and not merged across instances.
-- **Per-instance state.** Behind several gateways, provenance and sequence
-  checks see only their own instance's answers. Use session affinity, or keep
-  them in `detect`.
+- **Per-instance state.** Behind several gateways without a shared Redis,
+  provenance and sequence checks see only their own instance's answers: use
+  session affinity, or keep them in `detect`.
 - **BOLA acts after the fact** and is a heuristic. It cannot decide ownership;
   `x-wafi-bind` can, when the object ID equals an identity claim.
 - **Bodies.** XML bodies are not validated against schemas. Learning from form,

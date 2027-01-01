@@ -786,6 +786,8 @@ pub struct Spec {
     pub(super) trie: PathTrie,
     pub(super) operations: Vec<Arc<Operation>>,
     pub(super) security_schemes: BTreeMap<String, SecuritySchemeKind>,
+    /// The operations some other operation requires.
+    pub(super) prerequisites: BTreeSet<u16>,
 }
 
 pub(super) const METHODS: [&str; 8] = [

@@ -11,7 +11,7 @@ mod reports;
 mod selector;
 mod verdict;
 pub(crate) use api_record::discover_tapped;
-use api_record::{capture_api_request_meta, record_post_response};
+use api_record::{capture_api_request_meta, consult_shared, record_post_response};
 pub(crate) use challenges::challenge_response;
 use challenges::{CHALLENGE_REQUIRED, challenge_answer, challenge_required, solve_challenge};
 pub(crate) use refusals::waf_refusal;
@@ -211,9 +211,12 @@ where
     }
     let method = req.method().clone();
     let path = normalize_path(req.uri().path());
-    let seen = track_api
+    let mut seen = track_api
         .as_ref()
         .map(|a| capture_api_request_meta(&req, a, ip, ja4.as_deref()));
+    if let Some(api) = &track_api {
+        consult_shared(&gw.app, &site_name, api, seen.as_mut()).await;
+    }
     let mut response = next(req).await;
     if let Some(https) = scripts {
         watch_scripts(&gw.app, &site_name, &method, &path, &mut response, https);
@@ -491,10 +494,13 @@ async fn guarded_direct_slow(
     let ja4 = ctx.ja4.clone();
     let method = req.method().clone();
     let path = normalize_path(req.uri().path());
-    let seen = track_api
+    let mut seen = track_api
         .as_ref()
         .map(|a| capture_api_request_meta(&req, a, ip, ja4.as_deref()));
     let app = gw.app.clone();
+    if let Some(api) = &track_api {
+        consult_shared(&app, &site_name, api, seen.as_mut()).await;
+    }
     let mut response = Box::pin(crate::sites::dispatch_direct(
         gw, peer, peer_ip, site, route, ctx, policy, req,
     ))
@@ -1231,6 +1237,14 @@ async fn guarded_inner(
                 && !tap
                 && !op.requires_ops.is_empty()
                 && !bola.check_sequence(&actor, &op.requires_ops, now)
+                && !app
+                    .security
+                    .visited_elsewhere(
+                        ctx.site.as_deref().unwrap_or_default(),
+                        &actor,
+                        &bola.missing_prerequisites(&actor, &op.requires_ops, now),
+                    )
+                    .await
             {
                 let act = api_ref
                     .config

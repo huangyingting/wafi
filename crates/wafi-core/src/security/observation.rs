@@ -91,6 +91,94 @@ impl Security {
         }
     }
 
+    /// Tell the instances sharing Redis that `actor` visited the
+    /// prerequisite operation `op` (`x-wafi-requires`).
+    pub(crate) fn share_visit(
+        &self,
+        site: &str,
+        actor: &crate::api::ActorIdentity,
+        op: u16,
+        ttl: u64,
+    ) {
+        let Some(shared) = self.state.shared.clone() else {
+            return;
+        };
+        let key = sequence_key(site, actor);
+        tokio::spawn(async move {
+            let op = op.to_string();
+            shared::attempt(
+                &shared,
+                "sequence_add",
+                shared.add_members(&key, &[&op], ttl),
+            )
+            .await;
+        });
+    }
+
+    /// Whether other instances saw `actor` visit every one of `ops`.
+    pub(crate) async fn visited_elsewhere(
+        &self,
+        site: &str,
+        actor: &crate::api::ActorIdentity,
+        ops: &[u16],
+    ) -> bool {
+        let Some(shared) = &self.state.shared else {
+            return false;
+        };
+        let key = sequence_key(site, actor);
+        let ops: Vec<String> = ops.iter().map(ToString::to_string).collect();
+        let ops: Vec<&str> = ops.iter().map(String::as_str).collect();
+        shared::attempt(shared, "sequence_has", shared.has_members(&key, &ops))
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Tell the instances sharing Redis what object IDs `actor` was given
+    /// (provenance), as the filter's bits.
+    pub(crate) fn share_issued(
+        &self,
+        site: &str,
+        actor: &crate::api::ActorIdentity,
+        bits: Vec<u16>,
+        ttl: u64,
+    ) {
+        let Some(shared) = self.state.shared.clone() else {
+            return;
+        };
+        if bits.is_empty() {
+            return;
+        }
+        let key = provenance_key(site, actor);
+        tokio::spawn(async move {
+            shared::attempt(&shared, "provenance_set", shared.set_bits(&key, &bits, ttl)).await;
+        });
+    }
+
+    /// Before a request is forwarded: the object IDs it names that this
+    /// instance did not issue its client may have been issued by another.
+    pub(crate) async fn consult_provenance(
+        &self,
+        site: &str,
+        bola: &crate::api::BolaTracker,
+        actor: &crate::api::ActorIdentity,
+        access: &mut crate::api::ObjectAccess,
+    ) {
+        let Some(shared) = &self.state.shared else {
+            return;
+        };
+        let now = state::now();
+        if !bola.asks_others(actor, access, now) {
+            return;
+        }
+        let key = provenance_key(site, actor);
+        if let Some(Some(bits)) =
+            shared::attempt(shared, "provenance_get", shared.bytes(&key)).await
+        {
+            let issued = crate::api::ProvenanceBloom::from_bit_string(&bits);
+            access.unissued = Some(bola.is_unissued_with(actor, access, Some(&issued), now));
+        }
+    }
+
     /// Observe one completed API object access for contract-native BOLA / IDOR
     /// tracking (local 64B `MiniHll` + optional Redis HLL cross-instance sync),
     /// auditing alerts and signalling `bola_suspect` on the reputation ladder.
@@ -218,4 +306,14 @@ impl Security {
         tokio::spawn(async move { this.signal(ip, "ja4_refused").await });
         true
     }
+}
+
+/// The Redis key of an actor's visited prerequisites.
+fn sequence_key(site: &str, actor: &crate::api::ActorIdentity) -> String {
+    format!("seq:{site}:{:016x}", actor.cluster_hash)
+}
+
+/// The Redis key of an actor's issued object IDs.
+fn provenance_key(site: &str, actor: &crate::api::ActorIdentity) -> String {
+    format!("prov:{site}:{:016x}", actor.cluster_hash)
 }
