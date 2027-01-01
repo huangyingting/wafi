@@ -2858,8 +2858,8 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" 127.0.0.1:9101/admin/v1/securit
   (`Sec-Fetch-Mode: navigate`, or without that header `Accept: text/html`)
   gets a page that solves a SHA-256 proof of work (difficulty 16 ≈ 65k
   hashes, well under a second) and receives an HttpOnly clearance cookie
-  bound to its network and User-Agent for `[challenge] ttl_secs`. Every
-  other request without that cookie (scripts, XHR and API calls) is refused
+  bound to the site that issued it, its network and User-Agent for
+  `[challenge] ttl_secs`. Every other request without that cookie (scripts, XHR and API calls) is refused
   with 403 and `X-Wafi-Challenge-Required: pow`, as JSON
   (`{"error":{"code":"challenge_required",...}}`; an LLM site answers in its
   own error format). Neither kind of request passes without the cookie, so

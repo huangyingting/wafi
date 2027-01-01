@@ -351,7 +351,7 @@ fn try_guard_fast(gw: &Arc<Gateway>, peer: SocketAddr, mut req: Request) -> Fast
     if app.security.ban_decision(ip).is_some()
         || app
             .security
-            .enforce_with_policy(ip, None, req.headers(), &policy)
+            .enforce_with_policy(&site.name, ip, None, req.headers(), &policy)
             .is_some()
         || app.ip_limiter.check_scaled(ip, 1.0).is_err()
     {
@@ -777,6 +777,7 @@ async fn guarded_inner(
         let path = normalize_path(req.uri().path());
         let lookups = app.security.lookups();
         let facts = Facts {
+            site: ctx.site.as_deref().unwrap_or_default(),
             ip,
             geo: &ctx.geo,
             host: &ctx.host,
@@ -826,9 +827,13 @@ async fn guarded_inner(
     // networks, the under-attack mode, the reputation ladder.
     if let Decision::Pass { skip_waf: false } = decision
         && !tap
-        && let Some(enforced) =
-            app.security
-                .enforce_with_policy(ip, ctx.geo.asn, req.headers(), &policy)
+        && let Some(enforced) = app.security.enforce_with_policy(
+            ctx.site.as_deref().unwrap_or_default(),
+            ip,
+            ctx.geo.asn,
+            req.headers(),
+            &policy,
+        )
     {
         decision = enforced;
     }

@@ -186,6 +186,7 @@ impl Gw {
 
     fn clearance(&self, ip: &str) -> String {
         let value = self.app.security.challenger.clearance(
+            "app",
             ip.parse().unwrap(),
             "Mozilla/5.0",
             600,

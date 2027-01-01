@@ -267,6 +267,8 @@ pub const INTEL_PATH: &str = "/.wafi/intel";
 
 /// What a request shows the enforcement checks (`Security::enforce`).
 pub struct Client<'a> {
+    /// The site that serves the request (a clearance is a site's own).
+    pub site: &'a str,
     pub ip: IpAddr,
     pub asn: Option<u32>,
     pub headers: &'a HeaderMap,
@@ -732,6 +734,7 @@ impl Security {
                     let cleared = challenge::cookie_value(facts.headers).is_some_and(|cookie| {
                         self.challenger.cleared(
                             cookie,
+                            facts.site,
                             facts.ip,
                             facts.user_agent().unwrap_or(""),
                             state::now(),

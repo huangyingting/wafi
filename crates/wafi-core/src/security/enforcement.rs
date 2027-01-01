@@ -267,6 +267,7 @@ impl Security {
     pub fn enforce(&self, client: &Client<'_>) -> Option<Decision> {
         let policy = self.policy.load();
         self.enforce_inner(
+            client.site,
             client.ip,
             client.asn,
             client.headers,
@@ -280,16 +281,18 @@ impl Security {
     /// until dynamic enforcement is actually active.
     pub fn enforce_with_policy(
         &self,
+        site: &str,
         ip: IpAddr,
         asn: Option<u32>,
         headers: &HeaderMap,
         policy: &Policy,
     ) -> Option<Decision> {
-        self.enforce_inner(ip, asn, headers, None, policy)
+        self.enforce_inner(site, ip, asn, headers, None, policy)
     }
 
     pub(super) fn enforce_inner(
         &self,
+        site: &str,
         ip: IpAddr,
         asn: Option<u32>,
         headers: &HeaderMap,
@@ -319,7 +322,7 @@ impl Security {
                     .get(wafi_http_types::header::USER_AGENT)
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("");
-                self.challenger.cleared(cookie, ip, ua, state::now())
+                self.challenger.cleared(cookie, site, ip, ua, state::now())
             })
         };
         if has_asn
