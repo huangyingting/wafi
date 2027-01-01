@@ -21,6 +21,7 @@ use bytes::{BufMut, BytesMut};
 use super::{CompiledProtocolPolicy, InspectAction, ProtocolInspector, ProtocolMetrics};
 
 const CONNECT: u8 = 1;
+const CONNACK: u8 = 2;
 const PUBLISH: u8 = 3;
 const SUBSCRIBE: u8 = 8;
 const UNSUBSCRIBE: u8 = 10;
@@ -243,6 +244,10 @@ pub(crate) struct MqttInspector {
     /// Server framing: a partial fixed header and what is left of the packet.
     server_header: Vec<u8>,
     server_left: usize,
+    /// Whether the server's first packet has begun.
+    server_greeted: bool,
+    /// In the server's CONNACK: body bytes before its return code.
+    connack_code_after: Option<usize>,
     queued: BytesMut,
 }
 
@@ -263,6 +268,8 @@ impl MqttInspector {
             alias_bytes: 0,
             server_header: Vec::with_capacity(5),
             server_left: 0,
+            server_greeted: false,
+            connack_code_after: None,
             queued: BytesMut::new(),
         }
     }
@@ -643,7 +650,11 @@ impl ProtocolInspector for MqttInspector {
                 out.put_u8(rest[0]);
                 rest = &rest[1..];
                 match fixed_header(&self.server_header) {
-                    Ok(Some((_, _, _, remaining))) => {
+                    Ok(Some((kind, _, _, remaining))) => {
+                        if !self.server_greeted && kind == CONNACK && remaining >= 2 {
+                            self.connack_code_after = Some(1);
+                        }
+                        self.server_greeted = true;
                         self.server_left = remaining;
                         self.server_header.clear();
                     }
@@ -652,6 +663,13 @@ impl ProtocolInspector for MqttInspector {
                 }
             } else {
                 let taken = rest.len().min(self.server_left);
+                if let Some(after) = self.connack_code_after {
+                    self.connack_code_after = after.checked_sub(taken);
+                    // Bad user name or password, or not authorized (3.1.1, 5).
+                    if let Some(4 | 5 | 0x86 | 0x87) = rest[..taken].get(after) {
+                        self.metrics.auth_failed("mqtt");
+                    }
+                }
                 out.put_slice(&rest[..taken]);
                 rest = &rest[taken..];
                 self.server_left -= taken;

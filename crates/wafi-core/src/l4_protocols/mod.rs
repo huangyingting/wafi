@@ -19,7 +19,7 @@
 //!   commands, blocks, upstream errors, and slow queries/commands.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -300,23 +300,107 @@ impl ProtocolInspector for PassthroughInspector {
     }
 }
 
-/// Lightweight `Clone`-able handle to the 4 protocol Prometheus counters.
+/// Lightweight `Clone`-able handle to the 4 protocol Prometheus counters and
+/// to one connection's refusals.
 #[derive(Clone)]
 pub struct ProtocolMetrics {
     pub commands: wafi_common::metrics::IntCounterVec,
-    pub blocked: wafi_common::metrics::IntCounterVec,
+    pub blocked: Blocked,
     pub errors: wafi_common::metrics::IntCounterVec,
     pub slow_commands: wafi_common::metrics::IntCounterVec,
 }
 
 impl ProtocolMetrics {
+    /// The handle of one connection.
     pub fn from_metrics(m: &Metrics) -> Self {
         Self {
             commands: m.protocol_commands.clone(),
-            blocked: m.protocol_blocked.clone(),
+            blocked: Blocked {
+                counter: m.protocol_blocked.clone(),
+                refusals: Refusals::default(),
+            },
             errors: m.protocol_errors.clone(),
             slow_commands: m.protocol_slow_commands.clone(),
         }
+    }
+
+    /// What was refused since the last call, for the security log.
+    pub fn take_refusals(&self) -> Vec<Refusal> {
+        std::mem::take(&mut *self.blocked.refusals.lock())
+    }
+
+    /// The server refused the client's credentials.
+    pub(crate) fn auth_failed(&self, protocol: &'static str) {
+        self.blocked.refusals.push(Refusal {
+            protocol: protocol.into(),
+            reason: "auth_failed".into(),
+            auth_failure: true,
+        });
+    }
+}
+
+/// One refused command, statement, connection or login.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub protocol: String,
+    /// The `reason` label of `wafi_gateway_protocol_blocked_total`, or
+    /// `auth_failed`.
+    pub reason: String,
+    pub auth_failure: bool,
+}
+
+/// Refusals kept between two [`ProtocolMetrics::take_refusals`]; one read of
+/// many refused commands reports no more.
+const MAX_REFUSALS: usize = 16;
+
+#[derive(Clone, Default)]
+struct Refusals(Arc<Mutex<Vec<Refusal>>>);
+
+impl Refusals {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Refusal>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn push(&self, refusal: Refusal) {
+        let mut all = self.lock();
+        if all.len() < MAX_REFUSALS {
+            all.push(refusal);
+        }
+    }
+}
+
+/// `wafi_gateway_protocol_blocked_total`: counting a refusal also records it
+/// for the security log.
+#[derive(Clone)]
+pub struct Blocked {
+    counter: wafi_common::metrics::IntCounterVec,
+    refusals: Refusals,
+}
+
+impl Blocked {
+    /// The counter of `[listener, protocol, reason]`.
+    pub fn with_label_values<'a>(&'a self, labels: &[&'a str; 3]) -> Block<'a> {
+        Block {
+            to: self,
+            labels: *labels,
+        }
+    }
+}
+
+pub struct Block<'a> {
+    to: &'a Blocked,
+    labels: [&'a str; 3],
+}
+
+impl Block<'_> {
+    pub fn inc(&self) {
+        self.to.counter.with_label_values(&self.labels).inc();
+        let [_, protocol, reason] = self.labels;
+        self.to.refusals.push(Refusal {
+            protocol: protocol.into(),
+            reason: reason.into(),
+            auth_failure: reason == "auth_failures",
+        });
     }
 }
 

@@ -1781,6 +1781,19 @@ upstreams = ["10.0.0.9:443"]   # for names without a route
   `wafi_gateway_tcp_active_connections`,
   `wafi_gateway_tcp_bytes_total{listener,direction}`.
 * **Plugins.** Plugins filter the data both ways (see Plugins above).
+* **Security log.** Every refusal of a `[[tcp]]` or `[[udp]]` listener is
+  an audit event with source `l4`, the rule `<protocol>:<reason>`
+  (`redis:command`, `mqtt:user`, `raw:not_allowed`, `postgres:auth_failed`)
+  and the listener in its detail; at most 20 a second per listener, the
+  rest counted into the next one's detail. A TCP client's refusals also
+  count as HTTP ones do: by policy (`not_allowed`, a missing client
+  certificate, a plugin, a refused command, statement, user or protocol
+  violation) as the reputation signal `l4_refused`, a login the server
+  refuses (PostgreSQL, MySQL, Redis, MongoDB, MQTT) as `l4_auth_failure`,
+  and each such refusal is a strike for `[auto_ban]`; rate and connection
+  limits add `rate_limited` and no strike. One read of the client counts at
+  most 16. Datagrams are only recorded: their source address may be forged,
+  so a UDP refusal never scores or bans.
 
 More limits of a `[[tcp]]` listener, with their defaults:
 
@@ -2813,7 +2826,7 @@ limit = { requests = 10, window_secs = 60, by = ["ip"] }
 when = { path = ["/login"], method = ["POST"] }
 
 [auto_ban]
-threshold = 20        # blocked requests within window_secs ban the address
+threshold = 20        # blocked requests (and [[tcp]] refusals) within window_secs ban the address
 window_secs = 60
 ban_secs = 3600
 ```
@@ -4242,6 +4255,8 @@ rate_limited = 1                # a rule's rate limit, the per-IP budget
 auth_failure = 2                # failed authentication
 challenge_failed = 3            # a wrong proof of work
 ja4_refused = 5                 # a refused TLS fingerprint
+l4_refused = 3                  # a [[tcp]] listener's refusal by policy
+l4_auth_failure = 2             # a login refused behind a [[tcp]] listener
 client_mismatch = 4             # client consistency checks
 api_violation = 3               # an API contract violation (APIs, below)
 bola_suspect = 8                # suspected BOLA (APIs, below)

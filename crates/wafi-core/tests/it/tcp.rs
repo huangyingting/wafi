@@ -1043,3 +1043,90 @@ async fn mongodb_and_mqtt_refusals_never_reach_the_upstream() {
     .await;
     assert_eq!(exchange(addr, connect).await, [0x20, 2, 0, 5]);
 }
+
+/// A security policy file of this test alone.
+fn policy_file(name: &str, policy: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("wafi-l4-{name}-{}.toml", std::process::id()));
+    std::fs::write(&path, policy).unwrap();
+    path
+}
+
+#[tokio::test]
+async fn refusals_are_audited_and_count_toward_the_automatic_ban() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let up = echo_upstream(connections.clone()).await;
+    let policy = policy_file(
+        "refusals",
+        "[auto_ban]\nthreshold = 3\nwindow_secs = 60\nban_secs = 60\n[reputation]\n",
+    );
+    let (addr, gw) = proxy(
+        &format!(
+            "upstreams = [\"{up}\"]\nprotocol = \"mqtt\"\n[protocol_policy]\nallowed_users = [\"sensor\"]"
+        ),
+        |c| c.security.policy_file = Some(policy.clone()),
+    )
+    .await;
+    let security = &gw.app.security;
+    let local: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+
+    // CONNECT as a user who is not allowed, until the automatic ban.
+    let connect = b"\x10\x13\0\x04MQTT\x04\x82\0\x3c\0\x01c\0\x04evil";
+    for _ in 0..3 {
+        assert_eq!(exchange(addr, connect).await, [0x20, 2, 0, 5]);
+    }
+    assert!(security.state.banned(local).is_some(), "not banned");
+    assert_eq!(exchange(addr, connect).await, b"", "banned yet answered");
+    assert_eq!(connections.load(Ordering::SeqCst), 3);
+
+    let events = security.audit.recent(100, |e| e.source == "l4");
+    let user = events
+        .iter()
+        .find(|e| e.rule.as_deref() == Some("mqtt:user"))
+        .expect("the refused user");
+    assert_eq!(user.action, "block");
+    assert_eq!(user.client_ip, "127.0.0.1");
+    assert_eq!(user.detail.as_deref(), Some("tcp listener t"));
+    assert!(
+        events
+            .iter()
+            .any(|e| e.rule.as_deref() == Some("mqtt:banned")),
+        "{events:?}"
+    );
+    let bans = security.audit.recent(10, |e| e.source == "auto_ban");
+    assert_eq!(bans.len(), 1, "{bans:?}");
+    std::fs::remove_file(policy).unwrap();
+}
+
+#[tokio::test]
+async fn a_server_refusing_a_login_is_a_layer_4_signal() {
+    // A Redis that knows no password.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 256];
+        while socket.read(&mut buf).await.unwrap_or(0) > 0 {
+            socket
+                .write_all(b"-WRONGPASS invalid username-password pair\r\n")
+                .await
+                .unwrap();
+        }
+    });
+    let policy = policy_file("auth", "[reputation]\n");
+    let (addr, gw) = proxy(
+        &format!("upstreams = [\"{up}\"]\nprotocol = \"redis\""),
+        |c| c.security.policy_file = Some(policy.clone()),
+    )
+    .await;
+    let reply = exchange(addr, b"*2\r\n$4\r\nAUTH\r\n$5\r\nguess\r\n").await;
+    assert!(reply.starts_with(b"-WRONGPASS"), "{reply:?}");
+    let security = &gw.app.security;
+    let events = security.audit.recent(10, |e| e.source == "l4");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].rule.as_deref(), Some("redis:auth_failed"));
+    let score = security
+        .reputation
+        .current("127.0.0.1".parse().unwrap(), 600_000);
+    assert!(score > 1.9 && score <= 2.0, "{score}");
+    std::fs::remove_file(policy).unwrap();
+}

@@ -902,6 +902,7 @@ impl ProtocolInspector for MongoInspector {
                 match Self::reply_ok(&capture) {
                     Ok(true) => {}
                     Ok(false) => {
+                        self.metrics.auth_failed("mongodb");
                         self.auth_failures = self.auth_failures.saturating_add(1);
                         if self.auth_failures >= self.policy.max_auth_failures {
                             return self.close(out, BytesMut::new(), "auth_failures");

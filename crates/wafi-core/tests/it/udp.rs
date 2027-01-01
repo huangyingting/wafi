@@ -408,3 +408,18 @@ async fn a_slow_lookup_does_not_stop_the_listener() {
         started.elapsed()
     );
 }
+
+/// A datagram's source may be forged: its refusal is recorded, and neither
+/// scored nor banned.
+#[tokio::test]
+async fn refused_datagrams_are_audited_and_ban_nobody() {
+    let (addr, gw) = proxy("allow = [\"10.0.0.0/8\"]").await;
+    let socket = client().await;
+    assert_eq!(ask(&socket, addr, b"x").await, None);
+    let events = gw.app.security.audit.recent(10, |e| e.source == "l4");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].rule.as_deref(), Some("raw:not_allowed"));
+    assert_eq!(events[0].detail.as_deref(), Some("udp listener u"));
+    let local = "127.0.0.1".parse().unwrap();
+    assert!(gw.app.security.state.banned(local).is_none());
+}

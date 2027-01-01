@@ -31,11 +31,14 @@ use crate::bulkhead::{Bulkhead, BulkheadPermit, FdPermit};
 use crate::config::{TcpLbPolicy, TcpProtocol, TcpProxy, TcpTls, host_port};
 use crate::edge::ConnectionLimiter;
 use crate::ext::{Gateway, StreamContext, StreamSession};
-use crate::l4_protocols::{CompiledProtocolPolicy, PreConnectOutcome, ProtocolInspector};
+use crate::l4_protocols::{
+    CompiledProtocolPolicy, PreConnectOutcome, ProtocolInspector, ProtocolMetrics,
+};
 use crate::proxy_proto::ProxyHeader;
 use crate::ratelimit::IpRateLimiter;
 use crate::security::ipset::{IpSet, client_key};
 use crate::upstream_pool::PoolPolicy;
+use refusals::{Kind, Refusals};
 
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
@@ -328,9 +331,42 @@ struct Listener {
     route_pools: BTreeMap<String, UpstreamPool>,
     socket_policy: PoolPolicy,
     protocol_policy: Option<Arc<CompiledProtocolPolicy>>,
+    refusals: Refusals,
 }
 
 impl Listener {
+    /// Records a connection refused at admission, and gives its outcome back.
+    async fn refuse(&self, ip: IpAddr, kind: Kind, outcome: &'static str) -> &'static str {
+        let security = &self.gw.app.security;
+        let protocol = self.proxy.protocol.as_str();
+        self.refusals
+            .count(security, ip, kind, protocol, outcome)
+            .await;
+        outcome
+    }
+
+    /// Records what an inspector refused; whether it refused anything.
+    async fn refused_by_inspector(&self, ip: IpAddr, metrics: &ProtocolMetrics) -> bool {
+        let refused = metrics.take_refusals();
+        for refusal in &refused {
+            let kind = if refusal.auth_failure {
+                Kind::AuthFailed
+            } else {
+                Kind::Policy
+            };
+            self.refusals
+                .count(
+                    &self.gw.app.security,
+                    ip,
+                    kind,
+                    &refusal.protocol,
+                    &refusal.reason,
+                )
+                .await;
+        }
+        !refused.is_empty()
+    }
+
     fn pool_for(&self, route_key: Option<&str>) -> Option<&UpstreamPool> {
         if self.proxy.tls == TcpTls::Passthrough {
             if let Some(name) = route_key {
@@ -556,6 +592,7 @@ pub async fn serve(
         route_pools,
         socket_policy,
         protocol_policy,
+        refusals: Refusals::new("tcp", &proxy.name),
         proxy,
     });
     app.tcp_registry.register(&state);
@@ -658,6 +695,7 @@ pub async fn serve(
 }
 
 mod health;
+pub(crate) mod refusals;
 
 /// One connection, to its end; returns the outcome for metrics.
 async fn connection(
@@ -679,7 +717,8 @@ async fn connection(
     // Inbound PROXY protocol v1/v2 (only accepted from configured trusted proxies).
     if proxy.accept_proxy_protocol {
         if !state.trusted_proxies.contains(peer_ip) {
-            return Ok("untrusted_proxy_protocol");
+            let outcome = "untrusted_proxy_protocol";
+            return Ok(state.refuse(peer_ip, Kind::Note, outcome).await);
         }
         match tokio::time::timeout(handshake, crate::proxy_proto::read_header(&mut tcp)).await {
             Ok(Ok(ProxyHeader::Proxied {
@@ -693,18 +732,24 @@ async fn connection(
             Ok(Ok(ProxyHeader::Local)) => {}
             Ok(Err(e)) => {
                 tracing::debug!(tcp = %proxy.name, %peer, error = %format!("{e:#}"), "invalid inbound PROXY header");
-                return Ok("bad_proxy_protocol");
+                return Ok(state
+                    .refuse(peer_ip, Kind::Note, "bad_proxy_protocol")
+                    .await);
             }
-            Err(_) => return Ok("bad_proxy_protocol"),
+            Err(_) => {
+                return Ok(state
+                    .refuse(peer_ip, Kind::Note, "bad_proxy_protocol")
+                    .await);
+            }
         }
     }
 
     let ip = client_addr.ip().to_canonical();
     if !app.security.client_ip.is_trusted(ip) && app.security.state.banned(ip).is_some() {
-        return Ok("banned");
+        return Ok(state.refuse(ip, Kind::Note, "banned").await);
     }
     if !proxy.allow.is_empty() && !state.allow.contains(ip) {
-        return Ok("not_allowed");
+        return Ok(state.refuse(ip, Kind::Policy, "not_allowed").await);
     }
     // Only exempt non-proxied direct peers matching `trusted_proxies`; once
     // PROXY protocol recovers a real client IP, enforce rate limits on it even
@@ -714,10 +759,10 @@ async fn connection(
         && !exempt_rate_limit
         && ip_limiter.check(client_key(ip)).is_err()
     {
-        return Ok("rate_limited");
+        return Ok(state.refuse(ip, Kind::RateLimited, "rate_limited").await);
     }
     let Some(_guard) = state.limiter.try_acquire(client_key(ip)) else {
-        return Ok("limit");
+        return Ok(state.refuse(ip, Kind::RateLimited, "limit").await);
     };
 
     // Where it goes: passthrough routes by the name in the ClientHello,
@@ -733,7 +778,7 @@ async fn connection(
             server_name = hello.as_deref().and_then(crate::security::ja4::server_name);
             match state.pool_for(server_name.as_deref()) {
                 Some(pool) => Some(pool),
-                None => return Ok("no_route"),
+                None => return Ok(state.refuse(ip, Kind::Note, "no_route").await),
             }
         }
         _ => None,
@@ -746,7 +791,7 @@ async fn connection(
                     .await
                     .context("TLS handshake timed out")??;
             if proxy.require_client_cert && stream.connection().peer_certificates().is_none() {
-                return Ok("no_client_cert");
+                return Ok(state.refuse(ip, Kind::Policy, "no_client_cert").await);
             }
             server_name = name;
             Box::new(stream)
@@ -760,16 +805,18 @@ async fn connection(
     let mut protocol_route: Option<String> = None;
     let mut prefetched = Bytes::new();
     let mut inspector: Option<Box<dyn ProtocolInspector>> = None;
+    let metrics = ProtocolMetrics::from_metrics(&app.metrics);
     if let Some(policy) = &state.protocol_policy {
-        match crate::l4_protocols::pre_connect(
+        let outcome = crate::l4_protocols::pre_connect(
             &mut client,
             client_addr,
             policy.clone(),
-            crate::l4_protocols::ProtocolMetrics::from_metrics(&app.metrics),
+            metrics.clone(),
             handshake,
         )
-        .await?
-        {
+        .await;
+        let refused = state.refused_by_inspector(ip, &metrics).await;
+        match outcome? {
             PreConnectOutcome::Continue {
                 route_key,
                 prefetched: bytes,
@@ -779,7 +826,10 @@ async fn connection(
                 prefetched = bytes;
                 inspector = Some(insp);
             }
-            PreConnectOutcome::Blocked(outcome) => return Ok(outcome),
+            PreConnectOutcome::Blocked(outcome) if refused => return Ok(outcome),
+            PreConnectOutcome::Blocked(outcome) => {
+                return Ok(state.refuse(ip, Kind::Policy, outcome).await);
+            }
         }
     }
 
@@ -803,7 +853,7 @@ async fn connection(
             .begin(&ctx)
             .with_context(|| format!("stream filter {}", filter.name()))?;
         if !session.connect().await? {
-            return Ok("refused_by_filter");
+            return Ok(state.refuse(ip, Kind::Policy, "refused_by_filter").await);
         }
         sessions.push(session);
     }
@@ -835,7 +885,7 @@ async fn connection(
     let started = Instant::now();
     let outcome = match inspector {
         Some(insp) if !insp.is_passthrough() => {
-            relay_protocol(state, client, upstream, insp, &mut sessions).await
+            relay_protocol(state, ip, client, upstream, insp, &metrics, &mut sessions).await
         }
         _ if sessions.is_empty() => relay_direct(state, client, upstream).await,
         _ => relay_filtered(state, client, upstream, &mut sessions).await,
@@ -1244,9 +1294,11 @@ async fn relay_direct(
 /// or TLS-upgraded database streams) when no wasm stream filters are attached.
 async fn relay_protocol(
     state: &Listener,
+    client_ip: IpAddr,
     client: Box<dyn Io>,
     upstream: Box<dyn Io>,
     mut inspector: Box<dyn ProtocolInspector>,
+    refusals: &ProtocolMetrics,
     sessions: &mut [Box<dyn StreamSession>],
 ) -> anyhow::Result<&'static str> {
     let metrics = &state.gw.app.metrics;
@@ -1284,6 +1336,7 @@ async fn relay_protocol(
                     } else {
                         Default::default()
                     };
+                    state.refused_by_inspector(client_ip, refusals).await;
                     if !action.reply_to_client.is_empty() {
                         match write_with_timeout(&mut client_write, &action.reply_to_client, write_to).await {
                             Ok(()) => {
@@ -1329,6 +1382,7 @@ async fn relay_protocol(
                     } else {
                         Default::default()
                     };
+                    state.refused_by_inspector(client_ip, refusals).await;
                     let mut data = action.forward;
                     for session in sessions.iter_mut().rev() {
                         let out = session.upstream(data, end).await?;

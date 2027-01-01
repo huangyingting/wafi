@@ -1258,6 +1258,12 @@ impl ProtocolInspector for MysqlInspector {
                     .errors
                     .with_label_values(&[self.policy.listener.as_str(), "mysql"])
                     .inc();
+                // ER_ACCESS_DENIED_ERROR while authenticating.
+                if self.phase == MysqlPhase::AuthWaitServer
+                    && frame.get(5..7) == Some(&1045u16.to_le_bytes()[..])
+                {
+                    self.metrics.auth_failed("mysql");
+                }
             }
             if let Some(started) = self.pending_cmd_started.take() {
                 let elapsed_ms = started.elapsed().as_millis() as u64;

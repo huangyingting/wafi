@@ -23,6 +23,8 @@ pub const DEFAULT_SIGNALS: &[(&str, f64)] = &[
     ("auth_failure", 2.0),
     ("challenge_failed", 3.0),
     ("ja4_refused", 5.0),
+    ("l4_refused", 3.0),
+    ("l4_auth_failure", 2.0),
     ("client_mismatch", 4.0),
     ("api_violation", 3.0),
     ("api:excessive_data", 6.0),

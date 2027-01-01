@@ -958,6 +958,9 @@ impl RedisInspector {
                     "slow Redis command detected"
                 );
             }
+            if is_auth && is_err {
+                self.metrics.auth_failed("redis");
+            }
             if is_auth && is_err && self.policy.max_auth_failures > 0 {
                 self.auth_failures = self.auth_failures.saturating_add(1);
                 if self.auth_failures >= self.policy.max_auth_failures {

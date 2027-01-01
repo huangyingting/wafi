@@ -34,6 +34,7 @@ All paths are under `crates/wafi-core/src/`.
 | --- | --- |
 | TCP listener, upstream pools, relay, PROXY v2 output | `tcp.rs` |
 | TCP active health checks | `tcp/health.rs` |
+| Refusals to the security log, reputation and auto-ban | `tcp/refusals.rs` |
 | UDP listener and sessions | `udp.rs` |
 | Inspector framework and policy | `l4_protocols/mod.rs` |
 | PostgreSQL, MySQL, Redis | `l4_protocols/postgres.rs`, `mysql.rs`, `redis.rs` |
@@ -140,7 +141,8 @@ In order (`connection` in `tcp.rs`):
    banned); then the allow list; then `connections_per_minute_per_ip`; then
    `max_connections` and `max_connections_per_ip` (IPv6 counted per /64).
 
-Refusals close the connection and are counted by outcome.
+Refusals close the connection, are counted by outcome and go to the security
+log (`tcp/refusals.rs`).
 
 ### 5.2 Choosing an upstream
 
@@ -344,8 +346,16 @@ Metrics (prefix `wafi_gateway_`):
 - `udp_packets_total{listener,result}`, `udp_sessions`.
 
 Refusals and accepted database and SSH sessions are written to the process log.
-They are not security audit events (see below). `GET /admin/v1/debug/tcp` lists
-listeners, pools and each upstream's health and load.
+`GET /admin/v1/debug/tcp` lists listeners, pools and each upstream's health and
+load.
+
+Each refusal is also a security audit event (source `l4`, rule
+`<protocol>:<reason>`), at most 20 a second per listener. For TCP it adds the
+reputation signal `l4_refused`, `l4_auth_failure` (the server refused the
+login) or `rate_limited`, and the first two are `[auto_ban]` strikes. The
+inspectors report through their `blocked` counter handle and `auth_failed`
+(`ProtocolMetrics::take_refusals`), at most 16 per read. UDP refusals are
+recorded only, since a datagram's source may be forged.
 
 ## 8. Testing
 
@@ -383,9 +393,8 @@ before relying on a difference.
   upgrade, so encrypted database traffic through an inspecting listener needs
   clients and servers that support starting with TLS (PostgreSQL 17 direct TLS,
   for example); MySQL usually cannot.
-- **Refusals are not audit events** and do not feed reputation or automatic
-  bans. An SSH or database client that keeps failing is limited only by the
-  connection rate and caps.
+- **An SSH login that fails is not seen**: the session is encrypted, so only
+  the banner and admission refusals count.
 - **Throttles, JA4 refusals and under-attack mode do not act on `[[tcp]]`.**
   Bans do; throttles also apply to UDP.
 - **No pooling, multiplexing or query routing** (other than PostgreSQL's

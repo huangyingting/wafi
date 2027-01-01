@@ -35,6 +35,7 @@ use crate::ext::Gateway;
 use crate::l4_protocols::dns;
 use crate::ratelimit::{Buckets, MAX_KEYS, Rate};
 use crate::security::ipset::{IpSet, client_key};
+use crate::tcp::refusals::{Kind, Refusals};
 
 fn now_ms() -> u64 {
     crate::security::reputation::now_ms()
@@ -130,6 +131,7 @@ struct Listener {
     next: AtomicUsize,
     packets: wafi_common::metrics::IntCounterVec,
     active: wafi_common::metrics::IntGauge,
+    refusals: Refusals,
 }
 
 impl Listener {
@@ -137,6 +139,17 @@ impl Listener {
         self.packets
             .with_label_values(&[self.config.name.as_str(), result])
             .inc();
+    }
+
+    /// Counts a datagram refused, and records it in the security log.
+    fn refused(&self, ip: IpAddr, kind: Kind, result: &str) {
+        self.count(result);
+        let protocol = match self.config.protocol {
+            UdpProtocol::Dns => "dns",
+            UdpProtocol::Raw => "raw",
+        };
+        self.refusals
+            .record(&self.gw.app.security, ip, kind, protocol, result);
     }
 
     /// Whether a source may send another packet now.
@@ -160,14 +173,14 @@ impl Listener {
         let ip = client.ip().to_canonical();
         let security = &self.gw.app.security;
         if self.allow.as_ref().is_some_and(|a| !a.contains(ip)) {
-            self.count("not_allowed");
+            self.refused(ip, Kind::Policy, "not_allowed");
             return false;
         }
         if security.client_ip.is_trusted(ip) {
             return true;
         }
         if security.state.banned(ip).is_some() {
-            self.count("banned");
+            self.refused(ip, Kind::Note, "banned");
             return false;
         }
         let mut rate = self.config.packets_per_second_per_source;
@@ -178,7 +191,7 @@ impl Listener {
             };
         }
         if !self.within_rate(ip, rate) {
-            self.count("rate_limited");
+            self.refused(ip, Kind::RateLimited, "rate_limited");
             return false;
         }
         true
@@ -415,6 +428,7 @@ pub async fn serve_resolving(
         Some(IpSet::parse(config.allow.iter().map(String::as_str))?)
     };
     let listener = Arc::new(Listener {
+        refusals: Refusals::new("udp", &config.name),
         active: metrics
             .udp_sessions
             .with_label_values(&[config.name.as_str()]),
@@ -467,12 +481,14 @@ pub async fn serve_resolving(
             match dns::check_query(&buf[..n], policy.refuse_any) {
                 Ok(dns::Query::Forward) => {}
                 Ok(dns::Query::Refuse(reply)) => {
-                    listener.count("dns_refused");
+                    let ip = client.ip().to_canonical();
+                    listener.refused(ip, Kind::Policy, "dns_refused");
                     let _ = listener.socket.send_to(&reply, client).await;
                     continue;
                 }
                 Err(dns::Bad) => {
-                    listener.count("dns_invalid");
+                    let ip = client.ip().to_canonical();
+                    listener.refused(ip, Kind::Policy, "dns_invalid");
                     continue;
                 }
             }

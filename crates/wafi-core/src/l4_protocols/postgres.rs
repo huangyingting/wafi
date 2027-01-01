@@ -1323,6 +1323,15 @@ impl ProtocolInspector for PostgresInspector {
                         .errors
                         .with_label_values(&[self.policy.listener.as_str(), "postgres"])
                         .inc();
+                    // Refused before the session began: a wrong password
+                    // (28P01) or an identity it does not let in (28000).
+                    if !self.seen_startup_ready
+                        && frame[5..]
+                            .split(|&b| b == 0)
+                            .any(|field| field == b"C28P01" || field == b"C28000")
+                    {
+                        self.metrics.auth_failed("postgres");
+                    }
                 }
                 b'Z' => {
                     if !self.seen_startup_ready {
