@@ -251,15 +251,20 @@ fn set_prefixes(set: &IpSet) -> Prefixes {
 struct Gateway {
     http: wafi_http::client::Client,
     base: String,
-    token: String,
+    /// The admin token's file, read for each request so it may be rotated.
+    token_file: std::path::PathBuf,
 }
 
 impl Gateway {
+    fn token(&self) -> anyhow::Result<String> {
+        wafi_common::util::read_secret(&self.token_file)
+    }
+
     async fn get(&self, path: &str) -> anyhow::Result<wafi_common::json::Value> {
         Ok(self
             .http
             .get(format!("{}{path}", self.base))
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token()?)
             .timeout(Duration::from_secs(10))
             .send()
             .await?
@@ -288,7 +293,8 @@ impl Gateway {
                     "{}/admin/v1/security/enforcement/stream",
                     self.base
                 ))
-                .bearer_auth(&self.token)
+                // A token that cannot be read is refused and retried.
+                .bearer_auth(self.token().unwrap_or_default())
                 .send()
                 .await
                 .and_then(|r| r.error_for_status());
@@ -620,14 +626,11 @@ pub async fn run(path: &std::path::Path) -> anyhow::Result<()> {
         "XDP guard attached"
     );
 
-    let token = std::fs::read_to_string(&config.admin_token_file)
-        .with_context(|| format!("reading {}", config.admin_token_file.display()))?
-        .trim()
-        .to_string();
+    wafi_common::util::read_secret(&config.admin_token_file)?;
     let gateway = std::sync::Arc::new(Gateway {
         http: wafi_http::client::Client::builder().no_proxy().build()?,
         base: format!("http://{}", config.admin_listen),
-        token,
+        token_file: config.admin_token_file.clone(),
     });
     let (stream_tx, mut stream) = tokio::sync::mpsc::channel(1024);
     let follower = tokio::spawn(gateway.clone().follow(stream_tx));

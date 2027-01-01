@@ -16,6 +16,8 @@ pub mod acme_ari;
 pub mod acme_client;
 pub mod admin;
 pub mod admin_auth;
+mod admin_events;
+pub mod admin_tokens;
 pub mod api;
 pub mod azure;
 pub mod balance;
@@ -54,6 +56,7 @@ pub mod memory_pressure;
 pub mod metrics;
 pub mod mode;
 pub mod origin;
+pub mod otlp;
 #[allow(unsafe_code)]
 pub mod overload;
 pub mod paths;
@@ -140,7 +143,10 @@ pub struct App {
     pub imds: wafi_http::client::Client,
     /// Distributed tracing (`[tracing]`).
     pub tracer: Option<Arc<trace::Tracer>>,
-    pub admin_token: String,
+    /// The admin token and the scoped ones.
+    pub admin_tokens: admin_tokens::AdminTokens,
+    /// OTLP export of metrics and request logs (`[otlp]`).
+    otlp: Option<Arc<otlp::Exporter>>,
     /// Signed console sessions and sign-in state.
     pub admin_sessions: admin_auth::Sessions,
     /// Turns true when the process stops serving (SIGTERM, or a successor
@@ -159,11 +165,21 @@ impl App {
             let _ = metrics.registry.register(collector);
         }
         let security = Arc::new(Security::new(&config, &metrics)?);
+        let admin_tokens = admin_tokens::AdminTokens::new(
+            admin_token,
+            &config.admin_token_file,
+            &config.admin_tokens,
+        )?;
+        let otlp = config.otlp.as_ref().map(otlp::Exporter::new);
         let reqlog = match &config.request_log {
             Some(path) => RequestLog::spawn(path.clone(), metrics.log_dropped.clone())?,
             None => RequestLog::disabled(metrics.log_dropped.clone()),
         }
-        .redacting(security.audit.redactor());
+        .redacting(security.audit.redactor())
+        .exporting(
+            otlp.as_ref().and_then(|o| o.log_sender()),
+            config.request_log_sample,
+        );
         let dns_resolver = Arc::new(SafeBackendDnsResolver);
         let client = wafi_http::client::Client::builder()
             .connect_timeout(config.timeouts.connect())
@@ -235,7 +251,8 @@ impl App {
             client,
             admin_sessions,
             stopping: tokio::sync::watch::Sender::new(false),
-            admin_token,
+            admin_tokens,
+            otlp,
         }))
     }
 
@@ -290,6 +307,9 @@ impl App {
         self.security.spawn_tasks(self.client.clone());
         if let Some(tracer) = &self.tracer {
             tracer.spawn(self.client.clone());
+        }
+        if let Some(otlp) = &self.otlp {
+            otlp.spawn(self);
         }
         for site in self.sites.all() {
             if site.health_check.is_some() {
@@ -621,7 +641,8 @@ pub fn admin_router(gw: Arc<Gateway>) -> Router {
         .route("/admin/v1/security/enforcement", get(admin::enforcement))
         .route("/admin/v1/security/intel", get(admin::intel))
         .route("/admin/v1/security/overview", get(admin::overview))
-        .route("/admin/v1/security/events", get(admin::events))
+        .route("/admin/v1/security/events", get(admin_events::events))
+        .route("/admin/v1/security/analytics", get(admin_events::analytics))
         .route(
             "/admin/v1/security/policy",
             get(admin::get_policy).post(admin::publish_policy),

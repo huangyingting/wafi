@@ -72,7 +72,8 @@ check() {
 check overview "Under-attack mode" "Bans" "Sites</h2><p>shop" "admin token · security admin"
 check reputation "Reputation" "127.0.0.1" "rule_block"
 check enforcement "203.0.113.9" "smoke" "Throttles"
-check events "Security events" "attack" "/attack"
+check analytics "Security analytics" "Top actions" "/attack" "<meter"
+check events "Security events" "attack" "/attack" "sample of the last 24 h"
 check rules "Rules &amp; WAF" "attack"
 check policy "Security policy" "comment" "smoke"
 check patches "Virtual patches" "smoke-patch" "detect"
@@ -84,7 +85,7 @@ echo "ok: sign-in page without a token"
 render events "$TOKEN" | grep -qF "$TOKEN" && fail "the token is in the page"
 echo "ok: the token is not in the page"
 if [ -n "${SCREENSHOTS:-}" ]; then
-  for tab in overview events policy; do
+  for tab in overview analytics events policy; do
     "$CHROME" --headless=new --disable-gpu --no-sandbox --user-data-dir="$W/shot-$tab" --virtual-time-budget=6000 \
       --window-size=1400,900 --screenshot="$SCREENSHOTS/console-$tab.png" "http://127.0.0.1:18601/admin/ui/#$tab&token=$TOKEN" 2>/dev/null
   done

@@ -52,8 +52,17 @@ pub struct Config {
     /// none when absent. Open it to the probes only.
     pub health_listen: Option<SocketAddr>,
     pub admin_token_file: PathBuf,
+    /// Scoped admin API tokens beside the admin token.
+    #[serde(default)]
+    pub admin_tokens: Vec<crate::admin_tokens::AdminTokenConfig>,
     /// JSON-lines request log; disabled when absent.
     pub request_log: Option<PathBuf>,
+    /// Share of unremarkable requests logged: completed, below 400, with no
+    /// WAF match or security refusal. Everything else is always logged.
+    #[serde(default = "default_request_log_sample")]
+    pub request_log_sample: f64,
+    /// Metrics and request logs exported over OTLP/HTTP.
+    pub otlp: Option<crate::otlp::Otlp>,
     /// Trust `X-Forwarded-For` from loopback peers (a local proxy). Off
     /// when the gateway terminates client connections itself.
     #[serde(default)]
@@ -193,6 +202,10 @@ fn default_admin_listen() -> SocketAddr {
 fn default_true() -> bool {
     true
 }
+fn default_request_log_sample() -> f64 {
+    1.0
+}
+
 fn default_max_body_bytes() -> usize {
     1024 * 1024
 }
@@ -207,7 +220,10 @@ impl Default for Config {
             admin_listen: default_admin_listen(),
             health_listen: None,
             admin_token_file: PathBuf::new(),
+            admin_tokens: Vec::new(),
             request_log: None,
+            request_log_sample: 1.0,
+            otlp: None,
             trust_loopback_forwarded_for: false,
             max_body_bytes: default_max_body_bytes(),
             timeouts: Timeouts::default(),

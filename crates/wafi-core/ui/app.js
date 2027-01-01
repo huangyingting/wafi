@@ -96,6 +96,7 @@ const TABS = [
   ["overview", "Overview"],
   ["reputation", "Reputation"],
   ["enforcement", "Enforcement"],
+  ["analytics", "Analytics"],
   ["events", "Events"],
   ["rules", "Rules & WAF"],
   ["policy", "Policy"],
@@ -296,21 +297,110 @@ async function enforcement(main) {
   );
 }
 
-const filters = { ip: "", source: "", action: "" };
+const filters = { ip: "", source: "", action: "", rule: "", path: "", site: "" };
+const view = { sampled: false, selected: null, hours: 24, site: "" };
+
+// Open the events of the last day with one filter set.
+function showEvents(key, value) {
+  for (const k of Object.keys(filters)) filters[k] = "";
+  filters[key] = value;
+  view.sampled = true;
+  view.selected = null;
+  state.tab = "events";
+  location.hash = "#events";
+  render();
+}
+
+async function analytics(main) {
+  const o = await api("GET", "/admin/v1/security/overview");
+  const q = new URLSearchParams({ hours: String(view.hours) });
+  if (view.site) q.set("site", view.site);
+  const r = await api("GET", "/admin/v1/security/analytics?" + q);
+  const hours = el("select", { onchange: (e) => { view.hours = Number(e.target.value); render(); } },
+    [1, 6, 24].map((h) => el("option", { value: h, selected: h === view.hours }, "last " + h + " h")));
+  const site = el("select", { onchange: (e) => { view.site = e.target.value; render(); } },
+    el("option", { value: "" }, "every site"),
+    o.sites.map((s) => el("option", { value: s, selected: s === view.site }, s)));
+  const total = (p) => Object.values(p.actions).reduce((a, b) => a + b, 0);
+  const most = Math.max(1, ...r.series.map(total));
+  const dims = [["action", "Actions"], ["source", "Sources"], ["rule", "Rules"], ["path", "Paths"], ["country", "Countries"], ["site", "Sites"]];
+  const count = (dim, t) => {
+    const filtered = t.value !== "(other)" && dim !== "country";
+    return [
+      filtered ? el("a", { class: "link", onclick: () => showEvents(dim, t.value) }, t.value) : t.value,
+      t.count,
+    ];
+  };
+  main.append(
+    el("h1", {}, "Security analytics"),
+    el("p", { class: "muted" }, "Events of this instance, kept for 24 hours. Longer histories are in the audit log and its exporters."),
+    el("div", { class: "row" }, hours, site),
+    el("h2", {}, "Events per " + r.step_secs / 60 + " min"),
+    table(["Time", "Events", "", "By action"], r.series.map((p) => [
+      when(p.t),
+      total(p),
+      el("meter", { min: 0, max: most, value: total(p) }),
+      mono(Object.entries(p.actions).map(([k, v]) => k + " " + v).join("  ")),
+    ]), "No events."),
+    el("div", { class: "cards wide" }, dims.map(([dim, label]) => el("div", {},
+      el("h2", {}, "Top " + label.toLowerCase()),
+      table([label, "Events"], (r.top[dim] || []).map((t) => count(dim, t)), "None.")))),
+  );
+}
+
+// One event in full, with what can be done about it.
+function eventDetail(e) {
+  const fields = Object.entries(e).filter(([k]) => k !== "headers").map(([k, v]) => [
+    k, mono(k === "ts" ? when(v) : Array.isArray(v) ? v.join(", ") : String(v)),
+  ]);
+  const headers = Object.entries(e.headers || {}).map(([k, v]) => [k, mono(v)]);
+  const patch = () => {
+    const when_ = { path: [e.path], method: [e.method] };
+    state.patch = { id: ("event-" + e.request_id).slice(0, 64), description: "from a security event", when: JSON.stringify(when_, null, 2) };
+    state.tab = "patches";
+    location.hash = "#patches";
+    render();
+  };
+  // The variable that matched is not in the event: the operator names it.
+  const exclusion = () => {
+    const at = "sites." + e.site + (e.route ? ".routes." + JSON.stringify(e.route) : "");
+    const rules = e.waf_rules.map((r) => JSON.stringify(r)).join(", ");
+    state.append = "[[" + at + ".waf.exclusions]]\nrules = [" + rules + ']\ntarget = "ARGS:<name the variable>"\n';
+    state.tab = "policy";
+    location.hash = "#policy";
+    render();
+  };
+  return el("div", { class: "card" },
+    el("h2", {}, "Event " + (e.request_id || "")),
+    el("div", { class: "row" },
+      can("operator") && e.client_ip ? el("button", { onclick: () => act("Banned", () => api("PUT", "/admin/v1/security/bans/" + encodeURIComponent(e.client_ip), { secs: 3600, reason: "console: " + e.request_id })) }, "Ban the client 1 h") : null,
+      can("security_admin") && e.path ? el("button", { onclick: patch }, "New virtual patch…") : null,
+      can("security_admin") && e.site && (e.waf_rules || []).length ? el("button", { onclick: exclusion }, "Exclude the rules…") : null,
+      el("button", { onclick: () => { view.selected = null; render(); } }, "Close")),
+    table(["Field", "Value"], fields),
+    headers.length ? el("h2", {}, "Headers") : null,
+    headers.length ? table(["Name", "Value"], headers) : null);
+}
 
 async function events(main) {
   const q = new URLSearchParams({ limit: "200" });
   for (const [k, v] of Object.entries(filters)) if (v) q.set(k, v);
+  if (view.sampled) q.set("sampled", "true");
   const r = await api("GET", "/admin/v1/security/events?" + q);
   const input = (k, placeholder) => el("input", { placeholder, value: filters[k], onchange: (e) => { filters[k] = e.target.value.trim(); render(); } });
   main.append(
     el("h1", {}, "Security events"),
-    el("div", { class: "row" }, input("ip", "client IP"), input("source", "source (waf, rule, reputation…)"), input("action", "action (block, detect…)")),
+    el("div", { class: "row" },
+      input("ip", "client IP"), input("source", "source (waf, rule…)"), input("action", "action (block…)"),
+      input("rule", "rule"), input("path", "path prefix"), input("site", "site"),
+      el("label", {}, el("input", { type: "checkbox", checked: view.sampled, onchange: (e) => { view.sampled = e.target.checked; render(); } }), " sample of the last 24 h")),
+    view.selected ? eventDetail(view.selected) : null,
     table(["Time", "Action", "Source", "Rule", "Client", "Request", "Status", "Detail"], r.events.map((e) => [
-      when(e.ts), tag(e.action), e.source, mono(e.rule || (e.waf_rules || []).join(",")),
+      el("td", {}, el("a", { class: "link", onclick: () => { view.selected = e; render(); } }, when(e.ts))),
+      tag(e.action), e.source, mono(e.rule || (e.waf_rules || []).join(",")),
       mono(e.client_ip), mono((e.method || "") + " " + (e.host || "") + (e.path || "")), e.status || "",
       mono(e.operator ? e.operator + (e.detail ? " · " + e.detail : "") : e.detail || ""),
-    ]), "No events yet."),
+    ]), "No events."),
   );
 }
 
@@ -391,6 +481,12 @@ async function patches(main) {
   const body = el("textarea", { spellcheck: "false", placeholder: '{"path": ["/api/upload"], "method": ["POST"]}' });
   body.style.minHeight = "90px";
   const expires = el("input", { placeholder: "expires (seconds)", size: 14 });
+  if (state.patch) {
+    id.value = state.patch.id;
+    description.value = state.patch.description;
+    body.value = state.patch.when;
+    state.patch = null;
+  }
   main.append(
     el("h1", {}, "Virtual patches"),
     table(["Id", "Mode", "Kind", "Description", "By", "Expires", ""], r.patches.map((p) => [
@@ -484,7 +580,7 @@ async function scripts(main) {
   await load();
 }
 
-const VIEWS = { overview, reputation, enforcement, events, rules, policy, patches, apis, scripts };
+const VIEWS = { overview, reputation, enforcement, analytics, events, rules, policy, patches, apis, scripts };
 const LIVE = new Set(["overview", "events"]);
 
 async function render() {
@@ -502,7 +598,7 @@ async function render() {
   }
   if (LIVE.has(state.tab)) {
     const tab = state.tab;
-    state.timer = setInterval(() => { if (state.tab === tab && !document.hidden) render(); }, 5000);
+    state.timer = setInterval(() => { if (state.tab === tab && !document.hidden && !(tab === "events" && view.selected)) render(); }, 5000);
   }
 }
 

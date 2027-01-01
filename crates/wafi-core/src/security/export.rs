@@ -143,6 +143,18 @@ pub enum HttpFormat {
     Ndjson,
     /// Splunk HTTP Event Collector (`/services/collector/event`).
     SplunkHec,
+    /// OTLP/HTTP logs in JSON (`/v1/logs`): a log record an event.
+    Otlp,
+}
+
+fn otlp_record(event: &SecurityEvent) -> Value {
+    // WARN, or INFO for what was let through.
+    let severity = match event.action.as_str() {
+        "block" | "ban" | "rate_limit" | "challenge" => 13,
+        _ => 9,
+    };
+    let fields = wafi_common::json::to_value(event).unwrap_or_default();
+    crate::otlp::log_record(event.ts, severity, "wafi.security", &fields)
 }
 
 fn yes() -> bool {
@@ -158,6 +170,7 @@ impl ExporterConfig {
             ExporterConfig::Http { name, format, .. } => {
                 name.clone().unwrap_or_else(|| match format {
                     HttpFormat::SplunkHec => "splunk".into(),
+                    HttpFormat::Otlp => "otlp".into(),
                     _ => "http".into(),
                 })
             }
@@ -367,6 +380,7 @@ impl Exporter {
                     ExporterConfig::Http { format: HttpFormat::SplunkHec, .. } => {
                         json!({"time": e.ts, "sourcetype": "wafi:security", "source": "wafi-gateway", "event": e.as_ref()})
                     }
+                    ExporterConfig::Http { format: HttpFormat::Otlp, .. } => otlp_record(e),
                     ExporterConfig::Http { .. }
                     | ExporterConfig::Syslog { .. }
                     | ExporterConfig::AlertWebhook { .. } => {
@@ -376,14 +390,23 @@ impl Exporter {
                 wafi_common::json::to_vec(&value).unwrap_or_default()
             })
             .collect();
-        let array = matches!(
+        let otlp = matches!(
             self.config,
-            ExporterConfig::AzureMonitor { .. }
-                | ExporterConfig::Http {
-                    format: HttpFormat::JsonArray,
-                    ..
-                }
+            ExporterConfig::Http {
+                format: HttpFormat::Otlp,
+                ..
+            }
         );
+        // OTLP's records are a list inside an envelope.
+        let array = otlp
+            || matches!(
+                self.config,
+                ExporterConfig::AzureMonitor { .. }
+                    | ExporterConfig::Http {
+                        format: HttpFormat::JsonArray,
+                        ..
+                    }
+            );
         let mut bodies = Vec::new();
         let mut current: Vec<u8> = Vec::new();
         let mut count = 0;
@@ -401,7 +424,13 @@ impl Exporter {
         if !current.is_empty() {
             bodies.push((current, count));
         }
-        if array {
+        if otlp {
+            let (prefix, suffix) = crate::otlp::logs_envelope("wafi-gateway");
+            for (body, _) in &mut bodies {
+                body.splice(0..0, prefix.bytes());
+                body.extend_from_slice(suffix.as_bytes());
+            }
+        } else if array {
             for (body, _) in &mut bodies {
                 body.insert(0, b'[');
                 body.push(b']');

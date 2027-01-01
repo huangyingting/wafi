@@ -4,6 +4,7 @@
 //! while the gateway runs.
 
 pub mod alerting;
+pub mod analytics;
 pub mod antivirus;
 pub mod audit;
 pub mod behavior;

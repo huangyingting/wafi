@@ -21,7 +21,7 @@ pub async fn require_token(State(app): State<Arc<App>>, req: Request, next: Next
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
-    if !wafi_common::util::bearer_matches(presented, &app.admin_token) {
+    if !app.admin_tokens.is_admin(presented) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     next.run(req).await
@@ -36,16 +36,32 @@ pub async fn require_admin(
     mut req: Request,
     next: Next,
 ) -> Response {
-    use crate::admin_auth::{COOKIE, CSRF_HEADER, Operator, required_role};
+    use crate::admin_auth::{COOKIE, CSRF_HEADER, required_role};
     let app = &gw.app;
+    let peer = req
+        .extensions()
+        .get::<wafi_http::router::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    let now = crate::security::state::now();
     let presented = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let session = crate::admin_auth::cookie(req.headers(), COOKIE).map(str::to_string);
+    let credential = presented.is_some() || session.is_some();
+    if credential && peer.is_some_and(|ip| app.admin_tokens.locked(ip, now)) {
+        return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60")]).into_response();
+    }
     let mut by_cookie = false;
-    let operator = if wafi_common::util::bearer_matches(presented.as_deref(), &app.admin_token) {
-        Some(Operator::token())
+    // The sites a scoped token is limited to.
+    let mut limit = None;
+    let operator = if let Some(identity) = app
+        .admin_tokens
+        .authenticate(presented.as_deref(), now.cast_signed())
+    {
+        limit = identity.sites;
+        Some(identity.operator)
     } else if let Some(token) = presented
         .as_deref()
         .and_then(wafi_common::util::bearer_token)
@@ -62,9 +78,14 @@ pub async fn require_admin(
         found
     } else {
         by_cookie = true;
-        crate::admin_auth::cookie(req.headers(), COOKIE).and_then(|c| app.admin_sessions.verify(c))
+        session
+            .as_deref()
+            .and_then(|c| app.admin_sessions.verify(c))
     };
     let Some(operator) = operator else {
+        if let Some(ip) = peer.filter(|_| credential) {
+            app.admin_tokens.failed(ip, now);
+        }
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let method = req.method().clone();
@@ -74,6 +95,15 @@ pub async fn require_admin(
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"error": "forbidden", "role": operator.role.as_str(), "required": required.as_str()})),
+        )
+            .into_response();
+    }
+    if let Some(sites) = &limit
+        && !crate::admin_tokens::site_allowed(&path, req.uri().query(), sites)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "this token is limited to its sites", "sites": sites})),
         )
             .into_response();
     }
@@ -1845,35 +1875,6 @@ pub async fn overview(State(gw): State<Arc<Gateway>>) -> Response {
         "sites": sites,
     }))
     .into_response()
-}
-
-#[derive(serde::Deserialize)]
-pub struct EventsQuery {
-    #[serde(default = "default_events")]
-    limit: usize,
-    ip: Option<String>,
-    source: Option<String>,
-    action: Option<String>,
-    /// Unix seconds: only later events.
-    since: Option<f64>,
-}
-
-fn default_events() -> usize {
-    100
-}
-
-/// The latest security events (this instance), newest first.
-pub async fn events(
-    State(gw): State<Arc<Gateway>>,
-    wafi_http::router::Query(q): wafi_http::router::Query<EventsQuery>,
-) -> Response {
-    let list = gw.app.security.audit.recent(q.limit.min(1000), |e| {
-        q.ip.as_deref().is_none_or(|ip| e.client_ip == ip)
-            && q.source.as_deref().is_none_or(|s| e.source == s)
-            && q.action.as_deref().is_none_or(|a| e.action == a)
-            && q.since.is_none_or(|t| e.ts > t)
-    });
-    Json(json!({"events": list})).into_response()
 }
 
 /// The console's files (compiled in), with a strict policy: its own script

@@ -492,6 +492,7 @@ admin_listen = "127.0.0.1:9101"        # admin API, console and /metrics (the de
 admin_token_file = "/etc/wafi/secrets/gateway-admin.token"   # required: the admin API's bearer token
 health_listen = "0.0.0.0:9102"         # optional: GET /health for DNS failover probes (Operations)
 request_log = "/var/log/wafi/requests.jsonl"   # one JSON line per request; none when absent
+request_log_sample = 1.0               # share of unremarkable requests logged (Logs and metrics over OTLP)
 max_body_bytes = 1048576               # request body limit (1 MiB); a site may set its own
 http3 = false                          # also HTTP/3 on UDP at `listen` (needs [tls])
 trust_loopback_forwarded_for = false   # take X-Forwarded-For from a proxy on the same host
@@ -551,7 +552,8 @@ plus those 5 s. `0` closes everything at once.
 
 The other top-level keys belong to their own sections: `[tls]`, `[edge]`,
 `[waf]`, `[security]`, `[[sites]]`, `[[tcp]]`, `[[udp]]`, `[xdp]`,
-`[volumetric]`, `[client_certs]` and `[tracing]` (core); `keys_file`,
+`[volumetric]`, `[client_certs]`, `[tracing]`, `[otlp]` and
+`[[admin_tokens]]` (core); `keys_file`,
 `[auth_lockout]`, `[entra]`, `[[oauth]]`, `[admin_auth]` and `[dpop]` (authentication);
 `[[plugins]]` (plugins); and in `wafi-gateway` the LLM API's
 `[[pools]]`, `[[providers]]`, `[[models]]` and the keys in
@@ -4486,8 +4488,13 @@ of attempts matter.
 **The console** (`/admin/ui/` on `admin_listen`): an overview (requests
 and refusals per second, what is enforced, the under-attack switch, the XDP
 guard), reputation, enforcement (bans, network bans, throttles, JA4 bans,
-flagged networks), security events (filtered by client, source, action;
-refreshed every five seconds), rule hits and exclusion suggestions, the
+flagged networks), security analytics (the last hour to 24 hours: events by
+action over time, and the top actions, sources, rules, paths, countries and
+sites, each leading to its events), security events (filtered by client,
+source, action, rule, path prefix and site; the latest 1,000, refreshed every
+five seconds, or a sample of the last 24 hours; each opens in full, with a
+button to ban its client, start a virtual patch or an exclusion from it),
+rule hits and exclusion suggestions, the
 policy (edit, validate, publish to all or canary, versions, rollback,
 instances), virtual patches, and discovered APIs. Sign in through
 `[admin_auth]`, or with the admin token (kept for the browser tab only).
@@ -4501,6 +4508,36 @@ and their token's role claim decides what they may do: `WaFi.Reader`
 under-attack mode), `WaFi.SecurityAdmin` (also policies, virtual patches,
 JA4 bans, reputation resets). Every write is audited with who made it
 (`source = "admin"`, `operator`).
+
+**Tokens for automation.** `[[admin_tokens]]` adds tokens beside the admin
+token, each with a role, and optionally an expiry and the sites it is limited
+to:
+
+```toml
+[[admin_tokens]]
+name = "ci"                              # audited as "ci (token:ci)"
+token_file = "/etc/wafi/secrets/ci.token"    # at least 16 characters
+role = "operator"                        # "reader", "operator" or "security_admin"
+expires = "2027-12-31T00:00:00Z"         # optional
+sites = ["shop"]                         # optional
+```
+
+A token limited to sites may only make requests that name one of them:
+`?site=` on the events, analytics, client-script, suggestion, API-inventory,
+contract, endpoint and cache routes, or `/security/login_protection/<site>`;
+everything else is refused (403). The admin token file and the scoped token
+files are read again when they change, so a token is rotated by replacing
+its file (write a new file and rename it over the old one); a file that
+cannot be read refuses its token. An address that presents 20 wrong
+credentials in a minute is answered 429 until the minute is over.
+
+**The last day's events** are counted in memory, per instance: counts per
+minute (at most 50 distinct values of each kind per site and minute, the
+rest as `(other)`) and a sample of up to 20 events a minute, chosen at
+random (at most 20,000 events or 32 MiB). A restart starts over; the audit
+log and its exporters keep every event. The same numbers are served by
+`GET /admin/v1/security/analytics?hours=&site=` and
+`GET /admin/v1/security/events?sampled=true`.
 
 ```toml
 [admin_auth]
@@ -4617,7 +4654,7 @@ dcr_immutable_id = "dcr-0123456789abcdef0123456789abcdef"
 stream = "Custom-WaFiSecurity_CL"      # managed identity needs Monitoring Metrics Publisher on the DCR
 
 [[security.exporters]]
-kind = "http"                           # or format = "splunk_hec" / "ndjson"
+kind = "http"                           # or format = "splunk_hec" / "ndjson" / "otlp"
 url = "https://siem.example.com/ingest"
 token_file = "/etc/wafi/secrets/siem.token"
 actions = ["block", "ban", "challenge"]
@@ -4758,6 +4795,32 @@ accept_incoming = true                      # continue the client's traceparent
   (512, or every 2 s). If the collector is slow or down, spans are dropped
   (`wafi_gateway_trace_spans_dropped_total{reason}`); requests never wait
   for it.
+
+### Logs and metrics over OTLP
+
+The request log and the metrics can also go to an OpenTelemetry collector
+over OTLP/HTTP (JSON):
+
+```toml
+[otlp]
+metrics_endpoint = "http://otel-collector:4318/v1/metrics"   # either or both
+logs_endpoint = "http://otel-collector:4318/v1/logs"
+headers = { "x-api-key" = "..." }       # sent with each export
+metrics_interval_secs = 60
+service_name = "wafi-gateway"
+```
+
+Metrics are what `/metrics` serves, as cumulative sums, gauges and
+histograms. Each request record is a log record with its fields as
+attributes (the same redaction as the request log, which need not be
+on). Records wait in a bounded queue and are dropped and counted
+(`wafi_gateway_request_log_dropped_total`) when the collector is slow or
+down. Security events go over OTLP through an exporter:
+`kind = "http"`, `format = "otlp"`, `url` the collector's `/v1/logs`.
+
+`request_log_sample` (0 to 1) logs that share of unremarkable requests
+only: completed, below 400, with no WAF match and no security refusal.
+Everything else is always logged, and the audit log is not sampled.
 
 ## Operations
 

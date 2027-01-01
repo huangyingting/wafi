@@ -128,10 +128,14 @@ struct Admin {
 }
 
 async fn start(idp: &Idp) -> Admin {
+    start_with(idp, |_, _| {}).await
+}
+
+async fn start_with(idp: &Idp, change: impl FnOnce(&std::path::Path, &mut Config)) -> Admin {
     let dir = wafi_common::scratch::Scratch::dir("wafi-admin");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("policy.toml"), "").unwrap();
-    let config = Config {
+    let mut config = Config {
         security: SecurityConfig {
             policy_file: Some(dir.join("policy.toml")),
             audit_log: Some(dir.join("audit.jsonl")),
@@ -143,6 +147,7 @@ async fn start(idp: &Idp) -> Admin {
         },
         ..Config::default()
     };
+    change(&dir, &mut config);
     let mut settings = Settings::new(config, KeyStore::from_entries(vec![]));
     settings.admin_token = "the-admin-token".into();
     settings.auth.admin_auth = Some(
@@ -498,4 +503,75 @@ async fn the_console_is_served_with_a_strict_policy() {
         .await
         .unwrap();
     assert_eq!(data.status(), 401);
+}
+
+#[tokio::test]
+async fn scoped_tokens_are_limited_rotate_and_wrong_ones_are_refused_for_a_while() {
+    use wafi_core::admin_tokens::AdminTokenConfig;
+    let idp = Idp::start().await;
+    let admin = start_with(&idp, |dir, config| {
+        let token = |name: &str, value: &str, role, sites: &[&str]| {
+            std::fs::write(dir.join(name), value).unwrap();
+            AdminTokenConfig {
+                name: name.into(),
+                token_file: dir.join(name),
+                role,
+                expires: None,
+                sites: sites.iter().map(|s| s.to_string()).collect(),
+            }
+        };
+        use wafi_core::admin_auth::Role;
+        config.sites = vec![
+            toml::from_str(
+                "name = \"shop\"\nhosts = [\"shop.test\"]\nkind = \"proxy\"\nupstreams = [\"http://127.0.0.1:1\"]\n",
+            )
+            .unwrap(),
+        ];
+        config.admin_tokens = vec![
+            token("reader", "reader-token-0123456789", Role::Reader, &[]),
+            token("shop", "shop-token-0123456789", Role::Operator, &["shop"]),
+        ];
+    })
+    .await;
+    let get = reqwest::Method::GET;
+    let put = reqwest::Method::PUT;
+    let reader = Some("reader-token-0123456789");
+    let shop = Some("shop-token-0123456789");
+    let bans = "/admin/v1/security/bans";
+    assert_eq!(admin.call(get.clone(), bans, reader).await, 200);
+    let one = "/admin/v1/security/bans/192.0.2.9";
+    assert_eq!(admin.call(put.clone(), one, reader).await, 403);
+    // A site token names its site, or is refused.
+    assert_eq!(admin.call(put.clone(), one, shop).await, 403);
+    let events = "/admin/v1/security/events";
+    assert_eq!(admin.call(get.clone(), events, shop).await, 403);
+    let named = format!("{events}?site=shop&sampled=true");
+    assert_eq!(admin.call(get.clone(), &named, shop).await, 200);
+    let other = format!("{events}?site=blog");
+    assert_eq!(admin.call(get.clone(), &other, shop).await, 403);
+    let analytics = "/admin/v1/security/analytics";
+    assert_eq!(admin.call(get.clone(), analytics, reader).await, 200);
+    // A write by a scoped token is audited under its name.
+    let protection = "/admin/v1/security/login_protection/shop";
+    let status = admin.call(reqwest::Method::DELETE, protection, shop).await;
+    assert!(status != 401 && status != 403, "{status}");
+    let audit = admin
+        .audit_until(|e| e.iter().any(|e| e["action"] == "admin"))
+        .await;
+    assert!(
+        audit.iter().any(|e| e["operator"] == "shop (token:shop)"),
+        "{audit:?}"
+    );
+
+    // Rotation needs no restart.
+    std::fs::write(admin.dir.join("next"), "reader-token-rotated-1").unwrap();
+    std::fs::rename(admin.dir.join("next"), admin.dir.join("reader")).unwrap();
+    assert_eq!(admin.call(get.clone(), bans, reader).await, 401);
+    let rotated = Some("reader-token-rotated-1");
+    assert_eq!(admin.call(get.clone(), bans, rotated).await, 200);
+
+    for _ in 0..19 {
+        assert_eq!(admin.call(get.clone(), bans, Some("wrong")).await, 401);
+    }
+    assert_eq!(admin.call(get.clone(), bans, rotated).await, 429);
 }

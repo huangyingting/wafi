@@ -35,6 +35,43 @@ impl Config {
         if let Some(overload) = &self.edge.overload {
             overload.check()?;
         }
+        let mut token_names = std::collections::HashSet::new();
+        for token in &self.admin_tokens {
+            ensure!(
+                !token.name.is_empty()
+                    && token.name.len() <= 64
+                    && token
+                        .name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+                "admin_tokens: a name of letters, digits, '-', '_' and '.'"
+            );
+            ensure!(
+                token_names.insert(&token.name),
+                "admin_tokens: {} is named twice",
+                token.name
+            );
+            ensure!(
+                !token.token_file.as_os_str().is_empty(),
+                "admin_tokens {}: token_file",
+                token.name
+            );
+            token.expiry()?;
+            for site in &token.sites {
+                ensure!(
+                    self.sites.iter().any(|s| &s.name == site),
+                    "admin_tokens {}: no site {site}",
+                    token.name
+                );
+            }
+        }
+        ensure!(
+            (0.0..=1.0).contains(&self.request_log_sample),
+            "request_log_sample: 0 to 1"
+        );
+        if let Some(otlp) = &self.otlp {
+            otlp.validate()?;
+        }
         if let Some(certs) = &self.client_certs {
             for file in std::iter::once(&certs.ca_file).chain(&certs.crl_files) {
                 ensure!(

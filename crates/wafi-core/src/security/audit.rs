@@ -550,6 +550,8 @@ pub struct AuditLog {
     dropped: wafi_common::metrics::IntCounter,
     /// The latest events, for the console (with or without a log file).
     recent: Arc<std::sync::Mutex<std::collections::VecDeque<SecurityEvent>>>,
+    /// The last day's counts and sample, for the console.
+    analytics: Arc<std::sync::Mutex<super::analytics::Analytics>>,
     redactor: Option<Arc<Redactor>>,
 }
 
@@ -562,6 +564,7 @@ impl AuditLog {
             tx: None,
             dropped,
             recent: Default::default(),
+            analytics: Default::default(),
             redactor: None,
         }
     }
@@ -600,6 +603,26 @@ impl AuditLog {
             .take(limit)
             .cloned()
             .collect()
+    }
+
+    /// The sampled events of the last day that `keep` keeps, newest first.
+    pub fn sampled(
+        &self,
+        limit: usize,
+        keep: impl Fn(&SecurityEvent) -> bool,
+    ) -> Vec<SecurityEvent> {
+        self.analytics
+            .lock()
+            .unwrap()
+            .sampled(wafi_common::util::unix_now(), limit, keep)
+    }
+
+    /// Counts over the last `hours` ([`super::analytics`]).
+    pub fn analytics(&self, hours: u64, site: Option<&str>) -> wafi_common::json::Value {
+        self.analytics
+            .lock()
+            .unwrap()
+            .report(wafi_common::util::unix_now(), hours, site)
     }
 
     /// Write events to `path` (JSON lines) and/or hand them to exporters,
@@ -659,6 +682,7 @@ impl AuditLog {
             tx: Some(tx),
             dropped,
             recent: Default::default(),
+            analytics: Default::default(),
             redactor,
         })
     }
@@ -673,6 +697,9 @@ impl AuditLog {
                 recent.pop_front();
             }
             recent.push_back(event.clone());
+        }
+        if event.action != "admin" {
+            self.analytics.lock().unwrap().add(&event);
         }
         if let Some(tx) = &self.tx
             && tx.try_send(event).is_err()

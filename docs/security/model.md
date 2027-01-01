@@ -293,7 +293,7 @@ An orchestrator can set a pool's backends at run time through
 
 | Threat | Controls |
 | --- | --- |
-| Someone else rewrites the routing | The API is on the admin listener (loopback by default) and takes the admin token |
+| Someone else rewrites the routing | The API is on the admin listener (loopback by default) and takes the admin token or a scoped token with the security_admin role; wrong credentials are refused for a minute after 20 from one address |
 | A node table that points the gateway at internal services (server-side request forgery) | `base_url` must be a plain `http`/`https` origin with no user name, path or query; unspecified, multicast, broadcast, link-local and cloud metadata addresses are refused; one bad node refuses the whole table |
 | A stale orchestrator undoing a newer one's table | Versions only go forward (`409 stale_version`) |
 

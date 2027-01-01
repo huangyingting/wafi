@@ -45,6 +45,10 @@ pub struct RequestRecord {
 #[derive(Clone)]
 pub struct RequestLog {
     tx: Option<mpsc::Sender<RequestRecord>>,
+    /// The OTLP exporter's queue.
+    export: Option<mpsc::Sender<RequestRecord>>,
+    /// `request_log_sample`.
+    sample: f64,
     dropped: wafi_common::metrics::IntCounter,
     /// Extension fields every record carries (null when not set), so the
     /// log has one shape.
@@ -57,6 +61,8 @@ impl RequestLog {
     pub fn disabled(dropped: wafi_common::metrics::IntCounter) -> Self {
         Self {
             tx: None,
+            export: None,
+            sample: 1.0,
             dropped,
             defaults: Default::default(),
             redactor: None,
@@ -98,10 +104,20 @@ impl RequestLog {
         });
         Ok(Self {
             tx: Some(tx),
-            dropped,
-            defaults: Default::default(),
-            redactor: None,
+            ..Self::disabled(dropped)
         })
+    }
+
+    /// Also hand records to `export`, and log `sample` of the unremarkable
+    /// ones only.
+    pub(crate) fn exporting(
+        mut self,
+        export: Option<mpsc::Sender<RequestRecord>>,
+        sample: f64,
+    ) -> Self {
+        self.export = export;
+        self.sample = sample;
+        self
     }
 
     /// Redact records as `[security.redact]` says too.
@@ -120,11 +136,14 @@ impl RequestLog {
 
     /// Whether records are written (callers may skip building them).
     pub fn enabled(&self) -> bool {
-        self.tx.is_some()
+        self.tx.is_some() || self.export.is_some()
     }
 
     pub fn record(&self, mut record: RequestRecord) {
-        if self.tx.is_none() {
+        if !self.enabled() {
+            return;
+        }
+        if self.sample < 1.0 && unremarkable(&record) && wafi_common::rand::f64() >= self.sample {
             return;
         }
         // Here, so that every producer's is covered.
@@ -142,12 +161,26 @@ impl RequestLog {
                 .entry(key.clone())
                 .or_insert_with(|| value.clone());
         }
+        if let Some(export) = &self.export
+            && export.try_send(record.clone()).is_err()
+        {
+            self.dropped.inc();
+        }
         if let Some(tx) = &self.tx
             && tx.try_send(record).is_err()
         {
             self.dropped.inc();
         }
     }
+}
+
+/// A request sampling may leave out: completed, below 400, with no WAF match
+/// or security refusal.
+fn unremarkable(record: &RequestRecord) -> bool {
+    record.status < 400
+        && record.outcome == "completed"
+        && record.waf.is_none()
+        && record.security.is_none()
 }
 
 /// Write a `RequestRecord` as compact JSON directly into `buf`, bypassing
