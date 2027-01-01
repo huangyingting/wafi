@@ -1704,6 +1704,10 @@ impl Policy {
                                         config.security.state_dir.as_deref(),
                                         &scope.site,
                                     ),
+                                    crate::api::state_path(
+                                        config.security.state_dir.as_deref(),
+                                        &scope.site,
+                                    ),
                                     previous.and_then(|p| p.api(&scope.site)),
                                 )
                             })

@@ -3,10 +3,12 @@
 //! can **suggest** a semantic kind. Nothing is applied: only the operator's
 //! contract or rules declare a kind, so no traffic can relax a field.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::LazyLock;
 
+use serde::{Deserialize, Serialize};
 use wafi_common::json;
 use wafi_common::json::Value;
 use wafi_semantic::{Config, Engine, Tier};
@@ -89,7 +91,7 @@ pub(crate) fn shape(value: &str) -> Option<Shape> {
 }
 
 /// One field's counts: fixed in size whatever the traffic.
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct FieldShape {
     values: u64,
     markdown: u64,
@@ -98,7 +100,7 @@ pub(crate) struct FieldShape {
     sources: MiniHll,
     judged: u32,
     refused: u64,
-    constructs: [Option<(&'static str, u64)>; MAX_CONSTRUCTS],
+    constructs: [Option<(Cow<'static, str>, u64)>; MAX_CONSTRUCTS],
 }
 
 impl FieldShape {
@@ -129,10 +131,10 @@ impl FieldShape {
         if let Some(slot) = self
             .constructs
             .iter_mut()
-            .find(|c| c.is_none_or(|(name, _)| name == construct))
+            .find(|c| c.as_ref().is_none_or(|(name, _)| name == construct))
         {
-            let count = slot.map_or(0, |(_, n)| n);
-            *slot = Some((construct, count.saturating_add(1)));
+            let count = slot.as_ref().map_or(0, |(_, n)| *n);
+            *slot = Some((Cow::Borrowed(construct), count.saturating_add(1)));
         }
     }
 
@@ -152,7 +154,12 @@ impl FieldShape {
         } else {
             Kind::Code
         };
-        let constructs: BTreeMap<&str, u64> = self.constructs.iter().flatten().copied().collect();
+        let constructs: BTreeMap<&str, u64> = self
+            .constructs
+            .iter()
+            .flatten()
+            .map(|(name, n)| (name.as_ref(), *n))
+            .collect();
         let evidence = json!({
             "values": self.values,
             "documentation_values": documents,
@@ -168,7 +175,7 @@ impl FieldShape {
 }
 
 /// The fields of one endpoint.
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Shapes(BTreeMap<String, FieldShape>);
 
 impl Shapes {

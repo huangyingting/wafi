@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use wafi_common::json;
 use wafi_common::json::Value;
 use wafi_common::sharded::ShardedMap;
@@ -122,15 +122,23 @@ fn parse_versioned_path(path: &str) -> Option<(String, u32, String)> {
 /// (isomorphic with OpenAPI parameter schemas — infers `integer`, `boolean`,
 /// `uuid`, `string` and high-cardinality `x-wafi-object-id` slots with zero
 /// hardcoded parameter-name lists).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct ParamLearner {
     calls: u64,
     all_int: bool,
     all_bool: bool,
     all_uuid: bool,
+    /// Saved clamped: only whether the values are within `0..=20` is read.
+    #[serde(serialize_with = "clamped")]
     min_int: Option<i64>,
+    #[serde(serialize_with = "clamped")]
     max_int: Option<i64>,
     values: MiniHll,
+}
+
+/// An observed value never reaches the saved state.
+fn clamped<S: serde::Serializer>(value: &Option<i64>, s: S) -> Result<S::Ok, S::Error> {
+    value.map(|v| v.clamp(-1, 21)).serialize(s)
 }
 
 impl Default for ParamLearner {
@@ -255,12 +263,36 @@ pub(crate) fn is_notable_api_header(name_lower: &str) -> bool {
         || matches!(name_lower, "authorization" | "idempotency-key")
 }
 
-#[derive(Default)]
+/// What is kept of a map whose keys are not strings.
+mod pairs {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<K: Serialize, V: Serialize, S: Serializer>(
+        map: &BTreeMap<K, V>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        s.collect_seq(map)
+    }
+
+    pub(super) fn deserialize<'de, K, V, D>(d: D) -> Result<BTreeMap<K, V>, D::Error>
+    where
+        K: Deserialize<'de> + Ord,
+        V: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        Ok(Vec::<(K, V)>::deserialize(d)?.into_iter().collect())
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Endpoint {
     calls: u64,
     /// By status class: 1xx..5xx.
     statuses: [u64; 5],
     /// Exact status code counts (capped at 16 distinct codes for drift checks).
+    #[serde(with = "pairs")]
     exact_statuses: BTreeMap<u16, u64>,
     params: BTreeSet<String>,
     param_stats: BTreeMap<String, ParamLearner>,
@@ -275,13 +307,16 @@ struct Endpoint {
     unauth_2xx_calls: u64,
     /// Sensitive-data hits observed in JSON responses: `(json_path, kind) -> count`
     /// (Issue #82, capped at 64 entries per endpoint).
+    #[serde(with = "pairs")]
     sensitive_fields: BTreeMap<(String, String), u64>,
     /// What each field's values look like (#197).
     shapes: Shapes,
     /// The password field (and user name field) a request body had: a login
     /// endpoint the operator may declare (#65).
     login_fields: Option<(String, Option<String>)>,
-    /// Calls per client and minute, for quota suggestions.
+    /// Calls per client and minute, for quota suggestions (kept across a
+    /// reload, not a restart).
+    #[serde(skip)]
     rates: super::resources::ClientRates,
     first: u64,
     last: u64,
@@ -344,6 +379,14 @@ impl EndpointLifecycle {
     }
 }
 
+/// An [`Inventory`] as it is kept across reloads and restarts.
+#[derive(Serialize, Deserialize)]
+pub(super) struct SavedInventory {
+    started_at: u64,
+    overflow: u64,
+    endpoints: Vec<(String, String, Endpoint)>,
+}
+
 /// What clients called (`ContractLearner` + Discovery Inventory).
 pub struct Inventory {
     endpoints: ShardedMap<(String, String), Endpoint>,
@@ -371,6 +414,35 @@ impl Inventory {
             overflow: AtomicU64::new(0),
             started_at: AtomicU64::new(started_at),
         }
+    }
+
+    /// Everything learned, in endpoint order.
+    pub(super) fn export(&self) -> SavedInventory {
+        let mut endpoints: Vec<(String, String, Endpoint)> = self
+            .endpoints
+            .iter()
+            .map(|e| (e.key().0.clone(), e.key().1.clone(), e.clone()))
+            .collect();
+        endpoints.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        SavedInventory {
+            started_at: self.started_at.load(Ordering::Relaxed),
+            overflow: self.overflow.load(Ordering::Relaxed),
+            endpoints,
+        }
+    }
+
+    /// Take over `saved`, its busiest `max` endpoints; observation counts
+    /// from when it started (zombie detection by inactivity).
+    pub(super) fn import(&self, mut saved: SavedInventory, max: usize) {
+        saved
+            .endpoints
+            .sort_by_key(|(_, _, e)| std::cmp::Reverse(e.calls));
+        for (method, template, endpoint) in saved.endpoints.into_iter().take(max) {
+            self.endpoints.insert((method, template), endpoint);
+        }
+        self.started_at
+            .fetch_min(saved.started_at, Ordering::Relaxed);
+        self.overflow.fetch_add(saved.overflow, Ordering::Relaxed);
     }
 
     /// Record an observed request/response (backward-compatible entry point).

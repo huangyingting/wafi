@@ -1169,6 +1169,10 @@ impl State {
         self.retired.store(true, Ordering::Relaxed);
     }
 
+    pub fn retired(&self) -> bool {
+        self.retired.load(Ordering::Relaxed)
+    }
+
     /// Write the state files if anything changed.
     pub async fn persist(&self) {
         if self.retired.load(Ordering::Relaxed) || !self.dirty.swap(false, Ordering::Relaxed) {

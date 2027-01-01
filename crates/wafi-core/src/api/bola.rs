@@ -26,6 +26,7 @@ use sketch::{Distinct, keyed_hash_alt};
 pub use sketch::{EndpointBaseline, MiniHll, ProvenanceBloom};
 pub(crate) use sketch::{cluster_hash, keyed_hash};
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -226,6 +227,9 @@ impl SessionState {
         }
     }
 }
+
+/// Endpoints with a learned baseline at most.
+const MAX_BASELINES: usize = 4096;
 
 /// Entries looked at to choose the one a full table drops.
 const EVICTION_SAMPLE: usize = 32;
@@ -538,7 +542,7 @@ impl BolaTracker {
     /// Seed or update an endpoint's normal per-actor baseline (also called
     /// automatically whenever a non-alerted actor window rolls over!).
     pub fn record_baseline_sample(&self, method: &str, resource: &str, distinct_ids: u64) {
-        if self.baselines.len() >= 4096 {
+        if self.baselines.len() >= MAX_BASELINES {
             let key = format!("{method} {resource}");
             if !self.baselines.contains_key(&key) {
                 return;
@@ -804,7 +808,7 @@ impl BolaTracker {
             let cap = res_key
                 .split_once(' ')
                 .map_or(self.config.distinct_ids, |(m, r)| self.thresholds(m, r).0);
-            if self.baselines.len() < 4096 || self.baselines.contains_key(&res_key) {
+            if self.baselines.len() < MAX_BASELINES || self.baselines.contains_key(&res_key) {
                 self.baselines
                     .entry(res_key)
                     .or_default()
@@ -812,6 +816,20 @@ impl BolaTracker {
             }
         }
         self.sessions.retain(|_, s| s.window_end > now);
+    }
+
+    /// Each endpoint's learned baseline, for the state kept across restarts.
+    pub(super) fn export_baselines(&self) -> BTreeMap<String, EndpointBaseline> {
+        self.baselines
+            .iter()
+            .map(|e| (e.key().clone(), e.clone()))
+            .collect()
+    }
+
+    pub(super) fn import_baselines(&self, baselines: BTreeMap<String, EndpointBaseline>) {
+        for (key, baseline) in baselines.into_iter().take(MAX_BASELINES) {
+            self.baselines.insert(key, baseline);
+        }
     }
 
     pub fn len(&self) -> usize {

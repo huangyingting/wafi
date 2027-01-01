@@ -201,8 +201,8 @@ impl ExcessiveDataAlert {
 }
 
 /// Online EWMA mean + EWMA variance tracker for JSON response array lengths.
-#[derive(Clone, Debug, Default)]
-struct EwmaBaseline {
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(super) struct EwmaBaseline {
     samples: u64,
     mean: f64,
     variance: f64,
@@ -235,6 +235,9 @@ impl EwmaBaseline {
         Some(bound)
     }
 }
+
+/// Endpoints with a learned record-count baseline at most.
+const MAX_BASELINES: usize = 4_096;
 
 /// Compiled per-site API sensitive-data scanner & excessive-data baseline.
 pub struct SensitiveDataScanner {
@@ -279,6 +282,24 @@ impl SensitiveDataScanner {
             blocks_total: AtomicU64::new(0),
             excessive_total: AtomicU64::new(0),
         })
+    }
+
+    /// Each endpoint's learned record count, for the state kept across
+    /// restarts.
+    pub(super) fn export_baselines(&self) -> std::collections::BTreeMap<String, EwmaBaseline> {
+        self.baselines
+            .iter()
+            .map(|e| (e.key().clone(), e.clone()))
+            .collect()
+    }
+
+    pub(super) fn import_baselines(
+        &self,
+        baselines: std::collections::BTreeMap<String, EwmaBaseline>,
+    ) {
+        for (key, baseline) in baselines.into_iter().take(MAX_BASELINES) {
+            self.baselines.insert(key, baseline);
+        }
     }
 
     /// Lock-free probabilistic sampling check (`sample = 1.0` always inspects;
@@ -598,7 +619,7 @@ impl SensitiveDataScanner {
         }
         let now = wafi_common::util::unix_now() as u64;
         let key = format!("{} {}", method.to_ascii_uppercase(), path_template);
-        if !self.baselines.contains_key(&key) && self.baselines.len() >= 4_096 {
+        if !self.baselines.contains_key(&key) && self.baselines.len() >= MAX_BASELINES {
             // Evict the lowest-sample / oldest baseline entry so scanner noise
             // on random paths cannot permanently lock out real API endpoints.
             let mut victim: Option<(String, u64, u64)> = None;

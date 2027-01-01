@@ -882,8 +882,9 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
             while usr2.recv().await.is_some() {
                 tracing::info!("SIGUSR2: starting a successor process");
                 handoff::notify("RELOADING=1");
-                // The successor starts from the latest bans.
+                // The successor starts from the latest bans and API state.
                 app.security.state.persist().await;
+                app.security.persist_api_state().await;
                 let fds: Vec<(String, std::os::fd::RawFd)> = sockets
                     .iter()
                     .map(|(name, l)| (name.to_string(), std::os::fd::AsRawFd::as_raw_fd(l)))
@@ -924,9 +925,10 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
     }
 
     {
-        let stop_tx = stop_tx.clone();
+        let (app, stop_tx) = (app.clone(), stop_tx.clone());
         tokio::spawn(async move {
             shutdown().await;
+            app.security.persist_api_state().await;
             // Requests in flight get `[timeouts] shutdown_drain_ms` to
             // finish (serve_public).
             let _ = stop_tx.send(true);
@@ -984,12 +986,15 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
         }));
     }
     handoff::announce_ready();
+    let stopped = app.clone();
     crate::edge::serve_public_group(app, crate::public_service(gw), public, tls, public_stop)
         .await?;
     admin_task.await??;
     for task in tcp_tasks {
         let _ = task.await;
     }
+    // What the drained requests added.
+    stopped.security.persist_api_state().await;
     Ok(())
 }
 

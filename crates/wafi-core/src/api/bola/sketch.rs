@@ -59,6 +59,36 @@ pub struct MiniHll {
     pub(super) registers: [u8; 64],
 }
 
+/// As 128 hex digits, for the state kept across restarts.
+impl serde::Serialize for MiniHll {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut text = String::with_capacity(2 * Self::M);
+        for register in self.registers {
+            text.push(char::from_digit(u32::from(register >> 4), 16).unwrap_or('0'));
+            text.push(char::from_digit(u32::from(register & 15), 16).unwrap_or('0'));
+        }
+        s.serialize_str(&text)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for MiniHll {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        let digits: Vec<u8> = text
+            .chars()
+            .filter_map(|c| c.to_digit(16).map(|d| d as u8))
+            .collect();
+        if digits.len() != 2 * Self::M || text.len() != 2 * Self::M {
+            return Err(serde::de::Error::custom("not a sketch"));
+        }
+        let mut registers = [0; 64];
+        for (register, &[high, low]) in registers.iter_mut().zip(digits.as_chunks::<2>().0) {
+            *register = high << 4 | low;
+        }
+        Ok(Self { registers })
+    }
+}
+
 impl Default for MiniHll {
     fn default() -> Self {
         Self { registers: [0; 64] }
@@ -181,7 +211,7 @@ impl ProvenanceBloom {
 
 /// Online Welford mean/variance tracker for one endpoint's per-actor distinct
 /// IDs per window (used for adaptive outlier detection).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct EndpointBaseline {
     pub(super) samples: u64,
     pub(super) mean: f64,

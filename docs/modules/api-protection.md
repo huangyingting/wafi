@@ -656,7 +656,7 @@ AWS API Gateway and F5 NGINX App Protect (schema enforcement); Kong.
 | Form and multipart schema validation | Varies | Yes |
 | Response schema validation | Azure API Management and 42Crunch offer it | Yes, opt-in (`response_schemas`) |
 | Schema learning from traffic | Cloudflare and traffic-analysis products | Paths, parameter types; no body schemas |
-| Endpoint discovery and shadow APIs | Common in API security products, usually central and persistent | Yes, in memory per instance |
+| Endpoint discovery and shadow APIs | Common in API security products, usually central and persistent | Yes, per instance, saved under `state_dir` |
 | BOLA detection | Machine-learned behaviour models over long history | Fixed signals plus a per-endpoint baseline, 5-minute windows |
 | BOLA by identity binding | Usually done with a policy engine (OPA, Envoy ext_authz) or in the application | `x-wafi-bind` on the contract |
 | Call-order enforcement | Cloudflare sequence mitigation | `x-wafi-requires`, declared by hand |
@@ -668,10 +668,10 @@ AWS API Gateway and F5 NGINX App Protect (schema enforcement); Kong.
 
 ## 10. Not done yet and known limitations
 
-- **Learned state is not persistent.** The inventory, baselines, BOLA counters,
-  provenance and sequences live in memory. A restart, a `gateway.toml` reload or
-  a change to the site's `api` settings empties them, so "idle for 30 days"
-  needs 30 days of uptime.
+- **Short-lived state is not persistent.** BOLA counters, provenance and
+  sequences live in memory and empty on a restart or a change to the site's
+  `api`. The inventory and baselines are kept over both, over a restart only
+  with `state_dir`, and not merged across instances.
 - **Per-instance state.** Behind several gateways, provenance and sequence
   checks see only their own instance's answers. Use session affinity, or keep
   them in `detect`.

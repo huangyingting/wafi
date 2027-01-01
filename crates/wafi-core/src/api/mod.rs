@@ -35,6 +35,7 @@ pub mod generic;
 mod inventory;
 pub(crate) mod kinds;
 mod openapi;
+mod persist;
 pub mod protocols;
 pub(crate) mod resources;
 mod response_schema;
@@ -74,6 +75,7 @@ pub use contract::{
 pub use inventory::{EndpointLifecycle, Inventory, template, template_to_path_regex};
 pub(crate) use inventory::{is_notable_api_header, template_segment};
 pub use openapi::{load_openapi_doc, parse_openapi_text};
+pub use persist::state_path;
 pub use selector::{Problem, Reading, Selector, SelectorIn};
 
 use contract::METHODS;
@@ -92,6 +94,10 @@ pub struct SiteApi {
     /// Optional atomic persistence path (`<state_dir>/api-contracts/<site>.json`)
     /// so runtime custom endpoints & contract updates survive gateway restarts.
     persist_path: Option<PathBuf>,
+    /// Where what is learned is kept (`persist`).
+    state_path: Option<PathBuf>,
+    /// The digest of the state last written there.
+    saved: Mutex<[u8; 32]>,
     pub bola: Option<BolaTracker>,
     pub sensitive: Option<SensitiveDataScanner>,
     pub graphql: Option<GraphQlGuard>,
@@ -104,12 +110,14 @@ impl SiteApi {
     /// `previous` (the site's API protection in force) when `config` and
     /// the files it names are what it was built from, keeping its state
     /// (inventory, BOLA trackers, runtime contract edits, the sensitive
-    /// data baselines); otherwise a new one, which starts with only the
-    /// contract edits persisted at `persist_path` (taking precedence over
-    /// `openapi` and `endpoints`, as after a restart).
+    /// data baselines); otherwise a new one, which starts with the contract
+    /// edits persisted at `persist_path` (taking precedence over `openapi`
+    /// and `endpoints`, as after a restart) and what `previous` learned, or
+    /// without one what was saved at `state_path`.
     pub fn reuse_or_build(
         config: &ApiConfig,
         persist_path: Option<PathBuf>,
+        state_path: Option<PathBuf>,
         previous: Option<&Arc<SiteApi>>,
     ) -> anyhow::Result<Arc<Self>> {
         let sources = config.files_digest();
@@ -122,6 +130,11 @@ impl SiteApi {
         }
         let mut built = Self::with_persist_path(config.clone(), persist_path)?;
         built.sources = sources;
+        built.state_path = state_path;
+        match previous {
+            Some(previous) => built.adopt(previous),
+            None => built.load_state(),
+        }
         Ok(Arc::new(built))
     }
 
@@ -221,6 +234,8 @@ impl SiteApi {
             spec: CurrentOption::new(compiled),
             doc: Mutex::new(doc),
             persist_path,
+            state_path: None,
+            saved: Mutex::new([0; 32]),
             bola,
             sensitive,
             graphql,

@@ -73,9 +73,23 @@ by site name:
 | Change | The site's runtime API state |
 | --- | --- |
 | a policy reload with the site's `api` and its files unchanged | kept, whatever else changed |
-| the site's `api` or a file it names changed | built anew (`SiteApi::reuse_or_build`): empty inventory, trackers and baselines; the contract from the runtime edits persisted in `<state_dir>/api-contracts/<name>.json`, else from `openapi` and `endpoints`; with Redis, the contract the site's peers share |
-| a gateway.toml reload or a restart (a new process) | as a change: the in-memory state starts empty; the persisted edits and Redis's contract are applied |
+| the site's `api` or a file it names changed | built anew (`SiteApi::reuse_or_build`): the inventory and baselines carried over, the trackers empty; the contract from the runtime edits persisted in `<state_dir>/api-contracts/<name>.json`, else from `openapi` and `endpoints`; with Redis, the contract the site's peers share |
+| a gateway.toml reload or a restart (a new process) | the inventory and baselines from `<state_dir>/api-state/<name>.json`, the trackers empty; the persisted edits and Redis's contract are applied |
 | the site renamed | as a new site: its persisted edits stay in the old name's file (a warning at load names it) |
+
+**The learned state file.** With `[security] state_dir`, each site's endpoint
+inventory and its BOLA and excessive-data baselines are written to
+`api-state/<name>.json` (`api/persist.rs`): once a minute when they changed,
+before a `SIGUSR2` handover, at `SIGTERM` and after the drain; a retired
+process writes nothing. It holds no request or response value (parameter
+minima and maxima are reduced to what the pagination heuristic needs), but
+does hold the client addresses the inventory lists (mode 0600). Per-client
+call rates (the quota suggestions) are kept over a reload, not a restart; BOLA
+baselines are dropped when `bola.window_secs` changes. A file that cannot be
+read is reported and learning starts afresh. Without `state_dir` nothing
+survives a restart. Instances do not merge their inventories (not planned:
+each reports what it saw; `GET /admin/v1/api/openapi` from each can be merged
+outside the gateway).
 
 The admin API's `?site=` is the site's `name`. Below, `[sites.api.X]`
 stands for `[sites.<name>.api.X]`.

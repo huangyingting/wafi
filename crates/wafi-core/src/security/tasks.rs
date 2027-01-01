@@ -78,6 +78,9 @@ impl Security {
                 if n % 15 == 1 {
                     this.feeds.refresh_due(&client).await;
                 }
+                if n.is_multiple_of(30) {
+                    this.persist_api_state().await;
+                }
             }
         });
         let this = self.clone();
@@ -124,6 +127,32 @@ impl Security {
                     this.sync_policy().await;
                 }
             });
+        }
+    }
+
+    /// Write what each site's API protection has learned
+    /// (`<state_dir>/api-state/`), unless a successor has taken over.
+    pub async fn persist_api_state(&self) {
+        if self.state.retired() {
+            return;
+        }
+        let apis: Vec<_> = self
+            .policy
+            .load()
+            .sites
+            .iter()
+            .filter_map(|(name, site)| Some((name.clone(), site.api.clone()?)))
+            .collect();
+        let written = tokio::task::spawn_blocking(move || {
+            for (site, api) in apis {
+                if let Err(e) = api.save_state() {
+                    tracing::warn!(site, error = %format!("{e:#}"), "could not save the API state");
+                }
+            }
+        })
+        .await;
+        if let Err(e) = written {
+            tracing::warn!(error = %e, "saving the API state failed");
         }
     }
 

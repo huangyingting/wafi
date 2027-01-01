@@ -4720,9 +4720,9 @@ file, a version published over the admin API, the `openapi` file or
 site's, by `name`. A policy reload that leaves the
 site's `api` and the files it names as they were keeps it as it is: its
 inventory, BOLA trackers and baselines, sensitive-data baselines and
-runtime contract edits. Any change builds it anew: the inventory, the
-trackers and the baselines start empty, and the contract is the runtime
-edits persisted in `state_dir/api-contracts/<name>.json` when there are
+runtime contract edits. Any change builds it anew: the inventory and the
+baselines are carried over, the trackers start empty, and the contract is
+the runtime edits persisted in `state_dir/api-contracts/<name>.json` when there are
 any (they take precedence over `openapi` and `endpoints`, as after a
 restart; delete the file, or `PUT` a contract, to go back to the
 description), otherwise `openapi` and `endpoints`. With Redis, the
@@ -4730,8 +4730,9 @@ contract its peers share is applied to the new one, as at startup. A
 contract edit made while a reload rebuilds the site is kept on disk but
 may be missing from the new one until the next restart or edit. A
 gateway.toml reload is a new process: it starts as after a restart (the
-persisted edits, Redis's contract; the inventory and trackers empty), and
-a renamed site starts as a new one: its edits stay in
+persisted edits, Redis's contract, and the inventory and baselines saved
+in `state_dir/api-state/<name>.json`, written once a minute, at a handover
+and at shutdown; the trackers empty), and a renamed site starts as a new one: its edits stay in
 `api-contracts/<old name>.json`, which the gateway names in a warning at
 start (move the file to the new name to keep them). A policy
 submitted over the admin API cannot name an `openapi` or `descriptor_set`
