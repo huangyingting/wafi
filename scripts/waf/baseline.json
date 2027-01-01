@@ -7,8 +7,8 @@
   "overrides": {}
  },
  "measured": {
-  "commit": "2533584f",
-  "date": "2026-12-30",
+  "commit": "31d368e-dirty",
+  "date": "2026-12-31",
   "crs": "v4.32.0"
  },
  "dataset": {
@@ -48,68 +48,68 @@
   "val/attacks_in_scope tpr": {
    "kind": "tpr",
    "n": 30889,
-   "refused": 28686,
-   "rate": 92.868
+   "refused": 28759,
+   "rate": 93.104
   },
   "val/attacks_in_scope tpr minimal_probe": {
    "kind": "tpr",
    "n": 2028,
-   "refused": 882,
-   "rate": 43.491
+   "refused": 885,
+   "rate": 43.639
   },
   "val/attacks_in_scope tpr strong_construct": {
    "kind": "tpr",
    "n": 28861,
-   "refused": 27804,
-   "rate": 96.338
+   "refused": 27874,
+   "rate": 96.58
   },
   "val/benign_hard fpr": {
    "kind": "fpr",
-   "n": 34217,
-   "refused": 281,
-   "rate": 0.821
+   "n": 33869,
+   "refused": 253,
+   "rate": 0.747
   },
   "val/benign_hard fpr api": {
    "kind": "fpr",
    "n": 11043,
-   "refused": 76,
-   "rate": 0.688
+   "refused": 46,
+   "rate": 0.417
   },
   "val/benign_hard fpr cookies": {
    "kind": "fpr",
-   "n": 18957,
-   "refused": 105,
-   "rate": 0.554
+   "n": 18956,
+   "refused": 107,
+   "rate": 0.564
   },
   "val/benign_hard fpr prose": {
    "kind": "fpr",
-   "n": 4217,
+   "n": 3870,
    "refused": 100,
-   "rate": 2.371
+   "rate": 2.584
   },
   "val/benign_full fpr": {
    "kind": "fpr",
-   "n": 106525,
-   "refused": 1494,
-   "rate": 1.402
+   "n": 106168,
+   "refused": 1467,
+   "rate": 1.382
   },
   "eval_temporal/attacks_in_scope tpr": {
    "kind": "tpr",
    "n": 1007,
-   "refused": 778,
-   "rate": 77.259
+   "refused": 784,
+   "rate": 77.855
   },
   "eval_temporal/attacks_in_scope tpr minimal_probe": {
    "kind": "tpr",
    "n": 272,
-   "refused": 92,
-   "rate": 33.824
+   "refused": 93,
+   "rate": 34.191
   },
   "eval_temporal/attacks_in_scope tpr strong_construct": {
    "kind": "tpr",
    "n": 735,
-   "refused": 686,
-   "rate": 93.333
+   "refused": 691,
+   "rate": 94.014
   },
   "eval_temporal/benign_full fpr": {
    "kind": "fpr",
@@ -127,11 +127,11 @@
  "sources": {
   "val/attacks_in_scope tpr source=crs_regression": {
    "n": 364,
-   "rate": 43.407
+   "rate": 44.231
   },
   "val/attacks_in_scope tpr source=hf_aiwaf": {
    "n": 326,
-   "rate": 69.018
+   "rate": 69.632
   },
   "val/attacks_in_scope tpr source=modsec30d": {
    "n": 4125,
@@ -151,19 +151,19 @@
   },
   "val/attacks_in_scope tpr source=payloads_curated": {
    "n": 378,
-   "rate": 80.688
+   "rate": 81.217
   },
   "val/attacks_in_scope tpr source=wafi_evasion_synth": {
    "n": 128,
-   "rate": 79.688
+   "rate": 81.25
   },
   "val/attacks_in_scope tpr source=waftester": {
    "n": 229,
-   "rate": 81.223
+   "rate": 83.843
   },
   "val/attacks_in_scope tpr source=wamm": {
    "n": 17602,
-   "rate": 94.182
+   "rate": 94.512
   },
   "val/benign_hard fpr source=crs_regression": {
    "n": 11,
@@ -175,15 +175,15 @@
   },
   "val/benign_hard fpr source=openappsec_legit": {
    "n": 33425,
-   "rate": 0.616
+   "rate": 0.533
   },
   "val/benign_hard fpr source=wafi_hard_benign": {
    "n": 153,
    "rate": 36.601
   },
   "val/benign_hard fpr source=wamm": {
-   "n": 574,
-   "rate": 1.394
+   "n": 226,
+   "rate": 3.54
   },
   "val/benign_full fpr source=crs_regression": {
    "n": 91,
@@ -195,19 +195,19 @@
   },
   "val/benign_full fpr source=openappsec_legit": {
    "n": 94048,
-   "rate": 1.06
+   "rate": 1.031
   },
   "val/benign_full fpr source=wafi_hard_benign": {
    "n": 263,
    "rate": 27.757
   },
   "val/benign_full fpr source=wamm": {
-   "n": 11282,
-   "rate": 3.182
+   "n": 10925,
+   "rate": 3.286
   },
   "eval_temporal/attacks_in_scope tpr source=nuclei_cves": {
    "n": 1007,
-   "rate": 77.259
+   "rate": 77.855
   },
   "eval_temporal/benign_full fpr source=wafi_hard_benign": {
    "n": 186,
@@ -225,5 +225,10 @@
   "eval_temporal/attacks_in_scope": 0,
   "eval_temporal/benign_full": 0,
   "api_security/cves_api_security_temporal": 0
+ },
+ "relabelled_left_out": {
+  "val/benign_hard": 348,
+  "val/benign_full": 357,
+  "eval_temporal/benign_full": 0
  }
 }

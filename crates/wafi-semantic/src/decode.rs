@@ -6,8 +6,9 @@
 //! budgets. Each variant records the sequence of decodings that produced it.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 
-use crate::profile::{ByteClass, ByteProfile, find_byte, find_byte2};
+use crate::profile::{ByteClass, ByteProfile, find_byte, find_byte2, position_in};
 
 /// One decoding transformation applied to produce a variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -77,7 +78,80 @@ pub struct DecodeResult {
     /// `ByteProfile` of each variant (same index), computed once by the
     /// decoder for its own step checks and reused by the engine (#167).
     pub profiles: Vec<ByteProfile>,
+    /// Where each variant (same index) differs from the raw input, or
+    /// `None` when its changes were too many to keep (more than
+    /// [`max_tracked_changes`] in one step). The engine reads a variant of
+    /// a binary value only around its changes (#171).
+    pub changes: Vec<Option<Changes>>,
     pub over_budget: bool,
+}
+
+/// Where a variant differs from the raw input and from the variant it was
+/// decoded from: sorted, disjoint ranges of the variant's bytes that a
+/// decoding replaced (every other byte was copied unchanged). A range may
+/// also cover a few unchanged bytes between two changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Changes {
+    /// Every decoding of the variant's path.
+    pub all: Vec<Range<usize>>,
+    /// The last decoding's alone.
+    pub last: Vec<Range<usize>>,
+    /// The index of the variant it was decoded from (`None`: the raw input).
+    pub parent: Option<usize>,
+}
+
+impl Changes {
+    fn new(parent: Option<(usize, &Changes)>, splices: &[Splice]) -> Self {
+        Self {
+            all: compose_changes(parent.map_or(&[][..], |(_, c)| &c.all), splices),
+            last: compose_changes(&[], splices),
+            parent: parent.map(|(k, _)| k),
+        }
+    }
+}
+
+/// The most changed ranges a decoding step keeps for a value of `len`
+/// bytes (one range per 32 bytes, at least 64): more make the variant's
+/// changes unknown, and the engine reads it whole.
+pub fn max_tracked_changes(len: usize) -> usize {
+    len / 32 + 64
+}
+
+/// Changes closer than this are kept as one range.
+const CHANGE_GAP: usize = 16;
+
+/// The changed ranges of a step's output: the outputs of its `splices`, and
+/// the `parent`'s changed ranges carried through the step (a bound inside a
+/// splice moves out to the splice's edge).
+fn compose_changes(parent: &[Range<usize>], splices: &[Splice]) -> Vec<Range<usize>> {
+    let fwd = |pos: usize, is_end: bool| {
+        let k = splices.partition_point(|sp| sp.src_end <= pos);
+        match splices.get(k) {
+            Some(sp) if sp.src_start < pos => {
+                if is_end {
+                    sp.dst_end
+                } else {
+                    sp.dst_start
+                }
+            }
+            _ => match k.checked_sub(1).map(|p| splices[p]) {
+                Some(prev) => prev.dst_end + (pos - prev.src_end),
+                None => pos,
+            },
+        }
+    };
+    let carried = parent.iter().map(|r| fwd(r.start, false)..fwd(r.end, true));
+    let own = splices.iter().map(|sp| sp.dst_start..sp.dst_end);
+    let mut all: Vec<Range<usize>> = carried.chain(own).collect();
+    all.sort_unstable_by_key(|r| r.start);
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(all.len());
+    for r in all {
+        match merged.last_mut() {
+            Some(last) if r.start <= last.end + CHANGE_GAP => last.end = last.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+    merged
 }
 
 /// One region a decoding step replaced: `src_start..src_end` of the step's
@@ -153,6 +227,8 @@ fn map_back(splices: &[Splice], pos: usize, is_end: bool) -> usize {
 pub(crate) struct Decoded {
     bytes: Vec<u8>,
     splices: Vec<Splice>,
+    /// The splices were too many to track (`Out::track`).
+    overflow: bool,
 }
 
 /// A step's output, made at the first replacement (a step that replaces
@@ -161,8 +237,13 @@ pub(crate) struct Decoded {
 struct Out {
     buf: Option<Vec<u8>>,
     splices: Vec<Splice>,
-    /// Keep the splices (off while searching for variants).
+    /// Keep the splices exactly (only [`span_map`] needs them).
     record: bool,
+    /// Otherwise keep at most this many, those closer than [`CHANGE_GAP`]
+    /// joined (the search for variants: [`DecodeResult::changes`]); 0: none.
+    track: usize,
+    /// More than `track` splices: they are dropped.
+    overflow: bool,
 }
 
 impl Out {
@@ -181,19 +262,39 @@ impl Out {
         });
         let dst_start = buf.len();
         buf.extend_from_slice(bytes);
+        let splice = Splice {
+            src_start: src.start,
+            src_end: src.end,
+            dst_start,
+            dst_end: buf.len(),
+        };
         if self.record {
-            self.splices.push(Splice {
-                src_start: src.start,
-                src_end: src.end,
-                dst_start,
-                dst_end: buf.len(),
-            });
+            self.splices.push(splice);
+        } else if self.track > 0 && !self.overflow {
+            // The bytes between two splices are copied unchanged, so a
+            // joined splice still maps its edges exactly.
+            let n = self.splices.len();
+            match self.splices.last_mut() {
+                Some(last) if splice.src_start <= last.src_end + CHANGE_GAP => {
+                    last.src_end = splice.src_end;
+                    last.dst_end = splice.dst_end;
+                }
+                _ if n < self.track => self.splices.push(splice),
+                _ => {
+                    self.overflow = true;
+                    self.splices = Vec::new();
+                }
+            }
         }
     }
 
     fn finish(self) -> Option<Decoded> {
-        let splices = self.splices;
-        self.buf.map(|bytes| Decoded { bytes, splices })
+        let (splices, overflow) = (self.splices, self.overflow);
+        self.buf.map(|bytes| Decoded {
+            bytes,
+            splices,
+            overflow,
+        })
     }
 }
 
@@ -203,6 +304,7 @@ pub fn decode_variants(input: &[u8], config: &DecodeConfig) -> DecodeResult {
         return DecodeResult {
             variants: Vec::new(),
             profiles: Vec::new(),
+            changes: Vec::new(),
             over_budget: false,
         };
     }
@@ -240,6 +342,7 @@ pub fn decode_variants_with_profile(
         return DecodeResult {
             variants: Vec::new(),
             profiles: Vec::new(),
+            changes: Vec::new(),
             over_budget: false,
         };
     }
@@ -252,6 +355,8 @@ pub fn decode_variants_with_profile(
         .saturating_add(input.len().saturating_mul(16));
     let mut out: Vec<Variant> = Vec::new();
     let mut profiles: Vec<ByteProfile> = Vec::new();
+    let mut changes: Vec<Option<Changes>> = Vec::new();
+    let track = max_tracked_changes(input.len());
     let mut queue: VecDeque<usize> = VecDeque::new();
     let mut over_budget = false;
 
@@ -282,8 +387,18 @@ pub fn decode_variants_with_profile(
         if !step_maybe_applicable(step, raw_profile, config.min_encoded_run) {
             continue;
         }
-        let Some(Decoded { bytes: decoded, .. }) =
-            apply_step_with_profile(step, input, raw_profile, config.min_encoded_run, false)
+        let Some(Decoded {
+            bytes: decoded,
+            splices,
+            overflow,
+        }) = apply_step_with_profile(
+            step,
+            input,
+            raw_profile,
+            config.min_encoded_run,
+            false,
+            track,
+        )
         else {
             continue;
         };
@@ -300,6 +415,7 @@ pub fn decode_variants_with_profile(
         bytes_left -= decoded.len();
         let cur_idx = out.len();
         profiles.push(ByteProfile::of(&decoded));
+        changes.push((!overflow).then(|| Changes::new(None, &splices)));
         out.push(Variant {
             bytes: decoded,
             path: vec![step],
@@ -330,13 +446,16 @@ pub fn decode_variants_with_profile(
             }
             work_left -= plen;
             let Some(Decoded {
-                bytes: next_dec, ..
+                bytes: next_dec,
+                splices,
+                overflow,
             }) = apply_step_with_profile(
                 step,
                 &out[cur_idx].bytes,
                 &pprof,
                 config.min_encoded_run,
                 false,
+                track,
             )
             else {
                 break;
@@ -354,6 +473,11 @@ pub fn decode_variants_with_profile(
             let mut path = out[cur_idx].path.clone();
             path.push(step);
             bytes_left -= next_dec.len();
+            let carried = match (&changes[cur_idx], overflow) {
+                (Some(parent), false) => Some(Changes::new(Some((cur_idx, parent)), &splices)),
+                _ => None,
+            };
+            changes.push(carried);
             cur_idx = out.len();
             profiles.push(ByteProfile::of(&next_dec));
             out.push(Variant {
@@ -408,13 +532,19 @@ pub fn decode_variants_with_profile(
             if !step_maybe_applicable(step, &parent_profile, config.min_encoded_run) {
                 continue;
             }
-            let Some(Decoded { bytes: decoded, .. }) = apply_step_with_profile(
+            let Some(Decoded {
+                bytes: decoded,
+                splices,
+                overflow,
+            }) = apply_step_with_profile(
                 step,
                 &out[idx].bytes,
                 &parent_profile,
                 config.min_encoded_run,
                 false,
-            ) else {
+                track,
+            )
+            else {
                 continue;
             };
             if decoded.is_empty() || decoded == input || decoded == out[idx].bytes {
@@ -430,6 +560,11 @@ pub fn decode_variants_with_profile(
             let mut path = out[idx].path.clone();
             path.push(step);
             bytes_left -= decoded.len();
+            let carried = match (&changes[idx], overflow) {
+                (Some(parent), false) => Some(Changes::new(Some((idx, parent)), &splices)),
+                _ => None,
+            };
+            changes.push(carried);
             let next_idx = out.len();
             profiles.push(ByteProfile::of(&decoded));
             out.push(Variant {
@@ -458,6 +593,7 @@ pub fn decode_variants_with_profile(
     DecodeResult {
         variants: out,
         profiles,
+        changes,
         over_budget,
     }
 }
@@ -481,7 +617,7 @@ fn leaf_has_further_decode(
         }
         *work_left -= leaf.len();
         if let Some(Decoded { bytes: more, .. }) =
-            apply_step_with_profile(probe_step, leaf, lprof, min_encoded_run, false)
+            apply_step_with_profile(probe_step, leaf, lprof, min_encoded_run, false, 0)
             && !more.is_empty()
             && more != leaf
         {
@@ -499,9 +635,11 @@ fn apply_step_with_profile(
     profile: &ByteProfile,
     min_run: usize,
     record: bool,
+    track: usize,
 ) -> Option<Decoded> {
     let out = Out {
         record,
+        track,
         ..Out::default()
     };
     match step {
@@ -526,7 +664,7 @@ pub fn span_map(
     let mut steps = Vec::with_capacity(path.len());
     for &step in path {
         let profile = ByteProfile::of(&bytes);
-        let d = apply_step_with_profile(step, &bytes, &profile, config.min_encoded_run, true)?;
+        let d = apply_step_with_profile(step, &bytes, &profile, config.min_encoded_run, true, 0)?;
         steps.push(d.splices);
         bytes = d.bytes;
     }
@@ -871,6 +1009,20 @@ fn nul_interleaved_run_end(input: &[u8], start: usize) -> Option<usize> {
     None
 }
 
+/// The bytes that can start a replacement of [`decode_unicode_escapes_with_profile`]:
+/// a UTF-7 shift, the lead bytes of the overlong and confusable forms, and `\`.
+/// Every other byte is copied as it is.
+const ESCAPE_LEADS: [bool; 256] = {
+    let mut table = [false; 256];
+    let leads = [b'+', b'\\', 0xc0, 0xc1, 0xe0, 0xe2, 0xe3, 0xef, 0xf0];
+    let mut k = 0;
+    while k < leads.len() {
+        table[leads[k] as usize] = true;
+        k += 1;
+    }
+    table
+};
+
 fn decode_unicode_escapes_with_profile(
     input: &[u8],
     profile: &ByteProfile,
@@ -919,8 +1071,11 @@ fn decode_unicode_escapes_with_profile(
         let mut oct_count = 0usize;
         let mut k = 0usize;
         while k + 3 < input.len() && oct_count < 3 {
-            if input[k] == b'\\'
-                && matches!(input[k + 1], b'0'..=b'3')
+            let Some(skip) = find_byte(&input[k..input.len() - 3], b'\\') else {
+                break;
+            };
+            k += skip;
+            if matches!(input[k + 1], b'0'..=b'3')
                 && matches!(input[k + 2], b'0'..=b'7')
                 && matches!(input[k + 3], b'0'..=b'7')
             {
@@ -935,7 +1090,14 @@ fn decode_unicode_escapes_with_profile(
 
     let mut i = 0;
     while i < input.len() {
-        let b = input[i];
+        let j = position_in(&ESCAPE_LEADS, &input[i..]).map_or(input.len(), |k| i + k);
+        if let Some(v) = out.as_mut() {
+            v.extend_from_slice(&input[i..j]);
+        }
+        i = j;
+        let Some(&b) = input.get(i) else {
+            break;
+        };
         // RFC 2152 UTF-7 shift sequences (`+<modified-b64>-`, e.g. `+ADw-` or full
         // `+ADwAcwBjAHIAaQBwAHQAPg-...-` UTF-16BE blocks) (#161).
         if has_plus
@@ -1519,18 +1681,25 @@ fn decode_base64_runs(input: &[u8], min_run: usize, mut out: Out) -> Option<Deco
         return None;
     }
     let mut i = 0usize;
+    // A run of `min_run` bytes, its padding among them, has at least this
+    // many data characters, so it covers one of every such stride of bytes.
+    let stride = min_run.saturating_sub(2).max(1);
+    // Bytes of `input` already in the output.
+    let mut copied = 0usize;
 
     // Scan Base64 runs where `=` is ONLY allowed as 1–2 trailing padding bytes
     // (never gluing `data=` onto a following Base64 value, #161).
-    while i < input.len() {
-        if !is_b64_data_char(input[i]) {
-            if let Some(v) = out.as_mut() {
-                v.push(input[i]);
-            }
-            i += 1;
+    while i + stride <= input.len() {
+        let probe = i + stride - 1;
+        if !is_b64_data_char(input[probe]) {
+            i = probe + 1;
             continue;
         }
-        let start = i;
+        let mut start = probe;
+        while start > i && is_b64_data_char(input[start - 1]) {
+            start -= 1;
+        }
+        i = probe + 1;
         while i < input.len() && is_b64_data_char(input[i]) {
             i += 1;
         }
@@ -1544,14 +1713,15 @@ fn decode_base64_runs(input: &[u8], min_run: usize, mut out: Out) -> Option<Deco
         if run.len() >= min_run
             && let Some(decoded) = decode_b64_run_or_subruns(run, min_run)
         {
+            if let Some(v) = out.as_mut() {
+                v.extend_from_slice(&input[copied..start]);
+            }
             out.put(input, start..i, &decoded);
-            continue;
-        }
-        if let Some(v) = out.as_mut() {
-            v.extend_from_slice(run);
+            copied = i;
         }
     }
-    if out.buf.is_some() {
+    if let Some(v) = out.as_mut() {
+        v.extend_from_slice(&input[copied..]);
         return out.finish();
     }
     // The folded lines decode as one value: one splice for all of it.
@@ -1562,7 +1732,11 @@ fn decode_base64_runs(input: &[u8], min_run: usize, mut out: Out) -> Option<Deco
         dst_start: 0,
         dst_end: bytes.len(),
     }];
-    Some(Decoded { bytes, splices })
+    Some(Decoded {
+        bytes,
+        splices,
+        overflow: false,
+    })
 }
 
 fn decode_hex_text(run: &[u8], has_prefix: bool) -> Option<Vec<u8>> {
@@ -1596,11 +1770,25 @@ fn decode_hex_text(run: &[u8], has_prefix: bool) -> Option<Vec<u8>> {
         out.push(byte);
         k += 2;
     }
-    if (has_prefix || alpha >= 3) && !out.is_empty() && printable * 20 >= out.len() * 19 {
+    if !out.is_empty()
+        && printable * 20 >= out.len() * 19
+        && (has_prefix || alpha >= 3 || holds_encoding(&out))
+    {
         Some(out)
     } else {
         None
     }
+}
+
+/// Whether `text` is itself encoded: a character reference, a numeric escape
+/// or a percent triplet, which need hold no letter of their own (#161).
+/// Plain digits are not, so a decimal number is not read as hex.
+fn holds_encoding(text: &[u8]) -> bool {
+    text.windows(2)
+        .any(|w| w == b"&#" || (w[0] == b'\\' && w[1].is_ascii_digit()))
+        || text
+            .windows(3)
+            .any(|w| w[0] == b'%' && is_hex(w[1]) && is_hex(w[2]))
 }
 
 #[inline]
@@ -1637,6 +1825,18 @@ fn decode_spaced_hex_runs(input: &[u8], mut out: Out) -> Option<Decoded> {
     }
     let mut i = 0usize;
     while i < input.len() {
+        // A run's first pair is followed by a space: skip to the next such.
+        let next = input
+            .get(i + 2..)
+            .and_then(|rest| find_byte(rest, b' '))
+            .map_or(input.len(), |k| i + k);
+        if let Some(v) = out.as_mut() {
+            v.extend_from_slice(&input[i..next]);
+        }
+        i = next;
+        if i >= input.len() {
+            break;
+        }
         if i + 2 < input.len()
             && is_hex(input[i])
             && is_hex(input[i + 1])
@@ -1667,7 +1867,11 @@ fn decode_spaced_hex_runs(input: &[u8], mut out: Out) -> Option<Decoded> {
                     j += 1;
                 }
             }
-            if !bad && decoded.len() >= 8 && alpha >= 3 && printable * 20 >= decoded.len() * 19 {
+            if !bad
+                && decoded.len() >= 8
+                && printable * 20 >= decoded.len() * 19
+                && (alpha >= 3 || holds_encoding(&decoded))
+            {
                 out.put(input, run_start..j, &decoded);
                 i = j;
                 continue;

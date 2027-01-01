@@ -97,7 +97,7 @@ hand the router a `Request`; the router's `Response` goes back the same way.
 3. **One limits struct.** Header bytes, field-section size, number of
    fields, body size, streams per connection, frame sizes, timeouts:
    `limits::Limits`, filled once from the gateway's `[edge]` configuration
-   (`edge_limits` in `crates/wafi-core/src/edge.rs`) and passed to every
+   (`edge_limits` in `crates/wafi-core/src/edge/limits.rs`) and passed to every
    driver. A limit means the same thing in every version.
 4. **One error taxonomy.** A malformed message, a limit exceeded or a
    timeout is one `error::Kind`. Each driver maps it to its wire: a 4xx and
@@ -114,6 +114,19 @@ hand the router a `Request`; the router's `Response` goes back the same way.
    flow control, keep-alive, GOAWAY, timeouts and backpressure. Each
    server driver hands the router the same shape and takes the same
    response back.
+   - **A client that goes away ends its response at once**, in every
+     version: the response body is dropped, and with it the upstream a
+     proxy relays it from, instead of at the next write, which for
+     server-sent events may be a minute away. h2 sees the stream reset or
+     the connection end; h3 watches the stream's `STOP_SENDING` and the
+     connection while the response is produced; h1 reads the client's
+     side while it waits for the next frame of a response body (the end of
+     the stream or an error means the client is gone; as nginx reads it,
+     a client that shut only its sending side is gone too; bytes of a
+     pipelined next request are kept, up to 64 KiB, and served after).
+     Tests: `h1_client_gone` (wafi-http) and `client_gone` (wafi-gateway:
+     an event stream through the proxy over h1, h2 and h3, whose upstream
+     connection closes within a second of its client).
 7. **Extensions sit on the model, not on a version.** WebSocket
    (`ws`: RFC 6455 over an HTTP/1.1 Upgrade, RFC 8441 extended CONNECT over
    h2, RFC 9220 over h3), server-sent events (`sse`) and the WHATWG URL
@@ -137,7 +150,7 @@ All in `crates/wafi-http/src/` unless named otherwise.
 | `router.rs`, `body.rs`, `buf.rs`, `headers.rs`, `ws.rs`, `sse.rs`, `url.rs` | the router, bodies, connection buffers, zero-copy field slicing, WebSocket, SSE, WHATWG URLs |
 | `simd.rs` | byte-scanning kernels (control bytes, field values, HTTP/2 field names, JSON log escapes), with a portable fallback (`WAFI_SIMD=portable`) |
 | `verifier.rs` | the platform certificate verifier, built once and shared by every TLS client |
-| `crates/wafi-core/src/edge.rs` | accepts TCP connections, terminates TLS (rustls, or kernel TLS after the handshake: `ktls.rs`), picks h1 or h2 by ALPN or the HTTP/2 preface |
+| `crates/wafi-core/src/edge.rs`, `edge/` | accepts TCP connections, terminates TLS (rustls, or kernel TLS after the handshake: `ktls.rs`), picks h1 or h2 by ALPN or the HTTP/2 preface |
 | `crates/wafi-core/src/http3.rs` | binds the UDP socket and quinn; serves through `server::h3` |
 
 ## What stays version-specific, on purpose
@@ -164,7 +177,7 @@ All in `crates/wafi-http/src/` unless named otherwise.
 ## How HTTP/2 runs a connection's streams
 
 Each HTTP/2 stream's handler and response body are a future that the
-connection's task polls itself (`DriverSlot` in `server/h2.rs`), not a
+connection's task polls itself (`DriverSlot` in `server/h2/conn.rs`), not a
 separately spawned task with a response channel:
 
 - Each driver slot has its own waker: a wake queues the slot and wakes the
@@ -198,12 +211,49 @@ The streams of one connection share its thread. The gateway runs one
 single-threaded runtime per core (`edge.per_core_runtime`, on by default),
 where a spawned stream task ran on the connection's thread anyway.
 
+## Connections: stalls, caps and early hints
+
+- **A client holding a response back** (`server/h2/stall.rs`): while a
+  stream's window, the connection's window or the socket keeps response
+  bytes from going out, a clock runs, and each `send_timeout` the client
+  must have taken `min_send_rate` bytes a second. Only the client's part is
+  timed, so event streams need no exemption. HTTP/1.1 (the edge's
+  connection sweep; `server/stall.rs` on the router and redirect listeners)
+  and HTTP/3 bound each write instead: their flow control gives the server
+  no finer grain that a trickling client could exploit.
+- **Caps per connection** (`limits.max_requests_per_connection`,
+  `max_connection_age`): a graceful close in each version's own form, with
+  no deadline on the requests in flight (a process drain still has one).
+- **103 Early Hints** (`early_hints.rs`): the HTTP/1.1 client hands an
+  upstream's 103 to the sink the HTTP/2 or HTTP/3 server put in the request;
+  only `Link` fields pass, at most 4 responses of 8 KiB. HTTP/1.1 clients get
+  none, as many mishandle interim responses (nginx advises the same). gRPC
+  upstreams (HTTP/2) send none.
+- **Priorities** (RFC 9218, `priority.rs`): the `priority` request header,
+  the origin's `priority` response header over it, and HTTP/2's
+  PRIORITY_UPDATE (kept for streams not yet open, at most
+  `max_concurrent_streams`, each metered as a control frame). HTTP/2 writes
+  response heads as they come and data most urgent first, the
+  non-incremental stream of the lowest ID alone and incremental ones in
+  turn; with no signal on a connection it takes turns as before. HTTP/3
+  maps urgency to QUIC send priority from the headers (PRIORITY_UPDATE on
+  the control stream is ignored). RFC 7540's priority tree is ignored.
+- **Not done: a QPACK dynamic table.** HTTP/2 has HPACK's table; over
+  HTTP/3 the static table and Huffman coding already cover the common
+  fields, and a table would let one stream's header block wait on another's
+  encoder instructions (blocked streams) and add per-connection memory an
+  attacker fills. It saves bytes only on repeated long values (cookies,
+  user agents) of requests on one connection; revisit if HTTP/3 header bytes
+  show in measurements.
+- **Not done: HTTP/3 to upstreams.** Upstreams are a network hop away, where
+  QUIC's advantages over HTTP/2 are small.
+
 ## How it is proven
 
 - L0: differential tests against the replaced `http`, `http-body` and
   `http-body-util` crates (`crates/wafi-http-types/tests`).
 - L1: fuzz targets per codec; HPACK and QPACK against their RFC examples.
-- L2: `crates/wafi-http/tests/cross_version.rs`. One table of requests goes
+- L2: `crates/wafi-http/tests/it/cross_version.rs`. One table of requests goes
   through the h1, h2 and h3 servers, each written by hand in that
   version's wire format: valid requests, malformed fields and targets,
   `Host`/authority cases, `Content-Length`, CONNECT and OPTIONS forms,

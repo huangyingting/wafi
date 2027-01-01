@@ -71,6 +71,9 @@ pub struct RuleStats {
 impl RuleStats {
     /// Count a hit of a rule (`kind`: waf, rule).
     pub fn record(&self, kind: &str, rule: &str, hit: &Hit<'_>) {
+        // The console shows the paths: without their session IDs.
+        let path = super::audit::redacted_path(hit.path);
+        let path = path.as_ref();
         let mut e = self
             .rules
             .entry((kind.to_string(), rule.to_string()))
@@ -83,7 +86,7 @@ impl RuleStats {
         }
         e.last = wafi_common::util::unix_now() as u64;
         count(&mut e.sites, hit.site);
-        count(&mut e.paths, hit.path);
+        count(&mut e.paths, path);
         for variable in hit.variables {
             count(&mut e.variables, variable);
             let place = (
@@ -93,10 +96,10 @@ impl RuleStats {
             );
             if let Some((n, paths)) = e.places.get_mut(&place) {
                 *n += 1;
-                count(paths, hit.path);
+                count(paths, path);
             } else if e.places.len() < KEEP * 4 {
                 e.places
-                    .insert(place, (1, BTreeMap::from([(hit.path.to_string(), 1)])));
+                    .insert(place, (1, BTreeMap::from([(path.to_string(), 1)])));
             }
         }
         if !hit.request_id.is_empty() {
@@ -193,6 +196,30 @@ impl RuleStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_are_kept_without_their_secrets() {
+        let stats = RuleStats::default();
+        stats.record(
+            "waf",
+            "942100",
+            &Hit {
+                site: "app",
+                route: None,
+                path: "/a;jsessionid=S3CR3T/b",
+                blocked: true,
+                request_id: "r1",
+                variables: &["ARGS:q"],
+            },
+        );
+        for listed in [
+            stats.list().to_string(),
+            json!(stats.suggestions(None)).to_string(),
+        ] {
+            assert!(listed.contains("/a;jsessionid=[redacted]/b"), "{listed}");
+            assert!(!listed.contains("S3CR3T"), "{listed}");
+        }
+    }
 
     #[test]
     fn hits_are_counted_and_grouped() {

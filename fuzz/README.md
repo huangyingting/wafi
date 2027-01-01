@@ -13,18 +13,25 @@ cargo install cargo-fuzz             # once; targets need a nightly toolchain
 fuzz/run.sh 60                       # every target, a minute each
 fuzz/run.sh 600 yaml json_schema     # some, longer
 JOBS=8 fuzz/run.sh 3600              # 8 processes per target, on a big machine
-JOBS=8 AT_ONCE=6 fuzz/vm.sh start fuzz1 Standard_D48s_v5 3600   # on a throwaway Azure Spot VM
-DAILY_FUZZ_SECONDS=600 scripts/dev/daily.sh fuzz                 # the daily run's fuzzing, on the build VM
+# A long campaign on a fuzz machine (48 cores; docs/development/machines.md), its
+# failing inputs, logs and corpora in the job's results (scripts/dev/machine fetch <job id>):
+scripts/dev/machine run --class fuzz --priority batch --env JOBS=8 --env AT_ONCE=6 \
+  --persist fuzz-corpus=fuzz/corpus --results fuzz/artifacts --results fuzz/logs -- fuzz/run.sh 3600
+# The daily run's fuzzing alone, ten minutes per target (testing.md, layer 2):
+scripts/dev/machine run --class fuzz --priority batch --env DAILY_FUZZ_SECONDS=600 \
+  --persist fuzz-corpus=fuzz/corpus --persist fuzz-corpus-http=crates/wafi-http/fuzz/corpus --results daily -- scripts/dev/daily.sh daily fuzz
 cargo +nightly fuzz run yaml fuzz/corpus/yaml fuzz/seeds/yaml   # one, by hand
 ```
 
+- **Dictionaries**: `dict/<target>.dict`, where there is one, gives libFuzzer
+  the words its input is made of; `run.sh` passes it.
 - **Seeds** are in `seeds/<target>` (small, kept in the repository).
   Differential targets use the seeds of the target they compare (`diff_yaml`
   uses `seeds/yaml`). An input that once failed is kept there too, once
   its bug (or the target's) is fixed, under a name saying what it found
   (`seeds/inspect_ir/cookie-stand-in-code-point-1`), so every run tries it
   again; the fix itself gets a regression test in its crate.
-- **Corpora** grow in `corpus/<target>` (not kept). `run.sh` minimises a
+- **Corpora** grow in `corpus/<target>` (not in the repository; a machine job keeps them with `--persist`). `run.sh` minimises a
   corpus past `CORPUS_MAX_MB` (64) before fuzzing it, keeping only the
   inputs that reach code the others do not (libFuzzer's `-merge=1`, as
   `cargo fuzz cmin`); `CMIN=always` minimises every corpus (the daily and
@@ -36,10 +43,10 @@ cargo +nightly fuzz run yaml fuzz/corpus/yaml fuzz/seeds/yaml   # one, by hand
   both workspaces on GitHub's runners, 10 minutes each, in shards whose
   corpora the Actions cache keeps between nights; a failing input is
   uploaded as the run's artifact `fuzz-failures-<workspace>-<shard>`.
-  `scripts/dev/daily.sh fuzz` does the same on the build VM, by hand: every
-  target at once for 30 minutes, corpora kept in the VM's
-  `~/persist/fuzz-corpus/`, failing inputs run again alone and saved in
-  `~/wafi-work/reports/daily/<date>/fuzz/`. Both run the codec targets a
+  `scripts/dev/daily.sh <out> fuzz` does the same as a job on a fuzz
+  machine, by hand: every target at once for 30 minutes, failing inputs
+  run again alone and saved in `<out>/fuzz/`, the corpora kept across
+  machines by the job's `--persist`. Both run the codec targets a
   second time at `WAFI_SIMD=portable`, as `run.sh` always does
   ([build-and-rigs.md](../docs/development/build-and-rigs.md#the-daily-run)).
 
@@ -75,6 +82,7 @@ nothing hangs or exhausts memory). Each also checks:
 | `grammar_match` | any bytes through the shipped declarative specs (wafi-semantic's LDAP and XPath) | a span lies in the input; the languages together judge as each alone; prefilters never change a verdict; a finding behind a little harmless padding stays a finding (or the inspection says it is incomplete) behind a lot of it |
 | `multi_literal` | string sets and a text (NUL-separated; the first byte picks case folding and DFA, NFA or a hybrid) | all strings found and the first one found are what a naive search finds |
 | `waf_request` | whole requests (request line, headers, body) through the gateway's rules (OWASP CRS, `third_party/coreruleset`, the gateway's tuning) | an intervention's status is a status |
+| `waf_reencode` | a value, sent as a parameter and as a file name in every spelling an application reads alike (query, form, multipart, JSON, XML), through the gateway's default rules | what one spelling is refused for, every spelling of its kind is ([testing.md](../docs/development/testing.md#bypasses-by-re-encoding)) |
 | `form` | query strings and form bodies through serde (`wafi_common::form`) | pairs written and read back are the same |
 | `xml` | the WAF's XML body reader (`wafi_inspect::xml`, re-exported by wafi-modsec) | each event takes input forward; attribute values normalise or fail cleanly |
 | `inspect_ir` | whole requests through wafi-inspect's IR | every part within its budgets; arguments, body error and cookies as wafi-modsec's request model reads them from the same text |
@@ -85,6 +93,14 @@ nothing hangs or exhausts memory). Each also checks:
 | `tar` | the tar reader (`wafi_common::tar`, for CRS releases) | an entry's data never exceeds its size |
 | `x509` | DER certificates (`wafi_core::x509`, ACME renewals and client certificates) | a parsed certificate answers every question |
 | `http_uri` | request targets: wafi-http-types' `Uri` against the `http` crate | equal parts and text, but for the one deliberate difference (`"<>` percent-encoded) |
+| `l4_postgres`, `l4_mysql`, `l4_redis`, `l4_ssh` | client and server reads through the layer-4 proxies' pre-connect stage and inspectors (`wafi_core::l4_protocols`), under a fuzz-chosen policy | splitting the reads changes nothing that reaches either peer; a blocked statement or command never reaches the server; an accepted SSH banner is one line the policy allows |
+| `l4_mongodb`, `l4_mqtt` | the same, through the MongoDB and MQTT inspectors | splitting the reads changes nothing that reaches either peer; a blocked or read-only command and a publish outside the topic list never reach the server |
+| `sql_lex` | SQL text, by the proxies' statement lexer in both dialects | the same verbs each time, upper case, no more than one per byte |
+| `proxy_proto` | PROXY protocol v1 and v2 headers (`proxy_proto::read_header`) in fuzz-chosen reads | exactly the header is consumed; parsed alone it gives the same answer; a v1 address written again reads back |
+| `jwt` | bearer JWTs through `wafi_auth`'s validator (keys preloaded, `--features test-hooks`) and the unsigned-token detector | only a token the provider's key signed passes, unexpired and with its scope; an accepted token is not called unsigned |
+| `csp_report` | browser CSP violation reports, both formats (`security::client_scripts::parse`) | bounded; no query, fragment or credentials kept |
+| `login_fields` | usernames and passwords from form, JSON and multipart login bodies (`--features test-hooks`) | what is read is what a plain form or JSON reader reads; a field given twice reads as nothing |
+| `selector` | `x-wafi-selector` readers (query, form, header, JSON, XML-RPC, SOAP) with any Content-Type | at most 8 bounded values; a clean reading holds every occurrence |
 | `diff_codecs` | against hex, base64, percent-encoding, form_urlencoded | |
 | `diff_json` | against serde_json | |
 | `diff_yaml` | against serde_yaml | |
@@ -101,7 +117,7 @@ nothing hangs or exhausts memory). Each also checks:
 The HTTP/1.1 and HTTP/2 codecs and drivers have their own cargo-fuzz
 workspace, `crates/wafi-http/fuzz` (`fuzz_h1_request`, `fuzz_h1_response`,
 `fuzz_h1_chunked`, `fuzz_h1_server`, `fuzz_h2_frame`, `fuzz_hpack`,
-`fuzz_h2_server`, `fuzz_h2_client`, `fuzz_router_sse_simd`), run by the
+`fuzz_h2_server`, `fuzz_h2_client`, `fuzz_h3_server`, `fuzz_router_sse_simd`), run by the
 same script: `FUZZ_DIR=crates/wafi-http/fuzz fuzz/run.sh <seconds>
 [target...]`. The nightly run fuzzes both workspaces.
 

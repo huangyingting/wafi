@@ -4,7 +4,9 @@
 # resolve to 127.0.0.1) and takes the dns-01 TXT records.
 #
 #   tls-alpn-01, http-01, dns-01 with a wildcard, on-demand (allow list, ask
-#   service, refusal), and the certificate cache across a restart.
+#   service, refusal), the certificate cache across a restart, a certificate
+#   profile, renewal when the CA's renewal information says so (RFC 9773),
+#   and external account binding.
 #
 #   cargo build --release -p wafi-gateway && scripts/test/acme-pebble-check.sh
 set -euo pipefail
@@ -161,4 +163,65 @@ got=$(san 5001 evil.wafi.test)
 grep -q "evil.wafi.test is not allowed on demand" "$WORK/gateway-ondemand.log" || fail "no refusal logged for evil.wafi.test"
 stop
 echo "ok: on-demand certificates (allow list, ask service, refusal)"
+
+# pebble <config file in the container> [a file to put there]
+pebble() {
+  docker rm -f wafi-pebble >/dev/null
+  docker create --name wafi-pebble --network host -e PEBBLE_VA_NOSLEEP=1 "$PEBBLE" \
+    -config "$1" -strict=false -dnsserver 127.0.0.1:8053 >/dev/null
+  [ -z "${2:-}" ] || docker cp "$2" "wafi-pebble:$1" >/dev/null
+  docker start wafi-pebble >/dev/null
+  until curl -sk https://localhost:14000/dir >/dev/null; do sleep 0.5; done
+}
+
+# --- a profile, and renewal when the CA says so. Certificates of the "tiny"
+# profile live 300 s: a renewal asked for at once comes 30 s after issue.
+cid=$(docker create "$PEBBLE")
+docker cp "$cid:/test/config/pebble-config.json" "$WORK/pebble-config.json" >/dev/null
+docker rm "$cid" >/dev/null
+python3 -I - "$WORK/pebble-config.json" <<'EOF'
+import json, sys
+config = json.load(open(sys.argv[1]))
+config["pebble"]["profiles"]["tiny"] = {"description": "300 s", "validityPeriod": 300}
+json.dump(config, open(sys.argv[1], "w"))
+EOF
+pebble /test/config/wafi.json "$WORK/pebble-config.json"
+ari_site='
+[[sites]]
+name = "ari"
+hosts = ["ari.wafi.test"]
+kind = "llm"'
+gateway ari 127.0.0.1:5001 'profile = "tiny"' "$ari_site"
+wait_for 5001 ari.wafi.test "DNS:ari.wafi.test"
+stop
+python3 -I - "$WORK/acme-ari/certs/ari.wafi.test.pem" > "$WORK/renew.json" <<'EOF'
+import json, re, sys
+leaf = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----\n", open(sys.argv[1]).read(), re.S)
+window = {"suggestedWindow": {"start": "2000-01-01T00:00:00Z", "end": "2000-01-02T00:00:00Z"}}
+print(json.dumps({"certificate": leaf.group(0), "ariResponse": json.dumps(window)}))
+EOF
+curl -skf -X POST --data-binary @"$WORK/renew.json" https://localhost:15000/set-renewal-info/ >/dev/null \
+  || fail "Pebble refused the renewal information"
+gateway ari 127.0.0.1:5001 'profile = "tiny"' "$ari_site"
+renewed=
+for _ in $(seq 1 150); do
+  [ "$(grep -c 'certificate issued' "$WORK/gateway-ari.log")" = 2 ] && renewed=1 && break
+  sleep 1
+done
+[ -n "$renewed" ] || fail "the certificate the CA wants replaced was not renewed"
+stop
+echo "ok: certificate profile and renewal information"
+
+# --- external account binding (the MAC key of Pebble's own test config)
+pebble /test/config/pebble-config-external-account-bindings.json
+printf '%s\n' 'zWNDZM6eQGHWpSRTPal5eIUYFTu7EajVIoguysqZ9wG44nMEtx3MUAsUDkMTQ12W' > "$WORK/eab.key"
+eab_site='
+[[sites]]
+name = "eab"
+hosts = ["eab.wafi.test"]
+kind = "llm"'
+gateway eab 127.0.0.1:5001 "eab = { kid = \"kid-1\", hmac_key_file = \"$WORK/eab.key\" }" "$eab_site"
+wait_for 5001 eab.wafi.test "DNS:eab.wafi.test"
+stop
+echo "ok: external account binding"
 echo "PASS"

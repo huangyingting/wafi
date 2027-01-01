@@ -3,7 +3,9 @@
 //! separators, and NUL truncation, then checks root escapes and sensitive
 //! target paths.
 
-use crate::profile::{ByteClass, ByteProfile, contains_ci, find_byte, find_ci, head_tail_slices};
+use crate::profile::{
+    ByteClass, ByteProfile, contains_ci, find_byte, head_tail_slices, position_in,
+};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
@@ -23,16 +25,29 @@ fn has_ntfs_ads(bytes: &[u8]) -> bool {
         b":$bitmap",
         b":$attribute_list",
     ];
-    for m in ADS_MARKERS {
-        if let Some(pos) = find_ci(bytes, m) {
-            // Must follow a filename character (not a standalone marker).
-            if pos > 0
-                && (bytes[pos - 1].is_ascii_alphanumeric()
-                    || matches!(bytes[pos - 1], b'.' | b'_' | b'-'))
+    // Every marker starts with `:`, and only each one's first occurrence
+    // counts: one pass over the colons.
+    let mut seen = [false; ADS_MARKERS.len()];
+    let mut i = 0;
+    while let Some(k) = find_byte(&bytes[i..], b':') {
+        let pos = i + k;
+        for (m, seen) in ADS_MARKERS.iter().zip(&mut seen) {
+            if !*seen
+                && bytes
+                    .get(pos..pos + m.len())
+                    .is_some_and(|at| at.eq_ignore_ascii_case(m))
             {
-                return true;
+                *seen = true;
+                // Must follow a filename character (not a standalone marker).
+                if pos > 0
+                    && (bytes[pos - 1].is_ascii_alphanumeric()
+                        || matches!(bytes[pos - 1], b'.' | b'_' | b'-'))
+                {
+                    return true;
+                }
             }
         }
+        i = pos + 1;
     }
     false
 }
@@ -93,6 +108,19 @@ struct Normalized {
 /// Decode up to two rounds of `%XX` / `%uXXXX` (handling overlong UTF-8,
 /// IIS malformed overlong `%c0%2e`/`%c1%1c`, 3-byte `%e0%80%af`, and Unicode
 /// confusable slash/dot encodings) and truncate at NUL.
+/// The bytes [`normalize`]'s pass over raw bytes acts on (NUL, `\`, the
+/// leads of overlong and confusable sequences); the runs between are copied.
+const RAW_PASS_BYTES: [bool; 256] = {
+    let mut table = [false; 256];
+    let bytes = [0u8, b'\\', 0xc0, 0xc1, 0xe0, 0xe2, 0xef, 0xf0];
+    let mut k = 0;
+    while k < bytes.len() {
+        table[bytes[k] as usize] = true;
+        k += 1;
+    }
+    table
+};
+
 fn normalize(input: &[u8], has_percent: bool) -> Normalized {
     let mut owned: Option<Vec<u8>> = None;
     let mut had_encoded_path_char = false;
@@ -287,6 +315,12 @@ fn normalize(input: &[u8], has_percent: bool) -> Normalized {
     let mut cleaned = Vec::with_capacity(cur.len());
     let mut i = 0;
     while i < cur.len() {
+        let run = position_in(&RAW_PASS_BYTES, &cur[i..]).unwrap_or(cur.len() - i);
+        cleaned.extend_from_slice(&cur[i..i + run]);
+        i += run;
+        if i == cur.len() {
+            break;
+        }
         if cur[i] == 0 {
             had_nul = true;
             // NUL-split traversal smuggling (`.%00./`, `/%00../`): skip NUL between
@@ -461,7 +495,11 @@ fn is_windows_drive(bytes: &[u8]) -> bool {
 fn has_lfi_wrapper(bytes: &[u8]) -> bool {
     let mut i = 0;
     while i + 2 < bytes.len() {
-        if bytes[i] == b':' && bytes[i + 1] == b'/' && bytes[i + 2] == b'/' {
+        let Some(k) = find_byte(&bytes[i..bytes.len() - 2], b':') else {
+            break;
+        };
+        i += k;
+        if bytes[i + 1] == b'/' && bytes[i + 2] == b'/' {
             let prefix = &bytes[..i];
             let suffix = &bytes[i + 3..];
             if ends_with_ci(prefix, b"php") {

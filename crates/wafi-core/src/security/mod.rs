@@ -3,11 +3,21 @@
 //! tuning and a security audit log. The policy file and WAF rules reload
 //! while the gateway runs.
 
+mod client_ip;
+mod enforcement;
+mod observation;
+mod tasks;
+pub use client_ip::ClientIp;
+
+pub mod alerting;
+pub mod analytics;
 pub mod antivirus;
 pub mod audit;
 pub mod behavior;
 pub mod bots;
 pub mod challenge;
+pub mod client_scripts;
+pub mod collections;
 pub mod consistency;
 pub mod counter;
 pub mod detectors;
@@ -16,7 +26,10 @@ pub mod export;
 pub mod feeds;
 pub mod geo;
 pub mod ipset;
+#[allow(unsafe_code)]
 pub mod ja4;
+pub mod leaked;
+pub mod logins;
 pub mod patches;
 pub mod policy;
 pub mod profiles;
@@ -24,32 +37,31 @@ pub mod reputation;
 pub mod rule_stats;
 pub mod shared;
 pub mod state;
+pub mod stuffing;
 pub mod under_attack;
 pub mod volumetric;
 pub mod waf_tuning;
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use anyhow::Context;
 use wafi_common::current::{Current, CurrentOption};
-use wafi_http_types::{HeaderMap, HeaderName};
+use wafi_http_types::HeaderMap;
 
 use self::audit::{AuditLog, SecurityEvent};
 use self::bots::{Dns, DnsChecks};
 use self::challenge::Challenger;
 use self::feeds::Feeds;
 use self::geo::GeoInfo;
-use self::ipset::IpSet;
 use self::ja4::Ja4Registry;
 use self::policy::{Action, Facts, Policy, PolicyFile};
 use self::state::State;
 use crate::config::Config;
 use crate::metrics::Metrics;
-use crate::paths::PathCase;
 use crate::waf::Waf;
 
 /// What the edge learned about a request, available to later stages as a
@@ -69,6 +81,8 @@ pub struct RequestContext {
     pub h2: Option<Arc<str>>,
     /// The request's trace (tracing on).
     pub trace_id: Option<String>,
+    /// A tap site's mirrored request: judged, never refused or counted.
+    pub tap: bool,
 }
 
 impl Default for RequestContext {
@@ -83,6 +97,7 @@ impl Default for RequestContext {
             ja4: None,
             h2: None,
             trace_id: None,
+            tap: false,
         }
     }
 }
@@ -114,96 +129,6 @@ pub enum Decision {
 /// Rule matches recorded without a decision (log actions, dry runs).
 /// (rule, action, source).
 pub type Notes = Vec<(String, &'static str, &'static str)>;
-
-/// Resolves the real client behind trusted proxies.
-pub struct ClientIp {
-    pub(crate) trusted: IpSet,
-    header: HeaderName,
-    required: Option<(HeaderName, Vec<String>)>,
-}
-
-impl ClientIp {
-    pub fn from_config(config: &Config) -> anyhow::Result<Self> {
-        let edge = &config.edge;
-        let mut entries: Vec<&str> = edge.trusted_proxies.iter().map(String::as_str).collect();
-        if config.trust_loopback_forwarded_for {
-            entries.extend(["127.0.0.0/8", "::1"]);
-        }
-        let trusted = IpSet::parse(entries).context("edge.trusted_proxies")?;
-        let header = HeaderName::try_from(edge.client_ip_header.to_ascii_lowercase())
-            .context("edge.client_ip_header")?;
-        let required = edge
-            .require_header
-            .as_ref()
-            .map(|r| {
-                Ok::<_, anyhow::Error>((
-                    HeaderName::try_from(r.name.to_ascii_lowercase())
-                        .context("edge.require_header.name")?,
-                    r.values.clone(),
-                ))
-            })
-            .transpose()?;
-        Ok(Self {
-            trusted,
-            header,
-            required,
-        })
-    }
-
-    pub fn is_trusted(&self, ip: IpAddr) -> bool {
-        self.trusted.contains(ip)
-    }
-
-    /// The client address: the peer, or for trusted peers the right-most
-    /// untrusted address in the client IP header (proxies append to it).
-    /// Walks strictly right-to-left so client-injected garbage on the left
-    /// (`X-Forwarded-For: invalid, 203.0.113.50`) never causes a fallback to
-    /// the trusted proxy's internal IP.
-    pub fn resolve(&self, peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
-        let peer_ip = peer.ip().to_canonical();
-        if !self.trusted.contains(peer_ip) {
-            return peer_ip;
-        }
-        let values: Vec<&wafi_http_types::HeaderValue> =
-            headers.get_all(&self.header).iter().collect();
-        let mut last_valid: Option<IpAddr> = None;
-        'walk: for value in values.into_iter().rev() {
-            let Ok(text) = value.to_str() else {
-                break 'walk;
-            };
-            for entry in text.rsplit(',') {
-                let entry = entry.trim();
-                // Tolerate "ip:port" and "[v6]:port".
-                let ip = entry
-                    .parse::<IpAddr>()
-                    .ok()
-                    .or_else(|| entry.parse::<SocketAddr>().ok().map(|s| s.ip()));
-                match ip {
-                    Some(ip) => {
-                        let ip = ip.to_canonical();
-                        if !self.trusted.contains(ip) {
-                            return ip;
-                        }
-                        last_valid = Some(ip);
-                    }
-                    None => break 'walk,
-                }
-            }
-        }
-        last_valid.unwrap_or(peer_ip)
-    }
-
-    /// False when `require_header` is configured and the request lacks it.
-    pub fn origin_ok(&self, headers: &HeaderMap) -> bool {
-        match &self.required {
-            None => true,
-            Some((name, values)) => headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| values.iter().any(|allowed| allowed == v)),
-        }
-    }
-}
 
 /// Modification times of the files a policy depends on.
 type Fingerprint = Vec<(PathBuf, Option<SystemTime>, u64)>;
@@ -322,6 +247,9 @@ pub struct Security {
     pub distribution: Option<distribution::Distribution>,
     /// Rule hits, for tuning false positives.
     pub rule_stats: rule_stats::RuleStats,
+    /// The script inventory `client_scripts` reports make (#79).
+    pub client_scripts: client_scripts::Inventory,
+    pub(crate) stuffing: stuffing::Tracker,
     /// Virtual patches in force, and where they are kept.
     pub patches: Current<patches::PatchSet>,
     pub patch_store: patches::PatchStore,
@@ -364,6 +292,7 @@ struct SecurityMetrics {
     signals: wafi_common::metrics::IntCounterVec,
     clients: wafi_common::metrics::IntGauge,
     enforcement: wafi_common::metrics::IntCounterVec,
+    counter_evictions: wafi_common::metrics::IntCounterVec,
     entries: wafi_common::metrics::IntGaugeVec,
     under_attack: wafi_common::metrics::IntGauge,
     nic_rx_bits: wafi_common::metrics::IntGauge,
@@ -416,7 +345,10 @@ impl Security {
             .security
             .redis
             .clone()
-            .map(|r| shared::Shared::new(r, metrics.redis_errors.clone()).map(Arc::new))
+            .map(|r| {
+                let errors = metrics.redis_errors.clone();
+                shared::Shared::new(r, errors, metrics.redis_unshared.clone()).map(Arc::new)
+            })
             .transpose()?;
         let distribution = config.security.policy_file.clone().and_then(|file| {
             distribution::Distribution::new(
@@ -429,6 +361,7 @@ impl Security {
         let audit = AuditLog::spawn(
             config.security.audit_log.clone(),
             export::Exporters::spawn(&config.security.exporters, metrics)?,
+            &config.security.redact,
             metrics.audit_dropped.clone(),
         )?;
         let security = Self {
@@ -439,6 +372,8 @@ impl Security {
             distinct: behavior::DistinctPaths::default(),
             distribution,
             rule_stats: rule_stats::RuleStats::default(),
+            client_scripts: client_scripts::Inventory::open(state_dir.as_deref()),
+            stuffing: stuffing::Tracker::default(),
             patches: Current::from_pointee(patch_set),
             patch_store: match &shared {
                 Some(shared) => patches::PatchStore::Redis(shared.clone()),
@@ -466,6 +401,7 @@ impl Security {
                 signals: metrics.reputation_signals.clone(),
                 clients: metrics.reputation_clients.clone(),
                 enforcement: metrics.enforcement.clone(),
+                counter_evictions: metrics.counter_evictions.clone(),
                 entries: metrics.enforcement_entries.clone(),
                 under_attack: metrics.under_attack.clone(),
                 nic_rx_bits: metrics.nic_rx_bits.clone(),
@@ -476,6 +412,12 @@ impl Security {
             config,
         };
         *security.state.syn_factor.lock().unwrap() = security.policy.load().under_attack.syn_factor;
+        security
+            .state
+            .set_max_keys(security.policy.load().limits.counter_keys);
+        security
+            .distinct
+            .set_max_keys(security.policy.load().limits.counter_keys);
         Ok(security)
     }
 
@@ -579,6 +521,9 @@ impl Security {
             Ok(loaded) => {
                 let rules = loaded.policy.rules.len();
                 *self.state.syn_factor.lock().unwrap() = loaded.policy.under_attack.syn_factor;
+                self.state.set_max_keys(loaded.policy.limits.counter_keys);
+                self.distinct
+                    .set_max_keys(loaded.policy.limits.counter_keys);
                 self.feeds.retain(&loaded.policy.feed_urls);
                 // A site's API protection built anew takes the contract its
                 // peers share (Redis), as at startup.
@@ -625,6 +570,14 @@ impl Security {
                 *self.fingerprint.lock().unwrap() = fingerprint(&paths);
                 self.metrics.reloads.with_label_values(&["error"]).inc();
                 tracing::error!(error = %format!("{e:#}"), "security policy reload failed; keeping the previous policy");
+                // Not the error itself, which may quote the file.
+                self.audit.record(SecurityEvent {
+                    ts: wafi_common::util::unix_now(),
+                    action: "error".into(),
+                    source: "policy_reload".into(),
+                    detail: Some("security policy reload failed".into()),
+                    ..Default::default()
+                });
                 Err(e)
             }
         }
@@ -642,442 +595,6 @@ impl Security {
     /// Replace the resolver used for bot verification and blocklists.
     pub fn set_dns(&self, dns: Dns) {
         self.dns.store(Arc::new(DnsChecks::new(dns)));
-    }
-
-    /// Background work: reload on file changes, refresh feeds, expire state,
-    /// persist enforcement, watch for attacks.
-    pub fn spawn_tasks(self: &Arc<Self>, client: wafi_http::client::Client) {
-        if self.state.shared.is_some() {
-            self.spawn_sync();
-        }
-        let this = self.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(2));
-            let mut n: u64 = 0;
-            loop {
-                tick.tick().await;
-                n += 1;
-                let paths: Vec<PathBuf> = this
-                    .fingerprint
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|f| f.0.clone())
-                    .collect();
-                let current = tokio::task::spawn_blocking(move || fingerprint(&paths))
-                    .await
-                    .unwrap_or_default();
-                if current != *this.fingerprint.lock().unwrap() {
-                    tracing::info!("security policy files changed; reloading");
-                    let _ = this.reload(false).await;
-                }
-                if n.is_multiple_of(5) {
-                    this.dns.load().sweep();
-                    this.state.sweep();
-                    this.state.persist().await;
-                    if let Some(rep) = &this.policy.load().reputation {
-                        this.reputation.sweep(rep.half_life_ms(), rep.max_clients);
-                    }
-                    this.distinct.sweep(state::now());
-                    let now = state::now();
-                    if this.patches.load().patches.iter().any(|p| !p.live(now)) {
-                        this.refresh_patches().await;
-                    }
-                    this.gauges();
-                }
-                if n % 15 == 1 {
-                    this.feeds.refresh_due(&client).await;
-                }
-            }
-        });
-        let this = self.clone();
-        tokio::spawn(async move { this.watch_attacks().await });
-        if let Some(config) = self.config.volumetric.clone() {
-            let this = self.clone();
-            tokio::spawn(async move { this.watch_link(config).await });
-        }
-        if self.distribution.is_some() {
-            let this = self.clone();
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_secs(30));
-                loop {
-                    tick.tick().await;
-                    this.sync_policy().await;
-                }
-            });
-        }
-    }
-
-    /// Read the patches again (from Redis, or this instance's file) and
-    /// put them in force; the WAF is reloaded when SecLang patches changed.
-    pub async fn refresh_patches(self: &Arc<Self>) {
-        let all = match self.patch_store.load().await {
-            Ok(all) => all,
-            Err(e) => {
-                tracing::warn!(error = %format!("{e:#}"), "virtual patches unavailable");
-                return;
-            }
-        };
-        let set = match patches::PatchSet::compile(all, &self.config, state::now()) {
-            Ok(set) => set,
-            Err(e) => {
-                tracing::error!(error = %format!("{e:#}"), "virtual patches not applied");
-                return;
-            }
-        };
-        let waf_changed = set.seclang != self.patches.load().seclang;
-        let count = set.patches.len();
-        self.patches.store(Arc::new(set));
-        tracing::info!(patches = count, "virtual patches in force");
-        if waf_changed {
-            let _ = self.reload(false).await;
-        }
-    }
-
-    /// Check a patch with the others: its conditions, and for SecLang, that
-    /// the WAF loads with it.
-    pub async fn validate_patch(&self, patch: &patches::Patch) -> anyhow::Result<()> {
-        patch.validate()?;
-        let mut all = self.patches.load().patches.clone();
-        all.retain(|p| p.id != patch.id);
-        all.push(patch.clone());
-        let set = patches::PatchSet::compile(all, &self.config, state::now())?;
-        if patch.seclang.is_some()
-            && let Some(waf) = self.config.waf.clone()
-        {
-            let policy = self.policy.load_full();
-            let config = self.config.clone();
-            tokio::task::spawn_blocking(move || {
-                let tuning = waf_tuning::render(&policy, &set.seclang)?;
-                Waf::load(&waf, config.largest_body_limit(), &tuning)
-                    .context("loading WAF rules with the patch")
-            })
-            .await
-            .context("validation task failed")??;
-        }
-        Ok(())
-    }
-
-    /// Check a policy text submitted via HTTP API the way a reload would
-    /// (rules, IP lists, geo databases, the WAF with its tuning), without
-    /// touching anything — rejecting any new/altered host filesystem paths,
-    /// redirected token files, or private/internal SSRF feed URLs.
-    pub async fn validate_policy(&self, text: &str) -> anyhow::Result<()> {
-        let config = self.config.clone();
-        let text = text.to_string();
-        let trusted = self.trusted_refs.lock().unwrap().clone();
-        tokio::task::spawn_blocking(move || {
-            let file = Policy::parse(&text)?;
-            file.validate_remote_submission(&trusted)?;
-            let policy = Policy::compile_with_trusted_feeds(
-                file,
-                &Feeds::new(None),
-                &config,
-                Some(&trusted.feed_urls),
-                None,
-            )?;
-            let tuning = waf_tuning::render(&policy, "")?;
-            if let Some(waf) = &config.waf {
-                Waf::load(waf, config.largest_body_limit(), &tuning)
-                    .context("loading WAF rules")?;
-            }
-            Ok(())
-        })
-        .await
-        .context("validation task failed")?
-    }
-
-    /// Apply a published version here: validated, provenance persisted, written
-    /// over the policy file, and reloaded under `reload_lock`; reported either way.
-    pub async fn apply_version(self: &Arc<Self>, version: u64) -> anyhow::Result<()> {
-        let distribution = self
-            .distribution
-            .as_ref()
-            .context("no policy file to distribute to")?;
-        let result = async {
-            let found = distribution
-                .get(version)
-                .await?
-                .with_context(|| format!("no policy version {version}"))?;
-            let text = found.text.context("the version has no text")?;
-            let _guard = self.reload_lock.lock().await;
-            self.validate_policy(&text).await?;
-            let digest: [u8; 32] = wafi_common::sha256::Sha256::digest(text.as_bytes());
-            let trusted_snapshot = self.trusted_refs.lock().unwrap().clone();
-            let prov = PolicyProvenance {
-                api_policy_sha256: digest,
-                trusted_refs: trusted_snapshot,
-            };
-            save_provenance(self.provenance_file.as_ref(), &prov)?;
-            let prev_hash = *self.last_api_policy_hash.lock().unwrap();
-            *self.last_api_policy_hash.lock().unwrap() = Some(digest);
-            if let Err(e) = distribution.write(&text) {
-                *self.last_api_policy_hash.lock().unwrap() = prev_hash;
-                return Err(e);
-            }
-            self.reload_locked(false).await
-        }
-        .await;
-        match &result {
-            Ok(()) => tracing::info!(version, "policy version applied"),
-            Err(e) => {
-                tracing::error!(version, error = %format!("{e:#}"), "policy version not applied")
-            }
-        }
-        distribution
-            .report(
-                Some(version),
-                result.as_ref().map(|_| ()).map_err(|e| format!("{e:#}")),
-            )
-            .await;
-        result
-    }
-
-    /// Apply the version this instance's channel points at, if it runs
-    /// another; report to the others.
-    pub async fn sync_policy(self: &Arc<Self>) {
-        let Some(distribution) = &self.distribution else {
-            return;
-        };
-        let wanted = match distribution.pointers().await {
-            Ok(pointers) => distribution.wanted(&pointers),
-            Err(e) => {
-                tracing::debug!(error = %format!("{e:#}"), "policy versions unavailable");
-                return;
-            }
-        };
-        let applied = distribution
-            .applied
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|s| s.version);
-        match wanted {
-            Some(version) if Some(version) != applied => {
-                let _ = self.apply_version(version).await;
-            }
-            _ => distribution.heartbeat().await,
-        }
-    }
-
-    /// Gauges of what is enforced.
-    fn gauges(&self) {
-        let bans = self.state.bans();
-        let nets = bans.iter().filter(|b| b.prefix_len.is_some()).count();
-        for (kind, n) in [
-            ("bans", bans.len() - nets),
-            ("net_bans", nets),
-            ("throttles", self.state.throttles().len()),
-            ("ja4_bans", self.state.ja4_bans().len()),
-            ("asn_flags", self.state.asn_flags().len()),
-        ] {
-            self.metrics
-                .entries
-                .with_label_values(&[kind])
-                .set(n as i64);
-        }
-        self.metrics.clients.set(self.reputation.len() as i64);
-    }
-
-    /// The under-attack mode's automatic trigger, once a second.
-    async fn watch_attacks(self: Arc<Self>) {
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        let mut monitor = under_attack::Monitor::default();
-        let (mut requests, mut refusals) = (0u64, 0u64);
-        loop {
-            tick.tick().await;
-            let (r, f) = (self.requests.total(), self.refusals.total());
-            let (rps, refused) = (r.saturating_sub(requests), f.saturating_sub(refusals));
-            (requests, refusals) = (r, f);
-            let mode = self.state.under_attack();
-            self.metrics.under_attack.set(i64::from(mode.is_some()));
-            let policy = self.policy.load_full();
-            let Some(trigger) = &policy.under_attack.auto else {
-                continue;
-            };
-            let ratio = if rps == 0 {
-                0.0
-            } else {
-                refused as f64 / rps as f64
-            };
-            let now = state::now();
-            match monitor.observe(
-                trigger,
-                now,
-                rps as f64,
-                ratio,
-                mode.is_some(),
-                mode.as_ref().is_some_and(|m| m.auto),
-            ) {
-                Some(true) => {
-                    let reason = format!("auto: {rps} requests/s, {:.0}% refused", ratio * 100.0);
-                    tracing::warn!(%reason, "under attack: mode on");
-                    self.set_under_attack(Some((policy.under_attack.default_secs, reason)), true)
-                        .await;
-                }
-                Some(false) => {
-                    tracing::info!("attack over: under-attack mode off");
-                    self.set_under_attack(None, true).await;
-                }
-                None => {}
-            }
-        }
-    }
-
-    /// The network link, once a second: rates for the metrics, and a flood
-    /// filling it audited (and the under-attack mode turned on).
-    async fn watch_link(self: Arc<Self>, config: volumetric::VolumetricConfig) {
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        let started = std::time::Instant::now();
-        let mut watch = volumetric::Watch::default();
-        let mut previous: Option<volumetric::Sample> = None;
-        let capacity = config.capacity_mbps as f64 * 1_000_000.0;
-        loop {
-            tick.tick().await;
-            let at = started.elapsed().as_secs_f64();
-            let sample = match volumetric::read(&config.statistics_dir, &config.interface, at) {
-                Ok(sample) => sample,
-                Err(e) => {
-                    tracing::debug!(error = %e, interface = %config.interface, "interface counters unavailable");
-                    continue;
-                }
-            };
-            let Some(before) = previous.replace(sample) else {
-                continue;
-            };
-            let rates = volumetric::rates(&before, &sample);
-            let utilization = rates.bits_per_second / capacity;
-            self.metrics.nic_rx_bits.set(rates.bits_per_second as i64);
-            self.metrics
-                .nic_rx_packets
-                .set(rates.packets_per_second as i64);
-            self.metrics
-                .nic_rx_dropped
-                .set(rates.dropped_per_second as i64);
-            self.metrics
-                .nic_utilization
-                .set((utilization * 100.0) as i64);
-            if !watch.observe(&config, utilization, state::now()) {
-                continue;
-            }
-            let detail = format!(
-                "{:.0}% of the link ({:.0} Mbit/s, {:.0} packets/s, {:.0} dropped/s)",
-                utilization * 100.0,
-                rates.bits_per_second / 1e6,
-                rates.packets_per_second,
-                rates.dropped_per_second
-            );
-            tracing::error!(%detail, "volumetric attack suspected: see docs/security/ddos-runbook.md");
-            self.audit.record(SecurityEvent {
-                ts: wafi_common::util::unix_now(),
-                action: "detect".into(),
-                source: "volumetric_suspected".into(),
-                detail: Some(detail.clone()),
-                ..Default::default()
-            });
-            if config.under_attack && self.state.under_attack().is_none() {
-                let secs = self.policy.load().under_attack.default_secs;
-                self.set_under_attack(Some((secs, format!("volumetric: {detail}"))), true)
-                    .await;
-            }
-        }
-    }
-
-    /// Turn the under-attack mode on for `secs` (with a reason), or off;
-    /// audited.
-    pub async fn set_under_attack(&self, on: Option<(u64, String)>, auto: bool) {
-        let now = state::now();
-        let mode = on.map(|(secs, reason)| state::UnderAttack {
-            since: now,
-            until: now + secs.max(1),
-            reason,
-            auto,
-        });
-        let event = SecurityEvent {
-            ts: wafi_common::util::unix_now(),
-            action: if mode.is_some() { "on" } else { "off" }.into(),
-            source: "under_attack".into(),
-            detail: mode.as_ref().map(|m| m.reason.clone()),
-            ..Default::default()
-        };
-        self.state.set_under_attack(mode).await;
-        self.audit.record(event);
-    }
-
-    /// Keep the local state in step with Redis: an initial sync (which also
-    /// uploads what only this instance knew), pub/sub updates, and a full
-    /// refresh every 30 seconds in case a message was missed.
-    fn spawn_sync(self: &Arc<Self>) {
-        let this = self.clone();
-        tokio::spawn(async move {
-            let shared = this.state.shared.clone().expect("checked");
-            let local = this.state.snapshot();
-            shared::attempt(&shared, "seed", shared.seed(&local)).await;
-            let mut tick = tokio::time::interval(Duration::from_secs(30));
-            loop {
-                tick.tick().await;
-                if let Some(snapshot) =
-                    shared::attempt(&shared, "sync", shared.snapshot(state::now())).await
-                {
-                    this.state.replace(snapshot);
-                }
-            }
-        });
-        let this = self.clone();
-        tokio::spawn(async move {
-            let shared = this.state.shared.clone().expect("checked");
-            loop {
-                match shared.subscribe().await {
-                    Ok(mut pubsub) => {
-                        // Catch up on anything missed while disconnected.
-                        if let Some(snapshot) =
-                            shared::attempt(&shared, "sync", shared.snapshot(state::now())).await
-                        {
-                            this.state.replace(snapshot);
-                        }
-                        let renew = tokio::time::Instant::now() + Duration::from_secs(45 * 60);
-                        loop {
-                            let next = if shared.renews() {
-                                match tokio::time::timeout_at(renew, pubsub.next()).await {
-                                    Ok(next) => next,
-                                    Err(_) => break, // renew credentials
-                                }
-                            } else {
-                                pubsub.next().await
-                            };
-                            let Some(message) = next else { break };
-                            match wafi_common::json::from_slice::<shared::Message>(&message) {
-                                Ok(shared::Message::Score { ip, value, at }) => {
-                                    this.reputation.set(ip, value, at)
-                                }
-                                Ok(shared::Message::Patches) => {
-                                    let this = this.clone();
-                                    tokio::spawn(async move { this.refresh_patches().await });
-                                }
-                                Ok(shared::Message::Policy { stage, .. }) => {
-                                    if this.distribution.as_ref().is_some_and(|d| d.takes(stage)) {
-                                        let this = this.clone();
-                                        tokio::spawn(async move { this.sync_policy().await });
-                                    }
-                                }
-                                Ok(shared::Message::ApiContract { site }) => {
-                                    let _ = this.api_contract_tx.send(site);
-                                }
-                                Ok(change) => this.state.apply(change),
-                                Err(e) => {
-                                    tracing::warn!(error = %e, "ignoring a malformed state message")
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        shared.errors.inc();
-                        tracing::warn!(error = %format!("{e:#}"), "Redis subscription failed; retrying");
-                        tokio::time::sleep(Duration::from_secs(5)).await;
-                    }
-                }
-            }
-        });
     }
 
     fn deny(&self, denial: Denial) -> Decision {
@@ -1127,7 +644,7 @@ impl Security {
                 &rule_stats::Hit {
                     site: facts.host,
                     route: None,
-                    path: facts.path,
+                    path: &self.audit.redacted_path(facts.path),
                     blocked: !rule.dry_run,
                     request_id: "",
                     variables: &[],
@@ -1156,12 +673,14 @@ impl Security {
                 &rule_stats::Hit {
                     site: facts.host,
                     route: None,
-                    path: facts.path,
+                    path: &self.audit.redacted_path(facts.path),
                     blocked: !rule.dry_run
-                        && matches!(
-                            rule.action,
-                            Action::Block { .. } | Action::Ban { .. } | Action::RateLimit { .. }
-                        ),
+                        && match rule.action {
+                            Action::Block { .. } | Action::Ban { .. } => true,
+                            // Not counted on mirrored traffic.
+                            Action::RateLimit { .. } => !facts.tap,
+                            _ => false,
+                        },
                     request_id: "",
                     variables: &[],
                 },
@@ -1184,7 +703,7 @@ impl Security {
                     retry_after: None,
                 }),
                 Action::Ban { secs, status } => {
-                    if !rule.dry_run {
+                    if !rule.dry_run && !facts.tap {
                         Box::pin(self.ban(facts.ip, *secs, &format!("rule:{}", rule.name))).await;
                     }
                     Some(Denial {
@@ -1195,19 +714,18 @@ impl Security {
                         retry_after: Some(*secs),
                     })
                 }
-                Action::RateLimit {
-                    requests,
-                    window_secs,
-                    status,
-                    ..
-                } => {
-                    let hit = self.state.hit(&rule.limit_key(facts), *window_secs).await;
-                    (hit.count > *requests).then(|| Denial {
+                Action::RateLimit { rate, status, .. } => {
+                    // Rate counters are inline traffic's alone.
+                    if facts.tap {
+                        continue;
+                    }
+                    let taken = self.state.take(&rule.limit_key(facts), *rate).await;
+                    taken.err().map(|retry_after| Denial {
                         status: *status,
                         source: "rule",
                         rule: Some(rule.name.clone()),
                         action: "rate_limit",
-                        retry_after: Some(hit.retry_after),
+                        retry_after: Some(retry_after),
                     })
                 }
                 Action::Challenge => {
@@ -1224,6 +742,10 @@ impl Security {
                             notes.push((rule.name.clone(), "dry_run", "rule"));
                         }
                     } else if !cleared {
+                        if facts.tap {
+                            notes.push((rule.name.clone(), "would_challenge", "rule"));
+                            continue;
+                        }
                         self.metrics
                             .decisions
                             .with_label_values(&["rule", "challenge"])
@@ -1288,6 +810,12 @@ impl Security {
         counts_as_strike: bool,
     ) -> wafi_common::future::BoxFuture<'_, ()> {
         Box::pin(async move {
+            // Mirrored traffic: recorded only. No strike, reputation or
+            // under-attack count.
+            if event.tap {
+                self.audit.record(event);
+                return;
+            }
             let template = event.clone();
             let signal = signal_of(&event.source, &event.action);
             if !matches!(
@@ -1332,604 +860,12 @@ fn signal_of(source: &str, action: &str) -> Option<&'static str> {
     })
 }
 
-impl Security {
-    /// Ban a client for a policy reason (a rule, automatic bans, the
-    /// reputation ladder), then see whether its network has had enough.
-    pub async fn ban(&self, ip: IpAddr, secs: u64, reason: &str) -> state::Ban {
-        let ban = self.state.ban(ip, secs, reason).await;
-        let source = reason.split(':').next().unwrap_or("policy");
-        self.metrics
-            .enforcement
-            .with_label_values(&["ban", source])
-            .inc();
-        Box::pin(self.escalate(ip)).await;
-        ban
-    }
-
-    /// Whether a network holds a trusted proxy (never banned as a whole).
-    fn protects(&self, net: wafi_common::cidr::IpNet) -> bool {
-        self.client_ip
-            .trusted
-            .to_cidrs()
-            .iter()
-            .any(|t| net.contains(t) || t.contains(&net))
-    }
-
-    /// Bans spreading over a network or an autonomous system
-    /// (`[reputation.escalation]`).
-    async fn escalate(&self, ip: IpAddr) {
-        let policy = self.policy.load_full();
-        let Some(esc) = policy
-            .reputation
-            .as_ref()
-            .and_then(|r| r.escalation.as_ref())
-        else {
-            return;
-        };
-        let ip = ip.to_canonical();
-        if esc.bans_per_prefix > 0 {
-            let len = if ip.is_ipv4() {
-                esc.prefix_v4
-            } else {
-                esc.prefix_v6
-            };
-            if let Ok(net) = wafi_common::cidr::IpNet::new(ip, len).map(|n| n.trunc())
-                && !self.state.net_banned(net)
-                && !self.protects(net)
-            {
-                let hit = self.state.hit(&format!("esc|{net}"), esc.window_secs).await;
-                if hit.count >= esc.bans_per_prefix {
-                    let reason = format!("escalation:{} bans in {net}", hit.count);
-                    self.state.ban_net(net, esc.prefix_ban_secs, &reason).await;
-                    self.metrics
-                        .enforcement
-                        .with_label_values(&["net_ban", "escalation"])
-                        .inc();
-                    tracing::warn!(%net, secs = esc.prefix_ban_secs, "network banned after repeated bans");
-                    self.audit.record(SecurityEvent {
-                        ts: wafi_common::util::unix_now(),
-                        action: "ban".into(),
-                        source: "escalation".into(),
-                        client_ip: net.to_string(),
-                        detail: Some(reason),
-                        ..Default::default()
-                    });
-                }
-            }
-        }
-        if esc.bans_per_asn > 0
-            && let Some(asn) = policy.geo.lookup(ip).asn
-            && self.state.asn_flag(asn).is_none()
-        {
-            let hit = self
-                .state
-                .hit(&format!("esc-asn|{asn}"), esc.window_secs)
-                .await;
-            if hit.count >= esc.bans_per_asn {
-                let now = state::now();
-                let reason = format!("escalation:{} bans in AS{asn}", hit.count);
-                self.state
-                    .flag_asn(state::AsnFlag {
-                        asn,
-                        until: now + esc.asn_secs,
-                        created: now,
-                        reason: reason.clone(),
-                        action: esc.asn_action,
-                        requests_per_minute: esc.asn_requests_per_minute,
-                    })
-                    .await;
-                self.metrics
-                    .enforcement
-                    .with_label_values(&["asn_flag", "escalation"])
-                    .inc();
-                tracing::warn!(
-                    asn,
-                    secs = esc.asn_secs,
-                    "network (AS) flagged after repeated bans"
-                );
-                self.audit.record(SecurityEvent {
-                    ts: wafi_common::util::unix_now(),
-                    action: "flag".into(),
-                    source: "escalation".into(),
-                    asn: Some(asn),
-                    detail: Some(reason),
-                    ..Default::default()
-                });
-            }
-        }
-    }
-
-    /// Record a reputation signal for a client; when its score reaches a
-    /// new step of the ladder, apply it. Boxed: it may go to Redis.
-    pub fn signal<'a>(
-        &'a self,
-        ip: IpAddr,
-        signal: &'a str,
-    ) -> wafi_common::future::BoxFuture<'a, ()> {
-        Box::pin(async move {
-            let points = match &self.policy.load().reputation {
-                Some(rep) => rep.points(signal),
-                None => return,
-            };
-            self.signal_points(ip, signal, points).await;
-        })
-    }
-
-    /// [`signal`](Self::signal) with its points given (behaviour
-    /// detectors carry theirs).
-    pub fn signal_points<'a>(
-        &'a self,
-        ip: IpAddr,
-        signal: &'a str,
-        points: f64,
-    ) -> wafi_common::future::BoxFuture<'a, ()> {
-        Box::pin(async move {
-            let policy = self.policy.load_full();
-            let Some(rep) = &policy.reputation else {
-                return;
-            };
-            if points <= 0.0 || self.client_ip.is_trusted(ip) || self.state.banned(ip).is_some() {
-                return;
-            }
-            self.metrics.signals.with_label_values(&[signal]).inc();
-            let half = rep.half_life_ms();
-            let (mut before, mut after) = self.reputation.add(ip, signal, points, half);
-            if let Some(shared) = &self.state.shared {
-                let now = reputation::now_ms();
-                if let Some(value) = shared::attempt(
-                    shared,
-                    "reputation",
-                    shared.add_score(ipset::client_key(ip), points, now, half),
-                )
-                .await
-                {
-                    self.reputation.set(ip, value, now);
-                    (before, after) = (value - points, value);
-                }
-            }
-            let reached = rep.step(after);
-            if reached.is_none() || reached == rep.step(before) {
-                return;
-            }
-            let step = reached.expect("checked").clone();
-            self.apply_step(ip, &step, after).await;
-        })
-    }
-
-    /// A client reached a step of the ladder.
-    async fn apply_step(&self, ip: IpAddr, step: &reputation::Step, score: f64) {
-        let reason = format!("reputation:score {score:.0}");
-        let action = match step.action {
-            reputation::StepAction::Challenge => "challenge",
-            reputation::StepAction::RateLimit => "rate_limit",
-            reputation::StepAction::Throttle => "throttle",
-            reputation::StepAction::Ban => "ban",
-        };
-        tracing::warn!(%ip, score, action, "client reached a reputation step");
-        match step.action {
-            reputation::StepAction::Ban => {
-                self.ban(ip, step.secs, &reason).await;
-            }
-            reputation::StepAction::Throttle => {
-                self.state
-                    .throttle(
-                        ip,
-                        step.secs,
-                        step.connections_per_second,
-                        step.requests_per_second,
-                        &reason,
-                    )
-                    .await;
-                self.metrics
-                    .enforcement
-                    .with_label_values(&["throttle", "reputation"])
-                    .inc();
-            }
-            // Applied to requests from the score (`enforce`); other
-            // instances learn the score.
-            _ => {
-                if let Some(shared) = &self.state.shared {
-                    shared::attempt(
-                        shared,
-                        "reputation",
-                        shared.announce_score(ipset::client_key(ip), score, reputation::now_ms()),
-                    )
-                    .await;
-                }
-            }
-        }
-        self.audit.record(SecurityEvent {
-            ts: wafi_common::util::unix_now(),
-            action: action.into(),
-            source: "reputation".into(),
-            client_ip: ip.to_string(),
-            detail: Some(reason),
-            ..Default::default()
-        });
-    }
-
-    fn enforced(&self, action: &'static str, source: &'static str) {
-        self.metrics
-            .enforcement
-            .with_label_values(&[action, source])
-            .inc();
-    }
-
-    fn limited(&self, source: &'static str, rule: String, retry_after: u64) -> Decision {
-        self.enforced("rate_limit", source);
-        self.deny(Denial {
-            status: 429,
-            source,
-            rule: Some(rule),
-            action: "rate_limit",
-            retry_after: Some(retry_after),
-        })
-    }
-
-    fn challenged(&self, source: &'static str) -> Decision {
-        self.enforced("challenge", source);
-        self.metrics
-            .decisions
-            .with_label_values(&[source, "challenge"])
-            .inc();
-        Decision::Challenge {
-            rule: source.to_string(),
-        }
-    }
-
-    /// What enforcement says of a request the rules let pass: a throttled
-    /// client's per-second budget, a flagged network, the under-attack
-    /// mode, the client's step on the reputation ladder.
-    pub fn enforce(&self, client: &Client<'_>) -> Option<Decision> {
-        let policy = self.policy.load();
-        self.enforce_inner(
-            client.ip,
-            client.asn,
-            client.headers,
-            Some(client.browser),
-            &policy,
-        )
-    }
-
-    /// Hot-path variant of [`enforce`](Self::enforce) that reuses an already
-    /// loaded [`Policy`] and defers `is_browser_navigation` header lookups
-    /// until dynamic enforcement is actually active.
-    pub fn enforce_with_policy(
-        &self,
-        ip: IpAddr,
-        asn: Option<u32>,
-        headers: &HeaderMap,
-        policy: &Policy,
-    ) -> Option<Decision> {
-        self.enforce_inner(ip, asn, headers, None, policy)
-    }
-
-    fn enforce_inner(
-        &self,
-        ip: IpAddr,
-        asn: Option<u32>,
-        headers: &HeaderMap,
-        browser: Option<bool>,
-        policy: &Policy,
-    ) -> Option<Decision> {
-        let has_throttles = self.state.has_throttles();
-        let has_asn = asn.is_some() && self.state.has_asn_flags();
-        let has_ua = self.state.has_under_attack();
-        if !has_throttles && !has_asn && !has_ua && policy.reputation.is_none() {
-            return None;
-        }
-        if self.client_ip.is_trusted(ip) {
-            return None;
-        }
-        let key = ipset::client_key(ip);
-        if has_throttles && let Some(throttle) = self.state.throttled(ip) {
-            let hit = self.state.hit_local(&format!("thr|{key}"), 1);
-            if hit.count > u64::from(throttle.requests_per_second) {
-                return Some(self.limited("throttle", throttle.reason, hit.retry_after));
-            }
-        }
-        let is_browser = || browser.unwrap_or_else(|| is_browser_navigation(headers));
-        let cleared = || {
-            challenge::cookie_value(headers).is_some_and(|cookie| {
-                let ua = headers
-                    .get(wafi_http_types::header::USER_AGENT)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                self.challenger.cleared(cookie, ip, ua, state::now())
-            })
-        };
-        if has_asn
-            && let Some(asn) = asn
-            && let Some(flag) = self.state.asn_flag(asn)
-        {
-            let challenge = flag.action == state::FlagAction::Challenge;
-            if !(challenge && cleared()) {
-                if challenge && is_browser() {
-                    return Some(self.challenged("asn"));
-                }
-                let hit = self.state.hit_local(&format!("asn|{key}"), 60);
-                if hit.count > u64::from(flag.requests_per_minute) {
-                    return Some(self.limited("asn", flag.reason, hit.retry_after));
-                }
-            }
-        }
-        if has_ua && self.state.under_attack().is_some() && !cleared() {
-            if is_browser() {
-                return Some(self.challenged("under_attack"));
-            }
-            let hit = self.state.hit_local(&format!("ua|{key}"), 60);
-            if hit.count > u64::from(policy.under_attack.api_requests_per_minute) {
-                return Some(self.limited("under_attack", "under attack".into(), hit.retry_after));
-            }
-        }
-        let rep = policy.reputation.as_ref()?;
-        let mut score = self.reputation.current(ip, rep.half_life_ms());
-        // A client first seen in a seeded list (threat intelligence) starts
-        // with its points.
-        if score == 0.0 && !rep.seed_ip_sets.is_empty() {
-            for (name, points) in &rep.seed_ip_sets {
-                if policy.ip_sets.get(name).is_some_and(|set| set.contains(ip)) {
-                    let seed = format!("seed:{name}");
-                    score = self
-                        .reputation
-                        .add(ip, &seed, *points, rep.half_life_ms())
-                        .1;
-                    break;
-                }
-            }
-        }
-        let step = rep.step(score)?;
-        let rate_limit = |rpm: u32| {
-            let hit = self.state.hit_local(&format!("rep|{key}"), 60);
-            (hit.count > u64::from(rpm))
-                .then(|| self.limited("reputation", format!("score {score:.0}"), hit.retry_after))
-        };
-        match step.action {
-            reputation::StepAction::Challenge if cleared() => None,
-            reputation::StepAction::Challenge if is_browser() => {
-                Some(self.challenged("reputation"))
-            }
-            reputation::StepAction::Challenge | reputation::StepAction::RateLimit => {
-                rate_limit(step.requests_per_minute)
-            }
-            // Applied when reached (a throttle or a ban, shared); here only
-            // if this instance learned the score but not the enforcement.
-            reputation::StepAction::Throttle | reputation::StepAction::Ban => {
-                rate_limit(step.requests_per_second.saturating_mul(60))
-            }
-        }
-    }
-
-    /// Threat intelligence: the networks of banned clients and of clients
-    /// with a high score (never a trusted proxy's), sorted, one each.
-    pub fn intel(&self, min_score: f64, include_bans: bool) -> Vec<String> {
-        let mut nets: std::collections::BTreeSet<wafi_common::cidr::IpNet> =
-            std::collections::BTreeSet::new();
-        if include_bans {
-            nets.extend(self.state.bans().iter().map(|b| b.network()));
-        }
-        let half = self
-            .policy
-            .load()
-            .reputation
-            .as_ref()
-            .map_or(600_000, |r| r.half_life_ms());
-        nets.extend(
-            self.reputation
-                .top(usize::MAX, half)
-                .into_iter()
-                .take_while(|c| c.score + 0.01 >= min_score)
-                .map(|c| state::client_net(c.client)),
-        );
-        nets.into_iter()
-            .filter(|net| !self.protects(*net))
-            .map(|net| net.to_string())
-            .collect()
-    }
-
-    /// Whether a response to this request counts for a behaviour detector
-    /// (checked before spending anything on it).
-    pub fn observes(&self, method: &str, path: &str, case: PathCase, status: u16) -> bool {
-        self.policy
-            .load()
-            .behavior
-            .iter()
-            .any(|d| d.matches(method, path, case, status))
-    }
-
-    /// Count a response toward the behaviour detectors it matches; a
-    /// detector that fires signals the client's reputation and is audited.
-    pub async fn observe(&self, ip: IpAddr, method: &str, path: &str, case: PathCase, status: u16) {
-        if self.client_ip.is_trusted(ip) {
-            return;
-        }
-        let policy = self.policy.load_full();
-        let key = ipset::client_key(ip);
-        for detector in policy
-            .behavior
-            .iter()
-            .filter(|d| d.matches(method, path, case, status))
-        {
-            let fired = match (detector.threshold, detector.distinct_paths) {
-                (Some(threshold), _) => {
-                    let hit = self
-                        .state
-                        .hit(&format!("bh|{}|{key}", detector.name), detector.window_secs)
-                        .await;
-                    (hit.count == threshold)
-                        .then(|| format!("{} in {}s", hit.count, detector.window_secs))
-                }
-                (None, Some(limit)) => {
-                    // Case variants of one path are one path on a site
-                    // that ignores case.
-                    let n = self.distinct.add(
-                        &detector.name,
-                        key,
-                        &case.fold(path),
-                        detector.window_secs,
-                        limit,
-                        state::now(),
-                    );
-                    (n == limit).then(|| format!("{n} distinct paths in {}s", detector.window_secs))
-                }
-                (None, None) => None,
-            };
-            let Some(detail) = fired else { continue };
-            tracing::warn!(%ip, detector = %detector.name, %detail, "behaviour detector fired");
-            self.metrics
-                .enforcement
-                .with_label_values(&["detect", "behavior"])
-                .inc();
-            self.audit.record(SecurityEvent {
-                ts: wafi_common::util::unix_now(),
-                action: "detect".into(),
-                source: "behavior".into(),
-                rule: Some(detector.name.clone()),
-                client_ip: ip.to_string(),
-                method: method.to_string(),
-                path: path.chars().take(200).collect(),
-                status,
-                detail: Some(detail),
-                ..Default::default()
-            });
-            self.signal_points(ip, &detector.signal, detector.points)
-                .await;
-        }
-    }
-
-    /// Observe one completed API object access for contract-native BOLA / IDOR
-    /// tracking (local 64B `MiniHll` + optional Redis HLL cross-instance sync),
-    /// auditing alerts and signalling `bola_suspect` on the reputation ladder.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn observe_bola(
-        &self,
-        site: &str,
-        api: &Arc<crate::api::SiteApi>,
-        actor: crate::api::ActorIdentity,
-        access: crate::api::ObjectAccess,
-        status: u16,
-        ip: IpAddr,
-        path: &str,
-    ) {
-        if self.client_ip.is_trusted(ip) {
-            return;
-        }
-        let Some(bola) = &api.bola else {
-            return;
-        };
-        let now = state::now();
-        let cluster_distinct = if let Some(shared) = &self.state.shared {
-            let rkey = bola.redis_key(site, &actor, &access, now);
-            shared::attempt(
-                shared,
-                "bola_add",
-                shared.bola_add(&rkey, access.cluster_id_hash, bola.config.window_secs),
-            )
-            .await
-        } else {
-            None
-        };
-        let Some(alert) = bola.observe(&actor, &access, status, cluster_distinct, now) else {
-            return;
-        };
-        let detail = alert.detail();
-        tracing::warn!(%ip, site, %detail, "API BOLA / IDOR detector fired");
-        self.metrics
-            .enforcement
-            .with_label_values(&[alert.mode, "api_bola"])
-            .inc();
-        self.audit.record(SecurityEvent {
-            ts: wafi_common::util::unix_now(),
-            action: alert.mode.into(),
-            source: "api_bola".into(),
-            rule: Some(alert.signal.into()),
-            client_ip: ip.to_string(),
-            site: Some(site.to_string()),
-            method: access.method.clone(),
-            path: path.chars().take(200).collect(),
-            status,
-            detail: Some(detail),
-            ..Default::default()
-        });
-        self.signal_points(ip, alert.signal, alert.points).await;
-    }
-
-    /// Subscribe to peer-announced API contract update notifications (Redis pub/sub).
-    pub fn subscribe_api_contracts(&self) -> tokio::sync::broadcast::Receiver<String> {
-        self.api_contract_tx.subscribe()
-    }
-
-    /// Record an asynchronous post-response API contract deviation (such as
-    /// `AuthPostureRegression` or `WriteOnlyDataExposure`).
-    pub async fn record_api_deviation(
-        &self,
-        site: &str,
-        ip: IpAddr,
-        method: &str,
-        path: &str,
-        status: u16,
-        dev: crate::api::ContractDeviation,
-    ) {
-        if self.client_ip.is_trusted(ip) {
-            return;
-        }
-        tracing::warn!(
-            %ip,
-            site,
-            kind = dev.kind.as_str(),
-            reason = %dev.reason,
-            "API contract post-response deviation"
-        );
-        self.metrics
-            .enforcement
-            .with_label_values(&["detect", "api"])
-            .inc();
-        self.audit.record(SecurityEvent {
-            ts: wafi_common::util::unix_now(),
-            action: "detect".into(),
-            source: "api".into(),
-            rule: Some(dev.kind.as_str().into()),
-            client_ip: ip.to_string(),
-            site: Some(site.to_string()),
-            method: method.to_string(),
-            path: path.chars().take(200).collect(),
-            status,
-            detail: Some(dev.reason),
-            ..Default::default()
-        });
-        self.signal(ip, dev.signal).await;
-    }
-
-    /// Whether a TLS client fingerprint is refused before the handshake
-    /// (`ja4_deny`, JA4 bans). Refusals are counted, sampled into the audit
-    /// log (five a minute per fingerprint) and signalled.
-    pub fn refuse_ja4(self: &Arc<Self>, ja4: &str, ip: IpAddr) -> bool {
-        let denied =
-            self.policy.load().ja4_deny.contains(ja4) || self.state.ja4_banned(ja4).is_some();
-        if !denied || self.client_ip.is_trusted(ip) {
-            return false;
-        }
-        self.enforced("ja4_refused", "ja4");
-        if self.state.hit_local(&format!("ja4log|{ja4}"), 60).count <= 5 {
-            self.audit.record(SecurityEvent {
-                ts: wafi_common::util::unix_now(),
-                action: "block".into(),
-                source: "ja4".into(),
-                client_ip: ip.to_string(),
-                ja4: Some(ja4.to_string()),
-                ..Default::default()
-            });
-        }
-        let this = self.clone();
-        tokio::spawn(async move { this.signal(ip, "ja4_refused").await });
-        true
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{Edge, RequiredHeader};
+    use std::net::SocketAddr;
+    use wafi_http_types::HeaderName;
 
     fn resolver(trusted: &[&str], header: &str) -> ClientIp {
         ClientIp::from_config(&Config {

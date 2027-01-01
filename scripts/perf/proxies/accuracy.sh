@@ -10,7 +10,7 @@
 # connection; go-ftw-cloud.patch fixes both and prints each stage's status
 # (FTWSTAT lines), which accuracy.py tabulates.
 #
-#   RIG=<n> accuracy.sh <out dir> <corpus dir> [engine...]
+#   accuracy.sh <out dir> <corpus dir> [engine...]
 #
 # corpus dir: coreruleset's tests/regression/tests at the CRS version the
 # proxies run. Engines: wafi nginx envoy caddy (the default: all). The
@@ -27,11 +27,9 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$1 CORPUS=$2; shift 2
-RIG=${RIG:-2}
+source "$HERE/hosts.sh"
 VARIANT=${VARIANT:-acc}
-[[ "$RIG" =~ ^[0-9]+$ ]] || { echo "invalid RIG: $RIG" >&2; exit 2; }
 [[ "$VARIANT" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "invalid VARIANT: $VARIANT" >&2; exit 2; }
-PROXY=azureuser@10.0.0.${RIG}0 CLIENT=azureuser@10.0.0.${RIG}1 TARGET=10.0.0.${RIG}0
 ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=(wafi nginx envoy caddy)
 for engine in "${ENGINES[@]}"; do
   [[ "$engine" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "invalid engine: $engine" >&2; exit 2; }
@@ -52,10 +50,15 @@ fi
 if [ -z "${FTW:-}" ]; then
   FTW=$OUT/ftw-cloud
   if [ ! -x "$FTW" ]; then
+    # go-ftw's pinned source and modules from scripts/dev/install-tools.sh
+    # eval (the job image has them), patched and built here, offline.
+    tools=${WAFI_EVAL_TOOLS:-/opt/wafi-eval-tools}
+    [ -d "$tools/goftw/src" ] || { echo "no $tools/goftw: scripts/dev/install-tools.sh eval installs it" >&2; exit 1; }
     src=$(mktemp -d)
     trap 'rm -rf "$src"' EXIT
-    curl -fsSL https://github.com/coreruleset/go-ftw/archive/refs/tags/v2.7.0.tar.gz | tar -xz -C "$src"
-    (cd "$src/go-ftw-2.7.0" && patch -s -p1 < "$HERE/go-ftw-cloud.patch" && CGO_ENABLED=0 go build -o "$FTW" .)
+    cp -r "$tools/goftw/src" "$src/ftw" && chmod -R u+w "$src/ftw"
+    (cd "$src/ftw" && patch -s -p1 < "$HERE/go-ftw-cloud.patch" \
+      && GOMODCACHE="$tools/go-mod" GOFLAGS=-mod=mod GOPROXY=off CGO_ENABLED=0 go build -o "$FTW" .) || exit 1
     rm -rf "$src"
   fi
 fi

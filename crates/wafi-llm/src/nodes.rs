@@ -7,8 +7,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use wafi_common::current::Current;
+use wafi_common::sha256::Sha256;
 pub(crate) use wafi_core::{is_forbidden_backend_ip, is_forbidden_metadata_host};
 
+use crate::load::Load;
 use crate::node_table::{GatewayNode, NodeTable, RouteState};
 
 fn validate_backend_url_common(raw: &str) -> Result<wafi_http::url::Url, String> {
@@ -73,6 +75,13 @@ pub struct NodeRuntime {
     inflight: AtomicU64,
     /// Milliseconds since `epoch` until which the circuit is open.
     circuit_open_until: AtomicU64,
+    /// The last scraped [`Load`], packed, and when it came (milliseconds
+    /// since `epoch` plus one; 0: never).
+    load: AtomicU64,
+    load_at: AtomicU64,
+    /// The node's part in affinity ranking, from its id: every gateway ranks
+    /// the same.
+    seed: u64,
     epoch: Instant,
 }
 
@@ -86,6 +95,9 @@ impl NodeRuntime {
             ready: AtomicBool::new(node.state == RouteState::Ready),
             inflight: AtomicU64::new(0),
             circuit_open_until: AtomicU64::new(0),
+            load: AtomicU64::new(0),
+            load_at: AtomicU64::new(0),
+            seed: u64::from_le_bytes(Sha256::digest(&node.id)[..8].try_into().expect("32 bytes")),
             epoch: Instant::now(),
         }
     }
@@ -116,6 +128,28 @@ impl NodeRuntime {
         self.circuit_open_until.store(0, Ordering::Relaxed);
     }
 
+    pub(crate) fn set_load(&self, load: Load) {
+        self.load.store(load.pack(), Ordering::Relaxed);
+        self.load_at.store(self.now_ms() + 1, Ordering::Relaxed);
+    }
+
+    /// The last scraped load, if no older than `max_age`.
+    pub fn load_within(&self, max_age: Duration) -> Option<Load> {
+        let at = self.load_at.load(Ordering::Relaxed);
+        (at != 0 && u128::from((self.now_ms() + 1).saturating_sub(at)) <= max_age.as_millis())
+            .then(|| Load::unpack(self.load.load(Ordering::Relaxed)))
+    }
+
+    /// How loaded a node with a fresh scrape is. The gateway's own count is
+    /// newer than the scrape, the node's includes what others sent it;
+    /// queued requests count twice, and a filling KV cache scales the whole.
+    fn score(&self, load: Load) -> u64 {
+        let held = self
+            .inflight()
+            .max(u64::from(load.running) + u64::from(load.waiting));
+        (1 + held + u64::from(load.waiting)).saturating_mul(1000 + u64::from(load.kv_permille))
+    }
+
     pub fn acquire(self: &Arc<Self>) -> InflightGuard {
         self.inflight.fetch_add(1, Ordering::Relaxed);
         InflightGuard(self.clone())
@@ -135,6 +169,78 @@ impl Drop for InflightGuard {
     fn drop(&mut self) {
         self.0.inflight.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+/// What, besides in-flight requests, chooses among a model's nodes. The
+/// default: nothing.
+#[derive(Default)]
+pub struct Preference {
+    /// Compare the nodes' scraped loads, when both are no older than this.
+    pub max_load_age: Option<Duration>,
+    pub affinity: Option<Affinity>,
+}
+
+/// Send requests with the same prompt prefix to the same node, while it is
+/// not over-loaded.
+pub struct Affinity {
+    /// The prefix's hash.
+    pub key: u64,
+    /// A node takes such a request while it has fewer in flight than this
+    /// times the mean, or than `min_inflight`.
+    pub load_factor: f64,
+    pub min_inflight: u64,
+}
+
+/// Where an affine request went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AffinityOutcome {
+    /// The prefix's node.
+    Preferred,
+    /// The next in the prefix's order, the first being busy.
+    Spilled,
+    /// All were busy: chosen by load.
+    Fallback,
+}
+
+impl AffinityOutcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Preferred => "preferred",
+            Self::Spilled => "spilled",
+            Self::Fallback => "fallback",
+        }
+    }
+}
+
+/// SplitMix64's output function.
+fn mix(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// The first node in the key's order (rendezvous hashing: a node coming or
+/// going moves only its own keys) that is under the load bound and has no
+/// queue, and its place in that order.
+fn affine<'a>(
+    pool: &[&'a Arc<NodeRuntime>],
+    affinity: &Affinity,
+    max_load_age: Option<Duration>,
+) -> Option<(&'a Arc<NodeRuntime>, usize)> {
+    let total: u64 = pool.iter().map(|n| n.inflight()).sum();
+    let mean = (total + 1) as f64 / pool.len() as f64;
+    let bound = ((affinity.load_factor * mean).ceil() as u64).max(affinity.min_inflight);
+    let mut ranked: Vec<(u64, &'a Arc<NodeRuntime>)> = pool
+        .iter()
+        .map(|&n| (mix(affinity.key ^ n.seed), n))
+        .collect();
+    ranked.sort_unstable_by_key(|r| std::cmp::Reverse(r.0));
+    ranked.into_iter().enumerate().find_map(|(rank, (_, n))| {
+        let queued = max_load_age
+            .and_then(|age| n.load_within(age))
+            .is_some_and(|l| l.waiting > 0);
+        (n.inflight() < bound && !queued).then_some((n, rank))
+    })
 }
 
 #[derive(Default)]
@@ -288,6 +394,19 @@ impl NodeRegistry {
     /// `exclude`. Nodes with an open circuit are used only when nothing else
     /// is available.
     pub fn select(&self, model: &str, exclude: &[String]) -> Option<Arc<NodeRuntime>> {
+        self.select_with(model, exclude, &Preference::default())
+            .map(|(node, _)| node)
+    }
+
+    /// [`Self::select`] with a preference: a prefix's node while it can take
+    /// the request, else two choices compared by scraped load where both are
+    /// fresh, by in-flight requests otherwise.
+    pub fn select_with(
+        &self,
+        model: &str,
+        exclude: &[String],
+        preference: &Preference,
+    ) -> Option<(Arc<NodeRuntime>, Option<AffinityOutcome>)> {
         let table = self.table.load();
         let candidates: Vec<&Arc<NodeRuntime>> = table
             .by_model
@@ -305,21 +424,39 @@ impl NodeRegistry {
         } else {
             healthy
         };
+        let affinity = preference.affinity.as_ref();
         match pool.len() {
             0 => None,
-            1 => Some(pool[0].clone()),
+            1 => Some((
+                pool[0].clone(),
+                affinity.map(|_| AffinityOutcome::Preferred),
+            )),
             len => {
+                if let Some(affinity) = affinity
+                    && let Some((node, rank)) = affine(&pool, affinity, preference.max_load_age)
+                {
+                    let outcome = if rank == 0 {
+                        AffinityOutcome::Preferred
+                    } else {
+                        AffinityOutcome::Spilled
+                    };
+                    return Some((node.clone(), Some(outcome)));
+                }
                 let a = wafi_common::rand::usize(..len);
                 let mut b = wafi_common::rand::usize(..len - 1);
                 if b >= a {
                     b += 1;
                 }
-                let pick = if pool[b].inflight() < pool[a].inflight() {
-                    pool[b]
-                } else {
-                    pool[a]
+                let (a, b) = (pool[a], pool[b]);
+                let loads = preference
+                    .max_load_age
+                    .and_then(|age| Some((a.load_within(age)?, b.load_within(age)?)));
+                let b_is_lighter = match loads {
+                    Some((of_a, of_b)) => b.score(of_b) < a.score(of_a),
+                    None => b.inflight() < a.inflight(),
                 };
-                Some(pick.clone())
+                let pick = if b_is_lighter { b } else { a };
+                Some((pick.clone(), affinity.map(|_| AffinityOutcome::Fallback)))
             }
         }
     }
@@ -400,6 +537,158 @@ mod tests {
         let b = reg.nodes().into_iter().find(|n| n.id == "b").unwrap();
         b.trip(Duration::from_secs(60));
         assert_eq!(reg.select("m", &[]).unwrap().id, "a");
+    }
+
+    fn pool_of(ids: &[&str]) -> NodeRegistry {
+        let reg = NodeRegistry::default();
+        reg.update(NodeTable {
+            version: 1,
+            nodes: ids
+                .iter()
+                .map(|id| node(id, "m", RouteState::Ready))
+                .collect(),
+        })
+        .unwrap();
+        reg
+    }
+
+    fn named(reg: &NodeRegistry, id: &str) -> Arc<NodeRuntime> {
+        reg.nodes().into_iter().find(|n| n.id == id).unwrap()
+    }
+
+    #[test]
+    fn fresh_loads_choose_and_stale_ones_leave_it_to_inflight() {
+        let reg = pool_of(&["a", "b"]);
+        let (a, b) = (named(&reg, "a"), named(&reg, "b"));
+        let preference = Preference {
+            max_load_age: Some(Duration::from_secs(60)),
+            affinity: None,
+        };
+        let choose = |preference: &Preference| {
+            (0..20)
+                .map(|_| reg.select_with("m", &[], preference).unwrap().0.id.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        a.set_load(Load {
+            waiting: 4,
+            running: 8,
+            kv_permille: 500,
+        });
+        // One scrape only: by in-flight, so either.
+        assert_eq!(choose(&preference).len(), 2);
+        b.set_load(Load::default());
+        assert_eq!(choose(&preference), ["b".to_string()].into());
+        // The same queues: the emptier KV cache.
+        a.set_load(Load {
+            waiting: 0,
+            running: 2,
+            kv_permille: 100,
+        });
+        b.set_load(Load {
+            waiting: 0,
+            running: 2,
+            kv_permille: 900,
+        });
+        assert_eq!(choose(&preference), ["a".to_string()].into());
+        // Too old to use, or not asked for.
+        std::thread::sleep(Duration::from_millis(20));
+        let stale = Preference {
+            max_load_age: Some(Duration::from_millis(5)),
+            affinity: None,
+        };
+        assert_eq!(choose(&stale).len(), 2);
+        assert_eq!(choose(&Preference::default()).len(), 2);
+        // A node with an open circuit is out whatever it last reported.
+        a.trip(Duration::from_secs(60));
+        assert_eq!(choose(&preference), ["b".to_string()].into());
+    }
+
+    #[test]
+    fn affinity_keeps_a_prefix_on_one_node_within_the_load_bound() {
+        let reg = pool_of(&["a", "b", "c"]);
+        let affine = |key: u64, exclude: &[String]| {
+            let preference = Preference {
+                max_load_age: Some(Duration::from_secs(60)),
+                affinity: Some(Affinity {
+                    key,
+                    load_factor: 1.25,
+                    min_inflight: 2,
+                }),
+            };
+            let (node, outcome) = reg.select_with("m", exclude, &preference).unwrap();
+            (node, outcome.unwrap())
+        };
+        let (home, outcome) = affine(7, &[]);
+        assert_eq!(outcome, AffinityOutcome::Preferred);
+        for _ in 0..20 {
+            assert_eq!(affine(7, &[]).0.id, home.id);
+        }
+        // Keys spread over the nodes.
+        let homes: std::collections::BTreeSet<String> =
+            (0..64).map(|k| affine(k, &[]).0.id.clone()).collect();
+        assert_eq!(homes.len(), 3);
+        // Under the floor it takes more; over the bound the next in order
+        // does.
+        let first = home.acquire();
+        assert_eq!(affine(7, &[]).0.id, home.id);
+        let second = home.acquire();
+        let (next, outcome) = affine(7, &[]);
+        assert_eq!(outcome, AffinityOutcome::Spilled);
+        assert_ne!(next.id, home.id);
+        drop((first, second));
+        // A queue on the node sends the prefix elsewhere.
+        home.set_load(Load {
+            waiting: 1,
+            running: 8,
+            kv_permille: 0,
+        });
+        assert_eq!(affine(7, &[]).0.id, next.id);
+        home.set_load(Load::default());
+        // A retry takes the next in order.
+        assert_eq!(affine(7, std::slice::from_ref(&home.id)).0.id, next.id);
+        // All busy: by load.
+        let _busy: Vec<_> = reg
+            .nodes()
+            .iter()
+            .flat_map(|n| {
+                n.set_load(Load {
+                    waiting: 1,
+                    running: 8,
+                    kv_permille: 0,
+                });
+                [n.acquire()]
+            })
+            .collect();
+        assert_eq!(affine(7, &[]).1, AffinityOutcome::Fallback);
+    }
+
+    #[test]
+    fn a_bounded_load_never_fills_one_node() {
+        let reg = pool_of(&["a", "b", "c", "d"]);
+        let preference = Preference {
+            max_load_age: None,
+            affinity: Some(Affinity {
+                key: 1,
+                load_factor: 1.25,
+                min_inflight: 1,
+            }),
+        };
+        // Every request has the same prefix and none finishes.
+        let held: Vec<_> = (0..400)
+            .map(|_| {
+                let (node, _) = reg.select_with("m", &[], &preference).unwrap();
+                node.acquire()
+            })
+            .collect();
+        for node in reg.nodes() {
+            assert!(
+                node.inflight() <= (1.25f64 * 400.0 / 4.0).ceil() as u64,
+                "{} holds {}",
+                node.id,
+                node.inflight()
+            );
+        }
+        drop(held);
     }
 
     #[test]

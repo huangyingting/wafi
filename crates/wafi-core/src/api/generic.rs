@@ -19,54 +19,9 @@
 //!   assignment (OWASP API3) by an anonymous caller. A contract marking the
 //!   property `readOnly` is the stronger check; this one needs none.
 
-use super::{ContractDeviation, DeviationKind};
+use wafi_http_types::HeaderName;
 
-/// Headers whose value says who the user is (or that the request is the
-/// application's own), as set by an authenticating proxy, a gateway or a
-/// framework in front of the application (lowercase).
-const TRUSTED_HEADERS: &[&str] = &[
-    // Apache `REMOTE_USER` as a header, Authelia, Authentik, Grafana and
-    // Gitea's reverse-proxy authentication.
-    "remote-user",
-    "remote-groups",
-    "remote-email",
-    "remote-name",
-    "x-remote-user",
-    "x-webauth-user",
-    // oauth2-proxy.
-    "x-forwarded-user",
-    "x-forwarded-email",
-    "x-forwarded-preferred-username",
-    "x-forwarded-groups",
-    "x-forwarded-access-token",
-    "x-auth-request-user",
-    "x-auth-request-email",
-    "x-auth-request-preferred-username",
-    "x-auth-request-groups",
-    "x-auth-request-access-token",
-    // Kong.
-    "x-consumer-id",
-    "x-consumer-username",
-    "x-consumer-custom-id",
-    "x-authenticated-userid",
-    "x-authenticated-scope",
-    "x-credential-identifier",
-    "x-authenticated-user",
-    // Azure App Service authentication, Google Identity-Aware Proxy, AWS
-    // Application Load Balancer authentication.
-    "x-ms-client-principal",
-    "x-ms-client-principal-id",
-    "x-ms-client-principal-name",
-    "x-ms-client-principal-idp",
-    "x-goog-authenticated-user-email",
-    "x-goog-authenticated-user-id",
-    "x-goog-iap-jwt-assertion",
-    "x-amzn-oidc-data",
-    "x-amzn-oidc-identity",
-    "x-amzn-oidc-accesstoken",
-    // Next.js marks its middleware's own subrequests with it.
-    "x-middleware-subrequest",
-];
+use super::{ContractDeviation, DeviationKind};
 
 /// Body properties that grant a role or privilege (compared lowercase).
 const ROLE_PROPERTIES: &[&str] = &[
@@ -118,13 +73,21 @@ const MAX_DEPTH: usize = 32;
 
 /// The contract-free checks of a request's head (method, query, headers):
 /// unsigned tokens and spoofed trusted headers. `headers` are the
-/// request's, names in any case.
-pub fn check_head(query: &str, headers: &[(String, String)]) -> Vec<ContractDeviation> {
+/// request's, names in any case. The trusted headers are the identity
+/// headers the proxy removes before forwarding ([`crate::identity_headers`],
+/// one list), but those the site keeps (`trusted`: its
+/// `trusted_identity_headers`, set by another authenticating proxy in
+/// front of it).
+pub fn check_head(
+    query: &str,
+    headers: &[(String, String)],
+    trusted: &[HeaderName],
+) -> Vec<ContractDeviation> {
     let mut out = Vec::new();
     if let Some(name) = headers
         .iter()
         .map(|(k, _)| k.as_str())
-        .find(|k| TRUSTED_HEADERS.iter().any(|t| t.eq_ignore_ascii_case(k)))
+        .find(|k| crate::identity_headers::is_untrusted(k, trusted))
     {
         out.push(ContractDeviation::new(
             DeviationKind::TrustedHeaderSpoofing,
@@ -181,12 +144,14 @@ fn unsigned_token(query: &str, headers: &[(String, String)]) -> Option<String> {
 }
 
 /// Whether `s` is a JWS in compact form (three base64url parts, a JSON
-/// header with an `alg`) that is not signed: `alg` is `none` in any case,
-/// or the signature part is empty. Base64 padding (`=`), which lenient
-/// decoders accept, is ignored.
+/// object header with an `alg`) that is not signed: `alg` is `none` in any
+/// case, or the signature part is empty. The header is decoded as JWT
+/// libraries (jsonwebtoken, PyJWT, jose) decode it, whatever its first
+/// characters: white space before or inside the object (`{ "alg"`,
+/// `\n{"alg"`), padding (`=`) and non-zero unused bits in the last
+/// character are accepted.
 fn is_unsigned_jwt(s: &str) -> bool {
-    // A JOSE header is a JSON object: its base64url starts `eyJ` (`{"`).
-    if !s.starts_with("eyJ") || s.len() > MAX_TOKEN_LEN {
+    if s.len() > MAX_TOKEN_LEN {
         return false;
     }
     let mut parts = s.split('.').map(|p| p.trim_end_matches('='));
@@ -202,9 +167,13 @@ fn is_unsigned_jwt(s: &str) -> bool {
     if payload.is_empty() || !b64url(header) || !b64url(payload) || !b64url(signature) {
         return false;
     }
-    let Ok(bytes) = wafi_common::base64::decode_url(header) else {
+    let Some(bytes) = decode_lenient(header) else {
         return false;
     };
+    // Not a JSON object: not worth parsing.
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return false;
+    }
     let Ok(wafi_common::json::Value::Object(jose)) =
         wafi_common::json::from_slice::<wafi_common::json::Value>(&bytes)
     else {
@@ -214,6 +183,24 @@ fn is_unsigned_jwt(s: &str) -> bool {
         return false;
     };
     alg.eq_ignore_ascii_case("none") || signature.is_empty()
+}
+
+/// Unpadded base64url (alphabet already checked), with the unused low bits
+/// of a last partial character ignored, as lenient decoders do: `eyJ9` and
+/// `e30` decode, and so does `e31`. A length of 1 mod 4 is no encoding.
+fn decode_lenient(part: &str) -> Option<Vec<u8>> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let unused = match part.len() % 4 {
+        0 => return wafi_common::base64::decode_url(part).ok(),
+        2 => 4,
+        3 => 2,
+        _ => return None,
+    };
+    let (head, last) = part.as_bytes().split_at(part.len() - 1);
+    let value = ALPHABET.iter().position(|&c| c == last[0])?;
+    let mut canonical = head.to_vec();
+    canonical.push(ALPHABET[value & !((1 << unused) - 1)]);
+    wafi_common::base64::decode_url(&canonical).ok()
 }
 
 /// Whether the request carries anything that could be a credential: an
@@ -494,10 +481,82 @@ mod tests {
             (&*format!("t=%65{}", &none[1..]), headers(&[])),
         ] {
             assert_eq!(
-                kinds(&check_head(q, &h)),
+                kinds(&check_head(q, &h, &[])),
                 [DeviationKind::UnsignedToken],
                 "{q} {h:?}"
             );
+        }
+    }
+
+    /// JWT libraries read a header with white space before or inside the
+    /// object, and one whose last character has non-zero unused bits; so
+    /// does the check.
+    #[test]
+    fn unsigned_tokens_are_refused_however_their_header_is_written() {
+        // `{"alg":"none"}` is 14 bytes, 19 characters: the last has two
+        // unused bits, here set.
+        let canonical = jwt(r#"{"alg":"none"}"#, "");
+        let (header, rest) = canonical.split_once('.').unwrap();
+        assert_eq!(header.len() % 4, 3);
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let last = header.as_bytes()[header.len() - 1];
+        let at = ALPHABET.iter().position(|&c| c == last).unwrap();
+        assert_eq!(at & 3, 0);
+        let non_canonical = format!(
+            "{}{}.{rest}",
+            &header[..header.len() - 1],
+            ALPHABET[at | 3] as char
+        );
+        assert!(wafi_common::base64::decode_url(non_canonical.split('.').next().unwrap()).is_err());
+        for token in [
+            jwt(r#" {"alg":"none"}"#, ""),
+            jwt("\n{\"alg\":\"none\"}", ""),
+            jwt("\r\n\t{ \"alg\" : \"NONE\" }", "c2ln"),
+            jwt(r#"{ "typ": "JWT", "alg": "none" }"#, ""),
+            non_canonical,
+        ] {
+            assert_eq!(
+                kinds(&check_head(
+                    "",
+                    &headers(&[("Authorization", &format!("Bearer {token}"))]),
+                    &[]
+                )),
+                [DeviationKind::UnsignedToken],
+                "{token}"
+            );
+        }
+    }
+
+    /// Only a JSON object naming no signature counts: signed tokens, however
+    /// their header is written, and three-part values that are not JWTs pass.
+    #[test]
+    fn signed_and_garbage_three_part_values_pass() {
+        for value in [
+            jwt(r#"{"alg":"HS256","typ":"JWT"}"#, "c2lnbmF0dXJl"),
+            jwt(" \n{ \"alg\": \"ES256\" }", "c2lnbmF0dXJl"),
+            // Not an object, or no `alg`.
+            jwt(r#"[{"alg":"none"}]"#, ""),
+            jwt(r#""none""#, ""),
+            jwt(r#"{"typ":"JWT"}"#, ""),
+            jwt(r#"{"alg":"none""#, ""),
+            "www.example.com".to_string(),
+            "1.2.3".to_string(),
+            "abc.def.ghi".to_string(),
+            "v1.2.0-rc1".to_string(),
+            "a.b.c.d".to_string(),
+            "x.y.".to_string(),
+        ] {
+            for (q, h) in [
+                (
+                    "",
+                    headers(&[("Authorization", &format!("Bearer {value}"))]),
+                ),
+                ("", headers(&[("X-Version", value.as_str())])),
+                ("", headers(&[("Cookie", &format!("v={value}"))])),
+                (&*format!("next={value}"), headers(&[])),
+            ] {
+                assert!(check_head(q, &h, &[]).is_empty(), "{q} {h:?}");
+            }
         }
     }
 
@@ -526,7 +585,7 @@ mod tests {
             ("", headers(&[("Authorization", "Basic dXNlcjpwYXNz")])),
             ("q=eyJ&next=1", headers(&[("Accept", "application/json")])),
         ] {
-            assert!(check_head(q, &h).is_empty(), "{q} {h:?}");
+            assert!(check_head(q, &h, &[]).is_empty(), "{q} {h:?}");
         }
     }
 
@@ -538,7 +597,7 @@ mod tests {
             "x-webauth-user",
             "X-Middleware-Subrequest",
         ] {
-            let devs = check_head("", &headers(&[("Host", "a"), (name, "admin")]));
+            let devs = check_head("", &headers(&[("Host", "a"), (name, "admin")]), &[]);
             assert_eq!(
                 kinds(&devs),
                 [DeviationKind::TrustedHeaderSpoofing],
@@ -554,9 +613,39 @@ mod tests {
                     ("X-Request-Id", "1"),
                     ("X-User-Agent", "x"),
                     ("X-Forwarded-For", "203.0.113.1"),
-                ])
+                ]),
+                &[]
             )
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn identity_headers_by_prefix_are_refused_and_trusted_ones_pass() {
+        for name in [
+            "X-Auth-Request-User",
+            "X-Consumer-Username",
+            "X-Authenticated-Userid",
+            "X-MS-Client-Principal-Name",
+            "X-Goog-Authenticated-User-Email",
+            "X-Amzn-Oidc-Identity",
+        ] {
+            let devs = check_head("", &headers(&[(name, "admin")]), &[]);
+            assert_eq!(
+                kinds(&devs),
+                [DeviationKind::TrustedHeaderSpoofing],
+                "{name}"
+            );
+        }
+        // A site behind another authenticating proxy trusts what it sets,
+        // and only that.
+        let trusted = [HeaderName::from_static("x-forwarded-user")];
+        let sent = headers(&[("X-Forwarded-User", "alice")]);
+        assert!(check_head("", &sent, &trusted).is_empty());
+        let sent = headers(&[("X-Forwarded-User", "alice"), ("Remote-User", "admin")]);
+        assert_eq!(
+            kinds(&check_head("", &sent, &trusted)),
+            [DeviationKind::TrustedHeaderSpoofing]
         );
     }
 

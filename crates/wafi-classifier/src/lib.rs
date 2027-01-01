@@ -9,10 +9,17 @@
 //! Texts longer than the model's window are scored in overlapping windows;
 //! the text's score is the highest window score.
 
+#![deny(unsafe_code)]
+
+#[allow(unsafe_code)]
 pub mod attention;
+#[allow(unsafe_code)]
 pub mod cpu;
+#[allow(unsafe_code)]
 pub mod model;
+#[allow(unsafe_code)]
 pub mod ops;
+#[allow(unsafe_code)]
 pub mod packed;
 pub mod safetensors;
 pub mod tokenizer;

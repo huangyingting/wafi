@@ -28,8 +28,14 @@ const MAX_SCAN_BYTES: usize = 128 * 1024;
 const MAX_YAML_ANCHORS: usize = 64;
 const MAX_SER_PROBES: usize = 8;
 
-/// Fast prefilter for deserialization / YAML / Prototype Pollution.
+/// Fast prefilter for deserialization / YAML / Prototype Pollution, and the
+/// product payloads of [`crate::cve`].
 pub fn maybe_matches(profile: &ByteProfile) -> bool {
+    generic_matches(profile) || crate::cve::maybe_matches(profile)
+}
+
+/// The grammar-level checks' part of [`maybe_matches`].
+fn generic_matches(profile: &ByteProfile) -> bool {
     if profile.len < 8 {
         return false;
     }
@@ -144,7 +150,7 @@ fn is_valid_java_tc_tag(b: u8) -> bool {
 /// Single-pass anchored check for known Java deserialization exploit gadget
 /// classes and packages inside a decoded binary stream (replacing 35 separate
 /// full-buffer scans to eliminate CPU amplification, #157).
-fn stream_has_java_gadget(decoded: &[u8]) -> bool {
+pub(crate) fn stream_has_java_gadget(decoded: &[u8]) -> bool {
     let mut i = 0usize;
     while i + 9 <= decoded.len() {
         let b = decoded[i].to_ascii_lowercase();
@@ -856,7 +862,8 @@ fn check_python_pickle(
             || contains_ci(bytes, b"subprocess")
             || contains_ci(bytes, b"builtins")
             || contains_ci(bytes, b"__builtin__")
-            || bytes.windows(4).any(|w| w == b"os\ns" || w == b"nt\ns"))
+            || find(bytes, b"os\ns").is_some()
+            || find(bytes, b"nt\ns").is_some())
             && (contains_ci(bytes, b"system")
                 || contains_ci(bytes, b"popen")
                 || contains_ci(bytes, b"eval")
@@ -1038,7 +1045,12 @@ fn update_best(best: &mut Option<Finding>, candidate: Finding) {
 }
 
 fn detect_window(slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, bool) {
-    if !maybe_matches(profile) {
+    if crate::cve::maybe_matches(profile)
+        && let Some(f) = crate::cve::detect(slice, profile)
+    {
+        return (Some(f), false);
+    }
+    if !generic_matches(profile) {
         return (None, false);
     }
     let mut best: Option<Finding> = None;

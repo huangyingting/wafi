@@ -41,8 +41,14 @@ an attack in a field while a WAF sees nothing. WaFi answers in two layers:
 2. **Judge what an operator lets through anyway.** A body with
    `REQBODY_ERROR` keeps its salvaged fields in `ARGS_POST`, `FILES` and
    `XML:/*` (issue #126), and rule 210011 runs the semantic engine over the
-   raw `REQUEST_BODY` in every language
+   raw body (`REQUEST_BODY`, or `WAFI_PARSED_BODY` for JSON and XML, whose
+   `REQUEST_BODY` is hidden) in every language
    ([security/model.md](../security/model.md) §5).
+
+A body no processor takes (no `Content-Type`, or a type none reads) is
+read as JSON when it is one document; otherwise it is split into form
+arguments and also judged whole (rule 210019), as an application may read
+it raw.
 
 The salvage is a frozen baseline: new malformed-body gaps are closed by
 the policy (the two rules above), not by more recovery code
@@ -51,7 +57,13 @@ the policy (the two rules above), not by more recovery code
 ## Multipart
 
 `crates/wafi-inspect/src/model/multipart.rs` follows v3.0.19's
-`multipart.cc` throughout:
+`multipart.cc` throughout. Its parts are in `multipart/`: the boundary
+and its salvage (`boundary.rs`), the line-by-line parser (`parser.rs`),
+Content-Disposition (`disposition.rs`), transfer encodings
+(`transfer.rs`) and the salvage of parts after a header error
+(`salvage.rs`).
+
+The rules it follows:
 
 - **`filename` and `filename*`** (GHSA-2c7f-4p3h-5444, GHSA-qgrh-jpmm-4gjv,
   GHSA-6vc5-6jv2-23c5). A part is a file only with a non-empty `filename`;
@@ -179,7 +191,7 @@ inspected anyway), and 200007 (`&ARGS @ge 1000`), which LLM request bodies
 exceed. The gateway counts 200002–200016 as detections in verdicts,
 metrics and audit events.
 
-Legitimate bodies that pass (`crates/wafi-modsec/tests/crs_request_bodies.rs`,
+Legitimate bodies that pass (`crates/wafi-modsec/tests/it/crs_request_bodies.rs`,
 the gateway's configuration with CRS 4.32 at paranoia level 1): uploads
 from Chrome, Firefox, Safari, curl, .NET HttpClient (quoted boundary,
 unquoted `name=`, `filename*`), Python requests and Go, with binary files
@@ -187,6 +199,32 @@ and `-- ` signature lines; LLM chat completions with tools; embeddings
 with strings and with 8,191-id arrays; an empty JSON body; XML with an
 external DTD identifier.
 
+Also accepted, because no reader of the request can take them another way
+(`crates/wafi-gateway/tests/it/waf_reencode.rs` holds each of them, and an
+attack inside it, to the same verdict as the plain spelling):
+- a `charset` before `boundary` in the multipart `Content-Type` (Apache
+  HttpClient writes it so), its value a token;
+- one UTF-8 byte-order mark before a JSON document: a reader skips it or
+  refuses the body;
+- a quoted boundary starting with dashes, which the semantic rules once read
+  as SQL in the header (rule 210013, [semantic-engine.md](semantic-engine.md)).
+
+Refused on purpose, because readers disagree:
+- white space after a boundary line (the "transport padding" of RFC 2046):
+  some parsers take such a line for a delimiter, PHP's compares the line
+  exactly and reads on into the same part;
+- `FORM-DATA`, `NAME=` or `FILENAME=` in another case than lower (the header
+  name `Content-Disposition` may be in any case): a case-sensitive reader
+  would take a part the rules call a file for a form field, or see no name.
+  No common client writes them so.
+
 Azure Application Gateway's Default Rule Set carries the same checks as
 200002–200004 (under its own ids); see
 [waf/azure-coverage.md](azure-coverage.md).
+
+## Bodies that are files
+
+An operator can declare a scope's body a file's bytes (`waf.raw_body`): a
+body with no structured `Content-Type` is then not read at all, while the
+request line, headers and limits are checked, and `waf.uploads` limits the
+file types a scope accepts ([gateway.md](../gateway.md#uploads-and-raw-bodies)).

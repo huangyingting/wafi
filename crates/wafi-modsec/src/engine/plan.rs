@@ -8,7 +8,7 @@
 use super::ruleset::CompiledRule;
 use crate::actions::SanitiseOp;
 use crate::operators::{is_dotted, is_token};
-use crate::parser::{OperatorName, Selection, VariableName, VariableSpec};
+use crate::parser::{OperatorName, Selection, VariableName, VariableSpec, XmlTarget};
 use crate::variables::{HashMapCollection, RequestData};
 
 /// How one target of a rule finds its values.
@@ -63,9 +63,20 @@ const CROSS: u8 = 2;
 impl Gate {
     fn of(rule: &CompiledRule, spec: &VariableSpec) -> Self {
         let expands_operand = !rule.operand_unresolvable && rule.operand_has_macro;
+        // `XML:/*` and `XML://@*` select from the flattened body, so what the
+        // values of a bare `XML` hold together covers them.
+        let every_value = match spec.name {
+            VariableName::Xml | VariableName::RequestXml => {
+                matches!(
+                    XmlTarget::from_selection(spec.selection.as_ref()),
+                    Some(XmlTarget::Elements | XmlTarget::Attributes)
+                ) && rule.operator_spec.name != OperatorName::ValidateDtd
+            }
+            _ => spec.selection.is_none(),
+        };
         let whole = rule.transformations.id() != 0
             && super::values::holds_request_data(spec.name)
-            && spec.selection.is_none()
+            && every_value
             && !spec.count_mode
             && !expands_operand;
         let mut flags = 0;
@@ -579,6 +590,8 @@ const MACRO: u16 = 1 << 6;
 const EFFECTS: u16 = 1 << 7;
 /// The rule belongs to a preset (`CompiledRule::preset`).
 const PRESET: u16 = 1 << 8;
+/// The operator captures groups (`@rx`, `@rxGlobal`).
+const GROUPS: u16 = 1 << 9;
 
 /// What `ctl:ruleRemoveById` and `ctl:ruleRemoveByTag` check of a rule first.
 #[derive(Clone, Copy)]
@@ -623,6 +636,13 @@ impl PhaseHeads {
                 rule.actions
                     .iter()
                     .any(|a| matches!(a, Action::Data(DataAction::Capture))),
+            );
+            set(
+                GROUPS,
+                matches!(
+                    rule.operator_spec.name,
+                    OperatorName::Rx | OperatorName::RxGlobal
+                ),
             );
             set(MACRO, rule.operand_has_macro);
             set(
@@ -735,6 +755,12 @@ impl RuleHead {
     #[inline]
     pub(super) fn captures(&self) -> bool {
         self.has(CAPTURE)
+    }
+
+    /// Whether the operator is one that captures groups.
+    #[inline]
+    pub(super) fn has_groups(&self) -> bool {
+        self.has(GROUPS)
     }
 
     /// `CompiledRule::operand_has_macro`.

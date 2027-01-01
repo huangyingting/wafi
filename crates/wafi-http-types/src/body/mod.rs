@@ -5,7 +5,7 @@
 //! the `http` crate's `HeaderMap` (issue #136); first as the crate
 //! `wafi-http-body`, now a module of the message model. The API is
 //! `http-body`'s and the behaviour the same, checked against the original
-//! in `tests/body_differential.rs`.
+//! in `tests/it/body_differential.rs`.
 
 mod frame;
 mod size_hint;

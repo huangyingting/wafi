@@ -6,7 +6,7 @@
 mod json_query;
 mod redis;
 
-use crate::profile::{ByteClass, ByteProfile, scan_with_head_tail};
+use crate::profile::{ByteClass, ByteProfile, find_byte, scan_with_head_tail};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
@@ -38,7 +38,8 @@ pub fn maybe_matches(profile: &ByteProfile) -> bool {
     }
     // Redis inline commands (uppercase) or RESP frames (`*<n>\r\n$<len>\r\n`).
     (profile.has(ByteClass::Upper)
-        && (profile.has(ByteClass::Space) || profile.len == 7 || profile.len == 8))
+        && (profile.has_any(ByteClass::Space as u32 | ByteClass::Newline as u32)
+            || matches!(profile.len, 7 | 8)))
         || (profile.has(ByteClass::Newline) && profile.has(ByteClass::OpPunct))
 }
 
@@ -75,8 +76,9 @@ fn update_best(best: &mut Option<Finding>, candidate: Finding) {
 /// Fast single-pass pre-check for `db.` or `redis.` before running the full JS parser.
 fn has_db_or_redis_dot(input: &[u8]) -> bool {
     let mut i = 2usize;
-    while i < input.len() {
-        if input[i] == b'.' {
+    while let Some(k) = input.get(i..).and_then(|rest| find_byte(rest, b'.')) {
+        i += k;
+        {
             if &input[i - 2..i] == b"db"
                 && (i == 2 || !(input[i - 3].is_ascii_alphanumeric() || input[i - 3] == b'_'))
             {
@@ -229,7 +231,8 @@ fn detect_window(slice: &[u8], profile: &ByteProfile) -> Option<Finding> {
 
     // 3. Redis RESP frames & inline admin/exfil commands.
     if (profile.has(ByteClass::Upper)
-        && (profile.has(ByteClass::Space) || profile.len == 7 || profile.len == 8))
+        && (profile.has_any(ByteClass::Space as u32 | ByteClass::Newline as u32)
+            || matches!(profile.len, 7 | 8)))
         || (profile.has(ByteClass::Newline) && profile.has(ByteClass::OpPunct))
     {
         redis::detect_redis(slice, &mut best);

@@ -1,0 +1,3 @@
+# Only what docker/build/Dockerfile copies is sent to the build.
+*
+!scripts/dev/install-tools.sh

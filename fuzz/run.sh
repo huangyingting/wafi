@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run every fuzz target for a bounded time each, from its seeds
 # (fuzz/seeds/<target>, kept in the repository) and the corpus it grows
-# (fuzz/corpus/<target>, not kept). A crash, a hang (-timeout) or running
+# (fuzz/corpus/<target>, not kept), with the words of dict/<target>.dict
+# where there is one. A crash, a hang (-timeout) or running
 # out of memory (-rss_limit_mb) stops that target and fails the run; its
 # input is in fuzz/artifacts/<target>/.
 #
@@ -59,7 +60,9 @@ run() { # target [env...]
   mkdir -p "corpus/$t" "artifacts/$t" "logs/$name"
   local seed_dirs=()
   [ -d "$(seeds "$t")" ] && seed_dirs=("$PWD/$(seeds "$t")")
-  (cd "logs/$name" && env "$@" "$BIN/$t" "$OLDPWD/corpus/$t" "${seed_dirs[@]}" \
+  local dict=()
+  [ -f "dict/$t.dict" ] && dict=(-dict="$PWD/dict/$t.dict")
+  (cd "logs/$name" && env "$@" "$BIN/$t" "$OLDPWD/corpus/$t" "${seed_dirs[@]}" "${dict[@]}" \
     -max_total_time="$SECONDS_EACH" -timeout=10 -rss_limit_mb=4096 \
     -max_len=65536 "${parallel[@]}" -print_final_stats=1 \
     -artifact_prefix="$OLDPWD/artifacts/$t/" >run.log 2>&1)

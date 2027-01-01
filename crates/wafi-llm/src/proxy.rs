@@ -25,15 +25,20 @@ use wafi_http::router::{ConnectInfo, IntoResponse, Json, Request, Response, Stat
 use wafi_http_types::{HeaderValue, StatusCode, header};
 
 use crate::Llm;
+use crate::answer_cache;
+use crate::config::Price;
 use crate::error::{openai_error, with_retry_after};
 use crate::guard::LlmGuard;
 use crate::limits::{Admission, Rejection};
 use crate::nodes::InflightGuard;
 use crate::routing::{ProviderRuntime, TargetKind};
 use crate::sse::{SseProcessor, Usage};
+use crate::usage::Tracked;
 use crate::validate::{Endpoint, Invalid, validate};
 
 const MAX_NON_STREAM_RESPONSE: usize = 16 * 1024 * 1024;
+/// A batch of vectors written as numbers is larger than any completion.
+const MAX_EMBEDDINGS_RESPONSE: usize = 32 * 1024 * 1024;
 const MAX_ERROR_BODY: usize = 64 * 1024;
 
 /// The request log fields of the LLM API.
@@ -44,6 +49,9 @@ struct LlmFields {
     stream: bool,
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
+    cost: Option<f64>,
+    /// `hit`, `miss` or `bypass` for a request the cache applies to.
+    cache: Option<&'static str>,
 }
 
 impl LlmFields {
@@ -54,12 +62,21 @@ impl LlmFields {
         ext.insert("stream".into(), json!(self.stream));
         ext.insert("prompt_tokens".into(), json!(self.prompt_tokens));
         ext.insert("completion_tokens".into(), json!(self.completion_tokens));
+        ext.insert("cost".into(), json!(self.cost));
+        ext.insert("cache".into(), json!(self.cache));
     }
 
     /// Every record of the gateway carries these keys (null when unset).
     pub(crate) fn defaults() -> wafi_common::json::Map {
         let mut map = wafi_common::json::Map::new();
-        for key in ["model", "region", "prompt_tokens", "completion_tokens"] {
+        for key in [
+            "model",
+            "region",
+            "prompt_tokens",
+            "completion_tokens",
+            "cost",
+            "cache",
+        ] {
             map.insert(key.into(), Value::Null);
         }
         map.insert("stream".into(), Value::Bool(false));
@@ -99,9 +116,13 @@ struct Finalizer {
     started: Instant,
     model_label: String,
     admission: Option<Admission>,
+    /// The request in the caller's usage, once admitted.
+    tracked: Option<Tracked>,
     est_prompt_tokens: u64,
     refund_precharge: bool,
     usage: Option<Usage>,
+    /// The price of the target being tried.
+    price: Option<Price>,
     ttfb: Option<std::time::Duration>,
     /// The request's trace, continued by upstream requests.
     trace: Option<wafi_core::trace::TraceContext>,
@@ -117,9 +138,11 @@ impl Finalizer {
             started,
             model_label: "unknown".into(),
             admission: None,
+            tracked: None,
             est_prompt_tokens: 0,
             refund_precharge: false,
             usage: None,
+            price: None,
             ttfb: None,
             trace: None,
         }
@@ -158,13 +181,15 @@ fn estimate_prompt_tokens(json: &Value) -> u64 {
         "tools",
         "functions",
         "prediction",
+        "input",
+        "instructions",
     ] {
         if let Some(v) = map.get(key) {
             bytes = bytes.saturating_add(sum_json_string_bytes(v));
         }
     }
     let mut token_ids = 0u64;
-    for key in ["prompt", "prompt_token_ids"] {
+    for key in ["prompt", "prompt_token_ids", "input"] {
         if let Some(v) = map.get(key) {
             token_ids = token_ids.saturating_add(count_token_id_elements(v));
         }
@@ -214,6 +239,25 @@ impl Drop for Finalizer {
             && let Some(admission) = &self.admission
         {
             admission.charge_tokens(0);
+        }
+        // Tokens times price per million is the cost in millionths.
+        if let (Some(usage), Some(price)) = (self.usage, self.price) {
+            let micros = (usage.prompt_tokens as f64 * price.input_per_million
+                + usage.completion_tokens as f64 * price.output_per_million)
+                .round() as u64;
+            metrics.cost.with_label_values(&[model]).inc_by(micros);
+            self.fields.cost = Some(micros as f64 / 1e6);
+            if let Some(tracked) = &self.tracked {
+                tracked.cost(micros);
+            }
+        }
+        if let Some(tracked) = &self.tracked {
+            match self.usage {
+                Some(usage) => tracked.tokens(usage.prompt_tokens, usage.completion_tokens),
+                // Kept against the token quota, so counted as used.
+                None if !self.refund_precharge => tracked.tokens(self.est_prompt_tokens, 0),
+                None => {}
+            }
         }
         self.record.duration_ms = elapsed.as_millis() as u64;
         self.fields.write(&mut self.record);
@@ -281,6 +325,54 @@ pub async fn list_models(
     Json(json!({"object": "list", "data": data})).into_response()
 }
 
+/// The caller's own limits and usage.
+pub async fn usage(
+    State(llm): State<Arc<Llm>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: Request,
+) -> Response {
+    let started = Instant::now();
+    let ctx = context(&llm.app, peer, &req);
+    let record = RequestRecord {
+        ts: wafi_common::util::unix_now(),
+        request_id: ctx.request_id.clone(),
+        endpoint: "/v1/usage".into(),
+        client_ip: ctx.ip.to_string(),
+        ja4: ctx.ja4.as_deref().map(str::to_string),
+        trace_id: ctx.trace_id.clone(),
+        ..Default::default()
+    };
+    let mut fin = Finalizer::new(llm.clone(), record, started);
+    fin.trace = req
+        .extensions()
+        .get::<wafi_core::trace::TraceContext>()
+        .cloned();
+    let Some(key) = principal_key(&req) else {
+        return unauthenticated(fin);
+    };
+    fin.record.key_id = Some(key.id.clone());
+    fin.record.status = 200;
+    fin.record.outcome = "completed".into();
+    let mut body = llm.ledger.report(&key.id).await;
+    body.insert("object".into(), json!("usage"));
+    body.insert("key".into(), json!({"id": key.id, "name": key.name}));
+    body.insert(
+        "limits".into(),
+        json!({
+            "requests_per_minute": key.rpm,
+            "tokens_per_minute": key.tpm,
+            "max_concurrency": key.max_concurrency,
+            "models": key.models,
+            "enforced": "per_gateway",
+        }),
+    );
+    let mut response = Json(Value::Object(body)).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 pub async fn completions(
     State(llm): State<Arc<Llm>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -330,6 +422,11 @@ pub async fn completions(
         return unauthenticated(fin);
     };
     fin.record.key_id = Some(key.id.clone());
+    let auth_method = req
+        .extensions()
+        .get::<Principal>()
+        .map(|p| format!("{:?}", p.auth_method))
+        .unwrap_or_default();
 
     // Azure OpenAI style: /openai/deployments/{name}/... with ?api-version=.
     let azure = path.starts_with("/openai/");
@@ -476,6 +573,10 @@ pub async fn completions(
     }
     let endpoint = if path.ends_with("/chat/completions") {
         Endpoint::Chat
+    } else if path.ends_with("/embeddings") {
+        Endpoint::Embeddings
+    } else if path.ends_with("/responses") {
+        Endpoint::Responses
     } else {
         Endpoint::Completion
     };
@@ -518,7 +619,10 @@ pub async fn completions(
     fin.est_prompt_tokens = est_prompt_tokens;
 
     match llm.limiter.admit_with_estimate(&key, est_prompt_tokens) {
-        Ok(admission) => fin.admission = Some(admission),
+        Ok(admission) => {
+            fin.admission = Some(admission);
+            fin.tracked = Some(llm.ledger.start(&key.id, &model));
+        }
         Err(rejection) => {
             let (status, reason, message, retry) = match rejection {
                 Rejection::RequestRate { retry_after } => (
@@ -562,7 +666,7 @@ pub async fn completions(
         .part_for::<LlmGuard>("llm", scope.as_ref());
     if let Some(guard) = &guard {
         match guard
-            .inspect_request_for(&mut json, &app.imds, &key.id)
+            .inspect_api_request_for(endpoint, &mut json, &app.imds, &key.id)
             .await
         {
             Ok(report) if !report.is_empty() => {
@@ -612,6 +716,27 @@ pub async fn completions(
         }
     }
 
+    // A stream of Responses events is not one the output filter reads.
+    if stream
+        && endpoint == Endpoint::Responses
+        && guard.as_ref().is_some_and(|g| g.inspects_output())
+    {
+        fin.refund_precharge = true;
+        return reject(
+            fin,
+            StatusCode::BAD_REQUEST,
+            "streaming_not_inspectable",
+            "invalid_request_error",
+            "streamed responses cannot be inspected here: send stream=false, \
+             or use chat completions",
+        );
+    }
+    if endpoint == Endpoint::Responses {
+        // Nothing is kept on the backend: a stored response could be read by
+        // another caller of the same credential.
+        json["store"] = Value::Bool(false);
+    }
+
     // Log probabilities would repeat what output protection takes out.
     if let Some(guard) = &guard
         && guard.strip_logprob_params(&mut json)
@@ -622,7 +747,7 @@ pub async fn completions(
     // Always ask streams for usage so tokens are accounted; remember whether
     // the client wanted to see that chunk.
     let mut client_wants_usage = true;
-    if stream {
+    if stream && matches!(endpoint, Endpoint::Chat | Endpoint::Completion) {
         client_wants_usage = json
             .pointer("/stream_options/include_usage")
             .and_then(Value::as_bool)
@@ -641,16 +766,75 @@ pub async fn completions(
     }
     drop(body);
 
+    // Every check has passed and the body is as a backend would get it.
+    let mut keep = None;
+    if let Some(cache) = llm.cache.as_ref().filter(|c| c.applies(endpoint, &json)) {
+        let directives = answer_cache::directives(&headers);
+        let cache_key = cache.key(&answer_cache::Request {
+            endpoint,
+            caller: &key.id,
+            method: &auth_method,
+            site: scope.as_ref().map_or("", |s| &s.site),
+            route: scope
+                .as_ref()
+                .and_then(|s| s.route.as_deref())
+                .unwrap_or(""),
+            guard: guard.as_ref().map_or(0, |g| g.generation()),
+            body: &json,
+        });
+        if let Some(cache_key) = cache_key {
+            if directives.lookup {
+                if let Some(answer) = cache.get(&cache_key) {
+                    return cached_answer(fin, answer);
+                }
+                llm.metrics
+                    .cache_misses
+                    .with_label_values(&[model.as_str()])
+                    .inc();
+            }
+            fin.fields.cache = Some(if directives.lookup { "miss" } else { "bypass" });
+            keep = directives.store.then_some(cache_key);
+        }
+    }
+
     forward(
         llm,
         fin,
         endpoint,
         &model,
         json,
-        (stream, client_wants_usage),
+        Delivery {
+            stream,
+            client_wants_usage,
+            keep,
+        },
         guard,
     )
     .await
+}
+
+/// A kept answer: a request in the caller's usage, with no tokens or cost.
+fn cached_answer(mut fin: Finalizer, answer: Bytes) -> Response {
+    fin.refund_precharge = true;
+    fin.fields.cache = Some("hit");
+    fin.record.status = 200;
+    fin.record.outcome = "completed".into();
+    fin.llm
+        .metrics
+        .cache_hits
+        .with_label_values(&[fin.model_label.as_str()])
+        .inc();
+    if let Some(tracked) = &fin.tracked {
+        tracked.cached();
+    }
+    let mut out = Response::builder()
+        .status(200)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-wafi-cache", "hit");
+    if let Ok(id) = HeaderValue::from_str(&fin.record.request_id) {
+        out = out.header("x-request-id", id);
+    }
+    out.body(Body::from(answer)).unwrap()
 }
 
 /// Record an LLM protection finding (kinds only, never the content).
@@ -713,6 +897,16 @@ fn truncate(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
+/// How the backend's answer reaches the client.
+#[derive(Clone, Copy)]
+struct Delivery {
+    stream: bool,
+    /// The client asked for the usage chunk the gateway always asks for.
+    client_wants_usage: bool,
+    /// Under what to keep a whole answer in `[llm_cache]`.
+    keep: Option<answer_cache::Key>,
+}
+
 /// Where one attempt goes.
 enum Upstream {
     Node(InflightGuard),
@@ -728,10 +922,7 @@ impl Upstream {
     }
 
     fn url(&self, endpoint: Endpoint) -> String {
-        let suffix = match endpoint {
-            Endpoint::Chat => "chat/completions",
-            Endpoint::Completion => "completions",
-        };
+        let suffix = endpoint.path();
         match self {
             Upstream::Node(g) => format!("{}/v1/{suffix}", g.node().base_url),
             Upstream::Provider(p) => format!("{}/{suffix}", p.base_url),
@@ -761,9 +952,10 @@ async fn forward(
     endpoint: Endpoint,
     model: &str,
     mut json: Value,
-    (stream, client_wants_usage): (bool, bool),
+    delivery: Delivery,
     guard: Option<Arc<LlmGuard>>,
 ) -> Response {
+    let preference = llm.preference(endpoint, &json);
     let mut payloads: std::collections::HashMap<String, Bytes> = Default::default();
     let mut payload_for = |upstream_model: &str| -> Bytes {
         payloads
@@ -780,15 +972,28 @@ async fn forward(
     let mut tried: Vec<String> = Vec::new();
     let mut attempts = 0u32;
     let mut last_reason = None;
-    'targets: for target in llm.router.plan(model) {
+    let mut plan = llm.router.plan(model);
+    // A provider that just failed (circuit open) is tried only after every
+    // other target: one that is rate limited is not asked again at once.
+    plan.sort_by_key(|t| matches!(&t.kind, TargetKind::Provider(p) if p.circuit_open()));
+    'targets: for target in plan {
         let payload = payload_for(&target.upstream_model);
+        fin.price = target.price;
         loop {
             if attempts >= max_attempts {
                 break 'targets;
             }
             let upstream = match &target.kind {
-                TargetKind::Pool(pool) => match llm.nodes.select(pool, &tried) {
-                    Some(node) => Upstream::Node(node.acquire()),
+                TargetKind::Pool(pool) => match llm.nodes.select_with(pool, &tried, &preference) {
+                    Some((node, affinity)) => {
+                        if let Some(outcome) = affinity {
+                            llm.metrics
+                                .affinity
+                                .with_label_values(&[outcome.label()])
+                                .inc();
+                        }
+                        Upstream::Node(node.acquire())
+                    }
                     None => break,
                 },
                 TargetKind::Provider(p) => Upstream::Provider(p.clone()),
@@ -809,7 +1014,7 @@ async fn forward(
                 upstream,
                 endpoint,
                 payload.clone(),
-                (stream, client_wants_usage),
+                delivery,
                 guard.as_ref(),
             )
             .await
@@ -877,9 +1082,14 @@ async fn attempt(
     upstream: Upstream,
     endpoint: Endpoint,
     payload: Bytes,
-    (stream, client_wants_usage): (bool, bool),
+    delivery: Delivery,
     guard: Option<&Arc<LlmGuard>>,
 ) -> Result<Response, AttemptError> {
+    let Delivery {
+        stream,
+        client_wants_usage,
+        keep,
+    } = delivery;
     let app = &llm.app;
     let label = upstream.label();
     let timeouts = &app.config.timeouts;
@@ -921,7 +1131,9 @@ async fn attempt(
         Err(_) => return Err(("timeout", fin, upstream)),
     };
     let status = response.status();
-    if matches!(status.as_u16(), 500..=504) {
+    // Any server error, including the providers' own (529 "overloaded",
+    // 52x from a front proxy), moves on to the next target.
+    if status.is_server_error() {
         return Err(("bad_status", fin, upstream));
     }
     if status.as_u16() == 429 {
@@ -992,7 +1204,12 @@ async fn attempt(
 
     if !effective_stream {
         let remaining = timeouts.total().saturating_sub(fin.started.elapsed());
-        let body = match timeout(remaining, read_limited(response, MAX_NON_STREAM_RESPONSE)).await {
+        let limit = if endpoint == Endpoint::Embeddings {
+            MAX_EMBEDDINGS_RESPONSE
+        } else {
+            MAX_NON_STREAM_RESPONSE
+        };
+        let body = match timeout(remaining, read_limited(response, limit)).await {
             Ok(Ok(body)) => body,
             Ok(Err(_)) => return Err(("body_error", fin, upstream)),
             Err(_) => return Err(("timeout", fin, upstream)),
@@ -1011,13 +1228,27 @@ async fn attempt(
             .or_else(|| {
                 Some(Usage {
                     prompt_tokens: fin.est_prompt_tokens,
-                    completion_tokens: (body.len() as u64).div_ceil(4).max(1),
+                    // Vectors are not generated tokens.
+                    completion_tokens: if endpoint == Endpoint::Embeddings {
+                        0
+                    } else {
+                        (body.len() as u64).div_ceil(4).max(1)
+                    },
                 })
             });
+        // Kept only if whole, and (with output protection) checked and clean.
+        let mut keep = keep.filter(|_| {
+            status.as_u16() == 200
+                && parsed_body
+                    .as_ref()
+                    .is_ok_and(|v| answer_cache::complete(endpoint, v))
+        });
         let body = match guard.filter(|g| g.inspects_output()) {
-            Some(guard) => match parsed_body {
-                Ok(mut value @ Value::Object(_)) => {
-                    let report = guard.inspect_completion(&mut value, &app.imds).await;
+            Some(guard) => match inspect_output(guard, endpoint, parsed_body, &app.imds).await {
+                Some((value, report)) => {
+                    if !report.repeatable() {
+                        keep = None;
+                    }
                     if !report.is_empty() {
                         let action = if report.findings.iter().any(|f| f.starts_with("block:")) {
                             "block"
@@ -1029,7 +1260,7 @@ async fn attempt(
                     }
                     Bytes::from(wafi_common::json::to_vec(&value).unwrap_or_default())
                 }
-                _ => {
+                None => {
                     // Fail closed when output guardrails are active and the
                     // backend returned non-JSON or a non-object JSON payload.
                     audit_llm(
@@ -1060,6 +1291,14 @@ async fn attempt(
             .header(header::CONTENT_TYPE, "application/json");
         if let Some(id) = request_id {
             out = out.header("x-request-id", id);
+        }
+        if let (Some(cache), Some(key)) = (&llm.cache, keep) {
+            cache.put(key, &body);
+            llm.metrics.cache_evictions.inc_by(cache.take_evictions());
+            llm.metrics.cache_bytes.set(cache.bytes() as i64);
+        }
+        if let Some(state) = fin.fields.cache {
+            out = out.header("x-wafi-cache", state);
         }
         drop(upstream);
         return Ok(out.body(Body::from(body)).unwrap());
@@ -1122,6 +1361,29 @@ async fn attempt(
         out = out.header("x-request-id", id);
     }
     Ok(out.body(body).unwrap())
+}
+
+/// A non-streamed answer after output protection; `None` when it is not of
+/// the endpoint's shape, so cannot be inspected.
+async fn inspect_output<E>(
+    guard: &LlmGuard,
+    endpoint: Endpoint,
+    parsed: Result<Value, E>,
+    imds: &wafi_http::client::Client,
+) -> Option<(Value, crate::guard::Report)> {
+    let mut value = parsed.ok().filter(Value::is_object)?;
+    let report = match endpoint {
+        Endpoint::Chat | Endpoint::Completion => guard.inspect_completion(&mut value, imds).await,
+        Endpoint::Responses => guard.inspect_response_object(&mut value, imds).await?,
+        // Vectors hold no generated text; anything else in the answer could.
+        Endpoint::Embeddings => {
+            if !crate::responses::is_embeddings_answer(&value) {
+                return None;
+            }
+            crate::guard::Report::default()
+        }
+    };
+    Some((value, report))
 }
 
 /// The stream copied by a task of its own, through a channel: for Content

@@ -2,8 +2,12 @@
 
 This document explains how WaFi protects APIs beyond what the WAF's rules
 do: the design of its contract-driven API security engine
-(`crates/wafi-core/src/api/`: `mod.rs`, `bola.rs`, `sensitive.rs`,
-`protocols.rs`, `generic.rs`; wired in `edge_guard.rs`, `site_proxy.rs` and
+(`crates/wafi-core/src/api/`: `mod.rs` for a site's runtime state,
+`config.rs` for its configuration, `contract.rs` for the compiled
+contract's types, `openapi.rs` for compiling an OpenAPI description,
+`check.rs` for checking requests against it, `inventory.rs` for the
+endpoints learned from traffic, and `bola.rs`, `sensitive.rs`,
+`protocols.rs`, `generic.rs`; wired in `edge_guard.rs`, `site_proxy/` and
 `admin.rs`), the checks it makes without a contract, the industry practice
 it follows, its memory bounds, its OpenAPI extensions and admin API, what
 it catches of published API security flaws, and the reviews it has had. It is for operators
@@ -111,7 +115,7 @@ Compared with Cloudflare API Shield, Salt Security, Akamai API Security
 | Fast routing | A radix or segment trie instead of a linear regex scan | `PathTrie`: literal segments win over `{param}` segments, `O(path depth)`, no regex backtracking. A path matching no template exactly is matched again comparing literals without regard to ASCII case, so a case-blind application cannot be reached around an operation's contract |
 | One-request BOLA (API1) | Kong, OPA and Envoy bind claims to parameters; Cloudflare checks parameter-location pollution | OpenAPI `x-wafi-bind` binds a parameter to the caller's identity (`principal.id` or a token claim); the **parameter location conflict** check refuses one parameter name given different values in the path, query, headers, cookies or body |
 | Slow BOLA (API1) | Traceable and Salt track object lineage | A 128-byte Bloom filter per session records hashes of the object IDs responses gave out (no raw IDs stored) and flags requests for IDs the session was never given |
-| Enumeration BOLA (API1) | Cloudflare compares an endpoint against its session baseline; Wallarm's BOLA trigger | A 64-byte HyperLogLog (`MiniHll`) counts distinct IDs per (actor, endpoint, slot), against an online per-endpoint mean and variance (e.g. 1 card per user on `/users/{id}/cards`, 80 products on `/products/{id}`); plus adjacent numeric stepping (`1 <= |Δ| <= 2`), the share of `401/403/404` answers, and Redis's native HyperLogLog (`PFADD`/`PFCOUNT`) to combine gateways |
+| Enumeration BOLA (API1) | Cloudflare compares an endpoint against its session baseline; Wallarm's BOLA trigger | Distinct IDs per (actor, endpoint, slot) are counted exactly up to 32 and by a 64-byte HyperLogLog (`MiniHll`) beyond, against an online per-endpoint mean and variance (e.g. 1 card per user on `/users/{id}/cards`, 80 products on `/products/{id}`); plus adjacent numeric stepping (`1 <= |Δ| <= 2`), the share of `401/403/404` answers, and Redis's native HyperLogLog (`PFADD`/`PFCOUNT`) to combine gateways |
 | BOPLA (API3) | Salt, Noname and strict OpenAPI schemas | Requests: `readOnly: true` and `additionalProperties: false` enforced (mass assignment). Responses: `writeOnly: true` and undeclared fields checked (excessive data exposure), with sensitive-data scanning (issue #82) |
 | Authentication posture and BFLA (API2, API5) | Cloudflare's authentication posture; OpenAPI `security` scopes | OpenAPI `security` requirements and required scopes or roles enforced; each endpoint's history of authenticated calls tracked, so an endpoint normally called with credentials that answers an unauthenticated `200 OK` raises an **authentication posture regression**, even without an OpenAPI document |
 | Sequence integrity (API6) | Cloudflare's sequence mitigation | A 64-bit bitmask per session of the endpoints visited, checked against prerequisites the contract declares (`x-wafi-requires`) or the engine learned |
@@ -186,7 +190,16 @@ sequenceDiagram
    - The response's status and Content-Type against the contract (and
      `writeOnly` fields when the response body is inspected).
    - The provenance Bloom filter fed with the object IDs the response gave
-     out.
+     out: any operation's successful JSON answer, a listing included, in a
+     field called `id` or named after any object slot of the contract
+     (`order_id`, `orderId` and `OrderID` are one; `/orders/{id}` also
+     takes `order_id`), at most 256 values per response. Whether the
+     request's own ID had been issued is judged as the request arrives,
+     since its response usually names it; each ID a request names is looked
+     up on its own, the caller's own principal ID aside, and one that was
+     not issued is enough. A plain `id` answers for a slot of any name, so
+     an ID issued for one kind of object is not told apart from the same
+     number for another.
    - The BOLA counters (`MiniHll`, the per-endpoint baseline, stepping, the
      `401/403/404` ratio, Redis synchronisation).
 
@@ -212,11 +225,97 @@ and the reputation `signal` it feeds to the client's score):
 | `UnsignedToken` (no contract needed: a JSON Web Token without a signature) | the site's `mode` | `auth_failure` |
 | `TrustedHeaderSpoofing` (no contract needed: a header only an authenticating proxy sets, from a client) | the site's `mode` | `auth_failure` |
 | `AnonymousPrivilegeWrite` (no contract needed: a write without credentials granting a privileged role) | the site's `mode` | `api_violation` |
+| `RateLimitExceeded` (a consumer over an operation's quota; 429 with `Retry-After`) | the site's `mode` | `api_violation` |
+| `ResourceLimit` (a page or JSON array larger than allowed) | the site's `mode` | `api_violation` |
+| `CorsMisconfiguration` (a response, [Responses](#responses-cors-and-required-headers)) | `detect` | none: the upstream's fault |
+| `SecurityHeaders` (a response without a required header) | `detect` | none: the upstream's fault |
 
 The site's `mode` defaults to `detect`. An operator can override any kind
 in `[sites.api.policy]` (`off | detect | block`, by the kind's snake-case
 name, e.g. `schema_drift`) without turning off the rest of the contract
-(`ApiConfig::action_for` in `crates/wafi-core/src/api/mod.rs`).
+(`ApiConfig::action_for` in `crates/wafi-core/src/api/config.rs`).
+
+### Quotas and size limits
+
+OWASP API4 (unrestricted resource consumption). An operation states its
+limits in the contract, and `[sites.<name>.api.resources]` gives the ones
+it states none of (`crates/wafi-core/src/api/resources.rs`):
+
+```yaml
+paths:
+  /orders:
+    get:
+      x-wafi-rate-limit: {requests: 100, window_secs: 60, burst: 20}
+      x-wafi-max-page-size: 200
+    post:
+      x-wafi-max-array-items: 50
+```
+
+```toml
+[sites.shop.api.resources]
+rate_limit = { requests = 600, window_secs = 60 }   # per operation and consumer
+max_page_size = 100
+max_array_items = 1000
+
+[sites.shop.api.policy]                             # in detect mode, enforce these alone
+rate_limit_exceeded = "block"
+```
+
+- **Quota.** A token bucket (`requests` per `window_secs`, `burst` at once)
+  per operation (and selector action) and consumer: the gateway-verified
+  principal, else the client address. Shared between instances through
+  `[security.redis]`, as the policy's rate limits are. Every request matched
+  to the operation counts, refused or not. Requests that match no operation
+  have no quota (policy rules limit those by path).
+- **Page size.** A query parameter named `limit`, `page_size`, `pagesize`,
+  `per_page`, `perpage`, `max_results`, `maxresults`, `page[size]` or
+  `page[limit]`, or marked `x-wafi-pagination` (other than `page`, `offset`,
+  `cursor`, `after`, `before`, `skip` and `start`), whose value is a number
+  above the limit, or a negative one. Every occurrence is judged.
+- **Arrays.** No array of a JSON body (a batch included) has more than
+  `max_array_items` elements, and nothing is nested deeper than 128.
+- The largest body an operation takes is the site's or route's
+  `max_body_bytes`.
+
+Only operations of the contract have these limits: with none (discovery
+alone), there are none. With `discover = true` the inventory's
+`rate_per_client` shows, per endpoint, how often one client address calls it
+in a minute (the first 64 clients of each minute are sampled) and, after 100
+client-minutes, a suggested `x-wafi-rate-limit`: twice what 99 in 100 of
+them stayed within. Nothing is applied.
+
+### Responses: CORS and required headers
+
+OWASP API8 (security misconfiguration). Every upstream response of a site
+with API protection is read, in `detect` by default:
+
+```toml
+[sites.shop.api.responses]
+allowed_origins = ["https://app.example.com", "https://*.example.com"]
+require = { "cache-control" = "no-store" }           # none by default
+
+[sites.shop.api.policy]
+cors_misconfiguration = "block"     # withdraw the grant
+security_headers = "block"          # add the missing header
+```
+
+- `cors_misconfiguration`: `Access-Control-Allow-Credentials: true` with
+  `Access-Control-Allow-Origin` `*` or `null`, or, when `allowed_origins`
+  lists any, an origin not in it (how a reflected `Origin` shows). Without
+  the list a reflected origin cannot be told from an allowed one. Enforced,
+  both headers are removed, so browsers do not hand the response to the
+  other origin's script. The gateway's own `[sites.cors]` headers are added
+  after this check.
+- `security_headers`: a successful response without a header of `require`.
+  The gateway sets `Strict-Transport-Security` and
+  `X-Content-Type-Options: nosniff` on every response itself.
+- Each is recorded once an hour per endpoint (every response of a
+  misconfigured endpoint deviates alike); neither counts against the
+  client's reputation.
+
+Not covered: **API10** (unsafe consumption of APIs) is about what the
+application does with the APIs it calls; a reverse proxy does not see those
+calls, so it is out of scope.
 
 ### Checks without a contract
 
@@ -230,8 +329,8 @@ on the request body in the proxy handler, with the contract's body checks.
 
 | Kind | The rule | Example refused | Status |
 | --- | --- | --- | --- |
-| `unsigned_token` | A JSON Web Token (a JWS in compact form: three base64url parts, a JSON header with an `alg`) whose `alg` is `none` (in any case) or whose signature part is empty is not a credential: RFC 8725 (JSON Web Token best current practices) §2.1 and §3.1 require refusing them. Looked for in every header value (after a scheme such as `Bearer`), every cookie and every query parameter. | `Authorization: Bearer eyJhbGciOiJub25lIn0.eyJzdWIiOiJhZG1pbiJ9.` | 401 |
-| `trusted_header_spoofing` | The headers by which an authenticating proxy tells the application who the user is are set by that proxy, never by a client: Apache's and Authelia's `Remote-User` (and `Remote-Groups`, `Remote-Email`, `Remote-Name`), `X-Remote-User`, Grafana's and Gitea's `X-WebAuth-User`, oauth2-proxy's `X-Forwarded-User`, `X-Forwarded-Email`, `X-Forwarded-Preferred-Username`, `X-Forwarded-Groups`, `X-Forwarded-Access-Token` and `X-Auth-Request-*`, Kong's `X-Consumer-*`, `X-Authenticated-Userid`, `X-Authenticated-Scope` and `X-Credential-Identifier`, Azure App Service's `X-MS-Client-Principal*`, Google IAP's `X-Goog-Authenticated-User-*` and `X-Goog-IAP-JWT-Assertion`, the AWS load balancer's `X-Amzn-OIDC-*`. So is `X-Middleware-Subrequest`, by which Next.js marks its own middleware's subrequests. An application behind a misconfigured proxy (or none) takes such a header as proof of identity. | `X-Remote-User: admin` | 403 |
+| `unsigned_token` | A JSON Web Token (a JWS in compact form: three base64url parts, a JSON header with an `alg`) whose `alg` is `none` (in any case) or whose signature part is empty is not a credential: RFC 8725 (JSON Web Token best current practices) §2.1 and §3.1 require refusing them. Looked for in every header value (after a scheme such as `Bearer`), every cookie and every query parameter. Every three-part value is decoded as JWT libraries decode it: white space before or inside the header's object, padding and non-zero unused bits in a part's last character are accepted; only a JSON object with an `alg` counts. | `Authorization: Bearer eyJhbGciOiJub25lIn0.eyJzdWIiOiJhZG1pbiJ9.` | 401 |
+| `trusted_header_spoofing` | The headers by which an authenticating proxy tells the application who the user is are set by that proxy, never by a client: Apache's and Authelia's `Remote-User` (and `Remote-Groups`, `Remote-Email`, `Remote-Name`), `X-Remote-User`, Grafana's and Gitea's `X-WebAuth-User`, oauth2-proxy's `X-Forwarded-User`, `X-Forwarded-Email`, `X-Forwarded-Preferred-Username`, `X-Forwarded-Groups`, `X-Forwarded-Access-Token` and `X-Auth-Request-*`, Kong's `X-Consumer-*`, `X-Authenticated-Userid`, `X-Authenticated-Scope` and `X-Credential-Identifier`, Azure App Service's `X-MS-Client-Principal*`, Google IAP's `X-Goog-Authenticated-User-*` and `X-Goog-IAP-JWT-Assertion`, the AWS load balancer's `X-Amzn-OIDC-*`, Cloudflare Access's `Cf-Access-Jwt-Assertion` and `Cf-Access-Authenticated-User-Email`, Pomerium's `X-Pomerium-*`, authentik's `X-authentik-*`, Vouch Proxy's `X-Vouch-*` and Tailscale Serve's `Tailscale-User-*`, each also spelled with `_` for `-` (which CGI, WSGI and Rack applications read as the same header). So is `X-Middleware-Subrequest`, by which Next.js marks its own middleware's subrequests. An application behind a misconfigured proxy (or none) takes such a header as proof of identity. The list is the one by which the proxy removes these headers before forwarding (crates/wafi-core/src/identity_headers.rs; [gateway.md](../gateway.md), **Identity headers**), so on a proxy site the check reports the attempt the stripping already defeats. | `X-Remote-User: admin` | 403 |
 | `anonymous_privilege_write` | A write (`POST`, `PUT`, `PATCH`) carrying no credential at all does not grant a privileged role: a JSON or form body that sets a role property (`role`, `roles`, `user_role`, `access_level`, `user_level`, `account_type`, `user_type`, `capabilities`, `permissions`) to `admin`, `administrator`, `root`, `superuser`, `super_admin`, `superadmin`, `sysadmin` or `owner`, or a privilege flag (`admin`, `is_admin`, `isAdmin`, `superuser`, `is_superuser`, `is_staff`) to true, at any depth (a form key `data[user][role]` counts as `role`; every member of a JSON object is read, so a duplicate key cannot hide one). "No credential" means no `Authorization` or `Cookie` header, no header and no query parameter whose name contains `token`, `auth`, `key`, `session`, `secret` or `signature`. This is mass assignment (OWASP API3) by an anonymous caller: self-registration that makes the new account an administrator. | `POST /register` `{"username":"eve","role":"administrator"}` | 403 |
 
 What they do not do, and why:
@@ -243,15 +342,17 @@ What they do not do, and why:
   caller. It reads JSON and `application/x-www-form-urlencoded` bodies
   (and a body without a `Content-Type` that looks like either), not
   multipart forms.
-- `trusted_header_spoofing` is wrong for a site whose clients reach the
-  gateway through another authenticating proxy that sets one of these
-  headers (an SSO proxy in front of WaFi, Azure App Service
-  authentication, an AWS load balancer with OIDC): turn it off for that
-  site with `[sites.<name>.api.policy] trusted_header_spoofing = "off"`.
+- A site whose clients reach the gateway through another authenticating
+  proxy that sets some of these headers (an SSO proxy in front of WaFi,
+  Azure App Service authentication, an AWS load balancer with OIDC) lists
+  them in gateway.toml's `trusted_identity_headers`: a trusted header is
+  neither refused by this check nor removed before forwarding, and the
+  others still are. (`[sites.<name>.api.policy] trusted_header_spoofing =
+  "off"` turns the check off altogether; the headers are still removed.)
   A site with `forward_auth` needs nothing: the gateway removes the
-  client's own copies of the headers that service returns (its
-  `copy_headers`) anyway ([gateway.md](../gateway.md), **Forward auth**),
-  and the check still refuses a client sending them.
+  client's own copies of every identity header, those the service returns
+  (its `copy_headers`) included ([gateway.md](../gateway.md), **Forward
+  auth**), and the check still refuses a client sending them.
 - Not added, because they did not hold for any API: refusing ambiguous
   path encodings (`%2F`, `%5C`, dot segments) refused 3.2% of legitimate
   requests in wafi-datasets' `val/benign_full` (APIs such as GitLab's put
@@ -283,7 +384,8 @@ CVEs they refuse 8 requests, 7 CVEs ([section 7](#7-what-the-api-protection-catc
     `params`, 16 `headers`, 8 `content_types`, 16 `exact_statuses` and 5
     `top_sources` per endpoint.
   - The BOLA tracker: at most `max_entries` (default 50,000), about 160
-    bytes each (a 64-byte `MiniHll` and fixed counters); expired windows
+    bytes each (a 64-byte `MiniHll` and fixed counters) plus 4 bytes per
+    distinct ID up to 33 (132 bytes more at most); expired windows
     evicted first, then the least active entries that have not alerted, so
     an attacker cannot flood noise to evict their own alert state.
   - Session state (the provenance Bloom filter and sequence bitmask): at
@@ -310,13 +412,196 @@ All are optional; standard OpenAPI 3.0 and 3.1 documents work as they are:
 - `x-wafi-bola: { distinct_ids: 10, sequential_hits: 5, mode: "block" }` on
   an operation: per-endpoint BOLA thresholds (also `probe_min_distinct`,
   `denied_ratio`, `points`).
+- `x-wafi-selector` on an operation: one method and path serving many
+  actions, below.
+- `x-wafi-kind: plain | code | richtext | url | querydsl` on a query
+  parameter or a request body schema: what the field holds, below.
+- `x-wafi-rate-limit`, `x-wafi-max-page-size`, `x-wafi-max-array-items` on
+  an operation: its limits ([Quotas and size
+  limits](#quotas-and-size-limits)).
+
+### Field kinds from the contract
+
+The semantic rules judge a value by what its field holds: a
+documentation field may hold commands and SQL, an editor's HTML, a webhook
+a URL ([semantic-engine.md](../waf/semantic-engine.md), "Field context").
+On a site with a contract the gateway reads each **query parameter** and
+**JSON request body** value's kind from its schema:
+
+| Schema | Kind |
+| --- | --- |
+| `x-wafi-kind` (on the parameter or the schema) | that kind; `plain` turns the others off |
+| `contentMediaType: text/markdown` or `text/x-*` | `code` |
+| `contentMediaType: text/html` | `richtext` |
+| `format: uri` or `uri-reference` | `url` |
+| anything else | `plain` |
+
+`x-wafi-kind` wins over a media type, a media type over a format. On an
+object or an array, `x-wafi-kind` covers everything in it. Every `allOf`
+member counts (two that disagree leave the field plain); `anyOf` and
+`oneOf` declare nothing, since the value picks the branch. Fields whose
+names are not letters, digits, `_` and `-`, form fields, path, header and
+cookie parameters keep the plain reading.
+
+The kind applies to that field of that operation only: the built-in rules
+take the field out of rule 210002 and inspect it again with its kind, so
+`code` leaves only Low findings (logged by a rule that asks for them),
+`richtext` lets embeds and page-code handlers through, `querydsl` lets
+query operators through and `url` also reports a bare
+`127.0.0.1:6379`. Only the contract decides: nothing a client sends changes a
+kind, and a request that names a body value's argument name in its query
+(or a query parameter's name in its body) keeps the plain reading of both.
+Argument names are ModSecurity v2's (`sections.sections.text` for
+`{"sections":[{"text":…}]}`), so a body shaped to give the same name is
+read the same way. The CRS rules that block alone (such as 930120 on
+`/etc/passwd`), the whole-body rules 210003 and 210017 and an operator's own
+rules are not changed: a hand-written `kind=` rule or exclusion still applies.
+`querydsl` also takes the fields' keys out of rule 210018, which reads
+operator names.
+
+**The floor.** A kind that lowers findings (`code`, `richtext`, `querydsl`)
+applies only if the floor lets it (`[floor] api_kinds`; unset, only while
+the floor does not require `block` and names none of the semantic rules).
+`url`, which only adds findings, always applies.
+
+The rules follow the contract in force when the policy is loaded: after
+editing a contract through the admin API, reload the policy for its new
+kinds to apply (until then, fields whose declaration changed are read as
+plain). `GET /admin/v1/api/inventory` lists the declared kinds per
+operation (`declared_kinds`) and whether the floor lets them lower findings
+(`declared_kinds_may_lower`).
+
+On the Kubernetes documentation corpus (8,000 requests carrying
+documentation in JSON fields, query parameters and form fields), declaring
+the JSON and query fields `text/markdown` took their refusals from 668 to
+110 of 5,914, all of them CRS rule 930120 (paths such as `/etc/passwd`);
+the semantic rules refused none. The form fields are not declared and keep
+their 228 refusals.
+
+### Shared dispatchers: `x-wafi-selector`
+
+`admin-ajax.php`, a JSON-RPC endpoint or an XML-RPC endpoint is one path
+serving many actions chosen by a parameter. Without this extension they are
+one operation, so authentication can be required for all of them or for
+none. With it, each action is an operation of its own:
+
+```yaml
+paths:
+  /wp-admin/admin-ajax.php:
+    post:
+      security: [{cookieAuth: []}]
+      x-wafi-selector:
+        in: query-or-form
+        name: action
+        operations:
+          heartbeat:      {security: []}                      # public
+          my_plugin_save: {security: [{cookieAuth: [admin]}]} # a role, as a scope
+        default: {}     # an action not listed: the endpoint's own rules
+
+  /rpc:                 # JSON-RPC
+    post:
+      x-wafi-selector:
+        in: json
+        name: /method   # a JSON pointer
+        operations:
+          eth_blockNumber: {security: []}
+          admin_peers:     {security: [{bearerAuth: []}]}
+
+  /xmlrpc.php:
+    post:
+      x-wafi-selector:
+        in: xml-rpc     # <methodCall><methodName>
+        operations:
+          demo.sayHello: {security: []}
+
+  /soap:                # a SOAP backend that dispatches on SOAPAction
+    post:
+      x-wafi-selector:
+        in: header
+        name: SOAPAction
+        operations:
+          "urn:shop#GetOrder": {security: [{bearerAuth: []}]}
+
+  /service.asmx:        # one that dispatches on the body's element
+    post:
+      x-wafi-selector:
+        in: soap        # the local name of the one element in Body
+        operations:
+          GetOrder: {security: [{bearerAuth: []}]}
+```
+
+| `in` | The action is | `name` |
+| --- | --- | --- |
+| `query` | a query parameter | the parameter |
+| `form` | a field of an `application/x-www-form-urlencoded` or multipart body | the field |
+| `query-or-form` | either, once (PHP's `$_REQUEST`) | the parameter |
+| `header` | a request header, quotes removed | the header |
+| `json` | the string at a JSON pointer in the body; a top-level array is a JSON-RPC batch | the pointer |
+| `xml-rpc` | `methodName` | none |
+| `soap` | the local name of the one element in the SOAP `Body` | none |
+
+- **Inheritance.** An action takes the endpoint's `security`, `requestBody`,
+  `responses` and `deprecated` unless it sets them; its `parameters` are
+  added to the endpoint's. It may also set `x-wafi-requires`. Other fields
+  (`x-wafi-bola` among them) are refused when the description is loaded, as
+  are two actions that differ only by case. A query selector's parameter
+  need not be listed in `parameters`.
+- **Unlisted actions** take `default`. Without one they are an
+  `unknown_endpoint` (404), so a new privileged action is closed until it is
+  described.
+- **One value, in one place.** The action is read as the application reads
+  it (percent-decoded). It is a `param_location_conflict` to name it twice;
+  in a place the selector does not declare (query and form, or a JSON body
+  beside a query selector); in a spelling a backend folds into the name
+  (`Action`, ` action`, `action[]`, `rest.route` for `rest_route`); after a
+  `;`; in a form without a `Content-Type`; or in another case of a JSON key.
+  A batch must call one action throughout; each call is checked against its
+  `requestBody` schema. A request in conflict is held to the authentication
+  and scopes of every action it names, so relaxing
+  `param_location_conflict` to `detect` does not open a protected action. A
+  value that differs from a listed action only by case or surrounding space
+  is held to that action and to `default`.
+- **Unreadable requests** (bad JSON or XML, duplicate keys, a document type,
+  another charset or encoding, a content coding that cannot be removed, a
+  multipart body with anomalies, a body of the wrong type) are a
+  `param_validation` deviation and are held to the authentication of every
+  action.
+- **The body** of a dispatcher is read before authentication is decided,
+  within the site's body limit, the gateway's body budget and the body read
+  timeout, and passed on unchanged. Other endpoints are not affected. The
+  GraphQL, gRPC and WAF checks are unaffected.
+- **SOAP.** `header` and `soap` read different places, and a backend uses one
+  of them; choose the one yours dispatches on. A `Content-Type` `action`
+  parameter that differs from `SOAPAction` is a conflict.
+- **Per endpoint, not per action:** the inventory, BOLA baselines and
+  `x-wafi-requires` targets (`"POST /rpc"` means any of its actions).
+  `system.multicall` wraps other calls, which are not looked into; leave it
+  unlisted.
+
+### Kind suggestions
+
+With `discover = true` the inventory also looks at what each field takes:
+query parameters, and the string values of JSON request bodies of at most
+128 KiB, of endpoints it already records. A value counts as documentation
+when it is long prose with Markdown structure (headings, fences, code
+spans, lists and links) or editor HTML. A field is suggested `code` (or
+`richtext` for HTML) once at least 20 documentation values from at least 5
+distinct sources are 80% or more of its values; one source flooding a field
+never gets it suggested. Each suggestion shows the counts, how many of the
+judged values (the first 64) the default semantic rules refuse and by which
+constructs (what the kind would stop refusing), and the contract line to
+add. At most 32 fields are counted per endpoint. Suggestions are never
+applied: an operator declares the kind in the contract (`x-wafi-kind`, or a
+media type) or writes a `kind=` rule.
 
 ## 6. Governance admin API
 
 - `GET /admin/v1/api/inventory?site=<name>`: the reconciled asset view
   (`documented_active`, `drifted`, `shadow`, `zombie`, `documented_idle`),
   drift diffs, authentication posture, distinct and top sources, a BOLA
-  tracker summary, and the older `endpoints` and `not_recorded` fields.
+  tracker summary, the older `endpoints` and `not_recorded` fields, and
+  each endpoint's `kind_suggestions` (below) and `rate_per_client`
+  ([Quotas and size limits](#quotas-and-size-limits)).
 - `GET /admin/v1/api/openapi?site=<name>`: the full discovered OpenAPI
   3.0.3 draft (inferred parameter types, `x-wafi-object-id` annotations).
 - `GET /admin/v1/api/openapi/patch?site=<name>`: a minimal OpenAPI 3.0.3
@@ -408,7 +693,7 @@ describe: the contract of the vulnerable product describes the vulnerable
 endpoint, so it is not a detection rate, and it is superseded by the
 measurement above.
 
-The integration tests in `crates/wafi-core/tests/api_security.rs` declare
+The integration tests in `crates/wafi-core/tests/it/api_security.rs` declare
 clean, ordinary OpenAPI contracts for the applications of a few CVEs (no
 CVE signatures) and check that benign traffic passes while the CVE
 requests are refused as `UnknownEndpoint`, `AuthViolation`, `SchemaDrift`,
@@ -427,7 +712,7 @@ check weaker than designed; P2, a gap in coverage or tooling.
 | 1 | P0 | A `detect`-mode deviation ended the evaluation: an undeclared query parameter (`?extra=1`) made `check_request` return before it attached the matched operation, so the body's `readOnly` check, claim binding, sequence and BOLA checks were all skipped | `Spec::evaluate_request` returns every deviation (`CheckOutcome { matched, deviations }`); the edge guard applies each one's mode (`action_for`) and always attaches the operation unless a `block` fires ([engineering-lessons.md](../development/engineering-lessons.md) §1.7) |
 | 2 | P0 | The edge guard passed only the first 32 headers to the check, so 32 padding headers hid `Cookie`, declared headers or duplicate-parameter evidence | The cap removed; every header is passed, bounded by the HTTP server's own framing limit ([engineering-lessons.md](../development/engineering-lessons.md) §1.8) |
 | 3 | P0 | The edge guard passed empty scopes and claims, so BFLA scope checks and `x-wafi-bind: "claim:..."` never worked on live traffic | The verified principal (`wafi_core::ext::Principal`) carries `scopes` and `claims`, filled by `wafi-auth` from verified OAuth tokens and passed on |
-| 4 | P0 | Response checks (`writeOnly` BOPLA, response status and Content-Type drift) and the provenance Bloom filter were not wired to proxied responses | Status and Content-Type checked without buffering after the response (`record_post_response` in `edge_guard.rs`); JSON bodies up to 256 KiB inspected in `site_proxy.rs` for `writeOnly` fields and provenance |
+| 4 | P0 | Response checks (`writeOnly` BOPLA, response status and Content-Type drift) and the provenance Bloom filter were not wired to proxied responses | Status and Content-Type checked without buffering after the response (`record_post_response` in `edge_guard/api_record.rs`); JSON bodies up to 256 KiB inspected in `site_proxy.rs` for `writeOnly` fields and provenance |
 | 5 | P1 | The parameter location conflict check missed duplicates differing in case (`?id=1&ID=2`), path or query against cookie or header, case-variant JSON body keys, and `application/*+json` body schemas | Every pair of locations compared case-insensitively; `*+json` body schemas compiled |
 | 6 | P1 | The authentication posture check counted any raw `Authorization` header as authenticated, whatever `require_verified_principal` said | One definition of "authenticated", following `require_verified_principal` (on by default: unverified client headers are never trusted) |
 | 7 | P1 | Admin contract writes lacked audit logging, a body cap, collision-free IDs for block patches, stripping of the OpenAPI `servers` base path on `DELETE /endpoints`, and persistence across restarts | Admin audit records; a 4 MiB cap on `PUT /contract`; an 8-hex-digit SHA-256 suffix on block patch IDs; base-path stripping in `remove_endpoint`; atomic persistence to `<state_dir>/api-contracts/<site>.json` |
@@ -436,7 +721,7 @@ check weaker than designed; P2, a gap in coverage or tooling.
 | 10 | P2 | No fuzz target covered the contract, the trie or the BOLA tracker | `fuzz/fuzz_targets/api_contract.rs`, with seeds; 60 s under AddressSanitizer clean (40,079 runs, 4 workers) |
 
 **Verification (2026-12-29):** all ten fixed with regression tests
-(`wafi-core`'s `api::tests` and `tests/api_security.rs`, on the SIMD and
+(`wafi-core`'s `api::tests` and `tests/it/api_security.rs`, on the SIMD and
 the `WAFI_SIMD=portable` paths; `wafi-auth`; `wafi-gateway`'s
 `edge_security` `api_*` tests); `api_cve_eval` caught 2,153 of 2,157
 positive contract cases and 8 of 8 IDOR traversals at 0.00% false
@@ -454,7 +739,7 @@ failure.
   parameters produce a warning at load instead of being ignored silently.
 - **Compressed JSON responses**: `gzip`, `deflate`, `br` and `zstd`
   responses are decoded (at most 256 KiB, `coding::decoded_prefix_with_budget`)
-  before the `writeOnly` check and the provenance filter in `site_proxy.rs`.
+  before the `writeOnly` check and the provenance filter in `site_proxy/response.rs`.
 - **Contract sync across gateways**: runtime contract edits
   (`PUT /admin/v1/api/contract`, `POST`/`DELETE /admin/v1/api/endpoints`)
   replicate to every gateway through Redis (a `shared::Message::ApiContract`

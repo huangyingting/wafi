@@ -38,10 +38,13 @@ KEEP=1 scripts/perf/proxies/all.sh <bin> <out> campaign report   # some steps on
 A full run takes about an hour and needs 140 Spot vCPUs (five rigs of 4 +
 16 + 8).
 
-To run one category on one rig, every engine in turn:
+To run one category on one rig, every engine in turn (a rig job:
+`setup.sh` first installs the engines, [machines.md](../development/machines.md)):
 
 ```bash
-RIG=2 scripts/perf/proxies/run.sh out.jsonl waf wafi-waf nginx-waf
+scripts/dev/machine run --class rig --results out -- bash -c \
+  'cargo build --release -p wafi-gateway && scripts/perf/proxies/setup.sh "$CARGO_TARGET_DIR/release/wafi-gateway" \
+   && scripts/perf/proxies/run.sh out/out.jsonl waf wafi-waf nginx-waf'
 ```
 
 **Fairness.** Every engine runs on its own rig, and every rig first runs

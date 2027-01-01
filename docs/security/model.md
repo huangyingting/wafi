@@ -41,7 +41,7 @@ Related documents:
 | CRS | The OWASP Core Rule Set, the standard open-source rule set for ModSecurity-compatible WAFs. WaFi ships v4.32.0. |
 | Anomaly score, threshold | CRS rules do not block one by one: each match adds points to the request's anomaly score, and the CRS's blocking evaluation (rule file REQUEST-949) refuses the request when the score reaches the threshold (5 by default). |
 | Paranoia level | CRS's dial from 1 to 4: higher levels add stricter rules, catching more attacks at the cost of more false positives. Level 1 is the default. |
-| Semantic engine, semantic rules | `wafi-semantic`: an in-house analyser that parses a value as SQL, shell, a template and 10 other languages and reports an injection when the value changes the structure of that language. The built-in rules that call it are the *semantic rules* (IDs 210001–210011). |
+| Semantic engine, semantic rules | `wafi-semantic`: an in-house analyser that parses a value as SQL, shell, a template and 10 other languages and reports an injection when the value changes the structure of that language. The built-in rules that call it are the *semantic rules* (IDs 210001–210012). |
 | Phase | The point in a transaction where a WAF rule runs: 1 request headers, 2 request body, 3 response headers, 4 response body (ModSecurity's numbering). |
 | Mode | One switch every protection takes: `off` (not evaluated), `detect` (recorded, never refused) or `block` (refused). |
 | Site, route | gateway.toml's units of serving: a site (by `name`) answers some hosts; a route is a path prefix within a site with its own handler (`proxy`, `static` or `llm`). |
@@ -56,7 +56,7 @@ Related documents:
 Each protection runs at the lowest layer that can decide it, and the
 cheapest checks run first, so most attack traffic is refused before it
 costs a TLS handshake, a key lookup or a WAF evaluation. The order below is
-the code's (`crates/wafi-core/src/edge.rs` for connections,
+the code's (`crates/wafi-core/src/edge.rs` and `edge/` for connections,
 `site_rules.rs` for rewrites, `edge_guard.rs::guarded_inner` for the edge
 guard, `sites.rs` and `site_proxy.rs` for dispatch and the handler).
 
@@ -92,6 +92,7 @@ flowchart TD
 | Security policy | `require_header` (the CDN's header), ordered `[[rules]]` on IP sets, countries, ASNs, paths, headers, JA4; bans; rate-limit rules; challenges | 403, 429, or a proof-of-work challenge |
 | Enforcement | Throttled clients, flagged networks, the under-attack mode, the reputation ladder; the per-IP request budget (allow-listed sources exempt) | 403, 429 or a challenge |
 | Client certificates | A site with `client_certs` on a connection that was not asked for one (HTTP/2 reused for another name, HTTP/3) | 421; 403 when `required` and none was sent |
+| Revoked client certificates | `[client_certs] crl_files`: a revoked certificate, one no list covers, or one whose list is past its next update; lists read again on change | Handshake refused; an open HTTPS connection is closed |
 | Authentication (`wafi-auth`) | API keys, OAuth/OIDC and Entra tokens, before the WAF, so unauthenticated traffic costs a key lookup or a signature check | 401 or 403 |
 | API contract (`api/`) | The site's OpenAPI or inline contract: unknown endpoints, parameter types, claim binding, sequence prerequisites, an active BOLA block | 4xx in JSON, per the contract's mode |
 | WAF head phase (`waf.rs`) | CRS and semantic rules on the method, URI, query, headers and cookies, with the scope's preset and mode | 403 (or the rule's status) |
@@ -148,7 +149,7 @@ itself, so SQL injection in that site's JSON bodies passed the CRS
 ([security/findings.md](findings.md), row E11). Now there is one
 answer.
 
-`crates/wafi-gateway/tests/scopes.rs` sends 41 path spellings (trailing
+`crates/wafi-gateway/tests/it/scopes.rs` sends 41 path spellings (trailing
 slashes and prefix boundaries, letter case, `//` and `.`/`..` segments,
 `%2e%2e`, `%2f`, backslashes, `..;` and `..%3b`, `;` parameters, overlong
 UTF-8 and double encoding) to sites of both `path_case` settings and
@@ -170,7 +171,7 @@ distinct-path counts) and the response cache (keys and purges) fold case
 for its requests too (`crates/wafi-core/src/paths.rs`); regular
 expressions stay as written. Lists that exempt paths from authentication
 stay case-sensitive: a spelling they miss is authenticated, which can only
-ask for more. `tests/scopes.rs` checks every spelling against a route's WAF
+ask for more. `tests/it/scopes.rs` checks every spelling against a route's WAF
 profile, a route's exclusion, the site's API contract and a route's LLM
 guard, on both kinds of site.
 
@@ -231,7 +232,7 @@ for exceptions.
 
 | Threat | Controls |
 | --- | --- |
-| Stolen or forged OAuth / Entra tokens | Signature against the provider's published keys (RSA, RSA-PSS, ECDSA, Ed25519; a key only with its own algorithm; HMAC and `none` refused), expiry (5 min skew), issuer, audience or scope (one of them required); optional roles, required claims (e.g. tenant) and subject allow-list; opaque tokens by introspection |
+| Stolen or forged OAuth / Entra tokens | Signature against the provider's published keys (RSA, RSA-PSS, ECDSA, Ed25519; a key only with its own algorithm; HMAC and `none` refused), expiry (5 min skew), issuer, audience or scope (one of them required); optional roles, required claims (e.g. tenant) and subject allow-list; opaque tokens by introspection; a per-provider algorithm allow-list; tokens bound to a client certificate (RFC 8705) or a DPoP key (RFC 9449) accepted only with that proof |
 | Credential guessing | Keys are 192-bit random secrets stored as SHA-256; per-IP lockout after repeated failures, each failure audited and counted toward automatic bans; per-IP request budget before authentication |
 | Unauthenticated attack traffic on authenticated sites | Authentication (keys, JWTs) runs before the WAF and the site: requests without valid credentials are refused at the cost of a key lookup or signature check; identity headers to upstreams are set only by the gateway (clients' removed from every request) |
 | Unauthenticated access to proxied apps | `forward_auth` to an external service (Authelia, Authentik, oauth2-proxy) before the body is read; fails closed (503); identity headers only from the service (clients' removed); exclusions compared on normalized paths (`..`, encoded dots, `;` parameters cannot reach a protected path) |
@@ -262,6 +263,7 @@ for exceptions.
 | Threat | Controls |
 | --- | --- |
 | Credentials leaking to or between upstreams | Credentials the gateway verified (API keys always, OAuth tokens unless `forward_token`) are not passed upstream; credentials for upstreams come from files or token endpoints, replace the client's, are marked sensitive for HTTP/2 header compression, and are never logged; redirects are not followed, so they reach no other host; token endpoints only over TLS (except loopback) |
+| A client posing as a signed-in user to an application that believes an authenticating proxy's headers (`Remote-User`, `X-Forwarded-User`, Kong's, Azure's, Google's, AWS's, Next.js's `X-Middleware-Subrequest`) | Those identity headers are removed from every client request before it goes upstream, on every HTTP version and WebSocket upgrades, and from request trailers; `forward_auth` sets its own after that; a site behind another authenticating proxy keeps only the ones it names in `trusted_identity_headers` ([gateway.md](../gateway.md), "Identity headers") |
 | Impersonated upstreams | Upstream certificates always verified (system roots or a private CA); mutual TLS with a client certificate per site, route or TCP proxy; renewed certificates picked up without a reload |
 | Stolen upstream tokens or client secrets | `private_key_jwt` (no shared secret to leak; short-lived signed assertions); DPoP-bound tokens (useless without the gateway's key; proofs bound to method, URL and token) |
 | A faulty or hostile plugin | proxy-wasm plugins run in WebAssembly: no files, environment or sockets; HTTP calls only to upstreams the configuration names, on paths it cannot turn into other hosts; memory cap; per-callback time limit; a trapped instance is replaced and its request refused (unless `fail_open`); the module's SHA-256 can be pinned |
@@ -280,6 +282,7 @@ for exceptions.
 | Threat | Controls |
 | --- | --- |
 | Outage during changes | Reloads and upgrades hand the listening sockets to a new process (no refused connection); a configuration that fails to start leaves the running gateway serving |
+| A stop or reload held up by connections (a flood's half-open ones, slow clients) | Clients that have sent nothing are closed as draining starts, idle connections after a 2 s grace (a request then is still answered); requests in flight get `[timeouts] shutdown_drain_ms` (30 s), then are cut; the process ends within that bound plus 5 s ([gateway.md](../gateway.md#global-settings)) |
 | Log flooding | Bounded log queues (dropped and counted, never blocking requests); logs rotated at 512 MB, checked hourly |
 
 ### Dynamic backends (the node table)
@@ -290,7 +293,7 @@ An orchestrator can set a pool's backends at run time through
 
 | Threat | Controls |
 | --- | --- |
-| Someone else rewrites the routing | The API is on the admin listener (loopback by default) and takes the admin token |
+| Someone else rewrites the routing | The API is on the admin listener (loopback by default) and takes the admin token or a scoped token with the security_admin role; wrong credentials are refused for a minute after 20 from one address |
 | A node table that points the gateway at internal services (server-side request forgery) | `base_url` must be a plain `http`/`https` origin with no user name, path or query; unspecified, multicast, broadcast, link-local and cloud metadata addresses are refused; one bad node refuses the whole table |
 | A stale orchestrator undoing a newer one's table | Versions only go forward (`409 stale_version`) |
 
@@ -343,11 +346,13 @@ flowchart TD
    semantic rules decide injection, and the CRS's rules for it only score
    and log (their anomaly threshold is out of reach unless the operator set
    one, or the scope's semantic rules are not blocking); the CRS rules of
-   classes the semantic engine does not parse (913, 922, 930, 931, 944)
-   and the access policy block alone ([evaluation.md](../benchmarks/evaluation.md),
+   classes the semantic engine does not parse (913, 921160, 922, 930, 931,
+   944),
+   the PHP upload file names (933110, 933111, 933220) and the access
+   policy block alone ([evaluation.md](../benchmarks/evaluation.md),
    "Combining the CRS and the semantic rules").
 6. The CRS rules, with `crates/wafi-core/waf/semantic.conf` (built in: the
-   `@detectSemantic` rules 210001–210009 and 210011) placed just before
+   `@detectSemantic` rules 210001–210009, 210011 and 210012) placed just before
    the CRS's blocking evaluation (REQUEST-949), so their anomaly score
    counts in it. After the semantic rules and after each of the CRS's
    blocking evaluations come the rules that record what a capability in
@@ -416,6 +421,10 @@ crates/wafi-core/src/waf.rs).
 SHA-256 digest; the new rules must load with the live tuning, block a
 known attack and pass an ordinary request before the CRS symlink is
 switched; then the gateway is reloaded (and switched back if it refuses).
+It parses an archive from the internet, so the weekly unit runs it as `wafi`
+with no capabilities and the gateway's sandbox; `wafi` owns the CRS directory
+(the gateway's own sandbox keeps it read-only), and running it as root into a
+directory another user owns is refused.
 The smoke test is what caught CRS 4.31's change to `allowed_methods`,
 which would otherwise have blocked every request.
 
@@ -468,6 +477,13 @@ provider's keys.
   working within `cache_secs`.
 * **Provider outages.** An unreachable introspection endpoint refuses
   requests with 503 and does not lock clients out.
+* **Sender-constrained tokens.** A `cnf` the gateway cannot check refuses the
+  token; DPoP proofs are single-use within their window (a bounded cache per
+  instance, and Redis when configured).
+* **Browser sign-in** (`[sites.auth.sso]`): PKCE, state and nonce kept in a
+  signed cookie; session cookies signed per site and never sent upstream;
+  redirects only to paths of the site; cross-site requests that change
+  something may not use a session.
 
 `[entra]` is the Microsoft Entra preset. It accepts Microsoft Entra access
 tokens as Azure OpenAI does. Keys are fetched from Entra's JWKS endpoint,

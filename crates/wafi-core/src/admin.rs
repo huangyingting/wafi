@@ -21,7 +21,7 @@ pub async fn require_token(State(app): State<Arc<App>>, req: Request, next: Next
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
-    if !wafi_common::util::bearer_matches(presented, &app.admin_token) {
+    if !app.admin_tokens.is_admin(presented) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     next.run(req).await
@@ -36,16 +36,32 @@ pub async fn require_admin(
     mut req: Request,
     next: Next,
 ) -> Response {
-    use crate::admin_auth::{COOKIE, CSRF_HEADER, Operator, required_role};
+    use crate::admin_auth::{COOKIE, CSRF_HEADER, required_role};
     let app = &gw.app;
+    let peer = req
+        .extensions()
+        .get::<wafi_http::router::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    let now = crate::security::state::now();
     let presented = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let session = crate::admin_auth::cookie(req.headers(), COOKIE).map(str::to_string);
+    let credential = presented.is_some() || session.is_some();
+    if credential && peer.is_some_and(|ip| app.admin_tokens.locked(ip, now)) {
+        return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60")]).into_response();
+    }
     let mut by_cookie = false;
-    let operator = if wafi_common::util::bearer_matches(presented.as_deref(), &app.admin_token) {
-        Some(Operator::token())
+    // The sites a scoped token is limited to.
+    let mut limit = None;
+    let operator = if let Some(identity) = app
+        .admin_tokens
+        .authenticate(presented.as_deref(), now.cast_signed())
+    {
+        limit = identity.sites;
+        Some(identity.operator)
     } else if let Some(token) = presented
         .as_deref()
         .and_then(wafi_common::util::bearer_token)
@@ -62,9 +78,14 @@ pub async fn require_admin(
         found
     } else {
         by_cookie = true;
-        crate::admin_auth::cookie(req.headers(), COOKIE).and_then(|c| app.admin_sessions.verify(c))
+        session
+            .as_deref()
+            .and_then(|c| app.admin_sessions.verify(c))
     };
     let Some(operator) = operator else {
+        if let Some(ip) = peer.filter(|_| credential) {
+            app.admin_tokens.failed(ip, now);
+        }
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let method = req.method().clone();
@@ -74,6 +95,15 @@ pub async fn require_admin(
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"error": "forbidden", "role": operator.role.as_str(), "required": required.as_str()})),
+        )
+            .into_response();
+    }
+    if let Some(sites) = &limit
+        && !crate::admin_tokens::site_allowed(&path, req.uri().query(), sites)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "this token is limited to its sites", "sites": sites})),
         )
             .into_response();
     }
@@ -176,6 +206,8 @@ pub struct Purge {
     site: Option<String>,
     /// Entries whose path starts with this; all when absent.
     prefix: Option<String>,
+    /// Entries whose response named this tag (`Cache-Tag`, `Surrogate-Key`).
+    tag: Option<String>,
 }
 
 /// Drop response cache entries.
@@ -188,7 +220,7 @@ pub async fn purge_cache(
         if let Some(cache) = &site.cache
             && purge.site.as_ref().is_none_or(|s| *s == site.name)
         {
-            cache.purge(purge.prefix.as_deref());
+            cache.purge(purge.prefix.as_deref(), purge.tag.as_deref());
             purged.push(site.name.clone());
         }
     }
@@ -648,6 +680,82 @@ pub async fn delete_under_attack(State(gw): State<Arc<Gateway>>) -> Response {
     StatusCode::NO_CONTENT.into_response()
 }
 
+/// The sites with logins declared, and which are in login protection mode
+/// (`account.detection`, #67).
+pub async fn login_protection(State(gw): State<Arc<Gateway>>) -> Response {
+    let security = &gw.app.security;
+    let policy = security.policy.load_full();
+    let sites = policy.logins.sites();
+    Json(
+        security
+            .stuffing
+            .status(security.state.shared.as_deref(), &sites)
+            .await,
+    )
+    .into_response()
+}
+
+#[derive(serde::Deserialize, Default)]
+pub struct LoginProtectionRequest {
+    secs: Option<u64>,
+}
+
+pub async fn put_login_protection(
+    State(gw): State<Arc<Gateway>>,
+    Path(site): Path<String>,
+    body: Option<Json<LoginProtectionRequest>>,
+) -> Response {
+    let default = gw
+        .app
+        .security
+        .policy
+        .load()
+        .logins
+        .detection()
+        .map_or(900, |d| d.login_mode.for_secs.max(1));
+    let secs = body.and_then(|Json(b)| b.secs).unwrap_or(default);
+    if !(1..=7 * 86_400).contains(&secs) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "secs must be 1 to 604800"})),
+        )
+            .into_response();
+    }
+    set_login_protection(&gw, &site, Some(secs)).await
+}
+
+pub async fn delete_login_protection(
+    State(gw): State<Arc<Gateway>>,
+    Path(site): Path<String>,
+) -> Response {
+    set_login_protection(&gw, &site, None).await
+}
+
+async fn set_login_protection(gw: &Arc<Gateway>, site: &str, secs: Option<u64>) -> Response {
+    let security = &gw.app.security;
+    let policy = security.policy.load_full();
+    if policy.logins.detection().is_none() || !policy.logins.sites().contains(&site) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "no account.detection, or no logins on this site"})),
+        )
+            .into_response();
+    }
+    tracing::warn!(site, ?secs, "login protection mode set by an operator");
+    security
+        .stuffing
+        .set_mode(security.state.shared.as_deref(), site, secs)
+        .await;
+    record(
+        &gw.app,
+        if secs.is_some() { "on" } else { "off" },
+        "admin",
+        String::new(),
+        Some(format!("login_protection {site}")),
+    );
+    login_protection(State(gw.clone())).await
+}
+
 /// What the driver must enforce now (bans as networks, throttles, the
 /// SYN factor), for the XDP guard.
 pub fn enforcement_snapshot(security: &crate::security::Security) -> wafi_common::json::Value {
@@ -681,7 +789,11 @@ pub async fn enforcement(State(gw): State<Arc<Gateway>>) -> Response {
 
 /// Server-sent events: a `snapshot` of what the driver enforces, then each
 /// `change` as it happens (a fresh snapshot after a resync, or when this
-/// reader fell behind). The XDP guard follows this.
+/// reader fell behind). The XDP guard follows this. The stream ends when
+/// the process stops serving: a successor has its own (the reader
+/// reconnects to it), and a reader gone unnoticed (nothing is read while
+/// the stream is written) would otherwise hold the drain until the next
+/// keep-alive.
 pub async fn enforcement_stream(
     State(gw): State<Arc<Gateway>>,
 ) -> wafi_http::sse::Sse<
@@ -692,6 +804,7 @@ pub async fn enforcement_stream(
     use wafi_http::sse::{Event, KeepAlive, Sse};
     let security = gw.app.security.clone();
     let changes = security.state.subscribe();
+    let stopping = gw.app.stopping.subscribe();
     let snapshot = |security: &crate::security::Security| {
         Event::default()
             .event("snapshot")
@@ -699,19 +812,23 @@ pub async fn enforcement_stream(
     };
     let first = snapshot(&security);
     let stream = wafi_common::future::stream::unfold(
-        (security, changes, Some(first)),
-        move |(security, mut changes, pending)| async move {
+        (security, changes, stopping, Some(first)),
+        move |(security, mut changes, mut stopping, pending)| async move {
             if let Some(event) = pending {
-                return Some((Ok(event), (security, changes, None)));
+                return Some((Ok(event), (security, changes, stopping, None)));
             }
-            let event = match changes.recv().await {
+            let received = tokio::select! {
+                received = changes.recv() => received,
+                _ = stopping.wait_for(|stop| *stop) => return None,
+            };
+            let event = match received {
                 Ok(Change::Resync) | Err(RecvError::Lagged(_)) => snapshot(&security),
                 Ok(change) => Event::default()
                     .event("change")
                     .data(wafi_common::json::to_string(&change).unwrap_or_default()),
                 Err(RecvError::Closed) => return None,
             };
-            Some((Ok(event), (security, changes, None)))
+            Some((Ok(event), (security, changes, stopping, None)))
         },
     );
     Sse::new(stream).keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)))
@@ -814,12 +931,26 @@ pub async fn api_inventory(
             let mut body = api
                 .inventory
                 .reconcile_at(spec.as_deref(), &api.config, now);
+            if let Some(spec) = &spec {
+                // What the contract's field kinds let the semantic rules
+                // judge differently; lowering needs the floor's leave.
+                body["declared_kinds"] = spec.declared_kinds();
+                body["declared_kinds_may_lower"] =
+                    json!(gw.app.security.policy.load().floor.relaxes_api_kinds());
+            }
             if let Some(bola) = &api.bola {
                 body["bola"] = bola.summary(now);
             }
             if let Some(sensitive) = &api.sensitive {
                 body["sensitive_data"] = sensitive.summary();
             }
+            // Login endpoints not yet declared (`security::logins`).
+            gw.app
+                .security
+                .policy
+                .load()
+                .logins
+                .suggest(&q.site, &mut body);
             Json(body).into_response()
         }
         Err(response) => response,
@@ -881,12 +1012,7 @@ async fn sync_api_contract_to_redis(app: &crate::App, site: &str, api: &crate::a
     if let (Some(shared), Some(doc)) = (&app.security.state.shared, api.current_doc())
         && let Ok(raw) = wafi_common::json::to_string(&doc)
     {
-        let _ = crate::security::shared::attempt(
-            shared,
-            "api_contract_put",
-            shared.put_api_contract(site, &raw),
-        )
-        .await;
+        shared.share_contract(site, raw).await;
     }
 }
 
@@ -1320,10 +1446,12 @@ pub async fn debug_upstreams(State(gw): State<Arc<Gateway>>) -> Response {
                 .map(|route| {
                     let upstreams: Vec<wafi_common::json::Value> = route
                         .upstreams
+                        .load()
                         .iter()
                         .map(|u| {
                             json!({
                                 "base": u.base,
+                                "address": u.address().map(|ip| ip.to_string()),
                                 "id": u.id,
                                 "healthy": u.healthy(),
                                 "down": u.is_down(),
@@ -1374,6 +1502,7 @@ pub async fn debug_runtime(State(gw): State<Arc<Gateway>>) -> Response {
             "max_bytes": app.body_budget.max_bytes(),
         },
         "rss_guard": app.rss_guard.snapshot(),
+        "overload": app.overload.snapshot(),
         "dns_cache": app.dns_cache.snapshot(),
     }))
     .into_response()
@@ -1439,6 +1568,169 @@ pub async fn waf_suggestions(
 ) -> Response {
     Json(json!({"suggestions": gw.app.security.rule_stats.suggestions(q.site.as_deref())}))
         .into_response()
+}
+
+/// The sites with `client_scripts` on.
+fn client_script_sites(policy: &crate::security::policy::Policy) -> Vec<&str> {
+    let mut sites: Vec<&str> = policy.client_scripts.keys().map(|k| &*k.site).collect();
+    sites.sort_unstable();
+    sites.dedup();
+    sites
+}
+
+fn no_client_scripts() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({"error": "no client_scripts on this site"})),
+    )
+        .into_response()
+}
+
+/// Forget the script inventory of a site, or of every site with
+/// `client_scripts` on, on every instance.
+pub async fn clear_client_scripts(
+    State(gw): State<Arc<Gateway>>,
+    wafi_http::router::Query(q): wafi_http::router::Query<SuggestQuery>,
+) -> Response {
+    let security = &gw.app.security;
+    let policy = security.policy.load_full();
+    let mut sites = client_script_sites(&policy);
+    if let Some(site) = q.site.as_deref() {
+        if !sites.contains(&site) {
+            return no_client_scripts();
+        }
+        sites = vec![site];
+    }
+    let shared = security.state.shared.as_deref();
+    let mut everywhere = true;
+    for site in &sites {
+        everywhere &= security.client_scripts.clear(site, shared).await;
+    }
+    if !everywhere {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": "cleared here only: Redis could not be reached, so other instances keep their entries",
+                "cleared": sites,
+            })),
+        )
+            .into_response();
+    }
+    Json(json!({"cleared": sites})).into_response()
+}
+
+/// The script inventory of a site with `client_scripts` on (#79), merged
+/// across instances; without `site`, the sites that have it.
+pub async fn client_scripts(
+    State(gw): State<Arc<Gateway>>,
+    wafi_http::router::Query(q): wafi_http::router::Query<SuggestQuery>,
+) -> Response {
+    let security = &gw.app.security;
+    let policy = security.policy.load_full();
+    let sites = client_script_sites(&policy);
+    let Some(site) = q.site.as_deref() else {
+        return Json(json!({"sites": sites})).into_response();
+    };
+    if !sites.contains(&site) {
+        return no_client_scripts();
+    }
+    let shared = security.state.shared.as_deref();
+    if let Some(shared) = shared {
+        security.client_scripts.flush(shared).await;
+    }
+    let (mut items, dropped) = security.client_scripts.list(site, shared).await;
+    let mut watched = security.client_scripts.monitor.records(site, shared).await;
+    let flags = security.client_scripts.flags.of(site);
+    for item in &mut items {
+        if item.kind == crate::security::client_scripts::Kind::Script {
+            item.content = watched.remove(&item.value);
+        }
+        item.flagged = crate::security::client_scripts::flagged::host_of(&item.value)
+            .and_then(|host| flags.get(&host).cloned());
+    }
+    let (destinations, scripts): (Vec<_>, Vec<_>) = items
+        .into_iter()
+        .partition(|i| i.kind == crate::security::client_scripts::Kind::Connect);
+    Json(json!({
+        "site": site,
+        "shared": shared.is_some(),
+        "few_reporters_below": crate::security::client_scripts::FEW_REPORTERS,
+        "scripts": scripts,
+        "destinations": destinations,
+        "dropped": dropped,
+    }))
+    .into_response()
+}
+
+#[derive(serde::Deserialize)]
+pub struct SummaryQuery {
+    site: Option<String>,
+    days: Option<u64>,
+    format: Option<String>,
+}
+
+/// The `client_scripts` alerts of the last `days` (7), by site, as JSON or
+/// CSV: the weekly review of PCI DSS 6.4.3 and 11.6.1.
+pub async fn client_script_summary(
+    State(gw): State<Arc<Gateway>>,
+    wafi_http::router::Query(q): wafi_http::router::Query<SummaryQuery>,
+) -> Response {
+    use crate::security::client_scripts::changes::{MAX_DAYS, csv, time};
+    let security = &gw.app.security;
+    let policy = security.policy.load_full();
+    let mut sites = client_script_sites(&policy);
+    if let Some(site) = q.site.as_deref() {
+        if !sites.contains(&site) {
+            return no_client_scripts();
+        }
+        sites = vec![site];
+    }
+    let days = q.days.unwrap_or(7);
+    let as_csv = match q.format.as_deref() {
+        None | Some("json") => false,
+        Some("csv") => true,
+        Some(_) => return (StatusCode::BAD_REQUEST, "format is json or csv").into_response(),
+    };
+    if !(1..=MAX_DAYS).contains(&days) {
+        return (StatusCode::BAD_REQUEST, "days is 1 to 31").into_response();
+    }
+    let to = wafi_common::util::unix_now() as u64;
+    let from = to.saturating_sub(days * 86_400);
+    let inventory = &security.client_scripts;
+    let shared = security.state.shared.as_deref();
+    let mut found = Vec::with_capacity(sites.len());
+    for site in sites {
+        found.push((site, inventory.changes.since(site, from, shared).await));
+    }
+    if as_csv {
+        return (
+            [
+                (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"client-scripts.csv\"",
+                ),
+            ],
+            csv(&found),
+        )
+            .into_response();
+    }
+    let sites: Vec<_> = found
+        .into_iter()
+        .map(|(site, changes)| {
+            let mut counts = std::collections::BTreeMap::new();
+            for c in &changes {
+                *counts.entry(c.rule.clone()).or_insert(0u64) += 1;
+            }
+            json!({
+                "site": site,
+                "counts": counts,
+                "header_changes_suppressed": inventory.headers.suppressed(site),
+                "changes": changes,
+            })
+        })
+        .collect();
+    Json(json!({"from": time(from), "to": time(to), "sites": sites})).into_response()
 }
 
 pub async fn list_patches(State(gw): State<Arc<Gateway>>) -> Response {
@@ -1585,35 +1877,6 @@ pub async fn overview(State(gw): State<Arc<Gateway>>) -> Response {
         "sites": sites,
     }))
     .into_response()
-}
-
-#[derive(serde::Deserialize)]
-pub struct EventsQuery {
-    #[serde(default = "default_events")]
-    limit: usize,
-    ip: Option<String>,
-    source: Option<String>,
-    action: Option<String>,
-    /// Unix seconds: only later events.
-    since: Option<f64>,
-}
-
-fn default_events() -> usize {
-    100
-}
-
-/// The latest security events (this instance), newest first.
-pub async fn events(
-    State(gw): State<Arc<Gateway>>,
-    wafi_http::router::Query(q): wafi_http::router::Query<EventsQuery>,
-) -> Response {
-    let list = gw.app.security.audit.recent(q.limit.min(1000), |e| {
-        q.ip.as_deref().is_none_or(|ip| e.client_ip == ip)
-            && q.source.as_deref().is_none_or(|s| e.source == s)
-            && q.action.as_deref().is_none_or(|a| e.action == a)
-            && q.since.is_none_or(|t| e.ts > t)
-    });
-    Json(json!({"events": list})).into_response()
 }
 
 /// The console's files (compiled in), with a strict policy: its own script

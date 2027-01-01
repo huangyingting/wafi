@@ -28,6 +28,8 @@
 //! refused before they are read, unknown frames and DATA are streamed, a
 //! HEADERS frame is held only up to the field-section limit.
 
+use crate::early_hints::EarlyHints;
+use crate::priority::{PRIORITY, Priority};
 use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
@@ -37,7 +39,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use wafi_http_types::body::Body as HttpBody;
 use wafi_http_types::body::util::BodyExt;
 use wafi_http_types::{HeaderMap, Method, Request, Response, StatusCode};
@@ -247,17 +249,38 @@ where
     B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
     B::Error: std::fmt::Display + Send,
 {
-    serve_connection_with(conn, limits, drain, handler, Arc::new(|_| {})).await
+    serve_connection_with(
+        conn,
+        limits,
+        drain,
+        handler,
+        Arc::new(|_| {}),
+        Arc::new(Pressure::default),
+    )
+    .await
 }
 
+/// What an overloaded server asks of a connection.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Pressure {
+    /// End it gracefully (GOAWAY) once its requests finish.
+    pub close: bool,
+    /// Refuse new requests (H3_REQUEST_REJECTED, which may be retried).
+    pub refuse: bool,
+}
+
+/// Asked for each new request.
+pub type PressureFn = Arc<dyn Fn() -> Pressure + Send + Sync>;
+
 /// [`serve_connection`], telling `on_refused` the kind of each request it
-/// refuses.
+/// refuses, and doing what `pressure` asks.
 pub async fn serve_connection_with<F, Fut, B>(
     conn: quinn::Connection,
     limits: LimitsFn,
     drain: watch::Receiver<bool>,
     handler: F,
     on_refused: RefusedFn,
+    pressure: PressureFn,
 ) -> Result<(), ConnectionError>
 where
     F: Fn(Request<Body>) -> Fut + Clone + Send + Sync + 'static,
@@ -333,6 +356,13 @@ where
 
     let active = Arc::new(AtomicUsize::new(0));
     let mut idle_since = tokio::time::Instant::now();
+    let age_deadline =
+        (!first.max_connection_age.is_zero()).then(|| idle_since + first.max_connection_age);
+    let mut requests: u64 = 0;
+    // Requests refused because the server is overloaded.
+    let mut shed: u32 = 0;
+    // A GOAWAY for a cap rather than a drain.
+    let mut capped = false;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut draining = drain;
     let mut goaway: Option<u64> = None;
@@ -353,6 +383,18 @@ where
                     continue;
                 }
                 next_id.fetch_max(id + 4, Ordering::Relaxed);
+                let asked = pressure();
+                if asked.refuse {
+                    let _ = send.reset(code(H3_REQUEST_REJECTED));
+                    let _ = recv.stop(code(H3_REQUEST_REJECTED));
+                    shed = shed.saturating_add(1);
+                    // A connection that keeps asking is told to go away.
+                    if shed >= first.max_concurrent_streams.saturating_mul(2) && goaway.is_none() {
+                        capped = true;
+                        goaway = Some(send_goaway(&mut control, &next_id).await);
+                    }
+                    continue;
+                }
                 active.fetch_add(1, Ordering::AcqRel);
                 let in_flight = InFlight(active.clone());
                 let (shared, handler, limits) = (shared.clone(), handler.clone(), limits());
@@ -360,22 +402,36 @@ where
                     let _in_flight = in_flight;
                     request(shared, send, recv, limits, handler).await;
                 });
+                requests += 1;
+                if (requests == first.max_requests_per_connection || asked.close)
+                    && goaway.is_none()
+                {
+                    capped = true;
+                    goaway = Some(send_goaway(&mut control, &next_id).await);
+                }
             }
-            changed = draining.changed(), if goaway.is_none() => {
+            changed = draining.changed(), if goaway.is_none() || capped => {
                 if changed.is_err() || *draining.borrow() {
-                    let id = next_id.load(Ordering::Relaxed);
-                    goaway = Some(id);
-                    let mut out = Vec::with_capacity(10);
-                    frame::encode_id(ty::GOAWAY, id, &mut out);
-                    let _ = tokio::time::timeout(GOAWAY_WRITE_TIMEOUT, control.write_all(&out)).await;
+                    capped = false;
+                    if goaway.is_none() {
+                        goaway = Some(send_goaway(&mut control, &next_id).await);
+                    }
                 }
             }
             _ = tick.tick() => {
+                if goaway.is_none()
+                    && age_deadline.is_some_and(|at| tokio::time::Instant::now() >= at)
+                {
+                    capped = true;
+                    goaway = Some(send_goaway(&mut control, &next_id).await);
+                }
                 if active.load(Ordering::Acquire) > 0 {
                     idle_since = tokio::time::Instant::now();
                     continue;
                 }
-                if goaway.is_some() {
+                // After a cap, a moment for the last responses to be
+                // acknowledged: closing discards what is in flight.
+                if goaway.is_some() && (!capped || idle_since.elapsed() >= Duration::from_secs(1)) {
                     conn.close(code(H3_NO_ERROR), b"going away");
                     return Ok(());
                 }
@@ -386,6 +442,16 @@ where
             }
         }
     }
+}
+
+/// Says on the control stream that requests from the next one on are refused;
+/// returns that ID.
+async fn send_goaway(control: &mut quinn::SendStream, next_id: &AtomicU64) -> u64 {
+    let id = next_id.load(Ordering::Relaxed);
+    let mut out = Vec::with_capacity(10);
+    frame::encode_id(ty::GOAWAY, id, &mut out);
+    let _ = tokio::time::timeout(GOAWAY_WRITE_TIMEOUT, control.write_all(&out)).await;
+    id
 }
 
 /// How the connection ended, once `accept_bi` fails.
@@ -1147,28 +1213,82 @@ async fn request<F, Fut, B>(
     *req.uri_mut() = head.uri;
     *req.version_mut() = wafi_http_types::Version::HTTP_3;
     *req.headers_mut() = head.headers;
-    let response = tokio::select! {
-        biased;
-        _ = send.stopped() => {
-            shared.charge_rst();
-            let _ = send.reset(code(H3_REQUEST_CANCELLED));
-            return;
+    let priority = req
+        .headers()
+        .get(&PRIORITY)
+        .map(|v| Priority::default().merge(v.as_bytes()));
+    if let Some(priority) = priority {
+        prioritize(&send, priority);
+    }
+    let mut hints = limits.early_hints.then(|| {
+        let (tx, rx) = mpsc::unbounded_channel();
+        req.extensions_mut().insert(EarlyHints::new(move |links| {
+            let _ = tx.send(links);
+        }));
+        rx
+    });
+    let stopped = send.stopped();
+    tokio::pin!(stopped);
+    let answer = handler(req);
+    tokio::pin!(answer);
+    let response = loop {
+        tokio::select! {
+            biased;
+            _ = &mut stopped => {
+                shared.charge_rst();
+                let _ = send.reset(code(H3_REQUEST_CANCELLED));
+                return;
+            }
+            code = aborted(abort.as_deref()) => {
+                let _ = send.reset(code);
+                return;
+            }
+            Some(links) = next_hint(&mut hints) => {
+                if send_hint(&mut send, &links, limits.send_timeout).await.is_err() {
+                    let _ = send.reset(code(H3_INTERNAL_ERROR));
+                    return;
+                }
+            }
+            resp = &mut answer => break resp,
         }
-        code = aborted(abort.as_deref()) => {
-            let _ = send.reset(code);
-            return;
-        }
-        resp = handler(req) => resp,
     };
+    // Hints that came with the last poll of the handler still go first.
+    while let Some(Ok(links)) = hints.as_mut().map(mpsc::UnboundedReceiver::try_recv) {
+        if send_hint(&mut send, &links, limits.send_timeout)
+            .await
+            .is_err()
+        {
+            let _ = send.reset(code(H3_INTERNAL_ERROR));
+            return;
+        }
+    }
+    // While the response is produced, a client that stops the stream or
+    // loses the connection ends it (and its upstream) at once, not at the
+    // next write, which for server-sent events may be a minute away (#191).
+    if let Some(value) = response.headers().get(&PRIORITY) {
+        prioritize(&send, priority.unwrap_or_default().merge(value.as_bytes()));
+    }
+    let stopped = send.stopped();
     let sent = tokio::select! {
         biased;
-        code = aborted(abort.as_deref()) => Err(code),
+        code = aborted(abort.as_deref()) => Err(Some(code)),
         sent = send_response(&mut send, response, is_head, limits.send_timeout) => Ok(sent),
+        stop = stopped => match stop {
+            // Finished and acknowledged: sent.
+            Ok(None) => Ok(Ok(())),
+            Ok(Some(_)) => {
+                shared.charge_rst();
+                Err(Some(code(H3_REQUEST_CANCELLED)))
+            }
+            // The connection is gone: nothing to reset.
+            Err(_) => Err(None),
+        },
     };
     match sent {
-        Err(code) => {
+        Err(Some(code)) => {
             let _ = send.reset(code);
         }
+        Err(None) => {}
         Ok(Err(e)) => {
             tracing::debug!(error = %e, "HTTP/3 response not sent");
             shared.charge_rst();
@@ -1176,6 +1296,30 @@ async fn request<F, Fut, B>(
         }
         Ok(Ok(())) => {}
     }
+}
+
+/// QUIC sends higher priorities first, streams of one priority in turn
+/// (incremental or not).
+fn prioritize(send: &quinn::SendStream, priority: Priority) {
+    let _ = send.set_priority(3 - i32::from(priority.urgency));
+}
+
+/// The next 103 a handler sends, never if it was offered none.
+async fn next_hint(hints: &mut Option<mpsc::UnboundedReceiver<HeaderMap>>) -> Option<HeaderMap> {
+    match hints {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn send_hint(
+    send: &mut quinn::SendStream,
+    links: &HeaderMap,
+    timeout: Duration,
+) -> Result<(), String> {
+    let mut out = Vec::new();
+    encode_headers_frame(Some(StatusCode::EARLY_HINTS), links, false, &mut out);
+    write(send, &mut [Bytes::from(out)], timeout).await
 }
 
 /// The body reader's stream error, to reset the response side with (the

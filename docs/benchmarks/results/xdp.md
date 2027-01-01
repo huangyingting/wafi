@@ -10,7 +10,11 @@ virtual function) and what it does for legitimate traffic during a flood.
 Measured 2026-12-24 in japaneast with release `4fc00fa`; not repeated
 since. Raw data: [`xdp.json`](xdp.json). Runner: `scripts/perf/xdp/xdp.py`;
 VM setup: `scripts/perf/xdp/xdp-gateway.sh` (the gateway) and
-`scripts/perf/xdp/attack.sh` (the attacker).
+`scripts/perf/xdp/attack.sh` (the attacker). That run used three VMs of
+its own, the flood from a second address of the attacker; the runner now
+works as a rig job (`scripts/dev/machine run --class rig --results
+xdp-results -- scripts/perf/xdp/xdp.py xdp-results`), the flood from the
+rig's client and the legitimate load from its backend.
 
 ## Setup
 

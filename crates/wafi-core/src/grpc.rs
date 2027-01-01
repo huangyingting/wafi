@@ -7,7 +7,8 @@
 //! authentication, the WAF on its headers. Its messages are binary
 //! (protobuf): `[sites.<name>.api.grpc]`'s guard reads them and gives their text
 //! fields to the WAF (`api::protocols`); each is limited to the site's
-//! `max_body_bytes`.
+//! `max_body_bytes`. With `grpc_web`, gRPC-Web is translated to all this
+//! ([`web`]).
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +27,8 @@ use wafi_http_types::{HeaderMap, HeaderValue, StatusCode, header};
 
 use crate::upload::Upload;
 
+pub(crate) mod web;
+
 /// gRPC status codes the gateway answers with.
 pub mod code {
     pub const CANCELLED: u32 = 1;
@@ -40,7 +43,7 @@ pub mod code {
     pub const UNAUTHENTICATED: u32 = 16;
 }
 
-/// A gRPC request (not gRPC-Web, which browsers speak over HTTP/1).
+/// A gRPC request (not gRPC-Web, which [`web`] turns into one).
 pub fn is_grpc(headers: &HeaderMap) -> bool {
     const PREFIX: &str = "application/grpc";
     if headers
@@ -160,7 +163,8 @@ pub async fn forward(
     // gRPC needs this hop-by-hop header on every hop.
     headers.insert(header::TE, HeaderValue::from_static("trailers"));
     headers.remove(header::HOST);
-    let (_parts, body) = req.into_parts();
+    let (parts, body) = req.into_parts();
+    let web = parts.extensions.get::<web::Translated>();
     let oversized = Arc::new(AtomicBool::new(false));
     let client_failed = Arc::new(AtomicBool::new(false));
     let (body, upload) = Upload::new(MessageLimit {
@@ -190,11 +194,18 @@ pub async fn forward(
             )
         })?
         .map_err(|e| {
-            // The client's message, not the upstream, ended it.
+            // The client's message, not the upstream, ended it: nothing to
+            // hold against the upstream.
             if oversized.load(Ordering::Relaxed) {
                 (
                     code::RESOURCE_EXHAUSTED,
                     format!("message over {max_message} bytes"),
+                    false,
+                )
+            } else if web.is_some_and(|w| w.malformed.load(Ordering::Relaxed)) {
+                (
+                    code::INVALID_ARGUMENT,
+                    "malformed gRPC-Web request".to_string(),
                     false,
                 )
             } else if client_failed.load(Ordering::Relaxed) {

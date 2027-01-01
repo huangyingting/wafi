@@ -17,7 +17,7 @@ use wafi_common::current::Current;
 use wafi_common::json::Value;
 use wafi_common::sha256::Sha256;
 
-use crate::config::{Entra, Introspection, OAuth};
+use crate::config::{Entra, Introspection, OAuth, SenderConstraint};
 
 /// Accepted clock skew for `exp` / `nbf`.
 const SKEW_SECS: i64 = 300;
@@ -43,6 +43,43 @@ pub struct Principal {
     pub scopes: Vec<String>,
     /// Bounded scalar string/number claims from the verified token (`sub`, `tid`, …).
     pub claims: BTreeMap<String, String>,
+    /// What the sender must prove for this token (`cnf`).
+    pub confirmation: Confirmation,
+}
+
+/// A token's binding to its sender (RFC 7800 `cnf`), checked per request.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Confirmation {
+    /// The SHA-256 thumbprint of the client certificate (RFC 8705).
+    pub x5t_s256: Option<String>,
+    /// The thumbprint of the DPoP public key (RFC 9449).
+    pub jkt: Option<String>,
+}
+
+impl Confirmation {
+    pub fn is_empty(&self) -> bool {
+        self.x5t_s256.is_none() && self.jkt.is_none()
+    }
+
+    /// The `cnf` claim. A binding this gateway cannot check is an error.
+    fn from_claims(claims: &Value) -> Result<Self, TokenError> {
+        let Some(cnf) = claims.get("cnf") else {
+            return Ok(Self::default());
+        };
+        let thumbprint = |name: &str| match cnf.get(name) {
+            None => Ok(None),
+            Some(Value::String(s)) if s.len() == 43 => Ok(Some(s.clone())),
+            Some(_) => Err(TokenError::Binding),
+        };
+        let confirmation = Self {
+            x5t_s256: thumbprint("x5t#S256")?,
+            jkt: thumbprint("jkt")?,
+        };
+        if confirmation.is_empty() {
+            return Err(TokenError::Binding);
+        }
+        Ok(confirmation)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +100,11 @@ pub enum TokenError {
     SubjectNotAllowed,
     /// Introspection says the token is not active.
     Inactive,
+    /// The token is bound to its sender and the request does not prove it
+    /// (or a bound token is required).
+    Binding,
+    /// The DPoP proof is missing, invalid or used before.
+    Proof,
     /// The introspection endpoint could not be asked.
     Unavailable,
 }
@@ -86,6 +128,9 @@ pub struct Provider {
     pub roles_claim: String,
     pub allowed_subjects: Vec<String>,
     pub required_claims: BTreeMap<String, Vec<String>>,
+    /// Accepted JWT signature algorithms; every supported one when empty.
+    pub algorithms: Vec<String>,
+    pub sender_constraint: SenderConstraint,
     pub models: Option<Vec<String>>,
     pub rpm: u32,
     pub tpm: u64,
@@ -107,6 +152,8 @@ impl Provider {
             roles_claim: c.roles_claim.clone(),
             allowed_subjects: c.allowed_subjects.clone(),
             required_claims: c.required_claims.clone(),
+            algorithms: c.algorithms.clone().unwrap_or_default(),
+            sender_constraint: c.sender_constraint,
             models: c.models.clone(),
             rpm: c.rpm,
             tpm: c.tpm,
@@ -146,11 +193,17 @@ impl Provider {
                 .map(|o| o.to_ascii_lowercase())
                 .collect(),
             required_claims: BTreeMap::from([("tid".to_string(), tenants)]),
+            algorithms: c.algorithms.clone().unwrap_or_default(),
+            sender_constraint: c.sender_constraint,
             models: c.models.clone(),
             rpm: c.rpm,
             tpm: c.tpm,
             max_concurrency: c.max_concurrency,
         }
+    }
+
+    fn allows_algorithm(&self, alg: &str) -> bool {
+        self.algorithms.is_empty() || self.algorithms.iter().any(|a| a == alg)
     }
 
     /// The claim checks shared by JWTs and introspection answers; `exp` is
@@ -223,6 +276,13 @@ impl Provider {
             .iter()
             .find_map(|c| claim(claims, c).and_then(Value::as_str))
             .unwrap_or(subject);
+        let confirmation = match self.sender_constraint {
+            SenderConstraint::Off => Confirmation::default(),
+            SenderConstraint::Verify => Confirmation::from_claims(claims)?,
+            SenderConstraint::Required => Some(Confirmation::from_claims(claims)?)
+                .filter(|c| !c.is_empty())
+                .ok_or(TokenError::Binding)?,
+        };
         let roles = strings(claim(claims, &self.roles_claim));
         let mut scopes = strings(claims.get("scope"));
         scopes.extend(strings(claims.get("scp")));
@@ -257,6 +317,7 @@ impl Provider {
             roles,
             scopes,
             claims: flat_claims,
+            confirmation,
         })
     }
 }
@@ -286,7 +347,7 @@ fn strings(value: Option<&Value>) -> Vec<String> {
     }
 }
 
-fn b64(part: &str) -> Result<Vec<u8>, TokenError> {
+pub(crate) fn b64(part: &str) -> Result<Vec<u8>, TokenError> {
     wafi_common::base64::decode_url(part.trim_end_matches('=')).map_err(|_| TokenError::Malformed)
 }
 
@@ -313,7 +374,7 @@ enum KeyKind {
 }
 
 #[derive(Debug)]
-struct Key {
+pub(crate) struct Key {
     kid: Option<String>,
     /// The JWK's `alg`, when it pins one.
     alg: Option<String>,
@@ -323,7 +384,7 @@ struct Key {
 impl Key {
     /// A signing key from a JWK; encryption keys and unknown types are
     /// skipped.
-    fn from_jwk(jwk: &Value) -> Option<Self> {
+    pub(crate) fn from_jwk(jwk: &Value) -> Option<Self> {
         let field = |name: &str| jwk.get(name).and_then(Value::as_str);
         if field("use").is_some_and(|u| u != "sig") {
             return None;
@@ -359,7 +420,7 @@ impl Key {
 
     /// Verify with this key, if it can make signatures of `alg` (a key is
     /// never used with another algorithm than its type and `alg` allow).
-    fn verify(&self, alg: &str, input: &[u8], sig: &[u8]) -> Option<bool> {
+    pub(crate) fn verify(&self, alg: &str, input: &[u8], sig: &[u8]) -> Option<bool> {
         if self.alg.as_deref().is_some_and(|a| a != alg) {
             return None;
         }
@@ -393,7 +454,7 @@ impl Key {
     }
 }
 
-const ALGORITHMS: &[&str] = &[
+pub(crate) const ALGORITHMS: &[&str] = &[
     "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "EdDSA",
 ];
 
@@ -467,6 +528,29 @@ impl Validator {
             });
         }
         Ok(Arc::new(Self { entries, http }))
+    }
+
+    /// For the fuzz targets: gives provider `name` the keys of a JWKS
+    /// document, as a fetch would, and holds off refreshing.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn fuzz_set_keys(&self, name: &str, jwks: &[u8]) -> usize {
+        let Some(set) = self
+            .entries
+            .iter()
+            .find(|e| e.provider.name == name)
+            .and_then(|e| e.keys.as_ref())
+        else {
+            return 0;
+        };
+        let Ok(jwks) = wafi_common::json::from_slice::<Jwks>(jwks) else {
+            return 0;
+        };
+        let keys: Vec<Key> = jwks.keys.iter().filter_map(Key::from_jwk).collect();
+        let count = keys.len();
+        *set.last_refresh.lock().unwrap() = Some(Instant::now());
+        set.keys.store(Arc::new(keys));
+        count
     }
 
     pub fn providers(&self) -> impl Iterator<Item = &Provider> {
@@ -668,6 +752,10 @@ impl Validator {
             Self::entry_allowed(e, allowed_providers) && e.provider.issuers.iter().any(|i| i == iss)
         }) {
             let Some(set) = &entry.keys else { continue };
+            if !entry.provider.allows_algorithm(alg) {
+                result = Err(TokenError::UnsupportedAlgorithm);
+                continue;
+            }
             let verified = match Self::verify_signature(set, kid, alg, input, &signature) {
                 Err(TokenError::UnknownKey) => {
                     // Keys rotate; refresh on demand at most once a minute,
@@ -964,6 +1052,8 @@ mod tests {
             tpm: 1000,
             max_concurrency: 4,
             jwks_url,
+            algorithms: None,
+            sender_constraint: SenderConstraint::Verify,
         })
     }
 
@@ -1078,6 +1168,76 @@ mod tests {
             v.validate(&key.sign(&claims("https://evil.example", "u")))
                 .await,
             Err(TokenError::Issuer)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_may_narrow_its_signature_algorithms() {
+        let (rsa, ec) = (TestKey::rsa("r"), TestKey::p256("e"));
+        let server = idp(&[&rsa, &ec], None).await;
+        let mut provider = generic("idp", &server.base);
+        provider.algorithms = vec!["ES256".into()];
+        let v = Validator::new(vec![provider], wafi_http::client::Client::new()).unwrap();
+        let c = claims(&server.base, "u");
+        assert!(v.validate(&ec.sign(&c)).await.is_ok());
+        for token in [rsa.sign(&c), rsa.sign_as("PS256", Some("r"), &c)] {
+            assert_eq!(
+                v.validate(&token).await,
+                Err(TokenError::UnsupportedAlgorithm)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bound_tokens_carry_their_confirmation() {
+        let key = TestKey::p256("e");
+        let server = idp(&[&key], None).await;
+        let thumb = "A".repeat(43);
+        let validator = |sender_constraint| {
+            let mut provider = generic("idp", &server.base);
+            provider.sender_constraint = sender_constraint;
+            Validator::new(vec![provider], wafi_http::client::Client::new()).unwrap()
+        };
+        let v = validator(SenderConstraint::Verify);
+        let plain = claims(&server.base, "u");
+        assert!(
+            v.validate(&key.sign(&plain))
+                .await
+                .unwrap()
+                .confirmation
+                .is_empty()
+        );
+        let mut bound = plain.clone();
+        bound["cnf"] = json!({"x5t#S256": thumb});
+        let principal = v.validate(&key.sign(&bound)).await.unwrap();
+        assert_eq!(
+            principal.confirmation.x5t_s256.as_deref(),
+            Some(thumb.as_str())
+        );
+        // A binding that cannot be checked is refused, not ignored.
+        for cnf in [
+            json!({"jwk": {}}),
+            json!({"x5t#S256": 7}),
+            json!({"jkt": "short"}),
+            json!("x5t#S256"),
+        ] {
+            let mut c = plain.clone();
+            c["cnf"] = cnf;
+            assert_eq!(v.validate(&key.sign(&c)).await, Err(TokenError::Binding));
+        }
+        let v = validator(SenderConstraint::Required);
+        assert_eq!(
+            v.validate(&key.sign(&plain)).await,
+            Err(TokenError::Binding)
+        );
+        assert!(v.validate(&key.sign(&bound)).await.is_ok());
+        let v = validator(SenderConstraint::Off);
+        assert!(
+            v.validate(&key.sign(&bound))
+                .await
+                .unwrap()
+                .confirmation
+                .is_empty()
         );
     }
 

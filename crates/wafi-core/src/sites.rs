@@ -43,6 +43,9 @@ pub struct Upstream {
     pub(crate) origin: Option<Arc<crate::upstream_pool::Origin>>,
     /// Names it in sticky-session cookies without revealing its address.
     pub id: String,
+    /// `base`, with the address for one found by discovery: what tells
+    /// upstreams apart.
+    label: String,
     circuit_open_until: AtomicU64,
     /// Monotonic generation incremented on every `trip()`; prevents stale
     /// in-flight responses from clearing a newer circuit trip.
@@ -57,6 +60,8 @@ pub struct Upstream {
     consecutive_5xx: AtomicU32,
     /// Exponentially weighted moving average upstream latency in microseconds.
     ewma_latency_us: AtomicU64,
+    /// When the latest latency was measured (ms since `epoch`).
+    latency_at_ms: AtomicU64,
     epoch: Instant,
     /// Failed its health checks.
     down: AtomicBool,
@@ -76,12 +81,48 @@ impl Upstream {
         base: &str,
         bulkhead: Option<Arc<crate::bulkhead::Bulkhead>>,
     ) -> Arc<Self> {
+        Self::build(base, None, bulkhead)
+    }
+
+    /// `base` at one of its addresses (`discovery`).
+    pub(crate) fn at(
+        base: &str,
+        address: std::net::IpAddr,
+        bulkhead: Option<Arc<crate::bulkhead::Bulkhead>>,
+    ) -> Arc<Self> {
+        Self::build(base, Some(address), bulkhead)
+    }
+
+    /// The address it connects to, if discovery found it.
+    pub fn address(&self) -> Option<std::net::IpAddr> {
+        self.origin.as_ref().and_then(|o| o.address())
+    }
+
+    pub(crate) fn label(&self) -> &str {
+        &self.label
+    }
+
+    fn build(
+        base: &str,
+        address: Option<std::net::IpAddr>,
+        bulkhead: Option<Arc<crate::bulkhead::Bulkhead>>,
+    ) -> Arc<Self> {
         let base = base.trim_end_matches('/').to_string();
+        let label = match address {
+            Some(ip) => format!("{base}@{ip}"),
+            None => base.clone(),
+        };
         let id =
-            wafi_common::hex::encode(&wafi_common::sha256::Sha256::digest(base.as_bytes())[..8]);
+            wafi_common::hex::encode(&wafi_common::sha256::Sha256::digest(label.as_bytes())[..8]);
+        let origin = crate::upstream_pool::Origin::parse(&base);
         Arc::new(Self {
-            origin: crate::upstream_pool::Origin::parse(&base).map(Arc::new),
+            origin: match address {
+                Some(ip) => origin.map(|o| o.at(ip)),
+                None => origin,
+            }
+            .map(Arc::new),
             base,
+            label,
             id,
             circuit_open_until: AtomicU64::new(0),
             circuit_gen: AtomicU64::new(0),
@@ -90,6 +131,7 @@ impl Upstream {
             consecutive_failures: AtomicU32::new(0),
             consecutive_5xx: AtomicU32::new(0),
             ewma_latency_us: AtomicU64::new(0),
+            latency_at_ms: AtomicU64::new(0),
             epoch: Instant::now(),
             down: AtomicBool::new(false),
             active: AtomicUsize::new(0),
@@ -103,6 +145,19 @@ impl Upstream {
 
     pub fn ewma_latency_us(&self) -> u64 {
         self.ewma_latency_us.load(Ordering::Relaxed)
+    }
+
+    /// The latency (µs) `least_latency` goes by: the average, halved for
+    /// each 10 s without a measurement, so a slow upstream is tried again;
+    /// None before the first.
+    pub(crate) fn latency_estimate(&self) -> Option<u64> {
+        let ewma = self.ewma_latency_us.load(Ordering::Relaxed);
+        if ewma == 0 {
+            return None;
+        }
+        let age = (self.epoch.elapsed().as_millis() as u64)
+            .saturating_sub(self.latency_at_ms.load(Ordering::Relaxed));
+        Some((ewma >> (age / 10_000).min(63)).max(1))
     }
 
     pub fn is_circuit_open(&self) -> bool {
@@ -258,6 +313,8 @@ impl Upstream {
                 (prev * 3 + sample) / 4
             };
             self.ewma_latency_us.store(next, Ordering::Relaxed);
+            self.latency_at_ms
+                .store(self.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
         }
     }
 
@@ -349,7 +406,7 @@ pub struct ProxyRoute {
     pub scope: ScopeKey,
     /// Upstreams get the path without the prefix.
     pub strip: bool,
-    pub upstreams: Vec<Arc<Upstream>>,
+    pub upstreams: crate::discovery::RouteUpstreams,
     /// Instead of upstreams: files.
     pub files: Option<Files>,
     /// Credentials for the upstreams (`upstream_auth`).
@@ -359,6 +416,9 @@ pub struct ProxyRoute {
     pub tls: Option<Arc<crate::upstream_tls::TlsClients>>,
     pub balancer: crate::balance::Balancer,
     pub retries: crate::config::Retries,
+    pub retry_budget: crate::balance::RetryBudget,
+    /// Where copies of its requests go.
+    pub(crate) mirror: Option<Arc<crate::site_proxy::Mirror>>,
     /// Instead of the global first-byte timeout.
     pub first_byte: Option<Duration>,
     /// Effective idle read timeout for streaming upstream responses.
@@ -373,6 +433,8 @@ pub struct ProxyRoute {
     pub headers: crate::site_rules::Headers,
     /// How its site compares paths: its prefix too.
     pub path_case: PathCase,
+    /// What its requests are worth when overload sheds.
+    pub priority: crate::overload::Priority,
 }
 
 #[inline]
@@ -496,17 +558,17 @@ impl ProxyRoute {
     /// Upstreams in the order to try (by the route's `lb`), healthy
     /// first.
     pub fn order(&self) -> Vec<Arc<Upstream>> {
-        self.balancer.order(&self.upstreams, None)
+        self.balancer.order(&self.upstreams.load(), None)
     }
 
     /// As [`order`](Self::order), for a request (hashing, sticky sessions).
     pub fn order_for(&self, pick: &crate::balance::Pick) -> Vec<Arc<Upstream>> {
-        self.balancer.order(&self.upstreams, Some(pick))
+        self.balancer.order(&self.upstreams.load(), Some(pick))
     }
 
     /// The first upstream to try for a request, without allocating an ordered list.
     pub fn first_for(&self, pick: &crate::balance::Pick) -> Option<Arc<Upstream>> {
-        self.balancer.first(&self.upstreams, Some(pick))
+        self.balancer.first(&self.upstreams.load(), Some(pick))
     }
 }
 
@@ -585,15 +647,28 @@ pub struct Site {
     /// Longest prefix first.
     pub routes: Vec<ProxyRoute>,
     pub compress: bool,
+    /// How `compress` encodes.
+    pub compression: crate::config::Compression,
+    /// The page a browser gets for a security refusal.
+    pub refusal_page: Option<crate::refusal::Page>,
     pub health_check: Option<crate::config::HealthCheck>,
     pub forward_auth: Option<crate::config::ForwardAuth>,
+    /// Identity headers client requests keep (`trusted_identity_headers`,
+    /// lowercase); the others are removed before forwarding
+    /// (`crate::identity_headers`).
+    pub trusted_identity_headers: Vec<wafi_http_types::HeaderName>,
     /// Forwards gRPC.
     pub grpc: bool,
+    /// Takes gRPC-Web too.
+    pub grpc_web: bool,
     /// Rewrites, redirects, header changes, CORS.
     pub rules: crate::site_rules::SiteRules,
     pub cache: Option<Arc<crate::cache::Cache>>,
     pub client_certs: Option<crate::config::ClientCertMode>,
     pub forward_client_cert: bool,
+    pub early_hints: bool,
+    /// Its requests' worth when overload sheds, for paths no route takes.
+    pub priority: crate::overload::Priority,
     /// Proof of origin on upstream requests (`origin_auth`).
     pub origin_auth: Option<Arc<crate::origin::OriginAuth>>,
     /// How its upstreams compare paths (`path_case`): its routes, rules and
@@ -646,6 +721,12 @@ impl Site {
     /// The route of a request path ([`resolve`](Self::resolve)).
     pub fn route(&self, path: &str) -> Option<&ProxyRoute> {
         self.route_at(self.resolve(path))
+    }
+
+    /// Judges mirrored traffic ([`crate::tap`]) rather than serving.
+    #[inline]
+    pub fn is_tap(&self) -> bool {
+        self.kind == SiteKind::TAP
     }
 
     /// The scope of a route resolved.
@@ -703,6 +784,9 @@ pub struct RoutedUri(pub wafi_http_types::Uri);
 pub struct Sites {
     by_host: HashMap<String, Arc<Site>>,
     default: Option<Arc<Site>>,
+    /// A site has a `refusal_page`: only then do refused requests need
+    /// looking at.
+    pub(crate) refusal_pages: bool,
 }
 
 impl Sites {
@@ -730,7 +814,11 @@ impl Sites {
         for site in sites {
             let name = site.name.clone();
             let site_kind = SiteKind::new(site.kind.resolved());
-            let site_scope = ScopeKey::site(name.as_str());
+            let tap = site_kind == SiteKind::TAP;
+            let site_scope = ScopeKey {
+                tap,
+                ..ScopeKey::site(name.as_str())
+            };
             // Routes without their own share the site's (and its tokens).
             let site_auth = site
                 .upstream_auth
@@ -797,7 +885,10 @@ impl Sites {
                 let (kind, scope) = match route {
                     Some(r) => (
                         SiteKind::new(r.kind_in(site_kind.as_str())),
-                        ScopeKey::route(name.as_str(), r.path.as_str()),
+                        ScopeKey {
+                            tap,
+                            ..ScopeKey::route(name.as_str(), r.path.as_str())
+                        },
                     ),
                     None if files.is_some() => (SiteKind::static_files(), site_scope.clone()),
                     None => (SiteKind::proxy(), site_scope.clone()),
@@ -862,12 +953,37 @@ impl Sites {
                         Upstream::with_bulkhead(u, ubh)
                     })
                     .collect();
+                let retries = route
+                    .and_then(|r| r.retries.clone())
+                    .or_else(|| site.retries.clone())
+                    .unwrap_or_default();
                 Ok(ProxyRoute {
+                    priority: route.and_then(|r| r.priority).unwrap_or(site.priority),
                     prefix: prefix.into(),
                     kind,
                     scope,
                     strip,
-                    upstreams: built_upstreams,
+                    upstreams: match route.and_then(|r| r.discovery).or(site.discovery) {
+                        Some(settings) if has_upstreams => {
+                            crate::discovery::RouteUpstreams::Discovered(
+                                crate::discovery::Discovered::new(
+                                    &name,
+                                    settings,
+                                    built_upstreams,
+                                    eff_bulkhead_cfg
+                                        .filter(|b| b.max_upstream_in_flight > 0)
+                                        .map(|b| crate::discovery::PerUpstreamLimit {
+                                            max_in_flight: b.max_upstream_in_flight,
+                                            queue_timeout: Duration::from_millis(
+                                                b.queue_timeout_ms,
+                                            ),
+                                            retry_after_secs: b.retry_after_secs,
+                                        }),
+                                ),
+                            )
+                        }
+                        _ => crate::discovery::RouteUpstreams::Fixed(built_upstreams),
+                    },
                     files,
                     auth,
                     tls,
@@ -876,10 +992,17 @@ impl Sites {
                         upstreams.len(),
                         config.circuit.slow_start_ms,
                     ),
-                    retries: route
-                        .and_then(|r| r.retries.clone())
-                        .or_else(|| site.retries.clone())
-                        .unwrap_or_default(),
+                    retry_budget: crate::balance::RetryBudget::new(&retries),
+                    retries,
+                    mirror: match route
+                        .and_then(|r| r.mirror.as_ref())
+                        .or(site.mirror.as_ref())
+                    {
+                        Some(mirror) if has_upstreams => {
+                            Some(Arc::new(crate::site_proxy::Mirror::new(mirror)?))
+                        }
+                        _ => None,
+                    },
                     first_byte,
                     idle_timeout,
                     total_timeout,
@@ -960,9 +1083,22 @@ impl Sites {
                 max_body_bytes: site.max_body_bytes.unwrap_or(config.max_body_bytes),
                 routes,
                 compress: site.compress,
+                compression: site.compression.unwrap_or_default(),
+                refusal_page: site
+                    .refusal_page
+                    .as_deref()
+                    .map(crate::refusal::Page::load)
+                    .transpose()
+                    .map_err(|e| e.context(format!("site {}", site.name)))?,
                 health_check: site.health_check.clone(),
                 forward_auth: site.forward_auth.clone(),
+                trusted_identity_headers: site
+                    .trusted_identity_headers
+                    .iter()
+                    .filter_map(|n| wafi_http_types::HeaderName::from_bytes(n.as_bytes()).ok())
+                    .collect(),
                 grpc: site.grpc,
+                grpc_web: site.grpc_web,
                 rules: crate::site_rules::SiteRules::new(
                     &site.rewrites,
                     &site.redirects,
@@ -973,6 +1109,8 @@ impl Sites {
                 cache,
                 client_certs: site.client_certs,
                 forward_client_cert: site.forward_client_cert,
+                early_hints: site.early_hints,
+                priority: site.priority,
                 path_case: site.path_case,
             });
             if site.hosts.is_empty() {
@@ -982,7 +1120,12 @@ impl Sites {
                 by_host.insert(host, runtime.clone());
             }
         }
-        Ok(Self { by_host, default })
+        let refusal_pages = config.sites.iter().any(|s| s.refusal_page.is_some());
+        Ok(Self {
+            by_host,
+            default,
+            refusal_pages,
+        })
     }
 
     /// Every site once.
@@ -1010,80 +1153,9 @@ impl Sites {
     }
 }
 
-/// Active health checks of one proxy site: every upstream is probed each
-/// `interval_secs`; `fails` failures in a row take it out of rotation,
-/// `passes` successes bring it back. When every upstream is out, requests
-/// still try them (in rotation order): checks never take a site down by
-/// themselves.
-pub async fn health_checks(
-    client: wafi_http::client::Client,
-    site: Arc<Site>,
-    gauge: wafi_common::metrics::IntGaugeVec,
-) {
-    let Some(check) = site.health_check.clone() else {
-        return;
-    };
-    // Each with its route's client (`upstream_tls`). Probes carry no
-    // credentials: health endpoints are expected to be open.
-    type Tls = Option<Arc<crate::upstream_tls::TlsClients>>;
-    let upstreams: Vec<(Arc<Upstream>, Tls)> = site
-        .routes
-        .iter()
-        .flat_map(|r| r.upstreams.iter().map(|u| (u.clone(), r.tls.clone())))
-        .collect();
-    let mut fails = vec![0u32; upstreams.len()];
-    let mut passes = vec![0u32; upstreams.len()];
-    // The site's first host; the default site's probes name the upstream's.
-    let host = site.hosts.first().cloned();
-    let mut tick = tokio::time::interval(Duration::from_secs(check.interval_secs));
-    loop {
-        tick.tick().await;
-        let probes = upstreams.iter().map(|(u, tls)| {
-            let client = tls
-                .as_ref()
-                .map_or(client.clone(), |t| t.current().http.clone());
-            let mut request = client
-                .get(format!("{}{}", u.base, check.path))
-                .header(header::USER_AGENT, "wafi-gateway-health-check")
-                .timeout(Duration::from_millis(check.timeout_ms));
-            if let Some(host) = &host {
-                request = request.header(header::HOST, host.as_str());
-            }
-            async move {
-                request
-                    .send()
-                    .await
-                    .is_ok_and(|r| r.status().is_success() || r.status().is_redirection())
-            }
-        });
-        let results = wafi_common::future::join_all(probes).await;
-        for (i, ok) in results.into_iter().enumerate() {
-            let upstream = &upstreams[i].0;
-            if ok {
-                fails[i] = 0;
-                passes[i] += 1;
-                if upstream.is_down() && passes[i] >= check.passes {
-                    upstream.set_down(false);
-                    tracing::info!(site = %site.name, upstream = %upstream.base, "upstream passes its health checks again");
-                }
-            } else {
-                passes[i] = 0;
-                fails[i] += 1;
-                if !upstream.is_down() && fails[i] >= check.fails {
-                    upstream.set_down(true);
-                    tracing::warn!(site = %site.name, upstream = %upstream.base, "upstream fails its health checks: out of rotation");
-                }
-            }
-            gauge
-                .with_label_values(&[site.name.as_str(), upstream.base.as_str()])
-                .set(i64::from(!upstream.is_down()));
-        }
-    }
-}
-
-/// Marks a response the site wants compressed.
+/// Marks a response the site wants compressed, and how.
 #[derive(Clone, Copy)]
-pub struct Compress;
+pub struct Compress(pub crate::config::Compression);
 
 /// Serve a request that passed the edge guard: its site's `forward_auth`,
 /// request filters, the site (proxy, files or an extension's handler), then
@@ -1129,7 +1201,8 @@ pub async fn dispatch(
         let ctx = crate::edge_guard::context(&app, peer, &req);
         req.extensions_mut().insert(ctx);
     }
-    crate::site_proxy::strip_client_connection_headers_for_dispatch(&mut req, |req| {
+    let mark = app.security.policy.load().logins.leaks().cloned();
+    crate::site_proxy::strip_client_headers_for_dispatch(&mut req, &site, mark.as_ref(), |req| {
         req.extensions()
             .get::<crate::edge_guard::WafBodyPending>()
             .is_some()
@@ -1206,14 +1279,18 @@ pub async fn dispatch(
             }
         }
     };
-    let filters = gw.filters(&site);
+    let filters = gw.filters(&site, route);
     let mut response = if filters.is_empty() {
         serve(req).await
     } else {
-        Box::pin(crate::filters::run(&app, &site, filters, peer, req, serve)).await
+        let handler = gw.handler(&site, route).map(AsRef::as_ref);
+        Box::pin(crate::filters::run(
+            &app, &site, filters, peer, req, handler, serve,
+        ))
+        .await
     };
     if web && site.compress {
-        response.extensions_mut().insert(Compress);
+        response.extensions_mut().insert(Compress(site.compression));
     }
     response
 }
@@ -1238,14 +1315,17 @@ pub(crate) async fn dispatch_fast(
     // WAF-enabled sites reach this path too (bodyless requests the edge
     // guard's WAF passed): keep the wire headers for the WAF's later phases
     // (WebSocket messages, responses), as `dispatch_direct` does.
-    crate::site_proxy::strip_client_connection_headers_for_dispatch(&mut req, |_| {
-        gw.app.waf().is_some()
-    });
+    crate::site_proxy::strip_client_headers_for_dispatch(
+        &mut req,
+        &site,
+        policy.logins.leaks(),
+        |_| gw.app.waf().is_some(),
+    );
     let web = site.kind_of(route).is_web();
     if (web && site.forward_auth.is_some())
         || site.cache.is_some()
         || gw.handler(&site, route).is_some()
-        || !gw.filters(&site).is_empty()
+        || !gw.filters(&site, route).is_empty()
     {
         let ctx = crate::edge_guard::context_for_fast(&gw.app, peer, ip, &site, &req);
         return Box::pin(dispatch_direct(
@@ -1260,12 +1340,12 @@ pub(crate) async fn dispatch_fast(
         ))
         .await;
     }
-    let compress = web && site.compress;
+    let compress = (web && site.compress).then_some(site.compression);
     let mut response =
         crate::site_proxy::handle_fast(gw.app.clone(), site, route, peer, peer_ip, ip, policy, req)
             .await;
-    if compress {
-        response.extensions_mut().insert(Compress);
+    if let Some(options) = compress {
+        response.extensions_mut().insert(Compress(options));
     }
     response
 }
@@ -1293,7 +1373,8 @@ pub(crate) async fn dispatch_direct(
     if let Some(resp) = crate::site_proxy::check_rss_shed(app, &site, &req) {
         return resp;
     }
-    crate::site_proxy::strip_client_connection_headers_for_dispatch(&mut req, |req| {
+    let mark = app.security.policy.load().logins.leaks().cloned();
+    crate::site_proxy::strip_client_headers_for_dispatch(&mut req, &site, mark.as_ref(), |req| {
         req.extensions()
             .get::<crate::edge_guard::WafBodyPending>()
             .is_some()
@@ -1319,7 +1400,7 @@ pub(crate) async fn dispatch_direct(
         return response;
     }
     let handler = gw.handler(&site, route).cloned();
-    let filters = gw.filters(&site);
+    let filters = gw.filters(&site, route);
     if handler.is_none() && site.cache.is_none() && filters.is_empty() {
         let mut response = crate::site_proxy::handle_direct(
             gw.app.clone(),
@@ -1333,7 +1414,7 @@ pub(crate) async fn dispatch_direct(
         )
         .await;
         if web && site.compress {
-            response.extensions_mut().insert(Compress);
+            response.extensions_mut().insert(Compress(site.compression));
         }
         return response;
     }
@@ -1353,7 +1434,7 @@ async fn dispatch_cold(
     mut req: wafi_http::router::Request,
 ) -> Response {
     let web = site.kind_of(route).is_web();
-    let filters = gw.filters(&site);
+    let filters = gw.filters(&site, route);
     // Cold/optional path (custom SiteHandler, cache, or WASM filters): populate
     // ConnectInfo + request_id + extensions identically to the Router path.
     crate::edge_guard::ensure_request_id(&mut ctx);
@@ -1418,10 +1499,14 @@ async fn dispatch_cold(
     let mut response = if filters.is_empty() {
         serve(req).await
     } else {
-        Box::pin(crate::filters::run(&app, &site, filters, peer, req, serve)).await
+        let handler = gw.handler(&site, route).map(AsRef::as_ref);
+        Box::pin(crate::filters::run(
+            &app, &site, filters, peer, req, handler, serve,
+        ))
+        .await
     };
     if web && site.compress {
-        response.extensions_mut().insert(Compress);
+        response.extensions_mut().insert(Compress(site.compression));
     }
     response
 }
@@ -1665,7 +1750,7 @@ mod tests {
             first,
             ["http://api1", "http://api2", "http://api1", "http://api2"]
         );
-        route.upstreams[0].trip(Duration::from_secs(60));
+        route.upstreams.load()[0].trip(Duration::from_secs(60));
         for _ in 0..4 {
             assert_eq!(route.order()[0].base, "http://api2");
         }

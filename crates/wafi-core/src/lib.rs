@@ -4,13 +4,24 @@
 //! files) and the extension API ([`ext`]) through which authentication, the
 //! LLM API and plugins are added.
 
+// Proving the request path's nested futures `Send` (listener, edge guard,
+// proxy) takes more than rustc's default depth of 128, which nightly warns
+// will become an error (rust-lang/rust#159228).
+#![recursion_limit = "256"]
+#![deny(unsafe_code)]
+
+#[allow(unsafe_code)]
 pub mod acme;
+pub mod acme_ari;
 pub mod acme_client;
 pub mod admin;
 pub mod admin_auth;
+mod admin_events;
+pub mod admin_tokens;
 pub mod api;
 pub mod azure;
 pub mod balance;
+#[allow(unsafe_code)]
 pub mod bulkhead;
 pub mod cache;
 pub mod cli;
@@ -18,7 +29,9 @@ pub mod coding;
 pub mod compress;
 pub mod compute;
 pub mod config;
+mod config_diff;
 pub mod crs;
+pub mod discovery;
 pub mod dns;
 pub mod edge;
 pub mod edge_guard;
@@ -27,22 +40,33 @@ pub mod filters;
 pub mod forward_auth;
 pub mod grpc;
 #[cfg(unix)]
+#[allow(unsafe_code)]
 pub mod handoff;
+pub mod health;
 pub mod http3;
+pub mod identity_headers;
 pub mod inspect_runtime;
+#[allow(unsafe_code)]
 pub mod ktls;
 /// Moved to `wafi_common` so the WAF engine can use it (`@validateSchema`).
 pub use wafi_common::json_schema;
 pub mod jws;
 pub mod l4_protocols;
+mod l4_wire;
+#[allow(unsafe_code)]
 pub mod memory_pressure;
 pub mod metrics;
 pub mod mode;
 pub mod origin;
+pub mod otlp;
+#[allow(unsafe_code)]
+pub mod overload;
 pub mod paths;
+pub mod probes;
 pub mod proxy_proto;
 pub mod ratelimit;
 pub mod redis;
+pub mod refusal;
 pub mod reqlog;
 pub mod scope;
 pub mod security;
@@ -50,6 +74,7 @@ pub mod site_proxy;
 pub mod site_rules;
 pub mod sites;
 pub mod static_files;
+mod tap;
 pub mod tcp;
 pub mod tls_stream;
 pub mod trace;
@@ -61,6 +86,7 @@ pub mod upstream_tls;
 pub mod waf;
 pub mod x509;
 #[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
 pub mod xdp;
 
 pub use mode::Mode;
@@ -97,10 +123,14 @@ pub struct App {
     pub connections: edge::Connections,
     /// Process-wide cap on concurrently buffered HTTP request bodies.
     pub body_budget: Arc<bulkhead::MemoryBudget>,
+    /// The tap sites' limits (mirrored traffic).
+    pub(crate) tap: tap::Tap,
     /// Process-wide file descriptor admission guard across L7 + L4 listeners.
     pub fd_budget: Arc<bulkhead::FdBudget>,
     /// Process RSS memory watermark guard (cache eviction + load shedding).
     pub rss_guard: Arc<memory_pressure::RssGuard>,
+    /// Overload protection (`[edge.overload]`).
+    pub overload: Arc<overload::Overload>,
     /// TTL-respecting async DNS cache with stale-while-revalidate.
     pub dns_cache: Arc<dns::CachingResolver>,
     /// Live registry of active L4 TCP listeners for admin debug introspection.
@@ -116,9 +146,15 @@ pub struct App {
     pub imds: wafi_http::client::Client,
     /// Distributed tracing (`[tracing]`).
     pub tracer: Option<Arc<trace::Tracer>>,
-    pub admin_token: String,
+    /// The admin token and the scoped ones.
+    pub admin_tokens: admin_tokens::AdminTokens,
+    /// OTLP export of metrics and request logs (`[otlp]`).
+    otlp: Option<Arc<otlp::Exporter>>,
     /// Signed console sessions and sign-in state.
     pub admin_sessions: admin_auth::Sessions,
+    /// Turns true when the process stops serving (SIGTERM, or a successor
+    /// taking over): streams of this process's own state end then.
+    pub stopping: tokio::sync::watch::Sender<bool>,
 }
 
 impl App {
@@ -131,10 +167,22 @@ impl App {
             // Each App has a registry of its own; the pool is the process's.
             let _ = metrics.registry.register(collector);
         }
+        let security = Arc::new(Security::new(&config, &metrics)?);
+        let admin_tokens = admin_tokens::AdminTokens::new(
+            admin_token,
+            &config.admin_token_file,
+            &config.admin_tokens,
+        )?;
+        let otlp = config.otlp.as_ref().map(otlp::Exporter::new);
         let reqlog = match &config.request_log {
             Some(path) => RequestLog::spawn(path.clone(), metrics.log_dropped.clone())?,
             None => RequestLog::disabled(metrics.log_dropped.clone()),
-        };
+        }
+        .redacting(security.audit.redactor())
+        .exporting(
+            otlp.as_ref().and_then(|o| o.log_sender()),
+            config.request_log_sample,
+        );
         let dns_resolver = Arc::new(SafeBackendDnsResolver);
         let client = wafi_http::client::Client::builder()
             .connect_timeout(config.timeouts.connect())
@@ -147,12 +195,14 @@ impl App {
             .build()?;
         Ok(Arc::new(Self {
             ip_limiter: IpRateLimiter::new(config.edge.requests_per_minute_per_ip),
-            security: Arc::new(Security::new(&config, &metrics)?),
+            tracer: config.tracing.as_ref().map(|t| {
+                Arc::new(
+                    trace::Tracer::new(t, metrics.trace_dropped.clone())
+                        .redacting(security.audit.redactor()),
+                )
+            }),
+            security,
             sites: sites::Sites::build(&config, Some(&metrics))?,
-            tracer: config
-                .tracing
-                .as_ref()
-                .map(|t| Arc::new(trace::Tracer::new(t, metrics.trace_dropped.clone()))),
             proxy_client: wafi_http::client::Client::builder()
                 .connect_timeout(config.timeouts.connect())
                 .pool_idle_timeout(std::time::Duration::from_secs(90))
@@ -175,6 +225,7 @@ impl App {
                 config.edge.max_buffered_body_bytes,
                 Some(metrics.body_budget_bytes.clone()),
             ),
+            tap: tap::Tap::new(&config),
             fd_budget: bulkhead::FdBudget::new(
                 config.edge.max_open_fds,
                 Some(metrics.fd_budget_used.clone()),
@@ -188,6 +239,12 @@ impl App {
                 Some(metrics.rss_evictions.clone()),
                 Some(metrics.rss_shed.clone()),
             ),
+            overload: overload::Overload::new(
+                config.edge.overload.clone(),
+                metrics.overload_level.clone(),
+                metrics.overload_reading.clone(),
+                &metrics.overload_actions,
+            ),
             dns_cache: dns::CachingResolver::system(Some(metrics.dns_lookups.clone())),
             tcp_registry: Arc::new(tcp::TcpRegistry::default()),
             config,
@@ -196,7 +253,9 @@ impl App {
             reqlog,
             client,
             admin_sessions,
-            admin_token,
+            stopping: tokio::sync::watch::Sender::new(false),
+            admin_tokens,
+            otlp,
         }))
     }
 
@@ -213,7 +272,7 @@ impl App {
             let mut purged = 0usize;
             for site in self.sites.all() {
                 if let Some(cache) = &site.cache {
-                    cache.purge(None);
+                    cache.purge(None, None);
                     purged += 1;
                 }
             }
@@ -228,6 +287,23 @@ impl App {
         pressure
     }
 
+    /// Reads the overload signals (`[edge.overload]`) and sets the level.
+    pub fn check_overload(&self) {
+        if !self.overload.enabled() {
+            return;
+        }
+        let limit = self.fd_budget.max_fds();
+        let fds = (limit > 0).then(|| self.fd_budget.used_fds() as f64 * 100.0 / limit as f64);
+        let connections =
+            self.connections.len() as f64 * 100.0 / self.config.edge.max_connections.max(1) as f64;
+        let memory = match self.rss_guard.pressure() {
+            memory_pressure::RssPressure::Normal => overload::Level::Normal,
+            memory_pressure::RssPressure::Soft => overload::Level::High,
+            memory_pressure::RssPressure::Hard => overload::Level::Critical,
+        };
+        self.overload.sample(fds, connections, memory);
+    }
+
     /// Periodic housekeeping: security policy reloads and feeds, health
     /// checks, rate-limit sweeps, RSS watermark sampling.
     pub fn spawn_maintenance(self: &Arc<Self>) {
@@ -235,10 +311,20 @@ impl App {
         if let Some(tracer) = &self.tracer {
             tracer.spawn(self.client.clone());
         }
+        if let Some(otlp) = &self.otlp {
+            otlp.spawn(self);
+        }
         for site in self.sites.all() {
+            for found in site.routes.iter().filter_map(|r| r.upstreams.discovered()) {
+                tokio::spawn(discovery::run(
+                    Arc::downgrade(found),
+                    self.dns_cache.clone(),
+                ));
+            }
             if site.health_check.is_some() {
-                tokio::spawn(sites::health_checks(
+                tokio::spawn(probes::health_checks(
                     self.proxy_client.clone(),
+                    self.upstream.clone(),
                     site,
                     self.metrics.upstream_healthy.clone(),
                 ));
@@ -253,6 +339,10 @@ impl App {
                     break;
                 };
                 app.ip_limiter.sweep();
+                app.metrics
+                    .counter_evictions
+                    .with_label_values(&["client"])
+                    .inc_by(app.ip_limiter.take_evictions());
                 let now = crate::security::state::now();
                 let policy = app.security.policy.load_full();
                 for site in policy.sites.values() {
@@ -272,51 +362,67 @@ impl App {
                     break;
                 };
                 let _ = app.check_rss_pressure();
+                app.check_overload();
             }
         });
         if let Some(shared) = self.security.state.shared.clone() {
             let sync_app = Arc::downgrade(self);
             let mut rx = self.security.subscribe_api_contracts();
             tokio::spawn(async move {
-                // Startup catch-up from Redis shared `api_contracts` hash.
-                if let Some(app) = sync_app.upgrade()
-                    && let Some(all) = crate::security::shared::attempt(
-                        &shared,
-                        "api_contracts_sync",
-                        shared.all_api_contracts(),
-                    )
-                    .await
-                {
-                    let policy = app.security.policy.load_full();
-                    for (site_name, raw_doc) in all {
-                        if let Some(api) = policy.api(&site_name)
-                            && let Ok(doc) = crate::api::parse_openapi_text(&raw_doc)
-                            && let Err(e) = api.replace_contract(doc)
-                        {
-                            tracing::warn!(site = %site_name, error = %format!("{e:#}"), "failed applying synced API contract");
-                        }
-                    }
-                }
+                use tokio::sync::broadcast::error::RecvError;
+                // The contracts in the shared `api_contracts` hash: at
+                // startup and every `resync_secs` (a missed announcement)
+                // those that changed since last applied, and each announced
+                // one.
+                let mut applied = std::collections::HashMap::<String, String>::new();
+                let mut next = tokio::time::Instant::now();
                 loop {
-                    let site_name = match rx.recv().await {
-                        Ok(s) => s,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    let announced = match tokio::time::timeout_at(next, rx.recv()).await {
+                        Ok(Ok(site)) => Some(site),
+                        Ok(Err(RecvError::Lagged(_))) => continue,
+                        Ok(Err(RecvError::Closed)) => break,
+                        Err(_) => None,
                     };
                     let Some(app) = sync_app.upgrade() else {
                         break;
                     };
-                    if let Some(Some(raw_doc)) = crate::security::shared::attempt(
-                        &shared,
-                        "api_contract_fetch",
-                        shared.get_api_contract(&site_name),
-                    )
-                    .await
-                        && let Some(api) = app.security.policy.load_full().api(&site_name).cloned()
-                        && let Ok(doc) = crate::api::parse_openapi_text(&raw_doc)
-                        && let Err(e) = api.replace_contract(doc)
-                    {
-                        tracing::warn!(site = %site_name, error = %format!("{e:#}"), "failed applying peer API contract update");
+                    let contracts = match announced {
+                        Some(site) => crate::security::shared::attempt(
+                            &shared,
+                            "api_contract_fetch",
+                            shared.get_api_contract(&site),
+                        )
+                        .await
+                        .flatten()
+                        .map(|doc| (site, doc))
+                        .into_iter()
+                        .collect::<Vec<_>>(),
+                        None => {
+                            next = tokio::time::Instant::now() + shared.resync();
+                            let all = crate::security::shared::attempt(
+                                &shared,
+                                "api_contracts_sync",
+                                shared.all_api_contracts(),
+                            )
+                            .await
+                            .unwrap_or_default();
+                            all.into_iter()
+                                .filter(|(site, doc)| applied.get(site) != Some(doc))
+                                .collect()
+                        }
+                    };
+                    for (site, raw) in contracts {
+                        // A newer change made here waits for Redis.
+                        if shared.contract_waiting(&site).await {
+                            continue;
+                        }
+                        if let Some(api) = app.security.policy.load_full().api(&site)
+                            && let Ok(doc) = crate::api::parse_openapi_text(&raw)
+                            && let Err(e) = api.replace_contract(doc)
+                        {
+                            tracing::warn!(site = %site, error = %format!("{e:#}"), "failed applying shared API contract");
+                        }
+                        applied.insert(site, raw);
                     }
                 }
             });
@@ -382,9 +488,22 @@ pub(crate) async fn serve_request_direct(
     gw: Arc<Gateway>,
     peer: std::net::SocketAddr,
     peer_ip: Option<wafi_http_types::HeaderValue>,
-    req: wafi_http::router::Request,
+    mut req: wafi_http::router::Request,
 ) -> wafi_http::router::Response {
-    let mut response = edge_guard::guarded_direct(gw, peer, peer_ip, req).await;
+    let branding = refusal::prepare(&gw.app.sites, &mut req);
+    let mut response = match grpc::web::translate(&gw.app.sites, req) {
+        Ok((req, web)) => {
+            let response = edge_guard::guarded_direct(gw, peer, peer_ip, req).await;
+            match web {
+                Some(web) => web.respond(response),
+                None => response,
+            }
+        }
+        Err(response) => *response,
+    };
+    if let Some(branding) = branding {
+        response = branding.apply(response);
+    }
     security_headers(response.headers_mut());
     response
 }
@@ -453,10 +572,12 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
                         h
                     });
                 let response = next.run(req).await;
-                if response.extensions().get::<sites::Compress>().is_none() {
+                let Some(&sites::Compress(options)) =
+                    response.extensions().get::<sites::Compress>()
+                else {
                     return response;
-                }
-                compress::response(&accept, response)
+                };
+                compress::response(&accept, response, options)
             },
         ));
     }
@@ -519,10 +640,19 @@ pub fn admin_router(gw: Arc<Gateway>) -> Router {
                 .put(admin::put_under_attack)
                 .delete(admin::delete_under_attack),
         )
+        .route(
+            "/admin/v1/security/login_protection",
+            get(admin::login_protection),
+        )
+        .route(
+            "/admin/v1/security/login_protection/{site}",
+            put(admin::put_login_protection).delete(admin::delete_login_protection),
+        )
         .route("/admin/v1/security/enforcement", get(admin::enforcement))
         .route("/admin/v1/security/intel", get(admin::intel))
         .route("/admin/v1/security/overview", get(admin::overview))
-        .route("/admin/v1/security/events", get(admin::events))
+        .route("/admin/v1/security/events", get(admin_events::events))
+        .route("/admin/v1/security/analytics", get(admin_events::analytics))
         .route(
             "/admin/v1/security/policy",
             get(admin::get_policy).post(admin::publish_policy),
@@ -568,6 +698,14 @@ pub fn admin_router(gw: Arc<Gateway>) -> Router {
             post(admin::promote_patch),
         )
         .route("/admin/v1/security/rules/stats", get(admin::rule_stats))
+        .route(
+            "/admin/v1/security/client_scripts",
+            get(admin::client_scripts).delete(admin::clear_client_scripts),
+        )
+        .route(
+            "/admin/v1/security/client_scripts/summary",
+            get(admin::client_script_summary),
+        )
         .route(
             "/admin/v1/security/waf/suggestions",
             get(admin::waf_suggestions),
@@ -845,7 +983,7 @@ mod net_guard_tests {
 }
 
 /// Without the `test-hooks` feature, tests/ext_protocols.rs,
-/// tests/redis_limits.rs and the RESP and DNS hook tests compile to
+/// tests/it/redis_limits.rs and the RESP and DNS hook tests compile to
 /// nothing: say so, and fail under WAFI_TEST_STRICT.
 #[cfg(all(test, not(feature = "test-hooks")))]
 #[test]

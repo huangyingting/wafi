@@ -1,19 +1,19 @@
 # Sourced by the evaluation scripts (docs/benchmarks/evaluation.md): the rig, and
-# helpers to drive it.
-#   RIG       the rig: one you hold (scripts/dev/rig-lease.sh acquire <owner>
-#             prints one) or created with scripts/perf/proxies/up.sh
+# helpers to drive it. The scripts run in a rig job, on the rig's client
+# (scripts/dev/machine run --class rig -- scripts/eval/all.sh ...); its
+# hosts are scripts/perf/proxies/hosts.sh's.
 #   OUT       the run directory (results as JSON lines; created)
 #   SMOKE=1   the smoke mode (below): every knob at its smallest
-# Each script starts the rig if it is deallocated (rigs are deallocated when
-# idle: scripts/dev/rig-idle.sh).
 EVAL=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 PROXIES_DIR=$(cd "$EVAL/../perf/proxies" && pwd)
-RIG=${RIG:-}
-[ -n "$RIG" ] || { echo "set RIG to a rig you hold (scripts/dev/rig-lease.sh acquire <owner>)" >&2; exit 2; }
-[[ "$RIG" =~ ^[0-9]+$ ]] && [ "$((10#$RIG))" -ge 1 ] && [ "$((10#$RIG))" -le 25 ] \
-  || { echo "invalid RIG: $RIG" >&2; exit 2; }
-PROXY=azureuser@10.0.0.${RIG}0 CLIENT=azureuser@10.0.0.${RIG}1 BACKEND=azureuser@10.0.0.${RIG}2
-TARGET=10.0.0.${RIG}0 BACKEND_IP=10.0.0.${RIG}2
+source "$PROXIES_DIR/hosts.sh"
+# The external tools the scenarios copy to the rig's hosts (h2spec,
+# GoTestWAF, ...): scripts/dev/install-tools.sh eval puts them here, and
+# the machines' job image has them.
+EVAL_TOOLS=${WAFI_EVAL_TOOLS:-/opt/wafi-eval-tools}
+need_tool() { # path under EVAL_TOOLS
+  [ -e "$EVAL_TOOLS/$1" ] || { echo "no $EVAL_TOOLS/$1: scripts/dev/install-tools.sh eval installs it" >&2; exit 1; }
+}
 # A managed gateway reached directly instead of through the proxy machine
 # (scripts/waf/azure-appgw/: the App Gateway's private frontend).
 [ -z "${TARGET_OVERRIDE:-}" ] || TARGET=$TARGET_OVERRIDE
@@ -50,14 +50,16 @@ if [ "${SMOKE:-}" = 1 ]; then
     mutation.sh) : "${N:=2}" ;;
     smuggler.sh) : "${CONFIGS:=default}" ;;
     websocket.sh) : "${AUTOBAHN_CASES:=[\"1.1.1\", \"12.2.1\"]}" ;;
-    garden.sh) : "${ITERATIONS:=20}" "${ORIGINS:=gunicorn nginx}" "${TRANSDUCERS:=wafi haproxy}" ;;
+    garden.sh) : "${ITERATIONS:=20}" "${SEEDS:=1}" "${MAX_SECS:=120}" "${ORIGINS:=gunicorn nginx}" "${TRANSDUCERS:=wafi haproxy envoy caddy}" ;;
     llm.sh) : "${STREAMS:=10}" "${SECS:=3}" ;;
     classifier.sh) : "${STREAMS:=10}" "${SECS:=3}" "${LENGTHS:=32}" ;;
     guardsets.sh) : "${GARAK:=0}" "${REFS:=fmops/distilbert-prompt-injection}" "${SET_LINES:=20}" ;;
   esac
 fi
 RUN_NAME=$(date -u +%Y%m%d); [ "${SMOKE:-}" = 1 ] && RUN_NAME=smoke-$RUN_NAME
-OUT=${OUT:-$HOME/wafi-work/reports/eval/$RUN_NAME}
+# In a job, under the tree, where --results can keep it.
+if [ -n "${WAFI_JOB_ID:-}" ]; then OUT=${OUT:-$EVAL/../../eval-results/$RUN_NAME}
+else OUT=${OUT:-$HOME/wafi-work/reports/eval/$RUN_NAME}; fi
 mkdir -p "$OUT"
 
 # SET_LINES=n keeps n of a request set's lines (JSON lines), spread evenly
@@ -85,19 +87,36 @@ validate_decimal() {
     || { echo "invalid ${2:-number}: ${1:-}" >&2; exit 2; }
 }
 
-# Start the rig if it does not answer.
-rig_up() {
-  ssh -n -o ConnectTimeout=5 -o BatchMode=yes "$PROXY" true 2>/dev/null && return
-  echo "rig $RIG is not up: starting it" >&2
-  RIG=$RIG "$PROXIES_DIR/up.sh" start >&2
+# The rig ready for the scenarios: its hosts answer (a new rig's proxy and
+# backend may still be starting), and they run this tree's wafi-gateway
+# (WAFI_BIN, else the tree's release build, made here with wafi-mock-llm)
+# and its rig scripts: setup.sh, once per rig and setup (a rig kept up
+# with --no-down is set up again only when the binary or a script of
+# scripts/perf/proxies changed).
+rig_ready() {
+  local h ok bin id
   for h in "$PROXY" "$CLIENT" "$BACKEND"; do
-    for _ in $(seq 60); do ssh -n -o ConnectTimeout=5 -o BatchMode=yes "$h" true 2>/dev/null && break; sleep 5; done
+    ok=
+    for _ in $(seq 60); do ssh -n -o ConnectTimeout=5 -o BatchMode=yes "$h" true 2>/dev/null && { ok=1; break; }; sleep 5; done
+    [ -n "$ok" ] || { echo "rig host $h does not answer" >&2; exit 1; }
   done
+  bin=${WAFI_BIN:-}
+  if [ -z "$bin" ]; then
+    (cd "$EVAL/../.." && cargo build --release -q -p wafi-gateway -p wafi-mock-llm) >&2 \
+      || { echo "the build failed" >&2; exit 1; }
+    bin=${CARGO_TARGET_DIR:-$EVAL/../../target}/release/wafi-gateway
+  fi
+  id=$( { sha256sum "$bin" | cut -c1-64; cat "$PROXIES_DIR"/*.sh "$PROXIES_DIR"/*.go; } | sha256sum | cut -c1-64)
+  [ "$(ssh -n "$PROXY" 'cat bench/.setup-id 2>/dev/null')" = "$id" ] && return
+  echo "setting the rig up with $bin" >&2
+  "$PROXIES_DIR/setup.sh" "$bin" >&2 || { echo "the rig's setup failed" >&2; exit 1; }
+  ssh -n "$PROXY" "echo $id > bench/.setup-id"
 }
 
 # Switch the proxy machine to one proxy (bench-proxy: wafi, nginx-waf, ...).
 use_proxy() {
   validate_name "${1:-}" proxy
+  case $1 in wafi-default | wafi-high) make_default_variants || exit 1 ;; esac
   local cmd
   printf -v cmd 'sudo bench-proxy %q < /dev/null' "$1"
   ssh -n "$PROXY" "$cmd" | tail -1
@@ -184,6 +203,21 @@ YAML
 awk '/^  clusters:$/ { while ((getline line < "/tmp/envoy-h3-listener.yaml") > 0) print line } { print }' envoy.yaml > envoy-h3.yaml
 envoy --mode validate -c /etc/bench/envoy-h3.yaml > /dev/null
 EOF
+}
+
+# wafi-default: the gateway as it ships, the CRS and the semantic rules
+# blocking (wafi-waf is the CRS alone, as the other engines run it);
+# wafi-high the same with semantic block_at = "high" (Medium findings are
+# logged, not refused). use_proxy makes them from wafi-waf.
+make_default_variants() {
+  ssh -n "$PROXY" "sudo sh -c 'cd /etc/bench \
+    && sed \"s/^semantic = false\$/semantic = true/\" wafi-waf.toml > wafi-default.toml \
+    && grep -qx \"semantic = true\" wafi-default.toml \
+    && printf \"[defaults]\\nwaf = { mode = \\\"block\\\", semantic = { block_at = \\\"high\\\" } }\\n\" > security-high.toml \
+    && sed s/security-block.toml/security-high.toml/ wafi-default.toml > wafi-high.toml \
+    && grep -q security-high.toml wafi-high.toml \
+    && wafi-gateway check --config wafi-default.toml > /dev/null && wafi-gateway check --config wafi-high.toml > /dev/null'" \
+    || { echo "could not make the wafi-default and wafi-high variants" >&2; return 1; }
 }
 
 # The engines with a WAF, and without.

@@ -8,17 +8,21 @@
 #
 #   scripts/perf/waf-engine/run.sh [rounds]
 #
-# Meant for a quiet VM (scripts/dev/verify-vm.sh <vm> <size>
-# waf-compare ~/Fleet/scripts/perf/waf-engine/run.sh); builds the three
-# engines once into $ENGINES (default /root/waf-engines, kept between
-# runs; the Rust build is fresh every run). Rounds alternate the order of
+# Meant for a quiet machine (docs/benchmarks/waf-engine.md):
+#   scripts/dev/machine run --class quiet --cpu zen4 --results waf-compare \
+#     -- bash -c 'mkdir -p waf-compare && cd waf-compare && ../scripts/perf/waf-engine/run.sh 5'
+# Builds the three engines once into $ENGINES (default waf-engines in
+# CARGO_TARGET_DIR, else in target/: kept between runs on that machine;
+# the Rust build is fresh every run). The C engine's build dependencies
+# come from scripts/dev/install-tools.sh (build pcre2 modsec; the
+# machines' job image has them). Rounds alternate the order of
 # the engines; each run is pinned to one CPU. Results: results/*.txt and
 # results.md in the current directory.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
 ROUNDS=${1:-5}
-ENGINES=${ENGINES:-/root/waf-engines}
+ENGINES=${ENGINES:-${CARGO_TARGET_DIR:-$REPO/target}/waf-engines}
 OUT=$PWD
 CPU=${CPU:-2}
 MODSEC_VERSION=3.0.19
@@ -35,10 +39,10 @@ case $arch in x86_64) goarch=amd64 ;; aarch64) goarch=arm64 ;; *) echo "unknown 
 
 # --- libmodsecurity ---------------------------------------------------------
 if [ ! -x "$ENGINES/libmodsec_bench" ]; then
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update -q >/dev/null
-  apt-get install -y -q build-essential pkg-config libpcre2-dev libxml2-dev libyajl-dev \
-    libcurl4-openssl-dev liblmdb-dev libmaxminddb-dev zlib1g-dev python3 >/dev/null
+  for h in pcre2.h libxml2/libxml/parser.h yajl/yajl_parse.h curl/curl.h lmdb.h maxminddb.h zlib.h; do
+    [ -f "/usr/include/$h" ] || [ -f "/usr/include/$(uname -m)-linux-gnu/$h" ] \
+      || { echo "no $h: libmodsecurity's build dependencies are missing (scripts/dev/install-tools.sh build pcre2 modsec)" >&2; exit 1; }
+  done
   cd "$ENGINES"
   curl -fsSL -o modsec.tgz \
     "https://github.com/owasp-modsecurity/ModSecurity/releases/download/v$MODSEC_VERSION/modsecurity-v$MODSEC_VERSION.tar.gz"

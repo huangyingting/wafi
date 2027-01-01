@@ -1,9 +1,10 @@
 //! Choosing upstreams (`lb`): round robin by weight (nginx's smooth
 //! weighted round robin), least connections, random, first available,
 //! consistent hashing of the client address or a header (rendezvous
-//! hashing: few clients move when upstreams come or go), and sticky
-//! sessions by cookie. Unhealthy upstreams come last, tried only when no
-//! other is left.
+//! hashing: few clients move when upstreams come or go), sticky sessions
+//! by cookie, and least latency (power of two choices). Unhealthy
+//! upstreams come last, tried only when no other is left. Also a route's
+//! retry budget.
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -81,7 +82,13 @@ impl Balancer {
     /// Whether this balancer depends on per-upstream in-flight request counts.
     #[inline]
     pub fn tracks_in_flight(&self, upstreams: usize) -> bool {
-        self.policy == LbPolicy::LeastConn && upstreams > 1
+        matches!(self.policy, LbPolicy::LeastConn | LbPolicy::LeastLatency) && upstreams > 1
+    }
+
+    /// Whether this balancer chooses by upstreams' response times.
+    #[inline]
+    pub fn times_requests(&self, upstreams: usize) -> bool {
+        self.policy == LbPolicy::LeastLatency && upstreams > 1
     }
 
     /// The first upstream to try: identical to `order(upstreams, pick).into_iter().next()`,
@@ -259,6 +266,9 @@ impl Balancer {
             (LbPolicy::First, _) => candidates[0],
             (LbPolicy::Random, _) => self.random(upstreams, candidates),
             (LbPolicy::LeastConn, _) => self.least_conn(upstreams, candidates),
+            (LbPolicy::LeastLatency, _) => {
+                self.least_latency(upstreams, candidates.len(), |i| candidates[i])
+            }
             (LbPolicy::IpHash, Some(pick)) => {
                 let key = ip_key(pick.ip);
                 self.rendezvous(upstreams, candidates, key.as_slice())
@@ -284,6 +294,7 @@ impl Balancer {
             (LbPolicy::First, _) => 0,
             (LbPolicy::Random, _) => self.random_all(upstreams),
             (LbPolicy::LeastConn, _) => self.least_conn_all(upstreams),
+            (LbPolicy::LeastLatency, _) => self.least_latency(upstreams, upstreams.len(), |i| i),
             (LbPolicy::IpHash, Some(pick)) => {
                 let key = ip_key(pick.ip);
                 self.rendezvous_all(upstreams, key.as_slice())
@@ -302,9 +313,24 @@ impl Balancer {
         }
     }
 
+    /// Upstreams found by discovery beyond the configured ones weigh 1.
+    #[inline]
+    fn weight(&self, idx: usize) -> u32 {
+        self.weights.get(idx).copied().unwrap_or(1)
+    }
+
+    /// The smooth round robin's state for `n` upstreams.
+    fn current_for(&self, n: usize) -> std::sync::MutexGuard<'_, Vec<i64>> {
+        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        if current.len() < n {
+            current.resize(n, 0);
+        }
+        current
+    }
+
     #[inline]
     fn effective_weight(&self, upstreams: &[Arc<Upstream>], idx: usize) -> i64 {
-        let base = i64::from(self.weights[idx].max(1));
+        let base = i64::from(self.weight(idx).max(1));
         if self.slow_start_ms == 0 {
             return base;
         }
@@ -321,13 +347,13 @@ impl Balancer {
             && (self.equal_weights
                 || candidates
                     .iter()
-                    .all(|&i| self.weights[i] == self.weights[candidates[0]]))
+                    .all(|&i| self.weight(i) == self.weight(candidates[0])))
         {
             return candidates[self.next.fetch_add(1, Ordering::Relaxed) % candidates.len()];
         }
         // nginx's smooth weighted round robin (with slow-start weight scaling
         // when recovering upstreams are ramping up).
-        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        let mut current = self.current_for(upstreams.len());
         let mut total = 0i64;
         let mut best = candidates[0];
         for &i in candidates {
@@ -348,12 +374,11 @@ impl Balancer {
             && upstreams
                 .iter()
                 .any(|u| u.slow_start_factor(self.slow_start_ms) < 100);
-        if !slow_active
-            && (self.equal_weights || self.weights[..n].iter().all(|&w| w == self.weights[0]))
+        if !slow_active && (self.equal_weights || (0..n).all(|i| self.weight(i) == self.weight(0)))
         {
             return self.next.fetch_add(1, Ordering::Relaxed) % n;
         }
-        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        let mut current = self.current_for(n);
         let mut total = 0i64;
         let mut best = 0;
         for i in 0..n {
@@ -373,7 +398,7 @@ impl Balancer {
             && candidates
                 .iter()
                 .any(|&i| upstreams[i].slow_start_factor(self.slow_start_ms) < 100);
-        if !slow_active && self.equal_weights && self.weights[candidates[0]] > 0 {
+        if !slow_active && self.equal_weights && self.weight(candidates[0]) > 0 {
             return candidates[wafi_common::rand::u64(0..candidates.len() as u64) as usize];
         }
         let total: u64 = candidates
@@ -397,7 +422,7 @@ impl Balancer {
             && upstreams
                 .iter()
                 .any(|u| u.slow_start_factor(self.slow_start_ms) < 100);
-        if !slow_active && self.equal_weights && self.weights[0] > 0 {
+        if !slow_active && self.equal_weights && self.weight(0) > 0 {
             return wafi_common::rand::u64(0..n as u64) as usize;
         }
         let total: u64 = (0..n)
@@ -445,8 +470,41 @@ impl Balancer {
             .expect("upstreams")
     }
 
+    /// Of two candidates at random, the one with the lower latency times
+    /// requests in flight (with it) per unit of weight. One not measured yet
+    /// is taken to be as fast as the other, so it is tried.
+    fn least_latency(
+        &self,
+        upstreams: &[Arc<Upstream>],
+        count: usize,
+        candidate: impl Fn(usize) -> usize,
+    ) -> usize {
+        if count < 2 {
+            return candidate(0);
+        }
+        let first = wafi_common::rand::u64(0..count as u64) as usize;
+        let mut second = wafi_common::rand::u64(0..count as u64 - 1) as usize;
+        if second >= first {
+            second += 1;
+        }
+        let (a, b) = (candidate(first), candidate(second));
+        let (la, lb) = (
+            upstreams[a].latency_estimate(),
+            upstreams[b].latency_estimate(),
+        );
+        let cost = |i: usize, latency: Option<u64>| {
+            u128::from(latency.unwrap_or(1)) * (upstreams[i].in_flight() as u128 + 1) * 1_000
+                / self.effective_weight(upstreams, i).max(1) as u128
+        };
+        if cost(b, lb.or(la)) < cost(a, la.or(lb)) {
+            b
+        } else {
+            a
+        }
+    }
+
     fn rendezvous_score(&self, upstream: &Upstream, weight: u32, key: &[u8]) -> f64 {
-        let h = hash(key, upstream.base.as_bytes());
+        let h = hash(key, upstream.label().as_bytes());
         // A uniform value in (0, 1).
         let u = ((h >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
         -f64::from(weight) / u.ln()
@@ -457,9 +515,9 @@ impl Balancer {
     fn rendezvous(&self, upstreams: &[Arc<Upstream>], candidates: &[usize], key: &[u8]) -> usize {
         let mut iter = candidates.iter().copied();
         let mut best = iter.next().expect("candidates");
-        let mut best_score = self.rendezvous_score(&upstreams[best], self.weights[best], key);
+        let mut best_score = self.rendezvous_score(&upstreams[best], self.weight(best), key);
         for i in iter {
-            let s = self.rendezvous_score(&upstreams[i], self.weights[i], key);
+            let s = self.rendezvous_score(&upstreams[i], self.weight(i), key);
             if s.total_cmp(&best_score) != std::cmp::Ordering::Less {
                 best = i;
                 best_score = s;
@@ -470,9 +528,9 @@ impl Balancer {
 
     fn rendezvous_all(&self, upstreams: &[Arc<Upstream>], key: &[u8]) -> usize {
         let mut best = 0;
-        let mut best_score = self.rendezvous_score(&upstreams[0], self.weights[0], key);
+        let mut best_score = self.rendezvous_score(&upstreams[0], self.weight(0), key);
         for (i, u) in upstreams.iter().enumerate().skip(1) {
-            let s = self.rendezvous_score(u, self.weights[i], key);
+            let s = self.rendezvous_score(u, self.weight(i), key);
             if s.total_cmp(&best_score) != std::cmp::Ordering::Less {
                 best = i;
                 best_score = s;
@@ -578,7 +636,57 @@ fn hash(key: &[u8], upstream: &[u8]) -> u64 {
     h ^ (h >> 31)
 }
 
-/// A request in flight to an upstream (`least_conn`), until dropped.
+/// A route's retry budget: retries in flight are at most `percent` of its
+/// requests in flight, or `min`, whichever is more.
+pub struct RetryBudget {
+    percent: u64,
+    min: usize,
+    requests: AtomicUsize,
+    retries: AtomicUsize,
+}
+
+/// One of the requests or retries a [`RetryBudget`] counts, until dropped.
+pub struct Counted<'a>(&'a AtomicUsize);
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl RetryBudget {
+    pub fn new(retries: &crate::config::Retries) -> Self {
+        Self {
+            percent: u64::from(retries.budget_percent),
+            min: retries.budget_min as usize,
+            requests: AtomicUsize::new(0),
+            retries: AtomicUsize::new(0),
+        }
+    }
+
+    /// A request that may be retried.
+    pub fn request(&self) -> Counted<'_> {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        Counted(&self.requests)
+    }
+
+    /// Leave to retry, unless as many retries are in flight as allowed.
+    pub fn retry(&self) -> Option<Counted<'_>> {
+        let requests = self.requests.load(Ordering::Relaxed) as u64;
+        let share =
+            usize::try_from(requests.saturating_mul(self.percent) / 100).unwrap_or(usize::MAX);
+        let limit = share.max(self.min);
+        self.retries
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (self.percent >= 100 || n < limit).then_some(n + 1)
+            })
+            .ok()?;
+        Some(Counted(&self.retries))
+    }
+}
+
+/// A request in flight to an upstream (`least_conn`, `least_latency`),
+/// until dropped.
 pub struct InFlight(Option<Arc<Upstream>>);
 
 impl InFlight {
@@ -630,6 +738,51 @@ mod tests {
 
     fn firsts(b: &Balancer, ups: &[Arc<Upstream>], pick: Option<&Pick>, n: usize) -> Vec<String> {
         (0..n).map(|_| b.order(ups, pick)[0].base.clone()).collect()
+    }
+
+    #[test]
+    fn least_latency_prefers_the_faster_and_tries_the_unmeasured() {
+        let ups = upstreams(2);
+        let b = Balancer::new(Some(&lb(LbPolicy::LeastLatency, &[])), 2);
+        ups[0].record_success(0, Some(50_000), 0);
+        ups[1].record_success(0, Some(1_000), 0);
+        assert!(firsts(&b, &ups, None, 20).iter().all(|u| u == "http://u1"));
+        // Twenty times as slow is chosen once the faster has twenty
+        // requests in flight.
+        let busy: Vec<_> = (0..60).map(|_| InFlight::new(&ups[1])).collect();
+        assert_eq!(firsts(&b, &ups, None, 5), vec!["http://u0"; 5]);
+        drop(busy);
+        // Not measured: as fast as the other, so load alone decides.
+        let ups = upstreams(2);
+        ups[0].record_success(0, Some(50_000), 0);
+        let one = InFlight::new(&ups[0]);
+        assert_eq!(firsts(&b, &ups, None, 5), vec!["http://u1"; 5]);
+        drop(one);
+    }
+
+    #[test]
+    fn retry_budget_allows_a_share_of_requests_or_the_minimum() {
+        let budget = RetryBudget::new(&crate::config::Retries {
+            budget_percent: 20,
+            budget_min: 2,
+            ..Default::default()
+        });
+        let first = budget.retry().unwrap();
+        let second = budget.retry().unwrap();
+        assert!(budget.retry().is_none());
+        drop(first);
+        assert!(budget.retry().is_some());
+        // 20 requests in flight: 4 retries.
+        let requests: Vec<_> = (0..20).map(|_| budget.request()).collect();
+        let more: Vec<_> = (0..10).filter_map(|_| budget.retry()).collect();
+        assert_eq!(more.len() + 1, 4);
+        drop((second, requests, more));
+        let open = RetryBudget::new(&crate::config::Retries {
+            budget_percent: 100,
+            budget_min: 0,
+            ..Default::default()
+        });
+        assert!(open.retry().is_some());
     }
 
     #[test]

@@ -10,8 +10,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use anyhow::{Context, bail};
-use tokio::io::AsyncReadExt;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// 12-byte PROXY protocol v2 binary signature (`\r\n\r\n\0\r\nQUIT\n`).
 const V2_SIG: [u8; 12] = *b"\r\n\r\n\0\r\nQUIT\n";
@@ -40,7 +39,7 @@ pub enum ProxyHeader {
 /// Read and validate one PROXY protocol v1 or v2 header from `stream` without
 /// consuming a single byte past the end of the header or spinning on partial
 /// TCP fragments.
-pub async fn read_header(stream: &mut TcpStream) -> anyhow::Result<ProxyHeader> {
+pub async fn read_header<S: AsyncRead + Unpin>(stream: &mut S) -> anyhow::Result<ProxyHeader> {
     let mut first = [0u8; 1];
     match stream.read_exact(&mut first).await {
         Ok(_) => {}
@@ -249,7 +248,7 @@ pub fn parse_v2(frame: &[u8]) -> anyhow::Result<ProxyHeader> {
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
 
     #[test]
     fn parses_v1_variants_and_rejects_malformed() {

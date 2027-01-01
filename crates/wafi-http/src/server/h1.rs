@@ -48,6 +48,10 @@ const INLINE_REQ_BODY_CAP: usize = 64 * 1024;
 const COALESCE_RESP_BODY_CAP: usize = 32 * 1024;
 /// Bounded streaming request body channel depth (4 * ~16 KiB = ~64 KiB window).
 const STREAM_BODY_CHANNEL_CAP: usize = 4;
+/// While a response is produced, at most this much of a pipelined next
+/// request is read ahead ([`client_gone`]); past it the client's side is
+/// left unread until the response is written.
+const WATCH_READ_CAP: usize = 64 * 1024;
 
 /// Type-erased bidirectional upgraded stream (`101 Switching Protocols`).
 pub trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -93,6 +97,11 @@ pub trait ServerHooks {
     fn on_upgrade(&self) {}
     /// A request refused before the handler (`crate::error::Kind`).
     fn on_refused(&self, _kind: crate::error::Kind) {}
+    /// Asked for each response: true closes the connection after it (an
+    /// overloaded server).
+    fn close_connection(&self) -> bool {
+        false
+    }
 }
 
 /// Default no-op hooks.
@@ -115,6 +124,10 @@ pub struct ServerConfig {
     /// Grace period after shutdown signal during which responses carry
     /// `Connection: close` before idle connections are closed.
     pub drain_grace: Duration,
+    /// The response to this many requests closes the connection; 0: no cap.
+    pub max_requests: u64,
+    /// A response after this long closes the connection; zero: no cap.
+    pub max_age: Duration,
 }
 
 impl Default for ServerConfig {
@@ -125,6 +138,8 @@ impl Default for ServerConfig {
             idle_timeout: Some(Duration::from_secs(60)),
             body_read_idle_timeout: Some(Duration::from_secs(30)),
             drain_grace: Duration::from_secs(3),
+            max_requests: 0,
+            max_age: Duration::ZERO,
         }
     }
 }
@@ -141,6 +156,8 @@ impl ServerConfig {
             header_read_timeout: limits.header_read_timeout,
             idle_timeout: Some(limits.idle_timeout),
             body_read_idle_timeout: Some(limits.body_read_idle),
+            max_requests: limits.max_requests_per_connection,
+            max_age: limits.max_connection_age,
             ..Self::default()
         }
     }
@@ -271,6 +288,8 @@ where
         let mut write_buf = PooledBuf::new();
         let mut parsed_headers = ParsedHeaders::with_capacity(32);
         let mut requests_served: u64 = 0;
+        let age_deadline =
+            (!cfg.max_age.is_zero()).then(|| tokio::time::Instant::now() + cfg.max_age);
         let mut drain_deadline: Option<tokio::time::Instant> = None;
         // Register a single waiter on the shared `watch` channel for the lifetime
         // of this connection instead of linking/unlinking on every keep-alive read.
@@ -503,6 +522,12 @@ where
                 }
                 keep_alive = false;
             }
+            if (cfg.max_requests != 0 && requests_served >= cfg.max_requests)
+                || age_deadline.is_some_and(|at| tokio::time::Instant::now() >= at)
+                || (keep_alive && hooks.close_connection())
+            {
+                keep_alive = false;
+            }
 
             // 5. Handle `101 Switching Protocols` upgrade handoff.
             if response.status() == StatusCode::SWITCHING_PROTOCOLS {
@@ -539,8 +564,12 @@ where
             //    The write buffer is taken only now: a request whose body is slow
             //    to come holds none while it waits.
             write_buf.ensure();
+            // The client's side is free to watch once its request body is
+            // read whole (an upgrade hands the socket over instead).
             let write_res = write_response(
                 &mut io,
+                &mut read_buf,
+                body_clean,
                 &mut write_buf,
                 response,
                 version,
@@ -615,20 +644,41 @@ where
             }
         }
 
-        // If draining and we have already served at least one request and the
-        // drain grace period has elapsed while idle, close immediately.
-        if read_buf.is_empty()
-            && requests_served > 0
-            && let Some(dl) = *drain_deadline
-            && tokio::time::Instant::now() >= dl
-        {
-            return Ok(ReadHeadOutcome::Closed);
-        }
+        // Draining, a connection waiting for a request (no byte of one read:
+        // idle between requests, or not sent its first) closes once the
+        // drain grace is over. Bytes already received are read first: the
+        // timeouts below poll the read before their deadline.
+        let waiting = read_buf.is_empty();
 
         // Compute the earliest active timeout (header timeout, idle timeout, or drain grace).
         let read_res = match (header_deadline, *drain_deadline, idle_deadline) {
-            (Some(hdl), _, idl) => {
+            // Waiting for a first request, not draining yet: the drain
+            // signal ends the wait too.
+            (Some(hdl), None, idl) if waiting => {
                 let effective = idl.map_or(hdl, |i| i.min(hdl));
+                tokio::select! {
+                    biased;
+                    res = tokio::time::timeout_at(effective, read_buf.read_more_lazy(io, 4096)) => {
+                        match res {
+                            Ok(r) => r,
+                            Err(_) => return Ok(ReadHeadOutcome::Closed),
+                        }
+                    }
+                    draining = drain_wait.as_mut() => {
+                        if draining.is_ok() {
+                            *drain_deadline = Some(tokio::time::Instant::now() + cfg.drain_grace);
+                        } else {
+                            return Ok(ReadHeadOutcome::Closed);
+                        }
+                        continue;
+                    }
+                }
+            }
+            (Some(hdl), ddl, idl) => {
+                let mut effective = idl.map_or(hdl, |i| i.min(hdl));
+                if waiting && let Some(ddl) = ddl {
+                    effective = effective.min(ddl);
+                }
                 match tokio::time::timeout_at(effective, read_buf.read_more_lazy(io, 4096)).await {
                     Ok(res) => res,
                     Err(_) => {
@@ -647,15 +697,8 @@ where
                 let effective = idl.map_or(ddl, |i| i.min(ddl));
                 match tokio::time::timeout_at(effective, read_buf.read_more_lazy(io, 4096)).await {
                     Ok(res) => res,
-                    Err(_) => {
-                        if idl.is_some_and(|i| i <= ddl) || requests_served > 0 {
-                            return Ok(ReadHeadOutcome::Closed);
-                        }
-                        // First request grace after drain: arm header_read_timeout.
-                        header_deadline =
-                            Some(tokio::time::Instant::now() + cfg.header_read_timeout);
-                        continue;
-                    }
+                    // Idle past the drain grace or the idle timeout.
+                    Err(_) => return Ok(ReadHeadOutcome::Closed),
                 }
             }
             (None, None, Some(idl)) => {
@@ -1002,8 +1045,52 @@ async fn write_upgrade_response<S: AsyncWrite + Unpin, H: ServerHooks>(
     res
 }
 
+/// Resolves when the client has gone (the end of its stream, or an error,
+/// on the read side) while its response is produced or streamed (#191): a
+/// response that writes rarely (server-sent events) would otherwise notice
+/// only at its next write, holding its upstream until then. Bytes it reads
+/// are a pipelined next request, kept in `read_buf`; past
+/// [`WATCH_READ_CAP`] of them it stops reading and never resolves. As
+/// nginx (`proxy_ignore_client_abort off`), a client that only shut its
+/// sending side counts as gone. Cancel-safe: bytes read stay in `read_buf`.
+async fn client_gone<S: AsyncRead + Unpin>(io: &mut S, read_buf: &mut ConnBuf) {
+    while read_buf.len() < WATCH_READ_CAP {
+        match read_buf.read_more_lazy(io, 4096).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
+    std::future::pending().await
+}
+
+/// The next frame of a response body, or `None` and an error when the
+/// client goes away first (`watch`: the client's side is free to read,
+/// its request body read whole).
+async fn next_frame<S, B>(
+    io: &mut S,
+    read_buf: &mut ConnBuf,
+    watch: bool,
+    body: &mut B,
+) -> io::Result<Option<Result<Frame<Bytes>, B::Error>>>
+where
+    S: AsyncRead + Unpin,
+    B: HttpBody<Data = Bytes> + Unpin,
+{
+    tokio::select! {
+        biased;
+        frame = body.frame() => Ok(frame),
+        () = client_gone(io, read_buf), if watch => Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "client closed the connection while its response was produced",
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn write_response<S, H, ResBody>(
     io: &mut S,
+    read_buf: &mut ConnBuf,
+    watch: bool,
     write_buf: &mut Vec<u8>,
     response: Response<ResBody>,
     req_version: Version,
@@ -1012,7 +1099,7 @@ async fn write_response<S, H, ResBody>(
     hooks: &H,
 ) -> io::Result<()>
 where
-    S: AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
     H: ServerHooks,
     ResBody: HttpBody<Data = Bytes> + Unpin,
     ResBody::Error: std::fmt::Display,
@@ -1092,7 +1179,7 @@ where
             let mut single: Option<Bytes> = None;
             let mut multi: Option<Vec<Bytes>> = None;
             let mut total: usize = 0;
-            while let Some(frame) = body.frame().await {
+            while let Some(frame) = next_frame(io, read_buf, watch, &mut body).await? {
                 let frame = frame.map_err(|e| io::Error::other(e.to_string()))?;
                 if let Ok(data) = frame.into_data() {
                     if data.is_empty() {
@@ -1253,7 +1340,10 @@ where
 
     if use_chunked {
         let mut trailers: Option<HeaderMap> = None;
-        while let Some(frame) = body.frame().await {
+        while let Some(frame) = next_frame(io, read_buf, watch, &mut body)
+            .await
+            .inspect_err(|_| *keep_alive = false)?
+        {
             let frame = match frame {
                 Ok(f) => f,
                 Err(e) => {
@@ -1328,7 +1418,10 @@ where
     } else {
         // Fixed Content-Length or HTTP/1.0 UntilEof streaming.
         let mut written: u64 = 0;
-        while let Some(frame) = body.frame().await {
+        while let Some(frame) = next_frame(io, read_buf, watch, &mut body)
+            .await
+            .inspect_err(|_| *keep_alive = false)?
+        {
             let frame = match frame {
                 Ok(f) => f,
                 Err(e) => {

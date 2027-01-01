@@ -920,6 +920,15 @@ impl CachingResolver {
         }
     }
 
+    /// A fresh lookup (past the cache) with the answer's TTL; none for a
+    /// name without addresses.
+    pub(crate) async fn lookup_fresh(&self, host: &str) -> anyhow::Result<(Vec<IpAddr>, u32)> {
+        Ok(match self.query_upstream(host).await? {
+            UpstreamQuery::Records(ips, ttl) => (ips, ttl),
+            UpstreamQuery::Empty => (Vec::new(), 0),
+        })
+    }
+
     /// Resolve `(host, port)` into rotated `SocketAddr`s.
     pub async fn resolve_addr(
         self: &Arc<Self>,

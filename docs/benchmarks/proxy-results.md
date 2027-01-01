@@ -128,6 +128,41 @@ positives per 10,000 benign requests.
   against nginx's 4 ms.
 - R2 slow read: legitimate p99 3.1 ms against nginx's 2.4 ms.
 
+## The development branch against v0.1.0 (2027-01-01)
+
+Before the second release, `dev` (`47643386`) was measured against the
+v0.1.0 tag on one rig (D4ds_v5 proxy, Xeon Platinum 8370C; nginx
+calibration 85,600 requests/s), both built with profile-guided optimisation
+from their own training run, taking turns (`scripts/perf/proxies/ab.sh ab
+v0.1.0`). Medians of four runs of 20 s each. The runs of one build spread by
+3 to 19%, so a change of a few percent in one row is noise.
+
+| workload | v0.1.0 req/s | dev req/s | v0.1.0 CPU µs | dev CPU µs |
+| --- | ---: | ---: | ---: | ---: |
+| HTTP/1.1, 1 KiB | 94,244 | 97,746 | 42.4 | 40.9 |
+| HTTP/1.1, 16 KiB | 54,958 | 56,450 | 72.8 | 70.9 |
+| new TLS connection a request | 11,887 | 11,808 | 323.8 | 324.9 |
+| HTTP/2, 1 KiB | 118,698 | 117,927 | 33.4 | 33.9 |
+| WAF: GET | 28,170 | 28,275 | 142.1 | 141.5 |
+| WAF: form | 23,674 | 22,526 | 169.0 | 177.6 |
+| WAF: JSON | 26,663 | 24,849 | 150.0 | 161.0 |
+| WAF: JSON 2 KB | 18,424 | 17,078 | 217.1 | 234.2 |
+| WAF: multipart | 20,518 | 19,878 | 195.0 | 201.2 |
+| WAF: SQLi, refused | 23,348 | 20,664 | 169.4 | 191.7 |
+| WAF: XSS, refused | 21,438 | 18,652 | 184.4 | 212.2 |
+
+Plain proxying is unchanged. With the WAF, request bodies cost 3 to 8% more
+CPU and refused attacks 13 to 15% more. Instruction counts without
+profile-guided optimisation (`scripts/perf/micro/request-callgrind.py`)
+agree: 3 to 6% more for allowed requests (421,594 to 435,931 for a GET) and
+16 to 17% more for refused ones (439,767 to 510,357 for the SQL injection).
+The causes are features added since v0.1.0:
+
+- every request evaluates three more rules (four with a body): the ones that
+  keep Content Security Policy reports from being refused as attacks;
+- a refused request now redacts secret headers in its audit record, counts
+  itself into the console's analytics and records more about the refusal.
+
 ## Why WaFi comes out ahead
 
 The analysis below was made on the 2026-12-27 comparison (its numbers are
@@ -188,7 +223,7 @@ request.
 
 ### Attacks: limits that act early
 
-The HTTP/2 server (`crates/wafi-http/src/server/h2.rs`) meters abuse per
+The HTTP/2 server (`crates/wafi-http/src/server/h2.rs`; the token buckets are in `server/h2/limits.rs`) meters abuse per
 connection and ends an abusive one with GOAWAY:
 - **Rapid Reset and MadeYouReset:** a token bucket over the resets the
   client sends and the ones it provokes. In the test, an attack connection

@@ -15,8 +15,17 @@
 //!   state machine tracked from byte 0 — never blind `±256 B` slicing and never
 //!   low-entropy `{{7*7}} -> 49` arithmetic probes).
 
+mod detectors;
+use detectors::{
+    contains_json_key_ci, find_cloud_secret, find_context_anchored_card,
+    find_context_anchored_cn_id, find_etc_passwd_or_shadow, find_pem_private_key,
+    find_raw_source_leak, find_rce_command_echo, find_sql_error, find_stack_trace, probe_is_active,
+};
+
 use crate::profile::{contains_ci, find_ci};
 use std::ops::Range;
+use std::sync::LazyLock;
+use wafi_common::multi_literal::MultiLiteral;
 
 use crate::{Language, LanguageSet, Tier, make_snippet};
 
@@ -468,6 +477,161 @@ enum RedactMode {
     Full,
 }
 
+/// The database-error signatures, the first [`SQL_SIGNATURES`] of
+/// [`LITERALS`], in the order they are preferred.
+const SQL_SIGNATURES: usize = 25;
+
+/// Every string the L1 detectors search a whole window for, found in one
+/// pass ([`Hits`]); matched in either ASCII case.
+const LITERALS: &[&[u8]] = &[
+    b"you have an error in your sql syntax",
+    b"mysqlsyntaxerrorexception",
+    b"com.mysql.jdbc.exceptions",
+    b"warning: mysql_",
+    b"warning: mysqli_",
+    b"<b>warning</b>:  mysql_",
+    b"<b>warning</b>: mysql_",
+    b"<b>warning</b>:  mysqli_",
+    b"<b>warning</b>: mysqli_",
+    b"error:  syntax error at or near",
+    b"error: syntax error at or near",
+    b"pg::syntaxerror",
+    b"org.postgresql.util.psqlexception",
+    b"unterminated quoted string at or near",
+    b"unclosed quotation mark after the character string",
+    b"microsoft ole db provider for sql server",
+    b"odbc sql server driver",
+    b"ora-00933:",
+    b"ora-00936:",
+    b"ora-00942:",
+    b"ora-01756:",
+    b"ora-00904:",
+    b"sqlite3::sqlexception",
+    b"sqlite3.operationalerror:",
+    b"sqlite_error:",
+    // Stack traces.
+    b"traceback (most recent call last):",
+    b"panic:",
+    b"file ",
+    b"fatal error:",
+    b"parse error:",
+    b"uncaught error:",
+    b"<b>fatal error</b>:",
+    b"<b>parse error</b>:",
+    b"<b>uncaught error</b>:",
+    b".java:",
+    b"server error in '/' application.",
+    b"goroutine ",
+    // Files, source and metadata.
+    b"[extensions]",
+    b"[fonts]",
+    b"[mci extensions]",
+    b"; for 16-bit app support",
+    b"path=/",
+    b"home=/",
+    b"user=",
+    b"root:x:0:0:",
+    b"root:$",
+    b"db_password=",
+    b"database_url=",
+    b"app_key=",
+    b"aws_secret_access_key=",
+    b"redis_password=",
+    b"jwt_secret=",
+    b"<title>phpinfo()</title>",
+    b"<title>index of /",
+    b"php version",
+    b"phpinfo()",
+    b"parent directory",
+    b"index of /",
+    b"<?php",
+    b"<%@ page ",
+    b"accesskeyid",
+    b"secretaccesskey",
+    b"token",
+    b"azenvironment",
+    b"subscriptionid",
+    b"vmid",
+    // Secrets.
+    b"-----begin ",
+    b"akia",
+    b"asia",
+    b"ghp_",
+    b"gho_",
+    b"ghu_",
+    b"ghs_",
+    b"ghr_",
+    b"github_pat_",
+    b"sk_live_",
+    b"rk_live_",
+    b"aiza",
+    b"://",
+    b":\\/\\/",
+];
+
+/// The place of `literal` in [`LITERALS`], worked out at compile time.
+const fn id(literal: &[u8]) -> usize {
+    let mut i = 0;
+    while i < LITERALS.len() {
+        let mut k = 0;
+        while k < literal.len() && k < LITERALS[i].len() && literal[k] == LITERALS[i][k] {
+            k += 1;
+        }
+        if k == literal.len() && k == LITERALS[i].len() {
+            return i;
+        }
+        i += 1;
+    }
+    panic!("not one of the literals")
+}
+
+/// Where the first secret prefix is in [`LITERALS`]; the rest follow it.
+const FIRST_SECRET: usize = id(b"akia");
+
+const ABSENT: u32 = u32::MAX;
+
+/// The [`LITERALS`] a window holds.
+struct Hits {
+    /// Where each first starts ([`ABSENT`]: nowhere).
+    first: [u32; LITERALS.len()],
+    /// Where every secret prefix starts.
+    secrets: Vec<u32>,
+}
+
+impl Hits {
+    fn of(window: &[u8]) -> Self {
+        static MATCHER: LazyLock<MultiLiteral> =
+            LazyLock::new(|| MultiLiteral::new(LITERALS, true));
+        let mut hits = Self {
+            first: [ABSENT; LITERALS.len()],
+            secrets: Vec::new(),
+        };
+        MATCHER.scan_ends(window, |end, out| {
+            for literal in MATCHER.output(out) {
+                let literal = *literal as usize;
+                // Windows are far below 4 GiB (`max_scan_bytes` and a tail).
+                let start = (end - LITERALS[literal].len()) as u32;
+                let first = &mut hits.first[literal];
+                *first = (*first).min(start);
+                if literal >= FIRST_SECRET {
+                    hits.secrets.push(start);
+                }
+            }
+        });
+        hits.secrets.sort_unstable();
+        hits
+    }
+
+    fn at(&self, literal: usize) -> Option<usize> {
+        let first = self.first[literal];
+        (first != ABSENT).then_some(first as usize)
+    }
+
+    fn has(&self, literal: usize) -> bool {
+        self.first[literal] != ABSENT
+    }
+}
+
 #[inline]
 const fn tier_rank(t: Tier) -> u8 {
     match t {
@@ -592,19 +756,21 @@ impl<'a> ResponseScanner<'a> {
             self.scan_reflected_xss_streaming(window, slice, chunk_base, win_base, probe, out);
         }
 
-        if self.cfg.enable_error_leak {
-            self.scan_error_and_file_leaks(window, win_base, out);
-        }
-        if self.cfg.enable_dlp_secrets {
-            self.scan_secrets_dlp(window, win_base, out);
+        let correlate = self.cfg.enable_correlation && self.trace.is_some();
+        if self.cfg.enable_error_leak || self.cfg.enable_dlp_secrets || correlate {
+            let hits = Hits::of(window);
+            if self.cfg.enable_error_leak {
+                self.scan_error_and_file_leaks(window, win_base, &hits, out);
+            }
+            if self.cfg.enable_dlp_secrets {
+                self.scan_secrets_dlp(window, win_base, &hits, out);
+            }
+            if correlate && let Some(trace) = self.trace {
+                self.scan_l2_correlation(window, win_base, &hits, trace, out);
+            }
         }
         if self.cfg.enable_dlp_pii {
             self.scan_pii_dlp(window, win_base, out);
-        }
-        if self.cfg.enable_correlation
-            && let Some(trace) = self.trace
-        {
-            self.scan_l2_correlation(window, win_base, trace, out);
         }
 
         // Update rolling tail overlap buffer in O(1) space.
@@ -773,11 +939,12 @@ impl<'a> ResponseScanner<'a> {
         &mut self,
         window: &[u8],
         win_base: usize,
+        hits: &Hits,
         out: &mut Vec<ResponseFinding>,
     ) {
         // 1. Database syntax/driver errors.
         if !self.already_emitted(ResponseCategory::SqlError)
-            && let Some(span) = find_sql_error(window)
+            && let Some(span) = find_sql_error(hits)
         {
             self.emit(
                 ResponseCategory::SqlError,
@@ -792,15 +959,16 @@ impl<'a> ResponseScanner<'a> {
 
         // 2. Multi-frame server stack traces.
         if !self.already_emitted(ResponseCategory::StackTrace) {
-            if contains_ci(window, b"traceback (most recent call last):") {
+            if hits.has(const { id(b"traceback (most recent call last):") }) {
                 self.seen_flags |= FLAG_PYTHON_TB;
             }
-            if contains_ci(window, b"panic:") {
+            if hits.has(const { id(b"panic:") }) {
                 self.seen_flags |= FLAG_GO_PANIC;
             }
             if let Some(span) = find_stack_trace(
                 window,
                 win_base,
+                hits,
                 self.seen_flags,
                 &mut self.first_java_frame_pos,
             ) {
@@ -818,25 +986,25 @@ impl<'a> ResponseScanner<'a> {
 
         // 3. OS sensitive file disclosures (`/etc/passwd`, `/etc/shadow`, `win.ini`, `/proc/self/environ`).
         if !self.already_emitted(ResponseCategory::OsFileLeak) {
-            if contains_ci(window, b"[extensions]") {
+            if hits.has(const { id(b"[extensions]") }) {
                 self.seen_flags |= FLAG_WIN_EXT;
             }
-            if contains_ci(window, b"[fonts]")
-                || contains_ci(window, b"[mci extensions]")
-                || contains_ci(window, b"; for 16-bit app support")
+            if hits.has(const { id(b"[fonts]") })
+                || hits.has(const { id(b"[mci extensions]") })
+                || hits.has(const { id(b"; for 16-bit app support") })
             {
                 self.seen_flags |= FLAG_WIN_FONTS;
             }
             if window.contains(&0) {
                 self.seen_flags |= FLAG_PROC_NUL;
             }
-            if contains_ci(window, b"path=/") {
+            if hits.has(const { id(b"path=/") }) {
                 self.seen_flags |= FLAG_PROC_PATH;
             }
-            if contains_ci(window, b"home=/") || contains_ci(window, b"user=") {
+            if hits.has(const { id(b"home=/") }) || hits.has(const { id(b"user=") }) {
                 self.seen_flags |= FLAG_PROC_HOME_USER;
             }
-            if let Some((span, is_shadow)) = find_etc_passwd_or_shadow(window) {
+            if let Some((span, is_shadow)) = find_etc_passwd_or_shadow(window, hits) {
                 let redact = if is_shadow {
                     RedactMode::KeepPrefix
                 } else {
@@ -855,8 +1023,9 @@ impl<'a> ResponseScanner<'a> {
             } else if (self.seen_flags & (FLAG_WIN_EXT | FLAG_WIN_FONTS))
                 == (FLAG_WIN_EXT | FLAG_WIN_FONTS)
             {
-                let span = find_ci(window, b"[extensions]")
-                    .or_else(|| find_ci(window, b"[fonts]"))
+                let span = hits
+                    .at(const { id(b"[extensions]") })
+                    .or_else(|| hits.at(const { id(b"[fonts]") }))
                     .map(|p| p..(p + 12).min(window.len()))
                     .unwrap_or(0..window.len().min(32));
                 self.emit(
@@ -888,31 +1057,35 @@ impl<'a> ResponseScanner<'a> {
         // Evaluate all Tier::High checks before Tier::Medium `resp.directory_listing` so
         // directory listings can neither suppress High leaks nor block upgrades.
         if !self.already_emitted_at_least(ResponseCategory::SourceLeak, Tier::High) {
-            if contains_ci(window, b"db_password=") || contains_ci(window, b"database_url=") {
+            if hits.has(const { id(b"db_password=") }) || hits.has(const { id(b"database_url=") }) {
                 self.seen_flags |= FLAG_ENV_DB_PASS;
             }
-            if contains_ci(window, b"app_key=")
-                || contains_ci(window, b"aws_secret_access_key=")
-                || contains_ci(window, b"redis_password=")
-                || contains_ci(window, b"jwt_secret=")
+            if hits.has(const { id(b"app_key=") })
+                || hits.has(const { id(b"aws_secret_access_key=") })
+                || hits.has(const { id(b"redis_password=") })
+                || hits.has(const { id(b"jwt_secret=") })
             {
                 self.seen_flags |= FLAG_ENV_APP_KEY;
             }
-            if contains_ci(window, b"<title>phpinfo()</title>") {
+            if hits.has(const { id(b"<title>phpinfo()</title>") }) {
                 self.seen_flags |= FLAG_PHPINFO_TITLE;
             }
-            if contains_ci(window, b"<title>index of /") {
+            if hits.has(const { id(b"<title>index of /") }) {
                 self.seen_flags |= FLAG_INDEX_OF;
             }
             if (self.seen_flags & (FLAG_ENV_DB_PASS | FLAG_ENV_APP_KEY))
                 == (FLAG_ENV_DB_PASS | FLAG_ENV_APP_KEY)
             {
-                let anchor = find_ci(window, b"db_password=")
-                    .or_else(|| find_ci(window, b"database_url="))
-                    .or_else(|| find_ci(window, b"app_key="))
-                    .or_else(|| find_ci(window, b"aws_secret_access_key="))
-                    .or_else(|| find_ci(window, b"redis_password="))
-                    .or_else(|| find_ci(window, b"jwt_secret="));
+                let anchor = [
+                    const { id(b"db_password=") },
+                    const { id(b"database_url=") },
+                    const { id(b"app_key=") },
+                    const { id(b"aws_secret_access_key=") },
+                    const { id(b"redis_password=") },
+                    const { id(b"jwt_secret=") },
+                ]
+                .into_iter()
+                .find_map(|literal| hits.at(literal));
                 let (pos, redact) = match anchor {
                     Some(p) => (p, RedactMode::KeepPrefix),
                     None => (0, RedactMode::Full),
@@ -928,9 +1101,9 @@ impl<'a> ResponseScanner<'a> {
                     out,
                 );
             } else if (self.seen_flags & FLAG_PHPINFO_TITLE) != 0
-                && contains_ci(window, b"php version")
+                && hits.has(const { id(b"php version") })
             {
-                let pos = find_ci(window, b"phpinfo()").unwrap_or(0);
+                let pos = hits.at(const { id(b"phpinfo()") }).unwrap_or(0);
                 self.emit(
                     ResponseCategory::SourceLeak,
                     Tier::High,
@@ -940,7 +1113,7 @@ impl<'a> ResponseScanner<'a> {
                     win_base,
                     out,
                 );
-            } else if let Some(span) = find_raw_source_leak(window) {
+            } else if let Some(span) = find_raw_source_leak(window, hits) {
                 self.emit(
                     ResponseCategory::SourceLeak,
                     Tier::High,
@@ -952,9 +1125,9 @@ impl<'a> ResponseScanner<'a> {
                 );
             } else if !self.already_emitted_at_least(ResponseCategory::SourceLeak, Tier::Medium)
                 && (self.seen_flags & FLAG_INDEX_OF) != 0
-                && contains_ci(window, b"parent directory")
+                && hits.has(const { id(b"parent directory") })
             {
-                let pos = find_ci(window, b"index of /").unwrap_or(0);
+                let pos = hits.at(const { id(b"index of /") }).unwrap_or(0);
                 self.emit(
                     ResponseCategory::SourceLeak,
                     Tier::Medium,
@@ -969,23 +1142,17 @@ impl<'a> ResponseScanner<'a> {
 
         // 5. Cloud IMDS metadata JSON disclosure (raw JSON and JSON-escaped strings).
         if !self.already_emitted(ResponseCategory::CloudMetadata) {
-            if contains_json_key_ci(window, b"accesskeyid") {
-                self.seen_flags |= FLAG_AWS_ACCESS;
-            }
-            if contains_json_key_ci(window, b"secretaccesskey") {
-                self.seen_flags |= FLAG_AWS_SECRET;
-            }
-            if contains_json_key_ci(window, b"token") {
-                self.seen_flags |= FLAG_AWS_TOKEN;
-            }
-            if contains_json_key_ci(window, b"azenvironment") {
-                self.seen_flags |= FLAG_AZURE_ENV;
-            }
-            if contains_json_key_ci(window, b"subscriptionid") {
-                self.seen_flags |= FLAG_AZURE_SUB;
-            }
-            if contains_json_key_ci(window, b"vmid") {
-                self.seen_flags |= FLAG_AZURE_VMID;
+            for (key, flag) in [
+                (const { id(b"accesskeyid") }, FLAG_AWS_ACCESS),
+                (const { id(b"secretaccesskey") }, FLAG_AWS_SECRET),
+                (const { id(b"token") }, FLAG_AWS_TOKEN),
+                (const { id(b"azenvironment") }, FLAG_AZURE_ENV),
+                (const { id(b"subscriptionid") }, FLAG_AZURE_SUB),
+                (const { id(b"vmid") }, FLAG_AZURE_VMID),
+            ] {
+                if contains_json_key_ci(window, hits.at(key), LITERALS[key]) {
+                    self.seen_flags |= flag;
+                }
             }
             let aws_imds = (self.seen_flags & (FLAG_AWS_ACCESS | FLAG_AWS_SECRET | FLAG_AWS_TOKEN))
                 == (FLAG_AWS_ACCESS | FLAG_AWS_SECRET | FLAG_AWS_TOKEN);
@@ -993,12 +1160,16 @@ impl<'a> ResponseScanner<'a> {
                 & (FLAG_AZURE_ENV | FLAG_AZURE_SUB | FLAG_AZURE_VMID))
                 == (FLAG_AZURE_ENV | FLAG_AZURE_SUB | FLAG_AZURE_VMID);
             if aws_imds || azure_imds {
-                let anchor = find_ci(window, b"accesskeyid")
-                    .or_else(|| find_ci(window, b"secretaccesskey"))
-                    .or_else(|| find_ci(window, b"token"))
-                    .or_else(|| find_ci(window, b"azenvironment"))
-                    .or_else(|| find_ci(window, b"subscriptionid"))
-                    .or_else(|| find_ci(window, b"vmid"));
+                let anchor = [
+                    const { id(b"accesskeyid") },
+                    const { id(b"secretaccesskey") },
+                    const { id(b"token") },
+                    const { id(b"azenvironment") },
+                    const { id(b"subscriptionid") },
+                    const { id(b"vmid") },
+                ]
+                .into_iter()
+                .find_map(|literal| hits.at(literal));
                 let (pos, redact) = match anchor {
                     Some(p) => (p, RedactMode::KeepPrefix),
                     None => (0, RedactMode::Full),
@@ -1017,8 +1188,15 @@ impl<'a> ResponseScanner<'a> {
         }
     }
 
-    fn scan_secrets_dlp(&mut self, window: &[u8], win_base: usize, out: &mut Vec<ResponseFinding>) {
+    fn scan_secrets_dlp(
+        &mut self,
+        window: &[u8],
+        win_base: usize,
+        hits: &Hits,
+        out: &mut Vec<ResponseFinding>,
+    ) {
         if !self.already_emitted(ResponseCategory::PrivateKey)
+            && hits.has(const { id(b"-----begin ") })
             && let Some(span) = find_pem_private_key(window)
         {
             self.emit(
@@ -1032,7 +1210,7 @@ impl<'a> ResponseScanner<'a> {
             );
         }
         if !self.already_emitted(ResponseCategory::CloudSecret)
-            && let Some((construct, span)) = find_cloud_secret(window)
+            && let Some((construct, span)) = find_cloud_secret(window, &hits.secrets)
         {
             self.emit(
                 ResponseCategory::CloudSecret,
@@ -1079,6 +1257,7 @@ impl<'a> ResponseScanner<'a> {
         &mut self,
         window: &[u8],
         win_base: usize,
+        hits: &Hits,
         trace: RequestTrace<'_>,
         out: &mut Vec<ResponseFinding>,
     ) {
@@ -1086,11 +1265,11 @@ impl<'a> ResponseScanner<'a> {
         if trace.languages.contains(Language::Sql)
             && !self.already_emitted(ResponseCategory::ConfirmedSqli)
             && (self.already_emitted(ResponseCategory::SqlError)
-                || find_sql_error(window).is_some()
+                || find_sql_error(hits).is_some()
                 || (self.status >= 500
                     && (contains_ci(window, b"sqlstate[") || contains_ci(window, b"jdbc"))))
         {
-            let span = find_sql_error(window).unwrap_or(0..window.len().min(64));
+            let span = find_sql_error(hits).unwrap_or(0..window.len().min(64));
             self.emit(
                 ResponseCategory::ConfirmedSqli,
                 Tier::High,
@@ -1107,9 +1286,9 @@ impl<'a> ResponseScanner<'a> {
             && !self.already_emitted(ResponseCategory::ConfirmedLfi)
             && (self.already_emitted(ResponseCategory::OsFileLeak)
                 || self.already_emitted(ResponseCategory::SourceLeak)
-                || find_etc_passwd_or_shadow(window).is_some())
+                || find_etc_passwd_or_shadow(window, hits).is_some())
         {
-            let found = find_etc_passwd_or_shadow(window);
+            let found = find_etc_passwd_or_shadow(window, hits);
             let (span, redact) = match found {
                 Some((s, false)) => (s, RedactMode::None),
                 Some((s, true)) => (s, RedactMode::KeepPrefix),
@@ -1226,761 +1405,4 @@ pub fn inspect_body(
     }
     scanner.finish(&mut out);
     out
-}
-
-// ---------------------------------------------------------------------------
-// High-precision L1 / L2 detectors
-// ---------------------------------------------------------------------------
-
-fn probe_is_active(probe: &[u8]) -> bool {
-    if probe.contains(&b'<') || contains_ci(probe, b"javascript:") || has_event_handler_attr(probe)
-    {
-        return true;
-    }
-    const JS_SINKS: &[&[u8]] = &[
-        b"alert(",
-        b"prompt(",
-        b"confirm(",
-        b"eval(",
-        b"fetch(",
-        b"document.",
-        b"function(",
-        b"window.",
-        b"location.",
-        b"import(",
-    ];
-    JS_SINKS.iter().any(|sink| contains_ci(probe, sink))
-}
-
-fn has_event_handler_attr(bytes: &[u8]) -> bool {
-    let mut from = 0usize;
-    while let Some(rel) = find_ci(&bytes[from..], b"on") {
-        let pos = from + rel;
-        let boundary_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
-        if boundary_ok {
-            let mut j = pos + 2;
-            while j < bytes.len() && j - (pos + 2) < 24 && bytes[j].is_ascii_alphabetic() {
-                j += 1;
-            }
-            if j >= pos + 4 {
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if bytes.get(j) == Some(&b'=') {
-                    return true;
-                }
-            }
-        }
-        from = pos + 2;
-    }
-    false
-}
-
-/// Match a JSON object key (`"key":` or JSON-escaped `\"key\":`) case-insensitively.
-fn contains_json_key_ci(window: &[u8], key: &[u8]) -> bool {
-    let mut from = 0usize;
-    while let Some(rel) = find_ci(&window[from..], key) {
-        let pos = from + rel;
-        if pos > 0 && window[pos - 1] == b'"' {
-            let mut end = pos + key.len();
-            while end < window.len() && window[end] == b'\\' {
-                end += 1;
-            }
-            if window.get(end) == Some(&b'"') {
-                let mut colon = end + 1;
-                while colon < window.len() && window[colon].is_ascii_whitespace() {
-                    colon += 1;
-                }
-                if window.get(colon) == Some(&b':') {
-                    return true;
-                }
-            }
-        }
-        from = pos + key.len();
-    }
-    false
-}
-
-fn json_newline_escape_len(slice: &[u8]) -> usize {
-    if slice.len() >= 2 && slice[0] == b'\\' && matches!(slice[1], b'n' | b'r' | b't') {
-        return 2;
-    }
-    if slice.len() >= 6
-        && slice[0] == b'\\'
-        && matches!(slice[1], b'u' | b'U')
-        && &slice[2..5] == b"000"
-        && matches!(slice[5], b'a' | b'A' | b'd' | b'D' | b'9')
-    {
-        return 6;
-    }
-    0
-}
-
-fn find_sql_error(window: &[u8]) -> Option<Range<usize>> {
-    const SIGNATURES: &[&[u8]] = &[
-        b"you have an error in your sql syntax",
-        b"mysqlsyntaxerrorexception",
-        b"com.mysql.jdbc.exceptions",
-        b"warning: mysql_",
-        b"warning: mysqli_",
-        b"<b>warning</b>:  mysql_",
-        b"<b>warning</b>: mysql_",
-        b"<b>warning</b>:  mysqli_",
-        b"<b>warning</b>: mysqli_",
-        b"error:  syntax error at or near",
-        b"error: syntax error at or near",
-        b"pg::syntaxerror",
-        b"org.postgresql.util.psqlexception",
-        b"unterminated quoted string at or near",
-        b"unclosed quotation mark after the character string",
-        b"microsoft ole db provider for sql server",
-        b"odbc sql server driver",
-        b"ora-00933:",
-        b"ora-00936:",
-        b"ora-00942:",
-        b"ora-01756:",
-        b"ora-00904:",
-        b"sqlite3::sqlexception",
-        b"sqlite3.operationalerror:",
-        b"sqlite_error:",
-    ];
-    for sig in SIGNATURES {
-        if let Some(pos) = find_ci(window, sig) {
-            return Some(pos..(pos + sig.len()).min(window.len()));
-        }
-    }
-    None
-}
-
-/// Multi-frame stack trace detector requiring genuine runtime frame structure (#147).
-fn find_stack_trace(
-    window: &[u8],
-    win_base: usize,
-    seen_flags: u32,
-    first_java_frame_pos: &mut Option<usize>,
-) -> Option<Range<usize>> {
-    // Python: `Traceback (most recent call last):` + `File "...", line <N>` (raw or JSON-escaped).
-    if (seen_flags & FLAG_PYTHON_TB) != 0 {
-        let mut from = 0usize;
-        while let Some(rel) = find_ci(&window[from..], b"file ") {
-            let pos = from + rel;
-            let after = &window[pos + 5..];
-            if after.starts_with(b"\"") || after.starts_with(b"\\\"") {
-                let tail = &window[pos..window.len().min(pos + 256)];
-                if contains_ci(tail, b"\", line ") || contains_ci(tail, b"\\\", line ") {
-                    return Some(pos..(pos + 64).min(window.len()));
-                }
-            }
-            from = pos + 5;
-        }
-    }
-    // PHP: `Fatal error:` / `Parse error:` / `Uncaught Error:` (raw or `html_errors = On`)
-    // + ` in /... on line <N>` (raw, JSON `\/`, or `<b>/...</b>`).
-    for marker in [
-        b"fatal error:".as_slice(),
-        b"parse error:",
-        b"uncaught error:",
-        b"<b>fatal error</b>:",
-        b"<b>parse error</b>:",
-        b"<b>uncaught error</b>:",
-    ] {
-        let mut from = 0usize;
-        while let Some(rel) = find_ci(&window[from..], marker) {
-            let pos = from + rel;
-            let tail = &window[pos..window.len().min(pos + 320)];
-            let has_path = contains_ci(tail, b" in /")
-                || contains_ci(tail, b" in \\/")
-                || contains_ci(tail, b" in c:\\")
-                || contains_ci(tail, b" in <b>/")
-                || contains_ci(tail, b" in <b>\\/")
-                || contains_ci(tail, b" in <b>c:\\");
-            if has_path && contains_ci(tail, b" on line ") {
-                return Some(pos..(pos + 96).min(window.len()));
-            }
-            from = pos + marker.len();
-        }
-    }
-    // Java: >= 2 distinct stack frames `\tat <pkg>.<Cls>(<File>.java:<digits>)`
-    // (raw or JSON-escaped `\tat ` / `\nat `), with strictly bounded O(1) per-frame scan.
-    let mut idx = 0usize;
-    while idx + 8 < window.len() {
-        let prefix_len =
-            if window[idx..].starts_with(b"\tat ") || window[idx..].starts_with(b"\nat ") {
-                4
-            } else if window[idx..].starts_with(b"\\tat ") || window[idx..].starts_with(b"\\nat ") {
-                5
-            } else {
-                0
-            };
-        if prefix_len > 0 {
-            let frame_start = idx + prefix_len;
-            let limit = window.len().min(frame_start + 200);
-            let mut frame_end = frame_start;
-            while frame_end < limit {
-                let b = window[frame_end];
-                if b == b'\n'
-                    || b == b'\r'
-                    || b == b'"'
-                    || (b == b'\\'
-                        && frame_end + 1 < limit
-                        && matches!(window[frame_end + 1], b'n' | b'r'))
-                {
-                    break;
-                }
-                frame_end += 1;
-            }
-            let frame = &window[frame_start..frame_end];
-            if contains_ci(frame, b".java:") {
-                let abs_pos = win_base + idx;
-                match *first_java_frame_pos {
-                    None => *first_java_frame_pos = Some(abs_pos),
-                    Some(first) if abs_pos >= first + 12 => {
-                        let local_start = first.saturating_sub(win_base).min(idx);
-                        return Some(local_start..frame_end);
-                    }
-                    _ => {}
-                }
-            }
-            idx = frame_end.max(frame_start);
-            continue;
-        }
-        idx += 1;
-    }
-    // .NET: `Server Error in '/' Application.`
-    if let Some(pos) = find_ci(window, b"server error in '/' application.") {
-        return Some(pos..(pos + 32).min(window.len()));
-    }
-    // Go: `panic:` + `goroutine <N> [running]:`
-    if (seen_flags & FLAG_GO_PANIC) != 0 {
-        let mut from = 0usize;
-        while let Some(rel) = find_ci(&window[from..], b"goroutine ") {
-            let pos = from + rel;
-            if contains_ci(&window[pos..window.len().min(pos + 40)], b"[running]:") {
-                return Some(pos..(pos + 40).min(window.len()));
-            }
-            from = pos + 10;
-        }
-    }
-    None
-}
-
-/// Strict 7-field `/etc/passwd` (`root:x:0:0:root:/root:/bin/bash`) or `/etc/shadow` check.
-/// Returns `(span, is_shadow)` so `/etc/shadow` password hashes are always redacted.
-fn find_etc_passwd_or_shadow(window: &[u8]) -> Option<(Range<usize>, bool)> {
-    let mut from = 0usize;
-    while let Some(rel) = find_ci(&window[from..], b"root:x:0:0:") {
-        let pos = from + rel;
-        let limit = window.len().min(pos + 160);
-        let mut line_end = pos;
-        while line_end < limit {
-            let b = window[line_end];
-            if b == b'\n'
-                || b == b'\r'
-                || b == b'"'
-                || (b == b'\\'
-                    && line_end + 1 < limit
-                    && matches!(window[line_end + 1], b'n' | b'r'))
-            {
-                break;
-            }
-            line_end += 1;
-        }
-        let line = &window[pos..line_end];
-        if line.iter().filter(|&&b| b == b':').count() >= 6 && line.contains(&b'/') {
-            return Some((pos..line_end, false));
-        }
-        from = pos + 11;
-    }
-    for shadow in [
-        b"root:$6$".as_slice(),
-        b"root:$5$",
-        b"root:$y$",
-        b"root:$2b$",
-        b"root:$2a$",
-    ] {
-        if let Some(pos) = window.windows(shadow.len()).position(|w| w == shadow) {
-            return Some((pos..(pos + 48).min(window.len()), true));
-        }
-    }
-    None
-}
-
-/// Uninterpreted server-side source code (`<?php ...`, `<%@ page ... %>`) in response.
-fn find_raw_source_leak(window: &[u8]) -> Option<Range<usize>> {
-    let mut from = 0usize;
-    while let Some(rel) = find_ci(&window[from..], b"<?php") {
-        let pos = from + rel;
-        let after = &window[pos + 5..];
-        let sep_len = if after.first().is_some_and(u8::is_ascii_whitespace) {
-            1
-        } else {
-            json_newline_escape_len(after)
-        };
-        if sep_len > 0 {
-            let tail = &window[pos + 5 + sep_len..window.len().min(pos + 5 + 320)];
-            let looks_like_code = contains_ci(tail, b"function ")
-                || contains_ci(tail, b"$_post")
-                || contains_ci(tail, b"$_get")
-                || contains_ci(tail, b"require_once")
-                || contains_ci(tail, b"include_once")
-                || contains_ci(tail, b"mysqli_")
-                || contains_ci(tail, b"new pdo(")
-                || contains_ci(tail, b"define(");
-            if looks_like_code {
-                return Some(pos..(pos + 64).min(window.len()));
-            }
-        }
-        from = pos + 5;
-    }
-    let mut jsp_from = 0usize;
-    while let Some(rel) = find_ci(&window[jsp_from..], b"<%@ page ") {
-        let pos = jsp_from + rel;
-        if contains_ci(&window[pos..window.len().min(pos + 160)], b"import=") {
-            return Some(pos..(pos + 48).min(window.len()));
-        }
-        jsp_from = pos + 9;
-    }
-    None
-}
-
-/// PEM private key block with verified Base64 body (raw or JSON-escaped, excluding placeholders).
-fn find_pem_private_key(window: &[u8]) -> Option<Range<usize>> {
-    let mut i = 0usize;
-    while i + 27 <= window.len() {
-        if &window[i..i + 11] == b"-----BEGIN "
-            && let Some(rel_end) = window[i + 11..window.len().min(i + 56)]
-                .windows(16)
-                .position(|w| w == b"PRIVATE KEY-----")
-        {
-            let hdr_end = i + 11 + rel_end + 16;
-            let raw_body = &window[hdr_end..window.len().min(hdr_end + 192)];
-            let mut k = 0usize;
-            while k < raw_body.len() {
-                if raw_body[k].is_ascii_whitespace() {
-                    k += 1;
-                } else {
-                    let esc = json_newline_escape_len(&raw_body[k..]);
-                    if esc > 0 {
-                        k += esc;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            let body = &raw_body[k..];
-            // Count Base64 chars, tolerating raw CR/LF and JSON escapes (`\n`, `\r`, `\u000a`, `\/`).
-            let mut b64_run = 0usize;
-            let mut p = 0usize;
-            while p < body.len() {
-                let b = body[p];
-                if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=') {
-                    b64_run += 1;
-                    p += 1;
-                } else if matches!(b, b'\r' | b'\n') {
-                    p += 1;
-                } else if b == b'\\' && p + 1 < body.len() && body[p + 1] == b'/' {
-                    b64_run += 1;
-                    p += 2;
-                } else {
-                    let esc = json_newline_escape_len(&body[p..]);
-                    if esc > 0 {
-                        p += esc;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            let key_end = find_ci(body, b"-----end")
-                .or_else(|| body.iter().position(|&b| b == b'"'))
-                .unwrap_or(body.len());
-            let key_payload = &body[..key_end];
-            let is_placeholder = contains_ci(key_payload, b"your_")
-                || contains_ci(key_payload, b"example")
-                || contains_ci(key_payload, b"...");
-            if !is_placeholder
-                && (b64_run >= 32 || contains_ci(key_payload, b"proc-type: 4,encrypted"))
-            {
-                return Some(i..hdr_end);
-            }
-            i = hdr_end;
-            continue;
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Shannon entropy in scaled hundredths of bits/byte (e.g. `300` == `3.00` bits/byte).
-fn shannon_entropy_x100(bytes: &[u8]) -> u32 {
-    if bytes.is_empty() {
-        return 0;
-    }
-    let mut counts = [0u32; 256];
-    for &b in bytes {
-        counts[b as usize] += 1;
-    }
-    let len = bytes.len() as f64;
-    let mut ent = 0.0f64;
-    for &c in &counts {
-        if c > 0 {
-            let p = (c as f64) / len;
-            ent -= p * p.log2();
-        }
-    }
-    (ent * 100.0) as u32
-}
-
-fn is_placeholder_secret(token: &[u8]) -> bool {
-    contains_ci(token, b"example")
-        || contains_ci(token, b"000000")
-        || contains_ci(token, b"111111")
-        || contains_ci(token, b"xxxxxx")
-        || contains_ci(token, b"abcdef")
-        || contains_ci(token, b"yourkey")
-        || contains_ci(token, b"dummy")
-        || contains_ci(token, b"testkey")
-}
-
-#[inline]
-fn is_token_boundary(b: Option<&u8>) -> bool {
-    b.is_none_or(|&c| !(c.is_ascii_alphanumeric() || c == b'_'))
-}
-
-/// High-entropy cloud/platform API credentials & credential-bearing DB URIs.
-fn find_cloud_secret(window: &[u8]) -> Option<(&'static str, Range<usize>)> {
-    let mut i = 0usize;
-    while i < window.len() {
-        let b = window[i];
-        // AWS Access Key ID: `AKIA` / `ASIA` + 16 uppercase alphanumerics.
-        if (b == b'A')
-            && i + 20 <= window.len()
-            && (&window[i..i + 4] == b"AKIA" || &window[i..i + 4] == b"ASIA")
-            && is_token_boundary(i.checked_sub(1).and_then(|p| window.get(p)))
-            && is_token_boundary(window.get(i + 20))
-        {
-            let tok = &window[i..i + 20];
-            if tok[4..]
-                .iter()
-                .all(|&c| c.is_ascii_uppercase() || c.is_ascii_digit())
-                && !is_placeholder_secret(tok)
-                && shannon_entropy_x100(&tok[4..]) >= 280
-            {
-                return Some(("resp.cloud_secret", i..i + 20));
-            }
-        }
-        // GitHub tokens: `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_` + 36 alnum, or `github_pat_`.
-        if b == b'g' && is_token_boundary(i.checked_sub(1).and_then(|p| window.get(p))) {
-            if i + 40 <= window.len()
-                && matches!(
-                    &window[i..i + 4],
-                    b"ghp_" | b"gho_" | b"ghu_" | b"ghs_" | b"ghr_"
-                )
-                && is_token_boundary(window.get(i + 40))
-            {
-                let tok = &window[i..i + 40];
-                if tok[4..].iter().all(u8::is_ascii_alphanumeric)
-                    && !is_placeholder_secret(tok)
-                    && shannon_entropy_x100(&tok[4..]) >= 300
-                {
-                    return Some(("resp.cloud_secret", i..i + 40));
-                }
-            } else if i + 33 <= window.len() && &window[i..i + 11] == b"github_pat_" {
-                let mut end = i + 11;
-                while end < window.len()
-                    && (window[end].is_ascii_alphanumeric() || window[end] == b'_')
-                {
-                    end += 1;
-                }
-                let tok = &window[i..end];
-                if tok.len() >= 33
-                    && !is_placeholder_secret(tok)
-                    && shannon_entropy_x100(&tok[11..]) >= 300
-                {
-                    return Some(("resp.cloud_secret", i..end));
-                }
-            }
-        }
-        // Stripe live keys: `sk_live_` / `rk_live_` + >= 24 alnum.
-        if matches!(b, b's' | b'r')
-            && i + 32 <= window.len()
-            && (&window[i..i + 8] == b"sk_live_" || &window[i..i + 8] == b"rk_live_")
-            && is_token_boundary(i.checked_sub(1).and_then(|p| window.get(p)))
-        {
-            let mut end = i + 8;
-            while end < window.len() && window[end].is_ascii_alphanumeric() {
-                end += 1;
-            }
-            let tok = &window[i..end];
-            if tok.len() >= 32
-                && !is_placeholder_secret(tok)
-                && shannon_entropy_x100(&tok[8..]) >= 300
-            {
-                return Some(("resp.cloud_secret", i..end));
-            }
-        }
-        // GCP API key: `AIza` + 35 `[0-9A-Za-z_-]`.
-        if b == b'A'
-            && i + 39 <= window.len()
-            && &window[i..i + 4] == b"AIza"
-            && is_token_boundary(i.checked_sub(1).and_then(|p| window.get(p)))
-            && is_token_boundary(window.get(i + 39))
-        {
-            let tok = &window[i..i + 39];
-            if tok[4..]
-                .iter()
-                .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
-                && !is_placeholder_secret(tok)
-                && shannon_entropy_x100(&tok[4..]) >= 300
-            {
-                return Some(("resp.cloud_secret", i..i + 39));
-            }
-        }
-        // Credential-bearing database URI (`postgres://user:secret@host`, `mysql://...`, `mongodb://...`, `redis://...`),
-        // including RFC 8259 / PHP `json_encode` escaped `:\/\/`.
-        let sep_len = if b == b':' && window[i..].starts_with(b"://") {
-            3
-        } else if b == b':' && window[i..].starts_with(b":\\/\\/") {
-            5
-        } else {
-            0
-        };
-        if sep_len > 0 {
-            let mut s = i;
-            while s > 0
-                && i - s < 14
-                && (window[s - 1].is_ascii_alphabetic() || window[s - 1] == b'+')
-            {
-                s -= 1;
-            }
-            let scheme = &window[s..i];
-            if scheme.eq_ignore_ascii_case(b"postgres")
-                || scheme.eq_ignore_ascii_case(b"postgresql")
-                || scheme.eq_ignore_ascii_case(b"mysql")
-                || scheme.eq_ignore_ascii_case(b"mongodb")
-                || scheme.eq_ignore_ascii_case(b"mongodb+srv")
-                || scheme.eq_ignore_ascii_case(b"redis")
-            {
-                let auth_start = i + sep_len;
-                let auth_end = window[auth_start..window.len().min(auth_start + 160)]
-                    .iter()
-                    .position(|&c| {
-                        c.is_ascii_whitespace()
-                            || matches!(c, b'"' | b'\'' | b'<' | b'>' | b'/' | b')' | b'\\')
-                    })
-                    .map(|r| auth_start + r)
-                    .unwrap_or(window.len().min(auth_start + 160));
-                let auth = &window[auth_start..auth_end];
-                if let Some(at) = auth.iter().rposition(|&c| c == b'@')
-                    && let Some(colon) = auth[..at].iter().position(|&c| c == b':')
-                {
-                    let pass = &auth[colon + 1..at];
-                    let host = &auth[at + 1..];
-                    let is_dummy = pass.eq_ignore_ascii_case(b"password")
-                        || pass.eq_ignore_ascii_case(b"pass")
-                        || pass.eq_ignore_ascii_case(b"secret")
-                        || pass.eq_ignore_ascii_case(b"root")
-                        || host.starts_with(b"localhost")
-                        || is_placeholder_secret(pass);
-                    if pass.len() >= 6
-                        && host.len() >= 3
-                        && !is_dummy
-                        && shannon_entropy_x100(pass) >= 240
-                    {
-                        return Some(("resp.db_credential_uri", s..auth_end));
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn luhn_valid(digits: &[u8]) -> bool {
-    let mut sum = 0u32;
-    let mut double = false;
-    for &d in digits.iter().rev() {
-        let mut v = (d - b'0') as u32;
-        if double {
-            v *= 2;
-            if v > 9 {
-                v -= 9;
-            }
-        }
-        sum += v;
-        double = !double;
-    }
-    sum.is_multiple_of(10)
-}
-
-fn known_card_bin(digits: &[u8]) -> bool {
-    match digits.len() {
-        15 => digits.starts_with(b"34") || digits.starts_with(b"37"), // Amex
-        16 => {
-            let prefix4 = ((digits[0] - b'0') as u16) * 1000
-                + ((digits[1] - b'0') as u16) * 100
-                + ((digits[2] - b'0') as u16) * 10
-                + ((digits[3] - b'0') as u16);
-            digits[0] == b'4' // Visa
-                || (digits[0] == b'5' && matches!(digits[1], b'1'..=b'5')) // MC 51-55
-                || (2221..=2720).contains(&prefix4) // MC 2-series
-                || digits.starts_with(b"6011")
-                || digits.starts_with(b"65")
-                || digits.starts_with(b"62") // UnionPay
-        }
-        _ => false,
-    }
-}
-
-/// Context-anchored credit card PAN detection (#147: prevents 10% Luhn collisions on order IDs).
-fn find_context_anchored_card(window: &[u8]) -> Option<Range<usize>> {
-    const CARD_CONTEXT: &[&[u8]] = &[
-        b"card",
-        b"pan",
-        b"credit",
-        b"visa",
-        b"mastercard",
-        b"amex",
-        b"cvv",
-        b"expir",
-    ];
-    let mut i = 0usize;
-    while i + 15 <= window.len() {
-        if window[i].is_ascii_digit() && (i == 0 || !window[i - 1].is_ascii_digit()) {
-            let mut digits = [0u8; 20];
-            let mut dlen = 0usize;
-            let mut groups = 1usize;
-            let mut first_sep_pos = None;
-            let mut j = i;
-            while j < window.len() && dlen < 20 {
-                if window[j].is_ascii_digit() {
-                    digits[dlen] = window[j];
-                    dlen += 1;
-                    j += 1;
-                } else if matches!(window[j], b'-' | b' ')
-                    && j + 1 < window.len()
-                    && window[j + 1].is_ascii_digit()
-                    && ((dlen > 0 && dlen.is_multiple_of(4))
-                        || (dlen == 10 && (digits[..2] == *b"34" || digits[..2] == *b"37")))
-                {
-                    if first_sep_pos.is_none() {
-                        first_sep_pos = Some(j);
-                    }
-                    groups += 1;
-                    j += 1;
-                } else {
-                    break;
-                }
-            }
-            let right_ok = window.get(j).is_none_or(|c| !c.is_ascii_digit());
-            if right_ok
-                && matches!(dlen, 15 | 16)
-                && known_card_bin(&digits[..dlen])
-                && luhn_valid(&digits[..dlen])
-            {
-                let formatted_4x4 = dlen == 16 && groups == 4;
-                let ctx_start = i.saturating_sub(64);
-                let ctx_end = (j + 64).min(window.len());
-                let ctx = &window[ctx_start..ctx_end];
-                let has_ctx = CARD_CONTEXT.iter().any(|kw| contains_ci(ctx, kw));
-                if formatted_4x4 || has_ctx {
-                    return Some(i..j);
-                }
-            }
-            // On multi-group failure (e.g. `2026 4532-0151-1283-0366`), step only past
-            // the first digit group so a following PAN is not skipped.
-            i = first_sep_pos.map_or(j, |sep| sep + 1);
-            continue;
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Context-anchored 18-char Chinese Resident ID (ISO 7064 MOD 11-2 + valid date + context).
-fn find_context_anchored_cn_id(window: &[u8]) -> Option<Range<usize>> {
-    const WEIGHTS: [u32; 17] = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2];
-    const CHECK: [u8; 11] = *b"10X98765432";
-    const ID_CONTEXT: &[&[u8]] = &[
-        b"id_card",
-        b"idcard",
-        b"id_no",
-        b"identity",
-        b"citizen",
-        b"sfz",
-        "身份证".as_bytes(),
-    ];
-
-    let mut i = 0usize;
-    while i + 18 <= window.len() {
-        if matches!(window[i], b'1'..=b'8')
-            && (i == 0 || !window[i - 1].is_ascii_alphanumeric())
-            && window
-                .get(i + 18)
-                .is_none_or(|c| !c.is_ascii_alphanumeric())
-        {
-            let cand = &window[i..i + 18];
-            let digits_ok = cand[..17].iter().all(u8::is_ascii_digit)
-                && (cand[17].is_ascii_digit() || matches!(cand[17], b'X' | b'x'));
-            if digits_ok {
-                let year = ((cand[6] - b'0') as u32) * 1000
-                    + ((cand[7] - b'0') as u32) * 100
-                    + ((cand[8] - b'0') as u32) * 10
-                    + ((cand[9] - b'0') as u32);
-                let month = (cand[10] - b'0') * 10 + (cand[11] - b'0');
-                let day = (cand[12] - b'0') * 10 + (cand[13] - b'0');
-                if (1900..=2029).contains(&year)
-                    && (1..=12).contains(&month)
-                    && (1..=31).contains(&day)
-                {
-                    let sum: u32 = cand[..17]
-                        .iter()
-                        .zip(WEIGHTS.iter())
-                        .map(|(&b, &w)| ((b - b'0') as u32) * w)
-                        .sum();
-                    if cand[17].to_ascii_uppercase() == CHECK[(sum % 11) as usize] {
-                        let ctx = &window[i.saturating_sub(64)..(i + 82).min(window.len())];
-                        if ID_CONTEXT.iter().any(|kw| contains_ci(ctx, kw)) {
-                            return Some(i..i + 18);
-                        }
-                    }
-                }
-            }
-            i += 18;
-            continue;
-        }
-        i += 1;
-    }
-    None
-}
-
-/// L2 RCE command-output confirmation (`uid=0(root) gid=0(root)`, `uname -a`, `ipconfig`).
-fn find_rce_command_echo(window: &[u8]) -> Option<Range<usize>> {
-    // POSIX `id`: `uid=<digits>(<user>) gid=<digits>(<group>)`
-    let mut uid_from = 0usize;
-    while let Some(rel) = find_ci(&window[uid_from..], b"uid=") {
-        let pos = uid_from + rel;
-        let tail = &window[pos..window.len().min(pos + 96)];
-        if tail.len() >= 14
-            && tail[4].is_ascii_digit()
-            && tail.contains(&b'(')
-            && contains_ci(tail, b") gid=")
-        {
-            return Some(pos..(pos + 40).min(window.len()));
-        }
-        uid_from = pos + 4;
-    }
-    // Windows `ipconfig` / `dir`
-    let mut ip_from = 0usize;
-    while let Some(rel) = find_ci(&window[ip_from..], b"windows ip configuration") {
-        let pos = ip_from + rel;
-        if contains_ci(&window[pos..window.len().min(pos + 320)], b"ipv4 address") {
-            return Some(pos..(pos + 48).min(window.len()));
-        }
-        ip_from = pos + 24;
-    }
-    if let Some(pos) = find_ci(window, b"volume serial number is ") {
-        return Some(pos..(pos + 36).min(window.len()));
-    }
-    None
 }

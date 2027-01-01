@@ -1,19 +1,23 @@
 # Releases, branches and continuous integration
 
 This document is for anyone who changes WaFi or ships it: how the two
-branches are used, what runs on every push, how a release is made and what
-the release workflow checks, how a fix reaches a release in a hurry, and
-the rules for dependencies and licences. The tests themselves (what each
-layer runs and why) are in [testing.md](testing.md); the build VM and the
-benchmark rigs in [build-and-rigs.md](build-and-rigs.md).
+branches are used, what runs on every push, what happens when `dev` turns
+red, how a release is made (one click) and what the release workflow
+checks, the nightly build of `dev`, how a fix reaches a release in a hurry,
+the rules for dependencies and licences, and the repository settings that
+enforce all of it. The tests themselves (what each layer runs and why) are
+in [testing.md](testing.md); the build VMs and the benchmark rigs in
+[build-and-rigs.md](build-and-rigs.md).
 
 Contents:
 
 - [The two branches](#the-two-branches)
 - [Continuous integration](#continuous-integration)
+- [When dev or the nightly run is red](#when-dev-or-the-nightly-run-is-red)
 - [Versions and the changelog](#versions-and-the-changelog)
 - [Making a release](#making-a-release)
 - [What the release workflow does](#what-the-release-workflow-does)
+- [The nightly build: dev-latest](#the-nightly-build-dev-latest)
 - [Hotfixes](#hotfixes)
 - [Dependency policy](#dependency-policy)
 - [Dependency updates](#dependency-updates)
@@ -24,7 +28,7 @@ Contents:
 
 | Branch | What it is | How it changes |
 | --- | --- | --- |
-| `dev` | The development branch and the repository's default branch: where all work lands. | Developers (and agents) push to it directly, after fetching and rebasing (`git pull --rebase`); never force-pushed, never deleted. Every push runs CI. |
+| `dev` | The development branch and the repository's default branch: where all work lands. | Developers (and agents) push to it directly, after fetching and rebasing (`git pull --rebase`); never force-pushed, never deleted. Every push runs CI, which is the gate. |
 | `main` | Releases only: every commit on it is a released version. | Only through a pull request from `dev` (or, in an emergency, from a `hotfix/*` branch), merged with a **merge commit**. Every merge creates a release. |
 
 `dev` is the default branch for two reasons: GitHub runs scheduled
@@ -35,25 +39,25 @@ happens.
 The release pull request comes from `dev` itself and is merged with a merge
 commit, never squashed or rebased. `main` therefore only ever contains
 `dev`'s own commits plus one merge commit per release: the two branches
-never diverge, nothing has to be merged back after a release, and
+never diverge, nothing has to be merged back after a release, the merge
+commit's files are exactly those of the `dev` commit that CI tested, and
 `git log v0.1.0..dev` lists exactly what is new since a release.
 
 ```mermaid
 flowchart LR
-    work["commits pushed to dev"] --> ci["ci.yml on every push"]
-    work --> prep["prepare-release (by hand):<br/>version + CHANGELOG draft,<br/>one commit on dev"]
-    prep --> pr["pull request dev → main"]
-    pr --> checks{"ci-ok and release-pr green;<br/>CHANGELOG edited"}
-    checks -->|"merge commit"| main["main"]
-    main --> rel["release.yml:<br/>gate, package, holdout,<br/>tag vX.Y.Z, GitHub Release"]
+    work["commits pushed to dev"] --> ci["ci.yml on every push:<br/>ci-ok"]
+    click["prepare-release (one click):<br/>version + CHANGELOG,<br/>one commit on dev"] --> pr["pull request dev → main,<br/>auto-merge on"]
+    ci --> pr
+    pr -->|"ci-ok and release-pr green:<br/>merge commit"| main["main"]
+    main --> rel["release.yml:<br/>tree tested? package,<br/>holdout, tag vX.Y.Z, Release"]
 ```
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs on every push to `dev`, on every pull
-request to `dev` or `main`, by hand (`workflow_dispatch`, on any branch),
-and when the release workflow calls it. Its jobs run side by side on
-GitHub's 4-core runners:
+`.github/workflows/ci.yml` runs on every push to `dev`, to a `hotfix/*`
+branch, on every pull request to `dev` (Dependabot's), by hand on any
+branch (`gh workflow run ci.yml --ref <branch>`, for a branch you want
+tested before it lands), and when the release workflow calls it. Its jobs run side by side on GitHub's 4-core runners:
 
 | Job | What it runs |
 | --- | --- |
@@ -63,22 +67,35 @@ GitHub's 4-core runners:
 | `crs` | the OWASP Core Rule Set's regression corpus, exact pass count |
 | `e2e` | the release gateway end to end: proxying over real TLS, the console in headless Chrome, ACME against Pebble, the XDP filter in a network namespace |
 | `differential` | `tools/compare`: WaFi's code against the crates it replaced, at their normal size |
-| `bench-smoke` | every benchmark runs once, and key benchmarks' instruction counts stay within 15% of the committed baseline |
+| `bench-build` | the benchmarks of `wafi-modsec` and `tools/compare` still compile (the nightly run runs them and compares their instruction counts) |
 | `deny` | `scripts/test/deny.sh`: the [dependency policy](#dependency-policy) |
+| `arm64 (clippy)`, `arm64 (test:base)`, `arm64 (test:waf)` | the release's other architecture on GitHub's arm64 runners: clippy over the workspace, and the tests of the two groups whose crates have NEON kernels |
 | `ci-ok` | passes only when every job above succeeded; a failed, cancelled or skipped job fails it |
 
-`ci-ok` is the one check branch protection requires: adding or renaming a
-job changes nothing in the repository's settings.
+`ci-ok` is the one check of CI that branch protection requires: adding or
+renaming a job changes nothing in the repository's settings.
 
-**Runs that overlap.** On a pull request (and a scratch branch run by
-hand), a new push cancels the run in progress. On `dev` the run in
-progress finishes and only the newest waiting run follows it, so that a
-busy `dev` still gets a verdict instead of a chain of cancelled runs.
+**One run per commit.** A pull request from `dev` to `main` does not run CI
+again. Its head is `dev`'s head, whose push already ran it, and GitHub
+matches a required check to the commit it ran on, whatever event started
+it: the `ci-ok` of the push to `dev` is the pull request's `ci-ok`. The
+release workflow does not run it again either (below).
+
+**Wall time.** The critical path is the slowest test group (`test
+(core)`, about 10 minutes with warm caches, most of it building wafi-core's
+dependents in release mode); `test (rest)` takes about 9, the others 2 to
+6. The benchmarks are only built here: running them and counting their
+instructions took 18 minutes and moved to the nightly run.
+
+**Runs that overlap.** On a pull request or a scratch branch, a new push
+cancels the run in progress. On `dev` the run in progress finishes and
+only the newest waiting run follows it, so that a busy `dev` still gets a
+verdict instead of a chain of cancelled runs.
 
 **Caches.** Each job keeps its build directory between runs
 (`Swatinem/rust-cache`, one key per job); only runs on `dev` save it, and
 every branch reads `dev`'s, so that the repository's 10 GB of cache space
-is not churned by pull requests. The external test data is cached by the
+is not churned by other branches. The external test data is cached by the
 hash of the scripts that fetch it (`testdata-all-…`, `testdata-compare-…`,
 `testdata-crs-tests-…`) and the classifier's model by the file that pins
 it (`guard-model-…`).
@@ -91,9 +108,36 @@ actions pinned to a full commit hash with the version in a comment
 
 The nightly run (`.github/workflows/nightly.yml`, from `dev` every night)
 fuzzes every target, runs the differential tests at twenty times their
-size, compares instruction counts, checks the WAF's detection against its
-baseline, and checks every workspace's dependencies against RustSec's
-advisories fetched that night ([testing.md](testing.md#layer-2-every-night)).
+size, runs the benchmarks and compares their instruction counts, checks
+the WAF's detection against its baseline, checks every workspace's
+dependencies against RustSec's advisories fetched that night
+([testing.md](testing.md#layer-2-every-night)), and publishes
+[`dev-latest`](#the-nightly-build-dev-latest).
+
+## When dev or the nightly run is red
+
+`dev` is shared: a red `dev` stops everyone's next verdict. The rule is to
+fix forward within minutes, or revert the commit that broke it. A red
+nightly run (a fuzzing crash, a differential test that disagrees, a slower
+benchmark, a fall in detection, a new advisory) is a bug found, fixed like
+any other.
+
+`.github/workflows/red-issues.yml` makes both visible. When `ci` or
+`nightly` fails on `dev`, it opens an issue labelled `dev-red` or
+`nightly-red` (or, if one is open, adds a comment to it: there is never a
+second one) with the run's link, the failing jobs, and the commits since
+that workflow's last green run, newest first. For the nightly run it adds
+links to the run's artefacts (the inputs that crashed a fuzz target are
+`fuzz-failures-*`) and, when the differential tests failed, the seed to
+rerun them with (`COMPARE_SEED=<date of the run> COMPARE_SCALE=20`). When
+the workflow passes on `dev` again, it closes its issue with the green
+run's link. A cancelled run (superseded by a newer push) changes nothing.
+The logic is `scripts/dev/red-issue.sh <run id> [--dry-run]`, which can be
+tried on any run of either workflow:
+
+```bash
+scripts/dev/red-issue.sh 52868395813 --dry-run   # prints the issue it would open
+```
 
 ## Versions and the changelog
 
@@ -111,78 +155,93 @@ derive the next version from them.
 
 `CHANGELOG.md` has one section per release, `## [X.Y.Z] - date`, newest
 first. The release's notes on GitHub are that section. It is drafted from
-the commit subjects since the last release (`scripts/release/changelog.py`)
-and then edited by a person in the release pull request.
+the commit subjects since the last release (`scripts/release/changelog.py`,
+grouped by crate or area); edit it before the merge if the release
+deserves better notes than the commit subjects.
 
 ## Making a release
 
-1. **Start it.** In GitHub's Actions tab, run **prepare-release** on `dev`
-   with the version, for example `0.2.0` (or
-   `gh workflow run prepare-release.yml --ref dev -f version=0.2.0`). The
-   workflow runs `scripts/release/prepare.sh 0.2.0`, which:
-   - checks that `v0.2.0` is not tagged and that 0.2.0 is above the latest
-     release;
-   - sets the version in `Cargo.toml` (and in any crate that still sets
-     its own) and updates `Cargo.lock` and the test tools' lock files;
-   - drafts `CHANGELOG.md`'s section for 0.2.0 from the commits since the
-     last release, grouped by crate or area;
-   - commits "Release 0.2.0: the version and the CHANGELOG draft" on
-     `dev`.
+**One click:** in GitHub's Actions tab, run **prepare-release** on `dev`
+with the version, for example `0.2.0`, or:
 
-   It then pushes that commit to `dev` and opens the pull request
-   "Release v0.2.0" from `dev` to `main`. With the `dry-run` box ticked it
-   only shows the commit (on any branch). The same script runs locally:
-   `scripts/release/prepare.sh 0.2.0`, then push and open the pull request
-   yourself.
-2. **Edit the changelog.** The draft lists commit subjects. Rewrite it for
-   someone who runs WaFi: what changed, what they must do (a renamed
-   setting, a new default), related lines merged, internal ones (tests,
-   documents, CI) dropped, and the drafting comment removed. Commit the
-   edit to `dev`; the pull request follows `dev`. Work may go on landing
-   on `dev` meanwhile: it becomes part of this release.
-3. **Wait for the checks.** The pull request needs `ci-ok` (ci.yml on the
-   pull request) and `release-pr`, which runs `scripts/release/check.sh`:
-   the head branch is `dev` (or `hotfix/*`) of this repository, the
-   version is X.Y.Z with no tag yet and above the latest release, no
-   crate sets another version, `Cargo.lock` matches, and `CHANGELOG.md`
-   has the version's section.
+```bash
+gh workflow run prepare-release.yml --ref dev -f version=0.2.0
+```
 
-   A push or pull request made with a workflow's own token starts no
-   workflows (GitHub's rule against loops). If the repository has a
-   `RELEASE_TOKEN` secret (a fine-grained personal access token with
-   *contents* and *pull requests* write on this repository), prepare-release
-   uses it and the checks start at once; otherwise they start with the next
-   push to `dev`, such as the changelog edit in step 2, or when the pull
-   request is closed and reopened.
-4. **Merge** with **Create a merge commit**. The release workflow starts on
-   the push to `main`.
+That is the only step. The workflow:
+
+1. runs `scripts/release/prepare.sh 0.2.0`: checks that `v0.2.0` is not
+   tagged and that 0.2.0 is above the latest release; sets the version in
+   `Cargo.toml` (and in any crate that still sets its own) and updates
+   `Cargo.lock` and the test tools' lock files; drafts `CHANGELOG.md`'s
+   section for 0.2.0; commits "Release 0.2.0: the version and the
+   CHANGELOG draft";
+2. pushes that commit to `dev`, so that `dev` and `main` stay the same;
+3. opens the pull request "Release v0.2.0" from `dev` to `main` and turns
+   on auto-merge with a merge commit;
+4. starts the two required checks on `dev`'s head: `ci-ok` (ci.yml) and
+   `release-pr` (release-pr.yml, `scripts/release/check.sh`: the head is
+   `dev` or `hotfix/*` of this repository, the version is X.Y.Z with no tag
+   yet and above the latest release, no crate sets another version,
+   `Cargo.lock` matches, `CHANGELOG.md` has the version's section);
+5. waits for the merge, which auto-merge makes as soon as both checks
+   pass, and makes sure release.yml runs on it.
+
+With the `dry-run` box ticked it only shows the commit (on any branch). The
+same script runs locally: `scripts/release/prepare.sh 0.2.0`.
+
+**To edit the notes first**, turn auto-merge off on the pull request,
+commit the edit to `dev` (the pull request follows `dev`, and the push
+runs CI), and turn auto-merge on again. Commits pushed to `dev` while the
+pull request is open join the release.
+
+**Why steps 4 and 5 exist.** A push, pull request or merge made with a
+workflow's own token starts no workflows (GitHub's rule against loops),
+and a pull request merged by auto-merge counts as merged by whoever turned
+auto-merge on. So prepare-release starts the checks by hand (a run on
+`dev`'s head counts for the pull request, since checks match by commit),
+and its second job starts release.yml on `main` after the merge (running a
+workflow by hand is the one thing the workflow's token may start). With a
+`RELEASE_TOKEN` secret (a fine-grained personal access token with
+*contents* and *pull requests* write on this repository) every event starts
+its workflows as for a person, and the second job only confirms that
+release.yml started.
 
 ## What the release workflow does
 
-`.github/workflows/release.yml` runs on every push to `main`:
+`.github/workflows/release.yml` runs on every push to `main`, and when
+prepare-release starts it on `main`:
 
 ```mermaid
 flowchart LR
-    v["version:<br/>check.sh, notes<br/>from CHANGELOG"] --> g["gate:<br/>ci.yml on this commit"]
-    g --> p["package:<br/>static musl binaries,<br/>PGO, SHA256SUMS"]
+    v["version:<br/>check.sh, notes,<br/>tree tested?"] -->|"tree differs or untested"| g["gate:<br/>ci.yml"]
+    v -->|"tree = tested dev head"| p
+    g --> p["package (x86_64, aarch64):<br/>static musl binaries, PGO,<br/>image smoke test"]
     p --> h["holdout:<br/>detection on<br/>locked_holdout, totals"]
-    h --> pub["publish:<br/>attestation, tag vX.Y.Z,<br/>GitHub Release"]
+    h --> pub["publish:<br/>SHA256SUMS, image to GHCR,<br/>attestations, tag, GitHub Release"]
 ```
 
 | Job | What it does | Stops the release when |
 | --- | --- | --- |
-| `version` | reads the version, runs `scripts/release/check.sh` again, takes the version's `CHANGELOG.md` section as the release notes | the tag `vX.Y.Z` exists (a version is never released twice), or a check fails |
-| `gate` | the whole of `ci.yml` again, on the exact commit being released | any CI job fails |
-| `package` | `scripts/release/package-gateway.sh`: `wafi-gateway` and `wafi-edge` as fully static musl binaries, `wafi-gateway` with profile-guided optimisation (PGO: an instrumented build replays the CRS regression corpus and other traffic, and the final build is optimised for the paths that traffic took, [performance/tuning.md](../performance/tuning.md) §27), packed with the CRS, systemd units, the installer, example configuration, `LICENSE`, `NOTICE` and `THIRD-PARTY-LICENSES`; then `SHA256SUMS` | the build fails, a binary is not static, or its `memcpy` family is not WaFi's own |
+| `version` | reads the version, runs `scripts/release/check.sh` again, takes the version's `CHANGELOG.md` section as the release notes, and decides whether the gate must run: not when the merge commit's tree (`git rev-parse HEAD^{tree}`) is the tree of the pull request's head (the merge's second parent) and that commit has a successful `ci-ok` from GitHub Actions | the tag `vX.Y.Z` exists (a version is never released twice), or a check fails |
+| `gate` | `ci.yml`, only when the tree was not tested: a hotfix whose tree differs, or a head without `ci-ok` | any CI job fails |
+| `package` | once for x86-64 and once for aarch64, each on a runner of that architecture (so PGO trains natively): `scripts/release/package-gateway.sh`: `wafi-gateway` and `wafi-edge` as fully static musl binaries, built in a container of the `rust:1-alpine` image pinned by digest in `scripts/release/Dockerfile` (so a release build does not change under it; Dependabot proposes new digests), `wafi-gateway` with profile-guided optimisation (PGO: an instrumented build replays the CRS regression corpus and other traffic, and the final build is optimised for the paths that traffic took, [performance/tuning.md](../performance/tuning.md) §27), packed with the CRS, systemd units, the installer, example configuration, `LICENSE`, `NOTICE` and `THIRD-PARTY-LICENSES`; then the container image for the architecture, built from the package and smoke-tested (`scripts/release/image.sh smoke`: it checks a configuration, serves a site and refuses an XSS probe), and the package's checksum | the build fails, a binary is not static, on x86-64 its `memcpy` family is not WaFi's own, or the image does not serve |
 | `holdout` | the WAF's detection on wafi-datasets' `locked_holdout` split (below) | the measurement cannot run |
-| `publish` | a build provenance attestation of the package (`actions/attest-build-provenance`: a signed statement, recorded by GitHub and Sigstore, that this workflow built these files from this commit), the tag `vX.Y.Z` on the commit, and the GitHub Release "WaFi X.Y.Z" with the notes, the holdout totals and the files | the tag appeared meanwhile |
+| `publish` | `SHA256SUMS` of both packages; a build provenance attestation of them (`actions/attest-build-provenance`: a signed statement, recorded by GitHub and Sigstore, that this workflow built these files from this commit); the multi-arch image (`linux/amd64`, `linux/arm64`) pushed to `ghcr.io/<owner>/wafi:X.Y.Z` and `:latest` with its own attestation; the tag `vX.Y.Z` on the commit, and the GitHub Release "WaFi X.Y.Z" with the notes, the holdout totals and the files | the tag appeared meanwhile, or the image push fails |
 
-The `package` job builds three times on a 4-core runner: the plain musl
+Each `package` job builds three times on a 4-core runner (the two run side by side): the plain musl
 build of both binaries, the instrumented build with its training run, and
 the optimised build. In the rehearsal of 2026-12-30 (version 0.1.0) they
-took 12, 10 + 1 and 8 minutes: 32 minutes for the job, 53 for the whole
-workflow (the gate 17, the holdout step 4). The job prints its times in
-the run's summary page; its limit is five hours.
+took 12, 10 + 1 and 8 minutes: PGO adds 19 minutes, and the job takes 32.
+Without the gate (the usual case) a release takes about 40 minutes from
+the merge: `version` under a minute, `package` 32, `holdout` 4, `publish`
+about a minute. The release runs on `main`'s runners and blocks nobody's
+work on `dev`.
+
+The first release, v0.1.0 (run 52864014417, 2026-12-30, still with the
+gate in the workflow), took 51 minutes from the merge to the published
+release: `version` 24 seconds, the gate 16 minutes, `package` 29 (PGO
+included), `holdout` 4, `publish` 11 seconds.
 
 **When a job fails**, fix the cause if it is a defect (on `dev`, then a new
 release pull request: the version is not tagged, so the same version can
@@ -202,11 +261,11 @@ results are deleted on the runner and never uploaded. The totals go into
 the release notes, which are the record of the use; nobody looks at the
 split's records, and no change is made because of its numbers.
 
-**Rehearsal.** Run by hand (`gh workflow run release.yml --ref <branch>`),
-the workflow is a rehearsal on any branch: the same jobs, the holdout job
-on the `val` split instead (spending nothing), and no attestation, tag or
-release. GitHub only offers to run a workflow by hand once the file is on
-the default branch.
+**Rehearsal.** Run by hand on any branch but `main`
+(`gh workflow run release.yml --ref <branch>`), the workflow is a
+rehearsal: the same jobs, the holdout job on the `val` split instead
+(spending nothing), and no attestation, tag or release. Run by hand on
+`main` it is a real release (refused if the version is tagged already).
 
 **Verifying a release's files:**
 
@@ -214,6 +273,19 @@ the default branch.
 sha256sum -c SHA256SUMS
 gh attestation verify wafi-gateway-X.Y.Z-linux-x86_64.tar.gz --repo huangyingting/wafi
 ```
+
+## The nightly build: dev-latest
+
+Every night `nightly.yml` also builds the static package of the `dev`
+commit it tests, without PGO (about 12 minutes), and, when every other job
+of the run passed, publishes it as the pre-release `dev-latest` (after a
+red night the previous one stays): the previous one is deleted with its tag, and
+the new one is marked as a pre-release and never as the latest release.
+Its files are named `wafi-gateway-<version>-dev.<date>.<commit>-linux-x86_64.tar.gz`
+with a `SHA256SUMS`. It is a build of `dev` to try without making a
+release; it is never a `v*` tag and carries no attestation or holdout
+numbers. Run by hand on another branch, the job only builds (the package
+is the run's artifact).
 
 ## Hotfixes
 
@@ -226,9 +298,10 @@ released with the fix.
 1. Branch from the release: `git switch -c hotfix/<name> v0.2.0`.
 2. Fix, with a test; set the patch version and add its `CHANGELOG.md`
    section (`scripts/release/prepare.sh 0.2.1` does both in one commit).
-3. Push the branch and open a pull request from `hotfix/<name>` to `main`;
-   `ci-ok` and `release-pr` check it as any release. Merge with a merge
-   commit; the release follows.
+3. Push the branch (CI runs on `hotfix/*` pushes) and open a pull request
+   from `hotfix/<name>` to `main`; `ci-ok` and `release-pr` check it as
+   any release. Merge with a merge commit; the release follows (its tree
+   is the hotfix head's, tested by that push).
 4. Merge `main` back into `dev` (`git switch dev && git pull && git merge
    origin/main`, resolving the version and changelog in favour of `dev`'s
    next version), push, and delete the hotfix branch.
@@ -279,6 +352,7 @@ Monday:
 | cargo | `/` (the product) | minor and patch updates in one pull request; each major update alone |
 | cargo | `/tools/compare`, `/fuzz`, `/crates/wafi-http/fuzz` | lock files only: those workspaces pin the crates WaFi replaced at the versions it replaced (`=x.y.z`, the differential tests' reference), so the pins stay and everything else moves |
 | github-actions | `/` | minor and patch in one pull request |
+| docker | `/scripts/release` | the image the release binaries are built in (`scripts/release/Dockerfile`, `rust:1-alpine` pinned by digest): a pull request with the new digest when the tag moves |
 | gomod | the Go helpers of the benchmarks and evaluation (`scripts/perf/waf-engine/coraza`, `scripts/perf/proxies/h2attack`, `scripts/eval/perf/connhold`) | minor and patch in one pull request |
 
 Each pull request is labelled `dependencies` and its ecosystem, and checked
@@ -309,19 +383,29 @@ saying where it came from.
 
 ## Repository settings
 
-The workflows assume these settings (applied by the repository's owner):
+The settings the workflows and the branch model assume are code:
+`scripts/dev/github-settings.sh`. It is idempotent (rulesets are found by
+name and updated in place, labels created when missing) and needs `gh`
+logged in as an administrator:
 
-- `dev` is the default branch. A ruleset on `dev`: no deletion, no force
-  push; pushes are allowed without a pull request.
-- A ruleset on `main`: no deletion, no force push; changes only through a
-  pull request, merged with a merge commit (squash and rebase not allowed
-  for this branch); the status checks `ci-ok` and `release-pr` required.
-  Branches need not be up to date before merging: the release pull request
-  is `dev`'s head.
-- Actions may create pull requests (Settings → Actions → General →
-  "Allow GitHub Actions to create and approve pull requests"), for
-  prepare-release when it runs without `RELEASE_TOKEN`.
-- Optionally, the secret `RELEASE_TOKEN` (see [Making a
-  release](#making-a-release), step 3).
-- The labels Dependabot applies: `dependencies`, `rust`, `github-actions`,
-  `go`.
+```bash
+scripts/dev/github-settings.sh --dry-run   # prints every API call it would make
+scripts/dev/github-settings.sh --apply     # makes them
+```
+
+| Setting | Value | Why |
+| --- | --- | --- |
+| default branch | `dev` | scheduled workflows and Dependabot's security updates run on it |
+| merge methods | merge commits only (no squash, no rebase); auto-merge allowed | `main` only gains `dev`'s commits; prepare-release turns auto-merge on |
+| delete head branches after merge | off | the release pull request's head is `dev` itself |
+| workflow token | read-only by default; may open pull requests | least privilege; prepare-release opens the release pull request |
+| ruleset `dev` | no deletion, no force push; direct pushes allowed | work lands by push; history is never rewritten |
+| ruleset `main (releases)` | no deletion, no force push; changes only by a pull request merged with a merge commit; required checks `ci-ok` and `release-pr`, both from GitHub Actions; not required to be up to date | releases only; `main`'s merge commits are never on `dev`, so "up to date" could never hold |
+| ruleset `release tags` | `v*` tags are never deleted or moved | a release stays what was published |
+| ruleset `retired branch names` | `security/review` cannot be created | the development branch's old name; an old clone's push would bring it back |
+| bypass | repository administrators may bypass `dev`, `main` and the tags | the owner can recover, as "enforce for admins: off" allowed |
+| labels | `dependencies`, `rust`, `github-actions`, `go`, `docker`, `dev-red`, `nightly-red` | applied by Dependabot and red-issues.yml |
+
+Optionally, the secret `RELEASE_TOKEN` (see
+[Making a release](#making-a-release)) makes every release step start its
+workflows directly.

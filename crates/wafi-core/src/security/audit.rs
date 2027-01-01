@@ -2,16 +2,25 @@
 //! limit, ban, challenge, WAF detection, logged rule match). Records pass
 //! through a bounded channel; when it is full they are dropped and counted,
 //! so auditing never slows requests down.
+//!
+//! Credential headers are not written, nor is the value of a parameter or
+//! header whose name says it holds a secret ([`is_secret_name`]). Operators
+//! add names and patterns of their own with `[security.redact]`
+//! ([`RedactConfig`]).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use serde::Serialize;
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use wafi_http_types::{HeaderMap, Uri};
 
 use super::RequestContext;
+use super::detectors::{self, Detector};
 
 /// Header values never written to the audit log.
 const REDACTED: &[&str] = &[
@@ -24,14 +33,383 @@ const REDACTED: &[&str] = &[
     "x-functions-key",
     "ocp-apim-subscription-key",
 ];
+/// Request headers that hold a URL.
+const URL_HEADERS: &[&str] = &[
+    "referer",
+    "x-original-url",
+    "x-rewrite-url",
+    "x-original-uri",
+    "x-forwarded-uri",
+];
+const REDACTION: &str = "[redacted]";
 const MAX_VALUE: usize = 512;
 const MAX_HEADERS: usize = 64;
+/// Longest `detail` searched by `[security.redact]` patterns; more is cut.
+const MAX_DETAIL: usize = 4096;
+const MAX_REDACT_NAMES: usize = 64;
+const MAX_REDACT_PATTERNS: usize = 32;
+const MAX_PATTERN_BYTES: usize = 1024;
+
+/// Whether a parameter, header or field of this name holds a secret. Only
+/// letters and digits count, so `api_key`, `Api-Key` and `apiKey` are one.
+pub(crate) fn is_secret_name(name: &str) -> bool {
+    const PARTS: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "pwd",
+        "secret",
+        "token",
+        "apikey",
+        "accesskey",
+        "privatekey",
+        "authkey",
+        "signature",
+        "credential",
+        "assertion",
+        "jwt",
+        "sessionid",
+        "sessid",
+    ];
+    // Too common inside other words to match anywhere (`monkey`, `design`).
+    const WHOLE: &[&str] = &[
+        "pass",
+        "key",
+        "sig",
+        "auth",
+        "authorization",
+        "cookie",
+        "session",
+        "otp",
+    ];
+    let name = normalized(name);
+    WHOLE.contains(&name.as_str()) || PARTS.iter().any(|p| name.contains(p))
+}
+
+/// A name as secrets are compared: its letters and digits, in lower case.
+fn normalized(name: &str) -> String {
+    name.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Append `part`, the parameters between two `&`, with a secret's value
+/// redacted. `;` and `#` start a parameter for some readers and belong to
+/// the value for others, so the value runs to the end of `part`.
+fn push_redacted(out: &mut String, part: &str, secret: &dyn Fn(&str) -> bool) {
+    let mut at = 0;
+    for pair in part.split([';', '#']) {
+        if let Some((name, _)) = pair.split_once('=')
+            && at + name.len() + 1 < part.len()
+        {
+            let name_end = at + name.len();
+            let name = wafi_common::codec::percent::decode_form_part(name.as_bytes());
+            if secret(&String::from_utf8_lossy(&name)) {
+                out.push_str(&part[..=name_end]);
+                out.push_str(REDACTION);
+                return;
+            }
+        }
+        at += pair.len() + 1;
+    }
+    out.push_str(part);
+}
+
+fn redact_query(query: &str, secret: &dyn Fn(&str) -> bool) -> String {
+    let mut out = String::with_capacity(query.len());
+    for (i, part) in query.split('&').enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        push_redacted(&mut out, part, secret);
+    }
+    out
+}
+
+/// [`redact_path`] for the logs beside the audit log, without a copy of a
+/// path that has no parameter.
+pub(crate) fn redacted_path(path: &str) -> Cow<'_, str> {
+    if path.contains(';') {
+        Cow::Owned(redact_path(path, &is_secret_name))
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
+/// [`redacted_path`], and as `[security.redact]` says.
+pub(crate) fn redacted_path_with<'a>(path: &'a str, redactor: Option<&Redactor>) -> Cow<'a, str> {
+    let path = redacted_path(path);
+    match redactor {
+        Some(redactor) => redactor.path(path),
+        None => path,
+    }
+}
+
+/// `path` with its secret matrix parameters (`;jsessionid=...`) redacted.
+fn redact_path(path: &str, secret: &dyn Fn(&str) -> bool) -> String {
+    let mut out = String::with_capacity(path.len());
+    for (i, segment) in path.split('/').enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        match segment.split_once(';') {
+            Some((head, params)) => {
+                out.push_str(head);
+                out.push(';');
+                push_redacted(&mut out, params, secret);
+            }
+            None => out.push_str(segment),
+        }
+    }
+    out
+}
+
+fn redact_url(url: &str, secret: &dyn Fn(&str) -> bool) -> String {
+    match url.find(['?', '#']) {
+        Some(i) => format!(
+            "{}{}{}",
+            redact_path(&url[..i], secret),
+            &url[i..=i],
+            redact_query(&url[i + 1..], secret)
+        ),
+        None => redact_path(url, secret),
+    }
+}
+
+/// `[security.redact]`: what else is kept out of the events, for the audit
+/// log, the console's recent events and the exporters, and out of the paths
+/// (and patterns' matches in the user agent) of the request log, the "WAF
+/// match" line, rule statistics and trace spans.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RedactConfig {
+    /// Parameter, path parameter and header names whose values are secrets,
+    /// compared by their letters and digits, any case.
+    pub names: Vec<String>,
+    /// Built-in personal-data and credential detectors, by name or group
+    /// (`secrets`, `pii`, `default`, `all`); their matches are redacted.
+    pub detectors: Vec<String>,
+    /// Regular expressions of the operator's own, redacted where they match.
+    pub patterns: Vec<String>,
+}
+
+impl RedactConfig {
+    /// `None` when nothing is configured.
+    pub(crate) fn compile(&self) -> anyhow::Result<Option<Redactor>> {
+        if self.names.is_empty() && self.detectors.is_empty() && self.patterns.is_empty() {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            self.names.len() <= MAX_REDACT_NAMES,
+            "names: at most {MAX_REDACT_NAMES}"
+        );
+        anyhow::ensure!(
+            self.patterns.len() <= MAX_REDACT_PATTERNS,
+            "patterns: at most {MAX_REDACT_PATTERNS}"
+        );
+        let names = self
+            .names
+            .iter()
+            .map(|n| {
+                let name = normalized(n);
+                anyhow::ensure!(!name.is_empty(), "name {n:?} has no letter or digit");
+                Ok(name)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        // `by_names` reads an empty list as the default set.
+        let mut found = if self.detectors.is_empty() {
+            Vec::new()
+        } else {
+            detectors::by_names(&self.detectors).context("detectors")?
+        };
+        for (i, pattern) in self.patterns.iter().enumerate() {
+            anyhow::ensure!(
+                pattern.len() <= MAX_PATTERN_BYTES,
+                "patterns: at most {MAX_PATTERN_BYTES} bytes each"
+            );
+            let name = format!("pattern{}", i + 1);
+            found.push(detectors::custom(&name, pattern, detectors::Class::Secret)?);
+        }
+        Ok(Some(Redactor {
+            names,
+            detectors: found,
+        }))
+    }
+}
+
+/// The compiled `[security.redact]`, applied to an event already redacted by
+/// the built-in names. Its patterns are regular expressions of the `regex`
+/// crate, linear in the text.
+pub(crate) struct Redactor {
+    names: Vec<String>,
+    detectors: Vec<Detector>,
+}
+
+impl Redactor {
+    /// Whether the operator listed this name.
+    pub(crate) fn named(&self, name: &str) -> bool {
+        self.names.contains(&normalized(name))
+    }
+
+    /// Whether `text` (an object a message quotes) holds a listed name.
+    pub(crate) fn mentions(&self, text: &str) -> bool {
+        let text = normalized(text);
+        self.names.iter().any(|n| text.contains(n.as_str()))
+    }
+
+    /// `path` as the logs beside the audit log show it; a copy only when
+    /// something is redacted.
+    pub(crate) fn path<'a>(&self, path: Cow<'a, str>) -> Cow<'a, str> {
+        let path = if !self.names.is_empty() && path.contains(';') {
+            Cow::Owned(redact_path(&path, &|n| self.named(n)))
+        } else {
+            path
+        };
+        if self.detectors.is_empty()
+            || !(self.matches(&path) || path.split('/').any(|s| self.matches_decoded(s)))
+        {
+            return path;
+        }
+        let mut path = path.into_owned();
+        self.scrub_path(&mut path);
+        Cow::Owned(path)
+    }
+
+    fn apply(&self, event: &mut SecurityEvent) {
+        let named = |n: &str| self.names.contains(&normalized(n));
+        if !self.names.is_empty() {
+            event.path = redact_path(&event.path, &named);
+            event.query = event.query.take().map(|q| redact_query(&q, &named));
+        }
+        for (name, value) in &mut event.headers {
+            if named(name) {
+                *value = REDACTION.into();
+                continue;
+            }
+            if URL_HEADERS.contains(&name.as_str()) {
+                if !self.names.is_empty() {
+                    *value = redact_url(value, &named);
+                }
+                self.scrub_url(value);
+            } else {
+                self.scrub(value);
+            }
+        }
+        if self.detectors.is_empty() {
+            return;
+        }
+        self.scrub_path(&mut event.path);
+        if let Some(query) = &mut event.query {
+            self.scrub_query(query);
+        }
+        self.scrub(&mut event.host);
+        if let Some(agent) = &mut event.user_agent {
+            self.scrub(agent);
+        }
+        if let Some(detail) = &mut event.detail {
+            detail.truncate(detail.floor_char_boundary(MAX_DETAIL));
+            self.scrub(detail);
+        }
+    }
+
+    fn matches(&self, text: &str) -> bool {
+        !detectors::scan(&self.detectors, text).is_empty()
+    }
+
+    /// Whether a path segment matches as it decodes.
+    fn matches_decoded(&self, segment: &str) -> bool {
+        segment.contains('%') && {
+            let bytes = wafi_common::codec::percent::decode(segment.as_bytes());
+            self.matches(&String::from_utf8_lossy(&bytes))
+        }
+    }
+
+    /// Redact what the patterns find in `text`.
+    pub(crate) fn scrub(&self, text: &mut String) {
+        let found = detectors::scan(&self.detectors, text);
+        if !found.is_empty() {
+            *text = detectors::redact(text, &found);
+        }
+    }
+
+    /// [`Self::scrub`], and each segment as it decodes.
+    fn scrub_path(&self, path: &mut String) {
+        self.scrub(path);
+        if path.split('/').any(|s| self.matches_decoded(s)) {
+            *path = path
+                .split('/')
+                .map(|s| {
+                    if self.matches_decoded(s) {
+                        REDACTION
+                    } else {
+                        s
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+        }
+    }
+
+    /// Each parameter as it decodes: a match redacts its value, or all of it
+    /// when the name holds one.
+    fn scrub_query(&self, query: &mut String) {
+        let text = |s: &str| {
+            let bytes = wafi_common::codec::percent::decode_form_part(s.as_bytes());
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        let mut out = String::with_capacity(query.len());
+        for (i, part) in query.split('&').enumerate() {
+            if i > 0 {
+                out.push('&');
+            }
+            let (name, value) = match part.split_once('=') {
+                Some((name, value)) => (Some(name), value),
+                None => (None, part),
+            };
+            let decoded = match name {
+                Some(name) => format!("{}={}", text(name), text(value)),
+                None => text(value),
+            };
+            if !self.matches(&decoded) {
+                out.push_str(part);
+                continue;
+            }
+            if let Some(name) = name
+                && !self.matches(&text(name))
+            {
+                out.push_str(name);
+                out.push('=');
+            }
+            out.push_str(REDACTION);
+        }
+        *query = out;
+    }
+
+    fn scrub_url(&self, url: &mut String) {
+        if self.detectors.is_empty() {
+            return;
+        }
+        match url.find(['?', '#']) {
+            Some(i) => {
+                let mut query = url.split_off(i + 1);
+                let mark = url.pop().unwrap_or('?');
+                self.scrub_path(url);
+                self.scrub_query(&mut query);
+                url.push(mark);
+                url.push_str(&query);
+            }
+            None => self.scrub_path(url),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct SecurityEvent {
     pub ts: f64,
     pub request_id: String,
-    /// block | rate_limit | ban | challenge | detect | log | dry_run | allow
+    /// block | rate_limit | ban | challenge | detect | log | dry_run | allow;
+    /// on tap sites would_block | would_challenge for the refusals
     pub action: String,
     /// rule | waf | ban | auto_ban | origin | ip_rate | admin | ...
     pub source: String,
@@ -72,6 +450,19 @@ pub struct SecurityEvent {
     pub headers: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// A tap site's mirrored request: nothing was refused, so a refusal is
+    /// `would_block`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tap: bool,
+}
+
+/// A tap site refuses nothing: what inline traffic would be refused for.
+fn tapped(action: &str) -> &str {
+    match action {
+        "block" | "ban" | "rate_limit" => "would_block",
+        "challenge" => "would_challenge",
+        other => other,
+    }
 }
 
 fn clip(s: &str) -> String {
@@ -95,10 +486,15 @@ impl SecurityEvent {
         let mut redacted = BTreeMap::new();
         for (name, value) in headers.iter().take(MAX_HEADERS) {
             let n = name.as_str();
-            let v = if REDACTED.contains(&n) {
-                "[redacted]".to_string()
+            let v = if REDACTED.contains(&n) || is_secret_name(n) {
+                REDACTION.to_string()
             } else {
-                clip(&String::from_utf8_lossy(value.as_bytes()))
+                let v = clip(&String::from_utf8_lossy(value.as_bytes()));
+                if URL_HEADERS.contains(&n) {
+                    clip(&redact_url(&v, &is_secret_name))
+                } else {
+                    v
+                }
             };
             redacted
                 .entry(n.to_string())
@@ -111,7 +507,8 @@ impl SecurityEvent {
         Self {
             ts: wafi_common::util::unix_now(),
             request_id: ctx.request_id.clone(),
-            action: action.into(),
+            action: if ctx.tap { tapped(action) } else { action }.into(),
+            tap: ctx.tap,
             source: source.into(),
             status,
             client_ip: ctx.ip.to_string(),
@@ -120,8 +517,12 @@ impl SecurityEvent {
             site: ctx.site.clone(),
             host: ctx.host.clone(),
             method: method.into(),
-            path: clip(uri.path()),
-            query: uri.query().map(clip),
+            // Clipped first, which bounds the work: a value kept by the
+            // clip has its name before it.
+            path: clip(&redact_path(&clip(uri.path()), &is_secret_name)),
+            query: uri
+                .query()
+                .map(|q| clip(&redact_query(&clip(q), &is_secret_name))),
             user_agent: headers
                 .get(wafi_http_types::header::USER_AGENT)
                 .map(|v| clip(&String::from_utf8_lossy(v.as_bytes()))),
@@ -148,7 +549,10 @@ pub struct AuditLog {
     tx: Option<mpsc::Sender<SecurityEvent>>,
     dropped: wafi_common::metrics::IntCounter,
     /// The latest events, for the console (with or without a log file).
-    recent: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<SecurityEvent>>>,
+    recent: Arc<std::sync::Mutex<std::collections::VecDeque<SecurityEvent>>>,
+    /// The last day's counts and sample, for the console.
+    analytics: Arc<std::sync::Mutex<super::analytics::Analytics>>,
+    redactor: Option<Arc<Redactor>>,
 }
 
 /// Events kept in memory for the console.
@@ -160,6 +564,27 @@ impl AuditLog {
             tx: None,
             dropped,
             recent: Default::default(),
+            analytics: Default::default(),
+            redactor: None,
+        }
+    }
+
+    /// The compiled `[security.redact]`, for the other logs.
+    pub(crate) fn redactor(&self) -> Option<Arc<Redactor>> {
+        self.redactor.clone()
+    }
+
+    /// A path for the logs beside this one ([`redacted_path_with`]).
+    pub(crate) fn redacted_path<'a>(&self, path: &'a str) -> Cow<'a, str> {
+        redacted_path_with(path, self.redactor.as_deref())
+    }
+
+    /// A contract violation's reason for this log, without the values of
+    /// secrets, the operator's names among them.
+    pub(crate) fn violation_detail(&self, violation: &crate::api::ContractDeviation) -> String {
+        match &self.redactor {
+            Some(redactor) => violation.audit_reason_with(redactor).into_owned(),
+            None => violation.audit_reason().to_string(),
         }
     }
 
@@ -180,14 +605,40 @@ impl AuditLog {
             .collect()
     }
 
-    /// Write events to `path` (JSON lines) and/or hand them to exporters.
+    /// The sampled events of the last day that `keep` keeps, newest first.
+    pub fn sampled(
+        &self,
+        limit: usize,
+        keep: impl Fn(&SecurityEvent) -> bool,
+    ) -> Vec<SecurityEvent> {
+        self.analytics
+            .lock()
+            .unwrap()
+            .sampled(wafi_common::util::unix_now(), limit, keep)
+    }
+
+    /// Counts over the last `hours` ([`super::analytics`]).
+    pub fn analytics(&self, hours: u64, site: Option<&str>) -> wafi_common::json::Value {
+        self.analytics
+            .lock()
+            .unwrap()
+            .report(wafi_common::util::unix_now(), hours, site)
+    }
+
+    /// Write events to `path` (JSON lines) and/or hand them to exporters,
+    /// redacted as `redact` says besides the built-in names.
     pub fn spawn(
         path: Option<PathBuf>,
         exporters: super::export::Exporters,
+        redact: &RedactConfig,
         dropped: wafi_common::metrics::IntCounter,
     ) -> anyhow::Result<Self> {
+        let redactor = redact.compile().context("security.redact")?.map(Arc::new);
         if path.is_none() && exporters.is_empty() {
-            return Ok(Self::disabled(dropped));
+            return Ok(Self {
+                redactor,
+                ..Self::disabled(dropped)
+            });
         }
         if let Some(dir) = path.as_ref().and_then(|p| p.parent()) {
             std::fs::create_dir_all(dir)?;
@@ -201,7 +652,7 @@ impl AuditLog {
                 for event in std::iter::once(first)
                     .chain(std::iter::from_fn(|| rx.try_recv().ok()).take(511))
                 {
-                    let event = std::sync::Arc::new(event);
+                    let event = Arc::new(event);
                     exporters.send(&event);
                     if path.is_some()
                         && wafi_common::json::to_writer(&mut buf, event.as_ref()).is_ok()
@@ -231,16 +682,25 @@ impl AuditLog {
             tx: Some(tx),
             dropped,
             recent: Default::default(),
+            analytics: Default::default(),
+            redactor,
         })
     }
 
-    pub fn record(&self, event: SecurityEvent) {
+    pub fn record(&self, mut event: SecurityEvent) {
+        if let Some(redactor) = &self.redactor {
+            redactor.apply(&mut event);
+        }
         {
             let mut recent = self.recent.lock().unwrap();
             if recent.len() == RECENT {
                 recent.pop_front();
             }
             recent.push_back(event.clone());
+        }
+        // Traffic's events, not operators' own actions.
+        if event.source != "admin" {
+            self.analytics.lock().unwrap().add(&event);
         }
         if let Some(tx) = &self.tx
             && tx.try_send(event).is_err()
@@ -279,5 +739,205 @@ mod tests {
         assert_eq!(event.headers["x-multi"], "a, b");
         assert!(event.headers["x-long"].len() <= MAX_VALUE);
         assert_eq!(event.query.as_deref(), Some("user=x"));
+    }
+
+    fn event(uri: &str, headers: &HeaderMap) -> SecurityEvent {
+        let ctx = RequestContext::default();
+        let uri: Uri = uri.parse().unwrap();
+        SecurityEvent::new(&ctx, "GET", &uri, headers, "block", "rule", 403)
+    }
+
+    #[test]
+    fn redacts_secret_parameters_and_keeps_the_rest() {
+        let headers = HeaderMap::new();
+        for (query, want) in [
+            (
+                "q=1'+OR+1=1&password=hunter2&page=2",
+                "q=1'+OR+1=1&password=[redacted]&page=2",
+            ),
+            // Any case and spelling of the name, encoded or nested.
+            (
+                "Access-Token=a&API_KEY=b&apiKey=c",
+                "Access-Token=[redacted]&API_KEY=[redacted]&apiKey=[redacted]",
+            ),
+            (
+                "pass%77ord=a&user%5Bpwd%5D=b",
+                "pass%77ord=[redacted]&user%5Bpwd%5D=[redacted]",
+            ),
+            (
+                "token=a&x=1&token=b",
+                "token=[redacted]&x=1&token=[redacted]",
+            ),
+            // `;` before a secret and inside one, `=` inside one.
+            (
+                "a=1;sig=abc&password=x;y&z=2",
+                "a=1;sig=[redacted]&password=[redacted]&z=2",
+            ),
+            ("key=a=b&monkey=banana", "key=[redacted]&monkey=banana"),
+            (
+                "token=&secret&keyword=x&sort=asc",
+                "token=&secret&keyword=x&sort=asc",
+            ),
+        ] {
+            let got = event(&format!("/s?{query}"), &headers).query;
+            assert_eq!(got.as_deref(), Some(want), "{query}");
+        }
+    }
+
+    #[test]
+    fn redacts_secrets_in_paths_and_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "referer",
+            "https://a.test/r;jsessionid=S1?next=/x&code=1&token=S2#access_token=S3"
+                .parse()
+                .unwrap(),
+        );
+        headers.insert("x-original-url", "/a?client_secret=S4".parse().unwrap());
+        headers.insert("x-csrf-token", "S5".parse().unwrap());
+        headers.insert("x-amz-security-token", "S6".parse().unwrap());
+        headers.insert("sec-websocket-key", "dGhl".parse().unwrap());
+        let event = event("/app;jsessionid=S7/b;v=2?x=1", &headers);
+        assert_eq!(event.path, "/app;jsessionid=[redacted]/b;v=2");
+        assert_eq!(
+            event.headers["referer"],
+            "https://a.test/r;jsessionid=[redacted]?next=/x&code=1&token=[redacted]"
+        );
+        assert_eq!(
+            event.headers["x-original-url"],
+            "/a?client_secret=[redacted]"
+        );
+        assert_eq!(event.headers["x-csrf-token"], REDACTION);
+        assert_eq!(event.headers["sec-websocket-key"], "dGhl");
+        let json = wafi_common::json::to_string(&event).unwrap();
+        for s in 1..=7 {
+            assert!(!json.contains(&format!("S{s}")), "S{s}: {json}");
+        }
+    }
+
+    #[test]
+    fn a_secret_cut_by_the_clip_stays_redacted() {
+        let headers = HeaderMap::new();
+        for pad in 480..MAX_VALUE + 8 {
+            let uri = format!("/s?{}&password=hunter2hunter2", "a".repeat(pad));
+            let query = event(&uri, &headers).query.unwrap();
+            assert!(query.len() <= MAX_VALUE && !query.contains("hunter"));
+        }
+        let uri = format!("/s?{}", "token=abcdef&".repeat(2000));
+        let query = event(&uri, &headers).query.unwrap();
+        assert!(query.len() <= MAX_VALUE && !query.contains("abc"));
+    }
+
+    fn redactor(config: &str) -> anyhow::Result<Option<Redactor>> {
+        wafi_common::json::from_str::<RedactConfig>(config)?.compile()
+    }
+
+    #[test]
+    fn configured_names_and_patterns_are_redacted_before_events_are_kept() {
+        let redact: RedactConfig = wafi_common::json::from_str(
+            r#"{"names": ["Code", "x-ticket"], "detectors": ["credit_card", "jwt", "private_key"],
+                "patterns": ["/reset/[0-9a-f]{8,}", "ACME-[0-9]{6}"]}"#,
+        )
+        .unwrap();
+        let log = AuditLog {
+            redactor: redact.compile().unwrap().map(Arc::new),
+            ..AuditLog::disabled(counter())
+        };
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.c2lnbmF0dXJl";
+        let mut headers = HeaderMap::new();
+        headers.insert("x-ticket", "T1".parse().unwrap());
+        headers.insert("x-note", "card 4111 1111 1111 1111 ok".parse().unwrap());
+        headers.insert(
+            "referer",
+            "https://a.test/cb;code=C1?code=C2&next=ACME%2D123456&x=1"
+                .parse()
+                .unwrap(),
+        );
+        headers.insert("user-agent", format!("probe {jwt}").parse().unwrap());
+        let uri = "/reset/0123456789abcdef/%41CME-654321/x;code=C3?code=C4&c=4111%201111%201111%201111&q=1+OR+1=1&ACME-222222=1";
+        let ctx = RequestContext::default();
+        let event = SecurityEvent::new(
+            &ctx,
+            "GET",
+            &uri.parse().unwrap(),
+            &headers,
+            "block",
+            "rule",
+            403,
+        )
+        .detail("-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAK\n-----END RSA PRIVATE KEY----- and ACME-333333");
+        log.record(event);
+        let event = log.recent(1, |_| true).remove(0);
+        assert_eq!(
+            event.path,
+            "[REDACTED:pattern1]/[redacted]/x;code=[redacted]"
+        );
+        assert_eq!(
+            event.query.as_deref(),
+            Some("code=[redacted]&c=[redacted]&q=1+OR+1=1&[redacted]")
+        );
+        assert_eq!(event.headers["x-ticket"], REDACTION);
+        assert_eq!(event.headers["x-note"], "card [REDACTED:credit_card] ok");
+        assert_eq!(
+            event.headers["referer"],
+            "https://a.test/cb;code=[redacted]?code=[redacted]&next=[redacted]&x=1"
+        );
+        assert_eq!(event.headers["user-agent"], "probe [REDACTED:jwt]");
+        assert_eq!(event.user_agent.as_deref(), Some("probe [REDACTED:jwt]"));
+        assert_eq!(
+            event.detail.as_deref(),
+            Some("[REDACTED:private_key] and [REDACTED:pattern2]")
+        );
+    }
+
+    #[test]
+    fn the_other_logs_redact_as_configured_too() {
+        let redactor = redactor(r#"{"names": ["ssn"], "patterns": ["ACME-[0-9]{6}"]}"#)
+            .unwrap()
+            .unwrap();
+        let shown = |path: &str| redacted_path_with(path, Some(&redactor)).into_owned();
+        assert_eq!(
+            shown("/a;ssn=123;v=1/%41CME-654321/ACME-222222"),
+            "/a;ssn=[redacted]/[redacted]/[REDACTED:pattern1]"
+        );
+        assert_eq!(shown("/a;jsessionid=S1"), "/a;jsessionid=[redacted]");
+        assert!(matches!(
+            redacted_path_with("/a/b%20c", Some(&redactor)),
+            Cow::Borrowed(_)
+        ));
+        let record = crate::reqlog::RequestRecord {
+            endpoint: "a.test/u;ssn=9".into(),
+            user_agent: Some("probe ACME-111111".into()),
+            ..Default::default()
+        };
+        assert_eq!(shown(&record.endpoint), "a.test/u;ssn=[redacted]");
+        let mut agent = record.user_agent.unwrap();
+        redactor.scrub(&mut agent);
+        assert_eq!(agent, "probe [REDACTED:pattern1]");
+    }
+
+    #[test]
+    fn redaction_is_off_by_default_and_checked_at_load() {
+        assert!(redactor("{}").unwrap().is_none());
+        for bad in [
+            r#"{"names": ["--"]}"#,
+            r#"{"detectors": ["nope"]}"#,
+            r#"{"patterns": ["("]}"#,
+            r#"{"patterns": ["a{1000}{1000}{1000}"]}"#,
+            r#"{"other": 1}"#,
+        ] {
+            assert!(redactor(bad).is_err(), "{bad}");
+        }
+        let many = format!(r#"{{"patterns": [{}"x"]}}"#, "\"x\",".repeat(32));
+        assert!(redactor(&many).is_err());
+        let long = format!(
+            r#"{{"patterns": ["{}"]}}"#,
+            "x".repeat(MAX_PATTERN_BYTES + 1)
+        );
+        assert!(redactor(&long).is_err());
+    }
+
+    fn counter() -> wafi_common::metrics::IntCounter {
+        wafi_common::metrics::IntCounter::new("dropped", "dropped").unwrap()
     }
 }

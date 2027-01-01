@@ -87,17 +87,12 @@ Ordered by what to do first. "Both" means v3 and Coraza implement it.
 
 Done but for `ctl:debugLogLevel`, which comes with the debug log (section 5).
 Coraza's own engine tests (`testing/engine`, 165 profiles, 462 stages) run
-against this engine in the gates' suites step (`fetch.sh coraza`); 113
-stages fail, each profile listed in
-`crates/wafi-modsec/tests/data/ext_coraza_engine.known`: 76 are the
-deviations below (22 of them `block` without SecDefaultAction), 37 are gaps
-(issue #107): a chain started by SecAction, a trailing or leading blank of an
-operator's argument, `msg:'x' deny` without a comma, skipAfter to a quoted
-marker, `@pm` capture and TX.1-9, RULE:severity in chains, setenv and
-setvar corners, FULL_REQUEST header lines, XML:/* trimmed, multipart
-`filename*` charset, @restpath on a CONNECT target, regex keys with `\x{..}`,
-non-UTF-8 exclusion names, and @validateSchema with SecArgumentsLimit
-(issue #104).
+against this engine in the gates' suites step (`fetch.sh coraza`); 96 stages
+fail, each profile listed in
+`crates/wafi-modsec/tests/data/ext_coraza_engine.known`: 94 are the
+deviations below (most of them `block` without SecDefaultAction), and two are
+gaps (issue #107): `@restpath` on a CONNECT target with a path, and XML:/*
+values, which are trimmed, so a rule does not see a leading line break.
 
 ### 2. GEO and `@geoLookup`, `@rbl` (issue #102)
 
@@ -130,7 +125,7 @@ and unused (v3 uses it only for its own temporary files).
 
 ### 5. ModSecurity audit and debug logs (both) (issue #105)
 
-Done: the audit log as v3 writes it (`engine/audit.rs`, `engine/transaction/audit.rs`): SecAuditEngine (On, RelevantOnly, Off), SecAuditLog, SecAuditLog2, SecAuditLogParts (A to K, Z), SecAuditLogType Serial and Concurrent (Parallel), SecAuditLogFormat Native and JSON, SecAuditLogStorageDir, SecAuditLogRelevantStatus (PCRE syntax, look-ahead included), SecAuditLogDirMode, SecAuditLogFileMode and SecAuditLogPrefix, with `ctl:auditEngine` and `ctl:auditLogParts`. A record is kept as v3 keeps it: with the engine On, or RelevantOnly and a relevant status or a message for the audit log. The parts and fields are v3's, the match text (`Matched "Operator ...`) included; times are UTC; the match reference (offsets) is empty. Files open when the rules load (a path that cannot be written fails the load); a concurrent record is a file under the storage directory, named by time and unique id (cut to safe characters), with an index line. Not done: v3's HTTPS type (refused at load), the debug log (SecDebugLog, SecDebugLogLevel, `ctl:debugLogLevel`, accepted and ignored). The gateway keeps its own log as well.
+Done: the audit log as v3 writes it (`engine/audit.rs`, `engine/transaction/audit.rs`): SecAuditEngine (On, RelevantOnly, Off), SecAuditLog, SecAuditLog2, SecAuditLogParts (A to K, Z), SecAuditLogType Serial and Concurrent (Parallel), SecAuditLogFormat Native and JSON, SecAuditLogStorageDir, SecAuditLogRelevantStatus (PCRE syntax, look-ahead included), SecAuditLogDirMode, SecAuditLogFileMode and SecAuditLogPrefix, with `ctl:auditEngine` and `ctl:auditLogParts`. A record is kept as v3 keeps it: with the engine On, or RelevantOnly and a relevant status or a message for the audit log. The parts and fields are v3's, the match text (`Matched "Operator ...`) included; times are UTC; the match reference (offsets) is empty. Files open when the rules load (a path that cannot be written fails the load); a concurrent record is a file under the storage directory, named by time and unique id (cut to safe characters), with an index line. The `sanitise*` actions (ModSecurity v2's; v3 and Coraza lack them: `sanitiseArg`, `sanitiseMatched`, `sanitiseMatchedBytes`, `sanitiseRequestHeader`, `sanitiseResponseHeader`, also spelt `sanitize`) mask the named or matched values in the record. Not done: v3's HTTPS type (refused at load), the debug log (SecDebugLog, SecDebugLogLevel, `ctl:debugLogLevel`, accepted and ignored). The gateway keeps its own log as well.
 
 ### 6. PCRE-only regular expressions (v3) (issue #106)
 
@@ -145,15 +140,14 @@ v3's `test/` directory, as v3's runner does), XPath. Left:
 | Gap | Suite cases |
 | --- | --- |
 | Directives v3 refuses at load ("not yet supported"), which this engine accepts and ignores: SecConnEngine, SecHash\*, SecGsbLookupDb, SecGuardianLog, SecContentInjection, SecStream\*BodyInspection, SecRuleInheritance, SecRulePerfTime, SecSensorId, SecServerSignature, SecCacheTransformations, SecChrootDir, SecCookieV0Separator, SecStatusEngine, SecInterceptOnError, SecConn\*StateLimit, SecDisableBackendCompression | none fails |
-| A quoted operator argument that spans lines (a CR LF inside the quotes) | 1 |
 | XPath: axes other than child, descendant, descendant-or-self, self, parent and attribute; arithmetic (such an expression selects nothing and is reported at load) | none fails |
 
 ### 8. Not planned without a need
 
 - **`exec` / SecRuleScript (Lua):** v3 runs Lua; Coraza accepts and ignores it. It would need an embedded interpreter on the request path; WASM plugins (`wafi-wasm`) cover custom logic.
 - **SecRemoteRules:** v3 fetches rules over HTTPS at load; Coraza refuses it. The gateway's CRS updater fetches and verifies rule sets instead.
-- **SecDataDir:** v3's on-disk (LMDB) collections. Collections are in memory per process today; a store shared across gateway processes or hosts (Redis, which the gateway already speaks) is the useful next step.
-- **Not implemented by either engine:** `sanitiseArg` / `sanitiseMatched` / `sanitiseMatchedBytes` / `sanitiseRequestHeader` / `sanitiseResponseHeader`, `append`, `prepend`, `proxy`, `pause`, `deprecatevar`, `@validateHash`, `@gsbLookup` and `@rsub`. v3 marks them "not yet supported" and Coraza lacks them.
+- **SecDataDir:** v3's on-disk (LMDB) collections. Collections are in memory; with `[security.redis]` they are also kept in Redis and shared by every gateway (docs/gateway.md, "WAF collections across instances"). They do not survive on disk without it.
+- **Not implemented by either engine:** `append`, `prepend`, `proxy`, `pause`, `deprecatevar`, `@validateHash`, `@gsbLookup` and `@rsub`. v3 marks them "not yet supported" and Coraza lacks them.
 
 ## Different on purpose
 
@@ -177,7 +171,16 @@ Each is in the `.known` ratchets with its reason.
 | An XPath name without a prefix matches the local name in any namespace | libxml2 matches elements in no namespace only | a default namespace (`xmlns="urn:x"`) would hide the document from every `XML:/a/b` rule |
 | ARGS_COMBINED_SIZE is an integer (`22`) | v3 writes a double (`22.000000`) | as Coraza |
 | With SecParseXmlIntoArgs, a namespace declaration is not an argument (it is charged to SecArgumentsLimit and the budget) | v3 adds `xml.r.@xmlns:p` | as a name it put `xmlns` into ARGS_NAMES, which CRS 941130 reads as an XSS vector: every namespaced body was blocked |
-| A quoted string a rule file never closes is refused | v3 reads to the end of the file | a silent half-rule is worse |
+| A quoted argument ends on its line, and one a rule file never closes is refused | v3 reads on to the closing quote, or the end of the file | a silent half-rule is worse |
+| An action written after a quoted value without a comma (`msg:'x' deny`) is refused | Coraza reads it; v3 does not load it | read as the value's text, its `deny` would be lost |
+| A blank before `!` is ignored (` !@within a` is a negated `@within`) | Coraza reads a regex of that text | the negation the rule writes, not a regex that hardly matches |
+| A line continued with `\` joins the next without a blank (`@pm foo\` then `bar` is one phrase) | as v3; Coraza keeps the words apart | v3's scanner |
+| `@pmFromFile` takes each line as it is, blanks and all | as v3; Coraza trims | v3's `pm_from_file.cc` |
+| `setenv` runs once per rule, after its last match | as v3; Coraza runs it per match | v3's action kind |
+| MATCHED_VAR and MATCHED_VARS are cleared after each rule | as v3; Coraza keeps them | v3's `cleanMatchedVars` |
+| A SecAction that says `chain`, and one without an id inside a chain, are chain rules | v3 has no SecAction chains (it refuses their id-less links) | as Coraza; alone, the head acted unconditionally |
+| Header names are lower case in REQUEST_HEADERS_NAMES, MATCHED_VAR_NAME and FULL_REQUEST | v3 and Coraza keep the case sent | the gateway receives them so (HTTP/2 and /3 send them so): a rule writes `(?i)` or `t:lowercase` |
+| A regex key selector matches names as bytes | Coraza matches code points | as v3's PCRE without UTF |
 | Exclusions match argument keys exactly | v3 ignores case | never widens past what was written |
 | A negated `@rx` reads `^` and `$` as the start and end of the whole value (unless the pattern writes `(?m)`) | v3 compiles every `@rx` multi-line | an allowlist (`!@rx ^[0-9]+$`) would pass `12\nattack` on its clean first line (as Coraza) |
 | A key selector also folds Unicode case (`ARGS:is_admin` takes `iſ_admin`) | v3 folds ASCII case only | a backend comparing names that way reads it as `is_admin` (as Coraza) |
@@ -207,6 +210,6 @@ Each is in the `.known` ratchets with its reason.
 
 ```bash
 python3 -I scripts/waf/feature-inventory.py          # gaps table; full TSV in ~/wafi-work/reports
-WAFI_TEST_DATA=~/wafi-work/testdata cargo test --release -p wafi-modsec --test 'ext_*' -- --nocapture
+WAFI_TEST_DATA=~/wafi-work/testdata cargo test --profile gate -p wafi-modsec --test 'ext_*' -- --nocapture
 scripts/test/crs-conformance.sh
 ```

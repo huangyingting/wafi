@@ -2,8 +2,8 @@
 //! (`wafi_gateway_*`).
 
 use wafi_common::metrics::{
-    Collector, Histogram, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts,
-    Registry,
+    Collector, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge,
+    IntGaugeVec, Opts, Registry,
 };
 
 /// Prompt-injection model latency (process-wide: models are shared across
@@ -50,11 +50,21 @@ pub struct LlmMetrics {
     pub duration: HistogramVec,
     pub ttft: HistogramVec,
     pub tokens: IntCounterVec,
+    /// Cost in millionths of the price table's currency unit.
+    pub cost: IntCounterVec,
     pub inflight: IntGauge,
+    pub cache_hits: IntCounterVec,
+    pub cache_misses: IntCounterVec,
+    pub cache_evictions: IntCounter,
+    pub cache_bytes: IntGauge,
     pub upstream_attempts: IntCounterVec,
     pub node_inflight: IntGaugeVec,
     pub node_ready: IntGaugeVec,
     pub table_version: IntGauge,
+    pub node_waiting: IntGaugeVec,
+    pub node_kv_cache: IntGaugeVec,
+    pub node_scrape_failures: IntCounterVec,
+    pub affinity: IntCounterVec,
 }
 
 impl LlmMetrics {
@@ -94,6 +104,37 @@ impl LlmMetrics {
         .unwrap();
         let inflight =
             IntGauge::new("inflight_requests", "Requests currently being proxied").unwrap();
+        let cost = IntCounterVec::new(
+            Opts::new(
+                "cost_micros_total",
+                "Cost by model, in millionths of the price table's currency unit",
+            ),
+            &["model"],
+        )
+        .unwrap();
+        let cache_hits = IntCounterVec::new(
+            Opts::new(
+                "llm_cache_hits_total",
+                "Answers served from the cache, by model",
+            ),
+            &["model"],
+        )
+        .unwrap();
+        let cache_misses = IntCounterVec::new(
+            Opts::new(
+                "llm_cache_misses_total",
+                "Cacheable requests not found in the cache, by model",
+            ),
+            &["model"],
+        )
+        .unwrap();
+        let cache_evictions = IntCounter::new(
+            "llm_cache_evictions_total",
+            "Cached answers dropped to make room",
+        )
+        .unwrap();
+        let cache_bytes =
+            IntGauge::new("llm_cache_bytes", "Bytes held by the answer cache").unwrap();
         let upstream_attempts = IntCounterVec::new(
             Opts::new(
                 "upstream_attempts_total",
@@ -114,16 +155,57 @@ impl LlmMetrics {
         .unwrap();
         let table_version =
             IntGauge::new("node_table_version", "Version of the node table in use").unwrap();
+        let node_waiting = IntGaugeVec::new(
+            Opts::new(
+                "node_waiting_requests",
+                "Requests queued on the node, from its last fresh scrape",
+            ),
+            &["node", "region", "model"],
+        )
+        .unwrap();
+        let node_kv_cache = IntGaugeVec::new(
+            Opts::new(
+                "node_kv_cache_usage_permille",
+                "The node's KV cache in use, in thousandths, from its last fresh scrape",
+            ),
+            &["node", "region", "model"],
+        )
+        .unwrap();
+        let node_scrape_failures = IntCounterVec::new(
+            Opts::new(
+                "node_scrape_failures_total",
+                "Scrapes of a node's /metrics that gave no load",
+            ),
+            &["node"],
+        )
+        .unwrap();
+        let affinity = IntCounterVec::new(
+            Opts::new(
+                "prefix_affinity_total",
+                "Requests placed by prompt prefix, by result",
+            ),
+            &["result"],
+        )
+        .unwrap();
         for collector in [
             Box::new(requests.clone()) as Box<dyn Collector>,
             Box::new(duration.clone()),
             Box::new(ttft.clone()),
             Box::new(tokens.clone()),
+            Box::new(cost.clone()),
             Box::new(inflight.clone()),
+            Box::new(cache_hits.clone()),
+            Box::new(cache_misses.clone()),
+            Box::new(cache_evictions.clone()),
+            Box::new(cache_bytes.clone()),
             Box::new(upstream_attempts.clone()),
             Box::new(node_inflight.clone()),
             Box::new(node_ready.clone()),
             Box::new(table_version.clone()),
+            Box::new(node_waiting.clone()),
+            Box::new(node_kv_cache.clone()),
+            Box::new(node_scrape_failures.clone()),
+            Box::new(affinity.clone()),
         ] {
             registry.register(collector).unwrap();
         }
@@ -136,18 +218,33 @@ impl LlmMetrics {
             duration,
             ttft,
             tokens,
+            cost,
             inflight,
+            cache_hits,
+            cache_misses,
+            cache_evictions,
+            cache_bytes,
             upstream_attempts,
             node_inflight,
             node_ready,
             table_version,
+            node_waiting,
+            node_kv_cache,
+            node_scrape_failures,
+            affinity,
         }
     }
 
     /// Node gauges from the current table.
-    pub fn refresh_nodes(&self, nodes: &crate::nodes::NodeRegistry) {
+    pub fn refresh_nodes(
+        &self,
+        nodes: &crate::nodes::NodeRegistry,
+        max_load_age: Option<std::time::Duration>,
+    ) {
         self.node_inflight.reset();
         self.node_ready.reset();
+        self.node_waiting.reset();
+        self.node_kv_cache.reset();
         for node in nodes.nodes() {
             let labels = [node.id.as_str(), node.region.as_str(), node.model.as_str()];
             self.node_inflight
@@ -156,6 +253,14 @@ impl LlmMetrics {
             self.node_ready
                 .with_label_values(&labels)
                 .set(i64::from(node.is_ready()));
+            if let Some(load) = max_load_age.and_then(|age| node.load_within(age)) {
+                self.node_waiting
+                    .with_label_values(&labels)
+                    .set(i64::from(load.waiting));
+                self.node_kv_cache
+                    .with_label_values(&labels)
+                    .set(i64::from(load.kv_permille));
+            }
         }
         self.table_version.set(nodes.version() as i64);
     }

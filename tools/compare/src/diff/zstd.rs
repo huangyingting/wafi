@@ -7,7 +7,9 @@
 //! Deliberate differences (crates/wafi-common/src/zstd/mod.rs), where only
 //! we refuse: legacy frames; a match reaching past the window; a content
 //! size exceeded or not met, checked block by block; one of four Huffman
-//! streams without its start marker or not used up exactly; too many
+//! streams without its start marker or not used up exactly; a compressed
+//! block of no bytes (libzstd skips it when streaming); an RLE block in a
+//! frame of no content (libzstd takes it in one pass); too many
 //! steps that produce nothing (empty blocks, empty or skippable frames: a
 //! leaky bucket of 64), which cost CPU and yield no output.
 //! Where only libzstd refuses: a window over the cap in a frame whose
@@ -108,6 +110,9 @@ pub fn compare(data: &[u8], wlog: u32) -> Result<(), String> {
     let deliberate = match &err {
         Some(Error::UnknownFrame) => is_legacy(rest),
         Some(Error::Corrupt(why)) => [
+            // Of one byte libzstd refuses it too.
+            "compressed block under 2 bytes",
+            "RLE block in an empty frame",
             "match offset before the window",
             "frame content size mismatch",
             "Huffman stream not used up exactly",

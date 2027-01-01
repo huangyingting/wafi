@@ -5,6 +5,11 @@
 # version, no tag for it yet, above the latest release) and that
 # version's CHANGELOG.md section (scripts/release/check.sh). Branch
 # protection requires this job, `release-pr`, beside ci.yml's `ci-ok`.
+#
+# prepare-release.yml also runs it by hand on dev (workflow_dispatch): a
+# pull request opened with a workflow's own token starts no workflow, and
+# required checks are matched by commit, so a run on dev's head counts for
+# the pull request whose head that is.
 name: release-pr
 
 on:
@@ -12,12 +17,13 @@ on:
     branches: [main]
     # "edited" covers a pull request whose base was changed to main.
     types: [opened, synchronize, reopened, edited]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-pr-${{ github.event.pull_request.number }}
+  group: release-pr-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -42,8 +48,9 @@ jobs:
           toolchain: stable
       - name: The pull request is a release
         env:
-          HEAD_REF: ${{ github.head_ref }}
-          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          # By hand: the branch the run is on.
+          HEAD_REF: ${{ github.head_ref || github.ref_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
         run: |
           # A fork's branch named dev is not this repository's dev.
           if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then

@@ -5,7 +5,7 @@ members = ["crates/*"]
 exclude = ["tools/compare", "fuzz"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "LicenseRef-Proprietary"
 license-file = "LICENSE"
@@ -29,3 +29,15 @@ tracing = "0.1"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# The tests' and the gate's (scripts/test/gate.sh, CI): the release
+# profile's optimisation level, so time-bounded tests see the same speed,
+# without LTO and with parallel code generation, which build the workspace's
+# test binaries several times faster (docs/development/testing.md, "Build
+# profiles"). Release packages and performance measurements use release.
+[profile.gate]
+inherits = "release"
+lto = false
+codegen-units = 16
+# Symbols, for the backtraces of failing tests.
+strip = false

@@ -11,6 +11,7 @@
 //! - Nested command substitutions `$(...)` and `` `...` `` extracted iteratively
 //!   with strict depth and token budgets
 
+use crate::profile::{find_any, find_byte, find_byte2};
 use std::borrow::Cow;
 use std::ops::Range;
 
@@ -149,10 +150,31 @@ fn is_shell_op_start(b: u8) -> bool {
     )
 }
 
+/// Bytes a word takes as they are: no separator or `}`, quote, escape,
+/// splice or glob character.
+const PLAIN: [bool; 256] = {
+    let mut table = [true; 256];
+    let special = *b";|&\n\r<>() \t}'\"\\^`$?*";
+    let mut k = 0;
+    while k < special.len() {
+        table[special[k] as usize] = false;
+        k += 1;
+    }
+    table
+};
+
+/// The length of the plain bytes at the start of `rest`.
+#[inline]
+fn plain_run(rest: &[u8]) -> usize {
+    rest.iter()
+        .position(|&b| !PLAIN[usize::from(b)])
+        .unwrap_or(rest.len())
+}
+
 /// Returns `true` only when `$((` at `start` is a genuine arithmetic expansion `$(( ... ))`
 /// (its matching inner `)` is immediately followed by `)`), rather than bash command
 /// substitution of a subshell like `$((whoami) )`.
-fn is_arith_expansion(src: &[u8], start: usize) -> bool {
+pub(super) fn is_arith_expansion(src: &[u8], start: usize) -> bool {
     if src.get(start..start + 3) != Some(b"$((") {
         return false;
     }
@@ -218,9 +240,7 @@ pub(crate) fn lex<'a>(src: &'a [u8]) -> LexResult<'a> {
                     b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&' | b'('
                 ))
         {
-            while i < src.len() && src[i] != b'\n' && src[i] != b'\r' {
-                i += 1;
-            }
+            i += find_byte2(&src[i..], b'\n', b'\r').unwrap_or(src.len() - i);
             continue;
         }
         // Newline separator.
@@ -481,7 +501,7 @@ fn lex_redir_op(src: &[u8], i: &mut usize) -> RedirKind {
 
 /// Scan `$( ... )` respecting nested parens, quotes, `#...\n` comments, and
 /// `case ... in pat) ... ;; esac` pattern parens; returns `(inner_span, end_pos)`.
-fn scan_dollar_subshell(
+pub(super) fn scan_dollar_subshell(
     src: &[u8],
     start: usize,
     budget: &mut usize,
@@ -611,7 +631,7 @@ fn scan_dollar_subshell(
 }
 
 /// Scan `` ` ... ` `` respecting `\` escapes; returns `(inner_span, end_pos)`.
-fn scan_backtick_subshell(
+pub(super) fn scan_backtick_subshell(
     src: &[u8],
     start: usize,
     budget: &mut usize,
@@ -622,7 +642,16 @@ fn scan_backtick_subshell(
         return None;
     }
     let mut i = start + 1;
-    while i < src.len() && i - start < 4096 && *budget > 0 {
+    let limit = src.len().min(start + 4096);
+    while i < limit && *budget > 0 {
+        // Bytes up to the next backslash or backtick, one budget unit each.
+        let window = &src[i..limit.min(i + *budget)];
+        let run = find_byte2(window, b'`', b'\\').unwrap_or(window.len());
+        *budget -= run;
+        i += run;
+        if i >= limit || *budget == 0 {
+            break;
+        }
         *budget -= 1;
         if src[i] == b'\\' && i + 1 < src.len() {
             i += 2;
@@ -819,7 +848,10 @@ fn lex_word<'a>(
     let word_start = *i;
     let mut has_glob = false;
     while *i < src.len() {
-        let b = src[*i];
+        *i += plain_run(&src[*i..]);
+        let Some(&b) = src.get(*i) else {
+            break;
+        };
         if is_shell_op_start(b) || b == b'}' {
             return (
                 Word {
@@ -864,6 +896,13 @@ fn lex_word<'a>(
     let mut had_unquoted_bytes = *i > word_start;
 
     while *i < src.len() {
+        let run = plain_run(&src[*i..]);
+        if run > 0 {
+            norm.extend_from_slice(&src[*i..*i + run]);
+            had_unquoted_bytes = true;
+            *i += run;
+            continue;
+        }
         let b = src[*i];
         if is_shell_op_start(b) || b == b'}' {
             break;
@@ -946,16 +985,11 @@ fn lex_word<'a>(
             *i += 1;
             quote_segments += 1;
             let seg_start = *i;
-            let mut closed = false;
-            while *i < src.len() {
-                if src[*i] == b'\'' {
-                    *i += 1;
-                    closed = true;
-                    break;
-                }
-                norm.push(src[*i]);
-                *i += 1;
-            }
+            let close = find_byte(&src[*i..], b'\'');
+            let body = close.unwrap_or(src.len() - *i);
+            norm.extend_from_slice(&src[*i..*i + body]);
+            *i += body + usize::from(close.is_some());
+            let closed = close.is_some();
             if !closed {
                 unclosed_quote = true;
             } else if had_unquoted_bytes || (*i < src.len() && !is_shell_op_start(src[*i])) {
@@ -979,7 +1013,12 @@ fn lex_word<'a>(
             let seg_start = *i;
             let mut closed = false;
             while *i < src.len() {
-                let c = src[*i];
+                let run = find_any(&src[*i..], *b"\"\\$`").unwrap_or(src.len() - *i);
+                norm.extend_from_slice(&src[*i..*i + run]);
+                *i += run;
+                let Some(&c) = src.get(*i) else {
+                    break;
+                };
                 if c == b'"' {
                     *i += 1;
                     closed = true;

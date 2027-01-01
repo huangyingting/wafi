@@ -80,6 +80,12 @@ pub(crate) fn holds_request_data(variable: VariableName) -> bool {
             | RequestCookies
             | RequestCookiesNames
             | RequestBody
+            | ParsedBody
+            | UnparsedBody
+            // From the flattened body; an XPath result is made for the visit,
+            // so it is never kept.
+            | Xml
+            | RequestXml
             | QueryString
             | ResponseHeaders
             | ResponseHeadersNames

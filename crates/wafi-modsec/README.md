@@ -21,7 +21,7 @@ new CRS releases; it has since diverged far from upstream (below).
 ## Working on it
 
 ```bash
-cargo test --release -p wafi-modsec                  # unit and engine tests (about 1,200)
+cargo test --profile gate -p wafi-modsec                  # unit and engine tests (about 1,200)
 scripts/test/crs-conformance.sh                            # CRS regression corpus, pinned release
 scripts/test/crs-conformance.sh v4.33.0                    # the corpus of another CRS release (report only)
 ```
@@ -31,7 +31,7 @@ The ModSecurity v3 and Coraza suites run with fetched data
 
 ```bash
 scripts/test/testdata/fetch.sh
-WAFI_TEST_DATA=~/wafi-work/testdata cargo test --release -p wafi-modsec --test 'ext_*'
+WAFI_TEST_DATA=~/wafi-work/testdata cargo test --profile gate -p wafi-modsec --test 'ext_*'
 ```
 
 The conformance suite runs every case of the CRS regression corpus (the
@@ -42,7 +42,7 @@ earns it, never lower it without naming the rules that regressed. Against
 other releases the script reports the count and the failing cases, which is
 where to start when a new CRS release needs engine work; then check the
 release in the gateway with `wafi-gateway waf update-crs --file ...` or the
-smoke test in `crates/wafi-gateway/tests/crs_update.rs`.
+smoke test in `crates/wafi-gateway/tests/it/crs_update.rs`.
 
 The libinjection port (`@detectSQLi`, `@detectXSS`) follows libinjection
 4.0.3. Upstream's README, changelog and guides were removed on 2026-12-28

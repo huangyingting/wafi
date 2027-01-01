@@ -52,6 +52,29 @@ impl RuleIdRange {
     }
 }
 
+/// What `ctl:wafiRuleAction…` (a WaFi extension) does with a matched rule
+/// instead of what the rule says, ordered by strictness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RuleAction {
+    /// Recorded only: its score variables and disruptive action are skipped.
+    Log,
+    /// As `Log`, and the embedding application is to challenge the client.
+    Challenge,
+    /// Refused at once (403), whatever the anomaly score.
+    Block,
+}
+
+impl RuleAction {
+    fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "log" => Some(Self::Log),
+            "challenge" => Some(Self::Challenge),
+            "block" => Some(Self::Block),
+            _ => None,
+        }
+    }
+}
+
 /// Transaction-local audit mode for the embedding application's log writer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditEngineMode {
@@ -88,6 +111,17 @@ pub enum CtlDirective {
     },
     /// `ctl:ruleRemoveByTag=TAG`
     RuleRemoveByTag(String),
+    /// `ctl:wafiRuleActionById=ACTION;IDS`: the named rules' action.
+    RuleActionById(RuleAction, Vec<RuleIdRange>),
+    /// `ctl:wafiRuleActionByTag=ACTION;TAG`: the action of the detection
+    /// rules (those with a severity) carrying TAG. A rule named by id takes
+    /// the id's action.
+    RuleActionByTag(RuleAction, String),
+    /// `ctl:wafiRuleActionKeep=IDS`: rules `log` and `challenge` never apply to.
+    RuleActionKeep(Vec<RuleIdRange>),
+    /// `ctl:wafiRuleActionRecordOnly=IDS`: rules `challenge` and `block`
+    /// never apply to (a capability that only records).
+    RuleActionRecordOnly(Vec<RuleIdRange>),
     /// `ctl:ruleRemoveTargetByTag=TAG;TARGET`
     RuleRemoveTargetByTag {
         /// Tag of the rules the exclusion applies to.
@@ -190,6 +224,44 @@ impl CtlDirective {
                     "ruleRemoveTargetById expects ID;TARGET, for example 942100;ARGS:token",
                 ),
             },
+
+            "wafiruleactionbyid" => match value
+                .split_once(';')
+                .and_then(|(action, ids)| Some((RuleAction::parse(action)?, parse_id_ranges(ids)?)))
+            {
+                Some((action, ranges)) if !ranges.is_empty() => {
+                    CtlDirective::RuleActionById(action, ranges)
+                }
+                _ => CtlDirective::unsupported(
+                    directive,
+                    value,
+                    "wafiRuleActionById expects log|challenge|block;IDS",
+                ),
+            },
+            "wafiruleactionbytag" => match value
+                .split_once(';')
+                .and_then(|(action, tag)| Some((RuleAction::parse(action)?, tag.trim())))
+            {
+                Some((action, tag)) if !tag.is_empty() => {
+                    CtlDirective::RuleActionByTag(action, tag.to_string())
+                }
+                _ => CtlDirective::unsupported(
+                    directive,
+                    value,
+                    "wafiRuleActionByTag expects log|challenge|block;TAG",
+                ),
+            },
+            name @ ("wafiruleactionkeep" | "wafiruleactionrecordonly") => {
+                match parse_id_ranges(value) {
+                    Some(ranges) if !ranges.is_empty() && name == "wafiruleactionkeep" => {
+                        CtlDirective::RuleActionKeep(ranges)
+                    }
+                    Some(ranges) if !ranges.is_empty() => {
+                        CtlDirective::RuleActionRecordOnly(ranges)
+                    }
+                    _ => CtlDirective::unsupported(directive, value, "expects rule IDs or ranges"),
+                }
+            }
 
             "ruleremovebytag" if !value.is_empty() => {
                 CtlDirective::RuleRemoveByTag(value.to_string())
@@ -404,6 +476,7 @@ pub struct TransactionControls {
     /// The controls Coraza adds, rarely used: allocated by the first, so
     /// a transaction without them stays as small as it was.
     more: Option<Box<MoreControls>>,
+    rule_actions: Option<Box<RuleActions>>,
     /// Whether any `ctl:` removed rules (by id, tag or message), and any
     /// removed targets: most transactions do neither, and pay one test per
     /// rule for both.
@@ -420,6 +493,15 @@ pub struct TransactionControls {
     /// `removed_targets_by_tag`.
     removed_tags_bloom: u64,
     target_tags_bloom: u64,
+}
+
+/// The `ctl:wafiRuleAction…` state of [`TransactionControls`].
+#[derive(Debug, Default, Clone)]
+struct RuleActions {
+    by_id: Vec<(RuleIdRange, RuleAction)>,
+    by_tag: Vec<(String, RuleAction)>,
+    keep: Vec<RuleIdRange>,
+    record_only: Vec<RuleIdRange>,
 }
 
 /// The `ctl:` state of [`TransactionControls`] that Coraza adds.
@@ -495,6 +577,30 @@ impl TransactionControls {
                 if let Some(spec) = self.parse_target("ruleRemoveTargetById", &rule_id, &target) {
                     self.removed_targets.push((rule_id, spec));
                 }
+            }
+            CtlDirective::RuleActionById(action, ranges) => {
+                let actions = self.rule_actions.get_or_insert_default();
+                actions
+                    .by_id
+                    .extend(ranges.into_iter().map(|r| (r, action)));
+            }
+            CtlDirective::RuleActionByTag(action, tag) => {
+                self.rule_actions
+                    .get_or_insert_default()
+                    .by_tag
+                    .push((tag, action));
+            }
+            CtlDirective::RuleActionKeep(mut ranges) => {
+                self.rule_actions
+                    .get_or_insert_default()
+                    .keep
+                    .append(&mut ranges);
+            }
+            CtlDirective::RuleActionRecordOnly(mut ranges) => {
+                self.rule_actions
+                    .get_or_insert_default()
+                    .record_only
+                    .append(&mut ranges);
             }
             CtlDirective::RuleRemoveByTag(tag) => {
                 if !self.removed_tags.contains(&tag) {
@@ -635,6 +741,51 @@ impl TransactionControls {
                 !more.removed_msgs.is_empty()
                     && msg().is_some_and(|msg| more.removed_msgs.iter().any(|m| m == msg))
             })
+    }
+
+    /// Whether any `ctl:wafiRuleAction…` was applied.
+    #[inline]
+    pub(crate) fn has_rule_actions(&self) -> bool {
+        self.rule_actions.is_some()
+    }
+
+    /// The action that replaces what a matched rule says, if any: the
+    /// strictest named for its id, else (for a detection rule) for one of
+    /// its tags. A rule without a numeric id keeps its actions.
+    pub(crate) fn rule_action<'a, T: IntoIterator<Item = &'a str>>(
+        &self,
+        id_number: Option<u64>,
+        detection: bool,
+        tags: impl FnOnce() -> T,
+    ) -> Option<RuleAction> {
+        let actions = self.rule_actions.as_deref()?;
+        let id = id_number?;
+        let named = actions
+            .by_id
+            .iter()
+            .filter(|(range, _)| range.holds(id))
+            .map(|(_, action)| *action)
+            .max();
+        let action = match named {
+            Some(action) => action,
+            None if detection && !actions.by_tag.is_empty() => {
+                let tags: Vec<&str> = tags().into_iter().collect();
+                actions
+                    .by_tag
+                    .iter()
+                    .filter(|(tag, _)| tags.contains(&tag.as_str()))
+                    .map(|(_, action)| *action)
+                    .max()?
+            }
+            None => return None,
+        };
+        let kept = || actions.keep.iter().any(|r| r.holds(id));
+        let recorded = || actions.record_only.iter().any(|r| r.holds(id));
+        match action {
+            RuleAction::Log | RuleAction::Challenge if kept() => None,
+            RuleAction::Challenge | RuleAction::Block if recorded() => None,
+            action => Some(action),
+        }
     }
 
     /// Whether any `ctl:` removed rules from this transaction.

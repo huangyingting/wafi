@@ -1,0 +1,1 @@
+[{"type":"csp-violation","body":{"documentURL":"https://a.example/","effectiveDirective":"connect-src","blockedURL":"wss://b.example/ws?token=1","sample":""}},{"type":"deprecation"}]

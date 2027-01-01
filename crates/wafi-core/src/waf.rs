@@ -23,9 +23,21 @@ use anyhow::Context;
 use serde::Deserialize;
 use wafi_http_types::HeaderMap;
 use wafi_modsec::ModSecurity;
+use wafi_modsec::engine::RuleAction;
+use wafi_modsec::engine::persistent::CollectionStore;
 
 pub use crate::mode::Mode;
 use crate::scope::ScopeKey;
+
+/// The persistent collections (IP, SESSION, ...) outlive a rule reload: every
+/// engine this process loads keeps them in one store, made with the first
+/// rule set's `SecCollectionTimeout`.
+static COLLECTIONS: OnceLock<Arc<CollectionStore>> = OnceLock::new();
+
+/// The process's persistent collections, once rules have loaded.
+pub(crate) fn collection_store() -> Option<Arc<CollectionStore>> {
+    COLLECTIONS.get().cloned()
+}
 
 /// `[waf]`: the rules loaded. How each site and route uses them (modes,
 /// tuning) is the security policy's.
@@ -73,7 +85,8 @@ pub mod builtin {
     /// Engine settings: body access and processors, and the body-error
     /// rules of modsecurity.conf-recommended (200002-200016).
     pub const ENGINE: &str = include_str!("../waf/engine.conf");
-    /// The semantic engine's rules (210001-210009, 210011).
+    /// The semantic engine's rules (210001-210033, the ids of engine.conf's
+    /// CSP report rules among them).
     pub const SEMANTIC: &str = include_str!("../waf/semantic.conf");
     /// How the CRS and the semantic rules decide together (210010 and the
     /// rules that block alone), before the CRS rules when both run.
@@ -98,6 +111,9 @@ pub struct Verdict {
     /// scope's semantic rules or CRS): recorded, never refused, whatever
     /// the scope's `waf.mode`.
     pub detect_only: bool,
+    /// Not refused outright: a rule whose action is `challenge` matched
+    /// (and nothing refuses), so the client must pass the browser challenge.
+    pub challenge: bool,
     pub status: u16,
     /// Attack rules that matched (CRS bookkeeping rules omitted).
     pub rules: Vec<String>,
@@ -190,7 +206,15 @@ fn add_protocol_values(
     values: &[(String, String)],
 ) -> wafi_modsec::Result<()> {
     for (name, value) in values {
-        tx.add_protocol_value(name, value)?;
+        if name == crate::api::kinds::VALUE_NAME {
+            // The API operation's declared field kinds (`api::kinds`), for
+            // the generated rules; no client value reaches `TX`.
+            use wafi_modsec::variables::MutableCollection;
+            tx.tx_mut()
+                .set(crate::api::kinds::TX_KINDS.into(), value.clone());
+        } else {
+            tx.add_protocol_value(name, value)?;
+        }
     }
     Ok(())
 }
@@ -216,16 +240,29 @@ pub struct RequestHead<'a> {
 /// paranoia-level markers, 949xxx/959xxx the scoring bookkeeping. The
 /// request-body checks of engine.conf (200002–200016, the ids of
 /// modsecurity.conf-recommended) and the semantic rules' verdicts
-/// (210004/210005: a finding, 210101/210102 the same in `detect`; their
-/// inspection rules 210001–210003 also log incomplete inspections, which
-/// are not detections) are detections too.
+/// (210004/210005: a finding, 210101/210102 the same in `detect`; with
+/// `block_at = "high"`, 210015/210016 for a budget hit and 210103/210104
+/// recording a Medium finding; their inspection rules 210001–210003 also log incomplete inspections, which
+/// are not detections) and a refused upload (`waf.uploads`, 210120, or
+/// 210110 in `detect`) are detections too, as is any virtual patch's match.
 fn attack_rule(id: &str) -> bool {
     id.parse::<u32>().is_ok_and(|n| {
         (((911_000..945_000).contains(&n) || (950_000..957_000).contains(&n)) && n % 1000 >= 100)
             || (200_002..=200_016).contains(&n)
             || (210_004..=210_005).contains(&n)
-            || (210_101..=210_102).contains(&n)
-    })
+            || (210_015..=210_016).contains(&n)
+            || (210_101..=210_104).contains(&n)
+            || n == 210_110
+            || n == 210_120
+    }) || patch_rule(id)
+}
+
+/// A virtual patch's SecLang rule (their ids have a range of their own). One
+/// in `detect` passes, so its match alone makes a verdict that does not
+/// refuse, as a [`DETECT_MARKERS`] rule does.
+fn patch_rule(id: &str) -> bool {
+    id.parse::<u64>()
+        .is_ok_and(|n| crate::security::patches::VIRTUAL_PATCH_RULE_ID_RANGE.contains(&n))
 }
 
 /// The rule a verdict names when the engine could not evaluate the
@@ -254,6 +291,7 @@ fn engine_error(error: &str) -> Verdict {
     tracing::warn!(error = %error, "WAF could not evaluate the request: refused");
     Verdict {
         detect_only: false,
+        challenge: false,
         status: 403,
         rules: vec![ENGINE_ERROR.to_string()],
         variables: Vec::new(),
@@ -282,12 +320,6 @@ impl Waf {
         // with the allocator until handed back (16 MiB of resident memory
         // with CRS).
         crate::ext::release_memory();
-        // The persistent collections (IP, SESSION, ...) outlive a rule
-        // reload: every engine this process loads keeps them in one store,
-        // made with the first rule set's SecCollectionTimeout.
-        static COLLECTIONS: std::sync::OnceLock<
-            std::sync::Arc<wafi_modsec::engine::persistent::CollectionStore>,
-        > = std::sync::OnceLock::new();
         let store = COLLECTIONS.get_or_init(|| std::sync::Arc::clone(engine.collections()));
         let engine = engine.with_collections(std::sync::Arc::clone(store));
         // `@rbl`, answered from a cache that never waits on DNS.
@@ -478,6 +510,13 @@ impl Waf {
         head: &RequestHead<'_>,
     ) -> Result<wafi_modsec::engine::Transaction, String> {
         let mut tx = self.engine.new_transaction_with_preset(self.preset(head));
+        if head.scope.is_some_and(|s| s.tap) {
+            // Mirrored traffic counts apart from inline traffic.
+            static TAP: std::sync::OnceLock<
+                std::sync::Arc<wafi_modsec::engine::persistent::CollectionStore>,
+            > = std::sync::OnceLock::new();
+            tx.set_collection_store(std::sync::Arc::clone(TAP.get_or_init(Default::default)));
+        }
         tx.set_client_addr(&head.peer.ip().to_string(), head.peer.port());
         tx.process_uri(head.uri, head.method, head.version)
             .map_err(|e| e.to_string())?;
@@ -527,21 +566,26 @@ impl Waf {
         Self::verdict_since(tx, 0, 0)
     }
 
-    /// The verdict of a transaction's last phase: its intervention, or
-    /// what a capability in `detect` recorded it would have blocked
-    /// ([`DETECT_MARKERS`]). Phase 1 alone (a body phase follows) reports
-    /// only an intervention ([`Self::intervened`]): the detection is
-    /// reported once, with the request's verdict.
+    /// The verdict of a transaction's last phase: its intervention, else a
+    /// matched `challenge` rule, else what a capability in `detect` or a
+    /// `log` rule recorded. Phase 1 alone (a body phase follows) reports
+    /// only what refuses or challenges ([`Self::head_verdict`]): a detection
+    /// is reported once, with the request's verdict.
     fn verdict_since(
         tx: &wafi_modsec::engine::Transaction,
         msg_start: usize,
         matched_start: usize,
     ) -> Option<Verdict> {
-        let detect_only = tx.intervention().is_none();
+        let passed = tx.intervention().is_none();
+        let actions: Vec<(&str, RuleAction)> = tx.rule_actions_since(matched_start).collect();
+        let challenge = passed && actions.iter().any(|(_, a)| *a == RuleAction::Challenge);
+        let detect_only = passed && !challenge;
+        let matched = &tx.matched_rules()[matched_start..];
         if detect_only
-            && !tx.matched_rules()[matched_start..]
-                .iter()
-                .any(|id| id.parse::<u32>().is_ok_and(|n| DETECT_MARKERS.contains(&n)))
+            && actions.is_empty()
+            && !matched.iter().any(|id| {
+                id.parse::<u32>().is_ok_and(|n| DETECT_MARKERS.contains(&n)) || patch_rule(id)
+            })
         {
             return None;
         }
@@ -565,24 +609,47 @@ impl Waf {
             }
         }
         if rules.is_empty() {
-            rules = tx.matched_rules()[matched_start..]
+            rules = matched
                 .iter()
                 .filter(|id| attack_rule(id))
                 .cloned()
                 .collect();
         }
+        // A patch without a severity logs no message that counts above.
+        for id in matched.iter().filter(|id| patch_rule(id)) {
+            if !rules.contains(id) {
+                rules.push(id.clone());
+            }
+        }
+        // Custom rules given an action are not `attack_rule`s.
+        for (id, _) in actions {
+            if !rules.iter().any(|r| r == id) {
+                rules.push(id.to_string());
+            }
+        }
         Some(Verdict {
             detect_only,
+            challenge,
             status: if status >= 400 { status } else { 403 },
             rules,
             variables,
         })
     }
 
-    /// An intervention only: what phase 1 reports when the body phase
-    /// goes on with the transaction.
+    /// An intervention only: what ends a transaction before its body phase.
+    /// A `challenge` match does not: a client that passed the challenge has
+    /// the body inspected all the same.
     fn intervened(tx: &wafi_modsec::engine::Transaction) -> Option<Verdict> {
         tx.intervention()?;
+        Self::verdict(tx)
+    }
+
+    /// What phase 1 reports when the body phase goes on with the
+    /// transaction: an intervention, or a challenge.
+    fn head_verdict(tx: &wafi_modsec::engine::Transaction) -> Option<Verdict> {
+        if tx.intervention().is_none() && !tx.has_rule_action(RuleAction::Challenge) {
+            return None;
+        }
         Self::verdict(tx)
     }
 
@@ -590,7 +657,7 @@ impl Waf {
     /// engine error refuses the request ([`engine_error`]).
     pub fn check_head(&self, head: &RequestHead<'_>) -> Option<Verdict> {
         match self.transaction(head) {
-            Ok(tx) => Self::intervened(&tx),
+            Ok(tx) => Self::head_verdict(&tx),
             Err(e) => Some(engine_error(&e)),
         }
     }
@@ -600,7 +667,7 @@ impl Waf {
     pub fn check_head_keeping(&self, head: &RequestHead<'_>) -> (Option<Verdict>, PendingHead) {
         match self.transaction(head) {
             Ok(tx) => {
-                let verdict = Self::intervened(&tx);
+                let verdict = Self::head_verdict(&tx);
                 let kept = (head_fingerprint(head), tx, false);
                 (verdict, PendingHead(Arc::new(Mutex::new(Some(kept)))))
             }
@@ -612,8 +679,25 @@ impl Waf {
     /// the transaction for the response phases
     /// ([`check_response`](Self::check_response)).
     pub fn check_body_keeping(&self, head: &RequestHead<'_>) -> (Option<Verdict>, PendingHead) {
+        self.check_body_keeping_with(head, &[])
+    }
+
+    /// [`check_body_keeping`](Self::check_body_keeping) with the gateway's
+    /// values ([`check_body_after_with`](Self::check_body_after_with)).
+    pub fn check_body_keeping_with(
+        &self,
+        head: &RequestHead<'_>,
+        values: &[(String, String)],
+    ) -> (Option<Verdict>, PendingHead) {
         let (verdict, pending) = self.check_head_keeping(head);
-        let verdict = verdict.or_else(|| self.check_body_after(head, b"", Some(&pending)));
+        // A challenge leaves the rest of the request to be inspected; the
+        // body phase's verdict holds the head's matches.
+        let verdict = match verdict {
+            Some(v) if !v.challenge => Some(v),
+            head_challenge => self
+                .check_body_after_with(head, b"", Some(&pending), values)
+                .or(head_challenge),
+        };
         (verdict, pending)
     }
 
@@ -732,15 +816,20 @@ impl Waf {
                     .map_err(|e| e.to_string())?;
             }
             tx.process_response_headers().map_err(|e| e.to_string())?;
-            if let Some(v) = Self::verdict_since(&tx, msg_start, matched_start) {
-                return Ok(Some(v));
+            if tx.intervention().is_some() {
+                return Ok(Self::verdict_since(&tx, msg_start, matched_start));
             }
             tx.append_response_body(body).map_err(|e| e.to_string())?;
             tx.process_response_body().map_err(|e| e.to_string())?;
             Ok(Self::verdict_since(&tx, msg_start, matched_start))
         });
         match result {
-            Ok(verdict) => verdict,
+            // A response has no one to challenge: a `challenge` rule
+            // refuses it.
+            Ok(verdict) => verdict.map(|v| Verdict {
+                challenge: false,
+                ..v
+            }),
             // Unlike the request phases, a response the engine could not
             // evaluate is passed: the request was admitted and served, and
             // refusing its response for the engine's failure trades
@@ -1091,9 +1180,14 @@ mod tests {
             }
         }
 
-        // The CRS's LFI rules (930130, a restricted file) and the access
-        // policy (911100, a method the settings do not allow) block alone.
-        for (method, uri, rule) in [("GET", "/.git/", "930130"), ("PUT", "/", "911100")] {
+        // The CRS's LFI rules (930130, a restricted file), its header
+        // injection in a query parameter (921160) and the access policy
+        // (911100, a method the settings do not allow) block alone.
+        for (method, uri, rule) in [
+            ("GET", "/.git/", "930130"),
+            ("GET", "/logout?to=%0d%0aSet-Cookie:%20a=1", "921160"),
+            ("PUT", "/", "911100"),
+        ] {
             for waf in [&combined, &crs_alone] {
                 let verdict = blocked(waf, method, uri);
                 assert!(has(&verdict, rule), "{method} {uri}: {verdict:?}");
@@ -1680,6 +1774,7 @@ mod tests {
         let unknown = [("NOT_A_COLLECTION:x".to_string(), "1".to_string())];
         let refused = Some(Verdict {
             detect_only: false,
+            challenge: false,
             status: 403,
             rules: vec![ENGINE_ERROR.to_string()],
             variables: Vec::new(),

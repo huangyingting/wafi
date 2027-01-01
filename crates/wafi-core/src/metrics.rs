@@ -20,11 +20,19 @@ pub struct Metrics {
     pub cache_bytes: IntGaugeVec,
     pub trace_dropped: IntCounterVec,
     pub upstream_retries: IntCounterVec,
+    pub upstream_retries_refused: IntCounterVec,
+    pub mirrored: IntCounterVec,
     pub bulkhead_rejected: IntCounterVec,
+    /// Mirrored requests of tap sites, by site and what they would have met
+    /// inline.
+    pub tap_requests: IntCounterVec,
     pub upstream_circuit_trips: IntCounterVec,
     pub body_budget_bytes: IntGauge,
     pub connections_rejected: IntCounter,
     pub connections_closed: IntCounterVec,
+    pub overload_level: IntGauge,
+    pub overload_reading: IntGaugeVec,
+    pub overload_actions: IntCounterVec,
     pub waf: IntCounterVec,
     pub waf_rules: IntCounterVec,
     pub site_requests: IntCounterVec,
@@ -33,11 +41,21 @@ pub struct Metrics {
     pub security_reloads: IntCounterVec,
     pub audit_dropped: IntCounter,
     pub redis_errors: IntCounter,
+    pub redis_unshared: IntGauge,
     pub security_exported: IntCounterVec,
+    pub response_leak_scans: IntCounterVec,
+    pub response_leak_findings: IntCounterVec,
+    pub csp_reports: IntCounterVec,
+    pub logins: IntCounterVec,
+    pub leaked_passwords: IntCounterVec,
+    pub leaked_check_errors: IntCounterVec,
+    pub login_detections: IntCounterVec,
+    pub login_actions: IntCounterVec,
     pub tcp_connections: IntCounterVec,
     pub tcp_active: IntGaugeVec,
     pub tcp_bytes: IntCounterVec,
     pub tcp_upstream_trips: IntCounterVec,
+    pub tcp_upstream_healthy: IntGaugeVec,
     pub tcp_session_duration: HistogramVec,
     pub protocol_commands: IntCounterVec,
     pub protocol_blocked: IntCounterVec,
@@ -54,6 +72,8 @@ pub struct Metrics {
     pub reputation_signals: IntCounterVec,
     pub reputation_clients: IntGauge,
     pub enforcement: IntCounterVec,
+    /// Keys dropped from the bounded tables of limits and counters.
+    pub counter_evictions: IntCounterVec,
     pub enforcement_entries: IntGaugeVec,
     pub under_attack: IntGauge,
     pub udp_packets: IntCounterVec,
@@ -111,6 +131,22 @@ impl Metrics {
             &["site", "reason"],
         )
         .unwrap();
+        let upstream_retries_refused = IntCounterVec::new(
+            Opts::new(
+                "upstream_retries_refused_total",
+                "Retries not made because the route's retry budget was spent",
+            ),
+            &["site"],
+        )
+        .unwrap();
+        let mirrored = IntCounterVec::new(
+            Opts::new(
+                "mirrored_requests_total",
+                "Requests copied to a mirror upstream, or not, by result",
+            ),
+            &["site", "result"],
+        )
+        .unwrap();
         let bulkhead_rejected = IntCounterVec::new(
             Opts::new(
                 "bulkhead_rejected_total",
@@ -140,9 +176,17 @@ impl Metrics {
         let connections_closed = IntCounterVec::new(
             Opts::new(
                 "connections_closed_total",
-                "Connections closed by the gateway: idle, send_stall, websocket_idle, banned (refused before TLS), h2_flood",
+                "Connections closed by the gateway: idle, send_stall, websocket_idle, banned (refused before TLS), h2_flood; stream_stall counts HTTP/2 response streams reset",
             ),
             &["reason"],
+        )
+        .unwrap();
+        let tap_requests = IntCounterVec::new(
+            Opts::new(
+                "tap_requests_total",
+                "Mirrored requests of tap sites: passed, would_block, error or dropped",
+            ),
+            &["site", "outcome"],
         )
         .unwrap();
         let waf = IntCounterVec::new(
@@ -197,12 +241,81 @@ impl Metrics {
             "Redis operations that failed or timed out (local state used instead)",
         )
         .unwrap();
+        let redis_unshared = IntGauge::new(
+            "security_redis_unshared_changes",
+            "Bans and other changes made here that Redis has not taken yet",
+        )
+        .unwrap();
         let security_exported = IntCounterVec::new(
             Opts::new(
                 "security_exported_total",
                 "Security events sent to SIEM exporters, by exporter and result",
             ),
             &["exporter", "result"],
+        )
+        .unwrap();
+        let response_leak_scans = IntCounterVec::new(
+            Opts::new(
+                "response_leak_scans_total",
+                "Upstream responses the leak scan read (scanned) or could not decode (undecodable)",
+            ),
+            &["result"],
+        )
+        .unwrap();
+        let response_leak_findings = IntCounterVec::new(
+            Opts::new(
+                "response_leak_findings_total",
+                "Leaks found in upstream responses, by rule and action",
+            ),
+            &["rule", "action"],
+        )
+        .unwrap();
+        let csp_reports = IntCounterVec::new(
+            Opts::new(
+                "csp_reports_total",
+                "Violations in client_scripts reports, recorded or ignored",
+            ),
+            &["result"],
+        )
+        .unwrap();
+        let logins = IntCounterVec::new(
+            Opts::new(
+                "logins_total",
+                "Answered requests to declared login endpoints, by site, kind and outcome",
+            ),
+            &["site", "kind", "outcome"],
+        )
+        .unwrap();
+        let leaked_passwords = IntCounterVec::new(
+            Opts::new(
+                "leaked_passwords_total",
+                "Leaked or banned passwords at declared login endpoints, by site, kind and action",
+            ),
+            &["site", "kind", "action"],
+        )
+        .unwrap();
+        let leaked_check_errors = IntCounterVec::new(
+            Opts::new(
+                "leaked_check_errors_total",
+                "Passwords that could not be looked up (let through), by reason",
+            ),
+            &["reason"],
+        )
+        .unwrap();
+        let login_detections = IntCounterVec::new(
+            Opts::new(
+                "login_detections_total",
+                "Login attacks found (account.detection), by site and detection",
+            ),
+            &["site", "detection"],
+        )
+        .unwrap();
+        let login_actions = IntCounterVec::new(
+            Opts::new(
+                "login_actions_total",
+                "Logins challenged, delayed or refused (enforced=no: detect mode)",
+            ),
+            &["site", "action", "enforced"],
         )
         .unwrap();
         let tcp_connections = IntCounterVec::new(
@@ -224,6 +337,14 @@ impl Metrics {
                 "Bytes relayed by TCP proxies (upstream: client to upstream)",
             ),
             &["listener", "direction"],
+        )
+        .unwrap();
+        let tcp_upstream_healthy = IntGaugeVec::new(
+            Opts::new(
+                "tcp_upstream_healthy",
+                "1 when a TCP upstream passes its health checks",
+            ),
+            &["listener", "upstream"],
         )
         .unwrap();
         let tcp_upstream_trips = IntCounterVec::new(
@@ -303,6 +424,27 @@ impl Metrics {
             "RSS memory pressure level (0 = normal, 1 = soft, 2 = hard)",
         )
         .unwrap();
+        let overload_level = IntGauge::new(
+            "overload_level",
+            "Overload level of [edge.overload] (0 = normal, 1 = high, 2 = critical)",
+        )
+        .unwrap();
+        let overload_reading = IntGaugeVec::new(
+            Opts::new(
+                "overload_reading_percent",
+                "The signals overload protection reads: cpu_stall, cpu_busy, fds, connections",
+            ),
+            &["signal"],
+        )
+        .unwrap();
+        let overload_actions = IntCounterVec::new(
+            Opts::new(
+                "overload_actions_total",
+                "Overload actions taken: shed, refused_stream, closed_connection, refused_connection",
+            ),
+            &["action"],
+        )
+        .unwrap();
         let rss_evictions = IntCounter::new(
             "rss_evictions_total",
             "Response cache eviction passes triggered by the soft RSS watermark",
@@ -335,6 +477,14 @@ impl Metrics {
         )
         .unwrap();
         let enforcement = IntCounterVec::new(Opts::new("enforcement_total", "Responses the edge escalated to (challenge, rate_limit, throttle, ban, net_ban, asn_flag, ja4_refused)"), &["action", "source"]).unwrap();
+        let counter_evictions = IntCounterVec::new(
+            Opts::new(
+                "counter_evictions_total",
+                "Keys dropped from a full table of limits or counters, by table (rule, event, client, report, path, tcp, udp)",
+            ),
+            &["table"],
+        )
+        .unwrap();
         let enforcement_entries = IntGaugeVec::new(
             Opts::new(
                 "enforcement_entries",
@@ -345,7 +495,7 @@ impl Metrics {
         .unwrap();
         let under_attack =
             IntGauge::new("under_attack", "1 while the under-attack mode is on").unwrap();
-        let udp_packets = IntCounterVec::new(Opts::new("udp_packets_total", "UDP proxy datagrams by result (forwarded, returned, banned, rate_limited, full, not_allowed, error)"), &["listener", "result"]).unwrap();
+        let udp_packets = IntCounterVec::new(Opts::new("udp_packets_total", "UDP proxy datagrams by result (forwarded, returned, banned, rate_limited, full, not_allowed, error, dns_refused, dns_invalid, dns_truncated)"), &["listener", "result"]).unwrap();
         let udp_sessions = IntGaugeVec::new(
             Opts::new("udp_sessions", "Open UDP proxy sessions"),
             &["listener"],
@@ -376,10 +526,13 @@ impl Metrics {
             Box::new(rejected.clone()) as Box<dyn Collector>,
             Box::new(log_dropped.clone()),
             Box::new(upstream_healthy.clone()),
+            Box::new(tcp_upstream_healthy.clone()),
             Box::new(cache_lookups.clone()),
             Box::new(cache_bytes.clone()),
             Box::new(trace_dropped.clone()),
             Box::new(upstream_retries.clone()),
+            Box::new(upstream_retries_refused.clone()),
+            Box::new(mirrored.clone()),
             Box::new(bulkhead_rejected.clone()),
             Box::new(upstream_circuit_trips.clone()),
             Box::new(body_budget_bytes.clone()),
@@ -393,7 +546,17 @@ impl Metrics {
             Box::new(security_reloads.clone()),
             Box::new(audit_dropped.clone()),
             Box::new(redis_errors.clone()),
+            Box::new(redis_unshared.clone()),
             Box::new(security_exported.clone()),
+            Box::new(response_leak_scans.clone()),
+            Box::new(tap_requests.clone()),
+            Box::new(response_leak_findings.clone()),
+            Box::new(csp_reports.clone()),
+            Box::new(logins.clone()),
+            Box::new(leaked_passwords.clone()),
+            Box::new(login_detections.clone()),
+            Box::new(login_actions.clone()),
+            Box::new(leaked_check_errors.clone()),
             Box::new(tcp_connections.clone()),
             Box::new(tcp_active.clone()),
             Box::new(tcp_bytes.clone()),
@@ -408,12 +571,16 @@ impl Metrics {
             Box::new(fd_rejected.clone()),
             Box::new(process_rss_bytes.clone()),
             Box::new(rss_pressure_level.clone()),
+            Box::new(overload_level.clone()),
+            Box::new(overload_reading.clone()),
+            Box::new(overload_actions.clone()),
             Box::new(rss_evictions.clone()),
             Box::new(rss_shed.clone()),
             Box::new(dns_lookups.clone()),
             Box::new(reputation_signals.clone()),
             Box::new(reputation_clients.clone()),
             Box::new(enforcement.clone()),
+            Box::new(counter_evictions.clone()),
             Box::new(enforcement_entries.clone()),
             Box::new(under_attack.clone()),
             Box::new(udp_packets.clone()),
@@ -435,6 +602,8 @@ impl Metrics {
             cache_bytes,
             trace_dropped,
             upstream_retries,
+            upstream_retries_refused,
+            mirrored,
             bulkhead_rejected,
             upstream_circuit_trips,
             body_budget_bytes,
@@ -448,11 +617,22 @@ impl Metrics {
             security_reloads,
             audit_dropped,
             redis_errors,
+            redis_unshared,
             security_exported,
+            response_leak_scans,
+            tap_requests,
+            response_leak_findings,
+            csp_reports,
+            logins,
+            leaked_passwords,
+            login_detections,
+            login_actions,
+            leaked_check_errors,
             tcp_connections,
             tcp_active,
             tcp_bytes,
             tcp_upstream_trips,
+            tcp_upstream_healthy,
             tcp_session_duration,
             protocol_commands,
             protocol_blocked,
@@ -463,12 +643,16 @@ impl Metrics {
             fd_rejected,
             process_rss_bytes,
             rss_pressure_level,
+            overload_level,
+            overload_reading,
+            overload_actions,
             rss_evictions,
             rss_shed,
             dns_lookups,
             reputation_signals,
             reputation_clients,
             enforcement,
+            counter_evictions,
             enforcement_entries,
             under_attack,
             udp_packets,

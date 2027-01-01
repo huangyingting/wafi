@@ -15,7 +15,7 @@ mod lexer;
 
 use std::collections::HashMap;
 
-use crate::profile::{ByteClass, ByteProfile, contains_ci, head_tail_slices};
+use crate::profile::{ByteClass, ByteProfile, contains_ci, find_byte, head_tail_slices};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 use lexer::{ExternalId, XmlEvent};
 
@@ -199,57 +199,70 @@ fn is_entity_expansion_bomb(
     max_chain_depth >= 16 || (internal_entity_count >= 2 && total_refs >= 4)
 }
 
-/// Normalize UTF-16LE / UTF-16BE (with or without BOM) ASCII XML streams into
-/// plain UTF-8/ASCII bytes so XXE/DTD smuggling via UTF-16 cannot evade the lexer.
-fn normalize_utf16_xml(slice: &[u8]) -> Option<Vec<u8>> {
-    if slice.len() < 16 {
-        return None;
+/// Where a UTF-16 reading of `slice` could start, big- and little-endian:
+/// the byte-order mark's, else the first `<` written with a zero byte on the
+/// high side, each with the byte order. Aligned there, bytes in front cannot
+/// shift it.
+fn utf16_starts(slice: &[u8]) -> [Option<(usize, bool)>; 2] {
+    match slice {
+        [0xFF, 0xFE, ..] => return [Some((2, false)), None],
+        [0xFE, 0xFF, ..] => return [Some((2, true)), None],
+        _ => {}
     }
-    let (body, is_be) = if slice.starts_with(&[0xFF, 0xFE]) {
-        (&slice[2..], false)
-    } else if slice.starts_with(&[0xFE, 0xFF]) {
-        (&slice[2..], true)
-    } else {
-        // Heuristic without BOM: look for NUL-interleaved `<` (`\x00<` or `<\x00`)
-        // across up to 4 KiB so leading UTF-16 whitespace/padding cannot evade it.
-        let head = &slice[..slice.len().min(4096)];
-        if head.windows(2).any(|w| w == b"\x00<") {
-            (slice, true)
-        } else if head.windows(2).any(|w| w == b"<\x00") {
-            (slice, false)
+    let (mut be, mut le) = (None, None);
+    let mut from = 0;
+    while (be.is_none() || le.is_none())
+        && let Some(k) = find_byte(&slice[from..], b'<')
+    {
+        let at = from + k;
+        if be.is_none() && at > 0 && slice[at - 1] == 0 {
+            be = Some((at - 1, true));
+        }
+        if le.is_none() && slice.get(at + 1) == Some(&0) {
+            le = Some((at, false));
+        }
+        from = at + 1;
+    }
+    [be, le]
+}
+
+/// `slice` read as UTF-16 aligned on `at`, its ASCII as plain bytes so that
+/// XXE and DTD smuggled in UTF-16 cannot evade the lexer; `None` unless the
+/// units from `at` are mostly ASCII written so.
+fn normalize_utf16_xml(slice: &[u8], (at, is_be): (usize, bool)) -> Option<Vec<u8>> {
+    let unit = |pair: &[u8; 2]| {
+        if is_be {
+            (pair[0], pair[1])
         } else {
-            return None;
+            (pair[1], pair[0])
         }
     };
-    if body.len() < 12 {
+    let ascii = |pair: &&[u8; 2]| matches!(unit(pair), (0, lo) if lo < 0x80);
+    let (units, _) = slice.get(at..).unwrap_or_default().as_chunks::<2>();
+    let head = &units[..units.len().min(64)];
+    if head.len() < 6 || head.iter().filter(ascii).count() * 2 < head.len() {
         return None;
     }
-    let mut out = Vec::with_capacity(body.len() / 2);
-    let mut i = 0;
-    let mut nul_pairs = 0usize;
-    let mut total_pairs = 0usize;
-    while i + 1 < body.len() {
-        let (hi, lo) = if is_be {
-            (body[i], body[i + 1])
-        } else {
-            (body[i + 1], body[i])
-        };
-        total_pairs += 1;
+    let odd = at % 2;
+    let body = &slice[odd..];
+    let mut out = Vec::with_capacity(body.len() / 2 + 1);
+    // The byte an odd alignment leaves unpaired in front is still text, so
+    // bytes in front only ever add to the reading.
+    if let Some(&b @ 1..0x80) = slice.first()
+        && odd == 1
+    {
+        out.push(b);
+    }
+    for pair in body.as_chunks::<2>().0 {
+        let (hi, lo) = unit(pair);
         if hi == 0 && lo < 0x80 {
-            nul_pairs += 1;
             out.push(lo);
-        } else if hi < 0x80 && lo < 0x80 && hi != 0 && lo != 0 {
-            // Not UTF-16; abort if too few NUL pairs.
-            out.push(body[i]);
-            out.push(body[i + 1]);
+        } else if hi < 0x80 && lo < 0x80 && lo != 0 {
+            // Not UTF-16 here: the bytes as they are.
+            out.extend_from_slice(pair);
         }
-        i += 2;
     }
-    if total_pairs >= 6 && nul_pairs * 2 >= total_pairs && out.contains(&b'<') {
-        Some(out)
-    } else {
-        None
-    }
+    out.contains(&b'<').then_some(out)
 }
 
 /// Detect XXE, external DTD, XInclude, XSLT injection, or entity-expansion bombs in `input`.
@@ -262,20 +275,32 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
     inspect_with_profile(input, profile).finding
 }
 
-fn detect_window(raw_slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, bool) {
+fn detect_window(slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, bool) {
     if !maybe_matches(profile) {
         return (None, false);
     }
-    let utf16_owned;
-    let slice: &[u8] = if profile.has(ByteClass::Nul)
-        && let Some(decoded) = normalize_utf16_xml(raw_slice)
-    {
-        utf16_owned = decoded;
-        &utf16_owned
-    } else {
-        raw_slice
-    };
+    let (mut best, mut over_budget) = detect_document(slice);
+    // Every reading: neither padding that makes a document look like UTF-16
+    // nor padding that hides that it is may take a view away.
+    if profile.has(ByteClass::Nul) {
+        for start in utf16_starts(slice).into_iter().flatten() {
+            let Some(decoded) = normalize_utf16_xml(slice, start) else {
+                continue;
+            };
+            let (utf16, over) = detect_document(&decoded);
+            over_budget |= over;
+            if let Some(mut f) = utf16 {
+                f.span.start = f.span.start.min(slice.len());
+                f.span.end = f.span.end.min(slice.len()).max(f.span.start);
+                update_best(&mut best, f);
+            }
+        }
+    }
+    (best, over_budget)
+}
 
+/// The findings of one reading of a document.
+fn detect_document(slice: &[u8]) -> (Option<Finding>, bool) {
     let mut best: Option<Finding> = None;
 
     let lexed = lexer::lex(slice);
@@ -287,7 +312,7 @@ fn detect_window(raw_slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, b
                 tier: Tier::Medium,
                 construct: "xml.over_budget",
                 context: "xml",
-                span: 0..slice.len().min(raw_slice.len()),
+                span: 0..slice.len(),
             },
         );
     }
@@ -550,7 +575,7 @@ fn detect_window(raw_slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, b
                 tier: Tier::High,
                 construct: "xml.entity_expansion",
                 context: "dtd",
-                span: 0..slice.len().min(raw_slice.len()),
+                span: 0..slice.len(),
             },
         );
     } else if saw_doctype_subset && best.is_none() {
@@ -560,14 +585,9 @@ fn detect_window(raw_slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, b
                 tier: Tier::Medium,
                 construct: "xml.doctype_internal_subset",
                 context: "doctype",
-                span: 0..slice.len().min(raw_slice.len()),
+                span: 0..slice.len(),
             },
         );
-    }
-
-    if let Some(ref mut f) = best {
-        f.span.start = f.span.start.min(raw_slice.len());
-        f.span.end = f.span.end.min(raw_slice.len()).max(f.span.start);
     }
 
     (best, over_budget)

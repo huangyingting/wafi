@@ -9,12 +9,17 @@
 //! ([`wafi_core::ext::Principal`], its data an [`keys::KeyEntry`] with the
 //! caller's quotas), and to upstreams of web sites in `X-WaFi-Principal`.
 
+#![forbid(unsafe_code)]
+
 pub mod admin;
 pub mod authenticate;
 pub mod config;
+pub mod dpop;
 pub mod keys;
 pub mod lockout;
 pub mod oauth;
+mod oidc;
+pub mod sso;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -27,7 +32,7 @@ use wafi_core::App;
 use wafi_core::config::Config;
 use wafi_core::ext::{
     AuthDenial, AuthOutcome, Authenticator, Category, Extension, Module, PRINCIPAL_HEADER,
-    PRINCIPAL_NAME_HEADER, Principal,
+    PRINCIPAL_NAME_HEADER, Principal, VerifiedAuthMethod,
 };
 use wafi_core::security::RequestContext;
 use wafi_core::security::policy::Policy;
@@ -35,10 +40,11 @@ use wafi_core::sites::Site;
 use wafi_http::router::{IntoResponse, Request, Response, Router, State, post};
 use wafi_http_types::{HeaderValue, StatusCode};
 
-use crate::authenticate::{AuthError, Methods};
+use crate::authenticate::{AuthError, Methods, Transport};
 use crate::config::{AuthConfig, CONFIG_KEYS, SiteAuth};
 use crate::keys::{KeyEntry, KeyFile, KeyStore, new_key};
 use crate::lockout::AuthLockoutTracker;
+use crate::sso::{Sso, User};
 
 /// The module, for a product's list.
 pub static MODULE: AuthModule = AuthModule;
@@ -94,8 +100,12 @@ impl Module for AuthModule {
                 (None, Some(i)) => format!("opaque tokens via {}", i.url),
                 (None, None) => String::new(),
             };
+            let algorithms = match &o.algorithms {
+                Some(list) => format!("; algorithms {}", list.join(", ")),
+                None => String::new(),
+            };
             lines.push(format!(
-                "oauth {}: {tokens}; audiences {}",
+                "oauth {}: {tokens}; audiences {}{algorithms}",
                 o.name,
                 o.audiences.join(", ")
             ));
@@ -105,6 +115,25 @@ impl Module for AuthModule {
             lines.push(format!(
                 "api keys: {} enabled",
                 keys.keys.iter().filter(|k| k.enabled).count()
+            ));
+        }
+        for site in &config.sites {
+            let Some(site_auth) = config.site_section::<SiteAuth>(site, "auth")? else {
+                continue;
+            };
+            let Some(sso) = &site_auth.sso else { continue };
+            for file in sso.client_secret_file.iter().chain(&sso.session_key_file) {
+                wafi_common::util::read_secret(file)?;
+            }
+            lines.push(format!(
+                "sso for site {}: {} (callback {}{})",
+                site.name,
+                sso.issuer
+                    .as_deref()
+                    .or(sso.entra_tenant.as_deref())
+                    .unwrap_or_default(),
+                site_auth.public_origin.as_deref().unwrap_or_default(),
+                sso.callback_path
             ));
         }
         Ok(lines)
@@ -166,6 +195,11 @@ pub struct Auth {
     pub lockout: AuthLockoutTracker,
     /// `[sites.auth]` by site name.
     sites: HashMap<String, SiteAuth>,
+    /// `[sites.auth.sso]` by site name.
+    sso: HashMap<String, Arc<Sso>>,
+    /// DPoP proofs used.
+    pub(crate) proofs: dpop::ReplayCache,
+    pub(crate) app: Arc<App>,
     /// `[admin_auth]`.
     pub admin: Option<Arc<admin::AdminAuth>>,
     me: std::sync::Weak<Auth>,
@@ -194,7 +228,19 @@ impl Auth {
             .clone()
             .map(|c| admin::AdminAuth::new(app.clone(), c))
             .transpose()?;
+        let mut sso = HashMap::new();
+        for (name, site) in &sites {
+            if let Some(config) = &site.sso {
+                let origin = site.public_origin.as_deref().unwrap_or_default();
+                let signin = Sso::new(&app, name, origin, config.clone())
+                    .with_context(|| format!("site {name}: auth.sso"))?;
+                sso.insert(name.clone(), signin);
+            }
+        }
         Ok(Arc::new_cyclic(|me| Self {
+            sso,
+            proofs: dpop::ReplayCache::new(config.dpop.clone()),
+            app: app.clone(),
             admin,
             lockout: AuthLockoutTracker::new(config.auth_lockout.clone()),
             config,
@@ -243,6 +289,9 @@ impl Extension for Auth {
         if let Some(admin) = &self.admin {
             admin.spawn_tasks();
         }
+        for sso in self.sso.values() {
+            sso.spawn_tasks();
+        }
         let this = self.self_arc();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -287,9 +336,24 @@ impl Authenticator for Authenticate {
             // A route whose kind requires a principal (the LLM API) takes any
             // method; the site's settings are for its other requests.
             let site_auth = auth.sites.get(&site.name).filter(|_| !required);
+            let sso = site_auth.and_then(|_| auth.sso.get(&site.name));
+            if let Some(sso) = sso
+                && !auth.lockout.is_blocked(ctx.ip)
+                && let Some((response, failed)) = sso
+                    .endpoint(&auth.app, req.method(), req.uri(), req.headers())
+                    .await
+            {
+                if failed && auth.lockout.record_failure(ctx.ip) {
+                    tracing::warn!(ip = %ctx.ip, "client blocked after repeated authentication failures");
+                }
+                return AuthOutcome::Respond(Box::new(response));
+            }
             let methods = match site_auth {
                 Some(s) => {
                     if wafi_core::paths::under_any(&s.exclude_paths, req.uri().path()) {
+                        if sso.is_some() {
+                            Sso::strip_cookies(req.headers_mut());
+                        }
                         return AuthOutcome::Skip;
                     }
                     Methods {
@@ -311,20 +375,44 @@ impl Authenticator for Authenticate {
                     strike: false,
                 });
             }
-            match authenticate::authenticate(auth, req.headers(), methods).await {
+            // Header credentials are what is checked when present; else the
+            // sign-in session.
+            if let Some(sso) = sso
+                && !has_credentials(req.headers(), methods, auth.oauth.is_some())
+            {
+                return auth.session(site_auth, sso, req).await;
+            }
+            if sso.is_some() {
+                Sso::strip_cookies(req.headers_mut());
+            }
+            let tls = req
+                .extensions()
+                .get::<Arc<wafi_core::edge::TlsInfo>>()
+                .cloned();
+            let method = req.method().clone();
+            let origin = auth
+                .sites
+                .get(&site.name)
+                .and_then(|s| s.public_origin.as_deref());
+            let url = request_url(&auth.app, req, origin);
+            let transport = Transport {
+                client_cert: tls
+                    .as_deref()
+                    .and_then(|t| t.client_cert.as_ref())
+                    .and_then(|c| c.chain.first())
+                    .map(|der| &der[..]),
+                method: method.as_str(),
+                url: url.as_deref(),
+            };
+            match authenticate::authenticate_request(auth, req.headers(), methods, transport).await
+            {
                 Ok(verified) => {
                     let entry = verified.entry;
                     if let Some(s) = site_auth {
                         authenticate::strip_credentials(req.headers_mut(), s.forward_token);
                     }
                     if site_auth.is_some_and(|s| s.identity_headers) {
-                        let headers = req.headers_mut();
-                        if let Ok(v) = HeaderValue::from_str(&entry.id) {
-                            headers.insert(PRINCIPAL_HEADER, v);
-                        }
-                        if let Ok(v) = HeaderValue::from_str(&entry.name) {
-                            headers.insert(PRINCIPAL_NAME_HEADER, v);
-                        }
+                        set_identity(req.headers_mut(), &entry);
                     }
                     AuthOutcome::Allow(Principal {
                         id: entry.id.clone(),
@@ -366,6 +454,132 @@ impl Authenticator for Authenticate {
                 }
             }
         })
+    }
+}
+
+/// The request's URL without query, as the client addressed it: what a DPoP
+/// proof names. The scheme is the edge's, or a terminator's
+/// `X-Forwarded-Proto`.
+fn request_url(app: &App, req: &Request, origin: Option<&str>) -> Option<String> {
+    let path = req.uri().path();
+    if let Some(origin) = origin {
+        return Some(format!("{origin}{path}"));
+    }
+    let secure = app.config.tls.is_some()
+        || req
+            .headers()
+            .get("x-forwarded-proto")
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"https"));
+    let host = match req.headers().get(wafi_http_types::header::HOST) {
+        Some(host) => host.to_str().ok()?,
+        None => req.uri().authority()?.as_str(),
+    };
+    let scheme = if secure { "https" } else { "http" };
+    Some(format!("{scheme}://{host}{path}"))
+}
+
+/// Whether the request carries a credential this site checks.
+fn has_credentials(
+    headers: &wafi_http_types::HeaderMap,
+    methods: Methods<'_>,
+    oauth: bool,
+) -> bool {
+    let tokens = oauth && methods.providers.is_none_or(|p| !p.is_empty());
+    (methods.api_keys && headers.contains_key("api-key"))
+        || ((methods.api_keys || tokens)
+            && headers
+                .get_all(wafi_http_types::header::AUTHORIZATION)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .any(|v| {
+                    wafi_common::util::bearer_token(v)
+                        .or_else(|| dpop::authorization_token(v))
+                        .is_some()
+                }))
+}
+
+impl Auth {
+    /// A request of a signed-in browser, or one to be signed in.
+    async fn session(
+        &self,
+        site_auth: Option<&SiteAuth>,
+        sso: &Sso,
+        req: &mut Request,
+    ) -> AuthOutcome {
+        let deny = |status, code, message| {
+            AuthOutcome::Deny(AuthDenial {
+                status,
+                category: Category::Unauthenticated,
+                code,
+                message,
+                retry_after: None,
+                strike: false,
+            })
+        };
+        let Some(user) = sso.user(&self.app, req.headers()) else {
+            if Sso::is_navigation(req.method(), req.headers()) {
+                let response = sso.begin(&self.app, req.uri()).await;
+                return AuthOutcome::Respond(Box::new(response));
+            }
+            return deny(
+                StatusCode::UNAUTHORIZED,
+                "sso_session_required",
+                "sign in at this site first",
+            );
+        };
+        if sso.cross_site(req.method(), req.headers()) {
+            return deny(
+                StatusCode::FORBIDDEN,
+                "cross_site_request",
+                "cross-site requests may not use the sign-in session",
+            );
+        }
+        Sso::strip_cookies(req.headers_mut());
+        authenticate::strip_credentials(
+            req.headers_mut(),
+            site_auth.is_some_and(|s| s.forward_token),
+        );
+        let entry = self.session_entry(&user);
+        if site_auth.is_some_and(|s| s.identity_headers) {
+            set_identity(req.headers_mut(), &entry);
+        }
+        AuthOutcome::Allow(Principal {
+            id: user.id,
+            name: user.name,
+            scopes: user.roles,
+            claims: [("sub".to_string(), user.subject)].into(),
+            auth_method: Some(VerifiedAuthMethod::Session),
+            data: entry,
+        })
+    }
+
+    /// A signed-in user's quota identity.
+    fn session_entry(&self, user: &User) -> Arc<KeyEntry> {
+        if let Some(entry) = self.principals.get(&user.id) {
+            return entry.clone();
+        }
+        let entry = Arc::new(KeyEntry {
+            id: user.id.clone(),
+            name: user.name.clone(),
+            hash: String::new(),
+            enabled: true,
+            models: None,
+            rpm: 600,
+            tpm: 1_000_000,
+            max_concurrency: 32,
+            created_at: wafi_common::util::unix_now(),
+        });
+        self.principals.insert(user.id.clone(), entry.clone());
+        entry
+    }
+}
+
+fn set_identity(headers: &mut wafi_http_types::HeaderMap, entry: &KeyEntry) {
+    if let Ok(v) = HeaderValue::from_str(&entry.id) {
+        headers.insert(PRINCIPAL_HEADER, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&entry.name) {
+        headers.insert(PRINCIPAL_NAME_HEADER, v);
     }
 }
 

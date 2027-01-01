@@ -1,7 +1,7 @@
 # Proxy comparison rig
 
-Scripts that create Azure Spot VMs and measure wafi-gateway against other
-reverse proxies (nginx, HAProxy, Envoy, Caddy) and their WAFs, end to end.
+Scripts that measure wafi-gateway against other reverse proxies (nginx,
+HAProxy, Envoy, Caddy) and their WAFs, end to end, on a benchmark rig.
 This kit's test cases and how to repeat them are listed in
 [docs/benchmarks/proxy-cases.md](../../../docs/benchmarks/proxy-cases.md);
 the wider evaluation that runs on the same rigs (`scripts/eval/`) is in
@@ -10,66 +10,63 @@ the wider evaluation that runs on the same rigs (`scripts/eval/`) is in
 
 ## The rig
 
-A rig is three Spot VMs in the VNet of the machine that runs the scripts,
-reached by SSH on their private addresses. Each VM has a public IP for
-outbound access only; its network security group admits nothing from the
-internet. Rig *n* (`RIG=n`) lives in its own resource group and uses the
-addresses 10.0.0.*n*0, *n*1 and *n*2:
+A rig is three Spot VMs of the machine scheduler's `rig` class
+([machines.md](../../../docs/development/machines.md)), created when a rig
+job needs one and deleted when it ends:
 
-| machine | address (rig 2) | size | role |
-| --- | --- | --- | --- |
-| proxy | 10.0.0.20 | D4s_v5 (4 vCPU, Xeon 8370C, Ice Lake) | the proxy under test |
-| client | 10.0.0.21 | D16s_v5 | wrk, wrk2, h2load, slowhttptest, h2attack, go-ftw |
-| backend | 10.0.0.22 | D8s_v5 | nginx upstream (fixed bodies, 200 for anything else) and `slow.go` |
+| machine | size | role |
+| --- | --- | --- |
+| proxy | D4ds_v5 (4 vCPU) | the proxy under test |
+| client | D16ds_v5 | wrk, wrk2, h2load, slowhttptest, h2attack, go-ftw; the job itself runs here |
+| backend | D8ds_v5 | nginx upstream (fixed bodies, 200 for anything else) and `slow.go` |
 
-Rigs are separate hosts, so their speed differs. `campaign.sh` runs one
-engine per rig (2 WaFi, 3 nginx, 4 HAProxy, 5 Envoy, 6 Caddy), each
-starting with the same calibration run (nginx, HTTP/1.1, 1 KiB) so the
-rigs themselves can be compared, and checks their CPU model; comparisons
-that matter are repeated on a single rig. Rigs are also shared by the
-evaluation through a lease (`scripts/dev/rig-lease.sh`;
-[docs/development/build-and-rigs.md](../../../docs/development/build-and-rigs.md)).
+The scripts run in the job, on the client, and drive the three hosts over
+SSH (`hosts.sh`: the job's `WAFI_RIG_PROXY`, `WAFI_RIG_CLIENT`,
+`WAFI_RIG_BACKEND` and `WAFI_RIG_USER`). The hosts are stock Ubuntu:
+`setup.sh` installs each one's software (`proxy.sh`, `client.sh`,
+`backend.sh`) at the start of a job. Every engine runs on the job's one
+rig, one after another, after the same calibration run (nginx, HTTP/1.1,
+1 KiB), which also lets rigs of different runs be compared.
 
 ## Commands
 
 ```bash
-scripts/perf/proxies/all.sh target/release/wafi-gateway out/   # everything below, from nothing to out/report.md
-RIG=2 scripts/perf/proxies/up.sh           # create rig 2's three VMs (10.0.0.20-22)
-RIG=2 scripts/perf/proxies/up.sh stop      # deallocate them (disks and setup kept); start: start again
-RIG=2 scripts/perf/proxies/setup.sh target/release/wafi-gateway   # install the engines and tools
-RIG=2 scripts/perf/proxies/run.sh out.jsonl plain   # one category, every proxy, one rig
-scripts/perf/proxies/campaign.sh out/      # every engine on a rig of its own, at once
-RIG=2 scripts/perf/proxies/accuracy.sh out/acc <corpus dir> wafi   # VARIANT=waf: at PL1, threshold 5
-RIG=2 scripts/perf/proxies/attack.sh out/attack.jsonl wafi
-python3 scripts/perf/proxies/report.py out/ # markdown tables
+# Everything, from nothing to proxies/report.md, as one rig job (this tree's build):
+scripts/dev/machine run --class rig --priority measure --results proxies \
+  -- scripts/perf/proxies/all.sh proxies
+scripts/dev/machine fetch <job id>            # the report and results, in ~/wafi-work/machines/<job id>/
+# Inside a rig job, step by step:
+scripts/perf/proxies/setup.sh <wafi-gateway binary>   # install the engines and tools
+scripts/perf/proxies/run.sh out.jsonl plain           # one category, every proxy
+ENGINES="wafi nginx" scripts/perf/proxies/campaign.sh out/   # every category, engine after engine
+scripts/perf/proxies/accuracy.sh out/acc <corpus dir> wafi   # VARIANT=waf: at PL1, threshold 5
+scripts/perf/proxies/attack.sh out/attack.jsonl wafi
+python3 scripts/perf/proxies/report.py out/           # markdown tables
 scripts/perf/proxies/profile.sh out/ wafi-gateway-with-symbols
-RIG=2 scripts/perf/proxies/comparators.sh install   # open-appsec and SafeLine in Docker on the proxy
-RIG=2 scripts/perf/proxies/up.sh down      # delete the rig
-SMOKE=1 RIG=2 scripts/perf/proxies/all.sh target/release/wafi-gateway out/   # the smoke mode on one leased rig (below)
+scripts/perf/proxies/comparators.sh install           # open-appsec and SafeLine in Docker on the proxy
 ```
 
-`all.sh` puts each engine on a rig of its own (rig 2 WaFi, 3 nginx, 4
-HAProxy, 5 Envoy, 6 Caddy); `RIG_ENGINES` changes that, e.g.
-`RIG_ENGINES="4:wafi,nginx"` runs both engines on rig 4, one after the
-other. `campaign.sh` takes the same variable.
+`all.sh` runs `ENGINES` (`wafi nginx haproxy envoy caddy`) on the job's
+rig, one after another; `WAFI_BIN` names another wafi-gateway binary in
+the tree than its release build.
 
 ### Smoke mode
 
 The kit takes hours and runs only in campaigns, so `SMOKE=1` checks that
-its scripts still work, in about 10 minutes, on one rig that already
-exists — lease it first (`scripts/dev/rig-lease.sh acquire <owner>`) and
-release it after. Its numbers are not measurements; the report says so at
-its top.
+its scripts still work, in about 10 minutes plus the build, on one rig:
+`scripts/dev/machine run --class rig --results proxies --env SMOKE=1 --
+scripts/perf/proxies/all.sh proxies`. Its numbers are not measurements;
+the report says so at its top.
 
 | Script | In the smoke mode |
 | --- | --- |
-| `all.sh` | needs `RIG`; `ENGINES` (`wafi nginx`) all on that rig; steps `setup campaign accuracy attack report` (no `up` or `down`: the rig belongs to the pool) |
+| `all.sh` | `ENGINES` `wafi nginx`; steps `setup campaign accuracy attack report` |
 | `run.sh` | every workload of the category for 3 s after a 1 s warm-up (`SECS`, `WARMUP`); `latency` at 1,000 and 2,000 requests/s (`RATES`) |
 | `accuracy.sh` | 6 test files of the CRS corpus, spread over its rules (`CORPUS_FILES`) |
 | `attack.sh` | `none flood slowloris rapid-reset` (one attack of each tool, `ATTACKS`), 12 s each (`ATTACK_SECS`) |
 
-Any of these variables set on the command line wins over its smoke value.
-The evaluation's scripts have the same mode
+Any of these variables set on the command line (`--env`) wins over its
+smoke value. The evaluation's scripts have the same mode
 ([evaluation.md](../../../docs/benchmarks/evaluation.md), "Smoke mode").
 
 `<corpus dir>` is the CRS regression corpus of the CRS version the engine

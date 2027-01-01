@@ -174,9 +174,13 @@ if [ -z "$BIN" ]; then
   BIN=${CARGO_TARGET_DIR:-$REPO/target}/release/examples/waf_verdicts
 fi
 mkdir -p "$OUT"
+# waf_verdicts stops on locked_holdout data unless told this is a release's
+# totals.
+HOLDOUT=()
+if [ "$TOTALS" = locked_holdout ]; then HOLDOUT=(--holdout); fi
 start=$(date +%s)
 for s in $SLICES; do
-  "$BIN" --crs "$CRS" --threads "$THREADS" --eval "$SP/$s.jsonl.zst" > "$OUT/${s/\//__}.jsonl" ||
+  "$BIN" --crs "$CRS" --threads "$THREADS" "${HOLDOUT[@]}" --eval "$SP/$s.jsonl.zst" > "$OUT/${s/\//__}.jsonl" ||
     { echo "waf_verdicts failed on $s" >&2; exit 2; }
 done
 echo "measured in $(($(date +%s) - start)) s: $OUT" >&2
@@ -187,7 +191,7 @@ if [ -n "$TOTALS" ]; then
   SNAPSHOT=$(python3 -I -c 'import json, sys
 print(json.load(open(sys.argv[1])).get("snapshot_id") or "")' "$DS/manifests/latest.lock.json" 2>/dev/null || true)
   status=0
-  python3 -I "$HERE/regression.py" totals "$OUT" --split "$TOTALS" --commit "$COMMIT" \
+  python3 -I "$HERE/regression.py" totals "$OUT" --splits "$SP" --split "$TOTALS" --commit "$COMMIT" \
     ${REV:+--revision "$REV"} ${SNAPSHOT:+--snapshot "$SNAPSHOT"} ${CRS_VERSION:+--crs-version "$CRS_VERSION"} ||
     status=$?
   rm -f "$OUT"/*.jsonl

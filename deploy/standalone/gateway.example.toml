@@ -10,6 +10,8 @@ listen = "0.0.0.0:443"
 # http3 = true                 # also HTTP/3 on UDP 443 (open it in the firewall)
 # Plain HTTP listener that redirects every request to HTTPS (optional).
 http_redirect_listen = "0.0.0.0:80"
+# GET /health for a traffic manager's probes; open it to them only.
+# health_listen = "0.0.0.0:9102"
 
 # Loopback-only admin API and Prometheus metrics (/metrics), bearer token.
 admin_listen = "127.0.0.1:9101"
@@ -70,6 +72,13 @@ state_dir = "/var/lib/wafi/gateway/security" # bans, IP feed cache, challenge ke
 # # or a password / access key:
 # # password_file = "/etc/wafi/secrets/redis.key"
 
+# Secrets kept out of the audit log and the exporters, besides the built-in
+# parameter and header names (password, token, api_key, ...).
+# [security.redact]
+# names = ["code"]                        # more parameter and header names
+# detectors = ["secrets", "credit_card"]  # built-in detectors
+# patterns = ['/reset/[A-Za-z0-9_-]{16,}']
+
 # Send security events to a SIEM.
 # [[security.exporters]]
 # kind = "azure_monitor"                  # Logs Ingestion API (Microsoft Sentinel)
@@ -83,6 +92,11 @@ state_dir = "/var/lib/wafi/gateway/security" # bans, IP feed cache, challenge ke
 # format = "splunk_hec"                   # or json_array, ndjson
 # token_file = "/etc/wafi/secrets/splunk.token"
 # actions = ["block", "ban", "challenge"]
+#
+# [[security.exporters]]
+# kind = "syslog"                         # RFC 5424 over TLS (or "tcp", "udp")
+# address = "siem.example.com:6514"
+# format = "cef"                          # or "leef", "json"
 
 # Behind a CDN or load balancer (Azure Front Door, Cloudflare, ...): trust
 # its addresses for the client IP, and refuse traffic that bypassed it.
@@ -231,6 +245,14 @@ max_body_bytes = 10485760
 [[pools]]
 name = "llama-70b"
 backends = ["http://10.0.1.10:8000", "http://10.0.1.11:8000"]
+
+# Choose nodes by their own queue and KV cache use (vLLM's /metrics), and
+# keep prompts that start alike on one node (docs/gateway.md, "Choosing a
+# pool's node"). Off unless present.
+# [load_aware_routing]
+# interval_ms = 1000
+# [prefix_affinity]
+# prefix_bytes = 4096
 
 # External OpenAI-compatible providers.
 # [[providers]]

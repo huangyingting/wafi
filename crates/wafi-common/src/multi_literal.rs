@@ -397,8 +397,18 @@ impl MultiLiteral {
     /// not reported: [`MultiLiteral::empty_strings`].
     #[inline]
     pub fn scan(&self, haystack: &[u8], mut found: impl FnMut(u32)) {
-        self.walk(haystack, |out| {
+        self.walk(haystack, |_, out| {
             found(out);
+            false
+        });
+    }
+
+    /// As [`scan`](Self::scan), with where each occurrence ends (one past its
+    /// last byte): ends come in increasing order.
+    #[inline]
+    pub fn scan_ends(&self, haystack: &[u8], mut found: impl FnMut(usize, u32)) {
+        self.walk(haystack, |end, out| {
+            found(end, out);
             false
         });
     }
@@ -412,7 +422,7 @@ impl MultiLiteral {
             return Some(id);
         }
         let mut first = None;
-        self.walk(haystack, |out| {
+        self.walk(haystack, |_, out| {
             first = Some(out);
             true
         });
@@ -421,23 +431,23 @@ impl MultiLiteral {
 
     /// Whether `haystack` holds any of the strings.
     pub fn is_match(&self, haystack: &[u8]) -> bool {
-        !self.empty.is_empty() || self.walk(haystack, |_| true)
+        !self.empty.is_empty() || self.walk(haystack, |_, _| true)
     }
 
     /// Run the automaton over `haystack`, calling `found` with the output of
     /// each position where strings end until it returns true; whether it
     /// did.
     #[inline(always)]
-    fn walk(&self, haystack: &[u8], mut found: impl FnMut(u32) -> bool) -> bool {
+    fn walk(&self, haystack: &[u8], mut found: impl FnMut(usize, u32) -> bool) -> bool {
         match &self.engine {
             Engine::Dfa(dfa) => {
                 let classes = &self.classes;
                 let transitions = &dfa.transitions[..];
                 let mut state = 0u32;
-                for &byte in haystack {
+                for (at, &byte) in haystack.iter().enumerate() {
                     state = transitions[(state + u32::from(classes[byte as usize])) as usize];
                     if state >= dfa.first_match
-                        && found(transitions[(state + dfa.output_column) as usize])
+                        && found(at + 1, transitions[(state + dfa.output_column) as usize])
                     {
                         return true;
                     }
@@ -445,11 +455,11 @@ impl MultiLiteral {
             }
             Engine::Nfa(nfa) => {
                 let mut state = 0u32;
-                for &byte in haystack {
+                for (at, &byte) in haystack.iter().enumerate() {
                     let class = self.classes[byte as usize];
                     state = nfa.next(state, class);
                     let out = nfa.output_of[state as usize];
-                    if out != NONE && found(out) {
+                    if out != NONE && found(at + 1, out) {
                         return true;
                     }
                 }
@@ -651,6 +661,31 @@ mod tests {
                     "{hay} {budget}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn scan_ends_reports_every_occurrence_where_it_ends() {
+        let patterns = ["he", "she", "hers", "e"];
+        let hay = "uSHErs he";
+        for budget in [DEFAULT_DFA_BUDGET, 0] {
+            let m = MultiLiteral::with_budget(patterns, true, budget);
+            let mut got = Vec::new();
+            m.scan_ends(hay.as_bytes(), |end, out| {
+                got.extend(m.output(out).map(|&id| (end, id)));
+            });
+            got.sort_unstable();
+            let mut want: Vec<(usize, u32)> = (0..=hay.len())
+                .flat_map(|end| patterns.iter().enumerate().map(move |(id, p)| (end, id, p)))
+                .filter(|&(end, _, p)| {
+                    hay[..end]
+                        .to_ascii_lowercase()
+                        .ends_with(&p.to_ascii_lowercase())
+                })
+                .map(|(end, id, _)| (end, id as u32))
+                .collect();
+            want.sort_unstable();
+            assert_eq!(got, want, "{budget}");
         }
     }
 

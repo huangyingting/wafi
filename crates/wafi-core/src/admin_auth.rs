@@ -81,6 +81,7 @@ const OPERATOR_WRITES: &[&str] = &[
     "/admin/v1/security/throttles",
     "/admin/v1/security/asn_flags",
     "/admin/v1/security/under_attack",
+    "/admin/v1/security/login_protection",
     "/admin/v1/cache",
 ];
 
@@ -129,6 +130,13 @@ struct Session {
     sid: String,
 }
 
+fn parse_key(file: &Path, text: &str) -> anyhow::Result<[u8; 32]> {
+    wafi_common::hex::decode(text.trim())
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .ok_or_else(|| anyhow::anyhow!("{} is not a 32-byte hex key", file.display()))
+}
+
 impl Sessions {
     /// Key from `dir/admin-session.key`, created on first use; an ephemeral
     /// key without a state directory.
@@ -136,15 +144,7 @@ impl Sessions {
         let mut secret = [0u8; 32];
         match dir.map(|d| d.join("admin-session.key")) {
             Some(path) => match std::fs::read_to_string(&path) {
-                Ok(text) => {
-                    let bytes = wafi_common::hex::decode(text.trim())?;
-                    anyhow::ensure!(
-                        bytes.len() == 32,
-                        "{} is not a 32-byte hex key",
-                        path.display()
-                    );
-                    secret.copy_from_slice(&bytes);
-                }
+                Ok(text) => secret = parse_key(&path, &text)?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     getrandom::fill(&mut secret).map_err(|e| anyhow::anyhow!("{e}"))?;
                     if let Some(dir) = path.parent() {
@@ -170,6 +170,18 @@ impl Sessions {
             key: hmac::Key::new(hmac::HMAC_SHA256, &secret),
             revoked: Mutex::new(revoked),
             revoked_file,
+        })
+    }
+
+    /// Signing with the key in `file` (32 bytes, hex), so instances that
+    /// share it accept each other's values.
+    pub fn with_key_file(file: &Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(file)
+            .map_err(|e| anyhow::anyhow!("reading {}: {e}", file.display()))?;
+        Ok(Self {
+            key: hmac::Key::new(hmac::HMAC_SHA256, &parse_key(file, &text)?),
+            revoked: Mutex::new(HashMap::new()),
+            revoked_file: None,
         })
     }
 

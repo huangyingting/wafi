@@ -12,7 +12,11 @@
 //!
 //!   cargo run --release -p wafi-core --example waf_verdicts -- \
 //!     --crs third_party/coreruleset --eval val/benign_hard.jsonl.zst \
-//!     [--policy security.toml] [--threads 48] > out.jsonl
+//!     [--policy security.toml] [--threads 48] [--holdout] > out.jsonl
+//!
+//! It stops on `locked_holdout` data unless `--holdout` is given, which only
+//! `scripts/waf/regression.sh --totals locked_holdout` (a release's totals)
+//! does (`common/holdout.rs`).
 //!
 //! A line: the record's `id`, `source`, `construct_grade` (`grade`),
 //! `benign_hard_subtype` (`subtype`) and `eval_split`;
@@ -35,6 +39,9 @@ use wafi_core::security::waf_tuning;
 use wafi_core::waf::{RequestHead, Waf};
 use wafi_http_types::HeaderMap;
 use wafi_http_types::header::{HeaderName, HeaderValue};
+
+#[path = "../../wafi-modsec/examples/common/holdout.rs"]
+mod holdout;
 
 const BATCH: usize = 64;
 const SITE: &str = "web";
@@ -143,7 +150,7 @@ fn run(waf: &Waf, scope: &ScopeKey, rec: &Record) -> String {
         Ok(inspected) => {
             let verdict = waf.check_body(&head, &inspected);
             (
-                verdict.is_some(),
+                verdict.as_ref().is_some_and(|v| !v.detect_only),
                 verdict.map(|v| v.rules).unwrap_or_default(),
             )
         }
@@ -163,24 +170,29 @@ fn run(waf: &Waf, scope: &ScopeKey, rec: &Record) -> String {
 }
 
 fn main() -> anyhow::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let mut crs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../third_party/coreruleset");
     let mut eval = None;
     let mut policy = None;
     let mut threads = std::thread::available_parallelism().map_or(8, |n| n.get());
-    let mut i = 0;
-    while i + 1 < args.len() {
-        match args[i].as_str() {
-            "--crs" => crs = PathBuf::from(&args[i + 1]),
-            "--eval" => eval = Some(PathBuf::from(&args[i + 1])),
-            "--policy" => policy = Some(PathBuf::from(&args[i + 1])),
-            "--threads" => threads = args[i + 1].parse()?,
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--holdout" {
+            holdout::allow();
+            continue;
+        }
+        let value = args
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("{arg} takes a value"))?;
+        match arg.as_str() {
+            "--crs" => crs = PathBuf::from(value),
+            "--eval" => eval = Some(PathBuf::from(value)),
+            "--policy" => policy = Some(PathBuf::from(value)),
+            "--threads" => threads = value.parse()?,
             other => anyhow::bail!("unknown argument {other}"),
         }
-        i += 2;
     }
-    anyhow::ensure!(i == args.len(), "every argument takes a value");
     let eval = eval.ok_or_else(|| anyhow::anyhow!("--eval <slice.jsonl[.zst]>"))?;
+    holdout::check_path(&eval);
     let crs = crs.canonicalize()?;
     let crs = crs.to_str().ok_or_else(|| anyhow::anyhow!("UTF-8 path"))?;
     anyhow::ensure!(!crs.contains(['"', '\\']), "CRS path with a quote");
@@ -240,7 +252,10 @@ fn main() -> anyhow::Result<()> {
                     let mut done = Vec::with_capacity(lines.len());
                     for line in &lines {
                         match wafi_common::json::from_str::<Record>(line) {
-                            Ok(rec) => done.push(run(&waf, &scope, &rec)),
+                            Ok(rec) => {
+                                holdout::check_record(rec.eval_split.as_deref(), &eval);
+                                done.push(run(&waf, &scope, &rec))
+                            }
                             Err(_) => {
                                 unparsable.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }

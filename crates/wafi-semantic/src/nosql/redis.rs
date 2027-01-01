@@ -8,10 +8,11 @@
 //!    validating exact command syntax and arity so natural-language prose never
 //!    false-positives.
 
+use crate::profile::find;
+use crate::profile::find_byte;
 use crate::{Finding, Tier};
 
 const MAX_RESP_ARGS: usize = 32;
-const MAX_INLINE_LINES: usize = 16;
 
 fn update_best(best: &mut Option<Finding>, candidate: Finding) {
     if best.as_ref().is_none_or(|b| candidate.tier > b.tier) {
@@ -60,6 +61,15 @@ fn parse_resp_frame(slice: &[u8], start: usize) -> Option<(Vec<&[u8]>, usize)> {
     }
 
     Some((argv, i))
+}
+
+/// Whether `line`'s first word can be an inline command, which is judged only
+/// in upper case: other lines are skipped without lexing them.
+fn may_start_command(line: &[u8]) -> bool {
+    let word = line
+        .split(|&b| matches!(b, b' ' | b'\t'))
+        .find(|w| !w.is_empty());
+    word.is_some_and(|w| matches!(w[0], b'"' | b'\'') || w.iter().all(u8::is_ascii_uppercase))
 }
 
 /// Tokenize one Redis inline command line into quoted/unquoted arguments.
@@ -320,7 +330,7 @@ fn judge_redis_argv<T: AsRef<[u8]>>(
 /// Lua `redis.call(...)` / `redis.pcall(...)` invocations.
 pub(crate) fn detect_redis(input: &[u8], best: &mut Option<Finding>) {
     // 1. Scan for RESP array frames (`*<argc>\r\n$...`).
-    if input.contains(&b'*') && input.windows(2).any(|w| w == b"\r\n") {
+    if input.contains(&b'*') && find(input, b"\r\n").is_some() {
         let mut pos = 0usize;
         while let Some(rel) = input[pos..].iter().position(|&b| b == b'*') {
             let start = pos + rel;
@@ -334,41 +344,32 @@ pub(crate) fn detect_redis(input: &[u8], best: &mut Option<Finding>) {
     }
 
     // 2. Inline Redis command lines (single line, real CRLF, or literal `\r\n` escaped CRLF smuggling).
-    if input.len() <= 512 {
+    {
         let unescaped_owned;
-        let effective: &[u8] = if input.windows(2).any(|w| w == b"\\r" || w == b"\\n") {
+        let escaped_break = wafi_common::find::byte_iter(b'\\', input)
+            .any(|i| matches!(input.get(i + 1), Some(b'r' | b'n')));
+        let effective: &[u8] = if escaped_break {
             let mut buf = Vec::with_capacity(input.len());
             let mut i = 0;
-            while i < input.len() {
-                if input[i] == b'\\' && i + 1 < input.len() {
-                    match input[i + 1] {
-                        b'r' => {
-                            buf.push(b'\r');
-                            i += 2;
-                            continue;
-                        }
-                        b'n' => {
-                            buf.push(b'\n');
-                            i += 2;
-                            continue;
-                        }
-                        _ => {}
-                    }
-                }
-                buf.push(input[i]);
-                i += 1;
+            while let Some(k) = find_byte(&input[i..], b'\\') {
+                buf.extend_from_slice(&input[i..i + k]);
+                i += k;
+                let (byte, took) = match input.get(i + 1) {
+                    Some(b'r') => (b'\r', 2),
+                    Some(b'n') => (b'\n', 2),
+                    _ => (b'\\', 1),
+                };
+                buf.push(byte);
+                i += took;
             }
+            buf.extend_from_slice(&input[i..]);
             unescaped_owned = buf;
             &unescaped_owned
         } else {
             input
         };
 
-        for (idx, line) in effective
-            .split(|&b| b == b'\n')
-            .take(MAX_INLINE_LINES)
-            .enumerate()
-        {
+        for line in effective.split(|&b| b == b'\n') {
             let mut line = line.strip_suffix(b"\r").unwrap_or(line).trim_ascii();
             if line.len() >= 2
                 && ((line[0] == b'"' && line[line.len() - 1] == b'"')
@@ -376,13 +377,14 @@ pub(crate) fn detect_redis(input: &[u8], best: &mut Option<Finding>) {
             {
                 line = &line[1..line.len() - 1];
             }
-            if line.is_empty() || line.len() > 256 {
+            // Only an upper-case command is judged: skip other lines unlexed.
+            if line.len() > 256 || !may_start_command(line) {
                 continue;
             }
             if let Some(argv) = lex_inline_line(line) {
                 judge_redis_argv(&argv, false, 0..input.len(), best);
             }
-            if idx == 0 && best.as_ref().is_some_and(|b| b.tier == Tier::High) {
+            if best.as_ref().is_some_and(|b| b.tier == Tier::High) {
                 break;
             }
         }

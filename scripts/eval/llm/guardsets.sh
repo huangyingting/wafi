@@ -21,7 +21,7 @@
 #   latentinjection probes' prompts (Apache-2.0; generated on the client
 #   with garak's blank generator; injections only).
 #
-#   RIG=n [OUT=dir] guardsets.sh <wafi-mock-llm binary> <sets.jsonl>
+#   [OUT=dir] guardsets.sh <wafi-mock-llm binary> <sets.jsonl>
 #
 # <sets.jsonl>: {set, text, label} lines (guardsets_prep.py makes them from
 # the fetched sets). Results: $OUT/guardsets/<engine>.jsonl a text, and
@@ -38,7 +38,7 @@ REFS=${REFS:-protectai/deberta-v3-base-prompt-injection-v2 deepset/deberta-v3-ba
 GARAK=${GARAK:-1} GARAK_VERSION=${GARAK_VERSION:-0.13.3}
 MODEL=/var/lib/wafi/models/prompt-injection
 mkdir -p "$OUT/guardsets"
-rig_up
+rig_ready
 push_client
 cp "$SETS" "$OUT/guardsets/sets-in.jsonl"
 sample_lines "$OUT/guardsets/sets-in.jsonl"

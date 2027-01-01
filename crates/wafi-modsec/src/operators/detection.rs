@@ -258,6 +258,8 @@ impl Operator for SemanticLanguageOperator {
 ///   `structural` (default) matches a structural budget (`is_structural_budget`)
 ///   as tier `medium`; `match` also matches every other reason, as tier
 ///   `incomplete`; `pass` never matches. `TX.0` is the reason.
+/// - `markdown`: a harmless command in a Markdown code span of a sentence matches as
+///   `shell.markdown_code_span`, tier `low`, whatever the minimum tier: logged, not refused (#177)
 /// - `oast=d1,d2,…`: additional SSRF OAST callback domains
 /// - `langs=sql,xss,!deser,…` (or bare language names): restrict inspected languages
 ///   (default: all 13). Legacy umbrella names (`nosql`, `lookup`, `xml`, `template`)
@@ -306,6 +308,8 @@ impl DetectSemanticOperator {
                 config = config.with_decode();
             } else if token.eq_ignore_ascii_case("nodecode") {
                 config.decode = None;
+            } else if token.eq_ignore_ascii_case("markdown") {
+                config = config.with_markdown();
             } else if token.eq_ignore_ascii_case("fail_open_budget") {
                 config.fail_closed_over_budget = false;
             } else if let Some(policy) = token.strip_prefix("incomplete=") {

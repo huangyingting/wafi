@@ -4,7 +4,9 @@
 //! flags dangerous schemes, loopback, private networks, and cloud metadata
 //! endpoints.
 
-use crate::profile::{ByteClass, ByteProfile, contains_ci, find, find_byte, head_tail_slices};
+use crate::profile::{
+    ByteClass, ByteProfile, contains_ci, find, find_byte, find_ci, head_tail_slices,
+};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 
 const MAX_SCAN_BYTES: usize = 128 * 1024;
@@ -385,12 +387,25 @@ fn classify_hostname(host: &[u8]) -> Option<(Tier, &'static str)> {
             if let Some(v4) = parse_ipv4_any_spelling(prefix) {
                 return classify_ipv4(v4);
             }
-            // Dashed form `169-254-169-254.nip.io` or `<label>.169.254.169.254.nip.io`.
+            // Dashed form `169-254-169-254.nip.io`.
             let dashed: Vec<u8> = prefix
                 .iter()
                 .map(|&b| if b == b'-' { b'.' } else { b })
                 .collect();
             if let Some(v4) = parse_ipv4_any_spelling(&dashed) {
+                return classify_ipv4(v4);
+            }
+            // Behind labels (`app.127.0.0.1.nip.io`, `app-127-0-0-1.sslip.io`)
+            // the services read the address from the last four.
+            let mut labels = dashed.rsplitn(5, |&b| b == b'.');
+            let last: Vec<&[u8]> = labels.by_ref().take(4).collect();
+            if labels.next().is_some()
+                && last
+                    .iter()
+                    .all(|l| (1..=3).contains(&l.len()) && l.iter().all(u8::is_ascii_digit))
+                && let Some(v4) =
+                    parse_ipv4_any_spelling(&[last[3], last[2], last[1], last[0]].join(&b'.'))
+            {
                 return classify_ipv4(v4);
             }
         }
@@ -811,15 +826,13 @@ fn find_bare_metadata_ip(slice: &[u8]) -> Option<Finding> {
 /// also detects schemeless `localhost:<port>`, `127.0.0.1:<port>`, `[::1]:<port>` (#163).
 pub(crate) fn detect_schemeless_url_host(input: &[u8]) -> Option<Finding> {
     let trimmed = input.trim_ascii();
-    if trimmed.is_empty() || trimmed.len() > 512 {
-        return None;
-    }
+    let lead = input.len() - input.trim_ascii_start().len();
     let host_end = trimmed
         .iter()
         .position(|&b| matches!(b, b'/' | b'?' | b'#' | b' ' | b'\t' | b'\r' | b'\n'))
         .unwrap_or(trimmed.len());
     let authority = &trimmed[..host_end];
-    if !authority.contains(&b':') {
+    if authority.len() > 512 || !authority.contains(&b':') {
         return None;
     }
     let host = extract_host(authority);
@@ -828,7 +841,72 @@ pub(crate) fn detect_schemeless_url_host(input: &[u8]) -> Option<Finding> {
             tier,
             construct,
             context: "url_host",
-            span: 0..host_end,
+            span: lead..lead + host_end,
+        });
+    }
+    None
+}
+
+/// A `Refresh` header's value, `[seconds;]url='http://…'`, where the value or
+/// a path segment starts (#198): open-redirect scanners send it, and it
+/// redirects if the application writes it into `Refresh` or a meta refresh.
+/// Strict: an absolute or scheme-relative URL, quoted, the same quote closing
+/// it, then the end, `/` or `?`. Only the bytes just before `url=` are read
+/// back and the URL ends at the next quote or space, so linear.
+fn find_refresh_redirect(slice: &[u8], value_start: bool) -> Option<Finding> {
+    let lead = slice.len() - slice.trim_ascii_start().len();
+    let mut from = 0;
+    while let Some(k) = find_ci(&slice[from..], b"url=") {
+        let at = from + k;
+        from = at + 4;
+        let Some(&quote @ (b'\'' | b'"')) = slice.get(at + 4) else {
+            continue;
+        };
+        let mut head = &slice[..at];
+        if let Some(before) = head.trim_ascii_end().strip_suffix(b";") {
+            let before = before.trim_ascii_end();
+            let digits = before
+                .iter()
+                .rev()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            if digits == 0 {
+                continue;
+            }
+            head = &before[..before.len() - digits];
+        }
+        if !(head.ends_with(b"/") || value_start && head.len() <= lead) {
+            continue;
+        }
+        let url = &slice[at + 5..];
+        let host_at = [&b"http://"[..], b"https://", b"//"]
+            .iter()
+            .find(|p| {
+                url.get(..p.len())
+                    .is_some_and(|u| u.eq_ignore_ascii_case(p))
+            })
+            .map(|p| p.len());
+        let Some(host_at) = host_at else { continue };
+        let Some(end) = url
+            .iter()
+            .position(|&b| b == quote || b.is_ascii_whitespace() || matches!(b, b'<' | b'>'))
+        else {
+            continue;
+        };
+        let after = &url[end + 1..];
+        if url[end] != quote
+            || end <= host_at
+            || url[host_at] == b'/'
+            || !(matches!(after.first(), None | Some(b'/' | b'?'))
+                || after.iter().all(u8::is_ascii_whitespace))
+        {
+            continue;
+        }
+        return Some(Finding {
+            tier: Tier::Medium,
+            construct: "ssrf.refresh_redirect",
+            context: "url",
+            span: head.len()..at + 5 + end + 1,
         });
     }
     None
@@ -1075,8 +1153,10 @@ pub fn detect_with_profile_and_oast(
     inspect_with_profile_and_oast(input, profile, oast_domains).finding
 }
 
+/// `value_start`: `slice` begins where the value does.
 fn detect_window(
     slice: &[u8],
+    value_start: bool,
     profile: &ByteProfile,
     oast_domains: &[String],
 ) -> (Option<Finding>, Option<&'static str>) {
@@ -1169,6 +1249,13 @@ fn detect_window(
         update_best(&mut best, meta);
     }
 
+    if best.as_ref().is_none_or(|b| b.tier < Tier::Medium)
+        && profile.has_quote()
+        && let Some(redirect) = find_refresh_redirect(slice, value_start)
+    {
+        update_best(&mut best, redirect);
+    }
+
     // Check bare / schemeless OAST domains embedded in paths, headers, or JSON.
     if profile.has(ByteClass::Dot) && best.as_ref().is_none_or(|b| b.tier < Tier::High) {
         const EMBED_OAST_WINDOW: usize = 8192;
@@ -1203,16 +1290,16 @@ pub fn inspect_with_profile_and_oast(
     }
     let (head, tail) = head_tail_slices(input, MAX_SCAN_BYTES);
     let (mut best, mut reason) = if tail.is_none() {
-        detect_window(head, profile, oast_domains)
+        detect_window(head, true, profile, oast_domains)
     } else {
         let hp = profile.head_profile(input, MAX_SCAN_BYTES);
-        detect_window(head, &hp, oast_domains)
+        detect_window(head, true, &hp, oast_domains)
     };
     let mut incomplete = None;
     if let Some((tail_offset, tail_slice)) = tail {
         if best.as_ref().is_none_or(|b| b.tier < Tier::High) {
             let tp = profile.tail_profile(input, MAX_SCAN_BYTES);
-            let (tf, tr) = detect_window(tail_slice, &tp, oast_domains);
+            let (tf, tr) = detect_window(tail_slice, false, &tp, oast_domains);
             reason = reason.or(tr);
             if let Some(mut tf) = tf {
                 tf.span = (tf.span.start + tail_offset).min(input.len())

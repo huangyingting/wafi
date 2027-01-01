@@ -18,7 +18,79 @@ pub const CONFIG_KEYS: &[&str] = &[
     "models",
     "providers",
     "pools",
+    "load_aware_routing",
+    "prefix_affinity",
+    "llm_cache",
 ];
+
+/// `[llm_cache]`: exact-match answers, kept by this process.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheConfig {
+    /// Answers and their bookkeeping kept at most.
+    #[serde(default = "default_cache_bytes")]
+    pub max_bytes: u64,
+    /// A larger answer is not kept.
+    #[serde(default = "default_cache_entry_bytes")]
+    pub max_entry_bytes: u64,
+    #[serde(default = "default_cache_ttl_secs")]
+    pub ttl_secs: u64,
+    #[serde(default = "default_cache_endpoints")]
+    pub endpoints: Vec<CacheEndpoint>,
+    /// Also keep answers to requests whose answer may differ next time (a
+    /// temperature other than 0, or none given).
+    #[serde(default)]
+    pub nondeterministic: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheEndpoint {
+    Chat,
+    Completions,
+    Responses,
+    Embeddings,
+}
+
+fn default_cache_bytes() -> u64 {
+    256 << 20
+}
+
+fn default_cache_entry_bytes() -> u64 {
+    64 << 10
+}
+
+fn default_cache_ttl_secs() -> u64 {
+    3600
+}
+
+fn default_cache_endpoints() -> Vec<CacheEndpoint> {
+    use CacheEndpoint::{Chat, Completions, Embeddings, Responses};
+    vec![Chat, Completions, Responses, Embeddings]
+}
+
+impl CacheConfig {
+    fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            (1 << 20..=64 << 30).contains(&self.max_bytes),
+            "llm_cache.max_bytes must be from 1 MiB to 64 GiB"
+        );
+        ensure!(
+            (1 << 10..=32 << 20).contains(&self.max_entry_bytes)
+                && self.max_entry_bytes <= self.max_bytes / 4,
+            "llm_cache.max_entry_bytes must be from 1 KiB to 32 MiB and at most a quarter of max_bytes"
+        );
+        ensure!(
+            (1..=7 * 86_400).contains(&self.ttl_secs),
+            "llm_cache.ttl_secs must be from 1 to 604800"
+        );
+        ensure!(
+            !self.endpoints.is_empty(),
+            "llm_cache.endpoints names no endpoint"
+        );
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +127,17 @@ pub struct LlmConfig {
     /// merged with the orchestrator's nodes of the same pool.
     #[serde(default)]
     pub pools: Vec<StaticPool>,
+    /// Choose nodes by their own queue and KV cache use (vLLM's
+    /// `/metrics`), not only the gateway's in-flight counts. Absent: off.
+    #[serde(default)]
+    pub load_aware_routing: Option<LoadAwareRouting>,
+    /// Send requests that start with the same prompt to the same node, for
+    /// its prefix cache. Absent: off.
+    #[serde(default)]
+    pub prefix_affinity: Option<PrefixAffinity>,
+    /// Answer a repeated request from this gateway's memory. Absent: off.
+    #[serde(default)]
+    pub llm_cache: Option<CacheConfig>,
 }
 
 impl Default for LlmConfig {
@@ -69,6 +152,9 @@ impl Default for LlmConfig {
             models: Vec::new(),
             providers: Vec::new(),
             pools: Vec::new(),
+            load_aware_routing: None,
+            prefix_affinity: None,
+            llm_cache: None,
         }
     }
 }
@@ -99,6 +185,29 @@ impl LlmConfig {
                 })?;
             }
         }
+        if let Some(routing) = &self.load_aware_routing {
+            ensure!(
+                (100..=60_000).contains(&routing.interval_ms),
+                "load_aware_routing.interval_ms must be from 100 to 60000"
+            );
+        }
+        if let Some(affinity) = &self.prefix_affinity {
+            ensure!(
+                (64..=65_536).contains(&affinity.prefix_bytes),
+                "prefix_affinity.prefix_bytes must be from 64 to 65536"
+            );
+            ensure!(
+                affinity.load_factor > 1.0 && affinity.load_factor <= 10.0,
+                "prefix_affinity.load_factor must be over 1 and at most 10"
+            );
+            ensure!(
+                affinity.min_inflight >= 1,
+                "prefix_affinity.min_inflight must be at least 1"
+            );
+        }
+        if let Some(cache) = &self.llm_cache {
+            cache.validate()?;
+        }
         let mut names = HashSet::new();
         for route in &self.models {
             ensure!(
@@ -112,6 +221,15 @@ impl LlmConfig {
                 route.name
             );
             for target in &route.targets {
+                if let Some(price) = target.price {
+                    ensure!(
+                        [price.input_per_million, price.output_per_million]
+                            .iter()
+                            .all(|p| (0.0..=MAX_PRICE_PER_MILLION).contains(p)),
+                        "model {}: prices must be from 0 to {MAX_PRICE_PER_MILLION} per million",
+                        route.name
+                    );
+                }
                 match (&target.pool, &target.provider) {
                     (Some(_), None) => {}
                     (None, Some(p)) => ensure!(
@@ -162,7 +280,21 @@ pub struct Target {
     pub model: Option<String>,
     #[serde(default = "default_weight")]
     pub weight: u32,
+    /// What this target charges, for cost accounting. Absent: not counted.
+    #[serde(default)]
+    pub price: Option<Price>,
 }
+
+/// Prices per million tokens, in whatever currency the operator counts in.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Price {
+    pub input_per_million: f64,
+    pub output_per_million: f64,
+}
+
+/// A price above this is a mistake.
+const MAX_PRICE_PER_MILLION: f64 = 1_000_000.0;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -204,6 +336,41 @@ pub struct StaticPool {
     pub name: String,
     /// Backend base URLs (without `/v1`).
     pub backends: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LoadAwareRouting {
+    /// How often each ready node's `/metrics` is read.
+    pub interval_ms: u64,
+}
+
+impl Default for LoadAwareRouting {
+    fn default() -> Self {
+        Self { interval_ms: 1000 }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PrefixAffinity {
+    /// How much of the prompt's start decides the node.
+    pub prefix_bytes: usize,
+    /// A node takes a request by its prefix while it has fewer in flight
+    /// than this times the pool's mean...
+    pub load_factor: f64,
+    /// ...or fewer than this.
+    pub min_inflight: u64,
+}
+
+impl Default for PrefixAffinity {
+    fn default() -> Self {
+        Self {
+            prefix_bytes: 4096,
+            load_factor: 1.25,
+            min_inflight: 8,
+        }
+    }
 }
 
 /// Positive validation of request parameters that drive backend cost.

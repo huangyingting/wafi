@@ -13,7 +13,7 @@
 # core shared by two threads, which halves a second thread's yield and read
 # as poor scaling for every engine alike.
 #
-#   RIG=n [OUT=dir] scale.sh [engine...]   (default: every plain engine)
+#   [OUT=dir] scale.sh [engine...]   (default: every plain engine)
 #
 # CPUSETS overrides the sets (e.g. "0 0,2 0-3").
 set -uo pipefail
@@ -22,7 +22,7 @@ ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=("${PLAIN_ENGINES[@]}")
 SECS=${SECS:-30}
 validate_uint "$SECS" SECS
 for engine in "${ENGINES[@]}"; do validate_name "$engine" engine; done
-rig_up
+rig_ready
 push_client
 # One vCPU of each physical core (the first sibling), and every vCPU.
 TOPOLOGY=$(ssh -n "$PROXY" 'for c in /sys/devices/system/cpu/cpu[0-9]*; do

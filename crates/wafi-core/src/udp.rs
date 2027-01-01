@@ -11,17 +11,22 @@
 //!   ports), throttles (their requests per second as packets per second),
 //!   `packets_per_second_per_source` (IPv6 per /64), an allow list.
 //! * Upstreams in turn, per new session.
+//! * `protocol = "dns"`: only single standard queries go on, `ANY` and zone
+//!   transfers are refused, and large replies are truncated
+//!   (`l4_protocols::dns`).
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::net::UdpSocket;
 use wafi_common::sharded::ShardedMap;
 
-use crate::config::UdpProxy;
+use crate::config::{DnsPolicy, UdpProtocol, UdpProxy};
 use crate::ext::Gateway;
+use crate::l4_protocols::dns;
+use crate::ratelimit::{Buckets, MAX_KEYS, Rate};
 use crate::security::ipset::{IpSet, client_key};
 
 fn now_ms() -> u64 {
@@ -34,12 +39,6 @@ struct Session {
     last: AtomicU64,
 }
 
-/// A token bucket per source: packets per second.
-struct Bucket {
-    tokens: f64,
-    at: Instant,
-}
-
 struct Listener {
     gw: Arc<Gateway>,
     config: UdpProxy,
@@ -48,7 +47,8 @@ struct Listener {
     sessions: ShardedMap<SocketAddr, Arc<Session>>,
     /// Sessions per source (IPv6 per /64).
     per_source: ShardedMap<IpAddr, usize>,
-    buckets: ShardedMap<IpAddr, Bucket>,
+    /// Datagrams per second per source (bounded: sources can be forged).
+    buckets: Buckets<IpAddr>,
     next: AtomicUsize,
     packets: wafi_common::metrics::IntCounterVec,
     active: wafi_common::metrics::IntGauge,
@@ -66,21 +66,15 @@ impl Listener {
         if per_second == 0 {
             return true;
         }
-        let rate = f64::from(per_second);
-        let now = Instant::now();
-        let mut bucket = self.buckets.entry(client_key(ip)).or_insert(Bucket {
-            tokens: rate,
-            at: now,
-        });
-        let elapsed = now.duration_since(bucket.at).as_secs_f64();
-        bucket.tokens = (bucket.tokens + elapsed * rate).min(rate);
-        bucket.at = now;
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
+        let rate = Rate::new(u64::from(per_second), 1);
+        self.buckets
+            .take(&client_key(ip), rate.interval_ns(), rate.tolerance_ns())
+            .is_ok()
+    }
+
+    /// The DNS limits of a `protocol = "dns"` listener.
+    fn dns(&self) -> Option<DnsPolicy> {
+        (self.config.protocol == UdpProtocol::Dns).then(|| self.config.dns.unwrap_or_default())
     }
 
     /// Whether a datagram from `client` goes on.
@@ -172,6 +166,14 @@ impl Listener {
                     Ok(Ok(())) => match receive(&reader.upstream) {
                         Some(Ok(reply)) => {
                             reader.last.store(now_ms(), Ordering::Relaxed);
+                            let max = this.dns().map_or(0, |d| d.max_response_bytes);
+                            let Some(reply) = dns::limit_response(&reply, usize::from(max)) else {
+                                this.count("dns_invalid");
+                                continue;
+                            };
+                            if matches!(reply, std::borrow::Cow::Owned(_)) {
+                                this.count("dns_truncated");
+                            }
                             if this.socket.send_to(&reply, client).await.is_ok() {
                                 this.count("returned");
                             }
@@ -240,7 +242,7 @@ pub async fn serve(
         socket: Arc::new(socket),
         sessions: ShardedMap::new(),
         per_source: ShardedMap::new(),
-        buckets: ShardedMap::new(),
+        buckets: Buckets::new(MAX_KEYS),
         next: AtomicUsize::new(0),
         config,
     });
@@ -252,9 +254,12 @@ pub async fn serve(
             let mut tick = tokio::time::interval(Duration::from_secs(30));
             loop {
                 tick.tick().await;
-                let now = Instant::now();
-                l.buckets
-                    .retain(|_, b| now.duration_since(b.at) < Duration::from_secs(60));
+                l.buckets.sweep();
+                l.gw.app
+                    .metrics
+                    .counter_evictions
+                    .with_label_values(&["udp"])
+                    .inc_by(l.buckets.take_evictions());
             }
         })
     };
@@ -272,6 +277,20 @@ pub async fn serve(
         };
         if !listener.admit(client) {
             continue;
+        }
+        if let Some(policy) = listener.dns() {
+            match dns::check_query(&buf[..n], policy.refuse_any) {
+                Ok(dns::Query::Forward) => {}
+                Ok(dns::Query::Refuse(reply)) => {
+                    listener.count("dns_refused");
+                    let _ = listener.socket.send_to(&reply, client).await;
+                    continue;
+                }
+                Err(dns::Bad) => {
+                    listener.count("dns_invalid");
+                    continue;
+                }
+            }
         }
         let Some(session) = listener.session(client).await else {
             continue;

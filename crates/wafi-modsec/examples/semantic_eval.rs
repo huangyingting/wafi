@@ -22,7 +22,12 @@
 //!     --eval $WAFI_DATASETS_DIR/02_splits/val/attacks_in_scope.jsonl.zst \
 //!     [--no-decode] [--threads 8] [--json-out report.json] \
 //!     [--detect-request] [--mutations [--mutations-out mutated.jsonl.zst]] \
-//!     [--no-samples]
+//!     [--no-samples] [--holdout]
+//!
+//!   It stops on `locked_holdout` data (`common/holdout.rs`) unless
+//!   `--holdout` is given, which only `scripts/waf/semantic-eval.sh
+//!   --holdout` (a release's numbers) does; `--holdout` keeps no sample
+//!   record and writes no mutation set or value dump.
 //!
 //!   --detect-request also runs `Engine::detect_request` (#165) on the same
 //!   fields and reports, per tier, what each of its steps adds over the
@@ -41,6 +46,8 @@
 //!     $WAFI_DATASETS_DIR/02_splits/train/attacks_in_scope.jsonl.zst \
 //!     --benign $WAFI_DATASETS_DIR/02_splits/train/benign_hard.jsonl.zst
 
+#[path = "common/holdout.rs"]
+mod holdout;
 #[path = "common/semantic_rules.rs"]
 mod semantic_rules;
 
@@ -1657,6 +1664,7 @@ impl LineSource {
                 child: None,
             });
         }
+        holdout::check_path(path);
         if path.extension().and_then(|s| s.to_str()) == Some("zst") {
             let mut child = Command::new("zstd")
                 .args(["-dc"])
@@ -1745,7 +1753,10 @@ fn run_eval(
                     }
                     for line in &batch {
                         match wafi_common::json::from_str::<EvalRecord>(line) {
-                            Ok(rec) => eval_one(&rec, &engines, &opts, &mut local),
+                            Ok(rec) => {
+                                holdout::check_record(Some(&rec.eval_split), input);
+                                eval_one(&rec, &engines, &opts, &mut local)
+                            }
                             Err(_) => local.parse_errors += 1,
                         }
                     }
@@ -2026,6 +2037,7 @@ fn run_dump_values(
             let trimmed = line.trim();
             if !trimmed.is_empty() {
                 if let Ok(rec) = wafi_common::json::from_str::<EvalRecord>(trimmed) {
+                    holdout::check_record(Some(&rec.eval_split), inp);
                     if rec.eval_label_trust == "strict"
                         && rec.construct_grade == "strong_construct"
                         && rec.expected_langs.len() == 1
@@ -2097,6 +2109,7 @@ fn run_dump_values(
             let trimmed = line.trim();
             if !trimmed.is_empty() {
                 if let Ok(rec) = wafi_common::json::from_str::<EvalRecord>(trimmed) {
+                    holdout::check_record(Some(&rec.eval_split), inp);
                     let cur = *split_counts.get(&rec.eval_split).unwrap_or(&0);
                     if cur >= MAX_BENIGN_VALUES_PER_SPLIT {
                         line.clear();
@@ -2179,6 +2192,7 @@ fn main() -> io::Result<()> {
             }
             "--detect-request" => detect_request = true,
             "--no-samples" => samples = false,
+            "--holdout" => holdout::allow(),
             "--mutations" => mutations = true,
             "--mutations-out" => {
                 mutations = true;
@@ -2213,6 +2227,13 @@ fn main() -> io::Result<()> {
         }
     }
 
+    if holdout::allowed() {
+        if mode_dump.is_some() || mutations_out.is_some() {
+            eprintln!("--holdout keeps counts only: no --dump-values or --mutations-out");
+            std::process::exit(2);
+        }
+        samples = false;
+    }
     if let Some(dir) = mode_dump {
         run_dump_values(&dir, &dump_attacks, &dump_benign)
     } else if let Some(path) = mode_eval {

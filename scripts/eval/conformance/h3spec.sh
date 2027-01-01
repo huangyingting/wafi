@@ -8,26 +8,17 @@
 # `limited-quic`) and envoy-h3 (a QUIC listener beside the TCP one).
 # Ubuntu's nginx 1.24 is built without HTTP/3, so it is not measured.
 #
-#   RIG=n [OUT=dir] h3spec.sh [engine...]
+#   [OUT=dir] h3spec.sh [engine...]
 #     (default: wafi-h3 caddy haproxy-h3 envoy-h3)
 #
 # Output: $OUT/h3spec/<engine>.txt and one line per engine in
 # $OUT/h3spec.jsonl: examples, failures and the failed cases.
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
-VERSION=v0.1.15
-SHA256=c3c5f497153f4ba81f82023791ba7f9a4bc46d4141211e614196f141c5996830
-TOOLS=$HOME/wafi-work/tools/h3spec
 ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=(wafi-h3 caddy haproxy-h3 envoy-h3)
 for engine in "${ENGINES[@]}"; do validate_name "$engine" engine; done
-if [ ! -x "$TOOLS/h3spec-$VERSION" ]; then
-  mkdir -p "$TOOLS"
-  curl -fsSL -o "$TOOLS/h3spec-$VERSION.part" \
-    "https://github.com/kazu-yamamoto/h3spec/releases/download/$VERSION/h3spec-linux-x86_64"
-  printf '%s  %s\n' "$SHA256" "$TOOLS/h3spec-$VERSION.part" | sha256sum -c - > /dev/null || exit 1
-  chmod +x "$TOOLS/h3spec-$VERSION.part" && mv "$TOOLS/h3spec-$VERSION.part" "$TOOLS/h3spec-$VERSION"
-fi
-rig_up
+need_tool h3spec/h3spec
+rig_ready
 trap 'ssh -n "$PROXY" "sudo bench-proxy stop < /dev/null" > /dev/null 2>&1' EXIT
 
 h3_variants || { echo "could not make the -h3 variants" >&2; exit 1; }
@@ -36,7 +27,7 @@ h3_variants || { echo "could not make the -h3 variants" >&2; exit 1; }
 # refuses an IP address as the server name.
 printf -v hosts_cmd 'mkdir -p h3spec; grep -q " bench.test$" /etc/hosts && sudo sed -i "/ bench.test$/d" /etc/hosts; echo %q | sudo tee -a /etc/hosts > /dev/null' "$TARGET bench.test"
 ssh -n "$CLIENT" "$hosts_cmd"
-scp -q "$TOOLS/h3spec-$VERSION" "$CLIENT:h3spec/h3spec"
+scp -q "$EVAL_TOOLS/h3spec/h3spec" "$CLIENT:h3spec/h3spec"
 mkdir -p "$OUT/h3spec"
 for engine in "${ENGINES[@]}"; do
   use_proxy "$engine"

@@ -20,12 +20,11 @@
 # has loaded the policy. open-appsec starts from a fresh state every time
 # (below).
 #
-#   RIG=n comparators.sh install       (also reinstalls bench-proxy from proxy.sh)
-#   RIG=n comparators.sh remove        (containers, images and files; docker stays)
+#   comparators.sh install       (also reinstalls bench-proxy from proxy.sh)
+#   comparators.sh remove        (containers, images and files; docker stays)
 set -euo pipefail
 DIR=$(cd "$(dirname "$0")" && pwd)
-RIG=${RIG:?set RIG to a rig you hold (scripts/dev/rig-lease.sh acquire <owner>)}
-PROXY=azureuser@10.0.0.${RIG}0
+source "$DIR/hosts.sh"
 OPENAPPSEC_VERSION=1.1.38
 OPENAPPSEC_AGENT=ghcr.io/openappsec/agent@sha256:e8f2ef2b33a6d96ad22a3289bceb44e5364d25691e82a8d881f682c3f015433a
 OPENAPPSEC_NGINX=ghcr.io/openappsec/nginx-attachment@sha256:91db83b58cc6e8bccdbb639577144a538e7a741cf559dc5faff0163a6f0fac46
@@ -59,9 +58,10 @@ trap 'rm -f "$DIR/.bench-proxy.tmp"' EXIT
 scp -q "$DIR/.bench-proxy.tmp" "${PROXY}:bench-proxy"
 printf '%s\n' "$policy" | ssh "$PROXY" 'cat > local_policy.yaml'
 
-ssh "$PROXY" "sudo OPENAPPSEC_AGENT=$OPENAPPSEC_AGENT OPENAPPSEC_NGINX=$OPENAPPSEC_NGINX SAFELINE_VERSION=$SAFELINE_VERSION bash -s" <<'REMOTE'
+# (UPLOADS: the admin user's home, where scp put the files above.)
+ssh "$PROXY" "sudo UPLOADS=\$HOME OPENAPPSEC_AGENT=$OPENAPPSEC_AGENT OPENAPPSEC_NGINX=$OPENAPPSEC_NGINX SAFELINE_VERSION=$SAFELINE_VERSION bash -s" <<'REMOTE'
 set -euo pipefail
-install -m 755 ~azureuser/bench-proxy /usr/local/bin/bench-proxy && rm ~azureuser/bench-proxy
+install -m 755 $UPLOADS/bench-proxy /usr/local/bin/bench-proxy && rm $UPLOADS/bench-proxy
 command -v docker > /dev/null || { apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q docker.io docker-compose-v2; }
 docker compose version > /dev/null
 backend=$(sed -n 's/.*upstream backend { server \([0-9.]*:[0-9]*\);.*/\1/p' /etc/bench/nginx-waf.conf)
@@ -90,7 +90,7 @@ chmod +x /etc/bench/ext/ready
 # the agent and the NGINX attachment, which uses the host's network.
 d=/opt/bench/openappsec
 mkdir -p $d/conf $d/data $d/logs $d/localconfig $d/nginx
-install -m 644 ~azureuser/local_policy.yaml $d/localconfig/local_policy.yaml && rm ~azureuser/local_policy.yaml
+install -m 644 $UPLOADS/local_policy.yaml $d/localconfig/local_policy.yaml && rm $UPLOADS/local_policy.yaml
 cat > $d/docker-compose.yaml <<EOF
 services:
   appsec-agent:

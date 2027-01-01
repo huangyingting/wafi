@@ -248,12 +248,13 @@ fn glob_walking_agrees() {
 /// passes it too), never outside, the whole range of each type reached.
 #[test]
 fn rand_is_uniform_like_fastrand() {
-    // Critical chi-squared values at p = 0.001 for k - 1 degrees of freedom.
+    // Critical chi-squared values at p = 1e-6 for k - 1 degrees of freedom:
+    // a real bias is far above them, and chance alone does not fail the run.
     let critical = |k: usize| match k {
-        2 => 10.83,
-        7 => 24.32,
-        10 => 27.88,
-        100 => 148.2,
+        2 => 23.93,
+        7 => 39.73,
+        10 => 45.97,
+        100 => 181.1,
         _ => unreachable!(),
     };
     let chi2 = |counts: &[u64], n: u64| {

@@ -5,7 +5,7 @@
 # counters (CPU time, context switches, page faults; Azure VMs expose no
 # hardware counters) to divide by the requests served. Results in <out dir>/<workload>/.
 #
-#   [RIG=n] profile.sh <out dir> <wafi-gateway binary with symbols> [workload...]
+#   profile.sh <out dir> <wafi-gateway binary with symbols> [workload...]
 #
 # Workloads: as run.sh's specs, e.g. "h1 /1k 256" "waf json 256" (quoted);
 # the default is every one of both categories.
@@ -14,13 +14,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$1 BIN=$2; shift 2
 # Never profile whatever binary the rig had before (a missing one once was).
 [ -f "$BIN" ] || { echo "no binary at $BIN" >&2; exit 2; }
-# Rig n (RIG, as up.sh): its proxy and client; the load goes to that proxy
-# (load.sh's own default is rig 2's, 10.0.0.20, which once sent a profile's
-# load to another run's rig).
-RIG=${RIG:-2}
-[[ "$RIG" =~ ^[0-9]+$ ]] || { echo "invalid RIG: $RIG" >&2; exit 2; }
-PROXY=${PROXY_HOST:-azureuser@10.0.0.${RIG}0} CLIENT=${CLIENT_HOST:-azureuser@10.0.0.${RIG}1}
-TARGET=${PROXY#*@}
+# The rig this job runs on (hosts.sh): its proxy and client; the load goes
+# to that proxy.
+source "$HERE/hosts.sh"
 SPECS=("$@")
 [ ${#SPECS[@]} -eq 0 ] && SPECS=("h1 /1k 256" "h1 /16k 256" "tls /1k 128" "h2 /1k 64"
   "waf get 256" "waf form 256" "waf json 256" "waf json_2k 256" "waf multipart 256" "waf sqli 256")

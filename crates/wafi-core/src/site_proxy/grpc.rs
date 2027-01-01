@@ -1,0 +1,855 @@
+//! A gRPC call forwarded over HTTP/2, its frames judged on the way.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use wafi_http::Body;
+use wafi_http::router::Request;
+use wafi_http::router::Response;
+use wafi_http_types::StatusCode;
+
+use super::body_checks::body_phase;
+use super::headers::{
+    add_credentials, client_span, forwarded_prefix, prepare, sign_origin, upstream_headers,
+};
+use super::{Held, Logged};
+use crate::App;
+use crate::security::RequestContext;
+use crate::security::audit::SecurityEvent;
+use crate::sites::{ProxyRoute, Site};
+use crate::waf::Mode;
+
+/// A gRPC call: to the route's next upstream over HTTP/2, both ways
+/// streamed. A call is not retried elsewhere (its messages may be under
+/// way); an upstream that cannot be reached is avoided for a while.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn grpc(
+    app: &Arc<App>,
+    site: &Arc<Site>,
+    api: Option<&Arc<crate::api::SiteApi>>,
+    route: &ProxyRoute,
+    (ip, peer): (IpAddr, SocketAddr),
+    host: &str,
+    ctx: &RequestContext,
+    req: Request,
+    log: Logged,
+    waf: Option<(&Arc<crate::waf::Waf>, Mode)>,
+) -> Response {
+    use crate::grpc::{code, error, forward};
+    // Issue #151: gRPC method allow/deny + FileDescriptorSet + Protobuf wire
+    // & semantic inspection before forwarding upstream (pre-buffered for the
+    // initial frame(s) and streaming frame-by-frame thereafter).
+    let mut req = req;
+    let streaming_refusal: Arc<std::sync::Mutex<Option<crate::api::GrpcRefusal>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    // The values of the frames read before forwarding go to the WAF's body
+    // phase (`GRPC_FIELDS`) when it is still to run; the guard judges the
+    // frames that stream after it, and all of them otherwise.
+    let waf_takes_values = waf.is_some()
+        && req
+            .extensions()
+            .get::<crate::edge_guard::WafBodyPending>()
+            .is_some();
+    // Values are judged semantically only with the WAF's semantic rules on.
+    let semantic = waf.is_some_and(|(w, _)| w.semantic);
+    let mut waf_values: Vec<(String, String)> = Vec::new();
+    if let Some(grpc_guard) = api.and_then(|a| a.grpc.as_ref()) {
+        let req_path = req.uri().path().to_string();
+        let block = grpc_guard.config.mode == crate::api::Mode::Block;
+        let path_or_enc_err: Result<Option<String>, crate::api::GrpcRefusal> =
+            match grpc_guard.inspect_path(&req_path) {
+                Err(refusal) => Err(refusal),
+                Ok(_) => {
+                    let mut enc_vals = req.headers().get_all("grpc-encoding").iter();
+                    match (enc_vals.next(), enc_vals.next()) {
+                        (None, _) => Ok(None),
+                        (Some(v), None) => match v.to_str() {
+                            Ok(s) => Ok(Some(s.trim().to_string())),
+                            Err(_) => Err(crate::api::GrpcRefusal {
+                                rule: "grpc.malformed_frame".into(),
+                                grpc_status: code::INVALID_ARGUMENT,
+                                message: "non-ASCII grpc-encoding header".into(),
+                                service: None,
+                                method: None,
+                            }),
+                        },
+                        (Some(_), Some(_)) => Err(crate::api::GrpcRefusal {
+                            rule: "grpc.malformed_frame".into(),
+                            grpc_status: code::INVALID_ARGUMENT,
+                            message: "duplicate grpc-encoding headers".into(),
+                            service: None,
+                            method: None,
+                        }),
+                    }
+                }
+            };
+        match path_or_enc_err {
+            Err(refusal) => {
+                let event = SecurityEvent::new(
+                    ctx,
+                    req.method().as_str(),
+                    req.uri(),
+                    req.headers(),
+                    if block { "block" } else { "detect" },
+                    "api_grpc",
+                    if block { 403 } else { 0 },
+                )
+                .rule(&refusal.rule)
+                .detail(refusal.message.clone());
+                app.security.refused(event, ip, false).await;
+                if block {
+                    log.finish(app, site, 200, None, "rejected:api_grpc");
+                    return error(refusal.grpc_status, &refusal.message);
+                }
+            }
+            Ok(enc) => {
+                let limits = &grpc_guard.config.limits;
+                let max_frame_wire = limits.max_message_bytes.saturating_add(5);
+                let max_buf_bytes = limits
+                    .max_inspect_bytes
+                    .max(max_frame_wire)
+                    .min(site.max_body_bytes.max(1024));
+                let read_timeout = app
+                    .config
+                    .timeouts
+                    .idle_opt()
+                    .unwrap_or(Duration::from_secs(60));
+                let Some(mut mem_permit) = app.body_budget.try_reserve(0) else {
+                    app.metrics
+                        .bulkhead_rejected
+                        .with_label_values(&[site.name.as_str(), "memory"])
+                        .inc();
+                    log.finish(app, site, 200, None, "rejected:memory_budget");
+                    return error(
+                        code::RESOURCE_EXHAUSTED,
+                        "gateway body buffer capacity reached",
+                    );
+                };
+                let (parts, body) = req.into_parts();
+                use wafi_common::future::StreamExt;
+                let mut stream = body.into_data_stream();
+                let mut buf = bytes::BytesMut::new();
+                let mut verified_frames: std::collections::VecDeque<Bytes> =
+                    std::collections::VecDeque::new();
+                let mut verified_bytes = 0usize;
+                let mut frames_inspected = 0usize;
+                let mut fields_decoded = 0usize;
+                let mut eof = false;
+                let mut passthrough = false;
+
+                // Pre-buffer synchronously until EOF or at least one complete
+                // gRPC frame is inspected (avoiding bidi-stream deadlocks
+                // while rejecting malformed/oversized/malicious unary frames
+                // before contacting upstream).
+                while frames_inspected == 0 && !eof && !passthrough {
+                    match tokio::time::timeout(read_timeout, stream.next()).await {
+                        Ok(Some(Ok(chunk))) => {
+                            let mut rem: &[u8] = &chunk;
+                            while !rem.is_empty() {
+                                if passthrough {
+                                    verified_frames.push_back(Bytes::copy_from_slice(rem));
+                                    break;
+                                }
+                                if buf.len() < 5 {
+                                    let take = (5 - buf.len()).min(rem.len());
+                                    let needed = verified_bytes
+                                        .saturating_add(buf.len())
+                                        .saturating_add(take);
+                                    if needed > mem_permit.reserved()
+                                        && !mem_permit.try_grow(needed - mem_permit.reserved())
+                                    {
+                                        app.metrics
+                                            .bulkhead_rejected
+                                            .with_label_values(&[site.name.as_str(), "memory"])
+                                            .inc();
+                                        log.finish(app, site, 200, None, "rejected:memory_budget");
+                                        return error(
+                                            code::RESOURCE_EXHAUSTED,
+                                            "gateway body buffer capacity reached",
+                                        );
+                                    }
+                                    buf.extend_from_slice(&rem[..take]);
+                                    rem = &rem[take..];
+                                    if buf.len() < 5 {
+                                        break;
+                                    }
+                                }
+                                let compressed = buf[0];
+                                let msg_len =
+                                    u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+                                let frame_wire = 5usize.saturating_add(msg_len);
+                                let hdr_refusal = if compressed > 1 {
+                                    Some(crate::api::GrpcRefusal {
+                                        rule: "grpc.malformed_frame".into(),
+                                        grpc_status: code::INVALID_ARGUMENT,
+                                        message: format!(
+                                            "invalid gRPC compressed flag {compressed}"
+                                        ),
+                                        service: None,
+                                        method: None,
+                                    })
+                                } else if msg_len > limits.max_message_bytes
+                                    || frame_wire > max_buf_bytes
+                                {
+                                    Some(crate::api::GrpcRefusal {
+                                        rule: "grpc.message_too_large".into(),
+                                        grpc_status: code::RESOURCE_EXHAUSTED,
+                                        message: format!(
+                                            "gRPC frame length {msg_len} exceeds limit {}",
+                                            limits.max_message_bytes
+                                        ),
+                                        service: None,
+                                        method: None,
+                                    })
+                                } else {
+                                    None
+                                };
+                                if let Some(refusal) = hdr_refusal {
+                                    let event = SecurityEvent::new(
+                                        ctx,
+                                        parts.method.as_str(),
+                                        &parts.uri,
+                                        &parts.headers,
+                                        if block { "block" } else { "detect" },
+                                        "api_grpc",
+                                        if block { 403 } else { 0 },
+                                    )
+                                    .rule(&refusal.rule)
+                                    .detail(refusal.message.clone());
+                                    app.security.refused(event, ip, false).await;
+                                    if block {
+                                        log.finish(app, site, 200, None, "rejected:api_grpc");
+                                        return error(refusal.grpc_status, &refusal.message);
+                                    }
+                                    passthrough = true;
+                                    verified_frames.push_back(buf.split().freeze());
+                                    verified_frames.push_back(Bytes::copy_from_slice(rem));
+                                    break;
+                                }
+                                let take = (frame_wire - buf.len()).min(rem.len());
+                                let needed = verified_bytes
+                                    .saturating_add(buf.len())
+                                    .saturating_add(take);
+                                if needed > mem_permit.reserved()
+                                    && !mem_permit.try_grow(needed - mem_permit.reserved())
+                                {
+                                    app.metrics
+                                        .bulkhead_rejected
+                                        .with_label_values(&[site.name.as_str(), "memory"])
+                                        .inc();
+                                    log.finish(app, site, 200, None, "rejected:memory_budget");
+                                    return error(
+                                        code::RESOURCE_EXHAUSTED,
+                                        "gateway body buffer capacity reached",
+                                    );
+                                }
+                                buf.extend_from_slice(&rem[..take]);
+                                rem = &rem[take..];
+                                if buf.len() == frame_wire {
+                                    let frame = buf.split_to(frame_wire).freeze();
+                                    let inspected = if waf_takes_values || !semantic {
+                                        grpc_guard
+                                            .extract_single_frame(
+                                                &req_path,
+                                                enc.as_deref(),
+                                                (compressed, &frame[5..]),
+                                                &mut frames_inspected,
+                                                &mut fields_decoded,
+                                            )
+                                            .map(|report| {
+                                                waf_values.extend(
+                                                    report
+                                                        .values
+                                                        .into_iter()
+                                                        .map(|v| (v.name, v.value)),
+                                                );
+                                                None
+                                            })
+                                    } else {
+                                        grpc_guard
+                                            .inspect_single_frame(
+                                                &req_path,
+                                                enc.as_deref(),
+                                                compressed,
+                                                &frame[5..],
+                                                &mut frames_inspected,
+                                                &mut fields_decoded,
+                                            )
+                                            .map(|(_, notice)| notice)
+                                    };
+                                    let (refusal, notice) = match inspected {
+                                        Ok(notice) => (notice, true),
+                                        Err(refusal) => (Some(refusal), false),
+                                    };
+                                    if let Some(refusal) = refusal {
+                                        // A notice (an incomplete inspection)
+                                        // never blocks alone.
+                                        let block = block && !notice;
+                                        let event = SecurityEvent::new(
+                                            ctx,
+                                            parts.method.as_str(),
+                                            &parts.uri,
+                                            &parts.headers,
+                                            if block { "block" } else { "detect" },
+                                            "api_grpc",
+                                            if block { 403 } else { 0 },
+                                        )
+                                        .rule(&refusal.rule)
+                                        .detail(refusal.message.clone());
+                                        app.security.refused(event, ip, false).await;
+                                        if block {
+                                            log.finish(app, site, 200, None, "rejected:api_grpc");
+                                            return error(refusal.grpc_status, &refusal.message);
+                                        }
+                                    }
+                                    verified_bytes = verified_bytes.saturating_add(frame.len());
+                                    verified_frames.push_back(frame);
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            eof = true;
+                        }
+                        Ok(Some(Err(_))) => {
+                            log.finish(app, site, 200, None, "rejected:grpc_body_read_error");
+                            return error(
+                                code::INVALID_ARGUMENT,
+                                "failed to read gRPC request body",
+                            );
+                        }
+                        Err(_) => {
+                            log.finish(app, site, 200, None, "rejected:grpc_body_timeout");
+                            return error(code::DEADLINE_EXCEEDED, "gRPC request body timed out");
+                        }
+                    }
+                }
+
+                let rebuilt = if eof {
+                    if !buf.is_empty() && !passthrough {
+                        let refusal = crate::api::GrpcRefusal {
+                            rule: "grpc.malformed_frame".into(),
+                            grpc_status: code::INVALID_ARGUMENT,
+                            message: format!(
+                                "truncated gRPC frame on EOF ({} trailing bytes)",
+                                buf.len()
+                            ),
+                            service: None,
+                            method: None,
+                        };
+                        let event = SecurityEvent::new(
+                            ctx,
+                            parts.method.as_str(),
+                            &parts.uri,
+                            &parts.headers,
+                            if block { "block" } else { "detect" },
+                            "api_grpc",
+                            if block { 403 } else { 0 },
+                        )
+                        .rule(&refusal.rule)
+                        .detail(refusal.message.clone());
+                        app.security.refused(event, ip, false).await;
+                        if block {
+                            log.finish(app, site, 200, None, "rejected:api_grpc");
+                            return error(refusal.grpc_status, &refusal.message);
+                        }
+                        verified_frames.push_back(buf.split().freeze());
+                    }
+                    if verified_frames.is_empty() {
+                        Body::empty()
+                    } else if verified_frames.len() == 1 {
+                        Body::from(verified_frames.pop_front().unwrap())
+                    } else {
+                        let mut combined = bytes::BytesMut::with_capacity(verified_bytes);
+                        for f in verified_frames {
+                            combined.extend_from_slice(&f);
+                        }
+                        Body::from(combined.freeze())
+                    }
+                } else {
+                    struct GrpcStreamState<S> {
+                        app: Arc<App>,
+                        api: Option<Arc<crate::api::SiteApi>>,
+                        ctx: RequestContext,
+                        method: String,
+                        uri: wafi_http_types::Uri,
+                        headers: wafi_http_types::HeaderMap,
+                        ip: IpAddr,
+                        req_path: String,
+                        grpc_encoding: Option<String>,
+                        block: bool,
+                        max_buf_bytes: usize,
+                        frames_inspected: usize,
+                        fields_decoded: usize,
+                        mem_permit: crate::bulkhead::MemoryPermit,
+                        pending: std::collections::VecDeque<Bytes>,
+                        buf: bytes::BytesMut,
+                        stream: S,
+                        passthrough: bool,
+                        done: bool,
+                        streaming_refusal: Arc<std::sync::Mutex<Option<crate::api::GrpcRefusal>>>,
+                    }
+                    let state = GrpcStreamState {
+                        app: Arc::clone(app),
+                        api: api.cloned(),
+                        ctx: ctx.clone(),
+                        method: parts.method.as_str().to_string(),
+                        uri: parts.uri.clone(),
+                        headers: parts.headers.clone(),
+                        ip,
+                        req_path,
+                        grpc_encoding: enc,
+                        block,
+                        max_buf_bytes,
+                        frames_inspected,
+                        fields_decoded,
+                        mem_permit,
+                        pending: verified_frames,
+                        buf,
+                        stream,
+                        passthrough,
+                        done: false,
+                        streaming_refusal: Arc::clone(&streaming_refusal),
+                    };
+                    let checked_stream = wafi_common::future::stream::unfold(
+                        state,
+                        |mut st| async move {
+                            loop {
+                                if let Some(chunk) = st.pending.pop_front() {
+                                    let queued: usize = st.pending.iter().map(Bytes::len).sum();
+                                    st.mem_permit.shrink_to(queued.saturating_add(st.buf.len()));
+                                    return Some((Ok::<Bytes, wafi_http::Error>(chunk), st));
+                                }
+                                if st.done {
+                                    return None;
+                                }
+                                if st.passthrough {
+                                    return match st.stream.next().await {
+                                        Some(Ok(c)) => Some((Ok(c), st)),
+                                        Some(Err(e)) => {
+                                            st.done = true;
+                                            Some((Err(e), st))
+                                        }
+                                        None => None,
+                                    };
+                                }
+                                match st.stream.next().await {
+                                    Some(Ok(chunk)) => {
+                                        let Some(guard) =
+                                            st.api.as_ref().and_then(|a| a.grpc.as_ref())
+                                        else {
+                                            st.passthrough = true;
+                                            st.pending.push_back(chunk);
+                                            continue;
+                                        };
+                                        let max_msg = guard.config.limits.max_message_bytes;
+                                        let mut rem: &[u8] = &chunk;
+                                        while !rem.is_empty() {
+                                            if st.passthrough {
+                                                st.pending.push_back(Bytes::copy_from_slice(rem));
+                                                break;
+                                            }
+                                            if st.buf.len() < 5 {
+                                                let take = (5 - st.buf.len()).min(rem.len());
+                                                let queued: usize =
+                                                    st.pending.iter().map(Bytes::len).sum();
+                                                let needed = queued
+                                                    .saturating_add(st.buf.len())
+                                                    .saturating_add(take);
+                                                if needed > st.mem_permit.reserved()
+                                                    && !st
+                                                        .mem_permit
+                                                        .try_grow(needed - st.mem_permit.reserved())
+                                                {
+                                                    let refusal = crate::api::GrpcRefusal {
+                                                        rule: "grpc.memory_budget".into(),
+                                                        grpc_status: code::RESOURCE_EXHAUSTED,
+                                                        message:
+                                                            "gateway body buffer capacity reached"
+                                                                .into(),
+                                                        service: None,
+                                                        method: None,
+                                                    };
+                                                    let msg = refusal.message.clone();
+                                                    *st.streaming_refusal.lock().unwrap() =
+                                                        Some(refusal);
+                                                    st.done = true;
+                                                    return Some((
+                                                        Err(wafi_http::Error::new(
+                                                            std::io::Error::other(msg),
+                                                        )),
+                                                        st,
+                                                    ));
+                                                }
+                                                st.buf.extend_from_slice(&rem[..take]);
+                                                rem = &rem[take..];
+                                                if st.buf.len() < 5 {
+                                                    break;
+                                                }
+                                            }
+                                            let compressed = st.buf[0];
+                                            let msg_len = u32::from_be_bytes([
+                                                st.buf[1], st.buf[2], st.buf[3], st.buf[4],
+                                            ])
+                                                as usize;
+                                            let frame_wire = 5usize.saturating_add(msg_len);
+                                            let hdr_refusal = if compressed > 1 {
+                                                Some(crate::api::GrpcRefusal {
+                                                    rule: "grpc.malformed_frame".into(),
+                                                    grpc_status: code::INVALID_ARGUMENT,
+                                                    message: format!(
+                                                        "invalid gRPC compressed flag {compressed}"
+                                                    ),
+                                                    service: None,
+                                                    method: None,
+                                                })
+                                            } else if msg_len > max_msg
+                                                || frame_wire > st.max_buf_bytes
+                                            {
+                                                Some(crate::api::GrpcRefusal {
+                                                    rule: "grpc.message_too_large".into(),
+                                                    grpc_status: code::RESOURCE_EXHAUSTED,
+                                                    message: format!(
+                                                        "gRPC frame length {msg_len} exceeds limit {max_msg}"
+                                                    ),
+                                                    service: None,
+                                                    method: None,
+                                                })
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(refusal) = hdr_refusal {
+                                                let event = SecurityEvent::new(
+                                                    &st.ctx,
+                                                    &st.method,
+                                                    &st.uri,
+                                                    &st.headers,
+                                                    if st.block { "block" } else { "detect" },
+                                                    "api_grpc",
+                                                    if st.block { 403 } else { 0 },
+                                                )
+                                                .rule(&refusal.rule)
+                                                .detail(refusal.message.clone());
+                                                st.app.security.refused(event, st.ip, false).await;
+                                                if st.block {
+                                                    let msg = refusal.message.clone();
+                                                    *st.streaming_refusal.lock().unwrap() =
+                                                        Some(refusal);
+                                                    st.done = true;
+                                                    return Some((
+                                                        Err(wafi_http::Error::new(
+                                                            std::io::Error::other(msg),
+                                                        )),
+                                                        st,
+                                                    ));
+                                                }
+                                                st.passthrough = true;
+                                                st.pending.push_back(st.buf.split().freeze());
+                                                st.pending.push_back(Bytes::copy_from_slice(rem));
+                                                break;
+                                            }
+                                            let take = (frame_wire - st.buf.len()).min(rem.len());
+                                            let queued: usize =
+                                                st.pending.iter().map(Bytes::len).sum();
+                                            let needed = queued
+                                                .saturating_add(st.buf.len())
+                                                .saturating_add(take);
+                                            if needed > st.mem_permit.reserved()
+                                                && !st
+                                                    .mem_permit
+                                                    .try_grow(needed - st.mem_permit.reserved())
+                                            {
+                                                let refusal = crate::api::GrpcRefusal {
+                                                    rule: "grpc.memory_budget".into(),
+                                                    grpc_status: code::RESOURCE_EXHAUSTED,
+                                                    message: "gateway body buffer capacity reached"
+                                                        .into(),
+                                                    service: None,
+                                                    method: None,
+                                                };
+                                                let msg = refusal.message.clone();
+                                                *st.streaming_refusal.lock().unwrap() =
+                                                    Some(refusal);
+                                                st.done = true;
+                                                return Some((
+                                                    Err(wafi_http::Error::new(
+                                                        std::io::Error::other(msg),
+                                                    )),
+                                                    st,
+                                                ));
+                                            }
+                                            st.buf.extend_from_slice(&rem[..take]);
+                                            rem = &rem[take..];
+                                            if st.buf.len() == frame_wire {
+                                                let frame = st.buf.split_to(frame_wire).freeze();
+                                                let (refusal, notice) = match guard
+                                                    .inspect_single_frame(
+                                                        &st.req_path,
+                                                        st.grpc_encoding.as_deref(),
+                                                        compressed,
+                                                        &frame[5..],
+                                                        &mut st.frames_inspected,
+                                                        &mut st.fields_decoded,
+                                                    ) {
+                                                    Ok((_, notice)) => (notice, true),
+                                                    Err(refusal) => (Some(refusal), false),
+                                                };
+                                                if let Some(refusal) = refusal {
+                                                    // A notice (an incomplete
+                                                    // inspection) never blocks alone.
+                                                    let block = st.block && !notice;
+                                                    let event = SecurityEvent::new(
+                                                        &st.ctx,
+                                                        &st.method,
+                                                        &st.uri,
+                                                        &st.headers,
+                                                        if block { "block" } else { "detect" },
+                                                        "api_grpc",
+                                                        if block { 403 } else { 0 },
+                                                    )
+                                                    .rule(&refusal.rule)
+                                                    .detail(refusal.message.clone());
+                                                    st.app
+                                                        .security
+                                                        .refused(event, st.ip, false)
+                                                        .await;
+                                                    if block {
+                                                        let msg = refusal.message.clone();
+                                                        *st.streaming_refusal.lock().unwrap() =
+                                                            Some(refusal);
+                                                        st.done = true;
+                                                        return Some((
+                                                            Err(wafi_http::Error::new(
+                                                                std::io::Error::other(msg),
+                                                            )),
+                                                            st,
+                                                        ));
+                                                    }
+                                                }
+                                                st.pending.push_back(frame);
+                                            }
+                                        }
+                                    }
+                                    Some(Err(e)) => {
+                                        st.done = true;
+                                        return Some((Err(e), st));
+                                    }
+                                    None => {
+                                        st.done = true;
+                                        if !st.buf.is_empty() {
+                                            let refusal = crate::api::GrpcRefusal {
+                                                rule: "grpc.malformed_frame".into(),
+                                                grpc_status: code::INVALID_ARGUMENT,
+                                                message: format!(
+                                                    "truncated gRPC frame on EOF ({} trailing bytes)",
+                                                    st.buf.len()
+                                                ),
+                                                service: None,
+                                                method: None,
+                                            };
+                                            let event = SecurityEvent::new(
+                                                &st.ctx,
+                                                &st.method,
+                                                &st.uri,
+                                                &st.headers,
+                                                if st.block { "block" } else { "detect" },
+                                                "api_grpc",
+                                                if st.block { 403 } else { 0 },
+                                            )
+                                            .rule(&refusal.rule)
+                                            .detail(refusal.message.clone());
+                                            st.app.security.refused(event, st.ip, false).await;
+                                            if st.block {
+                                                let msg = refusal.message.clone();
+                                                *st.streaming_refusal.lock().unwrap() =
+                                                    Some(refusal);
+                                                return Some((
+                                                    Err(wafi_http::Error::new(
+                                                        std::io::Error::other(msg),
+                                                    )),
+                                                    st,
+                                                ));
+                                            }
+                                            return Some((Ok(st.buf.split().freeze()), st));
+                                        }
+                                        return None;
+                                    }
+                                }
+                            }
+                        },
+                    );
+                    Body::from_stream(checked_stream)
+                };
+                req = Request::from_parts(parts, rebuilt);
+            }
+        }
+    }
+    // The WAF's body phase the edge guard left pending: the binary
+    // Protobuf body is not read; the first frames' text fields are
+    // (`GRPC_FIELDS`).
+    if let Some((waf, mode)) = waf
+        && req
+            .extensions_mut()
+            .remove::<crate::edge_guard::WafBodyPending>()
+            .is_some()
+    {
+        let values: Option<crate::waf::ProtocolValues> =
+            (!waf_values.is_empty()).then(|| waf_values.into());
+        let (parts, body) = req.into_parts();
+        if let Some((tag, denial)) = Box::pin(body_phase(
+            app,
+            ctx,
+            waf,
+            mode,
+            &parts,
+            peer,
+            (b"", values.as_ref()),
+        ))
+        .await
+        {
+            let mut log = log;
+            log.set_waf(tag);
+            log.finish(app, site, denial.status, None, "rejected:waf");
+            return error(
+                code::PERMISSION_DENIED,
+                "request blocked by security policy",
+            );
+        }
+        req = Request::from_parts(parts, body);
+    }
+    let mut route_permit = match &route.bulkhead {
+        Some(bh) => match bh.acquire().await {
+            Ok(permit) => Some(permit),
+            Err(reason) => {
+                let scope = match reason {
+                    crate::bulkhead::RejectReason::Saturated => "route",
+                    crate::bulkhead::RejectReason::Adaptive => "adaptive",
+                };
+                app.metrics
+                    .bulkhead_rejected
+                    .with_label_values(&[site.name.as_str(), scope])
+                    .inc();
+                log.finish(app, site, 200, None, "rejected:bulkhead");
+                return error(
+                    code::RESOURCE_EXHAUSTED,
+                    "upstream concurrency limit reached",
+                );
+            }
+        },
+        None => None,
+    };
+    let pick = crate::balance::Pick {
+        ip,
+        headers: req.headers(),
+    };
+    let Some(upstream) = route.first_for(&pick) else {
+        log.finish(app, site, 200, None, "rejected:no_upstream");
+        return error(code::UNAVAILABLE, "no upstream");
+    };
+    let (observed_gen, _half_open) = match upstream.try_begin_attempt() {
+        Some(pair) => pair,
+        None => {
+            log.finish(app, site, 200, Some(&upstream.base), "rejected:half_open");
+            return error(code::UNAVAILABLE, "upstream circuit half-open");
+        }
+    };
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map_or("/", |p| p.as_str())
+        .to_string();
+    let (target, stripped) = route.upstream_target(&path_and_query);
+    let mut headers = upstream_headers(app, req.headers(), ip, host, false);
+    forwarded_prefix(&mut headers, stripped);
+    let (parts, body) = req.into_parts();
+    prepare(app, site, route, ctx, host, &parts, &mut headers);
+    let req = Request::from_parts(parts, body);
+    let url = format!("{}{}", upstream.base, target);
+    if !add_credentials(app, site, route, ("POST", &url), &mut headers).await {
+        log.finish(app, site, 200, None, "upstream_auth_unavailable");
+        return error(code::UNAVAILABLE, "upstream credentials unavailable");
+    }
+    sign_origin(site, &mut headers, "POST", &url);
+    let tls = route.tls.as_ref().map(|t| t.current());
+    let client = match &tls {
+        Some(tls) => &tls.grpc,
+        None => match crate::grpc::shared_client() {
+            Ok(client) => client,
+            Err(e) => {
+                log.finish(app, site, 200, None, "upstream_error");
+                return error(code::INTERNAL, &format!("{e:#}"));
+            }
+        },
+    };
+    let span = client_span(
+        app,
+        req.extensions().get::<crate::trace::TraceContext>(),
+        "POST",
+        &url,
+        &mut headers,
+    );
+    let in_flight = crate::balance::InFlight::new(&upstream);
+    let sent = forward(
+        client,
+        &url,
+        req,
+        headers,
+        site.max_body_bytes,
+        route.first_byte.unwrap_or(app.config.timeouts.first_byte()),
+    )
+    .await;
+    if let Some((tracer, span)) = span {
+        tracer.finish_client(span, sent.as_ref().ok().map(|r| r.status().as_u16()), 0);
+    }
+    match sent {
+        Ok(response) => {
+            upstream.record_success(observed_gen, None, app.config.circuit.slow_start_ms);
+            if let Some(p) = route_permit.as_mut() {
+                p.record_completion();
+            }
+            if let Some(credentials) = &route.auth {
+                // A refusal in gRPC's form counts as a 401. A call cannot
+                // be sent again (its messages stream); a nonce asked for
+                // is used from the next call on.
+                let refused = response
+                    .headers()
+                    .get("grpc-status")
+                    .is_some_and(|s| s.as_bytes() == b"16");
+                let status = if refused {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    response.status()
+                };
+                credentials.answered(&url, status, response.headers());
+            }
+            log.finish(
+                app,
+                site,
+                response.status().as_u16(),
+                Some(&upstream.base),
+                "completed",
+            );
+            let (parts, body) = response.into_parts();
+            Response::from_parts(
+                parts,
+                Body::new(Held {
+                    inner: body,
+                    _held: (in_flight, route_permit),
+                }),
+            )
+        }
+        Err((status, message, upstream_failed)) => {
+            if let Some(refusal) = streaming_refusal.lock().unwrap().take() {
+                log.finish(app, site, 200, Some(&upstream.base), "rejected:api_grpc");
+                return error(refusal.grpc_status, &refusal.message);
+            }
+            if upstream_failed {
+                upstream.record_failure(&app.config.circuit, &route.upstreams.load(), false);
+            }
+            tracing::warn!(site = %site.name, upstream = %upstream.base, %message, "gRPC call failed");
+            log.finish(app, site, 200, Some(&upstream.base), "upstream_error");
+            error(status, &message)
+        }
+    }
+}

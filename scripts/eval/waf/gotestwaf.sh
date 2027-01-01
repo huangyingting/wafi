@@ -6,40 +6,24 @@
 # several encodings and placements) and its true-negative set (ordinary
 # texts). Judged by status: 403 is blocked, 200 or 404 passed.
 #
-#   RIG=n [OUT=dir] gotestwaf.sh [engine...]   (default: every WAF engine)
+#   [OUT=dir] gotestwaf.sh [engine...]   (default: every WAF engine)
 #
 # Output: $OUT/gotestwaf/<engine>.json (GoTestWAF's full report) and one line
 # per engine in $OUT/gotestwaf.jsonl: the score, the true-positive and
 # true-negative rates, and each test set's blocked share.
-# GoTestWAF v0.5.11 is built from source (Go needed) into
-# ~/wafi-work/tools/gotestwaf. GTW_CASES=n keeps the first n test cases
+# GoTestWAF (v0.5.11) comes from scripts/dev/install-tools.sh eval (built
+# from its pinned source; the job image has it). GTW_CASES=n keeps the first n test cases
 # (YAML files) of each test set, true-negative set included (all by default).
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
-VERSION=0.5.11
-COMMIT=5daeba073823a57e79ba922beef0c2d92a8dd776
-SHA256=09de65b11232f56b5dc6b570ba912b89d81ae5fd95511ba049b87f0a85c35265
-TOOLS=$HOME/wafi-work/tools/gotestwaf
-SRC=$TOOLS/gotestwaf-$COMMIT
+SRC=$EVAL_TOOLS/gotestwaf
 ENGINES=("$@"); [ ${#ENGINES[@]} -eq 0 ] && ENGINES=("${WAF_ENGINES[@]}")
 [ "${ACC:-}" = 1 ] && ENGINES=("${ENGINES[@]/-waf/-acc}")
 for engine in "${ENGINES[@]}"; do validate_name "$engine" engine; done
-if [ ! -x "$TOOLS/gotestwaf" ] || [ ! -d "$SRC" ]; then
-  mkdir -p "$TOOLS"
-  (
-    set -e
-    tmp=$(mktemp -d)
-    trap 'rm -rf -- "$tmp"' EXIT
-    curl -fsSL -o "$tmp/src.tar.gz" "https://github.com/wallarm/gotestwaf/archive/$COMMIT.tar.gz"
-    printf '%s  %s\n' "$SHA256" "$tmp/src.tar.gz" | sha256sum -c - > /dev/null
-    tar -xz -f "$tmp/src.tar.gz" -C "$TOOLS"
-    cd "$SRC"
-    CGO_ENABLED=0 go build -o "$TOOLS/gotestwaf" ./cmd/gotestwaf
-  ) || exit 1
-fi
-rig_up
+need_tool gotestwaf/gotestwaf
+rig_ready
 ssh -n "$CLIENT" 'rm -rf gtw && mkdir -p gtw/out'
-scp -q "$TOOLS/gotestwaf" "$CLIENT:gtw/"
+scp -q "$SRC/gotestwaf" "$CLIENT:gtw/"
 scp -q -r "$SRC/testcases" "$SRC/config.yaml" "$CLIENT:gtw/"
 if [ -n "${GTW_CASES:-}" ]; then
   validate_uint "$GTW_CASES" GTW_CASES

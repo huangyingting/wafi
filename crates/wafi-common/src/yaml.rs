@@ -20,17 +20,25 @@
 //! Deliberately, where YAML 1.2 and libyaml (YAML 1.1, what `serde_yaml`
 //! read with) differ or allow what is not read here:
 //! - An anchor or a tag on an implicit mapping key (`&a k: v`) is refused
-//!   (cleanly: not supported), as are complex keys.
+//!   (cleanly: not supported), as are complex keys. A flow mapping's key
+//!   may carry a standard scalar tag only.
 //! - Only line feeds and carriage returns break lines: U+0085, U+2028 and
 //!   U+2029 are text (YAML 1.2); white space is spaces and tabs only, so
 //!   NBSP and other Unicode spaces are text too.
 //! - A top-level block scalar's indentation indicator counts from column
 //!   -1, its parent's indentation (YAML 1.2; libyaml counts from 0).
 //! - A stream without a document (only comments) reads as `null`.
+//! - A byte order mark (U+FEFF) may start the stream, and any line before
+//!   the document's content or after its end (YAML 1.2 §5.2, §9.1.1: a
+//!   document prefix); there it is no content, and a line goes on as if it
+//!   started after it. Inside a document only quoted scalars may hold one
+//!   (§5.2); anywhere else (plain and block scalars, keys, anchors) the
+//!   document is refused. (A comment holding one is taken.)
 //! - As libyaml does, quoted scalars' continuation lines may be indented
 //!   less than YAML wants, and a `#` right after a quoted scalar or a
 //!   block scalar's header starts a comment.
 
+#[allow(unsafe_code)]
 mod lines;
 
 use std::borrow::Cow;
@@ -46,6 +54,8 @@ const MAX_NODES: usize = 1_000_000;
 const MAX_EXPANDED_BYTES: usize = 64 * 1024 * 1024;
 /// Collections inside each other.
 const MAX_DEPTH: usize = 128;
+/// A byte order mark.
+const BOM: char = '\u{feff}';
 
 /// A document as a JSON value.
 pub fn to_json(text: &str) -> anyhow::Result<Value> {
@@ -86,6 +96,15 @@ struct Line<'a> {
     text: &'a str,
 }
 
+/// An anchored node: its value, the nodes read before it, and what an alias
+/// of it adds.
+struct Anchored {
+    value: Value,
+    start: usize,
+    nodes: usize,
+    bytes: usize,
+}
+
 /// A scalar as written, before the schema gives it a type.
 struct Scalar {
     text: String,
@@ -100,12 +119,15 @@ struct Reader<'a> {
     unterminated: bool,
     pos: usize,
     /// Anchor name -> `(value, node_count, byte_count)`.
-    anchors: HashMap<String, (Value, usize, usize)>,
+    anchors: HashMap<String, Anchored>,
     nodes: usize,
     max_nodes: usize,
     bytes: usize,
     max_bytes: usize,
     depth: usize,
+    /// The document holds a byte order mark past its prefix (rare: only
+    /// then are scalars and names checked for one).
+    boms: bool,
 }
 
 /// YAML's white space is spaces and tabs only (other Unicode spaces, such
@@ -143,6 +165,23 @@ fn is_marker(line: &Line) -> bool {
         && matches!(line.text.as_bytes().get(3), None | Some(b' ' | b'\t'))
 }
 
+/// A line the document cannot go on over: a document marker, or a byte
+/// order mark starting the line (only a document prefix may hold one).
+fn ends_document(line: &Line) -> bool {
+    is_marker(line) || line.indent == 0 && line.text.starts_with(BOM)
+}
+
+/// A line starting with byte order marks, as if it started after them.
+fn after_boms<'a>(line: &Line<'a>) -> Line<'a> {
+    let rest = line.text.trim_start_matches(BOM);
+    let indent = rest.len() - rest.trim_start_matches(' ').len();
+    Line {
+        no: line.no,
+        indent,
+        text: &rest[indent..],
+    }
+}
+
 /// `? key`: an explicit key (emitters write long keys so).
 fn is_explicit_key(text: &str) -> bool {
     text == "?" || text.starts_with("? ") || text.starts_with("?\t")
@@ -170,7 +209,6 @@ fn only_comment(text: &str) -> bool {
 
 impl<'a> Reader<'a> {
     fn new(text: &'a str, max_nodes: usize, max_bytes: usize) -> Result<Self> {
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut lines = Vec::with_capacity(text.len() / 32);
         lines::each(text, |start, end, indent| {
             lines.push(Line {
@@ -184,6 +222,17 @@ impl<'a> Reader<'a> {
         if !unterminated {
             lines.pop();
         }
+        // The document's prefix: blank and comment lines, each of which may
+        // start with byte order marks (the stream's first among them).
+        for line in &mut lines {
+            if line.indent == 0 && line.text.starts_with(BOM) {
+                *line = after_boms(line);
+            }
+            if !is_blank(line.text) {
+                break;
+            }
+        }
+        let boms = text.contains(BOM) && lines.iter().any(|l| l.text.contains(BOM));
         Ok(Self {
             lines,
             unterminated,
@@ -194,7 +243,17 @@ impl<'a> Reader<'a> {
             bytes: 0,
             max_bytes,
             depth: 0,
+            boms,
         })
+    }
+
+    /// Only quoted scalars may hold a byte order mark inside a document.
+    fn no_bom(&self, text: &str) -> Result<()> {
+        if self.boms && text.contains(BOM) {
+            return self
+                .error("a byte order mark inside a document (only quoted text may hold one)");
+        }
+        Ok(())
     }
 
     fn line_no(&self) -> usize {
@@ -244,9 +303,9 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// At a `---` or `...` line.
+    /// At a `---` or `...` line, or another the document ends before.
     fn at_marker(&self) -> bool {
-        self.lines.get(self.pos).is_some_and(is_marker)
+        self.lines.get(self.pos).is_some_and(ends_document)
     }
 
     /// The line at `pos` may start a node in block context: tabs cannot
@@ -307,23 +366,34 @@ impl<'a> Reader<'a> {
             }
             None => self.node(0)?,
         };
-        self.skip_blank();
-        if self.pos < self.lines.len() {
-            let l = &self.lines[self.pos];
-            if is_marker(l) && l.text.starts_with("...") {
+        // After it: end markers (`...`), and blank and comment lines, which
+        // may start with byte order marks (a next document's prefix); but no
+        // next document.
+        loop {
+            self.skip_blank();
+            let Some(&l) = self.lines.get(self.pos) else {
+                break;
+            };
+            if is_marker(&l) && l.text.starts_with("...") {
                 if !only_comment(&l.text[3..]) {
                     return self.error("text after the document's end (`...`)");
                 }
-                self.pos += 1;
-                self.skip_blank();
+            } else if l.indent == 0 && l.text.starts_with(BOM) {
+                let rest = after_boms(&l);
+                if is_marker(&rest) {
+                    return self.error("only one document is read");
+                }
+                if !is_blank(rest.text) {
+                    return self.error(
+                        "a byte order mark inside a document (only quoted text may hold one)",
+                    );
+                }
+            } else if is_marker(&l) {
+                return self.error("only one document is read");
+            } else {
+                return self.error("unexpected text (check the indentation)");
             }
-            if self.pos < self.lines.len() {
-                return if self.at_marker() {
-                    self.error("only one document is read")
-                } else {
-                    self.error("unexpected text (check the indentation)")
-                };
-            }
+            self.pos += 1;
         }
         Ok(value)
     }
@@ -387,24 +457,24 @@ impl<'a> Reader<'a> {
             let after_dash = &text[1..];
             let rest = after_dash.trim_white_start();
             let column = indent + 1 + (after_dash.len() - rest.len());
-            let (anchor, tag, bare) = self.properties(rest)?;
-            let consumed = rest.len() - bare.len();
+            let (_, _, bare) = self.properties(rest)?;
             if !bare.is_empty() && (is_seq_entry(bare) || self.split_key(bare)?.is_some()) {
-                if text[..text.len() - bare.len()].contains('\t') {
+                // On this line they would be the first key's (`- &a k: v`),
+                // not the collection's.
+                if bare.len() < rest.len() {
+                    return self.error("anchors and tags on mapping keys are not supported");
+                }
+                if text[..text.len() - rest.len()].contains('\t') {
                     return self.error("tabs cannot indent YAML");
                 }
                 // A compact collection: `- name: x` or `- - x`, its entries
                 // lined up after the dash.
                 self.lines[self.pos] = Line {
                     no,
-                    indent: column + consumed,
-                    text: bare,
+                    indent: column,
+                    text: rest,
                 };
-                let start = self.nodes;
-                let start_bytes = self.bytes;
-                let value = self.node(column + consumed)?;
-                let value = self.collection_tag(value, tag.as_deref())?;
-                items.push(self.anchored(anchor, value, start, start_bytes));
+                items.push(self.node(column)?);
             } else {
                 self.pos += 1;
                 items.push(self.value_after(rest, indent + 1, None)?);
@@ -549,6 +619,7 @@ impl<'a> Reader<'a> {
                         &key[..1]
                     ));
                 }
+                self.no_bom(key)?;
                 return Ok(Some((Cow::Borrowed(key), &text[i + 1..])));
             }
             previous_space = b == b' ' || b == b'\t';
@@ -562,27 +633,49 @@ impl<'a> Reader<'a> {
         loop {
             // (Neither tags nor anchor names hold white space or flow
             // indicators.)
-            let word_end = |s: &str| {
-                s.find([' ', '\t', '\n', ',', '[', ']', '{', '}'])
-                    .unwrap_or(s.len())
-            };
+            let end = rest
+                .find([' ', '\t', '\n', ',', '[', ']', '{', '}'])
+                .unwrap_or(rest.len());
             if anchor.is_none() && rest.starts_with('&') {
-                let end = word_end(rest);
                 if end == 1 {
                     return self.error("an anchor without a name");
                 }
+                self.no_bom(&rest[..end])?;
                 anchor = Some(rest[1..end].to_string());
-                rest = rest[end..].trim_white_start();
             } else if tag.is_none() && rest.starts_with('!') {
-                let end = word_end(rest);
                 tag = Some(rest[..end].to_string());
-                rest = rest[end..].trim_white_start();
             } else if rest.starts_with(['&', '!']) {
                 // (Neither starts a plain scalar.)
                 return self.error("a node has at most one anchor and one tag");
             } else {
                 return Ok((anchor, tag, rest));
             }
+            rest = &rest[end..];
+            // (`![]`: white space separates a node from its properties.)
+            if rest.starts_with(['[', '{']) {
+                return self.error("no space between a collection and its anchor or tag");
+            }
+            rest = rest.trim_white_start();
+        }
+    }
+
+    /// The anchor and tag in front of a flow node, which may be on several
+    /// lines.
+    fn flow_properties(&self, flow: &mut Flow) -> Result<(Option<String>, Option<String>)> {
+        let (mut anchor, mut tag) = (None, None);
+        loop {
+            let rest = &flow.source[flow.at..];
+            let (more_anchor, more_tag, bare) =
+                self.properties(rest).map_err(|e| flow.relabel(e))?;
+            if bare.len() == rest.len() {
+                return Ok((anchor, tag));
+            }
+            if anchor.is_some() && more_anchor.is_some() || tag.is_some() && more_tag.is_some() {
+                return flow.error("a node has at most one anchor and one tag");
+            }
+            (anchor, tag) = (anchor.or(more_anchor), tag.or(more_tag));
+            flow.at += rest.len() - bare.len();
+            flow.skip_space();
         }
     }
 
@@ -593,24 +686,38 @@ impl<'a> Reader<'a> {
         start_nodes: usize,
         start_bytes: usize,
     ) -> Value {
-        if let Some(name) = anchor {
-            let nodes = (self.nodes - start_nodes).max(1);
-            let bytes = self.bytes.saturating_sub(start_bytes);
-            self.anchors.insert(name, (value.clone(), nodes, bytes));
+        // An alias is the latest node with its anchor before it: one defined
+        // inside this node comes after this node's.
+        if let Some(name) = anchor
+            && self
+                .anchors
+                .get(&name)
+                .is_none_or(|a| a.start <= start_nodes)
+        {
+            self.anchors.insert(
+                name,
+                Anchored {
+                    value: value.clone(),
+                    start: start_nodes,
+                    nodes: (self.nodes - start_nodes).max(1),
+                    bytes: self.bytes.saturating_sub(start_bytes),
+                },
+            );
         }
         value
     }
 
     fn alias(&mut self, text: &str) -> Result<Value> {
         let name = text[1..].trim_white();
-        let Some(&(_, nodes, bytes)) = self.anchors.get(name) else {
+        self.no_bom(name)?;
+        let Some(&Anchored { nodes, bytes, .. }) = self.anchors.get(name) else {
             return self.error(format!("an alias of an unknown anchor ({name})"));
         };
         // Enforce both node and expanded-byte limits BEFORE cloning `Value`
         // so alias bombs cannot allocate megabytes before being rejected.
         self.count(nodes)?;
         self.charge_bytes(bytes)?;
-        Ok(self.anchors.get(name).expect("checked").0.clone())
+        Ok(self.anchors.get(name).expect("checked").value.clone())
     }
 
     /// The value after a mapping's colon or a sequence's dash (`rest`), its
@@ -623,11 +730,11 @@ impl<'a> Reader<'a> {
         seq_indent: Option<usize>,
     ) -> Result<Value> {
         let (mut anchor, mut tag, mut rest) = self.properties(rest)?;
-        // Properties may go on after a line break (s-separate): the next
-        // line's are this node's too, and a scalar or flow collection there
-        // is the node, as if on this line. (A block collection is read
-        // below.)
-        while (anchor.is_some() || tag.is_some()) && only_comment(rest) {
+        // Properties may be on lines of their own, or go on after a line
+        // break (s-separate): the next line's are this node's too, and a
+        // scalar or flow collection there is the node, as if on this line.
+        // (A block collection is read below.)
+        while only_comment(rest) {
             self.skip_blank();
             let Some(&Line { indent, text, .. }) = self.lines.get(self.pos) else {
                 break;
@@ -636,7 +743,10 @@ impl<'a> Reader<'a> {
                 break;
             }
             if !text.starts_with(['&', '!']) {
-                if !is_seq_entry(text) && !is_explicit_key(text) && self.split_key(text)?.is_none()
+                if (anchor.is_some() || tag.is_some())
+                    && !is_seq_entry(text)
+                    && !is_explicit_key(text)
+                    && self.split_key(text)?.is_none()
                 {
                     rest = text;
                     self.pos += 1;
@@ -740,7 +850,7 @@ impl<'a> Reader<'a> {
                 ahead += 1;
                 continue;
             }
-            if l.indent < min_indent || is_marker(l) {
+            if l.indent < min_indent || ends_document(l) {
                 break;
             }
             if l.text.trim_white_start().starts_with('#') {
@@ -766,6 +876,7 @@ impl<'a> Reader<'a> {
             ahead += 1;
             self.pos = ahead;
         }
+        self.no_bom(&text)?;
         Ok(text)
     }
 
@@ -836,6 +947,7 @@ impl<'a> Reader<'a> {
             source: &source,
             at: 0,
             line: start_line,
+            boms: self.boms,
         };
         let value = self.flow_node(&mut flow)?;
         flow.skip_space();
@@ -946,6 +1058,7 @@ impl<'a> Reader<'a> {
                 }
             }
         }
+        self.no_bom(&text)?;
         Ok(text)
     }
 
@@ -957,12 +1070,7 @@ impl<'a> Reader<'a> {
 
     fn flow_value(&mut self, flow: &mut Flow) -> Result<Value> {
         flow.skip_space();
-        let rest = &flow.source[flow.at..];
-        let (anchor, tag, bare) = self.properties(rest).map_err(|e| flow.relabel(e))?;
-        flow.at += rest.len() - bare.len();
-        if bare.len() < rest.len() {
-            flow.skip_space();
-        }
+        let (anchor, tag) = self.flow_properties(flow)?;
         let start = self.nodes;
         let start_bytes = self.bytes;
         let value = match flow.peek() {
@@ -979,6 +1087,10 @@ impl<'a> Reader<'a> {
                             break;
                         }
                         None => return flow.error("a flow sequence is never closed"),
+                        // `[? k]`: an explicit key, so a mapping of one pair.
+                        Some('?') if !flow.plain_starts() => {
+                            return flow.error("mappings inside flow sequences are not supported");
+                        }
                         _ => {}
                     }
                     items.push(self.flow_node(flow)?);
@@ -1017,14 +1129,19 @@ impl<'a> Reader<'a> {
                         flow.at += 1;
                         flow.skip_space();
                     }
-                    let rest = &flow.source[flow.at..];
-                    let (anchor, tag, bare) = self.properties(rest).map_err(|e| flow.relabel(e))?;
+                    let (anchor, tag) = self.flow_properties(flow)?;
                     if anchor.is_some() {
                         return flow.error("anchors on mapping keys are not supported");
                     }
-                    flow.at += rest.len() - bare.len();
-                    if bare.len() < rest.len() {
-                        flow.skip_space();
+                    // A key is text: a standard scalar tag adds nothing, and
+                    // any other is not read.
+                    if let Some(tag) = tag.as_deref()
+                        && !matches!(
+                            tag,
+                            "!" | "!!str" | "!!null" | "!!bool" | "!!int" | "!!float"
+                        )
+                    {
+                        return flow.error(format!("unsupported tag {tag} on a key"));
                     }
                     let key = match flow.peek() {
                         // An empty key: text when tagged, else no text.
@@ -1093,7 +1210,11 @@ impl<'a> Reader<'a> {
                     .map_err(|e| flow.relabel(e))?
             }
             // An empty node with properties: its tag says what it is.
-            Some(',' | ']' | '}') | None if tag.is_some() || anchor.is_some() => {
+            // (Or before a `:` that is the value indicator: an empty key.)
+            next if (tag.is_some() || anchor.is_some())
+                && (matches!(next, Some(',' | ']' | '}') | None)
+                    || next == Some(':') && !flow.plain_starts()) =>
+            {
                 self.count(1).map_err(|e| flow.relabel(e))?;
                 let empty = Scalar {
                     text: String::new(),
@@ -1122,7 +1243,9 @@ impl<'a> Reader<'a> {
         let fits = |value: Value, kind: &str| -> Result<Value> {
             let ok = match kind {
                 "int" => value.as_i64().is_some() || value.as_u64().is_some(),
-                "float" => value.is_number(),
+                // (The core schema writes floats in decimal: `0x1F` and
+                // `0o7` are integers only.)
+                "float" => value.is_number() && !text.starts_with("0x") && !text.starts_with("0o"),
                 "bool" => value.is_boolean(),
                 _ => value.is_null(),
             };
@@ -1536,6 +1659,8 @@ struct Flow<'s> {
     at: usize,
     /// Its first line, for messages.
     line: usize,
+    /// The document holds a byte order mark (see `Reader::boms`).
+    boms: bool,
 }
 
 impl Flow<'_> {
@@ -1632,6 +1757,10 @@ impl Flow<'_> {
         }
         if text.is_empty() {
             return self.error("expected a value");
+        }
+        if self.boms && text.contains(BOM) {
+            return self
+                .error("a byte order mark inside a document (only quoted text may hold one)");
         }
         Ok(text)
     }

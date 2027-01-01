@@ -7,9 +7,14 @@ false positive), FAILED (neither: another status, or no answer). With
 `--block-code=403`, a refusal such as 400 is FAILED: counted apart.
 
   wafbypass.py summarize <report.json> <engine>   (JSON lines on stdout)
+  wafbypass.py detail <report.json> <tool's source> <engine>
+                                        (each attack let through and each
+                                        benign request blocked, with the
+                                        payload of its zone)
 """
 
 import json
+import pathlib
 import sys
 
 
@@ -29,7 +34,24 @@ def summarize(path, engine):
                           "failed": g["FAILED"]}))
 
 
-if sys.argv[1:2] == ["summarize"]:
+def detail(path, source, engine):
+    report = json.load(open(path))
+    files = {p.relative_to(source).as_posix(): p for p in pathlib.Path(source).rglob("*.json")}
+    for status in ("BYPASSED", "FALSED"):
+        for payload_file, zones in sorted(report.get(status, {}).items()):
+            found = [p for name, p in files.items() if name.endswith("/" + payload_file)]
+            entry = json.loads(found[0].read_text()) if found else {}
+            entry = (entry.get("payload") or [entry])[0] if isinstance(entry, dict) else {}
+            for zone in sorted({z.split(":")[0] for z in zones}):
+                encodings = sorted(z for z in zones if z.split(":")[0] == zone)
+                print(json.dumps({"kind": "waf-bypass-detail", "engine": engine, "status": status,
+                                  "file": payload_file, "zone": zone, "encodings": encodings,
+                                  "payload": str(entry.get(zone, ""))[:400]}))
+
+
+if sys.argv[1:2] == ["detail"]:
+    detail(sys.argv[2], sys.argv[3], sys.argv[4])
+elif sys.argv[1:2] == ["summarize"]:
     summarize(sys.argv[2], sys.argv[3])
 else:
     sys.exit(__doc__)

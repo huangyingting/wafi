@@ -3,8 +3,9 @@
 //!
 //! The policy names **profiles** (`[profiles.<name>]`), sets of
 //! capabilities: the WAF (`waf`), API protection (`api`), LLM protection
-//! (`llm`) and deep inspection (`inspect_responses`, `response_limit_bytes`,
-//! `response_types`, `scan_uploads`, `websocket`). Built-in ones serve each
+//! (`llm`), deep inspection (`inspect_responses`, `response_limit_bytes`,
+//! `response_types`, `scan_uploads`, `websocket`) and the script inventory
+//! (`client_scripts`). Built-in ones serve each
 //! handler kind ([`BUILTIN`]). **Attachments** apply them: `[defaults]` to
 //! every request, `[sites.<name>]` to a site (by its `name` in
 //! gateway.toml), `[sites.<name>.routes."<path>"]` to one of its routes
@@ -76,6 +77,7 @@ pub fn builtin_for(kind: &str) -> &'static str {
 pub const APPENDED: &[&str] = &[
     "waf.disable_rules",
     "waf.exclusions",
+    "waf.rule_actions",
     "llm.patterns",
     "api.endpoints",
 ];
@@ -94,10 +96,14 @@ pub struct Layer {
     /// LLM protection, for the scopes the LLM API serves.
     pub llm: Option<toml::Table>,
     pub inspect_responses: Option<bool>,
+    pub response_leaks: Option<Mode>,
+    pub response_leak_bytes: Option<usize>,
     pub response_limit_bytes: Option<usize>,
     pub response_types: Option<Vec<String>>,
     pub scan_uploads: Option<bool>,
     pub websocket: Option<toml::Table>,
+    /// The script inventory (`client_scripts`, #79), for web scopes.
+    pub client_scripts: Option<toml::Table>,
 }
 
 /// `[sites.<name>]`: the site's attachment and its routes'.
@@ -109,10 +115,16 @@ pub struct SiteAttachment {
     pub api: Option<toml::Table>,
     pub llm: Option<toml::Table>,
     pub inspect_responses: Option<bool>,
+    pub response_leaks: Option<Mode>,
+    pub response_leak_bytes: Option<usize>,
     pub response_limit_bytes: Option<usize>,
     pub response_types: Option<Vec<String>>,
     pub scan_uploads: Option<bool>,
     pub websocket: Option<toml::Table>,
+    pub client_scripts: Option<toml::Table>,
+    /// Login endpoints (`super::logins`), per site.
+    #[serde(default)]
+    pub logins: Vec<super::logins::LoginConfig>,
     /// By the route's `path` in gateway.toml.
     #[serde(default)]
     pub routes: BTreeMap<String, Layer>,
@@ -126,10 +138,13 @@ impl SiteAttachment {
             api: self.api.clone(),
             llm: self.llm.clone(),
             inspect_responses: self.inspect_responses,
+            response_leaks: self.response_leaks,
+            response_leak_bytes: self.response_leak_bytes,
             response_limit_bytes: self.response_limit_bytes,
             response_types: self.response_types.clone(),
             scan_uploads: self.scan_uploads,
             websocket: self.websocket.clone(),
+            client_scripts: self.client_scripts.clone(),
         }
     }
 }
@@ -137,6 +152,8 @@ impl SiteAttachment {
 /// The keys of deep inspection.
 const INSPECTION: &[&str] = &[
     "inspect_responses",
+    "response_leaks",
+    "response_leak_bytes",
     "response_limit_bytes",
     "response_types",
     "scan_uploads",
@@ -160,6 +177,16 @@ impl Layer {
             self.inspect_responses.map(toml::Value::Boolean),
         );
         put(
+            "response_leaks",
+            self.response_leaks
+                .map(|m| toml::Value::String(m.as_str().into())),
+        );
+        put(
+            "response_leak_bytes",
+            self.response_leak_bytes
+                .map(|n| toml::Value::Integer(n as i64)),
+        );
+        put(
             "response_limit_bytes",
             self.response_limit_bytes
                 .map(|n| toml::Value::Integer(n as i64)),
@@ -172,15 +199,22 @@ impl Layer {
         );
         put("scan_uploads", self.scan_uploads.map(toml::Value::Boolean));
         put("websocket", self.websocket.clone().map(toml::Value::Table));
+        put(
+            "client_scripts",
+            self.client_scripts.clone().map(toml::Value::Table),
+        );
         t
     }
 
     fn sets_inspection(&self) -> bool {
         self.inspect_responses.is_some()
+            || self.response_leaks.is_some()
+            || self.response_leak_bytes.is_some()
             || self.response_limit_bytes.is_some()
             || self.response_types.is_some()
             || self.scan_uploads.is_some()
             || self.websocket.is_some()
+            || self.client_scripts.is_some()
     }
 
     /// Its keys, typed: what each would be refused for, refused here, where
@@ -201,6 +235,11 @@ impl Layer {
             toml::Value::Table(ws.clone())
                 .try_into::<super::policy::WebSocketInspection>()
                 .with_context(|| format!("{at}.websocket"))?;
+        }
+        if let Some(scripts) = &self.client_scripts {
+            toml::Value::Table(scripts.clone())
+                .try_into::<super::client_scripts::ClientScripts>()
+                .with_context(|| format!("{at}.client_scripts"))?;
         }
         Ok(())
     }
@@ -227,10 +266,29 @@ pub struct WafLayer {
     /// Stop rules from inspecting specific variables.
     #[serde(default)]
     pub exclusions: Vec<Exclusion>,
+    /// What a match of some rules does instead of what they say.
+    #[serde(default)]
+    pub rule_actions: Vec<RuleActionSpec>,
     /// Replaces the allowed methods (e.g. ["GET", "POST", "PUT"]).
     pub allowed_methods: Option<Vec<String>>,
     /// Replaces the allowed request content types.
     pub allowed_content_types: Option<Vec<String>>,
+    /// The file types uploads may have.
+    pub uploads: Option<UploadsLayer>,
+    /// The request body here is a file's bytes: a body whose declared type
+    /// the WAF does not parse (or none declared) is not read.
+    pub raw_body: Option<bool>,
+}
+
+/// `waf.uploads`: absent, any file type is accepted.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct UploadsLayer {
+    /// `off`, `detect` (recorded, never refused) or `block` (the default).
+    pub mode: Option<Mode>,
+    /// The extensions accepted, without the dot, in any case; `[]` accepts
+    /// no file.
+    pub extensions: Option<Vec<String>>,
 }
 
 impl WafLayer {
@@ -241,7 +299,82 @@ impl WafLayer {
         if let Some(t) = self.anomaly_threshold {
             ensure!(t >= 1, "anomaly_threshold must be positive");
         }
+        for spec in &self.rule_actions {
+            ensure!(
+                !spec.rules.is_empty() || !spec.tags.is_empty(),
+                "a rule_actions entry needs rules or tags"
+            );
+            for rule in &spec.rules {
+                let Some((lo, hi)) = id_range(rule) else {
+                    bail!("rule_actions: {rule:?} is not a rule ID or ID range");
+                };
+                ensure!(
+                    spec.action == ActionKind::Block
+                        || !BOOKKEEPING.iter().any(|&(a, b)| lo <= b && a <= hi),
+                    "rule_actions: {rule} holds the CRS's setup or blocking rules; \
+                     log and challenge are for detection rules"
+                );
+            }
+        }
+        for ext in self
+            .uploads
+            .iter()
+            .flat_map(|u| u.extensions.iter().flatten())
+        {
+            ensure!(
+                (1..=16).contains(&ext.len())
+                    && ext
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+                "uploads.extensions: {ext:?} is not an extension (1-16 letters, digits, - or _, \
+                 without the dot: the last one is judged, so tar.gz is \"gz\")"
+            );
+        }
         Ok(())
+    }
+}
+
+/// The CRS's initialization, blocking and reporting rules: no `log` or
+/// `challenge` rule action takes them.
+const BOOKKEEPING: &[(u32, u32)] = &[
+    (900_000, 910_999),
+    (949_000, 949_999),
+    (959_000, 959_999),
+    (980_000, 999_999),
+];
+
+/// One `waf.rule_actions` entry: rules by ID or range, detection rules by
+/// tag. A rule named by ID takes the ID's action over a tag's; else the
+/// strictest of several (`block`, `challenge`, `log`).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RuleActionSpec {
+    #[serde(default)]
+    pub rules: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub action: ActionKind,
+}
+
+/// What a `waf.rule_actions` rule does when it matches.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum ActionKind {
+    /// Recorded; adds nothing to the anomaly score and refuses nothing.
+    Log,
+    /// As `log`, and the client must pass the browser challenge.
+    Challenge,
+    /// Refuses at once, whatever the anomaly score.
+    Block,
+}
+
+impl ActionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Log => "log",
+            Self::Challenge => "challenge",
+            Self::Block => "block",
+        }
     }
 }
 
@@ -264,11 +397,35 @@ pub struct SemanticLayer {
     /// `off`, `detect` (findings recorded, never refused) or `block` (the
     /// default).
     pub mode: Option<Mode>,
+    /// The least confidence tier a finding refuses at in `block`
+    /// (#114): `medium` (the default) or `high`, lower findings recorded.
+    pub block_at: Option<BlockAt>,
+}
+
+/// `waf.semantic.block_at`, ordered by how much it lets through.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum BlockAt {
+    /// Every finding the rules report (Medium and High) refuses.
+    #[default]
+    Medium,
+    /// Only High findings refuse; Medium ones are recorded. An inspection
+    /// that hit a budget still refuses.
+    High,
+}
+
+impl BlockAt {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
 }
 
 /// A CRS exclusion. Paths are routes' (#175): an exclusion for some paths
 /// is set on the route that serves them.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
 pub struct Exclusion {
     /// Rule IDs (single IDs, not ranges).
@@ -279,6 +436,12 @@ pub struct Exclusion {
     pub tags: Vec<String>,
     /// A ModSecurity target such as `ARGS:password` or `REQUEST_COOKIES:session`.
     pub target: String,
+    /// Only for requests with one of these methods; any when empty.
+    #[serde(default)]
+    pub methods: Vec<String>,
+    /// Only for clients at these addresses or CIDRs; any when empty.
+    #[serde(default)]
+    pub ips: Vec<String>,
 }
 
 /// The CRS's request rules by class: its rule files.
@@ -403,6 +566,35 @@ pub struct Floor {
     /// The largest request body any site accepts (gateway.toml's
     /// `max_body_bytes`, its sites' included).
     pub max_body_bytes: Option<usize>,
+    /// Whether an attachment may set `waf.raw_body`. By default it may only
+    /// while the floor keeps no CRS classes and no rules beyond the default
+    /// ones, which a raw body is not read by.
+    pub raw_body: Option<bool>,
+    /// The highest `waf.semantic.block_at` of any scope whose semantic rules
+    /// block. By default `high` is allowed only while `mode` is below
+    /// `block`, as it lets Medium findings through.
+    pub block_at: Option<BlockAt>,
+    /// Whether the kinds an API contract declares (`x-wafi-kind`, media
+    /// types) may lower what the semantic rules find in those fields. By
+    /// default they may only while the floor does not require `block` and
+    /// keeps none of the semantic rules.
+    pub api_kinds: Option<bool>,
+    /// The least `response_leaks` of any proxy or static scope (default
+    /// `off`: none). While it is on, no scope scans less than the default
+    /// window.
+    #[serde(default = "off")]
+    pub response_leaks: Mode,
+}
+
+impl Floor {
+    pub(crate) fn relaxes_api_kinds(&self) -> bool {
+        self.api_kinds.unwrap_or_else(|| {
+            self.mode != Mode::Block
+                && !self.rules.iter().any(|spec| {
+                    id_range(spec).is_some_and(|(lo, hi)| lo <= 210_099 && hi >= 210_000)
+                })
+        })
+    }
 }
 
 impl Default for Floor {
@@ -412,6 +604,10 @@ impl Default for Floor {
             crs_classes: Vec::new(),
             rules: floor_rules(),
             max_body_bytes: None,
+            raw_body: None,
+            block_at: None,
+            api_kinds: None,
+            response_leaks: Mode::Off,
         }
     }
 }
@@ -423,7 +619,7 @@ fn floor_rules() -> Vec<String> {
     vec!["200002-200016".into()]
 }
 
-/// `[limits]`: what profiles may cost.
+/// `[limits]`: what profiles and counting may cost.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
@@ -435,6 +631,10 @@ pub struct Limits {
     /// classifier queue).
     #[serde(default = "default_llm_guards")]
     pub llm_guards: usize,
+    /// Keys each table of rate limits and event counters keeps; when full,
+    /// those used least go first. At least 1000.
+    #[serde(default = "default_counter_keys")]
+    pub counter_keys: u64,
 }
 
 impl Default for Limits {
@@ -442,6 +642,7 @@ impl Default for Limits {
         Self {
             waf_presets: default_presets(),
             llm_guards: default_llm_guards(),
+            counter_keys: default_counter_keys(),
         }
     }
 }
@@ -452,6 +653,9 @@ fn default_presets() -> usize {
 fn default_llm_guards() -> usize {
     8
 }
+fn default_counter_keys() -> u64 {
+    crate::ratelimit::MAX_KEYS
+}
 
 /// The effective WAF settings of a scope.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -461,12 +665,29 @@ pub struct WafProfile {
     /// `None`: every class.
     pub crs_classes: Option<BTreeSet<CrsClass>>,
     pub semantic: Mode,
+    pub block_at: BlockAt,
     pub paranoia: Option<u8>,
     pub anomaly_threshold: Option<u32>,
     pub disable_rules: Vec<String>,
-    pub exclusions: Vec<(Vec<String>, Vec<String>, String)>,
+    pub exclusions: Vec<Exclusion>,
+    pub rule_actions: Vec<(Vec<String>, Vec<String>, ActionKind)>,
+    /// The floor's rules, which `log` and `challenge` leave as they are
+    /// (set while `rule_actions` is not empty).
+    pub keep_actions: Vec<(u32, u32)>,
     pub allowed_methods: Option<Vec<String>>,
     pub allowed_content_types: Option<Vec<String>>,
+    /// `None`: any file type is accepted.
+    pub uploads: Option<Uploads>,
+    pub raw_body: bool,
+}
+
+/// The effective `waf.uploads` of a scope, when it refuses or records.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Uploads {
+    /// `detect` or `block`.
+    pub mode: Mode,
+    /// Lower case, sorted, each once.
+    pub extensions: Vec<String>,
 }
 
 impl Default for WafProfile {
@@ -479,21 +700,39 @@ impl Default for WafProfile {
 impl WafProfile {
     fn from_layer(layer: WafLayer) -> Self {
         let crs = layer.crs.unwrap_or_default();
+        let semantic = layer.semantic.unwrap_or_default();
         Self {
             mode: layer.mode.unwrap_or(Mode::Detect),
             crs: crs.mode.unwrap_or(Mode::Block),
             crs_classes: crs.classes.map(|c| c.into_iter().collect()),
-            semantic: layer.semantic.and_then(|s| s.mode).unwrap_or(Mode::Block),
+            semantic: semantic.mode.unwrap_or(Mode::Block),
+            block_at: semantic.block_at.unwrap_or_default(),
             paranoia: layer.paranoia,
             anomaly_threshold: layer.anomaly_threshold,
             disable_rules: layer.disable_rules,
-            exclusions: layer
-                .exclusions
+            exclusions: layer.exclusions,
+            rule_actions: layer
+                .rule_actions
                 .into_iter()
-                .map(|e| (e.rules, e.tags, e.target))
+                .map(|a| (a.rules, a.tags, a.action))
                 .collect(),
+            keep_actions: Vec::new(),
             allowed_methods: layer.allowed_methods,
             allowed_content_types: layer.allowed_content_types,
+            uploads: layer.uploads.and_then(|u| {
+                let mode = u.mode.unwrap_or(Mode::Block);
+                let extensions: BTreeSet<String> = u
+                    .extensions
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|e| e.to_ascii_lowercase())
+                    .collect();
+                (mode != Mode::Off).then(|| Uploads {
+                    mode,
+                    extensions: extensions.into_iter().collect(),
+                })
+            }),
+            raw_body: layer.raw_body.unwrap_or(false),
         }
     }
 
@@ -534,6 +773,8 @@ pub struct Resolved {
     pub api: Option<crate::api::ApiConfig>,
     /// Deep inspection (web scopes).
     pub inspection: Option<super::policy::SiteInspection>,
+    /// The script inventory (web scopes).
+    pub client_scripts: Option<super::client_scripts::ClientScripts>,
 }
 
 impl Resolved {
@@ -550,8 +791,11 @@ impl Resolved {
             Some(ScopeKey {
                 site,
                 route: Some(route),
+                ..
             }) => format!("site {site}, route {route}"),
-            Some(ScopeKey { site, route: None }) => format!("site {site}"),
+            Some(ScopeKey {
+                site, route: None, ..
+            }) => format!("site {site}"),
             None => "requests no site takes".into(),
         }
     }
@@ -762,6 +1006,12 @@ pub fn resolve(att: &Attachments<'_>, config: &Config) -> anyhow::Result<Vec<Res
         )?);
     }
     check_floor(att.floor, config, &out)?;
+    let protected = protected_rules(att.floor, config)?;
+    for resolved in &mut out {
+        if !resolved.waf.profile.rule_actions.is_empty() {
+            resolved.waf.profile.keep_actions = protected.clone();
+        }
+    }
     let presets: std::collections::HashSet<_> = out
         .iter()
         .filter(|r| r.waf.profile.mode != Mode::Off)
@@ -802,7 +1052,9 @@ fn resolve_one(
     } else {
         kind.to_string()
     };
-    let web = kind == SiteKind::PROXY || kind == SiteKind::STATIC;
+    // A tap site mirrors web traffic: it takes the same profiles and deep
+    // inspection.
+    let web = kind == SiteKind::PROXY || kind == SiteKind::STATIC || kind == SiteKind::TAP;
     let site = scope.and_then(|s| att.sites.get(&*s.site));
     let route = scope
         .and_then(|s| s.route.as_deref())
@@ -901,6 +1153,14 @@ fn resolve_one(
     waf_layer
         .check()
         .with_context(|| format!("{}: waf", describe(scope)))?;
+    ensure!(
+        waf_layer
+            .uploads
+            .as_ref()
+            .is_none_or(|u| u.mode == Some(Mode::Off) || u.extensions.is_some()),
+        "{}: waf.uploads needs extensions (the file types accepted; [] accepts none)",
+        describe(scope)
+    );
     let waf = WafScope {
         profile: WafProfile::from_layer(waf_layer),
         llm: (!web).then(|| strip.clone().unwrap_or_default()),
@@ -929,6 +1189,14 @@ fn resolve_one(
     } else {
         None
     };
+    let client_scripts = match table.get("client_scripts") {
+        Some(t) if web => Some(
+            t.clone()
+                .try_into::<super::client_scripts::ClientScripts>()
+                .with_context(|| format!("{}: client_scripts", describe(scope)))?,
+        ),
+        _ => None,
+    };
     Ok(Resolved {
         scope: scope.cloned(),
         kind,
@@ -938,6 +1206,7 @@ fn resolve_one(
         waf,
         api,
         inspection,
+        client_scripts,
     })
 }
 
@@ -946,8 +1215,9 @@ fn describe(scope: Option<&ScopeKey>) -> String {
         Some(ScopeKey {
             site,
             route: Some(route),
+            ..
         }) => format!("site {site}, route {route}"),
-        Some(ScopeKey { site, route: None }) => format!("site {site}"),
+        Some(ScopeKey { site, .. }) => format!("site {site}"),
         None => "[defaults]".into(),
     }
 }
@@ -960,8 +1230,9 @@ fn id_range(spec: &str) -> Option<(u32, u32)> {
     }
 }
 
-/// The floor holds for every scope, or the policy is refused.
-fn check_floor(floor: &Floor, config: &Config, scopes: &[Resolved]) -> anyhow::Result<()> {
+/// The rules the floor keeps: its `rules`, and its CRS classes' where the
+/// CRS is loaded.
+fn protected_rules(floor: &Floor, config: &Config) -> anyhow::Result<Vec<(u32, u32)>> {
     let mut protected: Vec<(u32, u32)> = Vec::new();
     for spec in &floor.rules {
         protected.push(
@@ -975,6 +1246,13 @@ fn check_floor(floor: &Floor, config: &Config, scopes: &[Resolved]) -> anyhow::R
             protected.extend(class.ranges());
         }
     }
+    Ok(protected)
+}
+
+/// The floor holds for every scope, or the policy is refused.
+fn check_floor(floor: &Floor, config: &Config, scopes: &[Resolved]) -> anyhow::Result<()> {
+    let protected = protected_rules(floor, config)?;
+    let crs = config.waf.as_ref().is_some_and(|w| w.crs.is_some());
     if let Some(max) = floor.max_body_bytes {
         ensure!(
             config.max_body_bytes <= max,
@@ -989,6 +1267,29 @@ fn check_floor(floor: &Floor, config: &Config, scopes: &[Resolved]) -> anyhow::R
                     site.name
                 );
             }
+        }
+    }
+    // The leak scan needs no WAF.
+    if floor.response_leaks.is_on() {
+        for r in scopes {
+            let Some(i) = &r.inspection else { continue };
+            let mode = i.response_leaks.unwrap_or(Mode::Off);
+            ensure!(
+                mode >= floor.response_leaks,
+                "{}: response_leaks = {} ({}) is below the floor's {}",
+                r.describe(),
+                mode.as_str(),
+                r.source("response_leaks"),
+                floor.response_leaks.as_str()
+            );
+            ensure!(
+                i.response_leak_bytes >= super::policy::LEAK_WINDOW,
+                "{}: response_leak_bytes = {} ({}) is below {}, which the floor's response_leaks keeps",
+                r.describe(),
+                i.response_leak_bytes,
+                r.source("response_leak_bytes"),
+                super::policy::LEAK_WINDOW
+            );
         }
     }
     if config.waf.is_none() {
@@ -1006,6 +1307,29 @@ fn check_floor(floor: &Floor, config: &Config, scopes: &[Resolved]) -> anyhow::R
         );
         if p.mode == Mode::Off {
             continue;
+        }
+        ensure!(
+            !p.raw_body
+                || floor.raw_body.unwrap_or_else(|| {
+                    floor.crs_classes.is_empty() && floor.rules == floor_rules()
+                }),
+            "{at}: waf.raw_body ({}) leaves bodies unread by rules the floor keeps \
+             (allow it with [floor] raw_body = true)",
+            r.source("waf.raw_body")
+        );
+        if config.waf.as_ref().is_some_and(|w| w.semantic) && p.semantic == Mode::Block {
+            let most = floor.block_at.unwrap_or(if floor.mode == Mode::Block {
+                BlockAt::Medium
+            } else {
+                BlockAt::High
+            });
+            ensure!(
+                p.block_at <= most,
+                "{at}: waf.semantic.block_at = {} ({}) is below the floor \
+                 (allow it with [floor] block_at = \"high\")",
+                p.block_at.as_str(),
+                r.source("waf.semantic.block_at")
+            );
         }
         if crs {
             ensure!(
@@ -1034,7 +1358,39 @@ fn check_floor(floor: &Floor, config: &Config, scopes: &[Resolved]) -> anyhow::R
                 r.source("waf.disable_rules")
             );
         }
-        for (rules, tags, target) in &p.exclusions {
+        for (rules, tags, action) in &p.rule_actions {
+            if *action == ActionKind::Block {
+                continue;
+            }
+            for rule in rules {
+                let Some((a, b)) = id_range(rule) else {
+                    continue;
+                };
+                ensure!(
+                    !protected.iter().any(|&(lo, hi)| a <= hi && lo <= b),
+                    "{at}: waf.rule_actions {} for rule {rule} ({}) weakens a rule the floor keeps",
+                    action.as_str(),
+                    r.source("waf.rule_actions")
+                );
+            }
+            if crs {
+                for tag in tags {
+                    ensure!(
+                        !floor.crs_classes.iter().any(|c| c.tag() == tag),
+                        "{at}: waf.rule_actions {} for tag {tag} ({}) weakens rules the floor keeps",
+                        action.as_str(),
+                        r.source("waf.rule_actions")
+                    );
+                }
+            }
+        }
+        for Exclusion {
+            rules,
+            tags,
+            target,
+            ..
+        } in &p.exclusions
+        {
             for rule in rules {
                 let Some((n, _)) = id_range(rule) else {
                     continue;
@@ -1124,6 +1480,13 @@ pub fn explain(resolved: &Resolved, config: &Config, floor: &Floor) -> String {
                     "waf.semantic.mode",
                     p.semantic.min(p.mode).as_str().into(),
                 );
+                if p.block_at != BlockAt::default() {
+                    line(
+                        &mut out,
+                        "waf.semantic.block_at",
+                        p.block_at.as_str().into(),
+                    );
+                }
             } else {
                 let _ = writeln!(out, "  waf.semantic: not loaded");
             }
@@ -1146,6 +1509,21 @@ pub fn explain(resolved: &Resolved, config: &Config, floor: &Floor) -> String {
                     line(&mut out, key, value);
                 }
             }
+            if p.raw_body {
+                line(&mut out, "waf.raw_body", "true".into());
+            }
+            if let Some(u) = &p.uploads {
+                line(
+                    &mut out,
+                    "waf.uploads.mode",
+                    u.mode.min(p.mode).as_str().into(),
+                );
+                line(
+                    &mut out,
+                    "waf.uploads.extensions",
+                    format!("{:?}", u.extensions),
+                );
+            }
             if !p.disable_rules.is_empty() {
                 line(
                     &mut out,
@@ -1153,11 +1531,29 @@ pub fn explain(resolved: &Resolved, config: &Config, floor: &Floor) -> String {
                     format!("{:?}", p.disable_rules),
                 );
             }
-            for (rules, tags, target) in &p.exclusions {
+            for e in &p.exclusions {
+                let mut when = String::new();
+                if !e.methods.is_empty() {
+                    let _ = write!(when, " methods {:?}", e.methods);
+                }
+                if !e.ips.is_empty() {
+                    let _ = write!(when, " ips {:?}", e.ips);
+                }
                 let _ = writeln!(
                     out,
-                    "  waf.exclusions: {target} from rules {rules:?} tags {tags:?}    # {}",
+                    "  waf.exclusions: {} from rules {:?} tags {:?}{when}    # {}",
+                    e.target,
+                    e.rules,
+                    e.tags,
                     resolved.source("waf.exclusions")
+                );
+            }
+            for (rules, tags, action) in &p.rule_actions {
+                let _ = writeln!(
+                    out,
+                    "  waf.rule_actions: {} rules {rules:?} tags {tags:?}    # {}",
+                    action.as_str(),
+                    resolved.source("waf.rule_actions")
                 );
             }
             if let Some(prefix) = &resolved.waf.llm {
@@ -1192,6 +1588,26 @@ pub fn explain(resolved: &Resolved, config: &Config, floor: &Floor) -> String {
             let _ = writeln!(out, "  {key} = {value}    # {}", source_of(resolved, &key));
         }
     }
+    if let Some(c) = &resolved.client_scripts
+        && c.mode.is_some_and(Mode::is_on)
+    {
+        line(&mut out, "client_scripts.mode", "detect".into());
+        if let Some(secs) = c.fetch_interval_secs {
+            line(
+                &mut out,
+                "client_scripts.fetch_interval_secs",
+                secs.to_string(),
+            );
+        }
+        for (key, names) in [
+            ("client_scripts.threat_lists", &c.threat_lists),
+            ("client_scripts.threat_hosts", &c.threat_hosts),
+        ] {
+            if !names.is_empty() {
+                line(&mut out, key, format!("{names:?}"));
+            }
+        }
+    }
     if let Some(i) = &resolved.inspection {
         for (key, on) in [
             ("inspect_responses", i.inspect_responses),
@@ -1202,10 +1618,20 @@ pub fn explain(resolved: &Resolved, config: &Config, floor: &Floor) -> String {
                 line(&mut out, key, "true".into());
             }
         }
+        if let Some(mode) = i.response_leaks.filter(|m| m.is_on()) {
+            line(&mut out, "response_leaks", mode.as_str().into());
+            if i.response_leak_bytes != super::policy::LEAK_WINDOW {
+                line(
+                    &mut out,
+                    "response_leak_bytes",
+                    i.response_leak_bytes.to_string(),
+                );
+            }
+        }
     }
     let _ = writeln!(
         out,
-        "floor: waf.mode >= {}, CRS classes [{}], rules {:?}{}",
+        "floor: waf.mode >= {}, CRS classes [{}], rules {:?}{}{}",
         floor.mode.as_str(),
         floor
             .crs_classes
@@ -1217,7 +1643,12 @@ pub fn explain(resolved: &Resolved, config: &Config, floor: &Floor) -> String {
         floor
             .max_body_bytes
             .map(|m| format!(", bodies up to {m} bytes"))
-            .unwrap_or_default()
+            .unwrap_or_default(),
+        if floor.response_leaks.is_on() {
+            format!(", response_leaks >= {}", floor.response_leaks.as_str())
+        } else {
+            String::new()
+        }
     );
     out
 }
@@ -1469,6 +1900,22 @@ mod tests {
                 "[sites.app]\nwaf = { exclusions = [{ tags = [\"attack-protocol\"], target = \"ARGS\" }] }",
                 "below the floor",
             ),
+            (
+                "[sites.app]\nwaf = { rule_actions = [{ rules = [\"920350\"], action = \"log\" }] }",
+                "floor keeps",
+            ),
+            (
+                "[sites.app]\nwaf = { rule_actions = [{ tags = [\"attack-protocol\"], action = \"challenge\" }] }",
+                "floor keeps",
+            ),
+            (
+                "[sites.app]\nwaf = { rule_actions = [{ rules = [\"949110\"], action = \"log\" }] }",
+                "detection rules",
+            ),
+            (
+                "[sites.app]\nwaf = { rule_actions = [{ action = \"block\" }] }",
+                "rules or tags",
+            ),
         ] {
             let text = format!("{raised}{text}");
             let err = format!(
@@ -1514,6 +1961,59 @@ mod tests {
             "[floor]\ncrs_classes = [\"protocol\"]\n[defaults]\nwaf = { crs = { mode = \"off\" } }",
         )
         .unwrap();
+    }
+
+    /// `waf.rule_actions` append across layers, and carry the floor's
+    /// rules to the engine, which leaves them their actions.
+    #[test]
+    fn rule_actions_append_and_keep_the_floor() {
+        let all = resolved(
+            "[floor]\nrules = [\"942100\"]\n\
+             [defaults]\nwaf = { rule_actions = [{ rules = [\"920350\"], action = \"block\" }] }\n\
+             [sites.app]\nwaf = { rule_actions = [{ tags = [\"attack-xss\"], action = \"log\" }] }",
+        );
+        let p = &of(&all, "app", None).waf.profile;
+        assert_eq!(p.rule_actions.len(), 2);
+        assert!(p.keep_actions.contains(&(942_100, 942_100)));
+    }
+
+    /// `[floor] response_leaks` holds for every proxy and static scope, and
+    /// keeps the default scan window.
+    #[test]
+    fn the_floor_keeps_the_leak_scan() {
+        let floor =
+            "[floor]\nresponse_leaks = \"detect\"\n[defaults]\nresponse_leaks = \"block\"\n";
+        compile(floor).unwrap();
+        compile(&format!("{floor}[sites.app]\nresponse_leak_bytes = 131072")).unwrap();
+        for (text, needle) in [
+            (
+                "[sites.app]\nresponse_leaks = \"off\"",
+                "below the floor's detect",
+            ),
+            (
+                "[sites.app]\nresponse_leak_bytes = 4096",
+                "floor's response_leaks keeps",
+            ),
+        ] {
+            let text = format!("{floor}{text}");
+            let err = format!(
+                "{:#}",
+                compile(&text).err().unwrap_or_else(|| panic!("{text}"))
+            );
+            assert!(err.contains(needle), "{text}: {err}");
+        }
+        // Every scope is held to it, [defaults] included.
+        assert!(compile("[floor]\nresponse_leaks = \"detect\"").is_err());
+        // Without it the window may be any size in its range.
+        compile("[sites.app]\nresponse_leaks = \"detect\"\nresponse_leak_bytes = 4096").unwrap();
+        for bytes in [0, 4095, 1024 * 1024 + 1] {
+            let text = format!("[sites.app]\nresponse_leak_bytes = {bytes}");
+            let err = format!(
+                "{:#}",
+                compile(&text).err().unwrap_or_else(|| panic!("{text}"))
+            );
+            assert!(err.contains("response_leak_bytes"), "{text}: {err}");
+        }
     }
 
     /// A site's profile is for its own kind: a route served by another kind

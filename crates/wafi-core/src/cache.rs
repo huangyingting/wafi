@@ -12,7 +12,15 @@
 //! * `Vary` keeps a response per variant (up to 8).
 //! * Stale entries with validators are revalidated (`If-None-Match`,
 //!   `If-Modified-Since`); `stale-if-error` (or `stale_if_error_secs`)
-//!   serves a stale entry when the upstream fails.
+//!   serves a stale entry when the upstream fails, and
+//!   `stale-while-revalidate` (or `stale_while_revalidate_secs`) serves it at
+//!   once while it is refreshed behind (RFC 5861; not for
+//!   `must-revalidate`, `proxy-revalidate` or, for the latter, `s-maxage`).
+//! * A `Range` is answered from a fresh entry; without one the request
+//!   passes through and nothing is stored.
+//! * `key` drops query parameters (also from the upstream's request) and
+//!   adds headers or cookies to the key.
+//! * `Cache-Tag` and `Surrogate-Key` name an entry for purging.
 //! * Concurrent misses for one entry wait for the first (request
 //!   collapsing).
 //! * Clients' `If-None-Match` / `If-Modified-Since` get 304s from the
@@ -31,6 +39,15 @@ use wafi_http::router::Response;
 use wafi_http_types::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 
 const MAX_VARIANTS: usize = 8;
+/// Bounds on a response's tags; one with more is not stored, since purging
+/// by a tag left out would miss it.
+const MAX_TAGS: usize = 64;
+const MAX_TAG_BYTES: usize = 128;
+/// A header or cookie value in the key may be this long; longer requests
+/// bypass the cache.
+const MAX_KEY_VALUE: usize = 1024;
+/// Refreshes running behind stale answers, per site.
+const MAX_REVALIDATIONS: usize = 64;
 /// Stale entries with validators are kept this long for revalidation.
 const KEEP_FOR_REVALIDATION: Duration = Duration::from_secs(600);
 const NAME: &str = "wafi-gateway";
@@ -45,9 +62,13 @@ struct Entry {
     /// `Age` when it was received.
     initial_age: Duration,
     fresh_for: Duration,
+    /// How long past freshness it may answer for a failing upstream.
     stale_if_error: Duration,
+    /// How long past freshness it may answer while being refreshed.
+    stale_while_revalidate: Duration,
     /// May answer authenticated requests.
     shared_with_auth: bool,
+    tags: Vec<String>,
 }
 
 impl Entry {
@@ -67,9 +88,10 @@ impl Entry {
     }
 
     fn retention(&self) -> Duration {
+        let stale = self.stale_if_error.max(self.stale_while_revalidate);
         let keep = match self.validators() {
-            (None, None) => self.stale_if_error,
-            _ => self.stale_if_error.max(KEEP_FOR_REVALIDATION),
+            (None, None) => stale,
+            _ => stale.max(KEEP_FOR_REVALIDATION),
         };
         (self.fresh_for + keep).saturating_sub(self.initial_age)
     }
@@ -85,7 +107,8 @@ impl Entry {
             .iter()
             .map(|(k, v)| k.as_str().len() + v.as_ref().map_or(0, HeaderValue::len))
             .sum();
-        (self.body.len() + headers + vary + 256) as u64
+        let tags: usize = self.tags.iter().map(String::len).sum();
+        (self.body.len() + headers + vary + tags + 256) as u64
     }
 
     fn matches(&self, request: &HeaderMap) -> bool {
@@ -145,6 +168,7 @@ pub struct Cache {
     locks: Arc<ShardedMap<String, Arc<tokio::sync::Mutex<()>>>>,
     lookups: wafi_common::metrics::IntCounterVec,
     bytes: wafi_common::metrics::IntGauge,
+    revalidations: Arc<tokio::sync::Semaphore>,
     site: String,
     /// The site's `path_case`: keys and purges fold case with it.
     path_case: crate::paths::PathCase,
@@ -161,6 +185,7 @@ struct Directives {
     s_maxage: Option<u64>,
     max_age: Option<u64>,
     stale_if_error: Option<u64>,
+    stale_while_revalidate: Option<u64>,
 }
 
 fn directives(headers: &HeaderMap) -> Directives {
@@ -183,6 +208,7 @@ fn directives(headers: &HeaderMap) -> Directives {
                 "s-maxage" => d.s_maxage = seconds(),
                 "max-age" => d.max_age = seconds(),
                 "stale-if-error" => d.stale_if_error = seconds(),
+                "stale-while-revalidate" => d.stale_while_revalidate = seconds(),
                 _ => {}
             }
         }
@@ -229,6 +255,7 @@ impl Cache {
             entries: wafi_common::cache::Cache::new(config.max_bytes),
             config: config.clone(),
             locks: Arc::default(),
+            revalidations: Arc::new(tokio::sync::Semaphore::new(MAX_REVALIDATIONS)),
             lookups,
             bytes,
             site: site.to_string(),
@@ -241,22 +268,102 @@ impl Cache {
             .inc();
     }
 
-    /// Drop entries (whose path starts with `prefix`).
-    pub fn purge(&self, prefix: Option<&str>) {
-        match prefix {
-            None => self.entries.clear(),
-            Some(prefix) => {
+    /// Drop entries: those whose path starts with `prefix` and, with `tag`,
+    /// that carry it; all without either.
+    pub fn purge(&self, prefix: Option<&str>, tag: Option<&str>) {
+        if prefix.is_none() && tag.is_none() {
+            self.entries.clear();
+        } else {
+            let norm = prefix.map(|prefix| {
                 let norm = crate::sites::encode_uri_path_bytes(
                     &crate::security::policy::normalize_path(prefix),
                 );
-                let norm = self.path_case.fold(&norm);
-                self.entries.retain(|key, _| {
-                    let path = key.split('\0').nth(1).unwrap_or("");
-                    !path.starts_with(norm.as_ref())
-                });
-            }
+                self.path_case.fold(&norm).into_owned()
+            });
+            self.entries.retain(|key, variants| {
+                let path = key.split('\0').nth(1).unwrap_or("");
+                let in_prefix = norm.as_ref().is_none_or(|p| path.starts_with(p.as_str()));
+                let tagged = tag
+                    .is_none_or(|tag| variants.0.iter().any(|e| e.tags.iter().any(|t| t == tag)));
+                !(in_prefix && tagged)
+            });
         }
         self.bytes.set(self.entries.weight() as i64);
+    }
+
+    /// `uri` without the query parameters `key.ignore_query` names (None:
+    /// unchanged). They are left out of the upstream's request as well, so a
+    /// response can never depend on what its key does not hold.
+    fn without_ignored(&self, uri: &wafi_http_types::Uri) -> Option<wafi_http_types::Uri> {
+        let ignored = &self.config.key.ignore_query;
+        let query = uri.query().filter(|_| !ignored.is_empty())?;
+        let is_ignored = |pair: &str| {
+            let name = pair.split_once('=').map_or(pair, |(name, _)| name);
+            ignored
+                .iter()
+                .any(|pattern| match pattern.strip_suffix('*') {
+                    Some(prefix) => name.starts_with(prefix),
+                    None => name == pattern,
+                })
+        };
+        if !query.split('&').any(is_ignored) {
+            return None;
+        }
+        let kept: Vec<&str> = query.split('&').filter(|p| !is_ignored(p)).collect();
+        let path_and_query = if kept.is_empty() {
+            uri.path().to_string()
+        } else {
+            format!("{}?{}", uri.path(), kept.join("&"))
+        };
+        let mut parts = uri.clone().into_parts();
+        parts.path_and_query = Some(path_and_query.parse().ok()?);
+        wafi_http_types::Uri::from_parts(parts).ok()
+    }
+
+    /// The entry's key: host, path, query, and the headers and cookies
+    /// `key` adds. None when one of those is too long to keep.
+    fn key(&self, host: &str, uri: &wafi_http_types::Uri, headers: &HeaderMap) -> Option<String> {
+        let mut key = Self::cache_key(host, uri, self.path_case);
+        // `\u{1}` cannot start a query, so added parts never pass for one.
+        let mut add = |kind: &str, name: &str, value: &[u8]| {
+            if value.len() > MAX_KEY_VALUE {
+                return None;
+            }
+            key.push_str("\0\u{1}");
+            key.push_str(kind);
+            key.push_str(name);
+            key.push('=');
+            // Bytes outside ASCII one for one: no two values share a key.
+            key.extend(value.iter().map(|&b| char::from(b)));
+            Some(())
+        };
+        for name in &self.config.key.headers {
+            for value in headers.get_all(name.as_str()) {
+                add("h:", name, value.as_bytes())?;
+            }
+        }
+        if !self.config.key.cookies.is_empty() {
+            let pairs = headers
+                .get_all(header::COOKIE)
+                .iter()
+                .flat_map(|v| v.as_bytes().split(|&b| b == b';'));
+            for pair in pairs {
+                let pair = pair.trim_ascii();
+                let Some(eq) = pair.iter().position(|&b| b == b'=') else {
+                    continue;
+                };
+                if let Some(name) = self
+                    .config
+                    .key
+                    .cookies
+                    .iter()
+                    .find(|name| name.as_bytes() == &pair[..eq])
+                {
+                    add("c:", name, &pair[eq + 1..])?;
+                }
+            }
+        }
+        Some(key)
     }
 
     fn cache_key(host: &str, uri: &wafi_http_types::Uri, case: crate::paths::PathCase) -> String {
@@ -311,8 +418,8 @@ impl Cache {
         inner: F,
     ) -> Response
     where
-        F: FnOnce(Request) -> Fut,
-        Fut: std::future::Future<Output = Response>,
+        F: FnOnce(Request) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Response> + Send + 'static,
     {
         self.serve_with_vary_headers(req, None, authenticated, inner)
             .await
@@ -331,15 +438,17 @@ impl Cache {
         inner: F,
     ) -> Response
     where
-        F: FnOnce(Request) -> Fut,
-        Fut: std::future::Future<Output = Response>,
+        F: FnOnce(Request) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Response> + Send + 'static,
     {
         let method = req.method().clone();
         let cacheable_request = (method == Method::GET || method == Method::HEAD)
-            && !req.headers().contains_key(header::RANGE)
             && !req.headers().contains_key(header::UPGRADE);
         if !cacheable_request {
             return inner(req).await;
+        }
+        if let Some(uri) = self.without_ignored(req.uri()) {
+            *req.uri_mut() = uri;
         }
         let authenticated = authenticated
             || req.headers().contains_key(header::AUTHORIZATION)
@@ -347,7 +456,11 @@ impl Cache {
                 .as_ref()
                 .is_some_and(|h| h.contains_key(header::AUTHORIZATION));
         let host = crate::sites::request_host(&req).unwrap_or_default();
-        let key = Self::cache_key(&host, req.uri(), self.path_case);
+        let key_headers = vary_headers.as_ref().unwrap_or_else(|| req.headers());
+        let Some(key) = self.key(&host, req.uri(), key_headers) else {
+            self.count("bypass");
+            return inner(req).await;
+        };
         let client_no_cache = self.config.honor_client_no_cache && {
             let d = directives(req.headers());
             d.no_cache || d.no_store || d.max_age == Some(0)
@@ -362,6 +475,22 @@ impl Cache {
                 }
                 stale = Some(entry);
             }
+        }
+        if req.headers().contains_key(header::RANGE) {
+            self.count("miss");
+            let mut response = inner(req).await;
+            mark(&mut response, "fwd=miss");
+            return response;
+        }
+        // Within `stale-while-revalidate`: answered now, refreshed behind.
+        if let Some(entry) = &stale
+            && entry.age() < entry.fresh_for + entry.stale_while_revalidate
+            && wafi_http_types::body::Body::is_end_stream(req.body())
+        {
+            self.count("stale");
+            let response = self.answer(entry, &req, "hit; fwd=stale");
+            self.revalidate_behind(&req, key, entry.clone(), vary_headers, authenticated, inner);
+            return response;
         }
         // One miss at a time per entry; the others wait for its response.
         let mut fill = None;
@@ -390,6 +519,91 @@ impl Cache {
             // `lock` / the `lock_owned()` future drops before `slot`, so
             // `LockSlot::drop` reclaims the ShardedMap entry when nobody else waits.
         }
+        self.fetch(req, key, stale, fill, vary_headers, authenticated, inner)
+            .await
+    }
+
+    /// Refresh a stale entry without anyone waiting: one refresh per entry
+    /// at a time, and a bounded number per site.
+    fn revalidate_behind<F, Fut>(
+        self: &Arc<Self>,
+        req: &Request,
+        key: String,
+        entry: Arc<Entry>,
+        vary_headers: Option<HeaderMap>,
+        authenticated: bool,
+        inner: F,
+    ) where
+        F: FnOnce(Request) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Response> + Send + 'static,
+    {
+        let Ok(permit) = self.revalidations.clone().try_acquire_owned() else {
+            return;
+        };
+        // `slot` is declared first so the lock's handle goes before it.
+        let slot = LockSlot {
+            key: key.clone(),
+            locks: self.locks.clone(),
+        };
+        let lock = self.locks.entry(key.clone()).or_default().clone();
+        let Ok(guard) = lock.try_lock_owned() else {
+            return;
+        };
+        let fill = Fill {
+            _guard: guard,
+            _slot: slot,
+        };
+        let mut request = wafi_http_types::Request::new(Body::empty());
+        *request.method_mut() = Method::GET;
+        *request.uri_mut() = req.uri().clone();
+        *request.version_mut() = req.version();
+        *request.headers_mut() = req.headers().clone();
+        *request.extensions_mut() = req.extensions().clone();
+        for name in [
+            header::IF_MATCH,
+            header::IF_NONE_MATCH,
+            header::IF_MODIFIED_SINCE,
+            header::IF_UNMODIFIED_SINCE,
+        ] {
+            request.headers_mut().remove(name);
+        }
+        let cache = self.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let response = cache
+                .fetch(
+                    request,
+                    key,
+                    Some(entry),
+                    Some(fill),
+                    vary_headers,
+                    authenticated,
+                    inner,
+                )
+                .await;
+            // Read to the end: that is what stores it.
+            let mut body = response.into_body();
+            while let Some(Ok(_)) = wafi_http_types::body::util::BodyExt::frame(&mut body).await {}
+        });
+    }
+
+    /// Go to the upstream (revalidating `stale`), and store what may be.
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch<F, Fut>(
+        self: &Arc<Self>,
+        mut req: Request,
+        key: String,
+        stale: Option<Arc<Entry>>,
+        fill: Option<Fill>,
+        vary_headers: Option<HeaderMap>,
+        authenticated: bool,
+        inner: F,
+    ) -> Response
+    where
+        F: FnOnce(Request) -> Fut,
+        Fut: std::future::Future<Output = Response>,
+    {
+        let method = req.method().clone();
         // The client's own headers (conditional validators go by them) and
         // canonical upstream-visible headers (Vary variants go by them).
         let client_headers = req.headers().clone();
@@ -455,11 +669,8 @@ impl Cache {
                     }
                 }
             }
-            let stale_window = entry
-                .stale_if_error
-                .max(Duration::from_secs(self.config.stale_if_error_secs));
             if (status.is_server_error() || status == StatusCode::GATEWAY_TIMEOUT)
-                && entry.age() < entry.fresh_for + stale_window
+                && entry.age() < entry.fresh_for + entry.stale_if_error
             {
                 self.count("stale");
                 return self.respond(
@@ -480,11 +691,16 @@ impl Cache {
                 self.count("miss");
                 mark(&mut response, "fwd=miss; stored");
                 let (parts, body) = response.into_parts();
-                let vary = policy
+                let vary: Vec<_> = policy
                     .vary
                     .iter()
                     .map(|name| (name.clone(), joined_detached(&vary_snapshot, name)))
                     .collect();
+                if let Some(entry) = &stale
+                    && entry.vary != vary
+                {
+                    self.evict_variant(&key, &entry.vary);
+                }
                 let fill_body = FillBody {
                     inner: body,
                     buffer: Vec::new(),
@@ -507,6 +723,13 @@ impl Cache {
                 Response::from_parts(parts, Body::new(fill_body))
             }
             None => {
+                // What the upstream now answers may not be kept, or is gone:
+                // neither may the old copy be served again.
+                if let Some(entry) = &stale
+                    && matches!(status.as_u16(), 200 | 404 | 410)
+                {
+                    self.evict_variant(&key, &entry.vary);
+                }
                 self.count(if stale.is_some() { "expired" } else { "miss" });
                 mark(&mut response, "fwd=miss");
                 response
@@ -556,7 +779,9 @@ impl Cache {
             }
             _ => return None,
         };
+        let (stale_if_error, stale_while_revalidate) = self.stale_windows(&d);
         if fresh_for.is_zero()
+            && stale_while_revalidate.is_zero()
             && !headers.contains_key(header::ETAG)
             && !headers.contains_key(header::LAST_MODIFIED)
         {
@@ -569,10 +794,35 @@ impl Cache {
         Some(Policy {
             fresh_for,
             initial_age,
-            stale_if_error: Duration::from_secs(d.stale_if_error.unwrap_or(0)),
+            stale_if_error,
+            stale_while_revalidate,
             shared_with_auth: d.public || d.s_maxage.is_some() || d.must_revalidate,
             vary,
+            tags: tags(headers)?,
         })
+    }
+
+    /// `stale-if-error` and `stale-while-revalidate`, each the longer of the
+    /// response's and the site's. None for `must-revalidate` and
+    /// `proxy-revalidate`, and no refreshing behind for `s-maxage`, which
+    /// implies the latter (RFC 9111 §5.2.2.10).
+    fn stale_windows(&self, d: &Directives) -> (Duration, Duration) {
+        if d.must_revalidate {
+            return (Duration::ZERO, Duration::ZERO);
+        }
+        let window = |own: Option<u64>, site: u64| Duration::from_secs(own.unwrap_or(0).max(site));
+        let refresh = if d.s_maxage.is_some() {
+            Duration::ZERO
+        } else {
+            window(
+                d.stale_while_revalidate,
+                self.config.stale_while_revalidate_secs,
+            )
+        };
+        (
+            window(d.stale_if_error, self.config.stale_if_error_secs),
+            refresh,
+        )
     }
 
     fn put(&self, key: &str, entry: Arc<Entry>) {
@@ -665,6 +915,7 @@ impl Cache {
                 (name, value)
             })
             .collect();
+        let (stale_if_error, stale_while_revalidate) = self.stale_windows(&d);
         Ok(Arc::new(Entry {
             status: entry.status,
             headers: stored_headers(&headers),
@@ -673,8 +924,10 @@ impl Cache {
             stored: Instant::now(),
             initial_age,
             fresh_for,
-            stale_if_error: Duration::from_secs(d.stale_if_error.unwrap_or(0)),
+            stale_if_error,
+            stale_while_revalidate,
             shared_with_auth,
+            tags: entry.tags.clone(),
         }))
     }
 
@@ -731,6 +984,9 @@ impl Cache {
             *r.headers_mut() = entry.headers.clone();
             r
         };
+        if !not_modified && *method == Method::GET && entry.status == StatusCode::OK {
+            apply_range(entry, request, &mut response);
+        }
         let headers = response.headers_mut();
         headers.insert(header::AGE, HeaderValue::from(entry.age().as_secs()));
         if let Ok(v) = HeaderValue::from_str(&format!("{NAME}; {status}; ttl={ttl}")) {
@@ -741,6 +997,104 @@ impl Cache {
             .insert(crate::site_rules::ResponseRulesApplied);
         response
     }
+}
+
+/// What a `Range` asks of a body of `len` bytes: its one satisfiable range
+/// (inclusive), `Err` for one that is not, or None to send it whole (no
+/// range, several, or not understood).
+fn byte_range(value: &str, len: u64) -> Option<Result<(u64, u64), ()>> {
+    let (first, last) = value.strip_prefix("bytes=")?.trim().split_once('-')?;
+    let number = |text: &str| {
+        text.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| text.parse::<u64>().ok())
+            .flatten()
+    };
+    if first.is_empty() {
+        let suffix = number(last)?;
+        return Some(if suffix == 0 || len == 0 {
+            Err(())
+        } else {
+            Ok((len - suffix.min(len), len - 1))
+        });
+    }
+    let first = number(first)?;
+    let last = if last.is_empty() {
+        u64::MAX
+    } else {
+        number(last)?
+    };
+    if last < first {
+        return None;
+    }
+    Some(if first < len {
+        Ok((first, last.min(len - 1)))
+    } else {
+        Err(())
+    })
+}
+
+/// Make the whole response the part the request's `Range` asks for, when its
+/// `If-Range` (if any) still names this representation.
+fn apply_range(entry: &Entry, request: &HeaderMap, response: &mut Response) {
+    let mut ranges = request.get_all(header::RANGE).iter();
+    let (Some(range), None) = (ranges.next(), ranges.next()) else {
+        return;
+    };
+    if let Some(condition) = request.get(header::IF_RANGE) {
+        // A strong ETag, or the exact date (RFC 9110 §13.1.5).
+        let current = match condition.as_bytes().first() {
+            Some(b'"') => entry.headers.get(header::ETAG) == Some(condition),
+            _ => entry.headers.get(header::LAST_MODIFIED) == Some(condition),
+        };
+        if !current {
+            return;
+        }
+    }
+    let len = entry.body.len() as u64;
+    let Some(range) = range.to_str().ok().and_then(|r| byte_range(r, len)) else {
+        return;
+    };
+    let (status, content_range, body) = match range {
+        Ok((first, last)) => (
+            StatusCode::PARTIAL_CONTENT,
+            format!("bytes {first}-{last}/{len}"),
+            entry.body.slice(first as usize..=last as usize),
+        ),
+        Err(()) => (
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            format!("bytes */{len}"),
+            Bytes::new(),
+        ),
+    };
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len() as u64));
+    if let Ok(v) = HeaderValue::from_str(&content_range) {
+        headers.insert(header::CONTENT_RANGE, v);
+    }
+    *response.status_mut() = status;
+    *response.body_mut() = Body::from(body);
+}
+
+/// The response's purge tags (`Cache-Tag`, comma-separated; `Surrogate-Key`,
+/// space-separated), or None for more, or longer, than are kept.
+fn tags(headers: &HeaderMap) -> Option<Vec<String>> {
+    let mut tags = Vec::new();
+    for (name, separator) in [("cache-tag", ','), ("surrogate-key", ' ')] {
+        for value in headers.get_all(name) {
+            for tag in value.to_str().ok()?.split(separator) {
+                let tag = tag.trim();
+                if tag.is_empty() {
+                    continue;
+                }
+                if tag.len() > MAX_TAG_BYTES || tags.len() >= MAX_TAGS {
+                    return None;
+                }
+                tags.push(tag.to_string());
+            }
+        }
+    }
+    Some(tags)
 }
 
 /// `If-None-Match` against an ETag: weak comparison (RFC 9110 §13.1.2).
@@ -802,8 +1156,10 @@ struct Policy {
     fresh_for: Duration,
     initial_age: Duration,
     stale_if_error: Duration,
+    stale_while_revalidate: Duration,
     shared_with_auth: bool,
     vary: Vec<HeaderName>,
+    tags: Vec<String>,
 }
 
 /// An entry waiting for its body.
@@ -851,7 +1207,9 @@ impl FillBody {
             initial_age: pending.policy.initial_age,
             fresh_for: pending.policy.fresh_for,
             stale_if_error: pending.policy.stale_if_error,
+            stale_while_revalidate: pending.policy.stale_while_revalidate,
             shared_with_auth: pending.policy.shared_with_auth,
+            tags: pending.policy.tags,
         });
         pending.cache.put(&pending.key, entry);
     }
@@ -974,6 +1332,8 @@ mod tests {
                 max_entry_bytes: 1 << 16,
                 default_ttl_secs: 0,
                 stale_if_error_secs: 0,
+                stale_while_revalidate_secs: 0,
+                key: Default::default(),
                 honor_client_no_cache: false,
                 lock_timeout_ms: 0,
             },
@@ -1023,7 +1383,7 @@ mod tests {
                 .contains("hit")
         );
         // Purging /secret evicts all non-canonical spellings too.
-        cache.purge(Some("/secret"));
+        cache.purge(Some("/secret"), None);
         for uri in ["/secret", "/a/../secret", "/%73ecret?x=1"] {
             let miss = cache
                 .serve(make_req(uri, &[]), false, |_| async {
@@ -1162,13 +1522,13 @@ mod tests {
         let insensitive = test_cache_case(crate::paths::PathCase::Insensitive);
         assert_eq!(get(&insensitive, "/Img/A.png", "first").await, "first");
         assert_eq!(get(&insensitive, "/img/a.png", "second").await, "first");
-        insensitive.purge(Some("/IMG/"));
+        insensitive.purge(Some("/IMG/"), None);
         assert_eq!(get(&insensitive, "/img/A.PNG", "third").await, "third");
 
         let sensitive = test_cache();
         assert_eq!(get(&sensitive, "/Img/A.png", "first").await, "first");
         assert_eq!(get(&sensitive, "/img/a.png", "second").await, "second");
-        sensitive.purge(Some("/IMG/"));
+        sensitive.purge(Some("/IMG/"), None);
         assert_eq!(get(&sensitive, "/Img/A.png", "third").await, "first");
     }
 
@@ -1211,7 +1571,7 @@ mod tests {
                 .body(Body::empty())
                 .unwrap();
             let resp = cache
-                .serve(req, false, |_| async {
+                .serve(req, false, move |_| async move {
                     wafi_http_types::Response::builder()
                         .status(StatusCode::OK)
                         .header(header::CACHE_CONTROL, "public, max-age=60")
@@ -1223,7 +1583,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        cache.purge(Some("/a"));
+        cache.purge(Some("/a"), None);
         let check_a = cache
             .serve(
                 wafi_http_types::Request::builder()
@@ -1350,6 +1710,8 @@ mod tests {
             max_entry_bytes: 64 * 1024,
             default_ttl_secs: 60,
             stale_if_error_secs: 0,
+            stale_while_revalidate_secs: 0,
+            key: Default::default(),
             lock_timeout_ms: 25,
             honor_client_no_cache: false,
         };
@@ -1472,7 +1834,9 @@ mod tests {
             initial_age: Duration::ZERO,
             fresh_for: Duration::from_secs(60),
             stale_if_error: Duration::ZERO,
+            stale_while_revalidate: Duration::ZERO,
             shared_with_auth: false,
+            tags: Vec::new(),
         };
         let large_vary_val = HeaderValue::from_bytes(&vec![b'x'; 2048]).unwrap();
         let with_vary_entry = Entry {
@@ -1489,12 +1853,267 @@ mod tests {
                 initial_age: Duration::ZERO,
                 fresh_for: Duration::from_secs(60),
                 stale_if_error: Duration::ZERO,
+                stale_while_revalidate: Duration::ZERO,
                 shared_with_auth: false,
+                tags: Vec::new(),
             }
         };
         assert_eq!(
             with_vary_entry.weight() - empty_vary_entry.weight(),
             ("x-custom-vary".len() + 2048) as u64
+        );
+    }
+
+    fn answering(
+        control: &'static str,
+        body: &'static str,
+        tag: &'static str,
+    ) -> impl FnOnce(Request) -> std::future::Ready<Response> + Send + 'static {
+        move |_| {
+            std::future::ready(
+                wafi_http_types::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CACHE_CONTROL, control)
+                    .header(header::ETAG, "\"v1\"")
+                    .header("cache-tag", tag)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+        }
+    }
+
+    async fn text(response: Response) -> (StatusCode, String, String) {
+        let status = response.status();
+        let cache = response
+            .headers()
+            .get("cache-status")
+            .map_or("", |v| v.to_str().unwrap())
+            .to_string();
+        let body = wafi_http::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, cache, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    fn unreachable_upstream(_: Request) -> std::future::Ready<Response> {
+        panic!("answered from the cache")
+    }
+
+    #[tokio::test]
+    async fn stale_while_revalidate_answers_at_once_and_refreshes_behind() {
+        let cache = test_cache();
+        let swr = "max-age=0, stale-while-revalidate=60";
+        text(
+            cache
+                .serve(make_req("/a", &[]), false, answering(swr, "one", ""))
+                .await,
+        )
+        .await;
+        let (_, status, body) = text(
+            cache
+                .serve(make_req("/a", &[]), false, answering(swr, "two", ""))
+                .await,
+        )
+        .await;
+        assert_eq!(body, "one");
+        assert!(status.contains("fwd=stale"), "{status}");
+        // The refresh stores the new body.
+        let mut latest = String::new();
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            latest = text(
+                cache
+                    .serve(make_req("/a", &[]), false, answering(swr, "two", ""))
+                    .await,
+            )
+            .await
+            .2;
+            if latest == "two" {
+                break;
+            }
+        }
+        assert_eq!(latest, "two");
+
+        // Not for `must-revalidate`: the client waits for the upstream.
+        let strict = "max-age=0, stale-while-revalidate=60, must-revalidate";
+        text(
+            cache
+                .serve(make_req("/b", &[]), false, answering(strict, "one", ""))
+                .await,
+        )
+        .await;
+        let (_, _, body) = text(
+            cache
+                .serve(make_req("/b", &[]), false, answering(strict, "two", ""))
+                .await,
+        )
+        .await;
+        assert_eq!(body, "two");
+    }
+
+    #[tokio::test]
+    async fn ranges_come_from_the_stored_response() {
+        let cache = test_cache();
+        let fresh = "max-age=60";
+        // A range with nothing stored passes through and stores nothing.
+        let (_, status, _) = text(
+            cache
+                .serve(
+                    make_req("/r", &[("range", "bytes=0-1")]),
+                    false,
+                    answering(fresh, "0123456789", ""),
+                )
+                .await,
+        )
+        .await;
+        assert!(
+            status.contains("fwd=miss") && !status.contains("stored"),
+            "{status}"
+        );
+        text(
+            cache
+                .serve(
+                    make_req("/r", &[]),
+                    false,
+                    answering(fresh, "0123456789", ""),
+                )
+                .await,
+        )
+        .await;
+        for (range, status, body) in [
+            ("bytes=2-4", 206, "234"),
+            ("bytes=7-", 206, "789"),
+            ("bytes=-3", 206, "789"),
+            ("bytes=0-99", 206, "0123456789"),
+            ("bytes=10-", 416, ""),
+            ("bytes=0-1,3-4", 200, "0123456789"),
+            ("bytes=4-2", 200, "0123456789"),
+            ("items=1-2", 200, "0123456789"),
+        ] {
+            let response = cache
+                .serve(
+                    make_req("/r", &[("range", range)]),
+                    false,
+                    unreachable_upstream,
+                )
+                .await;
+            if status == 206 {
+                assert!(
+                    response.headers()[header::CONTENT_RANGE]
+                        .to_str()
+                        .unwrap()
+                        .ends_with("/10")
+                );
+            }
+            let got = text(response).await;
+            assert_eq!((got.0.as_u16(), got.2.as_str()), (status, body), "{range}");
+        }
+        // `If-Range` naming another representation: the whole body.
+        for (validator, status) in [("\"v1\"", 206), ("\"v0\"", 200), ("W/\"v1\"", 200)] {
+            let response = cache
+                .serve(
+                    make_req("/r", &[("range", "bytes=0-0"), ("if-range", validator)]),
+                    false,
+                    unreachable_upstream,
+                )
+                .await;
+            assert_eq!(response.status().as_u16(), status, "{validator}");
+        }
+    }
+
+    #[tokio::test]
+    async fn purge_by_tag_drops_the_tagged_entries_only() {
+        let cache = test_cache();
+        for (path, tag) in [("/x", "red, blue"), ("/y", "green")] {
+            text(
+                cache
+                    .serve(
+                        make_req(path, &[]),
+                        false,
+                        answering("max-age=60", "b", tag),
+                    )
+                    .await,
+            )
+            .await;
+        }
+        cache.purge(None, Some("blue"));
+        let (_, status, _) = text(
+            cache
+                .serve(make_req("/x", &[]), false, answering("no-store", "b", ""))
+                .await,
+        )
+        .await;
+        assert!(status.contains("fwd=miss"), "{status}");
+        text(
+            cache
+                .serve(make_req("/y", &[]), false, unreachable_upstream)
+                .await,
+        )
+        .await;
+        assert!(
+            tags(&{
+                let mut h = HeaderMap::new();
+                h.insert("cache-tag", "t,".repeat(65).parse().unwrap());
+                h
+            })
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_key_drops_ignored_parameters_and_adds_headers_and_cookies() {
+        let mut cache = test_cache();
+        let config = &mut Arc::get_mut(&mut cache).unwrap().config.key;
+        config.ignore_query = vec!["utm_*".into(), "fbclid".into()];
+        config.headers = vec!["x-tenant".into()];
+        config.cookies = vec!["lang".into()];
+        let first = cache
+            .serve(
+                make_req(
+                    "/k?id=1&utm_source=a&fbclid=b",
+                    &[("cookie", "lang=en; s=1")],
+                ),
+                false,
+                |req: Request| {
+                    // The upstream does not see what the key leaves out.
+                    assert_eq!(req.uri().query(), Some("id=1"));
+                    answering("max-age=60", "en", "")(req)
+                },
+            )
+            .await;
+        text(first).await;
+        let hit = cache
+            .serve(
+                make_req("/k?id=1&utm_medium=z", &[("cookie", "s=2; lang=en")]),
+                false,
+                unreachable_upstream,
+            )
+            .await;
+        assert_eq!(text(hit).await.2, "en");
+        for headers in [
+            &[("cookie", "lang=fr")][..],
+            &[("cookie", "lang=en"), ("x-tenant", "b")][..],
+        ] {
+            let miss = cache
+                .serve(
+                    make_req("/k?id=1", headers),
+                    false,
+                    answering("max-age=60", "other", ""),
+                )
+                .await;
+            assert_eq!(text(miss).await.2, "other", "{headers:?}");
+        }
+        let long = "v".repeat(MAX_KEY_VALUE + 1);
+        let bypass = cache
+            .serve(
+                make_req("/k?id=1", &[("x-tenant", &long)]),
+                false,
+                answering("max-age=60", "long", ""),
+            )
+            .await;
+        assert_eq!(
+            text(bypass).await,
+            (StatusCode::OK, String::new(), "long".into())
         );
     }
 }

@@ -9,7 +9,7 @@
 # (p99 median, memory, descriptors). One JSON line a minute (kind
 # "soak_minute") and a summary per engine (kind "soak") in $OUT/soak.jsonl.
 #
-#   RIG=n [OUT=dir] soak.sh <engine>...
+#   [OUT=dir] soak.sh <engine>...
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 MINUTES=${MINUTES:-60} CONNS=${CONNS:-256}
@@ -17,7 +17,7 @@ validate_uint "$MINUTES" MINUTES
 validate_uint "$CONNS" CONNS
 [ -n "${RATE:-}" ] && validate_uint "$RATE" RATE
 for engine in "$@"; do validate_name "$engine" engine; done
-rig_up
+rig_ready
 mkdir -p "$OUT/mix"
 [ -f "$OUT/mix/mix.lua" ] || python3 -I "$EVAL/lib/mix.py" "$OUT/mix" --target "$TARGET" > "$OUT/mix/summary.json"
 ssh -n "$CLIENT" 'mkdir -p ~/eval'

@@ -17,6 +17,10 @@
 //! passes overlapping regions gets a correct move, not corruption.
 //! No load or store touches a byte outside the regions given.
 //!
+//! On aarch64 the release keeps musl's: its `memcpy` and `memset` are
+//! optimised assembly there, and a word-wise `memcmp` measured no gain
+//! (§28), so the crate has no aarch64 code and exports nothing there.
+//!
 //! The symbols are defined only when the target's C library is musl
 //! (`target_env = "musl"`); everywhere the functions are callable under
 //! their Rust names ([`copy`], [`fill`], [`compare`], [`equal`]) for the

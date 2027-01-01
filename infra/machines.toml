@@ -1,0 +1,84 @@
+# The machine inventory (docs/development/machines.md): every class of
+# Azure Spot machine, its sizes and limits. Read by scripts/dev/machine
+# (allocation), infra/machines/setup.sh, infra/machines/vms.py (creation)
+# and the reaper (vms.py reap).
+
+[defaults]
+location = "centralindia"                # the storage account (where most machines run)
+# Where machines may run, cheapest Spot price first: tried in this order
+# (a region without quota or capacity is skipped).
+regions = ["centralindia", "indonesiacentral", "malaysiawest", "koreasouth", "southeastasia"]
+resource_group = "wafi-machines"        # machines, images, storage, identities
+storage_account = "wafimachines"         # Entra auth only, no keys
+idle_minutes = 20                        # a machine with no job for this long deletes itself
+lease_seconds = 60                       # slot lease length; renewed every 20 s
+heartbeat_seconds = 60                   # the supervisor rewrites the machine record this often
+stale_minutes = 15                       # the reaper deletes a machine whose record is older than this
+max_jobs_per_owner = 2
+monthly_machine_hours = 400              # no new machine once this month's machine-hours pass this (cost guard)
+
+# The container images jobs run in, pinned by digest (multi-arch: amd64 and
+# arm64). The image workflow (images.yml) bumps the digest; a class names
+# its image here.
+[images]
+build = "ghcr.io/huangyingting/wafi-build@sha256:a541cf3eaed29ca37ea9d0eda04504f489c98d1394c98c9d798664ca521b5583"
+rig = "ghcr.io/huangyingting/wafi-build@sha256:a541cf3eaed29ca37ea9d0eda04504f489c98d1394c98c9d798664ca521b5583"
+
+# Sizes are tried in order (Spot capacity, quota). Every size listed has a
+# local disk, so the OS disk is ephemeral (on that disk) and /mnt is fast;
+# infra/machines/vms.py falls back to a managed OS disk deleted with the VM
+# for a size without one.
+[class.build]
+sizes = ["Standard_D48ds_v5", "Standard_D48ads_v5", "Standard_D32ds_v5"]
+max = 4
+slots = 2                                # cores and memory split evenly
+image = "build"
+max_hours = 24
+idle_minutes = 7                         # a new machine's ~4 min + what a warm target saves a gate (2.7 min)
+cache = ["gate"]                         # gate.sh and quick.sh build with Cargo's [profile.gate]
+
+[class.quiet]
+sizes_by_cpu = { icelake = "Standard_D8ds_v5", zen4 = "Standard_D8ads_v6", cobalt = "Standard_D8pds_v6" }
+default_cpu = "icelake"
+max = 3
+slots = 1                                # exclusive: nothing else runs on a measuring machine
+image = "build"
+region = "centralindia"                  # one region: measurements compare on one platform
+max_hours = 12
+idle_minutes = 5                         # a measurement reuses nothing but the machine
+down = true                              # a job takes its machine down when it ends
+
+[class.rig]
+max = 4
+slots = 1                                # the job runs on the client; proxy and backend are driven from there
+roles = { proxy = "Standard_D4ds_v5", client = "Standard_D16ds_v5", backend = "Standard_D8ds_v5" }
+image = "rig"
+max_hours = 12
+idle_minutes = 5
+down = true
+
+[class.fuzz]
+sizes = ["Standard_D48ds_v5", "Standard_D48ads_v5"]
+max = 2
+slots = 1
+image = "build"
+max_hours = 12
+idle_minutes = 5                         # a campaign runs for hours; its fuzz build is minutes of that
+down = true
+
+# Spot prices (US$ per hour, Linux) by size and region, for `machine cost`.
+# Refresh with `scripts/dev/machine cost --prices`, which prints this table
+# from the Azure Retail Prices API.
+[prices]
+date = "2026-12-31"
+source = "https://prices.azure.com/api/retail/prices (Spot, Linux, Consumption)"
+
+[prices.spot_usd_per_hour]
+Standard_D48ds_v5 = { centralindia = 0.541094, indonesiacentral = 0.562901, malaysiawest = 0.562901, koreasouth = 0.576391, southeastasia = 0.627394 }
+Standard_D48ads_v5 = { centralindia = 0.297528, indonesiacentral = 0.514853, malaysiawest = 0.514853, koreasouth = 0.525386, southeastasia = 0.572141 }
+Standard_D32ds_v5 = { centralindia = 0.36073, indonesiacentral = 0.375144, malaysiawest = 0.375144, koreasouth = 0.384199, southeastasia = 0.418262 }
+Standard_D16ds_v5 = { centralindia = 0.180365, indonesiacentral = 0.187572, malaysiawest = 0.187572, koreasouth = 0.192192, southeastasia = 0.209131 }
+Standard_D8ds_v5 = { centralindia = 0.090182, indonesiacentral = 0.093878, malaysiawest = 0.093878, koreasouth = 0.096096, southeastasia = 0.104566 }
+Standard_D8ads_v6 = { centralindia = 0.054516, indonesiacentral = 0.095172, malaysiawest = 0.095172, koreasouth = 0.09702, southeastasia = 0.10589 }
+Standard_D8pds_v6 = { centralindia = 0.044722, indonesiacentral = 0.079464, southeastasia = 0.084638 }
+Standard_D4ds_v5 = { centralindia = 0.045091, indonesiacentral = 0.046939, malaysiawest = 0.046939, koreasouth = 0.048048, southeastasia = 0.052283 }

@@ -88,8 +88,39 @@ impl Default for TransactionVars {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedName<'a> {
     collection: &'static str,
-    member: Option<Cow<'a, str>>,
+    member: Option<Member<'a>>,
 }
+
+#[derive(Debug, Clone)]
+enum Member<'a> {
+    Text(Cow<'a, str>),
+    /// An XML value's dotted path (`order.item.@id`), named
+    /// `/order/item/@id`: rendered only when the name is read, since every
+    /// rule over `XML:/*` visits every value.
+    XmlPath(&'a str),
+}
+
+impl Member<'_> {
+    fn text(&self) -> Cow<'_, str> {
+        match self {
+            Self::Text(text) => Cow::Borrowed(text),
+            Self::XmlPath(path) => {
+                let mut text = String::with_capacity(path.len() + 1);
+                text.push('/');
+                text.extend(path.chars().map(|c| if c == '.' { '/' } else { c }));
+                Cow::Owned(text)
+            }
+        }
+    }
+}
+
+impl PartialEq for Member<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.text() == other.text()
+    }
+}
+
+impl Eq for Member<'_> {}
 
 impl<'a> ResolvedName<'a> {
     /// The name reported in match data or compared with a target exclusion.
@@ -97,10 +128,11 @@ impl<'a> ResolvedName<'a> {
         let Some(member) = &self.member else {
             return self.collection.to_owned();
         };
+        let member = member.text();
         let mut name = String::with_capacity(self.collection.len() + 1 + member.len());
         name.push_str(self.collection);
         name.push(':');
-        name.push_str(member);
+        name.push_str(&member);
         name
     }
 
@@ -109,7 +141,7 @@ impl<'a> ResolvedName<'a> {
     pub(crate) fn text(&self, texts: &mut wafi_common::arena::TextArena) -> Text {
         match &self.member {
             None => Text::Static(self.collection),
-            Some(member) => Text::concat(texts, &[self.collection, ":", member]),
+            Some(member) => Text::concat(texts, &[self.collection, ":", &member.text()]),
         }
     }
 
@@ -123,7 +155,14 @@ impl<'a> ResolvedName<'a> {
     fn member(collection: &'static str, member: impl Into<Cow<'a, str>>) -> Self {
         Self {
             collection,
-            member: Some(member.into()),
+            member: Some(Member::Text(member.into())),
+        }
+    }
+
+    fn xml(collection: &'static str, path: &'a str) -> Self {
+        Self {
+            collection,
+            member: Some(Member::XmlPath(path)),
         }
     }
 }
@@ -133,7 +172,7 @@ impl fmt::Display for ResolvedName<'_> {
         f.write_str(self.collection)?;
         if let Some(member) = &self.member {
             f.write_str(":")?;
-            f.write_str(member)?;
+            f.write_str(&member.text())?;
         }
         Ok(())
     }
@@ -194,6 +233,7 @@ fn clock() -> Clock {
         // SAFETY: `tm` is plain data that localtime_r fills in; both
         // pointers are valid for the duration of the call.
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
         if !unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
             return Clock {
                 year: i64::from(tm.tm_year) + 1900,
@@ -335,10 +375,10 @@ impl<'a> VariableResolver<'a> {
             self.visit_variable(spec.name, &spec.selection, &mut visit);
         } else {
             self.visit_variable(spec.name, &spec.selection, &mut |name, value| {
-                let excluded = spec
-                    .exclusions
-                    .iter()
-                    .any(|e| e.matches(name.collection, name.member.as_deref()));
+                let excluded = spec.exclusions.iter().any(|e| {
+                    let member = name.member.as_ref().map(Member::text);
+                    e.matches(name.collection, member.as_deref())
+                });
                 if !excluded {
                     visit(name, value);
                 }
@@ -567,6 +607,17 @@ impl<'a> VariableResolver<'a> {
             ),
             VariableName::RequestBody if !request.body_variable_hidden => {
                 scalar(visit, "REQUEST_BODY", request.body_str())
+            }
+            VariableName::ParsedBody
+                if request.body_variable_hidden
+                    && matches!(request.body_processor.as_str(), "JSON" | "NDJSON" | "XML") =>
+            {
+                scalar(visit, "WAFI_PARSED_BODY", request.body_str())
+            }
+            VariableName::UnparsedBody
+                if request.body_processor.is_empty() && !request.body_sniffed_json =>
+            {
+                scalar(visit, "WAFI_UNPARSED_BODY", request.body_str())
             }
             VariableName::RequestBodyLength => scalar(
                 visit,
@@ -1136,17 +1187,14 @@ impl<'a> VariableResolver<'a> {
             };
             // An XML element name cannot begin with `@`, so `.@` only ever
             // marks the attribute segment this processor appends.
-            let is_attribute = path.contains(".@");
+            let is_attribute = path.as_bytes().windows(2).any(|w| w == b".@");
             let wanted = match target {
                 XmlTarget::Elements => !is_attribute,
                 XmlTarget::Attributes => is_attribute,
                 XmlTarget::All => true,
             };
             if wanted {
-                visit(
-                    ResolvedName::member(variable, format!("/{}", path.replace('.', "/"))),
-                    Cow::Borrowed(value),
-                );
+                visit(ResolvedName::xml(variable, path), Cow::Borrowed(value));
             }
         }
         // Mixed-content / multi-element document-order text (`xmlNodeGetContent(/*)`):

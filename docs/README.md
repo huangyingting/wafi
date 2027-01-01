@@ -47,7 +47,7 @@ flowchart TB
 | Document | What it covers |
 | --- | --- |
 | [waf/semantic-engine.md](waf/semantic-engine.md) | The semantic detection engine: 13 languages, budgets, its rules and how they combine with the CRS |
-| [waf/declarative-engine.md](waf/declarative-engine.md) | The grammar-driven engine (a pilot the gateway does not run yet) |
+| [waf/declarative-engine.md](waf/declarative-engine.md) | The grammar-driven engine (a frozen pilot the gateway does not run) |
 | [waf/request-bodies.md](waf/request-bodies.md) | The body processors and the rules that refuse malformed bodies |
 | [waf/feature-parity.md](waf/feature-parity.md) | The WAF engine against ModSecurity v3 and Coraza, feature by feature |
 | [waf/beyond-crs.md](waf/beyond-crs.md) | open-appsec and SafeLine, and what WaFi takes from them |
@@ -81,8 +81,10 @@ flowchart TB
 | Document | What it covers |
 | --- | --- |
 | [development/testing.md](development/testing.md) | Every test layer and how to run it |
+| [development/issues.md](development/issues.md) | Working from issues: templates, labels, milestones, taking and closing an issue, private vulnerability reports |
 | [development/releases.md](development/releases.md) | The branches (`dev`, `main`), CI, making a release, hotfixes, the dependency and licence rules |
-| [development/build-and-rigs.md](development/build-and-rigs.md) | The build VM, the gates, the benchmark rigs |
+| [development/machines.md](development/machines.md) | The machine scheduler: Azure Spot build, measuring, rig and fuzzing machines created on demand, their images, supervisor and reaper |
+| [development/build-and-rigs.md](development/build-and-rigs.md) | The former build VMs and rigs (replaced by machines.md); the daily run; profile-guided builds |
 | [development/agent-workloads.md](development/agent-workloads.md) | Running work with parallel agents on Spot VMs |
 | [development/decisions.md](development/decisions.md) | Decisions, dated, with what each replaced |
 | [development/engineering-lessons.md](development/engineering-lessons.md) | Lessons from security fixes, differential tests and shared branches |

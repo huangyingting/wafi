@@ -14,12 +14,19 @@
 //! record holds at most [`MAX_VARIABLES`] variables of at most
 //! [`MAX_VALUE`] bytes each. Writes are applied under the record's lock,
 //! so two requests adding to a counter both count.
+//!
+//! The records can have a shared copy ([`CollectionStore::enable_sharing`]),
+//! so several processes count together.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use wafi_common::cache::Cache;
+
+mod sharing;
+
+pub use sharing::{Outgoing, Pending, SharedVariable};
 
 /// The most variables a record holds; writes of new ones beyond it are
 /// dropped.
@@ -116,6 +123,7 @@ struct Record {
     written: Instant,
     /// When the record's cache slot TTL was last refreshed.
     ttl_refreshed_at: Instant,
+    sharing: Option<Box<sharing::RecordSharing>>,
 }
 
 /// The records of an engine's persistent collections.
@@ -125,6 +133,7 @@ pub struct CollectionStore {
     /// Held while a missing record is made, so two transactions making the
     /// same one share it (neither one's first write lost).
     making: Mutex<()>,
+    sharing: OnceLock<sharing::Sharing>,
 }
 
 impl std::fmt::Debug for CollectionStore {
@@ -151,6 +160,7 @@ impl CollectionStore {
             records: Cache::new(capacity.max(1)),
             timeout,
             making: Mutex::new(()),
+            sharing: OnceLock::new(),
         }
     }
 
@@ -162,6 +172,11 @@ impl CollectionStore {
     /// Whether it holds none.
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
+    }
+
+    /// How long a record lasts after it was last written.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
     }
 
     fn key(collection: Persistent, web_app: &Arc<str>, key: &str) -> RecordKey {
@@ -203,6 +218,7 @@ impl CollectionStore {
             variables: HashMap::new(),
             written: now,
             ttl_refreshed_at: now,
+            sharing: None,
         }));
         self.records
             .insert(key.clone(), Arc::clone(&record), 1, Some(self.lru_ttl()));
@@ -217,12 +233,23 @@ impl CollectionStore {
         key: &str,
     ) -> Vec<(String, String)> {
         let now = Instant::now();
-        let Some(record) = self.existing(&Self::key(collection, web_app, key), now) else {
+        let record_key = Self::key(collection, web_app, key);
+        let sharing = self.sharing.get();
+        // With a shared copy, a record is made to have it fetched.
+        let record = match sharing {
+            Some(_) => self.record(&record_key, now),
+            None => match self.existing(&record_key, now) {
+                Some(record) => record,
+                None => return Vec::new(),
+            },
+        };
+        let Ok(mut guard) = record.lock() else {
             return Vec::new();
         };
-        let Ok(mut record) = record.lock() else {
-            return Vec::new();
-        };
+        if let Some(sharing) = sharing {
+            sharing.read(&record_key, &record, &mut guard);
+        }
+        let record = &mut *guard;
         record.variables.retain(|_, v| v.live(now));
         let mut live: Vec<(String, String)> = record
             .variables
@@ -251,6 +278,7 @@ impl CollectionStore {
         if fresh {
             guard.ttl_refreshed_at = now;
         }
+        let shared = self.sharing.get().map(|s| (s, change.clone()));
         let result = match change {
             Change::Delete => {
                 guard.variables.remove(name);
@@ -290,6 +318,13 @@ impl CollectionStore {
                 }
             }
         };
+        match shared {
+            // A change the record refused is not shared either.
+            Some((sharing, change)) if result.is_some() || change == Change::Delete => {
+                sharing.changed(&record_key, &record, &mut guard, name, Some(change), None);
+            }
+            _ => {}
+        }
         drop(guard);
         // Written: refresh the cache slot TTL periodically based on the last
         // refresh timestamp so frequent writes never starve TTL renewal.
@@ -324,8 +359,11 @@ impl CollectionStore {
             guard.variables.retain(|_, v| v.live(now));
         }
         if guard.variables.len() < MAX_VARIABLES || guard.variables.contains_key(name) {
-            guard.variables.entry(name.to_string()).or_default().expires =
-                now.checked_add(Duration::from_secs(seconds));
+            let at = now.checked_add(Duration::from_secs(seconds));
+            guard.variables.entry(name.to_string()).or_default().expires = at;
+            if let Some(sharing) = self.sharing.get() {
+                sharing.changed(&record_key, &record, &mut guard, name, None, at);
+            }
         }
         drop(guard);
         if fresh {

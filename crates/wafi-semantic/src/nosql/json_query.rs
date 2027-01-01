@@ -8,6 +8,7 @@
 //!   JSON.NET discriminators like `{"$type": "ImageItem"}`)
 //! - `\u0024` JSON unicode escapes inside object keys are decoded before judging
 
+use crate::profile::find_byte2;
 use std::ops::Range;
 
 use crate::js::decode_js_string;
@@ -192,6 +193,19 @@ fn record_operator(
 
 /// Parse JSON / JS-object literals and bracketed HTTP query parameter syntax
 /// (`password[$ne]`, `{"$gt": ""}`, `{"\u0024ne": ""}`, `$where: '1 == 1'`).
+/// The bytes [`parse_structured_operators`] reads: white space, brackets,
+/// separators, quotes and `$`.
+const STRUCTURE: [bool; 256] = {
+    let mut table = [false; 256];
+    let bytes = *b" \t\n\x0c\r{}()[]:,\"'$";
+    let mut k = 0;
+    while k < bytes.len() {
+        table[bytes[k] as usize] = true;
+        k += 1;
+    }
+    table
+};
+
 pub(crate) fn parse_structured_operators(input: &[u8], best: &mut Option<Finding>) {
     // 1. Bare operator key name (`$where`, `$ne`).
     let trimmed = input.trim_ascii();
@@ -339,7 +353,12 @@ pub(crate) fn parse_structured_operators(input: &[u8], best: &mut Option<Finding
                 let q = b;
                 let start = i;
                 i += 1;
-                while i < input.len() {
+                loop {
+                    let Some(k) = input.get(i..).and_then(|r| find_byte2(r, b'\\', q)) else {
+                        i = input.len();
+                        break;
+                    };
+                    i += k;
                     if input[i] == b'\\' && i + 1 < input.len() {
                         i += 2;
                         continue;
@@ -432,15 +451,13 @@ pub(crate) fn parse_structured_operators(input: &[u8], best: &mut Option<Finding
                 }
             }
             _ => {
-                // Skip identifier / number / other token.
-                if b.is_ascii_alphanumeric() || b == b'_' {
-                    while i < input.len() && (input[i].is_ascii_alphanumeric() || input[i] == b'_')
-                    {
-                        i += 1;
-                    }
-                } else {
-                    i += 1;
-                }
+                // Skip to the next byte an arm above reads: identifiers,
+                // numbers and other bytes change nothing but that there was
+                // a token (`tokens` is only ever compared with zero).
+                i += input[i..]
+                    .iter()
+                    .position(|&c| STRUCTURE[usize::from(c)])
+                    .unwrap_or(input.len() - i);
                 tokens += 1;
             }
         }

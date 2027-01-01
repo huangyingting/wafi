@@ -13,9 +13,10 @@ use serde::Deserialize;
 use wafi_http_types::{HeaderMap, HeaderName};
 
 use super::antivirus::AntivirusConfig;
-use super::bots::{Bot, BotConfig, Lookups, compile_bots};
+use super::audit::SecurityEvent;
+use super::bots::{Bot, BotCategory, BotConfig, Lookups, compile_bots};
 use super::challenge::ChallengeConfig;
-use super::feeds::{Feed, Feeds};
+use super::feeds::{Entries, Feed, Feeds, now_secs};
 use super::geo::{Geo, GeoInfo};
 use super::ipset::IpSet;
 use crate::mode::Mode;
@@ -74,6 +75,9 @@ pub struct PolicyFile {
     pub client_checks: Option<ClientChecks>,
     /// Threat intelligence export on the public listener (`/.wafi/intel`).
     pub intel: Option<IntelConfig>,
+    /// What the account protections record (`[account]`).
+    #[serde(default)]
+    pub account: super::logins::AccountConfig,
     /// Sections of extension modules, compiled by them (a module's
     /// capability, `llm`, is a key of profiles and attachments instead).
     #[serde(skip)]
@@ -93,6 +97,14 @@ pub struct SiteInspection {
     /// shells) over upstream responses.
     #[serde(default)]
     pub inspect_responses: bool,
+    /// Scan upstream responses for server errors, source code, system
+    /// files and secrets (`wafi_semantic::response`, #147): `off` (the
+    /// default), `detect` (recorded, forwarded unchanged) or `block`.
+    pub response_leaks: Option<Mode>,
+    /// How much of a response body the leak scan reads ([`LEAK_WINDOWS`];
+    /// default [`LEAK_WINDOW`]).
+    #[serde(default = "default_leak_window")]
+    pub response_leak_bytes: usize,
     /// Responses are buffered and inspected up to this size; beyond it only
     /// the first part is inspected.
     #[serde(default = "default_response_limit")]
@@ -110,7 +122,10 @@ pub struct SiteInspection {
 impl SiteInspection {
     /// Whether it inspects anything.
     pub fn is_on(&self) -> bool {
-        self.inspect_responses || self.scan_uploads || self.websocket.is_some()
+        self.inspect_responses
+            || self.response_leaks.is_some_and(Mode::is_on)
+            || self.scan_uploads
+            || self.websocket.is_some()
     }
 }
 
@@ -183,6 +198,12 @@ pub struct IpSetSource {
     pub headers: BTreeMap<String, String>,
     /// A bearer token for `url` (another deployment's intelligence export).
     pub bearer_token_file: Option<PathBuf>,
+    /// What the set's addresses are (`tor_exit`, `scanner`), in the audit
+    /// log; an entry's own `category` comes first.
+    pub category: Option<String>,
+    /// What was downloaded from `url` stops matching this long after the
+    /// last successful download.
+    pub ttl_secs: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -236,8 +257,11 @@ pub struct RuleConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RateLimitConfig {
+    /// On average `requests` every `window_secs` (a token bucket).
     pub requests: u64,
     pub window_secs: u64,
+    /// How many may come at once (the bucket's size); `requests` if unset.
+    pub burst: Option<u64>,
     /// What a counter is kept per: any of ip, host, path, method, country,
     /// asn, header:<name>. Empty: one counter for all matching requests.
     #[serde(default = "default_limit_by")]
@@ -280,11 +304,16 @@ pub struct Conditions {
     /// The client is (true) or is not (false) a crawler verified through
     /// reverse and forward DNS.
     pub verified_bot: Option<bool>,
-    /// The User-Agent claims to be a known crawler (verified or not).
+    /// The User-Agent claims to be a known search engine or operator's bot
+    /// (verified or not).
     pub claimed_bot: Option<bool>,
     /// Verified crawlers by name (googlebot, bingbot, ...).
     #[serde(default)]
     pub bot: Vec<String>,
+    /// The User-Agent claims to be a crawler of one of these categories
+    /// (verified or not). `verified_bot` and `bot` then speak of it.
+    #[serde(default)]
+    pub bot_category: Vec<BotCategory>,
     /// DNS blocklist zones (e.g. zen.spamhaus.org); matches when listed in any.
     #[serde(default)]
     pub dnsbl: Vec<String>,
@@ -349,6 +378,14 @@ fn default_true() -> bool {
 fn default_response_limit() -> usize {
     1024 * 1024
 }
+/// The bytes of a response body `response_leaks` scans unless
+/// `response_leak_bytes` says otherwise.
+pub const LEAK_WINDOW: usize = 64 * 1024;
+/// What `response_leak_bytes` may be.
+pub const LEAK_WINDOWS: std::ops::RangeInclusive<usize> = 4 * 1024..=1024 * 1024;
+fn default_leak_window() -> usize {
+    LEAK_WINDOW
+}
 fn default_response_types() -> Vec<String> {
     [
         "text/html",
@@ -386,6 +423,8 @@ pub struct Facts<'a> {
     pub mismatch: Option<&'a str>,
     /// The HTTP/2 fingerprint of the client's connection.
     pub h2: Option<&'a str>,
+    /// Mirrored traffic (a tap site): no bans, counters or challenges.
+    pub tap: bool,
 }
 
 impl Facts<'_> {
@@ -444,19 +483,50 @@ pub fn normalize_path(raw: &str) -> String {
 /// A named set: fixed addresses plus any URL feeds (updated in place).
 #[derive(Clone, Default)]
 pub struct IpMatcher {
-    fixed: Arc<IpSet>,
+    /// The `[ip_sets]` name (empty for a rule's own `ip` list).
+    name: Arc<str>,
+    category: Option<Arc<str>>,
+    ttl_secs: Option<u64>,
+    fixed: Arc<Entries>,
     feeds: Vec<Arc<Feed>>,
 }
 
 impl IpMatcher {
-    pub fn contains(&self, ip: IpAddr) -> bool {
-        self.fixed.contains(ip) || self.feeds.iter().any(|f| f.contains(ip))
+    /// A set of the given addresses, with no feeds.
+    pub(crate) fn fixed(set: IpSet) -> Self {
+        Self {
+            fixed: Arc::new(set.into()),
+            ..Self::default()
+        }
     }
 
-    /// Everything in the set now (feeds as last downloaded).
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        self.lookup(ip, |_| ()).is_some()
+    }
+
+    /// The category of the entry that holds `ip`, or else the set's.
+    pub fn category(&self, ip: IpAddr) -> Option<String> {
+        self.lookup(ip, |entry| {
+            entry.or(self.category.as_deref()).map(str::to_string)
+        })?
+    }
+
+    fn lookup<R>(&self, ip: IpAddr, with: impl Fn(Option<&str>) -> R) -> Option<R> {
+        let now = now_secs();
+        if let Some(category) = self.fixed.lookup(ip, now) {
+            return Some(with(category));
+        }
+        self.feeds
+            .iter()
+            .find_map(|f| f.lookup(ip, self.ttl_secs, now, &with))
+    }
+
+    /// Everything in the set now (feeds as last downloaded, expired entries
+    /// left out).
     pub fn snapshot(&self) -> IpSet {
-        self.feeds.iter().fold((*self.fixed).clone(), |set, feed| {
-            set.union(&feed.snapshot())
+        let now = now_secs();
+        self.feeds.iter().fold(self.fixed.active(now), |set, feed| {
+            set.union(&feed.active(self.ttl_secs, now))
         })
     }
 }
@@ -486,8 +556,7 @@ pub enum Action {
     },
     Log,
     RateLimit {
-        requests: u64,
-        window_secs: u64,
+        rate: crate::ratelimit::Rate,
         by: Vec<LimitPart>,
         status: u16,
     },
@@ -527,6 +596,7 @@ struct Matcher {
     verified_bot: Option<bool>,
     claimed_bot: Option<bool>,
     bot: Vec<String>,
+    bot_category: Vec<BotCategory>,
     dnsbl: Vec<String>,
     client_mismatch: Option<bool>,
     h2: HashSet<String>,
@@ -545,14 +615,19 @@ impl Matcher {
             return true;
         }
         if self.verified_bot.is_some() || !self.bot.is_empty() {
-            let verified = f.lookups.verified_bot(bots, f.ip, f.user_agent()).await;
-            if self
-                .verified_bot
-                .is_some_and(|want| want != verified.is_some())
+            let mut verified = false;
+            for bot in f
+                .user_agent()
+                .map_or_else(Vec::new, |ua| self.crawlers(bots, ua))
             {
-                return false;
+                if f.lookups.checks.verify_bot(f.ip, bot).await {
+                    verified = true;
+                    break;
+                }
             }
-            if !self.bot.is_empty() && !verified.is_some_and(|name| self.bot.contains(&name)) {
+            if self.verified_bot.is_some_and(|want| want != verified)
+                || (!self.bot.is_empty() && !verified)
+            {
                 return false;
             }
         }
@@ -569,6 +644,28 @@ impl Matcher {
             }
         }
         true
+    }
+
+    /// The crawlers the User-Agent claims to be that the bot conditions
+    /// speak of.
+    fn crawlers<'a>(&self, bots: &'a [Bot], ua: &str) -> Vec<&'a Bot> {
+        let named = |b: &Bot| self.bot.is_empty() || self.bot.contains(&b.name);
+        if !self.bot_category.is_empty() {
+            return bots
+                .iter()
+                .filter(|b| b.in_category(&self.bot_category) && named(b) && b.claims(ua))
+                .collect();
+        }
+        let mut out: Vec<&Bot> = super::bots::claimed(bots, ua)
+            .into_iter()
+            .filter(|b| named(b))
+            .collect();
+        // AI crawlers are only spoken of by name.
+        out.extend(
+            bots.iter()
+                .filter(|b| !b.standard() && self.bot.contains(&b.name) && b.claims(ua)),
+        );
+        out
     }
 
     /// Conditions that need no network lookups.
@@ -611,12 +708,20 @@ impl Matcher {
                 .client_mismatch
                 .is_none_or(|want| want == f.mismatch.is_some())
             && (self.h2.is_empty() || f.h2.is_some_and(|h| self.h2.contains(h)))
-            && self.claimed_bot.is_none_or(|want| {
-                want == f
-                    .user_agent()
-                    .and_then(|ua| super::bots::claimed(bots, ua))
-                    .is_some()
-            })
+            && if self.bot_category.is_empty() {
+                self.claimed_bot.is_none_or(|want| {
+                    want == f
+                        .user_agent()
+                        .and_then(|ua| super::bots::claimed(bots, ua))
+                        .is_some()
+                })
+            } else {
+                // Any of them: naming a second crawler does not hide one.
+                f.user_agent().is_some_and(|ua| {
+                    bots.iter()
+                        .any(|b| b.in_category(&self.bot_category) && b.claims(ua))
+                })
+            }
     }
 }
 
@@ -689,6 +794,11 @@ pub struct Policy {
     profile_names: HashMap<ScopeKey, Arc<str>>,
     default_profile: Arc<str>,
     pub floor: super::profiles::Floor,
+    /// `[limits]`.
+    pub limits: super::profiles::Limits,
+    /// The rules for the field kinds the sites' API contracts declare
+    /// (`crate::api::kinds`), as the floor lets them apply.
+    pub(crate) api_kind_rules: String,
     /// Files whose changes trigger a reload (policy, IP lists, databases).
     pub watched: Vec<PathBuf>,
     /// Feed URLs in use.
@@ -702,6 +812,8 @@ pub struct Policy {
     pub sites: HashMap<String, Arc<SitePolicy>>,
     /// Deep inspection of the routes inspected otherwise than their site.
     pub routes: HashMap<ScopeKey, Arc<SitePolicy>>,
+    /// `client_scripts` of the scopes that have it on (#79).
+    pub client_scripts: HashMap<ScopeKey, Arc<super::client_scripts::Compiled>>,
     pub antivirus: Option<AntivirusConfig>,
     pub reputation: Option<super::reputation::ReputationPolicy>,
     pub ja4_deny: HashSet<String>,
@@ -714,6 +826,8 @@ pub struct Policy {
     /// A rule asks for HTTP/2 fingerprints.
     pub uses_h2: bool,
     pub intel: Option<IntelExport>,
+    /// Login endpoints by site (`[[sites.<name>.logins]]`).
+    pub logins: super::logins::Logins,
     /// Compiled sections of extension modules, by section name.
     pub parts: HashMap<String, crate::ext::PolicyPart>,
     /// Compiled capabilities of modules (`llm`) by scope, for the scopes a
@@ -729,6 +843,9 @@ struct ScopedParts {
 
 pub struct SitePolicy {
     pub inspect_responses: bool,
+    /// `response_leaks`; `off` costs nothing.
+    pub response_leaks: Mode,
+    pub response_leak_bytes: usize,
     pub response_limit_bytes: usize,
     pub response_types: Vec<String>,
     pub scan_uploads: bool,
@@ -1071,6 +1188,24 @@ impl Policy {
         self.sites.get(&*scope.site)
     }
 
+    /// The scope's `client_scripts` settings, when on.
+    #[inline]
+    pub fn client_scripts(
+        &self,
+        scope: &ScopeKey,
+    ) -> Option<&Arc<super::client_scripts::Compiled>> {
+        if self.client_scripts.is_empty() {
+            return None;
+        }
+        self.client_scripts.get(scope)
+    }
+
+    /// Whether any scope of the site has `client_scripts` on (its report
+    /// endpoint answers).
+    pub fn client_scripts_on(&self, site: &str) -> bool {
+        self.client_scripts.keys().any(|k| &*k.site == site)
+    }
+
     /// The site's API protection (`[sites.<name>] api`), by site name.
     #[inline]
     pub fn api(&self, site: &str) -> Option<&Arc<crate::api::SiteApi>> {
@@ -1078,6 +1213,26 @@ impl Policy {
             return None;
         }
         self.sites.get(site)?.api.as_ref()
+    }
+
+    /// `event` with the category of the address list by which its rule
+    /// matched `ip` (`ip_set=partner category=botnet_c2`), when the event is
+    /// a rule's and the list names one.
+    pub(crate) fn with_category(&self, event: SecurityEvent, ip: IpAddr) -> SecurityEvent {
+        let rule = match (event.source.as_str(), event.rule.as_deref()) {
+            ("rule", Some(name)) => self.rules.iter().find(|r| r.name == name),
+            _ => None,
+        };
+        let detail = rule.and_then(|rule| {
+            rule.when.ip.iter().find_map(|set| {
+                let category = set.category(ip)?;
+                Some(format!("ip_set={} category={category}", set.name))
+            })
+        });
+        match detail {
+            Some(detail) => event.detail(detail),
+            None => event,
+        }
     }
 
     /// The WAF's mode for a scope (`waf.mode`; `None`: requests no site
@@ -1195,23 +1350,39 @@ impl Policy {
         trusted_feed_urls: Option<&HashSet<String>>,
         previous: Option<&Policy>,
     ) -> anyhow::Result<Self> {
+        // Each table is split into shards (eight a core): with only a few
+        // keys in each, a busy key goes when a new one lands beside it.
+        ensure!(
+            file.limits.counter_keys >= 65_536,
+            "limits.counter_keys must be at least 65536"
+        );
         let mut watched = Vec::new();
         // The export token file is watched: a rotated token reloads.
         let file_intel_path = file.intel.as_ref().map(|i| i.export_token_file.clone());
         let mut feed_urls = HashSet::new();
         let mut sets: BTreeMap<String, IpMatcher> = BTreeMap::new();
         for (name, source) in &file.ip_sets {
-            let mut fixed = IpSet::parse(source.addresses.iter().map(String::as_str))
+            let addresses = IpSet::parse(source.addresses.iter().map(String::as_str))
                 .with_context(|| format!("ip_sets.{name}"))?;
+            let mut fixed = Entries::default();
+            if let Some(category) = &source.category {
+                super::feeds::check_category(category)
+                    .with_context(|| format!("ip_sets.{name}: category"))?;
+            }
+            if let Some(ttl) = source.ttl_secs {
+                ensure!(
+                    source.url.is_some() && ttl >= source.refresh_secs,
+                    "ip_sets.{name}: ttl_secs needs a url and at least refresh_secs"
+                );
+            }
             if let Some(path) = &source.file {
                 let text = std::fs::read_to_string(path)
                     .with_context(|| format!("ip_sets.{name}: reading {}", path.display()))?;
-                fixed = fixed.union(
-                    &IpSet::parse_text(&text)
-                        .with_context(|| format!("ip_sets.{name}: {}", path.display()))?,
-                );
+                fixed = Entries::parse_text(&text)
+                    .with_context(|| format!("ip_sets.{name}: {}", path.display()))?;
                 watched.push(path.clone());
             }
+            let fixed = fixed.with(&addresses);
             let mut set_feeds = Vec::new();
             if let Some(url) = &source.url {
                 ensure!(
@@ -1248,6 +1419,9 @@ impl Policy {
             sets.insert(
                 name.clone(),
                 IpMatcher {
+                    name: name.as_str().into(),
+                    category: source.category.as_deref().map(Into::into),
+                    ttl_secs: source.ttl_secs,
                     fixed: Arc::new(fixed),
                     feeds: set_feeds,
                 },
@@ -1261,16 +1435,13 @@ impl Policy {
         watched.extend(file.geo.country_database.iter().cloned());
         watched.extend(file.geo.asn_database.iter().cloned());
 
-        let bots = compile_bots(&file.bots)?;
+        let bots = compile_bots(&file.bots, &sets)?;
         let compile_matcher = |rule: &str, c: &Conditions| -> anyhow::Result<Matcher> {
             let mut m = Matcher::default();
             if !c.ip.is_empty() {
                 let set = IpSet::parse(c.ip.iter().map(String::as_str))
                     .with_context(|| format!("rule {rule}: ip"))?;
-                m.ip.push(IpMatcher {
-                    fixed: Arc::new(set),
-                    feeds: Vec::new(),
-                });
+                m.ip.push(IpMatcher::fixed(set));
             }
             for name in &c.ip_set {
                 match sets.get(name) {
@@ -1349,8 +1520,17 @@ impl Policy {
                     bots.iter().any(|b| &b.name == name),
                     "rule {rule}: unknown bot {name}"
                 );
+                ensure!(
+                    bots.iter().any(|b| &b.name == name && b.verifiable()),
+                    "rule {rule}: bot {name} cannot be verified: give it an ip_set, or match it by bot_category"
+                );
             }
             m.bot = c.bot.clone();
+            ensure!(
+                c.bot_category.is_empty() || c.claimed_bot != Some(false),
+                "rule {rule}: bot_category needs a claim; claimed_bot = false never matches with it"
+            );
+            m.bot_category = c.bot_category.clone();
             for zone in &c.dnsbl {
                 ensure!(
                     zone.contains('.')
@@ -1398,7 +1578,7 @@ impl Policy {
                         bail!("rule {name}: rate_limit needs limit = {{ requests, window_secs }}");
                     };
                     ensure!(
-                        limit.requests >= 1 && limit.window_secs >= 1,
+                        limit.requests >= 1 && limit.window_secs >= 1 && limit.burst != Some(0),
                         "rule {name}: limit must be positive"
                     );
                     let by = limit
@@ -1425,8 +1605,11 @@ impl Policy {
                         })
                         .collect::<anyhow::Result<Vec<_>>>()?;
                     Action::RateLimit {
-                        requests: limit.requests,
-                        window_secs: limit.window_secs,
+                        rate: crate::ratelimit::Rate {
+                            requests: limit.requests,
+                            window_secs: limit.window_secs,
+                            burst: limit.burst.unwrap_or(limit.requests),
+                        },
                         by,
                         status: rule.status.unwrap_or(429),
                     }
@@ -1476,6 +1659,7 @@ impl Policy {
         let mut default_mode = Mode::Detect;
         let mut default_profile: Arc<str> = Arc::from("web");
         let mut waf = Vec::with_capacity(resolved.len());
+        let mut client_scripts = HashMap::new();
         // Scopes with the same inspection share one.
         let mut site_apis: HashMap<String, Option<Arc<crate::api::SiteApi>>> = HashMap::new();
         for r in &resolved {
@@ -1488,6 +1672,18 @@ impl Policy {
             modes.insert(scope.clone(), r.waf.profile.mode);
             profile_names.insert(scope.clone(), Arc::from(r.profile.as_str()));
             let at = r.describe();
+            if let Some(settings) = &r.client_scripts
+                && let Some(compiled) = settings.compile().with_context(|| at.clone())?
+            {
+                if let Some(name) = compiled
+                    .threat_lists
+                    .iter()
+                    .find(|n| !sets.contains_key(*n))
+                {
+                    bail!("{at}: client_scripts.threat_lists: unknown ip_set {name}");
+                }
+                client_scripts.insert(scope.clone(), Arc::new(compiled));
+            }
             let site = config.sites.iter().find(|s| s.name == *scope.site);
             if scope.route.is_none() {
                 let api = match &r.api {
@@ -1527,6 +1723,12 @@ impl Policy {
                 inspection.response_limit_bytes >= 1024,
                 "{at}: response_limit_bytes is too small"
             );
+            ensure!(
+                LEAK_WINDOWS.contains(&inspection.response_leak_bytes),
+                "{at}: response_leak_bytes must be from {} to {}",
+                LEAK_WINDOWS.start(),
+                LEAK_WINDOWS.end()
+            );
             if let Some(ws) = &inspection.websocket {
                 ensure!(
                     ws.binary == BinaryMessages::Waf || (ws.waf && ws.allow_binary),
@@ -1534,12 +1736,33 @@ impl Policy {
                 );
             }
         }
+        // The field kinds the contracts declare (#196), which the built-in
+        // rules then judge those fields by. A contract edited without a
+        // reload keeps the rules of the fields it declared before.
+        let api_kind_rules = if config.waf.as_ref().is_some_and(|w| w.semantic) {
+            let specs: Vec<_> = site_apis
+                .values()
+                .flatten()
+                .filter_map(|api| api.current_spec())
+                .collect();
+            crate::api::kinds::seclang(
+                specs
+                    .iter()
+                    .flat_map(|spec| spec.every_operation())
+                    .map(|op| (op.kinds_key.as_str(), &op.kinds[..])),
+                file.floor.relaxes_api_kinds(),
+            )?
+        } else {
+            String::new()
+        };
         // A site's entry: its inspection and API protection, where either
         // is on; a route's, where it is inspected otherwise than its site.
         let entry = |r: &super::profiles::Resolved, api: Option<Arc<crate::api::SiteApi>>| {
             let i = r.inspection.clone().unwrap_or_default();
             SitePolicy {
                 inspect_responses: i.inspect_responses,
+                response_leaks: i.response_leaks.unwrap_or(Mode::Off),
+                response_leak_bytes: i.response_leak_bytes,
                 response_limit_bytes: i.response_limit_bytes,
                 response_types: i.response_types,
                 scan_uploads: i.scan_uploads,
@@ -1642,11 +1865,7 @@ impl Policy {
 
         let challenge = file.challenge;
         if let Some(c) = &challenge {
-            ensure!(
-                (1..=24).contains(&c.difficulty),
-                "challenge.difficulty must be 1-24"
-            );
-            ensure!(c.ttl_secs >= 60, "challenge.ttl_secs must be at least 60");
+            c.validate(file.reputation.is_some())?;
         }
         let reputation = file
             .reputation
@@ -1706,8 +1925,18 @@ impl Policy {
         if modes.values().all(|m| *m == default_mode) {
             modes.clear();
         }
+        watched.extend(file.account.files().cloned());
+        let logins = super::logins::Logins::compile(
+            file.sites
+                .iter()
+                .map(|(name, a)| (name.as_str(), a.logins.as_slice())),
+            &file.account,
+            config,
+            previous.map(|p| &p.logins),
+        )?;
         Ok(Self {
             intel,
+            logins,
             client_checks: file.client_checks,
             checks_clients,
             uses_h2,
@@ -1723,7 +1952,9 @@ impl Policy {
             default_mode,
             profile_names,
             default_profile,
+            api_kind_rules,
             floor: file.floor,
+            limits: file.limits,
             watched,
             feed_urls,
             ip_sets: sets,
@@ -1731,6 +1962,7 @@ impl Policy {
             challenge: challenge.unwrap_or_default(),
             sites,
             routes,
+            client_scripts,
             scoped_parts,
             antivirus: file.antivirus,
             parts: file
@@ -1782,6 +2014,7 @@ mod tests {
             lookups: lookups(),
             mismatch: None,
             h2: None,
+            tap: false,
         }
     }
 
@@ -1809,6 +2042,78 @@ mod tests {
         assert_eq!(normalize_path("/public/..;/admin"), "/admin");
         assert_eq!(normalize_path("/public/%2e%2e%3b/admin"), "/admin");
         assert_eq!(normalize_path("/;x/admin"), "/admin");
+    }
+
+    #[tokio::test]
+    async fn bot_categories_match_claims_and_leave_the_other_bot_conditions_alone() {
+        let policy = compile(
+            r#"
+            [ip_sets.openai]
+            addresses = ["192.0.2.0/28"]
+
+            [[bots]]
+            name = "gptbot"
+            ip_set = "openai"
+
+            [[rules]]
+            name = "no-training"
+            action = "block"
+            when = { bot_category = ["ai_training"] }
+
+            [[rules]]
+            name = "impostors"
+            action = "block"
+            when = { bot_category = ["ai_training"], verified_bot = false }
+
+            [[rules]]
+            name = "gptbot"
+            action = "allow"
+            when = { bot = ["gptbot"] }
+
+            [[rules]]
+            name = "claimed"
+            action = "log"
+            when = { claimed_bot = true }
+            "#,
+        )
+        .unwrap();
+        let geo = GeoInfo::default();
+        let matching = async |ua: &str, ip: &str| {
+            let mut h = HeaderMap::new();
+            h.insert("user-agent", ua.parse().unwrap());
+            let mut names = Vec::new();
+            for rule in &policy.rules {
+                if rule.matches(&facts(ip, "/", &h, &geo), &policy.bots).await {
+                    names.push(rule.name.clone());
+                }
+            }
+            names
+        };
+        let gptbot = "Mozilla/5.0; compatible; GPTBot/1.1";
+        assert_eq!(
+            matching(gptbot, "192.0.2.1").await,
+            ["no-training", "gptbot"]
+        );
+        assert_eq!(
+            matching(gptbot, "198.51.100.1").await,
+            ["no-training", "impostors"]
+        );
+        // Naming a search engine too does not hide the AI crawler.
+        assert_eq!(
+            matching("GPTBot/1.1 Googlebot/2.1", "198.51.100.1").await,
+            ["no-training", "impostors", "claimed"]
+        );
+        assert_eq!(matching("Googlebot/2.1", "198.51.100.1").await, ["claimed"]);
+        assert!(matching("ChatGPT-User/1.0", "192.0.2.1").await.is_empty());
+
+        for bad in [
+            r#"when = { bot_category = ["ai_training"], claimed_bot = false }"#,
+            r#"when = { bot_category = ["ai"] }"#,
+            r#"when = { bot = ["claudebot"] }"#,
+        ] {
+            let text = format!("[[rules]]\nname = \"x\"\naction = \"block\"\n{bad}\n");
+            assert!(compile(&text).is_err(), "{bad}");
+        }
     }
 
     #[tokio::test]
@@ -1890,6 +2195,34 @@ mod tests {
 
     #[tokio::test]
     async fn geo_conditions_and_rate_limit_keys() {
+        let rate = |limit: &str| {
+            let toml =
+                format!("[[rules]]\nname = \"r\"\naction = \"rate_limit\"\nlimit = {limit}\n");
+            let file: PolicyFile = toml::from_str(&toml).unwrap();
+            Policy::compile(
+                file,
+                &super::super::feeds::Feeds::new(None),
+                &Default::default(),
+            )
+            .map(|p| match p.rules[0].action {
+                Action::RateLimit { rate, .. } => rate,
+                _ => unreachable!(),
+            })
+        };
+        let plain = rate("{ requests = 5, window_secs = 60 }").unwrap();
+        assert_eq!((plain.requests, plain.window_secs, plain.burst), (5, 60, 5));
+        let bursty = rate("{ requests = 5, window_secs = 60, burst = 20 }").unwrap();
+        assert_eq!(bursty.burst, 20);
+        assert!(rate("{ requests = 5, window_secs = 60, burst = 0 }").is_err());
+        let small: PolicyFile = toml::from_str("[limits]\ncounter_keys = 65535\n").unwrap();
+        assert!(
+            Policy::compile(
+                small,
+                &super::super::feeds::Feeds::new(None),
+                &Default::default()
+            )
+            .is_err()
+        );
         let dir = wafi_common::scratch::Scratch::dir("wafi-policy");
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("geo.mmdb");
@@ -2061,6 +2394,8 @@ mod tests {
     fn inspects_headers_checks_all_content_type_values() {
         let insp = SitePolicy {
             inspect_responses: true,
+            response_leaks: Mode::Off,
+            response_leak_bytes: LEAK_WINDOW,
             response_types: vec!["text/html".into(), "application/json".into()],
             response_limit_bytes: 1024,
             scan_uploads: false,

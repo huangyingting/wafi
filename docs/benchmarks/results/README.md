@@ -15,9 +15,9 @@ commit c87a00b (merged to `main` as 9170159;
 
 * Raw data: `proxies.json` (every run, with its `round`) and `xdp.json`
   (floods).
-* Scripts: `scripts/perf/xdp/run.py proxies` (this comparison) and
-  `scripts/perf/xdp/xdp.py` (the XDP floods). These predate the rig kit in
-  `scripts/perf/proxies/`, which later runs use.
+* Scripts: `run.py proxies` (this comparison; since removed, the rig kit
+  in `scripts/perf/proxies/` measures it) and `scripts/perf/xdp/xdp.py`
+  (the XDP floods, now a rig job).
 * How the numbers were reached: [docs/performance/tuning.md](../../performance/tuning.md).
 
 ## Setup

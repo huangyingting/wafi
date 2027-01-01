@@ -377,12 +377,16 @@ fn edited_documents_agree() {
     );
 }
 
-/// Documents the daily run of 2026-12-30 and diff_yaml found ours and
-/// serde_yaml reading apart, each a deliberate difference (src/diff/yaml.rs):
-/// a lone `-` in flow, a signed octal integer, a block scalar indicator on
-/// the line after its key where a lone CR ends the key's line, and what
-/// follows a starting byte order mark; and one reported, left out until
-/// fixed (a byte order mark after blank lines).
+/// Documents the daily run of 2026-12-30, the nightly run of 2026-12-31 and
+/// diff_yaml found ours and serde_yaml reading apart, each a deliberate
+/// difference (src/diff/yaml.rs): a lone `-` in flow, a signed octal
+/// integer, a block scalar indicator on the line after its key where a
+/// lone CR ends the key's line, what follows byte order marks in the
+/// document's prefix, an alias of an anchor defined again (serde_yaml's
+/// numbering), a double-quoted flow mapping key over lines, a byte order
+/// mark line after a top-level plain scalar, and an anchored empty key in
+/// a flow sequence (a single-pair mapping there); and byte
+/// order marks inside a document, which both refuse since 2026-12-31.
 #[test]
 fn found_differences_stay_deliberate() {
     for doc in [
@@ -392,11 +396,39 @@ fn found_differences_stay_deliberate() {
         "a: +0x1F\nb: 0b101\n",
         "in'fo: \r|-\n\n",
         "m'eta:\r|-\n\n",
-        // (diff_yaml, after: what follows a starting byte order mark.)
+        // (diff_yaml, after: what follows byte order marks in the prefix.)
         "\u{feff}078",
         "\u{feff}---",
         " \n\n\n\n\u{feff}:",
         "\n\u{feff}\n",
+        "\n\u{feff}a: 1\nb: 2\n",
+        "\u{ceff}:\n\u{feff}:",
+        "\n base: &b {b: [x, y]}\noth?\t\u{feff}:\n\n\u{feff}:",
+        "base: &b {a: 1, b: [x, y]}\n...er: *b\nlist:\n  -sp?\t: &b {a: 1, b: [x, y]}\nother: *b\nrist:\n  -sp?\tisqqqqqqqqqqqqqqqqqqqqqqqkqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqt:\n  -sp?\tt:\n  -s...lmst:\n  - &i\n",
+        "f\n\u{feff}",
+        ")\n\u{feff}\n\u{feff}",
+        "            expect_ids: [&a : 941400]\n",
+        "\"\n\n\n \n\n\n\n\u{feff} \n \n\n\n\n\u{feff}  # l\" \n\u{feff}  # l# # l# \n\u{feff}  # l# ",
+        "base: &b {a!tag b: &b }\nother: *b\n",
+        "- +00\n",
+        "{ \t?(}\n",
+        "#\r>\r#-(",
+        "t: 0o11313\noct: 0o1751111111111111111313\nx: 0x8222222222222221\ny: +0x22224292222222\n",
+        "~\n\r\u{feff}\r\r... \n\n",
+        "---\r#(-\r>\r\n#(",
+        " &UU >+1\n  e: &UU >+1\n  ten\n# ,,\n",
+        "expect_ids:       [&a :419 400]\n",
+        "ds: [?\tplain1400]\n",
+        "  - test_id:  >+2\n ",
+        "  - test_id: >+1\n  ",
+        "    stages:\n \n\n     - &a input:\n          dest_addr]: \"127.0.0.1\"\n",
+        "rule_id: 921250\n&a tests:\t\n",
+        "{a: [1,?\t 2, {b: s}], \"[d\":of pl}\n",
+        "expect_ids: [&a :94 1400]\n",
+        "0\n\u{feff}",
+        "\u{feff}-\r\u{feff}\u{feff}\n",
+        " \n\n\n\n\u{feff}bare: &b {a: 1, b: [x, y]}\n...e?\tr: *b\nlist:\n  -sp?\t: &b {a: 1, b: [x, y]}\nothelist:\n  -sp?\t: &b {a: 1, b: [x, y]}\nother: *b\nrist::\n t:\n  -sp?\t: &b  -sp?\tisqqqqqqqqq",
+        "            {\"b\n\nody\":\"[match sql-''errors.data]the used select statements have different number of columns[/match]: [Microsoft][ODBC Microsoft Access Driver] Syntax error (missing operator) in query expression\"}\n",
     ] {
         if let Err(e) = compare_doc(doc) {
             panic!("{doc:?}: {e}");

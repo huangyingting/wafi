@@ -1048,7 +1048,6 @@ pub fn inspect_stream<'a>(
                     source: None,
                     name: None,
                     span: None,
-                    path: Vec::new(),
                     excerpt: "streamed body exceeded max_buffered".into(),
                 },
             }],

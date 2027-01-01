@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Kernel limits and packages for benchmarking (every rig machine).
 set -euo pipefail
+# No service restarted by apt's needrestart: on a rig's client it restarted
+# containerd and the machine's supervisor in the middle of a job (whose
+# SSH sessions to the other hosts then hung).
+mkdir -p /etc/needrestart/conf.d
+echo "\$nrconf{restart} = 'l';" > /etc/needrestart/conf.d/90-bench.conf
 cat > /etc/sysctl.d/90-bench.conf <<'SYS'
 net.core.somaxconn = 65535
 net.ipv4.tcp_max_syn_backlog = 65535

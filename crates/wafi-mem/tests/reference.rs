@@ -401,7 +401,7 @@ mod guard {
     fn no_access_outside_the_regions() {
         let (a, b) = (Guarded::new(4), Guarded::new(4));
         let top = 2 * a.page + 300;
-        // SAFETY (all): every region is `n` bytes from a usable page's
+        // SAFETY: for every call here, each region is `n` bytes from a usable page's
         // start or up to its end; n <= the usable size.
         unsafe {
             fill(a.start(), 0x5a, 4 * a.page);

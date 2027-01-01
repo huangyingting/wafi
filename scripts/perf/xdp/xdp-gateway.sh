@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# The XDP test gateway: wafi-gateway proxying plain HTTP to bench-backend,
-# with the XDP guard ready (`xdp-on`, `xdp-off`).
+# The XDP test gateway, the rig's proxy (xdp.py): wafi-gateway (the binary
+# copied to /tmp/bench/wafi-gateway) proxying plain HTTP to the backend
+# (BACKEND), with the XDP guard ready (`xdp-on`, `xdp-off`).
 set -euo pipefail
 bash /tmp/bench/common.sh
 apt-get install -y -qq sysstat ethtool jq linux-tools-common "linux-tools-$(uname -r)" > /dev/null 2>&1 || apt-get install -y -qq sysstat ethtool jq > /dev/null
-mkdir -p /opt/wafi /etc/bench
-curl -fsSL "$WAFI_URL" | tar -xz -C /opt/wafi --strip-components=1
-install -m 0755 /opt/wafi/bin/wafi-gateway /usr/local/bin/wafi-gateway
+BACKEND=${BACKEND:?BACKEND: the backend address}
+mkdir -p /etc/bench
+install -m 0755 /tmp/bench/wafi-gateway /usr/local/bin/wafi-gateway
 head -c 32 /dev/urandom | base64 > /etc/bench/admin.token
 wafi-gateway keys --file /etc/bench/keys.json create --name bench > /dev/null
-cat > /etc/bench/xdp.toml <<'CONF'
+cat > /etc/bench/xdp.toml <<CONF
 listen = "0.0.0.0:80"
 admin_listen = "127.0.0.1:9101"
 admin_token_file = "/etc/bench/admin.token"
@@ -21,13 +22,15 @@ max_connections_per_ip = 1000000
 [[sites]]
 name = "default"
 kind = "proxy"
-upstreams = ["http://10.80.1.30:8080"]
+upstreams = ["http://$BACKEND:8080"]
 [xdp]
 interface = "eth0"
 mode = "auto"
 syn_per_second = 0
 syn_cookies = true
 drop_closed_ports = true
+# SSH: the rig job drives this host over it.
+open_ports = [22]
 stats_file = "/run/wafi-xdp/stats.json"
 CONF
 wafi-gateway check --config /etc/bench/xdp.toml > /dev/null

@@ -1,0 +1,18 @@
+# The WaFi machine supervisor (docs/development/machines.md): installed and
+# started by cloud-init when infra/machines/vms.py creates the machine.
+[Unit]
+Description=WaFi machine supervisor
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+RequiresMountsFor=/mnt
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/wafi-machine/supervisor.py
+Restart=always
+RestartSec=5
+# The jobs are containers of their own: a restart of the supervisor leaves
+# them running, and it follows them again.
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

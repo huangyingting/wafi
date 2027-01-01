@@ -8,6 +8,8 @@
 //! member names like `'\x5f\x5fclass\x5f\x5f'` and `'__cla'+'ss__'` resolve
 //! cleanly during parsing.
 
+use crate::profile::position_in;
+use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::profile::find_any;
@@ -44,10 +46,10 @@ pub(crate) struct BlockScan {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ExprTokKind {
-    Ident(Vec<u8>),
-    String(Vec<u8>),
-    Number(Vec<u8>),
+pub(crate) enum ExprTokKind<'e> {
+    Ident(&'e [u8]),
+    String(Cow<'e, [u8]>),
+    Number(&'e [u8]),
     Dot,
     LBracket,
     RBracket,
@@ -69,8 +71,8 @@ pub(crate) enum ExprTokKind {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ExprTok {
-    pub kind: ExprTokKind,
+pub(crate) struct ExprTok<'e> {
+    pub kind: ExprTokKind<'e>,
 }
 
 /// Run a single speculative delimiter search with at most `per_probe_cap` bytes
@@ -233,6 +235,18 @@ fn find_balanced_delim(
     None
 }
 
+/// The first bytes of the blocks [`extract_blocks`] reads.
+const OPENERS: [bool; 256] = {
+    let mut table = [false; 256];
+    let bytes = *b"{$*#[<@";
+    let mut k = 0;
+    while k < bytes.len() {
+        table[bytes[k] as usize] = true;
+        k += 1;
+    }
+    table
+};
+
 /// Stage 1: Scan `input` for template expression and directive blocks.
 pub(crate) fn extract_blocks(input: &[u8]) -> BlockScan {
     let input = &input[..input.len().min(MAX_SCAN_BYTES)];
@@ -246,6 +260,11 @@ pub(crate) fn extract_blocks(input: &[u8]) -> BlockScan {
             break;
         }
 
+        // Only these bytes open a block: skip to the next before the last byte.
+        match position_in(&OPENERS, &input[i..input.len() - 1]) {
+            Some(k) => i += k,
+            None => break,
+        }
         match input[i] {
             b'{' => {
                 let next = input[i + 1];
@@ -740,7 +759,10 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 /// Decode string escapes (`\xHH`, `\uHHHH`, `\NNN` octal, `\\`, `\'`, `\"`).
-fn decode_template_string(inner: &[u8]) -> Vec<u8> {
+fn decode_template_string(inner: &[u8]) -> Cow<'_, [u8]> {
+    if !inner.contains(&b'\\') {
+        return Cow::Borrowed(inner);
+    }
     let mut out = Vec::with_capacity(inner.len());
     let mut i = 0usize;
     while i < inner.len() {
@@ -815,14 +837,14 @@ fn decode_template_string(inner: &[u8]) -> Vec<u8> {
         out.push(inner[i]);
         i += 1;
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Stage 2: Lex an extracted template expression into bounded tokens, with
 /// automatic constant string-concatenation folding (`'__cla' + 'ss__'`, `'a' ~ 'b'`).
 /// Returns `(tokens, over_budget, noise_ratio_high)` so callers never silently
 /// drop tail tokens (#158) while rejecting random encrypted ciphertext blobs.
-pub(crate) fn lex_expr(expr: &[u8]) -> (Vec<ExprTok>, bool, bool) {
+pub(crate) fn lex_expr(expr: &[u8]) -> (Vec<ExprTok<'_>>, bool, bool) {
     let mut raw_tokens = Vec::with_capacity(32);
     let mut i = 0usize;
     let mut over_budget = false;
@@ -899,7 +921,7 @@ pub(crate) fn lex_expr(expr: &[u8]) -> (Vec<ExprTok>, bool, bool) {
                 i += 1;
             }
             raw_tokens.push(ExprTok {
-                kind: ExprTokKind::Ident(expr[start..i.min(start + 256)].to_vec()),
+                kind: ExprTokKind::Ident(&expr[start..i.min(start + 256)]),
             });
             continue;
         }
@@ -910,7 +932,7 @@ pub(crate) fn lex_expr(expr: &[u8]) -> (Vec<ExprTok>, bool, bool) {
                 i += 1;
             }
             raw_tokens.push(ExprTok {
-                kind: ExprTokKind::Number(expr[start..i.min(start + 64)].to_vec()),
+                kind: ExprTokKind::Number(&expr[start..i.min(start + 64)]),
             });
             continue;
         }
@@ -958,7 +980,7 @@ pub(crate) fn lex_expr(expr: &[u8]) -> (Vec<ExprTok>, bool, bool) {
                         }) = iter.next()
                             && acc.len() + next.len() <= 256
                         {
-                            acc.extend_from_slice(&next);
+                            acc.to_mut().extend_from_slice(&next);
                         }
                     }
                     Some(ExprTokKind::Plus | ExprTokKind::Tilde | ExprTokKind::Dot) => {
@@ -969,14 +991,14 @@ pub(crate) fn lex_expr(expr: &[u8]) -> (Vec<ExprTok>, bool, bool) {
                             }) = iter.next()
                                 && acc.len() + next.len() <= 256
                             {
-                                acc.extend_from_slice(&next);
+                                acc.to_mut().extend_from_slice(&next);
                             }
                         } else {
                             folded.push(ExprTok {
                                 kind: ExprTokKind::String(acc),
                             });
                             folded.push(sep);
-                            acc = Vec::new();
+                            acc = Cow::Borrowed(&[]);
                             break;
                         }
                     }

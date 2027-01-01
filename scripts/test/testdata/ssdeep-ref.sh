@@ -15,8 +15,10 @@ OUT=$DATA/ssdeep-ref
 COMMIT=5ae3e5363281eacfac6292aebe77ebb0bde18c6e
 mkdir -p "$OUT/src"
 cd "$OUT/src"
+# (A file kept from an earlier pin, as a CI cache keyed on the test data's
+# mirror revision may hold, is fetched again.)
 while read -r sum file; do
-  [ -f "$file" ] || curl -sfL -o "$file" \
+  echo "$sum  $file" | sha256sum -c --quiet - >/dev/null 2>&1 || curl -sfL -o "$file" \
     "https://raw.githubusercontent.com/ssdeep-project/ssdeep/$COMMIT/$file"
   echo "$sum  $file" | sha256sum -c --quiet -
 done <<'SUMS'

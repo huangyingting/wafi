@@ -6,6 +6,7 @@
 //! syntactic `relation` (`Start`, `Chained`, `Subshell`, `BraceExpanded`,
 //! `Redirected`).
 
+use crate::profile::find_byte2;
 use std::borrow::Cow;
 use std::ops::Range;
 
@@ -287,10 +288,23 @@ fn normalize_command_prefixes(commands: &mut [CommandNode<'_>]) {
 }
 
 fn expand_vars_in_word(raw: &[u8], env: &[(Vec<u8>, Vec<u8>)], max_len: usize) -> Option<Vec<u8>> {
+    // Only an assigned variable, named after a `$` or `%`, changes a word.
+    if env.is_empty() || find_byte2(raw, b'$', b'%').is_none() {
+        return None;
+    }
     let mut out = Vec::with_capacity(raw.len().min(max_len));
     let mut changed = false;
     let mut i = 0usize;
     while i < raw.len() && out.len() < max_len {
+        // Bytes up to the next `$` or `%` are copied as they are.
+        let plain = find_byte2(&raw[i..], b'$', b'%')
+            .unwrap_or(raw.len() - i)
+            .min(max_len - out.len());
+        if plain > 0 {
+            out.extend_from_slice(&raw[i..i + plain]);
+            i += plain;
+            continue;
+        }
         if raw[i] == b'$' {
             if raw.get(i + 1) == Some(&b'{')
                 && let Some(rel_end) = raw[i + 2..].iter().take(40).position(|&c| c == b'}')

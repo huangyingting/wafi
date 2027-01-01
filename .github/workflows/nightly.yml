@@ -5,18 +5,22 @@
 #   nights and minimised weekly; failing inputs are uploaded as artifacts;
 # - compare: tools/compare's differential tests with all their data, twenty
 #   times the inputs, the date as seed (rerun a failure with it);
-# - callgrind: instruction counts of key benchmarks against the committed
-#   baseline (scripts/perf/micro/callgrind-check.sh);
+# - callgrind: every comparison benchmark runs once, and key benchmarks'
+#   instruction counts stay within 15% of the committed baseline
+#   (scripts/perf/micro/callgrind-check.sh);
 # - waf: the WAF detection regression (scripts/waf/regression.sh) on
 #   wafi-datasets' validation slices;
 # - ct-eq-timing: the timing test of constant-time comparison, which needs
 #   a machine of its own;
 # - advisories: cargo-deny's advisory check of every workspace
 #   (scripts/test/deny.sh advisories), so that a vulnerability published
-#   for a dependency shows the next morning, not at the next push.
+#   for a dependency shows the next morning, not at the next push;
+# - dev-latest: the static package of the commit tested (without PGO),
+#   published as the pre-release dev-latest, replaced every night: a build
+#   of dev to try without a release. Never a v* tag.
 # Scheduled workflows run on the default branch, dev.
-# scripts/dev/daily.sh runs the same checks on the build VM, by hand, with
-# longer fuzzing.
+# scripts/dev/daily.sh runs the same checks as a job on a fuzz machine, by
+# hand, with longer fuzzing.
 name: nightly
 
 on:
@@ -51,8 +55,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # A target belongs to shard (cksum of its name) % shards, so it
-        # keeps its shard, and its corpus, when targets are added.
+        # The sorted targets are dealt out in turn, so that every shard has
+        # as many (by a hash of the name, one had 17 and another 4). A new
+        # target moves others to another shard: each night takes every
+        # shard's corpora and keeps its own targets'.
         include:
           - { dir: fuzz, name: fuzz, shard: 0, shards: 6 }
           - { dir: fuzz, name: fuzz, shard: 1, shards: 6 }
@@ -67,32 +73,74 @@ jobs:
     name: fuzz (${{ matrix.name }} ${{ matrix.shard }}/${{ matrix.shards }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
-        with:
-          toolchain: nightly
+      - timeout-minutes: 20
+        run: scripts/dev/install-tools.sh nightly
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ${{ matrix.dir }}
           key: fuzz-${{ matrix.name }}
           cache-all-crates: true
-      - run: cargo install cargo-fuzz --locked --version 0.13.2
+      # cargo-fuzz is built (install-tools.sh); the cache above keeps it.
+      - timeout-minutes: 20
+        run: scripts/dev/install-tools.sh fuzz
       - name: The targets of this shard
         id: targets
         working-directory: ${{ matrix.dir }}
         run: |
-          # (if, not &&: a last target of another shard would end the
-          # loop, and with pipefail the step, with status 1.)
-          targets=$(cargo +nightly fuzz list | while read -r t; do
-            if [ $(( $(printf %s "$t" | cksum | cut -d' ' -f1) % ${{ matrix.shards }} )) = ${{ matrix.shard }} ]; then echo "$t"; fi
-          done | paste -sd' ')
+          targets=$(cargo +nightly fuzz list | LC_ALL=C sort |
+            awk -v shards=${{ matrix.shards }} -v shard=${{ matrix.shard }} '(NR - 1) % shards == shard' |
+            paste -sd' ')
           echo "targets: $targets"
           echo "list=$targets" >>"$GITHUB_OUTPUT"
-      - name: The corpora of earlier nights
+      - name: The corpora of earlier nights, shard 0
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ matrix.dir }}/corpus
-          key: fuzz-corpus-${{ matrix.name }}-${{ matrix.shard }}-${{ github.run_id }}
-          restore-keys: fuzz-corpus-${{ matrix.name }}-${{ matrix.shard }}-
+          key: fuzz-corpus-${{ matrix.name }}-0-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.name }}-0-
+      - name: The corpora of earlier nights, shard 1
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ matrix.dir }}/corpus
+          key: fuzz-corpus-${{ matrix.name }}-1-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.name }}-1-
+      - name: The corpora of earlier nights, shard 2
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ matrix.dir }}/corpus
+          key: fuzz-corpus-${{ matrix.name }}-2-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.name }}-2-
+      - name: The corpora of earlier nights, shard 3
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ matrix.dir }}/corpus
+          key: fuzz-corpus-${{ matrix.name }}-3-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.name }}-3-
+      - name: The corpora of earlier nights, shard 4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ matrix.dir }}/corpus
+          key: fuzz-corpus-${{ matrix.name }}-4-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.name }}-4-
+      - name: The corpora of earlier nights, shard 5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ matrix.dir }}/corpus
+          key: fuzz-corpus-${{ matrix.name }}-5-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.name }}-5-
+      - name: The corpora of this shard's targets only
+        working-directory: ${{ matrix.dir }}
+        env:
+          TARGETS: ${{ steps.targets.outputs.list }}
+        run: |
+          shopt -s nullglob
+          mkdir -p corpus "$RUNNER_TEMP/other-corpora"
+          for d in corpus/*/; do
+            case " $TARGETS " in
+              *" $(basename "$d") "*) ;;
+              *) mv "$d" "$RUNNER_TEMP/other-corpora/" ;;
+            esac
+          done
       - name: Fuzz
         if: steps.targets.outputs.list != ''
         env:
@@ -128,28 +176,40 @@ jobs:
   # data is missing fails instead of skipping.
   compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        # The slow tests in the first two parts, balanced by their times
+        # (2027-01-01: about 10 minutes each); the last part runs every test
+        # not named here, new ones included.
+        include:
+          - { part: 1, tests: multi_literal yaml json_schema unicode resp cli }
+          - { part: 2, tests: zstd codec }
+          - { part: 3, tests: "" }
+    name: compare (${{ matrix.part }}/3)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
-        with:
-          toolchain: stable
+      # Rust, and Node.js: V8, the oracle for ECMA-262 pattern syntax
+      # (RegExp modifiers and duplicate group names need a recent one).
+      - timeout-minutes: 20
+        run: scripts/dev/install-tools.sh rust node
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: tools/compare
           key: nightly-compare
-      # V8, the oracle for ECMA-262 pattern syntax (RegExp modifiers and
-      # duplicate group names need a recent one).
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "24"
+      # From the test data's mirror on Hugging Face; the cache is keyed on
+      # the mirror revision fetch.sh pins.
+      - name: The test data's revision (its mirror's, the cache key)
+        id: testdata
+        run: echo "rev=$(scripts/test/testdata/fetch.sh --revision)" >>"$GITHUB_OUTPUT"
       - name: Cache the conformance suites
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             /home/runner/wafi-testdata
             !/home/runner/wafi-testdata/guard-model
-          key: testdata-compare-full-${{ hashFiles('scripts/test/testdata/fetch.sh') }}
+          key: testdata-compare-full-${{ steps.testdata.outputs.rev }}
       - name: JSON-Schema-Test-Suite, the CRS tests (YAML), zstd's files
         run: WAFI_TEST_DATA=$HOME/wafi-testdata scripts/test/testdata/fetch.sh jsts crs_tests zstd
       # DB-IP's free country and ASN databases (CC BY 4.0), this month's.
@@ -165,9 +225,16 @@ jobs:
           MONTH: ${{ steps.month.outputs.month }}
         run: |
           mkdir -p ~/wafi-mmdb
+          # A month's file appears some time into it: until then, last month's.
+          previous=$(date -u -d "$MONTH-01 -1 day" +%Y-%m)
           for db in country asn; do
             f=~/wafi-mmdb/dbip-$db.mmdb
-            [ -s "$f" ] || curl -sSfL --retry 3 "https://download.db-ip.com/free/dbip-$db-lite-$MONTH.mmdb.gz" | gunzip >"$f"
+            for month in "$MONTH" "$previous"; do
+              [ -s "$f" ] && break
+              curl -sSfL --retry 3 "https://download.db-ip.com/free/dbip-$db-lite-$month.mmdb.gz" |
+                gunzip >"$f.part" && mv "$f.part" "$f"
+            done
+            [ -s "$f" ]
           done
       # The guard model's files at the revision the gateway pins, each
       # checked against its digest in injection_model.rs (fetch.sh
@@ -181,6 +248,9 @@ jobs:
         run: WAFI_TEST_DATA=$HOME/wafi-testdata scripts/test/testdata/fetch.sh guard_model
       - name: Differential tests, twenty times the inputs, the date as seed
         working-directory: tools/compare
+        env:
+          PART_TESTS: ${{ matrix.tests }}
+          NAMED: multi_literal yaml json_schema unicode resp cli zstd codec
         run: |
           D=$HOME/wafi-testdata
           SEED=$(date -u +%Y%m%d)
@@ -190,36 +260,50 @@ jobs:
             WAFI_TEST_GUARD_MODEL=$D/guard-model \
             COMPARE_SCALE=20 COMPARE_SEED=$SEED
           echo "COMPARE_SEED=$COMPARE_SEED COMPARE_SCALE=20 (rerun a failure with them)" | tee -a "$GITHUB_STEP_SUMMARY"
-          cargo test --profile compare --no-fail-fast
+          args=()
+          if [ -n "$PART_TESTS" ]; then
+            for t in $PART_TESTS; do args+=(--test "$t"); done
+          else
+            args+=(--lib)
+            for f in tests/*.rs; do
+              t=$(basename "$f" .rs)
+              case " $NAMED " in *" $t "*) ;; *) args+=(--test "$t") ;; esac
+            done
+          fi
+          cargo test --profile compare --no-fail-fast "${args[@]}"
 
   # Key benchmarks' instructions per iteration, ours and the replaced
   # crate's, within 15% of tools/compare/benches/callgrind-baseline.tsv
   # (portable code on both sides).
   callgrind:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
-        with:
-          toolchain: stable
+      - timeout-minutes: 20
+        run: scripts/dev/install-tools.sh rust valgrind
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: tools/compare
           key: nightly-callgrind
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq valgrind >/dev/null
       # The YAML benchmark reads the CRS regression tests where
       # scripts/test/crs-conformance.sh checks the CRS out.
+      - name: The test data's revision (its mirror's, the cache key)
+        id: testdata
+        run: echo "rev=$(scripts/test/testdata/fetch.sh --revision)" >>"$GITHUB_OUTPUT"
       - name: The test data (the CRS tests)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /home/runner/wafi-testdata
-          key: testdata-crs-tests-${{ hashFiles('scripts/test/testdata/fetch.sh') }}
+          key: testdata-crs-tests-${{ steps.testdata.outputs.rev }}
       - name: The CRS tests (YAML)
         run: |
           WAFI_TEST_DATA=$HOME/wafi-testdata scripts/test/testdata/fetch.sh crs_tests
           mkdir -p crates/wafi-modsec/test-rules/crs
           ln -sfn "$HOME/wafi-testdata/crs-tests/tests" crates/wafi-modsec/test-rules/crs/tests
+      - name: Every comparison benchmark runs
+        working-directory: tools/compare
+        run: WAFI_BENCH_QUICK=1 cargo bench
       - name: Instruction counts against the baseline
         run: scripts/perf/micro/callgrind-check.sh | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -235,9 +319,8 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
-        with:
-          toolchain: stable
+      - timeout-minutes: 20
+        run: scripts/dev/install-tools.sh rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: nightly-waf
@@ -264,14 +347,14 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
-        with:
-          toolchain: stable
+      - timeout-minutes: 20
+        run: scripts/dev/install-tools.sh rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: nightly-ct-eq
       - name: ct_eq takes the same time whatever its inputs (dudect)
-        run: cargo test --release -p wafi-common --test ct_eq_timing -- --ignored --nocapture
+        run: |
+          cargo test --release -p wafi-common --test it ct_eq_timing:: -- --ignored --nocapture
 
   # Advisories published since the last push: RustSec's database is
   # fetched afresh, every workspace checked (deny.toml).
@@ -280,10 +363,55 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
-        with:
-          toolchain: stable
-      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
-        with:
-          tool: cargo-deny@0.22.0
+      - timeout-minutes: 20
+        run: scripts/dev/install-tools.sh rust deny
       - run: scripts/test/deny.sh advisories 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # The rolling build of dev: the package of the commit this run tests,
+  # static musl binaries without PGO (scripts/release/package-gateway.sh),
+  # built while the checks run and published as the pre-release dev-latest
+  # (below) only when all of them passed. Run on another branch it only
+  # builds (the package is the run's artifact).
+  dev-latest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - timeout-minutes: 20
+        run: scripts/dev/install-tools.sh rust
+      - name: The package (static musl binaries, no PGO)
+        run: |
+          # A pre-release version: <version>-dev.<date>.<commit>.
+          base=$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          version="$base-dev.$(date -u +%Y%m%d).${GITHUB_SHA::8}"
+          PACKAGE_VERSION=$version PGO=0 scripts/release/package-gateway.sh
+          cd dist && rm -f ./*.sha256 && sha256sum ./*.tar.gz | sed 's| \./| |' > SHA256SUMS
+          tee -a "$GITHUB_STEP_SUMMARY" < SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dev-latest
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          retention-days: 7
+  dev-latest-publish:
+    needs: [fuzz, compare, callgrind, waf, ct-eq-timing, advisories, dev-latest]
+    if: github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dev-latest
+          path: dist
+      - name: The pre-release dev-latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete dev-latest --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create dev-latest dist/*.tar.gz dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" \
+            --prerelease --latest=false --target "$GITHUB_SHA" \
+            --title "dev-latest (dev at ${GITHUB_SHA::8}, $(date -u +%Y-%m-%d))" \
+            --notes "The nightly build of dev at $GITHUB_SHA: static musl binaries, without profile-guided optimisation; replaced every night. Not a release: for trying what is on dev. Releases are tagged vX.Y.Z (docs/development/releases.md)."

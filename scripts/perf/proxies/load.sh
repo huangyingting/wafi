@@ -17,7 +17,7 @@
 # WARMUP (5) s of warm-up, then SECS (30) s measured.
 set -euo pipefail
 label=$1 kind=$2 what=$3 n=$4
-target=${TARGET:-10.0.0.20} secs=${SECS:-30} threads=${THREADS:-16} warmup=${WARMUP:-5}
+target=${TARGET:?TARGET: the proxy host} secs=${SECS:-30} threads=${THREADS:-16} warmup=${WARMUP:-5}
 [[ "$label" =~ ^[a-zA-Z0-9_.-]+$ ]] || { echo "invalid label: $label" >&2; exit 2; }
 [[ "$n" =~ ^[0-9]+$ ]] || { echo "invalid n: $n" >&2; exit 2; }
 [[ "$secs" =~ ^[0-9]+$ ]] || { echo "invalid SECS: $secs" >&2; exit 2; }

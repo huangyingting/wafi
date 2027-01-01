@@ -6,6 +6,7 @@
 //! for an external ID), and extracts XML start-tag namespaces and attributes.
 
 use crate::profile::contains_ci;
+use crate::profile::find_byte;
 use std::ops::Range;
 
 const MAX_TOKENS: usize = 512;
@@ -214,10 +215,10 @@ pub(crate) fn lex(input: &[u8]) -> LexResult<'_> {
     let mut next_pi_close: Option<usize> = None;
 
     while i < input.len() {
-        if input[i] != b'<' {
-            i += 1;
-            continue;
-        }
+        let Some(k) = find_byte(&input[i..], b'<') else {
+            break;
+        };
+        i += k;
         if events.len() >= MAX_TOKENS {
             over_budget = true;
             break;
@@ -386,8 +387,18 @@ pub(crate) fn lex(input: &[u8]) -> LexResult<'_> {
                     continue;
                 }
             }
-            // Other DTD declaration (`<!ELEMENT`, `<!ATTLIST`, `<!NOTATION`): skip cleanly.
-            i = find_decl_end(input, i + 2);
+            // Other DTD declaration: skip it, its quoted parts too. Anything
+            // else after `<!` declares nothing, so quotes there hide nothing.
+            let declaration = read_name(input, i + 2).is_some_and(|(keyword, _)| {
+                [&b"ELEMENT"[..], b"ATTLIST", b"NOTATION"]
+                    .iter()
+                    .any(|d| keyword.eq_ignore_ascii_case(d))
+            });
+            i = if declaration {
+                find_decl_end(input, i + 2)
+            } else {
+                i + 2
+            };
             continue;
         }
 

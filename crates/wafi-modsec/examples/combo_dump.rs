@@ -18,6 +18,8 @@
 //! semantic.conf may set), and `["*", tier]` for each `tx.semantic_<tier>`
 //! set; `incomplete`: the incomplete-inspection reason; `pl1`:
 //! `TX:inbound_anomaly_score_pl1`; `body_error`: the body processor's error.
+//!
+//! It never reads `locked_holdout` data (`common/holdout.rs`).
 
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -27,6 +29,9 @@ use std::sync::Mutex;
 use wafi_modsec::engine::SetVarChange;
 use wafi_modsec::variables::Collection;
 use wafi_modsec::ModSecurity;
+
+#[path = "common/holdout.rs"]
+mod holdout;
 
 const BATCH: usize = 64;
 const LANGS: [&str; 13] = [
@@ -42,6 +47,8 @@ struct Record {
     expected_langs: Vec<String>,
     #[serde(default)]
     construct_grade: String,
+    #[serde(default)]
+    eval_split: Option<String>,
     method: String,
     uri: String,
     #[serde(default)]
@@ -108,7 +115,10 @@ fn run(waf: &ModSecurity, rec: &Record) -> String {
         let Some(id) = msg.rule_id.clone() else {
             continue;
         };
-        if matches!(id.as_str(), "210001" | "210002" | "210003" | "210011") {
+        if matches!(
+            id.as_str(),
+            "210001" | "210002" | "210003" | "210011" | "210012"
+        ) {
             // `... (lang=sql tier=high)`
             let text = msg.msg.as_deref().unwrap_or("");
             if let Some(at) = text.rfind("(lang=") {
@@ -186,6 +196,7 @@ fn main() {
     }
     let conf = conf.expect("--conf <rules.conf>");
     let eval = eval.expect("--eval <slice.jsonl[.zst]>");
+    holdout::check_path(&eval);
     let waf = ModSecurity::from_file(conf.to_str().expect("UTF-8 path")).expect("rules load");
     let mut child = Command::new("zstd")
         .args(["-dcf", "--quiet"])
@@ -220,6 +231,7 @@ fn main() {
                             eprintln!("unparsable record");
                             continue;
                         };
+                        holdout::check_record(rec.eval_split.as_deref(), &eval);
                         done.push(run(&waf, &rec));
                     }
                     let mut out = out.lock().unwrap();

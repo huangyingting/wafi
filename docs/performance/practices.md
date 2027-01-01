@@ -123,9 +123,9 @@ gives timings that lie.
    `Mutex` was fastest at 1 thread and collapsed at 8 (#90).
 5. **Confirm on a quiet VM of each CPU family** before claiming a result,
    above all contended ones. The LRU's 8-thread case was a 1.62× win on the
-   busy development machine and a 0.89× loss on a quiet VM (#90). Use
-   `scripts/dev/verify-vm.sh` (a Spot VM created on demand) or a leased
-   rig (`scripts/dev/rig-lease.sh`), and the families in
+   busy development machine and a 0.89× loss on a quiet VM (#90). Use a
+   `quiet` machine (`scripts/dev/machine run --class quiet --cpu <family>`,
+   created on demand) or a rig (`--class rig`), and the families in
    [azure-vm-sizes.md](azure-vm-sizes.md).
 6. **Use the shipping build profile and the real shapes.** Kernels tuned on
    large square products, in a scratch crate with default settings, or on
@@ -364,7 +364,7 @@ The classifier is the gateway's prompt-injection model (a DeBERTa network,
    for it.** It took minutes, and settled which of seven schemes could ever
    be a default (#98).
 3. **Keep a numeric oracle in the loop** (`crates/wafi-classifier/scripts/reference.py` →
-   `tests/reference.rs`), so every speed change is also an accuracy check
+   `tests/it/reference.rs`), so every speed change is also an accuracy check
    (#84).
 
 ## 9. Keep the results reproducible
@@ -376,7 +376,7 @@ The classifier is the gateway's prompt-injection model (a DeBERTa network,
 | WAF engine | `scripts/perf/waf-engine/run.sh` on a quiet VM ([benchmarks/waf-engine.md](../benchmarks/waf-engine.md)); `cargo bench -p wafi-modsec --features libmodsec-compare --bench libmodsec_compare` where libmodsecurity is installed | libmodsecurity v3, Coraza |
 | instructions and allocations per request, whole gateway | `alloc_per_request` under callgrind (`crates/wafi-gateway/examples/alloc_per_request.rs`) | before/after |
 | native CPU per request, A/B of builds | `scripts/perf/profile/gw-cpu.sh` on a leased rig's proxy VM | before/after |
-| whole gateway under load | `RIG=n scripts/perf/proxies/run.sh <out> <category>` ([scripts/perf/proxies/README.md](../../scripts/perf/proxies/README.md)) | nginx, HAProxy, Envoy, Caddy |
+| whole gateway under load | `scripts/perf/proxies/run.sh <out> <category>` in a rig job ([scripts/perf/proxies/README.md](../../scripts/perf/proxies/README.md)) | nginx, HAProxy, Envoy, Caddy |
 | profiles | `scripts/perf/profile/profile.sh [scenario]` (locally), `scripts/perf/proxies/profile.sh` (on a rig) | before/after |
 
 - Scripts go in the repository; results, profiles and test data in

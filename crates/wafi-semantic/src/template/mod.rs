@@ -12,7 +12,7 @@
 mod lexer;
 mod parser;
 
-use crate::profile::{ByteClass, ByteProfile, contains_ci, head_tail_slices};
+use crate::profile::{ByteClass, ByteProfile, contains_ci, find, find_byte, head_tail_slices};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 use lexer::{BlockKind, MAX_SCAN_BYTES};
 
@@ -63,7 +63,11 @@ pub fn maybe_matches(profile: &ByteProfile) -> bool {
 fn find_jelly_evaluate(slice: &[u8]) -> Option<Finding> {
     let mut i = 0usize;
     while i + 11 < slice.len() {
-        if slice[i] == b'<' {
+        let Some(k) = find_byte(&slice[i..slice.len() - 11], b'<') else {
+            break;
+        };
+        i += k;
+        {
             let rest = &slice[i + 1..];
             let prefix_len = if rest.len() >= 10 && rest[..10].eq_ignore_ascii_case(b"g:evaluate") {
                 Some(10)
@@ -160,7 +164,7 @@ fn detect_window(slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, bool,
         if profile.has(ByteClass::Dollar)
             && profile.has(ByteClass::Lt)
             && profile.has(ByteClass::Percent)
-            && slice.windows(7).any(|w| w == b"${{<%[%")
+            && find(slice, b"${{<%[%").is_some()
         {
             return (
                 Some(Finding {
@@ -236,8 +240,14 @@ fn detect_window(slice: &[u8], profile: &ByteProfile) -> (Option<Finding>, bool,
     }
 
     // Pug / Jade unbuffered code lines (`- var r = global.process.mainModule.require\n= r('child_process')...`)
+    // The words may be anywhere, so prose is kept out by length (blanks
+    // around the value aside) unless it starts as a Pug code line.
+    let text = slice.trim_ascii();
     if best.as_ref().is_none_or(|b| b.tier < Tier::High)
-        && slice.len() <= 2048
+        && (text.len() <= 2048
+            || [&b"- var "[..], b"- const ", b"- let "]
+                .iter()
+                .any(|p| text.starts_with(p)))
         && profile.has_alpha()
         && ((profile.has(ByteClass::Dot) && contains_ci(slice, b"process.mainmodule"))
             || contains_ci(slice, b"child_process"))

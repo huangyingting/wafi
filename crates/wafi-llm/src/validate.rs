@@ -14,13 +14,27 @@ pub struct Invalid(pub String);
 pub enum Endpoint {
     Chat,
     Completion,
+    Embeddings,
+    Responses,
 }
 
-fn fail<T>(message: impl Into<String>) -> Result<T, Invalid> {
+impl Endpoint {
+    /// The path under a backend's `/v1`.
+    pub fn path(self) -> &'static str {
+        match self {
+            Endpoint::Chat => "chat/completions",
+            Endpoint::Completion => "completions",
+            Endpoint::Embeddings => "embeddings",
+            Endpoint::Responses => "responses",
+        }
+    }
+}
+
+pub(crate) fn fail<T>(message: impl Into<String>) -> Result<T, Invalid> {
     Err(Invalid(message.into()))
 }
 
-fn optional_uint(body: &Map, field: &str, min: u64, max: u64) -> Result<(), Invalid> {
+pub(crate) fn optional_uint(body: &Map, field: &str, min: u64, max: u64) -> Result<(), Invalid> {
     match body.get(field) {
         None | Some(Value::Null) => Ok(()),
         Some(Value::Number(n)) => match n.as_u64() {
@@ -33,7 +47,7 @@ fn optional_uint(body: &Map, field: &str, min: u64, max: u64) -> Result<(), Inva
     }
 }
 
-fn optional_number(body: &Map, field: &str, min: f64, max: f64) -> Result<(), Invalid> {
+pub(crate) fn optional_number(body: &Map, field: &str, min: f64, max: f64) -> Result<(), Invalid> {
     match body.get(field) {
         None | Some(Value::Null) => Ok(()),
         Some(Value::Number(n)) => match n.as_f64() {
@@ -44,7 +58,7 @@ fn optional_number(body: &Map, field: &str, min: f64, max: f64) -> Result<(), In
     }
 }
 
-fn optional_bool(body: &Map, field: &str) -> Result<(), Invalid> {
+pub(crate) fn optional_bool(body: &Map, field: &str) -> Result<(), Invalid> {
     match body.get(field) {
         None | Some(Value::Null) | Some(Value::Bool(_)) => Ok(()),
         Some(_) => fail(format!("'{field}' must be a boolean")),
@@ -119,6 +133,8 @@ pub fn validate(endpoint: Endpoint, body: &Map, limits: &RequestLimits) -> Resul
     match endpoint {
         Endpoint::Chat => validate_messages(body.get("messages"), limits)?,
         Endpoint::Completion => validate_prompt(body.get("prompt"))?,
+        Endpoint::Embeddings => return crate::responses::validate_embeddings(body),
+        Endpoint::Responses => return crate::responses::validate_responses(body, limits),
     }
     optional_bool(body, "stream")?;
     if let Some(options) = body.get("stream_options")

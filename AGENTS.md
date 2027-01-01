@@ -118,6 +118,10 @@ binary end to end, clippy and fmt. Tests run in four layers
 counts or a quiet machine.
 
 How work flows (`docs/development/releases.md`):
+- Work starts from a GitHub issue and ends with it closed with evidence
+  (`docs/development/issues.md`: templates, P0-P2 and ready/in-progress
+  labels, milestones = versions). Vulnerabilities go to private advisories,
+  never public issues.
 - Develop on `dev` (the default branch). Before pushing, run
   `scripts/test/quick.sh`; push small commits. GitHub CI on the push is the
   gate (one required check, `ci-ok`).
@@ -125,22 +129,32 @@ How work flows (`docs/development/releases.md`):
   and closes itself. Never leave `dev` red for others.
 - Run the build-VM gate before pushing only for large or cross-cutting
   changes, end-to-end debugging, or when CI cannot run something.
+- Machines (`docs/development/machines.md`): tier A, GitHub, is the default
+  and works from anywhere (push, or `gh workflow run ci.yml --ref <branch>`).
+  Tier B, our Azure Spot machines, is optional: use `scripts/dev/machine`
+  only when `scripts/dev/machine doctor` passes (`machine run --class build
+  -- <cmd>`; a gate job with `--fallback github` falls back to tier A).
 - `main` is releases only: one click on the prepare-release workflow, a PR
   dev→main merged with a merge commit; the release builds itself. Never
   push to `main`.
 
 ```bash
-scripts/test/quick.sh [--vm]                     # layer 0: changed crates, before a commit
+scripts/test/quick.sh [--machine]                # layer 0: changed crates, before a commit
 git push origin HEAD:dev                         # layer 1: GitHub CI runs scripts/test/gate.sh
-scripts/dev/vm.sh <label> <worktree> [step]...   # layer 1 on the build VM, for large changes
+scripts/dev/machine run --class build --priority gate -- scripts/test/gate.sh [step]...
+                                                 # layer 1 on a build machine, for large changes
                                                  # (steps: test suites crs e2e clippy fmt)
-scripts/dev/daily.sh                             # layer 2 by hand: fuzz, differential, callgrind, WAF detection
-SMOKE=1 RIG=<n> scripts/eval/all.sh              # layer 3 smoke: rig scripts still work
+scripts/dev/machine run --class fuzz --priority batch --testdata jsts,crs_tests,zstd,guard_model \
+  --persist fuzz-corpus=fuzz/corpus --persist fuzz-corpus-http=crates/wafi-http/fuzz/corpus \
+  --results daily -- scripts/dev/daily.sh daily  # layer 2 by hand: fuzz, differential, callgrind, WAF detection
+scripts/dev/machine run --class rig --env SMOKE=1 --results eval-results -- scripts/eval/all.sh
+                                                 # layer 3 smoke: rig scripts still work
 
-# Inner loops (release builds use LTO; use --lib / --test <target>):
-cargo test --release -p <crate>
-WAFI_SIMD=portable cargo test --release -p <crate>
-scripts/test/testdata/fetch.sh && WAFI_TEST_DATA=<dir> cargo test --release -p <crate> --test 'ext_*'
+# Inner loops (the gate profile: release's optimisation without LTO; use --lib / --test <target>):
+cargo test --profile gate -p <crate>
+cargo nextest run --cargo-profile gate -p <crate>  # as the gate runs them: every test in its own process
+WAFI_SIMD=portable cargo test --profile gate -p <crate>
+scripts/test/testdata/fetch.sh && WAFI_TEST_DATA=<dir> cargo test --profile gate -p <crate> --test 'ext_*'
 scripts/test/security-audit-tests.sh             # security invariants & audit
 scripts/test/deny.sh                             # dependency advisories, licences, duplicates (cargo-deny)
 scripts/waf/regression.sh --fetch                # WAF detection vs scripts/waf/baseline.json

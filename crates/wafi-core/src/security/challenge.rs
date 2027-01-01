@@ -28,6 +28,48 @@ pub struct ChallengeConfig {
     /// How long a clearance lasts.
     #[serde(default = "default_ttl")]
     pub ttl_secs: u64,
+    /// The most bits asked of a client with a reputation score (needs
+    /// `[reputation]`); unset, every client is asked `difficulty`.
+    pub max_difficulty: Option<u8>,
+    /// Reputation points for each bit over `difficulty`.
+    #[serde(default = "default_score_per_bit")]
+    pub score_per_bit: u32,
+}
+
+impl ChallengeConfig {
+    pub(crate) fn validate(&self, reputation: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (1..=24).contains(&self.difficulty),
+            "challenge.difficulty must be 1-24"
+        );
+        anyhow::ensure!(
+            self.ttl_secs >= 60,
+            "challenge.ttl_secs must be at least 60"
+        );
+        anyhow::ensure!(
+            (1..=1000).contains(&self.score_per_bit),
+            "challenge.score_per_bit must be 1-1000"
+        );
+        if let Some(max) = self.max_difficulty {
+            anyhow::ensure!(
+                (self.difficulty..=24).contains(&max),
+                "challenge.max_difficulty must be from difficulty to 24"
+            );
+            anyhow::ensure!(reputation, "challenge.max_difficulty needs [reputation]");
+        }
+        Ok(())
+    }
+
+    /// The bits asked of a client with this reputation score.
+    pub fn difficulty_for(&self, score: f64) -> u8 {
+        let span = self
+            .max_difficulty
+            .map_or(0, |max| max.saturating_sub(self.difficulty));
+        // The ladder's tolerance, so a score just reached counts although it
+        // has begun to decay. `as` saturates.
+        let extra = ((score + 0.01) / f64::from(self.score_per_bit.max(1))) as u8;
+        self.difficulty + extra.min(span)
+    }
 }
 
 impl Default for ChallengeConfig {
@@ -35,6 +77,8 @@ impl Default for ChallengeConfig {
         Self {
             difficulty: default_difficulty(),
             ttl_secs: default_ttl(),
+            max_difficulty: None,
+            score_per_bit: default_score_per_bit(),
         }
     }
 }
@@ -44,6 +88,9 @@ fn default_difficulty() -> u8 {
 }
 fn default_ttl() -> u64 {
     3_600
+}
+fn default_score_per_bit() -> u32 {
+    5
 }
 
 pub struct Challenger {
@@ -71,36 +118,43 @@ pub fn work(text: &str) -> u32 {
     u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]).leading_zeros()
 }
 
+/// A 32-byte secret kept in `dir/<name>` (hex, mode 0600), made on first
+/// use; a fresh one without a directory.
+pub(crate) fn state_key(dir: Option<&Path>, name: &str) -> anyhow::Result<[u8; 32]> {
+    let mut secret = [0u8; 32];
+    if let Some(dir) = dir {
+        let path = dir.join(name);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let bytes = wafi_common::hex::decode(text.trim())?;
+                anyhow::ensure!(
+                    bytes.len() == 32,
+                    "{} is not a 32-byte hex key",
+                    path.display()
+                );
+                secret.copy_from_slice(&bytes);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                getrandom::fill(&mut secret).map_err(|e| anyhow::anyhow!("{e}"))?;
+                wafi_common::util::atomic_write(
+                    &path,
+                    wafi_common::hex::encode(secret).as_bytes(),
+                    0o600,
+                )?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        getrandom::fill(&mut secret).map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    Ok(secret)
+}
+
 impl Challenger {
     /// Key from `dir/challenge.key`, created on first use; an ephemeral key
     /// without a state directory.
     pub fn open(dir: Option<&Path>) -> anyhow::Result<Self> {
-        let mut secret = [0u8; 32];
-        if let Some(dir) = dir {
-            let path = dir.join("challenge.key");
-            match std::fs::read_to_string(&path) {
-                Ok(text) => {
-                    let bytes = wafi_common::hex::decode(text.trim())?;
-                    anyhow::ensure!(
-                        bytes.len() == 32,
-                        "{} is not a 32-byte hex key",
-                        path.display()
-                    );
-                    secret.copy_from_slice(&bytes);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    getrandom::fill(&mut secret).map_err(|e| anyhow::anyhow!("{e}"))?;
-                    wafi_common::util::atomic_write(
-                        &path,
-                        wafi_common::hex::encode(secret).as_bytes(),
-                        0o600,
-                    )?;
-                }
-                Err(e) => return Err(e.into()),
-            }
-        } else {
-            getrandom::fill(&mut secret).map_err(|e| anyhow::anyhow!("{e}"))?;
-        }
+        let secret = state_key(dir, "challenge.key")?;
         Ok(Self {
             key: hmac::Key::new(hmac::HMAC_SHA256, &secret),
         })
@@ -281,6 +335,50 @@ mod tests {
                 .cleared(&cookie, ip, ua, 4_000),
             "other keys"
         );
+    }
+
+    #[test]
+    fn difficulty_grows_with_the_score_up_to_the_cap() {
+        let plain = ChallengeConfig::default();
+        for score in [0.0, 80.0, f64::MAX] {
+            assert_eq!(plain.difficulty_for(score), 16);
+        }
+        let scaled = ChallengeConfig {
+            max_difficulty: Some(20),
+            ..plain
+        };
+        for (score, bits) in [
+            (-1.0, 16),
+            (f64::NAN, 16),
+            (0.0, 16),
+            (4.9, 16),
+            (4.999, 17),
+            (10.0, 18),
+            (20.0, 20),
+            (1e12, 20),
+            (f64::INFINITY, 20),
+        ] {
+            assert_eq!(scaled.difficulty_for(score), bits, "{score}");
+        }
+        assert!(scaled.validate(true).is_ok());
+        assert!(scaled.validate(false).is_err());
+        for bad in [
+            ChallengeConfig {
+                max_difficulty: Some(15),
+                ..plain
+            },
+            ChallengeConfig {
+                max_difficulty: Some(25),
+                ..plain
+            },
+            ChallengeConfig {
+                score_per_bit: 0,
+                ..plain
+            },
+        ] {
+            assert!(bad.validate(true).is_err(), "{bad:?}");
+        }
+        assert!(plain.validate(false).is_ok());
     }
 
     #[test]

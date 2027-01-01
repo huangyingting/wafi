@@ -51,7 +51,7 @@ Contents: [1. Security fixes](#1-security-fixes) ·
    check that compared each XML attribute with every attribute before it
    made one hostile body take 734 s. Each body parser now has a test that
    doubles the input and checks that the time roughly doubles
-   (`bodies_grow_linearly` in `crates/wafi-modsec/tests/hostile_bodies.rs`).
+   (`bodies_grow_linearly` in `crates/wafi-modsec/tests/it/hostile_bodies.rs`).
 6. **Limits need tests at the boundary:** one byte under the limit, at it,
    and over it, for frames, messages, entries, depth and totals. A limit
    tested only far past it can be off by one where it matters.
@@ -154,8 +154,9 @@ pushing to one shared branch. These lessons are about working that way.
    than it saved. Work sequentially, and parallelise only across machines
    or disjoint files. What later made parallel work pay, when the
    configuration model was split between two sessions (2026-12-30): every
-   build and test ran on the 48-core build VM (`scripts/dev/vm-cargo.sh`,
-   one source and target directory per worktree), the work was split by
+   build and test ran on the 48-core build VM (`vm-cargo.sh`, since
+   replaced by `scripts/dev/machine`; one source and target directory per
+   worktree), the work was split by
    files, and the shared interface was committed first (the type that
    names a request's site and route, which both halves coded against), so
    the two halves merged without conflicts. Give each failing test one
@@ -252,7 +253,7 @@ pushing to one shared branch. These lessons are about working that way.
     (`mod builtin` and `DETECT_MARKERS`) and `crates/wafi-core/waf/*.conf`,
     the single source of truth, and grep the examples
     (`crates/wafi-modsec/examples/combo_dump.rs`, `semantic_eval.rs`) and
-    tests (`crates/wafi-modsec/tests/wafi_extensions.rs`) whenever a
+    tests (`crates/wafi-modsec/tests/it/wafi_extensions.rs`) whenever a
     built-in rule is added or renumbered.
 
 ## 4. Archive parser differentials and heuristic non-convergence (ZIP/DEFLATE)
@@ -349,7 +350,7 @@ future content-inspection work does not repeat the loop (issue #172;
    same holds for letter case (`path_case`) where the upstream ignores it
    ([security/model.md](../security/model.md), **Scopes**). Test it by
    sending path spellings to each protection
-   (`crates/wafi-gateway/tests/scopes.rs`), not only to the router.
+   (`crates/wafi-gateway/tests/it/scopes.rs`), not only to the router.
 3. **Combine detectors by what each is sure of, from per-rule evidence.**
    Blocking when either the CRS or the semantic rules matched gave the best
    detection and all of the CRS's false positives (23% of the benign set).

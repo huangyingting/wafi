@@ -3,16 +3,16 @@
 # the external test data, the OWASP CRS corpus and Redis, so the tests that
 # skip without them run too.
 #
-#   scripts/test/coverage.sh [--vm] [<cargo llvm-cov test args>...]
+#   scripts/test/coverage.sh [<cargo llvm-cov test args>...]
+#   scripts/dev/machine run --class build --env COVERAGE_OUT=coverage --results coverage \
+#     -- bash -c 'scripts/test/testdata/fetch.sh && scripts/test/testdata/fetch.sh guard_model && scripts/test/coverage.sh'
+#                    # on a build machine, with all the test data; the report in its results
 #
-# Without --vm it runs in this tree on this machine: needs rustup's
+# It runs in this tree on this machine: needs rustup's
 # llvm-tools (installed if missing), cargo-llvm-cov (installed with
 # `cargo install` if missing), redis-server and openssl
 # (scripts/test/redis-servers.sh), git (the CRS checkout), and the test
 # data in WAFI_TEST_DATA (scripts/test/testdata/fetch.sh).
-# With --vm it copies the tree to the build VM (as scripts/dev/vm-cargo.sh
-# does: /mnt/build/src-<name>), runs itself there and copies the report back;
-# BUILD_VM_N (default 1) names the VM (scripts/dev/vm-select.sh).
 #
 # Extra arguments go to `cargo llvm-cov test`, e.g. `-p wafi-auth -p wafi-llm`
 # for a few crates (the default is --workspace).
@@ -31,59 +31,34 @@
 # inlined functions instantiated differently in different test binaries
 # (a crate built for its own tests and as a dependency); llvm-cov keeps
 # one instance's counts, so those lines may read as uncovered. The guard
-# model's tests run only with WAFI_TEST_GUARD_MODEL (not part of the test
-# data). scripts/test/coverage-gaps.py ranks the report's files by risk.
+# model's tests run when WAFI_TEST_DATA holds it (fetch.sh guard_model,
+# about 740 MB). The libpcre2 and libfuzzy reference programs are built as
+# the gate builds them (a C compiler, libpcre2-dev), so their differential
+# tests run too. scripts/test/coverage-gaps.py ranks the report's files by
+# risk.
 #
 # The report goes to $COVERAGE_OUT (default
-# ~/wafi-work/reports/coverage/<date>/, outside the repository):
+# ~/wafi-work/reports/coverage/<date>/, outside the repository; a relative
+# path is the tree's):
 #   summary.txt    per-file lines/regions/functions table (llvm-cov report)
 #   coverage.json  the same as JSON (cargo llvm-cov report --json --summary-only)
 #   lcov.info      per-line hit counts, for tools and editors
 #   crates.txt     lines % per crate, summed from coverage.json
 #   gaps.txt       files ranked by risk (scripts/test/coverage-gaps.py)
 #   test.log       the test run's output
-# Environment: WAFI_TEST_DATA (default /mnt/build/testdata, then
-# ~/wafi-work/testdata), REDIS_BASE_PORT (default 16379: four servers
-# from there, away from a Redis of another user on 6379),
-# COVERAGE_TARGET (target directory, default target/; the build goes to
-# its llvm-cov-target/).
+# Environment: WAFI_TEST_DATA (default ~/wafi-work/testdata),
+# REDIS_BASE_PORT (default 16379: four servers from there, away from a
+# Redis of another user on 6379), COVERAGE_TARGET (target directory,
+# default CARGO_TARGET_DIR, else target/; the build goes to its
+# llvm-cov-target/).
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 DATE=$(date +%Y-%m-%d)
 OUT=${COVERAGE_OUT:-$HOME/wafi-work/reports/coverage/$DATE}
 
-if [ "${1:-}" = --vm ]; then
-  shift
-  source "$ROOT/scripts/dev/vm-select.sh"
-  NAME=$(basename "$ROOT"); NAME=${NAME#wt-}; [ "$ROOT" = "$HOME/Fleet" ] && NAME=main
-  touch "$VM_STATE/active/coverage-$NAME.$$"
-  trap 'rm -f "$VM_STATE/active/coverage-$NAME.$$"; date +%s > "$VM_STATE/last-active"' EXIT
-  # A gate slot of the VM and the tree's lock, as scripts/dev/vm.sh takes them.
-  while :; do
-    for i in $(seq 1 "${VM_SLOTS:-2}"); do
-      exec {slot}>"$VM_STATE/vm-slot.$i"; flock -n "$slot" && break 2; exec {slot}>&-
-    done
-    sleep 20
-  done
-  exec {tree_lock}>"$VM_STATE/vm-tree-$NAME.lock"; flock "$tree_lock"
-  "$ROOT/scripts/dev/vm-ensure.sh" || exit 1
-  rsync -a --delete --exclude /target --exclude /tools/compare/target --exclude /fuzz/target \
-    "$ROOT"/ "$VM:/mnt/build/src-$NAME/"
-  args=$(printf '%q ' "$@")
-  remote=/mnt/build/coverage-$NAME
-  ssh "$VM" "source ~/.cargo/env; ulimit -n 1048576 2>/dev/null; cd /mnt/build/src-$NAME && \
-    COVERAGE_OUT=$remote COVERAGE_TARGET=/mnt/build/target-$NAME-cov WAFI_TEST_DATA=/mnt/build/testdata \
-    scripts/test/coverage.sh $args"
-  status=$?
-  mkdir -p "$OUT"
-  rsync -a "$VM:$remote/" "$OUT/"
-  echo "report: $OUT"
-  exit $status
-fi
-
 cd "$ROOT" || exit 1
 mkdir -p "$OUT"
-export CARGO_TARGET_DIR=${COVERAGE_TARGET:-$ROOT/target} # cargo-llvm-cov builds in llvm-cov-target/ there
+export CARGO_TARGET_DIR=${COVERAGE_TARGET:-${CARGO_TARGET_DIR:-$ROOT/target}} # cargo-llvm-cov builds in llvm-cov-target/ there
 export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_STRIP=false
 export CARGO_TERM_COLOR=never
 
@@ -93,15 +68,20 @@ command -v cargo-llvm-cov >/dev/null || cargo install --locked cargo-llvm-cov
 # Test data: the ext_* runners (WAFI_TEST_DATA) and the in-crate
 # conformance tests that take their own directories.
 if [ -z "${WAFI_TEST_DATA:-}" ]; then
-  for d in /mnt/build/testdata "$HOME/wafi-work/testdata"; do
-    [ -d "$d" ] && { WAFI_TEST_DATA=$d; break; }
-  done
+  [ -d "$HOME/wafi-work/testdata" ] && WAFI_TEST_DATA=$HOME/wafi-work/testdata
 fi
 if [ -n "${WAFI_TEST_DATA:-}" ]; then
   export WAFI_TEST_DATA
   [ -d "$WAFI_TEST_DATA/ucd18" ] && export WAFI_TEST_UCD=$WAFI_TEST_DATA/ucd18
   [ -d "$WAFI_TEST_DATA/json-schema-test-suite/validation" ] && export WAFI_TEST_JSON_SCHEMA=$WAFI_TEST_DATA/json-schema-test-suite/validation
   [ -f "$WAFI_TEST_DATA/coraza/profiles.json" ] && export WAFI_TEST_CORAZA=$WAFI_TEST_DATA/coraza
+  [ -d "$WAFI_TEST_DATA/guard-model" ] && export WAFI_TEST_GUARD_MODEL=$WAFI_TEST_DATA/guard-model
+  if scripts/test/testdata/pcre-ref.sh >/dev/null; then
+    export WAFI_PCRE_REF=$WAFI_TEST_DATA/pcre-ref/pcre-ref
+  fi
+  if scripts/test/testdata/ssdeep-ref.sh >/dev/null; then
+    export WAFI_SSDEEP_REF=$WAFI_TEST_DATA/ssdeep-ref/ssdeep-ref
+  fi
 else
   echo "coverage.sh: no test data (WAFI_TEST_DATA); the ext_* suites will skip" >&2
 fi

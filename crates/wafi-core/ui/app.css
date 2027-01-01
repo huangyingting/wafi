@@ -39,3 +39,6 @@ pre { background: #0f1720; color: #d7e0ea; padding: 10px; border-radius: 6px; ov
 #toast.error { background: var(--bad); }
 .login { max-width: 420px; margin: 60px auto; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 24px; }
 .login a.button { display: inline-block; padding: 8px 14px; border-radius: 6px; background: var(--accent); color: #fff; text-decoration: none; }
+a.link { color: var(--accent); cursor: pointer; }
+meter { width: 100%; min-width: 120px; }
+.cards.wide { grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); }

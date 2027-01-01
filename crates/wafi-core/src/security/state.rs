@@ -1,15 +1,19 @@
-//! Security state: rate-limit counters (fixed windows) and what the edge
-//! enforces: address and network bans, throttles, JA4 bans, flagged
+//! Security state: rate-limit buckets and event counters (both in tables of
+//! bounded size) and what the edge enforces: address and network bans, throttles, JA4 bans, flagged
 //! networks (ASNs) and the under-attack mode. Enforcement survives restarts
 //! through JSON files, and every change is announced on a broadcast channel
 //! (`changes`), which the XDP guard follows (`admin::enforcement_stream`).
 
 use super::ipset::client_key;
+use crate::ratelimit::{Buckets, MAX_KEYS, Rate};
+use std::borrow::Cow;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
+use wafi_common::cache::Cache;
 use wafi_common::cidr::IpNet;
 use wafi_common::current::CurrentOption;
 use wafi_common::sharded::ShardedMap;
@@ -156,15 +160,52 @@ pub enum Change {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hit {
-    /// Requests counted in the current window, including this one.
+    /// Events counted in the current window, including this one.
     pub count: u64,
     /// Seconds until the window resets.
     pub retry_after: u64,
 }
 
+/// Counter keys longer than this are kept as their start and their SHA-256,
+/// so that a request (a long path or header in a limit's `by`) cannot make
+/// an entry large. Longer than any kept as it is, so the two cannot collide.
+const MAX_KEY: usize = 128;
+
+fn bounded(key: &str) -> Cow<'_, str> {
+    if key.len() <= MAX_KEY {
+        return Cow::Borrowed(key);
+    }
+    let start = (0..=MAX_KEY / 2)
+        .rev()
+        .find(|&i| key.is_char_boundary(i))
+        .unwrap_or(0);
+    let digest = wafi_common::sha256::Sha256::digest(key);
+    let mut out = String::with_capacity(MAX_KEY + 1);
+    out.push_str(&key[..start]);
+    // Padded to one length: the start may be cut at a character.
+    out.extend(std::iter::repeat_n('~', MAX_KEY / 2 - start));
+    out.push('#');
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    Cow::Owned(out)
+}
+
 struct Window {
     end: u64,
     count: u64,
+    /// The count of the window before `end`'s.
+    previous: u64,
+}
+
+/// The events of the last `window_secs`, estimated from those of the
+/// current window and of the one before, as much of it as that span still
+/// covers: a threshold cannot be doubled by straddling a window's edge.
+fn sliding(current: u64, previous: u64, window_secs: u64, now: u64) -> u64 {
+    let left = window_secs - now % window_secs;
+    let carried = u128::from(previous) * u128::from(left) / u128::from(window_secs);
+    current.saturating_add(u64::try_from(carried).unwrap_or(u64::MAX))
 }
 
 /// What is persisted besides bans.
@@ -181,7 +222,11 @@ struct Persisted {
 }
 
 pub struct State {
-    counters: ShardedMap<String, Window>,
+    /// Events counted in fixed windows: strikes toward a ban, escalation,
+    /// behaviour detectors, and what is logged once.
+    windows: Cache<String, Arc<Mutex<Window>>>,
+    /// Rate limits' token buckets.
+    buckets: Buckets<String>,
     /// Client bans, by client key.
     bans: ShardedMap<IpAddr, Ban>,
     /// Number of entries in `bans` (checked on every request).
@@ -201,9 +246,15 @@ pub struct State {
     bans_file: Option<PathBuf>,
     enforcement_file: Option<PathBuf>,
     dirty: AtomicBool,
+    /// Counts the changes to the lists, so that a snapshot fetched from
+    /// Redis is not adopted over a change that arrived while it was fetched
+    /// (`generation`).
+    generation: AtomicU64,
     /// Handed over to a successor process: it owns the state file now.
     retired: AtomicBool,
     changes: tokio::sync::broadcast::Sender<Change>,
+    /// Window evictions already reported.
+    windows_reported: AtomicU64,
     /// Redis, when several instances share counters and enforcement.
     pub shared: Option<std::sync::Arc<super::shared::Shared>>,
 }
@@ -245,7 +296,8 @@ impl State {
             .as_ref()
             .map(|f| f.with_file_name("enforcement.json"));
         let state = Self {
-            counters: ShardedMap::new(),
+            windows: Cache::new(MAX_KEYS),
+            buckets: Buckets::new(MAX_KEYS),
             bans: ShardedMap::new(),
             ban_count: AtomicUsize::new(0),
             net_bans: ShardedMap::new(),
@@ -260,8 +312,10 @@ impl State {
             bans_file,
             enforcement_file,
             dirty: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
             retired: AtomicBool::new(false),
             changes: tokio::sync::broadcast::channel(4096).0,
+            windows_reported: AtomicU64::new(0),
             shared,
         };
         let now = now();
@@ -310,43 +364,120 @@ impl State {
         let _ = self.changes.send(change);
     }
 
+    /// Keys each of the tables of buckets and of windows keeps at most.
+    pub fn set_max_keys(&self, max_keys: u64) {
+        self.windows.set_capacity(max_keys);
+        self.buckets.set_max_keys(max_keys);
+    }
+
+    /// Keys dropped to make room since the last call: (rate limits', event
+    /// windows').
+    pub fn take_evictions(&self) -> (u64, u64) {
+        let total = self.windows.evictions();
+        let reported = self.windows_reported.swap(total, Ordering::Relaxed);
+        (
+            self.buckets.take_evictions(),
+            total.saturating_sub(reported),
+        )
+    }
+
+    /// Takes one request of `rate` for `key`: or, when none is left, the
+    /// seconds until one is. Shared between instances through Redis (on this
+    /// instance alone while it fails).
+    pub async fn take(&self, key: &str, rate: Rate) -> Result<(), u64> {
+        if rate.requests != 0
+            && let Some(shared) = &self.shared
+            && let Some(wait) =
+                super::shared::attempt(shared, "limit", shared.take(&bounded(key), rate)).await
+        {
+            return match wait {
+                0 => Ok(()),
+                micros => Err(micros.div_ceil(1_000_000)),
+            };
+        }
+        self.take_local(key, rate)
+    }
+
+    /// [`take`](Self::take) on this instance only (limits that need no
+    /// agreement, such as per-second throttles).
+    pub fn take_local(&self, key: &str, rate: Rate) -> Result<(), u64> {
+        // Nothing is allowed: no bucket to keep.
+        if rate.requests == 0 {
+            return Err(rate.window_secs.max(1));
+        }
+        self.buckets
+            .take(
+                bounded(key).as_ref(),
+                rate.interval_ns(),
+                rate.tolerance_ns(),
+            )
+            .map_err(|wait| wait.div_ceil(1_000_000_000).max(1))
+    }
+
     /// Count one event for `key` in a fixed window of `window_secs`.
     pub async fn hit(&self, key: &str, window_secs: u64) -> Hit {
         let now = now();
+        let window_secs = window_secs.max(1);
         if let Some(shared) = &self.shared {
-            let window_secs = window_secs.max(1);
             let window = now / window_secs;
-            if let Some(count) =
-                super::shared::attempt(shared, "count", shared.hit(key, window, window_secs)).await
+            if let Some((current, previous)) = super::shared::attempt(
+                shared,
+                "count",
+                shared.hit_sliding(&bounded(key), window, window_secs),
+            )
+            .await
             {
                 return Hit {
-                    count,
+                    count: sliding(current, previous, window_secs, now),
                     retry_after: ((window + 1) * window_secs).saturating_sub(now).max(1),
                 };
             }
         }
-        self.hit_at(key, window_secs, now)
+        self.count_at(key, window_secs, now, true)
     }
 
     /// [`hit`](Self::hit) on this instance only (counts that need no
-    /// agreement, such as per-second throttles).
+    /// agreement, such as what is logged once).
     pub fn hit_local(&self, key: &str, window_secs: u64) -> Hit {
         self.hit_at(key, window_secs, now())
     }
 
     fn hit_at(&self, key: &str, window_secs: u64, now: u64) -> Hit {
+        self.count_at(key, window_secs, now, false)
+    }
+
+    /// One event of `key` in its window; `slide` counts what of the window
+    /// before is within `window_secs` too.
+    fn count_at(&self, key: &str, window_secs: u64, now: u64, slide: bool) -> Hit {
         let window_secs = window_secs.max(1);
-        let mut entry = self
-            .counters
-            .entry(key.to_string())
-            .or_insert(Window { end: 0, count: 0 });
+        let key = bounded(key);
+        let window = self.windows.get(key.as_ref()).unwrap_or_else(|| {
+            self.windows.get_or_insert_with(key.into_owned(), 1, || {
+                Arc::new(Mutex::new(Window {
+                    end: 0,
+                    count: 0,
+                    previous: 0,
+                }))
+            })
+        });
+        let mut entry = window.lock().unwrap_or_else(PoisonError::into_inner);
         if now >= entry.end {
-            entry.end = (now / window_secs + 1) * window_secs;
+            let end = (now / window_secs + 1) * window_secs;
+            entry.previous = if end == entry.end + window_secs {
+                entry.count
+            } else {
+                0
+            };
+            entry.end = end;
             entry.count = 0;
         }
         entry.count += 1;
         Hit {
-            count: entry.count,
+            count: if slide {
+                sliding(entry.count, entry.previous, window_secs, now)
+            } else {
+                entry.count
+            },
             retry_after: entry.end.saturating_sub(now).max(1),
         }
     }
@@ -451,10 +582,12 @@ impl State {
     async fn ban_ban(&self, ban: Ban) -> Ban {
         let cidr = ban.network().to_string();
         self.insert_ban(ban.clone());
-        self.dirty.store(true, Ordering::Relaxed);
+        self.changed();
         self.announce(Change::Ban { cidr });
         if let Some(shared) = &self.shared {
-            super::shared::attempt(shared, "ban", shared.ban(&ban)).await;
+            shared
+                .share(super::shared::Message::Ban { ban: ban.clone() })
+                .await;
         }
         ban
     }
@@ -471,12 +604,13 @@ impl State {
         let mut removed = self.remove_ban(net, prefix_len.is_some()).is_some();
         if let Some(shared) = &self.shared {
             // Another instance may hold the ban even if this one does not.
-            removed |= super::shared::attempt(shared, "unban", shared.unban(net, prefix_len))
-                .await
-                .is_some();
+            let ip = net.addr();
+            removed |= shared
+                .share(super::shared::Message::Unban { ip, prefix_len })
+                .await;
         }
         if removed {
-            self.dirty.store(true, Ordering::Relaxed);
+            self.changed();
             self.announce(Change::Unban {
                 cidr: net.to_string(),
             });
@@ -539,13 +673,16 @@ impl State {
             requests_per_second: requests_per_second.max(1),
         };
         self.insert_throttle(throttle.clone());
-        self.dirty.store(true, Ordering::Relaxed);
+        self.changed();
         self.announce(Change::Throttle {
             cidr: client_net(ip).to_string(),
             connections_per_second: throttle.connections_per_second,
         });
         if let Some(shared) = &self.shared {
-            super::shared::attempt(shared, "throttle", shared.throttle(&throttle)).await;
+            let change = super::shared::Message::Throttle {
+                throttle: throttle.clone(),
+            };
+            shared.share(change).await;
         }
         throttle
     }
@@ -556,12 +693,12 @@ impl State {
             self.throttle_count.fetch_sub(1, Ordering::Relaxed);
         }
         if let Some(shared) = &self.shared {
-            removed |= super::shared::attempt(shared, "unthrottle", shared.unthrottle(ip))
-                .await
-                .is_some();
+            removed |= shared
+                .share(super::shared::Message::Unthrottle { ip })
+                .await;
         }
         if removed {
-            self.dirty.store(true, Ordering::Relaxed);
+            self.changed();
             self.announce(Change::Unthrottle {
                 cidr: client_net(ip).to_string(),
             });
@@ -599,9 +736,11 @@ impl State {
             reason: reason.chars().take(200).collect(),
         };
         self.ja4_bans.insert(ban.ja4.clone(), ban.clone());
-        self.dirty.store(true, Ordering::Relaxed);
+        self.changed();
         if let Some(shared) = &self.shared {
-            super::shared::attempt(shared, "ja4 ban", shared.ban_ja4(&ban)).await;
+            shared
+                .share(super::shared::Message::Ja4Ban { ban: ban.clone() })
+                .await;
         }
         ban
     }
@@ -609,12 +748,11 @@ impl State {
     pub async fn unban_ja4(&self, ja4: &str) -> bool {
         let mut removed = self.ja4_bans.remove(ja4).is_some();
         if let Some(shared) = &self.shared {
-            removed |= super::shared::attempt(shared, "ja4 unban", shared.unban_ja4(ja4))
-                .await
-                .is_some();
+            let change = super::shared::Message::Ja4Unban { ja4: ja4.into() };
+            removed |= shared.share(change).await;
         }
         if removed {
-            self.dirty.store(true, Ordering::Relaxed);
+            self.changed();
         }
         removed
     }
@@ -664,9 +802,11 @@ impl State {
         if self.asn_flags.insert(flag.asn, flag.clone()).is_none() {
             self.asn_flag_count.fetch_add(1, Ordering::Relaxed);
         }
-        self.dirty.store(true, Ordering::Relaxed);
+        self.changed();
         if let Some(shared) = &self.shared {
-            super::shared::attempt(shared, "asn flag", shared.flag_asn(&flag)).await;
+            shared
+                .share(super::shared::Message::Asn { flag: flag.clone() })
+                .await;
         }
         flag
     }
@@ -677,12 +817,10 @@ impl State {
             self.asn_flag_count.fetch_sub(1, Ordering::Relaxed);
         }
         if let Some(shared) = &self.shared {
-            removed |= super::shared::attempt(shared, "asn clear", shared.clear_asn(asn))
-                .await
-                .is_some();
+            removed |= shared.share(super::shared::Message::AsnClear { asn }).await;
         }
         if removed {
-            self.dirty.store(true, Ordering::Relaxed);
+            self.changed();
         }
         removed
     }
@@ -712,12 +850,9 @@ impl State {
     pub async fn set_under_attack(&self, mode: Option<UnderAttack>) {
         self.store_under_attack(mode.clone());
         if let Some(shared) = &self.shared {
-            super::shared::attempt(
-                shared,
-                "under attack",
-                shared.set_under_attack(mode.as_ref()),
-            )
-            .await;
+            shared
+                .share(super::shared::Message::UnderAttack { mode })
+                .await;
         }
     }
 
@@ -725,7 +860,7 @@ impl State {
         let was = self.under_attack().is_some();
         let now_on = mode.as_ref().is_some_and(|m| m.until > now());
         self.under_attack.store(mode.map(std::sync::Arc::new));
-        self.dirty.store(true, Ordering::Relaxed);
+        self.changed();
         if was != now_on {
             let factor = if now_on {
                 *self.syn_factor.lock().unwrap()
@@ -802,13 +937,51 @@ impl State {
                 }
             }
             Message::UnderAttack { mode } => self.store_under_attack(mode),
-            // Scores, policies, patches, and API contracts are handled by their modules.
+            // Scores, policies, patches, API contracts and script inventories
+            // are handled by their modules.
             Message::Score { .. }
             | Message::Policy { .. }
             | Message::Patches
-            | Message::ApiContract { .. } => {}
+            | Message::ApiContract { .. }
+            | Message::ClientScriptsCleared { .. } => {}
         }
+        self.changed();
+    }
+
+    /// The lists changed: to be persisted, and no older snapshot adopted.
+    fn changed(&self) {
         self.dirty.store(true, Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The number of changes to the lists so far. A snapshot fetched from
+    /// Redis while it moved may lack a change that arrived meanwhile (a ban
+    /// announced over pub/sub): `replace` would drop it until the next
+    /// sync.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// The shared lists from Redis (`fetch`), fetched while no change
+    /// reached this state. A change that arrived meanwhile (a ban announced
+    /// over pub/sub while the snapshot was in flight) is missing from that
+    /// snapshot, and `replace` would drop it until the next sync, up to 30
+    /// seconds unenforced; such a snapshot is fetched again. Up to three
+    /// tries; `None` when the fetch fails or changes kept arriving (the
+    /// next sync tries again).
+    pub async fn settled<F, Fut>(&self, mut fetch: F) -> Option<super::shared::Snapshot>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Option<super::shared::Snapshot>>,
+    {
+        for _ in 0..3 {
+            let before = self.generation();
+            let snapshot = fetch().await?;
+            if self.generation() == before {
+                return Some(snapshot);
+            }
+        }
+        None
     }
 
     /// Adopt the shared lists.
@@ -842,7 +1015,7 @@ impl State {
         if self.under_attack.load_full().as_deref() != shared.under_attack.as_ref() {
             self.store_under_attack(shared.under_attack);
         }
-        self.dirty.store(true, Ordering::Relaxed);
+        self.changed();
         self.announce(Change::Resync);
     }
 
@@ -860,7 +1033,9 @@ impl State {
     /// Drop expired windows and enforcement.
     pub fn sweep(&self) {
         let now = now();
-        self.counters.retain(|_, w| w.end > now);
+        self.windows
+            .retain(|_, w| w.lock().unwrap_or_else(PoisonError::into_inner).end > now);
+        self.buckets.sweep();
         let mut expired = Vec::new();
         self.bans.retain(|_, b| {
             let live = b.until > now;
@@ -904,7 +1079,7 @@ impl State {
             self.store_under_attack(None);
         }
         if !expired.is_empty() || before != self.ja4_bans.len() + self.asn_flags.len() {
-            self.dirty.store(true, Ordering::Relaxed);
+            self.changed();
         }
         for change in expired {
             self.announce(change);
@@ -985,6 +1160,65 @@ mod tests {
         );
     }
 
+    /// Ten events before a window's edge and ten after are nineteen or so
+    /// of the last minute, not ten.
+    #[test]
+    fn a_window_edge_does_not_double_a_threshold() {
+        let state = State::new(None);
+        let count = |at| state.count_at("k", 60, at, true).count;
+        for _ in 0..9 {
+            count(179);
+        }
+        assert_eq!(count(179), 10);
+        assert_eq!(count(180), 11);
+        assert_eq!(count(181), 11);
+        // Half the window later half of them are within the last minute.
+        assert_eq!(count(210), 8);
+        // Two windows later none are.
+        assert_eq!(count(300), 1);
+    }
+
+    /// Long keys (a long path or header) are kept at a bounded size and
+    /// still counted apart.
+    #[test]
+    fn long_keys_are_hashed() {
+        let state = State::new(None);
+        let a = format!("rule|{}a", "é".repeat(100_000));
+        let b = format!("rule|{}b", "é".repeat(100_000));
+        assert_eq!(bounded(&a).len(), MAX_KEY / 2 + 1 + 64);
+        assert!(bounded(&a).len() > MAX_KEY);
+        assert_ne!(bounded(&a), bounded(&b));
+        assert_eq!(bounded("rule|1"), "rule|1");
+        let rate = Rate::new(1, 3600);
+        assert!(state.take_local(&a, rate).is_ok());
+        assert!(state.take_local(&a, rate).is_err());
+        assert!(state.take_local(&b, rate).is_ok());
+        assert_eq!(state.hit_at(&a, 60, 0).count, 1);
+        assert_eq!(state.hit_at(&a, 60, 1).count, 2);
+        assert_eq!(state.hit_at(&b, 60, 1).count, 1);
+    }
+
+    #[test]
+    fn tables_are_bounded() {
+        let state = State::new(None);
+        state.set_max_keys(100);
+        for i in 0..5_000 {
+            state.hit_at(&format!("w{i}"), 60, 0);
+            let _ = state.take_local(&format!("b{i}"), Rate::new(1, 60));
+        }
+        assert!(state.windows.len() <= 100 && state.buckets.len() <= 100);
+        let (buckets, windows) = state.take_evictions();
+        assert!(buckets >= 4_900 && windows >= 4_900, "{buckets} {windows}");
+        assert_eq!(state.take_evictions(), (0, 0));
+    }
+
+    #[test]
+    fn a_zero_rate_takes_nothing() {
+        let state = State::new(None);
+        assert_eq!(state.take_local("k", Rate::new(0, 60)), Err(60));
+        assert!(state.buckets.is_empty());
+    }
+
     #[tokio::test]
     async fn bans_expire_and_persist() {
         let dir = wafi_common::scratch::Scratch::dir("wafi-state");
@@ -1012,6 +1246,100 @@ mod tests {
         state.ban(ip, 0, "expired").await;
         assert!(state.banned(ip).is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Every change to the lists moves the generation, local or from
+    /// another instance, so a sync does not adopt a snapshot of Redis
+    /// fetched before it (a ban announced over pub/sub while the snapshot
+    /// was in flight was dropped until the next sync).
+    #[tokio::test]
+    async fn changes_move_the_generation() {
+        let state = State::new(None);
+        let ip: IpAddr = "198.51.100.7".parse().unwrap();
+        let start = state.generation();
+        state.apply(super::super::shared::Message::Ban {
+            ban: Ban {
+                ip,
+                until: now() + 600,
+                created: now(),
+                reason: "shared".into(),
+                prefix_len: None,
+            },
+        });
+        let after_apply = state.generation();
+        assert!(after_apply > start);
+        assert!(state.unban(ip).await);
+        assert!(state.generation() > after_apply);
+        let before_read = state.generation();
+        let _ = state.snapshot();
+        assert!(state.banned(ip).is_none());
+        assert_eq!(state.generation(), before_read, "reading is no change");
+    }
+
+    /// The race the generation closes, step by step: a sync fetches the
+    /// shared lists; before the answer arrives, a ban comes in over pub/sub
+    /// (written to Redis after the fetch read it); the stale answer must not
+    /// be adopted, or the ban is gone until the next sync.
+    #[tokio::test]
+    async fn a_ban_arriving_during_a_sync_survives_it() {
+        let state = State::new(None);
+        let ip: IpAddr = "198.51.100.8".parse().unwrap();
+        let ban = Ban {
+            ip,
+            until: now() + 600,
+            created: now(),
+            reason: "shared".into(),
+            prefix_len: None,
+        };
+        let empty = || super::super::shared::Snapshot {
+            bans: vec![],
+            throttles: vec![],
+            ja4_bans: vec![],
+            asn_flags: vec![],
+            under_attack: None,
+        };
+        // Without the check: the stale snapshot drops the ban.
+        state.apply(super::super::shared::Message::Ban { ban: ban.clone() });
+        state.replace(empty());
+        assert!(state.banned(ip).is_none(), "the race this test is about");
+
+        let fetches = std::cell::Cell::new(0);
+        let snapshot = state
+            .settled(|| {
+                fetches.set(fetches.get() + 1);
+                let first = fetches.get() == 1;
+                if first {
+                    // The ban arrives while the first fetch is in flight.
+                    state.apply(super::super::shared::Message::Ban { ban: ban.clone() });
+                }
+                let mut snapshot = empty();
+                if !first {
+                    snapshot.bans.push(ban.clone());
+                }
+                std::future::ready(Some(snapshot))
+            })
+            .await
+            .expect("settles on the second fetch");
+        assert_eq!(fetches.get(), 2, "the stale snapshot is fetched again");
+        state.replace(snapshot);
+        assert_eq!(state.banned(ip).unwrap().reason, "shared");
+
+        // Changes that never stop: no snapshot is adopted.
+        let mut n = 0u8;
+        let none = state
+            .settled(|| {
+                n += 1;
+                state.apply(super::super::shared::Message::Unban {
+                    ip,
+                    prefix_len: None,
+                });
+                state.apply(super::super::shared::Message::Ban { ban: ban.clone() });
+                std::future::ready(Some(empty()))
+            })
+            .await;
+        assert!(none.is_none());
+        assert_eq!(n, 3);
+        assert!(state.banned(ip).is_some());
     }
 
     #[tokio::test]

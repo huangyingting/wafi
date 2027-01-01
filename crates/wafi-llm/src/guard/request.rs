@@ -5,12 +5,13 @@ use wafi_common::json::Value;
 use super::content_safety;
 use super::cross_scan::scan_cross_segment_spans;
 use super::detectors::{self, Finding};
+use super::encoded;
 use super::injection_model::{self, Verdict};
 use super::schema::*;
 use super::{Blocked, LlmGuard, Mode, Report, unescape_json_with_map};
 
 impl LlmGuard {
-    fn has_input_guards(&self) -> bool {
+    pub(super) fn has_input_guards(&self) -> bool {
         !self.input.is_empty()
             || self.injection != Mode::Off
             || self.injection_model.is_some()
@@ -445,6 +446,10 @@ impl LlmGuard {
         let mut all_transcript: Vec<String> = Vec::new();
         let mut all_cross_segments: Vec<String> = Vec::new();
         let mut model_texts: Vec<String> = Vec::new();
+        // Tool results, for the model of their own (when configured), and
+        // how many entries of the transcript and documents are theirs.
+        let mut tool_texts: Vec<String> = Vec::new();
+        let mut tool_entries = 0usize;
         let has_fim = json.as_object().is_some_and(|fields| {
             matches!(
                 fields.get("prompt"),
@@ -723,9 +728,17 @@ impl LlmGuard {
                             }
                             all_cross_segments.extend(msg_cross_segments);
                             if !combined.is_empty() {
-                                model_texts.push(combined.clone());
+                                let tool_result = self.tool_model.is_some()
+                                    && matches!(role.as_str(), "tool" | "function");
+                                let judged = if tool_result {
+                                    tool_entries += 1;
+                                    &mut tool_texts
+                                } else {
+                                    &mut model_texts
+                                };
+                                judged.push(combined.clone());
                                 if let Some(extra) = &msg_spaced_extra {
-                                    model_texts.push(extra.clone());
+                                    judged.push(extra.clone());
                                     all_cross_segments.push(extra.clone());
                                 }
                                 let cs_entry = match msg_spaced_extra {
@@ -1117,6 +1130,8 @@ impl LlmGuard {
             }
         }
 
+        // Up to here each text is one part of the request; joins follow.
+        let parts = model_texts.len();
         let combined_users = if user_texts.len() > 1 {
             let s = user_texts.join("\n\n");
             self.scan_readonly_text(&s, &mut report, &mut blocked);
@@ -1132,7 +1147,11 @@ impl LlmGuard {
             let s = all_transcript.join("\n\n");
             if combined_users.as_deref() != Some(s.as_str()) {
                 self.scan_readonly_text(&s, &mut report, &mut blocked);
-                model_texts.push(s.clone());
+                if all_transcript.len() == tool_entries {
+                    tool_texts.push(s.clone());
+                } else {
+                    model_texts.push(s.clone());
+                }
             }
             if blocked.is_none() && all_cross_segments.len() > 1 {
                 self.scan_input_cross_segments(&all_cross_segments, &mut report, &mut blocked);
@@ -1147,7 +1166,38 @@ impl LlmGuard {
                 && combined_users.as_deref() != Some(combined_docs.as_str())
             {
                 self.scan_readonly_text(&combined_docs, &mut report, &mut blocked);
-                model_texts.push(combined_docs);
+                if documents.len() == tool_entries {
+                    tool_texts.push(combined_docs);
+                } else {
+                    model_texts.push(combined_docs);
+                }
+            }
+        }
+
+        // Instructions sent encoded are judged as plain ones are.
+        let (mut encoded, tool_encoded) =
+            if self.injection != Mode::Off || self.injection_model.is_some() {
+                (
+                    encoded::decoded_runs(&model_texts),
+                    encoded::decoded_runs(&tool_texts),
+                )
+            } else {
+                Default::default()
+            };
+        // A run the joins repeat out of a tool result alone is the tool
+        // model's to judge.
+        if !tool_encoded.is_empty() {
+            let own = encoded::decoded_runs(&model_texts[..parts]);
+            encoded.retain(|run| own.contains(run) || !tool_encoded.contains(run));
+        }
+        if self.injection != Mode::Off {
+            for run in encoded.iter().chain(&tool_encoded) {
+                for name in self.injections.check(run) {
+                    report.add(self.injection, &format!("injection_encoded:{name}"));
+                    if self.injection == Mode::Block {
+                        blocked.get_or_insert_with(|| "prompt injection".into());
+                    }
+                }
             }
         }
 
@@ -1160,7 +1210,8 @@ impl LlmGuard {
         }
 
         if let Some(model) = &self.injection_model {
-            if model_texts.len() > injection_model::InjectionModel::MAX_TEXTS_PER_REQUEST {
+            let texts = model_texts.len() + tool_texts.len();
+            if texts > injection_model::InjectionModel::MAX_TEXTS_PER_REQUEST {
                 report.add(model.config.mode, "injection_model_limit_exceeded");
                 if model.config.mode == Mode::Block {
                     return Err(Blocked {
@@ -1170,10 +1221,55 @@ impl LlmGuard {
                     });
                 }
             } else {
-                for verdict in model.check_all_for(&model_texts, client).await {
+                // Each model judges its texts, and their decoded runs as one
+                // text with a window budget of its own, so runs never push the
+                // plain texts over theirs; runs a model would skip are left
+                // out, so that they cannot make it skip the rest.
+                let join = |runs: &[String]| {
+                    runs.iter()
+                        .filter(|r| {
+                            injection_model::prepare_for_scoring(r, model.config.latin_only)
+                                .is_some()
+                        })
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                let decoded = [join(&encoded)];
+                let tool_decoded = [join(&tool_encoded)];
+                let mut calls = Vec::new();
+                let mut judged = Vec::new();
+                let jobs = [
+                    (Some(model), &model_texts, &decoded),
+                    (self.tool_model.as_ref(), &tool_texts, &tool_decoded),
+                ];
+                for (of_tool, (judge, texts, decoded)) in jobs.into_iter().enumerate() {
+                    let Some(judge) = judge else { continue };
+                    if !texts.is_empty() {
+                        calls.push(judge.check_all_for(texts.as_slice(), client));
+                        judged.push((of_tool > 0, false));
+                    }
+                    if !decoded[0].is_empty() {
+                        calls.push(judge.check_all_for(decoded.as_slice(), client));
+                        judged.push((of_tool > 0, true));
+                    }
+                }
+                let verdicts = wafi_common::future::join_all(calls).await;
+                for ((of_tool, from_encoded), verdict) in judged
+                    .into_iter()
+                    .zip(verdicts)
+                    .flat_map(|(by, v)| v.into_iter().map(move |v| (by, v)))
+                {
                     match verdict {
+                        // (Both models hold the same settings.)
                         Verdict::Score(p) if model.is_injection(p) => {
-                            report.add(model.config.mode, "injection_model");
+                            let kind = match (of_tool, from_encoded) {
+                                (false, false) => "injection_model",
+                                (false, true) => "injection_model_encoded",
+                                (true, false) => "injection_model_tool",
+                                (true, true) => "injection_model_tool_encoded",
+                            };
+                            report.add(model.config.mode, kind);
                             if model.config.mode == Mode::Block {
                                 return Err(Blocked {
                                     status: 400,

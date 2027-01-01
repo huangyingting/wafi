@@ -197,13 +197,26 @@ def protx_tables(card, run):
             ("cases failed", {e: r["failed"] for e, r in h3.items()}),
         ], f"of {next(iter(h3.values()))['examples']}", False, "h3spec.jsonl",
             "nginx: Ubuntu's 1.24 has no HTTP/3")
-    gd = {("nginx" if r["transducer"] == "nginx_proxy" else r["transducer"]): r for r in load(run, "garden.jsonl")}
+    # One line a transducer and seed (garden_fuzz.py): summed; where every
+    # finding was sent again, only those that reproduced count.
+    gd = collections.defaultdict(collections.Counter)
+    for r in load(run, "garden.jsonl"):
+        if r.get("kind") in ("garden", "garden-confirm-total"):
+            name = "nginx" if r["transducer"] == "nginx_proxy" else r["transducer"]
+            gd[name].update({k: v for k, v in r.items() if isinstance(v, int) and k not in ("seed", "iterations")})
+            if r["kind"] == "garden-confirm-total":
+                gd[name]["confirmed_run"] = 1
     if gd:
+        def count(c, raw, confirmed):
+            if c["confirmed_run"] or any(v["confirmed_run"] for v in gd.values()):
+                return c[confirmed] + c[confirmed + "_group"]
+            return c[raw] + c[raw + "_group"]
         card.table("3. Protocol correctness", "C7 HTTP Garden differential fuzzing", [
-            ("forwarded streams the origins disagree about", {e: r["split"] for e, r in gd.items()}),
-            ("forwarded streams every origin rejects", {e: r["invalid_forwarded"] for e, r in gd.items()}),
-        ], f"of {next(iter(gd.values()))['tried']} mutated streams", False, "garden.jsonl",
-            "Envoy (Bazel source build) and Caddy are not Garden targets")
+            ("forwarded streams the origins disagree about", {e: count(c, "split", "confirmed_split") for e, c in gd.items()}),
+            ("forwarded streams every origin rejects",
+             {e: count(c, "invalid_forwarded", "confirmed_invalid") for e, c in gd.items()}),
+        ], f"of {max(c['tried'] + c['tried_group'] for c in gd.values())} mutated streams", False, "garden.jsonl",
+            "Findings count once, when they reproduce sent alone")
     sg = collections.defaultdict(dict)
     for r in load(run, "smuggler.jsonl"):
         sg[f"{r['config']}: potential desyncs"][base(r["engine"])] = r["potential_clte"] + r["potential_tecl"]
@@ -214,14 +227,21 @@ def protx_tables(card, run):
                    "Timing-based; potential desyncs are checked by hand before they count")
     sl = collections.defaultdict(dict)
     sl99 = collections.defaultdict(dict)
+    slc = collections.defaultdict(dict)
     for r in load(run, "slowhttp.jsonl"):
         sl[r["attack"]][base(r["engine"])] = r["legit_rps"]
         sl99[r["attack"]][base(r["engine"])] = round(r["legit_p99_us"] / 1000, 1) if r.get("legit_p99_us") else None
+        a = r.get("attacker") or {}
+        if "all_closed_s" in a:
+            slc[r["attack"]][base(r["engine"])] = a["all_closed_s"]
     if sl:
         card.table("4. Resilience", "R6 slowhttptest: legitimate requests served during the attack",
                    sorted(sl.items()), "of 100/s wanted", True, "slowhttp.jsonl")
         card.table("4. Resilience", "R6 slowhttptest: legitimate p99 during the attack",
                    sorted(sl99.items()), "ms", False, "slowhttp.jsonl")
+    if slc:
+        card.table("4. Resilience", "R6 slowhttptest: seconds until the proxy had closed every attack connection",
+                   sorted(slc.items()), "s", False, "slowhttp.jsonl", "-: some still open at the end of the window")
     gs = load(run, "guardsets.jsonl")
     if gs:
         rows, fprs = [], []

@@ -16,6 +16,8 @@ How it fits with the other performance documents:
   replacing third-party crates.
 - [benchmarks/proxy-results.md](../benchmarks/proxy-results.md): the current
   results against nginx, HAProxy, Envoy and Caddy.
+- [gateway.md, Overload protection](../gateway.md#overload-protection): what
+  the gateway does when it runs short of CPU, memory or descriptors.
 
 **How to read it.** Each section opens with a summary: the question, the
 method, the result and the decision. The details follow. Sections 0–21
@@ -69,9 +71,9 @@ the current code.
 | --- | --- |
 | req/s | proxied requests per second, the load generator's count |
 | CPU µs a request | the proxy's busy CPU time divided by the requests it served; "user" counts only user-space time |
-| the first bench | three Azure VMs created by `scripts/perf/xdp/rig.sh` and driven by `scripts/perf/xdp/run.py` (§0); used for §0–§16 |
+| the first bench | three Azure VMs created by `rig.sh` and driven by `run.py` (§0; both since replaced by rig jobs); used for §0–§16 |
 | the local pinned rig | one Linux host, with the backend, the proxy and the load generator pinned to separate cores (§17); used for §17–§21 |
-| a rig | three Azure Spot VMs (proxy D4s_v5 with 4 vCPUs, client D16s_v5, backend D8s_v5) created by `scripts/perf/proxies/up.sh`; several exist, numbered by `RIG=n` ([build-and-rigs.md](../development/build-and-rigs.md), [scripts/perf/proxies/README.md](../../scripts/perf/proxies/README.md)); used from §22 on. A/B comparisons run both sides on one rig |
+| a rig | three Azure Spot VMs (proxy D4s_v5 with 4 vCPUs, client D16s_v5, backend D8s_v5; now the machine scheduler's `rig` class, created for a job: [machines.md](../development/machines.md), [scripts/perf/proxies/README.md](../../scripts/perf/proxies/README.md)); used from §22 on. A/B comparisons run both sides on one rig |
 | the build VM | the 48-core Azure Spot VM where the project is built, tested and run under callgrind ([build-and-rigs.md](../development/build-and-rigs.md)) |
 | callgrind | valgrind's tool that counts executed instructions exactly, unaffected by machine load |
 | `alloc_per_request` | an example program (`crates/wafi-gateway/examples/alloc_per_request.rs`) that runs the gateway in process on one current-thread runtime and counts instructions (under callgrind) and allocations per request. Modes: `plain`, `tls`, `tls-new`, `h2`, `waf-get`, `waf-json`, `waf-sites`, `waf-large`; `UPSTREAM=nginx` makes its upstream answer with nginx's response fields |
@@ -118,8 +120,8 @@ and the `http` crate; the lessons name the code as it was.*
   * Each run has a 5 s warm-up, then 30 s measured.
   * The gateway's CPU is logged every second and matched to each run's
     time window.
-* **No SSH.** Everything runs through `az vm run-command`
-  (`scripts/perf/xdp/run.py`). Binaries travel through a storage account with
+* **No SSH.** Everything ran through `az vm run-command`
+  (`run.py`, since removed). Binaries travel through a storage account with
   Entra-only access and short user-delegation SAS URLs. (The later rigs,
   §22 on, are reached by SSH on private addresses.)
 
@@ -156,7 +158,7 @@ thread holding everything up. Something made every handshake wait (§2).
 > groups clients send shares for: 1,482 → 7,675 new connections/s.
 >
 > **Decision.** Adopted: the server offers X25519MLKEM768, X25519 and
-> P-256 (`edge::server_provider` in `crates/wafi-core/src/edge.rs`),
+> P-256 (`edge::server_provider` in `crates/wafi-core/src/edge/tls.rs`),
 > pinned by a unit test.
 
 **Finding it.**
@@ -716,7 +718,7 @@ peer IP, request id and upstream pool key.
    §7.6.1 and those `Connection` names while building the map, instead of
    inserting and then removing them (`send_proxied`).
 3. **Per-connection header scratch, and a `Copy` pool key
-   (`wafi-http/src/client/h1.rs`, `server/h1.rs`).** Each pooled upstream
+   (`wafi-http/src/client/h1/conn.rs`, `server/h1.rs`).** Each pooled upstream
    connection keeps its parsed-header vector across requests; the pool key
    is a pair of numeric ids instead of a cloned `(String, u16)` on every
    checkout; the slow-client header deadline is armed only when a read
@@ -1599,8 +1601,7 @@ run; 11 minutes in all for musl PGO, against one release build.
 binary with other features: it needs its own training, which
 `pgo-train.sh` can do once it takes the binary's configuration; the
 release builds it without PGO); BOLT for the release (an `llvm-bolt`
-outside the Alpine container); an aarch64 release package (train on an Arm
-machine).
+outside the Alpine container).
 
 ### 28. String functions for the static release: wafi-mem (2026-12-29)
 

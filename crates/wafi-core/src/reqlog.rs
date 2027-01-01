@@ -45,18 +45,27 @@ pub struct RequestRecord {
 #[derive(Clone)]
 pub struct RequestLog {
     tx: Option<mpsc::Sender<RequestRecord>>,
+    /// The OTLP exporter's queue.
+    export: Option<mpsc::Sender<RequestRecord>>,
+    /// `request_log_sample`.
+    sample: f64,
     dropped: wafi_common::metrics::IntCounter,
     /// Extension fields every record carries (null when not set), so the
     /// log has one shape.
     defaults: Arc<std::sync::RwLock<wafi_common::json::Map>>,
+    /// `[security.redact]`.
+    redactor: Option<Arc<crate::security::audit::Redactor>>,
 }
 
 impl RequestLog {
     pub fn disabled(dropped: wafi_common::metrics::IntCounter) -> Self {
         Self {
             tx: None,
+            export: None,
+            sample: 1.0,
             dropped,
             defaults: Default::default(),
+            redactor: None,
         }
     }
 
@@ -95,9 +104,29 @@ impl RequestLog {
         });
         Ok(Self {
             tx: Some(tx),
-            dropped,
-            defaults: Default::default(),
+            ..Self::disabled(dropped)
         })
+    }
+
+    /// Also hand records to `export`, and log `sample` of the unremarkable
+    /// ones only.
+    pub(crate) fn exporting(
+        mut self,
+        export: Option<mpsc::Sender<RequestRecord>>,
+        sample: f64,
+    ) -> Self {
+        self.export = export;
+        self.sample = sample;
+        self
+    }
+
+    /// Redact records as `[security.redact]` says too.
+    pub(crate) fn redacting(
+        mut self,
+        redactor: Option<Arc<crate::security::audit::Redactor>>,
+    ) -> Self {
+        self.redactor = redactor;
+        self
     }
 
     /// Fields every record gets unless set (an extension's, null or false).
@@ -107,12 +136,24 @@ impl RequestLog {
 
     /// Whether records are written (callers may skip building them).
     pub fn enabled(&self) -> bool {
-        self.tx.is_some()
+        self.tx.is_some() || self.export.is_some()
     }
 
     pub fn record(&self, mut record: RequestRecord) {
-        if self.tx.is_none() {
+        if !self.enabled() {
             return;
+        }
+        if self.sample < 1.0 && unremarkable(&record) && wafi_common::rand::f64() >= self.sample {
+            return;
+        }
+        // Here, so that every producer's is covered.
+        if let std::borrow::Cow::Owned(endpoint) =
+            crate::security::audit::redacted_path_with(&record.endpoint, self.redactor.as_deref())
+        {
+            record.endpoint = endpoint;
+        }
+        if let (Some(redactor), Some(agent)) = (&self.redactor, &mut record.user_agent) {
+            redactor.scrub(agent);
         }
         for (key, value) in self.defaults.read().unwrap().iter() {
             record
@@ -120,12 +161,26 @@ impl RequestLog {
                 .entry(key.clone())
                 .or_insert_with(|| value.clone());
         }
+        if let Some(export) = &self.export
+            && export.try_send(record.clone()).is_err()
+        {
+            self.dropped.inc();
+        }
         if let Some(tx) = &self.tx
             && tx.try_send(record).is_err()
         {
             self.dropped.inc();
         }
     }
+}
+
+/// A request sampling may leave out: completed, below 400, with no WAF match
+/// or security refusal.
+fn unremarkable(record: &RequestRecord) -> bool {
+    record.status < 400
+        && record.outcome == "completed"
+        && record.waf.is_none()
+        && record.security.is_none()
 }
 
 /// Write a `RequestRecord` as compact JSON directly into `buf`, bypassing
@@ -251,6 +306,31 @@ fn write_u64(buf: &mut Vec<u8>, mut n: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn secret_path_parameters_are_not_logged() {
+        let dir = wafi_common::scratch::Scratch::dir("wafi-reqlog");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("requests.jsonl");
+        let metrics = crate::metrics::Metrics::new();
+        let log = RequestLog::spawn(path.clone(), metrics.log_dropped.clone()).unwrap();
+        log.record(RequestRecord {
+            endpoint: "a.test/app;jsessionid=S3CR3T/x;v=2".into(),
+            ..Default::default()
+        });
+        for _ in 0..500 {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            if text.ends_with('\n') {
+                assert!(
+                    text.contains(r#""endpoint":"a.test/app;jsessionid=[redacted]/x;v=2""#),
+                    "{text}"
+                );
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("nothing was logged");
+    }
 
     #[test]
     fn direct_json_writer_matches_the_serde_writer() {

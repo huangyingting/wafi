@@ -3,6 +3,8 @@
 //! Computed once per value (or decoded variant) so each language analyser can
 //! rule out non-plausible inputs in a few bitwise instructions.
 
+use wafi_common::find;
+
 /// Bit flags for byte classes relevant to semantic prefiltering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -138,7 +140,11 @@ pub struct ByteProfile {
 fn mask_of(bytes: &[u8]) -> u32 {
     let mut mask = 0u32;
     for chunk in bytes.chunks(64) {
-        for &b in chunk {
+        let (eights, rest) = chunk.as_chunks::<8>();
+        for e in eights {
+            mask |= e.iter().fold(0, |m, &b| m | TABLE[b as usize]);
+        }
+        for &b in rest {
             mask |= TABLE[b as usize];
         }
         if mask == ALL_BITS {
@@ -268,106 +274,6 @@ impl ByteProfile {
     }
 }
 
-/// Verified check for genuine binary uploads (PNG, JPEG, GZIP, ZIP, PDF, or
-/// sustained binary control-byte streams across both head and tail).
-///
-/// Unlike a naive 4-byte magic prefix check (which an attacker could trivially
-/// forge by prepending `%PDF-` or `PK\x03\x04` before a SQL/Shell payload),
-/// every format check requires structural header/trailer invariants and minimum
-/// payload length, and the control-byte fallback checks both head and tail so
-/// prepending 50 bytes of `\x01` cannot exempt a trailing text payload.
-/// Excludes NUL from the density count so UTF-16 NUL-interleaved ASCII attacks
-/// are never classified as binary.
-pub(crate) fn is_verified_binary(input: &[u8], profile: &ByteProfile) -> bool {
-    if input.len() >= 33
-        && input.starts_with(b"\x89PNG\r\n\x1a\n")
-        && input[8..12] == [0, 0, 0, 13]
-        && &input[12..16] == b"IHDR"
-    {
-        return true;
-    }
-    if input.len() >= 64
-        && input.starts_with(b"\xff\xd8\xff")
-        && matches!(input[3], 0xe0..=0xef | 0xdb | 0xc0 | 0xc2 | 0xfe)
-        && has_binary_byte_density(&input[4..input.len().min(512)], 15)
-    {
-        return true;
-    }
-    if input.len() >= 32
-        && input.starts_with(b"\x1f\x8b\x08")
-        && (input[3] & 0xe0) == 0
-        && has_binary_byte_density(&input[10..input.len().min(512)], 15)
-    {
-        return true;
-    }
-    if input.len() >= 64
-        && input.starts_with(b"PK\x03\x04")
-        && matches!(u16::from_le_bytes([input[8], input[9]]), 0 | 8)
-    {
-        let fname_len = u16::from_le_bytes([input[26], input[27]]) as usize;
-        if (1..=256).contains(&fname_len)
-            && 30 + fname_len <= input.len()
-            && (input
-                .windows(4)
-                .any(|w| w == b"PK\x01\x02" || w == b"PK\x05\x06")
-                || has_binary_byte_density(&input[30..input.len().min(512)], 20))
-        {
-            return true;
-        }
-    }
-    if input.len() >= 64
-        && (input.starts_with(b"%PDF-1.") || input.starts_with(b"%PDF-2."))
-        && input[7].is_ascii_digit()
-        && matches!(input[8], b'\r' | b'\n')
-        && (input.windows(5).any(|w| w == b"%%EOF")
-            || (input.windows(4).any(|w| w == b" obj") && input.windows(6).any(|w| w == b"endobj")))
-    {
-        return true;
-    }
-    if !profile.has(ByteClass::Control) || input.len() < 256 {
-        return false;
-    }
-    let head = &input[..input.len().min(512)];
-    let tail = &input[input.len().saturating_sub(512)..];
-    has_non_nul_control_density(head, 20) && has_non_nul_control_density(tail, 20)
-}
-
-/// The exemption a verified binary may claim (#159): its findings below
-/// `High` are dropped, but a `High` finding is kept. Every structure
-/// `is_verified_binary` checks can be written by an attacker in front of a
-/// text payload, so it may lower noise, never hide a complete attack.
-#[inline]
-pub(crate) fn binary_policy(
-    finding: Option<crate::Finding>,
-    is_binary: bool,
-) -> Option<crate::Finding> {
-    finding.filter(|f| !is_binary || f.tier == crate::Tier::High)
-}
-
-#[inline]
-fn has_non_nul_control_density(sample: &[u8], pct: usize) -> bool {
-    if sample.is_empty() {
-        return false;
-    }
-    let ctl = sample
-        .iter()
-        .filter(|&&b| (b > 0 && b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n')) || b == 0x7f)
-        .count();
-    ctl * 100 >= sample.len() * pct
-}
-
-#[inline]
-fn has_binary_byte_density(sample: &[u8], pct: usize) -> bool {
-    if sample.is_empty() {
-        return false;
-    }
-    let bin = sample
-        .iter()
-        .filter(|&&b| (b > 0 && b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n')) || b >= 0x7f)
-        .count();
-    bin * 100 >= sample.len() * pct
-}
-
 /// Measure whether `sample` exhibits dense high-entropy non-language symbol
 /// soup (such as encrypted bot-telemetry / Akamai `sensor_data`).
 fn is_symbol_soup(sample: &[u8]) -> bool {
@@ -413,67 +319,99 @@ fn is_symbol_soup(sample: &[u8]) -> bool {
     mask.count_ones() >= 9 && syms * 100 >= sample.len() * 16 && spaces * 6 <= sample.len()
 }
 
-/// Localized check for dense encrypted telemetry noise around a candidate match
-/// `span`.
-///
-/// Unlike a global prefix check (which an attacker can forge by prepending or
-/// appending 56 bytes of punctuation soup to a real payload), this requires
-/// either the matched span itself to be symbol soup OR dense symbol soup on
-/// BOTH sides immediately framing the candidate span.
+/// Whether the match at `span` is itself dense encrypted-telemetry noise.
+/// What surrounds it is not asked: an attacker writes that.
 pub(crate) fn has_local_telemetry_noise(slice: &[u8], span: std::ops::Range<usize>) -> bool {
     let start = span.start.min(slice.len());
     let end = span.end.min(slice.len()).max(start);
-    if is_symbol_soup(&slice[start..end]) {
-        return true;
-    }
-    let left_start = start.saturating_sub(96);
-    let right_end = (end + 96).min(slice.len());
-    is_symbol_soup(&slice[left_start..start]) && is_symbol_soup(&slice[end..right_end])
+    is_symbol_soup(&slice[start..end])
 }
 
 /// Case-insensitive (ASCII) substring search; `None` for an empty needle.
-/// Candidates are found by the needle's first byte in either case, eight
-/// bytes at a time (SWAR), so the full compare runs only where it can
-/// match. Shared by every analyser: one implementation, one cost.
+/// Candidates are found by the needle's first byte in either case, a vector
+/// at a time (`wafi_common::find`), so the full compare runs only where it
+/// can match. Shared by every analyser: one implementation, one cost.
 pub(crate) fn find_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let n = needle.len();
     if n == 0 || haystack.len() < n {
         return None;
     }
     let rest = &needle[1..];
-    let last = haystack.len() - n;
-    let mut from = 0usize;
-    while let Some(i) = find_byte_ci(&haystack[from..=last], needle[0]) {
-        let at = from + i;
+    let mut missed = 0usize;
+    for at in either_case(needle[0], &haystack[..=haystack.len() - n]) {
         if haystack[at + 1..at + n].eq_ignore_ascii_case(rest) {
             return Some(at);
         }
-        from = at + 1;
-        if from > last {
-            break;
+        missed += 1;
+        if n > 1 && first_byte_too_common(missed, at) {
+            return find_ci_by_pair(haystack, needle, at + 1);
         }
     }
     None
 }
 
-/// First position of `b` in either ASCII case.
+/// Whether `missed` candidates in `passed` bytes are too many: restarting the
+/// vector search at each then costs more than another way of finding them.
 #[inline]
-fn find_byte_ci(hay: &[u8], b: u8) -> Option<usize> {
-    let lower = b.to_ascii_lowercase();
-    let upper = b.to_ascii_uppercase();
-    let (pl, pu) = (SWAR_LO * lower as u64, SWAR_LO * upper as u64);
-    let mut i = 0usize;
-    while i + 8 <= hay.len() {
-        let w = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap());
-        if swar_has(w, pl) | swar_has(w, pu) != 0 {
-            break;
+fn first_byte_too_common(missed: usize, passed: usize) -> bool {
+    missed > 8 + passed / 128
+}
+
+/// [`find_ci`] from `from` on (`needle` of two bytes or more), comparing its
+/// first byte and a second, rarer one at 32 positions a round.
+fn find_ci_by_pair(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    const W: usize = 32;
+    let n = needle.len();
+    let positions = haystack.len() - n + 1;
+    let second = (1..n)
+        .rev()
+        .min_by_key(|&i| commonness(needle[i]))
+        .expect("two bytes or more");
+    let fold = |b: u8| {
+        if b.is_ascii_alphabetic() {
+            (b | 0x20, 0x20)
+        } else {
+            (b, 0)
         }
-        i += 8;
+    };
+    let (a, fold_a) = fold(needle[0]);
+    let (b, fold_b) = fold(needle[second]);
+    let pair = |x: u8, y: u8| u8::from((x | fold_a) == a) & u8::from((y | fold_b) == b);
+    let matches = |p: usize| haystack[p..p + n].eq_ignore_ascii_case(needle);
+    let mut at = from;
+    while at + W <= positions {
+        let first: &[u8; W] = haystack[at..at + W].try_into().expect("W bytes");
+        let other: &[u8; W] = haystack[at + second..at + second + W]
+            .try_into()
+            .expect("W bytes");
+        let mut any = 0u8;
+        for k in 0..W {
+            any |= pair(first[k], other[k]);
+        }
+        if any != 0
+            && let Some(k) = (0..W).find(|&k| pair(first[k], other[k]) != 0 && matches(at + k))
+        {
+            return Some(at + k);
+        }
+        at += W;
     }
-    hay[i..]
-        .iter()
-        .position(|&c| c == lower || c == upper)
-        .map(|p| i + p)
+    (at..positions).find(|&p| matches(p))
+}
+
+/// How common a byte is in text and traffic, roughly.
+fn commonness(b: u8) -> u8 {
+    match b.to_ascii_lowercase() {
+        b' ' | b'e' | b't' | b'a' | b'o' | b'i' | b'n' | b's' | b'r' => 3,
+        b'h' | b'l' | b'd' | b'c' | b'u' | b'm' | b'p' => 2,
+        b'a'..=b'z' | b'0'..=b'9' => 1,
+        _ => 0,
+    }
+}
+
+/// The positions of `b` in either ASCII case.
+#[inline]
+fn either_case(b: u8, hay: &[u8]) -> find::Positions<'_, 2> {
+    find::byte2_iter(b.to_ascii_lowercase(), b.to_ascii_uppercase(), hay)
 }
 
 const SWAR_LO: u64 = 0x0101_0101_0101_0101;
@@ -487,42 +425,44 @@ fn swar_has(w: u64, p: u64) -> u64 {
     x.wrapping_sub(SWAR_LO) & !x & SWAR_HI
 }
 
-/// First position of `b`, eight bytes at a time.
+/// First position of a byte `table` holds, the table read eight bytes a
+/// round.
 #[inline]
-pub(crate) fn find_byte(hay: &[u8], b: u8) -> Option<usize> {
-    let p = SWAR_LO * b as u64;
-    let mut i = 0usize;
-    while i + 8 <= hay.len() {
-        let w = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap());
-        if swar_has(w, p) != 0 {
-            break;
-        }
-        i += 8;
-    }
-    hay[i..].iter().position(|&c| c == b).map(|p| i + p)
-}
-
-/// First position of `a` or `b`, eight bytes at a time.
-#[inline]
-pub(crate) fn find_byte2(hay: &[u8], a: u8, b: u8) -> Option<usize> {
-    let (pa, pb) = (SWAR_LO * a as u64, SWAR_LO * b as u64);
-    let mut i = 0usize;
-    while i + 8 <= hay.len() {
-        let w = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap());
-        if swar_has(w, pa) | swar_has(w, pb) != 0 {
+pub(crate) fn position_in(table: &[bool; 256], hay: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while let Some(chunk) = hay.get(i..i + 8) {
+        if chunk
+            .iter()
+            .fold(false, |any, &b| any | table[usize::from(b)])
+        {
             break;
         }
         i += 8;
     }
     hay[i..]
         .iter()
-        .position(|&c| c == a || c == b)
-        .map(|p| i + p)
+        .position(|&b| table[usize::from(b)])
+        .map(|k| i + k)
+}
+
+/// First position of `b`.
+#[inline]
+pub(crate) fn find_byte(hay: &[u8], b: u8) -> Option<usize> {
+    find::byte(b, hay)
+}
+
+/// First position of `a` or `b`.
+#[inline]
+pub(crate) fn find_byte2(hay: &[u8], a: u8, b: u8) -> Option<usize> {
+    find::byte2(a, b, hay)
 }
 
 /// First position of any byte of `set`, eight bytes at a time.
 #[inline]
 pub(crate) fn find_any<const N: usize>(hay: &[u8], set: [u8; N]) -> Option<usize> {
+    if N == 3 {
+        return find::byte3(set[0], set[1], set[2], hay);
+    }
     let pats = set.map(|b| SWAR_LO * b as u64);
     let mut i = 0usize;
     while i + 8 <= hay.len() {
@@ -552,13 +492,21 @@ pub(crate) fn find_each_ci<const N: usize>(
             .iter()
             .all(|n| n.first().is_some_and(|b| b.eq_ignore_ascii_case(lead)))
     );
+    // The needles' second bytes: most places a common lead byte is at are
+    // ruled out by the byte after it, before any needle is compared.
+    let mut second = [needles.iter().any(|n| n.len() < 2); 256];
+    for &b in needles.iter().filter_map(|n| n.get(1)) {
+        second[usize::from(b.to_ascii_lowercase())] = true;
+        second[usize::from(b.to_ascii_uppercase())] = true;
+    }
     let mut left = N;
-    let mut from = 0usize;
-    while left > 0
-        && from < haystack.len()
-        && let Some(k) = find_byte_ci(&haystack[from..], *lead)
-    {
-        let at = from + k;
+    for at in either_case(*lead, haystack) {
+        if haystack
+            .get(at + 1)
+            .is_some_and(|&b| !second[usize::from(b)])
+        {
+            continue;
+        }
         let rest = &haystack[at..];
         for (slot, needle) in found.iter_mut().zip(needles) {
             if slot.is_none()
@@ -569,7 +517,9 @@ pub(crate) fn find_each_ci<const N: usize>(
                 left -= 1;
             }
         }
-        from = at + 1;
+        if left == 0 {
+            break;
+        }
     }
     found
 }
@@ -593,17 +543,18 @@ pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if n == 0 || haystack.len() < n {
         return None;
     }
+    // The needles are short and fixed: scanning for their first byte costs
+    // less per call than choosing the two rarest, until it proves common.
     let rest = &needle[1..];
-    let last = haystack.len() - n;
-    let mut from = 0usize;
-    while let Some(i) = find_byte(&haystack[from..=last], needle[0]) {
-        let at = from + i;
+    let mut missed = 0usize;
+    for at in find::byte_iter(needle[0], &haystack[..=haystack.len() - n]) {
         if &haystack[at + 1..at + n] == rest {
             return Some(at);
         }
-        from = at + 1;
-        if from > last {
-            break;
+        missed += 1;
+        if n > 1 && first_byte_too_common(missed, at) {
+            let from = at + 1;
+            return find::sub(&haystack[from..], needle).map(|p| from + p);
         }
     }
     None
@@ -710,6 +661,43 @@ mod tests {
                 assert_eq!((hp.len, hp.mask), (hq.len, hq.mask), "head of {len} at {w}");
                 assert_eq!((tp.len, tp.mask), (tq.len, tq.mask), "tail of {len} at {w}");
             }
+        }
+    }
+
+    /// [`find_ci`] and [`find`] give the naive search's answer, also past the
+    /// point where common first bytes change their way of searching.
+    #[test]
+    fn substring_searches_match_the_naive_ones() {
+        let mut x: u32 = 99;
+        let mut rand = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as usize % n
+        };
+        let alphabet = b"aAbB:;$ .{e\x80";
+        for round in 0..4000 {
+            let len = rand(if round % 10 == 0 { 3000 } else { 120 });
+            let hay: Vec<u8> = (0..len).map(|_| alphabet[rand(alphabet.len())]).collect();
+            let n = 1 + rand(9);
+            let mut needle: Vec<u8> = (0..n).map(|_| alphabet[rand(alphabet.len())]).collect();
+            // Half of the needles are taken from the haystack, in either case.
+            if len > n && rand(2) == 0 {
+                let at = rand(len - n);
+                needle.copy_from_slice(&hay[at..at + n]);
+                if rand(2) == 0 {
+                    needle.make_ascii_uppercase();
+                }
+            }
+            let naive_ci = hay.windows(n).position(|w| w.eq_ignore_ascii_case(&needle));
+            let naive = hay.windows(n).position(|w| w == &needle[..]);
+            assert_eq!(find_ci(&hay, &needle), naive_ci, "{hay:?} {needle:?}");
+            assert_eq!(find(&hay, &needle), naive, "{hay:?} {needle:?}");
+            let lead = needle[0];
+            let mut other = vec![lead.to_ascii_uppercase()];
+            other.extend((0..rand(4)).map(|_| alphabet[rand(alphabet.len())]));
+            let each = find_each_ci(&hay, &[&needle, &other]);
+            assert_eq!(each, [find_ci(&hay, &needle), find_ci(&hay, &other)]);
         }
     }
 }

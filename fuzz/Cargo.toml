@@ -18,6 +18,9 @@ libfuzzer-sys = "0.4"
 bytes = "1"
 wafi-common = { path = "../crates/wafi-common" }
 wafi-core = { path = "../crates/wafi-core", features = ["test-hooks"] }
+wafi-auth = { path = "../crates/wafi-auth", features = ["test-hooks"] }
+# Signs the `jwt` target's tokens.
+aws-lc-rs = "1"
 wafi-classifier = { path = "../crates/wafi-classifier" }
 wafi-modsec = { path = "../crates/wafi-modsec" }
 wafi-semantic = { path = "../crates/wafi-semantic" }
@@ -31,7 +34,7 @@ http-orig = { package = "http", version = "=1.6.0" }
 # The differential comparisons, shared with tools/compare's tests.
 wafi-compare = { path = "../tools/compare" }
 serde_json = "1"
-tokio = { version = "1", features = ["rt", "io-util"] }
+tokio = { version = "1", features = ["rt", "io-util", "time"] }
 tokenizers = { version = "=0.23.2", default-features = false, features = ["unstable_wasm"] }
 
 [profile.release]
@@ -213,6 +216,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "waf_reencode"
+path = "fuzz_targets/waf_reencode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "waf_request"
 path = "fuzz_targets/waf_request.rs"
 test = false
@@ -362,6 +372,97 @@ bench = false
 [[bin]]
 name = "grammar_match"
 path = "fuzz_targets/grammar_match.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "l4_postgres"
+path = "fuzz_targets/l4_postgres.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "l4_mysql"
+path = "fuzz_targets/l4_mysql.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "l4_redis"
+path = "fuzz_targets/l4_redis.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "l4_ssh"
+path = "fuzz_targets/l4_ssh.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sql_lex"
+path = "fuzz_targets/sql_lex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proxy_proto"
+path = "fuzz_targets/proxy_proto.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jwt"
+path = "fuzz_targets/jwt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "csp_report"
+path = "fuzz_targets/csp_report.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "login_fields"
+path = "fuzz_targets/login_fields.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "selector"
+path = "fuzz_targets/selector.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "l4_mongodb"
+path = "fuzz_targets/l4_mongodb.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "l4_mqtt"
+path = "fuzz_targets/l4_mqtt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "udp_dns"
+path = "fuzz_targets/udp_dns.rs"
 test = false
 doc = false
 bench = false

@@ -406,6 +406,31 @@ fn filter_report_by_content_kind(
     report.best = best;
 }
 
+/// A finding read from the parameter name, or from text assembled from more
+/// than the value: its span indexes that text, not the value, and `context`
+/// says how it was read (#189).
+fn not_in_value(d: &mut DetailedFinding, context: &'static str) {
+    d.finding.context = context;
+    d.span_is_raw = false;
+    d.raw_span = None;
+}
+
+/// Rebase a finding on `name=value` onto the value, which starts at `offset`
+/// (#189).
+fn rebase_pair_finding(d: &mut DetailedFinding, offset: usize) {
+    let in_value = |s: &std::ops::Range<usize>| {
+        (s.end > offset).then(|| s.start.saturating_sub(offset)..s.end - offset)
+    };
+    let Some(raw) = d.raw_span.as_ref().and_then(in_value) else {
+        return not_in_value(d, "field_name");
+    };
+    if d.decode_path.is_empty() {
+        d.finding.span = raw.clone();
+    }
+    d.raw_span = Some(raw);
+    d.finding.context = "name_value";
+}
+
 /// Run context-aware semantic inspection on a single field (`ctx` + `value`).
 pub(crate) fn inspect_field(
     engine: &Engine,
@@ -480,12 +505,13 @@ pub(crate) fn inspect_field(
         let mut key_rep = engine.inspect_with_languages(nb, langs);
         filter_report_by_content_kind(&mut key_rep, ctx.content_kind, min_tier);
         report.incomplete.extend(key_rep.incomplete);
-        if let Some(kf) = key_rep.best
+        if let Some(mut kf) = key_rep.best
             && report
                 .best
                 .as_ref()
                 .is_none_or(|cur| kf.finding.tier > cur.finding.tier)
         {
+            not_in_value(&mut kf, "field_name");
             report.best = Some(kf.clone());
             report.findings.push(kf);
             if report
@@ -505,12 +531,13 @@ pub(crate) fn inspect_field(
             let mut pair_rep = engine.inspect_with_languages(&pair, langs);
             filter_report_by_content_kind(&mut pair_rep, ctx.content_kind, min_tier);
             report.incomplete.extend(pair_rep.incomplete);
-            if let Some(pf) = pair_rep.best
+            if let Some(mut pf) = pair_rep.best
                 && report
                     .best
                     .as_ref()
                     .is_none_or(|cur| pf.finding.tier > cur.finding.tier)
             {
+                rebase_pair_finding(&mut pf, nb.len() + 1);
                 report.best = Some(pf.clone());
                 report.findings.push(pf);
             }
@@ -716,7 +743,7 @@ pub(crate) fn detect_request(engine: &Engine, fields: &[Field<'_>]) -> RequestVe
 
         // Only emit an HPP finding when the assembly is High and strictly improves
         // over single-value verdicts (#165).
-        if let Some(detail) = hpp_best
+        if let Some(mut detail) = hpp_best
             && detail.finding.tier == Tier::High
             && group
                 .max_single_tier
@@ -727,6 +754,7 @@ pub(crate) fn detect_request(engine: &Engine, fields: &[Field<'_>]) -> RequestVe
                 effective_tier = Some(t);
             }
             correlated = true;
+            not_in_value(&mut detail, "hpp_assembly");
             findings.push(FieldFinding {
                 field_index: None,
                 surface: group.first_surface,

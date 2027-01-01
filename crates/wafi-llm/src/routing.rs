@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use wafi_http_types::header::{HeaderName, HeaderValue};
 
-use crate::config::{LlmConfig as Config, ProviderAuth, Strategy};
+use crate::config::{LlmConfig as Config, Price, ProviderAuth, Strategy};
 use crate::nodes::NodeRegistry;
 
 pub enum Auth {
@@ -141,6 +141,7 @@ pub struct PlannedTarget {
     pub kind: TargetKind,
     /// `model` sent upstream.
     pub upstream_model: String,
+    pub price: Option<Price>,
 }
 
 struct RouteRuntime {
@@ -178,6 +179,7 @@ impl Router {
                         PlannedTarget {
                             kind,
                             upstream_model,
+                            price: t.price,
                         },
                         t.weight,
                     )
@@ -223,6 +225,7 @@ impl Router {
             return vec![PlannedTarget {
                 kind: TargetKind::Pool(model.to_string()),
                 upstream_model: model.to_string(),
+                price: None,
             }];
         };
         let mut targets: Vec<(PlannedTarget, u32)> = route.targets.clone();
@@ -271,12 +274,14 @@ mod tests {
                         pool: Some("llama".into()),
                         provider: None,
                         model: None,
+                        price: None,
                         weight: 3,
                     },
                     Target {
                         pool: None,
                         provider: Some("aoai".into()),
                         model: Some("gpt-4o-mini".into()),
+                        price: None,
                         weight: 1,
                     },
                 ],

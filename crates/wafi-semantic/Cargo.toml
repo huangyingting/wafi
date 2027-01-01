@@ -8,4 +8,5 @@ publish.workspace = true
 description = "Semantic attack detection for the WAF: lexers, bounded grammars and injection contexts"
 
 [dependencies]
+wafi-common = { path = "../wafi-common" }
 wafi-grammar = { path = "../wafi-grammar" }

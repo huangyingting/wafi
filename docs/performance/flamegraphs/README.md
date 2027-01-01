@@ -79,15 +79,15 @@ In shares ([charts/eval-20261229/08-cpu-by-crate.png](../../benchmarks/charts/ev
 - **A new TLS connection lost SHA-512** (aws-lc 27% → 13%): the gateway
   now prefers AES-128-GCM, whose TLS 1.3 suite uses SHA-256 for its key
   schedule, over AES-256-GCM with SHA-384 (`edge::server_provider` in
-  `crates/wafi-core/src/edge.rs`). The handshake is now mostly the kernel
+  `crates/wafi-core/src/edge/tls.rs`). The handshake is now mostly the kernel
   (43%) and X25519 (11%).
 - **Plain proxying is still the kernel's** (53–66%). `http`, the crate
   WaFi's own HTTP types replaced, is gone from the profile.
 
 ## Making your own
 
-- On a rig: `RIG=n scripts/perf/proxies/profile.sh <out dir> <binary>`,
-  as above; build the binary with the two `--config` flags above so perf
+- On a rig, in a rig job (`scripts/dev/machine run --class rig`, after
+  `setup.sh`): `scripts/perf/proxies/profile.sh <out dir> <binary>`, as above; build the binary with the two `--config` flags above so perf
   can name functions.
 - Locally, without a rig: `scripts/perf/profile/profile.sh [scenario]`
   ([scripts/perf/profile/profile.sh](../../../scripts/perf/profile/profile.sh)) loads a

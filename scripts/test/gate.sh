@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # The gate (layer 1, docs/development/testing.md): every step a change must
 # pass before it is pushed, the same on any machine. GitHub Actions
-# (.github/workflows/ci.yml) and the build VM
-# (scripts/dev/gates.sh, through scripts/dev/vm.sh) both run this.
+# (.github/workflows/ci.yml) runs it, and a build machine by hand:
+#   scripts/dev/machine run --class build --priority gate -- scripts/test/gate.sh [step]...
 #
 #   scripts/test/gate.sh [step]...   (in order; no step: test suites crs e2e clippy fmt)
 #
-#   test        cargo test --workspace --release, strict (WAFI_TEST_STRICT=1:
-#               a missing dependency fails the test) with every dependency:
+#   test        cargo nextest run --workspace (every test in a process of its
+#               own, .config/nextest.toml) and the doctests, strict
+#               (WAFI_TEST_STRICT=1: a missing dependency fails the test)
+#               with every dependency:
 #               the test data, the guard model, the regex and ssdeep reference
 #               programs, the CRS corpus, Redis (plain, AUTH, ACL, TLS) and
 #               wafi-core's test-hooks; then shared_state with a password, the
@@ -17,47 +19,69 @@
 #               base, waf, core, or rest (every crate in none of the others)
 #   suites      every crate's ext_* conformance runner, strict, with counts
 #   crs         scripts/test/crs-conformance.sh (exact pass count)
-#   e2e         the release gateway end to end: proxy-e2e.py,
-#               console-smoke.sh, acme-pebble-check.sh, xdp.sh (one e2e at
+#   e2e         the gateway end to end: proxy-e2e.py,
+#               console-smoke.sh, csp-smoke.sh, systemd-units.sh (skipped where
+#               there is no systemd), acme-pebble-check.sh, xdp.sh (one e2e at
 #               a time on the machine: they use fixed ports)
-#   clippy      cargo clippy --workspace --all-targets -D warnings
-#   fmt         cargo fmt --all --check
+#   clippy      cargo clippy --workspace --all-targets -D warnings, and every
+#               unsafe block with its SAFETY comment
+#   fmt         cargo fmt --all --check, and scripts/test/check-ids.sh (no
+#               Azure account ids in the public repository)
+#
+# Every step builds with Cargo.toml's [profile.gate]: the release profile's
+# optimisation level without LTO, built several times faster.
+#
+# Each step prints its start, then every test binary it runs and its
+# result as they happen (so a long step shows progress, on a terminal and
+# in a machine job's log); its whole output is in logs/<step>.log.
 #
 # Environment:
-#   OUT          report.txt and logs/ go here (default target/gate)
+#   OUT          report.txt and logs/ go here (default target/gate-report)
 #   TESTDATA     the test data, fetched there (default $WAFI_TEST_DATA or
 #                ~/wafi-work/testdata)
-#   GATE_APPEND  set: add to report.txt and leave the final line to the
-#                caller (scripts/dev/gates.sh)
-# The tools are the machine's: cargo, a C compiler, libpcre2-dev, Go (the
+# The tools are the machine's: cargo, cargo-nextest, a C compiler, libpcre2-dev, Go (the
 # Coraza profiles), redis-server, openssl, curl, python3, and for e2e
-# Chrome, Docker, clang and sudo (scripts/dev/build-vm-provision.sh
-# installs them on the build VM). Exits 0 when every step passed.
+# Chrome, Docker, clang and sudo (scripts/dev/install-tools.sh installs
+# them; the machines' job image has them). Exits 0 when every step passed.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT" || exit 1
-OUT=${OUT:-$ROOT/target/gate}
+OUT=${OUT:-$ROOT/target/gate-report}
 TESTDATA=${TESTDATA:-${WAFI_TEST_DATA:-$HOME/wafi-work/testdata}}
 mkdir -p "$OUT/logs" "$TESTDATA"
-[ -n "${GATE_APPEND:-}" ] || : > "$OUT/report.txt"
+: > "$OUT/report.txt"
 [ $# -gt 0 ] || set -- test suites crs e2e clippy fmt
-export CARGO_TERM_COLOR=never
+export CARGO_TERM_COLOR=never NEXTEST_HIDE_PROGRESS_BAR=1
+PROFILE=gate
 
 say() { echo "$*" | tee -a "$OUT/report.txt"; }
-# Totals of the "test result:" lines of a log.
+# Totals of a log: cargo nextest's summary line, or cargo test's
+# "test result:" lines.
 counts() {
-  awk '/^test result:/ { for (i = 1; i <= NF; i++) { if ($i ~ /^passed|^failed|^ignored/) t[$i] += $(i-1) } n++ }
+  awk '/^ *Summary \[/ { sub(/.*\] */, ""); print "  " $0; next }
+    /^test result:/ { for (i = 1; i <= NF; i++) { if ($i ~ /^passed|^failed|^ignored/) t[$i] += $(i-1) } n++ }
     END { if (n) printf "  %d passed, %d failed, %d ignored (%d test binaries)\n", t["passed;"], t["failed;"], t["ignored;"], n }' "$1"
 }
+# A step's whole output goes to its log; its start, the end of its build,
+# nextest's start and summary (or each cargo test binary and its result),
+# and every failure show on the terminal (and in a machine job's log) as
+# they happen, so a long step shows progress.
 run() { # name, command...
   local name=$1; shift
   local start=$SECONDS
-  "$@" > "$OUT/logs/$name.log" 2>&1
-  local code=$?
+  echo "== $name: started $(date -u +%T)"
+  "$@" 2>&1 | tee "$OUT/logs/$name.log" |
+    grep --line-buffered -E '^(test result:|     Running |error(\[|:)| *(Finished|Starting|Summary|FAIL|TIMEOUT) )' |
+    sed -u "s/^ */   $name: /"
+  local code=${PIPESTATUS[0]}
   say "== $name: exit $code ($((SECONDS - start))s)"
-  counts "$OUT/logs/$name.log" >> "$OUT/report.txt"
-  grep -E "test result: FAILED|panicked at|^error|FAILED|FAIL|FEWER|passed.*failed|^warning: unused|: skipping$" "$OUT/logs/$name.log" \
-    | grep -v " 0 failed" | head -40 >> "$OUT/report.txt"
+  {
+    # How long cargo took to build (the rest of the step ran the tests).
+    grep -E "^ *Finished " "$OUT/logs/$name.log" | sed 's/^ */  /'
+    counts "$OUT/logs/$name.log"
+    grep -E "test result: FAILED|panicked at|^error|FAILED|FAIL|FEWER|passed.*failed|^warning: unused|: skipping$|FLAKY|TRY [0-9]|TIMEOUT" "$OUT/logs/$name.log" \
+      | grep -v " 0 failed" | head -40
+  } >> "$OUT/report.txt"
   return $code
 }
 
@@ -88,6 +112,7 @@ deps_ready=
 deps() {
   [ -n "$deps_ready" ] && return; deps_ready=1
   local start=$SECONDS log=$OUT/logs/deps.log
+  echo "== deps: started $(date -u +%T)"
   {
     WAFI_TEST_DATA=$TESTDATA scripts/test/testdata/fetch.sh || echo "FAIL: fetch.sh"
     WAFI_TEST_DATA=$TESTDATA scripts/test/testdata/fetch.sh guard_model || echo "FAIL: fetch.sh guard_model"
@@ -136,20 +161,32 @@ test_step() {
   # wafi-core's test hooks, for the groups that build wafi-core.
   { has wafi-core || has wafi-gateway; } && features=(--features wafi-core/test-hooks)
   deps; redis_up
-  run "$name" cargo test --release --no-fail-fast "${packages[@]}" "${features[@]}"
+  # Every test in a process of its own; then the doctests, which nextest
+  # does not run.
+  local nextest=(cargo nextest run --cargo-profile "$PROFILE" --profile ci)
+  run "$name" "${nextest[@]}" "${packages[@]}" "${features[@]}"
+  run "$name-doc" cargo test --profile "$PROFILE" --no-fail-fast --doc "${packages[@]}" "${features[@]}"
+  # The runs below select the same packages and features as the one above
+  # and filter its tests: another selection would unify the dependencies'
+  # features differently and build them again.
   # The shared state through Redis with a password (URL and password apart).
   if has wafi-gateway && [ -f "$REDIS/auth.env" ]; then
     # shellcheck disable=SC1091 # written by redis-servers.sh
     (set -a; source "$REDIS/auth.env"; set +a
-      run "$name-redis-auth" cargo test --release -p wafi-gateway "${features[@]}" --test shared_state)
+      run "$name-redis-auth" "${nextest[@]}" "${packages[@]}" "${features[@]}" \
+        -E 'package(wafi-gateway) & binary(it) & test(/^shared_state::/)')
   fi
   local portable=()
-  has wafi-common && portable+=(-p wafi-common)
-  has wafi-modsec && portable+=(-p wafi-modsec)
-  [ ${#portable[@]} -gt 0 ] && WAFI_SIMD=portable run "$name-portable" cargo test --release "${portable[@]}" --lib
+  has wafi-common && portable+=("package(wafi-common)")
+  has wafi-modsec && portable+=("package(wafi-modsec)")
+  if [ ${#portable[@]} -gt 0 ]; then
+    WAFI_SIMD=portable run "$name-portable" "${nextest[@]}" "${packages[@]}" "${features[@]}" \
+      -E "kind(lib) & ($(IFS='|'; echo "${portable[*]}"))"
+  fi
   if has wafi-classifier; then
     for isa in portable x86-64-v3 x86-64-v4; do
-      WAFI_CLASSIFIER_ISA=$isa run "$name-classifier-$isa" cargo test --release -p wafi-classifier --test reference
+      WAFI_CLASSIFIER_ISA=$isa run "$name-classifier-$isa" "${nextest[@]}" "${packages[@]}" "${features[@]}" \
+        -E 'package(wafi-classifier) & binary(it) & test(/^reference::/)'
     done
   fi
   return 0
@@ -166,19 +203,21 @@ for step in "$@"; do
         [ ${#args[@]} -gt 0 ] || continue
         crate=$(basename "$(dirname "$dir")"); features=()
         [ "$crate" = wafi-core ] && features=(--features test-hooks)
-        run "suites-$crate" cargo test --release -p "$crate" "${features[@]}" "${args[@]}" -- --nocapture
+        run "suites-$crate" cargo test --profile "$PROFILE" -p "$crate" "${features[@]}" "${args[@]}" -- --nocapture
         grep -E "^[a-zA-Z0-9_ .:/-]+: [0-9]+ (passed|cases)|passed.*(failed|unsupported)|FEWER" \
           "$OUT/logs/suites-$crate.log" | grep -v "^test result:" | sort -u | head -20 | sed 's/^/  /' >> "$OUT/report.txt"
       done ;;
-    crs) run crs scripts/test/crs-conformance.sh; tail -5 "$OUT/logs/crs.log" >> "$OUT/report.txt" ;;
+    crs) run crs env PROFILE="$PROFILE" scripts/test/crs-conformance.sh; tail -5 "$OUT/logs/crs.log" >> "$OUT/report.txt" ;;
     e2e)
       # Fixed ports: one e2e at a time on the machine.
       exec {e2e_lock}>/tmp/wafi-gate-e2e.lock
       flock -n "$e2e_lock" || { say "   e2e: waiting for another gate's e2e"; flock "$e2e_lock"; }
-      if run e2e-build cargo build --release -p wafi-gateway; then
-        bin=${CARGO_TARGET_DIR:-$ROOT/target}/release
+      if run e2e-build cargo build --profile "$PROFILE" -p wafi-gateway; then
+        bin=${CARGO_TARGET_DIR:-$ROOT/target}/$PROFILE
         run e2e-proxy python3 scripts/test/proxy-e2e.py --binary "$bin/wafi-gateway"
         run e2e-console env GW="$bin/wafi-gateway" scripts/test/console-smoke.sh
+        run e2e-csp env GW="$bin/wafi-gateway" scripts/test/csp-smoke.sh
+        run e2e-systemd env GW="$bin/wafi-gateway" scripts/test/systemd-units.sh
         # Docker without a new login when the docker group is new.
         if docker info >/dev/null 2>&1; then
           run e2e-acme env GW="$bin/wafi-gateway" scripts/test/acme-pebble-check.sh
@@ -188,12 +227,18 @@ for step in "$@"; do
         run e2e-xdp env GW="$bin/wafi-gateway" scripts/test/xdp.sh
       fi
       exec {e2e_lock}>&- ;;
-    clippy) run clippy cargo clippy --workspace --all-targets -- -D warnings ;;
-    fmt) run fmt cargo fmt --all --check ;;
+    clippy) run clippy cargo clippy --workspace --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
+      # The fuzz targets are workspaces of their own: only the nightly builds
+      # them otherwise. They are fuzzed on x86-64 only (diff_mem compares
+      # wafi-mem, which has no other code).
+      if [ "$(uname -m)" = x86_64 ]; then
+        run fuzz-check cargo check --manifest-path fuzz/Cargo.toml --all-targets
+        run fuzz-http-check cargo check --manifest-path crates/wafi-http/fuzz/Cargo.toml --all-targets
+      fi ;;
+    fmt) run fmt cargo fmt --all --check; run ids scripts/test/check-ids.sh ;;
     *) say "unknown step $step" ;;
   esac
 done
-[ -n "${GATE_APPEND:-}" ] && exit 0
 failed=$(grep -cE "^== .*: exit [1-9]|^== .* failed|^unknown step" "$OUT/report.txt")
 say "== done: $failed failed"
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then

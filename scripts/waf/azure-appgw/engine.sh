@@ -11,13 +11,11 @@
 #               level 1 and threshold 5, as the -waf variants (waf.conf.in,
 #               with the request body checks 200002-200004).
 #
-#   RIG=n engine.sh install
+#   engine.sh install          (in a rig job: scripts/dev/machine run --class rig)
 set -euo pipefail
-RIG=${RIG:?set RIG}
-[[ "$RIG" =~ ^[0-9]+$ ]] || { echo "invalid RIG" >&2; exit 2; }
 FRONT=${FRONT:-10.0.250.10}
-PROXY=azureuser@10.0.0.${RIG}0
 HERE=$(cd "$(dirname "$0")" && pwd)
+source "$HERE/../../perf/proxies/hosts.sh"
 [ "${1:-}" = install ] || { sed -n '2,16p' "$0"; exit 2; }
 scp -q "$HERE/../../perf/waf-engine/waf.conf.in" "${PROXY}:waf.conf.in"
 printf -v remote 'FRONT=%q bash -s' "$FRONT"

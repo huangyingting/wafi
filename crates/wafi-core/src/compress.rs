@@ -3,7 +3,8 @@
 //! `Accept-Encoding` ranks highest (zstd, then brotli, then gzip when it
 //! ranks them alike). Not for responses that are already encoded or
 //! partial, nor event streams, gRPC, images other than SVG, or bodies
-//! known to be under 32 bytes.
+//! known to be under `min_bytes` (32). Levels and `min_bytes` are a
+//! site's `compression`.
 //!
 //! A streamed body is compressed as it comes: what has been compressed is
 //! flushed out whenever the upstream has nothing more yet, so a stream
@@ -12,14 +13,13 @@
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use crate::config::Compression;
 use bytes::Bytes;
 use std::io::Write;
 use wafi_http::router::Response;
 use wafi_http_types::body::{Body as HttpBody, Frame, SizeHint};
 use wafi_http_types::header::{self, HeaderMap, HeaderValue};
 
-/// Bodies known to be smaller than this are sent as they are.
-const MIN_SIZE: u64 = 32;
 /// Compressed output is sent once this much has gathered.
 const OUT_PIECE: usize = 32 * 1024;
 
@@ -54,7 +54,7 @@ fn choose(request: &HeaderMap) -> Option<Coding> {
 }
 
 /// Whether a response may be compressed.
-fn compressible(response: &Response) -> bool {
+fn compressible(response: &Response, min_bytes: u64) -> bool {
     let headers = response.headers();
     if headers.contains_key(header::CONTENT_ENCODING) || headers.contains_key(header::CONTENT_RANGE)
     {
@@ -67,7 +67,7 @@ fn compressible(response: &Response) -> bool {
         .body()
         .size_hint()
         .exact()
-        .is_some_and(|n| n < MIN_SIZE)
+        .is_some_and(|n| n < min_bytes)
     {
         return false;
     }
@@ -84,11 +84,11 @@ fn compressible(response: &Response) -> bool {
 
 /// `response`, compressed for a client that sent `request` headers, if
 /// it may be.
-pub fn response(request: &HeaderMap, mut response: Response) -> Response {
+pub fn response(request: &HeaderMap, mut response: Response, options: Compression) -> Response {
     let Some(coding) = choose(request) else {
         return response;
     };
-    if !compressible(&response) {
+    if !compressible(&response, options.min_bytes) {
         return response;
     }
     let headers = response.headers_mut();
@@ -103,7 +103,7 @@ pub fn response(request: &HeaderMap, mut response: Response) -> Response {
     let body = match body.try_into_bytes() {
         // Whole already: compressed at once.
         Ok(bytes) => {
-            let mut encoder = Encoder::new(coding);
+            let mut encoder = Encoder::new(coding, options);
             let out = encoder
                 .write(&bytes)
                 .and_then(|()| encoder.finish())
@@ -112,7 +112,7 @@ pub fn response(request: &HeaderMap, mut response: Response) -> Response {
         }
         Err(body) => wafi_http::Body::from_body(Compressed {
             inner: body,
-            encoder: Some(Encoder::new(coding)),
+            encoder: Some(Encoder::new(coding, options)),
             unflushed: false,
         }),
     };
@@ -126,22 +126,23 @@ enum Encoder {
 }
 
 impl Encoder {
-    /// Levels as tower-http's defaults: gzip 6, brotli 4, zstd 3.
-    fn new(coding: Coding) -> Self {
+    /// Levels from the site (tower-http's defaults unless set).
+    fn new(coding: Coding, options: Compression) -> Self {
         match coding {
             Coding::Gzip => Self::Gzip(flate2::write::GzEncoder::new(
                 Vec::new(),
-                flate2::Compression::new(6),
+                flate2::Compression::new(options.gzip_level),
             )),
             Coding::Brotli => Self::Brotli(Box::new(brotli::CompressorWriter::new(
                 Vec::new(),
                 4096,
-                4,
+                options.brotli_level,
                 22,
             ))),
-            Coding::Zstd => {
-                Self::Zstd(zstd::stream::write::Encoder::new(Vec::new(), 3).expect("zstd level 3"))
-            }
+            Coding::Zstd => Self::Zstd(
+                zstd::stream::write::Encoder::new(Vec::new(), options.zstd_level)
+                    .expect("a validated zstd level"),
+            ),
         }
     }
 
@@ -324,7 +325,7 @@ mod tests {
         let text: Vec<u8> = (0..200_000).map(|i| b"abcdefgh "[i % 9]).collect();
         for (accepts, coding) in [("gzip", "gzip"), ("br", "br"), ("zstd", "zstd")] {
             let whole = wafi_http_types::Response::new(wafi_http::Body::from(text.clone()));
-            let r = response(&accept(accepts), whole);
+            let r = response(&accept(accepts), whole, Compression::default());
             assert_eq!(r.headers()[header::CONTENT_ENCODING], coding);
             let bytes = wafi_http_types::body::util::BodyExt::collect(r.into_body())
                 .await
@@ -340,7 +341,7 @@ mod tests {
             let streamed = wafi_http_types::Response::new(wafi_http::Body::from_stream(
                 wafi_common::future::stream::iter(pieces),
             ));
-            let r = response(&accept(accepts), streamed);
+            let r = response(&accept(accepts), streamed, Compression::default());
             let bytes = wafi_http_types::body::util::BodyExt::collect(r.into_body())
                 .await
                 .unwrap()
@@ -355,7 +356,7 @@ mod tests {
             let mut r = wafi_http_types::Response::new(wafi_http::Body::from(vec![b'x'; 100]));
             r.headers_mut()
                 .insert(name, HeaderValue::from_static(value));
-            response(&accept("gzip"), r)
+            response(&accept("gzip"), r, Compression::default())
         };
         assert!(
             !with(header::CONTENT_TYPE, "text/event-stream")
@@ -379,7 +380,44 @@ mod tests {
         let tiny = response(
             &accept("gzip"),
             wafi_http_types::Response::new(wafi_http::Body::from("tiny")),
+            Compression::default(),
         );
         assert!(!tiny.headers().contains_key(header::CONTENT_ENCODING));
+    }
+
+    #[tokio::test]
+    async fn a_sites_levels_and_minimum_size() {
+        let text: Vec<u8> = (0..50_000).map(|i| b"abcdefgh "[i % 9]).collect();
+        let sized = |min_bytes, gzip_level, brotli_level, zstd_level| Compression {
+            min_bytes,
+            gzip_level,
+            brotli_level,
+            zstd_level,
+        };
+        let big = response(
+            &accept("gzip"),
+            wafi_http_types::Response::new(wafi_http::Body::from(text.clone())),
+            sized(100_000, 6, 4, 3),
+        );
+        assert!(!big.headers().contains_key(header::CONTENT_ENCODING));
+        // The highest and lowest levels of each coding still decode.
+        for (coding, options) in [
+            ("gzip", sized(1, 9, 4, 3)),
+            ("br", sized(1, 6, 11, 3)),
+            ("br", sized(1, 6, 0, 3)),
+            ("zstd", sized(1, 6, 4, 19)),
+        ] {
+            let r = response(
+                &accept(coding),
+                wafi_http_types::Response::new(wafi_http::Body::from(text.clone())),
+                options,
+            );
+            assert_eq!(r.headers()[header::CONTENT_ENCODING], coding);
+            let bytes = wafi_http_types::body::util::BodyExt::collect(r.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            assert_eq!(decode(coding, &bytes), text, "{coding} {options:?}");
+        }
     }
 }

@@ -65,7 +65,7 @@ against nginx, HAProxy, Envoy and Caddy) and
 | portable path | code that uses only the architecture's baseline instructions (SSE2 on x86-64, NEON on aarch64), forced with `WAFI_SIMD=portable` (§1.5) |
 | callgrind | valgrind's tool that counts executed instructions exactly; the project's main measure on shared or cloud machines (§1.7) |
 | build VM | the 48-core Azure Spot VM where the project is built, tested and measured under callgrind ([build-and-rigs.md](../development/build-and-rigs.md)) |
-| rig | three Azure Spot VMs (proxy D4s_v5, client, backend) for end-to-end load tests, created by `scripts/perf/proxies/up.sh` and numbered by `RIG=n` ([build-and-rigs.md](../development/build-and-rigs.md)) |
+| rig | three Azure Spot VMs (proxy D4ds_v5, client, backend) for end-to-end load tests, created for a job by the machine scheduler (`scripts/dev/machine run --class rig`, [machines.md](../development/machines.md)) |
 
 ## 1. How the gateway is built for speed
 
@@ -397,8 +397,6 @@ What was built is in §9 and §10.
   representation: one parse of the request into an argument tree (query,
   form, JSON, XML and multipart fields, headers, cookies). Each value
   carries:
-  - its decoded variants, with the decoding path that produced each
-    ([waf/semantic-engine.md](../waf/semantic-engine.md), step 1);
   - its byte profile and prefilter marks;
   - its source position.
 
@@ -685,12 +683,13 @@ parses nothing until asked.
 - `values()` lists every value: `ARGS` in the WAF's order (query, then
   body), cookies, headers. Each value is a borrowed view (name, text,
   source, index) over the parsed model; it copies nothing.
-- Per value and on first use: `decoded(budget)`, the decoded variants
-  (URL, double URL, HTML entities, `\u`/`\x` escapes, base64 and hex runs,
-  JSON or XML inside a value, gzip and zip), each with its decoding path,
-  within depth, size and time budgets. Also `profile()` (byte classes) and
-  128 prefilter mark bits any stage can set and read. These caches are
+- Per value and on first use: `profile()` (byte classes) and 128
+  prefilter mark bits any stage can set and read. These caches are
   allocated for all values only when a stage first uses one.
+- The IR decodes nothing: the semantic engine decodes values itself
+  ([waf/semantic-engine.md](../waf/semantic-engine.md), step 1). `decode`
+  holds only bounded gzip and ZIP extraction for uploaded archives, which
+  no live path calls yet.
 - The body processor is chosen and the body routed exactly as
   wafi-modsec's transaction does: every `Content-Type` header split on
   unquoted commas, multipart anywhere first, then XML, JSON, urlencoded,
@@ -704,6 +703,17 @@ parses nothing until asked.
   paths and reads its arguments through them; wafi-modsec depends on this
   crate. Their Apache-2.0 origin (zentinel-modsec) is in the crate's
   NOTICE.
+
+**What a content classifier reads** (`fields`): `classifier_fields(&ir)`
+selects the values a model judges: the path, arguments, cookies, content
+headers, names that hold an operator (`json.user.$ne`, but not `$ref` or
+`ctl00$txtName`, which ordinary APIs use), and the whole body
+where its values do not tell all (XML, uploads, an unknown type, a body
+error). It is the only definition: wafi-datasets builds its training and
+evaluation values with it (`examples/classifier_fields.rs`), so a model is
+never trained on a form of a value that the gateway does not send. A change
+here needs a new dataset and a new model. No model is wired into the gateway
+yet.
 
 **Stages** (`stage`): `trait Stage` with `id`, `version`, `reads` (which IR
 parts), `cost(ir)`, `max_tier`, `streaming`, `inspect(ir, ctx) -> Findings`,
@@ -732,7 +742,7 @@ by `StageKey`; `wafi-core` provides the adapters (§10).
 a differential test compared wafi-inspect's copy with wafi-modsec's own
 parsers (3,000 generated bodies and 28,200 mutated edge cases under five
 configurations, the CRS corpus and the ModSecurity suite; all identical).
-With one copy, [crates/wafi-modsec/tests/inspect_wiring.rs](../../crates/wafi-modsec/tests/inspect_wiring.rs)
+With one copy, [crates/wafi-modsec/tests/it/inspect_wiring.rs](../../crates/wafi-modsec/tests/it/inspect_wiring.rs)
 checks that both read paths stay wired to it: on the 3,000 generated
 bodies under the five configurations, the IR's argument list equals the
 transaction's `ARGS` (names, values, order: `Transaction::arguments`) with
@@ -785,7 +795,7 @@ Both are tested in that file; no gateway check uses them yet.
 
 ### The request-body checks as a pipeline
 
-`site_proxy.rs`'s request-body checks run as a
+The proxy's request-body checks (`site_proxy/body_checks.rs`) run as a
 [`wafi_inspect::Pipeline`](../../crates/wafi-inspect/src/pipeline.rs): each is
 a `Check` (`BodyCheck`) that says whether it is configured for the request,
 its precedence, and decides with a typed answer.
@@ -832,7 +842,7 @@ removed on 2026-12-30: the API description covers it.)
   `SecUpload*` file writes, XML documents for `XML:` targets. So the WAF's
   verdicts cannot drift, and parser fixes in wafi-modsec keep one call
   path.
-- [crates/wafi-modsec/tests/inspect_wiring.rs](../../crates/wafi-modsec/tests/inspect_wiring.rs)
+- [crates/wafi-modsec/tests/it/inspect_wiring.rs](../../crates/wafi-modsec/tests/it/inspect_wiring.rs)
   checks, for 3,000 generated bodies under 5 configurations, that an IR
   adopting the transaction's model lists the same values (source, name,
   text) and body error as the IR's own parse.

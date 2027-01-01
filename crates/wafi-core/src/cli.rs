@@ -2,7 +2,7 @@
 //! `waf`, `xdp`, `version`, plus the commands of its modules (`keys`,
 //! `guard`, ...).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use wafi_common::cli::{Arg, Command, Matches};
 
@@ -38,7 +38,11 @@ fn command(product: &Product) -> Command {
                     "With a path after it (`--explain <host> <path>`): print the protection \
                      of a request for that host and path, each setting with where it comes from",
                 ))
-                .arg(Arg::positional("path").help("The request path `--explain` explains")),
+                .arg(Arg::positional("path").help("The request path `--explain` explains"))
+                .arg(Arg::option("against").help(
+                    "With the gateway.toml now serving: also print every setting that \
+                     differs from it (secrets not shown)",
+                )),
         )
         .subcommand(
             Command::new("reload")
@@ -52,6 +56,20 @@ fn command(product: &Product) -> Command {
                 .arg(Arg::option("pid").required()),
         )
         .subcommand(Command::new("version").about("Print the version and the modules included"))
+        .subcommand(
+            Command::new("account")
+                .about("Account protection data")
+                .subcommand(
+                    Command::new("pwned-index")
+                        .about(
+                            "Make the index of `[account.leaked_passwords] file` from a \
+                             Pwned Passwords text download (`<SHA-1>:<count>` lines, sorted \
+                             by hash)",
+                        )
+                        .arg(Arg::positional("input").required())
+                        .arg(Arg::positional("output").required()),
+                ),
+        )
         .subcommand(
             Command::new("waf")
                 .about("Manage the OWASP Core Rule Set")
@@ -227,7 +245,12 @@ pub fn main(product: Product) -> anyhow::Result<()> {
                     &host,
                     &m.get::<String>("path").unwrap_or_else(|| "/".into()),
                 ),
-                None => check(m.required("config")),
+                None => {
+                    check(m.required("config")).and_then(|()| match m.get::<String>("against") {
+                        Some(old) => against(&old, m.required("config")),
+                        None => Ok(()),
+                    })
+                }
             },
             "reload" => {
                 let pid: i32 = m.required("pid");
@@ -260,6 +283,7 @@ pub fn main(product: Product) -> anyhow::Result<()> {
                 );
                 Ok(())
             }
+            "account" => account(m),
             "waf" => waf(m).await,
             "xdp" => xdp(m).await,
             _ => origin(m),
@@ -287,6 +311,14 @@ async fn xdp(matches: &Matches) -> anyhow::Result<()> {
 #[cfg(not(target_os = "linux"))]
 async fn xdp(_matches: &Matches) -> anyhow::Result<()> {
     anyhow::bail!("XDP needs Linux")
+}
+
+fn account(matches: &Matches) -> anyhow::Result<()> {
+    let (_, m) = action(matches);
+    let (input, output): (PathBuf, PathBuf) = (m.required("input"), m.required("output"));
+    let count = crate::security::leaked::build_index(&input, &output)?;
+    println!("{count} passwords indexed in {}", output.display());
+    Ok(())
 }
 
 async fn waf(matches: &Matches) -> anyhow::Result<()> {
@@ -317,6 +349,20 @@ async fn waf(matches: &Matches) -> anyhow::Result<()> {
 }
 
 /// `check`: load everything a gateway would and describe it.
+/// `check --against <old>`: what the configuration at `new` changes.
+fn against(old: &str, new: PathBuf) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    let read = |path: &Path| {
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+    };
+    let changes = crate::config_diff::diff(&read(Path::new(old))?, &read(&new)?)?;
+    match changes.as_slice() {
+        [] => println!("no setting differs from {old}"),
+        _ => println!("changes from {old}:\n{}", changes.join("\n")),
+    }
+    Ok(())
+}
+
 pub fn check(path: PathBuf) -> anyhow::Result<()> {
     let config = Config::load(&path)?;
     wafi_common::util::read_secret(&config.admin_token_file)?;
@@ -347,6 +393,9 @@ pub fn check(path: PathBuf) -> anyhow::Result<()> {
                 .map(|n| format!(", {n}"))
                 .collect::<String>()
         );
+    }
+    if let Some(certs) = &config.client_certs {
+        println!("{}", crate::edge::check_client_certs(certs)?);
     }
     match &config.tls {
         None => println!("tls: off (plain HTTP on {})", config.listen),
@@ -464,6 +513,11 @@ pub fn check(path: PathBuf) -> anyhow::Result<()> {
                     .map_or("?".into(), |r| r.display().to_string()),
                 if site.spa { " (single-page app)" } else { "" },
             ),
+            crate::config::SiteKind::TAP => {
+                println!(
+                    "site {name}: {hosts} -> tap (mirrored requests judged, answered 204){extras}"
+                )
+            }
             kind => println!("site {name}: {hosts} -> {kind}{extras}"),
         }
     }
@@ -641,6 +695,10 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
     };
     let public = handoff::listener_group("public", config.listen, loops)?;
     let admin = handoff::listener("admin", config.admin_listen)?;
+    let health = config
+        .health_listen
+        .map(|addr| handoff::listener("health", addr))
+        .transpose()?;
     let redirect = config
         .http_redirect_listen
         .map(|addr| handoff::listener("redirect", addr))
@@ -667,6 +725,9 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
         ));
     }
     sockets.push(("admin".into(), admin.try_clone()?.into()));
+    if let Some(h) = &health {
+        sockets.push(("health".into(), h.try_clone()?.into()));
+    }
     if let Some(r) = &redirect {
         sockets.push(("redirect".into(), r.try_clone()?.into()));
     }
@@ -697,6 +758,25 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
     let admin_task = tokio::spawn(async move {
         wafi_http::router::serve_with_graceful_shutdown(admin_listener, admin_app, admin_stop).await
     });
+    // The health endpoint answers through a drain (unhealthy), but stops
+    // once a successor serves it.
+    let (retired_tx, mut retired_rx) = tokio::sync::watch::channel(false);
+    if let Some(health) = health {
+        let listener = tokio::net::TcpListener::from_std(health)?;
+        let router = crate::health::router(app.clone());
+        let retired = async move {
+            if retired_rx.wait_for(|retired| *retired).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::spawn(async move {
+            if let Err(e) =
+                wafi_http::router::serve_with_graceful_shutdown(listener, router, retired).await
+            {
+                tracing::error!(error = %e, "health listener failed");
+            }
+        });
+    }
     let tls = crate::edge::tls_config(&app)?;
     if let Some(redirect) = redirect {
         let https_port = config.listen.port();
@@ -759,6 +839,7 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
                         handoff::notify(&format!("MAINPID={pid}"));
                         handoff::record(&format!("ok: process {pid} took over"));
                         app.security.state.retire();
+                        let _ = retired_tx.send(true);
                         // Stop accepting and drain (serve_public).
                         let _ = stop_tx.send(true);
                         break;
@@ -782,8 +863,22 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
         let stop_tx = stop_tx.clone();
         tokio::spawn(async move {
             shutdown().await;
-            // In-flight requests get 60 s to finish (serve_public).
+            // Requests in flight get `[timeouts] shutdown_drain_ms` to
+            // finish (serve_public).
             let _ = stop_tx.send(true);
+        });
+    }
+    // However it stops (SIGTERM, or a successor taking over), the process
+    // ends within the drain bound (HAProxy's `hard-stop-after`).
+    {
+        let mut stopping = public_stop.clone();
+        let bound = hard_stop_after(&config);
+        let app = app.clone();
+        tokio::spawn(async move {
+            if stopping.wait_for(|stop| *stop).await.is_ok() {
+                app.stopping.send_replace(true);
+                hard_stop(bound);
+            }
         });
     }
     if let (Some(socket), Some(tls)) = (http3, tls.clone()) {
@@ -834,6 +929,34 @@ async fn serve(path: PathBuf) -> anyhow::Result<()> {
         let _ = task.await;
     }
     Ok(())
+}
+
+/// How long the process may live once it stops serving: the longest drain
+/// (`[timeouts] shutdown_drain_ms`, or a TCP listener's `drain_secs`), and
+/// a few seconds for the connections to close.
+fn hard_stop_after(config: &Config) -> std::time::Duration {
+    let http = config.timeouts.shutdown_drain();
+    let tcp = config
+        .tcp
+        .iter()
+        .filter_map(|t| t.drain_secs.map(std::time::Duration::from_secs));
+    tcp.fold(http, std::cmp::max) + std::time::Duration::from_secs(5)
+}
+
+/// End the process `after` from now unless it ended by itself: on a thread
+/// of its own, so neither a busy runtime nor a blocking task at its
+/// shutdown holds it up.
+fn hard_stop(after: std::time::Duration) {
+    let _ = std::thread::Builder::new()
+        .name("wafi-hard-stop".into())
+        .spawn(move || {
+            std::thread::sleep(after);
+            tracing::warn!(
+                secs = after.as_secs(),
+                "drain time over; ending the process with connections still open"
+            );
+            std::process::exit(0);
+        });
 }
 
 async fn shutdown() {

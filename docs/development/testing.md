@@ -25,6 +25,8 @@ Contents:
 
 - [When each test runs: four layers](#when-each-test-runs-four-layers)
 - [Strict mode: a skipped test is a failed test](#strict-mode-a-skipped-test-is-a-failed-test)
+- [Build profiles](#build-profiles)
+- [Running tests: cargo-nextest](#running-tests-cargo-nextest)
 - [Layer 0: before a commit](#layer-0-before-a-commit)
 - [Layer 1: the gate, before every push](#layer-1-the-gate-before-every-push)
 - [Layer 2: every night](#layer-2-every-night)
@@ -48,18 +50,18 @@ before it runs, and more.
 ```mermaid
 flowchart LR
     L0["Layer 0: before a commit<br/>scripts/test/quick.sh<br/>minutes, the changed crates"]
-    L1["Layer 1: the gate, before every push<br/>scripts/test/gate.sh<br/>GitHub CI on every push to dev; build VM by hand<br/>about 35 min, everything, strict"]
-    L2["Layer 2: every night<br/>.github/workflows/nightly.yml<br/>scripts/dev/daily.sh on the build VM<br/>fuzzing, differential tests,<br/>instruction counts, WAF detection"]
-    L3["Layer 3: campaigns, by hand<br/>scripts/eval, scripts/perf/proxies on leased rigs<br/>SMOKE=1: minutes, proves the scripts work"]
+    L1["Layer 1: the gate, before every push<br/>scripts/test/gate.sh<br/>GitHub CI on every push to dev; a build machine by hand<br/>about 7 min on GitHub, everything, strict"]
+    L2["Layer 2: every night<br/>.github/workflows/nightly.yml<br/>scripts/dev/daily.sh on a fuzz machine<br/>fuzzing, differential tests,<br/>instruction counts, WAF detection"]
+    L3["Layer 3: campaigns, by hand<br/>scripts/eval, scripts/perf/proxies as rig jobs<br/>SMOKE=1: minutes, proves the scripts work"]
     L0 --> L1 --> L2 --> L3
 ```
 
 | Layer | When | Where | Entry point | What it runs | Time |
 | --- | --- | --- | --- | --- | --- |
-| 0 | before a commit | development machine (or the build VM with `--vm`) | `scripts/test/quick.sh` | format check, clippy and the release tests of the crates the branch changed | minutes |
-| 1 | before every push; on every push to `dev` and every pull request | GitHub Actions (`ci.yml`); the build VM by hand (`scripts/dev/vm.sh`) | `scripts/test/gate.sh` | every test of the workspace with all its data and services, in strict mode; every conformance suite; the CRS corpus; the release binary end to end; clippy; format; on GitHub also the differential tests, a benchmark smoke run and the dependency policy | about 35 minutes on the build VM |
-| 2 | every night (02:17 UTC); by hand for longer runs | GitHub Actions (`nightly.yml`); the build VM (`scripts/dev/daily.sh`) | the workflow; `scripts/dev/daily.sh` | fuzzing of every target; the differential tests at twenty times their inputs; instruction counts against the stored baseline; the WAF detection regression check; on GitHub also the dependencies against that night's security advisories | about an hour |
-| 3 | before a release or a performance claim | leased benchmark rigs (three Spot VMs each) | `scripts/eval/all.sh`, `scripts/eval/parallel.sh`, `scripts/perf/proxies/all.sh` | the evaluation's scenarios and the proxy comparison; `SMOKE=1` runs each for seconds | hours; smoke about an hour |
+| 0 | before a commit | development machine (or a build machine with `--machine`) | `scripts/test/quick.sh` | format check, clippy and the release tests of the crates the branch changed | minutes |
+| 1 | before every push; on every push to `dev` and every pull request to it | GitHub Actions (`ci.yml`); a build machine by hand (`scripts/dev/machine run --class build`) | `scripts/test/gate.sh` | every test of the workspace with all its data and services, in strict mode; every conformance suite; the CRS corpus; the release binary end to end; clippy; format; on GitHub also the differential tests, a build of the benchmarks and the dependency policy | about 7 minutes on GitHub (warm cache) |
+| 2 | every night (02:17 UTC); by hand for longer runs | GitHub Actions (`nightly.yml`); a fuzz machine (`scripts/dev/machine run --class fuzz`) | the workflow; `scripts/dev/daily.sh` | fuzzing of every target; the differential tests at twenty times their inputs; instruction counts against the stored baseline; the WAF detection regression check; on GitHub also the dependencies against that night's security advisories | about an hour |
+| 3 | before a release or a performance claim | benchmark rigs (three Spot VMs each; `scripts/dev/machine run --class rig`) | `scripts/eval/all.sh`, `scripts/eval/parallel.sh`, `scripts/perf/proxies/all.sh` | the evaluation's scenarios and the proxy comparison; `SMOKE=1` runs each for seconds | hours; smoke about an hour |
 
 A change is verified when layer 1 passes. Layers 2 and 3 find what a
 change's own tests cannot: inputs nobody thought of, slow drifts in speed
@@ -81,11 +83,133 @@ or `None` when it is unset, and panics with "`<VARIABLE>` is not set
 asks for it through this function. Layer 1 runs strict and provides every
 dependency; a plain `cargo test` on a laptop still skips them.
 
+## Build profiles
+
+The tests build with Cargo's `gate` profile (`Cargo.toml`), not with
+`release`:
+
+| Profile | Optimisation | LTO | Code-generation units | Used by |
+| --- | --- | --- | --- | --- |
+| `release` | 3 | thin | 1 | release packages, benchmarks, performance measurements |
+| `gate` | 3 (inherited from `release`) | off | 16 | `scripts/test/gate.sh` (every step, so CI), `scripts/test/quick.sh`, test runs by hand |
+
+The code is optimised as much as in a release, so a test with a time bound
+(the linearity, hostile-body and declarative-engine timing tests) sees the
+speed it would see in a release. What the profile drops is the link-time
+optimisation: with thin LTO and one code-generation unit, every test
+binary had the whole program optimised again at link time. Building every
+test of the workspace from nothing took 67 minutes on an 8-core machine
+under `release` and 10 minutes under `gate`; after a change to
+`wafi-gateway`, 25 minutes and 2.5.
+
+```bash
+cargo test --profile gate -p <crate>     # the gate's build of one crate's tests
+cargo build --profile gate -p wafi-gateway   # target/gate/wafi-gateway, as the gate's e2e step uses
+```
+
+The linker is the toolchain's default, `rust-lld` (the default on
+x86_64-unknown-linux-gnu since Rust 1.90). mold links the largest test
+binary in 0.12 s against lld's 0.24 s: too little to be worth another tool.
+
+## Running tests: cargo-nextest
+
+The gate runs the tests with [cargo-nextest](https://nexte.st), which
+runs every test in a process of its own. `cargo test` runs a test binary's
+tests as threads of one process, one binary after the other; nextest runs
+the tests of every binary side by side, as many at a time as the machine
+has cores, so the slowest binary no longer holds up the rest. The
+workspace's tests took 155 seconds under `cargo test` and 62 under
+nextest on an 8-core machine. And a test can no longer see another's
+process state: a global tracing subscriber, an environment variable, the
+installed product (`wafi_core::ext::install`), a counting allocator.
+
+Its settings are in `.config/nextest.toml`:
+
+- **A time limit per test.** A test running longer than a minute is
+  reported as `SLOW`; at five minutes it is stopped and fails as
+  `TIMEOUT`. The longest tests take about 20 seconds.
+- **Retries only for the two load-sensitive tests**
+  (`deployments_share_threat_intelligence`, `http3_serves_the_same_router`):
+  up to two more tries. A pass on a retry is reported as `FLAKY`, in the
+  output and in the summary line (`1 passed (1 flaky)`), and the gate's
+  report keeps those lines. No other test is retried.
+- **The growth tests run alone.** A test that times how work grows with
+  its input (four times the input in at most so many times the time) has
+  `linear` or `grow` in its name, and runs with no other test beside it
+  (`threads-required`), before the others (`priority`, so that no core
+  waits idle for one): otherwise one size could be timed on a busy machine
+  and the other on an idle one, as `bodies_grow_linearly` once was on CI.
+  There are about 50; running them alone adds about 30 seconds to the
+  workspace's 63 on an 8-core machine.
+- **The conformance runners' counts.** The `ext_*` runners and the CRS
+  corpus print their counts; nextest keeps a passing test's output for
+  them, as `cargo test -- --nocapture` showed it.
+- **The `ci` profile** (`--profile ci`, the gate's): every test runs even
+  after a failure, and the failures are listed again at the end.
+
+nextest does not run doctests: the gate runs them after it, with
+`cargo test --doc`.
+
+```bash
+cargo install cargo-nextest --locked                      # once (CI installs a pinned release)
+cargo nextest run --cargo-profile gate -p wafi-modsec     # one crate's tests
+cargo nextest run --cargo-profile gate -p wafi-modsec linear     # tests whose name contains "linear"
+cargo nextest run --cargo-profile gate -p wafi-modsec many_args::   # one test file's (tests/it/many_args.rs)
+cargo nextest run --cargo-profile gate -p wafi-modsec -E 'test(=many_args::many_parameters_take_linear_time)'   # one test
+cargo nextest list --cargo-profile gate -p wafi-modsec    # the tests, by binary
+cargo test --profile gate --doc -p wafi-modsec            # its doctests
+```
+
+`cargo test` still works (`scripts/test/quick.sh` falls back to it when
+nextest is not installed): `cargo test --profile gate -p wafi-modsec --test
+it many_args::` runs one test file's tests.
+
+### One test binary per crate
+
+Each integration test file used to be a test binary of its own: 219 of
+them, each linking the crate and everything it depends on (a
+`wafi-gateway` test binary is 60 MB). Now a crate's test files are the
+modules of one binary, `tests/it/main.rs`, which declares one module per
+file (`tests/it/many_args.rs` is `mod many_args;`); a shared helper such as
+`tests/it/common/mod.rs` is a module too, which the files `use
+crate::common`. A test keeps its name inside its module: `many_args.rs`'s
+`many_parameters_take_linear_time` is now
+`many_args::many_parameters_take_linear_time` in the binary `it`.
+
+| | 219 binaries | one per crate |
+| --- | --- | --- |
+| test binaries (integration and unit tests) | 239 | 53 |
+| every test built from nothing (8 cores, `gate`) | 10.2 min, 3,435 CPU-s | 7.3 min, 2,547 CPU-s |
+| rebuild after a change to `wafi-gateway` | 145 s | 43 s |
+| rebuild after a change to one test file of `wafi-modsec` | 1 s | 10 s |
+
+Editing one test file now builds its crate's whole test binary again; any
+change to a library builds far less. These files stay binaries of their
+own:
+
+- the conformance runners, `tests/ext_*.rs` (the gate's `suites` step and
+  `--test 'ext_*'` select them by name);
+- `wafi-modsec`'s `tests/crs_conformance.rs`, which
+  `scripts/test/crs-conformance.sh` runs alone with its exact pass count,
+  and `tests/skipped_rule_allocation.rs`, which installs a counting global
+  allocator;
+- `wafi-auth`'s `tests/module.rs`, which installs the process's product
+  (`wafi_core::ext::install`), the first a process sees;
+- the single test file of `wafi-edge`, `wafi-grammar`, `wafi-mem`,
+  `wafi-runtime` and `wafi-wasm`.
+
+Tests that share one process under `cargo test` must not disturb each
+other: the three tests that point the gateway at a stand-in Azure metadata
+service (`WAFI_IMDS_ENDPOINT`, an environment variable) hold one lock,
+`IMDS` in `wafi-gateway`'s `tests/it/main.rs`; the tests that run their own
+binary again for one test (`simd_levels`, `simd_digests`) name it by its
+module path.
+
 ## Layer 0: before a commit
 
 ```bash
 scripts/test/quick.sh                 # the changed crates, on this machine
-scripts/test/quick.sh --vm            # the same on the build VM
+scripts/test/quick.sh --machine       # the same in one job on a build machine
 scripts/test/quick.sh --dependants    # also the crates that depend on them
 ```
 
@@ -96,61 +220,60 @@ skip here; the gate runs them.
 
 ## Layer 1: the gate, before every push
 
-`scripts/test/gate.sh [step]...` defines the gate once; GitHub Actions and
-the build VM both run it. Without steps it runs them all, in this order:
+`scripts/test/gate.sh [step]...` defines the gate once; GitHub Actions
+runs it, and so does a build machine by hand. Without steps it runs them all, in this order:
 
 | Step | What it runs |
 | --- | --- |
-| `test` | `cargo test --workspace --release`, strict, with every dependency: the external test data, the classifier's model, the PCRE and ssdeep reference programs, the CRS corpus, Redis (plain, password, ACL user, TLS) and `wafi-core`'s test hooks; then the shared-state tests against the password-protected Redis, the codecs at the portable SIMD level, and the classifier at every instruction-set level |
+| `test` | `cargo nextest run --workspace` and the doctests (`cargo test --doc`), strict, with every dependency: the external test data, the classifier's model, the PCRE and ssdeep reference programs, the CRS corpus, Redis (plain, password, ACL user, TLS) and `wafi-core`'s test hooks; then the shared-state tests against the password-protected Redis, the codecs at the portable SIMD level, and the classifier at every instruction-set level |
 | `test:<group>` | the same for one group of crates (`base`, `waf`, `core`, `rest`), so CI can run the groups side by side |
 | `suites` | every crate's `ext_*` conformance runner (§1), strict, with its counts |
 | `crs` | `scripts/test/crs-conformance.sh`: the OWASP CRS corpus, exact pass count |
-| `e2e` | the release gateway end to end, one at a time (they use fixed ports): `scripts/test/proxy-e2e.py`, `scripts/test/console-smoke.sh` (the console in headless Chrome), `scripts/test/acme-pebble-check.sh` (certificates from Pebble, Let's Encrypt's test CA), `scripts/test/xdp.sh` (the XDP filter in a network namespace) |
+| `e2e` | the release gateway end to end, one at a time (they use fixed ports): `scripts/test/proxy-e2e.py`, `scripts/test/console-smoke.sh` (the console in headless Chrome), `scripts/test/csp-smoke.sh` (Chrome's CSP reports of a page's scripts reaching `client_scripts`), `scripts/test/systemd-units.sh` (the shipped units' sandboxes under systemd: plugins with and without the drop-in, the CRS updater; skipped where there is no systemd, such as a build machine's container), `scripts/test/acme-pebble-check.sh` (certificates from Pebble, Let's Encrypt's test CA), `scripts/test/xdp.sh` (the XDP filter in a network namespace) |
 | `clippy` | `cargo clippy --workspace --all-targets -- -D warnings` |
-| `fmt` | `cargo fmt --all --check` |
+| `fmt` | `cargo fmt --all --check`, then `scripts/test/check-ids.sh`: the repository is public, so no Azure account identifier (subscription, tenant, client id) may appear in it; random-looking GUIDs in `infra/`, `docs/`, `scripts/`, `.github/` and `deploy/` fail unless they are well-known public ids, and the locally configured account's ids fail anywhere |
 
 The summary goes to `report.txt`, each step's output to `logs/<step>.log`
-(under `OUT`, default `target/gate`). The tools are the machine's: a C
+(under `OUT`, default `target/gate-report`). The tools are the machine's: cargo-nextest, a C
 compiler, libpcre2, Go, redis-server, openssl, Python, and for `e2e` Chrome,
-Docker, clang and sudo; `scripts/dev/build-vm-provision.sh` installs them on
-the build VM.
+Docker, clang and sudo; `scripts/dev/install-tools.sh` installs them, and
+the machines' job image has them.
 
 **On GitHub.** `ci.yml` runs the lint steps, `test:<group>` for the four
 groups in parallel, `suites`, `crs` and `e2e`, plus the `tools/compare`
-differential tests at their normal size, a benchmark smoke run (the
-benchmarks compile and run once; instruction counts against the baseline)
-and `deny`, the dependency policy (`scripts/test/deny.sh`: known
-vulnerabilities, licences, duplicate crates, sources). It starts on every
-push to `dev`, on every pull request to `dev` or `main`, and by hand; its
-last job, `ci-ok`, passes only when every other job did, and is the check
+differential tests at their normal size, `bench-build` (the benchmarks
+compile; the nightly run runs them) and `deny`, the dependency policy
+(`scripts/test/deny.sh`: known vulnerabilities, licences, duplicate
+crates, sources). It starts on every push to `dev` (and to `hotfix/*`
+branches), on every pull request to `dev`, and by hand on any branch; its last
+job, `ci-ok`, passes only when every other job did, and is the check
 branch protection requires. The test data and build artefacts are cached
 between runs. [releases.md](releases.md#continuous-integration) describes
-the workflow, and how the release workflow runs it again on the commit it
-releases.
+the workflow, and why a release does not run it again.
 
-**On a build VM** (48 cores, started on demand; there are two,
-[build-and-rigs.md](build-and-rigs.md#choosing-a-vm)):
+**On a build machine** (half of a 48-core Spot VM, created when a job
+needs one and deleted when idle; [machines.md](machines.md)):
 
 ```bash
-scripts/dev/vm.sh <label> <worktree>                  # every step, on VM 1
-scripts/dev/vm.sh <label> <worktree> test clippy fmt  # some steps
-scripts/dev/vm.sh --vm 2 <label> <worktree>           # on VM 2 (--vm any: the first free slot)
+scripts/dev/machine run --class build --priority gate -- scripts/test/gate.sh                  # every step
+scripts/dev/machine run --class build --priority gate -- scripts/test/gate.sh test clippy fmt  # some steps
+scripts/dev/machine run --class build --priority gate --fallback github -- scripts/test/gate.sh            # on GitHub when no machine is free
 ```
 
-`<label>` keeps a source and target directory per worktree on the VM;
-results come back to `~/wafi-work/verify/<VM name>/<label>/` (`build-sea`
-or `build-sea-2`). Use it before
-pushing: it is faster than CI and shows failures before anyone else sees
-them.
+The job runs the worktree as it is, uncommitted changes included, and its
+log follows in the terminal; `--results target/gate-report` keeps the
+report and logs, which `scripts/dev/machine fetch <job id>` downloads to
+`~/wafi-work/machines/<job id>/`. Use it before pushing a large change: it
+is faster than CI and shows failures before anyone else sees them.
 
 ```mermaid
 flowchart LR
-    tree["worktree"] -- "scripts/dev/vm.sh: rsync" --> vm
-    subgraph vm["build VM (Spot, 48 cores)"]
+    tree["worktree"] -- "machine run: the source to storage" --> m
+    subgraph m["build machine (Spot, 24 cores per slot)"]
         direction LR
         test["test"] --> suites["suites"] --> crs["crs"] --> e2e["e2e"] --> clippy["clippy"] --> fmt["fmt"]
     end
-    vm -- "report.txt and logs" --> verify["~/wafi-work/verify/VM name/label/"]
+    m -- "log and results" --> fetch["~/wafi-work/machines/job id/"]
     push["git push"] --> gh["GitHub Actions: the same steps"]
 ```
 
@@ -162,22 +285,37 @@ Four parts, each with a clear verdict:
 | --- | --- | --- |
 | fuzz | every target of `fuzz/` and `crates/wafi-http/fuzz` (§3), corpora kept between runs | an input crashes, hangs or exceeds memory and does so again when rerun alone |
 | compare | the `tools/compare` differential tests (§2) at twenty times their inputs, a new seed each night, overflow checks and debug assertions on | a result differs from the replaced crate's, outside the recorded deliberate differences |
-| callgrind | instructions per iteration of key benchmarks against `tools/compare/benches/callgrind-baseline.tsv` (§5) | a benchmark is more than 15% slower, or measured nothing |
+| callgrind | every comparison benchmark runs once; instructions per iteration of key benchmarks against `tools/compare/benches/callgrind-baseline.tsv` (§5) | a benchmark fails, is more than 15% slower, or measured nothing |
 | waf | `scripts/waf/regression.sh`: the gateway's default WAF over the wafi-datasets validation split, against `scripts/waf/baseline.json` ([evaluation.md](../benchmarks/evaluation.md#the-detection-regression-check)) | detection falls or false positives rise beyond the stated tolerance |
 
 **On GitHub** (`nightly.yml`, 02:17 UTC, from the default branch `dev`;
-also by hand with the seconds per fuzz target): fuzzing in eight shards,
-ten minutes per target; failing inputs are uploaded as artefacts. A fifth
+also by hand with the seconds per fuzz target): fuzzing in eight shards of
+about as many targets each, ten minutes per target (failing inputs are
+uploaded as artefacts), and `compare` in three jobs. A fifth
 part, `advisories`, checks every workspace's dependencies against
 RustSec's advisory database fetched that night (`scripts/test/deny.sh
 advisories`), so that a vulnerability published for a dependency shows the
-next morning rather than at the next push.
+next morning rather than at the next push. A sixth, `dev-latest`,
+publishes the static package of the commit tested (without PGO) as the
+pre-release `dev-latest`, replaced each night that every other part passed:
+a build of `dev` to try
+without a release ([releases.md](releases.md#the-nightly-build-dev-latest)).
 
-**On the build VM** (`scripts/dev/daily.sh`, by hand): the same parts with
-thirty minutes per fuzz target, all targets at once, about an hour in all.
-It checks out `origin/dev` into `~/wafi-work/wt-daily` and
-writes `~/wafi-work/reports/daily/<date>/summary.txt`, one line per part;
-exit 0 when everything passed, 1 on a regression, 2 when it could not run.
+**On a fuzz machine** (`scripts/dev/daily.sh`, by hand): the same parts
+with thirty minutes per fuzz target, all targets at once, about an hour in
+all, on the worktree it is started from:
+
+```bash
+scripts/dev/machine run --class fuzz --priority batch --testdata jsts,crs_tests,zstd,guard_model \
+  --persist fuzz-corpus=fuzz/corpus --persist fuzz-corpus-http=crates/wafi-http/fuzz/corpus \
+  --results daily -- scripts/dev/daily.sh daily [part...]
+scripts/dev/machine fetch <job id>    # daily/status.txt, logs/, fuzz/ (failing inputs)
+```
+
+It writes `daily/status.txt`, one line per part; the job fails when a part
+regressed or could not run. The fuzz corpora outlive the machine
+(`--persist`: restored before the job, saved after one that succeeded), and
+are in the results too (`daily/corpus/`).
 
 A finding of layer 2 is triaged like any bug: fixed with a regression test,
 or recorded as a deliberate difference with its reason.
@@ -185,7 +323,7 @@ or recorded as a deliberate difference with its reason.
 ## Layer 3: measurement campaigns and their smoke mode
 
 The evaluation ([evaluation.md](../benchmarks/evaluation.md)) and the proxy
-comparison ([proxy-cases.md](../benchmarks/proxy-cases.md)) run on leased
+comparison ([proxy-cases.md](../benchmarks/proxy-cases.md)) run as jobs on
 benchmark rigs (three Spot VMs: proxy, client, backend). They take hours
 and produce the published numbers.
 
@@ -196,9 +334,10 @@ with two engines of each kind, into a directory of its own (`smoke-<date>`)
 whose scorecard says it is a smoke run:
 
 ```bash
-SMOKE=1 RIG=<n> scripts/eval/all.sh                    # one leased rig, about 50 minutes
-SMOKE=1 [RIGS=<n>] scripts/eval/parallel.sh <bin>       # leases a rig itself
-SMOKE=1 RIG=<n> scripts/perf/proxies/all.sh <bin> <out> # the proxy kit, about 10 minutes
+# One rig job each (scripts/dev/machine fetch <job id> brings the results back):
+scripts/dev/machine run --class rig --env SMOKE=1 --results eval-results -- scripts/eval/all.sh          # about 50 minutes
+scripts/dev/machine run --class rig --env SMOKE=1 --results proxies -- scripts/perf/proxies/all.sh proxies  # the proxy kit, about 10 minutes
+SMOKE=1 scripts/eval/parallel.sh       # from the development machine: a rig job per scenario
 ```
 
 Run it after changing anything under `scripts/eval` or `scripts/perf`, and
@@ -210,7 +349,10 @@ since a configuration change the same day.
 ## Coverage
 
 ```bash
-scripts/test/coverage.sh --vm      # line coverage of the workspace on the build VM (BUILD_VM_N), about 20 minutes
+scripts/test/coverage.sh           # line coverage of the workspace, on this machine
+scripts/dev/machine run --class build --env COVERAGE_OUT=coverage --results coverage \
+  -- bash -c 'scripts/test/testdata/fetch.sh && scripts/test/testdata/fetch.sh guard_model && scripts/test/coverage.sh'
+                                   # on a build machine, about 20 minutes
 scripts/test/coverage-gaps.py <report>        # files ranked by exposure x uncovered lines
 scripts/test/coverage-gaps.py --fn <file>     # uncovered lines per function
 ```
@@ -248,16 +390,18 @@ is unset.
 
 These are run by `crates/*/tests/ext_*.rs`, which read the data from
 `WAFI_TEST_DATA`. `scripts/test/testdata/fetch.sh` downloads each suite at a
-pinned commit or URL and checks its SHA-256 before extracting it, into
+pinned version and checks its SHA-256 before extracting it, into
 `$WAFI_TEST_DATA` (default `~/wafi-work/testdata`). It is idempotent, so CI
 can cache the directory; `fetch.sh <name>...` fetches only the named suites.
+By default the suites come from WaFi's mirror of them on Hugging Face (next
+section); `fetch.sh --source upstream` fetches them from their origins.
 
 | Suite | Code under test | Runner |
 | --- | --- | --- |
 | nst/JSONTestSuite | JSON reader | `wafi-core/tests/ext_jsontestsuite.rs` |
 | ModSecurity v3.0.19 unit tests, secrules-language-tests | WAF transformations and operators | `wafi-modsec/tests/ext_modsec_unit.rs` |
 | ModSecurity v3.0.19 and v3.0.14 regression tests | the WAF engine | `wafi-modsec/tests/ext_modsec_regression.rs` |
-| Coraza v3.9.0's engine test profiles (165 profiles, 462 stages), dumped with Go from the pinned source and checked by the dump's SHA-256 (`fetch.sh coraza`, skipped without Go); run when `WAFI_TEST_CORAZA` names `$WAFI_TEST_DATA/coraza` | the WAF engine against Coraza's semantics | `wafi-modsec/tests/ext_coraza_engine.rs` |
+| Coraza v3.9.0's engine test profiles (165 profiles, 462 stages), dumped as JSON from the pinned source and checked by the dump's SHA-256 (`fetch.sh coraza`; the mirror holds the dump, only `--source upstream` needs Go to make it); run when `WAFI_TEST_CORAZA` names `$WAFI_TEST_DATA/coraza` | the WAF engine against Coraza's semantics | `wafi-modsec/tests/ext_coraza_engine.rs` |
 | libinjection test data | the libinjection port | `wafi-modsec/tests/ext_libinjection.rs` |
 | NIST and RFC 1321 vectors | MD5, SHA-1 | `wafi-modsec/tests/ext_digests.rs` |
 | tc39/test262 RegExp syntax | ECMA-262 regex checker | `wafi-common/tests/ext_test262_regexp.rs` |
@@ -272,9 +416,9 @@ can cache the directory; `fetch.sh <name>...` fetches only the named suites.
 
 ```bash
 scripts/test/testdata/fetch.sh                      # every suite into ~/wafi-work/testdata
-WAFI_TEST_DATA=~/wafi-work/testdata cargo test --release -p wafi-modsec --test 'ext_*' -- --nocapture
-WAFI_TEST_DATA=~/wafi-work/testdata cargo test --release -p wafi-common --test 'ext_*'
-WAFI_TEST_CORAZA=~/wafi-work/testdata/coraza cargo test --release -p wafi-modsec --test ext_coraza_engine -- --nocapture
+WAFI_TEST_DATA=~/wafi-work/testdata cargo test --profile gate -p wafi-modsec --test 'ext_*' -- --nocapture
+WAFI_TEST_DATA=~/wafi-work/testdata cargo test --profile gate -p wafi-common --test 'ext_*'
+WAFI_TEST_CORAZA=~/wafi-work/testdata/coraza cargo test --profile gate -p wafi-modsec --test ext_coraza_engine -- --nocapture
 ```
 
 Each runner skips cleanly when its variable is unset, so a plain
@@ -287,6 +431,102 @@ case is classed as one of:
 - supported and passing;
 - supported and failing (a bug);
 - unsupported, which must give a clean error rather than wrong data.
+
+### Where the suites come from: the Hugging Face mirror
+
+The suites live in about fifteen places: GitHub repositories, the WHATWG
+and Unicode sites, the RFC Editor, NIST, Hugging Face datasets. Two of them
+had to be generated on the machine (Coraza's profiles with Go, zstd's frames
+with a C compiler). Test machines that boot fresh for every use and CI would
+download from all of them, every time a cache is cold. So WaFi mirrors them,
+unchanged, in one public Hugging Face dataset,
+[huangyingting/wafi-testdata](https://huggingface.co/datasets/huangyingting/wafi-testdata),
+the same way the evaluation data lives in `huangyingting/wafi-datasets`.
+
+```mermaid
+flowchart LR
+  O["origins: GitHub, unicode.org,<br/>rfc-editor.org, NIST, ..."] -->|"fetch.sh --source upstream<br/>(upstream SHA-256 pins)"| M["mirror.sh: stage, archive,<br/>manifest, card"]
+  M -->|"hf upload, tag vYYYY.MM.DD"| H["huangyingting/wafi-testdata<br/>(one revision)"]
+  H -->|"fetch.sh (default):<br/>curl, SHA-256 per archive or file"| D["$WAFI_TEST_DATA"]
+  O -->|"fetch.sh --source upstream"| D
+```
+
+- **What it holds.** One directory per suite with exactly what
+  `fetch.sh --source upstream` extracts (only the parts the runners read),
+  including Coraza's profile dump and zstd's generated frames, so neither Go
+  nor a C compiler is needed any more. Each directory also has an
+  `UPSTREAM.md` (the repository and commit or the URL, the SHA-256 of the
+  download, the licence) and, where the suite as extracted carries no
+  licence file, the upstream licence text as `LICENSE`. `archives/` packs
+  each extracted suite into one deterministic `.tar.gz` (symbolic links and
+  empty directories included, which a Hugging Face repository cannot hold
+  as files), and `manifest.json` lists every file's SHA-256 and size.
+- **How fetch.sh uses it.** `fetch.sh` pins a commit of the dataset
+  (`MIRROR_REV`, tagged `v2026.12.31`) and, for every suite, the SHA-256 of
+  its archive (`MIRRORED`). It downloads the archive with plain `curl` from
+  the dataset's `resolve` URL, checks the SHA-256 before extracting, and
+  stamps the directory with the same pin as an upstream fetch, so the two
+  sources are interchangeable. Suites that are single files (WPT, the RFCs,
+  the Unicode files, WHATWG's entities, the guard evaluation sets) are
+  fetched file by file and checked against the same upstream SHA-256 as
+  before. A cold fetch of every suite is about 30 requests and 40 MB. On
+  2026-12-31 it took 13 to 30 seconds on a development VM in Azure (against
+  70 to 80 seconds from the origins, Go and C builds included), and on
+  GitHub's runners the gate's whole dependency step (every suite with a
+  cold cache, the reference programs built, the guard model from its cache)
+  took 7 to 17 seconds. The guard model is not mirrored: it is fetched
+  from its own Hugging Face repository at the revision
+  `crates/wafi-llm/src/guard/injection_model.rs` pins, the one the gateway
+  itself downloads.
+- **Nothing changed.** `scripts/test/testdata/mirror.sh --check` fetches
+  every suite from the origins and again from the pinned mirror into two
+  empty directories and compares them byte for byte, symbolic links
+  included. The revision `v2026.12.31` was checked that way, and against an
+  older upstream fetch: 8,772 files and links, no difference.
+- **Updating it.** When an upstream pin in `fetch.sh` changes (or a suite is
+  added), run `scripts/test/testdata/mirror.sh` (with `hf auth login` done,
+  Go and a C compiler installed): it fetches from the origins, stages and
+  uploads a new revision, tags it `vYYYY.MM.DD` (or `--tag`), rewrites the
+  mirror block of `fetch.sh` (revision and archive SHA-256s) and runs the
+  comparison against the new revision. Commit `fetch.sh` with the change.
+  `mirror.sh --stage DIR` builds the revision locally without uploading.
+- **CI.** The workflows' test-data caches are keyed on the mirror revision
+  (`fetch.sh --revision`), so they change only when the revision does.
+
+Only suites whose licence clearly allows redistribution are mirrored: MIT,
+BSD, Apache-2.0, the Unicode License v3, CC0 or Creative Commons
+Attribution, public-domain works, and documents whose own notice allows
+verbatim copies. Anything else is fetched from its origin even in the
+default mode:
+
+| Directory | Suite | Licence | Redistribution | Mirrored |
+| --- | --- | --- | --- | --- |
+| `jsontestsuite` | nst/JSONTestSuite | MIT | allowed, with the notice | yes |
+| `modsecurity`, `modsecurity-v3.0.14` | OWASP ModSecurity v3.0.19 and v3.0.14 tests | Apache-2.0 | allowed, with the licence (no NOTICE file upstream) | yes |
+| `secrules-language-tests` | OWASP secrules-language-tests | none stated (converted from ModSecurity's Apache-2.0 tests, but the repository has no licence) | unclear | **no**, from GitHub |
+| `libinjection` | libinjection v4.0.2 tests and corpora | BSD-3-Clause | allowed, with the notice | yes |
+| `test262` | tc39/test262 RegExp tests | BSD-3-Clause (Ecma International) | allowed, with the notice | yes |
+| `maxmind-db` | MaxMind DB test databases | Apache-2.0 or MIT | allowed, with the notice | yes |
+| `yaml-test-suite` | yaml-test-suite data release 2022-01-17 | MIT (the repository's; the data release ships no licence file, the mirror adds it) | allowed, with the notice | yes |
+| `html5lib-tests` | html5lib tokenizer tests | MIT | allowed, with the notice | yes |
+| `whatwg` | WHATWG HTML `entities.json` | CC-BY-4.0 | allowed, with attribution | yes |
+| `wpt` | web-platform-tests data files | BSD-3-Clause | allowed, with the notice | yes |
+| `rfc` | RFC 3492, RFC 1321 | the RFCs' own notices (RFC 3492: may be copied in full; RFC 1321: distribution unlimited) | allowed, verbatim | yes |
+| `nist-cavp` | NIST CAVP SHA-1 vectors | public domain (US Government work) | allowed | yes |
+| `hiredis` | redis/hiredis `test.c` | BSD-3-Clause | allowed, with the notice | yes |
+| `safetensors` | huggingface/safetensors sources | Apache-2.0 | allowed, with the licence | yes |
+| `json-schema-test-suite` | JSON-Schema-Test-Suite | MIT | allowed, with the notice | yes |
+| `ucd18` | Unicode 18.0.0 test files | Unicode-3.0 (the mirror adds its text) | allowed, with the notice | yes |
+| `crs`, `crs-tests` | OWASP CRS v4.32.0 | Apache-2.0 | allowed, with the licence | yes |
+| `zstd` | facebook/zstd v1.5.7 golden files and decodecorpus frames | BSD-3-Clause (zstd is BSD-3-Clause or GPL-2.0-only) | allowed, with the notice | yes |
+| `coraza` | Coraza v3.9.0 profiles and test data | Apache-2.0 | allowed, with the licence | yes |
+| `guard-eval` (opt-in) | deepset (Apache-2.0), rikka-snow (MIT), jackhhao (Apache-2.0), Lakera Gandalf (MIT), PINT example (MIT) | as listed | allowed | yes |
+| `guard-eval/xTRam1-safe-guard-prompt-injection` (opt-in) | xTRam1/safe-guard-prompt-injection | none stated | unclear | **no**, from Hugging Face |
+| `guard-model` (opt-in) | protectai/deberta-v3-base-prompt-injection-v2 | Apache-2.0 | allowed | **no**, by choice: its own repository at the pinned revision |
+
+Outside `fetch.sh`, `ssdeep-ref.sh` downloads five libfuzzy sources
+(GPL-2.0, built for testing only) from GitHub, and `pcre-ref.sh` builds
+against the system's libpcre2; neither is mirrored.
 
 ### Known bugs and deliberate deviations: the `.known` ratchets
 
@@ -301,9 +541,9 @@ Coraza's. Each entry has a reason:
 The run stays green while those cases fail. A new failure fails the run. So
 does a listed case that starts passing: the fix is noticed and the entry is
 removed. The lists are ratchets: their counts only go down. (Coraza's list
-as triaged on 2026-12-29: of 113 failing stages, 76 were deliberate
-deviations, 22 of them a `block` without a `SecDefaultAction`, which WaFi
-turns into a deny; 37 were gaps, tracked in issues #104 and #107.)
+as of 2026-12-31: of 96 failing stages, 94 are deliberate deviations, most
+of them a `block` without a `SecDefaultAction`, which WaFi turns into a deny;
+two are gaps, tracked in issue #107.)
 
 ### Redis tests
 
@@ -314,7 +554,7 @@ such a set. Point the tests at them with:
 - `WAFI_TEST_REDIS_AUTH_URL`
 - `WAFI_TEST_REDIS_ACL_URL`
 - `WAFI_TEST_REDIS_TLS_URL`, with `WAFI_TEST_REDIS_CA`
-- `WAFI_TEST_REDIS_PASSWORD` (`crates/wafi-gateway/tests/shared_state.rs`)
+- `WAFI_TEST_REDIS_PASSWORD` (`crates/wafi-gateway/tests/it/shared_state.rs`)
 
 ### ACME
 
@@ -371,8 +611,9 @@ cd tools/compare && cargo test --release
   targets ([fuzz/README.md](../../fuzz/README.md)). Each target checks that
   nothing panics and that limits hold. CI fuzzes both workspaces nightly
   (`.github/workflows/nightly.yml`, corpora kept between nights); long
-  campaigns run on a large Spot VM (`fuzz/vm.sh`; the first, on 2026-12-25,
-  ran every target for an hour with 8 processes on a D48s_v5).
+  campaigns run on a fuzz machine (`scripts/dev/machine run --class fuzz --
+  fuzz/run.sh ...`, [fuzz/README.md](../../fuzz/README.md); the first, on
+  2026-12-25, ran every target for an hour with 8 processes on a D48s_v5).
 - **Private parsers:** the RESP reply reader and the DNS answer parser are
   reached through `redis::read_replies` and `dns::parse_answer`. They are
   public only with the `test-hooks` feature of `wafi-core`, which production
@@ -387,6 +628,56 @@ cd tools/compare && cargo test --release
   - regex size limits for schema patterns;
   - a statistical constant-time check of `ct_eq` (dudect, nightly);
   - every SIMD kernel against the portable code.
+
+### Bypasses by re-encoding
+
+Most WAF bypasses come from the WAF and the application reading a request
+differently. One relation catches that class without knowing any attack: a
+value the WAF refuses in one spelling must be refused in every spelling an
+application reads as the same value.
+
+```mermaid
+flowchart LR
+  V[one value] --> Q[query]
+  V --> F[form]
+  V --> M[multipart]
+  V --> J[JSON]
+  V --> X[XML]
+  Q & F & M & J & X --> W{the gateway's<br/>default rules}
+  W -->|refused in one| A[must be refused in all]
+```
+
+- The spellings are in
+  `crates/wafi-gateway/tests/it/waf_reencode/carriers.rs`: percent-encoding,
+  the parameter's place, media type case and parameters, multipart part
+  headers, JSON escapes and content types, XML references, CDATA, comments
+  and processing instructions, and file names in multipart uploads.
+- The gate's test (`waf_reencode.rs`) runs a fixed set of attack and benign
+  values through every spelling, and over HTTP/1.1 (with a length, chunked,
+  in split writes), HTTP/2, HTTP/3, gzip and deflate.
+- The fuzz target `waf_reencode` checks the relation on generated values:
+  among the spellings that become `ARGS` (query, form, multipart, JSON),
+  and among the XML ones (`XML:/*`). Rules target the two variables
+  differently, so it compares them only in report mode:
+  `WAF_REENCODE_REPORT=<dir>` records every distinct difference there
+  instead of stopping at the first.
+- A body sent under a content type that names another format than its own
+  is not compared: only an application that ignores the type reads it as
+  the WAF did not.
+- A difference that lets an attack through is a vulnerability: report it
+  privately (AGENTS.md §3), not in a test or a public issue.
+
+### Ports that refuse, and ports for a child process
+
+A test that needs an address nothing answers on takes
+`wafi_http::testing::refusing_addr()`: a socket that stays bound and never
+listens. Do not bind port 0, read the address and close the listener: the
+port can be given to the next test's server, and "connection refused"
+becomes a connection, by chance and more often under nextest.
+`reserve_addr()` returns the socket too, to start answering there later.
+A port handed to a child process cannot be held this way: pick it, start
+the process, and try again with another port if the process exits (as
+`failover.rs` does).
 
 ### Recursion runs on a 2 MiB stack
 
@@ -407,8 +698,8 @@ The sweep times each function on input of 1 KB, 10 KB and 100 KB, and flags
 any whose time grows more than about 15× per 10× of input. It covers the WAF
 transformations, multipart, the URL and form decoders, the tokenizer, YAML
 and glob. It lives in the crates' tests: `transformations_and_detectors_grow_linearly`
-and `bodies_grow_linearly` in `crates/wafi-modsec/tests/hostile_bodies.rs`,
-`crates/wafi-modsec/tests/many_args.rs`, and the limits tests.
+and `bodies_grow_linearly` in `crates/wafi-modsec/tests/it/hostile_bodies.rs`,
+`crates/wafi-modsec/tests/it/many_args.rs`, and the limits tests.
 
 Punycode decoding was quadratic: 3 s for a 50 KB label, reachable from a
 request body (fixed in `d1df19a`). §6 lists what else the sweep found.
@@ -425,7 +716,7 @@ share and is refused with `Busy(Throttled)`. So a unit test that offloads a
 job over 1 MiB under its own key can fail when other tests' jobs are queued
 (seen on 2026-12-29 with the 4 MiB WebSocket message of
 `a_long_websocket_message_does_not_hold_up_the_core`). Such a test takes a
-pool of its own (`test_offload` in `crates/wafi-core/src/site_proxy.rs`).
+pool of its own (`test_offload` in `crates/wafi-core/src/site_proxy/websocket.rs`).
 Jobs under the floor are never throttled, and the gateway's integration
 tests all connect from the loopback address, one key, which alone is never
 over its share.
@@ -478,18 +769,17 @@ and [performance/practices.md](../performance/practices.md)):
   Run a null A/B (the same code on both sides) first, to see the noise.
 - **Confirm on a quiet machine.** Timings on the shared development machine
   are noise; results count once they are rechecked on a quiet Azure Spot VM,
-  multi-threaded results in particular. A leased rig's proxy VM is the quiet
-  machine for its CPU ([build-and-rigs.md](build-and-rigs.md)); for another
-  CPU family:
+  multi-threaded results in particular. A rig's proxy VM is the quiet
+  machine for its CPU; for another CPU family, a `quiet` machine
+  ([machines.md](machines.md)):
 
   ```bash
-  scripts/dev/verify-vm.sh <vm> <size> <bench dir under ~/wafi-work> <command>
-  scripts/dev/verify-vm.sh delete <vm>
+  scripts/dev/machine run --class quiet --cpu zen4 --results <dir> -- <command>   # icelake, zen4 or cobalt
   ```
 
-  It ships the working tree and the bench directory there through
-  `az vm run-command` and brings the results back to
-  `~/wafi-work/verify/<vm>/`.
+  The job runs the worktree as it is on a machine of its own; `--results`
+  keeps what the command wrote, and `scripts/dev/machine fetch <job id>`
+  downloads it ([machines.md](machines.md)).
 
   Twice a result flipped on the quiet VM:
   - an LRU workload that had won on the busy machine lost (0.89×);

@@ -123,6 +123,8 @@ pub struct Certificate<'a> {
     /// Unix seconds.
     pub not_before: i64,
     pub not_after: i64,
+    /// The serialNumber INTEGER's contents.
+    serial: &'a [u8],
     /// Each extension's OID (DER contents) and value.
     extensions: Vec<(&'a [u8], &'a [u8])>,
 }
@@ -140,7 +142,7 @@ pub fn parse(der: &[u8]) -> Result<Certificate<'_>> {
 
     let mut tbs = Reader::new(tbs);
     tbs.optional(0xA0)?; // version
-    tbs.expect(0x02)?; // serialNumber
+    let serial = tbs.expect(0x02)?; // serialNumber
     tbs.expect(SEQUENCE)?; // signature
     tbs.expect(SEQUENCE)?; // issuer
     let mut validity = Reader::new(tbs.expect(SEQUENCE)?);
@@ -174,14 +176,44 @@ pub fn parse(der: &[u8]) -> Result<Certificate<'_>> {
         subject: name_text(subject)?,
         not_before,
         not_after,
+        serial,
         extensions,
     })
+}
+
+/// A DER revocation list's `nextUpdate`, as Unix seconds.
+pub fn crl_next_update(der: &[u8]) -> Result<i64> {
+    let mut outer = Reader::new(der);
+    let list = outer.expect(SEQUENCE)?;
+    outer.end()?;
+    let mut tbs = Reader::new(Reader::new(list).expect(SEQUENCE)?);
+    tbs.optional(0x02)?; // version
+    tbs.expect(SEQUENCE)?; // signature
+    tbs.expect(SEQUENCE)?; // issuer
+    time(tbs.next()?)?; // thisUpdate
+    time(tbs.next()?)
 }
 
 impl Certificate<'_> {
     /// The subject, as x509-parser wrote it.
     pub fn subject(&self) -> &str {
         &self.subject
+    }
+
+    /// The authorityKeyIdentifier's keyIdentifier and the serialNumber
+    /// bytes, which name a certificate in ACME renewal information
+    /// (RFC 9773 §4.1).
+    pub fn key_id_and_serial(&self) -> Option<(&[u8], &[u8])> {
+        // 2.5.29.35
+        let (_, value) = self
+            .extensions
+            .iter()
+            .find(|(oid, _)| *oid == [0x55, 0x1D, 0x23])?;
+        let mut outer = Reader::new(value);
+        let mut fields = Reader::new(outer.expect(SEQUENCE).ok()?);
+        outer.end().ok()?;
+        let key_id = fields.optional(0x80).ok()??;
+        (!key_id.is_empty() && !self.serial.is_empty()).then_some((key_id, self.serial))
     }
 
     /// The extensions' OIDs, dotted.
@@ -284,7 +316,7 @@ fn digits(s: &str) -> Result<i64> {
 }
 
 /// Days since 1970-01-01 (Howard Hinnant's algorithm).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -702,6 +734,7 @@ mod tests {
             subject: String::new(),
             not_before: 0,
             not_after: 0,
+            serial: &[],
             extensions: vec![(&[0x55, 0x1D, 0x11], &bad_san)],
         };
         assert!(cert.dns_names().is_none());

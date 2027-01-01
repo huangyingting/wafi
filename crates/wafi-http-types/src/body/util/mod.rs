@@ -6,7 +6,7 @@
 //! `HeaderMap` through `http-body`'s frames (issue #136); first as the crate
 //! `wafi-http-body-util`, now a module of the message model. The API is the
 //! original's and the behaviour the same, checked against it in
-//! `tests/body_differential.rs`. Left out: the `channel` feature's
+//! `tests/it/body_differential.rs`. Left out: the `channel` feature's
 //! `Channel` and the `Either` body, which nothing in WaFi uses.
 
 mod buf_list;

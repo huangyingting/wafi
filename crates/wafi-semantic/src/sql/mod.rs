@@ -5,7 +5,7 @@
 mod grammar;
 mod lexer;
 
-use crate::profile::{ByteClass, ByteProfile, binary_policy, find_any, is_verified_binary};
+use crate::profile::{ByteClass, ByteProfile, find_any, position_in};
 use crate::{Analyser, AnalysisOutcome, Finding, IncompleteInspection, Language, Tier};
 use grammar::{Before, Seen};
 
@@ -138,6 +138,21 @@ fn judge(seen: &Seen, quoted: bool) -> Option<(Tier, &'static str)> {
     })
 }
 
+/// A parenthesised group right after the quote that closes the
+/// application's string, walked as an expression of its own:
+/// `'(select*from(select(sleep(20)))a)'`. No dialect lets `(` follow a
+/// string literal, so as written this never runs, but it is how scanners
+/// probe for time-based blind injection (Burp's active scan sends exactly
+/// this); with a joining operator (`'+(select ...)+'`) the same subquery is
+/// High. The caller reports it only when the group holds a subquery calling
+/// a dangerous function (a delay, a file read, an error-based extractor).
+fn glued_subquery(input: &[u8], start: usize, backslash: bool) -> Option<grammar::Seen> {
+    let mut lexer = lexer::Lexer::new(input, start, backslash);
+    let open = lexer.next_token()?;
+    (open.kind == lexer::Kind::Open)
+        .then(|| grammar::walk(input, open.start, backslash, Before::Nothing))
+}
+
 /// The most severe SQL injection `input` forms in any context.
 pub fn detect(input: &[u8]) -> Option<Finding> {
     let profile = ByteProfile::of(input);
@@ -148,15 +163,43 @@ pub fn detect_with_profile(input: &[u8], profile: &ByteProfile) -> Option<Findin
     inspect_with_profile(input, profile).finding
 }
 
+/// SQL white space, which ends a prose word.
+const SQL_SPACE: [bool; 256] = {
+    let mut table = [false; 256];
+    let bytes = *b" \t\n\x0b\x0c\r";
+    let mut k = 0;
+    while k < bytes.len() {
+        table[bytes[k] as usize] = true;
+        k += 1;
+    }
+    table
+};
+
 pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
-    let is_binary = is_verified_binary(input, profile);
+    if profile.has(ByteClass::High)
+        && let Some(spaced) = crate::spaces::with_plain_spaces(input)
+    {
+        return inspect_sql(&spaced, &ByteProfile::of(&spaced));
+    }
+    inspect_sql(input, profile)
+}
+
+fn inspect_sql(input: &[u8], profile: &ByteProfile) -> AnalysisOutcome {
     let mut best: Option<Finding> = None;
     let mut saw_over_budget = false;
     let mut consider =
         |start: usize, backslash: bool, before: Before, context: &'static str| -> bool {
             let seen = grammar::walk(input, start, backslash, before);
             saw_over_budget |= seen.over_budget;
-            let Some((mut tier, construct)) = judge(&seen, before == Before::String) else {
+            let verdict = judge(&seen, before == Before::String).or_else(|| {
+                if before != Before::String {
+                    return None;
+                }
+                let probe = glued_subquery(input, start, backslash)?;
+                saw_over_budget |= probe.over_budget;
+                (probe.subquery && probe.dangerous).then_some((Tier::Medium, "sql.subquery_probe"))
+            });
+            let Some((mut tier, construct)) = verdict else {
                 return false;
             };
             // Works only if the application supplies the head of the expression.
@@ -244,7 +287,10 @@ pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutc
         // Incrementally count ASCII-alphabetic whitespace-delimited words before `i`
         // so embedded `union` probing stays strictly O(N) (#157).
         let mut prose_words = 0usize;
-        let mut in_word = bytes[0] > 0x20;
+        // Only SQL white space ends a prose word: control bytes would let
+        // padding switch the `union` probe off.
+        let space = |c: u8| matches!(c, b' ' | 0x09..=0x0d);
+        let mut in_word = !space(bytes[0]);
         let mut word_all_alpha = bytes[0].is_ascii_alphabetic();
 
         while i < scan_len {
@@ -259,8 +305,10 @@ pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutc
             };
             let j = next.map_or(scan_len, |k| i + k);
             if prose_words < 2 {
-                for &c in &bytes[i..j] {
-                    if c <= 0x20 {
+                let mut k = i;
+                while k < j {
+                    let c = bytes[k];
+                    if space(c) {
                         if in_word && word_all_alpha {
                             prose_words += 1;
                         }
@@ -268,9 +316,14 @@ pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutc
                     } else if !in_word {
                         in_word = true;
                         word_all_alpha = c.is_ascii_alphabetic();
+                    } else if word_all_alpha {
+                        word_all_alpha = c.is_ascii_alphabetic();
                     } else {
-                        word_all_alpha &= c.is_ascii_alphabetic();
+                        // The word is no prose word whatever follows in it.
+                        k += position_in(&SQL_SPACE, &bytes[k..j]).unwrap_or(j - k);
+                        continue;
                     }
+                    k += 1;
                 }
             }
             i = j;
@@ -334,7 +387,7 @@ pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutc
                     }
                     // Advance `i` to `k` while updating incremental word state.
                     for &c in &bytes[i..k] {
-                        if c <= 0x20 {
+                        if space(c) {
                             if in_word && word_all_alpha {
                                 prose_words += 1;
                             }
@@ -375,10 +428,9 @@ pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutc
             } else if prose_words < 2
                 && (b == b'u' || b == b'U')
                 && i + 12 <= scan_len
-                && matches!(
-                    bytes[i - 1],
-                    b' ' | b'\t' | b'\r' | b'\n' | b'/' | b',' | b'+'
-                )
+                // Any byte a database may read as a space (SQL Server
+                // takes every control), a comment's end or a separator.
+                && matches!(bytes[i - 1], 0..=b' ' | b'/' | b',' | b'+')
                 && bytes[i..i + 5].eq_ignore_ascii_case(b"union")
                 && bytes.get(i + 5).is_some_and(|&c| c <= 0x20 || c == b'/')
             {
@@ -417,7 +469,7 @@ pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutc
                 }
             }
 
-            if b <= 0x20 {
+            if space(b) {
                 if in_word && word_all_alpha {
                     prose_words += 1;
                 }
@@ -458,7 +510,7 @@ pub fn inspect_with_profile(input: &[u8], profile: &ByteProfile) -> AnalysisOutc
     };
 
     AnalysisOutcome {
-        finding: binary_policy(best, is_binary),
+        finding: best,
         incomplete,
     }
 }

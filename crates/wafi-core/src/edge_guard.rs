@@ -4,29 +4,44 @@
 //! request line and headers. Refusals are audited and counted toward
 //! automatic bans.
 
+mod api_record;
+mod challenges;
+mod refusals;
+mod reports;
+mod selector;
+mod verdict;
+pub(crate) use api_record::discover_tapped;
+use api_record::{capture_api_request_meta, record_post_response};
+pub(crate) use challenges::challenge_response;
+use challenges::{CHALLENGE_REQUIRED, challenge_answer, challenge_required, solve_challenge};
+pub(crate) use refusals::waf_refusal;
+use refusals::{as_grpc, refused};
+pub use refusals::{denial_error, denial_response};
+use reports::{client_side_https, reports_scripts, script_report, watch_scripts};
+use selector::read_selector;
+use verdict::cleared;
+pub use verdict::waf_verdict;
+
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
-use tokio::time::timeout;
 use wafi_http::router::middleware::Next;
 use wafi_http::router::{ConnectInfo, Request, State};
 use wafi_http::router::{IntoResponse, Response};
-use wafi_http_types::{HeaderMap, HeaderValue, StatusCode, Uri, Version, header};
+use wafi_http_types::{HeaderMap, HeaderValue, StatusCode, Version, header};
 
 use crate::App;
 use crate::ext::{
-    AuthOutcome, Category, ErrorInfo, Gateway, PRINCIPAL_HEADER, PRINCIPAL_NAME_HEADER,
-    SiteHandler, render_error,
+    AuthOutcome, ErrorInfo, Gateway, PRINCIPAL_HEADER, PRINCIPAL_NAME_HEADER, render_error,
 };
 use crate::paths::PathCase;
-use crate::reqlog::RequestRecord;
 use crate::scope::ScopeKey;
 use crate::security::audit::SecurityEvent;
 use crate::security::policy::{Facts, normalize_path};
-use crate::security::{Decision, Denial, Notes, RequestContext, challenge};
+use crate::security::{Decision, Denial, Notes, RequestContext, challenge, client_scripts};
 use crate::sites::RouteMatch;
-use crate::waf::{Mode, RequestHead, Verdict};
+use crate::waf::{Mode, RequestHead};
 
 /// The client's address: the peer, or behind trusted proxies the address
 /// they report.
@@ -91,294 +106,6 @@ pub struct WafDetected(pub String);
 #[derive(Clone)]
 struct WafVerdictFromFastPath(crate::waf::Verdict);
 
-/// How a site renders a refusal of the security layer.
-pub fn denial_error(denial: &Denial) -> ErrorInfo<'static> {
-    let status = StatusCode::from_u16(denial.status).unwrap_or(StatusCode::FORBIDDEN);
-    let (category, code, message) = match (denial.source, denial.action) {
-        ("ip_rate", _) => (
-            Category::RateLimited,
-            "ip_rate_limit",
-            "too many requests from this address",
-        ),
-        (_, "rate_limit") => (
-            Category::RateLimited,
-            "rate_limited",
-            "too many requests; retry later",
-        ),
-        _ => (
-            Category::Blocked,
-            "blocked",
-            "request blocked by security policy",
-        ),
-    };
-    let retry_after = match denial.retry_after {
-        Some(seconds) if denial.action == "rate_limit" || denial.source == "ban" => Some(seconds),
-        _ => None,
-    };
-    ErrorInfo {
-        status,
-        category,
-        code,
-        message,
-        retry_after,
-    }
-}
-
-/// A refusal of the security layer, in the site's format.
-pub fn denial_response(denial: &Denial, handler: Option<&dyn SiteHandler>) -> Response {
-    render_error(handler, &denial_error(denial))
-}
-
-/// Count, log and audit a WAF verdict, under the mode and scope of the
-/// request (its site and route, #175). Returns the request log tag and, in
-/// block mode, the denial (already audited and counted toward auto-ban). A
-/// verdict of capabilities in `detect` only is recorded, never refused.
-pub async fn waf_verdict(
-    app: &App,
-    ctx: &RequestContext,
-    (mode, scope): (Mode, Option<&ScopeKey>),
-    verdict: &Verdict,
-    request: (&str, &Uri, &HeaderMap),
-    source: &'static str,
-) -> (String, Option<Denial>) {
-    let mode = if verdict.detect_only {
-        mode.min(Mode::Detect)
-    } else {
-        mode
-    };
-    let (method, uri, headers) = request;
-    let rules = verdict.rules.join(",");
-    app.metrics.waf.with_label_values(&[mode.as_str()]).inc();
-    for rule in &verdict.rules {
-        app.metrics
-            .waf_rules
-            .with_label_values(&[rule.as_str()])
-            .inc();
-    }
-    let ip = ctx.ip;
-    tracing::warn!(%ip, site = ?ctx.site, mode = mode.as_str(), rules = %rules, path = %truncate(uri.path(), 200), request_id = %ctx.request_id, "WAF match");
-    let block = mode == Mode::Block;
-    let site = scope
-        .map(|s| &*s.site)
-        .or(ctx.site.as_deref())
-        .unwrap_or(ctx.host.as_str());
-    for rule in &verdict.rules {
-        let variables: Vec<&str> = verdict
-            .variables
-            .iter()
-            .filter(|(r, _)| r == rule)
-            .map(|(_, v)| v.as_str())
-            .collect();
-        app.security.rule_stats.record(
-            "waf",
-            rule,
-            &crate::security::rule_stats::Hit {
-                site,
-                route: scope.and_then(|s| s.route.as_deref()),
-                path: uri.path(),
-                blocked: block,
-                request_id: &ctx.request_id,
-                variables: &variables,
-            },
-        );
-    }
-    let mut event = SecurityEvent::new(
-        ctx,
-        method,
-        uri,
-        headers,
-        if block { "block" } else { "detect" },
-        source,
-        if block { verdict.status } else { 0 },
-    );
-    event.waf_rules = verdict.rules.clone();
-    if let Some(scope) = scope {
-        event.route = scope.route.as_deref().map(str::to_string);
-        event.site = Some(scope.site.to_string());
-    }
-    event.profile = Some(app.security.policy.load().profile_of(scope).to_string());
-    app.security.refused(event, ip, block).await;
-    let denial = block.then_some(Denial {
-        status: verdict.status,
-        source: "waf",
-        rule: None,
-        action: "block",
-        retry_after: None,
-    });
-    (format!("{}:{rules}", mode.as_str()), denial)
-}
-
-/// A challenge rule matched and the client holds no clearance: browsers get
-/// the proof-of-work page, other clients a plain refusal.
-fn challenge_response(
-    app: &App,
-    ctx: &RequestContext,
-    req: &Request,
-    rule: &str,
-    handler: Option<&dyn SiteHandler>,
-) -> Response {
-    // Challenges of enforcement (reputation, under attack, a flagged
-    // network) carry its name as their source; the rest are rules'.
-    let source = match rule {
-        "reputation" | "under_attack" | "asn" => rule,
-        _ => "rule",
-    };
-    let event = SecurityEvent::new(
-        ctx,
-        req.method().as_str(),
-        req.uri(),
-        req.headers(),
-        "challenge",
-        source,
-        403,
-    );
-    app.security.audit.record(event.rule(rule));
-    app.metrics.rejected.with_label_values(&["challenge"]).inc();
-    let browser = req
-        .headers()
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.contains("text/html"));
-    if !browser {
-        let denial = Denial {
-            status: 403,
-            source: "rule",
-            rule: Some(rule.to_string()),
-            action: "challenge",
-            retry_after: None,
-        };
-        let mut response = denial_response(&denial, handler);
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        return response;
-    }
-    let policy = app.security.policy.load();
-    let difficulty = policy.challenge.difficulty;
-    let user_agent = req
-        .headers()
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let token = app.security.challenger.issue(
-        ctx.ip,
-        user_agent,
-        difficulty,
-        crate::security::state::now(),
-    );
-    let script_nonce = format!("{:016x}", wafi_common::rand::u64(..));
-    let target = req.uri().path_and_query().map_or("/", |p| p.as_str());
-    let html = challenge::page(
-        &token,
-        difficulty,
-        challenge::safe_return(target),
-        &script_nonce,
-    );
-    let csp = format!(
-        "default-src 'none'; script-src 'nonce-{script_nonce}'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
-    );
-    let mut response = (
-        StatusCode::FORBIDDEN,
-        [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        html,
-    )
-        .into_response();
-    if let Ok(v) = HeaderValue::from_str(&csp) {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_SECURITY_POLICY, v);
-    }
-    response
-}
-
-#[derive(serde::Deserialize)]
-struct Solution {
-    token: String,
-    nonce: String,
-    #[serde(rename = "return", default)]
-    return_to: String,
-}
-
-/// `POST /.wafi/challenge`: check the proof of work and issue a clearance.
-async fn solve_challenge(app: &App, ctx: &RequestContext, req: Request) -> Response {
-    let (parts, body) = req.into_parts();
-    let user_agent = parts
-        .headers
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let body = if parts.method == wafi_http_types::Method::POST {
-        timeout(
-            std::time::Duration::from_secs(10),
-            wafi_http::body::to_bytes(body, 4096),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-    } else {
-        None
-    };
-    let solution = body.and_then(|b| wafi_common::form::from_bytes::<Solution>(&b).ok());
-    let now = crate::security::state::now();
-    let solved = solution.as_ref().is_some_and(|s| {
-        app.security
-            .challenger
-            .verify_solution(&s.token, &s.nonce, ctx.ip, &user_agent, now)
-    });
-    if !solved {
-        let event = SecurityEvent::new(
-            ctx,
-            parts.method.as_str(),
-            &parts.uri,
-            &parts.headers,
-            "block",
-            "challenge",
-            403,
-        );
-        app.security
-            .refused(event.detail("invalid challenge solution"), ctx.ip, true)
-            .await;
-        return (
-            StatusCode::FORBIDDEN,
-            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-            "challenge failed; reload the page to try again",
-        )
-            .into_response();
-    }
-    let ttl = app.security.policy.load().challenge.ttl_secs;
-    let cookie = app
-        .security
-        .challenger
-        .clearance(ctx.ip, &user_agent, ttl, now);
-    let secure = if app.config.tls.is_some() {
-        "; Secure"
-    } else {
-        ""
-    };
-    let target = solution
-        .as_ref()
-        .map_or("/", |s| challenge::safe_return(&s.return_to));
-    let mut response = (
-        StatusCode::SEE_OTHER,
-        [(header::LOCATION, target.to_string())],
-    )
-        .into_response();
-    if let Ok(v) = HeaderValue::from_str(&format!(
-        "{}={cookie}; Path=/; Max-Age={ttl}; HttpOnly; SameSite=Lax{secure}",
-        challenge::COOKIE
-    )) {
-        response.headers_mut().insert(header::SET_COOKIE, v);
-    }
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
-}
-
 /// [`context`], taken out of the request rather than copied.
 pub fn take_context(app: &App, peer: SocketAddr, req: &mut Request) -> RequestContext {
     match req.extensions_mut().remove::<RequestContext>() {
@@ -412,13 +139,24 @@ pub async fn edge_guard(
     guarded(gw, peer, req, |req| next.run(req)).await
 }
 
-struct GuardPass {
-    req: Request,
-    site: Option<Arc<crate::sites::Site>>,
+/// What a request that passed the guard carries to its handler.
+pub(crate) struct GuardPass {
+    pub(crate) req: Request,
+    pub(crate) site: Option<Arc<crate::sites::Site>>,
     route: RouteMatch,
-    ctx: RequestContext,
-    policy: Arc<crate::security::policy::Policy>,
-    api: Option<Arc<crate::api::SiteApi>>,
+    pub(crate) ctx: RequestContext,
+    pub(crate) policy: Arc<crate::security::policy::Policy>,
+    pub(crate) api: Option<Arc<crate::api::SiteApi>>,
+}
+
+/// The guard on a tap site's mirrored request ([`crate::tap`]): the same
+/// checks, nothing enforced or counted (the context says so).
+pub(crate) async fn guard_tap(
+    gw: &Arc<Gateway>,
+    peer: SocketAddr,
+    req: Request,
+) -> Result<GuardPass, Response> {
+    Box::pin(guarded_inner(gw, peer, req, false)).await
 }
 
 /// [`edge_guard`] with the rest of the pipeline as a plain function: the
@@ -434,6 +172,9 @@ where
     F: FnOnce(Request) -> Fut,
     Fut: std::future::Future<Output = Response>,
 {
+    if let Some(site) = gw.app.tap.site(&gw.app.sites, &req) {
+        return Box::pin(crate::tap::accept(gw, peer, site, req)).await;
+    }
     let pass = match guarded_inner(&gw, peer, req, false).await {
         Ok(pass) => pass,
         Err(response) => return response,
@@ -454,6 +195,8 @@ where
         .as_ref()
         .map_or_else(PathCase::default, |s| s.path_case);
     let ja4 = ctx.ja4.clone();
+    let scripts = reports_scripts(&policy, site.as_ref(), route, &req)
+        .then(|| client_side_https(&gw.app, &req));
     if let Some(site) = site {
         req.extensions_mut().insert(site);
         req.extensions_mut().insert(route);
@@ -461,7 +204,7 @@ where
     req.extensions_mut().insert(ctx);
     let track_api = api.filter(|a| a.config.discover || a.bola.is_some());
     let observe = !policy.behavior.is_empty();
-    if track_api.is_none() && !observe {
+    if track_api.is_none() && !observe && scripts.is_none() {
         return next(req).await;
     }
     let method = req.method().clone();
@@ -469,7 +212,10 @@ where
     let seen = track_api
         .as_ref()
         .map(|a| capture_api_request_meta(&req, a, ip, ja4.as_deref()));
-    let response = next(req).await;
+    let mut response = next(req).await;
+    if let Some(https) = scripts {
+        watch_scripts(&gw.app, &site_name, &method, &path, &mut response, https);
+    }
     let resp_ct = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -530,6 +276,7 @@ pub(crate) fn context_for_fast(
         },
         h2: None,
         trace_id: trace_id(req),
+        tap: false,
     }
 }
 
@@ -543,6 +290,7 @@ fn try_guard_fast(gw: &Arc<Gateway>, peer: SocketAddr, mut req: Request) -> Fast
         || app.security.state.has_under_attack()
         || crate::grpc::is_grpc(req.headers())
         || req.uri().path() == challenge::PATH
+        || req.uri().path() == client_scripts::REPORT_PATH
     {
         return FastGuard::Slow(req);
     }
@@ -584,7 +332,7 @@ fn try_guard_fast(gw: &Arc<Gateway>, peer: SocketAddr, mut req: Request) -> Fast
     }
     // The route, resolved once: the WAF and the handler use it.
     let route = site.resolve(req.uri().path());
-    if gw.handler(&site, route).is_some() {
+    if gw.handler(&site, route).is_some() || policy.client_scripts(site.scope_of(route)).is_some() {
         return FastGuard::Slow(req);
     }
     // A WAF-enabled site keeps the fast path for requests without a body,
@@ -679,6 +427,9 @@ pub(crate) async fn guarded_direct(
     peer_ip: Option<HeaderValue>,
     req: Request,
 ) -> Response {
+    if let Some(site) = gw.app.tap.site(&gw.app.sites, &req) {
+        return Box::pin(crate::tap::accept(gw, peer, site, req)).await;
+    }
     match try_guard_fast(&gw, peer, req) {
         FastGuard::Pass {
             req,
@@ -713,7 +464,9 @@ async fn guarded_direct_slow(
     } = pass;
     let track_api = api.filter(|a| a.config.discover || a.bola.is_some());
     let observe = !policy.behavior.is_empty();
-    if track_api.is_none() && !observe {
+    let scripts = reports_scripts(&policy, site.as_ref(), route, &req)
+        .then(|| client_side_https(&gw.app, &req));
+    if track_api.is_none() && !observe && scripts.is_none() {
         return crate::sites::dispatch_direct(gw, peer, peer_ip, site, route, ctx, policy, req)
             .await;
     }
@@ -731,8 +484,11 @@ async fn guarded_direct_slow(
         .as_ref()
         .map(|a| capture_api_request_meta(&req, a, ip, ja4.as_deref()));
     let app = gw.app.clone();
-    let response =
+    let mut response =
         crate::sites::dispatch_direct(gw, peer, peer_ip, site, route, ctx, policy, req).await;
+    if let Some(https) = scripts {
+        watch_scripts(&app, &site_name, &method, &path, &mut response, https);
+    }
     let resp_ct = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -754,203 +510,6 @@ async fn guarded_direct_slow(
     response
 }
 
-struct ApiRequestMeta {
-    query: String,
-    content_type: Option<String>,
-    notable_headers: Vec<String>,
-    headers: Vec<(String, String)>,
-    principal_id: Option<String>,
-    actor: crate::api::ActorIdentity,
-    matched_op: Option<Arc<crate::api::Operation>>,
-}
-
-fn capture_api_request_meta(
-    req: &Request,
-    api: &crate::api::SiteApi,
-    ip: IpAddr,
-    ja4: Option<&str>,
-) -> ApiRequestMeta {
-    let query = req.uri().query().unwrap_or("").to_string();
-    let content_type = req
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let mut notable_headers = Vec::new();
-    let mut headers = Vec::new();
-    for (k, v) in req.headers() {
-        let kl = k.as_str().to_ascii_lowercase();
-        let vs = String::from_utf8_lossy(v.as_bytes()).into_owned();
-        if crate::api::is_notable_api_header(&kl) && notable_headers.len() < 16 {
-            notable_headers.push(kl.clone());
-        }
-        headers.push((kl, vs));
-    }
-    let principal_id = req
-        .extensions()
-        .get::<crate::ext::Principal>()
-        .map(|p| p.id.clone());
-    let cookie_hdr = crate::api::collect_cookie_header(req.headers());
-    let session_cookies: &[String] = api
-        .bola
-        .as_ref()
-        .map_or(&[], |b| b.config.session_cookies.as_slice());
-    let actor = crate::api::ActorIdentity::resolve(
-        principal_id.as_deref(),
-        cookie_hdr.as_deref(),
-        session_cookies,
-        ip,
-        ja4,
-    );
-    let matched_op = req
-        .extensions()
-        .get::<crate::api::ApiOperation>()
-        .map(|o| Arc::clone(&o.operation));
-    ApiRequestMeta {
-        query,
-        content_type,
-        notable_headers,
-        headers,
-        principal_id,
-        actor,
-        matched_op,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn record_post_response(
-    app: &App,
-    ip: IpAddr,
-    site_name: &str,
-    track_api: &Option<Arc<crate::api::SiteApi>>,
-    seen: &Option<ApiRequestMeta>,
-    observe: bool,
-    method: &wafi_http_types::Method,
-    path: &str,
-    path_case: PathCase,
-    status: u16,
-    response_content_type: Option<&str>,
-) {
-    if let (Some(api), Some(meta)) = (track_api, seen) {
-        let now = crate::security::state::now();
-        // Consistent single definition of "authenticated" (security/practices.md §1.2):
-        // when `require_verified_principal` is enabled, never trust raw client headers.
-        let authenticated = if api.config.require_verified_principal {
-            meta.principal_id.is_some()
-        } else {
-            meta.principal_id.is_some()
-                || meta.headers.iter().any(|(k, v)| {
-                    (k == "authorization" || k == "x-api-key") && !v.trim().is_empty()
-                })
-        };
-        if api.config.discover
-            && let Some(regression) = api.inventory.record_detailed(
-                api.config.max_endpoints,
-                method.as_str(),
-                path,
-                &meta.query,
-                meta.content_type.as_deref(),
-                &meta.notable_headers,
-                Some(ip),
-                authenticated,
-                status,
-                now,
-            )
-            && api.config.action_for(regression.kind) != crate::api::Mode::Off
-        {
-            let security = app.security.clone();
-            let site_owned = site_name.to_string();
-            let method_owned = method.as_str().to_string();
-            let path_owned = path.to_string();
-            tokio::spawn(async move {
-                security
-                    .record_api_deviation(
-                        &site_owned,
-                        ip,
-                        &method_owned,
-                        &path_owned,
-                        status,
-                        regression,
-                    )
-                    .await;
-            });
-        }
-        // Zero-buffering response status & Content-Type contract check.
-        if let Some(op) = &meta.matched_op {
-            let resp_devs = op.check_response_contract(status, response_content_type, None);
-            for dev in resp_devs {
-                if api.config.action_for(dev.kind) != crate::api::Mode::Off {
-                    let security = app.security.clone();
-                    let site_owned = site_name.to_string();
-                    let method_owned = method.as_str().to_string();
-                    let path_owned = path.to_string();
-                    tokio::spawn(async move {
-                        security
-                            .record_api_deviation(
-                                &site_owned,
-                                ip,
-                                &method_owned,
-                                &path_owned,
-                                status,
-                                dev,
-                            )
-                            .await;
-                    });
-                }
-            }
-        }
-        if let Some(bola) = &api.bola {
-            if let Some(op) = &meta.matched_op
-                && (200..400).contains(&status)
-            {
-                bola.record_visit(&meta.actor, op.id, now);
-            }
-            if let Some(access) = crate::api::extract_object_access(
-                method.as_str(),
-                path,
-                &meta.query,
-                &meta.headers,
-                meta.matched_op.as_deref(),
-                meta.principal_id.as_deref(),
-                &bola.config.id_query_params,
-            ) {
-                let security = app.security.clone();
-                let api_owned = Arc::clone(api);
-                let site_owned = site_name.to_string();
-                let actor_owned = meta.actor.clone();
-                let path_owned = path.to_string();
-                tokio::spawn(async move {
-                    security
-                        .observe_bola(
-                            &site_owned,
-                            &api_owned,
-                            actor_owned,
-                            access,
-                            status,
-                            ip,
-                            &path_owned,
-                        )
-                        .await;
-                });
-            }
-        }
-    }
-    if observe
-        && app
-            .security
-            .observes(method.as_str(), path, path_case, status)
-    {
-        let security = app.security.clone();
-        let method = method.clone();
-        let path = path.to_string();
-        tokio::spawn(async move {
-            security
-                .observe(ip, method.as_str(), &path, path_case, status)
-                .await
-        });
-    }
-}
-
 async fn guarded_inner(
     gw: &Arc<Gateway>,
     peer: SocketAddr,
@@ -958,7 +517,6 @@ async fn guarded_inner(
     lazy_id: bool,
 ) -> Result<GuardPass, Response> {
     let app = &gw.app;
-    app.security.requests.add(1);
     let grpc = crate::grpc::is_grpc(req.headers());
     // Only the gateway names the caller to upstreams. Client-nominated
     // `Connection` hop-by-hop headers are stripped at dispatch ingress
@@ -972,6 +530,7 @@ async fn guarded_inner(
     // and HTTP/2 the target's authority, which takes precedence over Host
     // (RFC 9112 §3.2.2).
     if req.headers().get_all(header::HOST).iter().nth(1).is_some() {
+        app.security.requests.add(1);
         return Err((StatusCode::BAD_REQUEST, "more than one Host header").into_response());
     }
     if req
@@ -981,6 +540,7 @@ async fn guarded_inner(
         .nth(1)
         .is_some()
     {
+        app.security.requests.add(1);
         return Err((StatusCode::BAD_REQUEST, "more than one Content-Type header").into_response());
     }
     if let Some(host) = req.uri().host() {
@@ -997,6 +557,13 @@ async fn guarded_inner(
     let host_cow = crate::sites::request_host_cow(&req);
     let site = app.sites.find_ref(host_cow.as_deref()).cloned();
     let host = host_cow.map(std::borrow::Cow::into_owned);
+    // Mirrored traffic is judged, never refused or counted: no rate or
+    // reputation counters, no challenge, and it does not feed the
+    // under-attack trigger.
+    let tap = site.as_ref().is_some_and(|s| s.is_tap());
+    if !tap {
+        app.security.requests.add(1);
+    }
     // The route, resolved once (after the site's rewrites, before any
     // prefix is taken off): the policy, the WAF, authentication and the
     // handler all use it, through the request's `ScopeKey` and
@@ -1029,25 +596,27 @@ async fn guarded_inner(
         host: host.unwrap_or_default(),
         site: site.as_ref().map(|s| s.name.clone()),
         skip_waf: false,
-        ja4: if app.config.tls.is_some() {
+        // A mirrored request's connection is the mirror's, not the client's.
+        ja4: if app.config.tls.is_some() && !tap {
             app.security.ja4.get(&peer)
         } else {
             None
         },
         h2: None,
         trace_id: trace_id(&req),
+        tap,
     };
 
     // Client consistency (`[client_checks]`, rules on client_mismatch or
     // h2_fingerprint).
-    let h2 = (policy.uses_h2 || policy.checks_clients)
+    let h2 = ((policy.uses_h2 || policy.checks_clients) && !tap)
         .then(|| {
             req.extensions()
                 .get::<crate::edge::H2Fingerprint>()
                 .map(|f| f.0.clone())
         })
         .flatten();
-    let mismatch = if policy.checks_clients {
+    let mismatch = if policy.checks_clients && !tap {
         // The TLS fingerprint is the client's own only when it connected
         // directly (not through a proxy).
         let own_ja4 = (ip == peer.ip().to_canonical())
@@ -1093,6 +662,7 @@ async fn guarded_inner(
     // Threat intelligence for other deployments (`[intel]`); banned clients
     // go on to be refused like any request.
     if req.uri().path() == crate::security::INTEL_PATH
+        && !tap
         && let Some(intel) = &policy.intel
         && app.security.state.banned(ip).is_none()
     {
@@ -1138,9 +708,24 @@ async fn guarded_inner(
     }
 
     let origin_ok = app.security.client_ip.origin_ok(req.headers());
-    if req.uri().path() == challenge::PATH && origin_ok && app.security.state.banned(ip).is_none() {
+    if req.uri().path() == challenge::PATH
+        && !tap
+        && origin_ok
+        && app.security.state.banned(ip).is_none()
+    {
         ensure_request_id(&mut ctx);
         return Err(Box::pin(solve_challenge(app, &ctx, req)).await);
+    }
+
+    // Reports of the scripts a page ran (`client_scripts`, #79), which
+    // browsers send without credentials; banned clients go on to be refused.
+    if req.uri().path() == client_scripts::REPORT_PATH
+        && origin_ok
+        && let Some(site) = &site
+        && policy.client_scripts_on(&site.name)
+        && app.security.state.banned(ip).is_none()
+    {
+        return Err(Box::pin(script_report(app, &policy, site, ip, req)).await);
     }
 
     let mut notes = Notes::new();
@@ -1168,6 +753,7 @@ async fn guarded_inner(
                 lookups: &lookups,
                 mismatch,
                 h2: h2.as_deref(),
+                tap,
             };
             // Boxed: a large future, kept out of every request's state.
             Box::pin(app.security.evaluate(&policy, &facts, &mut notes)).await
@@ -1192,13 +778,16 @@ async fn guarded_inner(
                 source,
                 0,
             );
-            app.security.audit.record(event.rule(rule));
+            app.security
+                .audit
+                .record(policy.with_category(event.rule(rule), ip));
         }
     }
 
     // Enforcement past the rules (allow rules exempt): throttles, flagged
     // networks, the under-attack mode, the reputation ladder.
     if let Decision::Pass { skip_waf: false } = decision
+        && !tap
         && let Some(enforced) =
             app.security
                 .enforce_with_policy(ip, ctx.geo.asn, req.headers(), &policy)
@@ -1216,7 +805,10 @@ async fn guarded_inner(
         } else {
             1.0
         };
-        if !skip_waf && let Err(retry_after) = app.ip_limiter.check_scaled(ip, factor) {
+        if !skip_waf
+            && !tap
+            && let Err(retry_after) = app.ip_limiter.check_scaled(ip, factor)
+        {
             decision = Decision::Deny(Denial {
                 status: 429,
                 source: "ip_rate",
@@ -1276,7 +868,11 @@ async fn guarded_inner(
 
     // gRPC only where the site takes it (refused clearly, not by the WAF
     // over its content type).
-    if grpc && matches!(decision, Decision::Pass { .. }) && site.as_ref().is_some_and(|s| !s.grpc) {
+    if grpc
+        && !tap
+        && matches!(decision, Decision::Pass { .. })
+        && site.as_ref().is_some_and(|s| !s.grpc)
+    {
         ensure_request_id(&mut ctx);
         let _ = refused(
             gw,
@@ -1305,7 +901,7 @@ async fn guarded_inner(
         let normalized = normalize_path(uri.as_ref().unwrap_or(req.uri()).path());
         !h.public_paths().iter().any(|p| *p == normalized)
     });
-    let auth = gw.authenticator().filter(|auth| {
+    let auth = gw.authenticator().filter(|_| !tap).filter(|auth| {
         site.as_ref()
             .is_some_and(|s| required.unwrap_or_else(|| auth.covers(s)))
     });
@@ -1316,6 +912,11 @@ async fn guarded_inner(
             AuthOutcome::Skip => {}
             AuthOutcome::Allow(principal) => {
                 req.extensions_mut().insert(principal);
+            }
+            AuthOutcome::Respond(response) => {
+                return Err(refused(
+                    gw, handler, &ctx, &req, *response, "sign_in", None, None, started,
+                ));
             }
             AuthOutcome::Deny(denial) => {
                 let event = SecurityEvent::new(
@@ -1387,9 +988,51 @@ async fn guarded_inner(
 
         // The checks that need no contract (`api::generic`), then the
         // contract's.
-        let mut deviations = crate::api::generic::check_head(&query, &req_headers);
+        let trusted = site
+            .as_ref()
+            .map_or(&[][..], |s| &s.trusted_identity_headers[..]);
+        let mut deviations = crate::api::generic::check_head(&query, &req_headers, trusted);
         let mut matched = None;
         if let Some(spec) = api_ref.current_spec() {
+            // A dispatcher's action may be in the body, which decides which
+            // operation the request is held to.
+            let reading = match spec.selector(req.method().as_str(), &path) {
+                Some(selector) => {
+                    let limit = site.as_ref().map_or(0, |s| s.max_body_bytes);
+                    let budget = if tap {
+                        &app.tap.bodies
+                    } else {
+                        &app.body_budget
+                    };
+                    let read = Box::pin(read_selector(
+                        app,
+                        &mut req,
+                        selector,
+                        (&query, &req_headers),
+                        limit,
+                        (budget, crate::tap::offload_ip(&ctx)),
+                    ));
+                    match read.await {
+                        Ok(reading) => Some(reading),
+                        Err((status, reason)) => {
+                            ensure_request_id(&mut ctx);
+                            let response = refused(
+                                gw,
+                                handler,
+                                &ctx,
+                                &req,
+                                (status, reason).into_response(),
+                                "api",
+                                None,
+                                None,
+                                started,
+                            );
+                            return Err(as_grpc(grpc, response, reason));
+                        }
+                    }
+                }
+                None => None,
+            };
             let creq = crate::api::ContractRequest {
                 method: req.method().as_str(),
                 path: &path,
@@ -1401,9 +1044,27 @@ async fn guarded_inner(
                 claims: &principal_claims,
                 require_verified_principal: api_ref.config.require_verified_principal,
             };
-            let outcome = spec.evaluate_request(&creq);
+            let outcome = spec.evaluate_request_read(&creq, reading.as_ref());
             deviations.extend(outcome.deviations);
             matched = outcome.matched;
+        }
+        let limits = matched
+            .as_ref()
+            .map(|m| m.operation.limits.or(api_ref.config.resources));
+        if let (Some(matched), Some(limits)) = (&matched, limits) {
+            let name = site.as_ref().map_or("", |s| s.name.as_str());
+            deviations.extend(
+                crate::api::resources::check_request(
+                    &app.security.state,
+                    name,
+                    &matched.operation,
+                    limits,
+                    &query,
+                    (principal_id.as_deref(), ip),
+                    tap,
+                )
+                .await,
+            );
         }
         // Process ALL collected deviations without short-circuiting detect-only
         // items: block on the first `Mode::Block`, audit all `Detect`s,
@@ -1431,7 +1092,7 @@ async fn guarded_inner(
                 if block { dev.status } else { 0 },
             )
             .rule(dev.kind.as_str())
-            .detail(dev.reason.clone());
+            .detail(app.security.audit.violation_detail(&dev));
             app.security.refused(event, ip, false).await;
             if block && blocking_dev.is_none() {
                 blocking_dev = Some(dev);
@@ -1451,17 +1112,13 @@ async fn guarded_inner(
                 "kind": violation.kind.as_str(),
                 "detail": violation.reason,
             }));
-            let response = refused(
-                gw,
-                handler,
-                &ctx,
-                &req,
-                (status, body).into_response(),
-                source,
-                None,
-                None,
-                started,
-            );
+            let mut answer = (status, body).into_response();
+            if let Some(secs) = violation.retry_after {
+                answer
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, secs.into());
+            }
+            let response = refused(gw, handler, &ctx, &req, answer, source, None, None, started);
             return Err(as_grpc(grpc, response, text));
         }
         if let Some(matched) = matched {
@@ -1470,6 +1127,7 @@ async fn guarded_inner(
                 operation: matched.operation,
                 path_values: matched.path_values,
                 query_values: matched.query_values,
+                max_array_items: limits.and_then(|l| l.max_array_items),
             });
         }
 
@@ -1529,7 +1187,10 @@ async fn guarded_inner(
                 }
             }
 
+            // Sequences and block windows are learned from responses, which
+            // mirrored traffic has none of.
             if let Some(op) = &matched_op_for_bola
+                && !tap
                 && !op.requires_ops.is_empty()
                 && !bola.check_sequence(&actor, &op.requires_ops, now)
             {
@@ -1577,15 +1238,17 @@ async fn guarded_inner(
                 }
             }
 
-            if let Some(access) = crate::api::extract_object_access(
-                req.method().as_str(),
-                &path,
-                &query,
-                &req_headers,
-                matched_op_for_bola.as_deref(),
-                principal_id.as_deref(),
-                &bola.config.id_query_params,
-            ) && let Some(blocked) = bola.check_blocked(&actor, &access, now)
+            if !tap
+                && let Some(access) = crate::api::extract_object_access(
+                    req.method().as_str(),
+                    &path,
+                    &query,
+                    &req_headers,
+                    matched_op_for_bola.as_deref(),
+                    principal_id.as_deref(),
+                    &bola.config.id_query_params,
+                )
+                && let Some(blocked) = bola.check_blocked(&actor, &access, now)
             {
                 ensure_request_id(&mut ctx);
                 let event = SecurityEvent::new(
@@ -1659,6 +1322,14 @@ async fn guarded_inner(
                 .as_ref()
                 .and_then(|a| a.graphql.as_ref())
                 .is_some_and(|g| g.matches_path(req.uri().path()));
+        // The API operation's declared field kinds (`api::kinds`), judged in
+        // the body phase of a request without one.
+        let kinds: Vec<(String, String)> = req
+            .extensions()
+            .get::<crate::api::ApiOperation>()
+            .and_then(crate::api::ApiOperation::kinds_value)
+            .into_iter()
+            .collect();
         let mut pending = None;
         let verdict = if let Some(WafVerdictFromFastPath(verdict)) = fast_verdict {
             // Reached by the fast path on this very request (bodyless).
@@ -1673,12 +1344,15 @@ async fn guarded_inner(
             .is_some_and(|s| s.inspect_responses)
         {
             // Kept for the response phases, which then go on with it.
-            let (verdict, kept) = waf.check_body_keeping(&head);
+            let (verdict, kept) = waf.check_body_keeping_with(&head, &kinds);
             pending = Some(kept);
             verdict
         } else {
-            waf.check_body(&head, b"")
+            waf.check_body_with(&head, b"", &kinds)
         };
+        // A challenge the client passed is reported once, by the body phase.
+        let verdict =
+            verdict.filter(|v| !(has_body && v.challenge && cleared(app, &ctx, req.headers())));
         if let Some(verdict) = verdict {
             ensure_request_id(&mut ctx);
             let (tag, denial) = Box::pin(waf_verdict(
@@ -1710,7 +1384,8 @@ async fn guarded_inner(
     let (denial, waf_tag) = match (decision, waf_denial) {
         (Decision::Challenge { rule }, _) => {
             ensure_request_id(&mut ctx);
-            let response = challenge_response(app, &ctx, &req, &rule, handler);
+            let head = (req.method(), req.uri(), req.headers());
+            let response = challenge_response(app, &ctx, head, &rule, handler);
             return Err(as_grpc(
                 grpc,
                 response,
@@ -1733,6 +1408,7 @@ async fn guarded_inner(
                 None => event,
             };
             let strike = denial.source == "rule" && denial.action == "block";
+            let event = policy.with_category(event, ip);
             app.security.refused(event, ip, strike).await;
             (denial, None)
         }
@@ -1761,7 +1437,7 @@ async fn guarded_inner(
         (_, "rate_limit") => "rule_rate_limit",
         _ => "rule",
     };
-    let response = denial_response(&denial, handler);
+    let response = waf_refusal(app, &ctx, (req.uri(), req.headers()), &denial, handler);
     let response = refused(
         gw,
         handler,
@@ -1774,57 +1450,6 @@ async fn guarded_inner(
         started,
     );
     Err(as_grpc(grpc, response, denial_error(&denial).message))
-}
-
-/// A refusal of a gRPC call in gRPC's form (HTTP 200, the status in
-/// `grpc-status`), as gRPC clients expect; logged with its HTTP status.
-fn as_grpc(grpc: bool, response: Response, message: &str) -> Response {
-    if grpc {
-        crate::grpc::refusal(response.status(), message)
-    } else {
-        response
-    }
-}
-
-/// Count and log a request refused before its site served it.
-#[allow(clippy::too_many_arguments)]
-fn refused(
-    gw: &Gateway,
-    handler: Option<&dyn SiteHandler>,
-    ctx: &RequestContext,
-    req: &Request,
-    response: Response,
-    reason: &str,
-    security: Option<String>,
-    waf: Option<String>,
-    started: Option<Instant>,
-) -> Response {
-    let app = &gw.app;
-    app.metrics.rejected.with_label_values(&[reason]).inc();
-    let record = RequestRecord {
-        ts: wafi_common::util::unix_now(),
-        request_id: ctx.request_id.clone(),
-        endpoint: truncate(req.uri().path(), 200),
-        client_ip: ctx.ip.to_string(),
-        user_agent: req
-            .headers()
-            .get(header::USER_AGENT)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| truncate(s, 200)),
-        waf,
-        ja4: ctx.ja4.as_deref().map(str::to_string),
-        trace_id: ctx.trace_id.clone(),
-        status: response.status().as_u16(),
-        outcome: format!("rejected:{reason}"),
-        security,
-        duration_ms: started.map_or(0, |s| s.elapsed().as_millis() as u64),
-        ..Default::default()
-    };
-    if let Some(handler) = handler {
-        handler.refused(&record);
-    }
-    app.reqlog.record(record);
-    response
 }
 
 /// Whether a request carries a body: a body stream not yet ended with the

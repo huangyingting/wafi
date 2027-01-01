@@ -13,7 +13,8 @@
 # rates; UDP floods to a UDP proxy's port are cut; the counters reach the
 # gateway's metrics; a reload (SIGHUP) takes effect; under a
 # spoofed SYN flood the guard answers with SYN cookies and real clients
-# still connect; the filter disappears when its process stops.
+# still connect; the filter disappears when its process stops; the gateway
+# stops at once on SIGTERM, silent connections open.
 #
 #   cargo build --release -p wafi-gateway && scripts/test/xdp.sh
 set -euo pipefail
@@ -23,12 +24,14 @@ GW="${GW:-$ROOT/target/release/wafi-gateway}"
 WORK=$(mktemp -d)
 NS=xdpt
 LOADER=""
+IDLE=""
 
 cleanup() {
   [ -n "$LOADER" ] && sudo kill -TERM "$LOADER" 2>/dev/null || true
-  # The gateway drains its connections (those the floods left half open
-  # too) for up to a minute: stopped for good after 5 s, so the next run
-  # finds the ports free.
+  [ -n "$IDLE" ] && sudo kill "$IDLE" 2>/dev/null || true
+  # On a failure the gateway may still be draining requests in flight (up
+  # to [timeouts] shutdown_drain_ms): stopped for good after 5 s, so the
+  # next run finds the ports free.
   if [ -n "${GATEWAY:-}" ]; then
     kill "$GATEWAY" 2>/dev/null
     for _ in $(seq 50); do kill -0 "$GATEWAY" 2>/dev/null || break; sleep 0.1; done
@@ -304,4 +307,22 @@ sleep 1
 ip -d link show vxdp0 | grep -q "prog/xdp" && fail "filter still attached after the loader stopped"
 [ "$(fetch 2)" = 200 ] || fail "traffic not flowing after the loader stopped"
 echo "ok: filter gone when its process stops"
+
+# Stopping: what the floods left (half-open connections, unfinished
+# handshakes) and idle connections close at once; only requests in flight
+# get [timeouts] shutdown_drain_ms.
+in_ns python3 -c 'import socket, time
+s = [socket.create_connection(("10.199.0.1", 18090)) for _ in range(20)]
+time.sleep(60)' &
+IDLE=$!
+sleep 1
+start=$(date +%s%N)
+kill -TERM "$GATEWAY"
+for _ in $(seq 1 600); do kill -0 "$GATEWAY" 2>/dev/null || break; sleep 0.05; done
+kill -0 "$GATEWAY" 2>/dev/null && fail "the gateway still runs 30 s after SIGTERM"
+took=$(( ($(date +%s%N) - start) / 1000000 ))
+GATEWAY=""
+sudo kill "$IDLE" 2>/dev/null || true
+[ "$took" -lt 5000 ] || fail "the gateway took $took ms to stop"
+echo "ok: stopped $took ms after SIGTERM, 20 silent connections open"
 echo "PASS"

@@ -30,12 +30,20 @@ use super::Mode;
 use super::normalize::{canonicalize_for_guards, is_latin_letter};
 use crate::metrics::{GUARD_BATCH, GUARD_RESULTS, GUARD_SECONDS};
 
+mod tool;
+pub use tool::{TOOL_FILES, TOOL_REPO, TOOL_REVISION};
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InjectionModelConfig {
     /// Directory with config.json, tokenizer.json and model.safetensors
     /// (`wafi-gateway guard fetch-model` downloads them).
     pub model_dir: PathBuf,
+    /// The published fine-tune for indirect injection ([`TOOL_REPO`]),
+    /// which then judges `tool` and `function` results instead of this
+    /// model, under the same settings. Off when absent.
+    #[serde(default)]
+    pub tool_model_dir: Option<PathBuf>,
     /// `detect` or `block` (default).
     #[serde(default = "block")]
     pub mode: Mode,
@@ -113,11 +121,15 @@ fn label() -> String {
 }
 
 /// Loaded models, shared across policy reloads (a model is ~740 MB).
-type Key = (PathBuf, u64, u64, usize, usize, String, String);
+type Key = (PathBuf, u64, u64, usize, usize, String, String, bool);
 type Loaded = Vec<(Key, Weak<wafi_classifier::Classifier>)>;
 static LOADED: LazyLock<Mutex<Loaded>> = LazyLock::new(Default::default);
 
-fn load_shared(config: &InjectionModelConfig) -> anyhow::Result<Arc<wafi_classifier::Classifier>> {
+/// The model of `config`, its files checked against `pins` when given.
+fn load_shared(
+    config: &InjectionModelConfig,
+    pins: Option<&[(&str, &str)]>,
+) -> anyhow::Result<Arc<wafi_classifier::Classifier>> {
     let weights = config.model_dir.join("model.safetensors");
     let meta = std::fs::metadata(&weights).with_context(|| {
         format!(
@@ -139,6 +151,7 @@ fn load_shared(config: &InjectionModelConfig) -> anyhow::Result<Arc<wafi_classif
         config.max_windows,
         config.label.clone(),
         config.precision.clone(),
+        pins.is_some(),
     );
     let mut loaded = LOADED.lock().unwrap();
     loaded.retain(|(_, weak)| weak.strong_count() > 0);
@@ -150,6 +163,9 @@ fn load_shared(config: &InjectionModelConfig) -> anyhow::Result<Arc<wafi_classif
         return Ok(model);
     }
     let started = Instant::now();
+    if let Some(pins) = pins {
+        tool::verify_files(&dir, pins)?;
+    }
     let options = wafi_classifier::Options {
         threads: config.threads,
         max_windows: config.max_windows,
@@ -825,6 +841,14 @@ fn outlasts_timeout(
 
 impl InjectionModel {
     pub fn load(config: InjectionModelConfig) -> anyhow::Result<Self> {
+        Self::load_with(config, None, "guard")
+    }
+
+    fn load_with(
+        config: InjectionModelConfig,
+        pins: Option<&[(&str, &str)]>,
+        lane: &'static str,
+    ) -> anyhow::Result<Self> {
         ensure!(
             matches!(config.mode, Mode::Detect | Mode::Block),
             "llm.injection_model.action must be log or block"
@@ -848,19 +872,28 @@ impl InjectionModel {
             "client_floor_windows must be at least 1"
         );
         config.precision.parse::<wafi_classifier::Precision>()?;
-        let classifier: Arc<dyn Scorer> = load_shared(&config)?;
-        Self::with_scorer(config, classifier)
+        let classifier: Arc<dyn Scorer> = load_shared(&config, pins)?;
+        Self::with_lane(config, classifier, lane)
     }
 
-    /// The queue and its scoring threads around `classifier`.
+    #[cfg(test)]
     fn with_scorer(
         config: InjectionModelConfig,
         classifier: Arc<dyn Scorer>,
     ) -> anyhow::Result<Self> {
+        Self::with_lane(config, classifier, "guard")
+    }
+
+    /// The queue and its scoring threads around `classifier`.
+    fn with_lane(
+        config: InjectionModelConfig,
+        classifier: Arc<dyn Scorer>,
+        lane_name: &'static str,
+    ) -> anyhow::Result<Self> {
         let queue = Arc::new(Queue::default());
         let lane = wafi_core::compute::Compute::get_or_default().lane(
             wafi_runtime::LaneConfig {
-                name: "guard",
+                name: lane_name,
                 threads: config.max_concurrency,
             },
             GuardLane {
@@ -1715,6 +1748,7 @@ mod tests {
     fn slow_model() -> Arc<InjectionModel> {
         let config = InjectionModelConfig {
             model_dir: PathBuf::new(),
+            tool_model_dir: None,
             mode: Mode::Block,
             threshold: 0.5,
             latin_only: false,
@@ -1849,6 +1883,7 @@ mod tests {
         }
         let config = InjectionModelConfig {
             model_dir: PathBuf::new(),
+            tool_model_dir: None,
             mode: Mode::Block,
             threshold: 0.5,
             latin_only: false,
@@ -2211,6 +2246,7 @@ mod tests {
         }
         let config = InjectionModelConfig {
             model_dir: PathBuf::new(),
+            tool_model_dir: None,
             mode: Mode::Block,
             threshold: 0.5,
             latin_only: false,
@@ -2342,6 +2378,7 @@ mod tests {
         }
         let config = InjectionModelConfig {
             model_dir: PathBuf::new(),
+            tool_model_dir: None,
             mode: Mode::Block,
             threshold: 0.5,
             latin_only: false,
@@ -2459,6 +2496,7 @@ mod tests {
 
         let config = InjectionModelConfig {
             model_dir: PathBuf::new(),
+            tool_model_dir: None,
             mode: Mode::Block,
             threshold: 0.5,
             latin_only: false,
@@ -2669,6 +2707,7 @@ mod tests {
         });
         let config = InjectionModelConfig {
             model_dir: PathBuf::new(),
+            tool_model_dir: None,
             mode: Mode::Block,
             threshold: 0.5,
             latin_only: false,
@@ -2898,6 +2937,7 @@ mod tests {
         });
         let config = InjectionModelConfig {
             model_dir: PathBuf::new(),
+            tool_model_dir: None,
             mode: Mode::Block,
             threshold: 0.5,
             latin_only: false,

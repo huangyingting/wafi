@@ -792,6 +792,8 @@ impl LlmGuard {
                             if !cs.config.fail_open {
                                 block = true;
                                 report.add(Mode::Block, "content_safety_unavailable");
+                            } else {
+                                report.unchecked = true;
                             }
                         }
                     }
@@ -937,6 +939,8 @@ impl LlmGuard {
                     } else if !cs.config.fail_open {
                         report.add(Mode::Block, "content_safety_unavailable");
                         extra_blocked = true;
+                    } else {
+                        report.unchecked = true;
                     }
                 }
             }

@@ -23,7 +23,11 @@
 //! multi-line scalars as
 //! "more than one document", tabs before comments, and `!!null` with no
 //! value, which YAML 1.2 (and ours) take; and `[:x]`, which YAML 1.2
-//! takes. libyaml takes a block scalar whose indicator is on the line
+//! takes. In flow a `:` before a character a plain scalar may hold starts
+//! one (`[&a :x]`, §7.3.3 ns-plain-first); libyaml reads it as the value
+//! indicator. A line of spaces ending the input without a line break is an
+//! empty line of a block scalar before it (yaml-test-suite JEF9); libyaml
+//! drops it. libyaml takes a block scalar whose indicator is on the line
 //! after its key or `-`, at their indentation; ours refuses it. A lone
 //! `-` in a flow collection (`[-]`) starts no plain scalar in YAML 1.2
 //! (yaml-test-suite G5U8): ours refuses it, libyaml reads `-`. A sign
@@ -36,20 +40,32 @@
 //! scalar starting with an indicator; `?` before a non-space character
 //! in flow (`{?x}`) starts a plain scalar, not an explicit key; and flow
 //! mapping keys may run over lines (`{a\n b: c}`, yaml-test-suite NJ66),
-//! which libyaml refuses. A stream of only `...` is empty (null); a
-//! byte order mark inside a document is refused. libyaml refuses the
-//! first and takes the second. A byte order mark starting the stream is
-//! no content in YAML 1.2, but libyaml reads a `---` after one as text
-//! (`\u{feff}---` is the string `---` to it, null to ours), and its words
-//! as the first word's (`\u{feff}078`): ours must read such a stream as
-//! without the mark, and the rest is compared. Ours refuses empty explicit keys
-//! (`{? , a: 1}`) and tags it does not read (`!!binary`, `!!!`) by design.
-//! Reported 2026-12-25 and left out until fixed: ours takes, without
-//! reading them, tags on flow keys that libyaml cannot scan (`{!d": 1}`).
-//! Reported 2026-12-30 and left out until fixed: ours reads a byte order
-//! mark after blank lines at the start as text (`\n\u{feff}:` is the key
-//! U+FEFF, `\n\u{feff}\n` the string U+FEFF), where YAML 1.2 takes it as
-//! a document prefix (libyaml refuses the first, reads the second as null).
+//! which libyaml refuses; a double-quoted one too, its value right after
+//! the `:` (`{"a\n\nb":c}`, YAML 1.2 §7.4.2, yaml-test-suite 9SA2). A stream of only `...` is
+//! empty (null); a byte order mark inside a document, but in quoted
+//! scalars, is refused (§5.2). libyaml refuses the first and takes the
+//! second. A byte order mark starting a line of the document's prefix
+//! (blank and comment lines before its content, the stream's start among
+//! them; §9.1.1) is no content in YAML 1.2, but libyaml reads a `---`
+//! after one at the start as text (`\u{feff}---` is the string `---` to
+//! it, null to ours), its words as the first word's (`\u{feff}078`), and
+//! the line after one past the start as indented by one (`\n\u{feff}a: 1\nb: 2`
+//! is refused): ours must read such a stream as without the marks, and
+//! the rest is compared. Marks may also start the lines after the
+//! document (§9.2); libyaml reads them into what came before
+//! (`f\n\u{feff}` is `f \u{feff}` to it, `f` to ours): where only such,
+//! blank and comment lines follow and ours reads the same without them,
+//! the rest is compared without them. Ours refuses empty
+//! explicit keys (`{? , a: 1}`) and tags it does not read (`!!binary`,
+//! `!!!`) by design.
+//! serde_yaml numbers anchors by how many names it has seen, so after an
+//! anchor is defined again, the next one defined, new or the same again,
+//! takes the same number, and earlier aliases then read the last's node
+//! (an alias is the latest node with its anchor before it, YAML 1.2
+//! §3.2.2.2; ours reads that):
+//! documents where the two values differ and the anchors collide so are
+//! left out. A tag on a flow key other than a standard scalar one ours
+//! refuses; libyaml reads past it.
 //!
 //! Fixed since (reported 2026-12-25; crates/wafi-common/tests/
 //! yaml_conformance.rs has a regression test for each): Unicode white
@@ -61,7 +77,9 @@
 //! starting with an indicator taken; a line break added to a block scalar
 //! ending the document without one; a second property on a node read as
 //! text (`a: &x &y`), also over a line break, where a tag and an anchor
-//! were refused.
+//! were refused. Fixed 2026-12-31: a byte order mark after
+//! blank lines at the start read as text, and one starting a key inside a
+//! document taken.
 
 use serde_json::{Value, json};
 use wafi_common::yaml;
@@ -84,8 +102,9 @@ pub fn refused_by_design(text: &str) -> bool {
     text.lines().any(|l| {
         let l = l.trim_start_matches(['-', ' ']);
         (l.starts_with('&') || l.starts_with('!'))
-            && l.split_once(' ')
-                .is_some_and(|(_, rest)| rest.contains(": ") || rest.ends_with(':'))
+            && l.split_once([' ', '\t']).is_some_and(|(_, rest)| {
+                rest.contains(": ") || rest.contains(":\t") || rest.trim_end().ends_with(':')
+            })
     }) || text.contains("\n---")
         || text.starts_with("---")
         || text.contains("? ")
@@ -103,21 +122,25 @@ pub fn refused_by_design(text: &str) -> bool {
 pub fn yaml_1_1(text: &str) -> bool {
     let words = text.split(|c: char| c.is_whitespace() || "[]{},:-".contains(c));
     text.contains(['\u{85}', '\u{2028}', '\u{2029}'])
-        || text.lines().any(|l| {
+        || text.split(['\n', '\r']).any(|l| {
             let t = l.trim_start();
             (l.starts_with(['|', '>']) || !l.split('#').next().unwrap_or_default().contains(':'))
                 && t.starts_with(['|', '>'])
                 && t[1..].starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '+')
         })
-        // A top-level block scalar: its lines may start at column 0 in 1.2.
+        // A top-level block scalar (after a `---` or properties too): its
+        // lines may start at column 0 in 1.2.
         || text
-            .lines()
-            .map(str::trim_start)
+            .split(['\n', '\r'])
+            .map(|l| after_properties(l.strip_prefix("---").unwrap_or(l)))
             .find(|l| !l.is_empty() && !l.starts_with('#'))
             .is_some_and(|l| l.starts_with(['|', '>']))
         || words
             .clone()
-            .any(|w| w.len() > 1 && w.starts_with('0') && w.bytes().all(|b| b.is_ascii_digit()))
+            .any(|w| {
+                let w = w.strip_prefix('+').unwrap_or(w);
+                w.len() > 1 && w.starts_with('0') && w.bytes().all(|b| b.is_ascii_digit())
+            })
         // (Anchors split at white space and flow indicators only: `&r:2`
         // is one in 1.2, `&r` then `:2` in libyaml.)
         || text.split(|c: char| c.is_whitespace() || "[]{},".contains(c)).any(|w| {
@@ -126,6 +149,17 @@ pub fn yaml_1_1(text: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         })
+}
+
+/// `line` without the anchors and tags it starts with.
+fn after_properties(mut line: &str) -> &str {
+    loop {
+        line = line.trim_start();
+        if !line.starts_with(['&', '!']) {
+            return line;
+        }
+        line = &line[line.find(char::is_whitespace).unwrap_or(line.len())..];
+    }
 }
 
 /// What libyaml refuses that YAML (and ours) take, or ours refuses by
@@ -164,30 +198,26 @@ pub fn libyaml_refuses(theirs: &str) -> bool {
 /// non-space character, keys running over lines.
 pub fn flow_1_2(text: &str) -> bool {
     let b = text.as_bytes();
-    let after_indicator = |i: usize| {
-        b[..i]
-            .iter()
-            .rev()
-            .find(|&&c| c != b' ')
-            .is_some_and(|c| b"[{,".contains(c))
-    };
     let early = (0..b.len()).any(|i| {
         (b[i] == b'#' && i > 0 && b"[{,".contains(&b[i - 1]))
             || (b[i] == b'?'
-                && after_indicator(i)
+                && before_properties(&text[..i]).ends_with(['[', '{', ','])
                 && b.get(i + 1).is_some_and(|c| !c.is_ascii_whitespace()))
     });
     early || multiline_flow_key(text)
 }
 
 /// Whether a flow mapping has a key running over lines (`{a\n b: c}`,
-/// `{"a\n b": c}`).
+/// `{"a\n b": c}`, `{"a\n b":c}`).
 fn multiline_flow_key(text: &str) -> bool {
     // The open collections (true: a mapping), and whether the entry so far
     // ran over a line.
     let mut open = Vec::new();
     let mut lines = false;
     let mut quote = None;
+    // A quoted scalar just closed: a `:` right after it is the value
+    // indicator, whatever follows (a JSON-like key).
+    let mut quoted = false;
     // The last character but white space: a quote starts a scalar only
     // after an indicator.
     let mut last = '\n';
@@ -202,9 +232,12 @@ fn multiline_flow_key(text: &str) -> bool {
                 lines = true;
             } else if c == q {
                 quote = None;
+                quoted = true;
             }
             continue;
         }
+        let after_quote = quoted;
+        quoted &= c.is_whitespace();
         match c {
             '"' | '\'' if "[{,:\n".contains(before) => quote = Some(c),
             '{' | '[' => {
@@ -219,14 +252,40 @@ fn multiline_flow_key(text: &str) -> bool {
             '\n' if !open.is_empty() => lines = true,
             ':' if open.last() == Some(&true)
                 && lines
-                && chars
-                    .peek()
-                    .is_none_or(|n| n.is_whitespace() || ",[]{}".contains(*n)) =>
+                && (after_quote
+                    || chars
+                        .peek()
+                        .is_none_or(|n| n.is_whitespace() || ",[]{}".contains(*n))) =>
             {
                 return true;
             }
             _ => {}
         }
+    }
+    false
+}
+
+/// Whether serde_yaml gives two anchors one number (above): it numbers
+/// each anchor by how many names it has seen, so after a name is defined
+/// again, the next one defined takes the number of the latest.
+/// (Approximate: `&` inside quoted text counts too.)
+fn anchors_collide(text: &str) -> bool {
+    let mut numbers: Vec<(&str, usize)> = Vec::new();
+    let b = text.as_bytes();
+    for (i, _) in text.match_indices('&') {
+        if i > 0 && !(b[i - 1].is_ascii_whitespace() || b"[{,".contains(&b[i - 1])) {
+            continue;
+        }
+        let rest = &text[i + 1..];
+        let name = &rest[..rest
+            .find(|c: char| c.is_whitespace() || ",[]{}".contains(c))
+            .unwrap_or(rest.len())];
+        let number = numbers.len();
+        if numbers.iter().any(|&(_, k)| k == number) {
+            return true;
+        }
+        numbers.retain(|(n, _)| *n != name);
+        numbers.push((name, number));
     }
     false
 }
@@ -259,7 +318,7 @@ pub fn normal(v: &Value) -> Value {
         // A sign before a hexadecimal or octal integer (`-0o7`), and a
         // binary one (`0b101`): text in ours, as YAML 1.2's core schema has
         // neither, a number in `serde_yaml` (README.md).
-        Value::String(s) if radix_int(s).is_some() => json!(radix_int(s)),
+        Value::String(s) if radix_int(s).is_some() => normal(&json!(radix_int(s))),
         Value::Number(n) => match n.as_f64() {
             Some(f) if f.fract() == 0.0 && f.abs() < 9e15 => json!(f as i64),
             Some(f) => json!(f),
@@ -272,7 +331,7 @@ pub fn normal(v: &Value) -> Value {
 }
 
 /// `+0x1F`, `-0o7`, `0b101` as `serde_yaml` reads them.
-fn radix_int(s: &str) -> Option<i64> {
+fn radix_int(s: &str) -> Option<f64> {
     let (negative, rest) = match s.as_bytes().first()? {
         b'-' => (true, &s[1..]),
         b'+' => (false, &s[1..]),
@@ -287,7 +346,7 @@ fn radix_int(s: &str) -> Option<i64> {
     if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
         return None;
     }
-    let n = i64::from_str_radix(digits, radix).ok()?;
+    let n = u128::from_str_radix(digits, radix).ok()? as f64;
     Some(if negative { -n } else { n })
 }
 
@@ -307,33 +366,138 @@ fn lone_dash_in_flow(text: &str) -> bool {
     })
 }
 
+/// Whether the last line is spaces only, with no line break.
+fn ends_in_spaces(text: &str) -> bool {
+    text.rsplit(['\n', '\r'])
+        .next()
+        .is_some_and(|l| !l.is_empty() && l.bytes().all(|b| b == b' '))
+}
+
+/// Whether a flow collection holds a plain scalar starting with `:`
+/// (above). (Approximate: quoted text counts too.)
+fn colon_starts_flow_scalar(text: &str) -> bool {
+    let b = text.as_bytes();
+    (0..b.len()).any(|i| {
+        b[i] == b':'
+            && b.get(i + 1)
+                .is_some_and(|c| !c.is_ascii_whitespace() && !b",[]{}".contains(c))
+            && text[..i].contains(['[', '{'])
+            && before_properties(&text[..i]).ends_with(['[', '{', ',', ':'])
+    })
+}
+
+/// `text` without the anchors and tags it ends with.
+fn before_properties(mut text: &str) -> &str {
+    loop {
+        text = text.trim_end();
+        let word = text
+            .char_indices()
+            .rfind(|&(_, c)| c.is_whitespace() || "[]{},".contains(c))
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        if !text[word..].starts_with(['&', '!']) {
+            return text;
+        }
+        text = &text[..word];
+    }
+}
+
+/// `text` cut before marks on the lines after its document (above), where
+/// ours reads the same without them: at the earliest of the lines starting
+/// with a byte order mark among the blank, comment and mark lines it ends
+/// with. (Such a line may be inside a quoted scalar; ours then reads the
+/// cut otherwise.)
+fn without_trailing_marks(text: &str) -> Option<&str> {
+    let mut marks = Vec::new();
+    let mut at = 0;
+    for line in text.split_inclusive(['\n', '\r']) {
+        let t = line
+            .trim_start_matches('\u{feff}')
+            .trim_start_matches([' ', '\t']);
+        if !(t.is_empty() || t.starts_with(['#', '\n', '\r']) || t.starts_with("...")) {
+            marks.clear();
+        } else if at > 0 && line.starts_with('\u{feff}') {
+            marks.push(at);
+        }
+        at += line.len();
+    }
+    let value = ours(text).ok()?;
+    let cut = marks
+        .into_iter()
+        .rev()
+        .take(32)
+        .take_while(|&at| ours(&text[..at]).is_ok_and(|v| v == value))
+        .last()?;
+    Some(&text[..cut])
+}
+
+/// `text` without the byte order marks starting lines of its prefix (the
+/// blank and comment lines before its content), if it has any. Lines end
+/// at a line feed or a carriage return, as in ours.
+fn without_prefix_marks(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = text;
+    let mut found = false;
+    loop {
+        let line = rest.trim_start_matches('\u{feff}');
+        found |= line.len() < rest.len();
+        let end = line.find(['\n', '\r']).map_or(line.len(), |e| e + 1);
+        let t = line[..end].trim_start_matches([' ', '\t']);
+        out.push_str(&line[..end]);
+        rest = &line[end..];
+        if !(t.is_empty() || t.starts_with(['#', '\n', '\r'])) || rest.is_empty() {
+            break;
+        }
+    }
+    found.then(|| out + rest)
+}
+
 /// One document: the same value, or both refusing, or a difference
 /// above.
 pub fn compare(doc: &str) -> Result<(), String> {
-    // A byte order mark starting the stream is no content (above): ours
-    // reads the stream as it reads it without one, and the rest is
-    // compared without it.
-    if let Some(rest) = doc.strip_prefix('\u{feff}')
-        && !rest.starts_with('\u{feff}')
-    {
+    compare_as(doc, true)
+}
+
+/// Where both read `doc`, they read the same (the differences above
+/// aside): what the fuzz target checks. Which documents each refuses is
+/// compared on documents near well-formed ones (tests/yaml.rs); on
+/// arbitrary bytes those differences have no end.
+pub fn compare_values(doc: &str) -> Result<(), String> {
+    compare_as(doc, false)
+}
+
+fn compare_as(doc: &str, refusals: bool) -> Result<(), String> {
+    // Byte order marks in the document's prefix are no content (above):
+    // ours reads the stream as it reads it without them, and the rest is
+    // compared without them.
+    if let Some(rest) = without_prefix_marks(doc) {
         same(
-            "value after a byte order mark",
+            "value without the prefix's byte order marks",
             ours(doc).ok(),
-            ours(rest).ok(),
+            ours(&rest).ok(),
         )?;
-        return compare(rest);
+        return compare_as(&rest, refusals);
+    }
+    // Likewise the marks on the lines after the document.
+    if let Some(rest) = without_trailing_marks(doc) {
+        return compare_as(rest, refusals);
     }
     match (ours(doc), theirs(doc)) {
+        (a, b) if !refusals && (a.is_err() || b.is_err()) => Ok(()),
         _ if yaml_1_1(doc) || flow_1_2(doc) => Ok(()),
-        // A byte order mark after blank lines (above): reported.
-        _ if doc
-            .trim_start_matches([' ', '\t', '\r', '\n'])
-            .starts_with('\u{feff}') =>
+        // Spaces ending the input without a line break (above): libyaml,
+        // given the break, reads what ours reads.
+        (Ok(a), Ok(b))
+            if normal(&a) != normal(&b)
+                && ends_in_spaces(doc)
+                && theirs(&format!("{doc}\n")).is_ok_and(|t| normal(&t) == normal(&a)) =>
         {
             Ok(())
         }
-        // Tags on flow keys (above): reported.
-        (Ok(_), Err(e)) if e.contains("a tag at") => Ok(()),
+        // A plain scalar starting with `:` in flow (above).
+        (Ok(a), Ok(b)) if normal(&a) != normal(&b) && colon_starts_flow_scalar(doc) => Ok(()),
+        (Ok(_), Err(_)) if colon_starts_flow_scalar(doc) => Ok(()),
+        // An alias of an anchor defined again (above).
+        (Ok(a), Ok(b)) if normal(&a) != normal(&b) && anchors_collide(doc) => Ok(()),
         // A stream of `...` (above).
         (Ok(Value::Null), Err(e))
             if e.contains("did not find expected node content")
@@ -345,7 +509,7 @@ pub fn compare(doc: &str) -> Result<(), String> {
         (Err(e), Ok(_))
             if e.contains("unsupported tag")
                 || e.contains("a mapping key that is empty")
-                || doc.chars().skip(1).any(|c| c == '\u{feff}') =>
+                || doc.contains('\u{feff}') =>
         {
             Ok(())
         }

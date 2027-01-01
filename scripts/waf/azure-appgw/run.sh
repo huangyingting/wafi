@@ -5,12 +5,12 @@
 # attack-resilience scenario: Microsoft's penetration-testing rules forbid
 # DoS testing even of your own resources.
 #
-#   RIG=n OUT=dir run.sh [step...]   steps: efficacy protocol perf limits (default: all)
+#   OUT=dir run.sh [step...]   (in a rig job: scripts/dev/machine run --class rig)   steps: efficacy protocol perf limits (default: all)
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 EVAL=$HERE/../../eval
-RIG=${RIG:?set RIG} OUT=${OUT:?set OUT}
-export RIG OUT
+OUT=${OUT:?set OUT}
+export OUT
 FRONT=${FRONT:-10.0.250.10}
 WAF=(appgw-waf wafi-waf wafi-waf33 nginx-waf nginx-waf33)
 STEPS=("$@"); [ ${#STEPS[@]} -eq 0 ] && STEPS=(efficacy protocol perf limits)

@@ -34,7 +34,7 @@ of the replacements below, or adding one.
 | `wafi_classifier::tokenizer` | tokenizers 0.23.2 | `tokenizer.rs` | `text` |
 | `wafi_classifier::safetensors` | safetensors 0.8.0 | `safetensors.rs` | `io` |
 | `wafi_modsec` `t:md5`, `t:sha1`, `t:htmlEntityDecode` | md-5 0.10.6, sha1 0.10.7, html-escape 0.2.15 | `modsec.rs` | `modsec` |
-| `wafi_http::client` (outbound HTTP/1.1) | reqwest 0.13.5 | `crates/wafi-http/tests/client.rs` | `http_client` |
+| `wafi_http::client` (outbound HTTP/1.1) | reqwest 0.13.5 | `crates/wafi-http/tests/it/client.rs` | `http_client` |
 | `wafi_http::url` (WHATWG http(s) URLs, for SSRF checks) | url 2.5.9 | `url.rs` | (none) |
 | `wafi_inspect::xml` (the WAF's XML body reader, re-exported as `wafi_modsec::xml`) | quick-xml 0.41.0 | `xml.rs` | `modsec` |
 | `wafi_http::ws` (WebSocket frames, the relay's) | tungstenite / tokio-tungstenite 0.28.0 | `websocket.rs` | `websocket` |
@@ -75,7 +75,7 @@ COMPARE_SEED=42 cargo test --profile compare    # other inputs (the default seed
 ```
 
 The nightly run (`.github/workflows/nightly.yml`, and `scripts/dev/daily.sh`
-by hand on the build VM:
+by hand on a fuzz machine:
 [build-and-rigs.md](../../docs/development/build-and-rigs.md#the-daily-run))
 runs them with all the optional data below, strict (`WAFI_TEST_STRICT=1`:
 missing data fails), `COMPARE_SCALE=20` and the date as seed
@@ -119,8 +119,8 @@ WAFI_BENCH_QUICK=1 cargo bench               # every benchmark briefly (CI: do t
 `--features soft` builds sha1 with its portable rounds. The other replaced
 crates have no vector paths of their own. Results are kept in
 `$CARGO_TARGET_DIR/wafi-bench.tsv` for the next run to compare with. Times on
-a shared development machine are noisy, so measure on a quiet VM
-([build-and-rigs.md](../../docs/development/build-and-rigs.md), `scripts/dev/verify-vm.sh`).
+a shared development machine are noisy, so measure on a quiet machine
+([machines.md](../../docs/development/machines.md): `scripts/dev/machine run --class quiet -- ...`).
 
 Instruction counts, which don't depend on the machine's load:
 `scripts/perf/micro/callgrind-check.sh` runs key benchmarks under
@@ -176,7 +176,9 @@ describes its own. All of them:
   stays within the capacity (over it only by insertions in flight, from many
   threads) and equals the entries present.
 
-**YAML** (ours reads YAML 1.2, libyaml 1.1).
+**YAML** (ours reads YAML 1.2, libyaml 1.1). The `diff_yaml` fuzz target
+compares values where both read a document; which documents each refuses is
+compared by `yaml.rs` on documents near well-formed ones.
 - U+0085, U+2028 and U+2029 are no line breaks.
 - A top-level block scalar's indentation indicator counts from column -1.
 - `007` is the integer 7.
@@ -187,10 +189,24 @@ describes its own. All of them:
   only before a character the scalar may hold (yaml-test-suite G5U8);
   libyaml reads `-`.
 - Anchors may hold any non-flow character.
-- `[:x]` is a plain scalar, and `{a:}` is `a` with an empty value.
+- `[:x]` is a plain scalar, after an anchor or tag too (`[&a :x]` is `":x"`;
+  YAML 1.2.2 §7.3.3, `ns-plain-first`; libyaml reads an empty key and `x`),
+  and `{a:}` is `a` with an empty value.
 - In flow, `#` right after an indicator (`{a,#x}`) starts no comment (ours
   refuses it), `{?x}` is the plain scalar `?x`, and keys may run over lines
-  (`{a\n b: c}`, yaml-test-suite NJ66).
+  (`{a\n b: c}`, yaml-test-suite NJ66), double-quoted ones too with their
+  value right after the `:` (`{"a\n\nb":"c"}` is `{"a\nb": "c"}`; YAML 1.2.2
+  §7.4.2, `c-ns-flow-map-json-key-entry`, yaml-test-suite 9SA2: only
+  implicit keys of block mappings (§8.2.2) and of pairs in flow sequences
+  (§7.4.2's single-pair notation; yaml-test-suite C2SP, DK4H, ZXT5) are
+  limited to one line). libyaml refuses all of them.
+- An alias is the latest node with its anchor (YAML 1.2.2 §3.2.2.2, §7.1),
+  also after the anchor was defined again. serde_yaml 0.9.34 numbers anchors
+  by how many names it has seen (`anchors.len()` in its loader), so after a
+  name is defined again, the next new anchor takes the latest number, and
+  aliases of the redefined name read the new anchor's node
+  (`a: &b 1\nb: &b 2\nc: &i\nd: *b` gives `d: null`). Documents whose values
+  differ where anchors collide so are left out.
 - Ours refuses things it does not read: several documents, complex keys, tags
   other than the standard ones, merge keys, anchors or tags on implicit keys,
   repeated keys, single-pair mappings in flow sequences.
@@ -200,19 +216,27 @@ describes its own. All of them:
 - Ours keeps integers past 64 bits and `.inf`/`.nan` as text.
 - Ours accepts control characters YAML does not allow in a stream (NUL among
   them).
-- A stream of only `...` is empty to ours (libyaml refuses it); a byte order
-  mark inside a document is refused by ours (libyaml takes it). libyaml
-  reads what follows a byte order mark starting the stream otherwise than
-  without it (`\u{feff}---` is the string `---`); ours reads the same with
-  and without the mark, and the rest is compared. Ours refuses
-  empty explicit keys (`{? , a: 1}`) and tags it does not read (`!!binary`,
-  `!!!`).
-- Reported 2026-12-25, excluded until fixed: ours takes tags libyaml cannot
-  scan on flow keys (`{!d": 1}`).
-- Reported 2026-12-30, excluded until fixed: ours reads a byte order mark
-  after blank lines at the start as text (`\n\u{feff}:` is the key U+FEFF,
-  `\n\u{feff}\n` the string U+FEFF); YAML 1.2 takes it as a document
-  prefix.
+- A stream of only `...` is empty to ours (libyaml refuses it).
+- A line of spaces ending the input without a line break is an empty line of
+  a block scalar before it (yaml-test-suite JEF9: `- |+\n   ` is `["\n"]`);
+  libyaml drops it.
+- Byte order marks (YAML 1.2.2 §5.2, §9.1.1): one may start any line of a
+  document's prefix (the blank and comment lines before its content, the
+  stream's start among them) or of what follows its end, and is no content
+  there; inside a document only quoted scalars may hold one. Ours refuses
+  one anywhere else (a key, a plain or block scalar, an anchor); libyaml
+  skips one at the start of any line and takes one inside a line as text.
+  libyaml also reads what follows a mark in the prefix otherwise than
+  without it (`\u{feff}---` is the string `---`, and the line after a mark
+  past the stream's start is indented by one); ours reads the same with
+  and without the marks, and the rest is compared without them. A mark
+  starting a line after a top-level plain scalar ends the document (a
+  plain scalar cannot hold one; the stream may go on with one, §9.2
+  `l-yaml-stream`); libyaml reads it into the scalar (`f\n\u{feff}` is
+  `"f \u{feff}"` to it, `"f"` to ours).
+- Ours refuses empty explicit keys (`{? , a: 1}`) and tags it does not read
+  (`!!binary`, `!!!`), on a flow key too, where libyaml reads past them
+  (`{!foo a: 1}`).
 - libyaml refuses some long multi-line scalars, tabs before comments, and
   `!!null` without a value.
 
@@ -350,8 +374,8 @@ same entry.
 **Bugs these tests found** (all reported, most fixed the same day): see
 [testing.md](../../docs/development/testing.md#6-what-the-tests-found-2026-12-25-to-28).
 Fixed ones have regression tests in the crates' own `tests/`
-(`crates/wafi-common/tests/yaml_conformance.rs`, `limits.rs`;
-`crates/wafi-core/tests/json_limits.rs`).
+(`crates/wafi-common/tests/it/yaml_conformance.rs`, `limits.rs`;
+`crates/wafi-core/tests/it/json_limits.rs`).
 
 The comparisons the differential fuzz targets (fuzz/) share are in
 `src/diff/` (codecs, httpdate, JSON, YAML, Unicode), and the deliberate

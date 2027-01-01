@@ -274,6 +274,13 @@ pub(super) fn format_f64(v: f64) -> String {
     String::from_utf8(out).expect("ASCII")
 }
 
+/// A finite `f32` as JSON text.
+pub(super) fn format_f32(v: f32) -> String {
+    let mut out = Vec::new();
+    write_f32(&mut out, v);
+    String::from_utf8(out).expect("ASCII")
+}
+
 // --- Strings ---------------------------------------------------------------
 
 /// The bytes a string escapes: control characters, `"` and `\\`.

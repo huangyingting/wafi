@@ -1,0 +1,10 @@
+base: &b {a: 1, b: [x, y]}
+...er: *b
+list:
+  -sp?	: &b {a: 1, b: [x, y]}
+other: *b
+rist:
+  -sp?	isqqqqqqqqqqqqqqqqqqqqqqqkqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqt:
+  -sp?	t:
+  -s...lmst:
+  - &i

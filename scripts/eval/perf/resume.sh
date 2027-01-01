@@ -9,7 +9,7 @@
 # than it holds come back), and the proxy's CPU a connection for both.
 # One JSON line per engine and client count in $OUT/resume.jsonl.
 #
-#   RIG=n [OUT=dir] resume.sh <engine>...
+#   [OUT=dir] resume.sh <engine>...
 set -uo pipefail
 source "$(dirname "$0")/../lib/env.sh"
 SECS=${SECS:-20}
@@ -17,7 +17,7 @@ read -r -a WORKERS <<< "${WORKERS:-64 512}"
 validate_uint "$SECS" SECS
 for w in "${WORKERS[@]}"; do validate_uint "$w" WORKERS; done
 for engine in "$@"; do validate_name "$engine" engine; done
-rig_up
+rig_ready
 TOOL=${CONNHOLD:-$HOME/wafi-work/tools/connhold}
 [ -x "$TOOL" ] || (cd "$EVAL/perf/connhold" && CGO_ENABLED=0 go build -o "$TOOL" .)
 scp -q "$TOOL" "${CLIENT}:connhold"

@@ -67,7 +67,9 @@ const NEVER: u64 = u64::MAX;
 const USES: u8 = 3;
 
 pub struct Cache<K, V> {
-    capacity: u64,
+    capacity: AtomicU64,
+    /// Entries dropped to make room.
+    evicted: AtomicU64,
     keys: Keys,
     shards: Box<[Shard<K, V>]>,
     /// Of all the entries (updated once an insertion).
@@ -412,11 +414,20 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
         Self::with_shards(capacity, shards())
     }
 
+    /// [`new`](Self::new) with at most `max_shards` shards: for values large
+    /// against the capacity, so that each shard still holds several (an
+    /// insertion evicts from its own shard first).
+    pub fn with_max_shards(capacity: u64, max_shards: u64) -> Self {
+        let most = max_shards.clamp(1, shards() as u64) as usize;
+        Self::with_shards(capacity, 1 << most.ilog2())
+    }
+
     /// With `shards` shards (a power of two).
     fn with_shards(capacity: u64, shards: usize) -> Self {
         debug_assert!(shards.is_power_of_two());
         Self {
-            capacity,
+            capacity: AtomicU64::new(capacity),
+            evicted: AtomicU64::new(0),
             keys: Keys::random(),
             shards: (0..shards)
                 .map(|_| Shard(RwLock::new(Slab::new())))
@@ -499,6 +510,96 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
         drop(expired);
     }
 
+    /// The total weight the map may hold, from now on; what is over it goes
+    /// with the next insertions.
+    pub fn set_capacity(&self, capacity: u64) {
+        self.capacity.store(capacity, Relaxed);
+    }
+
+    /// Entries dropped to make room since the map was made.
+    pub fn evictions(&self) -> u64 {
+        self.evicted.load(Relaxed)
+    }
+
+    fn capacity(&self) -> u64 {
+        self.capacity.load(Relaxed)
+    }
+
+    /// The value of `key`, or else `make`'s, inserted (weighing `weight`,
+    /// kept until evicted): threads that race for one key get one value.
+    pub fn get_or_insert_with(&self, key: K, weight: u64, make: impl FnOnce() -> V) -> V {
+        if let Some(value) = self.get(&key) {
+            return value;
+        }
+        let hash = self.hash(&key);
+        let shard = self.shard_of(hash);
+        // Freed once unlocked (declared first, so dropped last).
+        let mut dropped = Dropped::new();
+        let seen = self.weight.load(Relaxed);
+        let mut slab = self.write(shard);
+        let mut freed = 0;
+        if let Some(i) = slab.find(hash, &key) {
+            let slot = slab.slot(i);
+            if slot.expires == NEVER || slot.expires > now() {
+                return slot.value.clone();
+            }
+            let old = slab.take(i);
+            freed += old.weight;
+            dropped.push(old);
+        }
+        let value = make();
+        if weight > self.capacity() {
+            if freed > 0 {
+                self.weight.fetch_sub(freed, Relaxed);
+            }
+            return value;
+        }
+        let slot = Slot {
+            key,
+            value: value.clone(),
+            hash,
+            same: NONE,
+            stamp: 0,
+            main: false,
+            weight,
+            expires: NEVER,
+            uses: AtomicU8::new(0),
+        };
+        self.add_slot(shard, slab, slot, seen, freed, &mut dropped);
+        value
+    }
+
+    /// Adds `slot`, evicting until the weight fits (from its shard while
+    /// that has entries, then from the others).
+    fn add_slot(
+        &self,
+        shard: usize,
+        mut slab: RwLockWriteGuard<'_, Slab<K, V>>,
+        slot: Slot<K, V>,
+        seen: u64,
+        mut freed: u64,
+        dropped: &mut Dropped<Slot<K, V>>,
+    ) {
+        let weight = slot.weight;
+        // From this shard first, while the weight (as seen) is over.
+        while seen.saturating_add(weight) > self.capacity().saturating_add(freed) {
+            let Some(old) = slab.evict() else { break };
+            self.evicted.fetch_add(1, Relaxed);
+            freed += old.weight;
+            dropped.push(old);
+        }
+        slab.add(slot);
+        // Update `self.weight` while still holding the shard lock so no other
+        // thread can evict or clear this slot before its weight is accounted.
+        let after = self.add_weight(weight, freed);
+        drop(slab);
+        if after > self.capacity() {
+            // This shard ran dry, or other insertions came between: the
+            // other shards in turn, one lock at a time.
+            self.evict_elsewhere(shard, dropped);
+        }
+    }
+
     /// Set `key` to `value` of `weight`, kept for `ttl` (or until evicted);
     /// entries go (see the module's description) until the weight fits. A
     /// value heavier than the whole capacity is not kept (nor the old one).
@@ -519,9 +620,9 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
         let mut freed = 0;
         if let Some(i) = slab.find(hash, &key) {
             let old = slab.slot(i).weight;
-            if weight <= self.capacity
+            if weight <= self.capacity()
                 && (weight <= old
-                    || seen.saturating_add(weight) <= self.capacity.saturating_add(old))
+                    || seen.saturating_add(weight) <= self.capacity().saturating_add(old))
             {
                 // In place, if it fits as it is: its queue and uses stay.
                 // Update `self.weight` before releasing the shard lock so a
@@ -531,7 +632,7 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
                 drop(slab);
                 // The old value (and the key, not needed) freed unlocked.
                 drop((key, value));
-                if after > self.capacity {
+                if after > self.capacity() {
                     // Concurrent growing in-place replaces across shards can
                     // overshoot `capacity` past stale `seen`; trim globally.
                     self.evict_elsewhere(shard, &mut dropped);
@@ -542,20 +643,14 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
             freed += old.weight;
             dropped.push(old);
         }
-        if weight > self.capacity {
+        if weight > self.capacity() {
             if freed > 0 {
                 self.weight.fetch_sub(freed, Relaxed);
             }
             drop(slab);
             return;
         }
-        // From this shard first, while the weight (as seen) is over.
-        while seen.saturating_add(weight) > self.capacity.saturating_add(freed) {
-            let Some(slot) = slab.evict() else { break };
-            freed += slot.weight;
-            dropped.push(slot);
-        }
-        slab.add(Slot {
+        let slot = Slot {
             key,
             value,
             hash,
@@ -565,16 +660,8 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
             weight,
             expires,
             uses: AtomicU8::new(0),
-        });
-        // Update `self.weight` while still holding the shard lock so no other
-        // thread can evict or clear this slot before its weight is accounted.
-        let after = self.add_weight(weight, freed);
-        drop(slab);
-        if after > self.capacity {
-            // This shard ran dry, or other insertions came between: the
-            // other shards in turn, one lock at a time.
-            self.evict_elsewhere(shard, &mut dropped);
-        }
+        };
+        self.add_slot(shard, slab, slot, seen, freed, &mut dropped);
     }
 
     /// The map's weight with `arrived` added and `left` taken away (in
@@ -604,7 +691,7 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
         let shards = self.shards.len();
         let mut dry = 0;
         // Shards other than `own` that ran dry in a row.
-        while self.weight.load(Relaxed) > self.capacity && dry < shards - 1 {
+        while self.weight.load(Relaxed) > self.capacity() && dry < shards - 1 {
             let shard = self.next.fetch_add(1, Relaxed) & (shards - 1);
             if shard == own {
                 continue;
@@ -612,6 +699,7 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
             let mut slab = self.write(shard);
             match slab.evict() {
                 Some(slot) => {
+                    self.evicted.fetch_add(1, Relaxed);
                     self.weight.fetch_sub(slot.weight, Relaxed);
                     dropped.push(slot);
                     dry = 0;
@@ -620,10 +708,11 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
             }
         }
         // Still over (other insertions came between): its own shard too.
-        while self.weight.load(Relaxed) > self.capacity {
+        while self.weight.load(Relaxed) > self.capacity() {
             let mut slab = self.write(own);
             match slab.evict() {
                 Some(slot) => {
+                    self.evicted.fetch_add(1, Relaxed);
                     self.weight.fetch_sub(slot.weight, Relaxed);
                     dropped.push(slot);
                 }
@@ -894,6 +983,43 @@ mod tests {
         lru.insert("d".into(), 5, 3, None);
         lru.insert("e".into(), 6, 10, None);
         assert_eq!((lru.len(), lru.get("e")), (1, Some(6)));
+    }
+
+    #[test]
+    fn get_or_insert_counts_evictions_and_obeys_a_new_capacity() {
+        let lru: Cache<String, u32> = Cache::with_shards(3, 1);
+        assert_eq!(lru.get_or_insert_with("a".into(), 1, || 1), 1);
+        assert_eq!(lru.get_or_insert_with("a".into(), 1, || 9), 1);
+        for (i, k) in ["b", "c", "d"].into_iter().enumerate() {
+            lru.get_or_insert_with(k.into(), 1, || i as u32);
+        }
+        assert_eq!((lru.len(), lru.evictions()), (3, 1));
+        // `a` was used again, so one of the others went.
+        assert_eq!(lru.get("a"), Some(1));
+        lru.set_capacity(1);
+        lru.get_or_insert_with("e".into(), 1, || 5);
+        assert_eq!((lru.len(), lru.get("e")), (1, Some(5)));
+        assert_eq!(lru.evictions(), 4);
+    }
+
+    /// Threads asking for one absent key at once all get the same value.
+    #[test]
+    fn racing_inserts_share_one_value() {
+        let map: Cache<String, std::sync::Arc<AtomicU64>> = Cache::new(64);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for i in 0..200 {
+                        map.get_or_insert_with(format!("k{}", i % 16), 1, Default::default)
+                            .fetch_add(1, Relaxed);
+                    }
+                });
+            }
+        });
+        let total: u64 = (0..16)
+            .map(|i| map.get(&format!("k{i}")).unwrap().load(Relaxed))
+            .sum();
+        assert_eq!(total, 8 * 200);
     }
 
     #[test]

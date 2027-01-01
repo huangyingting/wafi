@@ -10,8 +10,32 @@ Type=oneshot
 # this gateway's configuration, switches to it and reloads the gateway (or
 # leaves everything as it was).
 ExecStart=/usr/local/bin/wafi-gateway waf update-crs --config /etc/wafi/gateway.toml
+# It parses an archive from the internet: unprivileged, with the gateway's
+# sandbox. It owns /usr/share/wafi (which the gateway's own sandbox keeps
+# read-only) and reads the configuration and admin token as the gateway does.
+User=wafi
+Group=wafi
+CapabilityBoundingSet=
+AmbientCapabilities=
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 ReadWritePaths=/usr/share/wafi

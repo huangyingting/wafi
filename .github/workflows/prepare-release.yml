@@ -1,20 +1,27 @@
-# Prepares a release (docs/development/releases.md): run by hand on dev
-# with the version to release. It sets that version and drafts its
-# CHANGELOG.md section in one commit on dev (scripts/release/prepare.sh),
-# pushes it, and opens the release pull request from dev to main. A
-# person then edits the CHANGELOG draft on dev (the pull request follows
-# dev), waits for the checks, and merges with a merge commit; release.yml
-# does the rest.
+# One click to release (docs/development/releases.md): run by hand on dev
+# with the version to release.
+#   prepare  sets that version and drafts its CHANGELOG.md section in one
+#            commit on dev (scripts/release/prepare.sh), pushes it, opens
+#            the release pull request from dev to main and turns on
+#            auto-merge (merge commit): it merges by itself once the
+#            required checks, ci-ok and release-pr, pass on dev's head;
+#   release  waits for that merge and makes sure release.yml runs on it.
 #
 # The pull request comes from dev itself, not from a release branch: main
 # then only ever gains dev's commits and merge commits, so dev and main
-# never diverge and nothing has to be merged back.
+# never diverge, nothing has to be merged back, and release.yml need not
+# test the merged tree again (it is the tested tree of dev's head).
 #
-# Pushes and pull requests made with the workflow's own token start no
-# workflows (GitHub's rule against loops). With a RELEASE_TOKEN secret (a
-# fine-grained token with contents and pull-requests write on this
-# repository) the checks start at once; without one they start at the
-# next push to dev, such as the CHANGELOG edit.
+# Pushes, pull requests and merges made with the workflow's own token start
+# no workflows (GitHub's rule against loops), and a pull request merged by
+# auto-merge counts as merged by whoever turned auto-merge on. So, with
+# the workflow's token, prepare starts ci.yml and release-pr.yml on dev by
+# hand (required checks are matched by commit: runs on dev's head count for
+# the pull request), and release starts release.yml on main after the
+# merge. With a RELEASE_TOKEN secret (a fine-grained token with contents
+# and pull-requests write on this repository) every event starts its
+# workflows as for a person, and release only confirms that release.yml
+# started.
 name: prepare-release
 
 on:
@@ -50,10 +57,13 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      actions: write
     env:
       VERSION: ${{ inputs.version }}
-      DRY_RUN: ${{ inputs.dry-run }}
       GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+      OWN_TOKEN: ${{ secrets.RELEASE_TOKEN == '' }}
+    outputs:
+      pr: ${{ steps.pr.outputs.url }}
     steps:
       - name: On dev
         if: ${{ !inputs.dry-run && github.ref != 'refs/heads/dev' }}
@@ -82,13 +92,12 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           scripts/release/prepare.sh "$VERSION"
           scripts/release/check.sh --head dev
-          git show --stat HEAD
           {
             echo "## Release $VERSION: the commit"
             echo '```'
             git show --stat --format='%h %s' HEAD
             echo '```'
-            echo "## The CHANGELOG draft"
+            echo "## The CHANGELOG section (the release notes)"
             python3 -I scripts/release/changelog.py section "$VERSION"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Push to dev
@@ -102,18 +111,65 @@ jobs:
           done
           echo "::error::could not push to dev"
           exit 1
-      - name: The release pull request
+      - id: pr
+        name: The release pull request, merged automatically
         if: ${{ !inputs.dry-run }}
         run: |
           body=$(mktemp)
           cat > "$body" <<EOF
-          Release $VERSION: merging this into main tags v$VERSION and publishes the release (.github/workflows/release.yml).
+          Release $VERSION. This pull request merges itself (auto-merge, merge commit) once \`ci-ok\` and \`release-pr\` pass on dev's head; the merge publishes v$VERSION (.github/workflows/release.yml).
 
-          Before merging:
-          - [ ] Edit CHANGELOG.md's section for $VERSION on dev (it is a draft from the commit subjects): what changed for someone running WaFi, related lines merged, internal ones dropped, the drafting comment removed. Commits to dev update this pull request.
-          - [ ] The checks \`ci-ok\` and \`release-pr\` are green. They start with the next push to dev when the workflow pushed with its own token; close and reopen this pull request to start them without a change.
-          - [ ] Merge with **Create a merge commit** (not squash, not rebase), so that dev and main keep the same commits.
+          The release notes are CHANGELOG.md's section for $VERSION, drafted from the commit subjects. To edit them first, turn auto-merge off, commit the edit to dev, and turn it on again. Commits pushed to dev meanwhile join this release.
 
           See docs/development/releases.md.
           EOF
-          gh pr create --base main --head dev --title "Release v$VERSION" --body-file "$body"
+          url=$(gh pr create --base main --head dev --title "Release v$VERSION" --body-file "$body")
+          gh pr merge --auto --merge "$url"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "Release pull request: $url (auto-merge on)" | tee -a "$GITHUB_STEP_SUMMARY"
+      # With the workflow's own token, the push and the pull request
+      # started nothing: the required checks, on dev's head, by hand.
+      - name: The required checks on dev's head
+        if: ${{ !inputs.dry-run && env.OWN_TOKEN == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run ci.yml --ref dev
+          gh workflow run release-pr.yml --ref dev
+
+  release:
+    needs: prepare
+    if: ${{ !inputs.dry-run }}
+    runs-on: ubuntu-24.04
+    # The checks take about twenty minutes; fixes pushed to dev meanwhile
+    # restart them, and auto-merge waits.
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ needs.prepare.outputs.pr }}
+    steps:
+      - name: The merge, then release.yml on it
+        run: |
+          while :; do
+            state=$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json state --jq .state)
+            case $state in
+              MERGED) break ;;
+              CLOSED) echo "::error::$PR was closed without merging: no release"; exit 1 ;;
+            esac
+            sleep 60
+          done
+          sha=$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json mergeCommit --jq .mergeCommit.oid)
+          echo "merged as $sha"
+          # A merge made with a person's token started release.yml itself.
+          sleep 60
+          runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release.yml --commit "$sha" --json databaseId --jq length)
+          if [ "$runs" = 0 ]; then
+            gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref main
+            echo "release.yml started on main ($sha)" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "release.yml already runs on $sha" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi

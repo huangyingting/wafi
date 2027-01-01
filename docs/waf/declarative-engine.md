@@ -9,15 +9,14 @@ a language could be added or changed as a text file, how that stays
 linear in time and free of silent passes, and why the pilot is not yet
 used for requests.
 
-**Status (2026-12-30): a pilot.** The gateway still runs the hand-written
-LDAP and XPath analysers (`crates/wafi-semantic/src/ldap.rs`,
-`xpath.rs`). The spec analysers (`crates/wafi-semantic/src/declarative.rs`)
-run only in tests, in the parity tool that compares them with the
-hand-written ones, and in the cost tool. They match or beat the
-hand-written analysers' detection and false positives on the measured
-data, but cost more CPU per value on most sets, and AGENTS.md §2 lets a
-replacement in only when it is no slower in every measured case
-(§8).
+**Status (2027-01-01): a frozen pilot.** The gateway runs the
+hand-written LDAP and XPath analysers
+(`crates/wafi-semantic/src/ldap.rs`, `xpath.rs`). The spec analysers
+(`crates/wafi-semantic/src/declarative.rs`) run only in tests, in the
+parity tool that compares them with the hand-written ones, and in the cost
+tool. Measured again on wafi-datasets, they flag benign requests the
+hand-written XPath analyser passes and cost more CPU per value on request
+data, so no language is switched or added (§9).
 
 ## Contents
 
@@ -29,6 +28,7 @@ replacement in only when it is no slower in every measured case
 6. [Risks](#6-risks)
 7. [Pilot results (2026-12-30, retired Dev corpus)](#7-pilot-results-2026-12-30-retired-dev-corpus)
 8. [Conclusion and recommendation](#8-conclusion-and-recommendation)
+9. [Re-measured on wafi-datasets: frozen (2027-01-01)](#9-re-measured-on-wafi-datasets-frozen-2027-01-01)
 
 ## Why
 
@@ -333,12 +333,12 @@ automatic semicolon insertion. LDAP and XPath need none.
   `incomplete=` policy do not change. Not done yet: the table still holds
   the hand-written `LdapAnalyser` and `XPathAnalyser`.
 - **`wafi-inspect` stages** (planned). The semantic stage would read
-  values and their decoded variants from the request model (one decoding
-  per value). The byte-class presence would join the model's per-value
+  values from the request model and decode them with the semantic
+  engine's own decoder. The byte-class presence would join the model's per-value
   profile, computed once and shared by every spec language, and
   `Stage::cost` could use the derived prefilter (a value that no rule's
   bytes allow costs nothing). Findings map one-to-one: kind = construct,
-  tier, evidence span and decode path
+  tier and evidence span
   ([performance/architecture.md](../performance/architecture.md) §4 and §9).
 - **Crate layout.** The engine is a crate of its own, `crates/wafi-grammar`:
   language-agnostic, no dependencies, `#![forbid(unsafe_code)]`. Keeping it
@@ -366,7 +366,7 @@ automatic semicolon insertion. LDAP and XPath need none.
    most a few hundred); `{kind P}` interiors are decided once per group per
    pattern. Group depth is bounded and iterative; nothing recurses on the
    input. `crates/wafi-grammar/tests/engine.rs` and
-   `crates/wafi-semantic/tests/declarative.rs` check on pathological
+   `crates/wafi-semantic/tests/it/declarative.rs` check on pathological
    inputs, on a 2 MiB stack, that twice the input takes at most 3.5 times
    the time (linear, with room for timing noise), and the spec compiler is
    fuzzed.
@@ -410,8 +410,8 @@ risk (how much is context-sensitive):
 3. **SQL** (`sql/`, about 2,100 lines): dialects as spec overlays (MySQL,
    PostgreSQL, MSSQL, Oracle, SQLite), plugins for `$tag$` and `/*!`
    comments.
-4. **Shell** (`shell/`, about 4,800 lines) and **XSS/JS** (`xss.rs` and
-   `js.rs`, about 5,500 lines): the HTML5 tokenizer as modes; plugins for
+4. **Shell** (`shell/`, about 4,800 lines) and **XSS/JS** (`xss/` and
+   `js/`, about 5,500 lines): the HTML5 tokenizer as modes; plugins for
    here-documents, quote removal and semicolon insertion.
 
 (Line counts with comments and tests in the files, 2026-12-30.)
@@ -423,7 +423,7 @@ Gate per language, on tuning data only (never a locked holdout): recall on
 the language's attack rows at least the hand-written analyser's; requests
 flagged on `benign_hard` and `benign_full` at most the hand-written's;
 instructions per value at most; the analyser's existing tests and the
-padding and exemption invariants (`tests/budget_and_exemption_invariants.rs`) pass against
+padding and exemption invariants (`tests/it/budget_and_exemption_invariants.rs`) pass against
 the spec; 10 minutes of fuzzing clean; disagreements listed and read.
 Then detect mode (shadow, waf/semantic-engine.md §6.3) before the
 hand-written code is deleted.
@@ -462,7 +462,7 @@ has not been measured there.
 | LDAP | `crates/wafi-semantic/specs/ldap.wsg` | 137 lines: 13 rules, 28 corpus lines | 161 lines: 17 rules, 41 corpus lines |
 | XPath | `crates/wafi-semantic/specs/xpath.wsg` | 125 lines: 12 rules, 25 corpus lines | 170 lines: 13 rules, 55 corpus lines |
 | Adapter | `crates/wafi-semantic/src/declarative.rs` | 120 lines, shared by every spec | 291 lines with tests |
-| Checks | `crates/wafi-semantic/tests/declarative.rs`; fuzz targets `grammar_spec`, `grammar_match` | | |
+| Checks | `crates/wafi-semantic/tests/it/declarative.rs`; fuzz targets `grammar_spec`, `grammar_match` | | |
 | Tools | `crates/wafi-semantic/examples/spec_cost.rs` (callgrind per value), `crates/wafi-modsec/examples/semantic_spec_parity.rs` (parity on a corpus) | | |
 
 The hand-written analysers are 574 (`ldap.rs`) and 467 (`xpath.rs`)
@@ -538,15 +538,15 @@ What the differences are:
 
 ### 7.3 The analysers' tests and the invariants
 
-`tests/declarative.rs`, against the pilot:
+`tests/it/declarative.rs`, against the pilot:
 
-- every LDAP and XPath row of `tests/framework.rs` and
-  `tests/robustness.rs` (detected and benign), and the soup rows of
-  `telemetry_soup_is_rejected_by_structure` (`tests/budget_and_exemption_invariants.rs`):
+- every LDAP and XPath row of `tests/it/framework.rs` and
+  `tests/it/robustness.rs` (detected and benign), and the soup rows of
+  `telemetry_soup_is_rejected_by_structure` (`tests/it/budget_and_exemption_invariants.rs`):
   all pass;
 - padding: six samples x 15 paddings x 17 lengths (0 to 300 KB) are never
   a silent clean pass (padding glued to a word that changes the sample, as
-  `aancestor::*`, is skipped as in `tests/budget_and_exemption_invariants.rs`);
+  `aancestor::*`, is skipped as in `tests/it/budget_and_exemption_invariants.rs`);
 - forged exemptions: PDF/ZIP/PNG/GZIP headers, control bytes, symbol soup
   on one or both sides, CSP text in front of a High sample leave it High.
   The one skip: `*))%00` behind bytes that are not UTF-8, where the
@@ -668,7 +668,7 @@ every verdict with and without the derived prefilters and check spans;
 `grammar_match` also checks the padding invariant. The one failure found
 was in the target: it applied the padding invariant to the
 PayloadsAllTheThings probe `*()|&'`, a rule anchored at the value's start
-that no padded value can match (fixed as in `tests/budget_and_exemption_invariants.rs`: a
+that no padded value can match (fixed as in `tests/it/budget_and_exemption_invariants.rs`: a
 sample counts only if it is still found behind a short padding).
 
 After the CPU work (§7.4.1), on a shared 8-core machine (3 processes a
@@ -725,3 +725,67 @@ Gate for each step: instructions per value on the `req_*` sets at most
 the hand-written analysers'. Then template engines (13 dialects in about
 2,200 lines of Rust: the most code per detected construct) as the first
 migration, with the gates of §5.
+
+## 9. Re-measured on wafi-datasets: frozen (2027-01-01)
+
+The §5 gate, applied with today's hand-written analysers as the baseline,
+on the `val` split of wafi-datasets snapshot `20261230_v2.1` (the revision
+in `scripts/waf/baseline.json`). This replaces the recommendation of §8.
+
+### 9.1 Detection
+
+`semantic_spec_parity`: requests with a finding at Medium or above.
+
+| `val` slice | requests | LDAP hand-written | LDAP pilot | XPath hand-written | XPath pilot |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `attacks_in_scope` | 30,889 | 51 | 51 (the same) | 25 | 784 (all 25, and 759 more) |
+| `attacks_out_of_scope` | 3,383 | 1 | 5 | 0 | 9 |
+| `benign_hard` | 34,217 | 0 | 0 | 0 | **23** |
+| `benign_full` | 106,525 | 0 | 0 | 0 | **30** |
+| incomplete, no finding: `benign_full` | | 289 | 12 | 370 | 20 |
+
+Of the labelled rows in `attacks_in_scope`, LDAP finds 30 of 35 either way;
+XPath 14 of 20 hand-written and 15 with the pilot. The 759 extra XPath
+hits sampled are quote break-outs of SQL injections
+(`' or '5902'='5902'`), which the engine already reports as SQL.
+
+The 30 benign requests only the XPath pilot flags are false positives:
+support tickets that quote `' OR 1=1--` in prose, telemetry blobs
+(`sensor_data`-like symbol soup) and a regular expression inside
+configuration JSON.
+
+### 9.2 Instructions per value
+
+`spec_cost` under callgrind, `WAFI_SIMD=portable`, two passes minus one.
+The `req_*` sets are every value and decoded variant of the first 3,000
+requests of each slice; the syntax-heavy set is 20,000 `benign_hard` values
+of up to 16 KiB holding at least two bracket, quote or operator bytes.
+"Both" is the two languages as the engine would run them.
+
+| Values | n | LDAP hand / pilot | XPath hand / pilot | Both hand / pilot |
+| --- | ---: | ---: | ---: | ---: |
+| `req_benign_full` | 414,778 | 181 / 286 | 531 / 2,628 | 713 / 2,544 |
+| `req_benign_hard` | 418,560 | 180 / 285 | 534 / 2,677 | 716 / 2,593 |
+| `req_attacks_in_scope` | 80,367 | 75 / 239 | 276 / 1,050 | 352 / 972 |
+| syntax-heavy | 20,000 | 2,049 / 1,626 | 7,052 / 29,275 | 9,104 / 29,257 |
+
+The pilot's `Presence` (288 to 298 on the `req_*` sets) would be computed
+beside the `ByteProfile` (314 to 341), which the other analysers still need.
+
+### 9.3 Decision
+
+**Freeze.**
+
+- XPath fails both gates: benign requests flagged that the hand-written
+  analyser passes, and 3.8 to 5 times the instructions.
+- LDAP passes the detection gate (nothing lost, 4 more on
+  `attacks_out_of_scope`, no false positive) and fails the CPU gate: 1.6
+  times the instructions on benign request values and 3.2 times on attack
+  values, cheaper only on the syntax-heavy set. It is not switched
+  (AGENTS.md §2: no slower in any measured case).
+
+The crate, the two specs, their tests and the fuzz targets stay and keep
+passing; no further language is migrated, and new attack classes are
+written by hand. Reopen when a spec is at or below the hand-written cost on
+every set of 9.2 with no new false positive.
+

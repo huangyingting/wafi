@@ -15,7 +15,14 @@
 //! hosts = ["app.example.com"]
 //! upstreams = ["http://127.0.0.1:8080"]
 //! plugins = ["headers"]
+//!
+//! [[sites.routes]]
+//! path = "/upload"
+//! upstreams = ["http://127.0.0.1:8081"]
+//! plugins = []                  # instead of the site's
 //! ```
+
+#![forbid(unsafe_code)]
 
 pub mod abi;
 mod grpc;
@@ -179,6 +186,19 @@ fn site_plugins(config: &Config) -> anyhow::Result<HashMap<String, Vec<String>>>
     Ok(by_site)
 }
 
+/// Routes that name their own plugins, by site and route path.
+fn route_plugins(config: &Config) -> anyhow::Result<HashMap<(String, String), Vec<String>>> {
+    let mut by_route = HashMap::new();
+    for site in &config.sites {
+        for route in &site.routes {
+            if let Some(names) = config.route_section::<Vec<String>>(route, "plugins")? {
+                by_route.insert((site.name.clone(), route.path.clone()), names);
+            }
+        }
+    }
+    Ok(by_route)
+}
+
 impl Module for WasmModule {
     fn name(&self) -> &'static str {
         "wasm"
@@ -189,6 +209,10 @@ impl Module for WasmModule {
     }
 
     fn site_keys(&self) -> &'static [&'static str] {
+        &["plugins"]
+    }
+
+    fn route_keys(&self) -> &'static [&'static str] {
         &["plugins"]
     }
 
@@ -208,6 +232,14 @@ impl Module for WasmModule {
                 ensure!(
                     names.contains(name.as_str()),
                     "site {site}: no plugin named {name}"
+                );
+            }
+        }
+        for ((site, path), list) in route_plugins(config)? {
+            for name in list {
+                ensure!(
+                    names.contains(name.as_str()),
+                    "site {site} route {path}: no plugin named {name}"
                 );
             }
         }
@@ -244,12 +276,36 @@ impl Module for WasmModule {
                 if plugin.fail_open { ", fails open" } else { "" }
             ));
         }
+        let mut routes: Vec<_> = route_plugins(config)?.into_iter().collect();
+        routes.sort();
+        for ((site, path), names) in routes {
+            let names = match names.is_empty() {
+                true => "no plugins".to_string(),
+                false => format!("plugins {}", names.join(", ")),
+            };
+            lines.push(format!("site {site} route {path}: {names}"));
+        }
         Ok(lines)
     }
 
     fn start(&self, app: &Arc<App>) -> anyhow::Result<Arc<dyn Extension>> {
         let config: WasmConfig = app.config.section(CONFIG_KEYS)?;
-        Ok(Wasm::new(app, config, site_plugins(&app.config)?)?)
+        Ok(Wasm::new(app, config)?)
+    }
+}
+
+/// A failure to compile a plugin, with what to change when the process may
+/// not make the code executable (systemd's `MemoryDenyWriteExecute=yes`).
+fn compile_error(error: String) -> anyhow::Error {
+    if error.contains("make memory executable") {
+        anyhow!(
+            "{error}: plugins are compiled to native code, which MemoryDenyWriteExecute=yes \
+             forbids; install the release's systemd/wafi-plugins.conf as \
+             /etc/systemd/system/wafi-gateway.service.d/wafi-plugins.conf, then \
+             systemctl daemon-reload and restart (a reload keeps the old sandbox)"
+        )
+    } else {
+        anyhow!(error)
     }
 }
 
@@ -309,14 +365,13 @@ fn plugin_metrics(registry: &Registry) -> vm::PluginMetrics {
 pub struct Wasm {
     plugins: HashMap<String, Arc<Plugin>>,
     by_site: HashMap<String, Vec<String>>,
+    by_route: HashMap<(String, String), Vec<String>>,
 }
 
 impl Wasm {
-    pub fn new(
-        app: &Arc<App>,
-        config: WasmConfig,
-        by_site: HashMap<String, Vec<String>>,
-    ) -> anyhow::Result<Arc<Self>> {
+    /// The plugins of `config`, attached as the sites and routes of `app`'s
+    /// configuration name them.
+    pub fn new(app: &Arc<App>, config: WasmConfig) -> anyhow::Result<Arc<Self>> {
         let engine = engine()?;
         let metrics = plugin_metrics(&app.metrics.registry);
         let mut plugins = HashMap::new();
@@ -331,7 +386,24 @@ impl Wasm {
             tracing::info!(plugin = %plugin.name, instances, "plugin loaded");
             plugins.insert(plugin.name.clone(), Arc::new(loaded));
         }
-        Ok(Arc::new(Self { plugins, by_site }))
+        Ok(Arc::new(Self {
+            plugins,
+            by_site: site_plugins(&app.config)?,
+            by_route: route_plugins(&app.config)?,
+        }))
+    }
+
+    fn chain(&self, names: &[String], at: &str) -> anyhow::Result<Vec<Arc<dyn Filter>>> {
+        names
+            .iter()
+            .map(|name| {
+                let plugin = self
+                    .plugins
+                    .get(name)
+                    .ok_or_else(|| anyhow!("{at}: no plugin named {name}"))?;
+                Ok(Arc::new(WasmFilter(plugin.clone())) as Arc<dyn Filter>)
+            })
+            .collect()
     }
 }
 
@@ -344,16 +416,19 @@ impl Extension for Wasm {
         let Some(names) = self.by_site.get(&site.name) else {
             return Ok(Vec::new());
         };
-        names
-            .iter()
-            .map(|name| {
-                let plugin = self
-                    .plugins
-                    .get(name)
-                    .ok_or_else(|| anyhow!("site {}: no plugin named {name}", site.name))?;
-                Ok(Arc::new(WasmFilter(plugin.clone())) as Arc<dyn Filter>)
-            })
-            .collect()
+        self.chain(names, &format!("site {}", site.name))
+    }
+
+    fn route_filters(
+        &self,
+        site: &Site,
+        path: &str,
+    ) -> anyhow::Result<Option<Vec<Arc<dyn Filter>>>> {
+        let Some(names) = self.by_route.get(&(site.name.clone(), path.to_string())) else {
+            return Ok(None);
+        };
+        self.chain(names, &format!("site {} route {path}", site.name))
+            .map(Some)
     }
 
     fn stream_filters(
@@ -480,7 +555,7 @@ impl Plugin {
     ) -> anyhow::Result<Self> {
         let bytes = config.read()?;
         let module = wasmtime::Module::new(engine, &bytes)
-            .map_err(|e| anyhow!("{e:#}"))
+            .map_err(|e| compile_error(format!("{e:#}")))
             .with_context(|| {
                 format!(
                     "plugin {}: compiling {}",

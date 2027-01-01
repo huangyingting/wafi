@@ -7,8 +7,30 @@ use std::path::PathBuf;
 use anyhow::ensure;
 use serde::Deserialize;
 
+/// Tokens bound to their sender (the `cnf` claim): to the client certificate
+/// (`x5t#S256`, RFC 8705) or to a DPoP key (`jkt`, RFC 9449).
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SenderConstraint {
+    /// A bound token is accepted only with its proof; unbound ones as bearer
+    /// tokens.
+    #[default]
+    Verify,
+    /// Every token must be bound, and proven.
+    Required,
+    /// `cnf` is ignored: bound tokens are accepted as bearer tokens.
+    Off,
+}
+
 /// The top-level keys this module owns in the gateway configuration.
-pub const CONFIG_KEYS: &[&str] = &["keys_file", "auth_lockout", "entra", "oauth", "admin_auth"];
+pub const CONFIG_KEYS: &[&str] = &[
+    "keys_file",
+    "auth_lockout",
+    "entra",
+    "oauth",
+    "admin_auth",
+    "dpop",
+];
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,6 +48,9 @@ pub struct AuthConfig {
     /// Operators of the admin API and console, signed in with an identity
     /// provider.
     pub admin_auth: Option<crate::admin::AdminAuthConfig>,
+    /// How DPoP proofs are checked.
+    #[serde(default)]
+    pub dpop: crate::dpop::DpopConfig,
 }
 
 /// `[sites.auth]`: authentication on a proxy or static site. LLM sites
@@ -53,6 +78,13 @@ pub struct SiteAuth {
     /// are never passed on.
     #[serde(default)]
     pub forward_token: bool,
+    /// The site's address as clients use it (`https://app.example.com`),
+    /// when the gateway cannot tell (behind a terminator that changes the
+    /// host or scheme): DPoP proofs name it.
+    pub public_origin: Option<String>,
+    /// Browser sign-in: requests without credentials are signed in at the
+    /// provider and carry a session cookie.
+    pub sso: Option<crate::sso::SsoConfig>,
 }
 
 fn default_true() -> bool {
@@ -101,8 +133,37 @@ pub(crate) fn validate_auth_url(raw: &str, label: &str) -> anyhow::Result<wafi_h
     Ok(parsed)
 }
 
+/// A scheme, host and port and nothing else: `https`, or `http` on loopback.
+pub(crate) fn validate_origin(origin: &str, label: &str) -> anyhow::Result<()> {
+    let url = validate_auth_url(origin, label)?;
+    ensure!(
+        url.path() == "/" && !origin.ends_with('/') && !origin.contains(['?', '#']),
+        "{label} must be an origin such as https://app.example.com (no path, query or slash)"
+    );
+    Ok(())
+}
+
+/// A signature algorithm allow-list: not empty, only algorithms tokens are
+/// verified with.
+pub(crate) fn validate_algorithms(list: Option<&[String]>, label: &str) -> anyhow::Result<()> {
+    let Some(list) = list else { return Ok(()) };
+    ensure!(
+        !list.is_empty(),
+        "{label}: algorithms must not be empty (leave it out to accept every supported one)"
+    );
+    for alg in list {
+        ensure!(
+            crate::oauth::ALGORITHMS.contains(&alg.as_str()),
+            "{label}: unsupported algorithm {alg:?} (supported: {})",
+            crate::oauth::ALGORITHMS.join(", ")
+        );
+    }
+    Ok(())
+}
+
 impl AuthConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
+        self.dpop.validate()?;
         if let Some(entra) = &self.entra {
             ensure!(!entra.tenants.is_empty(), "entra.tenants must not be empty");
             ensure!(
@@ -110,6 +171,7 @@ impl AuthConfig {
                 "entra.audiences must not be empty"
             );
             validate_auth_url(&entra.jwks_url, "entra.jwks_url")?;
+            validate_algorithms(entra.algorithms.as_deref(), "entra")?;
         }
         let mut names: HashSet<&str> = HashSet::new();
         if self.entra.is_some() {
@@ -146,6 +208,7 @@ impl AuthConfig {
                 "oauth {}: set audiences or required_scopes",
                 o.name
             );
+            validate_algorithms(o.algorithms.as_deref(), &format!("oauth {}", o.name))?;
             for url in o
                 .issuer
                 .iter()
@@ -185,9 +248,19 @@ impl SiteAuth {
             .as_ref()
             .map_or(!providers.is_empty(), |o| !o.is_empty());
         ensure!(
-            (self.api_keys && auth.keys_file.is_some()) || any_oauth,
-            "site {site}: auth accepts no credentials (set keys_file, or [[oauth]] providers)"
+            (self.api_keys && auth.keys_file.is_some()) || any_oauth || self.sso.is_some(),
+            "site {site}: auth accepts no credentials (set keys_file, [[oauth]] providers or sso)"
         );
+        if let Some(sso) = &self.sso {
+            sso.validate(&format!("site {site}: auth.sso"))?;
+            ensure!(
+                self.public_origin.is_some(),
+                "site {site}: auth.sso needs auth.public_origin"
+            );
+        }
+        if let Some(origin) = &self.public_origin {
+            validate_origin(origin, &format!("site {site}: auth.public_origin"))?;
+        }
         for path in &self.exclude_paths {
             ensure!(
                 path.starts_with('/') && !path.trim_end_matches('/').is_empty(),
@@ -222,6 +295,11 @@ pub struct Entra {
     pub max_concurrency: u32,
     #[serde(default = "default_jwks_url")]
     pub jwks_url: String,
+    /// Signature algorithms accepted on its tokens (`RS256`, `ES256`, ...);
+    /// every supported asymmetric one when absent.
+    pub algorithms: Option<Vec<String>>,
+    #[serde(default)]
+    pub sender_constraint: SenderConstraint,
 }
 
 /// An OAuth 2.0 / OpenID Connect provider (Okta, Auth0, Keycloak, Amazon
@@ -265,6 +343,12 @@ pub struct OAuth {
     /// organisation ID).
     #[serde(default)]
     pub required_claims: BTreeMap<String, Vec<String>>,
+    /// Signature algorithms accepted on its JWTs (`RS256`, `ES256`, ...);
+    /// every supported asymmetric one when absent.
+    pub algorithms: Option<Vec<String>>,
+    /// Whether tokens bound to their sender must be proven.
+    #[serde(default)]
+    pub sender_constraint: SenderConstraint,
     /// Models this provider's callers may use; all when absent.
     pub models: Option<Vec<String>>,
     /// Limits per caller.
@@ -371,6 +455,18 @@ mod tests {
                 .contains("https")
         );
         assert!(check(&format!("{ok}{ok}")).unwrap_err().contains("twice"));
+        assert_eq!(
+            check(&format!("{ok}algorithms = [\"ES256\", \"PS256\"]\n")),
+            Ok(())
+        );
+        for bad in ["[]", "[\"HS256\"]", "[\"none\"]", "[\"es256\"]"] {
+            assert!(
+                check(&format!("{ok}algorithms = {bad}\n"))
+                    .unwrap_err()
+                    .contains("algorithm"),
+                "{bad}"
+            );
+        }
         assert!(
             check("[[oauth]]\nname = \"x\"\naudiences = [\"a\"]\n")
                 .unwrap_err()

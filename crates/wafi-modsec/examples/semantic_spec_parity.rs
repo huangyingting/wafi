@@ -17,7 +17,7 @@
 //! it judged, as a 4-byte little-endian length and the bytes, for
 //! `wafi-semantic`'s `spec_cost` example (instructions per value).
 //!
-//! Train data only: never run it on locked_holdout.
+//! Train data only: it stops on `locked_holdout` data (`common/holdout.rs`).
 
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -30,6 +30,9 @@ use wafi_semantic::decode::{decode_variants_with_profile, DecodeConfig};
 use wafi_semantic::profile::ByteProfile;
 use wafi_semantic::{AnalysisOutcome, Tier};
 
+#[path = "common/holdout.rs"]
+mod holdout;
+
 #[derive(Debug, Deserialize)]
 struct EvalRecord {
     id: String,
@@ -37,6 +40,8 @@ struct EvalRecord {
     attack_class: String,
     #[serde(default)]
     orig_class: String,
+    #[serde(default)]
+    eval_split: Option<String>,
     method: String,
     uri: String,
     #[serde(default = "http11")]
@@ -336,6 +341,8 @@ fn main() -> io::Result<()> {
             tally(&format!("line:{}", n + 1), &pairs, &mut counts);
         }
     } else if let Some(path) = slice {
+        holdout::check_path(&path);
+        let path = path.as_path();
         let (tx, rx) = mpsc::sync_channel::<Vec<String>>(64);
         let rx = Mutex::new(rx);
         let (rtx, rrx) = mpsc::channel::<(String, [Pair; 2])>();
@@ -355,6 +362,7 @@ fn main() -> io::Result<()> {
                         let Ok(rec) = wafi_common::json::from_str::<EvalRecord>(&line) else {
                             continue;
                         };
+                        holdout::check_record(rec.eval_split.as_deref(), path);
                         if let Some(c) = &class {
                             let hay = format!("{} {}", rec.attack_class, rec.orig_class)
                                 .to_ascii_lowercase();
@@ -371,7 +379,7 @@ fn main() -> io::Result<()> {
             let reader = s.spawn(move || -> io::Result<()> {
                 let mut child = Command::new("zstd")
                     .arg("-dc")
-                    .arg(&path)
+                    .arg(path)
                     .stdout(Stdio::piped())
                     .spawn()?;
                 let out = child

@@ -10,6 +10,7 @@
 
 pub mod code;
 pub mod context;
+mod cve;
 pub mod declarative;
 pub mod decode;
 pub mod deser;
@@ -21,6 +22,7 @@ pub mod path;
 pub mod profile;
 pub mod response;
 pub mod shell;
+mod spaces;
 pub mod sql;
 pub mod ssrf;
 pub mod template;
@@ -29,7 +31,7 @@ pub mod xpath;
 pub mod xss;
 
 use decode::{DecodeConfig, DecodeStep, Variant};
-use profile::ByteProfile;
+use profile::{ByteClass, ByteProfile};
 
 /// How sure and how dangerous a finding is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -358,6 +360,12 @@ pub struct Config {
     pub min_tier: Tier,
     /// Optional bounded decoding pass before analysis (`None` inspects raw bytes only).
     pub decode: Option<DecodeConfig>,
+    /// The values are texts that people write (parameters, not headers or
+    /// cookies): a harmless command in a Markdown code span of a sentence
+    /// (``Use `kubectl get pods` to ...``) is reported as
+    /// `shell.markdown_code_span` at [`Tier::Low`] whatever `min_tier` is, so
+    /// that a rule can log it (#177). Default `false`.
+    pub markdown: bool,
     /// Whether `*.over_budget` findings are reported (default `true`, fail-closed).
     pub fail_closed_over_budget: bool,
     /// Cumulative work budget (in analysed variant-bytes across all analysers)
@@ -375,6 +383,7 @@ impl Default for Config {
             languages: LanguageSet::ALL,
             min_tier: Tier::Medium,
             decode: None,
+            markdown: false,
             fail_closed_over_budget: true,
             max_work_bytes: 64 * 1024 * 1024,
             ssrf_oast_domains: Vec::new(),
@@ -386,6 +395,12 @@ impl Config {
     /// Enable bounded decoding with default budgets.
     pub fn with_decode(mut self) -> Self {
         self.decode = Some(DecodeConfig::default());
+        self
+    }
+
+    /// Accept harmless commands in Markdown code spans ([`Config::markdown`]).
+    pub fn with_markdown(mut self) -> Self {
+        self.markdown = true;
         self
     }
 
@@ -496,8 +511,8 @@ impl Engine {
         self.inspect_with_languages(input, self.config.languages)
     }
 
-    /// Inspect `input` reusing caller-supplied pre-decoded variants (e.g. from
-    /// `wafi-inspect`'s shared decoder), avoiding duplicate decoding (#161, #167).
+    /// Inspect `input` reusing caller-supplied pre-decoded variants,
+    /// avoiding duplicate decoding (#161, #167).
     pub fn inspect_with_variants(
         &self,
         input: &[u8],
@@ -545,6 +560,7 @@ impl Engine {
         let mut incomplete = Vec::new();
         self.inspect_slice_with_profile_langs(
             input,
+            0,
             &raw_profile,
             &[],
             languages,
@@ -558,7 +574,10 @@ impl Engine {
         }
         if let Some(ref dcfg) = self.config.decode {
             let decoded = decode::decode_variants_with_profile(input, &raw_profile, dcfg);
-            for (variant, vprofile) in decoded.variants.iter().zip(&decoded.profiles) {
+            let mut in_parts = vec![false; decoded.variants.len()];
+            for (k, (variant, vprofile)) in
+                decoded.variants.iter().zip(&decoded.profiles).enumerate()
+            {
                 if work_left == 0 {
                     if best.is_none()
                         && self.config.fail_closed_over_budget
@@ -574,10 +593,11 @@ impl Engine {
                     }
                     break;
                 }
-                self.inspect_slice_with_profile_langs(
-                    &variant.bytes,
+                self.inspect_variant(
+                    variant,
                     vprofile,
-                    &variant.path,
+                    decoded.changes.get(k).and_then(Option::as_ref),
+                    &mut in_parts[..=k],
                     languages,
                     &mut work_left,
                     &mut best,
@@ -664,6 +684,7 @@ impl Engine {
 
         self.inspect_slice_with_profile_langs(
             input,
+            0,
             &raw_profile,
             &[],
             raw_languages,
@@ -675,6 +696,7 @@ impl Engine {
 
         let owned_variants;
         let owned_profiles: Vec<ByteProfile>;
+        let mut changes = Vec::new();
         let (variants, profiles): (&[Variant], &[ByteProfile]) =
             if let Some(ext) = external_variants {
                 owned_profiles = ext.iter().map(|v| ByteProfile::of(&v.bytes)).collect();
@@ -691,12 +713,14 @@ impl Engine {
                 }
                 owned_variants = decoded.variants;
                 owned_profiles = decoded.profiles;
+                changes = decoded.changes;
                 (&owned_variants, &owned_profiles)
             } else {
                 (&[], &[])
             };
 
-        for (variant, vprofile) in variants.iter().zip(profiles) {
+        let mut in_parts = vec![false; variants.len()];
+        for (k, (variant, vprofile)) in variants.iter().zip(profiles).enumerate() {
             if work_left == 0 {
                 incomplete.push(IncompleteInspection {
                     language: None,
@@ -719,10 +743,11 @@ impl Engine {
                 }
                 break;
             }
-            self.inspect_slice_with_profile_langs(
-                &variant.bytes,
+            self.inspect_variant(
+                variant,
                 vprofile,
-                &variant.path,
+                changes.get(k).and_then(Option::as_ref),
+                &mut in_parts[..=k],
                 variant_languages,
                 &mut work_left,
                 &mut unused_best,
@@ -777,10 +802,129 @@ impl Engine {
         self.inspect(input).findings
     }
 
+    /// Analyse a decoded variant: whole, or, when it holds control bytes,
+    /// only the segments around its changes ([`variant_regions`], #171).
+    #[allow(clippy::too_many_arguments)]
+    fn inspect_variant(
+        &self,
+        variant: &Variant,
+        profile: &ByteProfile,
+        changes: Option<&decode::Changes>,
+        read_in_parts: &mut [bool],
+        languages: LanguageSet,
+        work_left: &mut usize,
+        best: &mut Option<DetailedFinding>,
+        mut per_lang: Option<&mut [Option<DetailedFinding>; 13]>,
+        incomplete: &mut Vec<IncompleteInspection>,
+    ) {
+        // Parts whose bytes the variant it was decoded from had, read in
+        // parts too, were read there: only parts holding a change of the
+        // last decoding are new.
+        let regions = changes
+            .filter(|_| profile.has_any(ByteClass::Nul as u32 | ByteClass::Control as u32))
+            .and_then(|c| {
+                let parent_in_parts = c.parent.is_some_and(|p| read_in_parts[p]);
+                variant_regions(
+                    &variant.bytes,
+                    &c.all,
+                    parent_in_parts.then_some(&c.last[..]),
+                )
+            });
+        if let Some(slot) = read_in_parts.last_mut() {
+            *slot = regions.is_some();
+        }
+        let Some(regions) = regions else {
+            self.inspect_slice_with_profile_langs(
+                &variant.bytes,
+                0,
+                profile,
+                &variant.path,
+                languages,
+                work_left,
+                best,
+                per_lang,
+                incomplete,
+            );
+            return;
+        };
+        // A construct can still cross a control byte (a comment or string
+        // holding one), and a segment read alone has a start the value does
+        // not have (a quote or a comment opening it): reading in parts is a
+        // limit, reported as such (`variant_segments`), and only High
+        // findings count.
+        let scanned = regions.iter().map(|r| r.len()).sum();
+        let languages = match per_lang.as_deref() {
+            Some(slots) => languages.iter().fold(LanguageSet::EMPTY, |set, lang| {
+                match &slots[lang as usize] {
+                    Some(d) if d.finding.tier == Tier::High => set,
+                    _ => set.with(lang),
+                }
+            }),
+            None => languages,
+        };
+        let mut found: [Option<DetailedFinding>; 13] = Default::default();
+        let mut notices = vec![IncompleteInspection {
+            language: None,
+            reason: "variant_segments",
+            scanned_bytes: scanned,
+            input_bytes: variant.bytes.len(),
+        }];
+        let mut unused = None;
+        for r in regions {
+            let part = &variant.bytes[r.clone()];
+            self.inspect_slice_with_profile_langs(
+                part,
+                r.start,
+                &ByteProfile::of(part),
+                &variant.path,
+                languages,
+                work_left,
+                &mut unused,
+                Some(&mut found),
+                &mut notices,
+            );
+        }
+        for lang in DETECT_ORDER {
+            let Some(d) = found[lang as usize].take() else {
+                continue;
+            };
+            if d.finding.tier < Tier::High {
+                continue;
+            } else if let Some(slots) = per_lang.as_deref_mut() {
+                let slot = &mut slots[lang as usize];
+                if slot
+                    .as_ref()
+                    .is_none_or(|cur| cur.finding.tier < Tier::High)
+                {
+                    *slot = Some(d);
+                }
+            } else if best
+                .as_ref()
+                .is_none_or(|cur| cur.finding.tier < Tier::High)
+            {
+                *best = Some(d);
+            }
+        }
+        // One notice of a kind per variant, its size the variant's.
+        for mut n in notices {
+            if !incomplete[..].iter().any(|m| {
+                m.language == n.language
+                    && m.reason == n.reason
+                    && m.input_bytes == variant.bytes.len()
+            }) {
+                n.input_bytes = variant.bytes.len();
+                incomplete.push(n);
+            }
+        }
+    }
+
+    /// Analyse `bytes`, which start at `offset` of the value or variant
+    /// `path` made (findings' spans are in that value's offsets).
     #[allow(clippy::too_many_arguments)]
     fn inspect_slice_with_profile_langs(
         &self,
         bytes: &[u8],
+        offset: usize,
         profile: &ByteProfile,
         path: &[DecodeStep],
         languages: LanguageSet,
@@ -825,12 +969,12 @@ impl Engine {
                             tier: Tier::Medium,
                             construct: "engine.over_budget",
                             context: "engine",
-                            span: 0..bytes.len(),
+                            span: offset..offset + bytes.len(),
                         },
                         decode_path: path.to_vec(),
                         matched_snippet: make_snippet(bytes, 0..bytes.len()),
                         span_is_raw: path.is_empty(),
-                        raw_span: raw_span(&(0..bytes.len())),
+                        raw_span: raw_span(&(offset..offset + bytes.len())),
                         also_matched: LanguageSet::EMPTY,
                     };
                     if let Some(slots) = per_lang.as_deref_mut() {
@@ -848,6 +992,12 @@ impl Engine {
 
             let outcome = if lang == Language::Ssrf && !self.config.ssrf_oast_domains.is_empty() {
                 ssrf::inspect_with_profile_and_oast(bytes, profile, &self.config.ssrf_oast_domains)
+            } else if lang == Language::Shell && self.config.markdown {
+                let (outcome, again) = shell::inspect_prose(bytes, profile);
+                if again {
+                    *work_left = work_left.saturating_sub(3 * cost);
+                }
+                outcome
             } else {
                 a.inspect_with_profile(bytes, profile)
             };
@@ -860,10 +1010,15 @@ impl Engine {
             if finding.is_over_budget() && !self.config.fail_closed_over_budget {
                 continue;
             }
-            if finding.tier < self.config.min_tier {
+            if finding.tier < self.config.min_tier && finding.construct != shell::MARKDOWN_CODE_SPAN
+            {
                 continue;
             }
             let matched_snippet = make_snippet(bytes, finding.span.clone());
+            let finding = Finding {
+                span: finding.span.start + offset..finding.span.end + offset,
+                ..finding
+            };
             let raw_span = raw_span(&finding.span);
             let detailed = DetailedFinding {
                 language: lang,
@@ -893,6 +1048,78 @@ impl Engine {
             }
         }
     }
+}
+
+/// Whether `b` ends a segment of a binary value: a C0 control byte other
+/// than whitespace (tab, line feed, vertical tab, form feed, carriage
+/// return), or DEL. Outside comments and strings they are syntax errors
+/// in JavaScript, SQL, XML and template expressions, and end a shell
+/// command's name (#171).
+#[inline]
+fn is_segment_boundary(b: u8) -> bool {
+    matches!(b, 0..=8 | 0x0e..=0x1f | 0x7f)
+}
+
+/// The parts of a decoded variant to analyse when it differs from the raw
+/// value (already analysed whole) only at `changes`: each change with the
+/// segment around it, up to and including the boundary byte on each side
+/// ([`is_segment_boundary`]); parts closer than 16 bytes are joined.
+/// `None` (analyse the variant whole) when one part is the whole variant,
+/// as for every text value. The choice depends on no share of the value,
+/// so padding cannot move it: padding in front only extends the first
+/// segment. Linear: each scan for a boundary stops at the previous part's
+/// end or the next change's start. With `new`, only the parts holding one
+/// of those changes are returned.
+fn variant_regions(
+    bytes: &[u8],
+    changes: &[std::ops::Range<usize>],
+    new: Option<&[std::ops::Range<usize>]>,
+) -> Option<Vec<std::ops::Range<usize>>> {
+    const JOIN_GAP: usize = 16;
+    if changes.is_empty() {
+        return None;
+    }
+    let mut regions: Vec<std::ops::Range<usize>> = Vec::new();
+    for c in changes {
+        let (a, b) = (c.start.min(bytes.len()), c.end.min(bytes.len()));
+        let floor = regions.last().map_or(0, |r| r.end);
+        if a < floor {
+            // Inside the previous part: extend it past this change.
+            let last = regions.last_mut().expect("floor > 0");
+            if b > last.end {
+                last.end = bytes[b..]
+                    .iter()
+                    .position(|&x| is_segment_boundary(x))
+                    .map_or(bytes.len(), |p| b + p + 1);
+            }
+            continue;
+        }
+        let start = bytes[floor..a]
+            .iter()
+            .rposition(|&x| is_segment_boundary(x))
+            .map_or(floor, |p| floor + p);
+        let end = bytes[b..]
+            .iter()
+            .position(|&x| is_segment_boundary(x))
+            .map_or(bytes.len(), |p| b + p + 1);
+        match regions.last_mut() {
+            Some(last) if start <= last.end + JOIN_GAP => last.end = end,
+            _ => regions.push(start..end),
+        }
+    }
+    if regions.len() == 1 && regions[0] == (0..bytes.len()) {
+        return None;
+    }
+    if let Some(new) = new {
+        let mut k = 0;
+        regions.retain(|r| {
+            while new.get(k).is_some_and(|n| n.end <= r.start) {
+                k += 1;
+            }
+            new.get(k).is_some_and(|n| n.start < r.end)
+        });
+    }
+    Some(regions)
 }
 
 /// Detect the highest-tier attack across all languages on raw `input` (`Tier::Medium` minimum).

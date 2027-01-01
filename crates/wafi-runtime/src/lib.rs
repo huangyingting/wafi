@@ -20,7 +20,7 @@
 //!   waiting work into batches (the prompt-injection classifier), and the
 //!   gathering rules any module can use ([`GatherQueue`]).
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 pub use wafi_common::arena;
 pub mod cache;
