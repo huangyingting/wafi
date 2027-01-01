@@ -59,6 +59,32 @@ fn choose(request: &HeaderMap) -> Option<Coding> {
     best.map(|(_, c)| c)
 }
 
+/// Rewrite `Accept-Encoding` to which of zstd, br and gzip it accepts, in
+/// one order, else `identity`: each spelling clients use would otherwise be
+/// a variant of a cached response of its own.
+pub(crate) fn normalize_accept_encoding(headers: &mut HeaderMap) {
+    // Indexed by the codings accepted: gzip 1, br 2, zstd 4.
+    const SETS: [&str; 8] = [
+        "identity",
+        "gzip",
+        "br",
+        "br, gzip",
+        "zstd",
+        "zstd, gzip",
+        "zstd, br",
+        "zstd, br, gzip",
+    ];
+    let accepted = [Coding::Gzip, Coding::Brotli, Coding::Zstd]
+        .into_iter()
+        .enumerate()
+        .filter(|(_, coding)| crate::static_files::quality(headers, coding.name()) > 0.0)
+        .fold(0, |set, (bit, _)| set | 1 << bit);
+    headers.insert(
+        header::ACCEPT_ENCODING,
+        HeaderValue::from_static(SETS[accepted]),
+    );
+}
+
 /// Whether a response may be compressed.
 fn compressible(response: &Response, min_bytes: u64) -> bool {
     let headers = response.headers();
@@ -420,6 +446,29 @@ mod tests {
         assert_eq!(choose(&accept("identity")), None);
         assert_eq!(choose(&accept("*;q=0")), None);
         assert_eq!(choose(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn accept_encoding_is_normalized() {
+        for (sent, canonical) in [
+            ("gzip, deflate, br, zstd", "zstd, br, gzip"),
+            ("br;q=1.0, GZIP;q=0.8, *;q=0", "br, gzip"),
+            ("gzip, deflate", "gzip"),
+            ("*", "zstd, br, gzip"),
+            ("br, *;q=0.1", "zstd, br, gzip"),
+            ("zstd;q=0, gzip", "gzip"),
+            ("deflate", "identity"),
+            ("", "identity"),
+        ] {
+            let mut headers = accept(sent);
+            headers.append(header::ACCEPT_ENCODING, HeaderValue::from_static("x-own"));
+            normalize_accept_encoding(&mut headers);
+            let all: Vec<_> = headers.get_all(header::ACCEPT_ENCODING).iter().collect();
+            assert_eq!(all, [canonical], "{sent}");
+        }
+        let mut none = HeaderMap::new();
+        normalize_accept_encoding(&mut none);
+        assert_eq!(none[header::ACCEPT_ENCODING], "identity");
     }
 
     #[tokio::test]

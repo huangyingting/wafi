@@ -181,7 +181,12 @@ oversize body stores nothing.
 
 **Variants.** `Vary` keeps up to 8 responses per key. Values are compared
 against the headers the upstream actually receives, not the raw client
-headers. An encoded body always varies on `Accept-Encoding`.
+headers. An encoded body always varies on `Accept-Encoding`. Before the
+cache, a GET's or HEAD's `Accept-Encoding` is rewritten to which of zstd, br
+and gzip it accepts, in one order, else `identity`
+(`compress::normalize_accept_encoding`), so one URL has at most a variant
+for each set, not one for each spelling. Compression for the client still
+goes by what it sent.
 
 **Staleness.** `stale-while-revalidate` and `stale-if-error` take the longer
 of the response's value and the site's setting; `must-revalidate` and

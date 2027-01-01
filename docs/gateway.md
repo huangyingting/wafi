@@ -1285,7 +1285,10 @@ in place of nginx's `proxy_cache` or Varnish.
   A body is stored only once it has gone through complete.
 * **Variants.** `Vary` keeps up to 8 variants per URL. An encoded body
   always varies on `Accept-Encoding`, so clients that cannot decode it
-  never receive it.
+  never receive it. On cached sites, a GET's or HEAD's `Accept-Encoding` is
+  rewritten, for the key and for the upstream, to which of `zstd`, `br` and
+  `gzip` it accepts (`identity` for none), so clients' spellings share
+  variants.
 * **Authenticated requests** share only responses marked `public`,
   `s-maxage` or `must-revalidate` (RFC 9111 §3.5). This covers an
   `Authorization` header, a caller the gateway authenticated, and any

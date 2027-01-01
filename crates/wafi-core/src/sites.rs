@@ -1325,6 +1325,14 @@ async fn serve_cached(
         || has_verified_client_cert(&req)
         || req.extensions().get::<crate::ext::Principal>().is_some();
     prepare_cached_client_cert(&site, &mut req);
+    // One spelling for the key and the upstream alike. (Compressing for the
+    // client goes by what it sent, taken before.)
+    use wafi_http_types::Method;
+    if matches!(*req.method(), Method::GET | Method::HEAD)
+        && !req.headers().contains_key(header::UPGRADE)
+    {
+        crate::compress::normalize_accept_encoding(req.headers_mut());
+    }
     let rules = site.has_response_rules().then(|| {
         Arc::new(crate::site_rules::ResponseRuleContext::capture(
             &app, peer, &host, &req,

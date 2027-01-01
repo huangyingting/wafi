@@ -22,6 +22,11 @@ async fn upstream() -> SocketAddr {
     let app = |req: wafi_http::router::Request| async move {
         let path = req.uri().path().to_owned();
         let conditional = req.headers().contains_key("if-none-match");
+        let accepted = req
+            .headers()
+            .get("accept-encoding")
+            .map_or("", |v| v.to_str().unwrap())
+            .to_owned();
         let body = wafi_http::body::to_bytes(req.into_body(), 1 << 20)
             .await
             .unwrap();
@@ -36,6 +41,16 @@ async fn upstream() -> SocketAddr {
                 status,
                 [("cache-control", "max-age=0"), ("etag", "\"v1\"")],
                 if conditional { String::new() } else { text },
+            )
+                .into_response();
+        }
+        if path.starts_with("/vary") {
+            return (
+                [
+                    ("cache-control", "public, max-age=60"),
+                    ("vary", "accept-encoding"),
+                ],
+                format!("accept-encoding={accepted}"),
             )
                 .into_response();
         }
@@ -336,6 +351,41 @@ async fn a_get_with_a_body_does_not_fill_the_shared_cache() {
         let next = clients.get(version, &path, &[], Sent::EndsLater).await;
         assert!(next.hit(), "{path}: {:?}", next.headers);
     }
+}
+
+/// Browsers and libraries spell `Accept-Encoding` many ways: one variant for
+/// each set of codings the gateway knows, not for each spelling.
+#[tokio::test]
+async fn spellings_of_accept_encoding_share_a_variant() {
+    let (_gw, mut clients) = start(|_| {}).await;
+    let mixed = [
+        (Some("gzip, deflate, br, zstd"), "zstd, br, gzip"),
+        (Some("gzip, deflate, br"), "br, gzip"),
+        (Some("zstd, br, gzip"), "zstd, br, gzip"),
+        (Some("br;q=1.0, gzip;q=0.8, *;q=0"), "br, gzip"),
+        (Some("gzip"), "gzip"),
+        (Some("gzip, deflate"), "gzip"),
+        (Some("x-own, gzip;q=0.5"), "gzip"),
+        (Some("br, gzip, deflate"), "br, gzip"),
+        (Some("deflate"), "identity"),
+        (None, "identity"),
+    ];
+    let mut misses = 0;
+    for round in 0..3 {
+        for version in VERSIONS {
+            for (sent, canonical) in mixed {
+                let headers: Vec<_> = sent.map(|v| ("accept-encoding", v)).into_iter().collect();
+                let answer = clients.get(version, "/vary", &headers, Sent::Nothing).await;
+                assert_eq!(
+                    answer.body,
+                    format!("accept-encoding={canonical}"),
+                    "{version} {round} {sent:?}"
+                );
+                misses += usize::from(!answer.hit());
+            }
+        }
+    }
+    assert_eq!(misses, 4);
 }
 
 #[tokio::test]
