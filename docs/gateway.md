@@ -5059,7 +5059,7 @@ Everything else is always logged, and the audit log is not sampled.
 | Apply a configuration change or a new binary | `systemctl reload wafi-gateway`: checks the configuration, then a new process takes over the listening sockets; the old one closes its idle connections at once and finishes the requests in flight (up to `[timeouts] shutdown_drain_ms`, 30 s; see [Draining at shutdown and reload](#global-settings)). No connection is refused, and a configuration that fails to start leaves the old process serving. HTTP/3 clients reconnect. |
 | Restart | `systemctl restart wafi-gateway` (requests in flight get `[timeouts] shutdown_drain_ms`, 30 s, to finish, but new connections are refused while it restarts) |
 | Logs | `journalctl -u wafi-gateway` (text, or one JSON object a line with `WAFI_LOG_FORMAT=json`; `RUST_LOG` takes `level`, `target` and `target=level` directives, e.g. `info,rustls=warn`); requests in `/var/log/wafi/requests.jsonl`; security decisions in `/var/log/wafi/security.jsonl` |
-| Reload policy and WAF only | automatic on file change; `kill -HUP $(systemctl show -p MainPID --value wafi-gateway)` |
+| Reload policy and WAF only | the policy when its file changes; `[waf]` rules files on `kill -HUP $(systemctl show -p MainPID --value wafi-gateway)` |
 | Update the CRS | `sudo -u wafi wafi-gateway waf update-crs` (verify, test, switch, reload); `sudo -u wafi wafi-gateway waf rollback`; weekly: `systemctl enable --now wafi-crs-update.timer`. Root is refused, so the updater (which runs as `wafi`) can manage every version |
 | Metrics | `curl -H "Authorization: Bearer $(cat /etc/wafi/secrets/gateway-admin.token)" 127.0.0.1:9101/metrics` |
 

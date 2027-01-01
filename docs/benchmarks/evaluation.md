@@ -401,6 +401,7 @@ while the attack runs.
 | O2 | Rule update under load (a rule added, the engine reloaded) | failed requests; seconds to take effect | `ruleupdate.sh` (WaFi and nginx) |
 | O3 | Start-up: time to serve and memory, with and without the full CRS | seconds, MiB | `ops.sh`, `startpoll.py`: timed from the moment the engine starts (`/run/bench-proxy.started`) to the first answered `GET /1k` over TLS, polled every 5 ms on the proxy |
 | O4 | Soak: one hour at 70% of SLO capacity | drift in p99, memory, open files | `soak.sh` (asked for by name: `all.sh soak`) |
+| O5 | Release soak: 24 hours of the released binary, CRS and semantic rules blocking, while rules, policy, configuration and CRS change | every change takes effect; no crash, panic or 5xx; refusals and passes level around changes; memory flat; descriptors back to idle | `soak-day.py` (one machine; below) |
 
 ### LLM gateway (WaFi only)
 
@@ -465,6 +466,10 @@ machine and starts the rig jobs itself.
 R='scripts/dev/machine run --class rig --priority measure --results eval-results'
 $R -- scripts/eval/all.sh                   # every scenario but the soak on one rig, then scorecard.md (about 3 hours)
 $R -- scripts/eval/all.sh soak              # the one-hour soak, wafi and nginx (SOAK_ENGINES)
+# O5, the release soak: a released version, its attestation checked first.
+scripts/dev/machine submit --class soak --timeout 25h30m --results results -- \
+  python3 -I scripts/eval/ops/soak-day.py run --version 0.2.0 --sha256 <the tarball's SHA-256>
+scripts/dev/machine logs JOB > soak.log; python3 -I scripts/eval/ops/soak-day.py report soak.log   # at any time
 $R -- scripts/eval/all.sh gotestwaf evasion # some scenarios
 $R --env PLAIN="wafi nginx" --env WAF="wafi-waf nginx-waf" -- scripts/eval/all.sh slo   # some engines
 $R --env SMOKE=1 -- scripts/eval/all.sh     # the smoke mode, below
