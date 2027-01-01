@@ -1,5 +1,6 @@
 //! Per-key quotas (requests and tokens per minute, concurrency) and a global
-//! concurrency cap.
+//! concurrency cap. The two rates are shared between the gateways on one
+//! Redis (`crate::quota`); the concurrency limits are each gateway's.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,6 +10,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use wafi_auth::keys::KeyEntry;
 use wafi_common::sharded::ShardedMap;
 use wafi_core::ratelimit::Bucket;
+use wafi_core::security::shared::Shared;
+
+use crate::quota::Quota;
 
 struct KeyRuntime {
     rpm: u32,
@@ -60,6 +64,8 @@ pub struct Admission {
     runtime: Arc<KeyRuntime>,
     /// Tokens reserved at admission time and reconciled once final usage is known.
     precharged: AtomicU64,
+    /// The shared buckets the request was charged to, if any.
+    shared: Option<Quota>,
 }
 
 impl Admission {
@@ -73,6 +79,10 @@ impl Admission {
         let mut bucket = self.runtime.tokens.lock().unwrap();
         bucket.refill(Instant::now());
         bucket.balance = (bucket.balance - delta).min(bucket.capacity);
+        drop(bucket);
+        if let Some(quota) = &self.shared {
+            quota.charge(delta as i64);
+        }
     }
 }
 
@@ -145,6 +155,46 @@ impl Limiter {
 }
 
 impl Slot {
+    /// [`admit`](Self::admit) against the buckets the gateways on `shared`
+    /// have in common for `key`, or this gateway's while it does not answer.
+    pub async fn admit_shared(
+        self,
+        key: &KeyEntry,
+        estimated_tokens: u64,
+        shared: Option<&Arc<Shared>>,
+    ) -> Result<Admission, Rejection> {
+        let Some(shared) = shared else {
+            return self.admit(estimated_tokens);
+        };
+        let quota = Quota::new(shared, key);
+        match Box::pin(quota.admit(estimated_tokens)).await {
+            None => self.admit(estimated_tokens),
+            Some(Err(rejection)) => Err(rejection),
+            Some(Ok(())) => Ok(self.mirrored(estimated_tokens, quota)),
+        }
+    }
+
+    /// Admitted by the shared buckets: this gateway's are charged too, without
+    /// refusing, so that they know its share should Redis stop answering.
+    fn mirrored(self, estimated_tokens: u64, quota: Quota) -> Admission {
+        let now = Instant::now();
+        {
+            let mut tokens = self.runtime.tokens.lock().unwrap();
+            tokens.refill(now);
+            tokens.balance -= estimated_tokens as f64;
+            let mut requests = self.runtime.requests.lock().unwrap();
+            requests.refill(now);
+            requests.balance -= 1.0;
+        }
+        Admission {
+            _key: self.key,
+            _global: self.global,
+            runtime: self.runtime,
+            precharged: AtomicU64::new(estimated_tokens),
+            shared: Some(quota),
+        }
+    }
+
     /// Charge the rate quotas, pre-charging `estimated_tokens`.
     pub fn admit(self, estimated_tokens: u64) -> Result<Admission, Rejection> {
         let rt = &self.runtime;
@@ -184,6 +234,7 @@ impl Slot {
             _global: self.global,
             runtime: self.runtime,
             precharged: AtomicU64::new(estimated_tokens),
+            shared: None,
         })
     }
 }

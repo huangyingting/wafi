@@ -140,6 +140,75 @@ async fn a_caller_sees_its_own_limits_and_usage_only() {
     }
 }
 
+fn test_redis(dir: &std::path::Path, url: String) -> RedisConfig {
+    let password_file = std::env::var("WAFI_TEST_REDIS_PASSWORD").ok().map(|p| {
+        std::fs::write(dir.join("redis.pass"), p).unwrap();
+        dir.join("redis.pass")
+    });
+    RedisConfig {
+        url,
+        password_file,
+        sentinel_password_file: None,
+        managed_identity_object_id: None,
+        managed_identity_client_id: None,
+        key_prefix: format!("wafi-test-{}:", wafi_common::rand::u64(..)),
+        timeout_ms: 1000,
+        resync_secs: 30,
+        collections_sync_ms: 0,
+    }
+}
+
+#[tokio::test]
+async fn gateways_sharing_redis_hold_one_quota() {
+    let Some(url) = wafi_common::test_env::require("WAFI_TEST_REDIS_URL") else {
+        return;
+    };
+    let dir = wafi_common::scratch::Scratch::dir("wafi-quota");
+    std::fs::create_dir_all(&dir).unwrap();
+    let redis = test_redis(&dir, url);
+    let (requests, by_requests) = new_key("requests", 3, 100_000, 8, None);
+    let (tokens, by_tokens) = new_key("tokens", 100, 6, 8, None);
+    let keys = [requests, tokens];
+    let pools = vec![pool("m", 1000).await];
+    let one = gateway(&keys, pools.clone(), Some(redis.clone())).await;
+    let two = gateway(&keys, pools, Some(redis)).await;
+
+    // Three requests a minute between them, not at each.
+    for base in [&one, &two, &one] {
+        assert_eq!(chat(base, &by_requests, "m", false).await.status(), 200);
+    }
+    for base in [&two, &one] {
+        let refused = chat(base, &by_requests, "m", false).await;
+        assert_eq!(refused.status(), 429);
+        assert!(refused.headers().contains_key("retry-after"));
+    }
+    assert_eq!(
+        usage(&two, &by_requests).await["limits"]["enforced"],
+        "shared"
+    );
+
+    // The tokens one used count at the other: 6 of 6 a minute.
+    let first = chat(&one, &by_tokens, "m", false).await;
+    assert_eq!(first.status(), 200);
+    first.bytes().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(chat(&two, &by_tokens, "m", false).await.status(), 429);
+}
+
+#[tokio::test]
+async fn a_gateway_whose_redis_is_gone_keeps_its_own_quota() {
+    let dir = wafi_common::scratch::Scratch::dir("wafi-quota-down");
+    std::fs::create_dir_all(&dir).unwrap();
+    // Nothing listens there.
+    let redis = test_redis(&dir, "redis://127.0.0.1:1".into());
+    let (key, secret) = new_key("team", 2, 100_000, 8, None);
+    let base = gateway(&[key], vec![pool("m", 1000).await], Some(redis)).await;
+    for _ in 0..2 {
+        assert_eq!(chat(&base, &secret, "m", false).await.status(), 200);
+    }
+    assert_eq!(chat(&base, &secret, "m", false).await.status(), 429);
+}
+
 #[tokio::test]
 async fn gateways_sharing_redis_report_the_same_totals() {
     let Some(url) = wafi_common::test_env::require("WAFI_TEST_REDIS_URL") else {

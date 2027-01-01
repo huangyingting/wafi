@@ -37,7 +37,7 @@ pool.
 | `crates/wafi-llm/src/proxy.rs` | the request path: checks, admission, forwarding, streaming |
 | `crates/wafi-llm/src/config.rs` | `gateway.toml` keys |
 | `crates/wafi-llm/src/validate.rs`, `responses.rs` | what a request may contain, per endpoint |
-| `crates/wafi-llm/src/limits.rs` | per-caller quotas |
+| `crates/wafi-llm/src/limits.rs`, `quota.rs` | per-caller quotas; their shared buckets in Redis |
 | `crates/wafi-llm/src/upstream.rs`, `health.rs` | circuits and `Retry-After`; health probes of pool nodes |
 | `crates/wafi-llm/src/routing.rs` | model name to targets, providers and their credentials |
 | `crates/wafi-llm/src/nodes.rs`, `node_table.rs`, `load.rs` | nodes, node choice, load scraping, prefix affinity |
@@ -207,7 +207,13 @@ estimate at admission stops a burst of concurrent requests from all passing
 against the same balance. Afterwards the balance is corrected to the usage the
 backend reports and may go negative, which blocks the caller until it refills.
 A request refused by the guard is refunded. One that failed upstream keeps its
-estimate. Limits are enforced by **each gateway separately**.
+estimate.
+
+With `[security.redis]`, the two rate buckets live in Redis (`quota.rs`), so a
+caller behind several gateways gets its limit once: a Lua script refills and
+takes from them on Redis's clock. The gateway's own buckets are charged too,
+and decide while Redis does not answer. The concurrency limit, and without
+Redis everything, is each gateway's.
 
 ### Routing
 
@@ -574,7 +580,7 @@ vary and change quickly.
 | Capability | Industry | WaFi |
 | --- | --- | --- |
 | API surface | LiteLLM, Portkey and Kong AI Gateway translate many providers' APIs, including Anthropic and Bedrock | OpenAI and Azure OpenAI shapes only, no translation |
-| Keys and quotas | LiteLLM virtual keys with budgets; Azure API Management token limits; shared counters are common | requests, tokens and concurrency per caller, per gateway; no budgets |
+| Keys and quotas | LiteLLM virtual keys with budgets; Azure API Management token limits; shared counters are common | requests and tokens per minute per caller, shared through Redis; concurrency per gateway; no budgets |
 | Fallback | retries and fallbacks with cooldowns; honouring `Retry-After`; health checks | passive circuit and failover before the first byte |
 | Load balancing for own model servers | Gateway API Inference Extension (Envoy AI Gateway, llm-d) picks by queue, KV cache and prefix | two choices by queue and KV cache, prefix affinity with a load bound |
 | Caching | exact everywhere; semantic (by embedding similarity) in LiteLLM, Kong, Portkey, Azure API Management | exact only, per process, non-streamed |
@@ -595,8 +601,9 @@ Decided against, or waiting for a user to need it:
 
 Limitations:
 
-- Quotas are per gateway and in requests and tokens only; there are no shared
-  limits, longer windows or spending budgets.
+- Quotas are in requests and tokens per minute and concurrent requests; there
+  are no longer windows or spending budgets, and the concurrency limit is each
+  gateway's.
 - The token estimate is bytes divided by four, not a tokeniser.
 - A circuit stays open for a fixed time; it does not half-open with a trial
   request.

@@ -2811,9 +2811,14 @@ caller's limits and what it has used, never another caller's:
   tokens when a request ends, as reported by the backend or, where it
   reports none, estimated as the token quota counts them.
 * **`concurrency`** is the caller's requests in flight.
-* **Limits** are enforced by each gateway on its own (`per_gateway`), so
-  behind several gateways a caller may use more than one gateway's limit.
-  `models` is the key's allow-list (`null`: every model).
+* **Limits.** With `[security.redis]`, requests and tokens per minute hold
+  across all the gateways on that Redis (`"enforced": "shared"`): one bucket
+  per caller, charged at admission and corrected when the request ends.
+  While Redis does not answer, each gateway limits by its own buckets, which
+  it has kept charged with what it served. Without Redis, each gateway
+  enforces them on its own (`per_gateway`), so behind several gateways a
+  caller may use more than one gateway's limit. `max_concurrency` is always
+  each gateway's. `models` is the key's allow-list (`null`: every model).
 * **`source`**: with `[security.redis]`, gateways add their counts to Redis
   every second and `shared` figures cover all of them (another gateway's
   last second may be missing). Otherwise, or while Redis cannot be reached

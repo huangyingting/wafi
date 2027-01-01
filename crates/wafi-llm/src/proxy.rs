@@ -364,7 +364,12 @@ pub async fn usage(
             "tokens_per_minute": key.tpm,
             "max_concurrency": key.max_concurrency,
             "models": key.models,
-            "enforced": "per_gateway",
+            // With Redis, the two rates hold across the gateways on it.
+            "enforced": if llm.app.security.state.shared.is_some() {
+                "shared"
+            } else {
+                "per_gateway"
+            },
         }),
     );
     let mut response = Json(Value::Object(body)).into_response();
@@ -641,7 +646,8 @@ pub async fn completions(
     let est_prompt_tokens = estimate_prompt_tokens(&json);
     fin.est_prompt_tokens = est_prompt_tokens;
 
-    match slot.admit(est_prompt_tokens) {
+    let shared = app.security.state.shared.as_ref();
+    match slot.admit_shared(&key, est_prompt_tokens, shared).await {
         Ok(admission) => {
             fin.admission = Some(admission);
             fin.tracked = Some(llm.ledger.start(&key.id, &model));

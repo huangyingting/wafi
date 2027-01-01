@@ -17,6 +17,7 @@ pub mod metrics;
 pub mod node_table;
 pub mod nodes;
 pub mod proxy;
+mod quota;
 mod responses;
 pub mod routing;
 pub mod sse;
