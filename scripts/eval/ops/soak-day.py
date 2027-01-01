@@ -313,6 +313,7 @@ class Gateway:
     def __init__(self, work):
         self.work = work
         self.gen = self.rule = self.policy = 0
+        self.wrap = []
 
     def setup(self, version, sha256):
         url = (f"https://github.com/huangyingting/wafi/releases/download/v{version}/"
@@ -410,12 +411,14 @@ upstreams = ["http://127.0.0.1:{BACKEND_PORT}"]
 
     def start(self):
         log = open(self.work / "gateway.log", "ab")
-        self.proc = subprocess.Popen([str(self.bin), "serve", "--config", str(self.work / "gateway.toml")],
+        self.proc = subprocess.Popen(self.wrap + [str(self.bin), "serve", "--config", str(self.work / "gateway.toml")],
                                      stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
 
     def pids(self):
         """The serving processes, newest last."""
-        found = []
+        if self.wrap:  # a profiler: its process, no handovers
+            return [self.proc.pid]
+        found, config = [], str(self.work / "gateway.toml").encode()
         for d in os.listdir("/proc"):
             if not d.isdigit():
                 continue
@@ -424,7 +427,8 @@ upstreams = ["http://127.0.0.1:{BACKEND_PORT}"]
                 state = pathlib.Path(f"/proc/{d}/stat").read_text().rsplit(") ", 1)[1].split()
             except OSError:
                 continue
-            if len(cmd) > 1 and cmd[0].endswith(b"wafi-gateway") and cmd[1] == b"serve" and state[0] != "Z":
+            if (len(cmd) > 1 and cmd[0].endswith(b"wafi-gateway") and cmd[1] == b"serve" and config in cmd
+                    and state[0] != "Z"):
                 found.append((int(state[19]), int(d)))
         return [p for _, p in sorted(found)]
 
@@ -650,10 +654,13 @@ def run(a):
     mix_dir = work / "mix"
     subprocess.run([sys.executable, "-I", str(HERE.parent / "lib" / "mix.py"), str(mix_dir),
                     "--target", "127.0.0.1", "--count", "5000"], check=True, capture_output=True)
-    items = load_items(mix_dir / "mix.jsonl")
+    items = load_items(a.mix or mix_dir / "mix.jsonl")
     backend = subprocess.Popen([sys.executable, "-I", __file__, "backend"])
     gw = Gateway(work)
     gw.setup(a.version, a.sha256)
+    if a.bin:
+        gw.bin = pathlib.Path(a.bin).resolve()
+    gw.wrap = a.wrap.split() if a.wrap else []
     gw.start()
     if wait_until(lambda: gw.probe("/1k")[0] == 200, 180) is None:
         print((work / "gateway.log").read_text()[-3000:])
@@ -662,6 +669,12 @@ def run(a):
     time.sleep(30)
     idle = sampler.sample()
     plan = schedule(a.minutes, a.smoke)
+    if a.every or a.no_changes:
+        plan = {}
+        for spec in a.every or []:
+            what, every = spec.split("=")
+            for m in range(int(every), a.minutes, int(every)):
+                plan.setdefault(m, what)
     emit(dict(kind="start", version=a.version, minutes=a.minutes, rate=a.rate, workers=a.workers,
               conns=a.workers * a.conns, crs=gw.crs_version, idle=idle, cpus=os.cpu_count(),
               started=time.strftime("%FT%TZ", time.gmtime())), out)
@@ -737,6 +750,8 @@ def run(a):
     gw_pids = gw.pids()
     for p in gw_pids:
         os.kill(p, signal.SIGTERM)
+    if gw.wrap:
+        gw.proc.wait(timeout=300)
     backend.terminate()
     return report(results / "soak-day.jsonl")
 
@@ -865,6 +880,12 @@ def main():
     r.add_argument("--out", default="results")
     r.add_argument("--work")
     r.add_argument("--smoke", action="store_true", help="every change in the first minutes")
+    r.add_argument("--every", action="append", metavar="CHANGE=MINUTES",
+                   help="instead of the schedule: this change every so often")
+    r.add_argument("--no-changes", action="store_true")
+    r.add_argument("--mix", help="send this mix.jsonl instead of mix.py's")
+    r.add_argument("--bin", help="run this gateway binary instead of the release's")
+    r.add_argument("--wrap", help="run the gateway under this command (a profiler); no handovers")
     r.add_argument("--minute-secs", type=float, default=60.0)
     r.add_argument("--drain-secs", type=float, default=120.0)
     rep = sub.add_parser("report")
