@@ -192,6 +192,15 @@ fn redis_integer(line: &[u8]) -> Result<i64, ()> {
         .map_err(|_| ())
 }
 
+/// A command name fit for an error line or a log: the client chose its
+/// bytes, CR and LF among them if it likes.
+fn shown(cmd: &str) -> String {
+    cmd.chars()
+        .take(64)
+        .map(|c| if c.is_ascii_graphic() { c } else { '?' })
+        .collect()
+}
+
 #[inline]
 fn is_redis_inline_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
@@ -1016,11 +1025,12 @@ impl ProtocolInspector for RedisInspector {
                             listener = %self.policy.listener,
                             protocol = "redis",
                             peer = %self.peer,
-                            command = %cmd,
+                            command = %shown(&cmd),
                             "blocked Redis command by gateway policy"
                         );
                         let err = Bytes::from(format!(
-                            "-ERR command '{cmd}' blocked by gateway policy\r\n"
+                            "-ERR command '{}' blocked by gateway policy\r\n",
+                            shown(&cmd)
                         ));
                         // Preserve exact pipeline reply ordering: emit immediately
                         // only when no reply is pending ahead of it and no server
@@ -1435,6 +1445,25 @@ mod tests {
         let mut insp = inspector("redis-empty", &raw);
         let action = insp.on_client(b"*-1\r\n*0\r\n*1\r\n$4\r\nPING\r\n");
         assert!(!action.close);
+    }
+
+    #[test]
+    fn redis_a_refused_command_name_cannot_add_lines_to_the_reply() {
+        let raw = ProtocolPolicy {
+            read_only: true,
+            ..Default::default()
+        };
+        for command in [
+            &b"*1\r\n$9\r\nX\r\n+OK\r\nY\r\n"[..],
+            b"\"X\\r\\n+OK\\r\\nY\"\r\n",
+        ] {
+            let mut insp = inspector("redis-name", &raw);
+            let reply = insp.on_client(command).reply_to_client;
+            assert_eq!(
+                &reply[..],
+                b"-ERR command 'X??+OK??Y' blocked by gateway policy\r\n"
+            );
+        }
     }
 
     #[test]
