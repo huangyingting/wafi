@@ -700,6 +700,77 @@ async fn answered_by(gw: &Gateway, prompt: &str) -> &'static str {
 }
 
 #[tokio::test]
+async fn a_node_failing_its_health_checks_is_passed_over() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use wafi_http::router::{Router, get, post};
+    // A node that still answers completions, but says it is not well.
+    let (well, asked) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let (health, count) = (well.clone(), asked.clone());
+    let sick = Router::new()
+        .route(
+            "/health",
+            get(move || async move {
+                match health.load(Ordering::SeqCst) {
+                    true => wafi_http_types::StatusCode::OK,
+                    false => wafi_http_types::StatusCode::SERVICE_UNAVAILABLE,
+                }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move || async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                wafi_http::router::Json(json!({"choices": []}))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let n1 = listener.local_addr().unwrap();
+    tokio::spawn(async move { wafi_http::router::serve(listener, sick).await.unwrap() });
+    let (n2, _) = spawn_mock("n2", "m", 1000).await;
+    let gw = spawn_gateway_with(20, |llm| {
+        llm.pool_health_check = Some(wafi_llm::config::PoolHealthCheck {
+            interval_ms: 100,
+            fails: 1,
+            passes: 1,
+            ..Default::default()
+        });
+    })
+    .await;
+    gw.put_nodes(
+        1,
+        vec![
+            node("n1", n1, "m", RouteState::Ready),
+            node("n2", n2, "m", RouteState::Ready),
+        ],
+    )
+    .await;
+    let healthy = async |value: &str| {
+        for _ in 0..200 {
+            let metrics = gw.metrics().await;
+            if metrics.lines().any(|l| {
+                l.starts_with("wafi_gateway_node_healthy{")
+                    && l.contains("node=\"n1\"")
+                    && l.ends_with(value)
+            }) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    };
+    assert!(healthy(" 0").await);
+    for i in 0..16 {
+        assert_eq!(answered_by(&gw, &format!("question {i}")).await, "n2");
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    well.store(true, Ordering::SeqCst);
+    assert!(healthy(" 1").await);
+}
+
+#[tokio::test]
 async fn a_prompt_prefix_stays_on_one_node() {
     let (n1, _) = spawn_mock("n1", "m", 1000).await;
     let (n2, _) = spawn_mock("n2", "m", 1000).await;

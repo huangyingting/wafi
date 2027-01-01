@@ -10,6 +10,7 @@ mod answer_cache;
 pub mod config;
 pub mod error;
 pub mod guard;
+pub mod health;
 pub mod limits;
 pub mod load;
 pub mod metrics;
@@ -19,6 +20,7 @@ pub mod proxy;
 mod responses;
 pub mod routing;
 pub mod sse;
+mod upstream;
 pub mod usage;
 pub mod validate;
 
@@ -389,6 +391,9 @@ impl Extension for Llm {
             let interval = Duration::from_millis(routing.interval_ms);
             tokio::spawn(load::poll(self.me.clone(), interval));
         }
+        if let Some(check) = &self.config.pool_health_check {
+            tokio::spawn(health::poll(self.me.clone(), check.clone()));
+        }
         if self.ledger.is_shared() {
             tokio::spawn(usage::flush_loop(self.me.clone()));
         }
@@ -481,7 +486,8 @@ async fn get_nodes(State(llm): State<Arc<Llm>>) -> Response {
         .map(|n| {
             json!({
                 "id": n.id, "region": n.region, "model": n.model, "base_url": n.base_url,
-                "ready": n.is_ready(), "inflight": n.inflight(), "circuit_open": n.circuit_open(),
+                "ready": n.is_ready(), "healthy": n.is_healthy(), "inflight": n.inflight(),
+                "circuit_open": n.circuit_open(),
             })
         })
         .collect();

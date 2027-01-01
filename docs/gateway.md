@@ -2579,10 +2579,18 @@ targets = [
 
 A request moves to the next node or target only before any byte reaches the
 client: no capacity, connection failure, timeout, any 5xx, 429, or the
-backend refusing the gateway's credential (401/403). A provider that just
-failed is tried after every other target until its circuit closes
-(`[circuit] open_ms`). If the last target tried is rate limited the client
-gets 429; otherwise 502/503 with `Retry-After`.
+backend refusing the gateway's credential (401/403). After
+`[circuit] consecutive_failures` such failures in a row (1 by default) a
+node or provider is out for `[circuit] open_ms`: such a provider is tried
+after every other target, such a node when no other is left. A success
+closes the circuit and restarts the count. If the last target tried is rate
+limited the client gets 429; otherwise 502/503 with `Retry-After`.
+
+A `429`, `503` or `529` that carries `Retry-After` is taken at its word, up
+to `max_retry_after_secs` (60 by default, at most 3600; 0 ignores it): the
+provider is not asked for that model again before then (other targets are
+tried; with none left the client gets 429 and `Retry-After`), and a node is
+used only when no other is left.
 Without `[[models]]`, every pool is published under its own name.
 
 A target's `price` is what it charges per million input and output tokens,
@@ -2711,8 +2719,23 @@ it: `wafi_gateway_llm_cache_hits_total` and `_misses_total` (by model),
 
 By default a node is chosen by the power of two choices: two ready nodes at
 random, the one with fewer requests from this gateway in flight. A node
-that just failed (circuit open) is used only when no other is left. Two
-settings in gateway.toml, both off unless present, add to this:
+that just failed (circuit open) or fails its health checks is used only when
+no other is left. Health checks are off unless configured:
+
+```toml
+[pool_health_check]      # ask each ready node whether it is well
+path = "/health"         # any 2xx passes
+interval_ms = 5000       # 100 to 60000
+timeout_ms = 2000        # 100 to 60000
+fails = 3                # failures in a row that mark a node unhealthy
+passes = 2               # successes in a row that bring it back
+```
+
+The probe is a `GET` with the backend key, on every pool node (`[[pools]]`
+and the node table's). Nodes count as healthy until probes say otherwise.
+`wafi_gateway_node_healthy` is 0 for an unhealthy node and
+`wafi_gateway_node_probe_failures_total` counts failed probes. Two more
+settings, both off unless present, shape the choice:
 
 ```toml
 [load_aware_routing]     # ask each node how loaded it is
@@ -2854,14 +2877,15 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json
 A table with a node that lacks an `id` or `model`, or whose `base_url` is
 refused, is refused whole (`400 {"error": "invalid_node", "node_id": ...,
 "message": ...}`). `GET /admin/v1/nodes` returns the table in use, with
-each node's `ready`, `inflight` and `circuit_open` (a node that just
-failed is avoided for a while).
+each node's `ready`, `healthy` (its health checks), `inflight` and
+`circuit_open` (a node that just failed is avoided for a while).
 
 Requests are balanced over a pool's ready nodes as in
 [Choosing a pool's node](#choosing-a-pools-node). With
 `node_table_file` set, the gateway saves each accepted table there and
 loads it at start, so a restarted gateway routes at once instead of
 waiting for the orchestrator. Metrics: `wafi_gateway_node_ready`,
+`wafi_gateway_node_healthy`,
 `wafi_gateway_node_inflight_requests` (per node) and
 `wafi_gateway_node_table_version`. The types are in
 `crates/wafi-llm/src/node_table.rs`.

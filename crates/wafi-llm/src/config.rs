@@ -21,6 +21,8 @@ pub const CONFIG_KEYS: &[&str] = &[
     "load_aware_routing",
     "prefix_affinity",
     "llm_cache",
+    "pool_health_check",
+    "max_retry_after_secs",
 ];
 
 /// `[llm_cache]`: exact-match answers, kept by this process.
@@ -138,6 +140,12 @@ pub struct LlmConfig {
     /// Answer a repeated request from this gateway's memory. Absent: off.
     #[serde(default)]
     pub llm_cache: Option<CacheConfig>,
+    /// Probe pool nodes and prefer those that answer. Absent: off.
+    #[serde(default)]
+    pub pool_health_check: Option<PoolHealthCheck>,
+    /// The longest an upstream's `Retry-After` is honoured for; 0: ignored.
+    #[serde(default = "default_max_retry_after_secs")]
+    pub max_retry_after_secs: u64,
 }
 
 impl Default for LlmConfig {
@@ -155,6 +163,8 @@ impl Default for LlmConfig {
             load_aware_routing: None,
             prefix_affinity: None,
             llm_cache: None,
+            pool_health_check: None,
+            max_retry_after_secs: default_max_retry_after_secs(),
         }
     }
 }
@@ -208,6 +218,13 @@ impl LlmConfig {
         if let Some(cache) = &self.llm_cache {
             cache.validate()?;
         }
+        if let Some(check) = &self.pool_health_check {
+            check.validate()?;
+        }
+        ensure!(
+            self.max_retry_after_secs <= 3600,
+            "max_retry_after_secs must be at most 3600"
+        );
         let mut names = HashSet::new();
         for route in &self.models {
             ensure!(
@@ -373,6 +390,55 @@ impl Default for PrefixAffinity {
     }
 }
 
+/// `[pool_health_check]`: `GET <path>` on every ready pool node.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct PoolHealthCheck {
+    /// The node's health endpoint; any 2xx answer passes.
+    pub path: String,
+    pub interval_ms: u64,
+    pub timeout_ms: u64,
+    /// Failed probes in a row that mark a node unhealthy.
+    pub fails: u32,
+    /// Successful probes in a row that bring it back.
+    pub passes: u32,
+}
+
+impl Default for PoolHealthCheck {
+    fn default() -> Self {
+        Self {
+            path: "/health".into(),
+            interval_ms: 5000,
+            timeout_ms: 2000,
+            fails: 3,
+            passes: 2,
+        }
+    }
+}
+
+impl PoolHealthCheck {
+    fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            self.path.starts_with('/')
+                && self.path.bytes().all(|b| b.is_ascii_graphic() && b != b'#'),
+            "pool_health_check.path must be an absolute path"
+        );
+        ensure!(
+            (100..=60_000).contains(&self.interval_ms),
+            "pool_health_check.interval_ms must be from 100 to 60000"
+        );
+        ensure!(
+            (100..=60_000).contains(&self.timeout_ms),
+            "pool_health_check.timeout_ms must be from 100 to 60000"
+        );
+        ensure!(
+            (1..=100).contains(&self.fails) && (1..=100).contains(&self.passes),
+            "pool_health_check.fails and passes must be from 1 to 100"
+        );
+        Ok(())
+    }
+}
+
 /// Positive validation of request parameters that drive backend cost.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -414,6 +480,10 @@ fn default_max_concurrent() -> usize {
 
 fn default_max_attempts() -> usize {
     3
+}
+
+fn default_max_retry_after_secs() -> u64 {
+    60
 }
 
 /// The longest coalescing window allowed: beyond it a stream stutters.

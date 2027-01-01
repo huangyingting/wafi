@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use wafi_common::current::Current;
@@ -75,6 +75,11 @@ pub struct NodeRuntime {
     inflight: AtomicU64,
     /// Milliseconds since `epoch` until which the circuit is open.
     circuit_open_until: AtomicU64,
+    /// Failed attempts in a row.
+    failures: AtomicU32,
+    /// Its health checks fail; and how many probes in a row said otherwise.
+    unhealthy: AtomicBool,
+    probe_streak: AtomicU32,
     /// The last scraped [`Load`], packed, and when it came (milliseconds
     /// since `epoch` plus one; 0: never).
     load: AtomicU64,
@@ -95,6 +100,9 @@ impl NodeRuntime {
             ready: AtomicBool::new(node.state == RouteState::Ready),
             inflight: AtomicU64::new(0),
             circuit_open_until: AtomicU64::new(0),
+            failures: AtomicU32::new(0),
+            unhealthy: AtomicBool::new(false),
+            probe_streak: AtomicU32::new(0),
             load: AtomicU64::new(0),
             load_at: AtomicU64::new(0),
             seed: u64::from_le_bytes(Sha256::digest(&node.id)[..8].try_into().expect("32 bytes")),
@@ -121,11 +129,47 @@ impl NodeRuntime {
     /// Stop preferring this node for `duration` after a failure.
     pub fn trip(&self, duration: Duration) {
         let until = self.now_ms() + duration.as_millis() as u64;
-        self.circuit_open_until.store(until, Ordering::Relaxed);
+        self.circuit_open_until.fetch_max(until, Ordering::Relaxed);
     }
 
     pub fn reset_circuit(&self) {
         self.circuit_open_until.store(0, Ordering::Relaxed);
+    }
+
+    /// Count a failed attempt; `threshold` in a row open the circuit.
+    pub fn record_failure(&self, threshold: u32, open: Duration) {
+        if self.failures.fetch_add(1, Ordering::Relaxed) + 1 >= threshold {
+            self.failures.store(0, Ordering::Relaxed);
+            self.trip(open);
+        }
+    }
+
+    pub fn record_success(&self) {
+        self.failures.store(0, Ordering::Relaxed);
+        self.reset_circuit();
+    }
+
+    pub fn is_healthy(&self) -> bool {
+        !self.unhealthy.load(Ordering::Relaxed)
+    }
+
+    /// A health probe's outcome: `fails` failures in a row mark the node
+    /// unhealthy, `passes` successes in a row bring it back and close its
+    /// circuit. (One task probes a node.)
+    pub(crate) fn probed(&self, ok: bool, fails: u32, passes: u32) {
+        let healthy = self.is_healthy();
+        if ok == healthy {
+            self.probe_streak.store(0, Ordering::Relaxed);
+            return;
+        }
+        let needed = if healthy { fails } else { passes };
+        if self.probe_streak.fetch_add(1, Ordering::Relaxed) + 1 >= needed {
+            self.probe_streak.store(0, Ordering::Relaxed);
+            self.unhealthy.store(healthy, Ordering::Relaxed);
+            if !healthy {
+                self.record_success();
+            }
+        }
     }
 
     pub(crate) fn set_load(&self, load: Load) {
@@ -417,7 +461,7 @@ impl NodeRegistry {
         let healthy: Vec<&Arc<NodeRuntime>> = candidates
             .iter()
             .copied()
-            .filter(|n| !n.circuit_open())
+            .filter(|n| n.is_healthy() && !n.circuit_open())
             .collect();
         let pool = if healthy.is_empty() {
             candidates
@@ -498,6 +542,51 @@ mod tests {
             })
             .is_ok()
         );
+    }
+
+    #[test]
+    fn failures_in_a_row_and_failed_probes_take_a_node_out() {
+        let reg = NodeRegistry::default();
+        reg.update(NodeTable {
+            version: 1,
+            nodes: vec![
+                node("a", "m", RouteState::Ready),
+                node("b", "m", RouteState::Ready),
+            ],
+        })
+        .unwrap();
+        let picks = |avoided: &str| (0..40).all(|_| reg.select("m", &[]).unwrap().id != avoided);
+        let a = reg.nodes()[0].clone();
+        let open = Duration::from_secs(60);
+        for _ in 0..2 {
+            a.record_failure(3, open);
+        }
+        a.record_success();
+        for _ in 0..2 {
+            a.record_failure(3, open);
+        }
+        assert!(!a.circuit_open(), "failures were not in a row");
+        a.record_failure(3, open);
+        assert!(a.circuit_open() && picks("a"));
+        // A shorter failure does not cut a longer rest short.
+        a.trip(Duration::ZERO);
+        assert!(a.circuit_open());
+        a.record_success();
+        assert!(!a.circuit_open());
+
+        a.probed(false, 2, 2);
+        a.probed(true, 2, 2);
+        a.probed(false, 2, 2);
+        assert!(a.is_healthy(), "failed probes were not in a row");
+        a.probed(false, 2, 2);
+        assert!(!a.is_healthy() && picks("a"));
+        a.probed(true, 2, 2);
+        assert!(!a.is_healthy());
+        a.probed(true, 2, 2);
+        assert!(a.is_healthy());
+        // With no other node left, an unhealthy one is still taken.
+        a.probed(false, 1, 1);
+        assert_eq!(reg.select("m", &["b".into()]).unwrap().id, "a");
     }
 
     #[test]

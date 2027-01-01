@@ -8,7 +8,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -35,6 +36,11 @@ pub struct ProviderRuntime {
     auth: Auth,
     headers: Vec<(HeaderName, HeaderValue)>,
     circuit_open_until: AtomicU64,
+    /// Failed attempts in a row.
+    failures: AtomicU32,
+    /// Models (route targets', so few) not asked before a time, as the
+    /// provider's `Retry-After` said.
+    backing_off: Mutex<HashMap<String, Instant>>,
     epoch: Instant,
 }
 
@@ -82,6 +88,8 @@ impl ProviderRuntime {
             auth,
             headers,
             circuit_open_until: AtomicU64::new(0),
+            failures: AtomicU32::new(0),
+            backing_off: Mutex::default(),
             epoch: Instant::now(),
         })
     }
@@ -92,11 +100,38 @@ impl ProviderRuntime {
 
     pub fn trip(&self, duration: Duration) {
         let until = self.epoch.elapsed().as_millis() as u64 + duration.as_millis() as u64;
-        self.circuit_open_until.store(until, Ordering::Relaxed);
+        self.circuit_open_until.fetch_max(until, Ordering::Relaxed);
     }
 
     pub fn reset_circuit(&self) {
         self.circuit_open_until.store(0, Ordering::Relaxed);
+    }
+
+    /// Count a failed attempt; `threshold` in a row open the circuit.
+    pub fn record_failure(&self, threshold: u32, open: Duration) {
+        if self.failures.fetch_add(1, Ordering::Relaxed) + 1 >= threshold {
+            self.failures.store(0, Ordering::Relaxed);
+            self.trip(open);
+        }
+    }
+
+    pub fn record_success(&self) {
+        self.failures.store(0, Ordering::Relaxed);
+        self.reset_circuit();
+    }
+
+    /// Do not ask for `model` before `wait` is over.
+    pub fn back_off(&self, model: &str, wait: Duration) {
+        let until = Instant::now() + wait;
+        let mut backing_off = self.backing_off.lock().unwrap();
+        let entry = backing_off.entry(model.to_string()).or_insert(until);
+        *entry = (*entry).max(until);
+    }
+
+    /// How long `model` is still not to be asked for.
+    pub fn backing_off(&self, model: &str) -> Option<Duration> {
+        let until = *self.backing_off.lock().unwrap().get(model)?;
+        until.checked_duration_since(Instant::now())
     }
 
     /// Add authentication and configured headers to an upstream request.
@@ -325,6 +360,22 @@ mod tests {
             }
         }
         assert!((2700..3300).contains(&first_pool), "{first_pool}");
+    }
+
+    #[test]
+    fn a_provider_backs_off_by_model() {
+        let router = Router::from_config(&config(Strategy::Priority)).unwrap();
+        let TargetKind::Provider(p) = router.plan("chat")[1].kind.clone() else {
+            panic!("a provider");
+        };
+        p.back_off("gpt-4o-mini", Duration::from_secs(30));
+        // A shorter wait does not replace a longer one.
+        p.back_off("gpt-4o-mini", Duration::from_secs(1));
+        let left = p.backing_off("gpt-4o-mini").unwrap();
+        assert!(left > Duration::from_secs(20) && left <= Duration::from_secs(30));
+        assert!(p.backing_off("gpt-4o").is_none());
+        p.back_off("gpt-4o", Duration::ZERO);
+        assert!(p.backing_off("gpt-4o").is_none());
     }
 
     #[test]

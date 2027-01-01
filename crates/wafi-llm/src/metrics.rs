@@ -60,6 +60,8 @@ pub struct LlmMetrics {
     pub upstream_attempts: IntCounterVec,
     pub node_inflight: IntGaugeVec,
     pub node_ready: IntGaugeVec,
+    pub node_healthy: IntGaugeVec,
+    pub node_probe_failures: IntCounterVec,
     pub table_version: IntGauge,
     pub node_waiting: IntGaugeVec,
     pub node_kv_cache: IntGaugeVec,
@@ -155,6 +157,19 @@ impl LlmMetrics {
         .unwrap();
         let table_version =
             IntGauge::new("node_table_version", "Version of the node table in use").unwrap();
+        let node_healthy = IntGaugeVec::new(
+            Opts::new("node_healthy", "0 while the node fails its health checks"),
+            &["node", "region", "model"],
+        )
+        .unwrap();
+        let node_probe_failures = IntCounterVec::new(
+            Opts::new(
+                "node_probe_failures_total",
+                "Health probes a node did not pass",
+            ),
+            &["node"],
+        )
+        .unwrap();
         let node_waiting = IntGaugeVec::new(
             Opts::new(
                 "node_waiting_requests",
@@ -201,6 +216,8 @@ impl LlmMetrics {
             Box::new(upstream_attempts.clone()),
             Box::new(node_inflight.clone()),
             Box::new(node_ready.clone()),
+            Box::new(node_healthy.clone()),
+            Box::new(node_probe_failures.clone()),
             Box::new(table_version.clone()),
             Box::new(node_waiting.clone()),
             Box::new(node_kv_cache.clone()),
@@ -227,6 +244,8 @@ impl LlmMetrics {
             upstream_attempts,
             node_inflight,
             node_ready,
+            node_healthy,
+            node_probe_failures,
             table_version,
             node_waiting,
             node_kv_cache,
@@ -243,6 +262,7 @@ impl LlmMetrics {
     ) {
         self.node_inflight.reset();
         self.node_ready.reset();
+        self.node_healthy.reset();
         self.node_waiting.reset();
         self.node_kv_cache.reset();
         for node in nodes.nodes() {
@@ -253,6 +273,9 @@ impl LlmMetrics {
             self.node_ready
                 .with_label_values(&labels)
                 .set(i64::from(node.is_ready()));
+            self.node_healthy
+                .with_label_values(&labels)
+                .set(i64::from(node.is_healthy()));
             if let Some(load) = max_load_age.and_then(|age| node.load_within(age)) {
                 self.node_waiting
                     .with_label_values(&labels)

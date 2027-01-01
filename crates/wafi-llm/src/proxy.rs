@@ -31,9 +31,9 @@ use crate::config::Price;
 use crate::error::{openai_error, with_retry_after};
 use crate::guard::LlmGuard;
 use crate::limits::{Admission, Rejection};
-use crate::nodes::InflightGuard;
-use crate::routing::{ProviderRuntime, TargetKind};
+use crate::routing::TargetKind;
 use crate::sse::{SseProcessor, Usage};
+use crate::upstream::{self, Upstream};
 use crate::usage::Tracked;
 use crate::validate::{Endpoint, Invalid, validate};
 
@@ -933,43 +933,6 @@ struct Delivery {
     keep: Option<answer_cache::Key>,
 }
 
-/// Where one attempt goes.
-enum Upstream {
-    Node(InflightGuard),
-    Provider(Arc<ProviderRuntime>),
-}
-
-impl Upstream {
-    fn label(&self) -> String {
-        match self {
-            Upstream::Node(g) => g.node().id.clone(),
-            Upstream::Provider(p) => format!("provider:{}", p.name),
-        }
-    }
-
-    fn url(&self, endpoint: Endpoint) -> String {
-        let suffix = endpoint.path();
-        match self {
-            Upstream::Node(g) => format!("{}/v1/{suffix}", g.node().base_url),
-            Upstream::Provider(p) => format!("{}/{suffix}", p.base_url),
-        }
-    }
-
-    fn trip(&self, open: std::time::Duration) {
-        match self {
-            Upstream::Node(g) => g.node().trip(open),
-            Upstream::Provider(p) => p.trip(open),
-        }
-    }
-
-    fn reset(&self) {
-        match self {
-            Upstream::Node(g) => g.node().reset_circuit(),
-            Upstream::Provider(p) => p.reset_circuit(),
-        }
-    }
-}
-
 /// Try the route's targets in order until one answers. Only failures before
 /// any byte reaches the client move on to the next node or target.
 async fn forward(
@@ -994,15 +957,22 @@ async fn forward(
     };
     let app = &llm.app;
     let max_attempts = llm.config.max_attempts as u32;
-    let open = std::time::Duration::from_millis(app.config.circuit.open_ms);
     let mut tried: Vec<String> = Vec::new();
     let mut attempts = 0u32;
     let mut last_reason = None;
+    // The shortest back-off of the targets left out for one.
+    let mut backing_off: Option<std::time::Duration> = None;
     let mut plan = llm.router.plan(model);
     // A provider that just failed (circuit open) is tried only after every
     // other target: one that is rate limited is not asked again at once.
     plan.sort_by_key(|t| matches!(&t.kind, TargetKind::Provider(p) if p.circuit_open()));
     'targets: for target in plan {
+        if let TargetKind::Provider(p) = &target.kind
+            && let Some(left) = p.backing_off(&target.upstream_model)
+        {
+            backing_off = Some(backing_off.map_or(left, |other| other.min(left)));
+            continue;
+        }
         let payload = payload_for(&target.upstream_model);
         fin.price = target.price;
         loop {
@@ -1022,7 +992,9 @@ async fn forward(
                     }
                     None => break,
                 },
-                TargetKind::Provider(p) => Upstream::Provider(p.clone()),
+                TargetKind::Provider(p) => {
+                    Upstream::Provider(p.clone(), target.upstream_model.clone())
+                }
             };
             let label = upstream.label();
             attempts += 1;
@@ -1031,9 +1003,9 @@ async fn forward(
             fin.record.node = Some(label.clone());
             fin.fields.region = Some(match &upstream {
                 Upstream::Node(g) => g.node().region.clone(),
-                Upstream::Provider(_) => "provider".into(),
+                Upstream::Provider(..) => "provider".into(),
             });
-            let provider = matches!(upstream, Upstream::Provider(_));
+            let provider = matches!(upstream, Upstream::Provider(..));
             match attempt(
                 &llm,
                 fin,
@@ -1052,7 +1024,7 @@ async fn forward(
                         .upstream_attempts
                         .with_label_values(&[label.as_str(), reason])
                         .inc();
-                    upstream.trip(open);
+                    upstream.failed(&app.config.circuit);
                     last_reason = Some(reason);
                     tracing::warn!(upstream = %label, reason, request_id = %fin.record.request_id, "upstream attempt failed");
                 }
@@ -1062,8 +1034,13 @@ async fn forward(
             }
         }
     }
+    // A target that was not asked because it said when to come back.
+    let waiting = backing_off.filter(|_| attempts == 0);
+    if waiting.is_some() {
+        last_reason = Some("rate_limited");
+    }
     let (status, code, message) = match (attempts, last_reason) {
-        (0, _) => (
+        (0, None) => (
             StatusCode::SERVICE_UNAVAILABLE,
             "no_capacity",
             "no backend is currently available for this model; retry shortly",
@@ -1081,18 +1058,19 @@ async fn forward(
     };
     fin.record.status = status.as_u16();
     fin.record.outcome = if attempts == 0 {
-        "rejected:no_capacity".into()
+        format!("rejected:{code}")
     } else {
         "upstream_error".into()
     };
     if attempts == 0 {
         fin.refund_precharge = true;
-        app.metrics
-            .rejected
-            .with_label_values(&["no_capacity"])
-            .inc();
+        app.metrics.rejected.with_label_values(&[code]).inc();
     }
-    with_retry_after(openai_error(status, "server_error", code, message), 2)
+    let retry_after = waiting.map_or(2, |left| left.as_secs_f64().ceil() as u64);
+    with_retry_after(
+        openai_error(status, "server_error", code, message),
+        retry_after,
+    )
 }
 
 type AttemptError = (&'static str, Finalizer, Upstream);
@@ -1136,7 +1114,7 @@ async fn attempt(
                 builder = builder.bearer_auth(key);
             }
         }
-        Upstream::Provider(p) => match p.authorize(builder, &app.imds).await {
+        Upstream::Provider(p, _) => match p.authorize(builder, &app.imds).await {
             Ok(b) => builder = b,
             Err(e) => {
                 tracing::error!(provider = %p.name, error = %format!("{e:#}"), "provider credentials unavailable");
@@ -1157,6 +1135,10 @@ async fn attempt(
         Err(_) => return Err(("timeout", fin, upstream)),
     };
     let status = response.status();
+    let max_wait = std::time::Duration::from_secs(llm.config.max_retry_after_secs);
+    if let Some(wait) = upstream::retry_after(status.as_u16(), response.headers(), max_wait) {
+        upstream.back_off(wait);
+    }
     // Any server error, including the providers' own (529 "overloaded",
     // 52x from a front proxy), moves on to the next target.
     if status.is_server_error() {
@@ -1240,7 +1222,7 @@ async fn attempt(
             Ok(Err(_)) => return Err(("body_error", fin, upstream)),
             Err(_) => return Err(("timeout", fin, upstream)),
         };
-        upstream.reset();
+        upstream.succeeded();
         llm.metrics
             .upstream_attempts
             .with_label_values(&[label.as_str(), "ok"])
@@ -1338,7 +1320,7 @@ async fn attempt(
         Ok(Some(Err(_))) | Ok(None) => return Err(("stream_error", fin, upstream)),
         Err(_) => return Err(("timeout", fin, upstream)),
     };
-    upstream.reset();
+    upstream.succeeded();
     llm.metrics
         .upstream_attempts
         .with_label_values(&[label.as_str(), "ok"])

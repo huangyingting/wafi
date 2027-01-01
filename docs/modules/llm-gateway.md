@@ -38,6 +38,7 @@ pool.
 | `crates/wafi-llm/src/config.rs` | `gateway.toml` keys |
 | `crates/wafi-llm/src/validate.rs`, `responses.rs` | what a request may contain, per endpoint |
 | `crates/wafi-llm/src/limits.rs` | per-caller quotas |
+| `crates/wafi-llm/src/upstream.rs`, `health.rs` | circuits and `Retry-After`; health probes of pool nodes |
 | `crates/wafi-llm/src/routing.rs` | model name to targets, providers and their credentials |
 | `crates/wafi-llm/src/nodes.rs`, `node_table.rs`, `load.rs` | nodes, node choice, load scraping, prefix affinity |
 | `crates/wafi-llm/src/usage.rs` | usage and cost per caller, shared through Redis |
@@ -107,16 +108,16 @@ the client.
 
 ```mermaid
 flowchart TD
-    A["plan: targets of the model"] --> B["providers with an open circuit go last"]
+    A["plan: targets of the model"] --> B["providers with an open circuit go last, backing-off ones are left out"]
     B --> T{"next target left and attempts below max_attempts?"}
-    T -- no --> Z["429 if the last failure was a rate limit, 503 if nothing could be tried, else 502"]
+    T -- no --> Z["429 if the last failure was a rate limit or every target backs off, 503 if nothing could be tried, else 502"]
     T -- yes --> S["choose a node of the pool, or the provider"]
     S -- "pool has no untried ready node" --> T
     S --> X["send"]
     X --> R{"result"}
     R -- "2xx, first bytes arrived" --> OK["commit: relay to client"]
     R -- "other 4xx" --> PASS["pass the error to the client"]
-    R -- "connect or read error, timeout, 5xx, 429, 401 or 403" --> TRIP["open the circuit, record the reason"]
+    R -- "connect or read error, timeout, 5xx, 429, 401 or 403" --> TRIP["count the failure (circuit), honour Retry-After, record the reason"]
     TRIP --> T
 ```
 
@@ -215,17 +216,21 @@ they are tried in order; with `weighted` the first is drawn by weight and the
 rest remain fallbacks. Without `[[models]]`, every pool is published under its
 own name. The model name is rewritten per target.
 
-The **circuit breaker** is passive: one failed attempt marks the node or
-provider "open" for `[circuit] open_ms` (10 s by default), and one success
-closes it. An open node is still used when no other node of the pool is left.
-Providers authenticate with a key file (any header) or an Azure managed
-identity token.
+The **circuit breaker** is passive: `[circuit] consecutive_failures` failed
+attempts in a row (1 by default) mark the node or provider "open" for
+`[circuit] open_ms` (10 s by default), and one success closes it. An open node
+is still used when no other node of the pool is left. **Health checks**
+(`[pool_health_check]`, off by default) probe pool nodes; an unhealthy node is
+treated as an open one until probes succeed again. A **`Retry-After`** on a
+429, 503 or 529 is honoured up to `max_retry_after_secs`: a provider's model
+is not asked before then. Providers authenticate with a key file (any header)
+or an Azure managed identity token.
 
 ### Choosing a node
 
 ```mermaid
 flowchart TD
-    A["ready nodes of the pool, not yet tried"] --> B["drop nodes with an open circuit, unless that leaves none"]
+    A["ready nodes of the pool, not yet tried"] --> B["drop unhealthy nodes and open circuits, unless that leaves none"]
     B --> C{"prefix affinity on and a prompt prefix exists?"}
     C -- yes --> D["rank nodes by rendezvous hash of the prefix"]
     D --> E["first node below the load bound and without a queue"]
@@ -497,6 +502,8 @@ Measured differences are listed in [the manual](../gateway.md#llm-protection).
 | `node_table_file` | none | saved node table |
 | `max_concurrent_requests` | 2048 | all callers together |
 | `max_attempts` | 3 | backends tried per request |
+| `max_retry_after_secs` | 60 (0: ignored) | longest `Retry-After` honoured |
+| `[pool_health_check]` `path`, `interval_ms`, `timeout_ms`, `fails`, `passes` | off (`/health`, 5000, 2000, 3, 2) | probe pool nodes |
 | `stream_coalesce_ms` | 0 (at most 100) | stream write window |
 | `[request_limits]` | 16384 output tokens, `n` 4, 2048 messages, 20 logprobs, 8 stops | request bounds |
 | `[load_aware_routing] interval_ms` | off (1000) | scrape node load |
@@ -529,7 +536,8 @@ revision and verifies each file; `guard score` scores text from standard input.
   `request_duration_seconds`, `time_to_first_byte_seconds`,
   `tokens_total{model,kind}`, `cost_micros_total`, `inflight_requests`,
   `upstream_attempts_total{node,outcome}`, `node_inflight_requests`,
-  `node_ready`, `node_table_version`, `node_waiting_requests`,
+  `node_ready`, `node_healthy`, `node_probe_failures_total`,
+  `node_table_version`, `node_waiting_requests`,
   `node_kv_cache_usage_permille`, `node_scrape_failures_total`,
   `prefix_affinity_total{result}`, `llm_cache_{hits,misses,evictions}_total`,
   `llm_cache_bytes`, `injection_model_seconds`,
@@ -590,13 +598,13 @@ Limitations:
 - Quotas are per gateway and in requests and tokens only; there are no shared
   limits, longer windows or spending budgets.
 - The token estimate is bytes divided by four, not a tokeniser.
-- Pools have no active health checks, a circuit opens after one failure for a
-  fixed time, and an upstream's `Retry-After` is not read.
+- A circuit stays open for a fixed time; it does not half-open with a trial
+  request.
 - The cache is per process and does not notice a backend change behind a model
   name before `ttl_secs`.
-- Any input check, even `detect`, refuses images, audio, files and several
-  vLLM request fields. Vision models and vLLM's guided decoding need all input
-  checks `off` on that route.
+- An input check that redacts or blocks refuses images, audio, files and
+  several vLLM request fields. Vision models and vLLM's guided decoding need
+  every input check at `detect` or `off` on that route.
 - Classifier recall on instructions hidden in documents is limited with the
   default model (see the evaluation), and the fine-tuned model's weights are
   not public.

@@ -60,7 +60,8 @@ async fn mock_backend(model: &str, node: &str) -> SocketAddr {
 }
 
 /// An external OpenAI-compatible provider. Requires `api-key: pk`; answers
-/// with the model it received; model "busy" returns 429.
+/// with the model it received; model "busy" returns 429, and "wait" does so
+/// with `Retry-After: 30`.
 #[derive(Default)]
 struct ProviderLog {
     models: Vec<String>,
@@ -77,6 +78,10 @@ async fn mock_provider(log: Arc<Mutex<ProviderLog>>) -> SocketAddr {
             log.lock().unwrap().models.push(model.clone());
             if model == "busy" {
                 return (StatusCode::TOO_MANY_REQUESTS, "slow down").into_response();
+            }
+            if model == "wait" {
+                let headers = [("retry-after", "30")];
+                return (StatusCode::TOO_MANY_REQUESTS, headers, "slow down").into_response();
             }
             Json(json!({
                 "id": "x", "object": "chat.completion", "model": model,
@@ -327,6 +332,59 @@ async fn rate_limited_target_fails_over() {
     .await;
     let (status, body) = gw.chat("only").await;
     assert_eq!(status, 429, "{body}");
+}
+
+#[tokio::test]
+async fn a_providers_retry_after_is_waited_out() {
+    let log = Arc::new(Mutex::new(ProviderLog::default()));
+    let p = mock_provider(log.clone()).await;
+    let backend = mock_backend("llama", "static-a").await;
+    let gw = gateway(Config {
+        providers: vec![provider(p)],
+        pools: vec![StaticPool {
+            name: "llama".into(),
+            backends: vec![format!("http://{backend}")],
+        }],
+        models: vec![
+            ModelRoute {
+                name: "only".into(),
+                strategy: Strategy::Priority,
+                targets: vec![target_provider("wait")],
+            },
+            ModelRoute {
+                name: "chat".into(),
+                strategy: Strategy::Priority,
+                targets: vec![target_provider("wait"), target_pool("llama")],
+            },
+        ],
+        ..Config::default()
+    })
+    .await;
+    let (status, body) = gw.chat("only").await;
+    assert_eq!(status, 429, "{body}");
+    // While it asked to be left alone, the provider is not asked again: the
+    // caller is told when to come back, or served elsewhere.
+    for _ in 0..3 {
+        let response = gw
+            .http
+            .post(format!("{}/v1/chat/completions", gw.url))
+            .bearer_auth(&gw.secret)
+            .json(&json!({"model": "only", "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 429);
+        let wait: u64 = response.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((20..=30).contains(&wait), "{wait}");
+    }
+    let (status, body) = gw.chat("chat").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(content(&body).starts_with("static-a"), "{body}");
+    assert_eq!(log.lock().unwrap().models, ["wait"]);
 }
 
 #[tokio::test]
