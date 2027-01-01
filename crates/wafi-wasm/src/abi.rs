@@ -9,6 +9,7 @@ pub mod status {
     pub const EMPTY: i32 = 7;
     pub const CAS_MISMATCH: i32 = 8;
     pub const INTERNAL_FAILURE: i32 = 10;
+    pub const UNIMPLEMENTED: i32 = 12;
 }
 
 pub mod action {

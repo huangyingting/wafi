@@ -1,6 +1,8 @@
 //! Runs a site's filters (plugins) around it: request filters in order
-//! before the site, response filters in reverse order after it, response
-//! bodies chunk by chunk as they stream (their trailers after them). A
+//! before the site, response filters in reverse order after it (also for a
+//! response a request filter gave itself, by it and those before it),
+//! response bodies chunk by chunk as they stream and their trailers after
+//! them. Request trailers are neither shown to filters nor passed on. A
 //! filter that fails stops the request (fail closed): a plugin may be a
 //! security control.
 //!
@@ -114,7 +116,8 @@ where
         .extensions
         .insert(crate::ext::RequestHasBody(has_body));
     let watched = Watched::of(app, &ctx, &parts);
-    for (filter, stream) in filters.iter().zip(streams.iter_mut()) {
+    for (i, filter) in filters.iter().enumerate() {
+        let stream = &mut streams[i];
         let view = if filter.wants_request_body() {
             buffered.as_mut()
         } else {
@@ -125,9 +128,14 @@ where
             Ok(Some(response)) => {
                 let read = buffered.as_deref().unwrap_or_default();
                 let req = Request::from_parts(parts, Body::empty());
-                let judged =
-                    crate::edge_guard::judge_unread(app, handler, &ctx, peer, req, read).await;
-                return judged.err().unwrap_or(response);
+                if let Err(refusal) =
+                    crate::edge_guard::judge_unread(app, handler, &ctx, peer, req, read).await
+                {
+                    return refusal;
+                }
+                // As Envoy runs its encoder filters on a local reply.
+                streams.truncate(i + 1);
+                return respond(&filters[..=i], streams, ctx.request_id, response).await;
             }
             Err(e) => return failed(filter.name(), &ctx.request_id, e),
         }
@@ -145,19 +153,31 @@ where
             set_length(&mut parts.headers, bytes.len());
             Body::from(bytes)
         }
-        None => body.take().unwrap_or_default(),
+        // No filter sees request trailers, so none go on.
+        None => body
+            .take()
+            .unwrap_or_default()
+            .map_trailers(HeaderMap::clear),
     };
 
     let response = serve(Request::from_parts(parts, body)).await;
+    respond(filters, streams, ctx.request_id, response).await
+}
 
-    // Response phase, innermost filter first: status and headers now, the
-    // body as it streams.
+/// The response phase, innermost filter first: status and headers now, the
+/// body and trailers as they stream. `streams` are `filters`' views.
+async fn respond(
+    filters: &[Arc<dyn Filter>],
+    mut streams: Vec<Box<dyn crate::ext::FilterStream>>,
+    request_id: String,
+    response: Response,
+) -> Response {
     let (mut parts, body) = response.into_parts();
     for (filter, stream) in filters.iter().zip(streams.iter_mut()).rev() {
         match stream.response(&mut parts).await {
             Ok(None) => {}
             Ok(Some(response)) => return response,
-            Err(e) => return failed(filter.name(), &ctx.request_id, e),
+            Err(e) => return failed(filter.name(), &request_id, e),
         }
     }
     let wants: Vec<bool> = filters.iter().map(|f| f.wants_response_body()).collect();
@@ -176,7 +196,7 @@ where
             .zip(names)
             .map(|((s, w), n)| (s, w, n))
             .collect(),
-        request_id: ctx.request_id,
+        request_id,
         done: false,
     };
     let frames = wafi_common::future::stream::unfold(state, next_frame);
@@ -200,9 +220,8 @@ async fn next_frame(mut st: BodyState) -> NextFrame {
     if st.done {
         return None;
     }
-    if let Some(trailers) = st.trailers.take() {
-        st.done = true;
-        return Some((Ok(Frame::trailers(trailers)), st));
+    if st.trailers.is_some() {
+        return st.trailer_frame().await;
     }
     loop {
         let (chunk, end) = match st.inner.frame().await {
@@ -235,11 +254,10 @@ async fn next_frame(mut st: BodyState) -> NextFrame {
             }
         }
         if end && data.is_empty() {
-            st.done = true;
-            return st
-                .trailers
-                .take()
-                .map(|trailers| (Ok(Frame::trailers(trailers)), st));
+            if st.trailers.is_some() {
+                return st.trailer_frame().await;
+            }
+            return None;
         }
         if !data.is_empty() {
             st.done = end && st.trailers.is_none();
@@ -247,6 +265,21 @@ async fn next_frame(mut st: BodyState) -> NextFrame {
         }
     }
 }
+impl BodyState {
+    /// The trailers held back, through the filters, innermost first.
+    async fn trailer_frame(mut self) -> NextFrame {
+        self.done = true;
+        let mut trailers = self.trailers.take()?;
+        for (stream, wants, name) in self.streams.iter_mut().rev() {
+            if *wants && let Err(e) = stream.response_trailers(&mut trailers).await {
+                tracing::error!(filter = %name, request_id = %self.request_id, error = %format!("{e:#}"), "filter failed; response aborted");
+                return Some((Err(std::io::Error::other(e.to_string())), self));
+            }
+        }
+        Some((Ok(Frame::trailers(trailers)), self))
+    }
+}
+
 /// The head the WAF passed, kept to see what the filters make of it.
 struct Watched {
     waf: Arc<Waf>,

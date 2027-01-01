@@ -16,6 +16,9 @@
 //!   comes back in `x-grpc-stream-reply`.
 //! * `fetch=<upstream>`: the root context fetches `/config` from it every
 //!   100 ms; responses carry the latest in `x-fetched`.
+//! * `queue=yes`: the root context registers a shared queue; each request
+//!   enqueues its path there, and responses carry the last one the root got
+//!   from `on_queue_ready` in `x-queued`.
 //! * `tcp=yes`: a TCP filter instead: client data is held until a line is
 //!   complete, then upper-cased; upstream data gets an `up:` prefix; a
 //!   client line `QUIT` closes the connection; closes are counted in the
@@ -24,7 +27,9 @@
 //! Every request gets `x-plugin-request` and `x-plugin-client` (its source
 //! address); request bodies have `secret` replaced; responses get
 //! `x-plugin-response` and `x-plugin-count` (requests seen, from shared
-//! data), and `upstream` in their body upper-cased (once complete).
+//! data), and `upstream` in their body upper-cased (once complete). Response
+//! trailers get `x-plugin-trailer`; a request with `x-add-trailer` has one
+//! added to its request trailers (which the host refuses).
 
 use std::time::Duration;
 
@@ -46,6 +51,7 @@ struct Config {
         grpc: Option<String>,
     fetch: Option<String>,
     tcp: Option<String>,
+    queue: bool,
 }
 
 struct Root {
@@ -85,6 +91,7 @@ impl RootContext for Root {
                                 Some(("stream", "upper")) => self.config.stream_upper = true,
                 Some(("grpc", v)) => self.config.grpc = Some(v.trim().to_string()),
                                 Some(("fetch", v)) => self.config.fetch = Some(v.trim().to_string()),
+                Some(("queue", "yes")) => self.config.queue = true,
                 Some(("tcp", v)) => self.config.tcp = Some(v.trim().to_string()),
                 _ => {}
             }
@@ -92,8 +99,17 @@ impl RootContext for Root {
                 if self.config.fetch.is_some() {
             self.set_tick_period(Duration::from_millis(100));
         }
+        if self.config.queue {
+            self.register_shared_queue("paths");
+        }
         proxy_wasm::hostcalls::log(LogLevel::Info, "test plugin configured").unwrap();
         true
+    }
+
+    fn on_queue_ready(&mut self, queue_id: u32) {
+        if let Ok(Some(path)) = self.dequeue_shared_queue(queue_id) {
+            let _ = self.set_shared_data("queued", Some(&path), None);
+        }
     }
 
     fn on_tick(&mut self) {
@@ -281,6 +297,14 @@ impl HttpContext for Request {
             return Action::Pause;
         }
         self.add_http_request_header("x-plugin-request", "yes");
+        if self.config.queue
+            && let Some(queue) = self.resolve_shared_queue("", "paths")
+        {
+            let _ = self.enqueue_shared_queue(queue, Some(path.as_bytes()));
+        }
+        if self.get_http_request_header("x-add-trailer").is_some() {
+            self.add_http_request_trailer("x-added", "yes");
+        }
         let client = self
             .get_property(vec!["source", "address"])
             .and_then(|b| String::from_utf8(b).ok())
@@ -359,9 +383,17 @@ impl HttpContext for Request {
             .and_then(|v| String::from_utf8(v).ok())
             .unwrap_or_default();
                 self.set_http_response_header("x-plugin-count", Some(&count));
+        if let (Some(queued), _) = self.get_shared_data("queued") {
+            self.set_http_response_header("x-queued", Some(&String::from_utf8_lossy(&queued)));
+        }
         if let (Some(fetched), _) = self.get_shared_data("fetched") {
             self.set_http_response_header("x-fetched", Some(&String::from_utf8_lossy(&fetched)));
         }
+        Action::Continue
+    }
+
+    fn on_http_response_trailers(&mut self, _trailers: usize) -> Action {
+        self.set_http_response_trailer("x-plugin-trailer", Some("yes"));
         Action::Continue
     }
 

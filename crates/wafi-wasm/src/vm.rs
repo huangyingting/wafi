@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -60,6 +60,9 @@ pub struct Shared {
     pub timeout_ticks: u64,
     data: Mutex<SharedData>,
     queues: Mutex<Queues>,
+    /// Rung when a queue has items for its subscriber.
+    enqueued: tokio::sync::Notify,
+    instances: AtomicU64,
     metrics: Mutex<Vec<(i32, String)>>,
     in_flight: AtomicUsize,
     pub prom: PluginMetrics,
@@ -76,6 +79,10 @@ struct Queues {
     by_name: HashMap<String, u32>,
     items: HashMap<u32, std::collections::VecDeque<Vec<u8>>>,
     total_bytes: usize,
+    /// The instance that registered each queue last (`on_queue_ready`).
+    subscribers: HashMap<u32, u64>,
+    /// Items enqueued that the subscriber has not been told of.
+    ready: std::collections::BTreeMap<u32, usize>,
 }
 
 /// RAII lease tracking an in-flight outbound plugin HTTP/gRPC call.
@@ -114,10 +121,26 @@ impl Shared {
             timeout_ticks: (timeout.as_millis() as u64).max(1),
             data: Mutex::default(),
             queues: Mutex::default(),
+            enqueued: tokio::sync::Notify::new(),
+            instances: AtomicU64::new(0),
             metrics: Mutex::default(),
             in_flight: AtomicUsize::new(0),
             prom,
         })
+    }
+
+    /// Resolves once a queue has had items enqueued since the last time.
+    pub async fn queue_ready(&self) {
+        self.enqueued.notified().await;
+    }
+
+    /// The queues with news: (queue, its subscriber, items enqueued).
+    pub fn take_ready(&self) -> Vec<(u32, u64, usize)> {
+        let mut queues = self.queues.lock().unwrap();
+        std::mem::take(&mut queues.ready)
+            .into_iter()
+            .filter_map(|(queue, count)| Some((queue, *queues.subscribers.get(&queue)?, count)))
+            .collect()
     }
 
     fn try_acquire_in_flight(self: &Arc<Self>) -> Option<InFlightGuard> {
@@ -318,6 +341,8 @@ impl Ctx {
 pub struct Host {
     limits: StoreLimits,
     shared: Arc<Shared>,
+    /// Which of the plugin's instances this is, across replacements.
+    instance: u64,
     effective: u32,
     pub contexts: HashMap<u32, Ctx>,
     pub tick: Option<Duration>,
@@ -370,6 +395,7 @@ impl Vm {
                 .memories(1)
                 .build(),
             shared: shared.clone(),
+            instance: shared.instances.fetch_add(1, Ordering::Relaxed),
             effective: ROOT,
             contexts: HashMap::new(),
             tick: None,
@@ -501,6 +527,16 @@ impl Vm {
 
     pub fn ctx(&mut self, context: u32) -> Option<&mut Ctx> {
         self.store.data_mut().contexts.get_mut(&context)
+    }
+
+    pub fn instance_id(&self) -> u64 {
+        self.store.data().instance
+    }
+
+    pub fn queue_ready(&mut self, queue: u32) -> anyhow::Result<()> {
+        let root = self.root;
+        self.callback(root, "proxy_on_queue_ready", &[root as i32, queue as i32])
+            .map(|_| ())
     }
 
     pub fn tick(&mut self) -> anyhow::Result<()> {
@@ -815,6 +851,9 @@ fn define_host_functions(linker: &mut Linker<Host>) -> anyhow::Result<()> {
             if !headers_within_limit(&new) {
                 return Ok(status::INTERNAL_FAILURE);
             }
+            if kind == map::HTTP_REQUEST_TRAILERS && !new.is_empty() {
+                return Ok(status::UNIMPLEMENTED);
+            }
             match pairs_mut(caller.data_mut(), kind) {
                 Some(pairs) => {
                     *pairs = new;
@@ -850,6 +889,9 @@ fn define_host_functions(linker: &mut Linker<Host>) -> anyhow::Result<()> {
                 return Ok(status::BAD_ARGUMENT);
             };
             let key = String::from_utf8_lossy(&key).to_ascii_lowercase();
+            if kind == map::HTTP_REQUEST_TRAILERS {
+                return Ok(status::UNIMPLEMENTED);
+            }
             match pairs_mut(caller.data_mut(), kind) {
                 Some(pairs) => {
                     let mut removed_count = 0usize;
@@ -900,6 +942,9 @@ fn define_host_functions(linker: &mut Linker<Host>) -> anyhow::Result<()> {
                 return Ok(status::BAD_ARGUMENT);
             };
             let key = String::from_utf8_lossy(&key).to_ascii_lowercase();
+            if kind == map::HTTP_REQUEST_TRAILERS {
+                return Ok(status::UNIMPLEMENTED);
+            }
             match pairs_mut(caller.data_mut(), kind) {
                 Some(pairs) => {
                     let new_bytes = header_map_bytes(pairs)
@@ -1044,9 +1089,10 @@ fn define_host_functions(linker: &mut Linker<Host>) -> anyhow::Result<()> {
                 return Ok(status::INTERNAL_FAILURE);
             }
             let shared = caller.data().shared.clone();
+            let instance = caller.data().instance;
             let id = {
                 let mut queues = shared.queues.lock().unwrap();
-                if let Some(&id) = queues.by_name.get(&name) {
+                let id = if let Some(&id) = queues.by_name.get(&name) {
                     id
                 } else {
                     if queues.by_name.len() >= MAX_SHARED_QUEUES {
@@ -1056,7 +1102,9 @@ fn define_host_functions(linker: &mut Linker<Host>) -> anyhow::Result<()> {
                     queues.by_name.insert(name, id);
                     queues.items.entry(id).or_default();
                     id
-                }
+                };
+                queues.subscribers.insert(id, instance);
+                id
             };
             Ok(if write(&mut caller, ret_id, &id.to_le_bytes()) {
                 status::OK
@@ -1106,6 +1154,9 @@ fn define_host_functions(linker: &mut Linker<Host>) -> anyhow::Result<()> {
                 Some(q) if q.len() < MAX_SHARED_QUEUE_ITEMS => {
                     q.push_back(value);
                     queues.total_bytes = new_total;
+                    let ready = queues.ready.entry(id as u32).or_insert(0);
+                    *ready = (*ready + 1).min(MAX_SHARED_QUEUE_ITEMS);
+                    shared.enqueued.notify_one();
                     Ok(status::OK)
                 }
                 Some(_) => Ok(status::INTERNAL_FAILURE),

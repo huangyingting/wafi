@@ -448,6 +448,10 @@ impl Extension for Wasm {
     }
 
     fn spawn_tasks(&self) {
+        // on_queue_ready, for the instance that registered each queue.
+        for plugin in self.plugins.values() {
+            tokio::spawn(queue_task(plugin.clone()));
+        }
         // Answers to calls root contexts made (in on_vm_start, on_tick, ...).
         for plugin in self.plugins.values() {
             let Some(mut events) = plugin
@@ -502,6 +506,20 @@ impl Extension for Wasm {
                 }
             }
         });
+    }
+}
+
+/// Tell the subscribers of `plugin`'s shared queues what was enqueued, one
+/// callback an item.
+async fn queue_task(plugin: Arc<Plugin>) {
+    loop {
+        plugin.shared.queue_ready().await;
+        for (queue, subscriber, count) in plugin.shared.take_ready() {
+            for _ in 0..count {
+                plugin.deliver_queue(queue, subscriber);
+                tokio::task::yield_now().await;
+            }
+        }
     }
 }
 
@@ -656,6 +674,25 @@ impl Plugin {
             "the plugin instance serving this request failed"
         );
         f(&mut slot.vm)
+    }
+
+    /// `proxy_on_queue_ready` in the root context of instance `subscriber`
+    /// (if it still lives).
+    fn deliver_queue(&self, queue: u32, subscriber: u64) {
+        for (i, slot) in self.slots.iter().enumerate() {
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.vm.instance_id() != subscriber || slot.vm.poisoned {
+                continue;
+            }
+            if let Err(e) = slot.vm.queue_ready(queue) {
+                tracing::warn!(plugin = %self.shared.name, error = %format!("{e:#}"), "plugin failed in on_queue_ready");
+            }
+            let root = slot.vm.root;
+            let sink = self.root_sink(i, slot.generation);
+            let handles = start_ops(&mut slot.vm, root, &self.client, &sink);
+            slot.track_root_ops(handles);
+            return;
+        }
     }
 
     /// Run a root-context callback and retain any newly spawned background
@@ -903,6 +940,21 @@ impl FilterStream for WasmStream {
         })
     }
 
+    fn response_trailers<'a>(
+        &'a mut self,
+        trailers: &'a mut HeaderMap,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            if self.failed {
+                return Ok(());
+            }
+            match self.trailers_phase(trailers).await {
+                Ok(()) => Ok(()),
+                Err(e) => self.fail(e).map(|_| ()),
+            }
+        })
+    }
+
     fn response_body(&mut self, chunk: Bytes, end: bool) -> BoxFuture<'_, anyhow::Result<Bytes>> {
         Box::pin(async move {
             {
@@ -1027,6 +1079,34 @@ impl WasmStream {
         })?;
         apply_response(parts, &pairs)?;
         Ok(None)
+    }
+
+    async fn trailers_phase(&mut self, trailers: &mut HeaderMap) -> anyhow::Result<()> {
+        let pairs = header_pairs(trailers);
+        let count = pairs.len() as i32;
+        self.d.with(|vm, ctx| {
+            if let Some(c) = vm.ctx(ctx) {
+                c.response_trailers = pairs;
+            }
+            Ok(())
+        })?;
+        match self
+            .d
+            .phase("proxy_on_response_trailers", [count, 0])
+            .await?
+        {
+            Outcome::Respond(_) => bail!("the plugin answered after the response had started"),
+            Outcome::Close => bail!("the plugin reset the response"),
+            Outcome::Continue => {}
+        }
+        let pairs = self.d.with(|vm, ctx| {
+            Ok(vm
+                .ctx(ctx)
+                .map(|c| std::mem::take(&mut c.response_trailers))
+                .unwrap_or_default())
+        })?;
+        *trailers = build_headers(&pairs)?;
+        Ok(())
     }
 
     /// The held data (with the new chunk) to the plugin: it lets it go on,
@@ -1254,6 +1334,9 @@ impl Drop for Driver {
         });
     }
 }
+
+/// The longest answer to an HTTP call a plugin gets.
+const MAX_CALL_BODY: usize = 1024 * 1024;
 
 /// How long a request may wait on its plugin's calls.
 const MAX_WAIT: Duration = Duration::from_secs(60);
@@ -1713,13 +1796,19 @@ async fn execute(client: &wafi_http::client::Client, call: Call) -> CallResponse
         response.status().as_str().as_bytes().to_vec(),
     )];
     headers.extend(header_pairs(response.headers()));
-    // Answers are for decisions, not downloads.
+    // Answers are for decisions, not downloads: a longer one, or one cut
+    // off, fails the call rather than reaching the plugin in part.
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
     use wafi_common::future::StreamExt;
-    while let Some(Ok(chunk)) = stream.next().await {
-        if body.len() + chunk.len() > 1024 * 1024 {
-            break;
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            tracing::warn!(%path, "plugin call failed: its answer broke off");
+            return CallResponse::default();
+        };
+        if body.len() + chunk.len() > MAX_CALL_BODY {
+            tracing::warn!(%path, limit = MAX_CALL_BODY, "plugin call failed: its answer is too long");
+            return CallResponse::default();
         }
         body.extend_from_slice(&chunk);
     }

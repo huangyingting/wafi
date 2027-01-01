@@ -1679,7 +1679,8 @@ plugins = []                      # none here
   * rewrite the request (headers, `:path`, `:method`, body); a new path
     goes to the upstream of the route the edge guard resolved (routes are
     not resolved again);
-  * answer it itself (`send_http_response`);
+  * answer it itself (`send_http_response`); that response goes through
+    the response callbacks of this plugin and those before it, as in Envoy;
     * pause it while it calls an upstream: HTTP (`dispatch_http_call`), or
     gRPC (`dispatch_grpc_call`, `open_grpc_stream`), for services such as
     Envoy's external authorization or rate limit protocol;
@@ -1698,7 +1699,8 @@ plugins = []                      # none here
     reads them whole anyway.
   * Response bodies stream: the plugin gets each chunk as it arrives and
     may change it, so event streams and LLM completions keep streaming. The
-    response's trailers (gRPC's `grpc-status`) follow the body.
+    response's trailers (gRPC's `grpc-status`) follow the body, through
+    `on_response_trailers` for plugins with `response_body = true`.
   * A plugin that needs the whole body pauses until the last chunk, as in
     Envoy. The data held back is capped at 16 MiB.
   * Once the response has started, a plugin can no longer replace it: an
@@ -1706,7 +1708,9 @@ plugins = []                      # none here
 * **What plugins get.** Request properties (`source.address`,
   `request.path`, `request.id`, ...; `wafi.site` and `wafi.principal` for
   the authenticated caller), shared data with compare-and-swap, shared
-  queues, ticks, and metrics, exported as `wafi_gateway_plugin_*{plugin,name}`.
+  queues (`on_queue_ready` in the root context of the instance that
+  registered the queue last), ticks, and metrics, exported as
+  `wafi_gateway_plugin_*{plugin,name}`.
 * **The sandbox.**
   * No files, environment or sockets: WASI with nothing granted, and output
     goes to the log.
@@ -1721,6 +1725,8 @@ plugins = []                      # none here
   * HTTP and gRPC calls go only to the configured `upstreams`. gRPC speaks
     HTTP/2: h2c for `http://` upstreams, TLS with the system's roots for
     `https://`.
+  * An HTTP call whose answer is over 1 MiB, or breaks off, fails (the
+    plugin gets no headers).
   * Messages are bytes the plugin encodes, usually protobuf.
   * Unary calls get one answer or a status, streams get every message, and
     deadlines are enforced.
@@ -1732,8 +1738,10 @@ plugins = []                      # none here
   (for example until a message is complete) or answer by closing the
   connection. UDP proxies run no plugins (the ABI has no datagram
   callbacks).
-* **Not supported.** Foreign functions (Envoy-specific extensions): a plugin
-  that calls one fails; it is not given a fake answer. Fetching modules
+* **Not supported.** Request trailers: on sites with plugins none are passed
+  on, `on_request_trailers` is not called, and a plugin that adds one fails.
+  Foreign functions (Envoy-specific extensions): a plugin that calls one
+  fails; it is not given a fake answer. Fetching modules
   from an OCI registry: the gateway loads local files, pinned by `sha256`.
   Shared data and queues are per gateway process (as in Envoy).
 

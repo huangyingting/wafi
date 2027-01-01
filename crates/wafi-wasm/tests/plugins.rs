@@ -82,10 +82,11 @@ async fn ticket_service() -> SocketAddr {
     let check = |wafi_http::router::Query(q): wafi_http::router::Query<
         std::collections::HashMap<String, String>,
     >| async move {
-        if q.get("ticket").map(String::as_str) == Some("good") {
-            (wafi_http_types::StatusCode::OK, "alice")
-        } else {
-            (wafi_http_types::StatusCode::FORBIDDEN, "no")
+        match q.get("ticket").map(String::as_str) {
+            Some("good") => (wafi_http_types::StatusCode::OK, "alice".to_string()),
+            // Longer than a plugin is given: the call fails.
+            Some("huge") => (wafi_http_types::StatusCode::OK, "x".repeat((1 << 20) + 1)),
+            _ => (wafi_http_types::StatusCode::FORBIDDEN, "no".to_string()),
         }
     };
     serve(wafi_http::router::Router::new().route("/check", wafi_http::router::get(check))).await
@@ -146,6 +147,8 @@ async fn sdk_plugin_filters_requests_and_responses() {
     let resp = gw.get("/blocked/x").send().await.unwrap();
     assert_eq!(resp.status(), 403);
     assert_eq!(resp.headers()["x-denied-by"], "plugin");
+    // The plugin's own answer goes through its response callbacks.
+    assert_eq!(resp.headers()["x-plugin-response"], "yes");
     assert_eq!(resp.text().await.unwrap(), "denied by plugin");
     assert!(seen.lock().unwrap().is_empty());
 
@@ -201,12 +204,19 @@ async fn sdk_plugin_filters_requests_and_responses() {
         .unwrap();
     assert_eq!(resp.status(), 401);
     assert_eq!(resp.headers()["x-denied-by"], "plugin-auth");
+    let resp = gw
+        .get("/private")
+        .header("x-ticket", "huge")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401, "a cut answer must not decide");
 
     // Its metric is exported.
     let metrics = gw.gw.render_metrics();
     assert!(
         metrics.contains(
-            "wafi_gateway_plugin_counter_total{name=\"plugin_requests\",plugin=\"test\"} 5"
+            "wafi_gateway_plugin_counter_total{name=\"plugin_requests\",plugin=\"test\"} 6"
         ),
         "{metrics}"
     );
@@ -782,6 +792,38 @@ async fn root_contexts_make_calls_on_their_own() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert_eq!(fetched.as_deref(), Some("version-7"));
+}
+
+#[tokio::test]
+async fn queues_tell_their_subscriber_and_request_trailers_cannot_be_added() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let up = upstream(seen.clone()).await;
+    let section = format!(
+        "[[plugins]]\nname = \"test\"\nfile = \"{}\"\ninstances = 2\nconfiguration = \"queue=yes\"\n",
+        sdk_plugin().display()
+    );
+    let gw = gateway(&section, "[\"test\"]", up).await;
+    // Each request enqueues its path; `on_queue_ready` shares what it got.
+    let mut queued = None;
+    for _ in 0..40 {
+        let resp = gw.get("/job").send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        if let Some(v) = resp.headers().get("x-queued") {
+            queued = Some(v.to_str().unwrap().to_string());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(queued.as_deref(), Some("/job"));
+
+    // Request trailers are not passed on, so adding one is refused.
+    let resp = gw
+        .get("/t")
+        .header("x-add-trailer", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 500);
 }
 
 /// Echoes each line as it arrives; records what it received.

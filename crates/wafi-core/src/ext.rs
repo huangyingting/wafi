@@ -381,6 +381,14 @@ pub trait FilterStream: Send {
     fn response_body(&mut self, chunk: Bytes, _end: bool) -> BoxFuture<'_, anyhow::Result<Bytes>> {
         Box::pin(async move { Ok(chunk) })
     }
+    /// The response's trailers, after the end of its body (filters that
+    /// want the body; only when it has trailers).
+    fn response_trailers<'a>(
+        &'a mut self,
+        _trailers: &'a mut wafi_http_types::HeaderMap,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// A filter of TCP connections (a layer-4 plugin).

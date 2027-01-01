@@ -144,6 +144,8 @@ struct Outcome {
     messages: Vec<String>,
     status: Option<String>,
     message: Option<String>,
+    /// The trailer a plugin added.
+    plugin: Option<String>,
     /// When the first message arrived, from the start of the call.
     first_at: Option<Duration>,
 }
@@ -191,6 +193,7 @@ async fn call(
                     messages: vec![],
                     status: None,
                     message: Some(e.to_string()),
+                    plugin: None,
                     first_at: None,
                 };
             }
@@ -203,6 +206,7 @@ async fn call(
             messages: vec![],
             status: header(&parts.headers, "grpc-status"),
             message: header(&parts.headers, "grpc-message"),
+            plugin: None,
             first_at: None,
         };
         let mut buffer = Vec::new();
@@ -217,6 +221,7 @@ async fn call(
         if let Ok(Some(trailers)) = body.trailers().await {
             out.status = header(&trailers, "grpc-status").or(out.status);
             out.message = header(&trailers, "grpc-message").or(out.message);
+            out.plugin = header(&trailers, "x-plugin-trailer");
         }
         out
     };
@@ -1154,6 +1159,8 @@ plugins = ["stream"]
         let out = call(gw.addr, host, "/test.Echo/Unary", &[b"hi"], none, &[]).await;
         assert_eq!(out.messages, [reply], "{host}: {out:?}");
         assert_eq!(out.status.as_deref(), Some("0"), "{host}: {out:?}");
+        // `on_response_trailers` saw them and added its own.
+        assert_eq!(out.plugin.as_deref(), Some("yes"), "{host}: {out:?}");
         // A response without a body keeps the status in its headers.
         let out = call(gw.addr, host, "/test.Echo/Fail", &[b"x"], none, &[]).await;
         assert_eq!(out.status.as_deref(), Some("3"), "{host}: {out:?}");

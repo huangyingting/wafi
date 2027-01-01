@@ -181,13 +181,19 @@ body callback, for plugins with `request_body = true`, and count against
 `[edge] max_buffered_body_bytes` until the request is served (503 when that is
 full). Response bodies are
 handed over chunk by chunk as they stream, so event streams keep streaming
-unless the plugin pauses; the response's trailers follow the body.
+unless the plugin pauses. The response's trailers follow the body, through
+`proxy_on_response_trailers` for plugins with `response_body = true`.
+
+Request trailers are not supported: on a site with plugins the gateway passes
+none on (no plugin could judge them), `proxy_on_request_trailers` is not
+called, and writing to the request trailer map fails the plugin.
 
 ### Order, and the WAF re-check
 
 Request callbacks run in list order; response callbacks in reverse order. When
-a plugin answers a request itself, that answer goes straight to the client: no
-response callbacks run for it.
+a plugin answers a request itself, that answer goes through the response
+callbacks of that plugin and those before it (the ones that saw the request),
+as Envoy runs encoder filters on local replies.
 
 Plugins run after the WAF has judged the request head, so the gateway compares
 the head before and after the chain (`filters.rs`, `Watched`):
@@ -227,7 +233,7 @@ plugin's `upstreams`: the plugin chooses the path and headers, never the host.
 | Metric definitions (per plugin) | 1,000 |
 | Outbound calls | 32 open per request, 256 in flight per plugin |
 | HTTP call timeout | at most 60 s |
-| HTTP call response body handed to the plugin | first 1 MiB |
+| HTTP call response body handed to the plugin | 1 MiB (a longer answer fails the call) |
 | gRPC message | 4 MiB |
 | gRPC stream lifetime | 300 s |
 | Log line from `proxy_log` | 16 KiB |
@@ -257,6 +263,8 @@ The usual Proxy-Wasm header maps, buffers and properties (`request.path`,
 and `connection.requested_server_name`), plus two WaFi properties:
 `wafi.site` and `wafi.principal` (the authenticated caller). Shared data
 (with compare-and-swap) and shared queues are per gateway process.
+`proxy_on_queue_ready` is called once for each item enqueued, in the root
+context of the instance that registered the queue last.
 
 ## Configuration
 
@@ -354,12 +362,10 @@ Limitations:
 
 - Request bodies are buffered whole before a plugin sees them; there is no
   streaming request body.
-- A local response from a plugin skips all response callbacks, including those
-  of earlier plugins.
 - The shared pool can make a request wait for an instance that another request
   is using, and a slow callback occupies a runtime thread for up to
   `timeout_ms`.
-- HTTP call responses longer than 1 MiB are cut to that size.
+- No request trailer callbacks (request trailers are not passed on).
 - Shared data and queues are not shared between gateway processes and are lost
   on reload.
 - Modules are compiled again at every start and reload.
