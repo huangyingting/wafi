@@ -592,6 +592,9 @@ const EFFECTS: u16 = 1 << 7;
 const PRESET: u16 = 1 << 8;
 /// The operator captures groups (`@rx`, `@rxGlobal`).
 const GROUPS: u16 = 1 << 9;
+/// Every target is a `TX:key` read from the plan, none counted
+/// (`&TX:key`): a rule on keys the transaction does not hold tests nothing.
+const TX_KEYS: u16 = 1 << 10;
 
 /// What `ctl:ruleRemoveById` and `ctl:ruleRemoveByTag` check of a rule first.
 #[derive(Clone, Copy)]
@@ -653,6 +656,15 @@ impl PhaseHeads {
                 ),
             );
             set(PRESET, rule.preset.is_some());
+            set(
+                TX_KEYS,
+                plan.is_some_and(|plan| {
+                    !rule.variables.is_empty()
+                        && rule.variables.iter().enumerate().all(|(at, spec)| {
+                            !spec.count_mode && matches!(plan.target(at), TargetPlan::TxKey { .. })
+                        })
+                }),
+            );
             let start = gates.len();
             if let Some(plan) = plan {
                 gates.extend_from_slice(&plan.gates);
@@ -731,6 +743,12 @@ impl RuleHead {
     #[inline]
     pub(super) fn passable(&self) -> bool {
         self.has(PASSABLE)
+    }
+
+    /// Every target is a `TX:key` that is not counted.
+    #[inline]
+    pub(super) fn tx_keys(&self) -> bool {
+        self.has(TX_KEYS)
     }
 
     /// Whether the plan holds a shared comparison for some initial state.

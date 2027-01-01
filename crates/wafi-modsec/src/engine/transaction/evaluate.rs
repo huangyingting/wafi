@@ -334,7 +334,11 @@ impl Transaction {
                 if let Some(planned) = planned.filter(|planned| {
                     planned.head.passable() && !chain_state.in_chain && !self.widths.ungated
                 }) {
-                    first = self.first_target(rule, &planned, values);
+                    let unset = planned.head.tx_keys()
+                        && self.tx_keys_unset(planned.plan, rule.variables.len());
+                    if !unset {
+                        first = self.first_target(rule, &planned, values);
+                    }
                     if first.is_none() {
                         if head.is_chain() {
                             chain_state.reset();
@@ -1449,6 +1453,23 @@ impl Transaction {
             .gates
             .iter()
             .position(|gate| !self.rules_out_by_gate(rule, planned, gate, values))
+    }
+
+    /// Whether the transaction holds none of the keys of a rule whose targets
+    /// are all `TX:key`s ([`RuleHead::tx_keys`]): with no value, no operator
+    /// runs, a negated one included.
+    #[inline(never)]
+    fn tx_keys_unset(&self, plan: &RulePlan, targets: usize) -> bool {
+        (0..targets).all(|at| {
+            matches!(
+                plan.target(at),
+                TargetPlan::TxKey { lowered, positions, .. }
+                    if self
+                        .tx
+                        .values_at(lowered, positions.get(self.state).copied().flatten())
+                        .is_empty()
+            )
+        })
     }
 
     /// [`rules_out_by_gate`](Self::rules_out_by_gate), by what the phase
