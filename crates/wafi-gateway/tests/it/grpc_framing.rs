@@ -875,3 +875,21 @@ async fn a_blocking_waf_judges_large_messages_the_api_protection_only_observes()
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// The call's deadline also holds while its first message is still
+/// arriving, however steadily the bytes come.
+#[tokio::test]
+async fn a_first_message_that_trickles_ends_at_the_deadline() {
+    let up = upstream(Arc::default()).await;
+    let (gw, _dir) = gateway("block", up).await;
+    let whole = frame(0, &message(&[b'a'; 64]));
+    let chunks: Vec<Vec<u8>> = whole.iter().take(12).map(|&b| vec![b]).collect();
+    let status = call_paced(
+        gw,
+        &chunks,
+        &[("grpc-timeout", b"1S")],
+        Duration::from_millis(250),
+    )
+    .await;
+    assert_eq!(status.as_deref(), Some("4"));
+}

@@ -146,6 +146,9 @@ fn test_redis(dir: &std::path::Path, url: String) -> RedisConfig {
         dir.join("redis.pass")
     });
     RedisConfig {
+        ca_file: None,
+        cert_file: None,
+        key_file: None,
         url,
         password_file,
         sentinel_password_file: None,
