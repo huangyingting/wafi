@@ -10,7 +10,7 @@ use wafi_http::router::Request;
 use wafi_http::router::Response;
 use wafi_http_types::StatusCode;
 
-use super::body_checks::body_phase;
+use super::body_checks::{Reported, body_phase};
 use super::headers::{
     add_credentials, client_span, forwarded_prefix, prepare, sign_origin, upstream_headers,
 };
@@ -20,6 +20,18 @@ use crate::security::RequestContext;
 use crate::security::audit::SecurityEvent;
 use crate::sites::{ProxyRoute, Site};
 use crate::waf::Mode;
+
+/// A message refused by the WAF's rules, as the refusal of its call.
+const WAF_RULE: &str = "waf";
+
+/// The WAF's body phase for the messages that stream after the call's first:
+/// its request head, and what judges it.
+struct LaterMessages {
+    waf: Arc<crate::waf::Waf>,
+    mode: Mode,
+    head: wafi_http_types::request::Parts,
+    peer: SocketAddr,
+}
 
 /// A gRPC call: to the route's next upstream over HTTP/2, both ways
 /// streamed. A call is not retried elsewhere (its messages may be under
@@ -52,6 +64,10 @@ pub(super) async fn grpc(
             .extensions()
             .get::<crate::edge_guard::WafBodyPending>()
             .is_some();
+    // It judges every message of the call, reporting what they match once.
+    if waf_takes_values {
+        req.extensions_mut().insert(Reported::default());
+    }
     // Values are judged semantically only with the WAF's semantic rules on.
     let semantic = waf.is_some_and(|(w, _)| w.semantic);
     let mut waf_values: Vec<(String, String)> = Vec::new();
@@ -383,6 +399,7 @@ pub(super) async fn grpc(
                         frames_inspected: usize,
                         fields_decoded: usize,
                         mem_permit: crate::bulkhead::MemoryPermit,
+                        later: Option<LaterMessages>,
                         pending: std::collections::VecDeque<Bytes>,
                         buf: bytes::BytesMut,
                         stream: S,
@@ -390,6 +407,18 @@ pub(super) async fn grpc(
                         done: bool,
                         streaming_refusal: Arc<std::sync::Mutex<Option<crate::api::GrpcRefusal>>>,
                     }
+                    let later = waf.filter(|_| waf_takes_values).map(|(waf, mode)| {
+                        let mut head = parts.clone();
+                        // The first messages' body phase goes on with the
+                        // head's transaction; each later one starts its own.
+                        head.extensions.remove::<crate::waf::PendingHead>();
+                        LaterMessages {
+                            waf: Arc::clone(waf),
+                            mode,
+                            head,
+                            peer,
+                        }
+                    });
                     let state = GrpcStreamState {
                         app: Arc::clone(app),
                         api: api.cloned(),
@@ -405,6 +434,7 @@ pub(super) async fn grpc(
                         frames_inspected,
                         fields_decoded,
                         mem_permit,
+                        later,
                         pending: verified_frames,
                         buf,
                         stream,
@@ -583,15 +613,34 @@ pub(super) async fn grpc(
                                             rem = &rem[take..];
                                             if st.buf.len() == frame_wire {
                                                 let frame = st.buf.split_to(frame_wire).freeze();
-                                                let (refusal, notice) = match guard
-                                                    .inspect_single_frame(
+                                                // The values for the WAF's
+                                                // rules, as well as the guard's
+                                                // own verdict on them.
+                                                let mut values = Vec::new();
+                                                let judged = guard
+                                                    .extract_single_frame(
                                                         &st.req_path,
                                                         st.grpc_encoding.as_deref(),
-                                                        compressed,
-                                                        &frame[5..],
+                                                        (compressed, &frame[5..]),
                                                         &mut st.frames_inspected,
                                                         &mut st.fields_decoded,
-                                                    ) {
+                                                    )
+                                                    .and_then(|report| {
+                                                        if st.later.is_some() {
+                                                            values = report
+                                                                .values
+                                                                .iter()
+                                                                .map(|v| {
+                                                                    (
+                                                                        v.name.clone(),
+                                                                        v.value.clone(),
+                                                                    )
+                                                                })
+                                                                .collect();
+                                                        }
+                                                        guard.judge(report)
+                                                    });
+                                                let (refusal, notice) = match judged {
                                                     Ok((_, notice)) => (notice, true),
                                                     Err(refusal) => (Some(refusal), false),
                                                 };
@@ -615,6 +664,44 @@ pub(super) async fn grpc(
                                                         .refused(event, st.ip, false)
                                                         .await;
                                                     if block {
+                                                        let msg = refusal.message.clone();
+                                                        *st.streaming_refusal.lock().unwrap() =
+                                                            Some(refusal);
+                                                        st.done = true;
+                                                        return Some((
+                                                            Err(wafi_http::Error::new(
+                                                                std::io::Error::other(msg),
+                                                            )),
+                                                            st,
+                                                        ));
+                                                    }
+                                                }
+                                                if let Some(later) = &st.later
+                                                    && !values.is_empty()
+                                                {
+                                                    let values: crate::waf::ProtocolValues =
+                                                        values.into();
+                                                    if Box::pin(body_phase(
+                                                        &st.app,
+                                                        &st.ctx,
+                                                        &later.waf,
+                                                        later.mode,
+                                                        &later.head,
+                                                        later.peer,
+                                                        (b"", Some(&values)),
+                                                    ))
+                                                    .await
+                                                    .is_some()
+                                                    {
+                                                        let refusal = crate::api::GrpcRefusal {
+                                                            rule: WAF_RULE.into(),
+                                                            grpc_status: code::PERMISSION_DENIED,
+                                                            message:
+                                                                "request blocked by security policy"
+                                                                    .into(),
+                                                            service: None,
+                                                            method: None,
+                                                        };
                                                         let msg = refusal.message.clone();
                                                         *st.streaming_refusal.lock().unwrap() =
                                                             Some(refusal);
@@ -841,7 +928,11 @@ pub(super) async fn grpc(
         }
         Err((status, message, upstream_failed)) => {
             if let Some(refusal) = streaming_refusal.lock().unwrap().take() {
-                log.finish(app, site, 200, Some(&upstream.base), "rejected:api_grpc");
+                let outcome = match refusal.rule.as_str() {
+                    WAF_RULE => "rejected:waf",
+                    _ => "rejected:api_grpc",
+                };
+                log.finish(app, site, 200, Some(&upstream.base), outcome);
                 return error(refusal.grpc_status, &refusal.message);
             }
             if upstream_failed {

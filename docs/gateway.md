@@ -4454,13 +4454,16 @@ written as clients send the paths. Below, `api.bola` and the like stand for
   `deny_methods`), and with `descriptor_set` (a compiled `.pb`
   FileDescriptorSet) refuses unknown methods and fields and wrong wire
   types; without one it reads the wire format and finds text fields by
-  their UTF-8. Refusals are gRPC statuses. The text fields of the messages
-  read before the request is forwarded go to the WAF's body phase as
-  `GRPC_FIELDS` (key the field path), inspected by the semantic rules as
-  GraphQL values are. Messages that stream after that are judged by the
-  guard itself with the semantic engine, when `[waf] semantic` is on: a
-  finding is refused per `api.grpc`'s `mode`, an incomplete inspection is a
-  detect-mode notice (`grpc.semantic_incomplete`).
+  their UTF-8. Refusals are gRPC statuses. Where the WAF is on, the text
+  fields of every message go to its body phase as `GRPC_FIELDS` (key the
+  field path), with the call's request head, and its rules judge them as
+  GraphQL values are: the messages read before the request is forwarded
+  together, each later one by itself, and a refused message ends the call.
+  What later messages match without being refused is reported once per set
+  of rules (at most 64 for a call). Messages that stream after the first are
+  also judged by the guard itself with the semantic engine: a finding is
+  refused per `api.grpc`'s `mode`, an incomplete inspection is a detect-mode
+  notice (`grpc.semantic_incomplete`).
 - **Per-deviation modes (`api.policy`)**: each kind of contract deviation
   can have its own mode (`off`, `detect` or `block`): `unknown_endpoint`,
   `deprecated_or_zombie`, `auth_violation`, `bfla_scope_violation`,

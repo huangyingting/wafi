@@ -389,7 +389,7 @@ impl GrpcGuard {
     /// structural budget) refuses; an incomplete inspection (#158) is the
     /// notice beside `Ok`, recorded in `detect` mode and never blocking
     /// alone.
-    fn judge(&self, report: GrpcReport) -> Judged {
+    pub(crate) fn judge(&self, report: GrpcReport) -> Judged {
         let operator = &self.semantic;
         let values = report
             .values

@@ -8,6 +8,7 @@
 use std::io::Write;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::net::TcpListener;
@@ -96,6 +97,11 @@ async fn gateway_with(
         ),
     )
     .unwrap();
+    std::fs::write(
+        dir.join("rules.conf"),
+        "SecRule GRPC_FIELDS \"@contains wafi-test-marker\" \"id:1000001,phase:2,deny,status:403\"\n",
+    )
+    .unwrap();
     let text = format!(
         r#"
 admin_token_file = "/unused"
@@ -104,9 +110,11 @@ max_body_bytes = 65536
 
 [waf]
 semantic = true
+rules = ["{dir}/rules.conf"]
 
 [security]
 policy_file = "{dir}/policy.toml"
+audit_log = "{dir}/audit.jsonl"
 
 [[sites]]
 name = "grpc"
@@ -130,6 +138,16 @@ grpc = true
 /// A call with a raw request body sent in `chunks`; the gRPC status the
 /// gateway (or upstream) answered.
 async fn call(addr: SocketAddr, chunks: &[Vec<u8>], headers: &[(&str, &[u8])]) -> Option<String> {
+    call_paced(addr, chunks, headers, Duration::ZERO).await
+}
+
+/// [`call`] with a pause after each chunk, so that each is read on its own.
+async fn call_paced(
+    addr: SocketAddr,
+    chunks: &[Vec<u8>],
+    headers: &[(&str, &[u8])],
+    pause: Duration,
+) -> Option<String> {
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
     let (client, connection) = h2::client::handshake(tcp).await.unwrap();
     tokio::spawn(connection);
@@ -145,6 +163,7 @@ async fn call(addr: SocketAddr, chunks: &[Vec<u8>], headers: &[(&str, &[u8])]) -
         .unwrap();
     for c in chunks {
         let _ = send.send_data(Bytes::copy_from_slice(c), false);
+        tokio::time::sleep(pause).await;
     }
     let _ = send.send_data(Bytes::new(), true);
     let response = response.await.ok()?;
@@ -438,4 +457,37 @@ async fn an_unreachable_upstream_is_unavailable() {
     let (gw, _dir) = gateway("block", dead).await;
     let status = call(gw, &[frame(0, &message(b"hello"))], &[]).await;
     assert_eq!(status.as_deref(), Some("14"), "UNAVAILABLE");
+}
+
+#[tokio::test]
+async fn the_waf_rules_judge_every_message_of_a_stream() {
+    const MARKER: &[u8] = b"wafi-test-marker";
+    let clean = frame(0, &message(b"hello"));
+    let marked = frame(0, &message(MARKER));
+    let pause = Duration::from_millis(100);
+    for (mode, status, reaches) in [("block", "7", false), ("detect", "0", true)] {
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let up = upstream(bodies.clone()).await;
+        let (gw, dir) = gateway(mode, up).await;
+        let first = call(gw, std::slice::from_ref(&marked), &[]).await;
+        assert_eq!(first.as_deref(), Some(status), "{mode}");
+        let stream = [clean.clone(), clean.clone(), marked.clone(), marked.clone()];
+        let later = call_paced(gw, &stream, &[], pause).await;
+        assert_eq!(later.as_deref(), Some(status), "{mode}");
+        tokio::time::sleep(pause).await;
+        let reached = bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b.windows(MARKER.len()).any(|w| w == MARKER));
+        assert_eq!(reached, reaches, "{mode}");
+        // One audit event per call, however many of its messages match.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap_or_default();
+        let events = audit
+            .lines()
+            .filter(|l| l.contains("\"source\":\"waf\""))
+            .count();
+        assert_eq!(events, 2, "{mode}: {audit}");
+    }
 }

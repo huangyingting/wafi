@@ -1,8 +1,9 @@
 //! The checks of a request body (the WAF's body phase, the antivirus, the
 //! API description), its decoding, and where the WAF's inspection runs.
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use wafi_http::router::Response;
@@ -15,6 +16,23 @@ use crate::security::RequestContext;
 use crate::security::audit::SecurityEvent;
 use crate::sites::Site;
 use crate::waf::{Mode, RequestHead};
+
+/// What a gRPC call's messages were already reported for, shared by their
+/// body phases: a verdict with the same rules again, that refuses nothing, is
+/// not reported again.
+#[derive(Clone, Default)]
+pub(super) struct Reported(Arc<Mutex<BTreeSet<String>>>);
+
+/// The most verdicts reported for one call.
+const MAX_REPORTS: usize = 64;
+
+impl Reported {
+    /// Note a verdict by its rules; whether it is not to be reported.
+    fn repeats(&self, rules: &[String]) -> bool {
+        let mut seen = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        seen.len() >= MAX_REPORTS || !seen.insert(rules.join(","))
+    }
+}
 
 /// The WAF's body phase (with every earlier phase) for a request: the
 /// denial, when it is refused.
@@ -70,6 +88,12 @@ pub(super) async fn body_phase(
         Ok(verdict) => verdict?,
         Err(crate::compute::Busy(_)) => return waf_busy(app, mode),
     };
+    if let Some(reported) = parts.extensions.get::<Reported>()
+        && reported.repeats(&verdict.rules)
+        && (mode != Mode::Block || verdict.detect_only)
+    {
+        return None;
+    }
     let (tag, denial) = crate::edge_guard::waf_verdict(
         app,
         ctx,
