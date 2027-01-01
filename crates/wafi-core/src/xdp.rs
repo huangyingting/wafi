@@ -13,7 +13,8 @@
 //! process stops, for any reason, the filter is gone and traffic flows as
 //! without it.
 
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -97,14 +98,18 @@ fn source_of(cidr: &str) -> Option<Source> {
 /// What the gateway enforces in the driver.
 #[derive(Default, Clone, Debug, PartialEq)]
 struct Enforcement {
-    bans: Prefixes,
+    bans: Bans,
+    /// The age of the newest ban (a later ban has a greater one).
+    newest: u64,
     /// Throttled sources and their new connections per second.
-    throttles: std::collections::HashMap<Source, u32>,
+    throttles: HashMap<Source, u32>,
     syn_factor: f64,
 }
 
 fn parse_enforcement(body: &wafi_common::json::Value) -> Enforcement {
-    let mut bans = Prefixes::default();
+    let mut bans = Bans::default();
+    let mut newest = 0;
+    // The gateway lists its bans oldest first.
     for cidr in body["bans"]
         .as_array()
         .into_iter()
@@ -112,7 +117,10 @@ fn parse_enforcement(body: &wafi_common::json::Value) -> Enforcement {
         .filter_map(|c| c.as_str())
     {
         if let Ok(net) = cidr.parse::<wafi_common::cidr::IpNet>() {
-            add(&mut bans, net);
+            newest += 1;
+            let (v4, v6) = one(net);
+            bans.0.extend(v4.into_iter().map(|e| (e, newest)));
+            bans.1.extend(v6.into_iter().map(|e| (e, newest)));
         }
     }
     let throttles = body["throttles"]
@@ -130,6 +138,7 @@ fn parse_enforcement(body: &wafi_common::json::Value) -> Enforcement {
         .collect();
     Enforcement {
         bans,
+        newest,
         throttles,
         syn_factor: body["syn_factor"].as_f64().unwrap_or(1.0).clamp(0.01, 1.0),
     }
@@ -161,10 +170,29 @@ struct Settings {
 // SAFETY: plain integers, the layout of `struct config` in xdp_guard.c.
 unsafe impl aya::Pod for Settings {}
 
+/// A prefix as a table holds it: the network's address and length.
+type Prefix<const N: usize> = ([u8; N], u32);
+
+/// A kernel prefix map's writes (a trait, so that a full one can be tested).
+trait Trie<const N: usize> {
+    fn put(&mut self, entry: Prefix<N>) -> anyhow::Result<()>;
+    fn del(&mut self, entry: Prefix<N>);
+}
+
+impl<const N: usize> Trie<N> for LpmTrie<MapData, [u8; N], u8> {
+    fn put(&mut self, entry: Prefix<N>) -> anyhow::Result<()> {
+        Ok(self.insert(&Key::new(entry.1, entry.0), &1, 0)?)
+    }
+
+    fn del(&mut self, entry: Prefix<N>) {
+        let _ = self.remove(&Key::new(entry.1, entry.0));
+    }
+}
+
 /// One prefix table (IPv4 or IPv6) and what this process put in it.
-struct Table<const N: usize> {
-    map: LpmTrie<MapData, [u8; N], u8>,
-    entries: HashSet<([u8; N], u32)>,
+struct Table<const N: usize, M = LpmTrie<MapData, [u8; N], u8>> {
+    map: M,
+    entries: HashSet<Prefix<N>>,
 }
 
 impl<const N: usize> Table<N> {
@@ -174,42 +202,155 @@ impl<const N: usize> Table<N> {
             entries: HashSet::new(),
         })
     }
+}
 
-    fn insert(&mut self, entry: ([u8; N], u32)) -> anyhow::Result<bool> {
-        if self.entries.contains(&entry) {
-            return Ok(false);
+impl<const N: usize, M: Trie<N>> Table<N, M> {
+    fn insert(&mut self, entry: Prefix<N>) -> anyhow::Result<()> {
+        if !self.entries.contains(&entry) {
+            self.map.put(entry)?;
+            self.entries.insert(entry);
         }
-        self.map.insert(&Key::new(entry.1, entry.0), &1, 0)?;
-        self.entries.insert(entry);
-        Ok(true)
+        Ok(())
     }
 
-    fn remove(&mut self, entry: &([u8; N], u32)) -> bool {
-        if !self.entries.remove(entry) {
-            return false;
+    fn remove(&mut self, entry: &Prefix<N>) {
+        if self.entries.remove(entry) {
+            self.map.del(*entry);
         }
-        let _ = self.map.remove(&Key::new(entry.1, entry.0));
-        true
     }
 
-    /// Make the table hold exactly `wanted`.
-    fn sync(&mut self, wanted: &HashSet<([u8; N], u32)>) -> anyhow::Result<(usize, usize)> {
-        let (mut added, mut removed) = (0, 0);
-        for entry in wanted.difference(&self.entries.clone()) {
-            self.map.insert(&Key::new(entry.1, entry.0), &1, 0)?;
-            self.entries.insert(*entry);
-            added += 1;
+    /// Make the table hold `bans` (each with its age) and `listed`, or, when
+    /// the map refuses more, as much of them as it takes: bans before listed
+    /// prefixes, newer bans before older ones.
+    fn sync(&mut self, bans: &HashMap<Prefix<N>, u64>, listed: &HashSet<Prefix<N>>) -> Synced {
+        let rank = |e: &Prefix<N>| bans.get(e).map_or((false, 0), |age| (true, *age));
+        let stale: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|e| !bans.contains_key(*e) && !listed.contains(*e))
+            .copied()
+            .collect();
+        for entry in &stale {
+            self.remove(entry);
         }
-        for entry in self.entries.clone().difference(wanted) {
-            let _ = self.map.remove(&Key::new(entry.1, entry.0));
-            self.entries.remove(entry);
-            removed += 1;
+        let only_listed = || listed.iter().filter(|e| !bans.contains_key(*e));
+        let mut missing: Vec<_> = bans
+            .keys()
+            .chain(only_listed())
+            .filter(|e| !self.entries.contains(*e))
+            .copied()
+            .collect();
+        missing.sort_unstable_by_key(|e| Reverse(rank(e)));
+        let mut synced = Synced {
+            removed: stale.len(),
+            ..Synced::default()
+        };
+        // What may make room, the least important last.
+        let mut victims: Option<Vec<Prefix<N>>> = None;
+        for entry in missing {
+            if let Err(e) = self.insert(entry) {
+                synced.error.get_or_insert(e);
+                let victims = victims.get_or_insert_with(|| {
+                    let mut held: Vec<_> = self.entries.iter().copied().collect();
+                    held.sort_unstable_by_key(|e| Reverse(rank(e)));
+                    held
+                });
+                let Some(victim) = victims.pop().filter(|v| rank(v) < rank(&entry)) else {
+                    break;
+                };
+                self.remove(&victim);
+                if self.insert(entry).is_err() {
+                    break;
+                }
+            }
+            synced.added += 1;
         }
-        Ok((added, removed))
+        synced.dropped = bans.len() + only_listed().count() - self.entries.len();
+        synced
     }
 }
 
-type Prefixes = (HashSet<([u8; 4], u32)>, HashSet<([u8; 16], u32)>);
+/// What a [`Table::sync`] did.
+#[derive(Default)]
+struct Synced {
+    added: usize,
+    removed: usize,
+    /// Entries wanted that the table does not hold.
+    dropped: usize,
+    /// The map's first refusal.
+    error: Option<anyhow::Error>,
+}
+
+/// A kernel map of throttled sources (a trait, as [`Trie`]).
+trait Rates {
+    fn put(&mut self, source: Source, rate: ThrottleRate) -> anyhow::Result<()>;
+    fn del(&mut self, source: Source);
+}
+
+impl Rates for BpfHashMap<MapData, Source, ThrottleRate> {
+    fn put(&mut self, source: Source, rate: ThrottleRate) -> anyhow::Result<()> {
+        Ok(self.insert(&source, &rate, 0)?)
+    }
+
+    fn del(&mut self, source: Source) {
+        let _ = self.remove(&source);
+    }
+}
+
+/// The throttle table and what this process put in it.
+struct Throttles<M = BpfHashMap<MapData, Source, ThrottleRate>> {
+    map: M,
+    rates: HashMap<Source, u32>,
+}
+
+impl<M: Rates> Throttles<M> {
+    fn set(&mut self, source: Source, per_second: u32) -> anyhow::Result<()> {
+        // A burst of two connections, then the rate.
+        let rate = ThrottleRate {
+            interval_ns: interval(per_second),
+            tolerance_ns: interval(per_second) * 2,
+        };
+        self.map.put(source, rate)?;
+        self.rates.insert(source, per_second);
+        Ok(())
+    }
+
+    fn remove(&mut self, source: &Source) {
+        if self.rates.remove(source).is_some() {
+            self.map.del(*source);
+        }
+    }
+
+    /// Make the table hold `wanted`, or as much of it as it takes (what it
+    /// holds already stays); the sources left out.
+    fn sync(&mut self, wanted: &HashMap<Source, u32>) -> usize {
+        let stale: Vec<_> = self
+            .rates
+            .keys()
+            .filter(|s| !wanted.contains_key(*s))
+            .copied()
+            .collect();
+        for source in &stale {
+            self.remove(source);
+        }
+        let mut full = false;
+        for (source, rate) in wanted {
+            let held = self.rates.get(source).copied();
+            if held == Some(*rate) || (held.is_none() && full) {
+                continue;
+            }
+            full |= self.set(*source, *rate).is_err() && held.is_none();
+        }
+        wanted
+            .keys()
+            .filter(|s| !self.rates.contains_key(*s))
+            .count()
+    }
+}
+
+type Prefixes = (HashSet<Prefix<4>>, HashSet<Prefix<16>>);
+/// Banned prefixes, each with its age.
+type Bans = (HashMap<Prefix<4>, u64>, HashMap<Prefix<16>, u64>);
 
 /// One prefix, as [`add`] files it.
 fn one(net: wafi_common::cidr::IpNet) -> Prefixes {
@@ -456,8 +597,7 @@ struct Kernel {
     open: HashSet<u16>,
     udp_ports: Array<MapData, u8>,
     udp_open: HashSet<u16>,
-    throttles: BpfHashMap<MapData, Source, ThrottleRate>,
-    throttled: std::collections::HashMap<Source, u32>,
+    throttles: Throttles,
     /// The SYN factor the settings were applied with.
     factor: f64,
 }
@@ -470,8 +610,12 @@ fn interval(per_second: u32) -> u64 {
 impl Kernel {
     /// The configuration, rates scaled by `factor` (the under-attack mode).
     fn apply(&mut self, applied: &Applied, factor: f64) -> anyhow::Result<()> {
-        self.allow4.sync(&applied.allowed.0)?;
-        self.allow6.sync(&applied.allowed.1)?;
+        // The configured sources have to fit: one left out could be denied.
+        let v4 = self.allow4.sync(&HashMap::new(), &applied.allowed.0);
+        let v6 = self.allow6.sync(&HashMap::new(), &applied.allowed.1);
+        if let Some(e) = v4.error.or(v6.error) {
+            return Err(e.context("filling the XDP allow list"));
+        }
         let s = &applied.settings;
         let scale = |ns: u64| (ns as f64 / factor.clamp(0.01, 1.0)) as u64;
         self.settings.set(
@@ -506,40 +650,6 @@ impl Kernel {
         self.udp_open = applied.udp_ports.clone();
         Ok(())
     }
-
-    fn throttle(&mut self, source: Source, per_second: u32) -> anyhow::Result<()> {
-        // A burst of two connections, then the rate.
-        let rate = ThrottleRate {
-            interval_ns: interval(per_second),
-            tolerance_ns: interval(per_second) * 2,
-        };
-        self.throttles.insert(&source, &rate, 0)?;
-        self.throttled.insert(source, per_second);
-        Ok(())
-    }
-
-    fn unthrottle(&mut self, source: &Source) {
-        if self.throttled.remove(source).is_some() {
-            let _ = self.throttles.remove(source);
-        }
-    }
-
-    /// Make the throttle table hold exactly `wanted`.
-    fn sync_throttles(
-        &mut self,
-        wanted: &std::collections::HashMap<Source, u32>,
-    ) -> anyhow::Result<()> {
-        let current = self.throttled.clone();
-        for source in current.keys().filter(|s| !wanted.contains_key(*s)) {
-            self.unthrottle(source);
-        }
-        for (source, rate) in wanted {
-            if current.get(source) != Some(rate) {
-                self.throttle(*source, *rate)?;
-            }
-        }
-        Ok(())
-    }
 }
 
 pub async fn run(path: &std::path::Path) -> anyhow::Result<()> {
@@ -564,8 +674,10 @@ pub async fn run(path: &std::path::Path) -> anyhow::Result<()> {
         open: HashSet::new(),
         udp_ports: Array::try_from(map(&mut ebpf, "udp_ports")?)?,
         udp_open: HashSet::new(),
-        throttles: BpfHashMap::try_from(map(&mut ebpf, "throttles")?)?,
-        throttled: std::collections::HashMap::new(),
+        throttles: Throttles {
+            map: BpfHashMap::try_from(map(&mut ebpf, "throttles")?)?,
+            rates: HashMap::new(),
+        },
         factor: 1.0,
     };
     let stats = map(&mut ebpf, "stats")?;
@@ -652,6 +764,8 @@ pub async fn run(path: &std::path::Path) -> anyhow::Result<()> {
     let mut snapshot_at: Option<std::time::Instant> = None;
     // Prefixes from IP sets and countries (not to be removed by an unban).
     let mut listed: Prefixes = Prefixes::default();
+    // Deny entries and throttles the tables had no room for.
+    let mut left_out = (0, 0);
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     loop {
@@ -784,20 +898,35 @@ pub async fn run(path: &std::path::Path) -> anyhow::Result<()> {
         }
         listed.0.extend(geo.0.iter().copied());
         listed.1.extend(geo.1.iter().copied());
-        let mut deny = listed.clone();
-        deny.0.extend(enforced.bans.0.iter().copied());
-        deny.1.extend(enforced.bans.1.iter().copied());
-        let (a4, r4) = kernel.deny4.sync(&deny.0)?;
-        let (a6, r6) = kernel.deny6.sync(&deny.1)?;
-        if a4 + r4 + a6 + r6 > 0 {
+        // A full table does not stop the guard: it stays attached with what
+        // fits.
+        let v4 = kernel.deny4.sync(&enforced.bans.0, &listed.0);
+        let v6 = kernel.deny6.sync(&enforced.bans.1, &listed.1);
+        let deny_entries = kernel.deny4.entries.len() + kernel.deny6.entries.len();
+        if v4.added + v4.removed + v6.added + v6.removed > 0 {
             tracing::info!(
-                added = a4 + a6,
-                removed = r4 + r6,
-                entries = deny.0.len() + deny.1.len(),
+                added = v4.added + v6.added,
+                removed = v4.removed + v6.removed,
+                entries = deny_entries,
                 "XDP deny list updated"
             );
         }
-        kernel.sync_throttles(&enforced.throttles)?;
+        let dropped = (
+            v4.dropped + v6.dropped,
+            kernel.throttles.sync(&enforced.throttles),
+        );
+        if dropped != left_out {
+            left_out = dropped;
+            if dropped != (0, 0) {
+                let error = v4.error.or(v6.error).map(|e| format!("{e:#}"));
+                tracing::warn!(
+                    deny_entries = dropped.0,
+                    throttles = dropped.1,
+                    error,
+                    "XDP: a table is full; entries are left out"
+                );
+            }
+        }
         set_factor(&mut kernel, &current, &mut enforced, None)?;
         if written.elapsed() >= Duration::from_secs(5) {
             written = std::time::Instant::now();
@@ -806,9 +935,11 @@ pub async fn run(path: &std::path::Path) -> anyhow::Result<()> {
                 "updated": wafi_common::util::unix_now(),
                 "mode": mode,
                 "streaming": streaming,
-                "deny_entries": deny.0.len() + deny.1.len(),
+                "deny_entries": deny_entries,
+                "deny_dropped": left_out.0,
+                "throttle_dropped": left_out.1,
                 "allow_entries": current.allowed.0.len() + current.allowed.1.len(),
-                "throttle_entries": kernel.throttled.len(),
+                "throttle_entries": kernel.throttles.rates.len(),
                 "counters": totals.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<wafi_common::json::Map>(),
             });
             if let Err(e) = write_stats(&xdp.stats_file, &state) {
@@ -863,13 +994,16 @@ fn apply_change(
         Some("ban") => {
             if let Some(net) = cidr() {
                 let p = one(net);
+                enforced.newest += 1;
+                // Recorded first: what a full table refuses now, the next
+                // sync makes room for.
                 for e in &p.0 {
-                    kernel.deny4.insert(*e)?;
-                    enforced.bans.0.insert(*e);
+                    enforced.bans.0.insert(*e, enforced.newest);
+                    let _ = kernel.deny4.insert(*e);
                 }
                 for e in &p.1 {
-                    kernel.deny6.insert(*e)?;
-                    enforced.bans.1.insert(*e);
+                    enforced.bans.1.insert(*e, enforced.newest);
+                    let _ = kernel.deny6.insert(*e);
                 }
                 tracing::debug!(%net, "XDP: ban applied");
             }
@@ -897,13 +1031,13 @@ fn apply_change(
                 change["connections_per_second"].as_u64(),
             ) {
                 let rate = rate.clamp(1, u32::MAX as u64) as u32;
-                kernel.throttle(source, rate)?;
                 enforced.throttles.insert(source, rate);
+                let _ = kernel.throttles.set(source, rate);
             }
         }
         Some("unthrottle") => {
             if let Some(source) = change["cidr"].as_str().and_then(source_of) {
-                kernel.unthrottle(&source);
+                kernel.throttles.remove(&source);
                 enforced.throttles.remove(&source);
             }
         }
@@ -962,6 +1096,14 @@ pub fn metrics(path: &std::path::Path) -> String {
         ("deny_entries", "Prefixes in the XDP deny list"),
         ("allow_entries", "Prefixes in the XDP allow list"),
         ("throttle_entries", "Sources throttled in the XDP guard"),
+        (
+            "deny_dropped",
+            "Deny prefixes left out of the full XDP table",
+        ),
+        (
+            "throttle_dropped",
+            "Throttles left out of the full XDP table",
+        ),
     ] {
         out.push_str(&format!(
             "# HELP wafi_gateway_xdp_{name} {help}\n# TYPE wafi_gateway_xdp_{name} gauge\nwafi_gateway_xdp_{name} {}\n",
@@ -1004,10 +1146,13 @@ mod tests {
             ],
             "syn_factor": 0.5,
         }));
-        assert!(e.bans.0.contains(&([198, 51, 100, 1], 32)));
-        assert!(e.bans.0.contains(&([203, 0, 113, 0], 24)));
+        assert!(e.bans.0.contains_key(&([198, 51, 100, 1], 32)));
+        assert!(e.bans.0.contains_key(&([203, 0, 113, 0], 24)));
         // IPv4-mapped networks match IPv4 packets.
-        assert!(e.bans.0.contains(&([192, 0, 2, 0], 24)));
+        assert!(e.bans.0.contains_key(&([192, 0, 2, 0], 24)));
+        // Later in the gateway's list is newer.
+        assert!(e.bans.0[&([203, 0, 113, 0], 24)] > e.bans.0[&([198, 51, 100, 1], 32)]);
+        assert_eq!(e.newest, 4);
         assert_eq!(e.bans.1.len(), 1);
         assert_eq!(e.throttles.len(), 2);
         let v4 = source_of("198.51.100.2/32").unwrap();
@@ -1021,6 +1166,95 @@ mod tests {
         assert_eq!(e.throttles[&v6], 1);
         assert_eq!(e.syn_factor, 0.5);
         assert_eq!(parse_enforcement(&json!({})).syn_factor, 1.0);
+    }
+
+    /// A map that holds `0` entries at most.
+    struct Small<K>(usize, HashSet<K>);
+
+    impl<K: std::hash::Hash + Eq + Copy> Small<K> {
+        fn add(&mut self, key: K) -> anyhow::Result<()> {
+            anyhow::ensure!(self.1.contains(&key) || self.1.len() < self.0, "map full");
+            self.1.insert(key);
+            Ok(())
+        }
+    }
+
+    impl Trie<4> for Small<Prefix<4>> {
+        fn put(&mut self, entry: Prefix<4>) -> anyhow::Result<()> {
+            self.add(entry)
+        }
+
+        fn del(&mut self, entry: Prefix<4>) {
+            self.1.remove(&entry);
+        }
+    }
+
+    impl Rates for Small<Source> {
+        fn put(&mut self, source: Source, _: ThrottleRate) -> anyhow::Result<()> {
+            self.add(source)
+        }
+
+        fn del(&mut self, source: Source) {
+            self.1.remove(&source);
+        }
+    }
+
+    fn host(i: u8) -> Prefix<4> {
+        ([192, 0, 2, i], 32)
+    }
+
+    /// More entries than a table holds must not end the guard: bans go in
+    /// before listed prefixes, and newer bans before older ones.
+    #[test]
+    fn a_full_table_keeps_what_fits() {
+        let mut table = Table {
+            map: Small(2, HashSet::new()),
+            entries: HashSet::new(),
+        };
+        let listed = HashSet::from([host(1), host(2), host(3)]);
+        let synced = table.sync(&HashMap::new(), &listed);
+        assert_eq!((table.entries.len(), synced.dropped), (2, 1));
+        assert!(synced.error.is_some());
+
+        // A ban displaces a listed prefix.
+        let mut bans = HashMap::from([(host(10), 1)]);
+        let synced = table.sync(&bans, &listed);
+        assert_eq!((synced.added, synced.dropped), (1, 2));
+        assert!(table.entries.contains(&host(10)));
+
+        // Newer bans displace the rest, then older bans.
+        bans.extend([(host(11), 2), (host(12), 3)]);
+        let synced = table.sync(&bans, &listed);
+        assert_eq!(table.entries, HashSet::from([host(11), host(12)]));
+        assert_eq!(synced.dropped, 4);
+        assert_eq!(table.entries, table.map.1);
+        // Nothing changes while nothing does.
+        let synced = table.sync(&bans, &listed);
+        assert_eq!((synced.added, synced.removed), (0, 0));
+
+        // Room again: all of it, nothing left out.
+        table.map.0 = 16;
+        let synced = table.sync(&bans, &listed);
+        assert_eq!((table.entries.len(), synced.dropped), (6, 0));
+    }
+
+    #[test]
+    fn a_full_throttle_table_keeps_what_fits() {
+        let source = |i: u8| source_of(&format!("192.0.2.{i}/32")).unwrap();
+        let mut throttles = Throttles {
+            map: Small(2, HashSet::new()),
+            rates: HashMap::new(),
+        };
+        let mut wanted: HashMap<_, _> = (1..=3).map(|i| (source(i), 5)).collect();
+        assert_eq!(throttles.sync(&wanted), 1);
+        // A held source's rate still changes.
+        for rate in wanted.values_mut() {
+            *rate = 1;
+        }
+        assert_eq!(throttles.sync(&wanted), 1);
+        assert!(throttles.rates.values().all(|r| *r == 1));
+        wanted.retain(|s, _| throttles.rates.contains_key(s));
+        assert_eq!(throttles.sync(&wanted), 0);
     }
 
     #[test]

@@ -4060,11 +4060,18 @@ sudo wafi-gateway xdp status      # passed, allowed, denied, syn_limited, syn,
   (`/admin/v1/security/geo_networks`). They are read again every 10
   minutes and on reload, and merged into the deny list (up to 262,144
   prefixes per family).
+* **Full tables.** The deny list and the throttle table (65,536 sources) keep
+  what fits and the filter stays attached: bans go in before listed prefixes,
+  newer bans before older ones, and throttles already held stay. What is left
+  out is logged and counted. The gateway still enforces its own bans and
+  throttles.
 * **Metrics.** The service writes its counters every 5 s to `stats_file`,
   and the gateway's `/metrics` shows them:
   * `wafi_gateway_xdp_packets_total{result}`;
   * `wafi_gateway_xdp_attached{mode}` (0 when the filter stopped);
-  * `wafi_gateway_xdp_deny_entries` and `wafi_gateway_xdp_allow_entries`.
+  * `wafi_gateway_xdp_deny_entries` and `wafi_gateway_xdp_allow_entries`;
+  * `wafi_gateway_xdp_deny_dropped` and `wafi_gateway_xdp_throttle_dropped`
+    (entries the full tables left out).
 * **Reload.** `systemctl reload wafi-xdp` (SIGHUP) reads the configuration
   again, and so does a check every 30 s. A broken configuration is
   ignored, keeping the current one. Allowed sources, rates, ports and
