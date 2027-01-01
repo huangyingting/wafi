@@ -28,6 +28,8 @@ wafi-grammar = { path = "../crates/wafi-grammar" }
 wafi-http = { path = "../crates/wafi-http" }
 wafi-http-types = { path = "../crates/wafi-http-types" }
 wafi-inspect = { path = "../crates/wafi-inspect" }
+wafi-llm = { path = "../crates/wafi-llm" }
+wafi-wasm = { path = "../crates/wafi-wasm" }
 wafi-mem = { path = "../crates/wafi-mem" }
 # The crate wafi-http-types replaces, for http_uri's differential check.
 http-orig = { package = "http", version = "=1.6.0" }
@@ -39,6 +41,27 @@ tokenizers = { version = "=0.23.2", default-features = false, features = ["unsta
 
 [profile.release]
 debug = 1
+
+[[bin]]
+name = "llm_guard_request"
+path = "fuzz_targets/llm_guard_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "llm_stream"
+path = "fuzz_targets/llm_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "plugin_abi"
+path = "fuzz_targets/plugin_abi.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "codecs"

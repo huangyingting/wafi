@@ -1,0 +1,1 @@
+{"model":"m","instructions":"WAFICANARY","input":[{"role":"user","content":[{"type":"input_text","text":"12345678"}]},{"type":"function_call_output","call_id":"c","output":"x"}]}

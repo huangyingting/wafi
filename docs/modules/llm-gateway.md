@@ -564,13 +564,13 @@ revision and verifies each file; `guard score` scores text from standard input.
 | unit tests in `crates/wafi-llm/src/` | routing, node choice, cache, usage, classifier queue |
 | `crates/wafi-gateway/tests/it/llm_*.rs`, `usage.rs` | end to end through the gateway |
 | `crates/wafi-classifier/tests/it/` | probabilities against PyTorch, token ids against Hugging Face (both need the model files), kernels against portable code, hostile safetensors and prompts |
+| `fuzz/fuzz_targets/llm_guard_request.rs`, `llm_stream.rs` | fuzzing of the guard's request walk and the stream filter: a blocked or redacted pattern never gets through |
 | `fuzz/fuzz_targets/tokenizer.rs`, `safetensors.rs`, `diff_tokenizer.rs` | fuzzing of the tokenizer and weights reader |
 | `crates/wafi-classifier/examples/` | kernel, batch, latency and load benchmarks |
 | `scripts/eval/llm/` | detection quality on public prompt sets and gateway load |
 
 Results: [component results](../performance/component-results.md) and
-[evaluation](../benchmarks/evaluation.md). There is no fuzz target for the
-guard's JSON walk or the stream filter.
+[evaluation](../benchmarks/evaluation.md).
 
 ## Industry comparison
 

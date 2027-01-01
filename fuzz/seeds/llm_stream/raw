@@ -1,0 +1,6 @@
+data: {"choices":[{"index":0,"delta":{"content":"WAFICANARY1234"}}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"5678"},"finish_reason":"stop"}]}
+
+data: [DONE]
+

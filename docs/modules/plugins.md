@@ -319,9 +319,10 @@ forbids by default; `install.sh` adds a drop-in when plugins are configured
 | `crates/wafi-wasm/tests/plugins.rs` | running gateway with a plugin built with the official Rust SDK (`tests/plugin`) and hand-written misbehaving ones: request and response filtering, streamed bodies, upstream restrictions, runaway plugins, route lists, WAF re-check, gRPC calls and streams, root-context calls, TCP filters |
 | `crates/wafi-gateway/tests/it/plugins.rs` | LLM completions streaming through plugins |
 | unit tests in `lib.rs` and `vm.rs` | upstream URL and path guards, host quotas |
+| `fuzz/fuzz_targets/plugin_abi.rs` | fuzzing of the header-map decoder |
 
-There is no fuzz target for the host functions or the header-map decoder, and no
-benchmark of the per-request cost of a plugin.
+There is no fuzz target for the host functions as a whole, and no benchmark of
+the per-request cost of a plugin.
 
 ## Industry comparison
 

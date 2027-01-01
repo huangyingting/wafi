@@ -105,6 +105,9 @@ Each also checks:
 | `csp_report` | browser CSP violation reports, both formats (`security::client_scripts::parse`) | bounded; no query, fragment or credentials kept |
 | `login_fields` | usernames and passwords from form, JSON and multipart login bodies (`--features test-hooks`) | what is read is what a plain form or JSON reader reads; a field given twice reads as nothing |
 | `selector` | `x-wafi-selector` readers (query, form, header, JSON, XML-RPC, SOAP) with any Content-Type | at most 8 bounded values; a clean reading holds every occurrence |
+| `llm_guard_request` | a caller's JSON request through the LLM guard (`wafi_llm::guard::LlmGuard::inspect_api_request_for`), validated first, with the canary pattern blocked or redacted | a request that passes holds the canary in none of its strings or keys |
+| `llm_stream` | a model backend's event stream (its bytes, or a script of events) through the output filter (`SseProcessor` with a `StreamFilter`), in fuzz-chosen chunk sizes | the canary is nowhere in what is released, nor in any choice's joined text |
+| `plugin_abi` | the header pairs a Proxy-Wasm plugin hands the host (`wafi_wasm::abi::decode_pairs`) | what decodes is no larger than the input and encodes back to the same |
 | `diff_codecs` | against hex, base64, percent-encoding, form_urlencoded | |
 | `diff_json` | against serde_json | |
 | `diff_yaml` | against serde_yaml | |
