@@ -231,7 +231,7 @@ pub(crate) fn analyze_expr(
     if strong_delim
         && engine == "jinja"
         && tokens.len() == 1
-        && let ExprTokKind::Ident(ref id) = tokens[0].kind
+        && let ExprTokKind::Ident(id) = tokens[0].kind
         && (id.eq_ignore_ascii_case(b"self")
             || id.eq_ignore_ascii_case(b"config")
             || id.eq_ignore_ascii_case(b"settings"))
@@ -281,7 +281,7 @@ pub(crate) fn analyze_directive(body: &[u8], engine: &'static str) -> ExprVerdic
         return verdict;
     };
 
-    if let ExprTokKind::Ident(ref kw) = first.kind {
+    if let ExprTokKind::Ident(kw) = first.kind {
         match engine {
             "freemarker" => {
                 // `<#assign ex="..."?new()>`, `<#eval ...>`, `<#include ...>`
@@ -441,8 +441,8 @@ impl<'a, 'e> ExprParser<'a, 'e> {
         }
 
         // Check SpEL `T(java.lang.Runtime)` type expression (strictly bounded).
-        if let ExprTokKind::Ident(ref id) = first.kind
-            && *id == b"T"
+        if let ExprTokKind::Ident(id) = first.kind
+            && id == b"T"
             && self
                 .tokens
                 .get(self.pos + 1)
@@ -616,7 +616,7 @@ impl<'a, 'e> ExprParser<'a, 'e> {
                                 None
                             };
                         state.record_filter(
-                            &fname,
+                            fname,
                             first_arg.as_deref(),
                             self.strong_delim,
                             self.engine,
