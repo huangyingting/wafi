@@ -482,19 +482,28 @@ async fn the_waf_rules_judge_every_message_of_a_stream() {
             .iter()
             .any(|b| b.windows(MARKER.len()).any(|w| w == MARKER));
         assert_eq!(reached, reaches, "{mode}");
-        // One audit event per call, however many of its messages match.
         // And one among many messages that arrive together.
         let mut together = clean.repeat(40);
         together.extend_from_slice(&marked);
         together.extend_from_slice(&clean.repeat(40));
         let many = call_paced(gw, &[clean.clone(), together], &[], pause).await;
         assert_eq!(many.as_deref(), Some(status), "{mode}");
+        // And one cut across body chunks, each read on its own.
+        let pieces = [
+            clean.clone(),
+            marked[..3].to_vec(),
+            marked[3..12].to_vec(),
+            marked[12..].to_vec(),
+        ];
+        let split = call_paced(gw, &pieces, &[], pause).await;
+        assert_eq!(split.as_deref(), Some(status), "{mode}");
+        // One audit event per call, however many of its messages match.
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap_or_default();
         let events = audit
             .lines()
             .filter(|l| l.contains("\"source\":\"waf\""))
             .count();
-        assert_eq!(events, 3, "{mode}: {audit}");
+        assert_eq!(events, 4, "{mode}: {audit}");
     }
 }
