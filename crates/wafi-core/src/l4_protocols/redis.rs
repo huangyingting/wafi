@@ -319,6 +319,9 @@ enum RedisClientScan {
     },
 }
 
+/// The longest `*N` or `$N` line of a client command, without its CRLF.
+const MAX_LENGTH_LINE: usize = 64;
+
 /// Incrementally parse one complete RESP2 client command (multibulk `*N\r\n...`
 /// or inline `CMD arg\r\n`) from `buf`, advancing `scan` monotonically.
 /// Returns `Ok(Some((total_bytes, Some((uppercase_cmd, optional_subcmd)))))`,
@@ -338,8 +341,16 @@ fn parse_redis_command_incremental(
             *scan = Some(RedisClientScan::Inline { scanned: 0 });
         } else {
             let Some(first_crlf) = find_crlf(buf) else {
-                return if buf.len() > 64 { Err(()) } else { Ok(None) };
+                return if buf.len() > MAX_LENGTH_LINE {
+                    Err(())
+                } else {
+                    Ok(None)
+                };
             };
+            // The same bound however the line arrived.
+            if first_crlf >= MAX_LENGTH_LINE {
+                return Err(());
+            }
             let count_str = std::str::from_utf8(&buf[1..first_crlf]).map_err(|_| ())?;
             let count: i64 = count_str.parse().map_err(|_| ())?;
             if count <= 0 {
@@ -415,12 +426,15 @@ fn parse_redis_command_incremental(
                     return Err(());
                 }
                 let Some(rel_crlf) = find_crlf(&buf[*pos..]) else {
-                    return if buf.len() - *pos > 64 {
+                    return if buf.len() - *pos > MAX_LENGTH_LINE {
                         Err(())
                     } else {
                         Ok(None)
                     };
                 };
+                if rel_crlf >= MAX_LENGTH_LINE {
+                    return Err(());
+                }
                 let len_str =
                     std::str::from_utf8(&buf[*pos + 1..*pos + rel_crlf]).map_err(|_| ())?;
                 let bulk_len: i64 = len_str.parse().map_err(|_| ())?;
@@ -919,8 +933,16 @@ impl ProtocolInspector for RedisInspector {
 
     fn on_client(&mut self, data: &[u8]) -> InspectAction {
         if self.passthrough && !self.policy.has_redis_policy() {
+            // With whatever was cut short in the read that switched over.
+            let forward = if self.client_buf.is_empty() {
+                Bytes::copy_from_slice(data)
+            } else {
+                self.client_scan = None;
+                self.client_buf.put_slice(data);
+                self.client_buf.split().freeze()
+            };
             return InspectAction {
-                forward: Bytes::copy_from_slice(data),
+                forward,
                 ..Default::default()
             };
         }
@@ -1310,6 +1332,38 @@ mod tests {
     use super::*;
     use crate::config::{ProtocolPolicy, TcpProtocol};
     use crate::metrics::Metrics;
+
+    fn inspector(name: &str, raw: &ProtocolPolicy) -> RedisInspector {
+        let policy = CompiledProtocolPolicy::compile(name, TcpProtocol::Redis, raw);
+        let metrics = ProtocolMetrics::from_metrics(&Metrics::new());
+        RedisInspector::new("127.0.0.1:12345".parse().unwrap(), policy, metrics)
+    }
+
+    #[test]
+    fn redis_passthrough_keeps_a_command_cut_short_when_it_started() {
+        let mut insp = inspector("redis-cut", &ProtocolPolicy::default());
+        let mut sent = insp.on_client(b"SUBSCRIBE c\r\nPI").forward.to_vec();
+        sent.extend_from_slice(&insp.on_client(b"NG\r\n").forward);
+        sent.extend_from_slice(&insp.on_client(b"QUIT\r\n").forward);
+        assert_eq!(sent, b"SUBSCRIBE c\r\nPING\r\nQUIT\r\n");
+    }
+
+    #[test]
+    fn redis_length_lines_are_bounded_however_they_arrive() {
+        let raw = ProtocolPolicy {
+            read_only: true,
+            ..Default::default()
+        };
+        for long in [
+            format!("*{:070}\r\n$4\r\nPING\r\n", 1),
+            format!("*1\r\n${:070}\r\nPING\r\n", 4),
+        ] {
+            let mut whole = inspector("redis-long", &raw);
+            assert!(whole.on_client(long.as_bytes()).close, "{long:?}");
+            let mut split = inspector("redis-long", &raw);
+            assert!(long.bytes().any(|b| split.on_client(&[b]).close), "{long:?}");
+        }
+    }
 
     #[test]
     fn redis_pipeline_preserves_exact_reply_ordering_with_blocked_commands() {
