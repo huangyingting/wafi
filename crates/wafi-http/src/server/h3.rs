@@ -28,6 +28,7 @@
 //! refused before they are read, unknown frames and DATA are streamed, a
 //! HEADERS frame is held only up to the field-section limit.
 
+use crate::early_hints::EarlyHints;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
@@ -37,7 +38,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use wafi_http_types::body::Body as HttpBody;
 use wafi_http_types::body::util::BodyExt;
 use wafi_http_types::{HeaderMap, Method, Request, Response, StatusCode};
@@ -1174,19 +1175,48 @@ async fn request<F, Fut, B>(
     *req.uri_mut() = head.uri;
     *req.version_mut() = wafi_http_types::Version::HTTP_3;
     *req.headers_mut() = head.headers;
-    let response = tokio::select! {
-        biased;
-        _ = send.stopped() => {
-            shared.charge_rst();
-            let _ = send.reset(code(H3_REQUEST_CANCELLED));
-            return;
+    let mut hints = limits.early_hints.then(|| {
+        let (tx, rx) = mpsc::unbounded_channel();
+        req.extensions_mut().insert(EarlyHints::new(move |links| {
+            let _ = tx.send(links);
+        }));
+        rx
+    });
+    let stopped = send.stopped();
+    tokio::pin!(stopped);
+    let answer = handler(req);
+    tokio::pin!(answer);
+    let response = loop {
+        tokio::select! {
+            biased;
+            _ = &mut stopped => {
+                shared.charge_rst();
+                let _ = send.reset(code(H3_REQUEST_CANCELLED));
+                return;
+            }
+            code = aborted(abort.as_deref()) => {
+                let _ = send.reset(code);
+                return;
+            }
+            Some(links) = next_hint(&mut hints) => {
+                if send_hint(&mut send, &links, limits.send_timeout).await.is_err() {
+                    let _ = send.reset(code(H3_INTERNAL_ERROR));
+                    return;
+                }
+            }
+            resp = &mut answer => break resp,
         }
-        code = aborted(abort.as_deref()) => {
-            let _ = send.reset(code);
-            return;
-        }
-        resp = handler(req) => resp,
     };
+    // Hints that came with the last poll of the handler still go first.
+    while let Some(Ok(links)) = hints.as_mut().map(mpsc::UnboundedReceiver::try_recv) {
+        if send_hint(&mut send, &links, limits.send_timeout)
+            .await
+            .is_err()
+        {
+            let _ = send.reset(code(H3_INTERNAL_ERROR));
+            return;
+        }
+    }
     // While the response is produced, a client that stops the stream or
     // loses the connection ends it (and its upstream) at once, not at the
     // next write, which for server-sent events may be a minute away (#191).
@@ -1218,6 +1248,24 @@ async fn request<F, Fut, B>(
         }
         Ok(Ok(())) => {}
     }
+}
+
+/// The next 103 a handler sends, never if it was offered none.
+async fn next_hint(hints: &mut Option<mpsc::UnboundedReceiver<HeaderMap>>) -> Option<HeaderMap> {
+    match hints {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn send_hint(
+    send: &mut quinn::SendStream,
+    links: &HeaderMap,
+    timeout: Duration,
+) -> Result<(), String> {
+    let mut out = Vec::new();
+    encode_headers_frame(Some(StatusCode::EARLY_HINTS), links, false, &mut out);
+    write(send, &mut [Bytes::from(out)], timeout).await
 }
 
 /// The body reader's stream error, to reset the response side with (the

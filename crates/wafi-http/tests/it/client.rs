@@ -511,3 +511,40 @@ async fn userinfo_is_stripped_from_host_header_and_error_display() {
         "error display must not leak userinfo or query: {msg}"
     );
 }
+
+#[tokio::test]
+async fn an_upstream_103_goes_to_the_requests_early_hints() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await.unwrap();
+        socket
+            .write_all(
+                b"HTTP/1.1 103 Early Hints\r\nLink: </a.js>; rel=preload\r\n\r\n\
+                  HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok",
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let seen = got.clone();
+    let mut request = wafi_http_types::Request::new(wafi_http::Body::empty());
+    *request.uri_mut() = "/".parse().unwrap();
+    request
+        .extensions_mut()
+        .insert(wafi_http::early_hints::EarlyHints::new(move |links| {
+            seen.lock().unwrap().push(links)
+        }));
+    let origin = wafi_http::client::h1::Origin::parse(&format!("http://{addr}")).unwrap();
+    let connector =
+        wafi_http::client::h1::ClientConfig::default_platform(Duration::from_secs(2)).unwrap();
+    let response = wafi_http::client::h1::send(&connector, &origin, request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let got = got.lock().unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0]["link"], "</a.js>; rel=preload");
+}

@@ -130,6 +130,8 @@ pub struct H2ServerConfig {
     /// How long after its preface a connection takes new requests before a
     /// graceful GOAWAY; zero: no cap. Streams in flight run on.
     pub max_age: Duration,
+    /// Offer requests [`crate::early_hints::EarlyHints`].
+    pub early_hints: bool,
 }
 
 impl Default for H2ServerConfig {
@@ -155,6 +157,7 @@ impl Default for H2ServerConfig {
             min_send_rate: 240,
             max_requests: 0,
             max_age: Duration::ZERO,
+            early_hints: false,
         }
     }
 }
@@ -172,6 +175,7 @@ impl H2ServerConfig {
             send_timeout: limits.send_timeout,
             max_requests: limits.max_requests_per_connection,
             max_age: limits.max_connection_age,
+            early_hints: limits.early_hints,
             ..Self::default()
         }
     }
@@ -344,6 +348,11 @@ enum StreamEvent {
     },
     ResponseError {
         stream_id: u32,
+    },
+    /// A 103 ahead of the response, with its `Link` fields.
+    EarlyHints {
+        stream_id: u32,
+        links: HeaderMap,
     },
 }
 

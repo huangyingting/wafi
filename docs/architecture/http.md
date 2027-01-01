@@ -224,6 +224,21 @@ where a spawned stream task ran on the connection's thread anyway.
 - **Caps per connection** (`limits.max_requests_per_connection`,
   `max_connection_age`): a graceful close in each version's own form, with
   no deadline on the requests in flight (a process drain still has one).
+- **103 Early Hints** (`early_hints.rs`): the HTTP/1.1 client hands an
+  upstream's 103 to the sink the HTTP/2 or HTTP/3 server put in the request;
+  only `Link` fields pass, at most 4 responses of 8 KiB. HTTP/1.1 clients get
+  none, as many mishandle interim responses (nginx advises the same). gRPC
+  upstreams (HTTP/2) send none.
+- **Not done: a QPACK dynamic table.** HTTP/2 has HPACK's table; over
+  HTTP/3 the static table and Huffman coding already cover the common
+  fields, and a table would let one stream's header block wait on another's
+  encoder instructions (blocked streams) and add per-connection memory an
+  attacker fills. It saves bytes only on repeated long values (cookies,
+  user agents) of requests on one connection; revisit if HTTP/3 header bytes
+  show in measurements.
+- **Not done: HTTP/3 to upstreams.** Upstreams are a network hop away, where
+  QUIC's advantages over HTTP/2 are small.
+
 ## How it is proven
 
 - L0: differential tests against the replaced `http`, `http-body` and

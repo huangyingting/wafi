@@ -758,3 +758,94 @@ async fn refused_requests_are_counted_by_kind() {
         "{metrics}"
     );
 }
+
+/// An upstream whose answer comes after a 103 with a preload.
+async fn hinting_upstream() -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while tcp.read(&mut buf).await.is_ok_and(|n| n > 0) {
+                    let answer = b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\n\
+                                   HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+                    if tcp.write_all(answer).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn early_hints_reach_an_http2_client() {
+    use wafi_http::proto::h2::frame::{self, CONNECTION_PREFACE, FRAME_HEADER_LEN, Frame};
+    use wafi_http::proto::h2::hpack;
+
+    let upstream = hinting_upstream().await;
+    let running = start(Config {
+        sites: vec![wafi_core::config::Site {
+            name: "app".into(),
+            hosts: vec!["app.test".into()],
+            kind: wafi_core::config::SiteKind::proxy(),
+            upstreams: vec![format!("http://{upstream}")],
+            early_hints: true,
+            ..Default::default()
+        }],
+        ..config(Edge::default(), None, None)
+    })
+    .await;
+    let mut conn = tokio::net::TcpStream::connect(running.addr).await.unwrap();
+    let mut out = CONNECTION_PREFACE.to_vec();
+    frame::write_settings(&mut out, &[]);
+    let mut block = Vec::new();
+    let mut encoder = hpack::Encoder::new();
+    for (name, value) in [
+        (&b":method"[..], &b"GET"[..]),
+        (b":scheme", b"http"),
+        (b":authority", b"app.test"),
+        (b":path", b"/"),
+    ] {
+        encoder.encode_header(name, value, &mut block);
+    }
+    frame::write_headers_frame(&mut out, 1, &block, true, true);
+    conn.write_all(&out).await.unwrap();
+
+    let mut decoder = hpack::Decoder::new();
+    let mut heads = Vec::new();
+    loop {
+        let mut header = [0u8; FRAME_HEADER_LEN];
+        tokio::time::timeout(Duration::from_secs(5), conn.read_exact(&mut header))
+            .await
+            .unwrap()
+            .unwrap();
+        let header = frame::FrameHeader::parse(&header);
+        let mut payload = vec![0u8; header.length as usize];
+        conn.read_exact(&mut payload).await.unwrap();
+        match frame::parse_frame(header, payload.into(), 16_384).unwrap() {
+            Frame::Headers { header_block, .. } => {
+                let mut fields = Vec::new();
+                decoder
+                    .decode_fields(&header_block, 65_536, &mut fields)
+                    .unwrap();
+                let field = |name: &[u8]| {
+                    fields
+                        .iter()
+                        .find(|f| f.name.as_ref() == name)
+                        .map(|f| String::from_utf8_lossy(&f.value).into_owned())
+                };
+                heads.push((field(b":status"), field(b"link")));
+            }
+            Frame::Data {
+                end_stream: true, ..
+            } => break,
+            _ => {}
+        }
+    }
+    let preload = Some("</a.css>; rel=preload".to_string());
+    assert_eq!(heads[0], (Some("103".to_string()), preload));
+    assert_eq!(heads[1].0.as_deref(), Some("200"));
+}

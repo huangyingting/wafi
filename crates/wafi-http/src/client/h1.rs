@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::early_hints::EarlyHints;
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -768,18 +769,22 @@ where
     // The request is out: while the upstream thinks, the connection holds
     // no buffer (the read buffer is released in `read_more_lazy`).
     conn.write_buf.release();
-    read_response_head(conn, is_head, limits, strip_hop_by_hop).await
+    let extensions = Some(&parts.extensions);
+    read_response_head(conn, is_head, limits, strip_hop_by_hop, extensions).await
 }
 
 /// The final response's head, skipping `1xx` interim responses (`101` is
-/// refused: no upgrade was asked for).
+/// refused: no upgrade was asked for). A `103` goes to the request's
+/// [`EarlyHints`], if it carries one.
 async fn read_response_head(
     conn: &mut UpstreamConn,
     is_head: bool,
     limits: Limits,
     strip_hop_by_hop: bool,
+    extensions: Option<&wafi_http_types::Extensions>,
 ) -> Result<ParsedUpstreamResponse, SendConnError> {
     let mut first_read = true;
+    let mut interim = 0;
     loop {
         if !conn.read_buf.is_empty() {
             match parse_response_head(
@@ -790,7 +795,24 @@ async fn read_response_head(
             ) {
                 Ok(ParseStatus::Complete(head)) => {
                     if (100..200).contains(&head.status) && head.status != 101 {
-                        // Discard 100 Continue / 103 Early Hints and read the final response.
+                        interim += 1;
+                        if interim > MAX_INTERIM_RESPONSES {
+                            return Err(SendConnError::Fatal(
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "too many interim responses",
+                                )
+                                .into(),
+                            ));
+                        }
+                        if head.status == 103
+                            && let Some(hints) = extensions.and_then(|e| e.get::<EarlyHints>())
+                            && let Ok(fields) =
+                                conn.parsed_headers.to_header_map(conn.read_buf.filled())
+                        {
+                            hints.send(&fields);
+                        }
+                        // Read on to the final response.
                         conn.read_buf.consume(head.head_len);
                         continue;
                     }
@@ -853,6 +875,8 @@ async fn read_response_head(
 /// How long to look for an answer sent before the upstream stopped taking
 /// the request: it is already here.
 const EARLY_ANSWER_WAIT: Duration = Duration::from_millis(100);
+/// The most `1xx` responses an upstream may send before its answer.
+const MAX_INTERIM_RESPONSES: usize = 32;
 
 /// The response an upstream sent before the request was all written. Its
 /// connection is not used again.
@@ -866,7 +890,7 @@ async fn early_response(
     strip_hop_by_hop: bool,
 ) -> Option<ParsedUpstreamResponse> {
     conn.write_buf.release();
-    let read = read_response_head(conn, is_head, limits, strip_hop_by_hop);
+    let read = read_response_head(conn, is_head, limits, strip_hop_by_hop, None);
     let mut answer = tokio::time::timeout(EARLY_ANSWER_WAIT, read)
         .await
         .ok()?

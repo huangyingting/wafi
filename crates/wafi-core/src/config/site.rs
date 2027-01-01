@@ -101,6 +101,11 @@ pub struct Site {
     /// `Client-Cert` and `Client-Cert-Chain` (RFC 9440).
     #[serde(default)]
     pub forward_client_cert: bool,
+    /// Proxy sites: pass the `Link` fields of the upstream's 103 Early Hints
+    /// on to HTTP/2 and HTTP/3 clients (RFC 8297), so they preload while the
+    /// upstream answers.
+    #[serde(default)]
+    pub early_hints: bool,
     /// Prove to the upstream that requests came through WaFi.
     pub origin_auth: Option<crate::origin::OriginAuthConfig>,
     /// Settings of extension modules in this site (`auth`, `plugins`, ...);

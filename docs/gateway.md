@@ -652,6 +652,7 @@ upstreams = ["http://127.0.0.1:3000"]
 max_body_bytes = 10485760     # how it is protected: the security policy's [sites.<name>]
 
 compress = true               # zstd/br/gzip for clients that accept it (off by default)
+early_hints = true            # pass the upstream's 103 `Link` preloads to HTTP/2 and HTTP/3 clients (off by default)
 health_check = { path = "/healthz", interval_secs = 10, timeout_ms = 2000, fails = 2, passes = 2 }
 # path_case = "insensitive"   # the upstreams ignore case (IIS); default "sensitive"
 

@@ -19,6 +19,7 @@
 pub mod body;
 pub mod buf;
 pub mod client;
+pub mod early_hints;
 pub mod error;
 pub mod headers;
 pub mod limits;

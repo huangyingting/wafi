@@ -161,8 +161,11 @@ async fn connection(
     // and idle connections get 5 s at most, as on TCP. The numbers are the
     // ones HTTP/1.1 and HTTP/2 use (crate::edge::edge_limits).
     let edge = edge.clone();
-    let limits: h3::LimitsFn =
-        Arc::new(move || crate::edge::edge_limits(&edge, limiter.load() >= 0.8));
+    let early_hints = app.config.sites.iter().any(|s| s.early_hints);
+    let limits: h3::LimitsFn = Arc::new(move || wafi_http::limits::Limits {
+        early_hints,
+        ..crate::edge::edge_limits(&edge, limiter.load() >= 0.8)
+    });
     let handler = move |mut req: wafi_http::router::Request| {
         req.extensions_mut()
             .insert(wafi_http::router::ConnectInfo(remote));

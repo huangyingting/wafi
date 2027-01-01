@@ -36,6 +36,9 @@ pub struct Limits {
     /// How long a connection takes new requests before it is closed
     /// gracefully; zero: no cap. Requests in flight run on.
     pub max_connection_age: Duration,
+    /// Offer requests [`crate::early_hints::EarlyHints`] (HTTP/2 and
+    /// HTTP/3).
+    pub early_hints: bool,
 }
 
 impl Default for Limits {
@@ -51,6 +54,7 @@ impl Default for Limits {
             send_timeout: Duration::from_secs(60),
             max_requests_per_connection: 0,
             max_connection_age: Duration::ZERO,
+            early_hints: false,
         }
     }
 }

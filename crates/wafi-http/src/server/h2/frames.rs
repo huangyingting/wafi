@@ -2,6 +2,7 @@
 //! HEADERS and CONTINUATION, DATA, RST_STREAM, and the receive flow-control
 //! credit.
 
+use crate::early_hints::EarlyHints;
 use std::future::Future;
 use std::sync::Arc;
 use std::task::Waker;
@@ -26,8 +27,8 @@ use super::{
     ChunkQueue, DRAIN_PING_OPAQUE, DrainState, H2ServerHooks,
     MAX_INITIAL_WINDOW_SETTINGS_PER_FRAME, MAX_QUEUED_DATA_CHUNKS_PER_CONN,
     MAX_QUEUED_DATA_CHUNKS_PER_STREAM, MAX_SERVER_ENCODER_TABLE_SIZE,
-    MIN_UNMETERED_DATA_FRAME_BYTES, PendingHeaderBlock, StreamState, validate_request_headers,
-    validate_trailers,
+    MIN_UNMETERED_DATA_FRAME_BYTES, PendingHeaderBlock, StreamEvent, StreamState,
+    validate_request_headers, validate_trailers,
 };
 
 impl<IO, S, F, Fut, B, D> Connection<IO, S, F, Fut, B, D>
@@ -676,6 +677,12 @@ where
             .driver_shared
             .get_or_insert_with(|| Arc::new(DriverShared::default()))
             .clone();
+        if self.config.early_hints {
+            let events = shared.clone();
+            req.extensions_mut().insert(EarlyHints::new(move |links| {
+                events.send_and_wake(StreamEvent::EarlyHints { stream_id, links });
+            }));
+        }
         let fut = (self.make_driver)(stream_id, is_head, req, self.handler.clone(), shared);
         let slot = self.free_drivers.pop().unwrap_or_else(|| {
             let shared = self.driver_shared.clone().unwrap_or_default();

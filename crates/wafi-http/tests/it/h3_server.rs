@@ -965,3 +965,42 @@ async fn request_and_age_caps_send_goaway_and_close() {
         assert_eq!(closed_with(&conn).await, H3_NO_ERROR);
     }
 }
+
+#[tokio::test]
+async fn early_hints_go_ahead_of_the_response() {
+    let limits = h3::Limits {
+        early_hints: true,
+        ..h3::Limits::default()
+    };
+    let (addr, cert, _ep, _drain) = custom_server(limits, |req| async move {
+        let mut interim = wafi_http_types::HeaderMap::new();
+        interim.insert(
+            "link",
+            wafi_http_types::HeaderValue::from_static("</a.css>; rel=preload"),
+        );
+        req.extensions()
+            .get::<wafi_http::early_hints::EarlyHints>()
+            .expect("offered")
+            .send(&interim);
+        wafi_http_types::Response::new(wafi_http::Body::from("done"))
+    })
+    .await;
+    let (_cep, conn) = connect_with_transport(addr, cert, quinn::TransportConfig::default()).await;
+    let _ctrl = control(&conn, &[]).await;
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(&request_bytes(&get(b"/"))).await.unwrap();
+    send.finish().unwrap();
+    let all = recv.read_to_end(4096).await.unwrap();
+    let mut rest = &all[..];
+    let mut statuses = Vec::new();
+    while let Some(d) = frame::decode_header(rest) {
+        let end = d.header_len + d.len as usize;
+        if d.ty == ty::HEADERS {
+            let block = Bytes::copy_from_slice(&rest[d.header_len..end]);
+            let fields = qpack::decoder::decode(&block, 4096).unwrap();
+            statuses.push(String::from_utf8_lossy(&fields[0].value).into_owned());
+        }
+        rest = &rest[end..];
+    }
+    assert_eq!(statuses, ["103", "200"]);
+}

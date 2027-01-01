@@ -1524,6 +1524,11 @@ async fn handle_inner(
             *request.method_mut() = parts.method.clone();
             *request.uri_mut() = uri;
             *request.headers_mut() = headers;
+            if site.early_hints
+                && let Some(hints) = parts.extensions.get::<wafi_http::early_hints::EarlyHints>()
+            {
+                request.extensions_mut().insert(hints.clone());
+            }
             if buffered.is_some()
                 && attempt < tries
                 && retry_on(crate::config::RetryOn::ConnectFailure)

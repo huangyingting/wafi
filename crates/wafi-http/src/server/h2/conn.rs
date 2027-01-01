@@ -76,6 +76,15 @@ impl DriverShared {
         lock(&self.events).push(ev);
     }
 
+    /// Queues an event from outside the connection's own poll (the upstream
+    /// client's task) and wakes the connection.
+    pub(super) fn send_and_wake(&self, ev: StreamEvent) {
+        self.send(ev);
+        if let Some(w) = lock(&self.conn_waker).as_ref() {
+            w.wake_by_ref();
+        }
+    }
+
     pub(super) fn register(&self, waker: &Waker) {
         let mut w = lock(&self.conn_waker);
         if !w.as_ref().is_some_and(|w| w.will_wake(waker)) {

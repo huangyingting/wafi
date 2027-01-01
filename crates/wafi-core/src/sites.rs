@@ -598,6 +598,7 @@ pub struct Site {
     pub cache: Option<Arc<crate::cache::Cache>>,
     pub client_certs: Option<crate::config::ClientCertMode>,
     pub forward_client_cert: bool,
+    pub early_hints: bool,
     /// Proof of origin on upstream requests (`origin_auth`).
     pub origin_auth: Option<Arc<crate::origin::OriginAuth>>,
     /// How its upstreams compare paths (`path_case`): its routes, rules and
@@ -995,6 +996,7 @@ impl Sites {
                 cache,
                 client_certs: site.client_certs,
                 forward_client_cert: site.forward_client_cert,
+                early_hints: site.early_hints,
                 path_case: site.path_case,
             });
             if site.hosts.is_empty() {

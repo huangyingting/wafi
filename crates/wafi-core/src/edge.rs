@@ -157,7 +157,8 @@ pub async fn serve_public_group(
         let security = app.security.clone();
         Arc::new(move |ja4, ip| security.refuse_ja4(ja4, ip))
     };
-    let h2 = h2_server_config(&edge, app.config.timeouts.shutdown_drain());
+    let mut h2 = h2_server_config(&edge, app.config.timeouts.shutdown_drain());
+    h2.early_hints = app.config.sites.iter().any(|s| s.early_hints);
     let h1 = h1_server_config(&edge, drain_grace(&app.config.timeouts));
     let listen = listeners[0].local_addr()?;
     let counters = EdgeCounters::new(&app.metrics);

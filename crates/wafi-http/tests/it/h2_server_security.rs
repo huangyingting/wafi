@@ -4026,3 +4026,79 @@ async fn the_age_cap_lets_requests_in_flight_finish() {
     assert_eq!(goaways.last(), Some(&(1, ErrorCode::NoError)));
     server_task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn early_hints_go_ahead_of_the_response() {
+    let config = H2ServerConfig {
+        early_hints: true,
+        ..H2ServerConfig::default()
+    };
+    let (io, _drain, server_task) = spawn_server(
+        config,
+        vec![],
+        SharedHooks::new(),
+        |req: Request<H2RecvBody>| async move {
+            let hints = req.extensions().get::<wafi_http::early_hints::EarlyHints>();
+            let mut interim = HeaderMap::new();
+            interim.insert("link", HeaderValue::from_static("</a.css>; rel=preload"));
+            interim.insert("x-private", HeaderValue::from_static("1"));
+            hints.expect("offered").send(&interim);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Response::new(Body::from("done"))
+        },
+    );
+    let mut client = RawH2Client::new(io);
+    client.handshake().await;
+    client.send_headers(1, &get_headers(b"/"), true).await;
+    let mut heads = Vec::new();
+    let mut body = Vec::new();
+    loop {
+        match client.read_frame().await.expect("response") {
+            Frame::Headers {
+                header_block,
+                end_stream,
+                ..
+            } => {
+                let mut fields = Vec::new();
+                client
+                    .dec
+                    .decode_fields(&header_block, 65_536, &mut fields)
+                    .unwrap();
+                heads.push(
+                    fields
+                        .iter()
+                        .map(|f| {
+                            (
+                                String::from_utf8_lossy(&f.name).into_owned(),
+                                String::from_utf8_lossy(&f.value).into_owned(),
+                            )
+                        })
+                        .filter(|(name, _)| name != "date")
+                        .collect::<Vec<_>>(),
+                );
+                assert!(!end_stream);
+            }
+            Frame::Data {
+                data, end_stream, ..
+            } => {
+                body.extend_from_slice(&data);
+                if end_stream {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(heads.len(), 2);
+    assert_eq!(
+        heads[0],
+        [
+            (":status".to_string(), "103".to_string()),
+            ("link".to_string(), "</a.css>; rel=preload".to_string()),
+        ]
+    );
+    assert_eq!(heads[1][0], (":status".to_string(), "200".to_string()));
+    assert_eq!(body, b"done");
+    drop(client);
+    let _ = server_task.await;
+}

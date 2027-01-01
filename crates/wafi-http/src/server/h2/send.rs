@@ -179,6 +179,30 @@ where
                     self.enqueue_write(stream_id);
                 }
             }
+            StreamEvent::EarlyHints { stream_id, links } => {
+                // Only ahead of the response.
+                if self.active_streams.get(&stream_id).is_some_and(|st| {
+                    !st.headers_sent && st.pending_head.is_none() && !st.local_end_stream
+                }) {
+                    self.hpack_encode_buf.clear();
+                    self.hpack_encoder
+                        .encode_response_status(103, &mut self.hpack_encode_buf);
+                    for (name, value) in &links {
+                        self.hpack_encoder.encode_header(
+                            name.as_str().as_bytes(),
+                            value.as_bytes(),
+                            &mut self.hpack_encode_buf,
+                        );
+                    }
+                    frame::write_headers_sequence(
+                        &mut self.write_buf,
+                        stream_id,
+                        &self.hpack_encode_buf,
+                        false,
+                        self.peer_max_frame_size,
+                    );
+                }
+            }
             StreamEvent::ResponseError { stream_id } => {
                 if self.active_streams.contains_key(&stream_id) {
                     frame::write_rst_stream(
