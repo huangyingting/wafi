@@ -226,6 +226,9 @@ unchanged to the full guard, and a budget unit already taken is refunded.
 
 ### 5.2 The client's address
 
+The connection's address is the socket's peer or, with
+`edge.accept_proxy_protocol`, the one a trusted L4 proxy's PROXY header
+gives (`src/edge/limits.rs`), which bans, connection caps and JA4 then use.
 `ClientIp::resolve` uses the connection's address unless it belongs to
 `trusted_proxies`. For a trusted proxy it reads the configured header
 (default `x-forwarded-for`) from right to left and returns the first address
@@ -602,6 +605,7 @@ Enforcement (`mode = "block"`) is not available.
 | `edge.tls_handshake_timeout_ms` / `header_read_timeout_ms` / `body_read_timeout_ms` | 10000 / 10000 / 30000 | slow-client limits |
 | `edge.idle_timeout_ms` / `send_timeout_ms` | 60000 / 60000 | idle and slow-read limits |
 | `edge.trusted_proxies`, `client_ip_header` | none, `x-forwarded-for` | proxies in front |
+| `edge.accept_proxy_protocol` | false | read their PROXY header; refuse other peers |
 | `edge.require_header` | none | refuse requests not from your CDN |
 | `edge.max_buffered_body_bytes` | 256 MiB | budget for bodies the proxy buffers |
 | `edge.rss_soft_limit_bytes` / `rss_hard_limit_bytes` | 0 / 0 | memory watermarks |

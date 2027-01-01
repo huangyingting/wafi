@@ -112,10 +112,21 @@ pub async fn serve_public_group(
     anyhow::ensure!(!listeners.is_empty(), "no listening socket");
     let service = service.into();
     let edge = app.config.edge.clone();
+    let trusted =
+        crate::security::ipset::IpSet::parse(edge.trusted_proxies.iter().map(String::as_str))?;
+    // With the PROXY protocol the address counted is the client's, which is
+    // limited even inside a trusted range.
+    let proxy_protocol = edge
+        .accept_proxy_protocol
+        .then(|| Arc::new(trusted.clone()));
     let limiter = ConnectionLimiter::new(
         edge.max_connections,
         edge.max_connections_per_ip,
-        crate::security::ipset::IpSet::parse(edge.trusted_proxies.iter().map(String::as_str))?,
+        if proxy_protocol.is_some() {
+            Default::default()
+        } else {
+            trusted
+        },
         app.metrics.connections_rejected.clone(),
     );
     let handshake_timeout = Duration::from_millis(edge.tls_handshake_timeout_ms);
@@ -188,6 +199,7 @@ pub async fn serve_public_group(
                 ja4: $ja4,
                 handshakes: $handshakes,
                 connections: app.connections.clone(),
+                proxy_protocol,
                 refuse,
                 refuse_ja4,
             }
@@ -790,8 +802,11 @@ where
                             },
                         }
                     };
-                    let next = match accepted {
-                        Ok(stream) => setup.next(stream, peer, drain),
+                    let (next, peer) = match accepted {
+                        Ok(stream) => {
+                            let peer = stream.peer;
+                            (setup.next(stream, peer, drain), peer)
+                        }
                         Err(e) => {
                             tracing::debug!(%peer, error = %e, "connection refused or handshake failed");
                             return;

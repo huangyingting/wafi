@@ -21,6 +21,8 @@ pub struct GuardedStream<S> {
     pub(super) _fd: crate::bulkhead::FdPermit,
     pub(super) _ja4: Option<crate::security::ja4::Ja4Guard>,
     pub(super) activity: Registration,
+    /// The client: the peer, or what a trusted proxy's header said.
+    pub(super) peer: std::net::SocketAddr,
 }
 
 impl<S: ConnInfo> GuardedStream<S> {

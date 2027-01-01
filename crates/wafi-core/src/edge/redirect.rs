@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::ConnectionLimiter;
-use super::limits::{DRAIN_GRACE, drain_grace, h1_server_config};
+use super::limits::{DRAIN_GRACE, drain_grace, h1_server_config, proxied_client};
 use crate::App;
 use crate::config::Edge;
 
@@ -47,15 +47,20 @@ async fn serve_redirect_inner(
     tracing::info!(listen = %listener.local_addr()?, "redirecting HTTP to HTTPS");
     let (drain_tx, drain_rx) = tokio::sync::watch::channel(false);
     let mut conns = tokio::task::JoinSet::new();
+    let mut proxy_protocol = None;
     let (cfg, limiter) = match &app {
         Some(app) => {
             let edge = &app.config.edge;
+            let mut trusted = crate::security::ipset::IpSet::parse(
+                edge.trusted_proxies.iter().map(String::as_str),
+            )?;
+            if edge.accept_proxy_protocol {
+                proxy_protocol = Some(std::mem::take(&mut trusted));
+            }
             let limiter = ConnectionLimiter::new(
                 edge.max_connections,
                 edge.max_connections_per_ip,
-                crate::security::ipset::IpSet::parse(
-                    edge.trusted_proxies.iter().map(String::as_str),
-                )?,
+                trusted,
                 app.metrics.connections_rejected.clone(),
             );
             let mut cfg = h1_server_config(edge, drain_grace(&app.config.timeouts));
@@ -96,16 +101,9 @@ async fn serve_redirect_inner(
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 };
-                let ip = peer.ip().to_canonical();
-                if let Some(app) = &app
-                    && !app.security.client_ip.is_trusted(ip)
-                    && app.security.state.banned(ip).is_some()
+                if let Some(trusted) = &proxy_protocol
+                    && !trusted.contains(peer.ip().to_canonical())
                 {
-                    app.metrics
-                        .connections_closed
-                        .with_label_values(&["banned"])
-                        .inc();
-                    drop(tcp);
                     continue;
                 }
                 let fd_permit = if let Some(app) = &app {
@@ -123,19 +121,39 @@ async fn serve_redirect_inner(
                 } else {
                     None
                 };
-                let Some(permit) = limiter.try_acquire(ip) else {
-                    drop(tcp);
-                    continue;
-                };
                 crate::upstream_pool::configure_tcp_socket(
                     &tcp,
                     crate::upstream_pool::PoolPolicy::default(),
                 );
                 let acme = acme.clone();
                 let drain = drain_rx.clone();
+                let (app, limiter) = (app.clone(), limiter.clone());
+                let proxied = proxy_protocol.is_some();
                 conns.spawn(async move {
-                    let _permit = permit;
                     let _fd_permit = fd_permit;
+                    let mut tcp = tcp;
+                    let mut peer = peer;
+                    if proxied {
+                        let deadline = tokio::time::Instant::now() + cfg.header_read_timeout;
+                        let Ok(client) = proxied_client(&mut tcp, peer, deadline).await else {
+                            return;
+                        };
+                        peer = client;
+                    }
+                    let ip = peer.ip().to_canonical();
+                    if let Some(app) = &app
+                        && !app.security.client_ip.is_trusted(ip)
+                        && app.security.state.banned(ip).is_some()
+                    {
+                        app.metrics
+                            .connections_closed
+                            .with_label_values(&["banned"])
+                            .inc();
+                        return;
+                    }
+                    let Some(_permit) = limiter.try_acquire(ip) else {
+                        return;
+                    };
                     // No sweep here: a client that takes nothing is cut off.
                     let tcp = wafi_http::server::stall::WriteStall::new(tcp, send_timeout);
                     let _ = wafi_http::server::h1::serve(

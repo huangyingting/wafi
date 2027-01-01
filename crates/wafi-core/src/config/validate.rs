@@ -23,6 +23,10 @@ impl Config {
             "circuit.max_ejection_percent must be 0..=100"
         );
         ensure!(
+            !self.edge.accept_proxy_protocol || !self.edge.trusted_proxies.is_empty(),
+            "edge.accept_proxy_protocol needs edge.trusted_proxies, the proxies that send the header"
+        );
+        ensure!(
             (1..=8).contains(&self.edge.tls_tickets_per_connection),
             "edge.tls_tickets_per_connection must be 1 to 8 (edge.tls_session_tickets = false turns tickets off)"
         );

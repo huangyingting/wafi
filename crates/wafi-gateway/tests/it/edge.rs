@@ -586,6 +586,102 @@ async fn banned_clients_are_refused_before_any_handshake() {
     assert!(matches!(read, Ok(0) | Err(_)), "banned client got {read:?}");
 }
 
+/// With `accept_proxy_protocol`, a load balancer's PROXY header, read before
+/// TLS, gives the client the address that bans and per-IP caps act on; only
+/// trusted proxies may connect.
+#[tokio::test]
+async fn a_trusted_proxys_header_gives_the_client_address() {
+    let dir = wafi_common::scratch::Scratch::dir("wafi-proxy-protocol");
+    std::fs::create_dir_all(&dir).unwrap();
+    let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    std::fs::write(dir.join("cert.pem"), generated.cert.pem()).unwrap();
+    std::fs::write(dir.join("key.pem"), generated.signing_key.serialize_pem()).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(generated.cert.der().clone()).unwrap();
+    let client = tokio_rustls::TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    ));
+    let edge = |trusted: &str| Edge {
+        accept_proxy_protocol: true,
+        trusted_proxies: vec![trusted.into()],
+        max_connections_per_ip: 1,
+        ..Edge::default()
+    };
+    let files = || {
+        Some(Tls::Files {
+            cert_file: dir.join("cert.pem"),
+            key_file: dir.join("key.pem"),
+            certificates: Vec::new(),
+        })
+    };
+    // A connection from `ip` (through the proxy), its request answered 200;
+    // the open stream, or None if refused.
+    let connect = async |addr: SocketAddr, header: &str| {
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(header.as_bytes()).await.ok()?;
+        let name = "localhost".try_into().unwrap();
+        let mut tls = client.connect(name, tcp).await.ok()?;
+        tls.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .ok()?;
+        let mut buf = [0u8; 12];
+        tls.read_exact(&mut buf).await.ok()?;
+        (&buf == b"HTTP/1.1 200").then_some(tls)
+    };
+    let from = |ip: &str| format!("PROXY TCP4 {ip} 127.0.0.1 40000 443\r\n");
+
+    let running = start(config(edge("127.0.0.1/32"), files(), None)).await;
+    let held = connect(running.addr, &from("203.0.113.7")).await;
+    assert!(held.is_some(), "a trusted proxy's client is served");
+    assert!(
+        connect(running.addr, &from("203.0.113.7")).await.is_none(),
+        "the cap is per client address"
+    );
+    assert!(connect(running.addr, &from("203.0.113.8")).await.is_some());
+    let state = &running._app.security.state;
+    state.ban("203.0.113.9".parse().unwrap(), 60, "test").await;
+    assert!(connect(running.addr, &from("203.0.113.9")).await.is_none());
+    assert!(
+        connect(running.addr, "").await.is_none(),
+        "a connection without the header is refused"
+    );
+
+    // The port 80 listener reads it too.
+    let redirect = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    redirect.set_nonblocking(true).unwrap();
+    let redirect_addr = redirect.local_addr().unwrap();
+    tokio::spawn(wafi_core::edge::serve_redirect_with_app(
+        running._app.clone(),
+        redirect,
+        443,
+        None,
+        std::future::pending(),
+    ));
+    let get = async |header: String| {
+        let mut tcp = tokio::net::TcpStream::connect(redirect_addr).await.unwrap();
+        tcp.write_all(format!("{header}GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        let _ = tcp.read_to_end(&mut answer).await;
+        String::from_utf8_lossy(&answer).into_owned()
+    };
+    assert!(get(from("203.0.113.8")).await.starts_with("HTTP/1.1 308"));
+    assert_eq!(get(from("203.0.113.9")).await, "");
+    assert_eq!(get(String::new()).await, "");
+
+    // A peer that is not a trusted proxy is not believed, nor served.
+    let other = start(config(edge("10.0.0.0/8"), files(), None)).await;
+    assert!(connect(other.addr, &from("203.0.113.7")).await.is_none());
+    assert!(connect(other.addr, "").await.is_none());
+}
+
 /// An HTTP/3 client trusting `cert`.
 async fn h3_client(
     cert: rustls::pki_types::CertificateDer<'static>,

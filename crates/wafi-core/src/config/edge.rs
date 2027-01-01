@@ -406,6 +406,11 @@ pub struct Edge {
     pub trusted_proxies: Vec<String>,
     /// e.g. x-forwarded-for, cf-connecting-ip, x-azure-clientip.
     pub client_ip_header: String,
+    /// The HTTP, HTTPS and redirect listeners read a PROXY protocol v1 or
+    /// v2 header first (an L4 load balancer's), and take only connections
+    /// from `trusted_proxies`; the client address is the header's. HTTP/3
+    /// (UDP) has none.
+    pub accept_proxy_protocol: bool,
     /// Refuse requests without this header value (e.g. Azure Front Door's
     /// X-Azure-FDID), so the origin cannot be reached around the proxy.
     pub require_header: Option<RequiredHeader>,
@@ -459,6 +464,7 @@ impl Default for Edge {
             websocket_idle_timeout_ms: 600_000,
             trusted_proxies: Vec::new(),
             client_ip_header: "x-forwarded-for".into(),
+            accept_proxy_protocol: false,
             require_header: None,
             max_buffered_body_bytes: 256 * 1024 * 1024,
             max_open_fds: 0,

@@ -437,15 +437,14 @@ prove their address (QUIC Retry).
 | QPACK dynamic table | nginx, Envoy and h2o offer one | none, by decision |
 | HTTP/3 to upstreams | Envoy supports it | none, by decision |
 | Lingering close after an early refusal | nginx `lingering_close` | HTTP/1.1, bounded in time and bytes |
-| PROXY protocol on the HTTP listener | nginx, HAProxy, Envoy accept it | TCP proxy listeners only |
+| PROXY protocol on the HTTP listener | nginx, HAProxy, Envoy accept it | v1 and v2, from trusted proxies (`edge.accept_proxy_protocol`) |
 | Reload without dropping connections | nginx, HAProxy, Envoy hot restart | successor process takes the sockets; HTTP/3 connections are closed and reconnect |
 
 ## 10. Not done yet and known limitations
 
 - **No WebSocket over HTTP/2 or HTTP/3.** Extended CONNECT is not advertised.
-- **No PROXY protocol on the HTTP listeners.** Behind a load balancer that
-  does not preserve source addresses, only a client-address header from a
-  `trusted_proxies` entry works, which needs an HTTP-aware balancer.
+- **HTTP/3 reads no PROXY protocol header**: behind a balancer that
+  rewrites source addresses, only TCP carries the client's.
 - **No QPACK dynamic table and no HTTP/3 upstreams**, deliberately (see
   [architecture/http.md](../architecture/http.md)).
 - **PRIORITY_UPDATE on HTTP/3 is ignored**, as is the old HTTP/2 priority

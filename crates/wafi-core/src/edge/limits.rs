@@ -3,7 +3,7 @@
 
 use std::future::Future;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,6 +15,7 @@ use wafi_common::sharded::ShardedMap;
 
 use super::{Accept, ConnInfo, Connections, GuardedStream};
 use crate::config::Edge;
+use crate::proxy_proto::ProxyHeader;
 
 pub struct ConnectionLimiter {
     pub(super) max_total: usize,
@@ -96,6 +97,26 @@ impl Drop for ConnectionGuard {
 /// Whether a TLS client fingerprint (from an address) is refused.
 pub(super) type RefuseJa4 = Arc<dyn Fn(&str, IpAddr) -> bool + Send + Sync>;
 
+/// The client a trusted proxy's connection is for, as the PROXY protocol
+/// header it starts with says (`edge.accept_proxy_protocol`).
+pub(super) async fn proxied_client(
+    stream: &mut TcpStream,
+    peer: SocketAddr,
+    deadline: tokio::time::Instant,
+) -> io::Result<SocketAddr> {
+    let header = tokio::time::timeout_at(deadline, crate::proxy_proto::read_header(stream))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no PROXY protocol header"))?
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:#}")))?;
+    Ok(match header {
+        ProxyHeader::Proxied { client, .. } => {
+            SocketAddr::new(client.ip().to_canonical(), client.port())
+        }
+        // The proxy's own connection (a health check).
+        ProxyHeader::Local => peer,
+    })
+}
+
 /// Admission control and handshake timeout around an inner (TLS) acceptor.
 #[derive(Clone)]
 pub struct EdgeAcceptor<A> {
@@ -109,6 +130,9 @@ pub struct EdgeAcceptor<A> {
     /// TLS listeners count their handshakes.
     pub(super) handshakes: Option<super::observe::Handshakes>,
     pub(super) connections: Connections,
+    /// The proxies whose PROXY protocol header gives the client's address;
+    /// others are refused (`edge.accept_proxy_protocol`).
+    pub(super) proxy_protocol: Option<Arc<crate::security::ipset::IpSet>>,
     /// Peers refused before the TLS handshake (banned addresses).
     pub(super) refuse: Arc<dyn Fn(IpAddr) -> bool + Send + Sync>,
     /// TLS client fingerprints refused before the handshake (`ja4_deny`,
@@ -138,8 +162,19 @@ where
         let connections = self.connections.clone();
         let refuse = self.refuse.clone();
         let refuse_ja4 = self.refuse_ja4.clone();
+        let proxy_protocol = self.proxy_protocol.clone();
         Box::pin(async move {
-            let peer = stream.peer_addr()?;
+            let mut stream = stream;
+            let mut peer = stream.peer_addr()?;
+            let deadline = tokio::time::Instant::now() + handshake_timeout;
+            if let Some(trusted) = &proxy_protocol
+                && !trusted.contains(peer.ip().to_canonical())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "not a trusted proxy (edge.accept_proxy_protocol)",
+                ));
+            }
             // A banned client gets nothing, not even a TLS handshake (an
             // ECDSA signature per connection is what a handshake flood
             // costs the gateway).
@@ -153,6 +188,13 @@ where
                     "file descriptor budget reached",
                 ));
             };
+            if proxy_protocol.is_some() {
+                let proxy = peer;
+                peer = proxied_client(&mut stream, proxy, deadline).await?;
+                if peer != proxy && refuse(peer.ip()) {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "banned"));
+                }
+            }
             let guard = limiter
                 .try_acquire(crate::security::ipset::client_key(peer.ip()))
                 .ok_or_else(|| {
@@ -185,7 +227,7 @@ where
                 let (stream, service) = inner.accept(stream, service).await?;
                 Ok::<_, io::Error>((stream, service, fingerprint))
             };
-            let outcome = tokio::time::timeout(handshake_timeout, handshake).await;
+            let outcome = tokio::time::timeout_at(deadline, handshake).await;
             if let Some(handshakes) = &handshakes {
                 match &outcome {
                     Ok(Ok((stream, ..))) => {
@@ -210,6 +252,7 @@ where
                     _fd: fd_permit,
                     _ja4: fingerprint,
                     activity: connections.register(peer),
+                    peer,
                 },
                 service,
             ))

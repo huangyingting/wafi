@@ -3947,8 +3947,20 @@ max_open_fds = 0                   # connections admitted across HTTP and TCP li
 rss_soft_limit_bytes = 0           # memory above which response caches are emptied (0: none)
 rss_hard_limit_bytes = 0           # memory above which new requests (503) and TCP connections are shed (0: none)
 # [edge.overload]: graduated actions under load (Overload protection, below)
+accept_proxy_protocol = false      # behind an L4 load balancer: read its PROXY header (below)
 # trusted_proxies, client_ip_header, require_header: behind a CDN (Several instances, SIEM, CDNs)
 ```
+
+* **PROXY protocol.** Behind an L4 load balancer that does not keep the
+  client's source address, set `accept_proxy_protocol = true` and list the
+  balancer in `trusted_proxies`. The HTTP, HTTPS and port 80 listeners then
+  read a PROXY v1 or v2 header before anything else (before the TLS
+  ClientHello), and refuse every connection from another address or without
+  one. The client address is the header's: bans, connection caps, rate
+  limits, JA4, policy and logs act on it (a v2 `LOCAL` or v1 `UNKNOWN`
+  health check keeps the balancer's). HTTP/3 reads no header: do not enable
+  it behind such a balancer unless it keeps the source address over UDP.
+  `[[tcp]]` listeners have their own `accept_proxy_protocol`.
 
 * **TLS session resumption.** A returning client resumes its session
   instead of a full handshake (no certificate signature, no key exchange
