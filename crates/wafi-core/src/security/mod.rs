@@ -1158,4 +1158,48 @@ when = { path = ["/operator"] }
         assert!(first.state.banned(lifted).is_none());
         assert_eq!(held(&first), (true, false, false, 0, 0, false, 0));
     }
+
+    /// A published version is applied once: a restart leaves a later edit of
+    /// the policy file alone, and the next version replaces it.
+    #[tokio::test]
+    async fn a_restart_keeps_a_hand_edit_made_after_a_published_version() {
+        let dir = wafi_common::scratch::Scratch::dir("wafi-policy-edit");
+        let policy = dir.join("security.toml");
+        std::fs::write(&policy, "").unwrap();
+        let cfg: Config = toml::from_str(&format!(
+            "admin_token_file = \"unused\"\n[security]\npolicy_file = {:?}\nstate_dir = {:?}\n",
+            policy.display().to_string(),
+            dir.display().to_string()
+        ))
+        .unwrap();
+        let instance = || Arc::new(Security::new(&cfg, &crate::metrics::Metrics::new()).unwrap());
+        let text = |path: &str| {
+            format!(
+                "[[rules]]\nname = \"r\"\naction = \"block\"\nwhen = {{ path = [\"{path}\"] }}\n"
+            )
+        };
+        let first = instance();
+        let versions = first.distribution.as_ref().unwrap();
+        versions
+            .publish(&text("/one"), "t", "", distribution::Stage::All)
+            .await
+            .unwrap();
+        first.sync_policy().await;
+        assert_eq!(std::fs::read_to_string(&policy).unwrap(), text("/one"));
+
+        std::fs::write(&policy, text("/edited")).unwrap();
+        let restarted = instance();
+        restarted.sync_policy().await;
+        assert_eq!(std::fs::read_to_string(&policy).unwrap(), text("/edited"));
+
+        restarted
+            .distribution
+            .as_ref()
+            .unwrap()
+            .publish(&text("/two"), "t", "", distribution::Stage::All)
+            .await
+            .unwrap();
+        restarted.sync_policy().await;
+        assert_eq!(std::fs::read_to_string(&policy).unwrap(), text("/two"));
+    }
 }

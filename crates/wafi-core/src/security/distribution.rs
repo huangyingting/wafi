@@ -48,6 +48,57 @@ pub struct Pointers {
     pub canary: Option<u64>,
 }
 
+impl Pointers {
+    /// Point `stage` at a new version, unless a newer one got there first.
+    /// Publishing to all ends the canary it is newer than. ([`POINT`] does
+    /// the same in Redis.)
+    fn point(&mut self, stage: Stage, version: u64) {
+        let version = Some(version);
+        match stage {
+            Stage::All if self.all < version => {
+                self.all = version;
+                if self.canary < version {
+                    self.canary = None;
+                }
+            }
+            Stage::Canary if self.canary < version && self.all < version => self.canary = version,
+            _ => {}
+        }
+    }
+}
+
+/// [`Pointers::point`] as one step in Redis, where instances publish at once.
+const POINT: &str = "local p = {} \
+    local raw = redis.call('GET', KEYS[1]) \
+    if raw then p = cjson.decode(raw) end \
+    local function n(x) if type(x) == 'number' then return x end return 0 end \
+    local v = tonumber(ARGV[2]) \
+    if ARGV[1] == 'all' then \
+      if v > n(p.all) then p.all = v if n(p.canary) < v then p.canary = nil end end \
+    elseif v > n(p.canary) and v > n(p.all) then p.canary = v end \
+    redis.call('SET', KEYS[1], cjson.encode(p)) \
+    return 0";
+
+/// The canary version to all, as one step in Redis; 0 without one.
+const PROMOTE: &str = "local raw = redis.call('GET', KEYS[1]) \
+    if not raw then return 0 end \
+    local p = cjson.decode(raw) \
+    if type(p.canary) ~= 'number' then return 0 end \
+    local v = p.canary \
+    p.all = v \
+    p.canary = nil \
+    redis.call('SET', KEYS[1], cjson.encode(p)) \
+    return v";
+
+/// The version last applied here, kept so that a new process does not write
+/// it over the policy file again.
+#[derive(Debug, Serialize, Deserialize)]
+struct Applied {
+    version: u64,
+    at: u64,
+    sha256: String,
+}
+
 /// What an instance last did with versions.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeStatus {
@@ -74,6 +125,10 @@ pub struct Distribution {
     pub policy_file: PathBuf,
     /// The last version applied here (or tried).
     pub applied: std::sync::Mutex<Option<NodeStatus>>,
+    /// Where [`Applied`] is kept.
+    record: PathBuf,
+    /// One publish or promotion of this instance at a time.
+    publishing: tokio::sync::Mutex<()>,
 }
 
 fn sha256(text: &str) -> String {
@@ -103,6 +158,10 @@ impl Distribution {
         shared: Option<Arc<Shared>>,
         channel: Stage,
     ) -> Option<Self> {
+        let record = match state_dir {
+            Some(dir) => dir.join("policy-applied.json"),
+            None => PathBuf::from(format!("{}.applied.json", policy_file.display())),
+        };
         let store = match (shared, state_dir) {
             (Some(shared), _) => Store::Redis(shared),
             (None, Some(dir)) => Store::Local(dir.join("policy-versions")),
@@ -114,6 +173,8 @@ impl Distribution {
             node: node_name(),
             policy_file,
             applied: std::sync::Mutex::new(None),
+            record,
+            publishing: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -150,16 +211,30 @@ impl Distribution {
         }
     }
 
-    async fn set_pointers(&self, pointers: &Pointers) -> anyhow::Result<()> {
+    fn write_pointers(dir: &std::path::Path, pointers: &Pointers) -> anyhow::Result<()> {
         let raw = wafi_common::json::to_string(pointers)?;
+        std::fs::create_dir_all(dir)?;
+        wafi_common::util::atomic_write(&dir.join("pointers.json"), raw.as_bytes(), 0o640)
+    }
+
+    /// Point `stage` at `version` ([`Pointers::point`]).
+    async fn point(&self, stage: Stage, version: u64) -> anyhow::Result<()> {
         match &self.store {
             Store::Local(dir) => {
-                std::fs::create_dir_all(dir)?;
-                wafi_common::util::atomic_write(&dir.join("pointers.json"), raw.as_bytes(), 0o640)
+                let mut pointers = self.pointers().await?;
+                pointers.point(stage, version);
+                Self::write_pointers(dir, &pointers)
             }
             Store::Redis(shared) => {
                 let conn = self.redis(shared).await?;
-                conn.set(&shared.key_for("policy:pointers"), &raw).await
+                let stage = match stage {
+                    Stage::All => "all",
+                    Stage::Canary => "canary",
+                };
+                let key = shared.key_for("policy:pointers");
+                conn.eval(POINT, &[&key], &[stage, &version.to_string()])
+                    .await?;
+                Ok(())
             }
         }
     }
@@ -212,7 +287,15 @@ impl Distribution {
 
     async fn next_version(&self) -> anyhow::Result<u64> {
         match &self.store {
-            Store::Local(_) => Ok(self.versions().await?.first().map_or(1, |v| v.version + 1)),
+            Store::Local(_) => {
+                let newest = self.versions().await?.first().map_or(0, |v| v.version);
+                let pointers = self.pointers().await?;
+                Ok(Some(newest)
+                    .max(pointers.all)
+                    .max(pointers.canary)
+                    .unwrap_or(0)
+                    + 1)
+            }
             Store::Redis(shared) => {
                 let conn = self.redis(shared).await?;
                 Ok(conn.incr(&shared.key_for("policy:seq")).await?.max(0) as u64)
@@ -259,6 +342,7 @@ impl Distribution {
         comment: &str,
         stage: Stage,
     ) -> anyhow::Result<Version> {
+        let _publishing = self.publishing.lock().await;
         let version = Version {
             version: self.next_version().await?,
             at: now(),
@@ -269,29 +353,79 @@ impl Distribution {
             text: Some(text.to_string()),
         };
         self.store(&version).await?;
-        let mut pointers = self.pointers().await?;
-        match stage {
-            Stage::All => {
-                pointers.all = Some(version.version);
-                pointers.canary = None;
-            }
-            Stage::Canary => pointers.canary = Some(version.version),
-        }
-        self.set_pointers(&pointers).await?;
+        self.point(stage, version.version).await?;
         self.announce(version.version, stage).await?;
         Ok(version)
     }
 
     /// The canary version, to every instance.
     pub async fn promote(&self) -> anyhow::Result<Option<u64>> {
-        let mut pointers = self.pointers().await?;
-        let Some(canary) = pointers.canary.take() else {
+        let _publishing = self.publishing.lock().await;
+        let canary = match &self.store {
+            Store::Local(dir) => {
+                let mut pointers = self.pointers().await?;
+                let canary = pointers.canary.take();
+                if canary.is_some() {
+                    pointers.all = canary;
+                    Self::write_pointers(dir, &pointers)?;
+                }
+                canary
+            }
+            Store::Redis(shared) => {
+                let conn = self.redis(shared).await?;
+                let key = shared.key_for("policy:pointers");
+                let version = conn.eval(PROMOTE, &[&key], &[]).await?.int()?;
+                u64::try_from(version).ok().filter(|v| *v > 0)
+            }
+        };
+        let Some(canary) = canary else {
             return Ok(None);
         };
-        pointers.all = Some(canary);
-        self.set_pointers(&pointers).await?;
         self.announce(canary, Stage::All).await?;
         Ok(Some(canary))
+    }
+
+    /// Remember that `version` was applied here.
+    pub fn remember(&self, version: &Version) {
+        let applied = Applied {
+            version: version.version,
+            at: version.at,
+            sha256: version.sha256.clone(),
+        };
+        let written = wafi_common::json::to_vec(&applied)
+            .map_err(anyhow::Error::from)
+            .and_then(|raw| {
+                if let Some(dir) = self.record.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                wafi_common::util::atomic_write(&self.record, &raw, 0o640)
+            });
+        if let Err(e) = written {
+            tracing::warn!(error = %format!("{e:#}"), "the applied policy version is not recorded");
+        }
+    }
+
+    fn remembered(&self) -> Option<Applied> {
+        let raw = std::fs::read(&self.record).ok()?;
+        wafi_common::json::from_slice(&raw).ok()
+    }
+
+    /// Whether `version`, as published now, was already applied here.
+    pub async fn applied_before(&self, version: u64) -> bool {
+        let Some(applied) = self.remembered().filter(|a| a.version == version) else {
+            return false;
+        };
+        matches!(
+            self.get(version).await,
+            Ok(Some(v)) if v.at == applied.at && v.sha256 == applied.sha256
+        )
+    }
+
+    /// The version applied here, if the policy file was changed since.
+    pub fn edited_since_applied(&self) -> Option<u64> {
+        let applied = self.remembered()?;
+        let text = std::fs::read_to_string(&self.policy_file).ok()?;
+        (sha256(&text) != applied.sha256).then_some(applied.version)
     }
 
     /// Write a version's text over the policy file (the caller reloads).
@@ -417,6 +551,32 @@ mod tests {
             promote_rule(inline, "x").unwrap().unwrap(),
             "rules = [{ name = \"x\", action = \"block\", dry_run = false }]\n"
         );
+    }
+
+    /// Publishes at once each get a number of their own, and the stage ends
+    /// on the newest.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn publishes_at_once_are_ordered() {
+        let dir = wafi_common::scratch::Scratch::dir("wafi-dist-race");
+        let d = Arc::new(
+            Distribution::new(dir.join("policy.toml"), Some(&dir), None, Stage::All).unwrap(),
+        );
+        let publishes: Vec<_> = (0..64)
+            .map(|i| {
+                let d = d.clone();
+                tokio::spawn(async move {
+                    let text = format!("a = {i}\n");
+                    d.publish(&text, "t", "", Stage::All).await.unwrap().version
+                })
+            })
+            .collect();
+        let mut versions = Vec::new();
+        for publish in publishes {
+            versions.push(publish.await.unwrap());
+        }
+        versions.sort_unstable();
+        assert_eq!(versions, (1..=64).collect::<Vec<u64>>());
+        assert_eq!(d.pointers().await.unwrap().all, Some(64));
     }
 
     #[tokio::test]

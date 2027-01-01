@@ -219,7 +219,7 @@ impl Security {
                 .get(version)
                 .await?
                 .with_context(|| format!("no policy version {version}"))?;
-            let text = found.text.context("the version has no text")?;
+            let text = found.text.clone().context("the version has no text")?;
             let _guard = self.reload_lock.lock().await;
             self.validate_policy(&text).await?;
             let digest: [u8; 32] = wafi_common::sha256::Sha256::digest(text.as_bytes());
@@ -229,13 +229,22 @@ impl Security {
                 trusted_refs: trusted_snapshot,
             };
             save_provenance(self.provenance_file.as_ref(), &prov)?;
+            if let Some(edited) = distribution.edited_since_applied() {
+                tracing::warn!(
+                    version,
+                    edited,
+                    "the policy file was edited after version {edited} was applied; replacing it"
+                );
+            }
             let prev_hash = *self.last_api_policy_hash.lock().unwrap();
             *self.last_api_policy_hash.lock().unwrap() = Some(digest);
             if let Err(e) = distribution.write(&text) {
                 *self.last_api_policy_hash.lock().unwrap() = prev_hash;
                 return Err(e);
             }
-            self.reload_locked(false).await
+            self.reload_locked(false).await?;
+            distribution.remember(&found);
+            Ok(())
         }
         .await;
         match &result {
@@ -273,6 +282,17 @@ impl Security {
             .as_ref()
             .and_then(|s| s.version);
         match wanted {
+            // A new process: a version applied before is not written again,
+            // so that a later edit of the file stands.
+            Some(version) if applied.is_none() && distribution.applied_before(version).await => {
+                if distribution.edited_since_applied().is_some() {
+                    tracing::warn!(
+                        version,
+                        "the policy file was edited after this version was applied; the edit stays until another version is published"
+                    );
+                }
+                distribution.report(Some(version), Ok(())).await;
+            }
             Some(version) if Some(version) != applied => {
                 let _ = self.apply_version(version).await;
             }

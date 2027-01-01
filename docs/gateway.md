@@ -4811,6 +4811,11 @@ applied — on every instance through Redis, or on this one with its history
 in the state directory. `stage=canary` reaches instances with
 `[security] policy_channel = "canary"` first; `promote` takes it to all.
 
+An instance applies a version once and remembers it (in `state_dir`, else
+beside the policy file): after a restart or `reload`, a later edit of the
+policy file stays, with a warning in the log, until another version is
+published, which replaces the file.
+
 | | |
 | --- | --- |
 | `GET /admin/v1/security/policy` | the policy in force here, its version, the stages' versions |
