@@ -698,7 +698,8 @@ impl AuditLog {
             }
             recent.push_back(event.clone());
         }
-        if event.action != "admin" {
+        // Traffic's events, not operators' own actions.
+        if event.source != "admin" {
             self.analytics.lock().unwrap().add(&event);
         }
         if let Some(tx) = &self.tx

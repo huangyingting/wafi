@@ -117,11 +117,11 @@ impl Analytics {
                         s
                     }
                 });
-        let mut values: Vec<(Dim, &str)> = vec![
-            (Dim::Action, &event.action),
-            (Dim::Source, &event.source),
-            (Dim::Path, path_prefix(&event.path)),
-        ];
+        let mut values: Vec<(Dim, &str)> =
+            vec![(Dim::Action, &event.action), (Dim::Source, &event.source)];
+        if !event.path.is_empty() {
+            values.push((Dim::Path, path_prefix(&event.path)));
+        }
         if let Some(country) = &event.country {
             values.push((Dim::Country, country));
         }
