@@ -85,6 +85,20 @@ fn is_rss_shed_exempt(method: &wafi_http_types::Method, site: &Site, path: &str)
         .is_some_and(|hc| hc.path != "/" && hc.path == path)
 }
 
+/// Lets the upstream's 103 Early Hints reach the client, where the site
+/// passes them on.
+fn carry_early_hints(
+    site: &Site,
+    incoming: &wafi_http_types::Extensions,
+    upstream: &mut wafi_http_types::Request<Body>,
+) {
+    if site.early_hints
+        && let Some(hints) = incoming.get::<wafi_http::early_hints::EarlyHints>()
+    {
+        upstream.extensions_mut().insert(hints.clone());
+    }
+}
+
 /// Centralized RSS hard-pressure admission guard invoked before `forward_auth`,
 /// custom handlers, caching, filters, or upstream proxying.
 #[inline]
@@ -482,6 +496,7 @@ pub(crate) async fn handle_fast(
                                     *request.method_mut() = parts.method;
                                     *request.uri_mut() = uri;
                                     *request.headers_mut() = parts.headers;
+                                    carry_early_hints(&site, &parts.extensions, &mut request);
                                     let track_in_flight =
                                         route.balancer.tracks_in_flight(route.upstreams.len());
                                     let in_flight =
@@ -1524,11 +1539,7 @@ async fn handle_inner(
             *request.method_mut() = parts.method.clone();
             *request.uri_mut() = uri;
             *request.headers_mut() = headers;
-            if site.early_hints
-                && let Some(hints) = parts.extensions.get::<wafi_http::early_hints::EarlyHints>()
-            {
-                request.extensions_mut().insert(hints.clone());
-            }
+            carry_early_hints(&site, &parts.extensions, &mut request);
             if buffered.is_some()
                 && attempt < tries
                 && retry_on(crate::config::RetryOn::ConnectFailure)
