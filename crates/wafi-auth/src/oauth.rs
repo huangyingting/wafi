@@ -86,6 +86,8 @@ pub struct Provider {
     pub roles_claim: String,
     pub allowed_subjects: Vec<String>,
     pub required_claims: BTreeMap<String, Vec<String>>,
+    /// Accepted JWT signature algorithms; every supported one when empty.
+    pub algorithms: Vec<String>,
     pub models: Option<Vec<String>>,
     pub rpm: u32,
     pub tpm: u64,
@@ -107,6 +109,7 @@ impl Provider {
             roles_claim: c.roles_claim.clone(),
             allowed_subjects: c.allowed_subjects.clone(),
             required_claims: c.required_claims.clone(),
+            algorithms: c.algorithms.clone().unwrap_or_default(),
             models: c.models.clone(),
             rpm: c.rpm,
             tpm: c.tpm,
@@ -146,11 +149,16 @@ impl Provider {
                 .map(|o| o.to_ascii_lowercase())
                 .collect(),
             required_claims: BTreeMap::from([("tid".to_string(), tenants)]),
+            algorithms: c.algorithms.clone().unwrap_or_default(),
             models: c.models.clone(),
             rpm: c.rpm,
             tpm: c.tpm,
             max_concurrency: c.max_concurrency,
         }
+    }
+
+    fn allows_algorithm(&self, alg: &str) -> bool {
+        self.algorithms.is_empty() || self.algorithms.iter().any(|a| a == alg)
     }
 
     /// The claim checks shared by JWTs and introspection answers; `exp` is
@@ -393,7 +401,7 @@ impl Key {
     }
 }
 
-const ALGORITHMS: &[&str] = &[
+pub(crate) const ALGORITHMS: &[&str] = &[
     "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "EdDSA",
 ];
 
@@ -668,6 +676,10 @@ impl Validator {
             Self::entry_allowed(e, allowed_providers) && e.provider.issuers.iter().any(|i| i == iss)
         }) {
             let Some(set) = &entry.keys else { continue };
+            if !entry.provider.allows_algorithm(alg) {
+                result = Err(TokenError::UnsupportedAlgorithm);
+                continue;
+            }
             let verified = match Self::verify_signature(set, kid, alg, input, &signature) {
                 Err(TokenError::UnknownKey) => {
                     // Keys rotate; refresh on demand at most once a minute,
@@ -964,6 +976,7 @@ mod tests {
             tpm: 1000,
             max_concurrency: 4,
             jwks_url,
+            algorithms: None,
         })
     }
 
@@ -1079,6 +1092,23 @@ mod tests {
                 .await,
             Err(TokenError::Issuer)
         );
+    }
+
+    #[tokio::test]
+    async fn a_provider_may_narrow_its_signature_algorithms() {
+        let (rsa, ec) = (TestKey::rsa("r"), TestKey::p256("e"));
+        let server = idp(&[&rsa, &ec], None).await;
+        let mut provider = generic("idp", &server.base);
+        provider.algorithms = vec!["ES256".into()];
+        let v = Validator::new(vec![provider], wafi_http::client::Client::new()).unwrap();
+        let c = claims(&server.base, "u");
+        assert!(v.validate(&ec.sign(&c)).await.is_ok());
+        for token in [rsa.sign(&c), rsa.sign_as("PS256", Some("r"), &c)] {
+            assert_eq!(
+                v.validate(&token).await,
+                Err(TokenError::UnsupportedAlgorithm)
+            );
+        }
     }
 
     #[tokio::test]

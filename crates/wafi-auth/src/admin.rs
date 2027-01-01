@@ -188,6 +188,7 @@ impl AdminAuthConfig {
             roles_claim: self.roles_claim.clone(),
             allowed_subjects: vec![],
             required_claims: Default::default(),
+            algorithms: Vec::new(),
             models: None,
             rpm: 0,
             tpm: 0,

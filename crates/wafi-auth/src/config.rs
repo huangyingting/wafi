@@ -101,6 +101,24 @@ pub(crate) fn validate_auth_url(raw: &str, label: &str) -> anyhow::Result<wafi_h
     Ok(parsed)
 }
 
+/// A signature algorithm allow-list: not empty, only algorithms tokens are
+/// verified with.
+pub(crate) fn validate_algorithms(list: Option<&[String]>, label: &str) -> anyhow::Result<()> {
+    let Some(list) = list else { return Ok(()) };
+    ensure!(
+        !list.is_empty(),
+        "{label}: algorithms must not be empty (leave it out to accept every supported one)"
+    );
+    for alg in list {
+        ensure!(
+            crate::oauth::ALGORITHMS.contains(&alg.as_str()),
+            "{label}: unsupported algorithm {alg:?} (supported: {})",
+            crate::oauth::ALGORITHMS.join(", ")
+        );
+    }
+    Ok(())
+}
+
 impl AuthConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         if let Some(entra) = &self.entra {
@@ -110,6 +128,7 @@ impl AuthConfig {
                 "entra.audiences must not be empty"
             );
             validate_auth_url(&entra.jwks_url, "entra.jwks_url")?;
+            validate_algorithms(entra.algorithms.as_deref(), "entra")?;
         }
         let mut names: HashSet<&str> = HashSet::new();
         if self.entra.is_some() {
@@ -146,6 +165,7 @@ impl AuthConfig {
                 "oauth {}: set audiences or required_scopes",
                 o.name
             );
+            validate_algorithms(o.algorithms.as_deref(), &format!("oauth {}", o.name))?;
             for url in o
                 .issuer
                 .iter()
@@ -222,6 +242,9 @@ pub struct Entra {
     pub max_concurrency: u32,
     #[serde(default = "default_jwks_url")]
     pub jwks_url: String,
+    /// Signature algorithms accepted on its tokens (`RS256`, `ES256`, ...);
+    /// every supported asymmetric one when absent.
+    pub algorithms: Option<Vec<String>>,
 }
 
 /// An OAuth 2.0 / OpenID Connect provider (Okta, Auth0, Keycloak, Amazon
@@ -265,6 +288,9 @@ pub struct OAuth {
     /// organisation ID).
     #[serde(default)]
     pub required_claims: BTreeMap<String, Vec<String>>,
+    /// Signature algorithms accepted on its JWTs (`RS256`, `ES256`, ...);
+    /// every supported asymmetric one when absent.
+    pub algorithms: Option<Vec<String>>,
     /// Models this provider's callers may use; all when absent.
     pub models: Option<Vec<String>>,
     /// Limits per caller.
@@ -371,6 +397,15 @@ mod tests {
                 .contains("https")
         );
         assert!(check(&format!("{ok}{ok}")).unwrap_err().contains("twice"));
+        assert_eq!(check(&format!("{ok}algorithms = [\"ES256\", \"PS256\"]\n")), Ok(()));
+        for bad in ["[]", "[\"HS256\"]", "[\"none\"]", "[\"es256\"]"] {
+            assert!(
+                check(&format!("{ok}algorithms = {bad}\n"))
+                    .unwrap_err()
+                    .contains("algorithm"),
+                "{bad}"
+            );
+        }
         assert!(
             check("[[oauth]]\nname = \"x\"\naudiences = [\"a\"]\n")
                 .unwrap_err()

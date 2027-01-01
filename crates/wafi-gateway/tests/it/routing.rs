@@ -443,6 +443,7 @@ async fn entra_tokens_authenticate_like_azure_openai() {
             tpm: 1_000_000,
             max_concurrency: 4,
             jwks_url: issuer.jwks_url().await,
+            algorithms: None,
         }),
         ..Config::default()
     })

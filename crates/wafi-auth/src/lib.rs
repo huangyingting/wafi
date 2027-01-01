@@ -96,8 +96,12 @@ impl Module for AuthModule {
                 (None, Some(i)) => format!("opaque tokens via {}", i.url),
                 (None, None) => String::new(),
             };
+            let algorithms = match &o.algorithms {
+                Some(list) => format!("; algorithms {}", list.join(", ")),
+                None => String::new(),
+            };
             lines.push(format!(
-                "oauth {}: {tokens}; audiences {}",
+                "oauth {}: {tokens}; audiences {}{algorithms}",
                 o.name,
                 o.audiences.join(", ")
             ));
