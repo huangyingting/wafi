@@ -530,6 +530,7 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
                 Decision::Allow
             }
             BodyCheck::Antivirus => {
+                use crate::security::antivirus::ScanError;
                 let av = c.antivirus.expect("configured");
                 // If multiple Content-Type headers were supplied, pass `None`
                 // so `scan_body` scans the full raw body instead of trusting
@@ -560,11 +561,32 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
                             "upload rejected: malware detected",
                         ))))
                     }
-                    Err(e) if av.fail_open => {
+                    Err(ScanError::Refused(e)) => {
+                        tracing::warn!(%ip, site = %site.name, error = %format!("{e:#}"), "upload refused: not passed by the antivirus");
+                        let event = SecurityEvent::new(
+                            cx.ctx,
+                            parts.method.as_str(),
+                            &parts.uri,
+                            &parts.headers,
+                            "block",
+                            "antivirus",
+                            403,
+                        );
+                        app.security
+                            .refused(event.detail(format!("not scanned: {e:#}")), ip, false)
+                            .await;
+                        let log = cx.log.take().expect("one refusal finishes the line");
+                        log.finish(app, site, 403, None, "rejected:unscannable");
+                        Decision::Refuse(BodyAnswer::Refused(crate::refusal::mark(status(
+                            StatusCode::FORBIDDEN,
+                            "upload rejected: it could not be scanned",
+                        ))))
+                    }
+                    Err(ScanError::Unavailable(e)) if av.fail_open => {
                         tracing::warn!(error = %format!("{e:#}"), "upload not scanned (antivirus unavailable; failing open)");
                         Decision::Allow
                     }
-                    Err(e) => {
+                    Err(ScanError::Unavailable(e)) => {
                         tracing::error!(error = %format!("{e:#}"), "upload refused: antivirus unavailable");
                         let log = cx.log.take().expect("one refusal finishes the line");
                         log.finish(app, site, 503, None, "rejected:antivirus_unavailable");

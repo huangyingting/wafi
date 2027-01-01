@@ -3214,6 +3214,8 @@ websocket = { max_message_bytes = 65536, max_messages_per_minute = 600, allow_bi
 [antivirus]
 clamd = "unix:/run/clamav/clamd.ctl"   # the wafi user must be allowed to use the socket
 fail_open = false                      # uploads are refused (503) while clamd is down
+# timeout_ms = 15000                   # for each part or body scanned
+# max_parts = 100                      # parts of one upload scanned one by one
 ```
 
 Each key is a capability of profiles and attachments (above): a route
@@ -3229,6 +3231,15 @@ defaults:
 | `response_types` | `text/html`, `text/plain`, `application/json`, `application/xml`, `text/xml` | Response content types inspected |
 | `scan_uploads` | `false` | Multipart files and binary bodies go to ClamAV (`[antivirus]`) |
 | `websocket` | none (messages not inspected) | WebSocket message inspection; its keys: `waf` (`true`: the WAF judges messages), `max_message_bytes` (1 MiB), `max_messages_per_minute` (0: no limit), `allow_binary` (`true`), `binary` (`"waf"`, below), `compression` (`true`: permessage-deflate accepted) |
+
+**Uploads.** Each part of a multipart upload is scanned on its own (the
+whole body too when the multipart is ambiguous). An upload with more than
+`max_parts` files is refused; one with more parts than that in all has its
+files scanned one by one and the rest in one scan of the whole body.
+`fail_open` is for a clamd that cannot be reached: when clamd is there and
+does not pass a body (an error reply, such as a file over its
+`StreamMaxLength`, a cut connection, or no verdict within `timeout_ms` while
+it still answers `PING`), the upload is refused with 403.
 
 **The leak scan** (`response_leaks`) reads upstream responses for what a
 server should not send: database error messages, stack traces, raw server

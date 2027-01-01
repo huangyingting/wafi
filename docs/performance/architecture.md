@@ -803,7 +803,7 @@ its precedence, and decides with a typed answer.
 | Precedence | Check | Configured when | Decides |
 | --- | --- | --- | --- |
 | 0 | WAF body phase | the site's WAF is on (with no body read: only if the edge guard left the body phase pending) | `Refuse`: the WAF's denial, logged as `rejected:waf` |
-| 1 | antivirus (`scan_uploads`) | a body was read and is scannable | `Refuse`: 403 `rejected:malware`, or 503 when the scanner is unavailable and not failing open |
+| 1 | antivirus (`scan_uploads`) | a body was read and is scannable | `Refuse`: 403 `rejected:malware`, 403 `rejected:unscannable` when the scanner does not pass the body, or 503 when it is unreachable and not failing open |
 | 2 | API description (`[sites.<name>.api]`, its JSON Schemas) | the operation has a body description | `Note`: acted on after the rest (refused in block mode, recorded in detect mode) |
 
 (A fourth check, the policy's per-route `schemas` at precedence 1, was
