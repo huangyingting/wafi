@@ -171,10 +171,7 @@ impl DistinctPaths {
             .get_or_init(std::collections::hash_map::RandomState::new)
             .hash_one(path);
         let window = window.max(1);
-        let mut entry = self
-            .seen
-            .entry((detector.to_string(), client))
-            .or_insert_with(Seen::default);
+        let mut entry = self.seen.entry((detector.to_string(), client)).or_default();
         if now >= entry.end {
             let end = (now / window + 1) * window;
             let paths = std::mem::take(&mut entry.paths);
