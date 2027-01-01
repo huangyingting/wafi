@@ -579,6 +579,11 @@ pub async fn serve(
                         continue;
                     }
                 };
+                if app.overload.stop_accepting() {
+                    app.overload.record(crate::overload::Done::RefusedConnection);
+                    drop(tcp);
+                    continue;
+                }
                 if app.rss_guard.is_overloaded() {
                     app.rss_guard.record_shed();
                     app.metrics

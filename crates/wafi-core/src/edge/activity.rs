@@ -298,6 +298,7 @@ impl Connections {
 /// Idle limit while the listener is at 80% of its connection cap or more.
 const PRESSURE_IDLE_MS: u64 = 5_000;
 
+#[derive(Clone, Copy)]
 pub(super) struct Sweep {
     pub(super) idle_ms: u64,
     pub(super) send_ms: u64,

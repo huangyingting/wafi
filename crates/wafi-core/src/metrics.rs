@@ -30,6 +30,9 @@ pub struct Metrics {
     pub body_budget_bytes: IntGauge,
     pub connections_rejected: IntCounter,
     pub connections_closed: IntCounterVec,
+    pub overload_level: IntGauge,
+    pub overload_reading: IntGaugeVec,
+    pub overload_actions: IntCounterVec,
     pub waf: IntCounterVec,
     pub waf_rules: IntCounterVec,
     pub site_requests: IntCounterVec,
@@ -412,6 +415,27 @@ impl Metrics {
             "RSS memory pressure level (0 = normal, 1 = soft, 2 = hard)",
         )
         .unwrap();
+        let overload_level = IntGauge::new(
+            "overload_level",
+            "Overload level of [edge.overload] (0 = normal, 1 = high, 2 = critical)",
+        )
+        .unwrap();
+        let overload_reading = IntGaugeVec::new(
+            Opts::new(
+                "overload_reading_percent",
+                "The signals overload protection reads: cpu_stall, cpu_busy, fds, connections",
+            ),
+            &["signal"],
+        )
+        .unwrap();
+        let overload_actions = IntCounterVec::new(
+            Opts::new(
+                "overload_actions_total",
+                "Overload actions taken: shed, refused_stream, closed_connection, refused_connection",
+            ),
+            &["action"],
+        )
+        .unwrap();
         let rss_evictions = IntCounter::new(
             "rss_evictions_total",
             "Response cache eviction passes triggered by the soft RSS watermark",
@@ -537,6 +561,9 @@ impl Metrics {
             Box::new(fd_rejected.clone()),
             Box::new(process_rss_bytes.clone()),
             Box::new(rss_pressure_level.clone()),
+            Box::new(overload_level.clone()),
+            Box::new(overload_reading.clone()),
+            Box::new(overload_actions.clone()),
             Box::new(rss_evictions.clone()),
             Box::new(rss_shed.clone()),
             Box::new(dns_lookups.clone()),
@@ -605,6 +632,9 @@ impl Metrics {
             fd_rejected,
             process_rss_bytes,
             rss_pressure_level,
+            overload_level,
+            overload_reading,
+            overload_actions,
             rss_evictions,
             rss_shed,
             dns_lookups,

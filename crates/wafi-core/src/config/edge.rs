@@ -388,6 +388,9 @@ pub struct Edge {
     /// non-exempt incoming HTTP requests (`503`) and new L4 TCP sessions shed
     /// before the kernel OOM killer triggers.
     pub rss_hard_limit_bytes: u64,
+    /// Graduated actions under CPU, descriptor, connection and memory
+    /// pressure (`crate::overload`); absent: none.
+    pub overload: Option<crate::overload::OverloadConfig>,
 }
 
 impl Default for Edge {
@@ -425,6 +428,7 @@ impl Default for Edge {
             max_open_fds: 0,
             rss_soft_limit_bytes: 0,
             rss_hard_limit_bytes: 0,
+            overload: None,
         }
     }
 }

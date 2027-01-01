@@ -216,6 +216,16 @@ pub trait H2ServerHooks: Send + Sync + 'static {
     /// A request or the connection refused (`crate::error::Kind`).
     fn on_refused(&self, _kind: crate::error::Kind) {}
     fn on_h2_fingerprint(&self, _fingerprint: &str) {}
+    /// Asked for each new request: true ends the connection gracefully
+    /// (GOAWAY) once its streams finish (an overloaded server).
+    fn close_connection(&self) -> bool {
+        false
+    }
+    /// Asked for each new request: true refuses its stream with
+    /// REFUSED_STREAM, which the client may retry.
+    fn refuse_stream(&self) -> bool {
+        false
+    }
 }
 
 /// Default no-op implementation of [`H2ServerHooks`].

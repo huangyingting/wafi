@@ -185,6 +185,8 @@ where
     pub(super) max_client_stream_id: u32,
     /// Requests accepted, against `max_requests`.
     pub(super) requests: u64,
+    /// Streams refused because the server is overloaded.
+    pub(super) shed_streams: u32,
     /// When the connection's age cap closes it.
     age_deadline: Option<Instant>,
     pub(super) active_streams: HashMap<u32, StreamState>,
@@ -322,6 +324,7 @@ where
 
             max_client_stream_id: 0,
             requests: 0,
+            shed_streams: 0,
             age_deadline: (!config.max_age.is_zero()).then(|| now + config.max_age),
             active_streams: HashMap::new(),
             recently_closed: RecentlyClosed::new(),

@@ -25,6 +25,11 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 async fn server() -> Server {
+    server_asked(Arc::new(h3::Pressure::default)).await
+}
+
+/// [`server`], doing what `pressure` asks.
+async fn server_asked(pressure: h3::PressureFn) -> Server {
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let cert = generated.cert.der().clone();
     let key: rustls::pki_types::PrivateKeyDer<'static> =
@@ -47,7 +52,7 @@ async fn server() -> Server {
     let (ep, count) = (endpoint.clone(), served.clone());
     tokio::spawn(async move {
         while let Some(incoming) = ep.accept().await {
-            let count = count.clone();
+            let (count, pressure) = (count.clone(), pressure.clone());
             tokio::spawn(async move {
                 let Ok(conn) = incoming.await else { return };
                 let limits: h3::LimitsFn = Arc::new(|| h3::Limits {
@@ -71,7 +76,9 @@ async fn server() -> Server {
                             .unwrap()
                     }
                 };
-                let _ = h3::serve_connection(conn, limits, drain, handler).await;
+                let refused = Arc::new(|_| {});
+                let _ = h3::serve_connection_with(conn, limits, drain, handler, refused, pressure)
+                    .await;
                 drop(_tx);
             });
         }
@@ -1003,4 +1010,32 @@ async fn early_hints_go_ahead_of_the_response() {
         rest = &rest[end..];
     }
     assert_eq!(statuses, ["103", "200"]);
+}
+
+#[tokio::test]
+async fn an_overloaded_server_refuses_requests_and_closes_connections() {
+    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let close = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (r, c) = (refuse.clone(), close.clone());
+    let s = server_asked(Arc::new(move || h3::Pressure {
+        close: c.load(Ordering::SeqCst),
+        refuse: r.load(Ordering::SeqCst),
+    }))
+    .await;
+    let (_ep, conn) = connect(&s).await;
+    let _ctrl = control(&conn, &[]).await;
+    let ask = |path: &'static [u8]| {
+        let conn = conn.clone();
+        async move { exchange(&conn, &request_bytes(&get(path))).await }
+    };
+    assert_eq!(ask(b"/").await.unwrap().0, 200);
+    refuse.store(true, Ordering::SeqCst);
+    assert_eq!(ask(b"/shed").await.unwrap_err(), H3_REQUEST_REJECTED);
+    refuse.store(false, Ordering::SeqCst);
+    assert_eq!(ask(b"/").await.unwrap().0, 200);
+    assert_eq!(s.served.load(Ordering::SeqCst), 2);
+    // Asked to close: the request is served, then the connection ends.
+    close.store(true, Ordering::SeqCst);
+    assert_eq!(ask(b"/last").await.unwrap().0, 200);
+    assert_eq!(closed_with(&conn).await, H3_NO_ERROR);
 }

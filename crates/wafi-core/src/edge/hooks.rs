@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 
 use super::Activity;
 use super::activity::now_ms;
+use crate::overload::{Done, Overload};
 
 /// The counters connection code updates: HTTP/2 floods, and requests the
 /// HTTP servers refused, by kind (`rejected_total{reason="http_<kind>"}`,
@@ -15,10 +16,11 @@ pub(crate) struct EdgeCounters {
     send_stall: wafi_common::metrics::IntCounter,
     stream_stall: wafi_common::metrics::IntCounter,
     refused: Arc<[(&'static str, wafi_common::metrics::IntCounter)]>,
+    pub(super) overload: Arc<Overload>,
 }
 
 impl EdgeCounters {
-    pub(crate) fn new(metrics: &crate::metrics::Metrics) -> Self {
+    pub(crate) fn new(metrics: &crate::metrics::Metrics, overload: Arc<Overload>) -> Self {
         use wafi_http::error::{Kind, Limit};
         let kinds = [
             Kind::Malformed,
@@ -34,6 +36,7 @@ impl EdgeCounters {
             Kind::Unsupported,
         ];
         Self {
+            overload,
             flooded: metrics.connections_closed.with_label_values(&["h2_flood"]),
             send_stall: metrics
                 .connections_closed
@@ -52,6 +55,16 @@ impl EdgeCounters {
                 })
                 .collect(),
         }
+    }
+
+    /// Whether overload closes connections now (counted).
+    #[inline]
+    fn close_for_overload(&self) -> bool {
+        let close = self.overload.close_connections();
+        if close {
+            self.overload.record(Done::Closed);
+        }
+        close
     }
 
     /// Count a request refused for `kind`.
@@ -109,6 +122,11 @@ impl wafi_http::server::h1::ServerHooks for EdgeH1Hooks {
         self.activity.upgraded.store(true, Ordering::Release);
         self.activity.handed.store(0, Ordering::Relaxed);
     }
+
+    #[inline]
+    fn close_connection(&self) -> bool {
+        self.counters.close_for_overload()
+    }
 }
 
 /// Hooks connecting `wafi_http::server::h2` directly to [`Activity`] and
@@ -148,6 +166,20 @@ impl wafi_http::server::h2::H2ServerHooks for EdgeH2Hooks {
     #[inline]
     fn on_h2_flood(&self) {
         self.counters.flooded.inc();
+    }
+
+    #[inline]
+    fn close_connection(&self) -> bool {
+        self.counters.close_for_overload()
+    }
+
+    #[inline]
+    fn refuse_stream(&self) -> bool {
+        let refuse = self.counters.overload.refuse_streams();
+        if refuse {
+            self.counters.overload.record(Done::RefusedStream);
+        }
+        refuse
     }
 
     #[inline]

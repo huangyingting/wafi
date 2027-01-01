@@ -54,6 +54,8 @@ pub mod memory_pressure;
 pub mod metrics;
 pub mod mode;
 pub mod origin;
+#[allow(unsafe_code)]
+pub mod overload;
 pub mod paths;
 pub mod proxy_proto;
 pub mod ratelimit;
@@ -121,6 +123,8 @@ pub struct App {
     pub fd_budget: Arc<bulkhead::FdBudget>,
     /// Process RSS memory watermark guard (cache eviction + load shedding).
     pub rss_guard: Arc<memory_pressure::RssGuard>,
+    /// Overload protection (`[edge.overload]`).
+    pub overload: Arc<overload::Overload>,
     /// TTL-respecting async DNS cache with stale-while-revalidate.
     pub dns_cache: Arc<dns::CachingResolver>,
     /// Live registry of active L4 TCP listeners for admin debug introspection.
@@ -216,6 +220,12 @@ impl App {
                 Some(metrics.rss_evictions.clone()),
                 Some(metrics.rss_shed.clone()),
             ),
+            overload: overload::Overload::new(
+                config.edge.overload.clone(),
+                metrics.overload_level.clone(),
+                metrics.overload_reading.clone(),
+                &metrics.overload_actions,
+            ),
             dns_cache: dns::CachingResolver::system(Some(metrics.dns_lookups.clone())),
             tcp_registry: Arc::new(tcp::TcpRegistry::default()),
             config,
@@ -255,6 +265,23 @@ impl App {
             );
         }
         pressure
+    }
+
+    /// Reads the overload signals (`[edge.overload]`) and sets the level.
+    pub fn check_overload(&self) {
+        if !self.overload.enabled() {
+            return;
+        }
+        let limit = self.fd_budget.max_fds();
+        let fds = (limit > 0).then(|| self.fd_budget.used_fds() as f64 * 100.0 / limit as f64);
+        let connections =
+            self.connections.len() as f64 * 100.0 / self.config.edge.max_connections.max(1) as f64;
+        let memory = match self.rss_guard.pressure() {
+            memory_pressure::RssPressure::Normal => overload::Level::Normal,
+            memory_pressure::RssPressure::Soft => overload::Level::High,
+            memory_pressure::RssPressure::Hard => overload::Level::Critical,
+        };
+        self.overload.sample(fds, connections, memory);
     }
 
     /// Periodic housekeeping: security policy reloads and feeds, health
@@ -305,6 +332,7 @@ impl App {
                     break;
                 };
                 let _ = app.check_rss_pressure();
+                app.check_overload();
             }
         });
         if let Some(shared) = self.security.state.shared.clone() {

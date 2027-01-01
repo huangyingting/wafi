@@ -16,6 +16,8 @@ How it fits with the other performance documents:
   replacing third-party crates.
 - [benchmarks/proxy-results.md](../benchmarks/proxy-results.md): the current
   results against nginx, HAProxy, Envoy and Caddy.
+- [gateway.md, Overload protection](../gateway.md#overload-protection): what
+  the gateway does when it runs short of CPU, memory or descriptors.
 
 **How to read it.** Each section opens with a summary: the question, the
 method, the result and the decision. The details follow. Sections 0–21

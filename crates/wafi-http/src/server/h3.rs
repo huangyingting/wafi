@@ -249,17 +249,38 @@ where
     B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
     B::Error: std::fmt::Display + Send,
 {
-    serve_connection_with(conn, limits, drain, handler, Arc::new(|_| {})).await
+    serve_connection_with(
+        conn,
+        limits,
+        drain,
+        handler,
+        Arc::new(|_| {}),
+        Arc::new(Pressure::default),
+    )
+    .await
 }
 
+/// What an overloaded server asks of a connection.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Pressure {
+    /// End it gracefully (GOAWAY) once its requests finish.
+    pub close: bool,
+    /// Refuse new requests (H3_REQUEST_REJECTED, which may be retried).
+    pub refuse: bool,
+}
+
+/// Asked for each new request.
+pub type PressureFn = Arc<dyn Fn() -> Pressure + Send + Sync>;
+
 /// [`serve_connection`], telling `on_refused` the kind of each request it
-/// refuses.
+/// refuses, and doing what `pressure` asks.
 pub async fn serve_connection_with<F, Fut, B>(
     conn: quinn::Connection,
     limits: LimitsFn,
     drain: watch::Receiver<bool>,
     handler: F,
     on_refused: RefusedFn,
+    pressure: PressureFn,
 ) -> Result<(), ConnectionError>
 where
     F: Fn(Request<Body>) -> Fut + Clone + Send + Sync + 'static,
@@ -338,6 +359,8 @@ where
     let age_deadline =
         (!first.max_connection_age.is_zero()).then(|| idle_since + first.max_connection_age);
     let mut requests: u64 = 0;
+    // Requests refused because the server is overloaded.
+    let mut shed: u32 = 0;
     // A GOAWAY for a cap rather than a drain.
     let mut capped = false;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -360,6 +383,18 @@ where
                     continue;
                 }
                 next_id.fetch_max(id + 4, Ordering::Relaxed);
+                let asked = pressure();
+                if asked.refuse {
+                    let _ = send.reset(code(H3_REQUEST_REJECTED));
+                    let _ = recv.stop(code(H3_REQUEST_REJECTED));
+                    shed = shed.saturating_add(1);
+                    // A connection that keeps asking is told to go away.
+                    if shed >= first.max_concurrent_streams.saturating_mul(2) && goaway.is_none() {
+                        capped = true;
+                        goaway = Some(send_goaway(&mut control, &next_id).await);
+                    }
+                    continue;
+                }
                 active.fetch_add(1, Ordering::AcqRel);
                 let in_flight = InFlight(active.clone());
                 let (shared, handler, limits) = (shared.clone(), handler.clone(), limits());
@@ -368,7 +403,9 @@ where
                     request(shared, send, recv, limits, handler).await;
                 });
                 requests += 1;
-                if requests == first.max_requests_per_connection && goaway.is_none() {
+                if (requests == first.max_requests_per_connection || asked.close)
+                    && goaway.is_none()
+                {
                     capped = true;
                     goaway = Some(send_goaway(&mut control, &next_id).await);
                 }

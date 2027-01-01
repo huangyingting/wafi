@@ -32,6 +32,9 @@ impl Config {
                 || self.edge.rss_soft_limit_bytes <= self.edge.rss_hard_limit_bytes,
             "edge.rss_soft_limit_bytes must be <= edge.rss_hard_limit_bytes"
         );
+        if let Some(overload) = &self.edge.overload {
+            overload.check()?;
+        }
         if let Some(certs) = &self.client_certs {
             for file in std::iter::once(&certs.ca_file).chain(&certs.crl_files) {
                 ensure!(

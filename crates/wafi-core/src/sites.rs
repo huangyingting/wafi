@@ -394,6 +394,8 @@ pub struct ProxyRoute {
     pub headers: crate::site_rules::Headers,
     /// How its site compares paths: its prefix too.
     pub path_case: PathCase,
+    /// What its requests are worth when overload sheds.
+    pub priority: crate::overload::Priority,
 }
 
 #[inline]
@@ -626,6 +628,8 @@ pub struct Site {
     pub client_certs: Option<crate::config::ClientCertMode>,
     pub forward_client_cert: bool,
     pub early_hints: bool,
+    /// Its requests' worth when overload sheds, for paths no route takes.
+    pub priority: crate::overload::Priority,
     /// Proof of origin on upstream requests (`origin_auth`).
     pub origin_auth: Option<Arc<crate::origin::OriginAuth>>,
     /// How its upstreams compare paths (`path_case`): its routes, rules and
@@ -915,6 +919,7 @@ impl Sites {
                     .or_else(|| site.retries.clone())
                     .unwrap_or_default();
                 Ok(ProxyRoute {
+                    priority: route.and_then(|r| r.priority).unwrap_or(site.priority),
                     prefix: prefix.into(),
                     kind,
                     scope,
@@ -1046,6 +1051,7 @@ impl Sites {
                 client_certs: site.client_certs,
                 forward_client_cert: site.forward_client_cert,
                 early_hints: site.early_hints,
+                priority: site.priority,
                 path_case: site.path_case,
             });
             if site.hosts.is_empty() {

@@ -1470,6 +1470,7 @@ pub async fn debug_runtime(State(gw): State<Arc<Gateway>>) -> Response {
             "max_bytes": app.body_budget.max_bytes(),
         },
         "rss_guard": app.rss_guard.snapshot(),
+        "overload": app.overload.snapshot(),
         "dns_cache": app.dns_cache.snapshot(),
     }))
     .into_response()

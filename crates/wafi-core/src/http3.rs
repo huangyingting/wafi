@@ -40,7 +40,7 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     let edge = app.config.edge.clone();
     // Refused requests counted by kind, as HTTP/1.1's and HTTP/2's are.
-    let counters = crate::edge::EdgeCounters::new(&app.metrics);
+    let counters = crate::edge::EdgeCounters::new(&app.metrics, app.overload.clone());
     let refused: h3::RefusedFn = Arc::new(move |kind| counters.refused(kind));
     let mut crypto = (*tls).clone();
     crypto.alpn_protocols = vec![b"h3".to_vec()];
@@ -98,6 +98,11 @@ pub async fn serve(
                 let trusted = app.security.client_ip.is_trusted(ip);
                 if !trusted && app.security.state.banned(ip).is_some() {
                     banned.inc();
+                    incoming.refuse();
+                    continue;
+                }
+                if app.overload.stop_accepting() {
+                    app.overload.record(crate::overload::Done::RefusedConnection);
                     incoming.refuse();
                     continue;
                 }
@@ -162,15 +167,36 @@ async fn connection(
     // ones HTTP/1.1 and HTTP/2 use (crate::edge::edge_limits).
     let edge = edge.clone();
     let early_hints = app.config.sites.iter().any(|s| s.early_hints);
-    let limits: h3::LimitsFn = Arc::new(move || wafi_http::limits::Limits {
-        early_hints,
-        ..crate::edge::edge_limits(&edge, limiter.load() >= 0.8)
+    let overload = app.overload.clone();
+    let limits: h3::LimitsFn = Arc::new(move || {
+        let mut limits = wafi_http::limits::Limits {
+            early_hints,
+            ..crate::edge::edge_limits(&edge, limiter.load() >= 0.8)
+        };
+        if let Some(short) = overload.short_timeout() {
+            limits.header_read_timeout = limits.header_read_timeout.min(short);
+            limits.idle_timeout = limits.idle_timeout.min(short);
+        }
+        limits
+    });
+    let overload = app.overload.clone();
+    let pressure: h3::PressureFn = Arc::new(move || {
+        let pressure = h3::Pressure {
+            close: overload.close_connections(),
+            refuse: overload.refuse_streams(),
+        };
+        if pressure.refuse {
+            overload.record(crate::overload::Done::RefusedStream);
+        } else if pressure.close {
+            overload.record(crate::overload::Done::Closed);
+        }
+        pressure
     });
     let handler = move |mut req: wafi_http::router::Request| {
         req.extensions_mut()
             .insert(wafi_http::router::ConnectInfo(remote));
         router.clone().oneshot(req)
     };
-    h3::serve_connection_with(conn, limits, drain, handler, refused).await?;
+    h3::serve_connection_with(conn, limits, drain, handler, refused, pressure).await?;
     Ok(())
 }

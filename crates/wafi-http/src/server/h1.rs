@@ -97,6 +97,11 @@ pub trait ServerHooks {
     fn on_upgrade(&self) {}
     /// A request refused before the handler (`crate::error::Kind`).
     fn on_refused(&self, _kind: crate::error::Kind) {}
+    /// Asked for each response: true closes the connection after it (an
+    /// overloaded server).
+    fn close_connection(&self) -> bool {
+        false
+    }
 }
 
 /// Default no-op hooks.
@@ -519,6 +524,7 @@ where
             }
             if (cfg.max_requests != 0 && requests_served >= cfg.max_requests)
                 || age_deadline.is_some_and(|at| tokio::time::Instant::now() >= at)
+                || (keep_alive && hooks.close_connection())
             {
                 keep_alive = false;
             }

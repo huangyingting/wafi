@@ -3,6 +3,8 @@
 //! settings, drain grace and idle release.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -309,5 +311,159 @@ async fn http1_request_and_age_caps_close_after_a_response() {
         tokio::time::sleep(pause).await;
         assert!(exchange(&mut stream).await.contains("connection: close"));
         assert_eq!(until_closed(&mut stream, Duration::from_secs(5)).await, "");
+    }
+}
+
+/// What an overloaded server asks for, turned on by the test.
+#[derive(Clone, Default)]
+struct Asked {
+    close: Arc<AtomicBool>,
+    refuse: Arc<AtomicBool>,
+}
+
+impl h1::ServerHooks for Asked {
+    fn close_connection(&self) -> bool {
+        self.close.load(Ordering::Relaxed)
+    }
+}
+
+impl h2::H2ServerHooks for Asked {
+    fn close_connection(&self) -> bool {
+        self.close.load(Ordering::Relaxed)
+    }
+    fn refuse_stream(&self) -> bool {
+        self.refuse.load(Ordering::Relaxed)
+    }
+}
+
+#[tokio::test]
+async fn an_overloaded_http1_server_closes_after_the_next_response() {
+    let asked = Asked::default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hooks = asked.clone();
+    let (_drain, drained) = watch::channel(false);
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let _ = h1::serve(
+            tcp,
+            ConnBuf::new(),
+            h1::ServerConfig::default(),
+            drained,
+            hooks,
+            |_| async { Response::new(Full::new(Bytes::from_static(b"ok"))) },
+        )
+        .await;
+    });
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    assert!(!exchange(&mut stream).await.contains("connection: close"));
+    asked.close.store(true, Ordering::Relaxed);
+    assert!(exchange(&mut stream).await.contains("connection: close"));
+    assert_eq!(until_closed(&mut stream, Duration::from_secs(5)).await, "");
+}
+
+fn h2_overloaded(
+    asked: Asked,
+    max_concurrent_streams: u32,
+) -> (H2<tokio::io::DuplexStream>, watch::Sender<bool>) {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (drain, drained) = watch::channel(false);
+    let config = h2::H2ServerConfig {
+        max_concurrent_streams,
+        ..Default::default()
+    };
+    tokio::spawn(h2::serve(
+        server,
+        &[],
+        config,
+        drained,
+        asked,
+        |_: Request<h2::H2RecvBody>| async { Response::new(Full::new(Bytes::from_static(b"ok"))) },
+    ));
+    let client = H2 {
+        io: client,
+        encoder: hpack::Encoder::new(),
+    };
+    (client, drain)
+}
+
+/// Frames until `stream` is reset (its code) or answered (None), and the
+/// GOAWAYs on the way.
+async fn outcome(
+    client: &mut H2<tokio::io::DuplexStream>,
+    stream: u32,
+) -> (Option<ErrorCode>, usize) {
+    let mut goaways = 0;
+    loop {
+        match client.frame().await.expect("open") {
+            Frame::Data {
+                stream_id,
+                end_stream: true,
+                ..
+            } if stream_id == stream => return (None, goaways),
+            Frame::RstStream {
+                stream_id,
+                error_code,
+            } if stream_id == stream => return (Some(error_code), goaways),
+            Frame::GoAway { error_code, .. } => {
+                assert_eq!(error_code, ErrorCode::NoError);
+                goaways += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_overloaded_http2_server_refuses_new_streams_then_asks_the_client_to_leave() {
+    let asked = Asked::default();
+    let (mut client, _drain) = h2_overloaded(asked.clone(), 2);
+    client.hello().await;
+    client.get(1).await;
+    assert_eq!(outcome(&mut client, 1).await, (None, 0));
+    asked.refuse.store(true, Ordering::Relaxed);
+    for stream in [3, 5, 7] {
+        client.get(stream).await;
+        assert_eq!(
+            outcome(&mut client, stream).await,
+            (Some(ErrorCode::RefusedStream), 0)
+        );
+    }
+    // The load gone, the connection serves again.
+    asked.refuse.store(false, Ordering::Relaxed);
+    client.get(9).await;
+    assert_eq!(outcome(&mut client, 9).await, (None, 0));
+    // One that keeps asking while refused is sent away (2 x 2 refusals).
+    asked.refuse.store(true, Ordering::Relaxed);
+    client.get(11).await;
+    assert_eq!(
+        outcome(&mut client, 11).await,
+        (Some(ErrorCode::RefusedStream), 0)
+    );
+    let mut goaway = false;
+    while let Some(frame) = client.frame().await {
+        goaway |= matches!(frame, Frame::GoAway { .. });
+        if goaway {
+            break;
+        }
+    }
+    assert!(goaway);
+}
+
+#[tokio::test]
+async fn an_overloaded_http2_server_sends_goaway_with_the_next_request() {
+    let asked = Asked::default();
+    let (mut client, _drain) = h2_overloaded(asked.clone(), 100);
+    client.hello().await;
+    client.get(1).await;
+    assert_eq!(outcome(&mut client, 1).await, (None, 0));
+    asked.close.store(true, Ordering::Relaxed);
+    client.get(3).await;
+    let (reset, mut goaways) = outcome(&mut client, 3).await;
+    assert_eq!(reset, None, "the request in flight is served");
+    while goaways == 0 {
+        if let Some(Frame::GoAway { .. }) = client.frame().await {
+            goaways += 1;
+        }
     }
 }

@@ -121,6 +121,11 @@ pub async fn serve_public_group(
             .connections_closed
             .with_label_values(&["banned"]);
         Arc::new(move |ip| {
+            if app.overload.stop_accepting() {
+                app.overload
+                    .record(crate::overload::Done::RefusedConnection);
+                return true;
+            }
             // Behind a trusted proxy the client is only known from headers.
             let refused =
                 !app.security.client_ip.is_trusted(ip) && app.security.state.banned(ip).is_some();
@@ -132,6 +137,7 @@ pub async fn serve_public_group(
     };
     {
         let (connections, limiter) = (app.connections.clone(), limiter.clone());
+        let overload = app.overload.clone();
         let closed_metric = app.metrics.connections_closed.clone();
         let limits = Sweep {
             idle_ms: edge.idle_timeout_ms,
@@ -144,6 +150,10 @@ pub async fn serve_public_group(
                 tick.tick().await;
                 let load =
                     limiter.total.load(Ordering::Relaxed) as f64 / limiter.max_total.max(1) as f64;
+                let mut limits = limits;
+                if let Some(short) = overload.short_timeout() {
+                    limits.idle_ms = limits.idle_ms.min(short.as_millis() as u64);
+                }
                 let closed = connections.sweep(&limits, load);
                 for (reason, n) in ["idle", "send_stall", "websocket_idle"].iter().zip(closed) {
                     if n > 0 {
@@ -161,7 +171,7 @@ pub async fn serve_public_group(
     h2.early_hints = app.config.sites.iter().any(|s| s.early_hints);
     let h1 = h1_server_config(&edge, drain_grace(&app.config.timeouts));
     let listen = listeners[0].local_addr()?;
-    let counters = EdgeCounters::new(&app.metrics);
+    let counters = EdgeCounters::new(&app.metrics, app.overload.clone());
     macro_rules! edge_acceptor {
         ($inner:expr, $ja4:expr) => {
             EdgeAcceptor {
@@ -615,6 +625,7 @@ where
     ) -> Next<A::Stream> {
         let tls = stream.tls.clone().filter(|_| self.tls_details);
         let (public, counters) = (self.public.clone(), self.counters.clone());
+        let (h1, h2, header_timeout) = self.settings();
         match stream.alpn() {
             Some(b"http/1.1") => Next::Serve(Box::pin(serve_h1(
                 stream,
@@ -623,7 +634,7 @@ where
                 peer,
                 tls,
                 public,
-                self.h1,
+                h1,
                 drain,
             ))),
             Some(b"h2") => Next::Serve(Box::pin(serve_h2(
@@ -633,11 +644,11 @@ where
                 peer,
                 tls,
                 public,
-                self.h2,
+                h2,
                 drain,
             ))),
             _ => {
-                let (header_timeout, drain_grace) = (self.header_timeout, self.h1.drain_grace);
+                let drain_grace = self.h1.drain_grace;
                 // (An async block, not an `async fn`, which would keep a
                 // second copy of the stream: see
                 // `wafi_http::server::h1::serve`.)
@@ -659,6 +670,7 @@ where
     ) -> Serving {
         let tls = stream.tls.clone().filter(|_| self.tls_details);
         let (public, counters) = (self.public.clone(), self.counters.clone());
+        let (h1, h2, _) = self.settings();
         if is_h2 {
             // (The bytes read are copied: the buffer goes back here.)
             Box::pin(serve_h2(
@@ -668,14 +680,33 @@ where
                 peer,
                 tls,
                 public,
-                self.h2,
+                h2,
                 drain,
             ))
         } else {
             Box::pin(serve_h1(
-                stream, buf, counters, peer, tls, public, self.h1, drain,
+                stream, buf, counters, peer, tls, public, h1, drain,
             ))
         }
+    }
+
+    /// A new connection's server settings and time for its first bytes, the
+    /// timeouts shortened while overload says so.
+    fn settings(
+        &self,
+    ) -> (
+        wafi_http::server::h1::ServerConfig,
+        wafi_http::server::h2::H2ServerConfig,
+        Duration,
+    ) {
+        let (mut h1, mut h2, mut header) = (self.h1, self.h2, self.header_timeout);
+        if let Some(short) = self.counters.overload.short_timeout() {
+            header = header.min(short);
+            h1.header_read_timeout = h1.header_read_timeout.min(short);
+            h1.idle_timeout = h1.idle_timeout.map(|idle| idle.min(short));
+            h2.header_read_timeout = h2.header_read_timeout.min(short);
+        }
+        (h1, h2, header)
     }
 }
 

@@ -697,6 +697,7 @@ early_hints = true            # pass the upstream's 103 `Link` preloads to HTTP/
 # refusal_page = "/etc/wafi/pages/refused.html"   # for browsers, instead of plain-text refusals
 health_check = { path = "/healthz", interval_secs = 10, timeout_ms = 2000, fails = 2, passes = 2 }
 # path_case = "insensitive"   # the upstreams ignore case (IIS); default "sensitive"
+# priority = "low"            # shed first under load ([edge.overload]); a route may set its own
 
   [[sites.routes]]             # longest path prefix wins
   path = "/api/"
@@ -3585,6 +3586,7 @@ max_buffered_body_bytes = 268435456  # request bodies held in memory at once, al
 max_open_fds = 0                   # connections admitted across HTTP and TCP listeners (0: from the file descriptor limit)
 rss_soft_limit_bytes = 0           # memory above which response caches are emptied (0: none)
 rss_hard_limit_bytes = 0           # memory above which new requests (503) and TCP connections are shed (0: none)
+# [edge.overload]: graduated actions under load (Overload protection, below)
 # trusted_proxies, client_ip_header, require_header: behind a CDN (Several instances, SIEM, CDNs)
 ```
 
@@ -3866,6 +3868,53 @@ For that, traffic has to be absorbed before it reaches the VM:
 
 The `[edge]` and XDP limits then handle what gets through, and attacks at
 the application layer.
+
+#### Overload protection
+
+`[edge.overload]` acts in steps as the gateway gets busy, as Envoy's
+overload manager does. Without the section nothing changes. Once a second
+the gateway reads:
+
+| Signal | What it is |
+| --- | --- |
+| `cpu_stall` | Linux pressure stall information: the share of the last 10 s in which a task of the gateway's cgroup (else of the host) waited for a CPU |
+| `cpu_busy` | where there is no pressure stall information: the process's CPU time as a share of its CPUs, smoothed |
+| `fds` | share of `max_open_fds` (or of the file descriptor limit) in use |
+| `connections` | open public connections as a share of `max_connections` |
+| memory | `rss_soft_limit_bytes` is high, `rss_hard_limit_bytes` critical |
+
+The level is the highest any signal reaches (normal, high or critical), and
+a signal leaves a level only 10% below where it entered it. Each action
+starts at a level (`"high"`, `"critical"` or `"off"`):
+
+```toml
+[edge.overload]                  # the defaults once the section is there
+cpu_stall = { high = 50, critical = 80 }   # percent; 0 or left out in a table: never
+cpu_busy = { high = 90, critical = 98 }
+fds = { high = 80, critical = 95 }
+connections = { high = 80, critical = 95 }
+timeout_ms = 5000                # idle and header timeouts while shortened
+shorten_timeouts = "high"
+close_connections = "high"       # Connection: close (HTTP/1.1), GOAWAY (HTTP/2, /3) with the next request
+refuse_streams = "critical"      # new HTTP/2 and /3 requests reset as retryable
+stop_accepting = "off"           # new HTTP, TCP and QUIC connections dropped
+shed_low = "high"                # 503 for requests with priority = "low"
+shed_normal = "off"              # 503 for requests with priority = "normal"
+```
+
+A site or route says what its requests are worth with `priority = "low"`,
+`"normal"` (the default) or `"high"` (never shed by priority); a route's
+overrides its site's. `GET` and `HEAD` health checks are never shed, and the
+hard memory watermark still sheds every priority.
+
+* `stop_accepting` also drops health probes that open a new connection, so a
+  load balancer moves traffic elsewhere: turn it on only behind one.
+* A connection that keeps opening streams while they are refused is sent a
+  GOAWAY.
+* The state is in `/admin/v1/debug/runtime` (`overload`: level, actions,
+  readings) and in `wafi_gateway_overload_level`,
+  `wafi_gateway_overload_reading_percent{signal}` and
+  `wafi_gateway_overload_actions_total{action}`.
 
 ### Reputation, escalation and the under-attack mode
 

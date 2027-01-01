@@ -120,6 +120,10 @@ pub struct Site {
     /// upstream answers.
     #[serde(default)]
     pub early_hints: bool,
+    /// What this site's requests are worth when overload protection sheds
+    /// (`[edge.overload] shed_low`, `shed_normal`).
+    #[serde(default)]
+    pub priority: crate::overload::Priority,
     /// Prove to the upstream that requests came through WaFi.
     pub origin_auth: Option<crate::origin::OriginAuthConfig>,
     /// Settings of extension modules in this site (`auth`, `plugins`, ...);
@@ -210,6 +214,8 @@ pub struct SiteRoute {
     /// Instead of the site's.
     pub lb: Option<LoadBalancing>,
     pub retries: Option<Retries>,
+    /// Instead of the site's.
+    pub priority: Option<crate::overload::Priority>,
     /// Instead of the site's.
     pub mirror: Option<Mirror>,
     pub timeouts: Option<RouteTimeouts>,

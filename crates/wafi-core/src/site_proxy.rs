@@ -28,6 +28,7 @@ mod grpc;
 mod headers;
 mod mirror;
 mod response;
+mod shed;
 mod tap;
 mod websocket;
 
@@ -37,6 +38,8 @@ pub(crate) use headers::{
     HOP_BY_HOP, canonical_cache_headers, strip_client_headers_for_dispatch, upstream_headers,
 };
 pub(crate) use mirror::Mirror;
+pub(crate) use shed::check_rss_shed;
+use shed::shed;
 pub(crate) use tap::{judge_tapped, refuse_tapped_size};
 
 use body_checks::{
@@ -70,23 +73,6 @@ fn shed_503(retry_after_secs: u64, text: &'static str) -> Response {
     resp
 }
 
-#[inline]
-fn is_rss_shed_exempt(method: &wafi_http_types::Method, site: &Site, path: &str) -> bool {
-    if !matches!(
-        *method,
-        wafi_http_types::Method::GET | wafi_http_types::Method::HEAD
-    ) {
-        return false;
-    }
-    matches!(
-        path,
-        "/health" | "/healthz" | "/livez" | "/ready" | "/readyz"
-    ) || site
-        .health_check
-        .as_ref()
-        .is_some_and(|hc| hc.path != "/" && hc.path == path)
-}
-
 /// Lets the upstream's 103 Early Hints reach the client, where the site
 /// passes them on.
 fn carry_early_hints(
@@ -99,30 +85,6 @@ fn carry_early_hints(
     {
         upstream.extensions_mut().insert(hints.clone());
     }
-}
-
-/// Centralized RSS hard-pressure admission guard invoked before `forward_auth`,
-/// custom handlers, caching, filters, or upstream proxying.
-#[inline]
-pub(crate) fn check_rss_shed(app: &App, site: &Site, req: &Request) -> Option<Response> {
-    if !app.rss_guard.is_overloaded() {
-        return None;
-    }
-    if is_rss_shed_exempt(req.method(), site, req.uri().path()) {
-        return None;
-    }
-    app.rss_guard.record_shed();
-    app.metrics
-        .bulkhead_rejected
-        .with_label_values(&[site.name.as_str(), "rss_hard"])
-        .inc();
-    if crate::grpc::is_grpc(req.headers()) {
-        return Some(crate::grpc::error(
-            crate::grpc::code::RESOURCE_EXHAUSTED,
-            "gateway under memory pressure",
-        ));
-    }
-    Some(shed_503(5, "gateway under memory pressure"))
 }
 
 /// A body that holds something (a request in flight) until it ends.
@@ -396,13 +358,8 @@ pub(crate) async fn handle_fast(
 
     let prepared = {
         let path = req.uri().path();
-        if app.rss_guard.is_overloaded() && !is_rss_shed_exempt(req.method(), &site, path) {
-            app.rss_guard.record_shed();
-            app.metrics
-                .bulkhead_rejected
-                .with_label_values(&[site.name.as_str(), "rss_hard"])
-                .inc();
-            return shed_503(5, "gateway under memory pressure");
+        if let Some(shed) = shed(&app, &site, req.method(), path) {
+            return shed_503(5, shed.text);
         }
         let can_fast = !policy.inspects_any()
             && app.config.circuit.is_simple()
@@ -704,14 +661,9 @@ async fn handle_inner(
         log.finish(&app, &site, 404, None, "no_route");
         return status(StatusCode::NOT_FOUND, "not found");
     };
-    if app.rss_guard.is_overloaded() && !is_rss_shed_exempt(req.method(), &site, path) {
-        app.rss_guard.record_shed();
-        app.metrics
-            .bulkhead_rejected
-            .with_label_values(&[site.name.as_str(), "rss_hard"])
-            .inc();
-        log.finish(&app, &site, 503, None, "rss_shed");
-        return shed_503(5, "gateway under memory pressure");
+    if let Some(shed) = shed(&app, &site, req.method(), path) {
+        log.finish(&app, &site, 503, None, shed.log);
+        return shed_503(5, shed.text);
     }
     let waf = app.waf();
     let policy = policy.unwrap_or_else(|| app.security.policy.load_full());

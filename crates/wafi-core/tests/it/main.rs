@@ -17,6 +17,7 @@ mod logins;
 mod mmdb_crafted;
 mod mysql_policy;
 mod operational_hardening;
+mod overload;
 mod postgres_policy;
 mod protocols;
 mod proxy_features;

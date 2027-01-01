@@ -681,6 +681,11 @@ where
             }
         };
 
+        if self.hooks.refuse_stream() {
+            self.refuse_for_overload(stream_id, end_stream);
+            return;
+        }
+
         let is_head = validated.method == Method::HEAD;
         let (body, body_tx, queued_chunks) = if end_stream {
             (H2RecvBody::empty(), None, None)
@@ -783,7 +788,26 @@ where
             },
         );
         self.requests += 1;
-        if self.requests == self.config.max_requests {
+        if self.requests == self.config.max_requests || self.hooks.close_connection() {
+            self.close_for_cap();
+        }
+    }
+
+    /// REFUSED_STREAM for a new request of an overloaded server: not the
+    /// client's error, so not metered against it, but a connection that keeps
+    /// opening streams is asked to go away (then further ones are metered).
+    fn refuse_for_overload(&mut self, stream_id: u32, end_stream: bool) {
+        frame::write_rst_stream(&mut self.write_buf, stream_id, ErrorCode::RefusedStream);
+        self.recently_closed.insert(
+            stream_id,
+            if end_stream {
+                ClosedReason::ServerReset
+            } else {
+                ClosedReason::ServerResetReceiving
+            },
+        );
+        self.shed_streams = self.shed_streams.saturating_add(1);
+        if self.shed_streams >= self.config.max_concurrent_streams.saturating_mul(2) {
             self.close_for_cap();
         }
     }
