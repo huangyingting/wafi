@@ -178,6 +178,20 @@ fn line_end(buf: &[u8], max: usize) -> Result<Option<usize>, ()> {
     }
 }
 
+/// A length as Redis reads it (`string2ll`): no `+`, no leading zero.
+fn redis_integer(line: &[u8]) -> Result<i64, ()> {
+    let digits = line.strip_prefix(b"-").unwrap_or(line);
+    let canonical =
+        digits.iter().all(u8::is_ascii_digit) && (digits.first() != Some(&b'0') || line == b"0");
+    if !canonical {
+        return Err(());
+    }
+    std::str::from_utf8(line)
+        .map_err(|_| ())?
+        .parse()
+        .map_err(|_| ())
+}
+
 #[inline]
 fn is_redis_inline_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
@@ -355,8 +369,7 @@ fn parse_redis_command_incremental(
             let Some(first_crlf) = line_end(buf, MAX_LENGTH_LINE)? else {
                 return Ok(None);
             };
-            let count_str = std::str::from_utf8(&buf[1..first_crlf]).map_err(|_| ())?;
-            let count: i64 = count_str.parse().map_err(|_| ())?;
+            let count = redis_integer(&buf[1..first_crlf])?;
             if count <= 0 {
                 return Ok(Some((first_crlf + 2, None)));
             }
@@ -432,16 +445,10 @@ fn parse_redis_command_incremental(
                 let Some(rel_crlf) = line_end(&buf[*pos..], MAX_LENGTH_LINE)? else {
                     return Ok(None);
                 };
-                let len_str =
-                    std::str::from_utf8(&buf[*pos + 1..*pos + rel_crlf]).map_err(|_| ())?;
-                let bulk_len: i64 = len_str.parse().map_err(|_| ())?;
+                let bulk_len = redis_integer(&buf[*pos + 1..*pos + rel_crlf])?;
                 let data_start = *pos + rel_crlf + 2;
-                if bulk_len < 0 {
-                    *pos = data_start;
-                    *parsed_args += 1;
-                    continue;
-                }
-                let bulk_len = bulk_len as usize;
+                // Redis takes no null argument in a request.
+                let bulk_len = usize::try_from(bulk_len).map_err(|_| ())?;
                 let end = data_start.saturating_add(bulk_len).saturating_add(2);
                 if end > MAX_INSPECT_FRAME {
                     return Err(());
@@ -798,8 +805,13 @@ pub(super) struct RedisInspector {
     /// active policy, preventing any subsequent `AUTH`/`HELLO` brute-forcing.
     client_entered_unframed: bool,
     /// True on the upstream side once all pending replies prior to entering
-    /// unframed mode have been parsed and accounted for.
+    /// unframed mode have been parsed and accounted for: messages are no
+    /// longer matched to commands, only followed so that a refusal goes
+    /// between two of them.
     upstream_unframed: bool,
+    /// An unframed stream that can no longer be followed (a replication
+    /// stream, say): relayed as it is, and a refusal closes the session.
+    upstream_raw: bool,
 }
 
 impl RedisInspector {
@@ -823,6 +835,50 @@ impl RedisInspector {
             passthrough: false,
             client_entered_unframed: false,
             upstream_unframed: false,
+            upstream_raw: false,
+        }
+    }
+
+    /// Whether what the client has been sent ends with a whole server message.
+    fn at_reply_boundary(&self) -> bool {
+        !self.upstream_raw && self.reply_framer.is_idle()
+    }
+
+    /// Closes the session, telling the client why only where that does not
+    /// land inside a server message.
+    fn refuse_and_close(
+        &self,
+        forward: BytesMut,
+        mut reply: BytesMut,
+        error: &[u8],
+    ) -> InspectAction {
+        if self.at_reply_boundary() {
+            reply.put_slice(error);
+        }
+        InspectAction {
+            forward: forward.freeze(),
+            reply_to_client: reply.freeze(),
+            close: true,
+            close_outcome: Some("protocol_blocked"),
+        }
+    }
+
+    /// An unframed stream whose messages can no longer be told apart: relayed
+    /// as it is from here on. A refusal still waiting has nowhere to go, so
+    /// the session closes.
+    fn lose_framing(&mut self, mut forward: BytesMut, rest: &[u8]) -> InspectAction {
+        self.upstream_raw = true;
+        let close = self
+            .reply_queue
+            .drain(..)
+            .any(|slot| matches!(slot, RedisReplySlot::Synthetic(_)));
+        forward.put_slice(&self.upstream_buf.split());
+        forward.put_slice(rest);
+        InspectAction {
+            forward: forward.freeze(),
+            close,
+            close_outcome: close.then_some("protocol_blocked"),
+            ..Default::default()
         }
     }
 
@@ -837,15 +893,11 @@ impl RedisInspector {
                 RedisReplySlot::EnterUnframed => {
                     self.reply_queue.pop_front();
                     self.upstream_unframed = true;
-                    // The refusals at this reply boundary, then whatever of
-                    // the unframed stream was read with it: however it came.
+                    // The refusals waiting go at this reply boundary.
                     while let Some(slot) = self.reply_queue.pop_front() {
                         if let RedisReplySlot::Synthetic(err) = slot {
                             forward.put_slice(&err);
                         }
-                    }
-                    if !self.upstream_buf.is_empty() {
-                        forward.put_slice(&self.upstream_buf.split());
                     }
                     break;
                 }
@@ -971,24 +1023,22 @@ impl ProtocolInspector for RedisInspector {
                             "-ERR command '{cmd}' blocked by gateway policy\r\n"
                         ));
                         // Preserve exact pipeline reply ordering: emit immediately
-                        // when in unframed pubsub mode, or when no upstream reply
-                        // is pending ahead of it or partly sent to the client.
-                        if self.upstream_unframed
-                            || (self.reply_queue.is_empty() && self.reply_framer.is_idle())
-                        {
+                        // only when no reply is pending ahead of it and no server
+                        // message is partly sent to the client.
+                        if self.reply_queue.is_empty() && self.at_reply_boundary() {
                             reply.put_slice(&err);
-                        } else if self.reply_queue.len() < MAX_PENDING_TIMESTAMPS {
+                        } else if !self.upstream_raw
+                            && self.reply_queue.len() < MAX_PENDING_TIMESTAMPS
+                        {
                             self.reply_queue.push_back(RedisReplySlot::Synthetic(err));
                         } else {
                             // Never silently drop a synthetic reply (which would desync
                             // the client pipeline); close cleanly instead.
-                            reply.put_slice(b"-ERR pipeline depth limit exceeded\r\n");
-                            return InspectAction {
-                                forward: forward.freeze(),
-                                reply_to_client: reply.freeze(),
-                                close: true,
-                                close_outcome: Some("protocol_blocked"),
-                            };
+                            return self.refuse_and_close(
+                                forward,
+                                reply,
+                                b"-ERR pipeline depth limit exceeded\r\n",
+                            );
                         }
                     } else {
                         let is_auth = matches!(cmd.as_str(), "AUTH" | "HELLO");
@@ -1005,15 +1055,11 @@ impl ProtocolInspector for RedisInspector {
                                         "auth_after_pubsub",
                                     ])
                                     .inc();
-                                reply.put_slice(
+                                return self.refuse_and_close(
+                                    forward,
+                                    reply,
                                     b"-ERR AUTH/HELLO not allowed after entering streaming mode\r\n",
                                 );
-                                return InspectAction {
-                                    forward: forward.freeze(),
-                                    reply_to_client: reply.freeze(),
-                                    close: true,
-                                    close_outcome: Some("protocol_blocked"),
-                                };
                             }
                             if self.in_multi {
                                 self.metrics
@@ -1024,15 +1070,11 @@ impl ProtocolInspector for RedisInspector {
                                         "auth_in_multi",
                                     ])
                                     .inc();
-                                reply.put_slice(
+                                return self.refuse_and_close(
+                                    forward,
+                                    reply,
                                     b"-ERR AUTH/HELLO not allowed inside MULTI transaction\r\n",
                                 );
-                                return InspectAction {
-                                    forward: forward.freeze(),
-                                    reply_to_client: reply.freeze(),
-                                    close: true,
-                                    close_outcome: Some("protocol_blocked"),
-                                };
                             }
                             if self.auth_failures.saturating_add(self.pending_auth_cmds)
                                 >= self.policy.max_auth_failures
@@ -1045,14 +1087,11 @@ impl ProtocolInspector for RedisInspector {
                                         "auth_failures",
                                     ])
                                     .inc();
-                                reply
-                                    .put_slice(b"-ERR too many concurrent AUTH/HELLO attempts\r\n");
-                                return InspectAction {
-                                    forward: forward.freeze(),
-                                    reply_to_client: reply.freeze(),
-                                    close: true,
-                                    close_outcome: Some("protocol_blocked"),
-                                };
+                                return self.refuse_and_close(
+                                    forward,
+                                    reply,
+                                    b"-ERR too many concurrent AUTH/HELLO attempts\r\n",
+                                );
                             }
                         }
                         match cmd.as_str() {
@@ -1099,13 +1138,11 @@ impl ProtocolInspector for RedisInspector {
                                                 .push_back(RedisReplySlot::EnterUnframed);
                                         }
                                     } else {
-                                        reply.put_slice(b"-ERR pipeline depth limit exceeded\r\n");
-                                        return InspectAction {
-                                            forward: forward.freeze(),
-                                            reply_to_client: reply.freeze(),
-                                            close: true,
-                                            close_outcome: Some("protocol_blocked"),
-                                        };
+                                        return self.refuse_and_close(
+                                            forward,
+                                            reply,
+                                            b"-ERR pipeline depth limit exceeded\r\n",
+                                        );
                                     }
                                 }
                             } else {
@@ -1122,13 +1159,11 @@ impl ProtocolInspector for RedisInspector {
                                     is_auth,
                                 });
                             } else {
-                                reply.put_slice(b"-ERR pipeline depth limit exceeded\r\n");
-                                return InspectAction {
-                                    forward: forward.freeze(),
-                                    reply_to_client: reply.freeze(),
-                                    close: true,
-                                    close_outcome: Some("protocol_blocked"),
-                                };
+                                return self.refuse_and_close(
+                                    forward,
+                                    reply,
+                                    b"-ERR pipeline depth limit exceeded\r\n",
+                                );
                             }
                         }
                         forward.put_slice(&frame);
@@ -1148,15 +1183,11 @@ impl ProtocolInspector for RedisInspector {
                                 "bad_frame",
                             ])
                             .inc();
-                        reply.put_slice(
+                        return self.refuse_and_close(
+                            forward,
+                            reply,
                             b"-ERR malformed or oversized Redis frame rejected by gateway policy\r\n",
                         );
-                        return InspectAction {
-                            forward: forward.freeze(),
-                            reply_to_client: reply.freeze(),
-                            close: true,
-                            close_outcome: Some("protocol_blocked"),
-                        };
                     }
                     self.passthrough = true;
                     forward.put_slice(&self.client_buf.split());
@@ -1174,7 +1205,7 @@ impl ProtocolInspector for RedisInspector {
     }
 
     fn on_upstream(&mut self, mut data: &[u8]) -> InspectAction {
-        if self.passthrough || self.upstream_unframed {
+        if self.passthrough || self.upstream_raw {
             let mut forward = BytesMut::with_capacity(data.len() + self.upstream_buf.len());
             while let Some(slot) = self.reply_queue.pop_front() {
                 if let RedisReplySlot::Synthetic(err) = slot {
@@ -1210,15 +1241,6 @@ impl ProtocolInspector for RedisInspector {
                             };
                         }
                         self.flush_ready_slots(&mut forward);
-                        if self.upstream_unframed {
-                            forward.put_slice(data);
-                            return InspectAction {
-                                forward: forward.freeze(),
-                                reply_to_client: Bytes::new(),
-                                close: false,
-                                close_outcome: None,
-                            };
-                        }
                     }
                     if self.reply_framer.in_bulk {
                         return InspectAction {
@@ -1230,6 +1252,9 @@ impl ProtocolInspector for RedisInspector {
                     }
                 }
                 Err(()) => {
+                    if self.upstream_unframed {
+                        return self.lose_framing(forward, data);
+                    }
                     if self.policy.has_redis_policy() {
                         self.metrics
                             .blocked
@@ -1264,17 +1289,9 @@ impl ProtocolInspector for RedisInspector {
         // ONLY at a clean top-level reply boundary.
         if self.reply_framer.is_idle() {
             self.flush_ready_slots(&mut forward);
-            if self.upstream_unframed {
-                return InspectAction {
-                    forward: forward.freeze(),
-                    reply_to_client: Bytes::new(),
-                    close: false,
-                    close_outcome: None,
-                };
-            }
         }
 
-        while !self.upstream_unframed {
+        loop {
             match self.reply_framer.step(&mut self.upstream_buf, &mut forward) {
                 Ok(RedisReplyStep::Complete { is_err, is_push }) => {
                     if !is_push && self.record_upstream_reply(is_err) {
@@ -1287,6 +1304,10 @@ impl ProtocolInspector for RedisInspector {
                 Ok(RedisReplyStep::Progress) => continue,
                 Ok(RedisReplyStep::NeedMore) => break,
                 Err(()) => {
+                    // A stream of messages nothing was asked for one by one.
+                    if self.upstream_unframed {
+                        return self.lose_framing(forward, &[]);
+                    }
                     // When any Redis policy is active, NEVER drop out of client
                     // inspection on malformed or unframed upstream replies (e.g.
                     // RESP3 streamed aggregates or excessive nesting); fail closed!
@@ -1334,6 +1355,86 @@ mod tests {
         let policy = CompiledProtocolPolicy::compile(name, TcpProtocol::Redis, raw);
         let metrics = ProtocolMetrics::from_metrics(&Metrics::new());
         RedisInspector::new("127.0.0.1:12345".parse().unwrap(), policy, metrics)
+    }
+
+    /// What the client is sent when a blocked command arrives in the middle
+    /// of a server message of an unframed stream.
+    #[test]
+    fn redis_refusals_go_between_the_messages_of_an_unframed_stream() {
+        let raw = ProtocolPolicy {
+            blocked_commands: vec!["FLUSHALL".into()],
+            ..Default::default()
+        };
+        let message = b"*3\r\n$7\r\nmessage\r\n$1\r\nc\r\n$5\r\nhello\r\n";
+        let monitor = b"+1339518083.107412 [0 127.0.0.1:60866] \"keys\" \"*\"\r\n";
+        for (command, server) in [
+            (&b"SUBSCRIBE c\r\n"[..], &message[..]),
+            (b"MONITOR\r\n", monitor),
+        ] {
+            for cut in 1..server.len() {
+                let mut insp = inspector("redis-unframed", &raw);
+                insp.on_client(command);
+                let mut got = insp.on_upstream(&server[..cut]).forward.to_vec();
+                let refused = insp.on_client(b"FLUSHALL\r\n");
+                assert!(refused.forward.is_empty() && !refused.close);
+                got.extend_from_slice(&refused.reply_to_client);
+                got.extend_from_slice(&insp.on_upstream(&server[cut..]).forward);
+                let err = b"-ERR command 'FLUSHALL' blocked by gateway policy\r\n";
+                // Before the message if none of it had reached the client yet,
+                // else after it: never inside.
+                let after = [server, err].concat();
+                let before = [&err[..], server].concat();
+                assert!(got == after || got == before, "cut {cut}: {got:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn redis_a_stream_that_cannot_be_followed_closes_on_a_refusal() {
+        let raw = ProtocolPolicy {
+            blocked_commands: vec!["FLUSHALL".into()],
+            ..Default::default()
+        };
+        // A replication stream: the snapshot has no CRLF after it.
+        let mut insp = inspector("redis-sync", &raw);
+        insp.on_client(b"SYNC\r\n");
+        let sent = insp.on_upstream(b"$5\r\nREDIS*1\r\n$4\r\nPING\r\n");
+        assert_eq!(&sent.forward[..], b"$5\r\nREDIS*1\r\n$4\r\nPING\r\n");
+        let refused = insp.on_client(b"FLUSHALL\r\n");
+        assert!(refused.close && refused.reply_to_client.is_empty());
+
+        // A refusal already waiting when the stream is lost closes too.
+        let mut insp = inspector("redis-sync-waiting", &raw);
+        insp.on_client(b"SYNC\r\n");
+        insp.on_upstream(b"$5\r\nRE");
+        assert!(!insp.on_client(b"FLUSHALL\r\n").close);
+        let lost = insp.on_upstream(b"DIS*1\r\n");
+        assert!(lost.close);
+        assert_eq!(&lost.forward[..], b"DIS*1\r\n");
+    }
+
+    #[test]
+    fn redis_request_lengths_are_read_as_redis_reads_them() {
+        let raw = ProtocolPolicy {
+            read_only: true,
+            ..Default::default()
+        };
+        for bad in [
+            &b"*2\r\n$3\r\nGET\r\n$-1\r\n"[..],
+            b"*1\r\n$-1\r\n",
+            b"*1\r\n$+4\r\nPING\r\n",
+            b"*1\r\n$04\r\nPING\r\n",
+            b"*+1\r\n$4\r\nPING\r\n",
+            b"*01\r\n$4\r\nPING\r\n",
+        ] {
+            let mut insp = inspector("redis-lengths", &raw);
+            let action = insp.on_client(bad);
+            assert!(action.close && action.forward.is_empty(), "{bad:?}");
+        }
+        // A null or empty multibulk is skipped, as Redis skips it.
+        let mut insp = inspector("redis-empty", &raw);
+        let action = insp.on_client(b"*-1\r\n*0\r\n*1\r\n$4\r\nPING\r\n");
+        assert!(!action.close);
     }
 
     #[test]

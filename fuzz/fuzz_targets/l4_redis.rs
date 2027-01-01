@@ -53,6 +53,42 @@ fn commands(mut wire: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+/// The end of the first RESP2 value in `wire`, if it is all there.
+fn value_end(wire: &[u8], depth: u8) -> Option<usize> {
+    let line = wire.windows(2).position(|w| w == b"\r\n")?;
+    let head = line + 2;
+    let number = || std::str::from_utf8(&wire[1..line]).ok()?.parse::<i64>().ok();
+    match wire.first()? {
+        b'+' | b'-' | b':' => Some(head),
+        b'$' => match usize::try_from(number()?) {
+            Err(_) => Some(head),
+            Ok(len) => {
+                let end = head.checked_add(len)?.checked_add(2)?;
+                (wire.get(end - 2..end)? == b"\r\n").then_some(end)
+            }
+        },
+        b'*' if depth < 8 => {
+            let mut end = head;
+            for _ in 0..number()?.max(0) {
+                end += value_end(&wire[end..], depth + 1)?;
+            }
+            Some(end)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `wire` is whole values and nothing else.
+fn whole_values(mut wire: &[u8]) -> bool {
+    while !wire.is_empty() {
+        let Some(end) = value_end(wire, 0) else {
+            return false;
+        };
+        wire = &wire[end..];
+    }
+    true
+}
+
 fuzz_target!(|data: &[u8]| {
     let [bits, chunk, rest @ ..] = data else {
         return;
@@ -65,6 +101,21 @@ fuzz_target!(|data: &[u8]| {
     let a = drive(&mut *whole.inspector, &seen, usize::MAX);
     let b = drive(&mut *split.inspector, &seen, chunk);
     same(&a, &b);
+    // A refusal goes between the server's messages, never inside one.
+    let server: Vec<u8> = seen
+        .iter()
+        .filter(|e| e.upstream)
+        .flat_map(|e| e.data.iter().copied())
+        .collect();
+    if whole_values(&server) {
+        for run in [&a, &b] {
+            assert!(
+                run.closed || whole_values(&run.to_client),
+                "a server message was broken: {:?}",
+                run.to_client
+            );
+        }
+    }
     if bits & 2 != 0 {
         for run in [&a, &b] {
             assert!(

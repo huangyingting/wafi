@@ -15,6 +15,9 @@ use super::{
     ProtocolMetrics,
 };
 
+/// Refusals held for a message boundary, at most.
+const MAX_QUEUED_REPLIES: usize = 64 * 1024;
+
 // ============================================================================
 // PostgreSQL Wire Protocol v3
 // ============================================================================
@@ -439,6 +442,8 @@ pub(super) struct PostgresInspector {
     client_skip: usize,
     upstream_buf: BytesMut,
     upstream_skip: usize,
+    /// Refusals waiting for a server message to end.
+    queued: BytesMut,
     pending_queries: VecDeque<Instant>,
     /// True only after the server has sent its initial post-startup
     /// `ReadyForQuery` (`'Z'`). Rejects premature client queries under active
@@ -483,6 +488,30 @@ pub(super) struct PostgresInspector {
 const MAX_PENDING_PG_EXT_OPS: usize = 4096;
 
 impl PostgresInspector {
+    /// Where in `data` the server message already partly forwarded ends (0
+    /// if none is), when `data` holds its end.
+    fn message_end(&self, data: &[u8]) -> Option<usize> {
+        if self.upstream_skip > 0 {
+            return Some(self.upstream_skip).filter(|&end| end <= data.len());
+        }
+        let have = self.upstream_buf.len();
+        if have == 0 {
+            return Some(0);
+        }
+        let mut header = [0; 5];
+        for (i, byte) in header.iter_mut().enumerate() {
+            *byte = match self.upstream_buf.get(i) {
+                Some(&b) => b,
+                None => *data.get(i - have)?,
+            };
+        }
+        let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+        (len >= 4)
+            .then(|| (len + 1).checked_sub(have))
+            .flatten()
+            .filter(|&end| end <= data.len())
+    }
+
     pub(super) fn new(
         peer: SocketAddr,
         user: String,
@@ -500,6 +529,7 @@ impl PostgresInspector {
             client_skip: 0,
             upstream_buf: BytesMut::new(),
             upstream_skip: 0,
+            queued: BytesMut::new(),
             pending_queries: VecDeque::new(),
             seen_startup_ready: false,
             in_flight_ready: 0,
@@ -794,7 +824,21 @@ impl ProtocolInspector for PostgresInspector {
                                     close_outcome: Some("protocol_blocked"),
                                 };
                             }
-                            reply.put_slice(&pg_query_rejected_reply(&msg));
+                            // Between server messages only: a notification
+                            // may be arriving while no query is in flight.
+                            let rejected = pg_query_rejected_reply(&msg);
+                            if self.upstream_buf.is_empty() && self.upstream_skip == 0 {
+                                reply.put_slice(&rejected);
+                            } else if self.queued.len() + rejected.len() <= MAX_QUEUED_REPLIES {
+                                self.queued.put_slice(&rejected);
+                            } else {
+                                return InspectAction {
+                                    forward: Bytes::new(),
+                                    reply_to_client: reply.freeze(),
+                                    close: true,
+                                    close_outcome: Some("protocol_blocked"),
+                                };
+                            }
                         }
                     }
                 }
@@ -1090,7 +1134,16 @@ impl ProtocolInspector for PostgresInspector {
     fn on_upstream(&mut self, mut data: &[u8]) -> InspectAction {
         // Upstream bytes are always forwarded immediately for minimum latency;
         // we inspect framing on the side for errors and slow-query latency.
-        let forward = Bytes::copy_from_slice(data);
+        let forward = match self.message_end(data) {
+            Some(end) if !self.queued.is_empty() => {
+                let mut out = BytesMut::with_capacity(data.len() + self.queued.len());
+                out.put_slice(&data[..end]);
+                out.put_slice(&self.queued.split());
+                out.put_slice(&data[end..]);
+                out.freeze()
+            }
+            _ => Bytes::copy_from_slice(data),
+        };
 
         if self.upstream_skip > 0 {
             let take = self.upstream_skip.min(data.len());
@@ -1436,6 +1489,40 @@ mod tests {
         let declared_len = u32::from_be_bytes([err[1], err[2], err[3], err[4]]) as usize;
         assert_eq!(declared_len + 1, err.len());
         assert_eq!(*err.last().unwrap(), 0);
+    }
+
+    /// A refusal that keeps the session waits for the server message being
+    /// received (a notification, say) to end.
+    #[test]
+    fn postgres_refusals_go_between_server_messages() {
+        let raw = ProtocolPolicy {
+            read_only: true,
+            ..Default::default()
+        };
+        let policy = CompiledProtocolPolicy::compile("pg-async", TcpProtocol::Postgres, &raw);
+        let mut notification = vec![b'A', 0, 0, 0, 12, 0, 0, 0, 7];
+        notification.extend_from_slice(b"c\0x\0");
+        let query = b"Q\0\0\0\x12DELETE FROM t\0";
+        let rejected = pg_query_rejected_reply("SQL command 'DELETE' blocked by gateway policy");
+        for cut in 1..notification.len() {
+            let mut insp = PostgresInspector::new_ready(
+                "127.0.0.1:1".parse().unwrap(),
+                "app".into(),
+                "shop".into(),
+                policy.clone(),
+                ProtocolMetrics::from_metrics(&Metrics::new()),
+            );
+            let mut got = insp.on_upstream(&notification[..cut]).forward.to_vec();
+            let refused = insp.on_client(query);
+            assert!(!refused.close && refused.forward.is_empty());
+            assert!(refused.reply_to_client.is_empty(), "cut {cut}");
+            got.extend_from_slice(&insp.on_upstream(&notification[cut..]).forward);
+            assert_eq!(
+                got,
+                [&notification[..], &rejected[..]].concat(),
+                "cut {cut}"
+            );
+        }
     }
 
     #[test]

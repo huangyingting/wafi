@@ -1827,6 +1827,13 @@ upstreams = ["10.0.0.5:5432"]
   `FUNCTION`) whatever `allow_scripts` says; on its own it lets the read-only
   variants (`EVAL_RO`, `EVALSHA_RO`, `FCALL_RO`) through, since the server
   refuses writes inside them.
+* **A refusal that keeps the session** goes between two whole server
+  messages, never inside one: in Redis Pub/Sub and `MONITOR` too, and
+  after a PostgreSQL notification that is still arriving. A Redis stream
+  whose messages cannot be told apart (the replication stream of `SYNC`)
+  closes the connection when a command on it must be refused. With a Redis
+  policy, a request's lengths are read as Redis reads them: a null
+  argument (`$-1`) or a length with a sign or a leading zero is refused.
 * **Malformed frames are refused** by the gateway, with or without a
   `protocol_policy`, not passed on for the server to refuse: a PostgreSQL
   message whose fields do not parse as the protocol defines them (Simple
