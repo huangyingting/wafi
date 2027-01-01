@@ -9,6 +9,8 @@
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -24,6 +26,9 @@ use wafi_http_types::{HeaderMap, HeaderValue, Response, StatusCode};
 struct Scripted {
     frames: VecDeque<Frame<Bytes>>,
     exact: Option<u64>,
+    /// Report the end once the last frame is taken, as a sized body does.
+    reports_end: bool,
+    polls: Arc<AtomicUsize>,
 }
 
 impl Scripted {
@@ -34,6 +39,8 @@ impl Scripted {
                 .map(|p| Frame::data(Bytes::copy_from_slice(p.as_bytes())))
                 .collect(),
             exact: None,
+            reports_end: false,
+            polls: Arc::default(),
         }
     }
 }
@@ -46,7 +53,12 @@ impl wafi_http_types::body::Body for Scripted {
         mut self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        self.polls.fetch_add(1, Ordering::Relaxed);
         Poll::Ready(self.frames.pop_front().map(Ok))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.reports_end && self.frames.is_empty()
     }
 
     fn size_hint(&self) -> SizeHint {
@@ -213,7 +225,7 @@ async fn framing_and_credential_trailers_are_dropped() {
             frames.push_back(Frame::trailers(trailers));
             Response::new(Scripted {
                 frames,
-                exact: None,
+                ..Scripted::data(&[])
             })
         },
     )
@@ -259,5 +271,49 @@ async fn bodiless_responses_carry_no_body() {
             !out.to_ascii_lowercase().contains("transfer-encoding"),
             "{status}: {out}"
         );
+    }
+}
+
+/// A body that says it has ended after its last frame is not polled again:
+/// sized and gathered into one write, sized and streamed, or chunked with
+/// trailers after the data.
+#[tokio::test]
+async fn a_body_that_reports_its_end_is_not_polled_again() {
+    let big = "x".repeat(100_000);
+    for (what, parts, exact, length, trailers) in [
+        ("gathered", vec!["hel", "lo"], Some(5), Some("5"), false),
+        ("streamed", vec![big.as_str()], None, Some("100000"), false),
+        ("chunked", vec!["hel", "lo"], None, None, false),
+        ("trailers", vec!["hello"], None, None, true),
+    ] {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let frames = parts.len() + usize::from(trailers);
+        let (count, parts): (_, Vec<String>) =
+            (polls.clone(), parts.iter().map(|p| p.to_string()).collect());
+        let out = exchange(TWO, move || {
+            let mut body = Scripted::data(&parts.iter().map(String::as_str).collect::<Vec<_>>());
+            if trailers {
+                let mut map = HeaderMap::new();
+                map.insert("x-checksum", HeaderValue::from_static("abc"));
+                body.frames.push_back(Frame::trailers(map));
+            }
+            body.exact = exact;
+            body.reports_end = true;
+            body.polls = count.clone();
+            let mut response = Response::new(body);
+            if let Some(length) = length {
+                response
+                    .headers_mut()
+                    .insert("content-length", HeaderValue::from_static(length));
+            }
+            response
+        })
+        .await;
+        assert_eq!(polls.load(Ordering::Relaxed), frames, "{what}");
+        assert!(out.contains("second"), "{what}: {out:?}");
+        assert_eq!(out.contains("x-checksum: abc"), trailers, "{what}: {out:?}");
+        if length.is_none() {
+            assert!(out.contains("0\r\n"), "{what}: {out:?}");
+        }
     }
 }

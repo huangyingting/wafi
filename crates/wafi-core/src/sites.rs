@@ -787,6 +787,8 @@ pub struct Sites {
     /// A site has a `refusal_page`: only then do refused requests need
     /// looking at.
     pub(crate) refusal_pages: bool,
+    /// A site takes gRPC-Web: only then is a request looked at for it.
+    pub(crate) grpc_web: bool,
 }
 
 impl Sites {
@@ -1121,10 +1123,12 @@ impl Sites {
             }
         }
         let refusal_pages = config.sites.iter().any(|s| s.refusal_page.is_some());
+        let grpc_web = config.sites.iter().any(|s| s.grpc && s.grpc_web);
         Ok(Self {
             by_host,
             default,
             refusal_pages,
+            grpc_web,
         })
     }
 

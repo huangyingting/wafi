@@ -1201,6 +1201,10 @@ where
                         single = Some(data);
                     }
                 }
+                // Nothing can follow (trailers included): no last poll.
+                if body.is_end_stream() {
+                    break;
+                }
             }
             if let Some(hcl) = header_cl
                 && total as u64 != hcl
@@ -1390,6 +1394,9 @@ where
                     }
                 }
             }
+            if body.is_end_stream() {
+                break;
+            }
         }
         write_buf.clear();
         write_buf.extend_from_slice(b"0\r\n");
@@ -1446,6 +1453,9 @@ where
                 let r = io.write_all(&data).await;
                 hooks.on_write_end();
                 r?;
+            }
+            if body.is_end_stream() {
+                break;
             }
         }
         hooks.on_write_start();

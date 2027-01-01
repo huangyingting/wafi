@@ -76,6 +76,9 @@ pub(crate) fn translate(
     sites: &crate::sites::Sites,
     mut req: Request,
 ) -> Result<(Request, Option<Answer>), Box<Response>> {
+    if !sites.grpc_web {
+        return Ok((req, None));
+    }
     let Some((text, suffix)) = content_type(req.headers()).and_then(parse) else {
         return Ok((req, None));
     };
