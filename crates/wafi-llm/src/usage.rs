@@ -114,13 +114,25 @@ struct Totals {
     requests: u64,
     prompt_tokens: u64,
     completion_tokens: u64,
+    /// In millionths of the price table's currency unit.
+    cost_micros: u64,
 }
 
-const FIELDS: [&str; 3] = ["requests", "prompt_tokens", "completion_tokens"];
+const FIELDS: [&str; 4] = [
+    "requests",
+    "prompt_tokens",
+    "completion_tokens",
+    "cost_micros",
+];
 
 impl Totals {
-    fn values(&self) -> [u64; 3] {
-        [self.requests, self.prompt_tokens, self.completion_tokens]
+    fn values(&self) -> [u64; 4] {
+        [
+            self.requests,
+            self.prompt_tokens,
+            self.completion_tokens,
+            self.cost_micros,
+        ]
     }
 
     fn add(&mut self, other: Totals) {
@@ -129,13 +141,15 @@ impl Totals {
         self.completion_tokens = self
             .completion_tokens
             .saturating_add(other.completion_tokens);
+        self.cost_micros = self.cost_micros.saturating_add(other.cost_micros);
     }
 
     fn json(&self) -> Map {
         let mut map = Map::new();
-        for (name, value) in FIELDS.iter().zip(self.values()) {
+        for (name, value) in FIELDS.iter().zip(self.values()).take(3) {
             map.insert((*name).into(), json!(value));
         }
+        map.insert("cost".into(), json!(self.cost_micros as f64 / 1e6));
         map.insert(
             "total_tokens".into(),
             json!(self.prompt_tokens.saturating_add(self.completion_tokens)),
@@ -173,6 +187,7 @@ fn from_fields(fields: HashMap<String, String>) -> Models {
             "requests" => totals.requests = value,
             "prompt_tokens" => totals.prompt_tokens = value,
             "completion_tokens" => totals.completion_tokens = value,
+            "cost_micros" => totals.cost_micros = value,
             _ => {}
         }
     }
@@ -241,6 +256,17 @@ impl Tracked {
             requests: 0,
             prompt_tokens,
             completion_tokens,
+            cost_micros: 0,
+        };
+        self.account
+            .record(&self.model, totals, self.shared, unix_now());
+    }
+
+    /// Count what the request cost.
+    pub fn cost(&self, cost_micros: u64) {
+        let totals = Totals {
+            cost_micros,
+            ..Totals::default()
         };
         self.account
             .record(&self.model, totals, self.shared, unix_now());

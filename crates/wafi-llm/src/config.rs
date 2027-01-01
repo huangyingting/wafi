@@ -144,6 +144,15 @@ impl LlmConfig {
                 route.name
             );
             for target in &route.targets {
+                if let Some(price) = target.price {
+                    ensure!(
+                        [price.input_per_million, price.output_per_million]
+                            .iter()
+                            .all(|p| (0.0..=MAX_PRICE_PER_MILLION).contains(p)),
+                        "model {}: prices must be from 0 to {MAX_PRICE_PER_MILLION} per million",
+                        route.name
+                    );
+                }
                 match (&target.pool, &target.provider) {
                     (Some(_), None) => {}
                     (None, Some(p)) => ensure!(
@@ -194,7 +203,21 @@ pub struct Target {
     pub model: Option<String>,
     #[serde(default = "default_weight")]
     pub weight: u32,
+    /// What this target charges, for cost accounting. Absent: not counted.
+    #[serde(default)]
+    pub price: Option<Price>,
 }
+
+/// Prices per million tokens, in whatever currency the operator counts in.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Price {
+    pub input_per_million: f64,
+    pub output_per_million: f64,
+}
+
+/// A price above this is a mistake.
+const MAX_PRICE_PER_MILLION: f64 = 1_000_000.0;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

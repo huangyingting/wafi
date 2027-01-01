@@ -2,6 +2,8 @@
 //! access, usage, what is refused, and the guards.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use wafi_auth::keys::{KeyStore, new_key};
 use wafi_common::json;
@@ -9,7 +11,7 @@ use wafi_common::json::Value;
 use wafi_core::config::{Config, SecurityConfig};
 use wafi_core::public_router;
 use wafi_gateway::{Settings, build};
-use wafi_llm::config::{LlmConfig, StaticPool};
+use wafi_llm::config::{LlmConfig, ModelRoute, Price, Provider, StaticPool, Strategy, Target};
 use wafi_mock_llm::{AppState as MockState, Args as MockArgs};
 
 async fn serve(router: wafi_http::router::Router) -> SocketAddr {
@@ -207,4 +209,104 @@ async fn the_guards_cover_them() {
     assert_eq!(stream.status(), 400);
     let body: Value = stream.json().await.unwrap();
     assert_eq!(body["error"]["code"], "streaming_not_inspectable");
+}
+
+/// A provider that answers every request with `status`, counting them.
+async fn failing(status: u16) -> (String, Arc<AtomicUsize>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = hits.clone();
+    let router = wafi_http::router::Router::new().route(
+        "/v1/chat/completions",
+        wafi_http::router::post(move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            async move { wafi_http_types::StatusCode::from_u16(status).unwrap() }
+        }),
+    );
+    (format!("http://{}/v1", serve(router).await), hits)
+}
+
+fn provider(name: &str, base_url: String) -> Provider {
+    Provider {
+        name: name.into(),
+        base_url,
+        auth: Default::default(),
+        headers: Default::default(),
+    }
+}
+
+fn target(provider: &str, price: Option<Price>) -> Target {
+    Target {
+        pool: None,
+        provider: Some(provider.into()),
+        model: Some("m".into()),
+        weight: 1,
+        price,
+    }
+}
+
+#[tokio::test]
+async fn an_overloaded_provider_is_passed_over_and_the_other_is_paid_for() {
+    let (bad, hits) = failing(529).await;
+    let mock = MockState::new(
+        MockArgs {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            model: "m".into(),
+            api_key_file: None,
+            ttft_ms: 1,
+            tokens_per_second: 1000,
+            default_max_tokens: 4,
+            max_running: 8,
+            node_id: "n".into(),
+        },
+        None,
+    );
+    let good = format!("http://{}/v1", serve(wafi_mock_llm::router(mock)).await);
+    let (entry, secret) = new_key("t", 1000, 1_000_000, 8, None);
+    let app = build(Settings {
+        llm: LlmConfig {
+            providers: vec![provider("bad", bad), provider("good", good)],
+            models: vec![ModelRoute {
+                name: "chat".into(),
+                strategy: Strategy::Priority,
+                targets: vec![
+                    target("bad", None),
+                    target(
+                        "good",
+                        Some(Price {
+                            input_per_million: 2.0,
+                            output_per_million: 10.0,
+                        }),
+                    ),
+                ],
+            }],
+            ..Default::default()
+        },
+        ..Settings::new(Config::default(), KeyStore::from_entries(vec![entry]))
+    })
+    .unwrap();
+    let gw = Gateway {
+        base: format!("http://{}", serve(public_router(app)).await),
+        secret,
+        _dir: wafi_common::scratch::Scratch::dir("wafi-llm-fallback"),
+    };
+    for _ in 0..2 {
+        let response = gw
+            .post(
+                "/v1/chat/completions",
+                &json!({"model": "chat", "max_tokens": 5,
+                    "messages": [{"role": "user", "content": "a b c"}]}),
+            )
+            .await;
+        assert_eq!(response.status(), 200);
+    }
+    // Tried once; while its circuit is open the next request goes past it.
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+    // 2 x (3 input tokens at 2 + 5 output tokens at 10) per million.
+    let day = gw.usage().await["usage"]["day"].clone();
+    assert_eq!(day["cost"].as_f64(), Some(112.0 / 1e6), "{day}");
+    assert_eq!(
+        day["models"]["chat"]["cost"].as_f64(),
+        Some(112.0 / 1e6),
+        "{day}"
+    );
 }

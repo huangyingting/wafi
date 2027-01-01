@@ -25,6 +25,7 @@ use wafi_http::router::{ConnectInfo, IntoResponse, Json, Request, Response, Stat
 use wafi_http_types::{HeaderValue, StatusCode, header};
 
 use crate::Llm;
+use crate::config::Price;
 use crate::error::{openai_error, with_retry_after};
 use crate::guard::LlmGuard;
 use crate::limits::{Admission, Rejection};
@@ -35,6 +36,8 @@ use crate::usage::Tracked;
 use crate::validate::{Endpoint, Invalid, validate};
 
 const MAX_NON_STREAM_RESPONSE: usize = 16 * 1024 * 1024;
+/// A batch of vectors written as numbers is larger than any completion.
+const MAX_EMBEDDINGS_RESPONSE: usize = 32 * 1024 * 1024;
 const MAX_ERROR_BODY: usize = 64 * 1024;
 
 /// The request log fields of the LLM API.
@@ -45,6 +48,7 @@ struct LlmFields {
     stream: bool,
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
+    cost: Option<f64>,
 }
 
 impl LlmFields {
@@ -55,12 +59,19 @@ impl LlmFields {
         ext.insert("stream".into(), json!(self.stream));
         ext.insert("prompt_tokens".into(), json!(self.prompt_tokens));
         ext.insert("completion_tokens".into(), json!(self.completion_tokens));
+        ext.insert("cost".into(), json!(self.cost));
     }
 
     /// Every record of the gateway carries these keys (null when unset).
     pub(crate) fn defaults() -> wafi_common::json::Map {
         let mut map = wafi_common::json::Map::new();
-        for key in ["model", "region", "prompt_tokens", "completion_tokens"] {
+        for key in [
+            "model",
+            "region",
+            "prompt_tokens",
+            "completion_tokens",
+            "cost",
+        ] {
             map.insert(key.into(), Value::Null);
         }
         map.insert("stream".into(), Value::Bool(false));
@@ -105,6 +116,8 @@ struct Finalizer {
     est_prompt_tokens: u64,
     refund_precharge: bool,
     usage: Option<Usage>,
+    /// The price of the target being tried.
+    price: Option<Price>,
     ttfb: Option<std::time::Duration>,
     /// The request's trace, continued by upstream requests.
     trace: Option<wafi_core::trace::TraceContext>,
@@ -124,6 +137,7 @@ impl Finalizer {
             est_prompt_tokens: 0,
             refund_precharge: false,
             usage: None,
+            price: None,
             ttfb: None,
             trace: None,
         }
@@ -220,6 +234,17 @@ impl Drop for Finalizer {
             && let Some(admission) = &self.admission
         {
             admission.charge_tokens(0);
+        }
+        // Tokens times price per million is the cost in millionths.
+        if let (Some(usage), Some(price)) = (self.usage, self.price) {
+            let micros = (usage.prompt_tokens as f64 * price.input_per_million
+                + usage.completion_tokens as f64 * price.output_per_million)
+                .round() as u64;
+            metrics.cost.with_label_values(&[model]).inc_by(micros);
+            self.fields.cost = Some(micros as f64 / 1e6);
+            if let Some(tracked) = &self.tracked {
+                tracked.cost(micros);
+            }
         }
         if let Some(tracked) = &self.tracked {
             match self.usage {
@@ -868,8 +893,13 @@ async fn forward(
     let mut tried: Vec<String> = Vec::new();
     let mut attempts = 0u32;
     let mut last_reason = None;
-    'targets: for target in llm.router.plan(model) {
+    let mut plan = llm.router.plan(model);
+    // A provider that just failed (circuit open) is tried only after every
+    // other target: one that is rate limited is not asked again at once.
+    plan.sort_by_key(|t| matches!(&t.kind, TargetKind::Provider(p) if p.circuit_open()));
+    'targets: for target in plan {
         let payload = payload_for(&target.upstream_model);
+        fin.price = target.price;
         loop {
             if attempts >= max_attempts {
                 break 'targets;
@@ -1017,7 +1047,9 @@ async fn attempt(
         Err(_) => return Err(("timeout", fin, upstream)),
     };
     let status = response.status();
-    if matches!(status.as_u16(), 500..=504) {
+    // Any server error, including the providers' own (529 "overloaded",
+    // 52x from a front proxy), moves on to the next target.
+    if status.is_server_error() {
         return Err(("bad_status", fin, upstream));
     }
     if status.as_u16() == 429 {
@@ -1088,7 +1120,12 @@ async fn attempt(
 
     if !effective_stream {
         let remaining = timeouts.total().saturating_sub(fin.started.elapsed());
-        let body = match timeout(remaining, read_limited(response, MAX_NON_STREAM_RESPONSE)).await {
+        let limit = if endpoint == Endpoint::Embeddings {
+            MAX_EMBEDDINGS_RESPONSE
+        } else {
+            MAX_NON_STREAM_RESPONSE
+        };
+        let body = match timeout(remaining, read_limited(response, limit)).await {
             Ok(Ok(body)) => body,
             Ok(Err(_)) => return Err(("body_error", fin, upstream)),
             Err(_) => return Err(("timeout", fin, upstream)),

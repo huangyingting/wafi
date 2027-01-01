@@ -50,6 +50,8 @@ pub struct LlmMetrics {
     pub duration: HistogramVec,
     pub ttft: HistogramVec,
     pub tokens: IntCounterVec,
+    /// Cost in millionths of the price table's currency unit.
+    pub cost: IntCounterVec,
     pub inflight: IntGauge,
     pub upstream_attempts: IntCounterVec,
     pub node_inflight: IntGaugeVec,
@@ -98,6 +100,14 @@ impl LlmMetrics {
         .unwrap();
         let inflight =
             IntGauge::new("inflight_requests", "Requests currently being proxied").unwrap();
+        let cost = IntCounterVec::new(
+            Opts::new(
+                "cost_micros_total",
+                "Cost by model, in millionths of the price table's currency unit",
+            ),
+            &["model"],
+        )
+        .unwrap();
         let upstream_attempts = IntCounterVec::new(
             Opts::new(
                 "upstream_attempts_total",
@@ -155,6 +165,7 @@ impl LlmMetrics {
             Box::new(duration.clone()),
             Box::new(ttft.clone()),
             Box::new(tokens.clone()),
+            Box::new(cost.clone()),
             Box::new(inflight.clone()),
             Box::new(upstream_attempts.clone()),
             Box::new(node_inflight.clone()),
@@ -176,6 +187,7 @@ impl LlmMetrics {
             duration,
             ttft,
             tokens,
+            cost,
             inflight,
             upstream_attempts,
             node_inflight,

@@ -2003,14 +2003,26 @@ name = "chat"
 strategy = "priority"           # "weighted": spread by weight, others as fallback
 targets = [
   { pool = "llama-70b" },                              # model sent upstream: the pool's name
-  { provider = "azure-openai", model = "gpt-4o-mini", weight = 1 },
+  { provider = "azure-openai", model = "gpt-4o-mini", weight = 1,
+    price = { input_per_million = 0.15, output_per_million = 0.60 } },
 ]
 ```
 
 A request moves to the next node or target only before any byte reaches the
-client: no capacity, connection failure, timeout, 5xx or 429. If every target
-is rate limited the client gets 429; otherwise 502/503 with `Retry-After`.
+client: no capacity, connection failure, timeout, any 5xx, 429, or the
+backend refusing the gateway's credential (401/403). A provider that just
+failed is tried after every other target until its circuit closes
+(`[circuit] open_ms`). If the last target tried is rate limited the client
+gets 429; otherwise 502/503 with `Retry-After`.
 Without `[[models]]`, every pool is published under its own name.
+
+A target's `price` is what it charges per million input and output tokens,
+in one currency of your choice for the whole table. Each request is costed
+at the price of the target that served it: `cost` in the request log and in
+[`/v1/usage`](#a-callers-limits-and-usage), and
+`wafi_gateway_cost_micros_total{model}` (millionths). Targets without a
+price add nothing. There are no spending limits: quotas are in requests and
+tokens.
 
 Other top-level settings of the LLM API, with their defaults:
 
@@ -2050,7 +2062,8 @@ access, quotas, usage accounting, routing and WAF as chat completions, and
 the same `[llm]` protection:
 
 - **Embeddings**: `input` is a string, a list of strings (at most 2048) or
-  token IDs. With input protection on, token IDs are refused (their text is
+  token IDs; an answer over 32 MiB is refused (502): send fewer inputs or ask
+  for `base64`. With input protection on, token IDs are refused (their text is
   unknown) and the strings are judged as a batch of prompts, so a large
   batch can exceed the injection model's window and be refused. With output
   protection on, an answer that holds anything but vectors is refused.
@@ -2130,9 +2143,10 @@ caller's limits and what it has used, never another caller's:
   "concurrency": 2,
   "usage": {
     "minute": { "since": 1798759260, "requests": 4, "prompt_tokens": 812,
-                "completion_tokens": 390, "total_tokens": 1202,
+                "completion_tokens": 390, "total_tokens": 1202, "cost": 0.000356,
                 "models": { "chat": { "requests": 4, "prompt_tokens": 812,
-                                      "completion_tokens": 390, "total_tokens": 1202 } } },
+                                      "completion_tokens": 390, "total_tokens": 1202,
+                                      "cost": 0.000356 } } },
     "day": { "...": "as minute" },
     "month": { "...": "as minute" }
   },

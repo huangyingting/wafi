@@ -206,6 +206,7 @@ fn target_pool(pool: &str) -> Target {
         pool: Some(pool.into()),
         provider: None,
         model: None,
+        price: None,
         weight: 1,
     }
 }
@@ -215,6 +216,7 @@ fn target_provider(model: &str) -> Target {
         pool: None,
         provider: Some("aoai".into()),
         model: Some(model.into()),
+        price: None,
         weight: 1,
     }
 }
