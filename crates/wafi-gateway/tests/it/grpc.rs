@@ -36,8 +36,9 @@ fn unframe(buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
 
 /// A gRPC server (h2c) for `test.Echo`: `Unary` answers
 /// `echo:<message>:<x-forwarded-for>`; `Fail` answers INVALID_ARGUMENT;
-/// `Stream` sends each message back upper-cased as it comes. Records the
-/// headers it got.
+/// `Stream` sends each message back upper-cased as it comes; `Hang` never
+/// answers; `Quiet` sends one message and nothing more; `Tick` sends one
+/// every 100 ms. Records the headers it got.
 async fn grpc_server(seen: Arc<Mutex<Vec<http1::HeaderMap>>>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -113,6 +114,19 @@ async fn handle(
                 }
             }
             send.send_trailers(trailers("0")).unwrap();
+        }
+        "/test.Echo/Hang" => {
+            let _respond = respond;
+            std::future::pending::<()>().await;
+        }
+        "/test.Echo/Quiet" | "/test.Echo/Tick" => {
+            let mut send = respond.send_response(ok(), false).unwrap();
+            while send.send_data(frame(b"tick"), false).is_ok() {
+                if path.ends_with("Quiet") {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
         _ => {
             let mut r = ok();
@@ -420,6 +434,79 @@ async fn refuses_in_grpc_form() {
     // A site without grpc.
     let out = call(gw.addr, "web.test", "/test.Echo/Unary", &[b"x"], none, &[]).await;
     assert_eq!(out.status.as_deref(), Some("12"), "{out:?}");
+}
+
+/// A call to `grpc.test`, and how long it took.
+async fn timed(
+    addr: SocketAddr,
+    path: &str,
+    messages: &[&[u8]],
+    gap: Duration,
+    extra: &[(&str, &str)],
+) -> (Outcome, Duration) {
+    let started = Instant::now();
+    let out = call(addr, "grpc.test", path, messages, gap, extra).await;
+    (out, started.elapsed())
+}
+
+/// The route's timeouts and the client's `grpc-timeout` hold for calls, and
+/// the time a client takes over its messages is not the upstream's.
+#[tokio::test]
+async fn calls_are_bounded_by_timeouts_and_grpc_timeout() {
+    let up = grpc_server(Arc::default()).await;
+    let site = "[[sites]]\nname = \"grpc\"\nhosts = [\"grpc.test\"]\nkind = \"proxy\"\n\
+         upstreams = [\"http://{up}\"]\ngrpc = true\n\
+         timeouts = { first_byte_ms = 600, idle_ms = 1500, total_ms = 4000 }\n";
+    // A hung upstream is ejected; each part gets a gateway of its own.
+    let slow = gateway(site, up).await;
+    let none = Duration::ZERO;
+
+    // Messages 900 ms apart, longer than first_byte_ms in all: the upstream
+    // answers once it has them.
+    let (out, _) = timed(
+        slow.addr,
+        "/test.Echo/Unary",
+        &[b"a", b"b", b"c"],
+        Duration::from_millis(900),
+        &[],
+    )
+    .await;
+    assert_eq!(out.status.as_deref(), Some("0"), "{out:?}");
+
+    // A silent stream ends after idle_ms.
+    let (out, took) = timed(slow.addr, "/test.Echo/Quiet", &[b"x"], none, &[]).await;
+    assert_eq!(out.status.as_deref(), Some("4"), "{out:?}");
+    assert_eq!(out.message.as_deref(), Some("the stream was idle too long"));
+    assert_eq!(out.messages, ["tick"]);
+    assert!(took >= Duration::from_millis(1500) && took < Duration::from_millis(3500));
+
+    // One that keeps sending ends at total_ms.
+    let (out, took) = timed(slow.addr, "/test.Echo/Tick", &[b"x"], none, &[]).await;
+    assert_eq!(out.status.as_deref(), Some("4"), "{out:?}");
+    assert_eq!(out.message.as_deref(), Some("deadline exceeded"));
+    assert!(took >= Duration::from_millis(4000) && took < Duration::from_millis(6000));
+
+    // The client's deadline, before and after the response has started.
+    for (path, timeout) in [("/test.Echo/Tick", "700m"), ("/test.Echo/Hang", "200m")] {
+        let extra = [("grpc-timeout", timeout)];
+        let (out, took) = timed(slow.addr, path, &[b"x"], none, &extra).await;
+        assert_eq!(out.status.as_deref(), Some("4"), "{path}: {out:?}");
+        assert_eq!(out.message.as_deref(), Some("deadline exceeded"), "{path}");
+        assert!(took < Duration::from_millis(1500), "{path}: {took:?}");
+    }
+
+    // The client's deadline says nothing of the upstream: it still serves.
+    let (out, _) = timed(slow.addr, "/test.Echo/Unary", &[b"x"], none, &[]).await;
+    assert_eq!(out.status.as_deref(), Some("0"), "{out:?}");
+
+    // No answer within first_byte_ms.
+    let (out, took) = timed(slow.addr, "/test.Echo/Hang", &[b"x"], none, &[]).await;
+    assert_eq!(out.status.as_deref(), Some("4"), "{out:?}");
+    assert_eq!(
+        out.message.as_deref(),
+        Some("the upstream did not answer in time")
+    );
+    assert!(took < Duration::from_millis(2500), "{took:?}");
 }
 
 #[tokio::test]

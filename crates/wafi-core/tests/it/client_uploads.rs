@@ -314,7 +314,7 @@ async fn h2_upload(
         .body(Pieces(pieces))
         .unwrap();
     send.send(Ok(Bytes::from_static(b"partial"))).await.unwrap();
-    let client = wafi_core::grpc::shared_client().unwrap();
+    let client = wafi_core::grpc::default_client(Duration::from_secs(5)).unwrap();
     let status = tokio::spawn(async move {
         client
             .request(request)

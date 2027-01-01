@@ -350,6 +350,10 @@ flowchart TD
   retried, and at least `budget_min` (10) are always allowed. This stops a
   failing pool from receiving its load several times over.
 - `total_ms` bounds the whole exchange including queueing and all attempts.
+- gRPC calls are bounded the same way (`grpc/bounds.rs`): `first_byte_ms`
+  runs only while it is the upstream's turn, `idle_ms` counts silence in
+  both directions, and `grpc-timeout` shortens `total_ms`. A call that runs
+  out ends with `DEADLINE_EXCEEDED` and resets the upstream's stream.
 
 ### 5.8 Connections to upstreams
 

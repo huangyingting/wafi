@@ -11,8 +11,8 @@
 //! ([`web`]).
 
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -25,9 +25,12 @@ use wafi_http_types::body::Frame;
 use wafi_http_types::body::util::BodyExt;
 use wafi_http_types::{HeaderMap, HeaderValue, StatusCode, header};
 
-use crate::upload::Upload;
+use crate::upload::{Late, Upload};
 
+mod bounds;
 pub(crate) mod web;
+
+pub use bounds::{Deadline, Limits};
 
 /// gRPC status codes the gateway answers with.
 pub mod code {
@@ -114,28 +117,24 @@ pub type GrpcClient = H2Client;
 
 /// The HTTP/2 client for upstreams without `upstream_tls`: h2c for
 /// `http://` (prior knowledge), TLS with ALPN for `https://` (the system's
-/// roots).
-pub fn shared_client() -> anyhow::Result<&'static GrpcClient> {
-    static CLIENT: OnceLock<GrpcClient> = OnceLock::new();
-    if let Some(c) = CLIENT.get() {
-        return Ok(c);
-    }
-    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+/// roots). `connect`: `timeouts.connect_ms`.
+pub fn default_client(connect: Duration) -> anyhow::Result<GrpcClient> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = wafi_http::verifier::platform()?;
     let tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
-    Ok(CLIENT.get_or_init(|| client_with(tls)))
+    Ok(client_with(tls, connect))
 }
 
 /// An HTTP/2 client with its own TLS (`upstream_tls`); ALPN is set here.
-pub fn client_with(tls: rustls::ClientConfig) -> GrpcClient {
+pub fn client_with(tls: rustls::ClientConfig, connect: Duration) -> GrpcClient {
     H2Client::new(
         tls,
         H2ClientConfig {
-            connect_timeout: Duration::from_secs(5),
+            connect_timeout: connect,
             pool_idle_timeout: Duration::from_secs(90),
             ..Default::default()
         },
@@ -149,16 +148,20 @@ pub type Failure = (u32, String, bool);
 /// Waiting on the client this long in all is what ends a call that fails.
 const CLIENT_HELD_BACK: Duration = Duration::from_secs(1);
 
+/// A wait that never runs out.
+const NO_LIMIT: Duration = Duration::from_secs(365 * 24 * 3600);
+
 /// Send `req` to `url` (the upstream's base and the request's path) and
 /// stream the answer back. `max_message`: the largest message accepted
-/// from the client.
+/// from the client. The answer is cut with `DEADLINE_EXCEEDED` when
+/// `limits` run out.
 pub async fn forward(
     client: &GrpcClient,
     url: &str,
     req: Request,
     mut headers: HeaderMap,
     max_message: usize,
-    first_byte: Duration,
+    limits: Limits,
 ) -> Result<Response, Failure> {
     // gRPC needs this hop-by-hop header on every hop.
     headers.insert(header::TE, HeaderValue::from_static("trailers"));
@@ -184,47 +187,64 @@ pub async fn forward(
         .body(body)
         .map_err(|e| (code::INTERNAL, e.to_string(), false))?;
     *upstream.headers_mut() = headers;
-    let response = tokio::time::timeout(first_byte, client.request(upstream))
-        .await
-        .map_err(|_| {
+    if limits.expired() {
+        return Err((
+            code::DEADLINE_EXCEEDED,
+            "deadline exceeded".to_string(),
+            false,
+        ));
+    }
+    let response = crate::upload::within(
+        client.request(upstream),
+        &upload,
+        limits.first_byte,
+        limits.idle.unwrap_or(NO_LIMIT),
+        limits.deadline.map(|d| d.at),
+    )
+    .await
+    .map_err(|late| {
+        let expired = limits.expired();
+        let (message, failed) = match late {
+            _ if expired && limits.deadline.is_some_and(|d| d.client) => {
+                ("deadline exceeded", false)
+            }
+            Late::Client => ("the request stream was idle too long", false),
+            Late::Upstream => ("the upstream did not answer in time", true),
+        };
+        (code::DEADLINE_EXCEEDED, message.to_string(), failed)
+    })?
+    .map_err(|e| {
+        // The client's message, not the upstream, ended it: nothing to
+        // hold against the upstream.
+        if oversized.load(Ordering::Relaxed) {
             (
-                code::DEADLINE_EXCEEDED,
-                "the upstream did not answer in time".to_string(),
+                code::RESOURCE_EXHAUSTED,
+                format!("message over {max_message} bytes"),
                 false,
             )
-        })?
-        .map_err(|e| {
-            // The client's message, not the upstream, ended it: nothing to
-            // hold against the upstream.
-            if oversized.load(Ordering::Relaxed) {
-                (
-                    code::RESOURCE_EXHAUSTED,
-                    format!("message over {max_message} bytes"),
-                    false,
-                )
-            } else if web.is_some_and(|w| w.malformed.load(Ordering::Relaxed)) {
-                (
-                    code::INVALID_ARGUMENT,
-                    "malformed gRPC-Web request".to_string(),
-                    false,
-                )
-            } else if client_failed.load(Ordering::Relaxed) {
-                (
-                    code::CANCELLED,
-                    "the request was not received whole".to_string(),
-                    false,
-                )
-            } else {
-                // A server ends a call whose messages are slow to come: not
-                // a failure to hold against it.
-                let keeping_up = upload.waited() < CLIENT_HELD_BACK;
-                (
-                    code::UNAVAILABLE,
-                    format!("upstream unavailable: {e}"),
-                    keeping_up,
-                )
-            }
-        })?;
+        } else if web.is_some_and(|w| w.malformed.load(Ordering::Relaxed)) {
+            (
+                code::INVALID_ARGUMENT,
+                "malformed gRPC-Web request".to_string(),
+                false,
+            )
+        } else if client_failed.load(Ordering::Relaxed) {
+            (
+                code::CANCELLED,
+                "the request was not received whole".to_string(),
+                false,
+            )
+        } else {
+            // A server ends a call whose messages are slow to come: not
+            // a failure to hold against it.
+            let keeping_up = upload.waited() < CLIENT_HELD_BACK;
+            (
+                code::UNAVAILABLE,
+                format!("upstream unavailable: {e}"),
+                keeping_up,
+            )
+        }
+    })?;
     if !is_grpc(response.headers()) {
         let code = if response.status().is_success() {
             code::UNAVAILABLE
@@ -238,7 +258,9 @@ pub async fn forward(
         ));
     }
     let (parts, body) = response.into_parts();
-    let mut out = Response::from_parts(parts, Body::new(body.map_err(wafi_http::Error::new)));
+    let body = Body::new(body.map_err(wafi_http::Error::new));
+    let body = Body::new(bounds::Bounded::new(body, upload, &limits));
+    let mut out = Response::from_parts(parts, body);
     // The client's protocol, not the upstream's.
     *out.version_mut() = wafi_http_types::Version::default();
     Ok(out)
@@ -328,7 +350,124 @@ impl wafi_http_types::body::Body for MessageLimit {
 
 #[cfg(test)]
 mod tests {
+    use tokio::time::Instant;
+
     use super::*;
+
+    fn limits(first_byte: Duration) -> Limits {
+        Limits {
+            first_byte,
+            idle: None,
+            deadline: None,
+        }
+    }
+
+    /// A request body given piece by piece.
+    struct Held(tokio::sync::mpsc::Receiver<Bytes>);
+
+    impl wafi_http_types::body::Body for Held {
+        type Data = Bytes;
+        type Error = std::io::Error;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<std::io::Result<Frame<Bytes>>>> {
+            self.0.poll_recv(cx).map(|p| p.map(|p| Ok(Frame::data(p))))
+        }
+    }
+
+    /// An upstream that takes what it is sent and never answers.
+    async fn silent_upstream() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/a.B/C", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            // SETTINGS, so that the client starts sending.
+            tokio::io::AsyncWriteExt::write_all(&mut socket, &[0, 0, 0, 4, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            while tokio::io::AsyncReadExt::read(&mut socket, &mut buf)
+                .await
+                .is_ok_and(|n| n > 0)
+            {}
+        });
+        (url, task)
+    }
+
+    async fn code_of(url: &str, body: Body, limits: Limits) -> (u32, String, bool) {
+        let client = default_client(Duration::from_secs(5)).unwrap();
+        forward(
+            &client,
+            url,
+            Request::new(body),
+            HeaderMap::new(),
+            1024,
+            limits,
+        )
+        .await
+        .map(|r| r.status())
+        .unwrap_err()
+    }
+
+    /// The upstream's silence after the request is its failure; the client's
+    /// deadline running out is not.
+    #[tokio::test]
+    async fn an_upstream_that_does_not_answer_fails_unless_the_client_s_time_ran_out() {
+        let first_byte = Duration::from_millis(200);
+        let (url, upstream) = silent_upstream().await;
+        let (code, message, failed) = code_of(&url, Body::empty(), limits(first_byte)).await;
+        assert_eq!(code, code::DEADLINE_EXCEEDED, "{message}");
+        assert!(failed, "{message}");
+        upstream.abort();
+
+        let (url, upstream) = silent_upstream().await;
+        let mut headers = HeaderMap::new();
+        headers.insert("grpc-timeout", "50m".parse().unwrap());
+        let own = Limits::new(first_byte * 10, None, None, &headers, Instant::now());
+        let (code, message, failed) = code_of(&url, Body::empty(), own).await;
+        assert_eq!(code, code::DEADLINE_EXCEEDED, "{message}");
+        assert!(!failed, "{message}");
+        upstream.abort();
+    }
+
+    /// A client slow to send its messages is not counted in the upstream's
+    /// time, and one silent past the idle time is not the upstream's failure.
+    #[tokio::test]
+    async fn the_client_s_time_is_not_the_upstream_s() {
+        let first_byte = Duration::from_millis(200);
+        let (url, upstream) = silent_upstream().await;
+        let (send, pieces) = tokio::sync::mpsc::channel(1);
+        let started = Instant::now();
+        let sending = tokio::spawn(async move {
+            for _ in 0..5 {
+                send.send(Bytes::from_static(&[0, 0, 0, 0, 1, 1]))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(first_byte).await;
+            }
+        });
+        // Whole after a second: then the upstream's own time runs.
+        let (code, message, failed) =
+            code_of(&url, Body::new(Held(pieces)), limits(first_byte * 2)).await;
+        assert_eq!(code, code::DEADLINE_EXCEEDED, "{message}");
+        assert!(failed, "{message}");
+        assert!(started.elapsed() >= first_byte * 5, "{message}");
+        sending.await.unwrap();
+        upstream.abort();
+
+        let (url, upstream) = silent_upstream().await;
+        let (send, pieces) = tokio::sync::mpsc::channel(1);
+        let idle = Limits {
+            idle: Some(first_byte * 2),
+            ..limits(first_byte)
+        };
+        let (code, message, failed) = code_of(&url, Body::new(Held(pieces)), idle).await;
+        assert_eq!(code, code::DEADLINE_EXCEEDED, "{message}");
+        assert!(!failed, "{message}");
+        drop(send);
+        upstream.abort();
+    }
 
     #[test]
     fn recognises_grpc_and_maps_refusals() {
@@ -383,14 +522,14 @@ mod tests {
             Err(std::io::Error::other("reset")),
         ];
         let req = Request::new(Body::from_stream(wafi_common::future::stream::iter(pieces)));
-        let client = shared_client().unwrap();
+        let client = default_client(Duration::from_secs(5)).unwrap();
         let (code, message, _) = forward(
-            client,
+            &client,
             &url,
             req,
             HeaderMap::new(),
             1024,
-            Duration::from_secs(5),
+            limits(Duration::from_secs(5)),
         )
         .await
         .map(|r| r.status())
@@ -403,17 +542,6 @@ mod tests {
     /// failure of its own; closing on one it was just sent is.
     #[tokio::test]
     async fn a_server_giving_up_on_a_slow_client_is_not_its_failure() {
-        struct Held(tokio::sync::mpsc::Receiver<Bytes>);
-        impl wafi_http_types::body::Body for Held {
-            type Data = Bytes;
-            type Error = std::io::Error;
-            fn poll_frame(
-                mut self: Pin<&mut Self>,
-                cx: &mut Context<'_>,
-            ) -> Poll<Option<std::io::Result<Frame<Bytes>>>> {
-                self.0.poll_recv(cx).map(|p| p.map(|p| Ok(Frame::data(p))))
-            }
-        }
         for (patience, counted) in [(100, true), (1_500, false)] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}/a.B/C", listener.local_addr().unwrap());
@@ -433,12 +561,12 @@ mod tests {
                 .await
                 .unwrap();
             let (code, message, upstream_failed) = forward(
-                shared_client().unwrap(),
+                &default_client(Duration::from_secs(5)).unwrap(),
                 &url,
                 Request::new(Body::new(Held(pieces))),
                 HeaderMap::new(),
                 1024,
-                Duration::from_secs(20),
+                limits(Duration::from_secs(20)),
             )
             .await
             .map(|r| r.status())

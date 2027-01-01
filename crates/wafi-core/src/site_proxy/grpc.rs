@@ -43,7 +43,16 @@ pub(super) async fn grpc(
     log: Logged,
     waf: Option<(&Arc<crate::waf::Waf>, Mode)>,
 ) -> Response {
-    use crate::grpc::{code, error, forward};
+    use crate::grpc::{Limits, code, error, forward};
+    // The call's time starts here: what is read and judged before it is
+    // forwarded counts.
+    let limits = Limits::new(
+        route.first_byte.unwrap_or(app.config.timeouts.first_byte()),
+        route.idle_timeout,
+        route.total_timeout,
+        req.headers(),
+        tokio::time::Instant::now(),
+    );
     // Issue #151: gRPC method allow/deny + FileDescriptorSet + Protobuf wire
     // & semantic inspection before forwarding upstream (pre-buffered for the
     // initial frame(s) and streaming frame-by-frame thereafter).
@@ -122,9 +131,9 @@ pub(super) async fn grpc(
         match read_on {
             None => {}
             Some(enc) => {
-                let limits = &grpc_guard.config.limits;
-                let max_frame_wire = limits.max_message_bytes.saturating_add(5);
-                let max_buf_bytes = limits
+                let guard_limits = &grpc_guard.config.limits;
+                let max_frame_wire = guard_limits.max_message_bytes.saturating_add(5);
+                let max_buf_bytes = guard_limits
                     .max_inspect_bytes
                     .max(max_frame_wire)
                     .min(site.max_body_bytes.max(1024));
@@ -161,7 +170,7 @@ pub(super) async fn grpc(
                 // while rejecting malformed/oversized/malicious unary frames
                 // before contacting upstream).
                 while verified_frames.is_empty() && !eof && !passthrough {
-                    match tokio::time::timeout(read_timeout, stream.next()).await {
+                    match tokio::time::timeout(limits.bound(read_timeout), stream.next()).await {
                         Ok(Some(Ok(chunk))) => {
                             let mut rem: &[u8] = &chunk;
                             while !rem.is_empty() {
@@ -207,7 +216,7 @@ pub(super) async fn grpc(
                                         service: None,
                                         method: None,
                                     })
-                                } else if msg_len > limits.max_message_bytes
+                                } else if msg_len > guard_limits.max_message_bytes
                                     || frame_wire > max_buf_bytes
                                 {
                                     Some(crate::api::GrpcRefusal {
@@ -215,7 +224,7 @@ pub(super) async fn grpc(
                                         grpc_status: code::RESOURCE_EXHAUSTED,
                                         message: format!(
                                             "gRPC frame length {msg_len} exceeds limit {}",
-                                            limits.max_message_bytes
+                                            guard_limits.max_message_bytes
                                         ),
                                         service: None,
                                         method: None,
@@ -867,6 +876,10 @@ pub(super) async fn grpc(
         },
         None => None,
     };
+    if limits.expired() {
+        log.finish(app, site, 200, None, "rejected:deadline");
+        return error(code::DEADLINE_EXCEEDED, "deadline exceeded");
+    }
     let pick = crate::balance::Pick {
         ip,
         headers: req.headers(),
@@ -900,16 +913,7 @@ pub(super) async fn grpc(
     }
     sign_origin(site, &mut headers, "POST", &url);
     let tls = route.tls.as_ref().map(|t| t.current());
-    let client = match &tls {
-        Some(tls) => &tls.grpc,
-        None => match crate::grpc::shared_client() {
-            Ok(client) => client,
-            Err(e) => {
-                log.finish(app, site, 200, None, "upstream_error");
-                return error(code::INTERNAL, &format!("{e:#}"));
-            }
-        },
-    };
+    let client = tls.as_ref().map_or(&app.grpc, |tls| &tls.grpc);
     let span = client_span(
         app,
         req.extensions().get::<crate::trace::TraceContext>(),
@@ -918,15 +922,7 @@ pub(super) async fn grpc(
         &mut headers,
     );
     let in_flight = crate::balance::InFlight::new(&upstream);
-    let sent = forward(
-        client,
-        &url,
-        req,
-        headers,
-        site.max_body_bytes,
-        route.first_byte.unwrap_or(app.config.timeouts.first_byte()),
-    )
-    .await;
+    let sent = forward(client, &url, req, headers, site.max_body_bytes, limits).await;
     if let Some((tracer, span)) = span {
         tracer.finish_client(span, sent.as_ref().ok().map(|r| r.status().as_u16()), 0);
     }

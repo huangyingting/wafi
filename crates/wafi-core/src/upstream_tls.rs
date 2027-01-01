@@ -250,7 +250,7 @@ fn build(
         upstream: http_client(tls.clone(), connect_timeout)
             .with_pool_policy(pool_policy)
             .with_write_timeout(write_timeout),
-        grpc: crate::grpc::client_with(tls.clone()),
+        grpc: crate::grpc::client_with(tls.clone(), connect_timeout),
         tcp: Arc::new(tls),
     })
 }

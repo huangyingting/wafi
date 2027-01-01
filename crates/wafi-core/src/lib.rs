@@ -120,6 +120,9 @@ pub struct App {
     /// Dials the upstreams of proxied requests (without `upstream_tls`);
     /// their connections are kept per thread (`upstream_pool`).
     pub upstream: upstream_pool::Connector,
+    /// The HTTP/2 client of gRPC calls, for upstreams without
+    /// `upstream_tls`.
+    pub grpc: grpc::GrpcClient,
     /// Open public connections and what they are doing.
     pub connections: edge::Connections,
     /// Process-wide cap on concurrently buffered HTTP request bodies.
@@ -221,6 +224,7 @@ impl App {
                 config.upstream_pool.policy(),
                 config.timeouts.write_opt(),
             )?,
+            grpc: grpc::default_client(config.timeouts.connect())?,
             connections: edge::Connections::default(),
             body_budget: bulkhead::MemoryBudget::new(
                 config.edge.max_buffered_body_bytes,

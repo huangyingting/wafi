@@ -997,11 +997,22 @@ with `content-type: application/grpc`):
   `grpc-message`), which gRPC clients understand: policy and WAF blocks
   `PERMISSION_DENIED` (7), no or bad credentials `UNAUTHENTICATED` (16),
   rate limits `RESOURCE_EXHAUSTED` (8), an upstream that cannot be reached
-  `UNAVAILABLE` (14), no answer within `timeouts.first_byte_ms`
-  `DEADLINE_EXCEEDED` (4). The request log keeps the HTTP status.
+  `UNAVAILABLE` (14), a timeout `DEADLINE_EXCEEDED` (4, below). The request
+  log keeps the HTTP status.
+* **Timeouts** (`[timeouts]`, a site's or route's `timeouts`) bound calls:
+  `connect_ms` to reach the upstream; `first_byte_ms` for the upstream to
+  take each message and to answer, not counting the time the client takes to
+  send them (so client streaming may take longer); `idle_ms` for silence in
+  both directions, before and after the answer starts (set it higher, or to
+  0, on routes with long quiet streams such as watches); `total_ms` for the
+  whole call. The client's `grpc-timeout` shortens `total_ms` and is passed
+  to the upstream. A call that runs out ends with `DEADLINE_EXCEEDED`, in the
+  trailers once it is answering, and the upstream's stream is reset. The
+  client's own deadline and silence are not held against the upstream; an
+  upstream that does not answer in `first_byte_ms` or `total_ms` is (below).
 * Each call goes to one upstream, chosen by the route's `lb` policy, and is
-  not retried: its messages are streamed. An unreachable upstream is avoided for
-  `circuit.open_ms`.
+  not retried: its messages are streamed. An upstream that cannot be reached,
+  or does not answer in time, is avoided for `circuit.open_ms`.
 * gRPC calls to sites without `grpc` get `UNIMPLEMENTED` (12).
 * **gRPC-Web** (browsers, over HTTP/1.1 or later) with `grpc_web = true`:
   a `application/grpc-web` or `application/grpc-web-text` (base64) POST is

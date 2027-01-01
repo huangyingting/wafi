@@ -23,8 +23,9 @@ type BoxError = Box<dyn StdError + Send + Sync>;
 pub(crate) struct UploadState {
     /// The client is to send: it was last asked for more and had none.
     client_turn: AtomicBool,
-    /// Frames (and the end) the client has given.
-    given: AtomicU64,
+    /// When the client last gave a frame, or its end (microseconds after
+    /// `base`; 0: nothing yet).
+    gave_us: AtomicU64,
     failed: AtomicBool,
     too_large: AtomicBool,
     timed_out: AtomicBool,
@@ -39,7 +40,7 @@ impl UploadState {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             client_turn: AtomicBool::new(false),
-            given: AtomicU64::new(0),
+            gave_us: AtomicU64::new(0),
             failed: AtomicBool::new(false),
             too_large: AtomicBool::new(false),
             timed_out: AtomicBool::new(false),
@@ -53,18 +54,47 @@ impl UploadState {
         u64::try_from(self.base.elapsed().as_micros()).unwrap_or(u64::MAX - 1)
     }
 
+    // Only the body's reader calls these two; `client_turn` publishes the
+    // time that goes with it.
     fn waiting(&self) {
-        if !self.client_turn.swap(true, Ordering::Relaxed) {
+        if !self.client_turn.load(Ordering::Relaxed) {
             self.since_us.store(self.now_us() + 1, Ordering::Relaxed);
+            self.client_turn.store(true, Ordering::Release);
         }
     }
 
     fn gave(&self) {
-        self.given.fetch_add(1, Ordering::Relaxed);
-        if self.client_turn.swap(false, Ordering::Relaxed) {
+        let now = self.now_us();
+        self.gave_us.store(now, Ordering::Relaxed);
+        if self.client_turn.load(Ordering::Relaxed) {
             let since = self.since_us.swap(0, Ordering::Relaxed).saturating_sub(1);
-            let waited = self.now_us().saturating_sub(since);
-            self.waited_us.fetch_add(waited, Ordering::Relaxed);
+            self.waited_us
+                .fetch_add(now.saturating_sub(since), Ordering::Relaxed);
+        }
+        self.client_turn.store(false, Ordering::Release);
+    }
+
+    /// When the client last gave a frame (the start of the upload before it
+    /// has).
+    pub(crate) fn last_gave(&self) -> Instant {
+        self.base + Duration::from_micros(self.gave_us.load(Ordering::Relaxed))
+    }
+
+    /// When the side whose turn it is has had its time, and which side: the
+    /// client from when it was found with nothing to give, the upstream from
+    /// the last piece it was given.
+    fn due(&self, upstream: Duration, client: Duration) -> (Instant, Late) {
+        let since = if self.client_turn.load(Ordering::Acquire) {
+            self.since_us.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        match since {
+            0 => (self.last_gave() + upstream, Late::Upstream),
+            since => (
+                self.base + Duration::from_micros(since - 1) + client,
+                Late::Client,
+            ),
         }
     }
 
@@ -204,31 +234,32 @@ pub(crate) async fn within<F: Future>(
     client: Duration,
     deadline: Option<Instant>,
 ) -> Result<F::Output, Late> {
-    let until = |wait: Duration| {
-        let at = Instant::now() + wait;
-        deadline.map_or(at, |deadline| at.min(deadline))
+    let due = || {
+        let (at, late) = upload.due(upstream, client);
+        (deadline.map_or(at, |deadline| at.min(deadline)), late)
     };
+    // The body may be read elsewhere (an HTTP/2 connection's task), which
+    // wakes nobody here when the turn passes: look again at least this often.
+    let step = upstream.min(client);
     let mut answer = std::pin::pin!(answer);
-    let mut timer = std::pin::pin!(tokio::time::sleep_until(until(upstream)));
-    let mut seen = (false, 0);
+    let mut timer = std::pin::pin!(tokio::time::sleep_until(due().0.min(Instant::now() + step)));
     std::future::poll_fn(|cx| {
         if let Poll::Ready(out) = answer.as_mut().poll(cx) {
             return Poll::Ready(Ok(out));
         }
-        let turn = (
-            upload.client_turn.load(Ordering::Relaxed),
-            upload.given.load(Ordering::Relaxed),
-        );
-        if turn != seen {
-            seen = turn;
-            timer
-                .as_mut()
-                .reset(until(if turn.0 { client } else { upstream }));
-        }
-        match timer.as_mut().poll(cx) {
-            Poll::Ready(()) if turn.0 => Poll::Ready(Err(Late::Client)),
-            Poll::Ready(()) => Poll::Ready(Err(Late::Upstream)),
-            Poll::Pending => Poll::Pending,
+        loop {
+            let (at, late) = due();
+            let now = Instant::now();
+            if now >= at {
+                return Poll::Ready(Err(late));
+            }
+            let wake = at.min(now + step);
+            if wake < timer.deadline() || timer.is_elapsed() {
+                timer.as_mut().reset(wake);
+            }
+            if timer.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
         }
     })
     .await
