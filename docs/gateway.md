@@ -453,7 +453,7 @@ refuse what it finds.
 code, SQL and markup, so the CRS's injection rules and the semantic rules
 would refuse ordinary prompts. The scopes whose handler is `llm` (an `llm`
 site, a `kind = "llm"` route) therefore get the LLM API's WAF settings (GET
-and POST, JSON only, the completion and embedding inputs left to LLM
+and POST, JSON only, the completion, embedding and Responses inputs left to LLM
 protection; [WAF](#waf), below), for a route with `strip_prefix` on the
 API's paths below its prefix. The relaxation follows from the handler kind,
 not from a switch, a profile or a path name: no other scope gets it,
@@ -2125,8 +2125,8 @@ so the order is always right:
 3. the presets of the policy's profiles: their tuning (paranoia level,
    threshold, removed rules, exclusions, allowed methods and content
    types), the LLM API's settings for the scopes it serves (GET and POST,
-   JSON, no injection or semantic rules on completion and embedding
-   inputs), the proxy and file scopes' default lists (below), and gRPC's
+   JSON, no injection or semantic rules on completion, embedding and
+   Responses inputs), the proxy and file scopes' default lists (below), and gRPC's
    content types for gRPC sites;
 4. `before_crs`, your settings in the slot the CRS reserves for them
    (REQUEST-900: `tx.blocking_paranoia_level`, argument limits, ...);
@@ -2634,10 +2634,10 @@ of the gap between tokens; 10 ms gained nothing (2026-12-29;
 
 `/v1/embeddings` and `/v1/responses` take the same authentication, model
 access, quotas, usage accounting and routing as chat completions, and the same
-LLM protection. The WAF differs for one of them: on chat completions,
-completions and embeddings the CRS injection rules and the semantic rules do
-not read the prompt arguments; on `/v1/responses` they do, so a prompt holding
-SQL, HTML or shell commands can be refused there.
+LLM protection. The WAF treats them alike too: on chat completions,
+completions, embeddings and Responses the CRS injection rules and the
+semantic rules do not read the request's arguments (`input`, `instructions`,
+messages and prompts), which are free text.
 
 - **Embeddings**: `input` is a string, a list of strings (at most 2048) or
   token IDs; an answer over 32 MiB is refused (502): send fewer inputs or ask

@@ -47,16 +47,16 @@ use crate::scope::ScopeKey;
 /// by substring and accept it too).
 const LLM_METHODS: &str = "|GET| |POST|";
 const LLM_CONTENT_TYPES: &str = "|application/json|";
-/// The LLM API's completion and embedding endpoints (OpenAI and Azure
-/// OpenAI URL styles), whose arguments are model input: prompts, texts to
-/// embed or their token ids, free text by design. The injection rules
+/// The LLM API's completion, embedding and Responses endpoints (OpenAI and
+/// Azure OpenAI URL styles), whose arguments are model input: prompts, texts
+/// to embed or their token ids, free text by design. The injection rules
 /// (`LLM_INPUT_TAGS`) and the semantic rules would read every prompt
 /// mentioning code, SQL or a path as an attack, so they leave those
 /// arguments (and, for the semantic rules, the body) out there (the request
 /// line, headers and cookies are still inspected; the LLM guard inspects
 /// the prompts). On a route that takes its prefix off, the paths are below
 /// the prefix.
-const LLM_INPUT_PATHS: &str = "^/(?:openai/)?v1/(?:(?:chat/)?completions|embeddings)$|^/openai/deployments/[^/]+/(?:(?:chat/)?completions|embeddings)$";
+const LLM_INPUT_PATHS: &str = "^/(?:openai/)?v1/(?:(?:chat/)?completions|embeddings|responses)$|^/openai/deployments/[^/]+/(?:(?:chat/)?completions|embeddings)$";
 const LLM_INPUT_TAGS: &[&str] = &[
     "attack-sqli",
     "attack-xss",
@@ -948,11 +948,31 @@ mod tests {
         let ai = scope("app", Some("/ai/"));
         let app = scope("app", None);
         // Prompts are free text; forms are not the LLM API's.
+        for path in [
+            "/v1/chat/completions",
+            "/v1/completions",
+            "/v1/embeddings",
+            "/v1/responses",
+            "/openai/v1/responses",
+        ] {
+            assert!(
+                !blocked(&waf, Some(&llm), "POST", path, JSON, SQLI_PROMPT),
+                "{path}"
+            );
+        }
         assert!(!blocked(
             &waf,
-            Some(&llm),
+            Some(&ai),
             "POST",
-            "/v1/chat/completions",
+            "/ai/v1/responses",
+            JSON,
+            SQLI_PROMPT
+        ));
+        assert!(blocked(
+            &waf,
+            Some(&app),
+            "POST",
+            "/v1/responses",
             JSON,
             SQLI_PROMPT
         ));

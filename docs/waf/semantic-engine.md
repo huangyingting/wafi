@@ -676,7 +676,7 @@ inspections, so a padded argument was a silent pass
 
 ### 6.2 Prompts on LLM routes
 
-The completion and embedding endpoints of the LLM API take free text by
+The completion, embedding and Responses endpoints of the LLM API take free text by
 design. The policy's tuning (`crates/wafi-core/src/security/waf_tuning.rs`,
 `LLM_SEMANTIC`) removes `ARGS` and `REQUEST_BODY` from the rules tagged
 `wafi-semantic` on those paths; the request line, headers and cookies are

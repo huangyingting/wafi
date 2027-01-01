@@ -379,7 +379,7 @@ is `llm` in gateway.toml, as the router resolved it; never a match on host
 or path alone), the tuning sets:
 
 * Methods `GET POST`; content type `application/json` only.
-* The arguments of the completion and embedding endpoints are excluded
+* The arguments of the completion, embedding and Responses endpoints are excluded
   from the CRS's injection rule families (SQLi, XSS, RCE, PHP, LFI/RFI,
   Java, generic, protocol) and from the semantic rules (their arguments and
   the body). Headers, URI and query strings are still inspected, and the

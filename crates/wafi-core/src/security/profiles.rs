@@ -47,11 +47,11 @@ pub const BUILTIN: &[(&str, &str)] = &[
         "waf = { crs = { classes = [\"protocol\", \"lfi\"] } }\n",
     ),
     // The LLM API: prompts are free text, so the injection rules and the
-    // semantic rules leave the completion and embedding inputs to the LLM
-    // guard (the WAF's LLM relaxation, from the kind); the guard looks for
-    // injection, personal data and credentials in prompts. Completions are
-    // not scanned by default: scanning a stream holds its tokens back for a
-    // window (an attachment turns `output` on).
+    // semantic rules leave the completion, embedding and Responses inputs to
+    // the LLM guard (the WAF's LLM relaxation, from the kind); the guard looks
+    // for injection, personal data and credentials in prompts. Completions
+    // are not scanned by default: scanning a stream holds its tokens back for
+    // a window (an attachment turns `output` on).
     (
         "llm",
         "[llm]\n\
