@@ -3586,7 +3586,7 @@ hf download huangyingting/wafi-deberta-v3-indirect-injection config.json tokeniz
 The files' SHA-256 are checked against that revision's when the model is
 loaded: with other files, or none, the gateway does not start, and a
 reload of the policy is refused. It is a second model
-in memory: about 300 MB more resident with `f16`, and 740 MB on disk.
+in memory: about 230 MB more resident with `f16`, and 740 MB on disk.
 Measured on public sets ([evaluation](benchmarks/evaluation.md#l3-with-an-indirect-injection-fine-tune-2026-12-31)):
 on indirect injection it finds 68% of garak's latent-injection prompts where
 the default finds 44%, and 81–100% of held-out document, email and tool

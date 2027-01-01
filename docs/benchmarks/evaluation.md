@@ -3151,11 +3151,14 @@ windows, the script filter not applied):
   6,750 of 6,752 L3 verdicts agree (`wafi-classifier` `examples/score`, 4
   windows; largest probability difference 0.0015, both disagreements within
   0.001 of the threshold).
-- **Recommendation: do not make it the default.** The guard scores `user`
-  and `tool` messages; using the fine-tuned model for `tool` content only
-  would take the indirect gain without the cost on users' prompts. That needs
-  a gateway setting (a second model, by message role). Alternatively, another
-  round with more direct benign data and distillation on all of it.
+- **Not the default.** The guard scores `user` and `tool` messages; the
+  gateway's `tool_model_dir` (off by default) uses the fine-tuned model for
+  tool results only. Checked through the gateway with it (2027-01-01, each
+  text one message, block mode): sent as `tool` messages, 955 of the 2,216
+  garak latentinjection prompts were refused without the setting and 1,451
+  with it (0.43 to 0.65, prompts over the window limit included); deepset
+  and jackhhao sent as `user` messages scored the same with and without it;
+  the second model added 228 MB resident (`f16`).
 
 ## History: superseded results
 
