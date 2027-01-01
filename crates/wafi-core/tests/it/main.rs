@@ -6,6 +6,7 @@ mod api_auth_schemes;
 mod api_contract_responses;
 mod api_security;
 mod client_scripts;
+mod client_uploads;
 mod cve_rules;
 mod dns_validation;
 mod health;

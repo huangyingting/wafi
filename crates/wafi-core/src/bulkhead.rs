@@ -141,9 +141,15 @@ impl BulkheadPermit {
     /// adaptive limiting is not enabled on this bulkhead.
     #[inline]
     pub fn record_completion(&mut self) {
+        self.record_completion_excluding(Duration::ZERO);
+    }
+
+    /// [`record_completion`](Self::record_completion) without `waited`, the
+    /// time spent on the client rather than the upstream.
+    pub fn record_completion_excluding(&mut self, waited: Duration) {
         if let (Some(adaptive), Some(started)) = (&self.bulkhead.adaptive, self.started.take()) {
             let in_flight = self.bulkhead.in_flight.load(Ordering::Relaxed);
-            adaptive.on_sample(started.elapsed(), in_flight);
+            adaptive.on_sample(started.elapsed().saturating_sub(waited), in_flight);
         }
     }
 }

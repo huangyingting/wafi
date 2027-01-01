@@ -839,12 +839,12 @@ pub(super) async fn grpc(
                 }),
             )
         }
-        Err((status, message)) => {
+        Err((status, message, upstream_failed)) => {
             if let Some(refusal) = streaming_refusal.lock().unwrap().take() {
                 log.finish(app, site, 200, Some(&upstream.base), "rejected:api_grpc");
                 return error(refusal.grpc_status, &refusal.message);
             }
-            if status == code::UNAVAILABLE {
+            if upstream_failed {
                 upstream.record_failure(&app.config.circuit, &route.upstreams, false);
             }
             tracing::warn!(site = %site.name, upstream = %upstream.base, %message, "gRPC call failed");

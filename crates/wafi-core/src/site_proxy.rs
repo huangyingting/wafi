@@ -11,7 +11,6 @@ use tokio::time::timeout;
 use wafi_http::Body;
 use wafi_http::router::Request;
 use wafi_http::router::{IntoResponse, Response};
-use wafi_http_types::body::util::BodyExt;
 use wafi_http_types::{HeaderValue, StatusCode, header};
 
 use crate::App;
@@ -21,6 +20,7 @@ use crate::security::RequestContext;
 use crate::security::audit::SecurityEvent;
 use crate::security::logins::LoginRequest;
 use crate::sites::{RouteMatch, Site};
+use crate::upload;
 use crate::waf::{Mode, RequestHead};
 
 mod body_checks;
@@ -1221,11 +1221,16 @@ async fn handle_inner(
         )
             .into_response();
     }
+    let mut upload = None;
     let mut streaming = match (&buffered, body.take()) {
-        (None, Some(body)) => Some(Body::new(
-            wafi_http_types::body::util::Limited::new(body, site.max_body_bytes)
-                .map_err(wafi_http::Error::new),
-        )),
+        (None, Some(body)) => {
+            let (body, state) = upload::Upload::new(wafi_http_types::body::util::Limited::new(
+                body,
+                site.max_body_bytes,
+            ));
+            upload = Some(state);
+            Some(Body::new(body))
+        }
         _ => None,
     };
 
@@ -1619,11 +1624,23 @@ async fn handle_inner(
                 }
                 None => first_byte,
             };
-            let sent = timeout(
-                wait,
-                crate::upstream_pool::send_raw_proxied(connector, origin, request),
-            )
-            .await;
+            let send = crate::upstream_pool::send_raw_proxied(connector, origin, request);
+            let sent = match &upload {
+                None => timeout(wait, send)
+                    .await
+                    .map_err(|_| upload::Late::Upstream),
+                // Boxed: kept out of every other request's state.
+                Some(upload) => {
+                    Box::pin(upload::within(
+                        send,
+                        upload,
+                        first_byte,
+                        Duration::from_millis(app.config.edge.body_read_timeout_ms),
+                        route.total_timeout.map(|tot| req_start + tot),
+                    ))
+                    .await
+                }
+            };
             if let Some((tracer, span)) = span {
                 let status = match &sent {
                     Ok(Ok(r)) => Some(r.status().as_u16()),
@@ -1676,14 +1693,15 @@ async fn handle_inner(
                             .inc();
                     }
                 } else {
-                    let latency = latency_sample(resp.status(), attempt_start);
+                    let waited = upload.as_ref().map_or(Duration::ZERO, |u| u.waited());
+                    let latency = latency_sample(resp.status(), attempt_start + waited);
                     upstream.record_success(
                         observed_gen,
                         Some(latency),
                         app.config.circuit.slow_start_ms,
                     );
                     if let Some(p) = route_permit.as_mut() {
-                        p.record_completion();
+                        p.record_completion_excluding(waited);
                     }
                 }
                 let code = resp.status();
@@ -1899,6 +1917,27 @@ async fn handle_inner(
                 }
                 return out;
             }
+            // The client's doing: nothing to hold against the upstream.
+            Ok(Err(e)) if e.is_body() || upload.as_ref().is_some_and(|u| u.failed()) => {
+                let (code, text, outcome) = upload.as_ref().and_then(|u| u.refusal()).unwrap_or((
+                    StatusCode::BAD_GATEWAY,
+                    "upstream closed the request",
+                    "upstream_error",
+                ));
+                log.finish(&app, &site, code.as_u16(), Some(&upstream.base), outcome);
+                return status(code, text);
+            }
+            Err(upload::Late::Client) => {
+                let code = StatusCode::REQUEST_TIMEOUT;
+                log.finish(
+                    &app,
+                    &site,
+                    code.as_u16(),
+                    Some(&upstream.base),
+                    "rejected:body_timeout",
+                );
+                return status(code, "request body was not received in time");
+            }
             Ok(Err(e)) => {
                 if upstream.record_failure(&app.config.circuit, &route.upstreams, false) {
                     let reason = if e.is_connect() { "connect" } else { "error" };
@@ -1920,7 +1959,7 @@ async fn handle_inner(
                 }
                 break;
             }
-            Err(_) => {
+            Err(upload::Late::Upstream) => {
                 if upstream.record_failure(&app.config.circuit, &route.upstreams, false) {
                     app.metrics
                         .upstream_circuit_trips

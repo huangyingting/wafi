@@ -520,6 +520,13 @@ tcp_user_timeout_ms = 30000            # 0: the system's
 connect_patience_ms = 5000             # waiting for a restarting upstream (Sites, below)
 ```
 
+Only the upstream's own failures count against it. A request body that fails,
+is over the limit or stops coming is answered to the client (400, 413 or 408)
+and leaves the circuit as it was, as does an upstream that closes on a body
+its client held back for a second or more. While a body streams, the time
+spent waiting on the client is not part of `first_byte_ms`, and the client has
+`edge.body_read_timeout_ms` to send each next piece.
+
 **Draining at shutdown and reload.** When the gateway stops (SIGTERM, or
 `systemctl reload` handing its sockets to a new process), it stops
 accepting connections and drains the ones it has, within one bound,

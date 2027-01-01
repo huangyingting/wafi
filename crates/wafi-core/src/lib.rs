@@ -71,6 +71,7 @@ pub mod tcp;
 pub mod tls_stream;
 pub mod trace;
 pub mod udp;
+mod upload;
 pub mod upstream_auth;
 pub mod upstream_pool;
 pub mod upstream_tls;
