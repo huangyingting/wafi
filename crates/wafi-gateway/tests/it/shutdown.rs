@@ -66,6 +66,7 @@ async fn connections_without_a_request_in_flight_close_within_the_grace() {
         tls: Some(Tls::Files {
             cert_file: dir.join("cert.pem"),
             key_file: dir.join("key.pem"),
+            certificates: Vec::new(),
         }),
         timeouts: Timeouts {
             shutdown_drain_ms: 20_000,

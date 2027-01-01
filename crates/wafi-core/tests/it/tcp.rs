@@ -310,6 +310,7 @@ async fn terminates_tls() {
             c.tls = Some(Tls::Files {
                 cert_file: cert_file.clone(),
                 key_file: key_file.clone(),
+                certificates: Vec::new(),
             });
         },
     )
@@ -471,6 +472,7 @@ async fn requires_client_certificates_when_terminating() {
         tls: Some(Tls::Files {
             cert_file,
             key_file,
+            certificates: Vec::new(),
         }),
         client_certs: Some(wafi_core::config::ClientCerts {
             ca_file: ca_file.clone(),

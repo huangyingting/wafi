@@ -192,6 +192,7 @@ async fn an_event_stream_ends_upstream_when_its_http3_client_goes_away() {
         tls: Some(Tls::Files {
             cert_file: dir.join("cert.pem"),
             key_file: dir.join("key.pem"),
+            certificates: Vec::new(),
         }),
         http3: true,
         ..config(upstream(closed_tx).await)

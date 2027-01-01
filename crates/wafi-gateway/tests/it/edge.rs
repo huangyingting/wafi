@@ -150,6 +150,7 @@ async fn tls_with_certificate_files() {
         Some(Tls::Files {
             cert_file: dir.join("cert.pem"),
             key_file: dir.join("key.pem"),
+            certificates: Vec::new(),
         }),
         None,
     ))
@@ -655,6 +656,7 @@ async fn start_h3() -> Http3 {
         Some(Tls::Files {
             cert_file: dir.join("cert.pem"),
             key_file: dir.join("key.pem"),
+            certificates: Vec::new(),
         }),
         Some(waf_config()),
     );
@@ -807,6 +809,7 @@ async fn http3_serves_the_same_router() {
         Some(Tls::Files {
             cert_file: dir.join("cert.pem"),
             key_file: dir.join("key.pem"),
+            certificates: Vec::new(),
         }),
         Some(waf_config()),
     );

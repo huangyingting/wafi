@@ -150,12 +150,28 @@ pub enum Tls {
         profile: Option<String>,
         /// A second CA, tried when issuance at the first fails.
         fallback: Option<Box<FallbackCa>>,
+        /// Own certificates beside ACME's, chosen by their DNS names; ACME
+        /// orders none for a name one of them has.
+        #[serde(default)]
+        certificates: Vec<CertificateFiles>,
     },
     /// Certificate and key from PEM files.
     Files {
+        /// Also served for names no certificate has.
         cert_file: PathBuf,
         key_file: PathBuf,
+        /// More certificates, chosen by their DNS names.
+        #[serde(default)]
+        certificates: Vec<CertificateFiles>,
     },
+}
+
+/// A certificate (chain) and its key, PEM files.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CertificateFiles {
+    pub cert_file: PathBuf,
+    pub key_file: PathBuf,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]

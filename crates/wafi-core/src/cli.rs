@@ -423,18 +423,21 @@ pub fn check(path: PathBuf) -> anyhow::Result<()> {
     if let Some(certs) = &config.client_certs {
         println!("{}", crate::edge::check_client_certs(certs)?);
     }
+    let files = config
+        .tls
+        .as_ref()
+        .map(crate::edge::certificate_files)
+        .unwrap_or_default();
+    for pair in &files {
+        println!("tls: certificate files {}", pair.cert_file.display());
+    }
+    let files = crate::edge::Certificates::load(files)?;
+    for warning in files.warnings() {
+        println!("warning: {warning}");
+    }
     match &config.tls {
         None => println!("tls: off (plain HTTP on {})", config.listen),
-        Some(Tls::Files {
-            cert_file,
-            key_file,
-        }) => {
-            let warning = crate::edge::check_certificate_files(cert_file, key_file)?;
-            println!("tls: certificate files {}", cert_file.display());
-            if let Some(warning) = warning {
-                println!("warning: {warning}");
-            }
-        }
+        Some(Tls::Files { .. }) => {}
         Some(Tls::Acme {
             domains,
             directory_url,
@@ -448,6 +451,7 @@ pub fn check(path: PathBuf) -> anyhow::Result<()> {
                 !groups.is_empty() || on_demand.is_some(),
                 "ACME needs [tls] domains, sites with hosts, or on_demand"
             );
+            let groups = files.not_covered(groups);
             let ca = directory_url.as_deref().unwrap_or("Let's Encrypt");
             let via = match challenge {
                 crate::config::AcmeChallenge::TlsAlpn01 => "tls-alpn-01".to_string(),

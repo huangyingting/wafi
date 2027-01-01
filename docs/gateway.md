@@ -613,8 +613,28 @@ production = true              # false = Let's Encrypt staging
 # directory_url / directory_ca_file: a private ACME CA instead
 ```
 
-`mode = "files"` with `cert_file`/`key_file` serves one certificate you
-manage. Without `[tls]` the gateway serves plain HTTP (development only).
+`mode = "files"` serves certificates you manage: `cert_file`/`key_file`,
+and any number more, each chosen by the DNS names in it (exact before
+wildcard, the earlier entry first). Names none of them has, and clients
+without SNI, get `cert_file`.
+
+```toml
+[tls]
+mode = "files"
+cert_file = "/etc/wafi/tls/default.pem"   # certificate chain
+key_file = "/etc/wafi/tls/default.key"
+
+[[tls.certificates]]
+cert_file = "/etc/wafi/tls/shop.example.org.pem"
+key_file = "/etc/wafi/tls/shop.example.org.key"
+```
+
+`[[tls.certificates]]` also works in `mode = "acme"`, for hosts with a
+certificate of your own (a private or commercial CA): ACME orders none for a
+name a file certificate has, as read at start. The files are read again
+every 30 s and on SIGHUP, so a renewed certificate needs no reload; a pair
+that cannot be read or whose key does not match keeps the one in force.
+Without `[tls]` the gateway serves plain HTTP (development only).
 
 Each site gets one certificate for its `hosts`; `domains` adds one more. The
 certificates and the ACME account are cached in `cache_dir`. Checks run hourly,

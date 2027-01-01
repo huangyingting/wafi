@@ -282,6 +282,7 @@ async fn start(extra: impl FnOnce(&mut Site)) -> (Arc<Gateway>, Clients) {
         tls: Some(Tls::Files {
             cert_file: dir.join("cert.pem"),
             key_file: dir.join("key.pem"),
+            certificates: Vec::new(),
         }),
         http3: true,
         ..Config::default()

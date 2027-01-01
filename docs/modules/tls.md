@@ -28,6 +28,7 @@ and HTTP itself ([http.md](http.md)).
 | Path | Holds |
 | --- | --- |
 | `crates/wafi-core/src/edge/tls.rs` | rustls configuration, handshake, session resumption, hand-over to kTLS |
+| `crates/wafi-core/src/edge/certificates.rs` | certificates from files: choice by name, reload |
 | `crates/wafi-core/src/edge/observe.rs` | handshake and issuance counters, certificate expiry gauge and events |
 | `crates/wafi-core/src/tls_stream.rs` | TLS stream whose buffers an idle connection gives back |
 | `crates/wafi-core/src/edge/client_certs.rs` | client certificate verification and revocation lists |
@@ -49,7 +50,7 @@ flowchart TD
     pick -->|"host asks for client certificates"| mtls["Config with ClientVerifier, no resumption"]
     pick -->|otherwise| plain["Default config, with resumption"]
     mtls & plain --> res["Certificate resolver"]
-    res --> files["One PEM certificate (files mode)"]
+    res --> files["PEM certificates from files, by name"]
     res --> store["ACME store: exact name, then wildcard"]
     store --- mgr["ACME manager: issue, renew, cache"]
     mgr --> ca(["CA, then fallback CA"])
@@ -113,7 +114,8 @@ the second.
 
 ### Reload without dropping connections
 
-A change of certificate files or `gateway.toml` is applied by a new process:
+A change of `gateway.toml` is applied by a new process (changed certificate
+files are also read in place, [Which certificate](#which-certificate)):
 
 ```mermaid
 sequenceDiagram
@@ -158,9 +160,14 @@ flowchart TD
     wild -->|no| def["The first configured name's certificate, if any"]
 ```
 
-Certificates live in a sharded map keyed by name, so a renewal replaces an
-entry without a restart. In `files` mode there is one certificate for every
-connection, read at start.
+ACME certificates live in a sharded map keyed by name, so a renewal replaces
+an entry without a restart. Certificates from files (`[tls] cert_file` and
+`[[tls.certificates]]`, `src/edge/certificates.rs`) come first, chosen by the
+DNS names in them in the same order (exact, then wildcard; the earlier entry
+wins); in `files` mode `cert_file` is the default. The files are read again
+every 30 s and on SIGHUP; a pair that cannot be used keeps the one in force.
+In `acme` mode no certificate is ordered, configured or on demand, for a name
+a file certificate has.
 
 ### Renewal
 
@@ -271,6 +278,10 @@ connection. A missing module is logged once.
 [tls]
 mode = "acme"            # or "files" with cert_file and key_file
 cache_dir = "/var/lib/wafi/gateway/acme"
+
+# [[tls.certificates]]   # own certificates, chosen by their names
+# cert_file = "..."
+# key_file = "..."
 ```
 
 Without `[tls]` the gateway serves plain HTTP and logs a warning. Each site's
@@ -334,8 +345,8 @@ There is no setting for the suite list.
 | --- | --- | --- |
 | Automatic certificates | Caddy and Traefik built in; nginx and HAProxy have newer ACME support or use certbot | built in, own client, renewal information, fallback CA |
 | On-demand issuance | Caddy | yes, with the same `ask` idea |
-| Own certificates per host name | nginx `ssl_certificate` per server, HAProxy `crt-list`, Envoy SDS | one pair for all names |
-| Certificate hot reload | Envoy SDS and Traefik reload files; nginx needs a reload | reload by new process |
+| Own certificates per host name | nginx `ssl_certificate` per server, HAProxy `crt-list`, Envoy SDS | list of pairs chosen by their names |
+| Certificate hot reload | Envoy SDS and Traefik reload files; nginx needs a reload | files re-read every 30 s and on SIGHUP |
 | Protocol and suite settings | nginx `ssl_protocols`, Envoy TLS parameters | minimum version; fixed safe suites |
 | OCSP stapling | nginx, HAProxy, Caddy | not built |
 | Encrypted Client Hello | Caddy, Cloudflare | not offered |
@@ -347,8 +358,8 @@ There is no setting for the suite list.
 
 ## 10. Not done yet and known limitations
 
-- **One manual certificate only**, read at start. Several certificates chosen
-  by name need ACME.
+- **Which names ACME orders** is decided at start: a file certificate that
+  drops a name on reload leaves it without one until a restart.
 - **OCSP stapling** is not built: Let's Encrypt has ended OCSP. **ECH** is not
   offered: rustls has no server side for it. Both can be reconsidered if a
   CA or client needs them.

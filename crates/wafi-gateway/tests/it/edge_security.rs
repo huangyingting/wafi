@@ -733,6 +733,7 @@ async fn start_tls(policy: &str) -> (Edge2, String, SocketAddr) {
         config.tls = Some(Tls::Files {
             cert_file: dir.join("cert.pem"),
             key_file: dir.join("key.pem"),
+            certificates: Vec::new(),
         });
     })
     .await;

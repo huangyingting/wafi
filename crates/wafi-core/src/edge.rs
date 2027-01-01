@@ -20,6 +20,7 @@ use crate::App;
 
 #[allow(unsafe_code)]
 mod activity;
+mod certificates;
 mod client_certs;
 mod hooks;
 mod limits;
@@ -28,6 +29,7 @@ mod redirect;
 mod tls;
 
 pub use activity::{Activity, Connections, GuardedStream, H2Fingerprint};
+pub(crate) use certificates::{Certificates, configured as certificate_files};
 pub use client_certs::check_client_certs;
 pub(crate) use hooks::EdgeCounters;
 pub(crate) use limits::edge_limits;
@@ -36,7 +38,7 @@ pub(crate) use observe::{AcmeReport, Handshakes};
 pub use observe::{Inventory, Served};
 pub use redirect::{serve_redirect, serve_redirect_with_app};
 pub use tls::{
-    ClientAuthSetup, ClientCert, TlsAcceptor, TlsConn, TlsInfo, TlsSetup, check_certificate_files, server_provider,
+    ClientAuthSetup, ClientCert, TlsAcceptor, TlsConn, TlsInfo, TlsSetup, server_provider,
     tls_config,
 };
 
@@ -227,6 +229,7 @@ pub async fn serve_public_group(
                     }),
                     wait: handshake_timeout.saturating_sub(Duration::from_secs(2)),
                     ktls: edge.ktls,
+                    files: tls.files,
                 },
                 Some(app.security.ja4.clone()),
                 Some(Handshakes::new(&app.metrics, "https"))

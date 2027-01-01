@@ -353,6 +353,7 @@ async fn identity_headers_from_clients_never_reach_upstreams_over_http3() {
         tls: Some(Tls::Files {
             cert_file: dir.join("cert.pem"),
             key_file: dir.join("key.pem"),
+            certificates: Vec::new(),
         }),
         http3: true,
         ..Config::default()
@@ -518,6 +519,7 @@ async fn identity_trailers_from_clients_never_reach_upstreams() {
         tls: Some(Tls::Files {
             cert_file: dir.join("cert.pem"),
             key_file: dir.join("key.pem"),
+            certificates: Vec::new(),
         }),
         http3: true,
         ..Config::default()
@@ -717,6 +719,7 @@ async fn underscore_spellings_of_gateway_headers_never_reach_upstreams() {
         tls: Some(Tls::Files {
             cert_file: dir.join("cert.pem"),
             key_file: dir.join("key.pem"),
+            certificates: Vec::new(),
         }),
         http3: true,
         ..Config::default()

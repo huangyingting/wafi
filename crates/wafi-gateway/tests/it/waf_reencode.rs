@@ -219,6 +219,7 @@ async fn start_with(policy: &str) -> Running {
         tls: Some(Tls::Files {
             cert_file: dir.join("cert.pem"),
             key_file: dir.join("key.pem"),
+            certificates: Vec::new(),
         }),
         sites: vec![Site {
             name: "app".into(),

@@ -973,6 +973,7 @@ async fn ja4_fingerprints_are_recorded_and_matchable() {
         tls: Some(wafi_core::config::Tls::Files {
             cert_file: dir.join("cert.pem"),
             key_file: dir.join("key.pem"),
+            certificates: Vec::new(),
         }),
         sites: vec![Site {
             name: "default".into(),

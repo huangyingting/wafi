@@ -274,6 +274,7 @@ fn main() {
         config.tls = Some(wafi_core::config::Tls::Files {
             cert_file: dir.join("cert.pem"),
             key_file: dir.join("key.pem"),
+            certificates: Vec::new(),
         });
         // The edge listener on this one runtime.
         config.edge.per_core_runtime = false;

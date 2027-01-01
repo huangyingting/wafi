@@ -8,14 +8,13 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use anyhow::Context as _;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::CertificateDer;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
+use super::certificates::{self, Certificates};
 use super::client_certs::ClientVerifier;
-use super::observe::{self, Inventory, Served};
+use super::observe;
 use super::{Accept, ConnInfo};
 use crate::App;
 use crate::config::{Tls, TlsVersion};
@@ -432,90 +431,6 @@ fn suite_order_for(
     Arc::new(config)
 }
 
-/// Serves one certificate for every connection.
-#[derive(Debug)]
-struct FixedCert {
-    key: Arc<rustls::sign::CertifiedKey>,
-    /// For the expiry gauge and report.
-    served: Option<Served>,
-}
-
-#[cfg(test)]
-impl FixedCert {
-    fn new(key: Arc<rustls::sign::CertifiedKey>) -> Self {
-        Self { key, served: None }
-    }
-}
-
-impl Inventory for FixedCert {
-    fn served(&self) -> Vec<Served> {
-        self.served.iter().cloned().collect()
-    }
-}
-
-impl rustls::server::ResolvesServerCert for FixedCert {
-    fn resolve(
-        &self,
-        _hello: rustls::server::ClientHello<'_>,
-    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        Some(self.key.clone())
-    }
-}
-
-fn file_certificate(
-    cert_file: &std::path::Path,
-    key_file: &std::path::Path,
-) -> anyhow::Result<Arc<FixedCert>> {
-    let certs = CertificateDer::pem_file_iter(cert_file)
-        .with_context(|| format!("reading {}", cert_file.display()))?
-        .collect::<Result<Vec<_>, _>>()?;
-    let key = PrivateKeyDer::from_pem_file(key_file)
-        .with_context(|| format!("reading {}", key_file.display()))?;
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
-    let certified = rustls::sign::CertifiedKey::from_der(certs, key, &provider)?;
-    let served = match certified.cert.first().map(|leaf| crate::x509::parse(leaf)) {
-        Some(Ok(leaf)) => Some(Served {
-            name: leaf
-                .dns_names()
-                .and_then(|names| names.first().map(|name| name.to_ascii_lowercase()))
-                .unwrap_or_else(|| leaf.subject().to_string()),
-            source: "files",
-            not_before: leaf.not_before,
-            not_after: leaf.not_after,
-        }),
-        _ => {
-            tracing::warn!(cert = %cert_file.display(), "cannot read the certificate's expiry");
-            None
-        }
-    };
-    Ok(Arc::new(FixedCert {
-        key: Arc::new(certified),
-        served,
-    }))
-}
-
-/// Validate a certificate/key pair (used by `wafi-gateway check`): a warning
-/// when the certificate is expired or near it.
-pub fn check_certificate_files(
-    cert_file: &std::path::Path,
-    key_file: &std::path::Path,
-) -> anyhow::Result<Option<String>> {
-    let certificate = file_certificate(cert_file, key_file)?;
-    let now = wafi_common::util::unix_now() as i64;
-    Ok(certificate
-        .served
-        .as_ref()
-        .filter(|c| observe::near_expiry(c.not_before, c.not_after, now))
-        .map(|c| {
-            format!(
-                "certificate {} for {} {}",
-                cert_file.display(),
-                c.name,
-                observe::expiry_phrase(c.not_after, now)
-            )
-        }))
-}
-
 /// The public listeners' TLS: the rustls configuration and, with ACME, the
 /// certificate manager (on-demand certificates, HTTP-01 answers).
 #[derive(Clone)]
@@ -525,6 +440,8 @@ pub struct TlsSetup {
     /// For the names of sites with `client_certs`: a configuration that
     /// asks for (and verifies) client certificates.
     pub client_auth: Option<ClientAuthSetup>,
+    /// The certificates from files.
+    pub(super) files: Option<Arc<Certificates>>,
 }
 
 #[derive(Clone)]
@@ -579,46 +496,54 @@ fn client_auth(
 /// issuance and renewal start here), or None for plain HTTP. Built once:
 /// HTTP/3 uses it too.
 pub fn tls_config(app: &App) -> anyhow::Result<Option<TlsSetup>> {
-    Ok(match &app.config.tls {
-        None => None,
-        Some(Tls::Files {
-            cert_file,
-            key_file,
-        }) => {
+    let Some(tls) = &app.config.tls else {
+        return Ok(None);
+    };
+    let files = Certificates::load(certificates::configured(tls))?;
+    let acme = match tls {
+        Tls::Files { cert_file, .. } => {
             tracing::info!(cert = %cert_file.display(), "TLS with certificate files");
-            let resolver = file_certificate(cert_file, key_file)?;
-            observe::watch(app, resolver.clone());
-            Some(TlsSetup {
-                config: rustls_config(resolver.clone(), None, &app.config.edge)?,
-                acme: None,
-                client_auth: client_auth(app, resolver)?,
-            })
+            None
         }
-        Some(
-            tls @ Tls::Acme {
-                domains, on_demand, ..
-            },
-        ) => {
+        Tls::Acme {
+            domains, on_demand, ..
+        } => {
             let groups = crate::acme::domain_groups(&app.config, domains);
             anyhow::ensure!(
                 !groups.is_empty() || on_demand.is_some(),
                 "ACME needs [tls] domains, sites with hosts, or on_demand"
             );
+            let groups = files.not_covered(groups);
             let acme = crate::acme::Acme::new(tls, groups, app.client.clone(), app.imds.clone())?;
             acme.report_to(observe::AcmeReport::new(
                 app.security.audit.clone(),
                 &app.metrics.acme_issuance,
             ));
             acme.spawn();
-            observe::watch(app, acme.clone());
             tracing::info!("TLS with automatic certificates");
-            Some(TlsSetup {
-                config: rustls_config(acme.clone(), None, &app.config.edge)?,
-                client_auth: client_auth(app, acme.clone())?,
-                acme: Some(acme),
-            })
+            Some(acme)
         }
-    })
+    };
+    let resolver: Arc<dyn rustls::server::ResolvesServerCert> = match &acme {
+        Some(acme) if certificates::configured(tls).is_empty() => {
+            observe::watch(app, acme.clone());
+            acme.clone()
+        }
+        _ => {
+            if let Some(acme) = &acme {
+                files.beside(acme.clone());
+            }
+            files.watch();
+            observe::watch(app, files.clone());
+            files.clone()
+        }
+    };
+    Ok(Some(TlsSetup {
+        config: rustls_config(resolver.clone(), None, &app.config.edge)?,
+        client_auth: client_auth(app, resolver)?,
+        acme,
+        files: Some(files),
+    }))
 }
 
 pub(crate) fn resumed(connection: &rustls::CommonState) -> bool {
@@ -633,6 +558,8 @@ pub struct TlsAcceptor {
     pub(super) config: Arc<rustls::ServerConfig>,
     pub(super) acme: Option<Arc<crate::acme::Acme>>,
     pub(super) client_auth: Option<ClientAuthSetup>,
+    /// A name one of these has needs none on demand.
+    pub(super) files: Option<Arc<Certificates>>,
     /// How long a handshake waits for an on-demand certificate; issuance
     /// goes on after that, for the client's next attempt.
     pub(super) wait: Duration,
@@ -678,6 +605,7 @@ impl TlsAcceptor {
         if let Some(acme) = self.acme.as_ref().filter(|a| a.on_demand())
             && let (Some(name), false) = (&hello.name, hello.acme_validation)
             && acme.lookup(name).is_none()
+            && !self.files.as_ref().is_some_and(|f| f.covers(name))
         {
             let (acme, name) = (acme.clone(), name.clone());
             let task = tokio::spawn(async move { acme.ensure(&name).await });
@@ -770,6 +698,21 @@ impl<S: Send + 'static> Accept<TcpStream, S> for TlsAcceptor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls::pki_types::PrivateKeyDer;
+    use rustls::pki_types::pem::PemObject;
+
+    /// Serves one certificate for every connection.
+    #[derive(Debug)]
+    struct FixedCert(Arc<rustls::sign::CertifiedKey>);
+
+    impl rustls::server::ResolvesServerCert for FixedCert {
+        fn resolve(
+            &self,
+            _hello: rustls::server::ClientHello<'_>,
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(self.0.clone())
+        }
+    }
 
     /// A kTLS acceptor on loopback, and a blocking rustls client (its own
     /// thread) that sends `first` in the same flight as its Finished, then
@@ -792,7 +735,7 @@ mod tests {
         )
         .unwrap();
         let config = rustls_config(
-            Arc::new(FixedCert::new(Arc::new(certified))),
+            Arc::new(FixedCert(Arc::new(certified))),
             None,
             &crate::config::Edge::default(),
         )
@@ -801,6 +744,7 @@ mod tests {
             config: with_secret_extraction(&config),
             acme: None,
             client_auth: None,
+            files: None,
             wait: Duration::from_secs(1),
             ktls: true,
         };
@@ -994,8 +938,7 @@ mod tests {
         // as TlsAcceptor does: the suite chosen and the tickets received.
         let handshake = |edge: &crate::config::Edge,
                          client_suites: &[rustls::SupportedCipherSuite]| {
-            let server =
-                rustls_config(Arc::new(FixedCert::new(certified.clone())), None, edge).unwrap();
+            let server = rustls_config(Arc::new(FixedCert(certified.clone())), None, edge).unwrap();
             let mut provider = rustls::crypto::aws_lc_rs::default_provider();
             provider.cipher_suites = client_suites.to_vec();
             let tickets = Arc::new(AtomicUsize::new(0));
@@ -1084,8 +1027,7 @@ mod tests {
         // how the second went.
         let second = |edge: &crate::config::Edge,
                       version: &'static rustls::SupportedProtocolVersion| {
-            let server =
-                rustls_config(Arc::new(FixedCert::new(certified.clone())), None, edge).unwrap();
+            let server = rustls_config(Arc::new(FixedCert(certified.clone())), None, edge).unwrap();
             let client = Arc::new(
                 rustls::ClientConfig::builder_with_provider(Arc::new(
                     rustls::crypto::aws_lc_rs::default_provider(),
@@ -1156,7 +1098,7 @@ mod tests {
         // Whether a client of `version` gets a ServerHello.
         let accepted = |edge: &crate::config::Edge,
                         version: &'static rustls::SupportedProtocolVersion| {
-            let server = rustls_config(Arc::new(FixedCert::new(certified.clone())), None, edge).unwrap();
+            let server = rustls_config(Arc::new(FixedCert(certified.clone())), None, edge).unwrap();
             let client = rustls::ClientConfig::builder_with_provider(Arc::new(
                 rustls::crypto::aws_lc_rs::default_provider(),
             ))
@@ -1217,7 +1159,7 @@ mod tests {
         let on = crate::config::Edge::default();
         for version in [&rustls::version::TLS13, &rustls::version::TLS12] {
             let server = rustls_config(
-                Arc::new(FixedCert::new(server_certified.clone())),
+                Arc::new(FixedCert(server_certified.clone())),
                 Some(verifier.clone()),
                 &on,
             )
@@ -1286,13 +1228,14 @@ mod tests {
             &rustls::crypto::aws_lc_rs::default_provider(),
         )
         .unwrap();
-        let resolver = Arc::new(FixedCert::new(Arc::new(certified)));
+        let resolver = Arc::new(FixedCert(Arc::new(certified)));
         let edge = crate::config::Edge::default();
         let config = rustls_config(resolver, Some(verifier.clone()), &edge).unwrap();
         let names = std::collections::HashSet::from(["a.test".to_string()]);
         let acceptor = TlsAcceptor {
             config: config.clone(),
             acme: None,
+            files: None,
             client_auth: Some(ClientAuthSetup {
                 config,
                 verifier: verifier.clone(),
@@ -1445,7 +1388,7 @@ mod tests {
         )
         .unwrap();
         let server_config = rustls_config(
-            Arc::new(FixedCert::new(Arc::new(certified))),
+            Arc::new(FixedCert(Arc::new(certified))),
             None,
             &crate::config::Edge::default(),
         )
