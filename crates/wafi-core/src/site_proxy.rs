@@ -751,8 +751,13 @@ async fn handle_inner(
                 "gRPC is not enabled for this site",
             );
         }
+        // gRPC-Web comes over any HTTP version.
         if req.method() != wafi_http_types::Method::POST
-            || req.version() != wafi_http_types::Version::HTTP_2
+            || (req.version() != wafi_http_types::Version::HTTP_2
+                && req
+                    .extensions()
+                    .get::<crate::grpc::web::Translated>()
+                    .is_none())
         {
             log.finish(&app, &site, 200, None, "rejected:grpc_protocol");
             return crate::grpc::error(
@@ -1792,11 +1797,11 @@ async fn handle_inner(
                                     Some(&upstream.base),
                                     "rejected:waf_response",
                                 );
-                                return status(
+                                return crate::refusal::mark(status(
                                     StatusCode::from_u16(denial.status)
                                         .unwrap_or(StatusCode::FORBIDDEN),
                                     "response blocked by security policy",
-                                );
+                                ));
                             }
                         }
                     }
@@ -1860,11 +1865,11 @@ async fn handle_inner(
                                 Some(&upstream.base),
                                 "rejected:response_leak",
                             );
-                            return status(
+                            return crate::refusal::mark(status(
                                 StatusCode::from_u16(denial.status)
                                     .unwrap_or(StatusCode::FORBIDDEN),
                                 "response blocked by security policy",
-                            );
+                            ));
                         }
                     }
                 } else {

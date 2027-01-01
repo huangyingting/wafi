@@ -493,6 +493,20 @@ impl Config {
             !site.grpc || kind == SiteKind::PROXY,
             "grpc is for proxy sites"
         );
+        ensure!(!site.grpc_web || site.grpc, "grpc_web needs grpc = true");
+        if let Some(c) = &site.compression {
+            ensure!(site.compress, "compression needs compress = true");
+            ensure!(
+                (1..=9).contains(&c.gzip_level)
+                    && c.brotli_level <= 11
+                    && (1..=19).contains(&c.zstd_level),
+                "compression: gzip_level is 1 to 9, brotli_level 0 to 11, zstd_level 1 to 19"
+            );
+        }
+        ensure!(
+            web || site.refusal_page.is_none(),
+            "refusal_page is for proxy and static sites"
+        );
         if let Some(check) = &site.health_check {
             ensure!(kind == SiteKind::PROXY, "health_check is for proxy sites");
             ensure!(
@@ -580,7 +594,10 @@ fn validate_tap_site(site: &Site) -> anyhow::Result<()> {
             && site.root.is_none()
             && !site.spa
             && !site.compress
+            && site.compression.is_none()
+            && site.refusal_page.is_none()
             && !site.grpc
+            && !site.grpc_web
             && site.health_check.is_none()
             && site.forward_auth.is_none()
             && site.upstream_auth.is_none()

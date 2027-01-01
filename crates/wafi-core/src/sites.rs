@@ -606,6 +606,10 @@ pub struct Site {
     /// Longest prefix first.
     pub routes: Vec<ProxyRoute>,
     pub compress: bool,
+    /// How `compress` encodes.
+    pub compression: crate::config::Compression,
+    /// The page a browser gets for a security refusal.
+    pub refusal_page: Option<crate::refusal::Page>,
     pub health_check: Option<crate::config::HealthCheck>,
     pub forward_auth: Option<crate::config::ForwardAuth>,
     /// Identity headers client requests keep (`trusted_identity_headers`,
@@ -614,6 +618,8 @@ pub struct Site {
     pub trusted_identity_headers: Vec<wafi_http_types::HeaderName>,
     /// Forwards gRPC.
     pub grpc: bool,
+    /// Takes gRPC-Web too.
+    pub grpc_web: bool,
     /// Rewrites, redirects, header changes, CORS.
     pub rules: crate::site_rules::SiteRules,
     pub cache: Option<Arc<crate::cache::Cache>>,
@@ -735,6 +741,9 @@ pub struct RoutedUri(pub wafi_http_types::Uri);
 pub struct Sites {
     by_host: HashMap<String, Arc<Site>>,
     default: Option<Arc<Site>>,
+    /// A site has a `refusal_page`: only then do refused requests need
+    /// looking at.
+    pub(crate) refusal_pages: bool,
 }
 
 impl Sites {
@@ -1010,6 +1019,13 @@ impl Sites {
                 max_body_bytes: site.max_body_bytes.unwrap_or(config.max_body_bytes),
                 routes,
                 compress: site.compress,
+                compression: site.compression.unwrap_or_default(),
+                refusal_page: site
+                    .refusal_page
+                    .as_deref()
+                    .map(crate::refusal::Page::load)
+                    .transpose()
+                    .map_err(|e| e.context(format!("site {}", site.name)))?,
                 health_check: site.health_check.clone(),
                 forward_auth: site.forward_auth.clone(),
                 trusted_identity_headers: site
@@ -1018,6 +1034,7 @@ impl Sites {
                     .filter_map(|n| wafi_http_types::HeaderName::from_bytes(n.as_bytes()).ok())
                     .collect(),
                 grpc: site.grpc,
+                grpc_web: site.grpc_web,
                 rules: crate::site_rules::SiteRules::new(
                     &site.rewrites,
                     &site.redirects,
@@ -1038,7 +1055,12 @@ impl Sites {
                 by_host.insert(host, runtime.clone());
             }
         }
-        Ok(Self { by_host, default })
+        let refusal_pages = config.sites.iter().any(|s| s.refusal_page.is_some());
+        Ok(Self {
+            by_host,
+            default,
+            refusal_pages,
+        })
     }
 
     /// Every site once.
@@ -1137,9 +1159,9 @@ pub async fn health_checks(
     }
 }
 
-/// Marks a response the site wants compressed.
+/// Marks a response the site wants compressed, and how.
 #[derive(Clone, Copy)]
-pub struct Compress;
+pub struct Compress(pub crate::config::Compression);
 
 /// Serve a request that passed the edge guard: its site's `forward_auth`,
 /// request filters, the site (proxy, files or an extension's handler), then
@@ -1274,7 +1296,7 @@ pub async fn dispatch(
         .await
     };
     if web && site.compress {
-        response.extensions_mut().insert(Compress);
+        response.extensions_mut().insert(Compress(site.compression));
     }
     response
 }
@@ -1324,12 +1346,12 @@ pub(crate) async fn dispatch_fast(
         ))
         .await;
     }
-    let compress = web && site.compress;
+    let compress = (web && site.compress).then_some(site.compression);
     let mut response =
         crate::site_proxy::handle_fast(gw.app.clone(), site, route, peer, peer_ip, ip, policy, req)
             .await;
-    if compress {
-        response.extensions_mut().insert(Compress);
+    if let Some(options) = compress {
+        response.extensions_mut().insert(Compress(options));
     }
     response
 }
@@ -1398,7 +1420,7 @@ pub(crate) async fn dispatch_direct(
         )
         .await;
         if web && site.compress {
-            response.extensions_mut().insert(Compress);
+            response.extensions_mut().insert(Compress(site.compression));
         }
         return response;
     }
@@ -1490,7 +1512,7 @@ async fn dispatch_cold(
         .await
     };
     if web && site.compress {
-        response.extensions_mut().insert(Compress);
+        response.extensions_mut().insert(Compress(site.compression));
     }
     response
 }

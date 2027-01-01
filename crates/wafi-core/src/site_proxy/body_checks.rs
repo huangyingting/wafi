@@ -521,10 +521,10 @@ impl<'a> wafi_inspect::Check<BodyCx<'a>> for BodyCheck {
                             .await;
                         let log = cx.log.take().expect("one refusal finishes the line");
                         log.finish(app, site, 403, None, "rejected:malware");
-                        Decision::Refuse(BodyAnswer::Refused(status(
+                        Decision::Refuse(BodyAnswer::Refused(crate::refusal::mark(status(
                             StatusCode::FORBIDDEN,
                             "upload rejected: malware detected",
-                        )))
+                        ))))
                     }
                     Err(e) if av.fail_open => {
                         tracing::warn!(error = %format!("{e:#}"), "upload not scanned (antivirus unavailable; failing open)");

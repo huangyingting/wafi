@@ -58,6 +58,7 @@ pub mod paths;
 pub mod proxy_proto;
 pub mod ratelimit;
 pub mod redis;
+pub mod refusal;
 pub mod reqlog;
 pub mod scope;
 pub mod security;
@@ -428,9 +429,22 @@ pub(crate) async fn serve_request_direct(
     gw: Arc<Gateway>,
     peer: std::net::SocketAddr,
     peer_ip: Option<wafi_http_types::HeaderValue>,
-    req: wafi_http::router::Request,
+    mut req: wafi_http::router::Request,
 ) -> wafi_http::router::Response {
-    let mut response = edge_guard::guarded_direct(gw, peer, peer_ip, req).await;
+    let branding = refusal::prepare(&gw.app.sites, &mut req);
+    let mut response = match grpc::web::translate(&gw.app.sites, req) {
+        Ok((req, web)) => {
+            let response = edge_guard::guarded_direct(gw, peer, peer_ip, req).await;
+            match web {
+                Some(web) => web.respond(response),
+                None => response,
+            }
+        }
+        Err(response) => *response,
+    };
+    if let Some(branding) = branding {
+        response = branding.apply(response);
+    }
     security_headers(response.headers_mut());
     response
 }
@@ -499,10 +513,12 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
                         h
                     });
                 let response = next.run(req).await;
-                if response.extensions().get::<sites::Compress>().is_none() {
+                let Some(&sites::Compress(options)) =
+                    response.extensions().get::<sites::Compress>()
+                else {
                     return response;
-                }
-                compress::response(&accept, response)
+                };
+                compress::response(&accept, response, options)
             },
         ));
     }

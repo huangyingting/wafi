@@ -299,11 +299,11 @@ pub(super) async fn websocket(
                                 Some(&upstream.base),
                                 "rejected:waf_response",
                             );
-                            return status(
+                            return crate::refusal::mark(status(
                                 StatusCode::from_u16(denial.status)
                                     .unwrap_or(StatusCode::FORBIDDEN),
                                 "response blocked by security policy",
-                            );
+                            ));
                         }
                     }
                 }
@@ -343,10 +343,10 @@ pub(super) async fn websocket(
                             Some(&upstream.base),
                             "rejected:response_leak",
                         );
-                        return status(
+                        return crate::refusal::mark(status(
                             StatusCode::from_u16(denial.status).unwrap_or(StatusCode::FORBIDDEN),
                             "response blocked by security policy",
-                        );
+                        ));
                     }
                 }
             } else {

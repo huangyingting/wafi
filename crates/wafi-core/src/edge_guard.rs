@@ -132,7 +132,7 @@ pub fn denial_error(denial: &Denial) -> ErrorInfo<'static> {
 
 /// A refusal of the security layer, in the site's format.
 pub fn denial_response(denial: &Denial, handler: Option<&dyn SiteHandler>) -> Response {
-    render_error(handler, &denial_error(denial))
+    crate::refusal::mark(render_error(handler, &denial_error(denial)))
 }
 
 /// Count, log and audit a WAF verdict, under the mode and scope of the
@@ -2262,7 +2262,7 @@ fn refused(
         handler.refused(&record);
     }
     app.reqlog.record(record);
-    response
+    crate::refusal::mark(response)
 }
 
 /// Whether a request carries a body: a body stream not yet ended with the

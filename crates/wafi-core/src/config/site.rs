@@ -51,6 +51,12 @@ pub struct Site {
     /// sizes (BREACH).
     #[serde(default)]
     pub compress: bool,
+    /// With `compress`: the levels, and the smallest body worth it.
+    pub compression: Option<Compression>,
+    /// Proxy and static sites: an HTML file served, to clients that accept
+    /// `text/html`, instead of the plain text of a security refusal;
+    /// `{{request_id}}` and `{{status}}` are filled in.
+    pub refusal_page: Option<PathBuf>,
     /// Proxy sites: probe every upstream; failing ones get no traffic.
     pub health_check: Option<HealthCheck>,
     /// Proxy sites: forward gRPC (HTTP/2 to upstreams, streaming both
@@ -59,6 +65,10 @@ pub struct Site {
     /// the WAF; each is limited to `max_body_bytes`.
     #[serde(default)]
     pub grpc: bool,
+    /// With `grpc`: also take gRPC-Web (browsers, HTTP/1.1 or later),
+    /// inspected and forwarded as gRPC.
+    #[serde(default)]
+    pub grpc_web: bool,
     /// Proxy and static sites: an external service authorizes every
     /// request first.
     pub forward_auth: Option<ForwardAuth>,
@@ -116,6 +126,31 @@ pub struct Site {
     /// read with [`Config::site_section`].
     #[serde(skip)]
     pub ext: BTreeMap<String, Spanned<DeValue<'static>>>,
+}
+
+/// How `compress` encodes (`[sites.<name>.compression]`).
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Compression {
+    /// Bodies known to be smaller are sent as they are.
+    pub min_bytes: u64,
+    /// 1 to 9.
+    pub gzip_level: u32,
+    /// 0 to 11.
+    pub brotli_level: u32,
+    /// 1 to 19.
+    pub zstd_level: i32,
+}
+
+impl Default for Compression {
+    fn default() -> Self {
+        Self {
+            min_bytes: 32,
+            gzip_level: 6,
+            brotli_level: 4,
+            zstd_level: 3,
+        }
+    }
 }
 
 /// An authentication service (Authelia, Authentik, oauth2-proxy, ...)

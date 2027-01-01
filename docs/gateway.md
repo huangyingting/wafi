@@ -32,7 +32,7 @@ reference: look up the section you need.
 | LLM API | `/v1/...` and Azure OpenAI `/openai/deployments/{name}/...?api-version=`, streaming, usage accounting |
 | Authentication | WaFi API keys (`Authorization: Bearer` or `api-key`) and OAuth 2.0 / OpenID Connect access tokens from any provider (Okta, Auth0, Keycloak, Cognito, Google, ...): JWTs verified locally, opaque tokens by introspection; Microsoft Entra ID preset compatible with Azure OpenAI clients. Always on LLM sites, opt-in on web sites; checked before the WAF; external services through `forward_auth` |
 | LLM routing | Public model names → pools of your servers or external providers; priority failover or weighted; model rewrite; nodes chosen by load and, optionally, prompt prefix |
-| Reverse proxy | Host and path routing; load balancing (weighted round robin, least connections, random, failover, consistent hashing, sticky sessions) with passive and active health checks and method-aware retries; rewrites, redirects, header rules, CORS; an RFC 9111 response cache; streaming, WebSockets, gRPC (HTTP/2 to upstreams, streams both ways, trailers), credentials to upstreams (keys, OAuth client credentials, managed identity) and mutual TLS,  `X-Forwarded-*`, response compression (zstd, br, gzip) |
+| Reverse proxy | Host and path routing; load balancing (weighted round robin, least connections, random, failover, consistent hashing, sticky sessions) with passive and active health checks and method-aware retries; rewrites, redirects, header rules, CORS; an RFC 9111 response cache; streaming, WebSockets, gRPC (HTTP/2 to upstreams, streams both ways, trailers), credentials to upstreams (keys, OAuth client credentials, managed identity) and mutual TLS,  `X-Forwarded-*`, response compression (zstd, br, gzip); gRPC-Web for browsers |
 | Static files | Sites or routes served from a directory: ranges, conditional requests with `ETag`, pre-compressed files, single-page apps |
 | Plugins | proxy-wasm (the Envoy / Istio plugin ABI): filters written with the Rust, Go or C++ SDKs, sandboxed in WebAssembly, on any site and TCP listener |
 | TCP (layer 4) | `[[tcp]]` listeners for databases, brokers or any TLS service: plain, TLS terminated, or TLS passed through by name (SNI); PostgreSQL, MySQL, Redis and SSH inspection (users, databases, commands, read-only); failover, PROXY protocol, bans, allow lists, connection caps, idle limits, zero-downtime reloads |
@@ -685,6 +685,8 @@ max_body_bytes = 10485760     # how it is protected: the security policy's [site
 
 compress = true               # zstd/br/gzip for clients that accept it (off by default)
 early_hints = true            # pass the upstream's 103 `Link` preloads to HTTP/2 and HTTP/3 clients (off by default)
+# compression = { min_bytes = 1024, gzip_level = 6, brotli_level = 4, zstd_level = 3 }
+# refusal_page = "/etc/wafi/pages/refused.html"   # for browsers, instead of plain-text refusals
 health_check = { path = "/healthz", interval_secs = 10, timeout_ms = 2000, fails = 2, passes = 2 }
 # path_case = "insensitive"   # the upstreams ignore case (IIS); default "sensitive"
 
@@ -712,6 +714,7 @@ hosts = ["api.example.com"]
 kind = "proxy"
 upstreams = ["http://127.0.0.1:50051"]   # h2c; https:// upstreams over TLS
 grpc = true                    # gRPC calls (HTTP/2 to the upstream)
+# grpc_web = true              # browsers too (gRPC-Web, translated to gRPC)
 max_body_bytes = 4194304       # per gRPC message
 
 [[sites]]
@@ -840,7 +843,22 @@ Proxy behaviour:
   that accept it. Event streams, images and tiny bodies are left as they
   are. It is off by default, as in Caddy and nginx: compressing pages that
   mix secrets with reflected input can leak them through response sizes
-  (BREACH).
+  (BREACH). `compression = { ... }` sets the smallest body compressed
+  (`min_bytes`, 32) and the levels (`gzip_level` 1-9, default 6;
+  `brotli_level` 0-11, default 4; `zstd_level` 1-19, default 3): higher
+  levels cost much more CPU per byte (brotli 11 and zstd 19 are for
+  files compressed in advance, not for live traffic).
+
+**Refusal pages.** `refusal_page` is an HTML file (at most 64 KiB, read at
+start and on reload) that browsers get instead of the plain text of a
+security refusal: a WAF, rule, rate-limit, ban, authentication or
+response-leak refusal of a proxy or static site. `{{request_id}}` is the id
+in the logs and audit events, for a support request; `{{status}}` the HTTP
+status. Any other `{{name}}` is a configuration error. Status and headers
+(`Retry-After`) are as without the page. Only requests whose `Accept` names
+`text/html` get it (pages loading, not `fetch` or API clients); upstream
+responses, including their errors, are never replaced, and the browser
+challenge keeps its own page.
 
 **gRPC.** Proxy sites with `grpc = true` forward gRPC calls (requests
 with `content-type: application/grpc`):
@@ -867,9 +885,19 @@ with `content-type: application/grpc`):
 * Each call goes to one upstream, round-robin, and is not retried: its
   messages are streamed. An unreachable upstream is avoided for
   `circuit.open_ms`.
-* gRPC calls to sites without `grpc` get `UNIMPLEMENTED` (12). gRPC-Web (for
-  browsers, over HTTP/1) is not translated; a gRPC-Web upstream can be
-  proxied as an ordinary site.
+* gRPC calls to sites without `grpc` get `UNIMPLEMENTED` (12).
+* **gRPC-Web** (browsers, over HTTP/1.1 or later) with `grpc_web = true`:
+  a `application/grpc-web` or `application/grpc-web-text` (base64) POST is
+  translated to gRPC before the edge guard, so every check above judges it
+  exactly as a gRPC call, and it goes to the upstream as gRPC (the upstream
+  needs no gRPC-Web support). The answer comes back in the client's form,
+  the status as the body's last frame. Invalid base64, a frame that is not a
+  message, a message cut short and `Content-Encoding` are refused
+  (`INVALID_ARGUMENT`) in every mode; gRPC-Web has no client streaming.
+  Browsers on another origin need the site's `cors` to allow the request
+  headers (`content-type`, `x-grpc-web`, `x-user-agent`, `grpc-timeout`,
+  and `authorization` if used). Without `grpc_web`, a gRPC-Web upstream can
+  be proxied as an ordinary site.
 
 Files (`kind = "static"`, or a route with `root`):
 

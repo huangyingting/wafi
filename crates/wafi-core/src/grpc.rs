@@ -7,7 +7,8 @@
 //! authentication, the WAF on its headers. Its messages are binary
 //! (protobuf): `[sites.<name>.api.grpc]`'s guard reads them and gives their text
 //! fields to the WAF (`api::protocols`); each is limited to the site's
-//! `max_body_bytes`.
+//! `max_body_bytes`. With `grpc_web`, gRPC-Web is translated to all this
+//! ([`web`]).
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,8 +25,11 @@ use wafi_http_types::body::Frame;
 use wafi_http_types::body::util::BodyExt;
 use wafi_http_types::{HeaderMap, HeaderValue, StatusCode, header};
 
+pub(crate) mod web;
+
 /// gRPC status codes the gateway answers with.
 pub mod code {
+    pub const CANCELLED: u32 = 1;
     pub const INVALID_ARGUMENT: u32 = 3;
     pub const DEADLINE_EXCEEDED: u32 = 4;
     pub const NOT_FOUND: u32 = 5;
@@ -37,7 +41,7 @@ pub mod code {
     pub const UNAUTHENTICATED: u32 = 16;
 }
 
-/// A gRPC request (not gRPC-Web, which browsers speak over HTTP/1).
+/// A gRPC request (not gRPC-Web, which [`web`] turns into one).
 pub fn is_grpc(headers: &HeaderMap) -> bool {
     const PREFIX: &str = "application/grpc";
     if headers
@@ -150,8 +154,10 @@ pub async fn forward(
     // gRPC needs this hop-by-hop header on every hop.
     headers.insert(header::TE, HeaderValue::from_static("trailers"));
     headers.remove(header::HOST);
-    let (_parts, body) = req.into_parts();
+    let (parts, body) = req.into_parts();
+    let web = parts.extensions.get::<web::Translated>();
     let oversized = Arc::new(AtomicBool::new(false));
+    let client_failed = Arc::new(AtomicBool::new(false));
     let body = Body::new(MessageLimit {
         inner: body,
         max: max_message,
@@ -159,6 +165,7 @@ pub async fn forward(
         header: [0; 5],
         header_len: 0,
         oversized: oversized.clone(),
+        failed: client_failed.clone(),
     });
     let mut upstream = wafi_http_types::Request::builder()
         .method(wafi_http_types::Method::POST)
@@ -176,11 +183,22 @@ pub async fn forward(
             )
         })?
         .map_err(|e| {
-            // The client's message, not the upstream, ended it.
+            // The client's message, not the upstream, ended it: nothing to
+            // hold against the upstream.
             if oversized.load(Ordering::Relaxed) {
                 (
                     code::RESOURCE_EXHAUSTED,
                     format!("message over {max_message} bytes"),
+                )
+            } else if web.is_some_and(|w| w.malformed.load(Ordering::Relaxed)) {
+                (
+                    code::INVALID_ARGUMENT,
+                    "malformed gRPC-Web request".to_string(),
+                )
+            } else if client_failed.load(Ordering::Relaxed) {
+                (
+                    code::CANCELLED,
+                    "the request was not received whole".to_string(),
                 )
             } else {
                 (code::UNAVAILABLE, format!("upstream unavailable: {e}"))
@@ -213,6 +231,8 @@ struct MessageLimit {
     header_len: usize,
     /// Set when a message was over the limit.
     oversized: Arc<AtomicBool>,
+    /// Set when the client's body failed.
+    failed: Arc<AtomicBool>,
 }
 
 impl MessageLimit {
@@ -268,6 +288,10 @@ impl wafi_http_types::body::Body for MessageLimit {
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
+            Poll::Ready(Some(Err(e))) => {
+                this.failed.store(true, Ordering::Relaxed);
+                Poll::Ready(Some(Err(e)))
+            }
             other => other,
         }
     }
@@ -314,6 +338,42 @@ mod tests {
         assert_eq!(answer.headers()["grpc-message"], "down 100%25");
     }
 
+    /// A client that resets its upload is not an upstream failure: the
+    /// answer is not `UNAVAILABLE`, which opens the upstream's circuit.
+    #[tokio::test]
+    async fn a_failed_request_body_is_not_the_upstreams_fault() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/a.B/C", listener.local_addr().unwrap());
+        let upstream = tokio::spawn(async move {
+            // Reads and never answers.
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            while tokio::io::AsyncReadExt::read(&mut socket, &mut buf)
+                .await
+                .is_ok_and(|n| n > 0)
+            {}
+        });
+        let pieces: Vec<Result<Bytes, std::io::Error>> = vec![
+            Ok(Bytes::from_static(&[0, 0, 0, 0, 9, 1])),
+            Err(std::io::Error::other("reset")),
+        ];
+        let req = Request::new(Body::from_stream(wafi_common::future::stream::iter(pieces)));
+        let client = shared_client().unwrap();
+        let (code, message) = forward(
+            client,
+            &url,
+            req,
+            HeaderMap::new(),
+            1024,
+            Duration::from_secs(5),
+        )
+        .await
+        .map(|r| r.status())
+        .unwrap_err();
+        assert_eq!(code, code::CANCELLED, "{message}");
+        upstream.abort();
+    }
+
     #[test]
     fn limits_each_message() {
         let mut limit = MessageLimit {
@@ -323,6 +383,7 @@ mod tests {
             header: [0; 5],
             header_len: 0,
             oversized: Arc::default(),
+            failed: Arc::default(),
         };
         // Two messages of 4 bytes, the second split oddly.
         let ok = [0u8, 0, 0, 0, 4, 1, 2, 3, 4, 0, 0, 0];
@@ -343,6 +404,7 @@ mod tests {
             header: [0; 5],
             header_len: 0,
             oversized: oversized.clone(),
+            failed: Arc::default(),
         });
         let collected = body.collect().await.unwrap().to_bytes();
         assert_eq!(collected, ok_payload);
@@ -356,6 +418,7 @@ mod tests {
             header: [0; 5],
             header_len: 0,
             oversized: oversized.clone(),
+            failed: Arc::default(),
         });
         assert!(body.collect().await.is_err());
         assert!(oversized.load(Ordering::Relaxed));

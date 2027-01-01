@@ -26,7 +26,8 @@ pub use route::{
     RetryOn, RouteTimeouts, Tracing,
 };
 pub use site::{
-    Cors, ForwardAuth, HeaderOps, HeaderRules, Redirect, Rewrite, Site, SiteRoute, valid_site_name,
+    Compression, Cors, ForwardAuth, HeaderOps, HeaderRules, Redirect, Rewrite, Site, SiteRoute,
+    valid_site_name,
 };
 pub use tcp::{ProtocolPolicy, TcpLbPolicy, TcpProtocol, TcpProxy, TcpTls, UdpProxy, host_port};
 pub use upstream::{
