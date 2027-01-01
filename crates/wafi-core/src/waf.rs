@@ -25,6 +25,7 @@ use wafi_http_types::HeaderMap;
 use wafi_modsec::ModSecurity;
 use wafi_modsec::engine::RuleAction;
 use wafi_modsec::engine::persistent::CollectionStore;
+use wafi_modsec::engine::phase::Phase;
 
 pub use crate::mode::Mode;
 use crate::scope::ScopeKey;
@@ -142,6 +143,9 @@ pub struct Waf {
     presets: HashMap<ScopeKey, Option<u16>>,
     /// The preset of requests no site takes, if there is one.
     default_preset: Option<u16>,
+    /// Whether any rule is a virtual patch's: only then is a blocked
+    /// request's list of matched rules searched for one.
+    patched: bool,
 }
 
 /// Phase 1 of a request whose body is inspected later
@@ -373,7 +377,14 @@ impl Waf {
         if presets.values().all(|p| *p == default_preset) {
             presets.clear();
         }
+        let patched = Phase::ALL.iter().any(|&phase| {
+            let rules = engine.ruleset().rules_for_phase(phase);
+            rules
+                .iter()
+                .any(|r| r.id.as_deref().is_some_and(patch_rule))
+        });
         let waf = Self {
+            patched,
             engine,
             semantic: config.semantic,
             presets,
@@ -562,8 +573,8 @@ impl Waf {
         }
     }
 
-    fn verdict(tx: &wafi_modsec::engine::Transaction) -> Option<Verdict> {
-        Self::verdict_since(tx, 0, 0)
+    fn verdict(&self, tx: &wafi_modsec::engine::Transaction) -> Option<Verdict> {
+        self.verdict_since(tx, 0, 0)
     }
 
     /// The verdict of a transaction's last phase: its intervention, else a
@@ -572,6 +583,7 @@ impl Waf {
     /// only what refuses or challenges ([`Self::head_verdict`]): a detection
     /// is reported once, with the request's verdict.
     fn verdict_since(
+        &self,
         tx: &wafi_modsec::engine::Transaction,
         msg_start: usize,
         matched_start: usize,
@@ -580,11 +592,12 @@ impl Waf {
         let actions: Vec<(&str, RuleAction)> = tx.rule_actions_since(matched_start).collect();
         let challenge = passed && actions.iter().any(|(_, a)| *a == RuleAction::Challenge);
         let detect_only = passed && !challenge;
-        let matched = &tx.matched_rules()[matched_start..];
+        let matched = || tx.matched_rule_ids(matched_start);
         if detect_only
             && actions.is_empty()
-            && !matched.iter().any(|id| {
-                id.parse::<u32>().is_ok_and(|n| DETECT_MARKERS.contains(&n)) || patch_rule(id)
+            && !matched().any(|id| {
+                id.parse::<u32>().is_ok_and(|n| DETECT_MARKERS.contains(&n))
+                    || (self.patched && patch_rule(id))
             })
         {
             return None;
@@ -609,16 +622,17 @@ impl Waf {
             }
         }
         if rules.is_empty() {
-            rules = matched
-                .iter()
+            rules = matched()
                 .filter(|id| attack_rule(id))
-                .cloned()
+                .map(str::to_string)
                 .collect();
         }
         // A patch without a severity logs no message that counts above.
-        for id in matched.iter().filter(|id| patch_rule(id)) {
-            if !rules.contains(id) {
-                rules.push(id.clone());
+        if self.patched {
+            for id in matched().filter(|id| patch_rule(id)) {
+                if !rules.iter().any(|r| r == id) {
+                    rules.push(id.to_string());
+                }
             }
         }
         // Custom rules given an action are not `attack_rule`s.
@@ -639,25 +653,25 @@ impl Waf {
     /// An intervention only: what ends a transaction before its body phase.
     /// A `challenge` match does not: a client that passed the challenge has
     /// the body inspected all the same.
-    fn intervened(tx: &wafi_modsec::engine::Transaction) -> Option<Verdict> {
+    fn intervened(&self, tx: &wafi_modsec::engine::Transaction) -> Option<Verdict> {
         tx.intervention()?;
-        Self::verdict(tx)
+        self.verdict(tx)
     }
 
     /// What phase 1 reports when the body phase goes on with the
     /// transaction: an intervention, or a challenge.
-    fn head_verdict(tx: &wafi_modsec::engine::Transaction) -> Option<Verdict> {
+    fn head_verdict(&self, tx: &wafi_modsec::engine::Transaction) -> Option<Verdict> {
         if tx.intervention().is_none() && !tx.has_rule_action(RuleAction::Challenge) {
             return None;
         }
-        Self::verdict(tx)
+        self.verdict(tx)
     }
 
     /// Phase 1 only: request line and headers (a body follows later). An
     /// engine error refuses the request ([`engine_error`]).
     pub fn check_head(&self, head: &RequestHead<'_>) -> Option<Verdict> {
         match self.transaction(head) {
-            Ok(tx) => Self::head_verdict(&tx),
+            Ok(tx) => self.head_verdict(&tx),
             Err(e) => Some(engine_error(&e)),
         }
     }
@@ -667,7 +681,7 @@ impl Waf {
     pub fn check_head_keeping(&self, head: &RequestHead<'_>) -> (Option<Verdict>, PendingHead) {
         match self.transaction(head) {
             Ok(tx) => {
-                let verdict = Self::head_verdict(&tx);
+                let verdict = self.head_verdict(&tx);
                 let kept = (head_fingerprint(head), tx, false);
                 (verdict, PendingHead(Arc::new(Mutex::new(Some(kept)))))
             }
@@ -729,7 +743,7 @@ impl Waf {
         let Some((mut tx, false)) = self.take_kept(pending, fingerprint) else {
             return self.check_body_with(head, body, values);
         };
-        if let Some(v) = Self::intervened(&tx) {
+        if let Some(v) = self.intervened(&tx) {
             return Some(v);
         }
         let result = tx
@@ -738,7 +752,7 @@ impl Waf {
             .and_then(|()| tx.process_request_body());
         match result {
             Ok(()) => {
-                let verdict = Self::verdict(&tx);
+                let verdict = self.verdict(&tx);
                 // For the response phases, should they run.
                 if let Some(pending) = pending
                     && let Ok(mut slot) = pending.0.lock()
@@ -809,7 +823,7 @@ impl Waf {
             // counts so Phase 3/4 rules always evaluate and report cleanly.
             tx.clear_intervention();
             let msg_start = tx.messages().len();
-            let matched_start = tx.matched_rules().len();
+            let matched_start = tx.matched_rule_ids(0).count();
             tx.set_response_status(status, head.version);
             for (name, value) in headers {
                 tx.add_response_header_bytes(name.as_str().as_bytes(), value.as_bytes())
@@ -817,11 +831,11 @@ impl Waf {
             }
             tx.process_response_headers().map_err(|e| e.to_string())?;
             if tx.intervention().is_some() {
-                return Ok(Self::verdict_since(&tx, msg_start, matched_start));
+                return Ok(self.verdict_since(&tx, msg_start, matched_start));
             }
             tx.append_response_body(body).map_err(|e| e.to_string())?;
             tx.process_response_body().map_err(|e| e.to_string())?;
-            Ok(Self::verdict_since(&tx, msg_start, matched_start))
+            Ok(self.verdict_since(&tx, msg_start, matched_start))
         });
         match result {
             // A response has no one to challenge: a `challenge` rule
@@ -855,13 +869,13 @@ impl Waf {
         values: &[(String, String)],
     ) -> Option<Verdict> {
         let result = self.transaction(head).and_then(|mut tx| {
-            if let Some(v) = Self::intervened(&tx) {
+            if let Some(v) = self.intervened(&tx) {
                 return Ok(Some(v));
             }
             tx.append_request_body(body).map_err(|e| e.to_string())?;
             add_protocol_values(&mut tx, values).map_err(|e| e.to_string())?;
             tx.process_request_body().map_err(|e| e.to_string())?;
-            Ok(Self::verdict(&tx))
+            Ok(self.verdict(&tx))
         });
         match result {
             Ok(verdict) => verdict,

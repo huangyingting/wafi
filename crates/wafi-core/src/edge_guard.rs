@@ -466,9 +466,13 @@ async fn guarded_direct_slow(
     let observe = !policy.behavior.is_empty();
     let scripts = reports_scripts(&policy, site.as_ref(), route, &req)
         .then(|| client_side_https(&gw.app, &req));
+    // The dispatch's future is boxed apart from the guard's: a refusal, the
+    // other way out of this one, then copies only the guard's into its box.
     if track_api.is_none() && !observe && scripts.is_none() {
-        return crate::sites::dispatch_direct(gw, peer, peer_ip, site, route, ctx, policy, req)
-            .await;
+        return Box::pin(crate::sites::dispatch_direct(
+            gw, peer, peer_ip, site, route, ctx, policy, req,
+        ))
+        .await;
     }
     let ip = ctx.ip;
     let site_name = site
@@ -484,8 +488,10 @@ async fn guarded_direct_slow(
         .as_ref()
         .map(|a| capture_api_request_meta(&req, a, ip, ja4.as_deref()));
     let app = gw.app.clone();
-    let mut response =
-        crate::sites::dispatch_direct(gw, peer, peer_ip, site, route, ctx, policy, req).await;
+    let mut response = Box::pin(crate::sites::dispatch_direct(
+        gw, peer, peer_ip, site, route, ctx, policy, req,
+    ))
+    .await;
     if let Some(https) = scripts {
         watch_scripts(&app, &site_name, &method, &path, &mut response, https);
     }

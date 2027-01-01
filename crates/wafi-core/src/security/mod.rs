@@ -816,7 +816,9 @@ impl Security {
                 self.audit.record(event);
                 return;
             }
-            let template = event.clone();
+            // The ban's event is made from this one as it came: the recorded
+            // one is the same unless `[security.redact]` changes it.
+            let template = self.audit.changes_events().then(|| event.clone());
             let signal = signal_of(&event.source, &event.action);
             if !matches!(
                 event.action.as_str(),
@@ -824,12 +826,12 @@ impl Security {
             ) {
                 self.refusals.add(1);
             }
-            self.audit.record(event);
+            let recorded = self.audit.record(event);
             if let Some(signal) = signal {
                 self.signal(ip, signal).await;
             }
             if counts_as_strike && let Some(ban) = self.strike(ip).await {
-                let mut ban_event = template;
+                let mut ban_event = template.unwrap_or_else(|| (*recorded).clone());
                 ban_event.action = "ban".into();
                 ban_event.source = "auto_ban".into();
                 ban_event.rule = None;

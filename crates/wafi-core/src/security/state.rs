@@ -385,10 +385,17 @@ impl State {
     /// seconds until one is. Shared between instances through Redis (on this
     /// instance alone while it fails).
     pub async fn take(&self, key: &str, rate: Rate) -> Result<(), u64> {
+        // The Redis exchanges' futures are large: boxed, so that every
+        // caller's future (the request paths', copied about) does not hold
+        // one. A round trip dwarfs the allocation.
         if rate.requests != 0
             && let Some(shared) = &self.shared
-            && let Some(wait) =
-                super::shared::attempt(shared, "limit", shared.take(&bounded(key), rate)).await
+            && let Some(wait) = Box::pin(super::shared::attempt(
+                shared,
+                "limit",
+                shared.take(&bounded(key), rate),
+            ))
+            .await
         {
             return match wait {
                 0 => Ok(()),
@@ -420,11 +427,11 @@ impl State {
         let window_secs = window_secs.max(1);
         if let Some(shared) = &self.shared {
             let window = now / window_secs;
-            if let Some((current, previous)) = super::shared::attempt(
+            if let Some((current, previous)) = Box::pin(super::shared::attempt(
                 shared,
                 "count",
                 shared.hit_sliding(&bounded(key), window, window_secs),
-            )
+            ))
             .await
             {
                 return Hit {

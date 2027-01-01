@@ -39,6 +39,29 @@ pub(in crate::engine) trait Record: Clone {
     fn publish(&self, ruleset: &CompiledRuleset) -> Option<Self::Published>;
 }
 
+impl Records<RuleAt> {
+    /// The matched rules' ids in order, without publishing them.
+    pub(super) fn ids<'a>(&'a self, ruleset: &'a CompiledRuleset) -> impl Iterator<Item = &'a str> {
+        let published = self.published.get();
+        let pending = published.is_none().then_some(&self.pending);
+        let published = published.into_iter().flatten().map(String::as_str);
+        // A phase's rules are looked up by hash: once for each run of its
+        // records rather than for every one.
+        let mut last = None;
+        published.chain(pending.into_iter().flatten().filter_map(move |r| {
+            let rules = match last {
+                Some((phase, rules)) if phase == r.phase => rules,
+                _ => {
+                    let rules = ruleset.rules_for_phase(r.phase);
+                    last = Some((r.phase, rules));
+                    rules
+                }
+            };
+            rules.get(r.index)?.id.as_deref()
+        }))
+    }
+}
+
 /// A matched rule, published as its id.
 impl Record for RuleAt {
     type Published = String;
@@ -418,5 +441,36 @@ impl MatchDataLog {
             records.extend(owned);
             records
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ModSecurity;
+
+    #[test]
+    fn matched_rule_ids_are_the_published_ids() {
+        let msc = ModSecurity::from_string(
+            "SecRuleEngine On\n\
+             SecAction \"id:1,phase:1,pass\"\n\
+             SecAction \"id:2,phase:1,pass\"\n\
+             SecRule ARGS \"@streq x\" \"id:3,phase:1,pass\"\n\
+             SecAction \"id:4,phase:2,pass\"\n\
+             SecAction \"id:5,phase:3,pass\"\n",
+        )
+        .expect("rules should load");
+        let mut tx = msc.new_transaction();
+        tx.process_uri("/?a=x", "GET", "HTTP/1.1").unwrap();
+        tx.process_request_headers().unwrap();
+        tx.process_request_body().unwrap();
+        // Before anything is published, and after more matched since.
+        let before: Vec<String> = tx.matched_rule_ids(1).map(str::to_string).collect();
+        let count = tx.matched_rule_ids(0).count();
+        assert_eq!(before, &tx.matched_rules()[1..]);
+        assert_eq!(count, tx.matched_rules().len());
+        tx.process_response_headers().unwrap();
+        let all: Vec<String> = tx.matched_rule_ids(0).map(str::to_string).collect();
+        assert_eq!(all, tx.matched_rules());
+        assert_eq!(all, ["1", "2", "3", "4", "5"]);
     }
 }
