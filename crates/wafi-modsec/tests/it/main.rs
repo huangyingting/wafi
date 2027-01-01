@@ -74,6 +74,7 @@ mod regex_selection;
 mod regex_validation;
 mod request_line_bytes;
 mod response_header_names;
+mod rule_actions;
 mod rule_language_gaps;
 mod rule_messages;
 mod rx_multiline;

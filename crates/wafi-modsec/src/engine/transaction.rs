@@ -16,7 +16,7 @@ pub(super) use initial::InitialState;
 use record::{DataRecord, MatchDataLog, MessageRecord, Portion, Records, RuleAt};
 
 use super::chain::ChainState;
-use super::control::{CtlDirective, TransactionControls};
+use super::control::{CtlDirective, RuleAction, TransactionControls};
 use super::intervention::{Intervention, RuleMessage};
 use super::operand_macro::{self, OperandMacro};
 use super::phase::Phase;
@@ -58,6 +58,9 @@ pub struct Transaction {
     default_status: u16,
     /// The rules that matched, published as their ids.
     matched_rules: Records<RuleAt>,
+    /// Matches whose action a `ctl:wafiRuleAction…` replaced: the index in
+    /// `matched_rules`, and the action.
+    rule_action_matches: Vec<(usize, RuleAction)>,
     /// What an `allow` that matched leaves unevaluated, until a phase it
     /// does not cover begins.
     allow: Option<AllowType>,
@@ -345,6 +348,7 @@ impl Transaction {
             intervention: None,
             default_status,
             matched_rules: Records::default(),
+            rule_action_matches: Vec::new(),
             allow: None,
             matched_vars: Vec::new(),
             texts: super::text::arena(),
@@ -1034,6 +1038,22 @@ impl Transaction {
     /// Get matched rule IDs.
     pub fn matched_rules(&self) -> &[String] {
         self.matched_rules.as_slice(&self.ruleset)
+    }
+
+    /// The rules matched from index `from` of
+    /// [`matched_rules`](Self::matched_rules) on whose action a
+    /// `ctl:wafiRuleAction…` replaced, with it.
+    pub fn rule_actions_since(&self, from: usize) -> impl Iterator<Item = (&str, RuleAction)> {
+        let matched = self.matched_rules();
+        self.rule_action_matches
+            .iter()
+            .filter(move |(at, _)| *at >= from)
+            .filter_map(move |(at, action)| Some((matched.get(*at)?.as_str(), *action)))
+    }
+
+    /// Whether any match so far had the rule action `action`.
+    pub fn has_rule_action(&self, action: RuleAction) -> bool {
+        self.rule_action_matches.iter().any(|(_, a)| *a == action)
     }
 
     /// `ARGS` as this transaction parsed them, in order (`ARGS_GET`, then

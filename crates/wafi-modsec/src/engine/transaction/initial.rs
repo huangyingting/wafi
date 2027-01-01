@@ -128,6 +128,18 @@ impl InitialState {
                     || rule.tags(),
                     || rule.metadata.msg.as_deref(),
                 );
+            // A rule whose action is replaced is left to the transaction.
+            if !removed
+                && scratch.controls.has_rule_actions()
+                && scratch
+                    .controls
+                    .rule_action(rule.id_number, rule.metadata.severity.is_some(), || {
+                        rule.tags()
+                    })
+                    .is_some()
+            {
+                break;
+            }
             // A rule that does not match does nothing, whatever its actions.
             matches.clear();
             fresh.reset();
@@ -354,6 +366,13 @@ fn independent(chain: &[CompiledRule], later: &[CompiledRule], preset: Option<u1
         }
         for ctl in &rule.on_match.control_ops {
             let directive = CtlDirective::parse(ctl);
+            // A rule action changes what later rules do when they match.
+            if matches!(
+                directive,
+                CtlDirective::RuleActionById(..) | CtlDirective::RuleActionByTag(..)
+            ) {
+                return false;
+            }
             if removes_tx_rules(&directive) {
                 removals.apply(directive);
                 removes = true;
@@ -399,7 +418,11 @@ fn plain_removal(directive: &CtlDirective) -> bool {
     match directive {
         CtlDirective::RuleRemoveById(_)
         | CtlDirective::RuleRemoveByTag(_)
-        | CtlDirective::RuleRemoveByMsg(_) => true,
+        | CtlDirective::RuleRemoveByMsg(_)
+        | CtlDirective::RuleActionById(..)
+        | CtlDirective::RuleActionByTag(..)
+        | CtlDirective::RuleActionKeep(_)
+        | CtlDirective::RuleActionRecordOnly(_) => true,
         CtlDirective::RuleRemoveTargetById { target, .. }
         | CtlDirective::RuleRemoveTargetByTag { target, .. }
         | CtlDirective::RuleRemoveTargetByMsg { target, .. } => {

@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use crate::actions::{named_status, DisruptiveOutcome, FlowOutcome};
+use crate::actions::{named_status, DisruptiveOutcome, FlowOutcome, SetVarOp};
 use crate::error::Result;
 use crate::operators::{compile_operator, Operator};
 use crate::parser::{OperatorSpec, VariableSpec};
@@ -17,6 +17,16 @@ use super::{
     Planned, Portion, RuleAt, RuleEngineMode, RuleMatch, RulePlan, TargetName, TargetPlan, Text,
     Transaction, ValueCache, Widths,
 };
+use crate::engine::control::RuleAction;
+
+/// What a `ctl:wafiRuleAction…=block` does to a rule that does not refuse.
+const BLOCK_RULE_ACTION: DisruptiveOutcome = DisruptiveOutcome::Deny(403);
+
+/// Whether a `setvar` changes a score (CRS's anomaly scores): what a rule
+/// whose action is `log` or `challenge` leaves out.
+fn scores(op: &SetVarOp) -> bool {
+    op.name.to_ascii_lowercase().contains("score")
+}
 
 impl Transaction {
     /// Run rules for a specific phase.
@@ -113,6 +123,30 @@ impl Transaction {
         );
         values.give_back();
         result
+    }
+
+    /// The action a `ctl:wafiRuleAction…` gives the rule at `index`.
+    #[inline(never)]
+    fn rule_action_of(
+        &self,
+        rules: &[CompiledRule],
+        heads: &PhaseHeads,
+        index: usize,
+    ) -> Option<RuleAction> {
+        let rule = &rules[index];
+        self.controls.rule_action(
+            heads.key(index).id_number,
+            rule.metadata.severity.is_some(),
+            || rule.tags(),
+        )
+    }
+
+    /// Whether the rule at `index` adds nothing to a score.
+    fn is_silenced(&self, rules: &[CompiledRule], heads: &PhaseHeads, index: usize) -> bool {
+        matches!(
+            self.rule_action_of(rules, heads, index),
+            Some(RuleAction::Log | RuleAction::Challenge)
+        )
     }
 
     /// Run `rules`, the rules of `phase`, from the one at `start`. `plans`
@@ -522,8 +556,16 @@ impl Transaction {
                     } else {
                         &[]
                     };
+                    let silent = self.controls.has_rule_actions()
+                        && self.is_silenced(
+                            rules,
+                            heads,
+                            pending_chain_links.first().copied().filter(|_| chain_state.in_chain).unwrap_or(idx),
+                        );
                     for (n, op) in on_match.setvar_ops.iter().enumerate() {
-                        self.apply_setvar(op, setvars.get(n), link_rule_id);
+                        if !(silent && scores(op)) {
+                            self.apply_setvar(op, setvars.get(n), link_rule_id);
+                        }
                     }
                     captures = m.captures;
                 }
@@ -578,7 +620,18 @@ impl Transaction {
                     phase,
                     index: acting_index,
                 };
+                // `ctl:wafiRuleAction…`, by the rule the match is of.
+                let action = if self.controls.has_rule_actions() && record_id {
+                    self.rule_action_of(rules, heads, acting_index)
+                } else {
+                    None
+                };
+                let silent = matches!(action, Some(RuleAction::Log | RuleAction::Challenge));
                 if record_id && acting_rule.id.is_some() {
+                    if let Some(action) = action {
+                        let at = self.matched_rules().len();
+                        self.rule_action_matches.push((at, action));
+                    }
                     self.matched_rules.push(acting_at, &self.ruleset);
                 }
                 self.after_full_match(acting_at, acting_rule);
@@ -596,7 +649,9 @@ impl Transaction {
                     &[]
                 };
                 for (n, op) in acting_rule.full_match_setvars.iter().enumerate() {
-                    self.apply_setvar(op, setvars.get(n), acting_rule.id.as_deref());
+                    if !(silent && scores(op)) {
+                        self.apply_setvar(op, setvars.get(n), acting_rule.id.as_deref());
+                    }
                 }
 
                 // The acting rule's metadata, prepared at load, with its
@@ -606,7 +661,8 @@ impl Transaction {
                 // intervention below carries the same text
                 let prepared = &acting_rule.metadata;
                 let logs = !prepared.nolog;
-                let disruptive = acting_rule.on_match.disruptive.is_some();
+                let disruptive =
+                    acting_rule.on_match.disruptive.is_some() || action == Some(RuleAction::Block);
                 // A text without a macro is the rule's own and is not copied.
                 let expand = |text: &Option<String>| {
                     text.as_ref()
@@ -676,8 +732,21 @@ impl Transaction {
                     FlowOutcome::Continue => {}
                 }
 
-                // Handle disruptive action
-                if let Some(outcome) = &acting_rule.on_match.disruptive {
+                // Handle disruptive action: none for a silenced rule, a
+                // refusal for one whose action is `block`.
+                let outcome = match action {
+                    Some(RuleAction::Log | RuleAction::Challenge) => None,
+                    Some(RuleAction::Block) => Some(match &acting_rule.on_match.disruptive {
+                        Some(
+                            own @ (DisruptiveOutcome::Deny(_)
+                            | DisruptiveOutcome::Redirect(_)
+                            | DisruptiveOutcome::Drop),
+                        ) => own,
+                        _ => &BLOCK_RULE_ACTION,
+                    }),
+                    None => acting_rule.on_match.disruptive.as_ref(),
+                };
+                if let Some(outcome) = outcome {
                     // Only apply if not in detection-only mode
                     let should_block = self.engine_mode() == RuleEngineMode::On;
 

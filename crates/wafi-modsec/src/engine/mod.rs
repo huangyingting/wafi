@@ -31,7 +31,7 @@ pub(crate) mod text;
 pub mod transaction;
 mod values;
 
-pub use control::{CtlDirective, TransactionControls};
+pub use control::{CtlDirective, RuleAction, TransactionControls};
 pub use intervention::{Intervention, RuleMessage};
 pub use ruleset::{CompiledRuleset, Rules};
 pub use transaction::{SetVarChange, SetVarEffect, Transaction};
