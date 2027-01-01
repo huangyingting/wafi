@@ -59,8 +59,8 @@ fn open_anchor_dir(root: bool) -> io::Result<DirFd> {
     if raw < 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: `raw` is a newly opened, valid file descriptor owned exclusively here.
     Ok(DirFd {
+        // SAFETY: `raw` is a newly opened, valid file descriptor owned exclusively here.
         fd: unsafe { OwnedFd::from_raw_fd(raw) },
     })
 }
@@ -122,8 +122,8 @@ impl DirFd {
             // SAFETY: `dir.fd` is a valid directory fd and `c` is a NUL-terminated single component.
             let raw = unsafe { libc::openat(dir.fd.as_raw_fd(), c.as_ptr(), open_flags) };
             if raw >= 0 {
-                // SAFETY: `raw` is a newly opened valid file descriptor.
                 dir = DirFd {
+                    // SAFETY: `raw` is a newly opened valid file descriptor.
                     fd: unsafe { OwnedFd::from_raw_fd(raw) },
                 };
             } else {

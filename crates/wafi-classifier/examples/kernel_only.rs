@@ -17,6 +17,7 @@ fn main() {
             wafi_classifier::attention::product_t(isa, &mut c, &a, k, &bt, k, m, n, k, 1.0, false);
             t1 = t1.min(t.elapsed().as_secs_f64());
             let t = Instant::now();
+            // SAFETY: every caller passes matrices as large as these shapes and strides.
             unsafe {
                 gemm::gemm(
                     m,

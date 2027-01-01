@@ -4,6 +4,8 @@
 //! prompt and output protection (the `[llm]` section of the security
 //! policy). Callers are authenticated by the auth module.
 
+#![forbid(unsafe_code)]
+
 pub mod config;
 pub mod error;
 pub mod guard;

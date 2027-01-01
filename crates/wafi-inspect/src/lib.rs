@@ -22,7 +22,7 @@
 //! - [`sched`]: the integration points with the compute scheduler
 //!   (`wafi-runtime`): placement by cost and a shared result cache.
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 pub mod cascade;
 pub mod decode;

@@ -18,6 +18,7 @@ use tokio::net::TcpStream;
 
 use crate::App;
 
+#[allow(unsafe_code)]
 mod activity;
 mod client_certs;
 mod hooks;
@@ -341,6 +342,7 @@ where
 /// Whether the client of the TCP socket `fd` has sent nothing at all
 /// (Linux `TCP_INFO`; elsewhere, or on a kernel before 4.1, assumed not).
 #[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
 fn sent_nothing(fd: std::os::fd::RawFd) -> bool {
     // SAFETY: `tcp_info` is plain integers, for which zero is valid.
     let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };

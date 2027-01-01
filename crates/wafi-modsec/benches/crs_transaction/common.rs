@@ -17,23 +17,28 @@ static ALLOCATED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// An allocator counting the allocations (and reallocations) of `A`.
 pub struct Counting<A>(pub A);
 
+// SAFETY: every call goes to `A` unchanged; the counters are atomics.
 unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCATIONS.fetch_add(1, Relaxed);
         ALLOCATED_BYTES.fetch_add(layout.size() as u64, Relaxed);
+        // SAFETY: the caller's contract, passed on.
         unsafe { self.0.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: the caller's contract, passed on.
         unsafe { self.0.dealloc(ptr, layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         ALLOCATIONS.fetch_add(1, Relaxed);
         ALLOCATED_BYTES.fetch_add(layout.size() as u64, Relaxed);
+        // SAFETY: the caller's contract, passed on.
         unsafe { self.0.alloc_zeroed(layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         ALLOCATIONS.fetch_add(1, Relaxed);
         ALLOCATED_BYTES.fetch_add(new_size as u64, Relaxed);
+        // SAFETY: the caller's contract, passed on.
         unsafe { self.0.realloc(ptr, layout, new_size) }
     }
 }

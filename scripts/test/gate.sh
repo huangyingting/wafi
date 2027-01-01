@@ -23,7 +23,8 @@
 #               console-smoke.sh, csp-smoke.sh, systemd-units.sh (skipped where
 #               there is no systemd), acme-pebble-check.sh, xdp.sh (one e2e at
 #               a time on the machine: they use fixed ports)
-#   clippy      cargo clippy --workspace --all-targets -D warnings
+#   clippy      cargo clippy --workspace --all-targets -D warnings, and every
+#               unsafe block with its SAFETY comment
 #   fmt         cargo fmt --all --check, and scripts/test/check-ids.sh (no
 #               Azure account ids in the public repository)
 #
@@ -226,7 +227,7 @@ for step in "$@"; do
         run e2e-xdp env GW="$bin/wafi-gateway" scripts/test/xdp.sh
       fi
       exec {e2e_lock}>&- ;;
-    clippy) run clippy cargo clippy --workspace --all-targets -- -D warnings ;;
+    clippy) run clippy cargo clippy --workspace --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks ;;
     fmt) run fmt cargo fmt --all --check; run ids scripts/test/check-ids.sh ;;
     *) say "unknown step $step" ;;
   esac

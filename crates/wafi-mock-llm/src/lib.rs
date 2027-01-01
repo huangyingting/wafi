@@ -4,6 +4,8 @@
 //! streaming, `stream_options.include_usage`, backend API keys, vLLM queue
 //! metrics, and aborting generation when the client disconnects.
 
+#![forbid(unsafe_code)]
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

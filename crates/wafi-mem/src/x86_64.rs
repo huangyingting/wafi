@@ -17,6 +17,7 @@ use core::arch::x86_64::{
 pub const LARGE: usize = 2048;
 
 #[inline(always)]
+/// Safety: `p..p + 16` is readable.
 unsafe fn ld(p: *const u8) -> __m128i {
     // SAFETY: the caller guarantees `p..p + 16` is readable; `loadu`
     // needs no alignment.
@@ -24,6 +25,7 @@ unsafe fn ld(p: *const u8) -> __m128i {
 }
 
 #[inline(always)]
+/// Safety: `p..p + 16` is writable.
 unsafe fn st(p: *mut u8, v: __m128i) {
     // SAFETY: the caller guarantees `p..p + 16` is writable; `storeu`
     // needs no alignment.
@@ -95,6 +97,7 @@ pub unsafe fn copy(dst: *mut u8, src: *const u8, n: usize) {
 /// Up to 16 bytes: the first and the last 8, 4, 2 or 1, both loaded before
 /// either is stored.
 #[inline(always)]
+/// Safety: n <= 16; `src` is readable and `dst` writable for `n` bytes.
 unsafe fn copy_16(dst: *mut u8, src: *const u8, n: usize) {
     // SAFETY: n <= 16 and each pair of accesses covers `0..n` within it.
     unsafe {
@@ -123,6 +126,7 @@ unsafe fn copy_16(dst: *mut u8, src: *const u8, n: usize) {
 /// upwards. The last 64 bytes are loaded first and stored last (the last
 /// block overlaps them), so no source byte is overwritten before it is read.
 #[inline(always)]
+/// Safety: n > 64; `src` readable and `dst` writable for `n` bytes; `dst` below `src` or past `src + n`.
 unsafe fn forward(dst: *mut u8, src: *const u8, n: usize) {
     // SAFETY: n > 64; every block starts at i with i + 64 < n, and the tail
     // is `n - 64..n`; a block's store `dst + i..dst + i + 64` lies below the
@@ -151,6 +155,7 @@ unsafe fn forward(dst: *mut u8, src: *const u8, n: usize) {
 /// downwards from the end. The first 64 bytes are loaded first and stored
 /// last (the lowest block may overlap them).
 #[inline(always)]
+/// Safety: n > 64; `src` readable and `dst` writable for `n` bytes; `dst` inside `src + 1..src + n`.
 unsafe fn backward(dst: *mut u8, src: *const u8, n: usize) {
     // SAFETY: n > 64; every block is `end - 64..end` with 64 < end <= n;
     // a block's store `dst + end - 64..dst + end` lies above the source of
@@ -332,6 +337,7 @@ pub unsafe fn equal(a: *const u8, b: *const u8, n: usize) -> i32 {
 
 /// Bit i set where byte i of the 16 at `a` and `b` is equal.
 #[inline(always)]
+/// Safety: 16 bytes are readable at `a` and at `b`.
 unsafe fn eq_mask(a: *const u8, b: *const u8) -> u32 {
     // SAFETY: the caller guarantees 16 readable bytes at each.
     unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(ld(a), ld(b))) as u32 }
@@ -340,6 +346,7 @@ unsafe fn eq_mask(a: *const u8, b: *const u8) -> u32 {
 /// The difference of the first unequal bytes of a 16-byte block whose
 /// equality mask `m` is not all ones.
 #[inline(always)]
+/// Safety: 16 bytes are readable at `a` and at `b`; `m` is not all ones.
 unsafe fn diff_at(a: *const u8, b: *const u8, m: u32) -> i32 {
     let i = (!m & 0xffff).trailing_zeros() as usize;
     // SAFETY: i < 16 (some bit of the low 16 is clear), within the block.

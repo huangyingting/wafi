@@ -38,6 +38,7 @@
 //!   less than YAML wants, and a `#` right after a quoted scalar or a
 //!   block scalar's header starts a comment.
 
+#[allow(unsafe_code)]
 mod lines;
 
 use std::borrow::Cow;

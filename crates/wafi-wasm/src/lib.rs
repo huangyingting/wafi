@@ -17,6 +17,8 @@
 //! plugins = ["headers"]
 //! ```
 
+#![forbid(unsafe_code)]
+
 pub mod abi;
 mod grpc;
 mod vm;

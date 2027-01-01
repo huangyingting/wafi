@@ -8,7 +8,9 @@
 // proxy) takes more than rustc's default depth of 128, which nightly warns
 // will become an error (rust-lang/rust#159228).
 #![recursion_limit = "256"]
+#![deny(unsafe_code)]
 
+#[allow(unsafe_code)]
 pub mod acme;
 pub mod acme_client;
 pub mod admin;
@@ -16,6 +18,7 @@ pub mod admin_auth;
 pub mod api;
 pub mod azure;
 pub mod balance;
+#[allow(unsafe_code)]
 pub mod bulkhead;
 pub mod cache;
 pub mod cli;
@@ -32,17 +35,20 @@ pub mod filters;
 pub mod forward_auth;
 pub mod grpc;
 #[cfg(unix)]
+#[allow(unsafe_code)]
 pub mod handoff;
 pub mod health;
 pub mod http3;
 pub mod identity_headers;
 pub mod inspect_runtime;
+#[allow(unsafe_code)]
 pub mod ktls;
 /// Moved to `wafi_common` so the WAF engine can use it (`@validateSchema`).
 pub use wafi_common::json_schema;
 pub mod jws;
 pub mod l4_protocols;
 mod l4_wire;
+#[allow(unsafe_code)]
 pub mod memory_pressure;
 pub mod metrics;
 pub mod mode;
@@ -69,6 +75,7 @@ pub mod upstream_tls;
 pub mod waf;
 pub mod x509;
 #[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
 pub mod xdp;
 
 pub use mode::Mode;

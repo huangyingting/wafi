@@ -14,6 +14,8 @@
 //!    SIMD kernels dispatch through [`wafi_common::simd`] and are tested
 //!    bit-for-bit against the portable implementation (`WAFI_SIMD=portable`).
 
+#![deny(unsafe_code)]
+
 pub mod body;
 pub mod buf;
 pub mod client;
@@ -24,6 +26,7 @@ pub mod proto;
 pub mod router;
 pub mod semantics;
 pub mod server;
+#[allow(unsafe_code)]
 pub mod simd;
 pub mod sse;
 #[doc(hidden)]

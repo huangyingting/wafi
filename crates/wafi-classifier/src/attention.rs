@@ -426,8 +426,8 @@ macro_rules! dots_with {
                 ]
             };
             for j0 in (0..$n).step_by(4) {
-                // SAFETY: rows below n (asserted by `dots`).
                 let b: [*const f32; 4] =
+                    // SAFETY: rows below n (asserted by `dots`).
                     std::array::from_fn(|j| unsafe { rhs.add((j0 + j).min($n - 1) * $rhs_rs) });
                 let sums = $block!(a, b, $k);
                 for (i, sums) in sums.iter().enumerate().take($m - i0) {

@@ -233,6 +233,7 @@ fn clock() -> Clock {
         // SAFETY: `tm` is plain data that localtime_r fills in; both
         // pointers are valid for the duration of the call.
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
         if !unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
             return Clock {
                 year: i64::from(tm.tm_year) + 1900,

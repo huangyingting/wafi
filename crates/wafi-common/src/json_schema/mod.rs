@@ -56,6 +56,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, ensure};
+#[allow(unsafe_code)]
 pub(crate) mod json;
 
 use json::{Map, cmp_keys, same};

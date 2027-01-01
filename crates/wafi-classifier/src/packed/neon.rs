@@ -48,6 +48,7 @@ pub(super) unsafe fn halves(out: &mut [u16], values: &[f32]) {
 /// assembly, as Rust's intrinsic for it asks for the FP16 extension,
 /// which half-precision arithmetic needs and conversions do not).
 #[inline(always)]
+/// Safety: 4 weights are readable at `p`.
 unsafe fn load4<const H: bool>(p: *const u8) -> float32x4_t {
     // SAFETY: the caller keeps 4 elements in bounds.
     unsafe {
@@ -142,6 +143,7 @@ pub(super) unsafe fn panel_wide(
 /// those).
 #[target_feature(enable = "neon")]
 #[inline]
+/// Safety: R rows of `dst` and `kc` steps of `a` and `b` are in bounds.
 unsafe fn tile<const H: bool, const R: usize>(
     dst: *mut f32,
     dst_rs: usize,
@@ -417,6 +419,7 @@ unsafe fn split_f16(panel: *const u8, k: usize, k_pad: usize, hi: *mut u16, lo: 
 
 /// Eight f32 as bf16 (`bfcvtn`, `bfcvtn2`: to nearest, ties to even).
 #[inline(always)]
+/// Safety: the caller enables BF16, which the CPU has.
 unsafe fn bf16_pair(a: float32x4_t, b: float32x4_t) -> uint16x8_t {
     let out: uint16x8_t;
     // SAFETY: the caller enables BF16.
@@ -485,6 +488,7 @@ unsafe fn panel_mmla<const INT8: bool>(
 /// column pairs of accumulators.
 #[inline(always)]
 #[allow(clippy::needless_range_loop)] // acc[p][j], a[p] and the columns together
+/// Safety: the caller enables the instruction; `steps` steps of the tile and the panel and `rows` rows of `dst` are in bounds.
 unsafe fn tile_mmla<const INT8: bool>(
     dst: *mut f32,
     dst_rs: usize,

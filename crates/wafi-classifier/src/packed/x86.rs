@@ -116,6 +116,7 @@ pub(super) unsafe fn quantize_row_u8(row: &[f32], out: &mut [u8]) -> (f32, f32) 
 /// 16 weights of a panel row as f32.
 #[target_feature(enable = "avx512f")]
 #[inline]
+/// Safety: the CPU has the features enabled here; 16 weights are readable at `p`.
 unsafe fn load16<const H: bool>(p: *const u8) -> __m512 {
     // SAFETY: the caller keeps 16 elements in bounds.
     unsafe {
@@ -130,6 +131,7 @@ unsafe fn load16<const H: bool>(p: *const u8) -> __m512 {
 /// `a` is the packed activations (tiles of MR512 rows); `b` a panel of
 /// f32 or (H) f16 weights.
 #[target_feature(enable = "avx512f")]
+/// Safety: the CPU has the features enabled here; `a` holds `m` rows in tiles, `b` a panel of `k` inputs, `dst` `m` rows of NR at `dst_rs`.
 pub(super) unsafe fn panel_avx512<const H: bool>(
     dst: *mut f32,
     dst_rs: usize,
@@ -140,7 +142,7 @@ pub(super) unsafe fn panel_avx512<const H: bool>(
 ) {
     const MR: usize = MR512;
     let size = if H { 2 } else { 4 };
-    // SAFETY (all tiles): rows r..r+R are below m, panel rows
+    // SAFETY: for all tiles, rows r..r+R are below m, panel rows
     // kb..kb+kc below k; tile t of a starts at t·MR·k = r·k.
     unsafe {
         for kb in (0..k).step_by(KC) {
@@ -161,6 +163,7 @@ pub(super) unsafe fn panel_avx512<const H: bool>(
 /// `wide` (KC·NR f32) for all row tiles. (A function of its own, so the
 /// f32 kernels compile as before.)
 #[target_feature(enable = "avx512f")]
+/// Safety: as its f32 sibling, and `wide` holds KC·NR f32.
 pub(super) unsafe fn panel_avx512_wide(
     dst: *mut f32,
     dst_rs: usize,
@@ -193,6 +196,7 @@ pub(super) unsafe fn panel_avx512_wide(
 
 #[target_feature(enable = "avx512f")]
 #[inline]
+/// Safety: the CPU has the features enabled here; R rows of `dst` and the steps of `a` and `b` are in bounds.
 unsafe fn tile512<const R: usize, const H: bool>(
     dst: *mut f32,
     dst_rs: usize,
@@ -228,6 +232,7 @@ unsafe fn tile512<const R: usize, const H: bool>(
 /// 8 weights of a panel row as f32.
 #[target_feature(enable = "avx2,fma,f16c")]
 #[inline]
+/// Safety: the CPU has the features enabled here; 8 weights are readable at `p`.
 unsafe fn load8<const H: bool>(p: *const u8) -> __m256 {
     // SAFETY: the caller keeps 8 elements in bounds.
     unsafe {
@@ -241,6 +246,7 @@ unsafe fn load8<const H: bool>(p: *const u8) -> __m256 {
 
 /// `a` is the packed activations (tiles of MR256 rows).
 #[target_feature(enable = "avx2,fma,f16c")]
+/// Safety: the CPU has the features enabled here; `a` holds `m` rows in tiles, `b` a panel of `k` inputs, `dst` `m` rows of NR at `dst_rs`.
 pub(super) unsafe fn panel_avx2<const H: bool>(
     dst: *mut f32,
     dst_rs: usize,
@@ -278,6 +284,7 @@ pub(super) unsafe fn panel_avx2<const H: bool>(
 /// As [`panel_avx2`] for f16 weights widened a block at a time (see
 /// [`panel_avx512_wide`]).
 #[target_feature(enable = "avx2,fma,f16c")]
+/// Safety: as its f32 sibling, and `wide` holds KC·NR f32.
 pub(super) unsafe fn panel_avx2_wide(
     dst: *mut f32,
     dst_rs: usize,
@@ -313,6 +320,7 @@ pub(super) unsafe fn panel_avx2_wide(
 
 #[target_feature(enable = "avx2,fma,f16c")]
 #[inline]
+/// Safety: the CPU has the features enabled here; R rows of `dst` and the steps of `a` and `b` are in bounds.
 unsafe fn tile256<const R: usize, const H: bool>(
     dst: *mut f32,
     dst_rs: usize,
@@ -346,6 +354,7 @@ unsafe fn tile256<const R: usize, const H: bool>(
 
 /// One int8 panel for all rows: `dst += sx[r]·sw[c]·Σ q·w + min[r]·sw[c]·Σ w`.
 #[target_feature(enable = "avx512f,avx512vnni")]
+/// Safety: the CPU has the features enabled here; `b` is a panel for `rows`, `scales` and `sums` hold NR values, `dst` `rows.m` rows of NR at `dst_rs`.
 pub(super) unsafe fn panel_vnni(
     dst: *mut f32,
     dst_rs: usize,
@@ -395,6 +404,7 @@ pub(super) unsafe fn panel_vnni(
 #[target_feature(enable = "avx512f,avx512vnni")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
+/// Safety: the CPU has the features enabled here; R rows of `dst` and the steps of `a` and `b` are in bounds.
 unsafe fn tile_vnni<const R: usize>(
     dst: *mut f32,
     dst_rs: usize,
@@ -439,6 +449,7 @@ unsafe fn tile_vnni<const R: usize>(
 /// activations (tiles of MR_DOT rows, inputs in pairs), `b` the panel
 /// (inputs in pairs), both `k_pad` inputs.
 #[target_feature(enable = "avx512f,avx512bf16")]
+/// Safety: the CPU has the features enabled here; `a` holds `m` rows in tiles, `b` a panel of `k_pad` inputs, `dst` `m` rows of NR at `dst_rs`.
 pub(super) unsafe fn panel_bf16(
     dst: *mut f32,
     dst_rs: usize,
@@ -463,6 +474,7 @@ pub(super) unsafe fn panel_bf16(
 
 #[target_feature(enable = "avx512f,avx512bf16")]
 #[inline]
+/// Safety: the CPU has the features enabled here; R rows of `dst` and the steps of `a` and `b` are in bounds.
 unsafe fn tile_bf16<const R: usize>(
     dst: *mut f32,
     dst_rs: usize,

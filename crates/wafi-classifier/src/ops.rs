@@ -106,10 +106,12 @@ macro_rules! dispatch {
             #[cfg(target_arch = "x86_64")]
             {
                 #[target_feature(enable = "avx512f,avx512bw,avx512cd,avx512dq,avx512vl,avx2,fma")]
+                /// Safety: the CPU has the features enabled here.
                 unsafe fn v4($($arg: $ty),*) {
                     generic::<true>($($arg),*)
                 }
                 #[target_feature(enable = "avx,avx2,fma,f16c,sse4.1")]
+                /// Safety: the CPU has the features enabled here.
                 unsafe fn v3($($arg: $ty),*) {
                     generic::<true>($($arg),*)
                 }
@@ -132,10 +134,12 @@ macro_rules! dispatch {
             #[cfg(target_arch = "x86_64")]
             {
                 #[target_feature(enable = "avx512f,avx512bw,avx512cd,avx512dq,avx512vl,avx2,fma")]
+                /// Safety: the CPU has the features enabled here.
                 unsafe fn v4($($arg: $ty),*) {
                     generic($($arg),*)
                 }
                 #[target_feature(enable = "avx,avx2,fma,f16c")]
+                /// Safety: the CPU has the features enabled here.
                 unsafe fn v3($($arg: $ty),*) {
                     generic($($arg),*)
                 }

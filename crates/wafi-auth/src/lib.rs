@@ -9,6 +9,8 @@
 //! ([`wafi_core::ext::Principal`], its data an [`keys::KeyEntry`] with the
 //! caller's quotas), and to upstreams of web sites in `X-WaFi-Principal`.
 
+#![forbid(unsafe_code)]
+
 pub mod admin;
 pub mod authenticate;
 pub mod config;

@@ -99,10 +99,10 @@ if [ -n "$MACHINE" ]; then
   data=()
   [[ " ${packages[*]} " =~ \ (--workspace|wafi-(classifier|llm|gateway))\  ]] && data=(--testdata guard_model)
   exec "$ROOT/scripts/dev/machine" run --class build "${data[@]}" -- bash -c \
-    "set -e; scripts/test/testdata/fetch.sh >/dev/null; cargo clippy $p--all-targets -- -D warnings; cargo nextest run --cargo-profile gate $p; $d"
+    "set -e; scripts/test/testdata/fetch.sh >/dev/null; cargo clippy $p--all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks; cargo nextest run --cargo-profile gate $p; $d"
 fi
 echo "== clippy"
-cargo clippy "${packages[@]}" --all-targets -- -D warnings
+cargo clippy "${packages[@]}" --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
 echo "== test"
 if cargo nextest --version >/dev/null 2>&1; then
   cargo nextest run --cargo-profile gate "${packages[@]}"

@@ -13,6 +13,7 @@ fn gemm_t(
     n: usize,
     k: usize,
 ) {
+    // SAFETY: every caller passes matrices as large as these shapes and strides.
     unsafe {
         gemm::gemm(
             m,
@@ -49,6 +50,7 @@ fn gemm_n(
     n: usize,
     k: usize,
 ) {
+    // SAFETY: every caller passes matrices as large as these shapes and strides.
     unsafe {
         gemm::gemm(
             m,
@@ -144,7 +146,7 @@ fn main() {
         let mut gemm_line = String::new();
         for (what, idx) in [("q·kᵀ", 0), ("c2p", 1), ("p·v", 2)] {
             let mut fs: Vec<Box<dyn FnMut()>> = Vec::new();
-            // SAFETY (bench): each closure runs alone.
+            // SAFETY: a benchmark; each closure runs alone.
             unsafe {
                 let (sc, c2p, ctx) = (&mut *sc_ptr, &mut *c2p_ptr, &mut *ctx_ptr);
                 let (qkv, pos) = (&qkv, &pos);

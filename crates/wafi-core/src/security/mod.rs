@@ -18,6 +18,7 @@ pub mod export;
 pub mod feeds;
 pub mod geo;
 pub mod ipset;
+#[allow(unsafe_code)]
 pub mod ja4;
 pub mod leaked;
 pub mod logins;

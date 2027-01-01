@@ -265,6 +265,7 @@ pub struct Packed {
 struct SendPtr(*mut f32);
 // SAFETY: threads write disjoint column ranges (one panel each).
 unsafe impl Send for SendPtr {}
+// SAFETY: as for `Send`: a shared copy is only used for its panel's columns.
 unsafe impl Sync for SendPtr {}
 
 impl SendPtr {
@@ -1418,6 +1419,7 @@ mod tests {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("f16c") {
             #[target_feature(enable = "f16c")]
+            /// Safety: the CPU has F16C.
             unsafe fn hardware(x: f32) -> (u16, f32) {
                 use std::arch::x86_64::*;
                 let h = _mm_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm_set1_ps(x));

@@ -365,6 +365,7 @@ async fn proxies_from_the_environment() {
         std::env::set_var("no_proxy", "skip.example,10.0.0.0/8");
     }
     let client = Client::new();
+    // SAFETY: as above.
     unsafe {
         std::env::remove_var("http_proxy");
         std::env::remove_var("no_proxy");
@@ -406,10 +407,13 @@ async fn connect_tunnels_https_through_a_proxy() {
     // so the handshake does not complete after CONNECT succeeded.
     let (target, _) = server(Arc::new(|_: &Seen| ok("x"))).await;
     let (proxy, seen) = proxy().await;
+    // SAFETY: nextest (the gate) gives each test its own process, so no
+    // other thread reads the environment.
     unsafe {
         std::env::set_var("HTTPS_PROXY", format!("{proxy}"));
     }
     let client = Client::new();
+    // SAFETY: as above.
     unsafe {
         std::env::remove_var("HTTPS_PROXY");
     }

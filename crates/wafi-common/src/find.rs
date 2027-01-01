@@ -626,6 +626,7 @@ mod x86 {
          $smaller_pair:expr) => {
             #[target_feature(enable = $feature)]
             #[inline]
+            /// Safety: the CPU has the feature.
             unsafe fn eq<const N: usize>(v: $vec, needles: &[$vec; N]) -> $vec {
                 let mut m = $cmpeq(v, needles[0]);
                 for n in &needles[1..] {
@@ -636,6 +637,7 @@ mod x86 {
 
             #[target_feature(enable = $feature)]
             #[inline]
+            /// Safety: `at + width <= hay.len()`, and the CPU has the feature.
             unsafe fn load(hay: &[u8], at: usize) -> $vec {
                 debug_assert!(at + $width <= hay.len());
                 // SAFETY: `at + width` is within `hay` (every caller
@@ -644,6 +646,7 @@ mod x86 {
             }
 
             #[target_feature(enable = $feature)]
+            /// Safety: the CPU has the feature (bounds are checked inside).
             pub(crate) unsafe fn $forward<const N: usize>(
                 needles: [u8; N],
                 hay: &[u8],
@@ -654,6 +657,7 @@ mod x86 {
                 let vs = needles.map(|n| $set1(n as i8));
                 let len = hay.len();
                 let mut at = 0;
+                // SAFETY: every load ends by `len` (each loop's bound), and `len >= width`.
                 unsafe {
                     while at + 4 * $width <= len {
                         let a = eq(load(hay, at), &vs);
@@ -690,6 +694,7 @@ mod x86 {
             }
 
             #[target_feature(enable = $feature)]
+            /// Safety: the CPU has the feature (bounds are checked inside).
             pub(crate) unsafe fn $reverse<const N: usize>(
                 needles: [u8; N],
                 hay: &[u8],
@@ -701,6 +706,7 @@ mod x86 {
                 let mut end = hay.len();
                 // (The mask of a vector, its top bit the last byte.)
                 let high = |m: u32| (m << (32 - $width)).leading_zeros() as usize;
+                // SAFETY: every load ends by `end` or by `width`, both within `hay`.
                 unsafe {
                     while end >= 4 * $width {
                         let at = end - 4 * $width;
@@ -738,6 +744,7 @@ mod x86 {
             }
 
             #[target_feature(enable = $feature)]
+            /// Safety: the CPU has the feature (bounds are checked inside).
             pub(crate) unsafe fn $count<const N: usize>(needles: [u8; N], hay: &[u8]) -> usize {
                 if hay.len() < $width {
                     return $smaller_count(needles, hay);
@@ -746,6 +753,7 @@ mod x86 {
                 let len = hay.len();
                 let mut n = 0;
                 let mut at = 0;
+                // SAFETY: every load ends by `len` (the loop's bound), and `len >= width`.
                 unsafe {
                     while at + $width <= len {
                         n += ($movemask(eq(load(hay, at), &vs)) as u32).count_ones() as usize;
@@ -761,6 +769,7 @@ mod x86 {
             }
 
             #[target_feature(enable = $feature)]
+            /// Safety: the CPU has the feature (bounds are checked inside).
             pub(crate) unsafe fn $pair(
                 pair: Pair,
                 len: usize,
@@ -812,9 +821,13 @@ mod x86 {
             reverse_avx2,
             count_avx2,
             pair_avx2,
+            // SAFETY: AVX2 includes SSE2.
             |n, h| unsafe { super::sse2::forward_sse2(n, h) },
+            // SAFETY: AVX2 includes SSE2.
             |n, h| unsafe { super::sse2::reverse_sse2(n, h) },
+            // SAFETY: AVX2 includes SSE2.
             |n, h| unsafe { super::sse2::count_sse2(n, h) },
+            // SAFETY: AVX2 includes SSE2.
             |p, l, h, s| unsafe { super::sse2::pair_sse2(p, l, h, s) }
         );
     }
@@ -854,6 +867,7 @@ mod arm {
     /// The matches of a comparison, four bits a byte.
     #[target_feature(enable = "neon")]
     #[inline]
+    /// Safety: the CPU has NEON.
     unsafe fn mask(m: uint8x16_t) -> u64 {
         vget_lane_u64(
             vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(m), 4)),
@@ -863,6 +877,7 @@ mod arm {
 
     #[target_feature(enable = "neon")]
     #[inline]
+    /// Safety: the CPU has the feature.
     unsafe fn eq<const N: usize>(v: uint8x16_t, needles: &[uint8x16_t; N]) -> uint8x16_t {
         let mut m = vceqq_u8(v, needles[0]);
         for n in &needles[1..] {
@@ -873,6 +888,7 @@ mod arm {
 
     #[target_feature(enable = "neon")]
     #[inline]
+    /// Safety: `at + width <= hay.len()`, and the CPU has the feature.
     unsafe fn load(hay: &[u8], at: usize) -> uint8x16_t {
         debug_assert!(at + 16 <= hay.len());
         // SAFETY: `at + 16` is within `hay` (every caller checks).
@@ -880,6 +896,7 @@ mod arm {
     }
 
     #[target_feature(enable = "neon")]
+    /// Safety: the CPU has the feature (bounds are checked inside).
     pub(super) unsafe fn forward_neon<const N: usize>(
         needles: [u8; N],
         hay: &[u8],
@@ -890,6 +907,7 @@ mod arm {
         let vs = needles.map(|n| vdupq_n_u8(n));
         let len = hay.len();
         let mut at = 0;
+        // SAFETY: every load ends by `len` (each loop's bound), and `len >= 16`.
         unsafe {
             while at + 64 <= len {
                 let a = eq(load(hay, at), &vs);
@@ -925,6 +943,7 @@ mod arm {
     }
 
     #[target_feature(enable = "neon")]
+    /// Safety: the CPU has the feature (bounds are checked inside).
     pub(super) unsafe fn reverse_neon<const N: usize>(
         needles: [u8; N],
         hay: &[u8],
@@ -934,6 +953,7 @@ mod arm {
         }
         let vs = needles.map(|n| vdupq_n_u8(n));
         let mut end = hay.len();
+        // SAFETY: every load ends by `end` or by 16, both within `hay`.
         unsafe {
             while end >= 16 {
                 let m = mask(eq(load(hay, end - 16), &vs));
@@ -953,6 +973,7 @@ mod arm {
     }
 
     #[target_feature(enable = "neon")]
+    /// Safety: the CPU has the feature (bounds are checked inside).
     pub(super) unsafe fn count_neon<const N: usize>(needles: [u8; N], hay: &[u8]) -> usize {
         if hay.len() < 16 {
             return super::portable::count(needles, hay);
@@ -961,6 +982,7 @@ mod arm {
         let len = hay.len();
         let mut n = 0;
         let mut at = 0;
+        // SAFETY: every load ends by `len` (the loop's bound), and `len >= 16`.
         unsafe {
             while at + 16 <= len {
                 n += (mask(eq(load(hay, at), &vs)).count_ones() / 4) as usize;
@@ -976,6 +998,7 @@ mod arm {
     }
 
     #[target_feature(enable = "neon")]
+    /// Safety: the CPU has the feature (bounds are checked inside).
     pub(super) unsafe fn pair_neon(
         pair: Pair,
         len: usize,
