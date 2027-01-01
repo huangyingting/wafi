@@ -1,8 +1,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use wafi_http::proto::h1::{BodyFraming, Limits, ParseStatus, parse_response_head};
 use wafi_http::headers::{KnownHeader, ParsedHeaders};
+use wafi_http::proto::h1::{BodyFraming, Limits, ParseStatus, parse_response_head};
 
 fuzz_target!(|data: &[u8]| {
     if data.len() > 65_536 {
@@ -84,7 +84,10 @@ fuzz_target!(|data: &[u8]| {
                     wafi_http_types::header::HeaderValue::from_bytes(h.value(data)).unwrap(),
                 );
             }
-            assert!(stripped.iter().eq(reference.iter()), "builder differs from append");
+            assert!(
+                stripped.iter().eq(reference.iter()),
+                "builder differs from append"
+            );
             for (name, _) in stripped.iter().chain(full.iter()) {
                 assert!(
                     headers
@@ -96,11 +99,7 @@ fuzz_target!(|data: &[u8]| {
             }
 
             let mut prefix_headers = ParsedHeaders::with_capacity(32);
-            for &cut in &[
-                1usize,
-                head.head_len / 2,
-                head.head_len.saturating_sub(1),
-            ] {
+            for &cut in &[1usize, head.head_len / 2, head.head_len.saturating_sub(1)] {
                 if cut > 0 && cut < head.head_len {
                     let res =
                         parse_response_head(&data[..cut], req_is_head, &mut prefix_headers, limits);

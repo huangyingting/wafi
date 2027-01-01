@@ -2,7 +2,6 @@
 
 use std::sync::OnceLock;
 
-use wafi_http_types::{Request, Response, StatusCode};
 use libfuzzer_sys::fuzz_target;
 use tokio::runtime::Runtime;
 use wafi_http::Body;
@@ -12,6 +11,7 @@ use wafi_http::simd::{
     is_valid_h2_header_name, is_valid_h2_name_portable,
 };
 use wafi_http::sse::Event;
+use wafi_http_types::{Request, Response, StatusCode};
 
 fn rt() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
@@ -35,19 +35,24 @@ fn test_router() -> &'static Router<()> {
                     assert!(!id.contains('/'), "path param leaked '/': {id:?}");
                     assert!(!id.contains('\\'), "path param leaked '\\\\': {id:?}");
                     assert!(!id.contains('\0'), "path param leaked NUL: {id:?}");
-                    assert!(id != "." && id != "..", "path param leaked dot-segment: {id:?}");
+                    assert!(
+                        id != "." && id != "..",
+                        "path param leaked dot-segment: {id:?}"
+                    );
                     (StatusCode::OK, id)
                 }),
             )
-            .layer(middleware::from_fn(|req: Request<Body>, next: Next| async move {
-                if req.headers().get("x-auth").and_then(|v| v.to_str().ok()) != Some("ok") {
-                    return Response::builder()
-                        .status(StatusCode::UNAUTHORIZED)
-                        .body(Body::empty())
-                        .unwrap();
-                }
-                next.run(req).await
-            }));
+            .layer(middleware::from_fn(
+                |req: Request<Body>, next: Next| async move {
+                    if req.headers().get("x-auth").and_then(|v| v.to_str().ok()) != Some("ok") {
+                        return Response::builder()
+                            .status(StatusCode::UNAUTHORIZED)
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+                    next.run(req).await
+                },
+            ));
 
         Router::new()
             .route(
@@ -103,16 +108,25 @@ fuzz_target!(|data: &[u8]| {
         .data(p3)
         .encode();
     assert!(!encoded.contains(&b'\r'), "SSE leaked raw CR");
-    assert!(encoded.ends_with(b"\n\n"), "SSE frame must end with double LF");
+    assert!(
+        encoded.ends_with(b"\n\n"),
+        "SSE frame must end with double LF"
+    );
     let body_str = std::str::from_utf8(&encoded[..encoded.len() - 2]).expect("SSE UTF-8");
     for line in body_str.split('\n') {
-        assert!(!line.is_empty(), "SSE injected blank line inside single event");
+        assert!(
+            !line.is_empty(),
+            "SSE injected blank line inside single event"
+        );
         if line.starts_with(": ")
             || line.starts_with("event: ")
             || line.starts_with("id: ")
             || line.starts_with("retry: ")
         {
-            assert!(!line.contains('\0'), "SSE control/header field leaked raw NUL: {line:?}");
+            assert!(
+                !line.contains('\0'),
+                "SSE control/header field leaked raw NUL: {line:?}"
+            );
         } else {
             assert!(
                 line.starts_with("data: "),
@@ -134,7 +148,10 @@ fuzz_target!(|data: &[u8]| {
         if let Ok(uri) = protected_uri.parse::<wafi_http_types::Uri>() {
             rt().block_on(async {
                 // Without auth: matched protected route MUST return 401 (never 400 or 200).
-                let req = Request::builder().uri(uri.clone()).body(Body::empty()).unwrap();
+                let req = Request::builder()
+                    .uri(uri.clone())
+                    .body(Body::empty())
+                    .unwrap();
                 let resp = router.call(req).await;
                 if resp.status() != StatusCode::NOT_FOUND {
                     assert_eq!(

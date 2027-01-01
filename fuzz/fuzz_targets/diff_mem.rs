@@ -14,7 +14,10 @@ use libfuzzer_sys::fuzz_target;
 fn buffer(bytes: &[u8], n: usize, pad: usize, at_end: bool) -> (Vec<u8>, usize) {
     let mut v = vec![0u8; n + pad];
     for (i, x) in v.iter_mut().enumerate() {
-        *x = bytes.get(i % bytes.len().max(1)).copied().unwrap_or(i as u8);
+        *x = bytes
+            .get(i % bytes.len().max(1))
+            .copied()
+            .unwrap_or(i as u8);
     }
     (v, if at_end { pad } else { 0 })
 }
@@ -41,7 +44,11 @@ fuzz_target!(|data: &[u8]| {
             // SAFETY: n bytes at s and at d lie within their buffers.
             unsafe { wafi_mem::copy(dst.as_mut_ptr().add(d), src.as_ptr().add(s), n) };
             for i in 0..dst.len() {
-                let want = if i >= d && i < d + n { src[s + i - d] } else { before[i] };
+                let want = if i >= d && i < d + n {
+                    src[s + i - d]
+                } else {
+                    before[i]
+                };
                 assert_eq!(dst[i], want, "copy n={n} s={s} d={d}: byte {i}");
             }
         }
@@ -58,7 +65,11 @@ fuzz_target!(|data: &[u8]| {
             // SAFETY: s + m and d + m are at most len.
             unsafe { wafi_mem::copy(buf.as_mut_ptr().add(d), buf.as_ptr().add(s), m) };
             for i in 0..len {
-                let want = if i >= d && i < d + m { orig[s + i - d] } else { orig[i] };
+                let want = if i >= d && i < d + m {
+                    orig[s + i - d]
+                } else {
+                    orig[i]
+                };
                 assert_eq!(buf[i], want, "move m={m} s={s} d={d}: byte {i}");
             }
         }

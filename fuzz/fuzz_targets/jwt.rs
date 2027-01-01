@@ -93,21 +93,28 @@ fuzz_target!(|data: &[u8]| {
         &[],
     );
     if let Ok(principal) = first {
-        assert!(signed, "a token the provider's key did not sign passed: {token}");
+        assert!(
+            signed,
+            "a token the provider's key did not sign passed: {token}"
+        );
         assert!(head.is_empty(), "accepted, yet called unsigned: {token}");
         assert_eq!(principal.provider, "fuzz");
         assert!(!principal.subject.is_empty());
         let claims = token.split('.').nth(1).unwrap();
-        let claims: serde_json::Value = serde_json::from_slice(
-            &wafi_common::base64::decode_url(claims).unwrap(),
-        )
-        .expect("the claims the validator read are JSON");
+        let claims: serde_json::Value =
+            serde_json::from_slice(&wafi_common::base64::decode_url(claims).unwrap())
+                .expect("the claims the validator read are JSON");
         let now = wafi_common::util::unix_now() as i64;
         // Where serde keeps the last of duplicate names, the claim it keeps
         // must still be one the validator could have accepted.
         if let Some(exp) = claims["exp"].as_i64() {
             assert!(exp >= now - 120, "expired: {exp}");
         }
-        assert!(principal.scopes.iter().any(|s| s.split_whitespace().any(|s| s == "read")));
+        assert!(
+            principal
+                .scopes
+                .iter()
+                .any(|s| s.split_whitespace().any(|s| s == "read"))
+        );
     }
 });

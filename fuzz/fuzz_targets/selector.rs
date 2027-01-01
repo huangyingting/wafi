@@ -39,8 +39,7 @@ fn plain(wire: &[u8]) -> Vec<Vec<u8>> {
 
 fuzz_target!(|data: &[u8]| {
     static SPEC: OnceLock<Spec> = OnceLock::new();
-    let spec =
-        SPEC.get_or_init(|| Spec::compile(&parse_openapi_text(CONTRACT).unwrap()).unwrap());
+    let spec = SPEC.get_or_init(|| Spec::compile(&parse_openapi_text(CONTRACT).unwrap()).unwrap());
     let [pick, rest @ ..] = data else {
         return;
     };
@@ -60,7 +59,10 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(reading, selector.read(&query, &headers, body));
     assert!(reading.values.len() <= 8, "{:?}", reading.values);
     for value in &reading.values {
-        assert!(value.len() <= 256 && !value.chars().any(char::is_control), "{value:?}");
+        assert!(
+            value.len() <= 256 && !value.chars().any(char::is_control),
+            "{value:?}"
+        );
     }
     if reading.problem.is_none() {
         let mut given = Vec::new();

@@ -23,9 +23,18 @@ fuzz_target!(|data: &[u8]| {
     };
     assert!(violations.len() <= if format == Format::CspReport { 1 } else { 32 });
     for v in &violations {
-        assert!(v.value.len() <= 512 && v.page.len() <= 512, "unbounded: {v:?}");
-        assert!(v.page.starts_with('/') && !v.page.contains(['?', '#']), "{v:?}");
-        assert!(!v.host.is_empty() && !v.host.contains(['/', '?', '#', '@']), "{v:?}");
+        assert!(
+            v.value.len() <= 512 && v.page.len() <= 512,
+            "unbounded: {v:?}"
+        );
+        assert!(
+            v.page.starts_with('/') && !v.page.contains(['?', '#']),
+            "{v:?}"
+        );
+        assert!(
+            !v.host.is_empty() && !v.host.contains(['/', '?', '#', '@']),
+            "{v:?}"
+        );
         assert_eq!(v.host, v.host.to_ascii_lowercase());
         if matches!(v.kind, Kind::Script | Kind::Connect) && v.value.contains("://") {
             assert!(!v.value.contains(['?', '#']), "{v:?}");

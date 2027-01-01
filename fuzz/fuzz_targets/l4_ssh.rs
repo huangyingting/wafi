@@ -17,7 +17,13 @@ fuzz_target!(|data: &[u8]| {
     };
     let len = usize::from(u16::from_be_bytes([*hi, *lo])).min(rest.len());
     let (hello, rest) = rest.split_at(len);
-    let named = |on: bool, name: &str| if on { vec![name.to_string()] } else { Vec::new() };
+    let named = |on: bool, name: &str| {
+        if on {
+            vec![name.to_string()]
+        } else {
+            Vec::new()
+        }
+    };
     let raw = ProtocolPolicy {
         ssh_require_v2: bits & 1 != 0,
         ssh_blocked_clients: named(bits & 2 != 0, "libssh"),

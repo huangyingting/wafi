@@ -84,11 +84,7 @@ pub struct Traffic {
 }
 
 /// `events` through `inspector`, each read split into `chunk` bytes.
-pub fn drive(
-    inspector: &mut dyn ProtocolInspector,
-    events: &[Event<'_>],
-    chunk: usize,
-) -> Traffic {
+pub fn drive(inspector: &mut dyn ProtocolInspector, events: &[Event<'_>], chunk: usize) -> Traffic {
     let mut traffic = Traffic::default();
     for event in events {
         for part in event.data.chunks(chunk.max(1)) {
@@ -131,7 +127,10 @@ pub fn same(whole: &Traffic, split: &Traffic) {
             whole.to_upstream, split.to_upstream,
             "the upstream got other bytes"
         );
-        assert_eq!(whole.to_client, split.to_client, "the client got other bytes");
+        assert_eq!(
+            whole.to_client, split.to_client,
+            "the client got other bytes"
+        );
     }
 }
 

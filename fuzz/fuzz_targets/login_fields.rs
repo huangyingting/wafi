@@ -58,7 +58,10 @@ fuzz_target!(|data: &[u8]| {
         ("user.name", "user.secret")
     };
     let read = fuzz_fields(&headers, body, username, password).unwrap();
-    assert_eq!(read, fuzz_fields(&headers, body, username, password).unwrap());
+    assert_eq!(
+        read,
+        fuzz_fields(&headers, body, username, password).unwrap()
+    );
     let Some(found) = read else {
         return;
     };
@@ -76,7 +79,10 @@ fuzz_target!(|data: &[u8]| {
                 .map(|(_, v)| v)
                 .collect();
             assert!(given.len() <= 1, "a repeated field was read");
-            assert_eq!(slot.as_ref().map(|s| s.as_bytes().to_vec()), given.first().cloned());
+            assert_eq!(
+                slot.as_ref().map(|s| s.as_bytes().to_vec()),
+                given.first().cloned()
+            );
         }
     }
     if content_type == TYPES[1].as_bytes() {

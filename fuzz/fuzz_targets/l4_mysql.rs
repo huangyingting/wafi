@@ -82,20 +82,20 @@ fuzz_target!(|data: &[u8]| {
 
     // The login passes whatever the policy that names `app` and `shop`.
     if flags & 1 != 0 && bits & 2 != 0 {
-        let mut base = open(
-            policy_of(*bits),
-            b"",
-            usize::MAX,
-        )
-        .expect("MySQL opens");
+        let mut base = open(policy_of(*bits), b"", usize::MAX).expect("MySQL opens");
         let logged = drive(&mut *base.inspector, &seen[..before], usize::MAX);
         assert!(!logged.closed, "the login was refused");
-        let after = b.to_upstream.get(logged.to_upstream.len()..).unwrap_or_default();
+        let after = b
+            .to_upstream
+            .get(logged.to_upstream.len()..)
+            .unwrap_or_default();
         for sql in queries(after) {
             let text = sql.trim_ascii_start();
             for verb in [&b"drop "[..], b"truncate "] {
                 assert!(
-                    !text.get(..verb.len()).is_some_and(|t| t.eq_ignore_ascii_case(verb)),
+                    !text
+                        .get(..verb.len())
+                        .is_some_and(|t| t.eq_ignore_ascii_case(verb)),
                     "a blocked statement reached the server: {:?}",
                     String::from_utf8_lossy(text)
                 );

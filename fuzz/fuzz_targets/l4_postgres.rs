@@ -85,10 +85,16 @@ fuzz_target!(|data: &[u8]| {
 
     if bits & 2 != 0 {
         for sql in queries(&b.to_upstream) {
-            let text = sql.split(|&b| b == 0).next().unwrap_or(sql).trim_ascii_start();
+            let text = sql
+                .split(|&b| b == 0)
+                .next()
+                .unwrap_or(sql)
+                .trim_ascii_start();
             for verb in [&b"drop "[..], b"truncate "] {
                 assert!(
-                    !text.get(..verb.len()).is_some_and(|t| t.eq_ignore_ascii_case(verb)),
+                    !text
+                        .get(..verb.len())
+                        .is_some_and(|t| t.eq_ignore_ascii_case(verb)),
                     "a blocked statement reached the server: {:?}",
                     String::from_utf8_lossy(text)
                 );

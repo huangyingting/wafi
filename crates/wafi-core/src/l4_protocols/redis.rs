@@ -1361,7 +1361,10 @@ mod tests {
             let mut whole = inspector("redis-long", &raw);
             assert!(whole.on_client(long.as_bytes()).close, "{long:?}");
             let mut split = inspector("redis-long", &raw);
-            assert!(long.bytes().any(|b| split.on_client(&[b]).close), "{long:?}");
+            assert!(
+                long.bytes().any(|b| split.on_client(&[b]).close),
+                "{long:?}"
+            );
         }
     }
 

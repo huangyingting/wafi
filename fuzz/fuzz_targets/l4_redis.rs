@@ -21,7 +21,9 @@ fn commands(mut wire: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
     while let Some(head) = line(&mut wire) {
         if let Some(count) = head.strip_prefix(b"*") {
-            let Some(count) = std::str::from_utf8(count).ok().and_then(|c| c.parse::<usize>().ok())
+            let Some(count) = std::str::from_utf8(count)
+                .ok()
+                .and_then(|c| c.parse::<usize>().ok())
             else {
                 break;
             };
@@ -41,7 +43,10 @@ fn commands(mut wire: &[u8]) -> Vec<&[u8]> {
                 }
                 wire = &wire[len + 2..];
             }
-        } else if let Some(name) = head.split(|b| b.is_ascii_whitespace()).find(|w| !w.is_empty()) {
+        } else if let Some(name) = head
+            .split(|b| b.is_ascii_whitespace())
+            .find(|w| !w.is_empty())
+        {
             out.push(name);
         }
     }

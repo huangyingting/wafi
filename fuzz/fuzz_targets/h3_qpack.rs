@@ -12,7 +12,10 @@ fuzz_target!(|data: &[u8]| {
     let max = 8 * 1024;
     let block = Bytes::copy_from_slice(data);
     if let Ok(fields) = decoder::decode(&block, max) {
-        let size: usize = fields.iter().map(|f| field_size(f.name.len(), f.value.len())).sum();
+        let size: usize = fields
+            .iter()
+            .map(|f| field_size(f.name.len(), f.value.len()))
+            .sum();
         assert!(size <= max);
         let mut out = Vec::new();
         encoder::encode(fields.iter().map(|f| (&f.name[..], &f.value[..])), &mut out);
