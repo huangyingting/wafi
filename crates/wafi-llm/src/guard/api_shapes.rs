@@ -215,36 +215,26 @@ impl LlmGuard {
         }
     }
 
-    /// The inputs of an embeddings request, as a batch of prompts.
+    /// The inputs of an embeddings request. They are independent documents,
+    /// so each is redacted on its own (not joined as a batch of prompts is,
+    /// where a finding could take in the neighbouring input).
     async fn inspect_embeddings(
         &self,
         json: &mut Value,
         imds: &wafi_http::client::Client,
         client: &str,
     ) -> Result<Report, Blocked> {
-        const HELD: &[&str] = &["input", "encoding_format", "dimensions"];
-        let Some(fields) = json.as_object_mut() else {
-            return Err(uninspectable("the request is not an object"));
+        let text = match json.get("input") {
+            Some(Value::String(_)) => true,
+            Some(Value::Array(items)) => items.iter().all(Value::is_string),
+            _ => false,
         };
-        let input = fields.get("input").cloned().unwrap_or(Value::Null);
-        let mut view = Map::new();
-        for (key, value) in fields.iter() {
-            if !HELD.contains(&key.as_str()) {
-                view.insert(key.clone(), value.clone());
-            }
+        if !text {
+            return Err(uninspectable(
+                "token IDs cannot be inspected by guardrails: send text",
+            ));
         }
-        // Token IDs are refused by the prompt's own check.
-        view.insert("prompt".into(), input);
-        let mut view = Value::Object(view);
-        let report = self.inspect_request_for(&mut view, imds, client).await?;
-        let Value::Object(mut view) = view else {
-            return Err(uninspectable("the request is not an object"));
-        };
-        if let Some(input) = view.remove("prompt") {
-            fields.insert("input".into(), input);
-        }
-        write_fields(fields, view, HELD);
-        Ok(report)
+        self.inspect_request_for(json, imds, client).await
     }
 
     /// A Responses request, as a chat conversation.
