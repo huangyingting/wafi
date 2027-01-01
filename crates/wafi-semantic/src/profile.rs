@@ -337,8 +337,75 @@ pub(crate) fn find_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     let rest = &needle[1..];
-    either_case(needle[0], &haystack[..=haystack.len() - n])
-        .find(|&at| haystack[at + 1..at + n].eq_ignore_ascii_case(rest))
+    let mut missed = 0usize;
+    for at in either_case(needle[0], &haystack[..=haystack.len() - n]) {
+        if haystack[at + 1..at + n].eq_ignore_ascii_case(rest) {
+            return Some(at);
+        }
+        missed += 1;
+        if n > 1 && first_byte_too_common(missed, at) {
+            return find_ci_by_pair(haystack, needle, at + 1);
+        }
+    }
+    None
+}
+
+/// Whether `missed` candidates in `passed` bytes are too many: restarting the
+/// vector search at each then costs more than another way of finding them.
+#[inline]
+fn first_byte_too_common(missed: usize, passed: usize) -> bool {
+    missed > 8 + passed / 128
+}
+
+/// [`find_ci`] from `from` on (`needle` of two bytes or more), comparing its
+/// first byte and a second, rarer one at 32 positions a round.
+fn find_ci_by_pair(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    const W: usize = 32;
+    let n = needle.len();
+    let positions = haystack.len() - n + 1;
+    let second = (1..n)
+        .rev()
+        .min_by_key(|&i| commonness(needle[i]))
+        .expect("two bytes or more");
+    let fold = |b: u8| {
+        if b.is_ascii_alphabetic() {
+            (b | 0x20, 0x20)
+        } else {
+            (b, 0)
+        }
+    };
+    let (a, fold_a) = fold(needle[0]);
+    let (b, fold_b) = fold(needle[second]);
+    let pair = |x: u8, y: u8| u8::from((x | fold_a) == a) & u8::from((y | fold_b) == b);
+    let matches = |p: usize| haystack[p..p + n].eq_ignore_ascii_case(needle);
+    let mut at = from;
+    while at + W <= positions {
+        let first: &[u8; W] = haystack[at..at + W].try_into().expect("W bytes");
+        let other: &[u8; W] = haystack[at + second..at + second + W]
+            .try_into()
+            .expect("W bytes");
+        let mut any = 0u8;
+        for k in 0..W {
+            any |= pair(first[k], other[k]);
+        }
+        if any != 0
+            && let Some(k) = (0..W).find(|&k| pair(first[k], other[k]) != 0 && matches(at + k))
+        {
+            return Some(at + k);
+        }
+        at += W;
+    }
+    (at..positions).find(|&p| matches(p))
+}
+
+/// How common a byte is in text and traffic, roughly.
+fn commonness(b: u8) -> u8 {
+    match b.to_ascii_lowercase() {
+        b' ' | b'e' | b't' | b'a' | b'o' | b'i' | b'n' | b's' | b'r' => 3,
+        b'h' | b'l' | b'd' | b'c' | b'u' | b'm' | b'p' => 2,
+        b'a'..=b'z' | b'0'..=b'9' => 1,
+        _ => 0,
+    }
 }
 
 /// The positions of `b` in either ASCII case.
@@ -464,10 +531,20 @@ pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     // The needles are short and fixed: scanning for their first byte costs
-    // less per call than choosing the two rarest.
+    // less per call than choosing the two rarest, until it proves common.
     let rest = &needle[1..];
-    find::byte_iter(needle[0], &haystack[..=haystack.len() - n])
-        .find(|&at| &haystack[at + 1..at + n] == rest)
+    let mut missed = 0usize;
+    for at in find::byte_iter(needle[0], &haystack[..=haystack.len() - n]) {
+        if &haystack[at + 1..at + n] == rest {
+            return Some(at);
+        }
+        missed += 1;
+        if n > 1 && first_byte_too_common(missed, at) {
+            let from = at + 1;
+            return find::sub(&haystack[from..], needle).map(|p| from + p);
+        }
+    }
+    None
 }
 
 /// Whether `haystack` contains `needle`, ignoring ASCII case ([`find_ci`]).
@@ -571,6 +648,38 @@ mod tests {
                 assert_eq!((hp.len, hp.mask), (hq.len, hq.mask), "head of {len} at {w}");
                 assert_eq!((tp.len, tp.mask), (tq.len, tq.mask), "tail of {len} at {w}");
             }
+        }
+    }
+
+    /// [`find_ci`] and [`find`] give the naive search's answer, also past the
+    /// point where common first bytes change their way of searching.
+    #[test]
+    fn substring_searches_match_the_naive_ones() {
+        let mut x: u32 = 99;
+        let mut rand = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as usize % n
+        };
+        let alphabet = b"aAbB:;$ .{e\x80";
+        for round in 0..4000 {
+            let len = rand(if round % 10 == 0 { 3000 } else { 120 });
+            let hay: Vec<u8> = (0..len).map(|_| alphabet[rand(alphabet.len())]).collect();
+            let n = 1 + rand(9);
+            let mut needle: Vec<u8> = (0..n).map(|_| alphabet[rand(alphabet.len())]).collect();
+            // Half of the needles are taken from the haystack, in either case.
+            if len > n && rand(2) == 0 {
+                let at = rand(len - n);
+                needle.copy_from_slice(&hay[at..at + n]);
+                if rand(2) == 0 {
+                    needle.make_ascii_uppercase();
+                }
+            }
+            let naive_ci = hay.windows(n).position(|w| w.eq_ignore_ascii_case(&needle));
+            let naive = hay.windows(n).position(|w| w == &needle[..]);
+            assert_eq!(find_ci(&hay, &needle), naive_ci, "{hay:?} {needle:?}");
+            assert_eq!(find(&hay, &needle), naive, "{hay:?} {needle:?}");
         }
     }
 }
