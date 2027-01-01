@@ -1191,6 +1191,10 @@ in place of nginx's `proxy_cache` or Varnish.
 
 * **What is stored.** GET responses with explicit freshness (`s-maxage`,
   then `max-age`, then `Expires`), or 200s for `default_ttl_secs`.
+* **Requests with a body.** A GET or HEAD that declares or sends a body
+  passes through to the upstream and is neither answered from the cache nor
+  stored: the key holds nothing of a body. An HTTP/2 or HTTP/3 request that
+  has not ended one second after its headers is treated as having one.
 * **What is not.** Anything with `no-store`, `private`, `no-cache`,
   `Set-Cookie` or `Vary: *`, and anything larger than `max_entry_bytes`.
   A body is stored only once it has gone through complete.

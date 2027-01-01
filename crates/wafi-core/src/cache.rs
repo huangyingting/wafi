@@ -18,6 +18,7 @@
 //!   `must-revalidate`, `proxy-revalidate` or, for the latter, `s-maxage`).
 //! * A `Range` is answered from a fresh entry; without one the request
 //!   passes through and nothing is stored.
+//! * A GET or HEAD with a body passes through: the key holds none of it.
 //! * `key` drops query parameters (also from the upstream's request) and
 //!   adds headers or cookies to the key.
 //! * `Cache-Tag` and `Surrogate-Key` name an entry for purging.
@@ -28,7 +29,9 @@
 //!   `honor_client_no_cache` (as nginx and Varnish).
 //! * `Cache-Status` (RFC 9211) tells what happened.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
@@ -36,6 +39,7 @@ use wafi_common::sharded::ShardedMap;
 use wafi_http::Body;
 use wafi_http::router::Request;
 use wafi_http::router::Response;
+use wafi_http_types::body::Frame;
 use wafi_http_types::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 
 const MAX_VARIANTS: usize = 8;
@@ -410,7 +414,7 @@ impl Cache {
     }
 
     /// Serve `req` from the cache, or through `inner` (the proxy),
-    /// storing what may be stored.
+    /// storing what may be stored. A request with a body goes to `inner`.
     pub async fn serve<F, Fut>(
         self: &Arc<Self>,
         req: Request,
@@ -445,6 +449,11 @@ impl Cache {
         let cacheable_request = (method == Method::GET || method == Method::HEAD)
             && !req.headers().contains_key(header::UPGRADE);
         if !cacheable_request {
+            return inner(req).await;
+        }
+        // The key holds nothing of a body, which an application may read.
+        if has_body(&mut req).await {
+            self.count("bypass");
             return inner(req).await;
         }
         if let Some(uri) = self.without_ignored(req.uri()) {
@@ -485,7 +494,6 @@ impl Cache {
         // Within `stale-while-revalidate`: answered now, refreshed behind.
         if let Some(entry) = &stale
             && entry.age() < entry.fresh_for + entry.stale_while_revalidate
-            && wafi_http_types::body::Body::is_end_stream(req.body())
         {
             self.count("stale");
             let response = self.answer(entry, &req, "hit; fwd=stale");
@@ -996,6 +1004,77 @@ impl Cache {
             .extensions_mut()
             .insert(crate::site_rules::ResponseRulesApplied);
         response
+    }
+}
+
+/// How long a request that declares no body may take to end after its
+/// headers (HTTP/2, HTTP/3) before it is forwarded past the cache.
+const BODY_END_WAIT: Duration = Duration::from_secs(1);
+
+/// Whether `req` declares or carries a body. One that has not ended with its
+/// headers is read up to its first frame, which is put back.
+async fn has_body(req: &mut Request) -> bool {
+    let headers = req.headers();
+    if headers.contains_key(header::TRANSFER_ENCODING)
+        || headers
+            .get_all(header::CONTENT_LENGTH)
+            .iter()
+            .any(|v| v.as_bytes() != b"0")
+    {
+        return true;
+    }
+    if wafi_http_types::body::Body::is_end_stream(req.body()) {
+        return false;
+    }
+    // Buffered (the WAF's body phase): it keeps its known length.
+    if req.body().as_bytes().is_some() {
+        return true;
+    }
+    let mut body = std::mem::take(req.body_mut());
+    let first = tokio::time::timeout(BODY_END_WAIT, async {
+        loop {
+            match wafi_http_types::body::util::BodyExt::frame(&mut body).await {
+                Some(Ok(frame)) if frame.data_ref().is_some_and(Bytes::is_empty) => {}
+                first => return first,
+            }
+        }
+    })
+    .await;
+    match first {
+        Ok(None) => return false,
+        Ok(Some(first)) => {
+            *req.body_mut() = Body::from_body(Peeked {
+                first: Some(first),
+                rest: body,
+            });
+        }
+        Err(_) => *req.body_mut() = body,
+    }
+    true
+}
+
+/// A body whose first frame was read to see that it has one.
+struct Peeked {
+    first: Option<Result<Frame<Bytes>, wafi_http::body::Error>>,
+    rest: Body,
+}
+
+impl wafi_http_types::body::Body for Peeked {
+    type Data = Bytes;
+    type Error = wafi_http::body::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        match self.first.take() {
+            Some(first) => Poll::Ready(Some(first)),
+            None => Pin::new(&mut self.rest).poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.first.is_none() && wafi_http_types::body::Body::is_end_stream(&self.rest)
     }
 }
 

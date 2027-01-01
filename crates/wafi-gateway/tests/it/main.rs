@@ -30,6 +30,7 @@ mod proxy;
 mod proxying;
 mod redis_replica;
 mod refusal_page;
+mod response_cache;
 mod routing;
 mod scopes;
 mod security;
