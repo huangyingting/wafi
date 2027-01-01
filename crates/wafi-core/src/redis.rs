@@ -10,6 +10,11 @@
 //! new one ([`Client::is_closed`]). Pub/sub takes a connection of its own
 //! ([`Subscription`]).
 //!
+//! Where the server is — one address, a primary among several, or whatever
+//! Redis Sentinel names — is [`Endpoint`]'s business. A connection to a
+//! server that stops answering, or (with somewhere else to go) that turns
+//! out to be a replica, is given up.
+//!
 //! Replies are read with limits (sizes, counts, nesting), so a server (or
 //! whoever sits between) cannot make the gateway allocate without bound.
 //!
@@ -18,12 +23,21 @@
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use anyhow::{Context as _, bail, ensure};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
+
+mod discovery;
+
+pub use discovery::Endpoint;
+
+/// A server silent this long with requests waiting (four command timeouts,
+/// or this) has its connection given up.
+const STALL_MIN: Duration = Duration::from_secs(1);
 
 /// A bulk string larger than this is refused.
 const MAX_BULK: usize = 64 << 20;
@@ -355,64 +369,15 @@ pub struct Target {
 }
 
 impl Target {
-    /// `redis://[user[:password]@]host[:port][/db]`, `rediss://` for TLS.
+    /// `redis://[user[:password]@]host[:port][/db]`, `rediss://` for TLS: one
+    /// server ([`Endpoint::parse`] for several).
     pub fn parse(url: &str) -> anyhow::Result<Self> {
-        let (tls, rest) = match (url.strip_prefix("redis://"), url.strip_prefix("rediss://")) {
-            (Some(rest), _) => (false, rest),
-            (_, Some(rest)) => (true, rest),
-            _ => bail!("a Redis URL is redis:// or rediss://"),
-        };
-        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-        let (userinfo, hostport) = match authority.rsplit_once('@') {
-            Some((u, h)) => (Some(u), h),
-            None => (None, authority),
-        };
-        let decode = |s: &str| -> anyhow::Result<String> {
-            Ok(String::from_utf8(
-                wafi_common::percent::decode(s.as_bytes()).into_owned(),
-            )?)
-        };
-        let (username, password) = match userinfo {
-            Some(u) => match u.split_once(':') {
-                Some((user, pass)) => (
-                    (!user.is_empty()).then(|| decode(user)).transpose()?,
-                    Some(decode(pass)?),
-                ),
-                None => ((!u.is_empty()).then(|| decode(u)).transpose()?, None),
-            },
-            None => (None, None),
-        };
-        let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {
-            let (h, after) = v6.split_once(']').context("Redis URL: unclosed [")?;
-            (
-                h.to_string(),
-                after.strip_prefix(':').map(str::parse).transpose()?,
-            )
-        } else {
-            match hostport.rsplit_once(':') {
-                Some((h, p)) => (
-                    h.to_string(),
-                    Some(p.parse().context("Redis URL: bad port")?),
-                ),
-                None => (hostport.to_string(), None),
-            }
-        };
-        ensure!(!host.is_empty(), "Redis URL has no host");
-        let db = path
-            .split('?')
-            .next()
-            .filter(|d| !d.is_empty())
-            .map(str::parse)
-            .transpose()
-            .context("Redis URL: bad database")?;
-        Ok(Self {
-            host,
-            port: port.unwrap_or(6379),
-            tls,
-            username,
-            password,
-            db: db.unwrap_or(0),
-        })
+        let endpoint = Endpoint::parse(url)?;
+        ensure!(
+            !endpoint.fails_over(),
+            "Redis URL names more than one server"
+        );
+        Ok(endpoint.target)
     }
 }
 
@@ -497,6 +462,10 @@ pub struct Client {
     timeout: Duration,
     /// Scripts loaded on this connection: code, SHA-1.
     scripts: Arc<std::sync::Mutex<HashMap<String, Arc<str>>>>,
+    /// Set when the server said it is not the primary, and there may be
+    /// another.
+    demoted: Arc<AtomicBool>,
+    fails_over: bool,
 }
 
 impl Client {
@@ -509,18 +478,36 @@ impl Client {
         timeout: Duration,
     ) -> anyhow::Result<Self> {
         let stream = open(target, tls, connect_timeout).await?;
+        Ok(Self::on(stream, timeout, false))
+    }
+
+    /// [`Client::connect`] to the primary of an [`Endpoint`].
+    pub async fn discover(
+        endpoint: &Endpoint,
+        tls: Option<Arc<rustls::ClientConfig>>,
+        connect_timeout: Duration,
+        timeout: Duration,
+    ) -> anyhow::Result<Self> {
+        let stream = endpoint.open(tls, connect_timeout).await?;
+        Ok(Self::on(stream, timeout, endpoint.fails_over()))
+    }
+
+    fn on(stream: Reader<Box<dyn Stream>>, timeout: Duration, fails_over: bool) -> Self {
         let (requests, queue) = mpsc::channel(1024);
-        tokio::spawn(run(stream, queue));
-        Ok(Self {
+        tokio::spawn(run(stream, queue, (timeout * 4).max(STALL_MIN)));
+        Self {
             requests,
             timeout,
             scripts: Arc::default(),
-        })
+            demoted: Arc::default(),
+            fails_over,
+        }
     }
 
-    /// Whether the connection has failed (a new one is needed).
+    /// Whether the connection has failed, or is to a server no longer the
+    /// primary (a new one is needed).
     pub fn is_closed(&self) -> bool {
-        self.requests.is_closed()
+        self.requests.is_closed() || self.demoted.load(Ordering::Relaxed)
     }
 
     /// Any command; a Redis error reply is an error.
@@ -535,11 +522,17 @@ impl Client {
             .send(Request { bytes, reply })
             .await
             .map_err(|_| anyhow::anyhow!("Redis connection closed"))?;
-        tokio::time::timeout(self.timeout, answer)
+        let value = tokio::time::timeout(self.timeout, answer)
             .await
             .context("Redis: no reply in time")?
-            .map_err(|_| anyhow::anyhow!("Redis connection closed"))??
-            .into_result()
+            .map_err(|_| anyhow::anyhow!("Redis connection closed"))??;
+        if self.fails_over
+            && let Value::Error(e) = &value
+            && (e.starts_with("READONLY") || e.starts_with("MASTERDOWN"))
+        {
+            self.demoted.store(true, Ordering::Relaxed);
+        }
+        value.into_result()
     }
 
     pub async fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
@@ -678,7 +671,7 @@ const MAX_BATCH: usize = 16 * 1024;
 /// does both, so a round trip wakes it once. Ends (and shuts the
 /// connection) when the connection fails or every client is gone;
 /// requests then fail.
-async fn run(io: Reader<Box<dyn Stream>>, queue: mpsc::Receiver<Request>) {
+async fn run(io: Reader<Box<dyn Stream>>, queue: mpsc::Receiver<Request>, stall: Duration) {
     let mut conn = Connection {
         io,
         queue,
@@ -686,6 +679,10 @@ async fn run(io: Reader<Box<dyn Stream>>, queue: mpsc::Receiver<Request>) {
         out: Vec::new(),
         written: 0,
         flushed: true,
+        stall,
+        timer: Box::pin(tokio::time::sleep(stall)),
+        armed: false,
+        progressed: false,
     };
     let result = std::future::poll_fn(|cx| conn.poll(cx)).await;
     conn.queue.close();
@@ -712,6 +709,16 @@ struct Connection {
     out: Vec<u8>,
     written: usize,
     flushed: bool,
+    /// Requests waiting with no reply for this long end the connection: a
+    /// server gone without closing it would otherwise hold it for as long as
+    /// TCP retransmits. The timer is set again only when it fires, so a
+    /// round trip costs it nothing.
+    stall: Duration,
+    timer: Pin<Box<tokio::time::Sleep>>,
+    armed: bool,
+    /// A reply came, or the first request of a batch went, since the timer
+    /// was set.
+    progressed: bool,
 }
 
 impl Connection {
@@ -724,6 +731,7 @@ impl Connection {
             while self.out.len() - self.written < MAX_BATCH {
                 match self.queue.poll_recv(cx) {
                     Poll::Ready(Some(request)) => {
+                        self.progressed |= self.waiting.is_empty();
                         self.waiting.push_back(request.reply);
                         self.out.extend_from_slice(&request.bytes);
                         moved = true;
@@ -758,6 +766,25 @@ impl Connection {
                 let value = value?;
                 let reply = self.waiting.pop_front().context("a reply to no request")?;
                 let _ = reply.send(Ok(value));
+                self.progressed = true;
+            }
+            if !self.waiting.is_empty() {
+                if !self.armed {
+                    let deadline = tokio::time::Instant::now() + self.stall;
+                    self.timer.as_mut().reset(deadline);
+                    self.armed = true;
+                    self.progressed = false;
+                }
+                if self.timer.as_mut().poll(cx).is_ready() {
+                    if !self.progressed {
+                        return Poll::Ready(Err(anyhow::anyhow!(
+                            "Redis: no reply for {:?}",
+                            self.stall
+                        )));
+                    }
+                    self.armed = false;
+                    moved = true;
+                }
             }
             if !moved {
                 return Poll::Pending;
@@ -778,7 +805,22 @@ impl Subscription {
         connect_timeout: Duration,
         channels: &[&str],
     ) -> anyhow::Result<Self> {
-        let mut stream = open(target, tls, connect_timeout).await?;
+        let stream = open(target, tls, connect_timeout).await?;
+        Self::on(stream, channels).await
+    }
+
+    /// [`Subscription::connect`] to the primary of an [`Endpoint`].
+    pub async fn discover(
+        endpoint: &Endpoint,
+        tls: Option<Arc<rustls::ClientConfig>>,
+        connect_timeout: Duration,
+        channels: &[&str],
+    ) -> anyhow::Result<Self> {
+        let stream = endpoint.open(tls, connect_timeout).await?;
+        Self::on(stream, channels).await
+    }
+
+    async fn on(mut stream: Reader<Box<dyn Stream>>, channels: &[&str]) -> anyhow::Result<Self> {
         let mut args: Vec<&[u8]> = vec![b"SUBSCRIBE"];
         args.extend(channels.iter().map(|c| c.as_bytes()));
         stream.stream.write_all(&encode(&args)).await?;

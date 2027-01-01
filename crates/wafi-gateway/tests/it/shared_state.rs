@@ -106,6 +106,7 @@ async fn instances_share_rate_limits_and_bans() {
     let redis = RedisConfig {
         url,
         password_file,
+        sentinel_password_file: None,
         managed_identity_object_id: None,
         managed_identity_client_id: None,
         key_prefix: format!("wafi-test-{}:", wafi_common::rand::u64(..)),
@@ -252,6 +253,7 @@ connections_per_second = 5
     let redis = RedisConfig {
         url,
         password_file,
+        sentinel_password_file: None,
         managed_identity_object_id: None,
         managed_identity_client_id: None,
         key_prefix: format!("wafi-test-{}:", wafi_common::rand::u64(..)),
@@ -442,6 +444,7 @@ async fn redis_outage_falls_back_to_local_state() {
     let redis = RedisConfig {
         url: "redis://127.0.0.1:1".into(),
         password_file: None,
+        sentinel_password_file: None,
         managed_identity_object_id: None,
         managed_identity_client_id: None,
         key_prefix: "wafi:".into(),
@@ -493,6 +496,7 @@ async fn policies_reach_canaries_first_then_everyone() {
     let redis = RedisConfig {
         url,
         password_file,
+        sentinel_password_file: None,
         managed_identity_object_id: None,
         managed_identity_client_id: None,
         key_prefix: format!("wafi-test-{}:", wafi_common::rand::u64(..)),

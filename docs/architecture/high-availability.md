@@ -203,7 +203,10 @@ A's bans when A is lost. Measured with two gateways and two `redis-server`
 | Region A is lost | keeps serving with A's bans; once its Redis is promoted (`REPLICAOF NO ONE`) its waiting changes are written, within `resync_secs` or 5 s |
 | A returns, its Redis replicating B's | A gets every ban, B's included; a ban B lifted stays lifted |
 
-The promotion is an operator's step: nothing does it automatically. Never
+The promotion is an operator's step: the gateway does not do it. (Where one
+Redis deployment has Redis Sentinel, Sentinel promotes, and gateways given a
+`redis-sentinel://` URL follow the new primary; see
+[gateway.md](../gateway.md).) Never
 start the returned Redis as a primary while B's also is one (two sets of
 bans that do not merge): make it a replica of B's first. To fail back, once
 it has synced, `REPLICAOF NO ONE` on A's Redis and `REPLICAOF` A on B's.

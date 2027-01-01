@@ -4359,7 +4359,25 @@ require_header = { name = "x-azure-fdid", values = ["<Front Door ID>"] }
 For Azure Managed Redis, give the VM's identity data access:
 `az redisenterprise database access-policy-assignment create --cluster-name my-redis -g <rg> --database-name default --access-policy-name default --access-policy-assignment-name gateway --object-id <principal id>`.
 Use the Enterprise clustering policy (the gateway is not a cluster-aware
-client).
+client, and does not speak Redis Cluster).
+
+**A Redis that fails over.** `url` takes one of:
+
+| `url` | The gateway connects to |
+| --- | --- |
+| `redis://host:6379` | that server |
+| `redis://a:6379,b:6379` | whichever of them is the primary (asked with `ROLE`); all are tried at once |
+| `redis-sentinel://s1,s2,s3#mymaster` | the primary that Redis Sentinel names for `mymaster` (port 26379 unless given) |
+
+`rediss://` and `rediss-sentinel://` use TLS. A user, password (or
+`password_file`) and database in the URL are the data servers'; sentinels that
+require a password of their own take `sentinel_password_file`. With a list or
+sentinels, the gateway drops a connection whose server refuses writes
+(`READONLY`, after a demotion) and looks for the primary again; a connection
+to a server that stops answering is dropped in either case. An ACL user needs
+the `role` command. Sentinels may answer with addresses: with TLS, the data
+servers' certificates must cover them (or set Sentinel's
+`announce-hostnames`).
 
 A syslog collector gets one message an event, facility `local0`, severity
 warning for `block` and `ban`, notice for `rate_limit` and `challenge`, info

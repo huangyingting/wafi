@@ -20,7 +20,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use crate::ratelimit::Rate;
-use crate::redis::{Client, Subscription, Target};
+use crate::redis::{Client, Endpoint, Subscription};
 
 use super::state::{AsnFlag, Ban, Expiring, Ja4Ban, Throttle, UnderAttack};
 
@@ -28,8 +28,12 @@ use super::state::{AsnFlag, Ban, Expiring, Ja4Ban, Throttle, UnderAttack};
 #[serde(deny_unknown_fields)]
 pub struct RedisConfig {
     /// `redis://host:6379`, or `rediss://` for TLS (Azure Managed Redis:
-    /// `rediss://<name>.<region>.redis.azure.net:10000`).
+    /// `rediss://<name>.<region>.redis.azure.net:10000`). Several addresses
+    /// (`redis://a:6379,b:6379`) use the primary among them;
+    /// `redis-sentinel://s1,s2,s3#<master>` asks Redis Sentinel for it.
     pub url: String,
+    /// The sentinels' password, if they require one.
+    pub sentinel_password_file: Option<PathBuf>,
     /// Password or access key.
     pub password_file: Option<PathBuf>,
     /// Microsoft Entra authentication with the VM's managed identity: the
@@ -64,9 +68,10 @@ const MAX_UNSHARED: usize = 1 << 16;
 
 impl RedisConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
+        let endpoint = Endpoint::parse(&self.url).context("security.redis.url")?;
         anyhow::ensure!(
-            self.url.starts_with("redis://") || self.url.starts_with("rediss://"),
-            "security.redis.url must be redis:// or rediss://"
+            self.sentinel_password_file.is_none() || endpoint.master.is_some(),
+            "security.redis.sentinel_password_file needs a redis-sentinel:// url"
         );
         anyhow::ensure!(
             !(self.password_file.is_some() && self.managed_identity_object_id.is_some()),
@@ -355,6 +360,7 @@ fn ban_field(ban: &Ban) -> String {
 pub struct Shared {
     config: RedisConfig,
     password: Option<String>,
+    sentinel_password: Option<String>,
     imds: wafi_http::client::Client,
     token: tokio::sync::Mutex<Option<(String, Instant)>>,
     /// The shared connection and when it was made (read without waiting);
@@ -380,9 +386,15 @@ impl Shared {
             .as_deref()
             .map(wafi_common::util::read_secret)
             .transpose()?;
+        let sentinel_password = config
+            .sentinel_password_file
+            .as_deref()
+            .map(wafi_common::util::read_secret)
+            .transpose()?;
         Ok(Self {
             config,
             password,
+            sentinel_password,
             imds: wafi_http::client::Client::builder().no_proxy().build()?,
             token: tokio::sync::Mutex::new(None),
             conn: wafi_common::current::CurrentOption::empty(),
@@ -616,8 +628,10 @@ impl Shared {
     }
 
     /// Where to connect, with current credentials.
-    async fn target(&self) -> anyhow::Result<Target> {
-        let mut target = Target::parse(&self.config.url)?;
+    async fn target(&self) -> anyhow::Result<Endpoint> {
+        let mut endpoint = Endpoint::parse(&self.config.url)?;
+        endpoint.sentinel_password = self.sentinel_password.clone();
+        let target = &mut endpoint.target;
         if let Some(password) = &self.password {
             target.password = Some(password.clone());
         }
@@ -633,7 +647,7 @@ impl Shared {
             target.username = Some(object_id.clone());
             target.password = Some(token);
         }
-        Ok(target)
+        Ok(endpoint)
     }
 
     /// Whether connections must be renewed (token-based authentication).
@@ -651,7 +665,7 @@ impl Shared {
         if let Some(conn) = self.usable_connection() {
             return Ok(conn);
         }
-        let conn = Client::connect(
+        let conn = Client::discover(
             &self.target().await?,
             None,
             Duration::from_secs(5),
@@ -1071,7 +1085,7 @@ impl Shared {
 
     /// A pub/sub subscription to changes.
     pub async fn subscribe(&self) -> anyhow::Result<Subscription> {
-        Subscription::connect(
+        Subscription::discover(
             &self.target().await?,
             None,
             Duration::from_secs(5),
@@ -1107,6 +1121,7 @@ mod tests {
     fn shared() -> Shared {
         let config = RedisConfig {
             url: "redis://127.0.0.1:1".into(),
+            sentinel_password_file: None,
             password_file: None,
             managed_identity_object_id: None,
             managed_identity_client_id: None,
@@ -1193,6 +1208,7 @@ mod tests {
         let config = RedisConfig {
             url,
             password_file: password_file.as_ref().map(|f| f.to_path_buf()),
+            sentinel_password_file: None,
             managed_identity_object_id: None,
             managed_identity_client_id: None,
             key_prefix: format!("wafi-test-{}:", std::process::id()),
