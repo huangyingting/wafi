@@ -354,7 +354,7 @@ pub(super) async fn run(security: &Security, now: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::IpSet;
+    use crate::security::ipset::IpSet;
 
     fn item(kind: Kind, value: &str, few_reporters: bool) -> Item {
         Item {
