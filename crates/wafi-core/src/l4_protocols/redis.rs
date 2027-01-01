@@ -856,13 +856,15 @@ impl RedisInspector {
                 RedisReplySlot::EnterUnframed => {
                     self.reply_queue.pop_front();
                     self.upstream_unframed = true;
-                    if !self.upstream_buf.is_empty() {
-                        forward.put_slice(&self.upstream_buf.split());
-                    }
+                    // The refusals at this reply boundary, then whatever of
+                    // the unframed stream was read with it: however it came.
                     while let Some(slot) = self.reply_queue.pop_front() {
                         if let RedisReplySlot::Synthetic(err) = slot {
                             forward.put_slice(&err);
                         }
+                    }
+                    if !self.upstream_buf.is_empty() {
+                        forward.put_slice(&self.upstream_buf.split());
                     }
                     break;
                 }
@@ -1185,13 +1187,13 @@ impl ProtocolInspector for RedisInspector {
     fn on_upstream(&mut self, mut data: &[u8]) -> InspectAction {
         if self.passthrough || self.upstream_unframed {
             let mut forward = BytesMut::with_capacity(data.len() + self.upstream_buf.len());
-            if !self.upstream_buf.is_empty() {
-                forward.put_slice(&self.upstream_buf.split());
-            }
             while let Some(slot) = self.reply_queue.pop_front() {
                 if let RedisReplySlot::Synthetic(err) = slot {
                     forward.put_slice(&err);
                 }
+            }
+            if !self.upstream_buf.is_empty() {
+                forward.put_slice(&self.upstream_buf.split());
             }
             forward.put_slice(data);
             return InspectAction {
@@ -1353,6 +1355,27 @@ mod tests {
         sent.extend_from_slice(&insp.on_client(b"NG\r\n").forward);
         sent.extend_from_slice(&insp.on_client(b"QUIT\r\n").forward);
         assert_eq!(sent, b"SUBSCRIBE c\r\nPING\r\nQUIT\r\n");
+    }
+
+    #[test]
+    fn redis_refusals_keep_their_place_however_the_replies_arrive() {
+        let raw = ProtocolPolicy {
+            blocked_commands: vec!["FLUSHALL".into()],
+            ..Default::default()
+        };
+        let replies: &[u8] = b"$1\r\nv\r\n*1\r\n+subscribed\r\n";
+        let mut got = Vec::new();
+        for reads in [vec![replies], vec![&replies[..7], &replies[7..]]] {
+            let mut insp = inspector("redis-order", &raw);
+            insp.on_client(b"GET k\r\nSUBSCRIBE c\r\nFLUSHALL\r\n");
+            let mut out = Vec::new();
+            for read in reads {
+                out.extend_from_slice(&insp.on_upstream(read).forward);
+            }
+            got.push(out);
+        }
+        assert_eq!(got[0], got[1]);
+        assert!(got[0].starts_with(b"$1\r\nv\r\n-ERR command 'FLUSHALL'"));
     }
 
     #[test]
