@@ -1,6 +1,6 @@
-//! A site's `refusal_page`: a browser gets it, naming the request id, for a
-//! refusal of the gateway's; API clients and upstream responses are left as
-//! they are.
+//! A site's `refusal_page` and `error_page`: a browser gets them, naming the
+//! request id, for a refusal or a 502 to 504 of the gateway's; API clients
+//! and upstream responses are left as they are.
 
 use std::net::SocketAddr;
 
@@ -11,8 +11,8 @@ use wafi_core::config::Config;
 use wafi_core::public_router;
 use wafi_gateway::{Settings, build};
 
-/// Answers every request 403 with its own body.
-async fn upstream() -> SocketAddr {
+/// Answers every request with `status` and its own body.
+async fn upstream(status: &'static str) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -21,12 +21,12 @@ async fn upstream() -> SocketAddr {
             tokio::spawn(async move {
                 let mut buf = [0; 4096];
                 let _ = socket.read(&mut buf).await;
-                let _ = socket
-                    .write_all(
-                        b"HTTP/1.1 403 Forbidden\r\ncontent-length: 12\r\n\
-                          connection: close\r\n\r\nupstream 403",
-                    )
-                    .await;
+                let body = format!("upstream {}", &status[..3]);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
             });
         }
     });
@@ -34,9 +34,13 @@ async fn upstream() -> SocketAddr {
 }
 
 async fn get(addr: SocketAddr, path: &str, accept: &str) -> (u16, String, String) {
+    get_from("web.test", addr, path, accept).await
+}
+
+async fn get_from(host: &str, addr: SocketAddr, path: &str, accept: &str) -> (u16, String, String) {
     let response = reqwest::Client::new()
         .get(format!("http://{addr}{path}"))
-        .header("host", "web.test")
+        .header("host", host)
         .header("accept", accept)
         .send()
         .await
@@ -53,7 +57,7 @@ async fn get(addr: SocketAddr, path: &str, accept: &str) -> (u16, String, String
 #[tokio::test]
 async fn browsers_get_the_sites_page_for_refusals() {
     wafi_gateway::install();
-    let up = upstream().await;
+    let up = upstream("403 Forbidden").await;
     let dir = wafi_common::scratch::Scratch::dir("wafi-refusal-page");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -116,4 +120,71 @@ refusal_page = "{dir}/page.html"
     // The upstream's own 403 is not the gateway's refusal.
     let (status, _, body) = get(addr, "/page", "text/html").await;
     assert_eq!((status, body.as_str()), (403, "upstream 403"));
+}
+
+/// The gateway's own 502 (an upstream that cannot be reached) gets the
+/// site's `error_page`; an upstream's own 502 is its answer.
+#[tokio::test]
+async fn browsers_get_the_sites_page_for_the_gateways_errors() {
+    wafi_gateway::install();
+    // Bound, then closed: nothing listens there.
+    let gone = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let own = upstream("502 Bad Gateway").await;
+    let dir = wafi_common::scratch::Scratch::dir("wafi-error-page");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("page.html"),
+        "<h1>Back soon ({{status}})</h1><p>{{request_id}}</p>",
+    )
+    .unwrap();
+    let text = format!(
+        r#"
+admin_token_file = "/unused"
+keys_file = "/unused"
+
+[[sites]]
+name = "down"
+hosts = ["down.test"]
+kind = "proxy"
+upstreams = ["http://{gone}"]
+error_page = "{dir}/page.html"
+
+[[sites]]
+name = "own"
+hosts = ["own.test"]
+kind = "proxy"
+upstreams = ["http://{own}"]
+error_page = "{dir}/page.html"
+"#,
+        dir = dir.display(),
+    );
+    let config = Config::parse(&text).unwrap();
+    config.validate().unwrap();
+    let gw = build(Settings::from_config(config, KeyStore::from_entries(vec![])).unwrap()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = public_router(gw);
+    tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
+
+    let (status, content_type, body) = get_from("down.test", addr, "/", "text/html").await;
+    assert_eq!(
+        (status, content_type.as_str()),
+        (502, "text/html; charset=utf-8")
+    );
+    assert!(
+        body.starts_with("<h1>Back soon (502)</h1><p>req_"),
+        "{body}"
+    );
+    let (status, content_type, body) = get_from("down.test", addr, "/", "*/*").await;
+    assert_eq!(status, 502);
+    assert!(
+        content_type.starts_with("text/plain"),
+        "{content_type}: {body}"
+    );
+    let (status, _, body) = get_from("own.test", addr, "/", "text/html").await;
+    assert_eq!((status, body.as_str()), (502, "upstream 502"));
 }

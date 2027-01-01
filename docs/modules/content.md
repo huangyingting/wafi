@@ -368,15 +368,20 @@ On the way back the status from the trailers (or headers) becomes a last
 body frame marked as trailers, base64-encoded for the text variant. Only
 unary and server-streaming calls exist in gRPC-Web.
 
-### 5.6 Refusal pages
+### 5.6 Refusal and error pages
 
 `refusal_page` is an HTML file (at most 64 KiB, loaded at start) with
 `{{request_id}}` and `{{status}}` placeholders; values are HTML-escaped. It
 replaces the body of a response only when the gateway itself marked it as a
 security refusal (policy, WAF, response blocking, malware) and the client
 accepts `text/html`. The status and headers such as `Retry-After` stay, and
-`Cache-Control: no-store` is added. Upstream error pages and the gateway's
-proxy errors (502, 503, 504, 404, 413) are not replaced.
+`Cache-Control: no-store` is added.
+
+`error_page` (same format) does the same for a 502, 503 or 504 the gateway
+made because it could not answer, which the code marks where it makes it
+(`refusal::mark_failure`); a refusal with such a status gets it only without
+a `refusal_page`. An upstream's own response is never replaced, and the
+gateway's other errors (404, 413, ...) stay plain.
 
 ## 6. Configuration
 
@@ -393,7 +398,7 @@ proxy errors (502, 503, 504, 404, 413) are not replaced.
 | `compression.min_bytes`, `gzip_level`, `brotli_level`, `zstd_level` | 32, 6, 4, 3 |
 | `root`, `spa` | none, `false` |
 | `grpc`, `grpc_web` | `false` |
-| `refusal_page` | none |
+| `refusal_page`, `error_page` | none |
 
 Related: `edge.max_decompression_ratio` (64) and `edge.rss_soft_limit_bytes`
 (off). The cache is per site, not per route. Discovery cannot be used on
@@ -417,7 +422,8 @@ gRPC sites.
   `wafi-common/src/cache.rs` (the map), `coding.rs` (bombs and limits),
   `grpc.rs`, `grpc/web.rs`, `refusal.rs`.
 - Integration tests in `wafi-gateway/tests/it/`: `proxying.rs` (caching),
-  `grpc.rs`, `grpc_framing.rs`, `grpc_web.rs`, `refusal_page.rs`.
+  `grpc.rs`, `grpc_framing.rs`, `grpc_web.rs`, `refusal_page.rs` (both
+  pages).
 - Differential tests and benchmarks in `tools/compare` (the cache map
   against the `moka` crate, zstd against libzstd).
 - Fuzz targets: `zstd`, `codecs` (base64, used by gRPC-Web),

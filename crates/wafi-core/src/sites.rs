@@ -450,6 +450,18 @@ pub struct ProxyRoute {
     pub priority: crate::overload::Priority,
 }
 
+/// A site's page named by `setting`, read.
+fn page(
+    setting: &str,
+    path: &Option<std::path::PathBuf>,
+    site: &str,
+) -> anyhow::Result<Option<crate::refusal::Page>> {
+    path.as_deref()
+        .map(|path| crate::refusal::Page::load(setting, path))
+        .transpose()
+        .map_err(|e| e.context(format!("site {site}")))
+}
+
 #[inline]
 fn needs_route_normalization(path: &str) -> bool {
     let b = path.as_bytes();
@@ -664,6 +676,8 @@ pub struct Site {
     pub compression: crate::config::Compression,
     /// The page a browser gets for a security refusal.
     pub refusal_page: Option<crate::refusal::Page>,
+    /// The page a browser gets for the gateway's own 502, 503 or 504.
+    pub error_page: Option<crate::refusal::Page>,
     pub forward_auth: Option<crate::config::ForwardAuth>,
     /// Identity headers client requests keep (`trusted_identity_headers`,
     /// lowercase); the others are removed before forwarding
@@ -797,9 +811,9 @@ pub struct RoutedUri(pub wafi_http_types::Uri);
 pub struct Sites {
     by_host: HashMap<String, Arc<Site>>,
     default: Option<Arc<Site>>,
-    /// A site has a `refusal_page`: only then do refused requests need
+    /// A site has a `refusal_page` or `error_page`: only then do requests need
     /// looking at.
-    pub(crate) refusal_pages: bool,
+    pub(crate) pages: bool,
     /// A site takes gRPC-Web: only then is a request looked at for it.
     pub(crate) grpc_web: bool,
 }
@@ -1113,12 +1127,8 @@ impl Sites {
                 routes,
                 compress: site.compress,
                 compression: site.compression.unwrap_or_default(),
-                refusal_page: site
-                    .refusal_page
-                    .as_deref()
-                    .map(crate::refusal::Page::load)
-                    .transpose()
-                    .map_err(|e| e.context(format!("site {}", site.name)))?,
+                refusal_page: page("refusal_page", &site.refusal_page, &site.name)?,
+                error_page: page("error_page", &site.error_page, &site.name)?,
                 forward_auth: site.forward_auth.clone(),
                 trusted_identity_headers: site
                     .trusted_identity_headers
@@ -1149,12 +1159,15 @@ impl Sites {
                 by_host.insert(host, runtime.clone());
             }
         }
-        let refusal_pages = config.sites.iter().any(|s| s.refusal_page.is_some());
+        let pages = config
+            .sites
+            .iter()
+            .any(|s| s.refusal_page.is_some() || s.error_page.is_some());
         let grpc_web = config.sites.iter().any(|s| s.grpc && s.grpc_web);
         Ok(Self {
             by_host,
             default,
-            refusal_pages,
+            pages,
             grpc_web,
         })
     }

@@ -58,6 +58,10 @@ pub struct Site {
     /// `text/html`, instead of the plain text of a security refusal;
     /// `{{request_id}}` and `{{status}}` are filled in.
     pub refusal_page: Option<PathBuf>,
+    /// Proxy and static sites: the same for a 502, 503 or 504 the gateway
+    /// made itself (an upstream unreachable or too slow, load shed), never
+    /// for an upstream's own response.
+    pub error_page: Option<PathBuf>,
     /// Proxy sites: probe every upstream; failing ones get no traffic.
     /// Routes may set their own.
     pub health_check: Option<HealthCheck>,

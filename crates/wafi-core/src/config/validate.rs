@@ -611,8 +611,8 @@ impl Config {
             );
         }
         ensure!(
-            web || site.refusal_page.is_none(),
-            "refusal_page is for proxy and static sites"
+            web || (site.refusal_page.is_none() && site.error_page.is_none()),
+            "refusal_page and error_page are for proxy and static sites"
         );
         if let Some(check) = &site.health_check {
             ensure!(kind == SiteKind::PROXY, "health_check is for proxy sites");
@@ -723,6 +723,7 @@ fn validate_tap_site(site: &Site) -> anyhow::Result<()> {
             && !site.compress
             && site.compression.is_none()
             && site.refusal_page.is_none()
+            && site.error_page.is_none()
             && !site.grpc
             && !site.grpc_web
             && site.health_check.is_none()

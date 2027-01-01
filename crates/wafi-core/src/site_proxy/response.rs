@@ -166,14 +166,16 @@ async fn api_response_fail_closed(
     if status_code == StatusCode::SERVICE_UNAVAILABLE {
         return shed_503(1, json_error);
     }
-    (
-        status_code,
-        wafi_http::router::Json(wafi_common::json!({
-            "error": json_error,
-            "kind": json_kind,
-        })),
+    crate::refusal::mark_failure(
+        (
+            status_code,
+            wafi_http::router::Json(wafi_common::json!({
+                "error": json_error,
+                "kind": json_kind,
+            })),
+        )
+            .into_response(),
     )
-        .into_response()
 }
 
 /// Unified bounded API response inspection (#82 sensitive data + excessive data

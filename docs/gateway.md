@@ -780,6 +780,7 @@ compress = true               # zstd/br/gzip for clients that accept it (off by 
 early_hints = true            # pass the upstream's 103 `Link` preloads to HTTP/2 and HTTP/3 clients (off by default)
 # compression = { min_bytes = 1024, gzip_level = 6, brotli_level = 4, zstd_level = 3 }
 # refusal_page = "/etc/wafi/pages/refused.html"   # for browsers, instead of plain-text refusals
+# error_page = "/etc/wafi/pages/down.html"        # the same for the gateway's own 502, 503 and 504
 health_check = { path = "/healthz", interval_secs = 10, timeout_ms = 2000, fails = 2, passes = 2 }
 # path_case = "insensitive"   # the upstreams ignore case (IIS); default "sensitive"
 # priority = "low"            # shed first under load ([edge.overload]); a route may set its own
@@ -983,9 +984,10 @@ Proxy behaviour:
   WOFF). A compressed response's strong `ETag` is made weak, as nginx does,
   so a client cannot resume it with ranges of the uncompressed file; an
   application that wants strong tags back in `If-Match` must send
-  `no-transform` or be left uncompressed. It is off by default, as in Caddy and nginx: compressing pages that
-  mix secrets with reflected input can leak them through response sizes
-  (BREACH). `compression = { ... }` sets the smallest body compressed
+  `no-transform` or be left uncompressed. It is off by default, as in Caddy
+  and nginx: compressing pages that mix secrets with reflected input can
+  leak them through response sizes (BREACH). `compression = { ... }` sets
+  the smallest body compressed
   (`min_bytes`, 32) and the levels (`gzip_level` 1-9, default 6;
   `brotli_level` 0-11, default 4; `zstd_level` 1-19, default 3): higher
   levels cost much more CPU per byte (brotli 11 and zstd 19 are for
@@ -1001,6 +1003,12 @@ status. Any other `{{name}}` is a configuration error. Status and headers
 `text/html` get it (pages loading, not `fetch` or API clients); upstream
 responses, including their errors, are never replaced, and the browser
 challenge keeps its own page.
+
+**Error pages.** `error_page` is the same kind of file for a 502, 503 or 504
+the gateway made itself: no upstream reachable or one too slow, a circuit or
+bulkhead limit, load shedding, a service the gateway needs being down. An
+upstream's own response is never replaced, and a security refusal gets
+`refusal_page` when the site has one.
 
 **gRPC.** Proxy sites with `grpc = true` forward gRPC calls (requests
 with `content-type: application/grpc`):

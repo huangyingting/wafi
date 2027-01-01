@@ -86,12 +86,14 @@ where
                     .bulkhead_rejected
                     .with_label_values(&[site.name.as_str(), "memory"])
                     .inc();
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    [(header::RETRY_AFTER, "1")],
-                    "gateway body buffer capacity reached",
-                )
-                    .into_response();
+                return crate::refusal::mark_failure(
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [(header::RETRY_AFTER, "1")],
+                        "gateway body buffer capacity reached",
+                    )
+                        .into_response(),
+                );
             }
             Err(_) => {
                 return (

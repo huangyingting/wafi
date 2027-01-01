@@ -57,12 +57,16 @@ use response::{
 use websocket::{MessageInspection, decode_offload_cost, websocket};
 
 fn status(code: StatusCode, text: &'static str) -> Response {
-    (
+    let response = (
         code,
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
         text,
     )
-        .into_response()
+        .into_response();
+    if crate::refusal::unavailable(code) {
+        return crate::refusal::mark_failure(response);
+    }
+    response
 }
 
 fn shed_503(retry_after_secs: u64, text: &'static str) -> Response {

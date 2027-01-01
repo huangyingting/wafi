@@ -1,16 +1,17 @@
-//! A site's own page for security refusals (`refusal_page`): an operator's
-//! HTML file, served to a browser (`Accept: text/html`) instead of the
-//! refusal's plain text, with `{{request_id}}` (the id in the logs) and
-//! `{{status}}` filled in. Status and headers (`Retry-After`) stay; upstream
-//! responses are never replaced, only what the gateway marked as its own
-//! refusal.
+//! A site's own pages for the gateway's own error answers, served to a
+//! browser (`Accept: text/html`) instead of the plain text, with
+//! `{{request_id}}` (the id in the logs) and `{{status}}` filled in:
+//! `refusal_page` for security refusals, `error_page` for a 502, 503 or 504
+//! the gateway made (an upstream unreachable or too slow, load shed).
+//! Status and headers (`Retry-After`) stay; upstream responses are never
+//! replaced, only what the gateway marked as its own.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, bail, ensure};
 use wafi_http::router::{Request, Response};
-use wafi_http_types::{HeaderMap, HeaderValue, header};
+use wafi_http_types::{HeaderMap, HeaderValue, StatusCode, header};
 
 use crate::site_rules::RequestId;
 
@@ -28,8 +29,9 @@ enum Part {
 pub struct Page(Arc<[Part]>);
 
 impl Page {
-    pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let at = || format!("refusal_page {}", path.display());
+    /// `setting` names the configuration key in errors.
+    pub fn load(setting: &str, path: &Path) -> anyhow::Result<Self> {
+        let at = || format!("{setting} {}", path.display());
         let meta = std::fs::metadata(path).with_context(at)?;
         ensure!(
             meta.is_file() && meta.len() <= MAX_PAGE,
@@ -105,6 +107,20 @@ pub(crate) fn mark(mut response: Response) -> Response {
     response
 }
 
+/// Marks a 502, 503 or 504 the gateway made because it could not answer.
+#[derive(Clone, Copy)]
+struct Failure;
+
+pub(crate) fn mark_failure(mut response: Response) -> Response {
+    response.extensions_mut().insert(Failure);
+    response
+}
+
+/// The statuses `error_page` stands for.
+pub(crate) fn unavailable(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 502..=504)
+}
+
 /// Whether `Accept` names HTML: a browser loading a page.
 fn takes_html(headers: &HeaderMap) -> bool {
     headers.get_all(header::ACCEPT).iter().any(|value| {
@@ -120,21 +136,25 @@ fn takes_html(headers: &HeaderMap) -> bool {
     })
 }
 
-/// The page for one request's refusal.
+/// The pages for one request's answer.
 pub(crate) struct Branding {
-    page: Page,
+    refusal: Option<Page>,
+    error: Option<Page>,
     request_id: Arc<str>,
 }
 
-/// Before the guard: whether this request's refusal gets its site's page.
+/// Before the guard: whether this request's answer may get its site's page.
 /// It is given its request id if it has none, so that the page and the
 /// logs name the same one.
 pub(crate) fn prepare(sites: &crate::sites::Sites, req: &mut Request) -> Option<Branding> {
-    if !sites.refusal_pages || !takes_html(req.headers()) {
+    if !sites.pages || !takes_html(req.headers()) {
         return None;
     }
     let site = sites.find(crate::sites::request_host(req).as_deref())?;
-    let page = site.refusal_page.clone()?;
+    if site.refusal_page.is_none() && site.error_page.is_none() {
+        return None;
+    }
+    let (refusal, error) = (site.refusal_page.clone(), site.error_page.clone());
     let request_id = match req.extensions().get::<RequestId>() {
         Some(id) => id.0.clone(),
         None => {
@@ -143,24 +163,39 @@ pub(crate) fn prepare(sites: &crate::sites::Sites, req: &mut Request) -> Option<
             id
         }
     };
-    Some(Branding { page, request_id })
+    Some(Branding {
+        refusal,
+        error,
+        request_id,
+    })
 }
 
 impl Branding {
-    /// `response`, with the page as its body if it is a refusal of the
-    /// gateway's that is not a page already (the browser challenge).
+    /// `response`, with a page as its body if it is an error answer of the
+    /// gateway's that is not a page already (the browser challenge). A
+    /// refusal gets `refusal_page`; otherwise a 502 to 504 of the
+    /// gateway's gets `error_page`.
     pub(crate) fn apply(self, mut response: Response) -> Response {
         let status = response.status();
-        if response.extensions().get::<Refusal>().is_none()
-            || !(status.is_client_error() || status.is_server_error())
-            || response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .is_some_and(|t| t.as_bytes().starts_with(b"text/html"))
+        let refused = response.extensions().get::<Refusal>().is_some();
+        let failed = response.extensions().get::<Failure>().is_some();
+        let page = match (self.refusal, self.error) {
+            (Some(page), _)
+                if refused && (status.is_client_error() || status.is_server_error()) =>
+            {
+                page
+            }
+            (_, Some(page)) if (refused || failed) && unavailable(status) => page,
+            _ => return response,
+        };
+        if response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|t| t.as_bytes().starts_with(b"text/html"))
         {
             return response;
         }
-        let body = self.page.render(&self.request_id, status.as_u16());
+        let body = page.render(&self.request_id, status.as_u16());
         let headers = response.headers_mut();
         headers.remove(header::CONTENT_LENGTH);
         headers.remove(header::CONTENT_ENCODING);
@@ -192,12 +227,48 @@ mod tests {
         assert!(Page::parse("{{requestid}}").is_err());
     }
 
+    #[tokio::test]
+    async fn the_gateways_own_502_to_504_get_the_error_page() {
+        let refusal = Page::parse("refused").unwrap();
+        let error = Page::parse("down {{status}}").unwrap();
+        let shown = async |both: bool, response: Response| {
+            let branding = Branding {
+                refusal: both.then(|| refusal.clone()),
+                error: Some(error.clone()),
+                request_id: "r1".into(),
+            };
+            let body = branding.apply(response).into_body();
+            let body = wafi_http::body::to_bytes(body, 1 << 10).await.unwrap();
+            String::from_utf8(body.to_vec()).unwrap()
+        };
+        let plain = |status: u16| {
+            let mut r = Response::new(wafi_http::Body::from("plain"));
+            *r.status_mut() = StatusCode::from_u16(status).unwrap();
+            r
+        };
+        for status in [502, 503, 504] {
+            let failed = shown(true, mark_failure(plain(status))).await;
+            assert_eq!(failed, format!("down {status}"));
+            // A refusal with such a status is still one, if there is a page.
+            assert_eq!(shown(true, mark(plain(status))).await, "refused");
+            assert_eq!(
+                shown(false, mark(plain(status))).await,
+                format!("down {status}")
+            );
+            // An upstream's own answer is left as it is.
+            assert_eq!(shown(true, plain(status)).await, "plain");
+        }
+        assert_eq!(shown(true, mark_failure(plain(500))).await, "plain");
+        assert_eq!(shown(false, mark(plain(403))).await, "plain");
+    }
+
     #[test]
     fn only_marked_refusals_are_replaced_and_only_for_browsers() {
         let page = Page::parse("id={{request_id}}").unwrap();
         let apply = |response: Response| {
             let branding = Branding {
-                page: page.clone(),
+                refusal: Some(page.clone()),
+                error: None,
                 request_id: "r1".into(),
             };
             branding.apply(response)
