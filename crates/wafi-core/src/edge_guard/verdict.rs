@@ -61,7 +61,11 @@ pub async fn waf_verdict(
     let ip = ctx.ip;
     let shown = app.security.audit.redacted_path(uri.path());
     let path = truncate_str(&shown, 200);
-    tracing::warn!(%ip, site = ?ctx.site, mode = mode.as_str(), rules = %rules, path = %path, request_id = %ctx.request_id, "WAF match");
+    let found = (!verdict.findings.is_empty()).then(|| {
+        let list: Vec<String> = verdict.findings.iter().map(ToString::to_string).collect();
+        app.security.audit.redacted_text(list.join("; "))
+    });
+    tracing::warn!(%ip, site = ?ctx.site, mode = mode.as_str(), rules = %rules, findings = found.as_deref(), path = %path, request_id = %ctx.request_id, "WAF match");
     let block = mode == Mode::Block && !verdict.challenge;
     let passed = mode == Mode::Block && verdict.challenge && cleared(app, ctx, headers);
     let challenged = mode == Mode::Block && verdict.challenge && !passed;
@@ -69,13 +73,37 @@ pub async fn waf_verdict(
         .map(|s| &*s.site)
         .or(ctx.site.as_deref())
         .unwrap_or(ctx.host.as_str());
-    for rule in &verdict.rules {
-        let variables: Vec<&str> = verdict
+    // The semantic rules that found something are counted with the
+    // verdict's: a suggestion excludes their findings' classes.
+    let inspections = verdict
+        .findings
+        .iter()
+        .map(|f| &f.rule)
+        .filter(|rule| !verdict.rules.contains(rule));
+    let mut counted: Vec<&String> = verdict.rules.iter().collect();
+    for rule in inspections {
+        if !counted.contains(&rule) {
+            counted.push(rule);
+        }
+    }
+    for rule in counted {
+        let mut variables: Vec<&str> = verdict
             .variables
             .iter()
             .filter(|(r, _)| r == rule)
             .map(|(_, v)| v.as_str())
             .collect();
+        let classes: Vec<(&str, &str)> = verdict
+            .findings
+            .iter()
+            .filter(|f| &f.rule == rule)
+            .map(|f| (f.variable.as_str(), f.class))
+            .collect();
+        for &(variable, _) in &classes {
+            if !variables.contains(&variable) {
+                variables.push(variable);
+            }
+        }
         app.security.rule_stats.record(
             "waf",
             rule,
@@ -86,6 +114,7 @@ pub async fn waf_verdict(
                 blocked: block,
                 request_id: &ctx.request_id,
                 variables: &variables,
+                classes: &classes,
             },
         );
     }
@@ -110,6 +139,7 @@ pub async fn waf_verdict(
         event = event.detail("challenge passed");
     }
     event.waf_rules = verdict.rules.clone();
+    event.waf_findings = verdict.findings.clone();
     if let Some(scope) = scope {
         event.route = scope.route.as_deref().map(str::to_string);
         event.site = Some(scope.site.to_string());

@@ -1,12 +1,14 @@
 //! Rule hit statistics and WAF exclusion suggestions: the loop that turns
 //! false positives into tuning. Every WAF rule and policy rule that matches
 //! is counted (blocked or only detected), with the sites, paths and — for
-//! CRS rules — the variables it matched, and a few request IDs to look up.
-//! Hits grouped by rule, site, route and variable become exclusions to
+//! CRS and semantic rules — the variables it matched, and a few request IDs
+//! to look up.
+//! Hits grouped by site, route and variable become exclusions (by rule ID, a
+//! semantic finding's by its attack class) to
 //! paste into the policy (`[[sites.<name>.waf.exclusions]]`, or the
 //! route's: an exclusion for some paths is the route's that serves them).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use wafi_common::json;
 use wafi_common::json::Value;
@@ -19,6 +21,14 @@ const SAMPLES: usize = 5;
 type Place = (String, String, String);
 
 #[derive(Default)]
+struct Seen {
+    hits: u64,
+    paths: BTreeMap<String, u64>,
+    /// The attack classes of semantic findings there.
+    classes: BTreeSet<&'static str>,
+}
+
+#[derive(Default)]
 struct Entry {
     hits: u64,
     blocked: u64,
@@ -27,8 +37,8 @@ struct Entry {
     sites: BTreeMap<String, u64>,
     paths: BTreeMap<String, u64>,
     variables: BTreeMap<String, u64>,
-    /// (site, route, variable) for suggestions, with the paths seen.
-    places: BTreeMap<Place, (u64, BTreeMap<String, u64>)>,
+    /// (site, route, variable) for suggestions.
+    places: BTreeMap<Place, Seen>,
     samples: VecDeque<String>,
 }
 
@@ -59,8 +69,10 @@ pub struct Hit<'a> {
     pub path: &'a str,
     pub blocked: bool,
     pub request_id: &'a str,
-    /// Variables matched (CRS rules).
+    /// Variables matched (CRS and semantic rules).
     pub variables: &'a [&'a str],
+    /// The attack class of each semantic finding: variable, tag.
+    pub classes: &'a [(&'a str, &'static str)],
 }
 
 #[derive(Default)]
@@ -94,13 +106,18 @@ impl RuleStats {
                 hit.route.unwrap_or_default().to_string(),
                 variable.to_string(),
             );
-            if let Some((n, paths)) = e.places.get_mut(&place) {
-                *n += 1;
-                count(paths, path);
-            } else if e.places.len() < KEEP * 4 {
-                e.places
-                    .insert(place, (1, BTreeMap::from([(path.to_string(), 1)])));
+            if e.places.len() >= KEEP * 4 && !e.places.contains_key(&place) {
+                continue;
             }
+            let seen = e.places.entry(place).or_default();
+            seen.hits += 1;
+            count(&mut seen.paths, path);
+            seen.classes.extend(
+                hit.classes
+                    .iter()
+                    .filter(|(found, _)| found == variable)
+                    .map(|(_, class)| *class),
+            );
         }
         if !hit.request_id.is_empty() {
             if e.samples.len() == SAMPLES {
@@ -139,51 +156,74 @@ impl RuleStats {
     /// to paste into the policy if those hits are false positives — the
     /// route's where the hits came through one, else the site's.
     pub fn suggestions(&self, site: Option<&str>) -> Vec<Value> {
-        // (site, route, variable) -> (rules, hits, paths)
-        type Group = (Vec<String>, u64, BTreeMap<String, u64>);
-        let mut groups: BTreeMap<(String, String, String), Group> = BTreeMap::new();
+        #[derive(Default)]
+        struct Group {
+            rules: Vec<String>,
+            tags: BTreeSet<&'static str>,
+            hits: u64,
+            paths: BTreeMap<String, u64>,
+        }
+        let mut groups: BTreeMap<Place, Group> = BTreeMap::new();
         for e in self.rules.iter() {
             let ((kind, rule), v) = (e.key(), e.value());
             if kind != "waf" {
                 continue;
             }
-            for ((s, route, variable), (n, paths)) in &v.places {
-                if site.is_some_and(|wanted| wanted != s) {
+            for (place @ (s, _, variable), seen) in &v.places {
+                // A name the client chose that no exclusion can name (a
+                // quote, a space) is not offered, nor written into TOML.
+                if site.is_some_and(|wanted| wanted != s)
+                    || super::waf_tuning::target(variable).is_err()
+                {
                     continue;
                 }
-                let group = groups
-                    .entry((s.clone(), route.clone(), variable.clone()))
-                    .or_default();
-                if !group.0.contains(rule) {
-                    group.0.push(rule.clone());
+                let group = groups.entry(place.clone()).or_default();
+                // Excluding a semantic inspection rule would turn every
+                // language off: its finding's class is enough.
+                if !seen.classes.is_empty() {
+                    group.tags.extend(&seen.classes);
+                } else if !group.rules.contains(rule) {
+                    group.rules.push(rule.clone());
                 }
-                group.1 += n;
-                for (path, n) in paths {
-                    *group.2.entry(path.clone()).or_default() += n;
+                group.hits += seen.hits;
+                for (path, n) in &seen.paths {
+                    *group.paths.entry(path.clone()).or_default() += n;
                 }
             }
         }
         let mut out: Vec<Value> = groups
             .into_iter()
-            .map(|((site, route, variable), (mut rules, hits, paths))| {
-                rules.sort();
-                let quoted: Vec<String> = rules.iter().map(|r| format!("\"{r}\"")).collect();
+            .map(|((site, route, variable), mut group)| {
+                group.rules.sort();
+                let list = |names: &mut dyn Iterator<Item = &str>| {
+                    names
+                        .map(|name| format!("\"{name}\""))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
                 let at = if route.is_empty() {
                     format!("sites.{site}")
                 } else {
                     format!("sites.{site}.routes.{route:?}")
                 };
-                let toml = format!(
-                    "[[{at}.waf.exclusions]]\nrules = [{}]\ntarget = \"{variable}\"\n",
-                    quoted.join(", ")
-                );
+                let mut toml = format!("[[{at}.waf.exclusions]]\n");
+                if !group.rules.is_empty() {
+                    let rules = list(&mut group.rules.iter().map(String::as_str));
+                    toml.push_str(&format!("rules = [{rules}]\n"));
+                }
+                if !group.tags.is_empty() {
+                    let tags = list(&mut group.tags.iter().copied());
+                    toml.push_str(&format!("tags = [{tags}]\n"));
+                }
+                toml.push_str(&format!("target = \"{variable}\"\n"));
                 json!({
                     "site": site,
                     "route": (!route.is_empty()).then_some(route),
-                    "paths": top(&paths),
+                    "paths": top(&group.paths),
                     "variable": variable,
-                    "rules": rules,
-                    "hits": hits,
+                    "rules": group.rules,
+                    "tags": group.tags.iter().copied().collect::<Vec<_>>(),
+                    "hits": group.hits,
                     "toml": toml,
                 })
             })
@@ -210,6 +250,7 @@ mod tests {
                 blocked: true,
                 request_id: "r1",
                 variables: &["ARGS:q"],
+                classes: &[],
             },
         );
         for listed in [
@@ -235,6 +276,7 @@ mod tests {
                     blocked: i == 0,
                     request_id: &format!("req_{i}"),
                     variables: &["ARGS:q"],
+                    classes: &[],
                 },
             );
         }
@@ -248,6 +290,7 @@ mod tests {
                 blocked: false,
                 request_id: "req_9",
                 variables: &["ARGS:q"],
+                classes: &[],
             },
         );
         stats.record(
@@ -260,6 +303,7 @@ mod tests {
                 blocked: true,
                 request_id: "",
                 variables: &[],
+                classes: &[],
             },
         );
         stats.record(
@@ -272,6 +316,7 @@ mod tests {
                 blocked: true,
                 request_id: "",
                 variables: &["ARGS:html"],
+                classes: &[],
             },
         );
         let list = stats.list();

@@ -124,6 +124,61 @@ pub struct Verdict {
     /// What each rule matched, where its log data says (CRS: `... found
     /// within ARGS:comment: ...`): rule, variable.
     pub variables: Vec<(String, String)>,
+    /// What the semantic rules found.
+    pub findings: Vec<Finding>,
+}
+
+/// A semantic finding of a verdict: where and what, without the value.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Finding {
+    /// The inspection rule.
+    pub rule: String,
+    /// The variable, as `ARGS:html`; the client names it.
+    pub variable: String,
+    pub construct: String,
+    pub language: &'static str,
+    /// The tag an exclusion of this finding names (`attack-xss`).
+    pub class: &'static str,
+    /// The decoding steps to the construct, empty when it was as sent.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub decode: String,
+}
+
+impl Finding {
+    fn of(finding: &wafi_modsec::engine::SemanticFinding) -> Self {
+        let mut variable: String = finding
+            .variable
+            .chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect();
+        variable.truncate(variable.floor_char_boundary(200));
+        Self {
+            rule: finding.rule_id.clone().unwrap_or_default(),
+            variable,
+            construct: finding.construct.clone(),
+            language: finding.language,
+            class: finding.class,
+            decode: finding.decode.clone(),
+        }
+    }
+}
+
+/// `ARGS:html xss.script_tag (xss, url)`: findings as a log line names them.
+impl std::fmt::Display for Finding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            variable,
+            construct,
+            language,
+            decode,
+            ..
+        } = self;
+        write!(f, "{variable} {construct} ({language}")?;
+        if !decode.is_empty() {
+            write!(f, ", decoded {decode}")?;
+        }
+        f.write_str(")")
+    }
 }
 
 /// The variable a CRS rule's log data names (`found within ARGS:q:`).
@@ -316,6 +371,7 @@ fn engine_error(error: &str) -> Verdict {
         status: 403,
         rules: vec![ENGINE_ERROR.to_string()],
         variables: Vec::new(),
+        findings: Vec::new(),
     }
 }
 
@@ -598,7 +654,7 @@ impl Waf {
     }
 
     fn verdict(&self, tx: &wafi_modsec::engine::Transaction) -> Option<Verdict> {
-        self.verdict_since(tx, 0, 0)
+        self.verdict_since(tx, 0, 0, 0)
     }
 
     /// The verdict of a transaction's last phase: its intervention, else a
@@ -611,6 +667,7 @@ impl Waf {
         tx: &wafi_modsec::engine::Transaction,
         msg_start: usize,
         matched_start: usize,
+        finding_start: usize,
     ) -> Option<Verdict> {
         let passed = tx.intervention().is_none();
         let actions: Vec<(&str, RuleAction)> = tx.rule_actions_since(matched_start).collect();
@@ -671,6 +728,10 @@ impl Waf {
             status: if status >= 400 { status } else { 403 },
             rules,
             variables,
+            findings: tx.findings()[finding_start..]
+                .iter()
+                .map(Finding::of)
+                .collect(),
         })
     }
 
@@ -852,6 +913,7 @@ impl Waf {
             tx.clear_intervention();
             let msg_start = tx.messages().len();
             let matched_start = tx.matched_rule_ids(0).count();
+            let finding_start = tx.findings().len();
             tx.set_response_status(status, head.version);
             for (name, value) in headers {
                 tx.add_response_header_bytes(name.as_str().as_bytes(), value.as_bytes())
@@ -859,11 +921,11 @@ impl Waf {
             }
             tx.process_response_headers().map_err(|e| e.to_string())?;
             if tx.intervention().is_some() {
-                return Ok(self.verdict_since(&tx, msg_start, matched_start));
+                return Ok(self.verdict_since(&tx, msg_start, matched_start, finding_start));
             }
             tx.append_response_body(body).map_err(|e| e.to_string())?;
             tx.process_response_body().map_err(|e| e.to_string())?;
-            Ok(self.verdict_since(&tx, msg_start, matched_start))
+            Ok(self.verdict_since(&tx, msg_start, matched_start, finding_start))
         });
         match result {
             // A response has no one to challenge: a `challenge` rule
@@ -1864,6 +1926,7 @@ mod tests {
             status: 403,
             rules: vec![ENGINE_ERROR.to_string()],
             variables: Vec::new(),
+            findings: Vec::new(),
         });
         assert_eq!(waf.check_body_with(&req, body, &known), None);
         assert_eq!(waf.check_body_with(&req, body, &unknown), refused);

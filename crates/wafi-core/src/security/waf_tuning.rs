@@ -287,7 +287,7 @@ fn conditions(methods: &[String], ips: &[String]) -> anyhow::Result<Vec<(&'stati
     Ok(out)
 }
 
-fn target(spec: &str) -> anyhow::Result<&str> {
+pub(super) fn target(spec: &str) -> anyhow::Result<&str> {
     ensure!(
         !spec.is_empty()
             && spec
@@ -1580,6 +1580,72 @@ mod tests {
         assert!(!v.challenge && !v.detect_only, "{v:?}");
         let v = get("rpc", format!("q={SQLI}"));
         assert!(refused(&v), "{v:?}");
+    }
+
+    /// A semantic refusal names where and what it found, and the suggested
+    /// exclusion lifts it.
+    #[tokio::test]
+    async fn semantic_refusals_are_evidenced_and_suggested() {
+        let config = config(true);
+        let (waf, _) = waf_for(&config, "");
+        let app_scope = scope("app", None);
+        let uri = "/?html=%3Cscript%3Ealert(1)%3C%2Fscript%3E&a%22b=%3Cscript%3E1%3C%2Fscript%3E";
+        let v = verdict(&waf, Some(&app_scope), "GET", uri, None, b"").unwrap();
+        assert!(refused(&Some(v.clone())), "{v:?}");
+        let found = v
+            .findings
+            .iter()
+            .find(|f| f.variable == "ARGS:html")
+            .unwrap();
+        assert_eq!(
+            (found.rule.as_str(), found.language, found.class),
+            ("210002", "xss", "attack-xss")
+        );
+        assert!(found.construct.starts_with("xss."), "{found:?}");
+        assert!(found.to_string().starts_with("ARGS:html xss."), "{found}");
+
+        let gateway = crate::App::new(crate::config::Config::default(), "admin".into()).unwrap();
+        let ctx = crate::security::RequestContext {
+            ip: "198.51.100.7".parse().unwrap(),
+            host: "app.example.com".into(),
+            ..Default::default()
+        };
+        let parsed: wafi_http_types::Uri = uri.parse().unwrap();
+        let headers = HeaderMap::new();
+        crate::edge_guard::waf_verdict(
+            &gateway,
+            &ctx,
+            (Mode::Block, Some(&app_scope)),
+            &v,
+            ("GET", &parsed, &headers),
+            "test",
+        )
+        .await;
+        let suggestions = gateway.security.rule_stats.suggestions(Some("app"));
+        // A name no exclusion can hold is not written into a suggestion.
+        assert!(
+            suggestions.iter().all(|s| s["variable"] != "ARGS:a\"b"),
+            "{suggestions:?}"
+        );
+        let toml = suggestions
+            .iter()
+            .find(|s| s["variable"] == "ARGS:html")
+            .and_then(|s| s["toml"].as_str())
+            .unwrap();
+        assert!(toml.contains("tags = [\"attack-xss\"]"), "{toml}");
+        assert!(!toml.contains("210002"), "{toml}");
+        let (waf, _) = waf_for(&config, toml);
+        assert_eq!(
+            verdict(
+                &waf,
+                Some(&app_scope),
+                "GET",
+                "/?html=%3Cscript%3Ealert(1)%3C%2Fscript%3E",
+                None,
+                b""
+            ),
+            None
+        );
     }
 
     /// Scopes whose WAF settings are the same share a preset, whatever

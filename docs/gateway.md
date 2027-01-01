@@ -5123,10 +5123,23 @@ a site's `api.openapi` and `api.grpc.descriptor_set`), send a
 or change `antivirus.clamd` or an extension's endpoints and files: those
 are the host's to set, in the file.
 
+**Semantic findings.** The event of a verdict with semantic findings, and
+its `WAF match` log line, name where and what was found, never the value:
+
+```json
+"waf_findings": [{ "rule": "210002", "variable": "ARGS:html",
+  "construct": "xss.script_tag", "language": "xss", "class": "attack-xss" }]
+```
+
+`decode` is added when the construct was found after decoding. A transaction
+keeps at most eight findings.
+
 **False positives.** Every WAF and policy rule that matches is counted:
-blocked or detected, sites, paths, the variables CRS rules matched, sample
-request IDs (`GET /admin/v1/security/rules/stats`). Hits grouped by rule,
-site, path and variable become exclusions to publish
+blocked or detected, sites, paths, the variables CRS and semantic rules
+matched, sample request IDs (`GET /admin/v1/security/rules/stats`). Hits
+grouped by site, route and variable become exclusions to publish (a semantic
+finding's by its attack class, as `tags`; a variable whose name the client
+chose and no exclusion can hold is left out)
 (`GET /admin/v1/security/waf/suggestions?site=...`, each with its TOML). A
 rule tried as `dry_run = true` is turned on with
 `POST /admin/v1/security/rules/{name}/promote` (a new version, the rest of
@@ -5338,7 +5351,7 @@ per gateway instance; for chat or paging tools, have the receiver reshape
 them.
 
 The Azure Monitor table needs the event's columns (`TimeGenerated`,
-`action`, `source`, `rule`, `waf_rules`, `status`, `client_ip`, `country`,
+`action`, `source`, `rule`, `waf_rules`, `waf_findings`, `status`, `client_ip`, `country`,
 `asn`, `site`, `host`, `method`, `path`, `query`, `user_agent`, `ja4`,
 `headers`, `detail`, `request_id`) in the DCR stream declaration.
 

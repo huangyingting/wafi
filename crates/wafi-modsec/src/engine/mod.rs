@@ -33,7 +33,7 @@ pub mod transaction;
 mod values;
 
 pub use control::{CtlDirective, RuleAction, TransactionControls};
-pub use finding_classes::is_finding_class;
+pub use finding_classes::{is_finding_class, SemanticFinding};
 pub use intervention::{Intervention, RuleMessage};
 pub use ruleset::{CompiledRuleset, DeadRule, Rules};
 pub use transaction::{SetVarChange, SetVarEffect, Transaction};

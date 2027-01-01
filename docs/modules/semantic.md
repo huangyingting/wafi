@@ -351,10 +351,9 @@ parameter, on the route that needs it (docs/gateway.md, "Attack classes";
   record them.
 - The semantic rules' messages carry the construct, language, tier, decode
   path and snippet. Callers of the engine can read them, and ModSecurity's
-  audit log records them; the gateway's own logs and events keep only the
-  rule ids. To see the construct for a suspect request, run it through the
-  engine CLI, `wafi-modsec test -r crates/wafi-core/waf/semantic.conf`, whose
-  output includes the refusal message.
+  audit log records them. The gateway's `WAF match` log and security events
+  name the variable, construct, language and decode path of each finding
+  (`Transaction::findings`), without the value.
 - `wafi_gateway_waf_rule_matches_total{rule}` counts refusals and records by
   rule, so `210004`, `210005` and `210101` to `210104` show the semantic
   verdicts.
@@ -386,7 +385,7 @@ attacks detected with 0.37% false positives on the hard benign slice; see [evalu
 | regex signatures | OWASP CRS and most commercial signature sets | kept beside the semantic rules for classes not parsed |
 | machine learning | Cloudflare attack score, open-appsec and others score requests with models | none (deferred) |
 | decoding | most WAFs run configured transformations | bounded search over combinations, with the path reported |
-| explainability | signature ids; ML scores are harder to explain | the engine reports construct, context, decode path and bytes; the gateway logs rule ids |
+| explainability | signature ids; ML scores are harder to explain | the engine reports construct, context, decode path and bytes; the gateway logs variable, construct, language and decode path |
 | limits | body inspection limits, often with an oversize policy | per-value notices; structural limits fail closed |
 
 ## 10. Not done yet and known limitations

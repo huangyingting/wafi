@@ -487,11 +487,11 @@ picked up automatically; list their files in `before_crs` (configuration and
 - Metrics: `wafi_gateway_waf_matches_total{mode}` and
   `wafi_gateway_waf_rule_matches_total{rule}`.
 - Security events (audit log, SIEM export, admin event search) carry the
-  rule ids, site, route and profile.
+  rule ids, the semantic findings, site, route and profile.
 - `GET /admin/v1/security/rules/stats`: hits per rule.
 - `GET /admin/v1/security/waf/suggestions`: exclusions that would silence
   hits, if they are false positives, for rules whose log data names the
-  variable (the CRS rules do).
+  variable (the CRS rules do) and for semantic findings (by attack class).
 - `GET/POST /admin/v1/security/patches` (with `.../promote`): virtual
   patches, started in `detect` and promoted to `block`.
 - `wafi_gateway_bulkhead_rejected_total` counts bodies the compute pool had

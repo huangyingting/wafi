@@ -315,6 +315,10 @@ impl Redactor {
             event.path = redact_path(&event.path, &named);
             event.query = event.query.take().map(|q| redact_query(&q, &named));
         }
+        // A name a client chose may hold what a value would.
+        for finding in &mut event.waf_findings {
+            self.scrub(&mut finding.variable);
+        }
         for (name, value) in &mut event.headers {
             if named(name) {
                 *value = REDACTION.into();
@@ -450,6 +454,9 @@ pub struct SecurityEvent {
     pub rule: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub waf_rules: Vec<String>,
+    /// What the semantic rules found, without the values.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waf_findings: Vec<crate::waf::Finding>,
     pub status: u16,
     pub client_ip: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -638,6 +645,14 @@ impl AuditLog {
     /// The compiled `[security.redact]`, for the other logs.
     pub(crate) fn redactor(&self) -> Option<Arc<Redactor>> {
         self.redactor.clone()
+    }
+
+    /// `text` for the logs beside this one, redacted as event values are.
+    pub(crate) fn redacted_text(&self, mut text: String) -> String {
+        if let Some(redactor) = &self.redactor {
+            redactor.scrub(&mut text);
+        }
+        text
     }
 
     /// A path for the logs beside this one ([`redacted_path_with`]).

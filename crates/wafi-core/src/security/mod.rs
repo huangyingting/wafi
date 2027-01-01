@@ -652,6 +652,7 @@ impl Security {
                     blocked: !rule.dry_run,
                     request_id: "",
                     variables: &[],
+                    classes: &[],
                 },
             );
             if rule.dry_run {
@@ -687,6 +688,7 @@ impl Security {
                         },
                     request_id: "",
                     variables: &[],
+                    classes: &[],
                 },
             );
             self.metrics

@@ -350,8 +350,9 @@ async function analytics(main) {
 
 // One event in full, with what can be done about it.
 function eventDetail(e) {
+  const finding = (f) => f.variable + " " + f.construct + " (" + f.language + (f.decode ? ", decoded " + f.decode : "") + ")";
   const fields = Object.entries(e).filter(([k]) => k !== "headers").map(([k, v]) => [
-    k, mono(k === "ts" ? when(v) : Array.isArray(v) ? v.join(", ") : String(v)),
+    k, mono(k === "ts" ? when(v) : k === "waf_findings" ? v.map(finding).join("; ") : Array.isArray(v) ? v.join(", ") : String(v)),
   ]);
   const headers = Object.entries(e.headers || {}).map(([k, v]) => [k, mono(v)]);
   const patch = () => {
@@ -361,11 +362,15 @@ function eventDetail(e) {
     location.hash = "#patches";
     render();
   };
-  // The variable that matched is not in the event: the operator names it.
+  // A semantic finding names its variable and attack class. A CRS rule's
+  // variable is not in the event: the operator names it.
   const exclusion = () => {
     const at = "sites." + e.site + (e.route ? ".routes." + JSON.stringify(e.route) : "");
-    const rules = e.waf_rules.map((r) => JSON.stringify(r)).join(", ");
-    state.append = "[[" + at + ".waf.exclusions]]\nrules = [" + rules + ']\ntarget = "ARGS:<name the variable>"\n';
+    const block = (key, names, target) => "[[" + at + ".waf.exclusions]]\n" + key + " = [" + names.map((n) => JSON.stringify(n)).join(", ") + "]\ntarget = " + JSON.stringify(target) + "\n";
+    const found = e.waf_findings || [];
+    state.append = found.length
+      ? [...new Set(found.map((f) => block("tags", [f.class], f.variable)))].join("")
+      : block("rules", e.waf_rules, "ARGS:<name the variable>");
     state.tab = "policy";
     location.hash = "#policy";
     render();
@@ -423,7 +428,7 @@ async function rules(main) {
     el("p", { class: "muted" }, "If these hits are false positives, add the exclusion to the policy."),
     suggestions.suggestions.length
       ? suggestions.suggestions.map((s) => el("div", { class: "card" },
-          el("div", {}, s.site + " " + s.path + " — " + s.variable + " (" + s.hits + " hits, rules " + s.rules.join(", ") + ")"),
+          el("div", {}, s.site + " " + top(s.paths) + " — " + s.variable + " (" + s.hits + " hits, " + s.rules.concat(s.tags).join(", ") + ")"),
           el("pre", {}, s.toml),
           can("security_admin") ? el("button", {
             onclick: () => { state.append = s.toml; state.tab = "policy"; location.hash = "#policy"; render(); },

@@ -61,6 +61,8 @@ pub struct Transaction {
     /// Matches whose action a `ctl:wafiRuleAction…` replaced: the index in
     /// `matched_rules`, and the action.
     rule_action_matches: Vec<(usize, RuleAction)>,
+    /// What the semantic rules found.
+    findings: Vec<crate::engine::SemanticFinding>,
     /// What an `allow` that matched leaves unevaluated, until a phase it
     /// does not cover begins.
     allow: Option<AllowType>,
@@ -349,6 +351,7 @@ impl Transaction {
             default_status,
             matched_rules: Records::default(),
             rule_action_matches: Vec::new(),
+            findings: Vec::new(),
             allow: None,
             matched_vars: Vec::new(),
             texts: super::text::arena(),
@@ -1046,6 +1049,11 @@ impl Transaction {
     /// Get matched rule IDs.
     pub fn matched_rules(&self) -> &[String] {
         self.matched_rules.as_slice(&self.ruleset)
+    }
+
+    /// What the `@detectSemantic` rules found, at most eight findings.
+    pub fn findings(&self) -> &[crate::engine::SemanticFinding] {
+        &self.findings
     }
 
     /// [`matched_rules`](Self::matched_rules) from index `from` on, without

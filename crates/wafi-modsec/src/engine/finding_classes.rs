@@ -33,6 +33,60 @@ pub(super) fn class_tags(language: Language) -> &'static [&'static str] {
     }
 }
 
+/// What a `@detectSemantic` rule found in one value: what a refusal was for,
+/// without the value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemanticFinding {
+    /// The rule's id (a chain's starter's).
+    pub rule_id: Option<String>,
+    /// The variable, as `ARGS:html`.
+    pub variable: String,
+    /// The construct found, as `xss.script_tag`, or the budget exceeded.
+    pub construct: String,
+    /// The language.
+    pub language: &'static str,
+    /// The tag of its attack class, which an exclusion or rule action names.
+    pub class: &'static str,
+    /// The decoding steps to where it was found (empty: as sent).
+    pub decode: String,
+}
+
+/// How many findings a transaction keeps.
+const FINDINGS: usize = 8;
+
+/// Keep the finding of a match: its variable, the construct it matched and
+/// the captures the operator gave (language, tier, decode path). Findings of
+/// a tier that refuses nothing are left out.
+pub(super) fn record_finding(
+    findings: &mut Vec<SemanticFinding>,
+    rule_id: Option<&str>,
+    variable: &str,
+    construct: &str,
+    captures: &[String],
+) {
+    let [language, tier, decode, ..] = captures else {
+        return;
+    };
+    let Some(language) = Language::parse(language) else {
+        return;
+    };
+    if findings.len() == FINDINGS || !matches!(tier.as_str(), "high" | "medium") {
+        return;
+    }
+    let class = class_tags(language);
+    let finding = SemanticFinding {
+        rule_id: rule_id.map(str::to_string),
+        variable: variable.to_string(),
+        construct: construct.to_string(),
+        language: language.as_str(),
+        class: class[class.len() - 1],
+        decode: decode.clone(),
+    };
+    if !findings.contains(&finding) {
+        findings.push(finding);
+    }
+}
+
 /// Whether a semantic finding can be of the class `tag` names.
 pub fn is_finding_class(tag: &str) -> bool {
     !languages_of(tag).is_empty()

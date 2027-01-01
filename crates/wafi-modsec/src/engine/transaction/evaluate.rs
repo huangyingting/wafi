@@ -18,7 +18,7 @@ use super::{
     Transaction, ValueCache, Widths,
 };
 use crate::engine::control::RuleAction;
-use crate::engine::finding_classes::{FindingActions, FINDING_TAG};
+use crate::engine::finding_classes::{record_finding, FindingActions, FINDING_TAG};
 use crate::parser::OperatorName;
 use wafi_semantic::{Language, LanguageSet};
 
@@ -551,6 +551,21 @@ impl Transaction {
                     if let Some(mut var) = m.matched_variable {
                         if let Some(moved) = moved {
                             var.moved(moved);
+                        }
+                        if rule.operator_spec.name == OperatorName::DetectSemantic
+                            && !rule.operator_negated
+                        {
+                            let construct = match &var.portion {
+                                Portion::Part(part) => part,
+                                _ => &var.value,
+                            };
+                            record_finding(
+                                &mut self.findings,
+                                link_rule_id,
+                                var.name.get(&self.texts),
+                                construct.get(&self.texts),
+                                &m.captures,
+                            );
                         }
                         // The record keeps the first match's portion; TX:0
                         // takes the text, a copy only of one the record keeps.
