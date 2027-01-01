@@ -176,6 +176,8 @@ pub struct Purge {
     site: Option<String>,
     /// Entries whose path starts with this; all when absent.
     prefix: Option<String>,
+    /// Entries whose response named this tag (`Cache-Tag`, `Surrogate-Key`).
+    tag: Option<String>,
 }
 
 /// Drop response cache entries.
@@ -188,7 +190,7 @@ pub async fn purge_cache(
         if let Some(cache) = &site.cache
             && purge.site.as_ref().is_none_or(|s| *s == site.name)
         {
-            cache.purge(purge.prefix.as_deref());
+            cache.purge(purge.prefix.as_deref(), purge.tag.as_deref());
             purged.push(site.name.clone());
         }
     }

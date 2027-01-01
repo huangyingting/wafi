@@ -712,6 +712,23 @@ fn validate_site_rules(config: &Config, site: &Site, kind: &str) -> anyhow::Resu
             "mirror.max_in_flight must be at least 1"
         );
     }
+    if let Some(cache) = &site.cache {
+        for name in &cache.key.headers {
+            ensure!(
+                wafi_http_types::HeaderName::from_bytes(name.as_bytes()).is_ok(),
+                "cache.key.headers: {name} is not a header name"
+            );
+        }
+        ensure!(
+            cache
+                .key
+                .cookies
+                .iter()
+                .chain(&cache.key.ignore_query)
+                .all(|name| !name.is_empty()),
+            "cache.key: cookies and ignore_query names cannot be empty"
+        );
+    }
     let proxy_only = site.lb.is_some()
         || site.retries.is_some()
         || site.mirror.is_some()

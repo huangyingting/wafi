@@ -1073,8 +1073,14 @@ in place of nginx's `proxy_cache` or Varnish.
   max_entry_bytes = 8388608      # larger responses are not kept
   default_ttl_secs = 0           # for 200s that say nothing (nginx's proxy_cache_valid)
   stale_if_error_secs = 0        # serve stale when the upstream fails
+  stale_while_revalidate_secs = 0  # serve stale at once, refresh behind
   lock_timeout_ms = 5000         # concurrent misses wait for the first
   honor_client_no_cache = false  # clients' Cache-Control (off: as nginx, Varnish)
+
+  # [sites.cache.key]            # default: host, path and the whole query
+  # ignore_query = ["utm_*", "fbclid"]  # ["*"]: ignore the query
+  # headers = ["x-country"]      # their values are part of the key
+  # cookies = ["lang"]
 ```
 
 * **What is stored.** GET responses with explicit freshness (`s-maxage`,
@@ -1094,9 +1100,22 @@ in place of nginx's `proxy_cache` or Varnish.
   revalidated: a 304 renews them without the body coming again.
   `stale-if-error` (or `stale_if_error_secs`) serves a stale copy when the
   upstream answers 5xx or cannot be reached.
+  `stale-while-revalidate` (or `stale_while_revalidate_secs`, RFC 5861)
+  answers with the stale copy at once and refreshes it behind, one refresh
+  per entry at a time. Neither applies to `must-revalidate` or
+  `proxy-revalidate` responses, and `s-maxage` rules out the refresh behind
+  (it implies `proxy-revalidate`). A 200, 404 or 410 that may not be stored
+  removes the old copy.
 * **From the cache:** clients' `If-None-Match` and `If-Modified-Since`
-  are answered 304, HEAD is answered from the GET entry, and Range
-  requests bypass the cache.
+  are answered 304, HEAD is answered from the GET entry, and a single
+  `Range` (with `If-Range`) of a fresh entry gets 206 or 416; without a
+  fresh entry a range request goes to the upstream and nothing is stored.
+  Several ranges get the whole response.
+* **The key.** `key.ignore_query` leaves parameters out of the key **and of
+  the request the upstream gets**, so a response can never depend on
+  something its key does not hold. `key.headers` and `key.cookies` add
+  values to it (as sent upstream); a request whose value is longer than
+  1024 bytes bypasses the cache.
 * **Request collapsing.** Concurrent misses for one entry send one request
   upstream; the others wait (up to `lock_timeout_ms`) and get the stored
   response.
@@ -1105,8 +1124,11 @@ in place of nginx's `proxy_cache` or Varnish.
   happened. Metrics: `wafi_gateway_cache_lookups_total{site,result}` and
   `wafi_gateway_cache_bytes{site}`.
 * **Purge:** `curl -X DELETE -H "Authorization: Bearer $TOKEN"
-  '127.0.0.1:9101/admin/v1/cache?site=app&prefix=/assets/'`
-  (both parameters optional).
+  '127.0.0.1:9101/admin/v1/cache?site=app&prefix=/assets/'`, or
+  `?tag=product-7` for the entries whose response named that tag in
+  `Cache-Tag` (comma-separated) or `Surrogate-Key` (space-separated); all
+  parameters optional. A response with more than 64 tags, or a tag over
+  128 bytes, is not stored.
 
 **Client certificates (mutual TLS).** Sites can require (or accept)
 certificates issued by your CA, as nginx's `ssl_verify_client`.

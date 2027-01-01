@@ -240,7 +240,7 @@ impl App {
             let mut purged = 0usize;
             for site in self.sites.all() {
                 if let Some(cache) = &site.cache {
-                    cache.purge(None);
+                    cache.purge(None, None);
                     purged += 1;
                 }
             }

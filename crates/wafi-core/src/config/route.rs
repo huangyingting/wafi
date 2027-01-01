@@ -219,6 +219,13 @@ pub struct Cache {
     /// `stale-if-error` allows).
     #[serde(default)]
     pub stale_if_error_secs: u64,
+    /// A stale response served at once while it is refreshed behind (beyond
+    /// what its `stale-while-revalidate` allows).
+    #[serde(default)]
+    pub stale_while_revalidate_secs: u64,
+    /// What tells two requests apart.
+    #[serde(default)]
+    pub key: CacheKey,
     /// Concurrent misses for one entry: one goes upstream, the others wait
     /// for its response (up to this long), as nginx's `proxy_cache_lock`.
     #[serde(default = "default_cache_lock")]
@@ -227,6 +234,19 @@ pub struct Cache {
     /// Varnish: clients could otherwise send every request upstream).
     #[serde(default)]
     pub honor_client_no_cache: bool,
+}
+
+/// A cache key beyond, or short of, host, path and query.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct CacheKey {
+    /// Query parameters left out of the key, and of the upstream's request
+    /// (`utm_*`: names beginning so; `*`: all).
+    pub ignore_query: Vec<String>,
+    /// Request headers whose values are part of the key.
+    pub headers: Vec<String>,
+    /// Cookies whose values are part of the key.
+    pub cookies: Vec<String>,
 }
 
 fn default_cache_bytes() -> u64 {
