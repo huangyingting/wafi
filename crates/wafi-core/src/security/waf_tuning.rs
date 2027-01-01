@@ -1573,7 +1573,14 @@ mod tests {
             let v = get("strict", query.clone());
             assert!(refused(&v), "{query}: {v:?}");
         }
-        // Challenged, unless another class refuses.
+        // Challenged, also when a budget cuts another analyser short (LDAP
+        // reads 16 KiB); not when another class refuses.
+        let twin = scope("twin", None);
+        let long = format!("q={XSS}{}", "+a".repeat(12_000));
+        let v = verdict(&waf, Some(&twin), "POST", "/", FORM, long.as_bytes()).unwrap();
+        assert!(v.challenge && !v.detect_only, "{v:?}");
+        // The finding is kept, beside the analyser cut short.
+        assert!(v.findings.iter().any(|f| f.class == "attack-xss"), "{v:?}");
         let v = get("twin", format!("q={XSS}")).unwrap();
         assert!(v.challenge && !v.detect_only, "{v:?}");
         let v = get("twin", format!("a={XSS}&q={SQLI}")).unwrap();

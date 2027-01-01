@@ -51,12 +51,25 @@ pub struct SemanticFinding {
     pub decode: String,
 }
 
+/// The language of a match with these captures (language, tier, ...), if it
+/// is a finding the verdict rules act on: not an inspection cut short, nor a
+/// tier that is only logged.
+pub(super) fn finding_language(captures: &[String]) -> Option<Language> {
+    let [language, tier, ..] = captures else {
+        return None;
+    };
+    matches!(tier.as_str(), "high" | "medium").then_some(())?;
+    Language::parse(language)
+}
+
 /// How many findings a transaction keeps.
 const FINDINGS: usize = 8;
 
 /// Keep the finding of a match: its variable, the construct it matched and
 /// the captures the operator gave (language, tier, decode path). Findings of
 /// a tier that refuses nothing are left out.
+#[cold]
+#[inline(never)]
 pub(super) fn record_finding(
     findings: &mut Vec<SemanticFinding>,
     rule_id: Option<&str>,
@@ -64,13 +77,10 @@ pub(super) fn record_finding(
     construct: &str,
     captures: &[String],
 ) {
-    let [language, tier, decode, ..] = captures else {
+    let (Some(language), Some(decode)) = (finding_language(captures), captures.get(2)) else {
         return;
     };
-    let Some(language) = Language::parse(language) else {
-        return;
-    };
-    if findings.len() == FINDINGS || !matches!(tier.as_str(), "high" | "medium") {
+    if findings.len() == FINDINGS {
         return;
     }
     let class = class_tags(language);

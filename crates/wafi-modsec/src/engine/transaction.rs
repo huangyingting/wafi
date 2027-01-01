@@ -7,7 +7,9 @@ mod audit;
 mod initial;
 mod record;
 
+mod classed;
 mod effects;
+use classed::Classes;
 mod evaluate;
 
 pub(crate) use effects::leading_int;

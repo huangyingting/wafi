@@ -11,6 +11,7 @@ use crate::parser::{OperatorSpec, VariableSpec};
 use crate::transformations::TransformationPipeline;
 use crate::variables::{ResolvedName, RuleContext, VariableResolver};
 
+use super::Classes;
 use super::{
     decimal, operand_macro, AllowType, ChainState, CompiledRule, CtlDirective, DataRecord, Effect,
     InitialState, Intervention, MatchedVariable, MessageRecord, OpenRecord, Phase, PhaseHeads,
@@ -18,9 +19,11 @@ use super::{
     Transaction, ValueCache, Widths,
 };
 use crate::engine::control::RuleAction;
-use crate::engine::finding_classes::{record_finding, FindingActions, FINDING_TAG};
+use crate::engine::finding_classes::{
+    finding_language, record_finding, FindingActions, FINDING_TAG,
+};
 use crate::parser::OperatorName;
-use wafi_semantic::{Language, LanguageSet};
+use wafi_semantic::LanguageSet;
 
 /// What a `ctl:wafiRuleAction…=block` does to a rule that does not refuse.
 const BLOCK_RULE_ACTION: DisruptiveOutcome = DisruptiveOutcome::Deny(403);
@@ -185,16 +188,27 @@ impl Transaction {
 
     /// `owner` when the findings of `rule` are of the class `owner` is
     /// tagged with and `ctl:` may treat classes apart.
-    #[inline]
-    fn finding_owner<'r>(
-        &self,
-        rule: &CompiledRule,
-        owner: &'r CompiledRule,
-    ) -> Option<&'r CompiledRule> {
-        (rule.operator_spec.name == OperatorName::DetectSemantic
-            && (self.controls.removes_targets() || self.controls.has_rule_actions())
+    #[cold]
+    #[inline(never)]
+    fn finding_owner<'r>(&self, owner: &'r CompiledRule) -> Option<&'r CompiledRule> {
+        ((self.controls.removes_targets() || self.controls.has_rule_actions())
             && owner.tags().any(|tag| tag == FINDING_TAG))
         .then_some(owner)
+    }
+
+    /// What `ctl:` does with classes for the semantic rule whose chain's
+    /// starter (or itself) is `owner`, if it treats any apart.
+    #[cold]
+    #[inline(never)]
+    fn classes_of(&self, owner: &CompiledRule) -> Option<Classes> {
+        let owner = self.finding_owner(owner)?;
+        let weakened = if self.controls.has_rule_actions() {
+            self.controls.weakened_languages(owner.id_number)
+        } else {
+            LanguageSet::EMPTY
+        };
+        let removes = self.controls.removes_classes();
+        (removes || !weakened.is_empty()).then_some(Classes { removes, weakened })
     }
 
     /// Whether the rule at `index` adds nothing to a score.
@@ -527,23 +541,21 @@ impl Transaction {
                 };
                 // A semantic rule's findings take the rule actions of their
                 // own class.
-                let finding_owner = self
-                    .finding_owner(
-                        rule,
-                        match pending_chain_links.first() {
-                            Some(&start) if chain_state.in_chain => &rules[start],
-                            _ => rule,
-                        },
-                    )
-                    .filter(|_| self.controls.has_rule_actions());
+                let semantic = rule.operator_spec.name == OperatorName::DetectSemantic;
+                let finding_owner = if semantic && self.controls.has_rule_actions() {
+                    self.finding_owner(match pending_chain_links.first() {
+                        Some(&start) if chain_state.in_chain => &rules[start],
+                        _ => rule,
+                    })
+                } else {
+                    None
+                };
                 for (n, m) in matches.drain(..).enumerate() {
-                    let finding = finding_owner.map(|owner| {
-                        let language = m.captures.first().and_then(|name| Language::parse(name));
-                        let action = language.and_then(|language| {
-                            self.controls.finding_action(owner.id_number, language)
-                        });
+                    let finding = finding_owner.and_then(|owner| {
+                        let language = finding_language(&m.captures)?;
+                        let action = self.controls.finding_action(owner.id_number, language);
                         findings.add(action);
-                        action
+                        Some(action)
                     });
                     // What the match hit, for TX:0: its text, or (`Some(None)`)
                     // the value the match leaves last in `matched_vars`.
@@ -552,9 +564,7 @@ impl Transaction {
                         if let Some(moved) = moved {
                             var.moved(moved);
                         }
-                        if rule.operator_spec.name == OperatorName::DetectSemantic
-                            && !rule.operator_negated
-                        {
+                        if semantic && !rule.operator_negated {
                             let construct = match &var.portion {
                                 Portion::Part(part) => part,
                                 _ => &var.value,
@@ -966,6 +976,13 @@ impl Transaction {
         (matches, fresh): (&mut Vec<RuleMatch>, &mut wafi_common::arena::TextArena),
         values: &mut ValueCache,
     ) -> Result<()> {
+        if rule.operator_spec.name == OperatorName::DetectSemantic {
+            if let Some(classes) = self.classes_of(owner) {
+                self.evaluate_classed(rule, owner, classes, matches, fresh);
+                return Ok(());
+            }
+        }
+
         // A rule with no variable specs at all (i.e. SecAction) runs its
         // operator unconditionally — this is how CRS sets up TX thresholds.
         if rule.variables.is_empty() {
@@ -1065,21 +1082,9 @@ impl Transaction {
                 .first()
                 .map_or("", String::as_str)
         };
-        // Classes a semantic rule leaves out of some values, or only logs or
-        // challenges, by `ctl:`.
-        let findings = self.finding_owner(rule, owner);
-        let removed_classes = findings.is_some() && self.controls.removes_classes();
-        let weakened = match findings {
-            Some(owner) if self.controls.has_rule_actions() => {
-                self.controls.weakened_languages(owner.id_number)
-            }
-            _ => LanguageSet::EMPTY,
-        };
-
         let mut test = |name: TargetName<'_>,
                         variable: crate::parser::VariableName,
                         value: Cow<'_, str>,
-                        excluded: LanguageSet,
                         cacheable: bool,
                         values: &mut ValueCache| {
             let operator: &dyn Operator = if !expands_operand {
@@ -1190,21 +1195,6 @@ impl Transaction {
                 }
                 hit
             };
-
-            // Without some classes: nothing of it is kept for other values
-            // or requests. A finding that refuses comes before one of a
-            // class only logged or challenged.
-            let masked = excluded.union(weakened);
-            if !masked.is_empty() {
-                let transformed = rule.transformations.apply(&value);
-                let negated = rule.operator_negated;
-                let mut result = operator.execute_excluding(&transformed, negated, masked);
-                if !result.matched && !weakened.is_empty() {
-                    result = operator.execute_excluding(&transformed, negated, excluded);
-                }
-                record(&transformed, result);
-                return;
-            }
 
             // The operators the engine runs itself, tested for once per value.
             if matches!(
@@ -1498,13 +1488,7 @@ impl Transaction {
                 if spec.count_mode {
                     count += 1;
                 } else {
-                    let excluded = if removed_classes {
-                        self.controls.excluded_languages(spec, &name.rendered())
-                    } else {
-                        LanguageSet::EMPTY
-                    };
-                    let target = TargetName::Value(name);
-                    test(target, spec.name, value, excluded, cacheable, values);
+                    test(TargetName::Value(name), spec.name, value, cacheable, values);
                 }
             };
             // A target the plan prepared is read where the plan says; the
@@ -1540,7 +1524,6 @@ impl Transaction {
                     TargetName::Count(spec),
                     spec.name,
                     Cow::Borrowed(decimal(count, &mut digits)),
-                    LanguageSet::EMPTY,
                     false,
                     values,
                 );
@@ -1666,7 +1649,12 @@ impl Transaction {
     /// `owner` (a rule, or the starter of the chain a link is in) takes the
     /// value named `name` of target `spec`.
     #[inline(never)]
-    fn removes_value(&self, owner: &CompiledRule, spec: &VariableSpec, name: &str) -> bool {
+    pub(super) fn removes_value(
+        &self,
+        owner: &CompiledRule,
+        spec: &VariableSpec,
+        name: &str,
+    ) -> bool {
         let controls = &self.controls;
         controls.is_target_removed(owner.id.as_deref(), spec, name)
             || controls.may_remove_targets_by_tag(owner.tag_bloom)
