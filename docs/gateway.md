@@ -2289,7 +2289,9 @@ How tokens are checked:
 * **Accepted signatures:** RS256/384/512, PS256/384/512, ES256/384 and
   EdDSA. A key is used only with the algorithm its type (and its JWK `alg`)
   allows. HMAC and `none` tokens are refused. `algorithms = ["ES256",
-  "PS256"]` (on `[[oauth]]`, `[entra]`) narrows a provider to those.
+  "PS256"]` (on `[[oauth]]`, `[entra]`) narrows a provider to those. A header
+  with `crit` is refused: no critical extension is implemented (RFC 7515
+  4.1.11). The same holds for ID tokens and DPoP proofs.
 * **Claim checks** on every token:
   * expiry and not-before, with 5 minutes of clock skew;
   * audience;
