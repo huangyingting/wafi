@@ -9,15 +9,14 @@ a language could be added or changed as a text file, how that stays
 linear in time and free of silent passes, and why the pilot is not yet
 used for requests.
 
-**Status (2026-12-30): a pilot.** The gateway still runs the hand-written
-LDAP and XPath analysers (`crates/wafi-semantic/src/ldap.rs`,
-`xpath.rs`). The spec analysers (`crates/wafi-semantic/src/declarative.rs`)
-run only in tests, in the parity tool that compares them with the
-hand-written ones, and in the cost tool. They match or beat the
-hand-written analysers' detection and false positives on the measured
-data, but cost more CPU per value on most sets, and AGENTS.md §2 lets a
-replacement in only when it is no slower in every measured case
-(§8).
+**Status (2027-01-01): a frozen pilot.** The gateway runs the
+hand-written LDAP and XPath analysers
+(`crates/wafi-semantic/src/ldap.rs`, `xpath.rs`). The spec analysers
+(`crates/wafi-semantic/src/declarative.rs`) run only in tests, in the
+parity tool that compares them with the hand-written ones, and in the cost
+tool. Measured again on wafi-datasets, they flag benign requests the
+hand-written XPath analyser passes and cost more CPU per value on request
+data, so no language is switched or added (§9).
 
 ## Contents
 
@@ -29,6 +28,7 @@ replacement in only when it is no slower in every measured case
 6. [Risks](#6-risks)
 7. [Pilot results (2026-12-30, retired Dev corpus)](#7-pilot-results-2026-12-30-retired-dev-corpus)
 8. [Conclusion and recommendation](#8-conclusion-and-recommendation)
+9. [Re-measured on wafi-datasets: frozen (2027-01-01)](#9-re-measured-on-wafi-datasets-frozen-2027-01-01)
 
 ## Why
 
@@ -725,3 +725,67 @@ Gate for each step: instructions per value on the `req_*` sets at most
 the hand-written analysers'. Then template engines (13 dialects in about
 2,200 lines of Rust: the most code per detected construct) as the first
 migration, with the gates of §5.
+
+## 9. Re-measured on wafi-datasets: frozen (2027-01-01)
+
+The §5 gate, applied with today's hand-written analysers as the baseline,
+on the `val` split of wafi-datasets snapshot `20261230_v2.1` (the revision
+in `scripts/waf/baseline.json`). This replaces the recommendation of §8.
+
+### 9.1 Detection
+
+`semantic_spec_parity`: requests with a finding at Medium or above.
+
+| `val` slice | requests | LDAP hand-written | LDAP pilot | XPath hand-written | XPath pilot |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `attacks_in_scope` | 30,889 | 51 | 51 (the same) | 25 | 784 (all 25, and 759 more) |
+| `attacks_out_of_scope` | 3,383 | 1 | 5 | 0 | 9 |
+| `benign_hard` | 34,217 | 0 | 0 | 0 | **23** |
+| `benign_full` | 106,525 | 0 | 0 | 0 | **30** |
+| incomplete, no finding: `benign_full` | | 289 | 12 | 370 | 20 |
+
+Of the labelled rows in `attacks_in_scope`, LDAP finds 30 of 35 either way;
+XPath 14 of 20 hand-written and 15 with the pilot. The 759 extra XPath
+hits sampled are quote break-outs of SQL injections
+(`' or '5902'='5902'`), which the engine already reports as SQL.
+
+The 30 benign requests only the XPath pilot flags are false positives:
+support tickets that quote `' OR 1=1--` in prose, telemetry blobs
+(`sensor_data`-like symbol soup) and a regular expression inside
+configuration JSON.
+
+### 9.2 Instructions per value
+
+`spec_cost` under callgrind, `WAFI_SIMD=portable`, two passes minus one.
+The `req_*` sets are every value and decoded variant of the first 3,000
+requests of each slice; the syntax-heavy set is 20,000 `benign_hard` values
+of up to 16 KiB holding at least two bracket, quote or operator bytes.
+"Both" is the two languages as the engine would run them.
+
+| Values | n | LDAP hand / pilot | XPath hand / pilot | Both hand / pilot |
+| --- | ---: | ---: | ---: | ---: |
+| `req_benign_full` | 414,778 | 181 / 286 | 531 / 2,628 | 713 / 2,544 |
+| `req_benign_hard` | 418,560 | 180 / 285 | 534 / 2,677 | 716 / 2,593 |
+| `req_attacks_in_scope` | 80,367 | 75 / 239 | 276 / 1,050 | 352 / 972 |
+| syntax-heavy | 20,000 | 2,049 / 1,626 | 7,052 / 29,275 | 9,104 / 29,257 |
+
+The pilot's `Presence` (288 to 298 on the `req_*` sets) would be computed
+beside the `ByteProfile` (314 to 341), which the other analysers still need.
+
+### 9.3 Decision
+
+**Freeze.**
+
+- XPath fails both gates: benign requests flagged that the hand-written
+  analyser passes, and 3.8 to 5 times the instructions.
+- LDAP passes the detection gate (nothing lost, 4 more on
+  `attacks_out_of_scope`, no false positive) and fails the CPU gate: 1.6
+  times the instructions on benign request values and 3.2 times on attack
+  values, cheaper only on the syntax-heavy set. It is not switched
+  (AGENTS.md §2: no slower in any measured case).
+
+The crate, the two specs, their tests and the fuzz targets stay and keep
+passing; no further language is migrated, and new attack classes are
+written by hand. Reopen when a spec is at or below the hand-written cost on
+every set of 9.2 with no new false positive.
+

@@ -47,7 +47,7 @@ flowchart TB
 | Document | What it covers |
 | --- | --- |
 | [waf/semantic-engine.md](waf/semantic-engine.md) | The semantic detection engine: 13 languages, budgets, its rules and how they combine with the CRS |
-| [waf/declarative-engine.md](waf/declarative-engine.md) | The grammar-driven engine (a pilot the gateway does not run yet) |
+| [waf/declarative-engine.md](waf/declarative-engine.md) | The grammar-driven engine (a frozen pilot the gateway does not run) |
 | [waf/request-bodies.md](waf/request-bodies.md) | The body processors and the rules that refuse malformed bodies |
 | [waf/feature-parity.md](waf/feature-parity.md) | The WAF engine against ModSecurity v3 and Coraza, feature by feature |
 | [waf/beyond-crs.md](waf/beyond-crs.md) | open-appsec and SafeLine, and what WaFi takes from them |
