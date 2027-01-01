@@ -5093,6 +5093,12 @@ firewall or security group: it has no authentication.
 | `keys create\|list\|revoke\|enable` | Manage API keys ([Authentication](#authentication)) |
 | `guard fetch-model`, `guard score` | Download the prompt-injection model; score text from standard input ([LLM protection](#llm-protection); `wafi-gateway` only) |
 
+The `waf` commands act on the configuration's `[waf] crs` directory (the
+packaged `/usr/share/wafi/coreruleset` when it sets none); `--dir` names
+another. The weekly updater's unit may write only `/usr/share/wafi`: for a
+directory elsewhere, add it with `ReadWritePaths=` in a drop-in for
+`wafi-crs-update.service`.
+
 Key metrics: `wafi_gateway_requests_total`, `wafi_gateway_time_to_first_byte_seconds`,
 `wafi_gateway_tokens_total`, `wafi_gateway_rejected_total{reason}`, `wafi_gateway_waf_matches_total`,
 `wafi_gateway_site_requests_total{site,status}`, `wafi_gateway_connections_rejected_total`,

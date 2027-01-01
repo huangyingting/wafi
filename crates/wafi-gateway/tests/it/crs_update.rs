@@ -241,3 +241,44 @@ async fn offline_install_from_a_file() {
     assert_eq!(*install.reloads.lock().unwrap(), 0);
     std::fs::remove_dir_all(&install.root).unwrap();
 }
+
+/// Without `--dir` the commands act on the configuration's `[waf] crs`.
+#[tokio::test]
+async fn the_commands_act_on_the_configured_directory() {
+    let install = install().await;
+    let before = installed_version(&install.dir).unwrap();
+    let tarball = install.root.join("crs.tar.gz");
+    std::fs::write(&tarball, release("4.96.0", false)).unwrap();
+    // A trailing slash in the setting is the same directory.
+    let text = std::fs::read_to_string(&install.config).unwrap();
+    let set = format!("crs = \"{}\"", install.dir.display());
+    assert!(text.contains(&set));
+    let slashed = format!("crs = \"{}/\"", install.dir.display());
+    std::fs::write(&install.config, text.replace(&set, &slashed)).unwrap();
+    let waf = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_wafi-gateway"))
+            .arg("waf")
+            .args(args)
+            .arg("--config")
+            .arg(&install.config)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        assert!(
+            output.status.success(),
+            "{args:?}: {said}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        said
+    };
+    assert_eq!(waf(&["version"]), before);
+    let file = tarball.to_str().unwrap();
+    let said = waf(&["update-crs", "--file", file, "--no-reload"]);
+    assert!(said.ends_with("-> 4.96.0"), "{said}");
+    assert_eq!(installed_version(&install.dir).unwrap(), "4.96.0");
+    assert_eq!(waf(&["version"]), "4.96.0");
+    let said = waf(&["rollback", "--no-reload"]);
+    assert_eq!(said, format!("CRS rolled back to {before}"));
+    assert_eq!(installed_version(&install.dir).unwrap(), before);
+    std::fs::remove_dir_all(&install.root).unwrap();
+}
