@@ -178,7 +178,8 @@ sequenceDiagram
      with `wafi_common::json_schema` (issue #141). However many query
      parameters are undeclared, a request records one deviation for them.
    - The body: Content-Type, JSON Schema (duplicate JSON keys refused) and
-     `readOnly` mass assignment.
+     `readOnly` mass assignment. An operation that declares no `requestBody`
+     takes any body, which is still compared with the URL's parameters.
    - The sequence prerequisites of tracked sessions.
    - An active BOLA block for this actor (`check_blocked`, one read of a
      sharded map).

@@ -3084,3 +3084,52 @@ fn documentation_fields_are_suggested_a_kind() {
     assert_eq!(suggestions("/notes"), json!([]));
     assert_eq!(suggestions("/chat"), json!([]));
 }
+
+#[tokio::test]
+async fn a_body_for_an_operation_that_declares_none_is_still_checked() {
+    use crate::proxy_refusals::{Script, site, start, upstream};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = wafi_common::scratch::Scratch::dir("wafi-api-no-body");
+    let contract = dir.join("openapi.yaml");
+    std::fs::write(
+        &contract,
+        "openapi: 3.0.3\ninfo: {title: t, version: '1'}\npaths:\n  /items/{id}/activate:\n    \
+         post:\n      parameters: [{name: id, in: path, required: true, schema: {type: string}}]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("policy.toml"),
+        format!(
+            "[sites.app.api]\nmode = \"block\"\nopenapi = \"{}\"\n",
+            contract.display()
+        ),
+    )
+    .unwrap();
+    let (up, _) = upstream(|_, _| Script::ok("done")).await;
+    let config = format!(
+        "admin_token_file = \"unused\"\n[security]\npolicy_file = \"{}\"\nstate_dir = \"{}\"\n{}",
+        dir.join("policy.toml").display(),
+        dir.display(),
+        site(&[up], "")
+    );
+    let (gateway, _) = start(&config).await;
+    let post = async |body: &str| -> u16 {
+        let mut stream = tokio::net::TcpStream::connect(gateway).await.unwrap();
+        let request = format!(
+            "POST /items/7/activate HTTP/1.1\r\nHost: app.test\r\nAuthorization: Bearer t\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        String::from_utf8_lossy(&answer[9..12]).parse().unwrap()
+    };
+    assert_eq!(post("").await, 200);
+    assert_eq!(post("{}").await, 200);
+    assert_eq!(post(r#"{"note":"x"}"#).await, 200);
+    assert_eq!(post(r#"{"id":"7"}"#).await, 200);
+    // Naming another object than the URL does.
+    assert_eq!(post(r#"{"id":"8"}"#).await, 400);
+}

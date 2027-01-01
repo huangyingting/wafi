@@ -172,6 +172,11 @@ impl<'a> BodyPlan<'a> {
                 o.operation.body.is_some()
                     || !o.operation.body_content_types.is_empty()
                     || o.max_array_items.is_some()
+                    // A body to any other operation is still compared with
+                    // the URL's parameters. A gRPC stream is not held back.
+                    || has_body
+                        && (!o.path_values.is_empty() || !o.query_values.is_empty())
+                        && !crate::grpc::is_grpc(req.headers())
             })
             .cloned();
         let graphql_guard = api
