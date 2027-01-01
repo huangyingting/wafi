@@ -337,17 +337,16 @@ impl Authenticator for Authenticate {
             // method; the site's settings are for its other requests.
             let site_auth = auth.sites.get(&site.name).filter(|_| !required);
             let sso = site_auth.and_then(|_| auth.sso.get(&site.name));
-            if let Some(sso) = sso {
-                if !auth.lockout.is_blocked(ctx.ip)
-                    && let Some((response, failed)) = sso
-                        .endpoint(&auth.app, req.method(), req.uri(), req.headers())
-                        .await
-                {
-                    if failed && auth.lockout.record_failure(ctx.ip) {
-                        tracing::warn!(ip = %ctx.ip, "client blocked after repeated authentication failures");
-                    }
-                    return AuthOutcome::Respond(Box::new(response));
+            if let Some(sso) = sso
+                && !auth.lockout.is_blocked(ctx.ip)
+                && let Some((response, failed)) = sso
+                    .endpoint(&auth.app, req.method(), req.uri(), req.headers())
+                    .await
+            {
+                if failed && auth.lockout.record_failure(ctx.ip) {
+                    tracing::warn!(ip = %ctx.ip, "client blocked after repeated authentication failures");
                 }
+                return AuthOutcome::Respond(Box::new(response));
             }
             let methods = match site_auth {
                 Some(s) => {
