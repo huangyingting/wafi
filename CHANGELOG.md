@@ -57,6 +57,8 @@ before you upgrade. Coming from 0.1.0, the 0.1.1 notes below apply too.
   provider restores the old behaviour. The admin API refuses bound tokens.
 - PostgreSQL and MySQL proxies refuse malformed protocol messages, with or
   without a policy.
+- The Redis proxy, with a policy, refuses a null or non-standard length in a
+  request (such as `$-1` or a zero-padded number).
 
 **Traffic**
 
@@ -143,6 +145,8 @@ Fixed since 0.1.1:
   while Redis refused writes, could be lost.
 - Some forms of unsigned JSON Web Tokens were not detected.
 - The weekly CRS update ran as root.
+- Redis proxy: a blocked command's name could add lines to the reply and the
+  log, and a refusal could be written inside a Pub/Sub message.
 
 ### New
 
