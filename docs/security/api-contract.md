@@ -378,8 +378,10 @@ CVEs they refuse 8 requests, 7 CVEs ([section 7](#7-what-the-api-protection-catc
 ## 4. Security and memory invariants
 
 - **No raw object IDs or session cookies are stored**: they are hashed at
-  once with a process-local keyed hash before they enter `MiniHll`, Bloom
-  filters or Redis HyperLogLog keys.
+  once with a process-local keyed hash before they enter `MiniHll` or Bloom
+  filters. What goes to Redis (keys and HyperLogLog elements) is an unkeyed
+  SHA-256, so that instances agree: whoever can read that Redis can test
+  guesses of principal IDs, addresses and object IDs against it.
 - **Every structure is bounded**:
   - The inventory: at most `max_endpoints` (default 1,000); 404, 405 and
     501 ignored; single-hit catch-all noise evicted first; at most 32
