@@ -135,8 +135,9 @@ The kernel queues new connections meanwhile, so none is refused.
 
 ### Protocol versions, keys and suites
 
-- TLS 1.2 and 1.3, modern authenticated-encryption suites only (rustls
-  defaults). 0-RTT is off, because early data can be replayed.
+- TLS 1.2 and 1.3 (`edge.tls_min_version = "1.3"` refuses 1.2), modern
+  authenticated-encryption suites only (rustls defaults). 0-RTT is off,
+  because early data can be replayed.
 - Key exchange: X25519MLKEM768 (post-quantum hybrid), X25519 and P-256. Larger
   curves are left out on purpose: rustls would otherwise ask many clients for
   a second round trip.
@@ -283,6 +284,7 @@ fallback CA) are in [gateway.md](../gateway.md), section TLS.
 | `[tls] production` | true | false uses Let's Encrypt staging |
 | `on_demand.per_minute` | 10 | new certificates per minute |
 | `edge.tls_handshake_timeout_ms` | 10000 | whole handshake, on-demand wait included (that wait ends 2 s earlier) |
+| `edge.tls_min_version` | `"1.2"` | oldest version accepted (HTTPS and TLS TCP listeners) |
 | `edge.tls_session_tickets` | true | TLS 1.3 tickets |
 | `edge.tls_tickets_per_connection` | 2 | tickets per handshake |
 | `edge.tls_session_cache` | 10000 | cached sessions, 0 for none |
@@ -291,7 +293,7 @@ fallback CA) are in [gateway.md](../gateway.md), section TLS.
 | `[client_certs] ca_file`, `crl_files` | none | CAs and revocation lists |
 | site `client_certs`, `forward_client_cert` | off | per site |
 
-There is no setting for the minimum protocol version or the suite list.
+There is no setting for the suite list.
 
 ## 7. Observability
 
@@ -334,7 +336,7 @@ There is no setting for the minimum protocol version or the suite list.
 | On-demand issuance | Caddy | yes, with the same `ask` idea |
 | Own certificates per host name | nginx `ssl_certificate` per server, HAProxy `crt-list`, Envoy SDS | one pair for all names |
 | Certificate hot reload | Envoy SDS and Traefik reload files; nginx needs a reload | reload by new process |
-| Protocol and suite settings | nginx `ssl_protocols`, Envoy TLS parameters | fixed safe defaults |
+| Protocol and suite settings | nginx `ssl_protocols`, Envoy TLS parameters | minimum version; fixed safe suites |
 | OCSP stapling | nginx, HAProxy, Caddy | not built |
 | Encrypted Client Hello | Caddy, Cloudflare | not offered |
 | Client certificate revocation | nginx `ssl_crl`, Envoy `crl` | CRL files, reloaded, open connections re-checked |
@@ -347,7 +349,6 @@ There is no setting for the minimum protocol version or the suite list.
 
 - **One manual certificate only**, read at start. Several certificates chosen
   by name need ACME.
-- **No setting for the minimum TLS version.**
 - **OCSP stapling** is not built: Let's Encrypt has ended OCSP. **ECH** is not
   offered: rustls has no server side for it. Both can be reconsidered if a
   CA or client needs them.

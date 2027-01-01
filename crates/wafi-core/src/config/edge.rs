@@ -272,6 +272,16 @@ pub struct RequiredHeader {
     pub values: Vec<String>,
 }
 
+/// The oldest TLS version the listeners accept.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+pub enum TlsVersion {
+    #[default]
+    #[serde(rename = "1.2")]
+    Tls12,
+    #[serde(rename = "1.3")]
+    Tls13,
+}
+
 /// Connection-level protections applied before any request is parsed.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -327,6 +337,9 @@ pub struct Edge {
     /// sites that receive highly repetitive bodies. 0: no cap but the body
     /// limit.
     pub max_decompression_ratio: usize,
+    /// The oldest version HTTPS and TLS-terminating TCP listeners accept:
+    /// "1.2" or "1.3" (HTTP/3 is always 1.3).
+    pub tls_min_version: TlsVersion,
     /// TLS session resumption by session tickets (TLS 1.3; stateless, their
     /// keys kept only in memory and rotated every few hours; 0-RTT stays
     /// off), so a returning client skips the full handshake.
@@ -417,6 +430,7 @@ impl Default for Edge {
             compute_max_jobs: 0,
             compute_key_floor_bytes: 0,
             max_decompression_ratio: crate::coding::DEFAULT_MAX_RATIO,
+            tls_min_version: TlsVersion::default(),
             tls_session_tickets: true,
             tls_session_cache: 10_000,
             tls_tickets_per_connection: 2,

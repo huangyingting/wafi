@@ -18,7 +18,7 @@ use super::client_certs::ClientVerifier;
 use super::observe::{self, Inventory, Served};
 use super::{Accept, ConnInfo};
 use crate::App;
-use crate::config::Tls;
+use crate::config::{Tls, TlsVersion};
 
 /// The TLS side of a connection, for its requests.
 #[derive(Debug, Default)]
@@ -359,9 +359,12 @@ fn rustls_config(
 ) -> anyhow::Result<Arc<rustls::ServerConfig>> {
     let has_client_auth = clients.is_some();
     let provider = server_provider();
-    // Safe defaults: TLS 1.2 and 1.3 with AEAD suites only.
-    let builder = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?;
+    // TLS 1.2 and 1.3 with AEAD suites only.
+    let builder = rustls::ServerConfig::builder_with_provider(provider);
+    let builder = match edge.tls_min_version {
+        TlsVersion::Tls12 => builder.with_safe_default_protocol_versions()?,
+        TlsVersion::Tls13 => builder.with_protocol_versions(&[&rustls::version::TLS13])?,
+    };
     let builder = match clients {
         Some(verifier) => builder.with_client_cert_verifier(verifier),
         None => builder.with_no_client_auth(),
@@ -1133,6 +1136,49 @@ mod tests {
             second(&off, &rustls::version::TLS13),
             Some(HandshakeKind::Full)
         );
+    }
+
+    #[test]
+    fn a_minimum_of_tls_13_refuses_12_clients() {
+        let cert = rcgen::generate_simple_self_signed(vec!["a.test".to_string()]).unwrap();
+        let key =
+            PrivateKeyDer::from_pem_slice(cert.signing_key.serialize_pem().as_bytes()).unwrap();
+        let certified = Arc::new(
+            rustls::sign::CertifiedKey::from_der(
+                vec![cert.cert.der().clone()],
+                key,
+                &rustls::crypto::aws_lc_rs::default_provider(),
+            )
+            .unwrap(),
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        // Whether a client of `version` gets a ServerHello.
+        let accepted = |edge: &crate::config::Edge,
+                        version: &'static rustls::SupportedProtocolVersion| {
+            let server = rustls_config(Arc::new(FixedCert::new(certified.clone())), None, edge).unwrap();
+            let client = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_root_certificates(roots.clone())
+            .with_no_client_auth();
+            let name = "a.test".try_into().unwrap();
+            let mut c = rustls::ClientConnection::new(Arc::new(client), name).unwrap();
+            let mut s = rustls::ServerConnection::new(server).unwrap();
+            let mut hello = Vec::new();
+            c.write_tls(&mut hello).unwrap();
+            s.read_tls(&mut hello.as_slice()).unwrap();
+            s.process_new_packets().is_ok()
+        };
+        let modern: crate::config::Edge = toml::from_str("tls_min_version = \"1.3\"").unwrap();
+        let default = crate::config::Edge::default();
+        for (edge, tls12) in [(&default, true), (&modern, false)] {
+            assert_eq!(accepted(edge, &rustls::version::TLS12), tls12);
+            assert!(accepted(edge, &rustls::version::TLS13));
+        }
+        assert!(toml::from_str::<crate::config::Edge>("tls_min_version = \"1.1\"").is_err());
     }
 
     #[test]

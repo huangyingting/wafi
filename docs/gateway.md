@@ -3917,6 +3917,7 @@ compute_threads = 0                # compute pool threads (0: half the cores); r
 compute_max_jobs = 0               # jobs the pool holds before it sheds (0: 64 a thread)
 compute_key_floor_bytes = 0        # bytes of work a client may always hold; past it, a fair share while others wait (0: 1 MiB)
 max_decompression_ratio = 64       # a compressed request body past 1 MiB may decode to this many times its size (0: no cap)
+tls_min_version = "1.2"            # oldest TLS version accepted on HTTPS and TLS TCP listeners: "1.2" or "1.3"
 tls_session_tickets = true         # TLS 1.3 resumption by tickets (keys in memory, rotated; no 0-RTT)
 tls_session_cache = 10000          # sessions kept for resumption by ID (TLS 1.2); 0: none
 tls_tickets_per_connection = 2     # TLS 1.3 tickets after each handshake (1-8)

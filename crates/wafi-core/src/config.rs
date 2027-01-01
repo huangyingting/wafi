@@ -19,7 +19,7 @@ mod validate;
 
 pub use edge::{
     AcmeChallenge, DnsProvider, Edge, ExternalAccountBinding, FallbackCa, OnDemandTls,
-    RequiredHeader, SecurityConfig, Tls, Xdp, XdpAttach,
+    RequiredHeader, SecurityConfig, Tls, TlsVersion, Xdp, XdpAttach,
 };
 pub use route::{
     BulkheadConfig, Cache, ClientCertMode, ClientCerts, LbPolicy, LoadBalancing, Mirror, Retries,
