@@ -4,6 +4,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -232,6 +233,7 @@ fn repo(path: &str) -> PathBuf {
 struct Gw {
     addr: SocketAddr,
     secret: String,
+    app: Arc<wafi_core::App>,
     _dir: wafi_common::scratch::Scratch,
 }
 
@@ -282,11 +284,13 @@ policy_file = "{dir}/policy.toml"
         build(Settings::from_config(config, KeyStore::from_entries(vec![entry])).unwrap()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let app = gw.app.clone();
     let router = public_router(gw);
     tokio::spawn(async move { wafi_http::router::serve(listener, router).await.unwrap() });
     Gw {
         addr,
         secret,
+        app,
         _dir: dir,
     }
 }
@@ -527,6 +531,105 @@ async fn reports_an_unreachable_upstream() {
         (200, Some("14")),
         "{out:?}"
     );
+}
+
+/// An h2c server that answers `grpc.health.v1.Health/Check` for `test.Echo`
+/// with `status` (0: the health service is not implemented) and any other
+/// call with `name`.
+async fn health_server(name: &'static str, status: Arc<AtomicU8>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let status = status.clone();
+            tokio::spawn(async move {
+                let mut connection = h2::server::handshake(socket).await.unwrap();
+                while let Some(Ok((request, mut respond))) = connection.accept().await {
+                    let status = status.load(Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let path = request.uri().path().to_string();
+                        let mut body = request.into_body();
+                        let mut question = Vec::new();
+                        while let Some(Ok(data)) = body.data().await {
+                            let _ = body.flow_control().release_capacity(data.len());
+                            question.extend_from_slice(&data);
+                        }
+                        let health = path == "/grpc.health.v1.Health/Check";
+                        let ok = !health
+                            || (status != 0
+                                && unframe(&mut question) == Some(b"\x0a\x09test.Echo".to_vec()));
+                        let reply = if health {
+                            frame(&[0x08, status])
+                        } else {
+                            frame(name.as_bytes())
+                        };
+                        let mut head =
+                            http1::Response::builder().header("content-type", "application/grpc");
+                        if !ok {
+                            head = head.header("grpc-status", "12");
+                        }
+                        let Ok(mut send) = respond.send_response(head.body(()).unwrap(), !ok)
+                        else {
+                            return;
+                        };
+                        if ok {
+                            let _ = send.send_data(reply, false);
+                            let mut trailers = http1::HeaderMap::new();
+                            trailers.insert("grpc-status", "0".parse().unwrap());
+                            let _ = send.send_trailers(trailers);
+                        }
+                    });
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// Health checks of a gRPC site ask the gRPC health service over HTTP/2.
+#[tokio::test]
+async fn grpc_sites_are_checked_with_the_health_protocol() {
+    let (one, two) = (Arc::new(AtomicU8::new(1)), Arc::new(AtomicU8::new(2)));
+    let first = health_server("one", one.clone()).await;
+    let second = health_server("two", two.clone()).await;
+    let site = format!(
+        "[[sites]]\nname = \"grpc\"\nhosts = [\"grpc.test\"]\nkind = \"proxy\"\n\
+         upstreams = [\"http://{first}\", \"http://{second}\"]\ngrpc = true\n\
+         health_check = {{ interval_secs = 1, fails = 1, passes = 1, service = \"test.Echo\" }}\n"
+    );
+    let gw = gateway(&site, first).await;
+    for site in gw.app.sites.all() {
+        tokio::spawn(wafi_core::probes::health_checks(
+            gw.app.proxy_client.clone(),
+            gw.app.upstream.clone(),
+            gw.app.grpc.clone(),
+            site,
+            gw.app.metrics.upstream_healthy.clone(),
+        ));
+    }
+    let answers = || async {
+        let mut names = std::collections::BTreeSet::new();
+        for _ in 0..4 {
+            let (out, _) = timed(gw.addr, "/test.Echo/Name", &[b"x"], Duration::ZERO, &[]).await;
+            names.extend(out.messages);
+        }
+        names.into_iter().collect::<Vec<_>>()
+    };
+    let until = |expected: &'static [&'static str]| async move {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while answers().await != expected {
+            assert!(Instant::now() < deadline, "not {expected:?}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    // NOT_SERVING takes the second out.
+    until(&["one"]).await;
+    // Back when it is serving; a server without the health service is out.
+    two.store(1, Ordering::SeqCst);
+    until(&["one", "two"]).await;
+    one.store(0, Ordering::SeqCst);
+    until(&["two"]).await;
 }
 
 /// A private CA (file), a server certificate for 127.0.0.1 and a client

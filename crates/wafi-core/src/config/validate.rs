@@ -616,18 +616,7 @@ impl Config {
         );
         if let Some(check) = &site.health_check {
             ensure!(kind == SiteKind::PROXY, "health_check is for proxy sites");
-            ensure!(
-                check.path.starts_with('/'),
-                "health_check.path must start with /"
-            );
-            ensure!(
-                check.interval_secs >= 1,
-                "health_check.interval_secs must be at least 1"
-            );
-            ensure!(
-                check.fails >= 1 && check.passes >= 1,
-                "health_check fails and passes must be at least 1"
-            );
+            check.check(site.grpc)?;
         }
         if let Some(auth) = &site.forward_auth {
             ensure!(

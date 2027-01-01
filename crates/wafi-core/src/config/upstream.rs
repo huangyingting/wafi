@@ -198,13 +198,30 @@ impl Discovery {
     }
 }
 
+/// What an active health check asks an upstream.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthProtocol {
+    /// GET `path`: a 2xx or 3xx passes.
+    Http,
+    /// `grpc.health.v1.Health/Check` of `service` over HTTP/2: `SERVING`
+    /// passes.
+    Grpc,
+}
+
 /// Active health checks of a proxy site's upstreams.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HealthCheck {
-    /// Requested with GET on every upstream.
+    /// Default: `grpc` for gRPC sites, `http` otherwise.
+    #[serde(rename = "type")]
+    pub protocol: Option<HealthProtocol>,
+    /// HTTP checks: requested with GET on every upstream.
     #[serde(default = "default_health_path")]
     pub path: String,
+    /// gRPC checks: the service asked about (empty: the server).
+    #[serde(default)]
+    pub service: String,
     #[serde(default = "default_health_interval")]
     pub interval_secs: u64,
     #[serde(default = "default_health_timeout")]
@@ -215,6 +232,51 @@ pub struct HealthCheck {
     /// Consecutive successes that bring it back.
     #[serde(default = "default_health_count")]
     pub passes: u32,
+}
+
+impl HealthCheck {
+    /// What is asked, for a site that forwards gRPC (`grpc_site`) or not.
+    pub fn protocol(&self, grpc_site: bool) -> HealthProtocol {
+        self.protocol.unwrap_or(if grpc_site {
+            HealthProtocol::Grpc
+        } else {
+            HealthProtocol::Http
+        })
+    }
+
+    pub(super) fn check(&self, grpc_site: bool) -> anyhow::Result<()> {
+        ensure!(
+            self.path.starts_with('/'),
+            "health_check.path must start with /"
+        );
+        ensure!(
+            self.interval_secs >= 1,
+            "health_check.interval_secs must be at least 1"
+        );
+        ensure!(
+            self.fails >= 1 && self.passes >= 1,
+            "health_check fails and passes must be at least 1"
+        );
+        match self.protocol(grpc_site) {
+            HealthProtocol::Grpc => {
+                ensure!(grpc_site, "health_check type \"grpc\" needs grpc = true");
+                ensure!(
+                    self.path == default_health_path(),
+                    "health_check.path is for HTTP checks: gRPC sites are checked with \
+                     grpc.health.v1.Health (set type = \"http\" to GET a path)"
+                );
+                ensure!(
+                    self.service.len() <= 256,
+                    "health_check.service is at most 256 bytes"
+                );
+            }
+            HealthProtocol::Http => ensure!(
+                self.service.is_empty(),
+                "health_check.service is for gRPC checks"
+            ),
+        }
+        Ok(())
+    }
 }
 
 fn default_health_path() -> String {

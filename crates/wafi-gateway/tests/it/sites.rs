@@ -1227,6 +1227,7 @@ async fn health_checks_take_failing_upstreams_out() {
         tokio::spawn(wafi_core::probes::health_checks(
             wafi_http::client::Client::new(),
             app.upstream.clone(),
+            app.grpc.clone(),
             site,
             app.metrics.upstream_healthy.clone(),
         ));

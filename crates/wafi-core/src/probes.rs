@@ -4,9 +4,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use wafi_http::Body;
-use wafi_http_types::header;
+use wafi_http_types::body::util::BodyExt;
+use wafi_http_types::{HeaderValue, Version, header};
 
+use crate::config::{HealthCheck, HealthProtocol};
+use crate::grpc::GrpcClient;
 use crate::sites::{Site, Upstream};
 use crate::upstream_pool::Connector;
 
@@ -17,16 +21,20 @@ const AGENT: &str = "wafi-gateway-health-check";
 /// `passes` successes bring it back. When every upstream is out, requests
 /// still try them (in rotation order): checks never take a site down by
 /// themselves. Probes carry no credentials: health endpoints are expected to
-/// be open.
+/// be open. A gRPC site is probed with gRPC's health protocol unless its
+/// check says `type = "http"`.
 pub async fn health_checks(
     client: wafi_http::client::Client,
     connector: Connector,
+    grpc: GrpcClient,
     site: Arc<Site>,
     gauge: wafi_common::metrics::IntGaugeVec,
 ) {
     let Some(check) = site.health_check.clone() else {
         return;
     };
+    let protocol = check.protocol(site.grpc);
+    let question = health_request(&check.service);
     let timeout = Duration::from_millis(check.timeout_ms);
     // Failures and successes in a row, by upstream.
     let mut counts: HashMap<usize, (Arc<Upstream>, u32, u32)> = HashMap::new();
@@ -50,67 +58,58 @@ pub async fn health_checks(
             })
             .collect();
         let probes = upstreams.iter().map(|(upstream, tls)| {
-            // An address found by discovery is probed itself, not whichever
-            // one its name resolves to.
-            let pinned = upstream
-                .origin
-                .clone()
-                .filter(|o| o.address().is_some())
-                .map(|origin| {
-                    let connector = tls.as_ref().map_or(&connector, |t| &t.upstream).clone();
-                    let path = format!("{}{}", origin.path, check.path);
-                    let host = host.as_deref().unwrap_or(origin.authority.as_str());
-                    let request = wafi_http_types::Request::get(path)
-                        .header(header::HOST, host)
-                        .header(header::USER_AGENT, AGENT)
-                        .body(Body::empty());
-                    (connector, origin, request)
-                });
-            let named = pinned.is_none().then(|| {
-                let client = tls.as_ref().map_or(&client, |t| &t.http);
-                let mut request = client
-                    .get(format!("{}{}", upstream.base, check.path))
-                    .header(header::USER_AGENT, AGENT)
-                    .timeout(timeout);
-                if let Some(host) = &host {
-                    request = request.header(header::HOST, host.as_str());
-                }
-                request
+            let grpc = (protocol == HealthProtocol::Grpc).then(|| {
+                (
+                    tls.as_ref().map_or(&grpc, |t| &t.grpc),
+                    format!("{}/grpc.health.v1.Health/Check", upstream.base),
+                    question.clone(),
+                )
+            });
+            let http = grpc.is_none().then(|| {
+                http_request(
+                    &check,
+                    host.as_deref(),
+                    upstream,
+                    tls.as_ref().map_or(&client, |t| &t.http),
+                    tls.as_ref().map_or(&connector, |t| &t.upstream),
+                )
             });
             async move {
-                let status = match (pinned, named) {
-                    (Some((connector, origin, Ok(request))), _) => tokio::time::timeout(
-                        timeout,
-                        crate::upstream_pool::send_raw(&connector, &origin, request),
-                    )
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .map(|r| r.status()),
-                    (None, Some(request)) => request.send().await.ok().map(|r| r.status()),
-                    _ => None,
+                let probe = async {
+                    match (grpc, http) {
+                        (Some((client, url, question)), _) => {
+                            grpc_health(client, url, question).await
+                        }
+                        (None, Some(probe)) => probe.run().await,
+                        (None, None) => Err("no probe".to_string()),
+                    }
                 };
-                status.is_some_and(|s| s.is_success() || s.is_redirection())
+                tokio::time::timeout(timeout, probe)
+                    .await
+                    .unwrap_or_else(|_| Err("timed out".to_string()))
             }
         });
         let results = wafi_common::future::join_all(probes).await;
         let mut seen = HashMap::with_capacity(upstreams.len());
-        for ((upstream, _), ok) in upstreams.iter().zip(results) {
+        for ((upstream, _), result) in upstreams.iter().zip(results) {
             let key = Arc::as_ptr(upstream) as usize;
             let (_, mut fails, mut passes) = counts
                 .remove(&key)
                 .unwrap_or_else(|| (upstream.clone(), 0, 0));
-            if ok {
-                (fails, passes) = (0, passes.saturating_add(1));
-                if upstream.is_down() && passes >= check.passes {
-                    upstream.set_down(false);
-                    tracing::info!(site = %site.name, upstream = %upstream.label(), "upstream passes its health checks again");
+            match result {
+                Ok(()) => {
+                    (fails, passes) = (0, passes.saturating_add(1));
+                    if upstream.is_down() && passes >= check.passes {
+                        upstream.set_down(false);
+                        tracing::info!(site = %site.name, upstream = %upstream.label(), "upstream passes its health checks again");
+                    }
                 }
-            } else {
-                (fails, passes) = (fails.saturating_add(1), 0);
-                if !upstream.is_down() && fails >= check.fails {
-                    upstream.set_down(true);
-                    tracing::warn!(site = %site.name, upstream = %upstream.label(), "upstream fails its health checks: out of rotation");
+                Err(reason) => {
+                    (fails, passes) = (fails.saturating_add(1), 0);
+                    if !upstream.is_down() && fails >= check.fails {
+                        upstream.set_down(true);
+                        tracing::warn!(site = %site.name, upstream = %upstream.label(), %reason, "upstream fails its health checks: out of rotation");
+                    }
                 }
             }
             seen.insert(key, (upstream.clone(), fails, passes));
@@ -126,5 +125,142 @@ pub async fn health_checks(
                 .with_label_values(&[site.name.as_str(), base])
                 .set(i64::from(up));
         }
+    }
+}
+
+/// A GET of the check's path.
+enum HttpProbe {
+    /// An address found by discovery is probed itself, not whichever one its
+    /// name resolves to.
+    Pinned(
+        Connector,
+        Arc<crate::upstream_pool::Origin>,
+        wafi_http_types::Result<wafi_http_types::Request<Body>>,
+    ),
+    Named(wafi_http::client::RequestBuilder),
+}
+
+fn http_request(
+    check: &HealthCheck,
+    host: Option<&str>,
+    upstream: &Upstream,
+    client: &wafi_http::client::Client,
+    connector: &Connector,
+) -> HttpProbe {
+    if let Some(origin) = upstream.origin.clone().filter(|o| o.address().is_some()) {
+        let path = format!("{}{}", origin.path, check.path);
+        let request = wafi_http_types::Request::get(path)
+            .header(header::HOST, host.unwrap_or(origin.authority.as_str()))
+            .header(header::USER_AGENT, AGENT)
+            .body(Body::empty());
+        return HttpProbe::Pinned(connector.clone(), origin, request);
+    }
+    let mut request = client
+        .get(format!("{}{}", upstream.base, check.path))
+        .header(header::USER_AGENT, AGENT);
+    if let Some(host) = host {
+        request = request.header(header::HOST, host);
+    }
+    HttpProbe::Named(request)
+}
+
+impl HttpProbe {
+    /// A 2xx or 3xx passes.
+    async fn run(self) -> Result<(), String> {
+        let status = match self {
+            Self::Pinned(connector, origin, request) => {
+                let request = request.map_err(|e| e.to_string())?;
+                crate::upstream_pool::send_raw(&connector, &origin, request)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .status()
+            }
+            Self::Named(request) => request.send().await.map_err(|e| e.to_string())?.status(),
+        };
+        if status.is_success() || status.is_redirection() {
+            Ok(())
+        } else {
+            Err(format!("status {status}"))
+        }
+    }
+}
+
+/// A gRPC message holding `HealthCheckRequest { service }`.
+fn health_request(service: &str) -> Bytes {
+    let mut message = Vec::new();
+    if !service.is_empty() {
+        // Field 1, length delimited.
+        message.push(0x0a);
+        let mut len = service.len();
+        while len >= 0x80 {
+            message.push((len & 0x7f) as u8 | 0x80);
+            len >>= 7;
+        }
+        message.push(len as u8);
+        message.extend_from_slice(service.as_bytes());
+    }
+    let mut frame = vec![0];
+    frame.extend_from_slice(&(message.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&message);
+    frame.into()
+}
+
+/// A gRPC message holding `HealthCheckResponse { status: SERVING }`.
+const SERVING: [u8; 7] = [0, 0, 0, 0, 2, 0x08, 0x01];
+
+/// `grpc.health.v1.Health/Check`: passes when the call succeeds and the
+/// answer is `SERVING`.
+async fn grpc_health(client: &GrpcClient, url: String, question: Bytes) -> Result<(), String> {
+    let request = wafi_http_types::Request::post(url)
+        .version(Version::HTTP_2)
+        .header(header::CONTENT_TYPE, "application/grpc")
+        .header(header::TE, "trailers")
+        .header(header::USER_AGENT, AGENT)
+        .body(Body::from(question))
+        .map_err(|e| e.to_string())?;
+    let response = client.request(request).await.map_err(|e| e.to_string())?;
+    let (head, mut body) = response.into_parts();
+    if head.status != 200 {
+        return Err(format!("status {}", head.status));
+    }
+    let mut status = head.headers.get("grpc-status").cloned();
+    let mut answer = Vec::new();
+    while let Some(frame) = body.frame().await {
+        match frame.map_err(|e| e.to_string())?.into_data() {
+            Ok(data) => {
+                if answer.len() + data.len() > SERVING.len() {
+                    return Err("unexpected answer".to_string());
+                }
+                answer.extend_from_slice(&data);
+            }
+            Err(frame) => {
+                if let Ok(trailers) = frame.into_trailers()
+                    && let Some(value) = trailers.get("grpc-status")
+                {
+                    status = Some(value.clone());
+                }
+            }
+        }
+    }
+    match status.as_ref().map(HeaderValue::as_bytes) {
+        Some(b"0") if answer == SERVING => Ok(()),
+        Some(b"0") => Err("not SERVING".to_string()),
+        Some(code) => Err(format!("grpc-status {}", String::from_utf8_lossy(code))),
+        None => Err("no grpc-status".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asks_about_a_service_in_protobuf() {
+        assert_eq!(&health_request("")[..], [0, 0, 0, 0, 0]);
+        assert_eq!(&health_request("a.B")[..], b"\0\0\0\0\x05\x0a\x03a.B");
+        let long = "x".repeat(200);
+        let request = health_request(&long);
+        assert_eq!(&request[..8], [0, 0, 0, 0, 203, 0x0a, 0xc8, 0x01]);
+        assert_eq!(request.len(), 5 + 203);
     }
 }

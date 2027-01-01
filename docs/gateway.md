@@ -918,8 +918,14 @@ Proxy behaviour:
   buffered (no body, or inspected by the WAF) go to the next upstream when
   one cannot be reached; idempotent ones also on a timeout or a 502–504.
   Streamed bodies are sent once.
-* With `health_check`, every upstream is probed (GET, any 2xx/3xx passes);
-  after `fails` failures in a row it gets no traffic until `passes`
+* With `health_check`, every upstream is probed (GET of `path`, any 2xx/3xx
+  passes; over HTTP/1.1). A `grpc` site is instead asked
+  `grpc.health.v1.Health/Check` over HTTP/2 about `service` (default `""`, the
+  server as a whole) and passes when the answer is `SERVING`; a server without
+  the health service fails, so give one that speaks HTTP/1.1 too
+  `type = "http"` and a `path`. `type` is `"http"` or `"grpc"`, and a gRPC
+  check takes no `path`. Probes carry no credentials;
+  after `fails` failures in a row an upstream gets no traffic until `passes`
   successes (`wafi_gateway_upstream_healthy{site,upstream}`). If every
   upstream fails, requests still try them: checks never take a site down by
   themselves.

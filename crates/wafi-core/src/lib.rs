@@ -330,6 +330,7 @@ impl App {
                 tokio::spawn(probes::health_checks(
                     self.proxy_client.clone(),
                     self.upstream.clone(),
+                    self.grpc.clone(),
                     site,
                     self.metrics.upstream_healthy.clone(),
                 ));

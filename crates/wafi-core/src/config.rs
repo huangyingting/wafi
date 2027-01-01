@@ -34,8 +34,8 @@ pub use tcp::{
     UdpProtocol, UdpProxy, host_port,
 };
 pub use upstream::{
-    Circuit, ClientAuth, Discovery, HealthCheck, SIGNING_ALGS, TcpUpstreamTls, Timeouts,
-    UpstreamAuth, UpstreamPoolConfig, UpstreamTls,
+    Circuit, ClientAuth, Discovery, HealthCheck, HealthProtocol, SIGNING_ALGS, TcpUpstreamTls,
+    Timeouts, UpstreamAuth, UpstreamPoolConfig, UpstreamTls,
 };
 
 #[derive(Clone, Debug, Deserialize)]
@@ -559,6 +559,35 @@ mod tests {
                 .unwrap_err()
                 .contains("per_minute")
         );
+    }
+
+    /// A gRPC site is checked with the health protocol, which takes no path;
+    /// `type = "http"` GETs one over HTTP/1.1.
+    #[test]
+    fn health_checks_ask_what_the_site_speaks() {
+        let check = |grpc: bool, check: &str| {
+            Config::parse(&format!(
+                "admin_token_file = \"/unused\"\n[[sites]]\nname = \"a\"\nhosts = [\"a.test\"]\nupstreams = [\"http://u\"]\ngrpc = {grpc}\nhealth_check = {{ {check} }}\n"
+            ))
+            .and_then(|c| c.validate().map(|()| c))
+            .map(|c| c.sites[0].health_check.as_ref().unwrap().protocol(grpc))
+            .map_err(|e| format!("{e:#}"))
+        };
+        use HealthProtocol::{Grpc, Http};
+        assert_eq!(check(false, ""), Ok(Http));
+        assert_eq!(check(false, "path = \"/healthz\""), Ok(Http));
+        assert_eq!(check(true, ""), Ok(Grpc));
+        assert_eq!(check(true, "service = \"a.B\""), Ok(Grpc));
+        assert_eq!(check(true, "type = \"http\", path = \"/healthz\""), Ok(Http));
+        for (grpc, text, error) in [
+            (true, "path = \"/healthz\"", "type = \"http\""),
+            (false, "type = \"grpc\"", "grpc = true"),
+            (false, "service = \"a.B\"", "gRPC checks"),
+            (true, "type = \"tcp\"", "unknown variant"),
+        ] {
+            let refused = check(grpc, text).unwrap_err();
+            assert!(refused.contains(error), "{text}: {refused}");
+        }
     }
 
     #[test]
