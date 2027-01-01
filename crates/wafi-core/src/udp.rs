@@ -11,6 +11,9 @@
 //!   ports), throttles (their requests per second as packets per second),
 //!   `packets_per_second_per_source` (IPv6 per /64), an allow list.
 //! * Upstreams in turn, per new session.
+//! * `protocol = "dns"`: only single standard queries go on, `ANY` and zone
+//!   transfers are refused, and large replies are truncated
+//!   (`l4_protocols::dns`).
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -20,8 +23,9 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use wafi_common::sharded::ShardedMap;
 
-use crate::config::UdpProxy;
+use crate::config::{DnsPolicy, UdpProtocol, UdpProxy};
 use crate::ext::Gateway;
+use crate::l4_protocols::dns;
 use crate::ratelimit::{Buckets, MAX_KEYS, Rate};
 use crate::security::ipset::{IpSet, client_key};
 
@@ -66,6 +70,11 @@ impl Listener {
         self.buckets
             .take(&client_key(ip), rate.interval_ns(), rate.tolerance_ns())
             .is_ok()
+    }
+
+    /// The DNS limits of a `protocol = "dns"` listener.
+    fn dns(&self) -> Option<DnsPolicy> {
+        (self.config.protocol == UdpProtocol::Dns).then(|| self.config.dns.unwrap_or_default())
     }
 
     /// Whether a datagram from `client` goes on.
@@ -157,6 +166,14 @@ impl Listener {
                     Ok(Ok(())) => match receive(&reader.upstream) {
                         Some(Ok(reply)) => {
                             reader.last.store(now_ms(), Ordering::Relaxed);
+                            let max = this.dns().map_or(0, |d| d.max_response_bytes);
+                            let Some(reply) = dns::limit_response(&reply, usize::from(max)) else {
+                                this.count("dns_invalid");
+                                continue;
+                            };
+                            if matches!(reply, std::borrow::Cow::Owned(_)) {
+                                this.count("dns_truncated");
+                            }
                             if this.socket.send_to(&reply, client).await.is_ok() {
                                 this.count("returned");
                             }
@@ -260,6 +277,20 @@ pub async fn serve(
         };
         if !listener.admit(client) {
             continue;
+        }
+        if let Some(policy) = listener.dns() {
+            match dns::check_query(&buf[..n], policy.refuse_any) {
+                Ok(dns::Query::Forward) => {}
+                Ok(dns::Query::Refuse(reply)) => {
+                    listener.count("dns_refused");
+                    let _ = listener.socket.send_to(&reply, client).await;
+                    continue;
+                }
+                Err(dns::Bad) => {
+                    listener.count("dns_invalid");
+                    continue;
+                }
+            }
         }
         let Some(session) = listener.session(client).await else {
             continue;

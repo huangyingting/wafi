@@ -28,6 +28,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::config::{ProtocolPolicy, TcpProtocol};
 use crate::metrics::Metrics;
 
+pub mod dns;
 mod mongodb;
 mod mqtt;
 mod mysql;

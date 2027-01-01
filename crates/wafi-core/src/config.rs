@@ -30,7 +30,8 @@ pub use site::{
     valid_site_name,
 };
 pub use tcp::{
-    ProtocolPolicy, TcpHealthCheck, TcpLbPolicy, TcpProtocol, TcpProxy, TcpTls, UdpProxy, host_port,
+    DnsPolicy, ProtocolPolicy, TcpHealthCheck, TcpLbPolicy, TcpProtocol, TcpProxy, TcpTls,
+    UdpProtocol, UdpProxy, host_port,
 };
 pub use upstream::{
     Circuit, ClientAuth, Discovery, HealthCheck, SIGNING_ALGS, TcpUpstreamTls, Timeouts,

@@ -459,3 +459,10 @@ path = "fuzz_targets/l4_mqtt.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "udp_dns"
+path = "fuzz_targets/udp_dns.rs"
+test = false
+doc = false
+bench = false

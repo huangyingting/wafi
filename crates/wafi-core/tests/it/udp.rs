@@ -218,3 +218,57 @@ async fn bad_configurations_are_refused() {
         assert!(config.validate().is_err());
     }
 }
+
+#[tokio::test]
+async fn dns_listeners_pass_queries_refuse_any_and_truncate_large_replies() {
+    // Answers a query with itself as a response, padded to 2000 bytes.
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let upstream = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 2048];
+        loop {
+            let (n, from) = socket.recv_from(&mut buf).await.unwrap();
+            let mut reply = buf[..n].to_vec();
+            reply[2] |= 0x80;
+            reply.resize(2000, 0);
+            let _ = socket.send_to(&reply, from).await;
+        }
+    });
+    let query = |qtype: u8| {
+        let mut q = vec![0, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        q.extend_from_slice(b"\x07example\x03com\0");
+        q.extend_from_slice(&[0, qtype, 0, 1]);
+        q
+    };
+    for (limit, answered) in [(1232, query(1).len()), (0, 2000)] {
+        let udp: UdpProxy = toml::from_str(&format!(
+            "name = \"u\"\nlisten = \"127.0.0.1:0\"\nupstreams = [\"{upstream}\"]\n\
+             protocol = \"dns\"\n[dns]\nmax_response_bytes = {limit}"
+        ))
+        .unwrap();
+        let config = Config {
+            udp: vec![udp.clone()],
+            ..Config::default()
+        };
+        config.validate().unwrap();
+        let app = App::new(config, "admin".into()).unwrap();
+        let gw = Gateway::new(app, vec![]).unwrap();
+        let listening = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = listening.local_addr().unwrap();
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let serving = gw.clone();
+        tokio::spawn(wafi_core::udp::serve(serving, udp, listening, stopped));
+        let socket = client().await;
+        assert_eq!(ask(&socket, addr, &query(1)).await.unwrap().len(), answered);
+        let refused = ask(&socket, addr, &query(255)).await.unwrap();
+        assert_eq!((refused.len(), refused[3] & 0x0f), (query(255).len(), 5));
+        assert_eq!(ask(&socket, addr, b"not a query at all").await, None);
+        assert_eq!(
+            metric(
+                &gw,
+                "wafi_gateway_udp_packets_total{listener=\"u\",result=\"dns_invalid\"}"
+            ),
+            1
+        );
+    }
+}

@@ -8,7 +8,7 @@ use anyhow::{Context, ensure};
 use super::edge::{AcmeChallenge, DnsProvider, Tls};
 use super::route::{LbPolicy, LoadBalancing};
 use super::site::{HeaderOps, Site, valid_site_name};
-use super::tcp::{TcpProtocol, TcpTls, host_port};
+use super::tcp::{TcpProtocol, TcpTls, UdpProtocol, host_port};
 use super::upstream::{ClientAuth, SIGNING_ALGS, UpstreamAuth, UpstreamTls};
 use super::{Config, SiteKind};
 
@@ -171,6 +171,11 @@ impl Config {
         }
         let mut udp_names = HashSet::new();
         for udp in &self.udp {
+            ensure!(
+                udp.protocol == UdpProtocol::Dns || udp.dns.is_none(),
+                "udp {}: [udp.dns] is for protocol = \"dns\"",
+                udp.name
+            );
             let name = &udp.name;
             ensure!(
                 !name.is_empty()

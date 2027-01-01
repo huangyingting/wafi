@@ -495,7 +495,7 @@ impl Metrics {
         .unwrap();
         let under_attack =
             IntGauge::new("under_attack", "1 while the under-attack mode is on").unwrap();
-        let udp_packets = IntCounterVec::new(Opts::new("udp_packets_total", "UDP proxy datagrams by result (forwarded, returned, banned, rate_limited, full, not_allowed, error)"), &["listener", "result"]).unwrap();
+        let udp_packets = IntCounterVec::new(Opts::new("udp_packets_total", "UDP proxy datagrams by result (forwarded, returned, banned, rate_limited, full, not_allowed, error, dns_refused, dns_invalid, dns_truncated)"), &["listener", "result"]).unwrap();
         let udp_sessions = IntGaugeVec::new(
             Opts::new("udp_sessions", "Open UDP proxy sessions"),
             &["listener"],

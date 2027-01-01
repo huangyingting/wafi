@@ -36,6 +36,7 @@ reference: look up the section you need.
 | Static files | Sites or routes served from a directory: ranges, conditional requests with `ETag`, pre-compressed files, single-page apps |
 | Plugins | proxy-wasm (the Envoy / Istio plugin ABI): filters written with the Rust, Go or C++ SDKs, sandboxed in WebAssembly, on any site and TCP listener |
 | TCP (layer 4) | `[[tcp]]` listeners for databases, brokers or any TLS service: plain, TLS terminated, or TLS passed through by name (SNI); PostgreSQL, MySQL, Redis, MongoDB, MQTT and SSH inspection (users, databases, commands, topics, read-only); health checks; failover, PROXY protocol, bans, allow lists, connection caps, idle limits, zero-downtime reloads |
+| UDP | `[[udp]]` listeners: sessions, per-source caps and rates, bans; DNS checks (queries only, `ANY` refused, large replies truncated) |
 | HTTP versions | HTTP/1.1, HTTP/2, and HTTP/3 (QUIC) on the same port, with the same protections |
 | Operations | `wafi-gateway check`; zero-downtime reloads and upgrades (`systemctl reload`: a new process takes over the sockets, bad configurations leave the old one serving); Prometheus metrics; JSON request log |
 
@@ -1900,7 +1901,18 @@ max_sessions = 100000
 max_sessions_per_source = 64 # per client address (IPv6 per /64)
 packets_per_second_per_source = 200   # 0: no limit (IPv6 per /64)
 # allow = ["10.0.0.0/8"]     # sources allowed; everyone when empty
+protocol = "dns"             # raw (default) or dns
+# [udp.dns]                  # the defaults:
+# refuse_any = true          # answer ANY queries REFUSED
+# max_response_bytes = 1232  # larger replies are truncated (0: no limit)
 ```
+
+With `protocol = "dns"` only a single well-formed standard query passes
+(responses, other opcodes, several questions, trailing bytes and junk are
+dropped), `ANY` queries and zone transfers are answered `REFUSED`, and a
+reply over `max_response_bytes` is cut to its question with `TC` set, so the
+client asks again over TCP: forged queries then reflect little more than they
+send. Serve TCP on the same port with a `[[tcp]]` listener.
 
 One session per client address, with its own upstream socket so replies
 find their way back. Idle sessions hold no buffer, and one source holds at
@@ -1915,7 +1927,8 @@ someone else. Limit `allow` to the clients that need the service, or set
 requests per second as packets per second). In the driver, `[xdp]
 udp_per_second` and `udp_burst` cap each source's datagrams to these ports
 (counter `udp_limited`). Metrics: `wafi_gateway_udp_packets_total`
-(forwarded, returned, banned, rate_limited, full, not_allowed, error),
+(forwarded, returned, banned, rate_limited, full, not_allowed, error, and
+for DNS dns_refused, dns_invalid, dns_truncated),
 `wafi_gateway_udp_sessions`. A reload starts the listener again (UDP
 sessions are not handed over).
 

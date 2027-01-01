@@ -33,6 +33,40 @@ pub struct UdpProxy {
     /// Sources allowed (addresses, CIDR); everyone when empty.
     #[serde(default)]
     pub allow: Vec<String>,
+    /// `raw` (default): datagrams as they are; `dns`: only DNS queries.
+    #[serde(default)]
+    pub protocol: UdpProtocol,
+    /// With `protocol = "dns"`.
+    #[serde(default)]
+    pub dns: Option<DnsPolicy>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UdpProtocol {
+    #[default]
+    Raw,
+    Dns,
+}
+
+/// What a `protocol = "dns"` listener limits.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DnsPolicy {
+    /// Answer `ANY` queries `REFUSED` (zone transfers always are).
+    pub refuse_any: bool,
+    /// A larger reply is cut to a truncated one, so the client asks over
+    /// TCP (0: no limit).
+    pub max_response_bytes: u16,
+}
+
+impl Default for DnsPolicy {
+    fn default() -> Self {
+        Self {
+            refuse_any: true,
+            max_response_bytes: 1232,
+        }
+    }
 }
 
 fn default_udp_idle() -> u64 {
