@@ -977,8 +977,13 @@ Proxy behaviour:
   declines the extension, so clients send plain messages.
 * Responses stream; nothing is buffered or time-limited after the first byte.
 * `compress` compresses what the upstream sent uncompressed, for clients
-  that accept it. Event streams, images and tiny bodies are left as they
-  are. It is off by default, as in Caddy and nginx: compressing pages that
+  that accept it. Left as they are: event streams, gRPC, tiny bodies,
+  responses with `Cache-Control: no-transform`, and compressed formats
+  (images other than SVG, audio, video, archives, office documents, PDF,
+  WOFF). A compressed response's strong `ETag` is made weak, as nginx does,
+  so a client cannot resume it with ranges of the uncompressed file; an
+  application that wants strong tags back in `If-Match` must send
+  `no-transform` or be left uncompressed. It is off by default, as in Caddy and nginx: compressing pages that
   mix secrets with reflected input can leak them through response sizes
   (BREACH). `compression = { ... }` sets the smallest body compressed
   (`min_bytes`, 32) and the levels (`gzip_level` 1-9, default 6;

@@ -2,9 +2,14 @@
 //! `CompressionLayer`): gzip, brotli or zstd, whichever the client's
 //! `Accept-Encoding` ranks highest (zstd, then brotli, then gzip when it
 //! ranks them alike). Not for responses that are already encoded or
-//! partial, nor event streams, gRPC, images other than SVG, or bodies
-//! known to be under `min_bytes` (32). Levels and `min_bytes` are a
-//! site's `compression`.
+//! partial or say `Cache-Control: no-transform`, nor event streams, gRPC,
+//! compressed formats (images other than SVG, audio, video, archives,
+//! WOFF), or bodies known to be under `min_bytes` (32). Levels and
+//! `min_bytes` are a site's `compression`.
+//!
+//! The compressed body is another representation, so its strong `ETag` is
+//! made weak (as nginx does): it revalidates, but `If-Range` cannot join
+//! identity bytes to a compressed download with it.
 //!
 //! A streamed body is compressed as it comes: what has been compressed is
 //! flushed out whenever the upstream has nothing more yet, so a stream
@@ -17,6 +22,7 @@ use crate::config::Compression;
 use bytes::Bytes;
 use std::io::Write;
 use wafi_http::router::Response;
+use wafi_http_types::StatusCode;
 use wafi_http_types::body::{Body as HttpBody, Frame, SizeHint};
 use wafi_http_types::header::{self, HeaderMap, HeaderValue};
 
@@ -56,7 +62,9 @@ fn choose(request: &HeaderMap) -> Option<Coding> {
 /// Whether a response may be compressed.
 fn compressible(response: &Response, min_bytes: u64) -> bool {
     let headers = response.headers();
-    if headers.contains_key(header::CONTENT_ENCODING) || headers.contains_key(header::CONTENT_RANGE)
+    if headers.contains_key(header::CONTENT_ENCODING)
+        || headers.contains_key(header::CONTENT_RANGE)
+        || no_transform(headers)
     {
         return false;
     }
@@ -79,15 +87,108 @@ fn compressible(response: &Response, min_bytes: u64) -> bool {
         .unwrap_or_default();
     !(media == "text/event-stream"
         || media.starts_with("application/grpc")
-        || (media.starts_with("image/") && media != "image/svg+xml"))
+        || compressed_format(&media))
 }
 
-/// `response`, compressed for a client that sent `request` headers, if
-/// it may be.
+/// RFC 9110 §7.7: such content is not to be changed on the way.
+fn no_transform(headers: &HeaderMap) -> bool {
+    headers.get_all(header::CACHE_CONTROL).iter().any(|value| {
+        value
+            .as_bytes()
+            .split(|&b| b == b',')
+            .any(|d| d.trim_ascii().eq_ignore_ascii_case(b"no-transform"))
+    })
+}
+
+/// Whether the media type's format is compressed already: work for nothing.
+fn compressed_format(media: &str) -> bool {
+    match media.split_once('/') {
+        Some(("image", subtype)) => subtype != "svg+xml",
+        Some(("audio" | "video", _)) => true,
+        Some(("font", subtype)) => matches!(subtype, "woff" | "woff2"),
+        Some(("application", subtype)) => {
+            // Office documents are zip archives.
+            subtype.starts_with("vnd.openxmlformats-officedocument.")
+                || subtype.starts_with("vnd.oasis.opendocument.")
+                || matches!(
+                    subtype,
+                    "zip"
+                        | "gzip"
+                        | "x-gzip"
+                        | "zstd"
+                        | "x-zstd"
+                        | "x-bzip"
+                        | "x-bzip2"
+                        | "x-xz"
+                        | "x-lzip"
+                        | "x-lz4"
+                        | "x-compress"
+                        | "x-7z-compressed"
+                        | "x-rar-compressed"
+                        | "vnd.rar"
+                        | "java-archive"
+                        | "vnd.android.package-archive"
+                        | "epub+zip"
+                        | "ogg"
+                        | "mp4"
+                        | "pdf"
+                        | "font-woff"
+                        | "font-woff2"
+                        | "x-font-woff"
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Make a strong `ETag` weak; a value that is no entity tag is dropped.
+fn weaken_etag(headers: &mut HeaderMap) {
+    let Some(etag) = headers.get(header::ETAG).map(HeaderValue::as_bytes) else {
+        return;
+    };
+    if etag.starts_with(b"W/") {
+        return;
+    }
+    let weak = (etag.len() >= 2 && etag.starts_with(b"\"") && etag.ends_with(b"\""))
+        .then(|| HeaderValue::from_bytes(&[b"W/", etag].concat()).ok())
+        .flatten();
+    match weak {
+        Some(weak) => {
+            headers.insert(header::ETAG, weak);
+        }
+        None => {
+            headers.remove(header::ETAG);
+        }
+    }
+}
+
+/// Whether the client's `If-None-Match` holds the weak form of the
+/// response's strong tag: what it was given with a compressed body.
+fn holds_weakened(request: &HeaderMap, response: &HeaderMap) -> bool {
+    let Some(etag) = response.get(header::ETAG) else {
+        return false;
+    };
+    request.get_all(header::IF_NONE_MATCH).iter().any(|value| {
+        value
+            .as_bytes()
+            .split(|&b| b == b',')
+            .any(|tag| tag.trim_ascii().strip_prefix(b"W/") == Some(etag.as_bytes()))
+    })
+}
+
+/// `response`, compressed for a client that sent `request` headers
+/// (`Accept-Encoding`, `If-None-Match`), if it may be.
 pub fn response(request: &HeaderMap, mut response: Response, options: Compression) -> Response {
     let Some(coding) = choose(request) else {
         return response;
     };
+    if response.status() == StatusCode::NOT_MODIFIED {
+        // The tag the 200 would carry (RFC 9110 §15.4.5).
+        if holds_weakened(request, response.headers()) {
+            weaken_etag(response.headers_mut());
+        }
+        return response;
+    }
     if !compressible(&response, options.min_bytes) {
         return response;
     }
@@ -98,6 +199,7 @@ pub fn response(request: &HeaderMap, mut response: Response, options: Compressio
     );
     headers.remove(header::CONTENT_LENGTH);
     headers.remove(header::ACCEPT_RANGES);
+    weaken_etag(headers);
     headers.append(header::VARY, HeaderValue::from_static("accept-encoding"));
     let (parts, body) = response.into_parts();
     let body = match body.try_into_bytes() {
@@ -383,6 +485,78 @@ mod tests {
             Compression::default(),
         );
         assert!(!tiny.headers().contains_key(header::CONTENT_ENCODING));
+    }
+
+    #[test]
+    fn strong_tags_are_weakened_with_the_coding() {
+        let etag_of = |accepts: &'static str, etag: &'static str, status: u16, held: &str| {
+            let mut request = accept(accepts);
+            if !held.is_empty() {
+                request.insert(header::IF_NONE_MATCH, held.parse().unwrap());
+            }
+            let mut r = wafi_http_types::Response::new(wafi_http::Body::from(vec![b'x'; 100]));
+            *r.status_mut() = StatusCode::from_u16(status).unwrap();
+            r.headers_mut()
+                .insert(header::ETAG, HeaderValue::from_static(etag));
+            response(&request, r, Compression::default())
+                .headers()
+                .get(header::ETAG)
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+        let weak = Some("W/\"v1\"".to_string());
+        assert_eq!(etag_of("gzip", "\"v1\"", 200, ""), weak);
+        assert_eq!(etag_of("gzip", "W/\"v1\"", 200, ""), weak);
+        assert_eq!(
+            etag_of("identity", "\"v1\"", 200, ""),
+            Some("\"v1\"".into())
+        );
+        // Not an entity tag: nothing a range could safely be asked by.
+        assert_eq!(etag_of("gzip", "v1", 200, ""), None);
+        assert_eq!(etag_of("gzip", "\"v1\"", 304, "\"v0\", W/\"v1\""), weak);
+        for held in ["", "\"v1\"", "W/\"v2\""] {
+            assert_eq!(
+                etag_of("gzip", "\"v1\"", 304, held),
+                Some("\"v1\"".into()),
+                "{held}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_transform_and_compressed_formats_are_left_alone() {
+        let coded = |name: header::HeaderName, value: &'static str| {
+            let mut r = wafi_http_types::Response::new(wafi_http::Body::from(vec![b'x'; 100]));
+            r.headers_mut()
+                .insert(name, HeaderValue::from_static(value));
+            response(&accept("gzip"), r, Compression::default())
+                .headers()
+                .contains_key(header::CONTENT_ENCODING)
+        };
+        for value in ["no-transform", "max-age=60, No-Transform"] {
+            assert!(!coded(header::CACHE_CONTROL, value), "{value}");
+        }
+        assert!(coded(header::CACHE_CONTROL, "no-cache"));
+        for media in [
+            "video/mp4",
+            "audio/mpeg",
+            "font/woff2",
+            "application/zip",
+            "Application/GZIP; x=1",
+            "application/pdf",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ] {
+            assert!(!coded(header::CONTENT_TYPE, media), "{media}");
+        }
+        for media in [
+            "text/html",
+            "application/json",
+            "application/wasm",
+            "font/ttf",
+            "application/octet-stream",
+            "application/x-tar",
+        ] {
+            assert!(coded(header::CONTENT_TYPE, media), "{media}");
+        }
     }
 
     #[tokio::test]

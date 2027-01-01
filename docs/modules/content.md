@@ -239,12 +239,12 @@ with attacker-controlled text on a page (the BREACH attack).
 flowchart TD
     A["Response of a compress site"] --> B{"Client accepts zstd, br or gzip?"}
     B -->|no| N["Send as it is"]
-    B -->|yes| C{"Already encoded, partial, 101, 204 or 304?"}
+    B -->|yes| C{"Already encoded, partial, no-transform, 101, 204 or 304?"}
     C -->|yes| N
-    C -->|no| D{"Event stream, gRPC, an image other than SVG, or known to be under min_bytes?"}
+    C -->|no| D{"Event stream, gRPC, a compressed format, or known to be under min_bytes?"}
     D -->|yes| N
     D -->|no| E["Pick the highest q value, ties go zstd, br, gzip"]
-    E --> F["Set Content-Encoding and Vary, drop Content-Length and Accept-Ranges"]
+    E --> F["Set Content-Encoding and Vary, drop Content-Length and Accept-Ranges, weaken ETag"]
     F --> G{"Body complete in memory?"}
     G -->|yes| H["Compress at once"]
     G -->|no| I["Compress as it arrives, flush when the upstream pauses"]
@@ -252,6 +252,12 @@ flowchart TD
 
 Flushing when the source has nothing more keeps streams from being delayed
 by the compressor. Response trailers of compressed bodies are dropped.
+
+The compressed body is another representation (RFC 9110 §8.8.3.3), so a
+strong `ETag` becomes weak, and so does the tag of a `304` whose request
+holds the weak one: the client can revalidate, but `If-Range` never matches,
+so a download is not resumed with identity bytes. Compressed formats are a
+fixed list in `compress.rs` (`compressed_format`).
 
 **Decoding for inspection** (`coding.rs`) is the opposite direction: a body
 sent with `Content-Encoding` is decoded so that the security checks see what

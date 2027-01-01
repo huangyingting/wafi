@@ -564,26 +564,24 @@ pub fn public_router(gw: Arc<Gateway>) -> Router {
         ));
     }
     if compress {
-        // Responses of sites with `compress`, when the client accepts it;
-        // not event streams, images or tiny bodies (the default
-        // predicate), nor what the upstream already compressed.
+        // Responses of sites with `compress`, when the client accepts it
+        // and the response may be (crate::compress).
         router = router.layer(wafi_http::router::middleware::from_fn(
             |req: wafi_http::router::Request, next: wafi_http::router::Next| async move {
-                let accept = req
-                    .headers()
-                    .get_all(wafi_http_types::header::ACCEPT_ENCODING)
-                    .iter()
-                    .fold(wafi_http_types::HeaderMap::new(), |mut h, v| {
-                        h.append(wafi_http_types::header::ACCEPT_ENCODING, v.clone());
-                        h
-                    });
+                use wafi_http_types::header::{ACCEPT_ENCODING, IF_NONE_MATCH};
+                let mut asked = wafi_http_types::HeaderMap::new();
+                for name in [ACCEPT_ENCODING, IF_NONE_MATCH] {
+                    for value in req.headers().get_all(&name) {
+                        asked.append(name.clone(), value.clone());
+                    }
+                }
                 let response = next.run(req).await;
                 let Some(&sites::Compress(options)) =
                     response.extensions().get::<sites::Compress>()
                 else {
                     return response;
                 };
-                compress::response(&accept, response, options)
+                compress::response(&asked, response, options)
             },
         ));
     }
