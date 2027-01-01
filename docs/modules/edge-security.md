@@ -196,7 +196,8 @@ flowchart TD
 Details that matter:
 
 - The gateway's own endpoints (intelligence export, challenge answer, script
-  report) are answered by the guard, not passed to a site.
+  report) are answered by the guard, not passed to a site. The intelligence
+  export and the challenge answer are charged to the per-address budget first.
 - An `allow` rule ends rule evaluation and also skips the enforcement checks,
   the request budget and the WAF.
 - Rules are evaluated top to bottom. The first `allow`, `block`, `rate_limit`
@@ -254,7 +255,8 @@ sending just before and just after a window boundary.
   not push out a client that is being limited. Keys longer than 128 bytes are
   stored as a prefix plus their SHA-256. Full buckets are swept every 10 s.
 - Per-address budget: `edge.requests_per_minute_per_ip` (1 200; 0 disables).
-  Under attack each request costs `1 / budget_factor` as much.
+  Under attack each request costs `1 / budget_factor` as much. Requests to
+  `/.wafi/challenge` and `/.wafi/intel` count too.
 - Rule limits: `rate_limit` rules have `requests`, `window_secs`, `burst` and a
   key (`ip`, `host`, `path`, `method`, `country`, `asn`, `ja4`, a header).
 - With Redis, one Lua script per check does the same on Redis's clock. If Redis
@@ -366,8 +368,8 @@ hashes).
 - Token and cookie are **stateless**: an expiry plus an HMAC-SHA-256, with a key
   kept in `state_dir/challenge.key` (mode 0600). Tokens live 5 minutes; a
   clearance `ttl_secs` (1 h).
-- Both are bound to the client's network (IPv4 /24, IPv6 /64) and to a hash of
-  the User-Agent.
+- Both are bound to the site that issued them, the client's network (IPv4
+  /24, IPv6 /64) and a hash of the User-Agent.
 - With `max_difficulty` set, clients with a higher reputation score are asked
   for more bits (one per `score_per_bit` points).
 - The page carries a strict Content-Security-Policy with a script nonce. The
@@ -398,13 +400,16 @@ flowchart TD
 ```
 
 A lookup is made only for a rule that needs the answer, and answers are
-cached. The `dnsbl` condition treats answers in `127.255.255.0/24` as errors,
+cached. Each cache holds 100,000 answers and at most 256 lookups run at once;
+a check that gets no place within 1.5 s goes without an answer (not verified,
+not listed). The `dnsbl` condition treats answers in `127.255.255.0/24` as errors,
 not listings.
 
 **JA4** is a fingerprint of the TLS ClientHello (split records are
 reassembled; a malformed or oversized one closes the connection). It is usable
 in rules and rate-limit keys. `ja4_deny` and JA4 bans can close a connection
-before the server does any signing work.
+before the server does any signing work. Over HTTP/3 the QUIC ClientHello is
+fingerprinted the same way; that fingerprint begins with `q` instead of `t`.
 
 **Client consistency** (`[client_checks]`, or a `client_mismatch` rule): a
 User-Agent claiming a current browser is checked against its TLS fingerprint
@@ -578,10 +583,11 @@ Enforcement (`mode = "block"`) is not available.
 | If this fails | The gateway |
 | --- | --- |
 | Policy reload (bad file) | keeps the previous policy, audits and counts the error |
-| Redis | counts and enforces locally, writes changes again later |
+| Redis | counts and enforces locally, writes changes again later; a Redis that comes back without data lifts nothing |
 | IP feed download | keeps the previous list (with `ttl_secs`, it stops matching when stale) |
 | DNS for bot verification | treats the crawler as not verified; a blocklist as not listed |
-| ClamAV | refuses uploads (503) unless `fail_open` |
+| ClamAV unreachable | refuses uploads (503) unless `fail_open` |
+| ClamAV does not pass a body | refuses the upload (403), whatever `fail_open` says |
 | Leaked-password lookup | lets the request through unmarked and counts it |
 | XDP loader | filter detaches; the gateway's own checks still apply |
 

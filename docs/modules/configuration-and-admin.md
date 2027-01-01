@@ -168,6 +168,9 @@ sequenceDiagram
     A->>B: announce
 ```
 
+An instance applies a version once and records it, so a later hand edit of the
+policy file survives a restart or reload until another version is published.
+
 ## 5. Important algorithms and data structures
 
 ### Loading gateway.toml

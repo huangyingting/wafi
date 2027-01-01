@@ -123,7 +123,7 @@ sequenceDiagram
     G->>U: open the call over HTTP/2
     loop remaining messages
         C->>G: message
-        G->>G: check the frame
+        G->>G: check the frame, WAF body phase on its text fields
         G->>U: message
     end
     U-->>G: response messages and trailers (grpc-status)
@@ -191,7 +191,11 @@ may not be stored removes the old copy.
 
 **Client requests.** `If-None-Match` and `If-Modified-Since` get 304 from
 the cache; one `Range` on a fresh entry gets 206 or 416; clients'
-`Cache-Control` is ignored unless `honor_client_no_cache`.
+`Cache-Control` is ignored unless `honor_client_no_cache`. A GET or HEAD
+with a body passes through, neither answered from the cache nor stored.
+
+**Response header rules and CORS.** Entries keep the upstream's own headers;
+the rules are applied to every response served, with that request's values.
 
 **Storage.** The map (`wafi_common::cache`) is bounded by total bytes and
 uses S3-FIFO eviction in shards. Lookups take only a read lock.

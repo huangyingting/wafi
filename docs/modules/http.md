@@ -375,7 +375,7 @@ Settings are in `[edge]` of `gateway.toml` (defaults from
 | `max_header_bytes` | 32 KiB | request head size (at least 8 KiB applies); at most 100 fields |
 | `http2_max_concurrent_streams` | 128 | HTTP/2 and HTTP/3 |
 | `header_read_timeout_ms` | 10000 | whole head |
-| `body_read_timeout_ms` | 30000 | total for a body the gateway buffers; longest pause for a body streamed upstream; on HTTP/3 also the total for any body |
+| `body_read_timeout_ms` | 30000 | total for a body the gateway buffers; longest pause for a body streamed upstream |
 | `idle_timeout_ms` | 60000 | between requests; also the HTTP/1.1 and HTTP/3 pause inside a body |
 | `send_timeout_ms` / `min_send_rate` | 60000 / 240 | slow readers |
 | `lingering_close_ms` | 5000 (at most 30000, 0 off) | HTTP/1.1: reading on after a refused upload |
@@ -451,8 +451,5 @@ prove their address (QUIC Retry).
 - **PRIORITY_UPDATE on HTTP/3 is ignored**, as is the old HTTP/2 priority
   tree.
 - **HTTP/1.1 clients get no Early Hints**, as many mishandle them.
-- **Upload time limits differ by version.** The HTTP/3 server applies
-  `body_read_timeout_ms` to the whole body, so a long upload over HTTP/3 is
-  cut off after 30 s by default, unlike over HTTP/1.1 and HTTP/2.
 - **HTTP/3 does not ask for client certificates**; such sites are not
   advertised over HTTP/3.

@@ -115,7 +115,9 @@ fixed order, so that operators cannot get the order wrong:
    evaluation (file `REQUEST-949`);
 7. the rules that record what a capability in `detect` would have blocked
    (`modes-*.conf`);
-8. the operator's `rules` files.
+8. the operator's `rules` files;
+9. built-in `limits.conf`, which refuses a request whose regex search ended
+   without an answer (rules 200015 and 200005).
 
 ```mermaid
 sequenceDiagram

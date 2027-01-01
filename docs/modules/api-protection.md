@@ -138,7 +138,8 @@ sequenceDiagram
 ```
 
 For a gRPC call, the guard also reads the first message before the upstream is
-contacted, and each later message as it streams past.
+contacted, and each later message as it streams past. Where the WAF is on,
+its rules judge the text fields of every message.
 
 ### BOLA: observe first, block later
 
@@ -344,7 +345,8 @@ the site defaults in `[sites.<name>.api.resources]`. They apply only to requests
 that match a contract operation.
 
 - The quota is a token bucket per operation and consumer: the verified
-  principal, else the client address. It is shared through Redis when set.
+  principal, else the client address (IPv6 by /64). It is shared through Redis
+  when set.
 - A page parameter (`limit`, `page_size`, `per_page` and similar, or one marked
   `x-wafi-pagination`) above the limit, or negative, is refused.
 - No JSON array may be longer than the limit, and JSON may not nest deeper than

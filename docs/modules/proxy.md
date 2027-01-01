@@ -207,7 +207,8 @@ makes all prefix comparisons ignore ASCII case.
   `/\`, which browsers read as another host (`safe_path`).
 - Header rules (`set`, `add`, `default`, `remove`) take placeholders for
   request details. They cannot change framing headers,
-  hop-by-hop headers or the gateway's identity headers.
+  hop-by-hop headers or the gateway's identity headers. Response rules are
+  applied to every response served, cached ones included.
 - CORS preflights are answered by the gateway; other responses get the
   `Access-Control-*` headers for allowed origins.
 
@@ -222,7 +223,9 @@ makes all prefix comparisons ignore ASCII case.
 | `Host` | the request's host name without a port |
 | `X-Forwarded-For`, `X-Real-IP` | the one client address the gateway resolved, not a chain |
 
-The same filtering applies to HTTP/2 and HTTP/3 request trailers.
+The same filtering applies to HTTP/2 and HTTP/3 request trailers. A name the
+gateway sets or removes is also removed in its `_` spellings
+(`X_Forwarded_For`), which CGI-style applications read as the same variable.
 
 ### 5.4 Request bodies: buffered or streamed
 

@@ -228,6 +228,7 @@ optionally a model allow-list.
 - Accepted signatures: RS256/384/512, PS256/384/512, ES256/384, EdDSA. `none`
   and HMAC are never accepted. A key is used only with an algorithm its type
   (and its declared `alg`) allows. `algorithms` narrows a provider further.
+- A header with `crit` is refused: no critical extension is implemented.
 - Keys come from `jwks_url`, or OpenID Connect discovery, whose document must
   name the configured issuer. A refresh caused by an unknown key ID happens at
   most once a minute, and concurrent requests share one fetch.
@@ -361,6 +362,8 @@ passwords: add a header, refuse with 422, or log.
 
 Failures are counted per account, per address and per site in a window (default
 600 s). No account is ever locked, so an attacker cannot lock out the owner.
+A failure answer to a request whose credentials cannot be read counts for the
+address and the site only.
 
 ```mermaid
 flowchart TD

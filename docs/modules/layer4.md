@@ -280,6 +280,11 @@ flowchart TD
   `max_sessions_per_source`.
 - Per-source rate: a token bucket in a bounded table; a throttled client gets
   the lower of the two rates.
+- A full session table closes the oldest session whose client never sent again
+  after a reply (counter `evicted`); sessions that did hold at most three
+  quarters of it.
+- Upstream names are looked up beside the traffic, never while a datagram
+  waits.
 - **Amplification.** A forged source address makes a UDP reply go to a third
   party. With `protocol = "dns"`: exactly one standard query with well-formed
   records passes, `ANY` and zone transfers are answered `REFUSED`, and replies

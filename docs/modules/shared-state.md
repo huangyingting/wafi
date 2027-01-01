@@ -211,6 +211,7 @@ answer is checked with `ROLE`. Redis Cluster is not spoken.
 | Redis does not answer | each shared operation waits up to `timeout_ms` (default 250 ms) before falling back |
 | Read-only replica | limits and counters are local; bans wait in the outbox |
 | Announcement missed | repaired by the next full read |
+| Redis comes back without data | bans, flags and patches that instances hold stay and are written back; lifts are recorded for 7 days, so lift through the admin API |
 
 Limits fail open in the sense that a client may get each instance's full
 limit while Redis is down. While reads fail, each instance keeps enforcing
