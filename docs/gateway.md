@@ -2936,7 +2936,16 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" 127.0.0.1:9101/admin/v1/securit
   `ja4` conditions and as a rate-limit key.
 
 DNS lookups run only when a rule's other conditions already matched, and
-are cached.
+are cached. Their cost is bounded:
+
+* each cache (verified crawlers, blocklists) holds 100,000 answers, and at
+  most 256 lookups run at once. A check that gets no place within 1.5 s goes
+  without an answer: not verified, not listed;
+* a blocklist is asked once per client (an IPv4 address or an IPv6 /64) in
+  30 minutes, and the answer covers the whole /64;
+* verification is per address. A client whose addresses keep failing it (120
+  a minute, after a burst of 512) is treated as not verified without a
+  lookup. Verified addresses are not counted.
 
 ### Profiles: how each site and route is protected
 

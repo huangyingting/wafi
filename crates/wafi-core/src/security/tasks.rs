@@ -51,7 +51,6 @@ impl Security {
                     let _ = this.reload(false).await;
                 }
                 if n.is_multiple_of(5) {
-                    this.dns.load().sweep();
                     this.state.sweep();
                     let (rules, events) = this.state.take_evictions();
                     for (table, evicted) in [("rule", rules), ("event", events)] {
