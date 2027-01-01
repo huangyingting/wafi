@@ -12,6 +12,12 @@ set -euo pipefail
 command -v systemctl >/dev/null || { echo "systemd is required" >&2; exit 1; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 CONFIG=/etc/wafi/gateway.toml
+# Before anything changes: the package is for one architecture (x86_64 or
+# aarch64, in its name).
+"$HERE/bin/wafi-gateway" version >/dev/null 2>&1 || {
+  echo "$HERE/bin/wafi-gateway does not run on this $(uname -m) host: use the package for linux-$(uname -m)" >&2
+  exit 1
+}
 
 id wafi >/dev/null 2>&1 || useradd --system --home-dir /var/lib/wafi --shell /usr/sbin/nologin wafi
 install -d -m 0755 /etc/wafi /etc/wafi/waf

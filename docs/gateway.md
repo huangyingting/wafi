@@ -225,9 +225,13 @@ ExecReload=/usr/local/bin/wafi-edge reload --config /etc/wafi/gateway.toml --pid
 
 ## Install
 
+A release has a package for x86-64 and one for aarch64 (`<arch>` is
+`x86_64` or `aarch64`, as `uname -m` says), and a multi-arch
+[container image](#container-image).
+
 ```bash
-tar xzf wafi-gateway-<version>-linux-x86_64.tar.gz
-cd wafi-gateway-<version>-linux-x86_64
+tar xzf wafi-gateway-<version>-linux-<arch>.tar.gz
+cd wafi-gateway-<version>-linux-<arch>
 sudo ./install.sh                      # first run: installs, writes /etc/wafi/gateway.toml and security.toml
 sudo $EDITOR /etc/wafi/gateway.toml /etc/wafi/security.toml
 sudo wafi-gateway check --config /etc/wafi/gateway.toml
@@ -248,8 +252,9 @@ was installed with `waf update-crs`), validates the existing configuration
 and reloads the running service, which hands its connections over to the
 new binary without dropping one.
 
-Requirements: x86_64 Linux with systemd; ports 443 (and 80 for the redirect)
-reachable; DNS for every site host pointing at the VM before enabling ACME.
+Requirements: x86_64 or aarch64 Linux with systemd; ports 443 (and 80 for the
+redirect) reachable; DNS for every site host pointing at the VM before
+enabling ACME.
 
 **What each unit may do.**
 
@@ -268,6 +273,31 @@ removes it when the configuration has none. When you add the first plugin to
 a running install, run `install.sh` again or copy that file there yourself,
 then `systemctl daemon-reload && systemctl restart wafi-gateway`: a reload
 keeps the running process's sandbox, and fails saying so.
+
+### Container image
+
+`ghcr.io/huangyingting/wafi:<version>` (and `latest`) holds the static
+`wafi-gateway` and `wafi-edge` and the bundled CRS on distroless: CA
+certificates and time zones, no shell, running as the `nonroot` user (uid
+65532). Mount the configuration at `/etc/wafi` (`gateway.toml`,
+`security.toml`, the admin token and key files, readable by uid 65532) and
+volumes at `/var/lib/wafi` (ACME certificates, security state) and
+`/var/log/wafi`:
+
+```bash
+docker run -d --name wafi -p 80:80 -p 443:443 -p 443:443/udp \
+  -v /etc/wafi:/etc/wafi:ro -v wafi-state:/var/lib/wafi -v wafi-logs:/var/log/wafi \
+  ghcr.io/huangyingting/wafi:<version>
+docker run --rm -v /etc/wafi:/etc/wafi:ro ghcr.io/huangyingting/wafi:<version> check --config /etc/wafi/gateway.toml
+```
+
+Docker lets a non-root user bind ports below 1024 inside the container;
+Kubernetes does not by default (set the `net.ipv4.ip_unprivileged_port_start`
+sysctl to 0, or listen on high ports behind a Service). The CRS in the image
+changes with the image (`waf update-crs` is for installs on a host), and
+`/usr/share/doc/wafi` holds the example configurations and licences. `wafi-xdp`
+and plugins' `.wasm` files are used as on a host; the XDP filter needs the
+host network and capabilities and is meant for host installs.
 
 ## Configuration
 

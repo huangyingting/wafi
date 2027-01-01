@@ -1601,8 +1601,7 @@ run; 11 minutes in all for musl PGO, against one release build.
 binary with other features: it needs its own training, which
 `pgo-train.sh` can do once it takes the binary's configuration; the
 release builds it without PGO); BOLT for the release (an `llvm-bolt`
-outside the Alpine container); an aarch64 release package (train on an Arm
-machine).
+outside the Alpine container).
 
 ### 28. String functions for the static release: wafi-mem (2026-12-29)
 

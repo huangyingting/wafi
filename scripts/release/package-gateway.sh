@@ -3,7 +3,9 @@
 # (wafi-gateway, and wafi-edge: the same core without the LLM API) plus WAF
 # rules, systemd unit, installer and example configuration.
 #
-#   scripts/release/package-gateway.sh        ->  dist/wafi-gateway-<version>-linux-x86_64.tar.gz
+#   scripts/release/package-gateway.sh        ->  dist/wafi-gateway-<version>-linux-<arch>.tar.gz
+#       for this machine's architecture (x86_64 or aarch64: built natively,
+#       so that PGO trains on the architecture it is for)
 #       wafi-gateway built with profile-guided optimisation (scripts/release/pgo.sh;
 #       8-27% less CPU a request, docs/performance/tuning.md §27, owner's rule:
 #       measured gains only); needs the CRS regression corpus
@@ -19,7 +21,12 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 # PACKAGE_VERSION names another version in the package's name (nightly's
 # dev-latest: <version>-dev.<date>.<commit>).
 VERSION=${PACKAGE_VERSION:-$(grep -m1 '^version' "$ROOT/Cargo.toml" | cut -d'"' -f2)}
-NAME="wafi-gateway-$VERSION-linux-x86_64"
+ARCH=$(uname -m)
+case "$ARCH" in
+  x86_64|aarch64) ;;
+  *) echo "no release package for $ARCH (x86_64 and aarch64)" >&2; exit 1 ;;
+esac
+NAME="wafi-gateway-$VERSION-linux-$ARCH"
 STAGE="$ROOT/dist/$NAME"
 TARGET="$ROOT/target/musl"
 
@@ -37,7 +44,7 @@ mkdir -p "$TARGET"
 # Before the build: the container writes to the cargo registry as root.
 LICENSES=$(mktemp)
 trap 'rm -f "$LICENSES"' EXIT
-python3 -I "$ROOT/scripts/release/third-party-licenses.py" --out "$LICENSES"
+python3 -I "$ROOT/scripts/release/third-party-licenses.py" --target "$ARCH-unknown-linux-musl" --out "$LICENSES"
 docker run --rm \
   -v "$ROOT":/src:ro -v "$TARGET":/target -v "$HOME/.cargo/registry":/usr/local/cargo/registry \
   -w /src -e CARGO_TARGET_DIR=/target -e PGO="$PGO" \
@@ -50,11 +57,14 @@ docker run --rm \
 
 for bin in wafi-gateway wafi-edge; do
   file "$TARGET/release/$bin" | grep -q "static" || { echo "$bin is not static" >&2; exit 1; }
-  # memcpy, memmove, memset, memcmp and bcmp resolve to wafi-mem's, not
-  # musl's (docs/performance/tuning.md §28): the binary compares the
-  # addresses itself (it is stripped: no symbols for nm).
-  [ "$("$TARGET/release/$bin" mem-check)" = "mem: wafi-mem" ] ||
-    { echo "$bin: memcpy and co. are not wafi-mem's" >&2; exit 1; }
+  # On x86-64, memcpy, memmove, memset, memcmp and bcmp resolve to
+  # wafi-mem's, not musl's (docs/performance/tuning.md §28): the binary
+  # compares the addresses itself (it is stripped: no symbols for nm). On
+  # aarch64 musl's are kept: measured, ours gained nothing (§28).
+  if [ "$ARCH" = x86_64 ] && [ "$("$TARGET/release/$bin" mem-check)" != "mem: wafi-mem" ]; then
+    echo "$bin: memcpy and co. are not wafi-mem's" >&2
+    exit 1
+  fi
 done
 
 rm -rf "$STAGE"

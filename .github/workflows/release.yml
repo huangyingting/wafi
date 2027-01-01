@@ -10,13 +10,16 @@
 #   2. gate: ci.yml, only when that does not hold (a hotfix whose tree
 #      differs, a commit that never passed);
 #   3. package: scripts/release/package-gateway.sh, static musl binaries
-#      with profile-guided optimisation, and SHA256SUMS;
+#      with profile-guided optimisation, for x86-64 and aarch64, each built
+#      and trained natively; the container image built and smoke-tested from
+#      each (scripts/release/image.sh);
 #   4. holdout: the WAF's detection on wafi-datasets' locked_holdout split,
 #      once per release, totals only (scripts/waf/regression.sh --totals;
 #      the holdout rule in docs/benchmarks/evaluation.md);
-#   5. publish: a build provenance attestation of the package, the tag
-#      vX.Y.Z on this commit, and a GitHub Release with the notes, the
-#      holdout totals and the files.
+#   5. publish: SHA256SUMS of the packages, a build provenance attestation
+#      of them, the multi-arch image ghcr.io/<repository>:X.Y.Z (and
+#      latest) with its own attestation, the tag vX.Y.Z on this commit, and
+#      a GitHub Release with the notes, the holdout totals and the files.
 # Run by hand on main it is the same release (prepare-release.yml starts it
 # so when the merge was made with a workflow's token, which starts no
 # workflow). Run by hand on any other branch it is a rehearsal: the same
@@ -126,7 +129,16 @@ jobs:
     needs: [version, gate]
     # After the gate, or without it when it was not needed.
     if: ${{ !cancelled() && needs.version.result == 'success' && (needs.gate.result == 'success' || needs.gate.result == 'skipped') }}
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    name: package (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     # The musl build, the instrumented build, the training run and the
     # optimised build, one after another on four cores.
     timeout-minutes: 300
@@ -151,25 +163,31 @@ jobs:
           scripts/release/package-gateway.sh 2>&1 | tee "$RUNNER_TEMP/package.log"
           echo "package-gateway.sh: $(( (SECONDS - start) / 60 )) min" | tee -a "$GITHUB_STEP_SUMMARY"
           grep -E '^pgo: ' "$RUNNER_TEMP/package.log" | tee -a "$GITHUB_STEP_SUMMARY" || true
+      - name: The container image from the package, smoke-tested
+        run: |
+          scripts/release/image.sh context dist "$RUNNER_TEMP/image"
+          scripts/release/image.sh smoke "$RUNNER_TEMP/image"
       - name: SHA256SUMS
         working-directory: dist
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
           rm -f ./*.sha256
-          sha256sum ./*.tar.gz | sed 's| \./| |' > SHA256SUMS
-          tee -a "$GITHUB_STEP_SUMMARY" < SHA256SUMS
+          sha256sum ./*.tar.gz | sed 's| \./| |' > "SHA256SUMS.$ARCH"
+          tee -a "$GITHUB_STEP_SUMMARY" < "SHA256SUMS.$ARCH"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: package
+          name: package-${{ matrix.arch }}
           path: |
             dist/*.tar.gz
-            dist/SHA256SUMS
+            dist/SHA256SUMS.*
           if-no-files-found: error
           retention-days: 90
       - name: The build's log
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: package-log
+          name: package-log-${{ matrix.arch }}
           path: ${{ runner.temp }}/package.log
           retention-days: 30
 
@@ -218,13 +236,21 @@ jobs:
       contents: write
       id-token: write
       attestations: write
+      packages: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
       GH_TOKEN: ${{ github.token }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: package
+          name: package-x86_64
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-aarch64
           path: dist
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -233,16 +259,38 @@ jobs:
           merge-multiple: true
       - name: The files match SHA256SUMS
         working-directory: dist
-        run: sha256sum -c SHA256SUMS
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: dist/*.tar.gz
-      - name: The tag and the release
+        run: |
+          cat SHA256SUMS.x86_64 SHA256SUMS.aarch64 > SHA256SUMS
+          rm SHA256SUMS.x86_64 SHA256SUMS.aarch64
+          sha256sum -c SHA256SUMS
+      - name: Not released before
         run: |
           if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" >/dev/null 2>&1; then
             echo "::error::tag v$VERSION exists: not released twice"
             exit 1
           fi
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+      - name: The multi-arch image
+        id: image
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          scripts/release/image.sh context dist "$RUNNER_TEMP/image"
+          digest=$(scripts/release/image.sh push "$RUNNER_TEMP/image" "$VERSION" "$GITHUB_SHA" "$image")
+          echo "name=$image" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+      - name: The tag and the release
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
           {
             cat notes/changelog.md
             echo
@@ -255,6 +303,14 @@ jobs:
             echo '```bash'
             echo 'sha256sum -c SHA256SUMS'
             echo "gh attestation verify wafi-gateway-$VERSION-linux-x86_64.tar.gz --repo $GITHUB_REPOSITORY"
+            echo "gh attestation verify wafi-gateway-$VERSION-linux-aarch64.tar.gz --repo $GITHUB_REPOSITORY"
+            echo '```'
+            echo
+            echo "## Container image (linux/amd64, linux/arm64)"
+            echo
+            echo '```bash'
+            echo "docker pull $IMAGE:$VERSION   # $IMAGE@$DIGEST"
+            echo "gh attestation verify oci://$IMAGE:$VERSION --repo $GITHUB_REPOSITORY"
             echo '```'
           } > notes.md
           gh release create "v$VERSION" dist/*.tar.gz dist/SHA256SUMS \

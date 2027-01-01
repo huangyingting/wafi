@@ -69,6 +69,7 @@ tested before it lands), and when the release workflow calls it. Its jobs run si
 | `differential` | `tools/compare`: WaFi's code against the crates it replaced, at their normal size |
 | `bench-build` | the benchmarks of `wafi-modsec` and `tools/compare` still compile (the nightly run runs them and compares their instruction counts) |
 | `deny` | `scripts/test/deny.sh`: the [dependency policy](#dependency-policy) |
+| `arm64 (clippy)`, `arm64 (test:base)`, `arm64 (test:waf)` | the release's other architecture on GitHub's arm64 runners: clippy over the workspace, and the tests of the two groups whose crates have NEON kernels |
 | `ci-ok` | passes only when every job above succeeded; a failed, cancelled or skipped job fails it |
 
 `ci-ok` is the one check of CI that branch protection requires: adding or
@@ -215,20 +216,20 @@ prepare-release starts it on `main`:
 flowchart LR
     v["version:<br/>check.sh, notes,<br/>tree tested?"] -->|"tree differs or untested"| g["gate:<br/>ci.yml"]
     v -->|"tree = tested dev head"| p
-    g --> p["package:<br/>static musl binaries,<br/>PGO, SHA256SUMS"]
+    g --> p["package (x86_64, aarch64):<br/>static musl binaries, PGO,<br/>image smoke test"]
     p --> h["holdout:<br/>detection on<br/>locked_holdout, totals"]
-    h --> pub["publish:<br/>attestation, tag vX.Y.Z,<br/>GitHub Release"]
+    h --> pub["publish:<br/>SHA256SUMS, image to GHCR,<br/>attestations, tag, GitHub Release"]
 ```
 
 | Job | What it does | Stops the release when |
 | --- | --- | --- |
 | `version` | reads the version, runs `scripts/release/check.sh` again, takes the version's `CHANGELOG.md` section as the release notes, and decides whether the gate must run: not when the merge commit's tree (`git rev-parse HEAD^{tree}`) is the tree of the pull request's head (the merge's second parent) and that commit has a successful `ci-ok` from GitHub Actions | the tag `vX.Y.Z` exists (a version is never released twice), or a check fails |
 | `gate` | `ci.yml`, only when the tree was not tested: a hotfix whose tree differs, or a head without `ci-ok` | any CI job fails |
-| `package` | `scripts/release/package-gateway.sh`: `wafi-gateway` and `wafi-edge` as fully static musl binaries, built in a container of the `rust:1-alpine` image pinned by digest in `scripts/release/Dockerfile` (so a release build does not change under it; Dependabot proposes new digests), `wafi-gateway` with profile-guided optimisation (PGO: an instrumented build replays the CRS regression corpus and other traffic, and the final build is optimised for the paths that traffic took, [performance/tuning.md](../performance/tuning.md) §27), packed with the CRS, systemd units, the installer, example configuration, `LICENSE`, `NOTICE` and `THIRD-PARTY-LICENSES`; then `SHA256SUMS` | the build fails, a binary is not static, or its `memcpy` family is not WaFi's own |
+| `package` | once for x86-64 and once for aarch64, each on a runner of that architecture (so PGO trains natively): `scripts/release/package-gateway.sh`: `wafi-gateway` and `wafi-edge` as fully static musl binaries, built in a container of the `rust:1-alpine` image pinned by digest in `scripts/release/Dockerfile` (so a release build does not change under it; Dependabot proposes new digests), `wafi-gateway` with profile-guided optimisation (PGO: an instrumented build replays the CRS regression corpus and other traffic, and the final build is optimised for the paths that traffic took, [performance/tuning.md](../performance/tuning.md) §27), packed with the CRS, systemd units, the installer, example configuration, `LICENSE`, `NOTICE` and `THIRD-PARTY-LICENSES`; then the container image for the architecture, built from the package and smoke-tested (`scripts/release/image.sh smoke`: it checks a configuration, serves a site and refuses an XSS probe), and the package's checksum | the build fails, a binary is not static, on x86-64 its `memcpy` family is not WaFi's own, or the image does not serve |
 | `holdout` | the WAF's detection on wafi-datasets' `locked_holdout` split (below) | the measurement cannot run |
-| `publish` | a build provenance attestation of the package (`actions/attest-build-provenance`: a signed statement, recorded by GitHub and Sigstore, that this workflow built these files from this commit), the tag `vX.Y.Z` on the commit, and the GitHub Release "WaFi X.Y.Z" with the notes, the holdout totals and the files | the tag appeared meanwhile |
+| `publish` | `SHA256SUMS` of both packages; a build provenance attestation of them (`actions/attest-build-provenance`: a signed statement, recorded by GitHub and Sigstore, that this workflow built these files from this commit); the multi-arch image (`linux/amd64`, `linux/arm64`) pushed to `ghcr.io/<owner>/wafi:X.Y.Z` and `:latest` with its own attestation; the tag `vX.Y.Z` on the commit, and the GitHub Release "WaFi X.Y.Z" with the notes, the holdout totals and the files | the tag appeared meanwhile, or the image push fails |
 
-The `package` job builds three times on a 4-core runner: the plain musl
+Each `package` job builds three times on a 4-core runner (the two run side by side): the plain musl
 build of both binaries, the instrumented build with its training run, and
 the optimised build. In the rehearsal of 2026-12-30 (version 0.1.0) they
 took 12, 10 + 1 and 8 minutes: PGO adds 19 minutes, and the job takes 32.

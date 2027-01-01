@@ -79,6 +79,21 @@ updates:
     commit-message:
       prefix: deps
 
+  # The base of the gateway's container image (docker/gateway/Dockerfile,
+  # pinned by digest).
+  - package-ecosystem: docker
+    directory: /docker/gateway
+    target-branch: dev
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 2
+    labels: [dependencies, docker]
+    commit-message:
+      prefix: deps
+
   # The machines' job image (docker/build/Dockerfile, its ubuntu:24.04 base
   # pinned by digest): a new digest when the tag moves. images.yml then
   # rebuilds, tests and pins the image (docs/development/machines.md).
