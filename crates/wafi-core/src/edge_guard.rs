@@ -216,7 +216,7 @@ where
         .as_ref()
         .map(|a| capture_api_request_meta(&req, a, ip, ja4.as_deref()));
     if let Some(api) = &track_api {
-        consult_shared(&gw.app, &site_name, api, seen.as_mut()).await;
+        Box::pin(consult_shared(&gw.app, &site_name, api, seen.as_mut())).await;
     }
     let mut response = next(req).await;
     if let Some(https) = scripts {
@@ -504,7 +504,7 @@ async fn guarded_direct_slow(
         .map(|a| capture_api_request_meta(&req, a, ip, ja4.as_deref()));
     let app = gw.app.clone();
     if let Some(api) = &track_api {
-        consult_shared(&app, &site_name, api, seen.as_mut()).await;
+        Box::pin(consult_shared(&app, &site_name, api, seen.as_mut())).await;
     }
     let mut response = Box::pin(crate::sites::dispatch_direct(
         gw, peer, peer_ip, site, route, ctx, policy, req,
@@ -1015,7 +1015,13 @@ async fn guarded_inner(
         crate::forward_auth::strip_identity(auth, &mut sent);
         let request = (req.method(), req.uri(), &sent);
         use crate::forward_auth::Decision as Answer;
-        match crate::forward_auth::check(app, auth, request, &ctx.host, ip).await {
+        // Boxed, as the other calls out below: the guard's own future stays
+        // small for the requests that make none.
+        match Box::pin(crate::forward_auth::check(
+            app, auth, request, &ctx.host, ip,
+        ))
+        .await
+        {
             Ok(Answer::Allow(identity, caller)) => {
                 req.extensions_mut()
                     .insert(crate::forward_auth::Answered(identity));
@@ -1316,14 +1322,12 @@ async fn guarded_inner(
                 && !tap
                 && !op.requires_ops.is_empty()
                 && !bola.check_sequence(&actor, &op.requires_ops, now)
-                && !app
-                    .security
-                    .visited_elsewhere(
-                        ctx.site.as_deref().unwrap_or_default(),
-                        &actor,
-                        &bola.missing_prerequisites(&actor, &op.requires_ops, now),
-                    )
-                    .await
+                && !Box::pin(app.security.visited_elsewhere(
+                    ctx.site.as_deref().unwrap_or_default(),
+                    &actor,
+                    &bola.missing_prerequisites(&actor, &op.requires_ops, now),
+                ))
+                .await
             {
                 let act = api_ref
                     .config
