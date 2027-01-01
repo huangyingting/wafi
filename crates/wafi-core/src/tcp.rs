@@ -138,12 +138,16 @@ impl TcpUpstream {
         if open_ms == 0 {
             return false;
         }
-        let fails = self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
-        if fails < threshold.max(1) {
-            return false;
+        let now = now_ms();
+        // A failed probe of a half-open circuit opens it again at once.
+        let opened = self.circuit_open_until.load(Ordering::Acquire);
+        if opened == 0 || now < opened {
+            let fails = self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
+            if fails < threshold.max(1) {
+                return false;
+            }
         }
         self.consecutive_failures.store(0, Ordering::Relaxed);
-        let now = now_ms();
         let until = now.saturating_add(open_ms);
         let prev = self.circuit_open_until.swap(until, Ordering::AcqRel);
         prev == 0 || now >= prev
@@ -1738,6 +1742,21 @@ mod tests {
         assert!(pool.ordered(ip).is_empty());
         drop(probe1);
         assert_eq!(pool.ordered(ip).len(), 1);
+    }
+
+    #[test]
+    fn a_failed_half_open_probe_opens_the_circuit_again() {
+        let mut shared = HashMap::new();
+        let pool = UpstreamPool::new(&["only:1".into()], TcpLbPolicy::RoundRobin, 0, &mut shared);
+        let upstream = &pool.upstreams[0];
+        assert!(!upstream.record_failure(50, 3));
+        assert!(!upstream.record_failure(50, 3));
+        assert!(upstream.record_failure(50, 3));
+        std::thread::sleep(Duration::from_millis(60));
+        let probe = upstream.try_claim_attempt().unwrap();
+        assert!(upstream.record_failure(60_000, 3), "one failure reopens");
+        drop(probe);
+        assert!(upstream.try_claim_attempt().is_none());
     }
 
     #[test]

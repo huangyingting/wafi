@@ -320,14 +320,19 @@ impl Upstream {
 
     /// Record a transport/timeout failure (`is_5xx = false`) or 502/503/504
     /// response (`is_5xx = true`), tripping the passive circuit breaker when
-    /// the consecutive threshold is reached and `max_ejection_percent` permits.
-    /// Returns `true` if this call ejected the upstream.
+    /// the consecutive threshold is reached, or at once for a failed probe of
+    /// a half-open circuit, and `max_ejection_percent` permits. Returns `true`
+    /// if this call ejected the upstream.
     pub fn record_failure(
         &self,
         cfg: &crate::config::Circuit,
         siblings: &[Arc<Upstream>],
         is_5xx: bool,
     ) -> bool {
+        // A half-open circuit (open, its time past) does not wait for the
+        // threshold again.
+        let half_open =
+            self.circuit_open_until.load(Ordering::Acquire) != 0 && !self.is_circuit_open();
         if is_5xx {
             if self.consecutive_failures.load(Ordering::Relaxed) != 0 {
                 self.consecutive_failures.store(0, Ordering::Relaxed);
@@ -336,7 +341,7 @@ impl Upstream {
                 return false;
             }
             let count = self.consecutive_5xx.fetch_add(1, Ordering::Relaxed) + 1;
-            if count < cfg.consecutive_5xx {
+            if count < cfg.consecutive_5xx && !half_open {
                 return false;
             }
             self.consecutive_5xx.store(0, Ordering::Relaxed);
@@ -346,7 +351,7 @@ impl Upstream {
             }
             let threshold = cfg.consecutive_failures.max(1);
             let count = self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
-            if count < threshold {
+            if count < threshold && !half_open {
                 return false;
             }
             self.consecutive_failures.store(0, Ordering::Relaxed);
@@ -1892,6 +1897,39 @@ mod tests {
         assert_eq!(u.consecutive_5xx(), 0);
         assert_eq!(u.consecutive_failures(), 1);
         assert!(!u.is_circuit_open());
+    }
+
+    #[test]
+    fn a_failed_half_open_probe_opens_the_circuit_again() {
+        let u = Upstream::new("http://u1");
+        let cfg = crate::config::Circuit {
+            open_ms: 50,
+            consecutive_failures: 3,
+            consecutive_5xx: 3,
+            max_ejection_percent: 100,
+            slow_start_ms: 0,
+        };
+        let siblings = vec![u.clone()];
+        for is_5xx in [false, true] {
+            for _ in 0..2 {
+                assert!(!u.record_failure(&cfg, &siblings, is_5xx));
+            }
+            assert!(u.record_failure(&cfg, &siblings, is_5xx));
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            let (generation, probe) = u.try_begin_attempt().unwrap();
+            assert!(probe.is_some() && !u.is_circuit_open());
+            assert!(u.record_failure(&cfg, &siblings, is_5xx), "{is_5xx}");
+            assert!(u.is_circuit_open(), "{is_5xx}");
+            drop(probe);
+            u.record_success(generation.wrapping_add(1), None, 0);
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            // A successful probe closes it; the threshold counts again.
+            let (generation, probe) = u.try_begin_attempt().unwrap();
+            u.record_success(generation, None, 0);
+            drop(probe);
+            assert!(!u.record_failure(&cfg, &siblings, is_5xx));
+            u.reset();
+        }
     }
 
     #[test]

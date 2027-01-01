@@ -205,8 +205,7 @@ stateDiagram-v2
     [*] --> Closed
     Closed --> Open: consecutive connect failures reach the threshold
     Open --> HalfOpen: the open time has passed
-    HalfOpen --> HalfOpen: a probe fails, one probe at a time
-    HalfOpen --> Open: failures reach the threshold again
+    HalfOpen --> Open: a probe fails
     HalfOpen --> Closed: a probe connects
 ```
 

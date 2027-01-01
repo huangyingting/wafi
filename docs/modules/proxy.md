@@ -300,7 +300,7 @@ stateDiagram-v2
     Open --> HalfOpen: open_ms has passed
     Open --> Closed: a request still sent succeeds
     HalfOpen --> Closed: the single trial succeeds
-    HalfOpen --> Open: failures reach the threshold again
+    HalfOpen --> Open: the trial fails
 ```
 
 Details that matter:
@@ -313,7 +313,8 @@ Details that matter:
 - An open upstream is avoided, but if nothing better exists it is still
   tried: the breaker never turns a site off by itself.
 - Half-open allows one request at a time. Others skip that upstream, or get
-  503 "upstream circuit recovering" when it was the only choice.
+  503 "upstream circuit recovering" when it was the only choice. A failed
+  trial request opens the circuit again at once, whatever the threshold.
 - Each opening increments a generation number. A slow request started before
   the opening cannot close the circuit when it finally succeeds.
 - `max_ejection_percent` caps how many upstreams of a route may be out at

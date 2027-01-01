@@ -1832,7 +1832,8 @@ upstreams = ["10.0.0.9:443"]   # for names without a route
   (`round_robin`, the default, `least_conn`, best for long-lived database
   and SSH sessions, `ip_hash` or `first`); an upstream whose connections
   fail `circuit_consecutive_failures` times in a row (3) is skipped for
-  `circuit_open_ms` (10 s).
+  `circuit_open_ms` (10 s); then one connection is tried, and if it
+  fails the upstream is skipped again.
 * **Health checks.** `health_check` checks each upstream on a schedule
   (none by default): connect (with TLS under `upstream_tls`, and a PROXY
   `LOCAL` header under `proxy_protocol`), optionally send bytes and read
