@@ -4714,7 +4714,9 @@ login_mode = { failure_ratio = 0.5, min_attempts = 200, factor = 5.0, for_secs =
 - **Several instances:** with `[security.redis]` the counts are shared; give
   every instance the same `[account] key_file`, or an account's HMAC differs
   between them. Without Redis, or while it fails, each instance counts in
-  bounded local maps.
+  bounded local maps; a full one drops the entries expiring soonest (a
+  warning is logged), and where accounts signed in from is kept apart from
+  the protective flags.
 - **Records:** `wafi_gateway_login_detections_total{site,detection}`,
   `wafi_gateway_login_actions_total{site,action,enforced}` (in `detect` mode,
   `enforced="no"` shows what `block` would do), and audit events (source
