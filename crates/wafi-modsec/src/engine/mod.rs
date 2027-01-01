@@ -5,6 +5,7 @@ pub mod body;
 pub mod chain;
 pub mod control;
 mod cross;
+mod finding_classes;
 /// Forget the verdicts this thread kept across requests (`super::cross`):
 /// for tests that compare a transaction evaluated with and without them.
 #[doc(hidden)]
@@ -32,6 +33,7 @@ pub mod transaction;
 mod values;
 
 pub use control::{CtlDirective, RuleAction, TransactionControls};
+pub use finding_classes::is_finding_class;
 pub use intervention::{Intervention, RuleMessage};
 pub use ruleset::{CompiledRuleset, DeadRule, Rules};
 pub use transaction::{SetVarChange, SetVarEffect, Transaction};

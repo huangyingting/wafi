@@ -490,6 +490,33 @@ impl Operator for DetectSemanticOperator {
         self.execute(value)
     }
 
+    fn execute_excluding(
+        &self,
+        value: &str,
+        negated: bool,
+        excluded: LanguageSet,
+    ) -> OperatorResult {
+        let enabled = self.engine.config().languages;
+        let languages = excluded.iter().fold(enabled, LanguageSet::without);
+        if languages == enabled {
+            return self.execute_for_rule(value, negated);
+        }
+        if languages.is_empty() {
+            return OperatorResult::no_match();
+        }
+        // Rare: only a value a class exclusion or rule action names.
+        Self {
+            engine: Engine::new(Config {
+                languages,
+                ..self.engine.config().clone()
+            }),
+            incomplete: self.incomplete,
+            content_kind: self.content_kind,
+            legacy_spellings: Vec::new(),
+        }
+        .execute_for_rule(value, negated)
+    }
+
     fn name(&self) -> &'static str {
         "detectSemantic"
     }

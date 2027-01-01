@@ -3168,8 +3168,8 @@ inspect_responses = true
 profile = "admin-strict"
 
 [sites.app.routes."/cms/"]              # an exclusion for some paths: their route's
-# the CRS's XSS rules, and the semantic parameter rule (all its languages)
-waf = { exclusions = [{ tags = ["attack-xss"], rules = ["210002"], target = "ARGS:html" }] }
+# the CRS's XSS rules and the semantic rules' XSS findings
+waf = { exclusions = [{ tags = ["attack-xss"], target = "ARGS:html" }] }
 
 [sites.app.routes."/search/"]           # each capability's own mode
 waf = { semantic = { mode = "detect" }, crs = { mode = "block" } }
@@ -3179,6 +3179,22 @@ mode = "detect"
 crs_classes = ["protocol"]
 rules = ["200002-200016"]               # the default
 ```
+
+**Attack classes.** A CRS tag naming an attack class, in `waf.exclusions`
+and in `waf.rule_actions`, covers the semantic rules' findings of that class
+too, and of no other: a value excluded from `attack-xss` is still inspected
+for SQL injection. The floor refuses such an exclusion when its `rules` keep
+the semantic inspection rules (210001-210027).
+
+| Tag | Semantic findings |
+| --- | --- |
+| `attack-sqli` | SQL |
+| `attack-xss` | XSS |
+| `attack-rce` | shell |
+| `attack-lfi` | path traversal |
+| `attack-injection-php` | code |
+| `attack-ssrf`, `attack-ssti` | SSRF, template |
+| `attack-<language>` | `sql`, `lookup`, `path`, `shell`, `template`, `nosql`, `xml`, `deser`, `ldap`, `xpath`, `code` |
 
 **Capabilities.** A profile, and an attachment's own keys, can set:
 
@@ -3270,7 +3286,10 @@ waf = { rule_actions = [
 | `block` | refused at once with 403, whatever the anomaly score |
 
 `rules` are IDs or ranges; `tags` reach the detection rules (those with a
-severity) that carry them, not the CRS's setup or blocking rules. A rule
+severity) that carry them, not the CRS's setup or blocking rules, and the
+semantic findings of an attack class (a finding logged or challenged is not
+counted towards the semantic verdict; one of another class in the same
+request still refuses it). A rule
 named by ID takes the ID's action over any tag's; among several, the
 strictest wins (`block`, `challenge`, `log`). `log` and `challenge` weaken
 rules, so the floor refuses them for its `rules` and CRS classes (and a tag

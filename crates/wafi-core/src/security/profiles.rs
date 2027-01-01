@@ -615,6 +615,9 @@ impl Default for Floor {
 fn off() -> Mode {
     Mode::Off
 }
+/// The semantic rules that inspect values (semantic.conf).
+const SEMANTIC_INSPECTION: (u32, u32) = (210_001, 210_027);
+
 fn floor_rules() -> Vec<String> {
     vec!["200002-200016".into()]
 }
@@ -1401,14 +1404,18 @@ fn check_floor(floor: &Floor, config: &Config, scopes: &[Resolved]) -> anyhow::R
                     r.source("waf.exclusions")
                 );
             }
-            if crs {
-                for tag in tags {
-                    ensure!(
-                        !floor.crs_classes.iter().any(|c| c.tag() == tag),
-                        "{at}: the exclusion of {target} from tag {tag} ({}) is below the floor",
-                        r.source("waf.exclusions")
-                    );
-                }
+            for tag in tags {
+                let kept_crs = crs && floor.crs_classes.iter().any(|c| c.tag() == tag);
+                // A class tag also excludes the semantic findings of it.
+                let kept_semantic = wafi_modsec::engine::is_finding_class(tag)
+                    && protected.iter().any(|&(lo, hi)| {
+                        SEMANTIC_INSPECTION.0 <= hi && lo <= SEMANTIC_INSPECTION.1
+                    });
+                ensure!(
+                    !kept_crs && !kept_semantic,
+                    "{at}: the exclusion of {target} from tag {tag} ({}) is below the floor",
+                    r.source("waf.exclusions")
+                );
             }
         }
     }

@@ -18,6 +18,9 @@ use super::{
     Transaction, ValueCache, Widths,
 };
 use crate::engine::control::RuleAction;
+use crate::engine::finding_classes::{FindingActions, FINDING_TAG};
+use crate::parser::OperatorName;
+use wafi_semantic::{Language, LanguageSet};
 
 /// What a `ctl:wafiRuleAction…=block` does to a rule that does not refuse.
 const BLOCK_RULE_ACTION: DisruptiveOutcome = DisruptiveOutcome::Deny(403);
@@ -180,6 +183,20 @@ impl Transaction {
         )
     }
 
+    /// `owner` when the findings of `rule` are of the class `owner` is
+    /// tagged with and `ctl:` may treat classes apart.
+    #[inline]
+    fn finding_owner<'r>(
+        &self,
+        rule: &CompiledRule,
+        owner: &'r CompiledRule,
+    ) -> Option<&'r CompiledRule> {
+        (rule.operator_spec.name == OperatorName::DetectSemantic
+            && (self.controls.removes_targets() || self.controls.has_rule_actions())
+            && owner.tags().any(|tag| tag == FINDING_TAG))
+        .then_some(owner)
+    }
+
     /// Whether the rule at `index` adds nothing to a score.
     fn is_silenced(&self, rules: &[CompiledRule], heads: &PhaseHeads, index: usize) -> bool {
         matches!(
@@ -217,6 +234,8 @@ impl Transaction {
         // metadata, while `setenv`, `expirevar`, and `ctl:` run for every link
         // in chain order.
         let mut pending_chain_links: Vec<usize> = Vec::new();
+        // The actions of the findings of the rule or chain running.
+        let mut findings = FindingActions::default();
         // What each link matched, held with the starter's id: a chain that
         // fails part-way did not match, so it leaves nothing in matched_data.
         let mut pending_chain_data: Vec<DataRecord> = Vec::new();
@@ -237,6 +256,7 @@ impl Transaction {
             // Each rule starts with no MATCHED_VARS but its own; a chain's
             // links add theirs to the starter's.
             if !chain_state.in_chain {
+                findings = FindingActions::default();
                 self.close_rule(open_record);
             }
 
@@ -505,7 +525,26 @@ impl Transaction {
                     }
                     moved.ok()
                 };
+                // A semantic rule's findings take the rule actions of their
+                // own class.
+                let finding_owner = self
+                    .finding_owner(
+                        rule,
+                        match pending_chain_links.first() {
+                            Some(&start) if chain_state.in_chain => &rules[start],
+                            _ => rule,
+                        },
+                    )
+                    .filter(|_| self.controls.has_rule_actions());
                 for (n, m) in matches.drain(..).enumerate() {
+                    let finding = finding_owner.map(|owner| {
+                        let language = m.captures.first().and_then(|name| Language::parse(name));
+                        let action = language.and_then(|language| {
+                            self.controls.finding_action(owner.id_number, language)
+                        });
+                        findings.add(action);
+                        action
+                    });
                     // What the match hit, for TX:0: its text, or (`Some(None)`)
                     // the value the match leaves last in `matched_vars`.
                     let mut whole = None;
@@ -609,8 +648,12 @@ impl Transaction {
                                 .filter(|_| chain_state.in_chain)
                                 .unwrap_or(idx),
                         );
+                    // A finding only logged or challenged is not recorded for
+                    // the verdict rules.
+                    let dropped =
+                        matches!(finding, Some(Some(RuleAction::Log | RuleAction::Challenge)));
                     for (n, op) in on_match.setvar_ops.iter().enumerate() {
-                        if !(silent && scores(op)) {
+                        if !(dropped || silent && scores(op)) {
                             self.apply_setvar(op, setvars.get(n), link_rule_id);
                         }
                     }
@@ -669,7 +712,9 @@ impl Transaction {
                 };
                 // `ctl:wafiRuleAction…`, by the rule the match is of.
                 let action = if self.controls.has_rule_actions() && record_id {
-                    self.rule_action_of(rules, heads, acting_index)
+                    findings
+                        .action()
+                        .unwrap_or_else(|| self.rule_action_of(rules, heads, acting_index))
                 } else {
                     None
                 };
@@ -1005,9 +1050,21 @@ impl Transaction {
                 .first()
                 .map_or("", String::as_str)
         };
+        // Classes a semantic rule leaves out of some values, or only logs or
+        // challenges, by `ctl:`.
+        let findings = self.finding_owner(rule, owner);
+        let removed_classes = findings.is_some() && self.controls.removes_classes();
+        let weakened = match findings {
+            Some(owner) if self.controls.has_rule_actions() => {
+                self.controls.weakened_languages(owner.id_number)
+            }
+            _ => LanguageSet::EMPTY,
+        };
+
         let mut test = |name: TargetName<'_>,
                         variable: crate::parser::VariableName,
                         value: Cow<'_, str>,
+                        excluded: LanguageSet,
                         cacheable: bool,
                         values: &mut ValueCache| {
             let operator: &dyn Operator = if !expands_operand {
@@ -1118,6 +1175,21 @@ impl Transaction {
                 }
                 hit
             };
+
+            // Without some classes: nothing of it is kept for other values
+            // or requests. A finding that refuses comes before one of a
+            // class only logged or challenged.
+            let masked = excluded.union(weakened);
+            if !masked.is_empty() {
+                let transformed = rule.transformations.apply(&value);
+                let negated = rule.operator_negated;
+                let mut result = operator.execute_excluding(&transformed, negated, masked);
+                if !result.matched && !weakened.is_empty() {
+                    result = operator.execute_excluding(&transformed, negated, excluded);
+                }
+                record(&transformed, result);
+                return;
+            }
 
             // The operators the engine runs itself, tested for once per value.
             if matches!(
@@ -1411,7 +1483,13 @@ impl Transaction {
                 if spec.count_mode {
                     count += 1;
                 } else {
-                    test(TargetName::Value(name), spec.name, value, cacheable, values);
+                    let excluded = if removed_classes {
+                        self.controls.excluded_languages(spec, &name.rendered())
+                    } else {
+                        LanguageSet::EMPTY
+                    };
+                    let target = TargetName::Value(name);
+                    test(target, spec.name, value, excluded, cacheable, values);
                 }
             };
             // A target the plan prepared is read where the plan says; the
@@ -1447,6 +1525,7 @@ impl Transaction {
                     TargetName::Count(spec),
                     spec.name,
                     Cow::Borrowed(decimal(count, &mut digits)),
+                    LanguageSet::EMPTY,
                     false,
                     values,
                 );

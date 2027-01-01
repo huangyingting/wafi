@@ -849,6 +849,12 @@ impl TransactionControls {
             .is_some_and(|more| more.force_response_body_variable == Some(true))
     }
 
+    /// The `ctl:ruleRemoveTargetByTag` exclusions in force: tag, target as
+    /// written, parsed target.
+    pub(super) fn tag_target_removals(&self) -> &[(String, String, VariableSpec)] {
+        &self.removed_targets_by_tag
+    }
+
     /// Whether a `ctl:ruleRemoveTargetByTag` may concern a rule whose tags
     /// hash to `tag_bloom`: when not, it concerns none of them.
     #[inline]
@@ -1029,7 +1035,11 @@ fn has_tag<'a>(rule_tags: impl IntoIterator<Item = &'a str>, tag: &str) -> bool 
 /// collection names round-trip: SecLang writes `REQUEST_HEADERS` where the
 /// enum variant renders as `RequestHeaders`, and comparing rendered names
 /// would silently never match.
-fn target_matches_resolved(var: &VariableSpec, target: &VariableSpec, resolved_name: &str) -> bool {
+pub(super) fn target_matches_resolved(
+    var: &VariableSpec,
+    target: &VariableSpec,
+    resolved_name: &str,
+) -> bool {
     if var.name != target.name {
         return false;
     }

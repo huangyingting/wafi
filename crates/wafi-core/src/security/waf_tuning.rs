@@ -1528,6 +1528,60 @@ mod tests {
         assert!(blocked(&waf, Some(&files), "TRACE", "/", None, b""));
     }
 
+    /// A tag exclusion or rule action of an attack class applies to the
+    /// semantic finding of that class, and to no other.
+    #[test]
+    fn class_tags_reach_the_semantic_rules() {
+        let config = config(true);
+        let (waf, _) = waf_for(
+            &config,
+            r#"
+            [sites.app]
+            waf = { exclusions = [{ tags = ["attack-xss"], target = "ARGS:html" }] }
+            [sites.strict]
+            waf = { rule_actions = [{ tags = ["attack-xss"], action = "log" }] }
+            [sites.twin]
+            waf = { rule_actions = [{ tags = ["attack-xss"], action = "challenge" }] }
+            [sites.rpc]
+            waf = { rule_actions = [{ tags = ["attack-sqli"], action = "block" }] }
+            "#,
+        );
+        const XSS: &str = "%3Cscript%3Ealert(1)%3C%2Fscript%3E";
+        const SQLI: &str = "1%27%20UNION%20SELECT%20password%20FROM%20users--";
+        const BOTH: &str = "1%27%20UNION%20SELECT%20password%20FROM%20users--%20%3Cscript%3Ealert(1)%3C%2Fscript%3E";
+        let get = |site: &str, query: String| {
+            let scope = scope(site, None);
+            verdict(&waf, Some(&scope), "GET", &format!("/?{query}"), None, b"")
+        };
+        // Excluded: XSS in the named argument alone.
+        assert_eq!(get("app", format!("html={XSS}")), None);
+        for query in [
+            format!("q={XSS}"),
+            format!("html={SQLI}"),
+            format!("html={BOTH}"),
+        ] {
+            let v = get("app", query.clone());
+            assert!(refused(&v), "{query}: {v:?}");
+        }
+        // Logged: recorded, with an SQL injection still refused.
+        let v = get("strict", format!("q={XSS}")).unwrap();
+        assert!(
+            v.detect_only && v.rules.contains(&"210002".to_string()),
+            "{v:?}"
+        );
+        for query in [format!("q={SQLI}"), format!("q={BOTH}")] {
+            let v = get("strict", query.clone());
+            assert!(refused(&v), "{query}: {v:?}");
+        }
+        // Challenged, unless another class refuses.
+        let v = get("twin", format!("q={XSS}")).unwrap();
+        assert!(v.challenge && !v.detect_only, "{v:?}");
+        let v = get("twin", format!("a={XSS}&q={SQLI}")).unwrap();
+        assert!(!v.challenge && !v.detect_only, "{v:?}");
+        let v = get("rpc", format!("q={SQLI}"));
+        assert!(refused(&v), "{v:?}");
+    }
+
     /// Scopes whose WAF settings are the same share a preset, whatever
     /// their `waf.mode` (the gateway's, not the rules'); scopes with
     /// nothing of their own run none; a scope whose WAF is off runs none.

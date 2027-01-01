@@ -339,9 +339,11 @@ Gateway settings (details in [gateway.md](../gateway.md#waf)):
 | `waf.semantic.block_at` | `medium` |
 | `response_leaks` | `off` |
 
-To stop a false positive, use an exclusion for the semantic rule
-(`rules = ["210002"]` or the tag `wafi-semantic`) and the parameter, on the
-route that needs it.
+To stop a false positive, use an exclusion for the attack class
+(`tags = ["attack-xss"]`, which leaves the XSS analyser alone out), the
+semantic rule (`rules = ["210002"]`) or the tag `wafi-semantic`, with the
+parameter, on the route that needs it (docs/gateway.md, "Attack classes";
+`src/engine/finding_classes.rs` in wafi-modsec).
 
 ## 7. Observability
 

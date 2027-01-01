@@ -614,6 +614,12 @@ variables, and leaves the verdict to separate rules:
 | 210006 | 2 | on `tx.semantic_incomplete`: logs the reason, adds 3 to `tx.semantic_incomplete_score` and 3 (a CRS "warning") to `tx.inbound_anomaly_score_pl1` |
 | 210008, 210009 | 1, 2 | under the CRS only: when a CRS rule marked to block alone matched (`tx.crs_blocks_alone`, §6.4), raise the inbound anomaly score to the threshold |
 
+The inspection rules are tagged `attack-%{TX.1}`, the language they found. A
+`ctl:ruleRemoveTargetByTag` of that class (`attack-xss`, or a CRS tag such as
+`attack-sqli`) leaves only that language out of the target's inspection, and a
+`ctl:wafiRuleActionByTag` of it decides what such a finding does
+(`crates/wafi-modsec/src/engine/finding_classes.rs` has the mapping).
+
 Every inspection rule records its match with
 `setvar:'tx.semantic_%{TX.2}=%{TX.0}'`: a finding (or a structural
 budget) sets `tx.semantic_medium` or `tx.semantic_high` to the construct,

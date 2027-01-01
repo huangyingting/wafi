@@ -88,6 +88,18 @@ pub trait Operator: Send + Sync {
         self.execute(value)
     }
 
+    /// [`execute_for_rule`](Self::execute_for_rule) without the languages
+    /// of `excluded`, for an operator that inspects several (others have
+    /// none to leave out).
+    fn execute_excluding(
+        &self,
+        value: &str,
+        negated: bool,
+        _excluded: wafi_semantic::LanguageSet,
+    ) -> OperatorResult {
+        self.execute_for_rule(value, negated)
+    }
+
     /// [`execute_for_rule`](Self::execute_for_rule) on a value whose bytes
     /// have `profile` (worked out once for a value many rules test). An
     /// operator that checks the value before its real work reads the answer
