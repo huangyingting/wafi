@@ -229,6 +229,15 @@ where a spawned stream task ran on the connection's thread anyway.
   only `Link` fields pass, at most 4 responses of 8 KiB. HTTP/1.1 clients get
   none, as many mishandle interim responses (nginx advises the same). gRPC
   upstreams (HTTP/2) send none.
+- **Priorities** (RFC 9218, `priority.rs`): the `priority` request header,
+  the origin's `priority` response header over it, and HTTP/2's
+  PRIORITY_UPDATE (kept for streams not yet open, at most
+  `max_concurrent_streams`, each metered as a control frame). HTTP/2 writes
+  response heads as they come and data most urgent first, the
+  non-incremental stream of the lowest ID alone and incremental ones in
+  turn; with no signal on a connection it takes turns as before. HTTP/3
+  maps urgency to QUIC send priority from the headers (PRIORITY_UPDATE on
+  the control stream is ignored). RFC 7540's priority tree is ignored.
 - **Not done: a QPACK dynamic table.** HTTP/2 has HPACK's table; over
   HTTP/3 the static table and Huffman coding already cover the common
   fields, and a table would let one stream's header block wait on another's

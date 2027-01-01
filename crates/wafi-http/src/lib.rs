@@ -23,6 +23,7 @@ pub mod early_hints;
 pub mod error;
 pub mod headers;
 pub mod limits;
+pub mod priority;
 pub mod proto;
 pub mod router;
 pub mod semantics;

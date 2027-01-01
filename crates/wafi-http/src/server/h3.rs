@@ -29,6 +29,7 @@
 //! HEADERS frame is held only up to the field-section limit.
 
 use crate::early_hints::EarlyHints;
+use crate::priority::{PRIORITY, Priority};
 use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
@@ -1175,6 +1176,13 @@ async fn request<F, Fut, B>(
     *req.uri_mut() = head.uri;
     *req.version_mut() = wafi_http_types::Version::HTTP_3;
     *req.headers_mut() = head.headers;
+    let priority = req
+        .headers()
+        .get(&PRIORITY)
+        .map(|v| Priority::default().merge(v.as_bytes()));
+    if let Some(priority) = priority {
+        prioritize(&send, priority);
+    }
     let mut hints = limits.early_hints.then(|| {
         let (tx, rx) = mpsc::unbounded_channel();
         req.extensions_mut().insert(EarlyHints::new(move |links| {
@@ -1220,6 +1228,9 @@ async fn request<F, Fut, B>(
     // While the response is produced, a client that stops the stream or
     // loses the connection ends it (and its upstream) at once, not at the
     // next write, which for server-sent events may be a minute away (#191).
+    if let Some(value) = response.headers().get(&PRIORITY) {
+        prioritize(&send, priority.unwrap_or_default().merge(value.as_bytes()));
+    }
     let stopped = send.stopped();
     let sent = tokio::select! {
         biased;
@@ -1248,6 +1259,12 @@ async fn request<F, Fut, B>(
         }
         Ok(Ok(())) => {}
     }
+}
+
+/// QUIC sends higher priorities first, streams of one priority in turn
+/// (incremental or not).
+fn prioritize(send: &quinn::SendStream, priority: Priority) {
+    let _ = send.set_priority(3 - i32::from(priority.urgency));
 }
 
 /// The next 103 a handler sends, never if it was offered none.

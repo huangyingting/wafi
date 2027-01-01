@@ -233,6 +233,8 @@ where
                 self.handle_goaway(last_stream_id, error_code);
                 Ok(())
             }
+            // RFC 9218 §7.1: a server sends none.
+            Frame::PriorityUpdate { .. } => Err(ConnFailure::Protocol(ErrorCode::ProtocolError)),
             Frame::Priority { .. } | Frame::Unknown { .. } => {
                 self.consecutive_control_frames += 1;
                 if self.consecutive_control_frames > MAX_CONSECUTIVE_CONTROL_FRAMES {

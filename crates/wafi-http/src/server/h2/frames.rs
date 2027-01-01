@@ -3,6 +3,7 @@
 //! credit.
 
 use crate::early_hints::EarlyHints;
+use crate::priority::{PRIORITY, Priority};
 use std::future::Future;
 use std::sync::Arc;
 use std::task::Waker;
@@ -206,6 +207,10 @@ where
                     self.peer_goaway_received = true;
                 }
             }
+            Frame::PriorityUpdate {
+                prioritized_stream_id,
+                value,
+            } => self.handle_priority_update(prioritized_stream_id, &value),
             Frame::Unknown { .. } => {
                 if !self.control_bucket.take() {
                     self.hooks.on_h2_flood();
@@ -328,6 +333,37 @@ where
             return;
         }
         frame::write_ping(&mut self.write_buf, opaque_data, true);
+    }
+
+    fn handle_priority_update(&mut self, stream_id: u32, value: &[u8]) {
+        if !self.control_bucket.take() {
+            self.hooks.on_h2_flood();
+            self.set_terminal_goaway(
+                ErrorCode::EnhanceYourCalm,
+                b"control frame flood (PRIORITY_UPDATE)",
+            );
+            return;
+        }
+        // Request streams only (server push is not offered).
+        if stream_id % 2 == 0 {
+            self.set_terminal_goaway(
+                ErrorCode::ProtocolError,
+                b"PRIORITY_UPDATE on a push stream",
+            );
+            return;
+        }
+        let priority = Priority::default().merge(value);
+        if let Some(st) = self.active_streams.get_mut(&stream_id) {
+            st.priority = priority;
+        } else if stream_id > self.max_client_stream_id
+            && (self.early_priorities.contains_key(&stream_id)
+                || self.early_priorities.len() < self.config.max_concurrent_streams as usize)
+        {
+            self.early_priorities.insert(stream_id, priority);
+        } else {
+            return;
+        }
+        self.prioritized |= priority != Priority::default();
     }
 
     fn handle_window_update(&mut self, stream_id: u32, increment: u32) {
@@ -669,6 +705,7 @@ where
         *req.method_mut() = validated.method;
         *req.uri_mut() = validated.uri;
         *req.version_mut() = Version::HTTP_2;
+        let req_priority = validated.headers.get(&PRIORITY).cloned();
         *req.headers_mut() = validated.headers;
 
         self.idle_since = None;
@@ -711,6 +748,17 @@ where
             lock(&d.wake.shared.ready).push(slot);
         }
 
+        let mut priority = match (!self.early_priorities.is_empty())
+            .then(|| self.early_priorities.remove(&stream_id))
+            .flatten()
+        {
+            Some(early) => early,
+            None => Priority::default(),
+        };
+        if let Some(value) = req_priority {
+            priority = priority.merge(value.as_bytes());
+        }
+        self.prioritized |= priority != Priority::default();
         self.hooks.on_stream_start();
         self.active_streams.insert(
             stream_id,
@@ -734,6 +782,7 @@ where
                 stall: None,
                 send_sem: None,
                 driver: Some(slot),
+                priority,
             },
         );
         self.requests += 1;

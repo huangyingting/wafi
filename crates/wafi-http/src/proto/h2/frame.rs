@@ -46,6 +46,8 @@ pub mod frame_type {
     pub const GOAWAY: u8 = 0x7;
     pub const WINDOW_UPDATE: u8 = 0x8;
     pub const CONTINUATION: u8 = 0x9;
+    /// RFC 9218 §7.1.
+    pub const PRIORITY_UPDATE: u8 = 0x10;
 }
 
 /// RFC 9113 §6 frame flag bitmasks.
@@ -278,6 +280,23 @@ pub struct PrioritySpec {
     pub weight: u8,
 }
 
+fn parse_priority_update(hdr: FrameHeader, payload: Bytes) -> Result<Frame, FrameError> {
+    if hdr.stream_id != 0 {
+        return Err(FrameError::connection(ErrorCode::ProtocolError));
+    }
+    let Some((id, _)) = payload.split_first_chunk::<4>() else {
+        return Err(FrameError::connection(ErrorCode::FrameSizeError));
+    };
+    let prioritized_stream_id = u32::from_be_bytes(*id) & 0x7fff_ffff;
+    if prioritized_stream_id == 0 {
+        return Err(FrameError::connection(ErrorCode::ProtocolError));
+    }
+    Ok(Frame::PriorityUpdate {
+        prioritized_stream_id,
+        value: payload.slice(4..),
+    })
+}
+
 /// Validated RFC 9113 §6.5.2 `SETTINGS` parameter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Setting {
@@ -372,6 +391,12 @@ pub enum Frame {
         end_headers: bool,
         header_block: Bytes,
     },
+    /// RFC 9218 §7.1: a new priority for a request stream.
+    PriorityUpdate {
+        prioritized_stream_id: u32,
+        /// The `priority` field value.
+        value: Bytes,
+    },
     /// Unknown extension frame (RFC 9113 §4.1: ignored outside CONTINUATION sequences).
     Unknown {
         frame_type: u8,
@@ -402,6 +427,7 @@ pub fn parse_frame(
         frame_type::GOAWAY => parse_goaway(hdr, payload),
         frame_type::WINDOW_UPDATE => parse_window_update(hdr, &payload),
         frame_type::CONTINUATION => parse_continuation(hdr, payload),
+        frame_type::PRIORITY_UPDATE => parse_priority_update(hdr, payload),
         _ => Ok(Frame::Unknown {
             frame_type: hdr.frame_type,
             flags: hdr.flags,

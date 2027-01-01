@@ -14,6 +14,7 @@ use wafi_http_types::body::{Body as HttpBody, Frame as BodyFrame};
 use wafi_http_types::{Request, Response};
 
 use crate::body::Error as BodyError;
+use crate::priority::{PRIORITY, Priority};
 use crate::proto::h2::frame::{self, ErrorCode};
 
 use super::body::{H2RecvBody, RecvBodyItem};
@@ -112,6 +113,7 @@ where
                 data,
                 trailers,
             } => {
+                self.apply_response_priority(stream_id, &head);
                 if let Some(st) = self.active_streams.get_mut(&stream_id) {
                     if st.local_end_stream {
                         return;
@@ -131,6 +133,7 @@ where
                 first_data,
                 send_sem,
             } => {
+                self.apply_response_priority(stream_id, &head);
                 if let Some(st) = self.active_streams.get_mut(&stream_id) {
                     st.send_sem = Some(send_sem);
                     if st.local_end_stream {
@@ -252,12 +255,48 @@ where
         }
     }
 
+    /// The next queued stream to write. Round-robin, unless a priority was
+    /// signalled (RFC 9218): response heads first, then the most urgent;
+    /// at one urgency the non-incremental one of the lowest stream alone, the
+    /// incremental ones in turn.
+    fn next_to_write(&mut self) -> Option<u32> {
+        if !self.prioritized {
+            return self.write_queue.pop_front();
+        }
+        let key = |sid: u32| match self.active_streams.get(&sid) {
+            Some(st) => {
+                let head_waits = !st.headers_sent && st.pending_head.is_some();
+                let p = st.priority;
+                let order = if p.incremental { 0 } else { sid };
+                (!head_waits, p.urgency, p.incremental, order)
+            }
+            None => (false, 0, false, 0),
+        };
+        let best = self
+            .write_queue
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, &sid)| key(sid))?
+            .0;
+        self.write_queue.remove(best)
+    }
+
+    /// The origin's `priority` response header over the client's.
+    fn apply_response_priority(&mut self, stream_id: u32, head: &ResponseHead) {
+        if let Some(value) = head.headers.get(&PRIORITY)
+            && let Some(st) = self.active_streams.get_mut(&stream_id)
+        {
+            st.priority = st.priority.merge(value.as_bytes());
+            self.prioritized |= st.priority != Priority::default();
+        }
+    }
+
     pub(super) fn flush_stream_writes(&mut self) -> bool {
         let mut wrote_any = false;
         let max_frame = self.peer_max_frame_size as usize;
 
         while self.pending_write_bytes() < WRITE_BUF_HIGH_WATER {
-            let Some(sid) = self.write_queue.pop_front() else {
+            let Some(sid) = self.next_to_write() else {
                 break;
             };
             let Some(st) = self.active_streams.get_mut(&sid) else {
@@ -269,6 +308,7 @@ where
             }
 
             // 1. Write response HEADERS (coalesced with END_STREAM if empty body).
+            let mut head_only = false;
             if !st.headers_sent
                 && let Some(head) = st.pending_head.take()
             {
@@ -291,6 +331,8 @@ where
                 );
                 st.headers_sent = true;
                 wrote_any = true;
+                // Its data waits its turn by priority.
+                head_only = self.prioritized && !self.write_queue.is_empty();
                 if end_stream_on_headers {
                     st.local_end_stream = true;
                 }
@@ -298,7 +340,8 @@ where
 
             // 2. Write response DATA frames subject to connection + stream windows.
             let mut frames_written_this_turn = 0usize;
-            while st.headers_sent
+            while !head_only
+                && st.headers_sent
                 && !st.local_end_stream
                 && !st.pending_data.is_empty()
                 && self.write_buf.len().saturating_sub(self.write_pos) < WRITE_BUF_HIGH_WATER

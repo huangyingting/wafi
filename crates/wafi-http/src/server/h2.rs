@@ -35,6 +35,7 @@ use wafi_http_types::{HeaderMap, Request, Response, StatusCode};
 
 use crate::buf::ConnBuf;
 use crate::headers::KnownHeader;
+use crate::priority::Priority;
 use crate::proto::h2::frame::{
     CONNECTION_PREFACE, DEFAULT_INITIAL_WINDOW_SIZE, DEFAULT_MAX_FRAME_SIZE, ErrorCode,
     MAX_MAX_FRAME_SIZE, MAX_WINDOW_SIZE,
@@ -393,6 +394,7 @@ struct StreamState {
     send_sem: Option<Arc<Semaphore>>,
     /// The slot of the stream's driver while it runs (`Connection::drivers`).
     driver: Option<usize>,
+    priority: Priority,
 }
 
 /// A stream's response chunks waiting to be framed, each with whether it

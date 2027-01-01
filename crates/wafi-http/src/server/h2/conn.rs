@@ -17,6 +17,7 @@ use wafi_http_types::{Request, Response};
 
 use crate::body::Error as BodyError;
 use crate::buf::{ConnBuf, PooledBuf};
+use crate::priority::Priority;
 use crate::proto::h2::frame::{
     self, DEFAULT_INITIAL_WINDOW_SIZE, DEFAULT_MAX_FRAME_SIZE, ErrorCode, FRAME_HEADER_LEN,
     FrameHeader, MAX_WINDOW_SIZE, Setting,
@@ -189,6 +190,11 @@ where
     pub(super) active_streams: HashMap<u32, StreamState>,
     pub(super) recently_closed: RecentlyClosed,
     pub(super) write_queue: VecDeque<u32>,
+    /// Some priority other than the default was signalled: write by it
+    /// rather than round-robin.
+    pub(super) prioritized: bool,
+    /// PRIORITY_UPDATE for streams not yet opened (bounded).
+    pub(super) early_priorities: HashMap<u32, Priority>,
 
     pub(super) pending_headers: Option<PendingHeaderBlock>,
     pub(super) rst_bucket: TokenBucket,
@@ -320,6 +326,8 @@ where
             active_streams: HashMap::new(),
             recently_closed: RecentlyClosed::new(),
             write_queue: VecDeque::new(),
+            prioritized: false,
+            early_priorities: HashMap::new(),
 
             pending_headers: None,
             rst_bucket: TokenBucket::new(config.max_rst_burst, config.max_rst_per_sec),

@@ -4102,3 +4102,107 @@ async fn early_hints_go_ahead_of_the_response() {
     drop(client);
     let _ = server_task.await;
 }
+
+/// DATA frames' streams in order, until streams 1 and 3 have both ended,
+/// replenishing the connection window.
+async fn data_order(client: &mut RawH2Client<tokio::io::DuplexStream>) -> Vec<u32> {
+    let mut order = Vec::new();
+    let mut ended = 0;
+    while ended < 2 {
+        if let Frame::Data {
+            stream_id,
+            data,
+            end_stream,
+            ..
+        } = client.read_frame().await.expect("response")
+        {
+            order.push(stream_id);
+            ended += usize::from(end_stream);
+            if !data.is_empty() {
+                client.send_window_update(0, data.len() as u32).await;
+            }
+        }
+    }
+    order
+}
+
+/// Requests on streams 1 and 3 in one write, after `first`, each with its
+/// `priority` header; the response streams' DATA order.
+async fn prioritised(first: &[u8], one: &'static str, three: &'static str) -> Vec<u32> {
+    let (io, _drain, server_task) = spawn_server(
+        H2ServerConfig::default(),
+        vec![],
+        SharedHooks::new(),
+        |req: Request<H2RecvBody>| {
+            let override_with = (req.uri().path() == "/origin").then_some("u=0");
+            let mut response = Response::new(Body::from(vec![b'x'; 60_000]));
+            if let Some(value) = override_with {
+                response
+                    .headers_mut()
+                    .insert("priority", HeaderValue::from_static(value));
+            }
+            std::future::ready(response)
+        },
+    );
+    let mut client = RawH2Client::new(io);
+    client
+        .send_preface_and_settings(&[Setting::InitialWindowSize(1_000_000)])
+        .await;
+    let mut out = first.to_vec();
+    for (sid, priority) in [(1, one), (3, three)] {
+        let (path, priority) = match priority.strip_prefix("origin:") {
+            Some(p) => (&b"/origin"[..], p),
+            None => (&b"/"[..], priority),
+        };
+        let mut fields: Vec<(&[u8], &[u8])> = vec![
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":authority", b"p.test"),
+            (b":path", path),
+        ];
+        if !priority.is_empty() {
+            fields.push((b"priority", priority.as_bytes()));
+        }
+        let block = client.encode_headers_block(&fields);
+        frame::write_headers_frame(&mut out, sid, &block, true, true);
+    }
+    client.send_raw(&out).await;
+    let order = data_order(&mut client).await;
+    drop(client);
+    let _ = server_task.await;
+    order
+}
+
+fn sequential(order: &[u32], first: u32) -> bool {
+    let split = order
+        .iter()
+        .position(|&s| s != first)
+        .unwrap_or(order.len());
+    order[split..].iter().all(|&s| s != first)
+}
+
+#[tokio::test]
+async fn the_more_urgent_stream_is_written_first() {
+    let order = prioritised(b"", "u=5", "u=1").await;
+    assert!(order[0] == 3 && sequential(&order, 3), "{order:?}");
+}
+
+#[tokio::test]
+async fn incremental_streams_of_one_urgency_take_turns() {
+    let order = prioritised(b"", "u=2, i", "u=2, i").await;
+    assert_eq!(&order[..4], [1, 3, 1, 3], "{order:?}");
+}
+
+#[tokio::test]
+async fn a_priority_update_ahead_of_its_stream_applies() {
+    // PRIORITY_UPDATE: stream 3, "u=0".
+    let update = [0, 0, 7, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 3, b'u', b'=', b'0'];
+    let order = prioritised(&update, "", "").await;
+    assert!(order[0] == 3 && sequential(&order, 3), "{order:?}");
+}
+
+#[tokio::test]
+async fn the_origins_priority_overrides_the_clients() {
+    let order = prioritised(b"", "u=1", "origin:u=6").await;
+    assert!(order[0] == 3 && sequential(&order, 3), "{order:?}");
+}
