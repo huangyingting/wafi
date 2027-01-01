@@ -184,7 +184,7 @@ fn random_text(len: usize) -> Vec<u8> {
 /// variants of binary values are read around their changes, then under 50 M
 /// once every scan jumps to the bytes it acts on (#171). Random text has no
 /// control bytes, so its variants are read whole: 630 M, then 293 M, then
-/// 197 M.
+/// 197 M, now 153 M.
 ///
 /// It is a ratio, not seconds: each inspect is timed against the same
 /// calibration work over the same bytes, interleaved, best of seven each,

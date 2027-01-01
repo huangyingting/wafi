@@ -876,8 +876,12 @@ The A/B script writes its per-request verdicts under
 - **The cost of a random value.** With decoding, a 100 KiB random binary
   value costs 49.5 to 49.7 M instructions per inspect (with a PNG, a gzip
   or no header), from 116 M on 2026-12-31 and under the 50 M target of
-  issue #171; random printable text 197 M (from 339 M), about 11 KB of
-  prose 37 M, the short values of an ordinary request 17 K each. Of the
+  issue #171; random printable text 153 M (2027-01-01, from 197 M: the
+  path analyser jumps between the bytes it acts on, substring searches
+  whose first byte is common compare two bytes of the needle at a time,
+  template tokens borrow), of which the shell analyser is about a third,
+  reading the value bare, after quotes and as command substitutions inside
+  double quotes; the short values of an ordinary request 17 K each. Of the
   49.5 M: the shell analyser 24 M (lexing and parsing 13 M, judging the
   commands 6 M, substitutions inside double quotes 2 M), the decoder 5 M,
   `deser` 3.3 M, `sql` 3 M, `template`, `nosql` and `xss` 2.3 to 2.6 M
