@@ -2416,6 +2416,12 @@ at the price of the target that served it: `cost` in the request log and in
 price add nothing. There are no spending limits: quotas are in requests and
 tokens.
 
+**Request bodies.** A body is limited to the site's `max_body_bytes` (413).
+The caller's concurrency slot is taken before the body is read, so a request
+over `max_concurrency` gets 429 at once. Bodies count against
+`[edge] max_buffered_body_bytes` until the backend answers; when that budget
+is full the request gets 503 with `Retry-After`.
+
 Other top-level settings of the LLM API, with their defaults:
 
 ```toml
