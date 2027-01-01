@@ -11,6 +11,8 @@ use std::time::Instant;
 
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+#[cfg(unix)]
+use tokio::net::UnixStream;
 use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::client::TlsStream;
 
@@ -18,10 +20,12 @@ use super::{ClientConfig, Error, Origin, PoolPolicy, ProxyRoute, configure_tcp_s
 use crate::buf::{ConnBuf, PooledBuf};
 use crate::headers::ParsedHeaders;
 
-/// Raw upstream transport: plain TCP or TLS 1.2/1.3.
+/// Raw upstream transport: plain TCP, TLS 1.2/1.3, or a Unix domain socket.
 pub enum UpstreamStream {
     Tcp(TcpStream),
     Tls(Box<TlsStream<TcpStream>>),
+    #[cfg(unix)]
+    Unix(UnixStream),
 }
 
 impl UpstreamStream {
@@ -34,6 +38,10 @@ impl UpstreamStream {
         match self {
             Self::Tcp(tcp) => {
                 matches!(tcp.try_read(&mut probe), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+            }
+            #[cfg(unix)]
+            Self::Unix(unix) => {
+                matches!(unix.try_read(&mut probe), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
             }
             Self::Tls(tls) => {
                 let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -57,6 +65,8 @@ impl AsyncRead for UpstreamStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -71,6 +81,8 @@ impl AsyncWrite for UpstreamStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -79,6 +91,8 @@ impl AsyncWrite for UpstreamStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_flush(cx),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -87,6 +101,8 @@ impl AsyncWrite for UpstreamStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 
@@ -99,6 +115,8 @@ impl AsyncWrite for UpstreamStream {
         match self.get_mut() {
             Self::Tcp(s) => Pin::new(s).poll_write_vectored(cx, bufs),
             Self::Tls(s) => Pin::new(s.as_mut()).poll_write_vectored(cx, bufs),
+            #[cfg(unix)]
+            Self::Unix(s) => Pin::new(s).poll_write_vectored(cx, bufs),
         }
     }
 
@@ -107,6 +125,8 @@ impl AsyncWrite for UpstreamStream {
         match self {
             Self::Tcp(s) => s.is_write_vectored(),
             Self::Tls(s) => s.is_write_vectored(),
+            #[cfg(unix)]
+            Self::Unix(s) => s.is_write_vectored(),
         }
     }
 }
@@ -123,6 +143,16 @@ pub(super) struct UpstreamConn {
 
 impl UpstreamConn {
     pub(super) async fn connect(client: &ClientConfig, origin: &Origin) -> Result<Self, Error> {
+        #[cfg(unix)]
+        if let Some(path) = origin.unix_path() {
+            let socket = tokio::time::timeout(client.connect_timeout, UnixStream::connect(path))
+                .await
+                .map_err(|_| {
+                    Error::Connect(io::Error::new(io::ErrorKind::TimedOut, "connect timeout"))
+                })?
+                .map_err(Error::Connect)?;
+            return Ok(Self::over(UpstreamStream::Unix(socket)));
+        }
         let host = origin.connect_host();
         let pinned = origin.dial.map(|ip| ip.to_string());
         let dial_host = pinned.as_deref().unwrap_or(host);
@@ -182,15 +212,20 @@ impl UpstreamConn {
         } else {
             UpstreamStream::Tcp(tcp)
         };
-        // (Buffers are taken when the first request is written and its answer
-        // read: a connection waiting for a slow request body holds none.)
-        Ok(Self {
+        Ok(Self::over(io))
+    }
+
+    /// A connection over `io`. (Buffers are taken when the first request is
+    /// written and its answer read: a connection waiting for a slow request
+    /// body holds none.)
+    fn over(io: UpstreamStream) -> Self {
+        Self {
             io,
             read_buf: ConnBuf::new_large_unallocated(),
             write_buf: PooledBuf::unallocated(),
             parsed_headers: ParsedHeaders::with_capacity(24),
             created_at: Instant::now(),
-        })
+        }
     }
 }
 

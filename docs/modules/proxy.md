@@ -581,8 +581,9 @@ Decided against, for now:
 
 Limitations:
 
-- Upstreams are reached over HTTP/1.1 (gRPC over HTTP/2); no HTTP/3, no Unix
-  sockets, no FastCGI, no PROXY protocol towards HTTP upstreams.
+- Upstreams are reached over HTTP/1.1 (gRPC over HTTP/2), on TCP or, for
+  HTTP/1.1, a `unix:/path` socket; no HTTP/3, no FastCGI, no PROXY protocol
+  towards HTTP upstreams.
 - `X-Forwarded-For` carries only the resolved client address, no
   `Forwarded` or `Via` header is added, and `Host` is sent without its port.
 - WebSockets are HTTP/1.1 only and are not retried or mirrored.

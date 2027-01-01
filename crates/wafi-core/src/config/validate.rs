@@ -694,10 +694,21 @@ impl Config {
             .iter()
             .chain(site.routes.iter().flat_map(|r| &r.upstreams))
         {
-            ensure!(
-                upstream.starts_with("http://") || upstream.starts_with("https://"),
-                "upstream {upstream} must be an http(s) URL"
-            );
+            if let Some(path) = upstream.strip_prefix("unix:") {
+                ensure!(
+                    !site.grpc,
+                    "upstream {upstream}: gRPC upstreams are reached over TCP"
+                );
+                ensure!(
+                    crate::upstream_pool::Origin::unix(path.trim_end_matches('/')).is_some(),
+                    "upstream {upstream}: a unix socket's path is absolute and at most 107 bytes"
+                );
+            } else {
+                ensure!(
+                    upstream.starts_with("http://") || upstream.starts_with("https://"),
+                    "upstream {upstream} must be an http(s) URL or unix:/path"
+                );
+            }
         }
         Ok(())
     }

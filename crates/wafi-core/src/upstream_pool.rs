@@ -206,6 +206,13 @@ mod tests {
         assert_eq!(origin.authority.as_str(), "up.test:8443");
         assert_eq!(origin.path, "/api");
         assert!(Origin::parse("unix:/run/x.sock").is_none());
+        let unix = Origin::unix("/run/x.sock").unwrap();
+        assert_eq!(unix.authority.as_str(), "localhost");
+        for bad in ["run/x.sock", "", "/a\0b"] {
+            assert!(Origin::unix(bad).is_none(), "{bad:?}");
+        }
+        assert!(Origin::unix(&format!("/{}", "s".repeat(106))).is_some());
+        assert!(Origin::unix(&format!("/{}", "s".repeat(107))).is_none());
         assert!(Origin::parse("http://a.test").unwrap().path.is_empty());
     }
 }

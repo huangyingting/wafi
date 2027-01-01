@@ -876,6 +876,119 @@ async fn routes_are_checked_with_their_own_health_checks() {
     assert!(!down("/a/"));
 }
 
+/// `unix:` upstreams serve requests and WebSockets, and are health checked.
+#[cfg(unix)]
+#[tokio::test]
+async fn proxies_to_unix_sockets() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = wafi_common::scratch::Scratch::dir("wafi-unix");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (http, ws, dead) = (
+        dir.join("h.sock"),
+        dir.join("w.sock"),
+        dir.join("dead.sock"),
+    );
+    let listener = tokio::net::UnixListener::bind(&http).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = vec![0; 8192];
+                while let Ok(n @ 1..) = socket.read(&mut buf).await {
+                    let text = String::from_utf8_lossy(&buf[..n]);
+                    let body = text.lines().next().unwrap_or_default();
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if socket.write_all(answer.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let listener = tokio::net::UnixListener::bind(&ws).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+                while let Some(Ok(message)) = socket.next().await {
+                    if message.is_text() {
+                        let _ = socket.send(message).await;
+                    }
+                }
+            });
+        }
+    });
+    let route = |path: &str, socket: &std::path::Path| SiteRoute {
+        path: path.into(),
+        upstreams: vec![format!("unix:{}", socket.display())],
+        ..Default::default()
+    };
+    let mut site = proxy_site(
+        "app.test",
+        vec![format!("unix:{}", http.display())],
+        vec![route("/ws", &ws), route("/dead/", &dead)],
+    );
+    site.health_check = Some(toml::from_str("interval_secs = 1\nfails = 1").unwrap());
+    let config = Config {
+        sites: vec![site],
+        ..Config::default()
+    };
+    config.validate().unwrap();
+    let gw = build(Settings::new(config, KeyStore::from_entries(vec![]))).unwrap();
+    let app = gw.app.clone();
+    for site in app.sites.all() {
+        tokio::spawn(wafi_core::probes::health_checks(
+            wafi_http::client::Client::new(),
+            app.upstream.clone(),
+            app.grpc.clone(),
+            site,
+            app.metrics.upstream_healthy.clone(),
+        ));
+    }
+    let gw = serve(public_router(gw)).await;
+
+    let response = client()
+        .get(format!("http://{gw}/a?b=1"))
+        .header("host", "app.test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.text().await.unwrap(), "GET /a?b=1 HTTP/1.1");
+
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{gw}/ws"
+        ))
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("host", "app.test".parse().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text("over".into()))
+        .await
+        .unwrap();
+    let reply = socket.next().await.unwrap().unwrap();
+    assert_eq!(reply.into_text().unwrap().as_str(), "over");
+
+    let site = app.sites.all().into_iter().next().unwrap();
+    let down = |prefix: &str| {
+        let route = site.routes.iter().find(|r| r.prefix == prefix).unwrap();
+        route.upstreams.load()[0].is_down()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !down("/dead/") {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(!down("/"));
+}
+
 /// `max_upstream_in_flight` holds for WebSockets for as long as they are
 /// open.
 #[tokio::test]

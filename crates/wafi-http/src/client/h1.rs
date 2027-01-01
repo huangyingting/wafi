@@ -12,6 +12,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::IpAddr;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -241,6 +242,8 @@ pub struct Origin {
     /// The address connections go to, instead of resolving `host` (which
     /// still names the server for TLS); not used through a proxy.
     dial: Option<IpAddr>,
+    /// The Unix domain socket connections go to, instead of TCP.
+    unix: Option<Arc<Path>>,
 }
 
 /// An HTTP forward proxy: `https` origins are tunnelled through it with
@@ -286,7 +289,35 @@ impl Origin {
             path: uri.path().trim_end_matches('/').to_string(),
             proxy: None,
             dial: None,
+            unix: None,
         })
+    }
+
+    /// A server speaking plain HTTP/1.1 on the Unix domain socket at `path`
+    /// (absolute), named `localhost`. For servers the operator configured:
+    /// [`parse`](Self::parse) never makes one from a URL.
+    pub fn unix(path: &str) -> Option<Self> {
+        // `sun_path` holds 108 bytes with the terminating NUL.
+        let fits = path.len() < 108 && !path.as_bytes().contains(&0);
+        if !cfg!(unix) || !path.starts_with('/') || !fits {
+            return None;
+        }
+        Some(Self {
+            id: NEXT_ORIGIN_ID.fetch_add(1, Ordering::Relaxed),
+            https: false,
+            host: "localhost".to_string(),
+            port: 0,
+            authority: "localhost".parse().ok()?,
+            path: String::new(),
+            proxy: None,
+            dial: None,
+            unix: Some(Path::new(path).into()),
+        })
+    }
+
+    /// The socket it is reached at ([`unix`](Self::unix)).
+    pub fn unix_path(&self) -> Option<&Path> {
+        self.unix.as_deref()
     }
 
     /// The same origin at one of its addresses, with a pool identity of its
@@ -543,17 +574,18 @@ pub struct NoConnectPatience;
 /// A dial failure worth trying again: the upstream refused, reset or did
 /// not answer the connection (a restart, a blip). Others (DNS refusals of
 /// the resolver policy, TLS and certificate errors) are not.
-fn transient_connect(e: &Error) -> bool {
-    matches!(
-        e,
-        Error::Connect(e) if matches!(
-            e.kind(),
-            io::ErrorKind::ConnectionRefused
-                | io::ErrorKind::ConnectionReset
-                | io::ErrorKind::ConnectionAborted
-                | io::ErrorKind::TimedOut
-        )
-    )
+fn transient_connect(origin: &Origin, e: &Error) -> bool {
+    let Error::Connect(e) = e else { return false };
+    match e.kind() {
+        io::ErrorKind::ConnectionRefused
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::TimedOut => true,
+        // A restarting server's socket is not there yet, or its backlog is
+        // full.
+        io::ErrorKind::NotFound | io::ErrorKind::WouldBlock => origin.unix.is_some(),
+        _ => false,
+    }
 }
 
 /// [`UpstreamConn::connect`], tried again after a transient failure with
@@ -572,7 +604,7 @@ async fn connect_patiently(
     };
     let start = tokio::time::Instant::now();
     let mut last = match UpstreamConn::connect(client, origin).await {
-        Err(e) if !patience.is_zero() && transient_connect(&e) => e,
+        Err(e) if !patience.is_zero() && transient_connect(origin, &e) => e,
         done => return done,
     };
     let deadline = start + patience;
@@ -587,7 +619,7 @@ async fn connect_patiently(
         tokio::time::sleep(pause).await;
         backoff = (backoff * 2).min(Duration::from_secs(1));
         match UpstreamConn::connect(client, origin).await {
-            Err(e) if transient_connect(&e) => last = e,
+            Err(e) if transient_connect(origin, &e) => last = e,
             done => return done,
         }
     }
@@ -1314,6 +1346,7 @@ mod tests {
 
     #[test]
     fn only_transient_dial_failures_are_waited_out() {
+        let tcp = Origin::parse("http://u.test").unwrap();
         let connect = |kind| Error::Connect(io::Error::new(kind, "x"));
         for kind in [
             io::ErrorKind::ConnectionRefused,
@@ -1321,16 +1354,20 @@ mod tests {
             io::ErrorKind::ConnectionAborted,
             io::ErrorKind::TimedOut,
         ] {
-            assert!(transient_connect(&connect(kind)), "{kind:?}");
+            assert!(transient_connect(&tcp, &connect(kind)), "{kind:?}");
         }
         for kind in [
             io::ErrorKind::InvalidInput,
             io::ErrorKind::InvalidData,
             io::ErrorKind::PermissionDenied,
         ] {
-            assert!(!transient_connect(&connect(kind)), "{kind:?}");
+            assert!(!transient_connect(&tcp, &connect(kind)), "{kind:?}");
         }
-        assert!(!transient_connect(&Error::Failed("sent".into())));
+        assert!(!transient_connect(&tcp, &Error::Failed("sent".into())));
+        // A socket that is not there yet is a restart too.
+        let missing = connect(io::ErrorKind::NotFound);
+        let unix = Origin::unix("/run/x.sock").unwrap();
+        assert!(!transient_connect(&tcp, &missing) && transient_connect(&unix, &missing));
     }
 
     #[tokio::test]

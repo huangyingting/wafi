@@ -879,6 +879,14 @@ upstream all use the same route, however the path is spelled.
 
 Proxy behaviour:
 
+* An upstream is `http://`, `https://` or `unix:/path/to.sock` (plain
+  HTTP/1.1 on a Unix domain socket: requests, WebSockets and health checks;
+  not gRPC). A socket, unlike a TCP port, can be kept from other local users
+  by its file permissions (the `wafi` user needs write access; the systemd
+  unit's `PrivateTmp` and `ProtectHome` hide `/tmp` and `/home`, so put it
+  under `/run`). Without a
+  client `Host` (health checks of a site without `hosts`), `localhost` is
+  sent.
 * The original `Host` is kept; `X-Forwarded-For`, `X-Real-IP`,
   `X-Forwarded-Proto` and `X-Forwarded-Host` are set by the gateway (client
   values are discarded); hop-by-hop headers are removed.

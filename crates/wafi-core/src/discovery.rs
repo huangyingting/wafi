@@ -130,10 +130,14 @@ impl Discovered {
             .iter()
             .map(|upstream| Source {
                 named: upstream.clone(),
-                host: upstream.origin.as_ref().and_then(|origin| {
-                    let bare = origin.host.trim_start_matches('[').trim_end_matches(']');
-                    (bare.parse::<IpAddr>().is_err()).then(|| origin.host.to_ascii_lowercase())
-                }),
+                host: upstream
+                    .origin
+                    .as_ref()
+                    .filter(|origin| origin.unix_path().is_none())
+                    .and_then(|origin| {
+                        let bare = origin.host.trim_start_matches('[').trim_end_matches(']');
+                        (bare.parse::<IpAddr>().is_err()).then(|| origin.host.to_ascii_lowercase())
+                    }),
                 found: Mutex::new(Found::default()),
             })
             .collect();

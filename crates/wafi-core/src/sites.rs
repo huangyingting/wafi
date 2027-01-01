@@ -39,7 +39,7 @@ impl Drop for HalfOpenPermit<'_> {
 /// bulkhead, EWMA latency, and slow-start recovery ramp.
 pub struct Upstream {
     pub base: String,
-    /// `base` parsed (None: not an http(s) URL).
+    /// `base` parsed (None: not an http(s) URL or a `unix:` socket).
     pub(crate) origin: Option<Arc<crate::upstream_pool::Origin>>,
     /// Names it in sticky-session cookies without revealing its address.
     pub id: String,
@@ -114,7 +114,11 @@ impl Upstream {
         };
         let id =
             wafi_common::hex::encode(&wafi_common::sha256::Sha256::digest(label.as_bytes())[..8]);
-        let origin = crate::upstream_pool::Origin::parse(&base);
+        // `unix:` only here: these come from the configuration.
+        let origin = match base.strip_prefix("unix:") {
+            Some(path) => crate::upstream_pool::Origin::unix(path),
+            None => crate::upstream_pool::Origin::parse(&base),
+        };
         Arc::new(Self {
             origin: match address {
                 Some(ip) => origin.map(|o| o.at(ip)),

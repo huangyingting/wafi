@@ -159,7 +159,10 @@ fn http_request(
     client: &wafi_http::client::Client,
     connector: &Connector,
 ) -> HttpProbe {
-    if let Some(origin) = upstream.origin.clone().filter(|o| o.address().is_some()) {
+    // The HTTP client reaches neither a particular address nor a socket.
+    let direct =
+        |o: &Arc<crate::upstream_pool::Origin>| o.address().is_some() || o.unix_path().is_some();
+    if let Some(origin) = upstream.origin.clone().filter(direct) {
         let path = format!("{}{}", origin.path, check.path);
         let request = wafi_http_types::Request::get(path)
             .header(header::HOST, host.unwrap_or(origin.authority.as_str()))
