@@ -306,13 +306,17 @@ forbids by default; `install.sh` adds a drop-in when plugins are configured
 
 ## Observability
 
-- **Metrics**: only those the plugins define, as
+- **Metrics of the host**, by `plugin`:
+  `wafi_gateway_plugin_traps_total` (callbacks that trapped: time limit,
+  memory, panic), `wafi_gateway_plugin_replacements_total` (instances
+  replaced after one), `wafi_gateway_plugin_failed_open_total` (requests and
+  connections let through past a failure) and the histogram
+  `wafi_gateway_plugin_callback_seconds` (10 µs to 1 s).
+- **Metrics the plugins define**, as
   `wafi_gateway_plugin_counter_total{plugin,name}`,
   `wafi_gateway_plugin_gauge{plugin,name}` and
-  `wafi_gateway_plugin_histogram{plugin,name}`. Histograms use the default
-  buckets (5 ms to 10 in the unit recorded), so values in larger units mostly
-  land in the last bucket. The host records no metrics of its own about plugin
-  time, traps or replacements.
+  `wafi_gateway_plugin_histogram{plugin,name}`. Histograms have Envoy's
+  default buckets (0.5 to 3,600,000, in the unit the plugin records).
 - **Logs**: plugin log lines carry the plugin name; the gateway warns when an
   instance is replaced or a failure is let through, logs an error with the
   request id when a failure stops a request, and warns when it refuses an

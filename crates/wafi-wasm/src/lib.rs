@@ -336,9 +336,41 @@ fn metrics_for_check() -> vm::PluginMetrics {
     plugin_metrics(&Registry::new())
 }
 
+/// Buckets of plugin-defined histograms, whose unit the plugin chooses
+/// (milliseconds, bytes): Envoy's default ones.
+const PLUGIN_BUCKETS: &[f64] = &[
+    0.5, 1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1e3, 2.5e3, 5e3, 1e4, 3e4, 6e4, 3e5, 6e5,
+    1.8e6, 3.6e6,
+];
+
+/// Seconds a callback takes: from microseconds to the default timeout and
+/// beyond.
+const CALLBACK_BUCKETS: &[f64] = &[
+    1e-5, 2.5e-5, 5e-5, 1e-4, 2.5e-4, 5e-4, 1e-3, 2.5e-3, 5e-3, 1e-2, 2.5e-2, 5e-2, 0.1, 0.25, 1.0,
+];
+
 fn plugin_metrics(registry: &Registry) -> vm::PluginMetrics {
     let labels = &["plugin", "name"];
+    let by_plugin = |name, help| IntCounterVec::new(Opts::new(name, help), &["plugin"]).unwrap();
     let metrics = vm::PluginMetrics {
+        traps: by_plugin(
+            "plugin_traps_total",
+            "Plugin callbacks that trapped: time limit, memory, panic",
+        ),
+        replacements: by_plugin(
+            "plugin_replacements_total",
+            "Plugin instances replaced after a trap",
+        ),
+        failed_open: by_plugin(
+            "plugin_failed_open_total",
+            "Requests and connections let through past a failed plugin (fail_open)",
+        ),
+        callback_seconds: HistogramVec::new(
+            HistogramOpts::new("plugin_callback_seconds", "Time in plugin callbacks")
+                .buckets(CALLBACK_BUCKETS.to_vec()),
+            &["plugin"],
+        )
+        .unwrap(),
         counters: IntCounterVec::new(
             Opts::new("plugin_counter_total", "Counters defined by plugins"),
             labels,
@@ -350,11 +382,16 @@ fn plugin_metrics(registry: &Registry) -> vm::PluginMetrics {
         )
         .unwrap(),
         histograms: HistogramVec::new(
-            HistogramOpts::new("plugin_histogram", "Histograms defined by plugins"),
+            HistogramOpts::new("plugin_histogram", "Histograms defined by plugins")
+                .buckets(PLUGIN_BUCKETS.to_vec()),
             labels,
         )
         .unwrap(),
     };
+    for host in [&metrics.traps, &metrics.replacements, &metrics.failed_open] {
+        let _ = registry.register(Box::new(host.clone()));
+    }
+    let _ = registry.register(Box::new(metrics.callback_seconds.clone()));
     let _ = registry.register(Box::new(metrics.counters.clone()));
     let _ = registry.register(Box::new(metrics.gauges.clone()));
     let _ = registry.register(Box::new(metrics.histograms.clone()));
@@ -653,6 +690,7 @@ impl Plugin {
             &self.root_sink(i, slot.generation),
         );
         slot.track_root_ops(handles);
+        self.shared.host.replacements.inc();
         tracing::warn!(plugin = %self.shared.name, "plugin instance replaced after a failure");
         Ok(())
     }
@@ -900,6 +938,7 @@ impl WasmStream {
     fn fail(&mut self, error: anyhow::Error) -> anyhow::Result<Option<Response>> {
         if self.d.plugin.config.fail_open {
             tracing::warn!(plugin = %self.d.plugin.shared.name, error = %format!("{error:#}"), "plugin failed; request let through (fail_open)");
+            self.d.plugin.shared.host.failed_open.inc();
             self.failed = true;
             Ok(None)
         } else {
@@ -1189,6 +1228,7 @@ impl WasmSession {
     fn fail(&mut self, error: anyhow::Error) -> anyhow::Result<()> {
         if self.d.plugin.config.fail_open {
             tracing::warn!(plugin = %self.d.plugin.shared.name, error = %format!("{error:#}"), "plugin failed; connection let through (fail_open)");
+            self.d.plugin.shared.host.failed_open.inc();
             self.failed = true;
             Ok(())
         } else {

@@ -63,6 +63,7 @@ pub struct Shared {
     /// Rung when a queue has items for its subscriber.
     enqueued: tokio::sync::Notify,
     instances: AtomicU64,
+    pub host: HostMetrics,
     metrics: Mutex<Vec<(i32, String)>>,
     in_flight: AtomicUsize,
     pub prom: PluginMetrics,
@@ -94,12 +95,28 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// Metrics plugins define, as `wafi_gateway_plugin_*{plugin, name}`.
+/// Metrics plugins define, as `wafi_gateway_plugin_*{plugin, name}`, and the
+/// host's own, by plugin.
 #[derive(Clone)]
 pub struct PluginMetrics {
     pub counters: wafi_common::metrics::IntCounterVec,
     pub gauges: wafi_common::metrics::IntGaugeVec,
     pub histograms: wafi_common::metrics::HistogramVec,
+    pub traps: wafi_common::metrics::IntCounterVec,
+    pub replacements: wafi_common::metrics::IntCounterVec,
+    pub failed_open: wafi_common::metrics::IntCounterVec,
+    pub callback_seconds: wafi_common::metrics::HistogramVec,
+}
+
+/// The host's metrics of one plugin.
+pub struct HostMetrics {
+    /// Callbacks that trapped (time, memory, a panic).
+    pub traps: wafi_common::metrics::IntCounter,
+    /// Instances replaced after a trap.
+    pub replacements: wafi_common::metrics::IntCounter,
+    /// Requests and connections let through past a failure (`fail_open`).
+    pub failed_open: wafi_common::metrics::IntCounter,
+    callback_seconds: wafi_common::metrics::Histogram,
 }
 
 impl Shared {
@@ -112,7 +129,15 @@ impl Shared {
         timeout: Duration,
         prom: PluginMetrics,
     ) -> Arc<Self> {
+        let labels = [name.as_str()];
+        let host = HostMetrics {
+            traps: prom.traps.with_label_values(&labels),
+            replacements: prom.replacements.with_label_values(&labels),
+            failed_open: prom.failed_open.with_label_values(&labels),
+            callback_seconds: prom.callback_seconds.with_label_values(&labels),
+        };
         Arc::new(Self {
+            host,
             name,
             plugin_configuration,
             vm_configuration,
@@ -469,7 +494,13 @@ impl Vm {
             .collect();
         let mut results = vec![Val::I32(0); ty.results().len()];
         self.store.set_epoch_deadline(ticks);
-        if let Err(e) = func.call(&mut self.store, &params, &mut results) {
+        let started = std::time::Instant::now();
+        let called = func.call(&mut self.store, &params, &mut results);
+        let host = &self.store.data().shared.host;
+        host.callback_seconds
+            .observe(started.elapsed().as_secs_f64());
+        if let Err(e) = called {
+            host.traps.inc();
             self.poisoned = true;
             return Err(anyhow!("{e:#}")).with_context(|| format!("plugin trapped in {name}"));
         }
@@ -1915,7 +1946,13 @@ mod tests {
 
     fn test_metrics() -> PluginMetrics {
         use wafi_common::metrics::{HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts};
+        let plugin = |name| IntCounterVec::new(Opts::new(name, "c"), &["plugin"]).unwrap();
         PluginMetrics {
+            traps: plugin("test_traps"),
+            replacements: plugin("test_replacements"),
+            failed_open: plugin("test_failed_open"),
+            callback_seconds: HistogramVec::new(HistogramOpts::new("test_s", "s"), &["plugin"])
+                .unwrap(),
             counters: IntCounterVec::new(Opts::new("test_c", "c"), &["plugin", "name"]).unwrap(),
             gauges: IntGaugeVec::new(Opts::new("test_g", "g"), &["plugin", "name"]).unwrap(),
             histograms: HistogramVec::new(HistogramOpts::new("test_h", "h"), &["plugin", "name"])

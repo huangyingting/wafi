@@ -1711,6 +1711,10 @@ plugins = []                      # none here
   queues (`on_queue_ready` in the root context of the instance that
   registered the queue last), ticks, and metrics, exported as
   `wafi_gateway_plugin_*{plugin,name}`.
+  The gateway also counts each plugin's traps, replaced instances and
+  requests let through (`wafi_gateway_plugin_traps_total`,
+  `_replacements_total`, `_failed_open_total`) and times its callbacks
+  (`wafi_gateway_plugin_callback_seconds`).
 * **The sandbox.**
   * No files, environment or sockets: WASI with nothing granted, and output
     goes to the log.

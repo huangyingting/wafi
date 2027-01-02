@@ -360,10 +360,25 @@ async fn runaway_plugins_are_stopped_and_replaced() {
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
     assert!(seen.lock().unwrap().is_empty());
+    let metrics = gw.gw.render_metrics();
+    for line in [
+        "wafi_gateway_plugin_traps_total{plugin=\"spin\"} 2",
+        "wafi_gateway_plugin_replacements_total{plugin=\"spin\"} 2",
+        "wafi_gateway_plugin_failed_open_total{plugin=\"spin\"} 0",
+    ] {
+        assert!(metrics.contains(line), "{line}: {metrics}");
+    }
 
     let gw = gateway(&section, "[\"open\"]", up).await;
     let resp = gw.get("/").send().await.unwrap();
     assert_eq!(resp.status(), 200, "fail_open lets it through");
+    let metrics = gw.gw.render_metrics();
+    for line in [
+        "wafi_gateway_plugin_failed_open_total{plugin=\"open\"} 1",
+        "wafi_gateway_plugin_callback_seconds_bucket{plugin=\"open\",le=\"1\"}",
+    ] {
+        assert!(metrics.contains(line), "{line}: {metrics}");
+    }
 
     let gw = gateway(&section, "[\"grow\"]", up).await;
     let resp = gw.get("/").send().await.unwrap();
