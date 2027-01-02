@@ -958,10 +958,10 @@ impl Inventory {
                         let template = matched_op
                             .as_ref()
                             .map_or(path.as_str(), |op| op.template.as_str());
+                        suggestion["contract"] =
+                            json!(contract_line(method, template, field, kind)?);
                         suggestion["field"] = json!(field);
                         suggestion["kind"] = json!(kind.as_str());
-                        suggestion["contract"] =
-                            json!(contract_line(method, template, field, kind));
                         Some(suggestion)
                     })
                     .collect::<Vec<_>>(),

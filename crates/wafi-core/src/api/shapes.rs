@@ -233,14 +233,35 @@ fn walk(value: &Value, field: &mut String, depth: usize, out: &mut Vec<(String, 
     }
 }
 
-/// The contract line that applies a suggestion.
-pub(crate) fn contract_line(method: &str, template: &str, field: &str, kind: Kind) -> String {
+/// Whether `text` reads as it is written: no control character, white space
+/// or invisible direction mark.
+fn plain_text(text: &str) -> bool {
+    !text.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    })
+}
+
+/// The contract line that applies a suggestion. `None` when the path or field
+/// name, both the client's choice, could make the line read as another: an
+/// operator takes it for contract text.
+pub(crate) fn contract_line(
+    method: &str,
+    template: &str,
+    field: &str,
+    kind: Kind,
+) -> Option<String> {
+    if !plain_text(template) || !plain_text(field) {
+        return None;
+    }
     let method = method.to_ascii_lowercase();
     let kind = kind.as_str();
     if let Some(name) = field.strip_prefix("query.") {
-        return format!(
+        return Some(format!(
             "paths.{template}.{method}.parameters[name={name}, in=query].schema.x-wafi-kind: {kind}"
-        );
+        ));
     }
     let mut schema = String::from("requestBody.content.application/json.schema");
     for part in field.strip_prefix("body.").unwrap_or(field).split('.') {
@@ -253,5 +274,34 @@ pub(crate) fn contract_line(method: &str, template: &str, field: &str, kind: Kin
             schema.push_str(".items");
         }
     }
-    format!("paths.{template}.{method}.{schema}.x-wafi-kind: {kind}")
+    Some(format!(
+        "paths.{template}.{method}.{schema}.x-wafi-kind: {kind}"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_line_is_offered_for_a_name_that_disguises_it() {
+        let line = |template: &str, field: &str| contract_line("POST", template, field, Kind::Code);
+        assert!(line("/notes/{id}", "body.text").is_some());
+        assert!(line("/notes", "query.q").is_some());
+        assert!(line("/notes", "body.t\u{e9}l\u{e9}phone").is_some());
+        for name in [
+            "a b",
+            "a\nsecurity: []",
+            "a\tb",
+            "a\u{0}b",
+            "a\u{a0}b",
+            "a\u{2028}b",
+            "a\u{202e}b",
+            "a\u{200b}b",
+        ] {
+            assert_eq!(line("/notes", &format!("body.{name}")), None, "{name:?}");
+            assert_eq!(line("/notes", &format!("query.{name}")), None, "{name:?}");
+            assert_eq!(line(&format!("/{name}"), "body.text"), None, "{name:?}");
+        }
+    }
 }

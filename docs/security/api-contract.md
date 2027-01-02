@@ -614,7 +614,9 @@ distinct sources are 80% or more of its values; one source flooding a field
 never gets it suggested. Each suggestion shows the counts, how many of the
 judged values (the first 64) the default semantic rules refuse and by which
 constructs (what the kind would stop refusing), and the contract line to
-add. At most 32 fields are counted per endpoint. Suggestions are never
+add. The path and field names in that line are clients' own: none is offered
+for a name with white space, control or invisible direction characters. At
+most 32 fields are counted per endpoint. Suggestions are never
 applied: an operator declares the kind in the contract (`x-wafi-kind`, or a
 media type) or writes a `kind=` rule.
 
