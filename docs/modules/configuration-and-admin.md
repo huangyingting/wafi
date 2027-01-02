@@ -40,7 +40,7 @@ Terms used below:
 | `crates/wafi-core/src/cli.rs` | commands, start-up, signals, drain |
 | `crates/wafi-core/src/handoff.rs` | reload and upgrade with listener hand-over |
 | `crates/wafi-core/src/security/mod.rs`, `tasks.rs` | policy load, hot reload, applying versions |
-| `crates/wafi-core/src/security/policy.rs`, `profiles.rs`, `waf_tuning.rs` | policy model, scope resolution, generated WAF presets |
+| `crates/wafi-core/src/security/policy.rs` and `policy/`, `profiles.rs`, `waf_tuning.rs` | policy model, scope resolution, generated WAF presets |
 | `crates/wafi-core/src/security/distribution.rs` | policy versions, canary, rollback |
 | `crates/wafi-core/src/admin.rs`, `admin_events.rs` | admin API handlers |
 | `crates/wafi-core/src/admin_auth.rs`, `admin_tokens.rs` | roles, sessions, tokens |

@@ -49,7 +49,7 @@ All paths are under `crates/wafi-core/`.
 | --- | --- |
 | Edge guard (order of checks, fast path) | `src/edge_guard.rs`, `src/edge_guard/` |
 | Security state and decisions | `src/security/mod.rs`, `src/security/enforcement.rs` |
-| Policy file, rules and conditions | `src/security/policy.rs`, `src/security/profiles.rs` |
+| Policy file, rules and conditions | `src/security/policy.rs` and `policy/` (`file.rs`, `rules.rs`, `compile.rs`, `trust.rs`), `src/security/profiles.rs` |
 | Rate limits (token buckets) | `src/ratelimit.rs` |
 | Bans, throttles, counters, under-attack state | `src/security/state.rs` |
 | Sharing between instances (Redis) | `src/security/shared.rs` |
