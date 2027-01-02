@@ -1150,6 +1150,93 @@ fn score(gw: &Gateway, ip: &str) -> f64 {
     security.reputation.current(ip.parse().unwrap(), 600_000)
 }
 
+/// Connect and close, or reset, as a TCP health probe does.
+async fn probes(addr: SocketAddr, send: &[u8], reply: usize) {
+    for reset in [false, true] {
+        for _ in 0..10 {
+            let mut probe = TcpStream::connect(addr).await.unwrap();
+            if !send.is_empty() {
+                probe.write_all(send).await.unwrap();
+                probe.read_exact(&mut vec![0; reply]).await.unwrap();
+            }
+            if reset {
+                probe.set_zero_linger().unwrap();
+            }
+            drop(probe);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
+#[tokio::test]
+async fn health_probes_are_not_held_against_their_source() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let up = echo_upstream(connections.clone()).await;
+    let policy = policy_file("probes", STRICT);
+    for protocol in [
+        "raw", "postgres", "mysql", "redis", "mongodb", "mqtt", "ssh",
+    ] {
+        let (addr, gw) = proxy(
+            &format!("upstreams = [\"{up}\"]\nprotocol = \"{protocol}\""),
+            |c| c.security.policy_file = Some(policy.clone()),
+        )
+        .await;
+        probes(addr, b"", 0).await;
+        assert_eq!(score(&gw, "127.0.0.1"), 0.0, "{protocol}");
+        let events = gw.app.security.audit.recent(100, |e| e.source == "l4");
+        assert!(events.is_empty(), "{protocol}: {events:?}");
+    }
+    // One that asks PostgreSQL for TLS, is told no, and leaves.
+    let (addr, gw) = proxy(
+        &format!(
+            "upstreams = [\"{up}\"]\nprotocol = \"postgres\"\n\
+             [protocol_policy]\nallowed_users = [\"app\"]"
+        ),
+        |c| c.security.policy_file = Some(policy.clone()),
+    )
+    .await;
+    probes(addr, &[0, 0, 0, 8, 4, 210, 22, 47], 1).await;
+    assert_eq!(score(&gw, "127.0.0.1"), 0.0);
+    // Bytes that are no protocol still count.
+    for protocol in ["postgres", "ssh"] {
+        let (addr, gw) = proxy(
+            &format!("upstreams = [\"{up}\"]\nprotocol = \"{protocol}\""),
+            |c| c.security.policy_file = Some(policy.clone()),
+        )
+        .await;
+        exchange(addr, b"GET\n").await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(score(&gw, "127.0.0.1") > 2.9, "{protocol}");
+    }
+    std::fs::remove_file(policy).unwrap();
+}
+
+/// A client silent until the banner's time is up may only be waiting for the
+/// server's: recorded, not scored.
+#[tokio::test]
+async fn a_silent_ssh_client_is_recorded_only() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let up = echo_upstream(connections.clone()).await;
+    let policy = policy_file("silent", STRICT);
+    let (addr, gw) = proxy(
+        &format!(
+            "upstreams = [\"{up}\"]\nprotocol = \"ssh\"\n\
+             [protocol_policy]\nssh_banner_timeout_ms = 100"
+        ),
+        |c| c.security.policy_file = Some(policy.clone()),
+    )
+    .await;
+    let mut silent = TcpStream::connect(addr).await.unwrap();
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), silent.read_to_end(&mut out)).await;
+    let events = gw.app.security.audit.recent(10, |e| e.source == "l4");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].rule.as_deref(), Some("ssh:banner_timeout"));
+    assert_eq!(score(&gw, "127.0.0.1"), 0.0);
+    std::fs::remove_file(policy).unwrap();
+}
+
 /// A connection from `ip`, read until the gateway closes it.
 async fn turned_away(addr: SocketAddr, ip: std::net::IpAddr) {
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
@@ -1189,5 +1276,43 @@ async fn a_full_listener_does_not_count_against_whom_it_turns_away() {
             "{events:?}"
         );
     }
+    std::fs::remove_file(policy).unwrap();
+}
+
+/// What the server sends wrong closes the connection and is recorded, with
+/// nothing against the client.
+#[tokio::test]
+async fn a_servers_bad_reply_is_not_the_clients_doing() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 256];
+            while socket.read(&mut buf).await.unwrap_or(0) > 0 {
+                let _ = socket.write_all(b"?\r\n").await;
+            }
+        }
+    });
+    let policy = policy_file("upstream", STRICT);
+    let (addr, gw) = proxy(
+        &format!(
+            "upstreams = [\"{up}\"]\nprotocol = \"redis\"\n[protocol_policy]\nread_only = true"
+        ),
+        |c| c.security.policy_file = Some(policy.clone()),
+    )
+    .await;
+    for _ in 0..8 {
+        exchange(addr, b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n").await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(score(&gw, "127.0.0.1"), 0.0);
+    let events = gw.app.security.audit.recent(20, |e| e.source == "l4");
+    assert!(
+        events
+            .iter()
+            .any(|e| e.rule.as_deref() == Some("redis:bad_upstream_frame")),
+        "{events:?}"
+    );
     std::fs::remove_file(policy).unwrap();
 }

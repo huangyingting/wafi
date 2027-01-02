@@ -519,6 +519,35 @@ enum RedisReplyStep {
     NeedMore,
 }
 
+/// Whether an error reply to `AUTH` or `HELLO` says nothing of the
+/// credentials: a command, version or argument the server does not take, a
+/// server with no password, or one that cannot answer now. Any other error
+/// counts as a refused login (fail closed).
+fn judges_no_login(error: &[u8]) -> bool {
+    const PREFIXES: [&[u8]; 8] = [
+        b"ERR unknown command",
+        b"ERR wrong number of arguments",
+        b"ERR syntax error",
+        b"ERR max number of clients",
+        b"NOPROTO",
+        b"LOADING",
+        b"BUSY",
+        b"MASTERDOWN",
+    ];
+    // Redis 6 and later, and before.
+    const NO_PASSWORD: [&[u8]; 2] = [b"without any password configured", b"no password is set"];
+    let starts = |prefix: &&[u8]| {
+        error
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    };
+    let head = &error[..error.len().min(200)];
+    PREFIXES.iter().any(starts)
+        || NO_PASSWORD
+            .iter()
+            .any(|text| head.windows(text.len()).any(|w| w == *text))
+}
+
 /// Streaming O(N)-time, O(1)-memory RESP2/RESP3 server-reply framer.
 ///
 /// Forwards every header line and bulk payload immediately without buffering
@@ -536,6 +565,8 @@ struct RedisReplyFramer {
     /// Top-level reply error (`-` / `!`) and push (`>`) classification.
     top_is_err: bool,
     top_is_push: bool,
+    /// The last top-level error judged no credentials ([`judges_no_login`]).
+    no_login: bool,
     /// How much of an unfinished status line has been searched for its end,
     /// so that a line arriving in pieces is searched once.
     line_seen: usize,
@@ -648,6 +679,7 @@ impl RedisReplyFramer {
                 if at_top {
                     self.top_is_err = prefix == b'-';
                     self.top_is_push = false;
+                    self.no_login = prefix == b'-' && judges_no_login(&buf[1..crlf]);
                 }
                 self.in_reply = true;
                 let line = buf.split_to(crlf + 2);
@@ -667,6 +699,7 @@ impl RedisReplyFramer {
                 if at_top {
                     self.top_is_err = prefix == b'!';
                     self.top_is_push = false;
+                    self.no_login = false;
                 }
                 self.in_reply = true;
                 let header = buf.split_to(crlf + 2);
@@ -958,10 +991,11 @@ impl RedisInspector {
                     "slow Redis command detected"
                 );
             }
-            if is_auth && is_err {
+            let refused_login = is_auth && is_err && !self.reply_framer.no_login;
+            if refused_login {
                 self.metrics.auth_failed("redis");
             }
-            if is_auth && is_err && self.policy.max_auth_failures > 0 {
+            if refused_login && self.policy.max_auth_failures > 0 {
                 self.auth_failures = self.auth_failures.saturating_add(1);
                 if self.auth_failures >= self.policy.max_auth_failures {
                     self.metrics
@@ -1288,7 +1322,7 @@ impl ProtocolInspector for RedisInspector {
                                 "redis",
                                 "bad_upstream_frame",
                             ])
-                            .inc();
+                            .inc_unscored();
                         return InspectAction {
                             forward: forward.freeze(),
                             reply_to_client: Bytes::new(),
@@ -1344,7 +1378,7 @@ impl ProtocolInspector for RedisInspector {
                                 "redis",
                                 "bad_upstream_frame",
                             ])
-                            .inc();
+                            .inc_unscored();
                         close = true;
                         close_outcome = Some("protocol_blocked");
                         break;
@@ -1736,6 +1770,52 @@ mod tests {
             "synthetic blocked reply must flush after streamed large bulk"
         );
         assert!(!insp3.is_passthrough());
+    }
+
+    /// A server that refuses `HELLO` itself, or is loading, judged no
+    /// password: no failed login, and no lockout.
+    #[test]
+    fn errors_that_judge_no_credentials_are_no_failed_login() {
+        let raw = ProtocolPolicy {
+            max_auth_failures: 1,
+            ..Default::default()
+        };
+        for error in [
+            &b"-ERR unknown command 'HELLO', with args beginning with: '3'\r\n"[..],
+            b"-NOPROTO unsupported protocol version\r\n",
+            b"-ERR AUTH <password> called without any password configured for the default user\r\n",
+            b"-ERR Client sent AUTH, but no password is set\r\n",
+            b"-ERR wrong number of arguments for 'auth' command\r\n",
+            b"-LOADING Redis is loading the dataset in memory\r\n",
+        ] {
+            let mut insp = inspector("redis-no-login", &raw);
+            assert!(!insp.on_client(b"AUTH pw\r\n").forward.is_empty());
+            let action = insp.on_upstream(error);
+            assert!(!action.close, "{error:?}");
+            assert!(insp.metrics.take_refusals().is_empty(), "{error:?}");
+        }
+        for error in [
+            &b"-WRONGPASS invalid username-password pair or user is disabled.\r\n"[..],
+            b"-ERR invalid password\r\n",
+            b"-ERR something a server of its own says\r\n",
+        ] {
+            let mut insp = inspector("redis-login", &raw);
+            assert!(!insp.on_client(b"AUTH pw\r\n").forward.is_empty());
+            assert!(insp.on_upstream(error).close, "{error:?}");
+            assert!(
+                insp.metrics.take_refusals().iter().all(|r| r.scored),
+                "{error:?}"
+            );
+        }
+        // The server's own malformed reply closes, and scores nobody.
+        let mut insp = inspector("redis-upstream", &raw);
+        assert!(!insp.on_client(b"PING\r\n").forward.is_empty());
+        assert!(insp.on_upstream(b"?\r\n").close);
+        let refused = insp.metrics.take_refusals();
+        assert!(
+            matches!(&refused[..], [r] if r.reason == "bad_upstream_frame" && !r.scored),
+            "{refused:?}"
+        );
     }
 
     #[test]

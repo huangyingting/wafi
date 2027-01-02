@@ -47,6 +47,14 @@ struct Element<'a> {
     value: &'a [u8],
 }
 
+/// Error codes of an authentication reply that say what the server is doing,
+/// not that the credentials are wrong: unreachable or timed out (6, 7, 50,
+/// 89, 262, 9001), shutting down (91, 11600), or no primary (189, 10107,
+/// 11602, 13435, 13436).
+const SERVER_STATE_ERRORS: [u32; 13] = [
+    6, 7, 50, 89, 91, 189, 262, 9001, 10107, 11600, 11602, 13435, 13436,
+];
+
 const DOCUMENT: u8 = 0x03;
 const ARRAY: u8 = 0x04;
 const STRING: u8 = 0x02;
@@ -767,7 +775,10 @@ impl MongoInspector {
     }
 
     /// Whether a server reply to an authentication step reports success.
-    fn reply_ok(message: &[u8]) -> Result<bool, Bad> {
+    /// Whether an authentication command's reply accepts (`Some(true)`) or
+    /// refuses the credentials; `None` when the server's state, not the
+    /// credentials, failed it.
+    fn reply_ok(message: &[u8]) -> Result<Option<bool>, Bad> {
         let body = message.get(HEADER..).ok_or(Bad)?;
         let doc = match le_i32(message.get(12..).ok_or(Bad)?)? {
             // flags, section kind 0, the document.
@@ -779,13 +790,55 @@ impl MongoInspector {
         .ok_or(Bad)?;
         let len = document_len(doc)?;
         let ok = find(&doc[..len], b"ok")?.ok_or(Bad)?;
-        Ok(match ok.kind {
+        let accepted = match ok.kind {
             0x01 => ok.value == 1f64.to_le_bytes(),
             0x08 => ok.value == [1],
             0x10 => ok.value == 1i32.to_le_bytes(),
             0x12 => ok.value == 1i64.to_le_bytes(),
             _ => false,
-        })
+        };
+        if !accepted && let Some(code) = find(&doc[..len], b"code")? {
+            let code = match (code.kind, code.value) {
+                (0x01, &[a, b, c, d, e, f, g, h]) => f64::from_le_bytes([a, b, c, d, e, f, g, h]),
+                (0x10, &[a, b, c, d]) => f64::from(i32::from_le_bytes([a, b, c, d])),
+                (0x12, &[a, b, c, d, e, f, g, h]) => {
+                    i64::from_le_bytes([a, b, c, d, e, f, g, h]) as f64
+                }
+                _ => 0.0,
+            };
+            if SERVER_STATE_ERRORS
+                .iter()
+                .any(|&known| f64::from(known) == code)
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(accepted))
+    }
+
+    /// Close on what the server sent wrong: recorded, not held against the
+    /// client.
+    fn close_upstream(&self, out: BytesMut) -> InspectAction {
+        self.metrics
+            .blocked
+            .with_label_values(&[
+                self.policy.listener.as_str(),
+                "mongodb",
+                "bad_upstream_frame",
+            ])
+            .inc_unscored();
+        tracing::warn!(
+            listener = %self.policy.listener,
+            protocol = "mongodb",
+            peer = %self.peer,
+            "malformed message from the server"
+        );
+        InspectAction {
+            forward: out.freeze(),
+            close: true,
+            close_outcome: Some("protocol_blocked"),
+            ..Default::default()
+        }
     }
 
     fn close(&self, out: BytesMut, reply: BytesMut, reason: &'static str) -> InspectAction {
@@ -873,14 +926,14 @@ impl ProtocolInspector for MongoInspector {
                 }
                 let size = length(&self.server_header).unwrap_or(0);
                 if size < HEADER {
-                    return self.close(out, BytesMut::new(), "bad_frame");
+                    return self.close_upstream(out);
                 }
                 self.server_left = size - HEADER;
                 let to = le_i32(&self.server_header[8..]).unwrap_or_default();
                 if let Some(at) = self.pending_auth.iter().position(|&id| id == to) {
                     self.pending_auth.remove(at);
                     if size > MAX_AUTH_REPLY {
-                        return self.close(out, BytesMut::new(), "bad_frame");
+                        return self.close_upstream(out);
                     }
                     self.capture = Some(self.server_header.clone());
                 }
@@ -900,15 +953,15 @@ impl ProtocolInspector for MongoInspector {
             // The message is whole.
             if let Some(capture) = self.capture.take() {
                 match Self::reply_ok(&capture) {
-                    Ok(true) => {}
-                    Ok(false) => {
+                    Ok(Some(true) | None) => {}
+                    Ok(Some(false)) => {
                         self.metrics.auth_failed("mongodb");
                         self.auth_failures = self.auth_failures.saturating_add(1);
                         if self.auth_failures >= self.policy.max_auth_failures {
                             return self.close(out, BytesMut::new(), "auth_failures");
                         }
                     }
-                    Err(Bad) => return self.close(out, BytesMut::new(), "bad_frame"),
+                    Err(Bad) => return self.close_upstream(out),
                 }
             }
             if !self.queued.is_empty() {

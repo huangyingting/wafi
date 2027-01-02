@@ -231,6 +231,9 @@ pub(super) enum MysqlClient {
     Relay(Box<dyn Io>, Box<dyn Io>),
     /// The connection ends here, with this outcome.
     Closed(&'static str),
+    /// [`Closed`](Self::Closed) by what the server sent, which the client is
+    /// not to blame for.
+    Unscored(&'static str),
 }
 
 impl MysqlLogin<'_> {
@@ -288,8 +291,9 @@ impl MysqlLogin<'_> {
                 None => greeting[at + 1] &= !ssl,
             }
         }
+        // The client has said nothing yet.
         if !self.send(true, &greeting, &mut client).await? || action.close {
-            return Ok(MysqlClient::Closed("protocol_blocked"));
+            return Ok(MysqlClient::Unscored("protocol_blocked"));
         }
         // An error instead of a greeting (the server refuses the host).
         if greeting_flags(&greeting).is_none() {
@@ -392,11 +396,13 @@ impl MysqlLogin<'_> {
                     Some([0x01, 0x03]) => continue,
                     // Another method, or more of this one: the client's turn.
                     Some([0x01 | 0xfe, ..]) => break,
-                    _ => return Ok(MysqlClient::Closed("protocol_blocked")),
+                    // Not a reply to a login.
+                    _ => return Ok(MysqlClient::Unscored("protocol_blocked")),
                 }
             }
             packet = mysql_packet(&mut client).await?;
         }
-        Ok(MysqlClient::Closed("protocol_blocked"))
+        // The server asked for more than any login method takes.
+        Ok(MysqlClient::Unscored("protocol_blocked"))
     }
 }

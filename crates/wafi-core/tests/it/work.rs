@@ -54,6 +54,7 @@ fn open(protocol: TcpProtocol, hello: &[u8]) -> Box<dyn ProtocolInspector> {
         match outcome {
             PreConnectOutcome::Continue { inspector, .. } => inspector,
             PreConnectOutcome::Blocked(reason) => panic!("refused: {reason}"),
+            PreConnectOutcome::Gone => panic!("the client is gone"),
         }
     })
 }

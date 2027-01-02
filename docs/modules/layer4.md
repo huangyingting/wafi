@@ -387,6 +387,13 @@ inspectors report through their `blocked` counter handle and `auth_failed`
 (`ProtocolMetrics::take_refusals`), at most 16 per read. UDP refusals are
 recorded only, since a datagram's source may be forged.
 
+Only what the client did is held against it. A client gone before it said
+anything (`PreConnectOutcome::Gone`) is not recorded. A full listener
+(`ConnectionLimiter` reports which cap refused), a silent SSH client, and
+what the server did (`Block::inc_unscored`, `MysqlClient::Unscored`) are
+recorded with no signal; a Redis or MongoDB error that judged no credentials
+is no `auth_failed`.
+
 ## 8. Testing
 
 - Integration tests in `crates/wafi-core/tests/it/`: `tcp.rs` (half close,

@@ -40,6 +40,14 @@ where
     })
     .await;
 
+    // Closed or reset before a byte: nothing to refuse (a health probe). A
+    // client silent to the end may only be waiting for the server's banner,
+    // which comes after its own here: recorded, not held against it.
+    if raw.is_empty() && read_res.is_ok() {
+        return Ok(PreConnectOutcome::Gone);
+    }
+    let silent = raw.is_empty();
+
     let reject_reason: Option<&'static str> = match read_res {
         Err(_) => Some("banner_timeout"),
         Ok(Err(_)) | Ok(Ok(false)) => Some("bad_banner"),
@@ -75,10 +83,14 @@ where
             .chars()
             .take(80)
             .collect::<String>();
-        metrics
+        let blocked = metrics
             .blocked
-            .with_label_values(&[policy.listener.as_str(), "ssh", reason])
-            .inc();
+            .with_label_values(&[policy.listener.as_str(), "ssh", reason]);
+        if silent {
+            blocked.inc_unscored();
+        } else {
+            blocked.inc();
+        }
         tracing::warn!(
             listener = %policy.listener,
             protocol = "ssh",

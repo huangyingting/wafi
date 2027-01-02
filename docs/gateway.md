@@ -1965,9 +1965,16 @@ upstreams = ["10.0.0.9:443"]   # for names without a route
   limits add `rate_limited` and no strike. One read of the client counts at
   most 16. Datagrams are only recorded: their source address may be forged,
   so a UDP refusal never scores or bans.
-* **A full listener.** A connection turned away because the listener is full
-  (`max_connections`) is recorded with no signal; one over its own
-  `max_connections_per_ip` counts.
+* **What does not count against a client.** A client that closes before it
+  has said anything (a TCP health probe) is not recorded. Recorded with no
+  signal or strike: a connection turned away because the listener is full
+  (`max_connections`; one over its own `max_connections_per_ip` counts), an
+  SSH client silent until `ssh_banner_timeout_ms` (it may be waiting for the
+  server's banner, which comes after its own here), and what the server did
+  (a malformed frame from it, reason `bad_upstream_frame`; an unsafe session
+  setting of its own). A Redis or MongoDB error that judged no credentials
+  (an unknown command, no password set, a server loading or shutting down)
+  is no failed login.
 
 More limits of a `[[tcp]]` listener, with their defaults:
 

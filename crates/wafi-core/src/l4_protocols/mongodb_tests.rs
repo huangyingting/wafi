@@ -279,6 +279,42 @@ fn failed_authentications_close_the_connection() {
 }
 
 #[test]
+fn a_servers_state_or_bad_message_is_not_the_clients_failure() {
+    let mut m = inspector(ProtocolPolicy {
+        max_auth_failures: 1,
+        ..Default::default()
+    });
+    let step = command(&[("saslContinue", V::I(1)), ("$db", V::S("admin"))]);
+    let answer = |code| {
+        let body = doc(&[("ok", V::I(0)), ("code", V::I(code))]);
+        let mut r = msg(1, 0, &body);
+        r[8..12].copy_from_slice(&7i32.to_le_bytes());
+        r
+    };
+    // ShutdownInProgress: the server, not the password.
+    assert!(!m.on_client(&step).forward.is_empty());
+    assert!(!m.on_upstream(&answer(91)).close);
+    assert!(m.metrics.take_refusals().is_empty());
+    // AuthenticationFailed.
+    assert!(!m.on_client(&step).forward.is_empty());
+    assert!(m.on_upstream(&answer(18)).close);
+    assert!(m.metrics.take_refusals().iter().all(|r| r.scored));
+    // A header shorter than a header.
+    let mut m = inspector(ProtocolPolicy {
+        read_only: true,
+        ..Default::default()
+    });
+    let mut short = [0u8; HEADER];
+    short[0] = 4;
+    assert!(m.on_upstream(&short).close);
+    let refused = m.metrics.take_refusals();
+    assert!(
+        matches!(&refused[..], [r] if r.reason == "bad_upstream_frame" && !r.scored),
+        "{refused:?}"
+    );
+}
+
+#[test]
 fn compression_is_not_negotiated() {
     let hello = command(&[
         ("hello", V::I(1)),

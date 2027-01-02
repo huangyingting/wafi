@@ -256,6 +256,9 @@ pub enum PreConnectOutcome {
     },
     /// Rejected during pre-connect handshake (upstream was never contacted).
     Blocked(&'static str),
+    /// The client closed before saying anything to refuse, as a health
+    /// probe does.
+    Gone,
 }
 
 /// Action produced by a [`ProtocolInspector`] for one chunk of stream traffic.
@@ -339,6 +342,7 @@ impl ProtocolMetrics {
             protocol: protocol.into(),
             reason: "auth_failed".into(),
             auth_failure: true,
+            scored: true,
         });
     }
 }
@@ -351,6 +355,9 @@ pub struct Refusal {
     /// `auth_failed`.
     pub reason: String,
     pub auth_failure: bool,
+    /// Whether it counts against the client: not what the server did, nor
+    /// what the client may not be to blame for.
+    pub scored: bool,
 }
 
 /// Refusals kept between two [`ProtocolMetrics::take_refusals`]; one read of
@@ -398,12 +405,22 @@ pub struct Block<'a> {
 
 impl Block<'_> {
     pub fn inc(&self) {
+        self.record(true);
+    }
+
+    /// [`inc`](Self::inc) for what the client is not to blame for.
+    pub(crate) fn inc_unscored(&self) {
+        self.record(false);
+    }
+
+    fn record(&self, scored: bool) {
         self.to.counter.with_label_values(&self.labels).inc();
         let [_, protocol, reason] = self.labels;
         self.to.refusals.push(Refusal {
             protocol: protocol.into(),
             reason: reason.into(),
             auth_failure: reason == "auth_failures",
+            scored,
         });
     }
 }

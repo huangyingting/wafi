@@ -186,8 +186,18 @@ where
             return Ok(PreConnectOutcome::Blocked("protocol_blocked"));
         };
         let mut hdr = [0u8; 8];
-        match tokio::time::timeout(rem, client.read_exact(&mut hdr)).await {
-            Ok(Ok(_)) => {}
+        // The first byte apart: a client that closes before one has sent
+        // nothing to refuse.
+        let read = tokio::time::timeout(rem, async {
+            if matches!(client.read(&mut hdr[..1]).await, Ok(0) | Err(_)) {
+                return Ok(false);
+            }
+            client.read_exact(&mut hdr[1..]).await.map(|_| true)
+        })
+        .await;
+        match read {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => return Ok(PreConnectOutcome::Gone),
             Ok(Err(_)) | Err(_) => {
                 metrics
                     .blocked
@@ -225,7 +235,7 @@ where
                 tokio::time::timeout(rem, client.write_all(b"N")).await,
                 Ok(Ok(()))
             ) {
-                return Ok(PreConnectOutcome::Blocked("protocol_blocked"));
+                return Ok(PreConnectOutcome::Gone);
             }
             continue;
         }
@@ -244,7 +254,7 @@ where
                     tokio::time::timeout(rem, client.write_all(b"N")).await,
                     Ok(Ok(()))
                 ) {
-                    return Ok(PreConnectOutcome::Blocked("protocol_blocked"));
+                    return Ok(PreConnectOutcome::Gone);
                 }
                 continue;
             }
@@ -1232,9 +1242,9 @@ impl ProtocolInspector for PostgresInspector {
                         .with_label_values(&[
                             self.policy.listener.as_str(),
                             "postgres",
-                            "bad_frame",
+                            "bad_upstream_frame",
                         ])
-                        .inc();
+                        .inc_unscored();
                     return InspectAction {
                         forward: Bytes::new(),
                         reply_to_client: pg_error_response(
@@ -1284,14 +1294,19 @@ impl ProtocolInspector for PostgresInspector {
                         || (name.eq_ignore_ascii_case("backslash_quote")
                             && value.eq_ignore_ascii_case("on"));
                     if unsafe_param {
-                        self.metrics
-                            .blocked
-                            .with_label_values(&[
-                                self.policy.listener.as_str(),
-                                "postgres",
-                                "unsafe_encoding",
-                            ])
-                            .inc();
+                        // Reported before the session began, it is the
+                        // server's own setting (the client's were checked
+                        // in its startup message); later, the client's SET.
+                        let blocked = self.metrics.blocked.with_label_values(&[
+                            self.policy.listener.as_str(),
+                            "postgres",
+                            "unsafe_encoding",
+                        ]);
+                        if self.seen_startup_ready {
+                            blocked.inc();
+                        } else {
+                            blocked.inc_unscored();
+                        }
                         tracing::warn!(
                             listener = %self.policy.listener,
                             protocol = "postgres",

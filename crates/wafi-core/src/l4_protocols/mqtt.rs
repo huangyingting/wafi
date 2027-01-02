@@ -502,6 +502,27 @@ impl MqttInspector {
         }
     }
 
+    /// Close on what the server sent wrong: recorded, not held against the
+    /// client.
+    fn close_upstream(&self, out: BytesMut) -> InspectAction {
+        self.metrics
+            .blocked
+            .with_label_values(&[self.policy.listener.as_str(), "mqtt", "bad_upstream_frame"])
+            .inc_unscored();
+        tracing::warn!(
+            listener = %self.policy.listener,
+            protocol = "mqtt",
+            peer = %self.peer,
+            "malformed packet from the server"
+        );
+        InspectAction {
+            forward: out.freeze(),
+            close: true,
+            close_outcome: Some("protocol_blocked"),
+            ..Default::default()
+        }
+    }
+
     fn at_server_boundary(&self) -> bool {
         self.server_left == 0 && self.server_header.is_empty()
     }
@@ -659,7 +680,7 @@ impl ProtocolInspector for MqttInspector {
                         self.server_header.clear();
                     }
                     Ok(None) => continue,
-                    Err(Bad) => return self.close(out, BytesMut::new(), "bad_frame"),
+                    Err(Bad) => return self.close_upstream(out),
                 }
             } else {
                 let taken = rest.len().min(self.server_left);

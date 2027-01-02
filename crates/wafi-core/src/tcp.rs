@@ -355,10 +355,10 @@ impl Listener {
     async fn refused_by_inspector(&self, ip: IpAddr, metrics: &ProtocolMetrics) -> bool {
         let refused = metrics.take_refusals();
         for refusal in &refused {
-            let kind = if refusal.auth_failure {
-                Kind::AuthFailed
-            } else {
-                Kind::Policy
+            let kind = match (refusal.scored, refusal.auth_failure) {
+                (false, _) => Kind::Note,
+                (true, true) => Kind::AuthFailed,
+                (true, false) => Kind::Policy,
             };
             self.refusals
                 .count(
@@ -883,6 +883,7 @@ async fn connection(
                 prefetched = bytes;
                 inspector = Some(insp);
             }
+            PreConnectOutcome::Gone => return Ok("client_closed"),
             PreConnectOutcome::Blocked(outcome) if refused => return Ok(outcome),
             PreConnectOutcome::Blocked(outcome) => {
                 return Ok(state.refuse(ip, Kind::Policy, outcome).await);
@@ -941,11 +942,16 @@ async fn connection(
         let refused = state.refused_by_inspector(ip, &metrics).await;
         (client, upstream) = match done.context("MySQL login timed out")?? {
             MysqlClient::Relay(client, upstream) => (client, upstream),
-            MysqlClient::Closed(outcome) if refused || outcome == "completed" => {
+            MysqlClient::Closed(outcome) | MysqlClient::Unscored(outcome)
+                if refused || outcome == "completed" =>
+            {
                 return Ok(outcome);
             }
             MysqlClient::Closed(outcome) => {
                 return Ok(state.refuse(ip, Kind::Policy, outcome).await);
+            }
+            MysqlClient::Unscored(outcome) => {
+                return Ok(state.refuse(ip, Kind::Note, outcome).await);
             }
         };
     }
