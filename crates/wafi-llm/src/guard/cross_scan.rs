@@ -492,24 +492,32 @@ fn judge<K: PartialEq>(
         joined.push_str(text);
         ranges.push((start, joined.len(), i));
     }
-    for (finding, mode) in stage.scan(&joined) {
-        let first = ranges.partition_point(|&(_, end, _)| end <= finding.start);
-        let mut taken = ranges[first..]
+    // The texts a match takes in, by their ranges.
+    let taken = |start: usize, end: usize| {
+        let first = ranges.partition_point(|&(_, to, _)| to <= start);
+        let count = ranges[first..].partition_point(|&(from, _, _)| from < end);
+        &ranges[first..first + count]
+    };
+    let text_of = |&(_, _, i): &(usize, usize, usize)| segments[i];
+    let more_than_one_key = |texts: &[(usize, usize, usize)]| {
+        texts
             .iter()
-            .take_while(|&&(start, _, _)| start < finding.end)
-            .map(|&(_, _, i)| segments[i]);
-        let Some((key, text)) = taken.next() else {
-            continue;
-        };
-        let mut numbers = only_a_number(text);
-        let mut others = false;
-        for (other, text) in taken {
-            others |= other != key;
-            numbers &= only_a_number(text);
+            .any(|range| text_of(range).0 != text_of(&texts[0]).0)
+    };
+    // A join of numbers alone ranks as recorded where matches overlap: it must
+    // not take the place of one that is to be enforced.
+    let applies = |finding: &Finding, mode: Mode| {
+        let texts = taken(finding.start, finding.end);
+        let numbers = texts.iter().all(|range| only_a_number(text_of(range).1));
+        if numbers && more_than_one_key(texts) {
+            Mode::Detect
+        } else {
+            mode
         }
-        let mode = if numbers { Mode::Detect } else { mode };
+    };
+    for (finding, mode) in stage.scan_as(&joined, applies) {
         let reported = |(f, m): &(Finding, Mode)| *m == mode && f.kind == finding.kind;
-        if others && !hits.iter().any(reported) {
+        if more_than_one_key(taken(finding.start, finding.end)) && !hits.iter().any(reported) {
             hits.push((finding, mode));
         }
     }

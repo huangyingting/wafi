@@ -877,3 +877,23 @@ secrets = "block""#;
         );
     }
 }
+
+/// A join of numbers alone ranks as recorded, not as refusing: it does not
+/// take the place of a secret it stands in.
+#[tokio::test]
+async fn numbers_alone_do_not_push_out_a_secret_around_them() {
+    let config = r#"input = { pii = "block", secrets = "redact" }
+output = { pii = "block", secrets = "redact" }"#;
+    let guard = std::sync::Arc::new(LlmGuard::compile(&toml::from_str(config).unwrap()).unwrap());
+    let arguments = format!(
+        r#"{{"a": "AccountKey=", "b": 41111111, "c": 40000004, "d": "/{}=="}}"#,
+        "a".repeat(69)
+    );
+    for (path, (refused, findings)) in checked(&guard, &arguments).await.into_iter().enumerate() {
+        assert!(refused, "{path}: {findings:?}");
+        assert!(
+            findings.iter().any(|f| f.contains("azure_storage_key")),
+            "{path}: {findings:?}"
+        );
+    }
+}

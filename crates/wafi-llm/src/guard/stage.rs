@@ -74,6 +74,16 @@ impl Stage {
     /// weaker-mode PII hit (e.g. an email inside a PEM private key) can never
     /// suppress a stronger `Block` or enclosing `Redact` finding.
     pub(super) fn scan(&self, text: &str) -> Vec<(Finding, Mode)> {
+        self.scan_as(text, |_, mode| mode)
+    }
+
+    /// [`scan`](Self::scan), each match taking its place among the others in
+    /// the mode `applies` gives it for its detector's.
+    pub(super) fn scan_as(
+        &self,
+        text: &str,
+        applies: impl Fn(&Finding, Mode) -> Mode,
+    ) -> Vec<(Finding, Mode)> {
         fn mode_rank(mode: Mode) -> u8 {
             match mode {
                 Mode::Block => 3,
@@ -86,7 +96,8 @@ impl Stage {
         for (detector, mode) in &self.detectors {
             let is_secret = detector.class == Class::Secret;
             for f in detectors::scan(std::slice::from_ref(detector), text) {
-                candidates.push((f, *mode, is_secret));
+                let mode = applies(&f, *mode);
+                candidates.push((f, mode, is_secret));
             }
         }
         candidates.sort_by(|(a, ma, sa), (b, mb, sb)| {
