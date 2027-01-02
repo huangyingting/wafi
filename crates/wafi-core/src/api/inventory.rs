@@ -3,7 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use wafi_common::json;
@@ -47,6 +48,21 @@ pub(crate) fn template_segment(segment: &str) -> &str {
         "{token}"
     } else {
         segment
+    }
+}
+
+/// Set on a request, recorded in the inventory, to an operation that takes
+/// no body: the body check notes one sent, and the record keeps it.
+#[derive(Clone, Default)]
+pub(crate) struct UndeclaredBody(Arc<AtomicBool>);
+
+impl UndeclaredBody {
+    pub(crate) fn note(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn noted(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
     }
 }
 
@@ -298,6 +314,9 @@ struct Endpoint {
     param_stats: BTreeMap<String, ParamLearner>,
     headers: BTreeSet<String>,
     content_types: BTreeSet<String>,
+    /// Content types of bodies sent where the operation takes none.
+    #[serde(default)]
+    undeclared_bodies: BTreeSet<String>,
     /// Distinct client sources (64-byte bounded HLL).
     sources: MiniHll,
     /// Bounded top-5 client source IPs for Admin API visibility.
@@ -656,6 +675,22 @@ impl Inventory {
         }
     }
 
+    /// A body of `content_type` sent to an endpoint whose operation takes
+    /// none. Only for an endpoint already recorded.
+    pub fn observe_undeclared_body(&self, method: &str, path: &str, content_type: Option<&str>) {
+        let key = (method.to_ascii_uppercase(), template(path));
+        if let Some(mut entry) = self.endpoints.get_mut(&key)
+            && entry.undeclared_bodies.len() < 8
+        {
+            let essence = content_type
+                .and_then(|ct| ct.split(';').next())
+                .map(str::trim)
+                .filter(|ct| !ct.is_empty() && ct.len() <= 127)
+                .unwrap_or("application/octet-stream");
+            entry.undeclared_bodies.insert(essence.to_ascii_lowercase());
+        }
+    }
+
     /// Note a request body with a password field, for the login endpoint
     /// suggestion. Only for an endpoint already recorded.
     pub fn observe_login_fields(&self, method: &str, path: &str, json: bool, body: &[u8]) {
@@ -839,15 +874,18 @@ impl Inventory {
                         .filter(|&code| !op.allows_status(code))
                         .collect()
                 };
+                let undeclared_body = (!op.takes_body()).then_some(&v.undeclared_bodies);
                 let has_drift = !undeclared_query.is_empty()
                     || !undeclared_headers.is_empty()
                     || !undeclared_cts.is_empty()
+                    || undeclared_body.is_some_and(|b| !b.is_empty())
                     || !undeclared_statuses.is_empty();
                 if has_drift {
                     drift = json!({
                         "undeclared_query_params": undeclared_query,
                         "undeclared_headers": undeclared_headers,
                         "undeclared_content_types": undeclared_cts,
+                        "undeclared_request_body": undeclared_body,
                         "undeclared_statuses": undeclared_statuses,
                     });
                 }
@@ -1124,6 +1162,9 @@ impl Inventory {
                     if !op.body_content_types.is_empty() && !op.body_content_types.contains(ct) {
                         request_body_cts.push(ct.clone());
                     }
+                }
+                if !op.takes_body() {
+                    request_body_cts.extend(v.undeclared_bodies.iter().cloned());
                 }
                 for (&code, &count) in &v.exact_statuses {
                     if !op.response_statuses.is_empty() && !op.allows_status(code) {

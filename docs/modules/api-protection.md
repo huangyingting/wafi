@@ -586,7 +586,7 @@ flowchart TD
     B -- no --> S["shadow, with a risk score (zombie if a newer version is active)"]
     B -- yes --> C{"Deprecated, idle too long, or an older version?"}
     C -- yes --> Z["zombie"]
-    C -- no --> D{"Undeclared parameter, header, content type or status?"}
+    C -- no --> D{"Undeclared parameter, header, body, content type or status?"}
     D -- yes --> R["drifted"]
     D -- no --> OK["documented_active"]
 ```

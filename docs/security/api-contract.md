@@ -196,7 +196,9 @@ sequenceDiagram
      [Form and multipart bodies](../modules/api-protection.md#form-and-multipart-bodies))
      and `readOnly` mass assignment. A body sent to an operation that declares
      no `requestBody` is `schema_drift` (unless its selector reads the body;
-     gRPC calls excepted), and is still compared with the URL's parameters.
+     gRPC calls excepted), and is still compared with the URL's parameters;
+     the inventory shows such an endpoint as `drifted`, and the OpenAPI patch
+     adds its `requestBody`.
    - The sequence prerequisites of tracked sessions.
    - An active BOLA block for this actor (`check_blocked`, one read of a
      sharded map).

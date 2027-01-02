@@ -73,7 +73,7 @@ pub use contract::{
     SecuritySchemeKind, Spec, Violation,
 };
 pub use inventory::{EndpointLifecycle, Inventory, template, template_to_path_regex};
-pub(crate) use inventory::{is_notable_api_header, template_segment};
+pub(crate) use inventory::{UndeclaredBody, is_notable_api_header, template_segment};
 pub use openapi::{load_openapi_doc, parse_openapi_text};
 pub use persist::state_path;
 pub use selector::{Problem, Reading, Selector, SelectorIn};

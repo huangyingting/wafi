@@ -17,6 +17,8 @@ pub(super) struct ApiRequestMeta {
     pub(super) principal_id: Option<String>,
     pub(super) actor: crate::api::ActorIdentity,
     pub(super) matched_op: Option<Arc<crate::api::Operation>>,
+    /// For a body sent to an operation that takes none ([`watch_body`]).
+    pub(super) body: Option<crate::api::UndeclaredBody>,
     /// The object the request names, for BOLA.
     pub(super) access: Option<crate::api::ObjectAccess>,
 }
@@ -86,7 +88,18 @@ pub(super) fn capture_api_request_meta(
         principal_id,
         actor,
         matched_op,
+        body: None,
         access,
+    }
+}
+
+/// Where the inventory records a request to an operation that takes no body,
+/// let the body check note one sent.
+pub(super) fn watch_body(req: &mut Request, meta: &mut ApiRequestMeta) {
+    if meta.matched_op.as_ref().is_some_and(|op| !op.takes_body()) {
+        let body = crate::api::UndeclaredBody::default();
+        req.extensions_mut().insert(body.clone());
+        meta.body = Some(body);
     }
 }
 
@@ -181,6 +194,17 @@ pub(super) fn record_post_response(
                 path,
                 status,
                 regression,
+            );
+        }
+        if meta
+            .body
+            .as_ref()
+            .is_some_and(crate::api::UndeclaredBody::noted)
+        {
+            api.inventory.observe_undeclared_body(
+                method.as_str(),
+                path,
+                meta.content_type.as_deref(),
             );
         }
         // Zero-buffering response status & Content-Type contract check.

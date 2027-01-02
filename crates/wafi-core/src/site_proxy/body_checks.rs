@@ -668,10 +668,40 @@ impl BodyChecks<'_> {
     /// (logged and audited); `Ok` gives the log back with all API-description
     /// deviations to act on after the others (detect mode records them, block
     /// mode refuses).
+    /// Note a body sent to an operation that takes none, for the inventory's
+    /// drift: on the request's mark, and on the endpoint if already recorded
+    /// (mirrored requests are, before their body).
+    fn observe_undeclared_body(&self, body: &Bytes) {
+        let undeclared = self
+            .parts
+            .extensions
+            .get::<crate::api::ApiOperation>()
+            .is_some_and(|op| !op.operation.takes_body());
+        let grpc = self
+            .content_type
+            .is_some_and(|ct| ct.starts_with("application/grpc"));
+        if !undeclared || body.is_empty() || !self.body_read || grpc {
+            return;
+        }
+        if let Some(mark) = self.parts.extensions.get::<crate::api::UndeclaredBody>() {
+            mark.note();
+        }
+        let policy = self.app.security.policy.load();
+        if let Some(api) = policy.api(&self.site.name)
+            && api.config.discover
+        {
+            let path = crate::security::policy::normalize_path(self.parts.uri.path());
+            let method = self.parts.method.as_str();
+            api.inventory
+                .observe_undeclared_body(method, &path, self.content_type);
+        }
+    }
+
     /// Feed the API inventory what the body's fields look like, where it
     /// learns (`discover`): for kind and login suggestions, never for
     /// verdicts.
     fn observe_shapes(&self, body: &Bytes) {
+        self.observe_undeclared_body(body);
         let json = self
             .content_type
             .is_some_and(crate::api::is_json_content_type);

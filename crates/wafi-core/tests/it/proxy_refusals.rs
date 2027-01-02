@@ -684,3 +684,67 @@ async fn a_response_rule_match_counts_against_the_client() {
     // The block was a strike, and one is enough here.
     assert_eq!(get(gw, "/clean").await.status, 403);
 }
+
+/// A body sent to an operation that declares none is drift in the inventory
+/// too, and the patch adds its `requestBody`: what to reconcile before
+/// `block`.
+#[tokio::test]
+async fn a_body_where_none_is_declared_is_drift_in_the_inventory() {
+    let (up, _) = upstream(|_, _| Script::reply(response("text/plain", "", 2, b"ok"))).await;
+    let dir = Scratch::dir("wafi-undeclared-body");
+    let contract = dir.join("openapi.yaml");
+    std::fs::write(
+        &contract,
+        "openapi: 3.0.3\ninfo: {title: t, version: '1'}\npaths:\n  \
+         /items:\n    get: {responses: {'200': {description: ok}}}\n  \
+         /plain:\n    get: {responses: {'200': {description: ok}}}\n",
+    )
+    .unwrap();
+    let policy = format!(
+        "[sites.app.api]\ndiscover = true\nopenapi = {:?}\n",
+        contract.display().to_string()
+    );
+    let (gw, app) = inspecting(up, &policy, "").await;
+    assert_eq!(get(gw, "/plain").await.status, 200);
+    let body = r#"{"q":1}"#;
+    let mut stream = TcpStream::connect(gw).await.unwrap();
+    let request = format!(
+        "GET /items HTTP/1.1\r\nHost: app.test\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    assert!(answer.starts_with(b"HTTP/1.1 200"), "{answer:?}");
+
+    let policy = app.security.policy.load();
+    let api = policy.api("app").unwrap();
+    let spec = api.current_spec();
+    let now = wafi_common::util::unix_now() as u64;
+    let report = api
+        .inventory
+        .reconcile_at(spec.as_deref(), &api.config, now);
+    let endpoint = |path: &str| {
+        report["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["path"] == path)
+            .unwrap_or_else(|| panic!("{path}: {report:?}"))
+    };
+    assert_eq!(endpoint("/items")["lifecycle"], "drifted");
+    assert_eq!(
+        endpoint("/items")["drift"]["undeclared_request_body"][0],
+        "application/json"
+    );
+    assert_eq!(endpoint("/plain")["lifecycle"], "documented_active");
+    let patch = api
+        .inventory
+        .openapi_patch("app", spec.as_deref(), &api.config, now);
+    assert!(
+        patch["paths"]["/items"]["get"]["requestBody"]["content"]["application/json"].is_object(),
+        "{patch:?}"
+    );
+    assert!(patch["paths"]["/plain"].is_null(), "{patch:?}");
+}

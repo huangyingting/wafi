@@ -12,7 +12,7 @@ mod reports;
 mod selector;
 mod verdict;
 pub(crate) use api_record::discover_tapped;
-use api_record::{capture_api_request_meta, consult_shared, record_post_response};
+use api_record::{capture_api_request_meta, consult_shared, record_post_response, watch_body};
 pub(crate) use challenges::challenge_response;
 use challenges::{CHALLENGE_REQUIRED, challenge_answer, challenge_required, solve_challenge};
 pub(crate) use refusals::waf_refusal;
@@ -215,6 +215,9 @@ where
     let mut seen = track_api
         .as_ref()
         .map(|a| capture_api_request_meta(&req, a, ip, ja4.as_deref()));
+    if let Some(meta) = &mut seen {
+        watch_body(&mut req, meta);
+    }
     if let Some(api) = &track_api {
         Box::pin(consult_shared(&gw.app, &site_name, api, seen.as_mut())).await;
     }
@@ -471,7 +474,7 @@ async fn guarded_direct_slow(
         Err(response) => return response,
     };
     let GuardPass {
-        req,
+        mut req,
         site,
         route,
         ctx,
@@ -506,6 +509,9 @@ async fn guarded_direct_slow(
     let mut seen = track_api
         .as_ref()
         .map(|a| capture_api_request_meta(&req, a, ip, ja4.as_deref()));
+    if let Some(meta) = &mut seen {
+        watch_body(&mut req, meta);
+    }
     let app = gw.app.clone();
     if let Some(api) = &track_api {
         Box::pin(consult_shared(&app, &site_name, api, seen.as_mut())).await;
