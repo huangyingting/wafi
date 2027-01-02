@@ -151,7 +151,7 @@ async fn serve_redirect_inner(
                             .inc();
                         return;
                     }
-                    let Some(_permit) = limiter.try_acquire(ip) else {
+                    let Ok(_permit) = limiter.try_acquire(ip) else {
                         return;
                     };
                     // No sweep here: a client that takes nothing is cut off.

@@ -29,7 +29,7 @@ use tokio::net::TcpStream;
 
 use crate::bulkhead::{Bulkhead, BulkheadPermit, FdPermit};
 use crate::config::{TcpLbPolicy, TcpProtocol, TcpProxy, TcpTls, host_port};
-use crate::edge::ConnectionLimiter;
+use crate::edge::{ConnectionLimiter, Full};
 use crate::ext::{Gateway, StreamContext, StreamSession};
 use crate::l4_protocols::{
     CompiledProtocolPolicy, PreConnectOutcome, ProtocolInspector, ProtocolMetrics,
@@ -786,8 +786,11 @@ async fn connection(
     {
         return Ok(state.refuse(ip, Kind::RateLimited, "rate_limited").await);
     }
-    let Some(_guard) = state.limiter.try_acquire(client_key(ip)) else {
-        return Ok(state.refuse(ip, Kind::RateLimited, "limit").await);
+    let _guard = match state.limiter.try_acquire(client_key(ip)) {
+        Ok(guard) => guard,
+        // A full listener is not the doing of the client it turns away.
+        Err(Full::Listener) => return Ok(state.refuse(ip, Kind::Note, "limit").await),
+        Err(Full::Address) => return Ok(state.refuse(ip, Kind::RateLimited, "limit").await),
     };
 
     // Where it goes: passthrough routes by the name in the ClientHello,

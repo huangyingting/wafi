@@ -32,6 +32,7 @@ pub use activity::{Activity, Connections, GuardedStream, H2Fingerprint};
 pub(crate) use certificates::{Certificates, configured as certificate_files};
 pub use client_certs::check_client_certs;
 pub(crate) use hooks::EdgeCounters;
+pub(crate) use limits::Full;
 pub(crate) use limits::edge_limits;
 pub use limits::{ConnectionGuard, ConnectionLimiter, EdgeAcceptor};
 pub(crate) use observe::{AcmeReport, Handshakes};

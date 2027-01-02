@@ -1965,6 +1965,9 @@ upstreams = ["10.0.0.9:443"]   # for names without a route
   limits add `rate_limited` and no strike. One read of the client counts at
   most 16. Datagrams are only recorded: their source address may be forged,
   so a UDP refusal never scores or bans.
+* **A full listener.** A connection turned away because the listener is full
+  (`max_connections`) is recorded with no signal; one over its own
+  `max_connections_per_ip` counts.
 
 More limits of a `[[tcp]]` listener, with their defaults:
 

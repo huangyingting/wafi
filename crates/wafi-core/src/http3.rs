@@ -119,7 +119,7 @@ pub async fn serve(
                     let _ = incoming.retry();
                     continue;
                 }
-                let Some(guard) = limiter.try_acquire(crate::security::ipset::client_key(ip)) else {
+                let Ok(guard) = limiter.try_acquire(crate::security::ipset::client_key(ip)) else {
                     incoming.refuse();
                     continue;
                 };

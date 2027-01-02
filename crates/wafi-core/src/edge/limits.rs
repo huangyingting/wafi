@@ -17,6 +17,15 @@ use super::{Accept, ConnInfo, Connections, GuardedStream};
 use crate::config::Edge;
 use crate::proxy_proto::ProxyHeader;
 
+/// The cap that refused a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Full {
+    /// All the listener's connections are in use, by whoever holds them.
+    Listener,
+    /// The address holds as many as one address may.
+    Address,
+}
+
 pub struct ConnectionLimiter {
     pub(super) max_total: usize,
     max_per_ip: usize,
@@ -49,14 +58,20 @@ impl ConnectionLimiter {
         self.total.load(Ordering::Relaxed) as f64 / self.max_total.max(1) as f64
     }
 
-    pub(crate) fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<ConnectionGuard> {
+    pub(crate) fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Result<ConnectionGuard, Full> {
         if self.total.fetch_add(1, Ordering::AcqRel) >= self.max_total {
             self.total.fetch_sub(1, Ordering::AcqRel);
             self.rejected.inc();
-            return None;
+            // The address's own cap, where it is at it too: its doing.
+            let own = !self.exempt.contains(ip)
+                && self
+                    .per_ip
+                    .get(&ip)
+                    .is_some_and(|count| *count >= self.max_per_ip);
+            return Err(if own { Full::Address } else { Full::Listener });
         }
         if self.exempt.contains(ip) {
-            return Some(ConnectionGuard {
+            return Ok(ConnectionGuard {
                 limiter: self.clone(),
                 ip: None,
             });
@@ -66,10 +81,10 @@ impl ConnectionLimiter {
             drop(count);
             self.total.fetch_sub(1, Ordering::AcqRel);
             self.rejected.inc();
-            return None;
+            return Err(Full::Address);
         }
         *count += 1;
-        Some(ConnectionGuard {
+        Ok(ConnectionGuard {
             limiter: self.clone(),
             ip: Some(ip),
         })
@@ -197,7 +212,7 @@ where
             }
             let guard = limiter
                 .try_acquire(crate::security::ipset::client_key(peer.ip()))
-                .ok_or_else(|| {
+                .map_err(|_| {
                     io::Error::new(io::ErrorKind::ConnectionRefused, "connection limit reached")
                 })?;
             crate::upstream_pool::configure_tcp_socket(

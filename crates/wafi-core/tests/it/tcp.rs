@@ -1135,3 +1135,59 @@ async fn a_server_refusing_a_login_is_a_layer_4_signal() {
     assert!(score > 1.9 && score <= 2.0, "{score}");
     std::fs::remove_file(policy).unwrap();
 }
+
+/// A layer-4 ladder that bans after a dozen or so refusals, and an automatic
+/// ban after three.
+const STRICT: &str = "[auto_ban]\nthreshold = 3\nwindow_secs = 60\nban_secs = 3600\n\
+    [reputation]\n[[reputation.ladder]]\nscore = 10\naction = \"ban\"\nsecs = 3600\n";
+
+fn score(gw: &Gateway, ip: &str) -> f64 {
+    let security = &gw.app.security;
+    assert!(
+        security.state.banned(ip.parse().unwrap()).is_none(),
+        "banned"
+    );
+    security.reputation.current(ip.parse().unwrap(), 600_000)
+}
+
+/// A connection from `ip`, read until the gateway closes it.
+async fn turned_away(addr: SocketAddr, ip: std::net::IpAddr) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(SocketAddr::new(ip, 0)).unwrap();
+    let mut stream = socket.connect(addr).await.unwrap();
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut out)).await;
+}
+
+#[tokio::test]
+async fn a_full_listener_does_not_count_against_whom_it_turns_away() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let up = echo_upstream(connections.clone()).await;
+    let policy = policy_file("full", STRICT);
+    for (cap, scored) in [("max_connections", false), ("max_connections_per_ip", true)] {
+        let (addr, gw) = proxy(&format!("upstreams = [\"{up}\"]\n{cap} = 1"), |c| {
+            c.security.policy_file = Some(policy.clone())
+        })
+        .await;
+        let mut holder = TcpStream::connect(addr).await.unwrap();
+        holder.write_all(b"x").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Another address is turned away by a full listener; one over its
+        // own cap is the holder's.
+        let from = if scored { "127.0.0.1" } else { "127.0.0.2" };
+        for _ in 0..8 {
+            turned_away(addr, from.parse().unwrap()).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let got = score(&gw, from);
+        assert_eq!(got > 0.0, scored, "{cap}: {got}");
+        let events = gw.app.security.audit.recent(20, |e| e.source == "l4");
+        assert!(
+            events
+                .iter()
+                .any(|e| e.rule.as_deref() == Some("raw:limit")),
+            "{events:?}"
+        );
+    }
+    std::fs::remove_file(policy).unwrap();
+}
