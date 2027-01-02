@@ -7,6 +7,101 @@ form. How a release is made, and how the section of a new version is
 drafted from the commits and edited, is in
 [docs/development/releases.md](docs/development/releases.md).
 
+## [0.3.0] - unreleased
+
+Many new features, and changes of behaviour that can refuse requests 0.2.x
+let through or change how the gateway is run. Read **Upgrading** before you
+upgrade.
+
+### Upgrading
+
+- **Browser sign-in user IDs change** from `sso:<subject>` to
+  `sso:<issuer>#<subject>` (issuers other than Entra). Rewrite
+  `api.bola.allow_actors` entries and anything that stores or matches the old
+  ID (`X-WaFi-Principal`, `wafi.principal`, log queries); bind contracts to
+  `claim:sub` for the bare subject. `issuer` may not have a query or fragment.
+  Upgrade a site's instances together; users sign in once more. Client
+  certificate subjects containing separators are now escaped, so those IDs
+  change too.
+- **Review class-tag exclusions and rule actions.** Exclusions and rule actions
+  by attack class (`attack-sqli`, ...) now also apply to the semantic
+  detection, so a policy written for CRS rules can protect less; check broad
+  targets such as `ARGS` and `log` actions. A floor that keeps semantic rules
+  now refuses `log` or `challenge` by class tag when the policy loads.
+- **An unknown rule directive now fails the load**; run `wafi-gateway check`
+  (`--strict` lists rules that can never match) first.
+- **PostgreSQL and MySQL `upstream_tls`** now negotiates TLS inside the
+  protocol: a front that expects TLS at once stops working. With TLS on both
+  sides, libpq needs `channel_binding=disable`; MySQL `caching_sha2_password`
+  full authentication fails with TLS on one side only.
+- **gRPC calls obey the route's timeouts**: `idle_ms` (60 s without data either
+  way) and `total_ms` (30 min). Raise them for watch and subscribe streams.
+- **gRPC health checks** now use `grpc.health.v1` (a server without the service
+  counts as healthy); a `health_check.path` without `type` stays an HTTP check.
+- gRPC calls and WebSockets count against `max_upstream_in_flight`; gRPC
+  connects use `connect_ms`.
+- Layer-4 server frame errors are counted as `bad_upstream_frame` (were
+  `bad_frame`); the plugin histogram buckets changed.
+
+### New
+
+- TLS: several own certificates chosen by server name and reloaded on change,
+  `edge.tls_min_version`, TLS on the admin listener, PROXY protocol on the
+  HTTP, HTTPS and redirect listeners, a private CA and client certificate for
+  `rediss://`, and TLS, ACME and Redis metrics with certificate alerts.
+- Proxy: `unix:` upstreams, per-route health checks, expected statuses and
+  circuit settings, DNS discovery for gRPC, a per-route `max_body_bytes`, a
+  per-site `error_page`.
+- WAF: `wafi-gateway waf test`; security events carry the semantic findings,
+  and exclusion suggestions can exclude a finding's class; the logging phase
+  runs and `SecAuditLog` is written.
+- API protection: form and multipart bodies and (opt-in) responses validated
+  against their schema, the inventory and baselines kept across restarts
+  (`state_dir/api-state/`, which holds client IPs), sequences and provenance
+  shared through Redis.
+- Authentication: per-route rules, `principal_header` and client-certificate
+  principals, `unreadable` logins can be refused, a token prefix per
+  introspection provider.
+- LLM: pool health checks and failure thresholds; request and token limits
+  hold across gateways that share Redis.
+
+### Changed behaviour
+
+- A body sent to an operation that declares none is schema drift (400 in
+  `block`); endpoints declared inline need `content_types` or a schema.
+  `readOnly` properties are not required in requests and are refused in form
+  bodies. NDJSON answers that an operation declares are not held to its JSON
+  schema.
+- gRPC messages of the JSON codec are judged as JSON bodies (0.2.x refused
+  them where the WAF blocks), and `api.grpc` refuses repeated JSON keys.
+- LLM: secrets split across fields are found by a new method, so long chats and
+  streamed tool calls are no longer refused for their length. A match built
+  only from bare numbers (a card number split into numeric fields) is recorded,
+  not blocked; pieces out of order are found within 64 texts of each other.
+- LLM: detect-only routes pass images, token prompts and vLLM fields; the
+  Responses API gets the same WAF settings as chat; a provider's `Retry-After`
+  is honoured (at most 60 s), and a backing-off provider is tried last; large
+  prompts are inspected on the compute pool, which can answer 503 `guard_busy`.
+- Layer-4 refusals count toward `auto_ban`, for what the client did only;
+  `accept_proxy_protocol` refuses untrusted peers.
+- Findings about the application's responses no longer count against the
+  client, and with `waf.semantic.mode = "detect"` API field kinds no longer
+  block.
+- WebSocket and later gRPC messages are audit-logged only when a rule matched.
+- Cache: a successful unsafe request invalidates the URL; cached sites send the
+  upstream a canonical `Accept-Encoding`. Compression weakens strong ETags,
+  honours `no-transform` and skips compressed formats.
+- Plugins: local replies run the response callbacks, HTTP call answers over
+  1 MiB fail, request trailers are dropped on plugin sites.
+- One failed half-open probe reopens a circuit; after three Redis timeouts in a
+  row local state is used without waiting; a non-loopback `admin_listen`
+  without `[admin_tls]` warns; a broken-off upload is answered 400.
+
+### Performance
+
+- Memory no longer keeps the caches of dropped rule sets after a reload.
+- Class-tag exclusions and rule actions cost much less.
+
 ## [0.2.2] - 2027-01-02
 
 A security release: everyone running 0.2.1 or earlier should upgrade. No
