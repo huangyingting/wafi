@@ -164,9 +164,10 @@ async fn call(
     let (client, connection) = h2::client::handshake(tcp).await.unwrap();
     tokio::spawn(connection);
     let mut client = client.ready().await.unwrap();
-    let mut request = http1::Request::post(format!("http://{host}{path}"))
-        .header("content-type", "application/grpc")
-        .header("te", "trailers");
+    let mut request = http1::Request::post(format!("http://{host}{path}")).header("te", "trailers");
+    if !extra.iter().any(|(k, _)| *k == "content-type") {
+        request = request.header("content-type", "application/grpc");
+    }
     for (k, v) in extra {
         request = request.header(*k, *v);
     }
@@ -1234,4 +1235,61 @@ plugins = ["stream"]
     .await;
     assert_eq!(out.messages, ["A", "B"]);
     assert_eq!(out.status.as_deref(), Some("0"), "{out:?}");
+}
+
+/// With `api.grpc` in block the guard judges every message itself, of either
+/// codec: a WAF that is off or only detects does not weaken it.
+#[tokio::test]
+async fn grpc_block_holds_whatever_the_waf_only_records() {
+    let sqli = "' UNION SELECT password FROM users--";
+    let proto = |text: &str| {
+        let mut message = vec![(1u8 << 3) | 2, text.len() as u8];
+        message.extend_from_slice(text.as_bytes());
+        message
+    };
+    let json = |text: &str| format!("{{\"q\":\"{text}\"}}").into_bytes();
+    type Headers = &'static [(&'static str, &'static str)];
+    let codecs: [(Headers, Vec<u8>, Vec<u8>); 2] = [
+        (&[], proto("hello"), proto(sqli)),
+        (
+            &[("content-type", "application/grpc+json")],
+            json("hello"),
+            json(sqli),
+        ),
+    ];
+    for waf in [
+        "{ mode = \"off\" }",
+        "{ mode = \"detect\" }",
+        "{ semantic = { mode = \"detect\" }, crs = { mode = \"off\" } }",
+    ] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let up = grpc_server(seen.clone()).await;
+        let policy =
+            format!("[sites.grpc]\nwaf = {waf}\n[sites.grpc.api.grpc]\nmode = \"block\"\n");
+        let gw = gateway_with(SITES, &policy, up, true).await;
+        for (headers, clean, attack) in &codecs {
+            let before = seen.lock().unwrap().len();
+            let unary = call(
+                gw.addr,
+                "grpc.test",
+                "/test.Echo/Unary",
+                &[attack],
+                Duration::ZERO,
+                headers,
+            )
+            .await;
+            assert_eq!(unary.status.as_deref(), Some("7"), "{waf}: {unary:?}");
+            assert_eq!(seen.lock().unwrap().len(), before, "{waf}");
+            let second = call(
+                gw.addr,
+                "grpc.test",
+                "/test.Echo/Stream",
+                &[clean, attack],
+                Duration::from_millis(100),
+                headers,
+            )
+            .await;
+            assert_eq!(second.status.as_deref(), Some("7"), "{waf}: {second:?}");
+        }
+    }
 }

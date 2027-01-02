@@ -4905,13 +4905,15 @@ written as clients send the paths. Below, `api.bola` and the like stand for
   most 100 a second. (A rule on `GRPC_FIELDS` with a `%{...}` operand or a
   lookup operator such as `@rbl` gives every message the body phase.) What
   later messages match without being refused is reported once per set of
-  rules (at most 64 for a call). Messages that stream after the first are
-  also judged by the guard itself with the semantic engine: a finding is
-  refused per `api.grpc`'s `mode`, an incomplete inspection is a detect-mode
-  notice (`grpc.semantic_incomplete`). Where the WAF's semantic rules do
-  not run (the WAF `off`, `[waf] semantic = false`, or `waf.semantic.mode =
-  "off"` for the route), the guard judges the messages read before the call
-  is forwarded the same way.
+  rules (at most 64 for a call). The guard itself also judges messages with
+  the semantic engine: those that stream after the first; where
+  `api.grpc`'s `mode` is `block`, every message, whatever `waf.mode`,
+  `semantic` and the rule settings say of the WAF; and the messages read
+  before the call is forwarded where the WAF's semantic rules do not run
+  (the WAF `off`, `[waf] semantic = false`, or `waf.semantic.mode = "off"`
+  for the route). A finding is refused per `api.grpc`'s `mode`, an
+  incomplete inspection is a detect-mode notice
+  (`grpc.semantic_incomplete`).
 - **Per-deviation modes (`api.policy`)**: each kind of contract deviation
   can have its own mode (`off`, `detect` or `block`): `unknown_endpoint`,
   `deprecated_or_zombie`, `auth_violation`, `bfla_scope_violation`,

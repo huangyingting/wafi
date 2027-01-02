@@ -71,7 +71,7 @@ pub(super) async fn grpc(
             .get::<crate::edge_guard::WafBodyPending>()
             .is_some();
     // The guard judges a message read before forwarding where the WAF's
-    // semantic rules will not.
+    // semantic rules will not, and every message where it blocks.
     let judged_by_waf = waf_takes_values && waf_semantic;
     // A blocking WAF refuses the call at a message it cannot be asked about.
     let waf_blocks = waf_takes_values && waf.is_some_and(|(_, mode)| mode == Mode::Block);
@@ -86,6 +86,8 @@ pub(super) async fn grpc(
     if let Some(grpc_guard) = api.and_then(|a| a.grpc.as_ref()) {
         let req_path = req.uri().path().to_string();
         let block = grpc_guard.config.mode == crate::api::Mode::Block;
+        // In block, every message is judged here, whatever the WAF does.
+        let judged_by_waf = judged_by_waf && !block;
         let mut enc_vals = req.headers().get_all("grpc-encoding").iter();
         let unreadable = |message: &str| crate::api::GrpcRefusal {
             rule: "grpc.malformed_frame".into(),
