@@ -3,7 +3,7 @@
 use wafi_common::json::Value;
 
 use super::content_safety;
-use super::cross_scan::{scan_cross_segment_spans, tool_arg_cross_segments};
+use super::cross_scan::{CrossAllowance, Cut, scan_cross_segment_spans, tool_arg_cross_segments};
 use super::detectors::{self, Finding};
 use super::schema::*;
 use super::{
@@ -755,11 +755,15 @@ impl LlmGuard {
             // when surrounded by benign alphanumeric fields that would
             // otherwise mask word boundaries.
             if !block {
-                let seg_refs: Vec<(usize, &str)> = choice_segments
+                let seg_refs: Vec<(usize, &str, Cut)> = choice_segments
                     .iter()
-                    .map(|(id, s)| (*id, s.as_str()))
+                    .map(|(id, s)| (*id, s.as_str(), Cut::No))
                     .collect();
-                for (f, mode) in scan_cross_segment_spans(&self.output, &seg_refs) {
+                for (f, mode) in scan_cross_segment_spans(
+                    &self.output,
+                    &seg_refs,
+                    &mut CrossAllowance::request(),
+                ) {
                     match mode {
                         Mode::Block | Mode::Redact => {
                             report.add(Mode::Block, &f.kind);
@@ -871,12 +875,14 @@ impl LlmGuard {
         }
         let mut cross_response_blocked = false;
         if !extra_blocked && (top_id_segments.len() + top_extra_segments.len()) >= 2 {
-            let top_refs: Vec<(usize, &str)> = top_id_segments
+            let top_refs: Vec<(usize, &str, Cut)> = top_id_segments
                 .iter()
                 .chain(top_extra_segments.iter())
-                .map(|(id, s)| (*id, s.as_str()))
+                .map(|(id, s)| (*id, s.as_str(), Cut::No))
                 .collect();
-            for (f, mode) in scan_cross_segment_spans(&self.output, &top_refs) {
+            for (f, mode) in
+                scan_cross_segment_spans(&self.output, &top_refs, &mut CrossAllowance::request())
+            {
                 match mode {
                     Mode::Block | Mode::Redact => {
                         report.add(Mode::Block, &f.kind);
@@ -903,11 +909,13 @@ impl LlmGuard {
             next_resp_seg_id += 1;
         }
         if response_segments.len() >= 2 {
-            let resp_refs: Vec<(usize, &str)> = response_segments
+            let resp_refs: Vec<(usize, &str, Cut)> = response_segments
                 .iter()
-                .map(|(id, s)| (*id, s.as_str()))
+                .map(|(id, s)| (*id, s.as_str(), Cut::No))
                 .collect();
-            for (f, mode) in scan_cross_segment_spans(&self.output, &resp_refs) {
+            for (f, mode) in
+                scan_cross_segment_spans(&self.output, &resp_refs, &mut CrossAllowance::request())
+            {
                 match mode {
                     Mode::Block | Mode::Redact => {
                         report.add(Mode::Block, &f.kind);

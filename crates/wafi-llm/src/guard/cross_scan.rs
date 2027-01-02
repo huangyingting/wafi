@@ -19,6 +19,89 @@ pub(super) const MAX_CROSS_PIECE_BYTES: usize = 512;
 pub(super) const MAX_TRACKED_CROSS_BUCKETS: usize = 128;
 pub(super) const MAX_TOOL_JSON_PIECES: usize = 128;
 pub(super) const CROSS_EDGE_BYTES: usize = 512;
+/// What the combinatorial passes may scan over all the calls for one request or
+/// response: more than one call's passes together, so a single large scan is
+/// not cut short, and fixed, so the total does not grow with the calls.
+const CROSS_SCAN_BYTES: usize = 64 << 20;
+/// What each event of a stream, and each byte of its text, adds to the
+/// stream's allowance.
+const CROSS_SCAN_PER_EVENT: usize = 2 << 20;
+const CROSS_SCAN_PER_BYTE: usize = 8 << 10;
+
+/// Whether a segment is a window on a longer text, and which end was cut off.
+/// A cut end is next to nothing: such a window is only scanned with its other
+/// end towards the other segments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Cut {
+    No,
+    /// The end of a text: only ever first.
+    Start,
+    /// The beginning of a text: only ever last.
+    End,
+}
+
+/// What is left of [`CROSS_SCAN_BYTES`] for a request, response or stream.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CrossAllowance {
+    bytes: usize,
+    /// A limit was reached: later calls only scan their texts joined whole.
+    spent: bool,
+    /// Bytes given to the detectors by the scans across fields.
+    pub scanned: usize,
+    /// Whether the pass over five segments or fewer counts too: a stream
+    /// repeats it with every chunk.
+    every_pass: bool,
+}
+
+impl CrossAllowance {
+    pub fn request() -> Self {
+        Self {
+            bytes: CROSS_SCAN_BYTES,
+            spent: false,
+            scanned: 0,
+            every_pass: false,
+        }
+    }
+
+    /// A stream scans again with each chunk: its allowance grows with its
+    /// [events](Self::event) and the text they bring, so the total stays
+    /// linear in what the stream is.
+    pub fn stream() -> Self {
+        Self {
+            every_pass: true,
+            ..Self::request()
+        }
+    }
+
+    pub fn event(&mut self) {
+        self.bytes = self.bytes.saturating_add(CROSS_SCAN_PER_EVENT);
+    }
+
+    pub fn received(&mut self, len: usize) {
+        self.bytes = self
+            .bytes
+            .saturating_add(len.saturating_mul(CROSS_SCAN_PER_BYTE));
+    }
+
+    /// The finding for a scan that could not cover every combination: refused
+    /// at a pass's own limit; once the allowance has run out, refused where a
+    /// detector redacts or blocks and recorded where all only detect.
+    fn limit_reached(&mut self, stage: &Stage) -> (Finding, Mode) {
+        self.spent = true;
+        let enforced = stage
+            .detectors
+            .iter()
+            .any(|&(_, mode)| matches!(mode, Mode::Block | Mode::Redact));
+        let finding = Finding {
+            start: 0,
+            end: 0,
+            kind: "cross_segment_scan_limit_exceeded".to_string(),
+            class: Class::Secret,
+        };
+        let refused = enforced || self.bytes > 0;
+        (finding, if refused { Mode::Block } else { Mode::Detect })
+    }
+}
 
 pub(super) fn tail_bytes_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
@@ -210,8 +293,10 @@ pub(super) fn tool_arg_cross_segments(raw: &str) -> Vec<String> {
 
 /// Scan cross-segment combinations of `segments` in chunked `Stage::scan`
 /// passes, returning findings that cross at least two segments with distinct
-/// keys `K`. Surrounding each sequence with `\n\0\n` isolates boundaries so
-/// leading/trailing benign alphanumeric fields cannot mask word boundaries.
+/// keys `K`. A segment [cut](Cut) at one end is only scanned with that end
+/// outwards, except in the two concatenations of all of them. Surrounding each
+/// sequence with `\n\0\n` isolates boundaries so leading/trailing benign
+/// alphanumeric fields cannot mask word boundaries.
 ///
 /// Each pass owns a dedicated streaming budget so large benign fields or
 /// contiguous sub-slices can never starve ordered pair detection. If the
@@ -219,13 +304,17 @@ pub(super) fn tool_arg_cross_segments(raw: &str) -> Vec<String> {
 /// fail-closed `cross_segment_scan_limit_exceeded` finding is returned.
 pub(super) fn scan_cross_segment_spans<K: PartialEq>(
     stage: &Stage,
-    segments: &[(K, &str)],
+    segments: &[(K, &str, Cut)],
+    allowance: &mut CrossAllowance,
 ) -> Vec<(Finding, Mode)> {
-    let segs: Vec<(&K, &str)> = segments
+    if stage.is_empty() {
+        return Vec::new();
+    }
+    let (segs, cuts): (Vec<(&K, &str)>, Vec<Cut>) = segments
         .iter()
-        .filter(|(_, s)| !s.is_empty())
-        .map(|(k, s)| (k, *s))
-        .collect();
+        .filter(|(_, s, _)| !s.is_empty())
+        .map(|(k, s, cut)| ((k, *s), *cut))
+        .unzip();
     if segs.len() < 2 {
         return Vec::new();
     }
@@ -247,7 +336,9 @@ pub(super) fn scan_cross_segment_spans<K: PartialEq>(
     const MAX_TRIPLE_MID_BYTES: usize = 128;
     const MAX_QUAD_MID_BYTES: usize = 64;
 
-    struct BatchScanner {
+    struct BatchScanner<'a> {
+        /// Of each segment; empty: none is cut.
+        cuts: &'a [Cut],
         batch: String,
         ranges: Vec<(usize, usize, usize)>,
         total_bytes: usize,
@@ -256,9 +347,10 @@ pub(super) fn scan_cross_segment_spans<K: PartialEq>(
         hits: Vec<(Finding, Mode)>,
     }
 
-    impl BatchScanner {
-        fn new(max_total_bytes: Option<usize>) -> Self {
+    impl<'a> BatchScanner<'a> {
+        fn new(max_total_bytes: Option<usize>, cuts: &'a [Cut]) -> Self {
             Self {
+                cuts,
                 batch: String::with_capacity(CHUNK_FLUSH_BYTES.min(8192)),
                 ranges: Vec::new(),
                 total_bytes: 0,
@@ -319,6 +411,15 @@ pub(super) fn scan_cross_segment_spans<K: PartialEq>(
             if seq.len() < 2 {
                 return true;
             }
+            let end = seq.len() - 1;
+            let cut_inwards = |(pos, &i): (usize, &usize)| match self.cuts.get(i) {
+                Some(Cut::Start) => pos != 0,
+                Some(Cut::End) => pos != end,
+                _ => false,
+            };
+            if seq.iter().enumerate().any(cut_inwards) {
+                return true;
+            }
             // Skip sequences whose segments all share the exact same key `K`.
             let k0 = segs[seq[0]].0;
             if !seq[1..].iter().any(|&idx| segs[idx].0 != k0) {
@@ -362,12 +463,16 @@ pub(super) fn scan_cross_segment_spans<K: PartialEq>(
         }
     }
 
-    fn dedup_indices<K: PartialEq>(segs: &[(&K, &str)], max_copies: usize) -> Vec<usize> {
-        let mut seen: std::collections::HashMap<&str, Vec<usize>> =
+    fn dedup_indices<K: PartialEq>(
+        segs: &[(&K, &str)],
+        cuts: &[Cut],
+        max_copies: usize,
+    ) -> Vec<usize> {
+        let mut seen: std::collections::HashMap<(&str, Cut), Vec<usize>> =
             std::collections::HashMap::new();
         let mut out = Vec::with_capacity(segs.len());
         for (idx, (k, s)) in segs.iter().enumerate() {
-            let entry = seen.entry(*s).or_default();
+            let entry = seen.entry((*s, cuts[idx])).or_default();
             if entry.len() < max_copies && !entry.iter().any(|&prev| segs[prev].0 == *k) {
                 entry.push(idx);
                 out.push(idx);
@@ -384,10 +489,11 @@ pub(super) fn scan_cross_segment_spans<K: PartialEq>(
     // Pass 1: Unbounded full forward and reverse concatenations in their own
     // pass so long multiline secrets (e.g. PEM blocks) are covered without
     // consuming the bounded combinatorial budgets below.
-    let mut pass1 = BatchScanner::new(None);
+    let mut pass1 = BatchScanner::new(None, &[]);
     pass1.push_seq(stage, &segs, &forward, None);
     pass1.push_seq(stage, &segs, &reverse, None);
     pass1.flush(stage, &segs);
+    allowance.scanned += pass1.total_bytes;
     hits.extend(pass1.hits);
     if hits
         .iter()
@@ -396,11 +502,16 @@ pub(super) fn scan_cross_segment_spans<K: PartialEq>(
         return hits;
     }
 
+    if allowance.spent {
+        return hits;
+    }
+
     // Pass 2 (n <= 5): Cover every permutation of length 2..=n (at most 320
     // sequences) so arbitrary BTreeMap key ordering cannot hide non-contiguous
     // splits across up to 5 sibling fields.
     if n <= 5 {
-        let mut perm_scan = BatchScanner::new(None);
+        let cap = allowance.every_pass.then_some(allowance.bytes);
+        let mut perm_scan = BatchScanner::new(cap, &cuts);
         let mut perm: Vec<usize> = Vec::with_capacity(n);
         let mut used = [false; 5];
         fn visit_perms<K: PartialEq>(
@@ -433,17 +544,44 @@ pub(super) fn scan_cross_segment_spans<K: PartialEq>(
             perm_scan.push_seq(stage, &segs, seq, Some(BOUNDARY_SLICE_BYTES))
         });
         perm_scan.flush(stage, &segs);
+        allowance.scanned += perm_scan.total_bytes;
+        if allowance.every_pass {
+            allowance.bytes = allowance.bytes.saturating_sub(perm_scan.total_bytes);
+        }
+        let perm_budget_exceeded = perm_scan.budget_exceeded;
         hits.extend(perm_scan.hits);
+        if perm_budget_exceeded
+            && !hits
+                .iter()
+                .any(|(_, m)| matches!(m, Mode::Block | Mode::Redact))
+        {
+            hits.push(allowance.limit_reached(stage));
+        }
         return hits;
     }
 
     // Pass 3 (n > 5): All ordered pairs FIRST with a dedicated 4 MiB streaming
     // budget over deduplicated segments (up to 2 distinct-key copies per unique
     // string), failing closed if the pair budget itself is exhausted.
-    let pair_idxs = dedup_indices(&segs, 2);
-    let mut pair_scan = BatchScanner::new(Some(MAX_PAIRS_SCAN_BYTES));
-    'pairs: for &i in &pair_idxs {
-        for &j in &pair_idxs {
+    // Which segments may open, sit inside and close a sequence.
+    let opens = |idxs: &[usize]| -> Vec<usize> {
+        let open = |&i: &usize| cuts[i] != Cut::End;
+        idxs.iter().copied().filter(open).collect()
+    };
+    let closes = |idxs: &[usize]| -> Vec<usize> {
+        let close = |&i: &usize| cuts[i] != Cut::Start;
+        idxs.iter().copied().filter(close).collect()
+    };
+    let inside = |idxs: &[usize], longest: usize| -> Vec<usize> {
+        let fits = |&i: &usize| cuts[i] == Cut::No && segs[i].1.len() <= longest;
+        idxs.iter().copied().filter(fits).collect()
+    };
+
+    let pair_idxs = dedup_indices(&segs, &cuts, 2);
+    let pair_ends = closes(&pair_idxs);
+    let mut pair_scan = BatchScanner::new(Some(MAX_PAIRS_SCAN_BYTES.min(allowance.bytes)), &cuts);
+    'pairs: for &i in &opens(&pair_idxs) {
+        for &j in &pair_ends {
             if i == j {
                 continue;
             }
@@ -453,6 +591,8 @@ pub(super) fn scan_cross_segment_spans<K: PartialEq>(
         }
     }
     pair_scan.flush(stage, &segs);
+    allowance.bytes = allowance.bytes.saturating_sub(pair_scan.total_bytes);
+    allowance.scanned += pair_scan.total_bytes;
     let pair_budget_exceeded = pair_scan.budget_exceeded;
     hits.extend(pair_scan.hits);
     if hits
@@ -462,21 +602,14 @@ pub(super) fn scan_cross_segment_spans<K: PartialEq>(
         return hits;
     }
     if pair_budget_exceeded {
-        hits.push((
-            Finding {
-                start: 0,
-                end: 0,
-                kind: "cross_segment_scan_limit_exceeded".to_string(),
-                class: Class::Secret,
-            },
-            Mode::Block,
-        ));
+        hits.push(allowance.limit_reached(stage));
         return hits;
     }
 
     // Pass 4: Contiguous forward and reverse sub-slices of length >= 3
     // (length 2 pairs were already exhaustively covered in Pass 3).
-    let mut contig_scan = BatchScanner::new(Some(MAX_CONTIG_SCAN_BYTES));
+    let mut contig_scan =
+        BatchScanner::new(Some(MAX_CONTIG_SCAN_BYTES.min(allowance.bytes)), &cuts);
     for order in [&forward, &reverse] {
         'outer: for i in 0..n {
             let mut mid_bytes = 0usize;
@@ -495,6 +628,8 @@ pub(super) fn scan_cross_segment_spans<K: PartialEq>(
         }
     }
     contig_scan.flush(stage, &segs);
+    allowance.bytes = allowance.bytes.saturating_sub(contig_scan.total_bytes);
+    allowance.scanned += contig_scan.total_bytes;
     let contig_budget_exceeded = contig_scan.budget_exceeded;
     hits.extend(contig_scan.hits);
     if hits
@@ -504,29 +639,24 @@ pub(super) fn scan_cross_segment_spans<K: PartialEq>(
         return hits;
     }
     if contig_budget_exceeded {
-        hits.push((
-            Finding {
-                start: 0,
-                end: 0,
-                kind: "cross_segment_scan_limit_exceeded".to_string(),
-                class: Class::Secret,
-            },
-            Mode::Block,
-        ));
+        hits.push(allowance.limit_reached(stage));
         return hits;
     }
 
     // Pass 5: Non-contiguous 3-field splits `[i, j, k]` over deduplicated
     // segments (up to 3 distinct-key copies per unique string), failing closed
     // if the triple budget is exhausted by benign padding.
-    let triple_idxs = dedup_indices(&segs, 3);
-    let mut triple_scan = BatchScanner::new(Some(MAX_TRIPLES_SCAN_BYTES));
-    'triples: for &i in &triple_idxs {
-        for &j in &triple_idxs {
-            if j == i || segs[j].1.len() > MAX_TRIPLE_MID_BYTES {
+    let triple_idxs = dedup_indices(&segs, &cuts, 3);
+    let triple_mids = inside(&triple_idxs, MAX_TRIPLE_MID_BYTES);
+    let triple_ends = closes(&triple_idxs);
+    let mut triple_scan =
+        BatchScanner::new(Some(MAX_TRIPLES_SCAN_BYTES.min(allowance.bytes)), &cuts);
+    'triples: for &i in &opens(&triple_idxs) {
+        for &j in &triple_mids {
+            if j == i {
                 continue;
             }
-            for &k in &triple_idxs {
+            for &k in &triple_ends {
                 if k == i || k == j {
                     continue;
                 }
@@ -537,6 +667,8 @@ pub(super) fn scan_cross_segment_spans<K: PartialEq>(
         }
     }
     triple_scan.flush(stage, &segs);
+    allowance.bytes = allowance.bytes.saturating_sub(triple_scan.total_bytes);
+    allowance.scanned += triple_scan.total_bytes;
     let triple_budget_exceeded = triple_scan.budget_exceeded;
     hits.extend(triple_scan.hits);
     if hits
@@ -546,29 +678,19 @@ pub(super) fn scan_cross_segment_spans<K: PartialEq>(
         return hits;
     }
     if triple_budget_exceeded {
-        hits.push((
-            Finding {
-                start: 0,
-                end: 0,
-                kind: "cross_segment_scan_limit_exceeded".to_string(),
-                class: Class::Secret,
-            },
-            Mode::Block,
-        ));
+        hits.push(allowance.limit_reached(stage));
         return hits;
     }
 
     // Pass 6: Non-contiguous 4-field splits over deduplicated segments,
     // failing closed if the quad budget is exhausted by benign padding.
-    let quad_idxs = dedup_indices(&segs, 4);
-    let quad_mids: Vec<usize> = quad_idxs
-        .iter()
-        .copied()
-        .filter(|&i| segs[i].1.len() <= MAX_QUAD_MID_BYTES)
-        .collect();
+    let quad_idxs = dedup_indices(&segs, &cuts, 4);
+    let quad_mids = inside(&quad_idxs, MAX_QUAD_MID_BYTES);
+    let quad_ends = closes(&quad_idxs);
     if quad_mids.len() >= 2 {
-        let mut quad_scan = BatchScanner::new(Some(MAX_QUADS_SCAN_BYTES));
-        'quads: for &a in &quad_idxs {
+        let mut quad_scan =
+            BatchScanner::new(Some(MAX_QUADS_SCAN_BYTES.min(allowance.bytes)), &cuts);
+        'quads: for &a in &opens(&quad_idxs) {
             for &b in &quad_mids {
                 if b == a {
                     continue;
@@ -577,7 +699,7 @@ pub(super) fn scan_cross_segment_spans<K: PartialEq>(
                     if c == a || c == b {
                         continue;
                     }
-                    for &d in &quad_idxs {
+                    for &d in &quad_ends {
                         if d == a || d == b || d == c {
                             continue;
                         }
@@ -590,6 +712,8 @@ pub(super) fn scan_cross_segment_spans<K: PartialEq>(
             }
         }
         quad_scan.flush(stage, &segs);
+        allowance.bytes = allowance.bytes.saturating_sub(quad_scan.total_bytes);
+        allowance.scanned += quad_scan.total_bytes;
         let quad_budget_exceeded = quad_scan.budget_exceeded;
         hits.extend(quad_scan.hits);
         if hits
@@ -599,15 +723,7 @@ pub(super) fn scan_cross_segment_spans<K: PartialEq>(
             return hits;
         }
         if quad_budget_exceeded {
-            hits.push((
-                Finding {
-                    start: 0,
-                    end: 0,
-                    kind: "cross_segment_scan_limit_exceeded".to_string(),
-                    class: Class::Secret,
-                },
-                Mode::Block,
-            ));
+            hits.push(allowance.limit_reached(stage));
             return hits;
         }
     }
@@ -621,6 +737,56 @@ pub(super) fn trim_rolling_tail(buf: &mut String, max_chars: usize) {
         let drop_chars = char_count - max_chars;
         if let Some((byte_idx, _)) = buf.char_indices().nth(drop_chars) {
             buf.drain(..byte_idx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shared_allowance_runs_out_once() {
+        let config: super::super::LlmConfig = toml::from_str("").unwrap();
+        let input: super::super::StageConfig = toml::from_str("secrets = \"detect\"").unwrap();
+        let stage = Stage::compile(&input, &config, super::super::Scope::Input).unwrap();
+        // Short texts, few enough for one call to finish within its passes.
+        let texts: Vec<String> = (0..16).map(|i| format!("short message {i}")).collect();
+        let segments: Vec<(usize, &str, Cut)> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| (i, text.as_str(), Cut::No))
+            .collect();
+
+        let mut allowance = CrossAllowance::request();
+        let mut used = Vec::new();
+        let mut limits = 0;
+        for _ in 0..500 {
+            let before = allowance.bytes;
+            let hits = scan_cross_segment_spans(&stage, &segments, &mut allowance);
+            used.push(before - allowance.bytes);
+            limits += hits.len();
+        }
+        assert!(used[0] > 1 << 20 && used[0] < 8 << 20, "{}", used[0]);
+        // The first call past the allowance says so; later ones scan nothing
+        // more than their texts joined whole.
+        assert!(allowance.spent);
+        assert_eq!(limits, 1);
+        assert_eq!(used.iter().sum::<usize>(), CROSS_SCAN_BYTES);
+        assert!(used[used.len() - 100..].iter().all(|&bytes| bytes == 0));
+
+        // A stream's calls are per chunk: each event adds to its allowance,
+        // and without new events it runs out like a request's.
+        let mut stream = CrossAllowance::stream();
+        for _ in 0..100 {
+            stream.event();
+            stream.event();
+            assert!(scan_cross_segment_spans(&stage, &segments, &mut stream).is_empty());
+        }
+        assert!(!stream.spent);
+        while !stream.spent {
+            scan_cross_segment_spans(&stage, &segments, &mut stream);
+            assert!(stream.scanned < 1 << 30);
         }
     }
 }
