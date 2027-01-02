@@ -336,6 +336,17 @@ impl ProtocolMetrics {
         std::mem::take(&mut *self.blocked.refusals.lock())
     }
 
+    /// The server refused a login for what may not be the client's doing:
+    /// recorded only.
+    pub(crate) fn login_refused(&self, protocol: &'static str) {
+        self.blocked.refusals.push(Refusal {
+            protocol: protocol.into(),
+            reason: "login_refused".into(),
+            auth_failure: false,
+            scored: false,
+        });
+    }
+
     /// The server refused the client's credentials.
     pub(crate) fn auth_failed(&self, protocol: &'static str) {
         self.blocked.refusals.push(Refusal {
@@ -352,7 +363,7 @@ impl ProtocolMetrics {
 pub struct Refusal {
     pub protocol: String,
     /// The `reason` label of `wafi_gateway_protocol_blocked_total`, or
-    /// `auth_failed`.
+    /// `auth_failed` or `login_refused`.
     pub reason: String,
     pub auth_failure: bool,
     /// Whether it counts against the client: not what the server did, nor

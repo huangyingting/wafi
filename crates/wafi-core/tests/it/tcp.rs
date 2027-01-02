@@ -1316,3 +1316,54 @@ async fn a_servers_bad_reply_is_not_the_clients_doing() {
     );
     std::fs::remove_file(policy).unwrap();
 }
+
+/// A PostgreSQL wrong password (28P01) counts against the client; 28000,
+/// which pg_hba answers for the gateway's address too, is recorded only.
+#[tokio::test]
+async fn only_a_wrong_postgres_password_is_a_failed_login() {
+    let policy = policy_file("pg-login", STRICT);
+    // The StartupMessage of user `app`, database `app`.
+    let mut startup = vec![0, 3, 0, 0];
+    startup.extend_from_slice(b"user\0app\0database\0app\0\0");
+    let mut hello = (startup.len() as u32 + 4).to_be_bytes().to_vec();
+    hello.extend(startup);
+    for (code, rule, scored) in [
+        ("28000", "postgres:login_refused", false),
+        ("28P01", "postgres:auth_failed", true),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 256];
+                let _ = socket.read(&mut buf).await;
+                let fields = format!("SFATAL\0C{code}\0Mrefused\0\0");
+                let mut error = vec![b'E'];
+                error.extend((fields.len() as u32 + 4).to_be_bytes());
+                error.extend(fields.as_bytes());
+                let _ = socket.write_all(&error).await;
+            }
+        });
+        let (addr, gw) = proxy(
+            &format!("upstreams = [\"{up}\"]\nprotocol = \"postgres\""),
+            |c| c.security.policy_file = Some(policy.clone()),
+        )
+        .await;
+        for _ in 0..3 {
+            let reply = exchange(addr, &hello).await;
+            assert_eq!(reply.first(), Some(&b'E'), "{code}: {reply:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let events = gw.app.security.audit.recent(10, |e| e.source == "l4");
+        assert!(
+            events.iter().any(|e| e.rule.as_deref() == Some(rule)),
+            "{code}: {events:?}"
+        );
+        let local = "127.0.0.1".parse().unwrap();
+        let banned = gw.app.security.state.banned(local).is_some();
+        let score = gw.app.security.reputation.current(local, 600_000);
+        assert_eq!(banned || score > 0.0, scored, "{code}: {score}");
+    }
+    std::fs::remove_file(policy).unwrap();
+}

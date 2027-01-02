@@ -1972,9 +1972,11 @@ upstreams = ["10.0.0.9:443"]   # for names without a route
   SSH client silent until `ssh_banner_timeout_ms` (it may be waiting for the
   server's banner, which comes after its own here), and what the server did
   (a malformed frame from it, reason `bad_upstream_frame`; an unsafe session
-  setting of its own). A Redis or MongoDB error that judged no credentials
-  (an unknown command, no password set, a server loading or shutting down)
-  is no failed login.
+  setting of its own). A PostgreSQL 28000 refusal (`login_refused`), which
+  `pg_hba.conf` answers for the gateway's address too, and a Redis or MongoDB
+  error that judged no credentials (an unknown command, no password set, a
+  server loading or shutting down) are no failed login; for PostgreSQL only a
+  wrong password (28P01) is.
 
 More limits of a `[[tcp]]` listener, with their defaults:
 

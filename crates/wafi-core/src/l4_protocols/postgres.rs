@@ -1399,14 +1399,17 @@ impl ProtocolInspector for PostgresInspector {
                         .errors
                         .with_label_values(&[self.policy.listener.as_str(), "postgres"])
                         .inc();
-                    // Refused before the session began: a wrong password
-                    // (28P01) or an identity it does not let in (28000).
-                    if !self.seen_startup_ready
-                        && frame[5..]
-                            .split(|&b| b == 0)
-                            .any(|field| field == b"C28P01" || field == b"C28000")
-                    {
-                        self.metrics.auth_failed("postgres");
+                    // Refused before the session began. 28P01 is a wrong
+                    // password. 28000 is also what the server's own rules
+                    // (pg_hba) answer, the gateway's address among what
+                    // they turn away: recorded, not held against the client.
+                    if !self.seen_startup_ready {
+                        let mut fields = frame[5..].split(|&b| b == 0);
+                        match fields.find(|f| matches!(*f, b"C28P01" | b"C28000")) {
+                            Some(b"C28P01") => self.metrics.auth_failed("postgres"),
+                            Some(_) => self.metrics.login_refused("postgres"),
+                            None => {}
+                        }
                     }
                 }
                 b'Z' => {
