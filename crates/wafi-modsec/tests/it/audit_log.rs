@@ -14,7 +14,10 @@ fn scratch(name: &str) -> Scratch {
 
 /// A POST of `body` to `uri` through `rules`, the transaction logged.
 fn request(rules: &str, uri: &str, body: &str) {
-    let waf = ModSecurity::from_string(rules).unwrap();
+    send(&ModSecurity::from_string(rules).unwrap(), uri, body);
+}
+
+fn send(waf: &ModSecurity, uri: &str, body: &str) {
     let mut tx = waf.new_transaction();
     tx.set_client_addr("192.0.2.7", 40000);
     tx.set_server_addr("198.51.100.1", 443);
@@ -95,6 +98,35 @@ fn a_serial_native_log_has_the_parts_asked_for() {
     request(&rules, "/buy", "q=fine");
     assert_eq!(read(&log), "");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_rotated_serial_log_is_opened_again() {
+    let dir = scratch("rotated");
+    let log = dir.join("audit.log");
+    let rules = format!(
+        "{RULES}\nSecAuditEngine On\nSecAuditLog {}\nSecAuditLogFormat JSON",
+        log.display()
+    );
+    let waf = ModSecurity::from_string(&rules).unwrap();
+    let records = |path: &Path| read(path).lines().count();
+    send(&waf, "/first", "q=1");
+    // Renamed away, as `logrotate nocreate` does.
+    let first = dir.join("audit.log.1");
+    std::fs::rename(&log, &first).unwrap();
+    send(&waf, "/second", "q=2");
+    assert_eq!((records(&first), records(&log)), (1, 1));
+    // Renamed, and an empty file made in its place.
+    let second = dir.join("audit.log.2");
+    std::fs::rename(&log, &second).unwrap();
+    std::fs::write(&log, "").unwrap();
+    send(&waf, "/third", "q=3");
+    assert_eq!((records(&second), records(&log)), (1, 1));
+    assert!(read(&log).contains("/third"));
+    // Removed.
+    std::fs::remove_file(&log).unwrap();
+    send(&waf, "/fourth", "q=4");
+    assert!(read(&log).contains("/fourth"));
 }
 
 #[test]

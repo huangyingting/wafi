@@ -2329,7 +2329,9 @@ yours turns on ModSecurity's audit log (`SecAuditEngine`, `SecAuditLog`, as
 in `modsecurity.conf-recommended`), or phase-5 rules write a persistent
 collection. The record takes the response's status and headers. It is
 written on the thread serving the request, so prefer `RelevantOnly`, and it
-holds request data: mask secrets with the `sanitise*` actions. Phase-5 rules
+holds request data: mask secrets with the `sanitise*` actions. The log is
+opened again at its path when it is renamed, replaced or removed, so
+`logrotate` needs no signal to the gateway. Phase-5 rules
 that only set `TX` (CRS's score reporting) do not run without an audit log,
 as nothing would see them. This log is apart from the gateway's own security
 audit log. Each WebSocket message and later gRPC message is judged as a

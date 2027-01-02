@@ -15,7 +15,8 @@
 //! directory (`/YYYYmmdd/YYYYmmdd-HHMM/YYYYmmdd-HHMMSS-<unique id>`, the id
 //! cut to the characters a file name may safely have), with an index line
 //! in `SecAuditLog2`, else `SecAuditLog`. Files are opened when the rules
-//! load, so a path that cannot be written fails the load, as in v3. Times
+//! load, so a path that cannot be written fails the load, as in v3, and
+//! opened again when the path no longer names them (log rotation). Times
 //! are UTC (v3 writes local time). v3's HTTPS type (posting each record to
 //! a URL) is refused: the gateway has its own log shipping.
 
@@ -122,34 +123,83 @@ impl std::fmt::Debug for AuditLog {
     }
 }
 
-/// A file records are appended to, a whole record at a time.
+/// A file records are appended to, a whole record at a time. One rotated
+/// away (renamed, removed or replaced) is opened again at its path.
 struct SharedFile {
     path: PathBuf,
-    file: Mutex<std::fs::File>,
+    default_mode: u32,
+    explicit_mode: Option<u32>,
+    open: Mutex<OpenFile>,
+}
+
+struct OpenFile {
+    file: std::fs::File,
+    /// The device and inode opened.
+    #[cfg(unix)]
+    identity: Option<(u64, u64)>,
+}
+
+impl OpenFile {
+    fn new(file: std::fs::File) -> Self {
+        #[cfg(unix)]
+        let identity = file.metadata().ok().map(|m| {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev(), m.ino())
+        });
+        Self {
+            file,
+            #[cfg(unix)]
+            identity,
+        }
+    }
+
+    /// Whether `path` no longer names this file.
+    fn moved_from(&self, path: &std::path::Path) -> bool {
+        match std::fs::symlink_metadata(path) {
+            #[cfg(unix)]
+            Ok(there) => {
+                use std::os::unix::fs::MetadataExt;
+                self.identity
+                    .is_some_and(|held| held != (there.dev(), there.ino()))
+            }
+            #[cfg(not(unix))]
+            Ok(_) => false,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+}
+
+fn open_file(
+    path: &std::path::Path,
+    default_mode: u32,
+    explicit_mode: Option<u32>,
+    create_new: bool,
+) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    if create_new {
+        options.write(true).create_new(true);
+    } else {
+        options.append(true).create(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mode = explicit_mode.unwrap_or(default_mode);
+        options.mode(mode).custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    let _ = (default_mode, explicit_mode);
+    options.open(path)
 }
 
 impl SharedFile {
     fn open(
-        path: &PathBuf,
+        path: &std::path::Path,
         default_mode: u32,
         explicit_mode: Option<u32>,
         create_new: bool,
     ) -> Result<Self> {
-        let mut options = std::fs::OpenOptions::new();
-        if create_new {
-            options.write(true).create_new(true);
-        } else {
-            options.append(true).create(true);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mode = explicit_mode.unwrap_or(default_mode);
-            options.mode(mode).custom_flags(libc::O_NOFOLLOW);
-        }
-        #[cfg(not(unix))]
-        let _ = (default_mode, explicit_mode);
-        let file = options.open(path).map_err(|e| {
+        let file = open_file(path, default_mode, explicit_mode, create_new).map_err(|e| {
             Error::parse(
                 format!("SecAuditLog: cannot open {}: {e}", path.display()),
                 "",
@@ -165,14 +215,25 @@ impl SharedFile {
             }
         }
         Ok(Self {
-            path: path.clone(),
-            file: Mutex::new(file),
+            path: path.to_path_buf(),
+            default_mode,
+            explicit_mode,
+            open: Mutex::new(OpenFile::new(file)),
         })
     }
 
     fn append(&self, bytes: &[u8]) {
-        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = file.write_all(bytes) {
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        if open.moved_from(&self.path) {
+            match open_file(&self.path, self.default_mode, self.explicit_mode, false) {
+                Ok(file) => *open = OpenFile::new(file),
+                // Kept: the records still go somewhere.
+                Err(e) => {
+                    tracing::warn!(path = %self.path.display(), error = %e, "audit log not reopened")
+                }
+            }
+        }
+        if let Err(e) = open.file.write_all(bytes) {
             tracing::warn!(path = %self.path.display(), error = %e, "audit log write failed");
         }
     }

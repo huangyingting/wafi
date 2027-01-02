@@ -506,6 +506,7 @@ picked up automatically; list their files in `before_crs` (configuration and
   (`CompiledRuleset::logging_has_effect`, `crates/wafi-core/src/waf/logging.rs`).
   A stream's message (`Waf::check_message`) is logged only where a rule
   matched it (`Transaction::process_message_logging`).
+  The log file is opened again when its path no longer names it (rotation).
   The debug log (`SecDebugLog`) is not implemented.
 - `wafi-gateway check` loads the whole configuration and reports the
   presets and every rule that can never match
