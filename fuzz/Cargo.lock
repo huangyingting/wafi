@@ -3359,7 +3359,7 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "wafi-auth"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -3377,7 +3377,7 @@ dependencies = [
 
 [[package]]
 name = "wafi-classifier"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "memmap2",
@@ -3389,7 +3389,7 @@ dependencies = [
 
 [[package]]
 name = "wafi-common"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "futures-core",
@@ -3469,7 +3469,7 @@ dependencies = [
 
 [[package]]
 name = "wafi-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -3531,11 +3531,11 @@ dependencies = [
 
 [[package]]
 name = "wafi-grammar"
-version = "0.2.1"
+version = "0.2.2"
 
 [[package]]
 name = "wafi-http"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "futures-core",
@@ -3553,7 +3553,7 @@ dependencies = [
 
 [[package]]
 name = "wafi-http-types"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "futures-core",
@@ -3562,7 +3562,7 @@ dependencies = [
 
 [[package]]
 name = "wafi-inspect"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bytes",
  "flate2",
@@ -3594,11 +3594,11 @@ dependencies = [
 
 [[package]]
 name = "wafi-mem"
-version = "0.2.1"
+version = "0.2.2"
 
 [[package]]
 name = "wafi-modsec"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "libc",
  "regex",
@@ -3613,7 +3613,7 @@ dependencies = [
 
 [[package]]
 name = "wafi-runtime"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "tokio",
  "wafi-common",
@@ -3621,7 +3621,7 @@ dependencies = [
 
 [[package]]
 name = "wafi-semantic"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "wafi-common",
  "wafi-grammar",
