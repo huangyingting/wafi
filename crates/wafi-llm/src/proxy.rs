@@ -495,7 +495,16 @@ pub async fn completions(
     let read = app.body_budget.read_body(req.into_body(), limit);
     let (body, _body_memory) = match timeout(body_timeout, read).await {
         Ok(Ok(read)) => read,
-        Ok(Err(BodyReadError::Body)) => {
+        Ok(Err(BodyReadError::Broken)) => {
+            return reject(
+                fin,
+                StatusCode::BAD_REQUEST,
+                "body_read_error",
+                "invalid_request_error",
+                "failed to read request body",
+            );
+        }
+        Ok(Err(BodyReadError::TooLarge)) => {
             if let (Some(site), Some(route)) = (&site, route) {
                 let uri = &request_uri;
                 let scope = site.scope_of(route);

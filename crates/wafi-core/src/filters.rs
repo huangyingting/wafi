@@ -86,7 +86,11 @@ where
                 _body_memory = Some(permit);
                 Some(bytes)
             }
-            Ok(Err(BodyReadError::Body)) => {
+            // The client's doing, and nothing the security layer refused.
+            Ok(Err(BodyReadError::Broken)) => {
+                return (StatusCode::BAD_REQUEST, "failed to read request body").into_response();
+            }
+            Ok(Err(BodyReadError::TooLarge)) => {
                 let method = parts.method.as_str();
                 let event = SecurityEvent::body_limit(
                     &ctx,

@@ -394,8 +394,10 @@ impl Drop for MemoryPermit {
 /// Why [`MemoryBudget::read_body`] gave up.
 #[derive(Debug, PartialEq, Eq)]
 pub enum BodyReadError {
-    /// Over the limit, or broken off.
-    Body,
+    /// Over the limit.
+    TooLarge,
+    /// The sender's body broke off or was malformed.
+    Broken,
     /// The budget has no room for it.
     Budget,
 }
@@ -409,17 +411,17 @@ impl MemoryBudget {
         limit: usize,
     ) -> Result<(Bytes, MemoryPermit), BodyReadError> {
         if body.size_hint().lower() > limit as u64 {
-            return Err(BodyReadError::Body);
+            return Err(BodyReadError::TooLarge);
         }
         let mut permit = self.try_reserve(0).ok_or(BodyReadError::Budget)?;
         // A body in one piece is not copied.
         let (mut first, mut rest) = (Bytes::new(), BytesMut::new());
         let mut stream = body.into_data_stream();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|_| BodyReadError::Body)?;
+            let chunk = chunk.map_err(|_| BodyReadError::Broken)?;
             let held = first.len() + rest.len();
             if chunk.len() > limit - held {
-                return Err(BodyReadError::Body);
+                return Err(BodyReadError::TooLarge);
             }
             let len = held + chunk.len();
             if len > permit.reserved() && !permit.try_grow(len - permit.reserved()) {

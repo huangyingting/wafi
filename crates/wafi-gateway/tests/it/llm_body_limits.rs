@@ -268,3 +268,38 @@ async fn a_key_at_its_concurrency_cap_is_refused_before_its_body_is_read() {
     first.write_all(&body.as_bytes()[500..]).await.unwrap();
     assert_eq!(answer(first).await.0, 200);
 }
+
+/// A body that breaks off (the client gone, or chunks malformed) is not one
+/// over the limit: 400, and no `body_limit` event, whether the LLM API reads
+/// it or a filter.
+#[tokio::test]
+async fn a_broken_off_body_is_not_recorded_as_over_the_limit() {
+    let gw = gateway(0, 8, 1).await;
+    for host in ["plain.test", "filtered.test"] {
+        let head = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {}\r\n\
+             Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n",
+            gw.secret
+        );
+        let mut stream = TcpStream::connect(gw.addr).await.unwrap();
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(b"1\r\n{\r\nnot a size\r\n").await.unwrap();
+        let (status, text) = answer(stream).await;
+        assert_eq!(status, 400, "{host}: {text}");
+
+        // The client stops sending part way.
+        let body = chat(1000);
+        let mut stream = gw.open(host, 1000, &body[..500]).await;
+        stream.shutdown().await.unwrap();
+        let (status, text) = answer(stream).await;
+        assert!(status == 400 || status == 0, "{host}: {text}");
+    }
+    gw.holds(0).await;
+    let events = gw
+        .app
+        .security
+        .audit
+        .recent(10, |e| e.source == "body_limit");
+    assert!(events.is_empty(), "{events:?}");
+}
