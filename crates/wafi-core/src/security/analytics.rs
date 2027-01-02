@@ -127,20 +127,64 @@ fn path_prefix(path: &str) -> &str {
     clip(&path[..end])
 }
 
+/// The bytes a sampled event holds, roughly. Every field is named, so that
+/// one added is counted or the code does not build.
 fn size(event: &SecurityEvent) -> usize {
-    let option = |s: &Option<String>| s.as_ref().map_or(0, String::len);
-    512 + event.request_id.len()
-        + event.host.len()
-        + event.path.len()
-        + option(&event.query)
-        + option(&event.user_agent)
-        + option(&event.detail)
-        + event
-            .headers
+    let SecurityEvent {
+        ts: _,
+        request_id,
+        action,
+        source,
+        rule,
+        waf_rules,
+        waf_findings,
+        status: _,
+        client_ip,
+        country,
+        asn: _,
+        site,
+        route,
+        profile,
+        host,
+        method,
+        path,
+        query,
+        user_agent,
+        ja4,
+        h2,
+        operator,
+        headers,
+        detail,
+        tap: _,
+    } = event;
+    let text = [request_id, action, source, client_ip, host, method, path]
+        .iter()
+        .map(|s| s.len())
+        .sum::<usize>();
+    let optional = [
+        rule, country, site, route, profile, query, user_agent, ja4, h2, operator, detail,
+    ]
+    .iter()
+    .map(|s| s.as_ref().map_or(0, String::len))
+    .sum::<usize>();
+    let findings = waf_findings
+        .iter()
+        .map(|f| {
+            std::mem::size_of_val(f)
+                + f.rule.len()
+                + f.variable.len()
+                + f.construct.len()
+                + f.decode.len()
+        })
+        .sum::<usize>();
+    512 + text
+        + optional
+        + findings
+        + headers
             .iter()
             .map(|(k, v)| 64 + k.len() + v.len())
             .sum::<usize>()
-        + event.waf_rules.iter().map(|r| 32 + r.len()).sum::<usize>()
+        + waf_rules.iter().map(|r| 32 + r.len()).sum::<usize>()
 }
 
 impl Analytics {
@@ -482,5 +526,39 @@ mod tests {
             a.minutes.iter().map(|m| m.counts.len()).sum::<usize>()
         );
         assert!(a.samples.len() <= MAX_SAMPLES);
+    }
+
+    #[test]
+    fn the_sample_stays_within_its_bytes_with_semantic_findings() {
+        let finding = |i: usize| crate::waf::Finding {
+            rule: "210011".into(),
+            variable: format!("ARGS:{}{i}", "a".repeat(190)),
+            construct: "sqli.union_select".into(),
+            language: "sql",
+            class: "attack-sqli",
+            decode: "url,".repeat(40),
+        };
+        let mut a = Analytics::default();
+        // A day of minutes, each with a full sample.
+        for m in 0..MINUTES {
+            for _ in 0..SAMPLE_PER_MINUTE {
+                let mut event =
+                    (*event(6_000_000.0 + m as f64 * 60.0, "block", "shop", "/")).clone();
+                event.waf_findings = (0..8).map(finding).collect();
+                a.add(&Arc::new(event));
+            }
+        }
+        let held: usize = a
+            .samples
+            .iter()
+            .flat_map(|(e, _)| &e.waf_findings)
+            .map(|f| f.rule.len() + f.variable.len() + f.construct.len() + f.decode.len())
+            .sum();
+        assert!(held <= MAX_SAMPLE_BYTES, "{held} bytes of findings held");
+        assert!(a.sample_bytes <= MAX_SAMPLE_BYTES);
+        assert!(
+            a.samples.len() < MAX_SAMPLES,
+            "bounded by bytes, not number"
+        );
     }
 }
