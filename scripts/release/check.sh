@@ -9,7 +9,10 @@
 #     no crate under crates/ sets another, and Cargo.lock agrees;
 #   - no tag vX.Y.Z exists (here or on origin), and X.Y.Z is above the
 #     latest release tag;
-#   - CHANGELOG.md has a section "## [X.Y.Z]".
+#   - CHANGELOG.md has a section "## [X.Y.Z]";
+#   - a successful nightly run covers the code: it ran on these files,
+#     documentation and version numbers aside (scripts/release/nightly.py,
+#     which also says how a security hotfix overrides it; needs gh).
 # Prints X.Y.Z on standard output when every check passed (exit 0); each
 # failed check on standard error (exit 1). .github/workflows/release-pr.yml
 # runs it on every pull request to main, release.yml before it builds.
@@ -55,6 +58,8 @@ fi
 
 python3 -I scripts/release/changelog.py section "$VERSION" >/dev/null ||
   fail "CHANGELOG.md has no section \"## [$VERSION]\""
+
+python3 -I scripts/release/nightly.py "$VERSION" ${HEAD:+--head "$HEAD"} || failed=1
 
 [ $failed = 0 ] || exit 1
 echo "$VERSION"

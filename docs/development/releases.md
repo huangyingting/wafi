@@ -16,6 +16,7 @@ Contents:
 - [When dev or the nightly run is red](#when-dev-or-the-nightly-run-is-red)
 - [Versions and the changelog](#versions-and-the-changelog)
 - [Making a release](#making-a-release)
+- [The nightly run a release needs](#the-nightly-run-a-release-needs)
 - [What the release workflow does](#what-the-release-workflow-does)
 - [The nightly build: dev-latest](#the-nightly-build-dev-latest)
 - [Hotfixes](#hotfixes)
@@ -183,12 +184,14 @@ That is the only step. The workflow:
    `release-pr` (release-pr.yml, `scripts/release/check.sh`: the head is
    `dev` or `hotfix/*` of this repository, the version is X.Y.Z with no tag
    yet and above the latest release, no crate sets another version,
-   `Cargo.lock` matches, `CHANGELOG.md` has the version's section);
+   `Cargo.lock` matches, `CHANGELOG.md` has the version's section, and a
+   green [nightly run covers the code](#the-nightly-run-a-release-needs));
 5. waits for the merge, which auto-merge makes as soon as both checks
    pass, and makes sure release.yml runs on it.
 
-With the `dry-run` box ticked it only shows the commit (on any branch). The
-same script runs locally: `scripts/release/prepare.sh 0.2.0`.
+With the `dry-run` box ticked it only shows the commit (on any branch); the
+run still fails, after showing it, if the release checks would refuse it.
+The same script runs locally: `scripts/release/prepare.sh 0.2.0`.
 
 **To edit the notes first**, turn auto-merge off on the pull request,
 commit the edit to `dev` (the pull request follows `dev`, and the push
@@ -207,6 +210,51 @@ workflow by hand is the one thing the workflow's token may start). With a
 its workflows as for a person, and the second job only confirms that
 release.yml started.
 
+## The nightly run a release needs
+
+The push gate (`ci-ok`) does not fuzz, compare instruction counts or measure
+detection. So `scripts/release/check.sh` refuses to release code that no
+successful nightly run covers (`scripts/release/nightly.py`, which asks
+GitHub for `nightly.yml`'s green runs):
+
+- A run covers the release when the commit it ran on has the same files as
+  the commit being released, **documentation and version numbers aside**:
+  `*.md`, `docs/`, `LICENSE`, `NOTICE`, the issue templates, the versions of
+  WaFi's own crates in `Cargo.toml` and `Cargo.lock`, and the test tools'
+  lock files. So the release commit needs no run of its own; any other
+  change since the run (code, rules, deployment files, scripts, workflows)
+  does.
+- A run with less fuzzing time than the schedule's 600 seconds a target does
+  not count.
+
+**Before a release**, when `dev` has changed since last night, run the
+nightly on it and wait (about an hour), then run prepare-release:
+
+```bash
+gh workflow run nightly.yml --ref dev
+gh run list --workflow nightly.yml --limit 1     # then: gh run watch <id>
+scripts/release/check.sh                          # says which run covers the code, or what changed since
+```
+
+Commits pushed to `dev` while the release pull request is open join the
+release, so they need a run too: `release-pr` fails until one passes (re-run
+the failed job then).
+
+**A security hotfix** is cut from a release tag, so no nightly has run on
+it. If the fix can wait for one, run it on the branch
+(`gh workflow run nightly.yml --ref hotfix/<name>`). If it cannot, add a
+line of its own to the version's `CHANGELOG.md` section:
+
+```text
+Nightly override: security fix cut from v0.3.0; no nightly run on the hotfix branch
+```
+
+It is accepted only for a patch release from a `hotfix/*` branch, needs a
+reason, and stays in the release notes, so that whoever installs the release
+knows it skipped the nightly suite. Write no details of the vulnerability
+there: the branch is public before the release. After the release, run the
+nightly on `main` or merge back to `dev` and watch that night's run.
+
 ## What the release workflow does
 
 `.github/workflows/release.yml` runs on every push to `main`, and when
@@ -223,7 +271,7 @@ flowchart LR
 
 | Job | What it does | Stops the release when |
 | --- | --- | --- |
-| `version` | reads the version, runs `scripts/release/check.sh` again, takes the version's `CHANGELOG.md` section as the release notes, and decides whether the gate must run: not when the merge commit's tree (`git rev-parse HEAD^{tree}`) is the tree of the pull request's head (the merge's second parent) and that commit has a successful `ci-ok` from GitHub Actions | the tag `vX.Y.Z` exists (a version is never released twice), or a check fails |
+| `version` | reads the version, runs `scripts/release/check.sh` again (the [nightly run](#the-nightly-run-a-release-needs) included), takes the version's `CHANGELOG.md` section as the release notes, and decides whether the gate must run: not when the merge commit's tree (`git rev-parse HEAD^{tree}`) is the tree of the pull request's head (the merge's second parent) and that commit has a successful `ci-ok` from GitHub Actions | the tag `vX.Y.Z` exists (a version is never released twice), or a check fails |
 | `gate` | `ci.yml`, only when the tree was not tested: a hotfix whose tree differs, or a head without `ci-ok` | any CI job fails |
 | `package` | once for x86-64 and once for aarch64, each on a runner of that architecture (so PGO trains natively): `scripts/release/package-gateway.sh`: `wafi-gateway` and `wafi-edge` as fully static musl binaries, built in a container of the `rust:1-alpine` image pinned by digest in `scripts/release/Dockerfile` (so a release build does not change under it; Dependabot proposes new digests), `wafi-gateway` with profile-guided optimisation (PGO: an instrumented build replays the CRS regression corpus and other traffic, and the final build is optimised for the paths that traffic took, [performance/tuning.md](../performance/tuning.md) §27), packed with the CRS, systemd units, the installer, example configuration, `LICENSE`, `NOTICE` and `THIRD-PARTY-LICENSES`; then the container image for the architecture, built from the package and smoke-tested (`scripts/release/image.sh smoke`: it checks a configuration, serves a site and refuses an XSS probe), and the package's checksum | the build fails, a binary is not static, on x86-64 its `memcpy` family is not WaFi's own, or the image does not serve |
 | `holdout` | the WAF's detection on wafi-datasets' `locked_holdout` split (below) | the measurement cannot run |
@@ -298,6 +346,8 @@ released with the fix.
 1. Branch from the release: `git switch -c hotfix/<name> v0.2.0`.
 2. Fix, with a test; set the patch version and add its `CHANGELOG.md`
    section (`scripts/release/prepare.sh 0.2.1` does both in one commit).
+   Add its `Nightly override:` line, unless there is time for a
+   [nightly run on the branch](#the-nightly-run-a-release-needs).
 3. Push the branch (CI runs on `hotfix/*` pushes) and open a pull request
    from `hotfix/<name>` to `main`; `ci-ok` and `release-pr` check it as
    any release. Merge with a merge commit; the release follows (its tree

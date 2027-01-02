@@ -54,6 +54,8 @@ jobs:
     permissions:
       contents: read
       checks: read
+      # check.sh lists the nightly runs.
+      actions: read
     outputs:
       version: ${{ steps.check.outputs.version }}
       rehearsal: ${{ steps.check.outputs.rehearsal }}
@@ -66,7 +68,9 @@ jobs:
         with:
           toolchain: stable
       - id: check
-        name: The version, untagged, with its CHANGELOG section
+        name: The version, untagged, with its CHANGELOG section, after a green nightly
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           rehearsal=false
           [ "$GITHUB_REF" = refs/heads/main ] || rehearsal=true

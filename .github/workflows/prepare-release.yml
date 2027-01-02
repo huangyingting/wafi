@@ -91,7 +91,6 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           scripts/release/prepare.sh "$VERSION"
-          scripts/release/check.sh --head dev
           {
             echo "## Release $VERSION: the commit"
             echo '```'
@@ -100,6 +99,9 @@ jobs:
             echo "## The CHANGELOG section (the release notes)"
             python3 -I scripts/release/changelog.py section "$VERSION"
           } >> "$GITHUB_STEP_SUMMARY"
+          # Last, so that a refused release (no green nightly run on this
+          # code) still shows its commit.
+          scripts/release/check.sh --head dev
       - name: Push to dev
         if: ${{ !inputs.dry-run }}
         run: |

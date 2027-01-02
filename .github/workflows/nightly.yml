@@ -19,9 +19,14 @@
 #   published as the pre-release dev-latest, replaced every night: a build
 #   of dev to try without a release. Never a v* tag.
 # Scheduled workflows run on the default branch, dev.
+# A release requires a successful run of this workflow on its code
+# (scripts/release/check.sh; docs/development/releases.md).
 # scripts/dev/daily.sh runs the same checks as a job on a fuzz machine, by
 # hand, with longer fuzzing.
 name: nightly
+# The release check reads the fuzzing time from the run's title: a shorter
+# one than the schedule's does not count (scripts/release/nightly.py).
+run-name: nightly, ${{ inputs.seconds || '600' }} s a target
 
 on:
   schedule:

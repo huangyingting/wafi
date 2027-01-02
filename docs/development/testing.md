@@ -319,6 +319,8 @@ are in the results too (`daily/corpus/`).
 
 A finding of layer 2 is triaged like any bug: fixed with a regression test,
 or recorded as a deliberate difference with its reason.
+A release requires a green nightly run on the code it releases
+([releases.md](releases.md#the-nightly-run-a-release-needs)).
 
 ## Layer 3: measurement campaigns and their smoke mode
 

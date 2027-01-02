@@ -21,6 +21,8 @@ on:
 
 permissions:
   contents: read
+  # check.sh lists the nightly runs.
+  actions: read
 
 concurrency:
   group: release-pr-${{ github.event.pull_request.number || github.ref }}
@@ -51,6 +53,7 @@ jobs:
           # By hand: the branch the run is on.
           HEAD_REF: ${{ github.head_ref || github.ref_name }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           # A fork's branch named dev is not this repository's dev.
           if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then

@@ -75,6 +75,8 @@ jobs:
       - run: scripts/test/gate.sh fmt clippy
         env:
           OUT: ${{ runner.temp }}/gate
+      - name: Release tooling unit tests
+        run: python3 -m unittest discover -s scripts/release/tests -t scripts/release
       - name: The logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
