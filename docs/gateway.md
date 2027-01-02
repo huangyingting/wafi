@@ -3139,7 +3139,7 @@ rules (with the reputation, under-attack and throttle rates) and of events
 budget, TCP and UDP 500000. A key longer than 128 bytes is kept as its start
 and a hash. When a table is full the keys used least go first (a returning key starts with a full
 bucket), counted by `wafi_gateway_counter_evictions_total{table}` (`rule`,
-`event`, `client`, `report`, `path`, `tcp`, `udp`); a steadily rising count
+`event`, `reputation` (`[reputation] max_clients`), `client`, `report`, `path`, `tcp`, `udp`); a steadily rising count
 means more active keys than the table holds. The clients of
 `distinct_paths` detectors have a table of `counter_keys` too (`path`),
 where a client takes one place for every 16 paths of the detector's limit.
@@ -4531,7 +4531,7 @@ the challenge passes the challenge step, and its score keeps counting.
 ```toml
 [reputation]
 half_life_secs = 600             # a score halves in this time
-# max_clients = 1000000         # clients tracked (the lowest scores go first)
+# max_clients = 1000000         # clients tracked (when full, those seen least go first)
 [reputation.signals]            # points per signal (defaults shown)
 waf_block = 5                   # a WAF block (waf_detect = 1 in detect mode)
 rule_block = 3                  # a rule's block or ban

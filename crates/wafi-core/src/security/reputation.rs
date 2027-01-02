@@ -7,10 +7,12 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, ensure};
 use serde::{Deserialize, Serialize};
-use wafi_common::sharded::ShardedMap;
+use wafi_common::cache::Cache;
 
 use super::ipset::client_key;
 
@@ -43,7 +45,7 @@ pub struct ReputationConfig {
     /// A score halves in this time.
     #[serde(default = "default_half_life")]
     pub half_life_secs: u64,
-    /// Clients tracked at most (the lowest scores go first).
+    /// Clients tracked at most (when full, those seen least go first).
     #[serde(default = "default_max_clients")]
     pub max_clients: usize,
     /// Points per signal (added to the defaults); 0 turns one off.
@@ -299,22 +301,55 @@ fn decayed(value: f64, from_ms: u64, to_ms: u64, half_life_ms: u64) -> f64 {
     value * 0.5f64.powf((to_ms - from_ms) as f64 / half_life_ms.max(1) as f64)
 }
 
-/// The scores this instance knows.
-#[derive(Default)]
+/// The scores this instance knows, at most `max_clients` of them: when full,
+/// the clients seen least go first (S3-FIFO), so a flood of new ones does not
+/// push out those still coming.
 pub struct Reputation {
-    scores: ShardedMap<IpAddr, Score>,
+    scores: Cache<IpAddr, Arc<Mutex<Score>>>,
+    /// Evictions already reported by [`take_evictions`](Self::take_evictions).
+    reported: AtomicU64,
+}
+
+impl Default for Reputation {
+    fn default() -> Self {
+        Self {
+            scores: Cache::new(default_max_clients() as u64),
+            reported: AtomicU64::new(0),
+        }
+    }
+}
+
+fn lock(score: &Mutex<Score>) -> std::sync::MutexGuard<'_, Score> {
+    score.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Reputation {
+    pub fn set_max_clients(&self, max_clients: usize) {
+        self.scores.set_capacity(max_clients as u64);
+    }
+
+    /// Clients dropped from a full table since the last call.
+    pub fn take_evictions(&self) -> u64 {
+        let total = self.scores.evictions();
+        total.saturating_sub(self.reported.swap(total, Ordering::Relaxed))
+    }
+
+    /// The entry of `ip`'s client, made by `new` if there is none.
+    fn entry(&self, ip: IpAddr, new: impl FnOnce() -> Score) -> Arc<Mutex<Score>> {
+        self.scores
+            .get_or_insert_with(client_key(ip), 1, || Arc::new(Mutex::new(new())))
+    }
+
     /// The client's score now.
     pub fn current(&self, ip: IpAddr, half_life_ms: u64) -> f64 {
         self.current_at(ip, half_life_ms, now_ms())
     }
 
     fn current_at(&self, ip: IpAddr, half_life_ms: u64, now: u64) -> f64 {
-        self.scores
-            .get(&client_key(ip))
-            .map_or(0.0, |s| decayed(s.value, s.at, now, half_life_ms))
+        self.scores.get(&client_key(ip)).map_or(0.0, |score| {
+            let score = lock(&score);
+            decayed(score.value, score.at, now, half_life_ms)
+        })
     }
 
     /// Record a signal locally; the previous and new scores.
@@ -330,11 +365,12 @@ impl Reputation {
         half_life_ms: u64,
         now: u64,
     ) -> (f64, f64) {
-        let mut entry = self.scores.entry(client_key(ip)).or_insert(Score {
+        let entry = self.entry(ip, || Score {
             value: 0.0,
             at: now,
             recent: VecDeque::new(),
         });
+        let mut entry = lock(&entry);
         let before = decayed(entry.value, entry.at, now, half_life_ms);
         entry.value = before + points;
         entry.at = now;
@@ -351,19 +387,27 @@ impl Reputation {
 
     /// Adopt a value computed elsewhere (Redis, another instance).
     pub fn set(&self, ip: IpAddr, value: f64, at: u64) {
-        let mut entry = self.scores.entry(client_key(ip)).or_insert(Score {
+        let entry = self.entry(ip, || Score {
             value,
             at,
             recent: VecDeque::new(),
         });
+        let mut entry = lock(&entry);
         if at >= entry.at {
             entry.value = value;
             entry.at = at;
         }
     }
 
+    /// Forgets a client (an operator's request: it looks through the table).
     pub fn reset(&self, ip: IpAddr) -> bool {
-        self.scores.remove(&client_key(ip)).is_some()
+        let client = client_key(ip);
+        let mut found = false;
+        self.scores.retain(|key, _| {
+            found |= *key == client;
+            *key != client
+        });
+        found
     }
 
     pub fn len(&self) -> usize {
@@ -377,6 +421,7 @@ impl Reputation {
     pub fn get(&self, ip: IpAddr, half_life_ms: u64) -> Option<ClientScore> {
         let now = now_ms();
         let score = self.scores.get(&client_key(ip))?;
+        let score = lock(&score);
         Some(ClientScore {
             client: client_key(ip),
             score: decayed(score.value, score.at, now, half_life_ms),
@@ -387,37 +432,28 @@ impl Reputation {
     /// The highest scores.
     pub fn top(&self, n: usize, half_life_ms: u64) -> Vec<ClientScore> {
         let now = now_ms();
-        let mut all: Vec<ClientScore> = self
-            .scores
-            .iter()
-            .map(|s| ClientScore {
-                client: *s.key(),
-                score: decayed(s.value, s.at, now, half_life_ms),
-                recent: s.recent.iter().cloned().collect(),
-            })
-            .collect();
+        let mut all = Vec::new();
+        self.scores.retain(|client, score| {
+            let score = lock(score);
+            all.push(ClientScore {
+                client: *client,
+                score: decayed(score.value, score.at, now, half_life_ms),
+                recent: score.recent.iter().cloned().collect(),
+            });
+            true
+        });
         all.sort_by(|a, b| b.score.total_cmp(&a.score));
         all.truncate(n);
         all
     }
 
-    /// Forget scores that decayed away, then the lowest beyond the cap.
-    pub fn sweep(&self, half_life_ms: u64, max_clients: usize) {
+    /// Forget scores that decayed away.
+    pub fn sweep(&self, half_life_ms: u64) {
         let now = now_ms();
-        self.scores
-            .retain(|_, s| decayed(s.value, s.at, now, half_life_ms) >= 0.1);
-        let excess = self.scores.len().saturating_sub(max_clients);
-        if excess > 0 {
-            let mut values: Vec<(IpAddr, f64)> = self
-                .scores
-                .iter()
-                .map(|s| (*s.key(), decayed(s.value, s.at, now, half_life_ms)))
-                .collect();
-            values.sort_by(|a, b| a.1.total_cmp(&b.1));
-            for (ip, _) in values.into_iter().take(excess) {
-                self.scores.remove(&ip);
-            }
-        }
+        self.scores.retain(|_, score| {
+            let score = lock(score);
+            decayed(score.value, score.at, now, half_life_ms) >= 0.1
+        });
     }
 }
 
@@ -454,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn sweep_drops_decayed_and_caps() {
+    fn sweep_drops_decayed() {
         let rep = Reputation::default();
         // A minute old with a one-second half-life: decayed away.
         rep.add_at(
@@ -466,13 +502,31 @@ mod tests {
         );
         rep.add("198.51.100.2".parse().unwrap(), "x", 5.0, 1_000);
         rep.add("198.51.100.3".parse().unwrap(), "x", 9.0, 1_000);
-        rep.sweep(1_000, 10);
+        rep.sweep(1_000);
         assert_eq!(rep.len(), 2);
-        // Over the cap, the lowest go first.
-        rep.sweep(600_000, 1);
-        let top = rep.top(5, 600_000);
-        assert_eq!(top.len(), 1);
+        let top = rep.top(1, 600_000);
         assert_eq!(top[0].client, "198.51.100.3".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn the_table_stays_within_max_clients_and_keeps_those_still_coming() {
+        let rep = Reputation::default();
+        rep.set_max_clients(10_000);
+        let coming: IpAddr = "198.51.100.1".parse().unwrap();
+        rep.add(coming, "waf_block", 5.0, 600_000);
+        wafi_common::work::assert_bounded(
+            "reputation scores",
+            10_000,
+            |i| {
+                let ip = IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + i as u32));
+                rep.add(ip, "rule_block", 3.0, 600_000);
+                if i % 100 == 0 {
+                    assert!(rep.current(coming, 600_000) > 0.0, "dropped after {i}");
+                }
+            },
+            || rep.len(),
+        );
+        assert!(rep.take_evictions() > 0);
     }
 
     #[test]

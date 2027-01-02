@@ -422,6 +422,9 @@ impl Security {
         security
             .distinct
             .set_max_keys(security.policy.load().limits.counter_keys);
+        if let Some(rep) = &security.policy.load().reputation {
+            security.reputation.set_max_clients(rep.max_clients);
+        }
         Ok(security)
     }
 
@@ -528,6 +531,9 @@ impl Security {
                 self.state.set_max_keys(loaded.policy.limits.counter_keys);
                 self.distinct
                     .set_max_keys(loaded.policy.limits.counter_keys);
+                if let Some(rep) = &loaded.policy.reputation {
+                    self.reputation.set_max_clients(rep.max_clients);
+                }
                 self.feeds.retain(&loaded.policy.feed_urls);
                 // A site's API protection built anew takes the contract its
                 // peers share (Redis), as at startup.

@@ -343,8 +343,10 @@ Challenge and rate-limit steps are computed from the current score on each
 request. Throttle and ban steps are applied once, when a step is first reached.
 A challenge step gives browsers the proof-of-work page and other clients the
 step's rate. `seed_ip_sets` starts a client found in a named list with points.
-At most `max_clients` (1 000 000) scores are kept; decayed and then lowest
-scores are dropped.
+At most `max_clients` (1 000 000) scores are kept, in the shared bounded cache:
+a new client in a full table takes the place of one seen least (S3-FIFO), so a
+flood of new clients does not push out those still coming. Decayed scores are
+dropped every few seconds.
 
 ### 5.6 Under-attack mode
 

@@ -53,7 +53,10 @@ impl Security {
                 if n.is_multiple_of(5) {
                     this.state.sweep();
                     let (rules, events) = this.state.take_evictions();
-                    for (table, evicted) in [("rule", rules), ("event", events)] {
+                    let scores = this.reputation.take_evictions();
+                    for (table, evicted) in
+                        [("rule", rules), ("event", events), ("reputation", scores)]
+                    {
                         this.metrics
                             .counter_evictions
                             .with_label_values(&[table])
@@ -61,7 +64,7 @@ impl Security {
                     }
                     this.state.persist().await;
                     if let Some(rep) = &this.policy.load().reputation {
-                        this.reputation.sweep(rep.half_life_ms(), rep.max_clients);
+                        this.reputation.sweep(rep.half_life_ms());
                     }
                     this.distinct.sweep(state::now());
                     this.metrics

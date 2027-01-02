@@ -506,7 +506,7 @@ impl Metrics {
         let counter_evictions = IntCounterVec::new(
             Opts::new(
                 "counter_evictions_total",
-                "Keys dropped from a full table of limits or counters, by table (rule, event, client, report, path, tcp, udp)",
+                "Keys dropped from a full table of limits or counters, by table (rule, event, reputation, client, report, path, tcp, udp)",
             ),
             &["table"],
         )
