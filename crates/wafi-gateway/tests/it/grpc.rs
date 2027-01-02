@@ -813,3 +813,46 @@ deny_methods = ["test.Echo/Fail"]
         );
     }
 }
+
+/// With `api.grpc` in block the guard judges every message itself: a WAF
+/// that is off or only detects does not weaken it.
+#[tokio::test]
+async fn grpc_block_holds_whatever_the_waf_only_records() {
+    let sqli: &[u8] = b"' UNION SELECT password FROM users--";
+    let mut attack = vec![(1u8 << 3) | 2, sqli.len() as u8];
+    attack.extend_from_slice(sqli);
+    let mut clean = vec![(1u8 << 3) | 2, 5];
+    clean.extend_from_slice(b"hello");
+    for waf in [
+        "{ mode = \"off\" }",
+        "{ mode = \"detect\" }",
+        "{ semantic = { mode = \"detect\" }, crs = { mode = \"off\" } }",
+    ] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let up = grpc_server(seen.clone()).await;
+        let policy =
+            format!("[sites.grpc]\nwaf = {waf}\n[sites.grpc.api.grpc]\nmode = \"block\"\n");
+        let gw = gateway_with(SITES, &policy, up, true).await;
+        let unary = call(
+            gw.addr,
+            "grpc.test",
+            "/test.Echo/Unary",
+            &[&attack],
+            Duration::ZERO,
+            &[],
+        )
+        .await;
+        assert_eq!(unary.status.as_deref(), Some("7"), "{waf}: {unary:?}");
+        assert!(seen.lock().unwrap().is_empty(), "{waf}");
+        let second = call(
+            gw.addr,
+            "grpc.test",
+            "/test.Echo/Unary",
+            &[&clean, &attack],
+            Duration::from_millis(100),
+            &[],
+        )
+        .await;
+        assert_eq!(second.status.as_deref(), Some("7"), "{waf}: {second:?}");
+    }
+}
