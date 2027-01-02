@@ -4,6 +4,8 @@
 # rules, systemd unit, installer and example configuration.
 #
 #   scripts/release/package-gateway.sh        ->  dist/wafi-gateway-<version>-linux-<arch>.tar.gz
+#       and its software bill of materials, dist/wafi-gateway-<version>-linux-<arch>.cdx.json
+#       (CycloneDX, scripts/release/sbom.py, which also checks it against Cargo.lock)
 #       for this machine's architecture (x86_64 or aarch64: built natively,
 #       so that PGO trains on the architecture it is for)
 #       wafi-gateway built with profile-guided optimisation (scripts/release/pgo.sh;
@@ -50,10 +52,11 @@ docker run --rm \
   -w /src -e CARGO_TARGET_DIR=/target -e PGO="$PGO" \
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" "$IMAGE" \
   sh -c 'apk add --no-cache musl-dev cmake make perl g++ clang >/dev/null \
+         && { rustc -V; apk list --installed musl-dev | sed "s/^musl-dev-/musl-/; s/ .*//"; } > /target/toolchain.txt \
          && cargo build --release --locked -p wafi-gateway -p wafi-edge \
          && if [ "$PGO" = 1 ]; then apk add --no-cache bash python3 py3-yaml curl openssl >/dev/null \
               && scripts/release/pgo.sh /target/release/wafi-gateway /target/pgo; fi \
-         && chown -R "$HOST_UID:$HOST_GID" /target'
+         && chown -R "$HOST_UID:$HOST_GID" /target /usr/local/cargo/registry'
 
 for bin in wafi-gateway wafi-edge; do
   file "$TARGET/release/$bin" | grep -q "static" || { echo "$bin is not static" >&2; exit 1; }
@@ -81,6 +84,10 @@ cp "$ROOT/LICENSE" "$ROOT/NOTICE" "$STAGE/"
 install -m 0644 "$LICENSES" "$STAGE/THIRD-PARTY-LICENSES"
 
 tar -C "$ROOT/dist" -czf "$ROOT/dist/$NAME.tar.gz" "$NAME"
+# What is in the package, with the build container's Rust and musl.
+python3 -I "$ROOT/scripts/release/sbom.py" package --target "$ARCH-unknown-linux-musl" \
+  --version "$VERSION" --toolchain "$TARGET/toolchain.txt" --out "$ROOT/dist/$NAME.cdx.json"
+python3 -I "$ROOT/scripts/release/sbom.py" check "$ROOT/dist/$NAME.cdx.json" --target "$ARCH-unknown-linux-musl"
 (cd "$ROOT/dist" && sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256")
 rm -rf "$STAGE"
 echo "built dist/$NAME.tar.gz"

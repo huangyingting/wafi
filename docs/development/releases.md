@@ -18,6 +18,7 @@ Contents:
 - [Making a release](#making-a-release)
 - [The nightly run a release needs](#the-nightly-run-a-release-needs)
 - [What the release workflow does](#what-the-release-workflow-does)
+- [The software bill of materials](#the-software-bill-of-materials)
 - [The nightly build: dev-latest](#the-nightly-build-dev-latest)
 - [Hotfixes](#hotfixes)
 - [Dependency policy](#dependency-policy)
@@ -264,18 +265,21 @@ prepare-release starts it on `main`:
 flowchart LR
     v["version:<br/>check.sh, notes,<br/>tree tested?"] -->|"tree differs or untested"| g["gate:<br/>ci.yml"]
     v -->|"tree = tested dev head"| p
-    g --> p["package (x86_64, aarch64):<br/>static musl binaries, PGO,<br/>image smoke test"]
+    g --> p["package (x86_64, aarch64):<br/>static musl binaries, PGO,<br/>image smoke test, SBOMs"]
     p --> h["holdout:<br/>detection on<br/>locked_holdout, totals"]
+    p --> s["sbom:<br/>the image's, both<br/>platforms as one"]
     h --> pub["publish:<br/>SHA256SUMS, image to GHCR,<br/>attestations, tag, GitHub Release"]
+    s --> pub
 ```
 
 | Job | What it does | Stops the release when |
 | --- | --- | --- |
 | `version` | reads the version, runs `scripts/release/check.sh` again (the [nightly run](#the-nightly-run-a-release-needs) included), takes the version's `CHANGELOG.md` section as the release notes, and decides whether the gate must run: not when the merge commit's tree (`git rev-parse HEAD^{tree}`) is the tree of the pull request's head (the merge's second parent) and that commit has a successful `ci-ok` from GitHub Actions | the tag `vX.Y.Z` exists (a version is never released twice), or a check fails |
 | `gate` | `ci.yml`, only when the tree was not tested: a hotfix whose tree differs, or a head without `ci-ok` | any CI job fails |
-| `package` | once for x86-64 and once for aarch64, each on a runner of that architecture (so PGO trains natively): `scripts/release/package-gateway.sh`: `wafi-gateway` and `wafi-edge` as fully static musl binaries, built in a container of the `rust:1-alpine` image pinned by digest in `scripts/release/Dockerfile` (so a release build does not change under it; Dependabot proposes new digests), `wafi-gateway` with profile-guided optimisation (PGO: an instrumented build replays the CRS regression corpus and other traffic, and the final build is optimised for the paths that traffic took, [performance/tuning.md](../performance/tuning.md) §27), packed with the CRS, systemd units, the installer, example configuration, `LICENSE`, `NOTICE` and `THIRD-PARTY-LICENSES`; then the container image for the architecture, built from the package and smoke-tested (`scripts/release/image.sh smoke`: it checks a configuration, serves a site and refuses an XSS probe), and the package's checksum | the build fails, a binary is not static, on x86-64 its `memcpy` family is not WaFi's own, or the image does not serve |
+| `package` | once for x86-64 and once for aarch64, each on a runner of that architecture (so PGO trains natively): `scripts/release/package-gateway.sh`: `wafi-gateway` and `wafi-edge` as fully static musl binaries, built in a container of the `rust:1-alpine` image pinned by digest in `scripts/release/Dockerfile` (so a release build does not change under it; Dependabot proposes new digests), `wafi-gateway` with profile-guided optimisation (PGO: an instrumented build replays the CRS regression corpus and other traffic, and the final build is optimised for the paths that traffic took, [performance/tuning.md](../performance/tuning.md) §27), packed with the CRS, systemd units, the installer, example configuration, `LICENSE`, `NOTICE` and `THIRD-PARTY-LICENSES`; then the [SBOM](#the-software-bill-of-materials) of the package (checked against `Cargo.lock`); the container image for the architecture, built from the package and smoke-tested (`scripts/release/image.sh smoke`: it checks a configuration, serves a site and refuses an XSS probe), the image's SBOM (`image.sh sbom`), and the checksums | the build fails, a binary is not static, on x86-64 its `memcpy` family is not WaFi's own, the SBOM does not list the locked dependencies, or the image does not serve |
+| `sbom` | one SBOM for the multi-arch image, from the two platforms' (`scripts/release/sbom.py merge`) | the platforms' SBOMs disagree |
 | `holdout` | the WAF's detection on wafi-datasets' `locked_holdout` split (below) | the measurement cannot run |
-| `publish` | `SHA256SUMS` of both packages; a build provenance attestation of them (`actions/attest-build-provenance`: a signed statement, recorded by GitHub and Sigstore, that this workflow built these files from this commit); the multi-arch image (`linux/amd64`, `linux/arm64`) pushed to `ghcr.io/<owner>/wafi:X.Y.Z` and `:latest` with its own attestation; the tag `vX.Y.Z` on the commit, and the GitHub Release "WaFi X.Y.Z" with the notes, the holdout totals and the files | the tag appeared meanwhile, or the image push fails |
+| `publish` | `SHA256SUMS` of both packages and the SBOMs; a build provenance attestation of the packages (`actions/attest-build-provenance`: a signed statement, recorded by GitHub and Sigstore, that this workflow built these files from this commit); the multi-arch image (`linux/amd64`, `linux/arm64`) pushed to `ghcr.io/<owner>/wafi:X.Y.Z` and `:latest` with its own attestation; an SBOM attestation of each package and of the image (`actions/attest`); the tag `vX.Y.Z` on the commit, and the GitHub Release "WaFi X.Y.Z" with the notes, the holdout totals and the files | the tag appeared meanwhile, or the image push fails |
 
 Each `package` job builds three times on a 4-core runner (the two run side by side): the plain musl
 build of both binaries, the instrumented build with its training run, and
@@ -320,7 +324,48 @@ rehearsal: the same jobs, the holdout job on the `val` split instead
 ```bash
 sha256sum -c SHA256SUMS
 gh attestation verify wafi-gateway-X.Y.Z-linux-x86_64.tar.gz --repo huangyingting/wafi
+gh attestation verify oci://ghcr.io/huangyingting/wafi:X.Y.Z --repo huangyingting/wafi
 ```
+
+What the files contain, and how to verify that too:
+[the software bill of materials](#the-software-bill-of-materials).
+
+## The software bill of materials
+
+Each release says what is in it, so that "are we affected?" by an advisory
+for a dependency is answered without building from source. The files are
+[CycloneDX](https://cyclonedx.org/) 1.5 JSON, written by
+`scripts/release/sbom.py` from Cargo's own resolution (no third-party
+generator):
+
+| Release file | Lists |
+| --- | --- |
+| `wafi-gateway-X.Y.Z-linux-x86_64.cdx.json`, `…-aarch64.cdx.json` | every crate compiled into `wafi-gateway` and `wafi-edge` for that target (`cargo tree`: no development or build-only dependency), with its version, `Cargo.lock` checksum, licence and dependencies; WaFi's own crates; the OWASP CRS the package ships; the Rust standard library and the musl libc linked into the binaries, at the build container's versions |
+| `wafi-image-X.Y.Z.cdx.json` | the same for the container image, both platforms, and the Debian packages of the distroless base image |
+
+The package job checks each package's SBOM against the lock file
+(`sbom.py check`: every linked crate is listed, with the locked version and
+checksum, and nothing else), and CI runs the same on every push
+(`scripts/release/tests/`), so a change that breaks it is seen long before a
+release.
+
+Each is signed as describing its package or the image (an SBOM attestation,
+beside the provenance one):
+
+```bash
+# The attested SBOM of a package, or of the image:
+gh attestation verify wafi-gateway-X.Y.Z-linux-x86_64.tar.gz --repo huangyingting/wafi \
+  --predicate-type https://cyclonedx.org/bom
+gh attestation verify oci://ghcr.io/huangyingting/wafi:X.Y.Z --repo huangyingting/wafi \
+  --predicate-type https://cyclonedx.org/bom
+
+# Is a crate in this release, and at which version?
+jq -r '.components[] | select(.name == "rustls") | .version' wafi-gateway-X.Y.Z-linux-x86_64.cdx.json
+```
+
+With `--format json`, `gh attestation verify` also prints the attested
+document (`.[0].verificationResult.statement.predicate`). Vulnerability
+scanners that read CycloneDX can be pointed at the files.
 
 ## The nightly build: dev-latest
 

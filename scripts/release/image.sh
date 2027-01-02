@@ -8,6 +8,9 @@
 #   scripts/release/image.sh smoke <context dir>
 #       build the image for this machine's architecture, then check a
 #       configuration with it and serve a site through the WAF
+#   scripts/release/image.sh sbom <local image> <package SBOM> <image name> <out>
+#       the software bill of materials of the image built by smoke: the
+#       package's SBOM and the base image's Debian packages (sbom.py image)
 #   scripts/release/image.sh push <context dir> <version> <revision> <image>
 #       build for both architectures and push <image>:<version> and
 #       <image>:latest (docker login done); prints the index's digest
@@ -15,7 +18,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 DOCKERFILE=$ROOT/docker/gateway/Dockerfile
 
-usage() { echo "usage: $0 context <dist> <context> | smoke <context> | push <context> <version> <revision> <image>" >&2; exit 2; }
+usage() { echo "usage: $0 context <dist> <context> | smoke <context> | sbom <local image> <package SBOM> <image name> <out> | push <context> <version> <revision> <image>" >&2; exit 2; }
 
 context() {
   local dist=$1 ctx=$2 pair arch platform files
@@ -73,6 +76,18 @@ EOF
   echo "image smoke: ok"
 }
 
+sbom() {
+  local tag=$1 package=$2 name=$3 out=$4 w id
+  w=$(mktemp -d)
+  # Never started: the argument only satisfies an image without a command.
+  id=$(docker create "$tag" sbom)
+  trap 'docker rm -f "'"$id"'" >/dev/null 2>&1 || true; rm -rf "'"$w"'"' EXIT
+  mkdir -p "$w/var/lib/dpkg" "$w/usr/lib"
+  docker cp "$id:/var/lib/dpkg/status.d" "$w/var/lib/dpkg/status.d"
+  docker cp "$id:/usr/lib/os-release" "$w/usr/lib/os-release"
+  python3 -I "$ROOT/scripts/release/sbom.py" image --package "$package" --rootfs "$w" --name "$name" --out "$out"
+}
+
 push() {
   local ctx=$1 version=$2 revision=$3 image=$4 meta
   if [ ! -f "$ctx/amd64/bin/wafi-gateway" ] || [ ! -f "$ctx/arm64/bin/wafi-gateway" ]; then
@@ -90,6 +105,7 @@ push() {
 case "${1:-}" in
   context) [ $# = 3 ] || usage; context "$2" "$3" ;;
   smoke) [ $# = 2 ] || usage; smoke "$2" ;;
+  sbom) [ $# = 5 ] || usage; sbom "$2" "$3" "$4" "$5" ;;
   push) [ $# = 5 ] || usage; push "$2" "$3" "$4" "$5" ;;
   *) usage ;;
 esac

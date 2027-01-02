@@ -75,6 +75,7 @@ jobs:
       - run: scripts/test/gate.sh fmt clippy
         env:
           OUT: ${{ runner.temp }}/gate
+      # The release's nightly check and its SBOM (scripts/release/).
       - name: Release tooling unit tests
         run: python3 -m unittest discover -s scripts/release/tests -t scripts/release
       - name: The logs
