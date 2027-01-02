@@ -44,7 +44,7 @@ pool.
 | `crates/wafi-llm/src/usage.rs` | usage and cost per caller, shared through Redis |
 | `crates/wafi-llm/src/answer_cache.rs` | exact-match response cache |
 | `crates/wafi-llm/src/sse.rs` | processing of streamed answers |
-| `crates/wafi-llm/src/guard/` | protection: `request.rs` (input), `response.rs` and `stream.rs` (output), `injection_model.rs` (classifier queue), `injection.rs`, `encoded.rs`, `normalize.rs`, `content_safety.rs`, `cross_scan.rs`, `api_shapes.rs` |
+| `crates/wafi-llm/src/guard/` | protection: `request.rs` (input), `response.rs` and `stream.rs` (output), `injection_model.rs` (classifier queue), `injection.rs`, `encoded.rs`, `normalize.rs`, `content_safety.rs`, `cross_scan.rs`, `api_shapes.rs`, `stage.rs` (one direction's detectors), `json_escape.rs` |
 | `crates/wafi-core/src/security/detectors.rs` | personal data and credential detectors |
 | `crates/wafi-classifier/src/` | `tokenizer/`, `model.rs`, `attention.rs`, `packed.rs`, `cpu.rs`, `safetensors.rs` |
 
