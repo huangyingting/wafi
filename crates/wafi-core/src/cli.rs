@@ -889,7 +889,7 @@ pub fn explain(path: PathBuf, host: &str, request_path: &str) -> anyhow::Result<
 }
 
 /// The scope of a request, as the router resolves it: the site of its
-/// host, and the route of its path.
+/// host, and the route of its path (`path` may carry a query).
 fn request_scope(
     sites: &crate::sites::Sites,
     host: &str,
@@ -898,6 +898,7 @@ fn request_scope(
     let host = String::from_utf8_lossy(crate::sites::strip_host_port_bytes(host.as_bytes()))
         .to_ascii_lowercase();
     let site = sites.find_ref(Some(&host))?;
+    let path = path.split_once('?').map_or(path, |(path, _)| path);
     Some(site.scope_of(site.resolve(path)).clone())
 }
 

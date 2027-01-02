@@ -231,6 +231,41 @@ fn check_reports_body_limits_by_route() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn a_query_does_not_change_the_route_a_command_reports() {
+    let dir = temp_dir();
+    let d = dir.display().to_string();
+    std::fs::write(
+        dir.join("security.toml"),
+        "[defaults]\nwaf = { mode = \"block\" }\n\
+         [sites.app.routes.\"/search\"]\nwaf = { mode = \"detect\" }\n",
+    )
+    .unwrap();
+    let config = format!(
+        "[security]\npolicy_file = \"{d}/security.toml\"\n[waf]\n\
+         [[sites]]\nname = \"app\"\nhosts = [\"app.test\"]\nupstreams = [\"http://127.0.0.1:9\"]\n\
+         [[sites.routes]]\npath = \"/search\"\nupstreams = [\"http://127.0.0.1:9\"]\n"
+    );
+    let (ok, out) = check(&dir, &config);
+    assert!(ok, "{out}");
+    let path = "/search?q=1%27%20UNION%20SELECT%20password%20FROM%20users--";
+    for args in [
+        &["waf", "test", "--host", "app.test", "--path", path][..],
+        &["check", "--explain", "app.test", path],
+    ] {
+        let out = Command::new(BIN)
+            .args(args)
+            .args(["--config"])
+            .arg(dir.join("edge.toml"))
+            .output()
+            .unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        assert!(out.contains("/search") && out.contains("detect"), "{out}");
+        assert!(!out.contains("refused with"), "{out}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 struct Running(Child);
 
 impl Drop for Running {
