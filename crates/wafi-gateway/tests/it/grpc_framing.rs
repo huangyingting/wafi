@@ -928,6 +928,8 @@ async fn json_codec_messages_are_judged_as_json_bodies() {
         messages
     };
     let gz = [JSON[0], ("grpc-encoding", b"gzip".as_slice())];
+    // The subtype may follow `;` too.
+    let semicolon: &[(&str, &[u8])] = &[("content-type", b"application/grpc;json")];
     let pause = Duration::from_millis(100);
     // The API protection's mode, the WAF's, and what block answers for an
     // attack and for a message that is not JSON.
@@ -958,6 +960,20 @@ async fn json_codec_messages_are_judged_as_json_bodies() {
                 vec![gzipped.clone()],
                 &gz[..],
                 refused,
+            ),
+            // A blocking WAF reads no JSON under a `;json` parameter.
+            (
+                "a `;json` call",
+                vec![plain.clone()],
+                semicolon,
+                if waf == "block" { "7" } else { "0" },
+            ),
+            ("a `;json` attack", vec![attack.clone()], semicolon, refused),
+            (
+                "not JSON in `;json`",
+                vec![broken.clone()],
+                semicolon,
+                unread,
             ),
             ("not JSON", vec![broken.clone()], JSON, unread),
             (

@@ -1042,7 +1042,8 @@ with `content-type: application/grpc`):
   forwarded.
 * The edge guard checks a call as any request: bans, policy rules, rate
   limits, authentication (`auth`, `forward_auth`), the WAF on its headers
-  and path. Messages are binary (protobuf) or, for `application/grpc+json`,
+  and path. Messages are binary (protobuf) or, for `application/grpc+json`
+  (or `;json`, which a blocking WAF refuses as a content type),
   JSON: with the security policy's `[sites.<name>.api.grpc]` the gateway's
   gRPC inspection reads them (methods, descriptor set, wire limits) and gives
   the text fields of protobuf ones to the WAF (`GRPC_FIELDS`, below under
