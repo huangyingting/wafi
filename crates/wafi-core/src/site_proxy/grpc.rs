@@ -1024,6 +1024,12 @@ pub(super) async fn grpc(
         &mut headers,
     );
     let in_flight = crate::balance::InFlight::new(upstream);
+    // What the guard or the WAF refuses once the answer has begun.
+    let refused = Arc::clone(&streaming_refusal);
+    let refused = move || {
+        let refusal = refused.lock().unwrap().take();
+        refusal.map(|r| (r.grpc_status, r.message))
+    };
     let sent = forward(
         client,
         &url,
@@ -1032,6 +1038,7 @@ pub(super) async fn grpc(
         headers,
         route.max_body_bytes,
         limits,
+        refused,
     )
     .await;
     if let Some((tracer, span)) = span {

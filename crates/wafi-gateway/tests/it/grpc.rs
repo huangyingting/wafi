@@ -545,6 +545,27 @@ async fn calls_hold_a_place_under_the_upstream_limit() {
     assert_eq!(out.status.as_deref(), Some("0"), "{out:?}");
 }
 
+/// A message over the limit after the answer began ends the call with
+/// `RESOURCE_EXHAUSTED` in trailers, without `api.grpc` too.
+#[tokio::test]
+async fn a_later_message_over_the_limit_ends_the_call_with_its_status() {
+    let up = grpc_server(Arc::default()).await;
+    let gw = gateway(SITES, up).await;
+    let big = vec![b'x'; 5000];
+    let out = call(
+        gw.addr,
+        "grpc.test",
+        "/test.Echo/Stream",
+        &[b"a", &big],
+        Duration::from_millis(300),
+        &[],
+    )
+    .await;
+    assert_eq!(out.messages, ["A"]);
+    assert_eq!(out.status.as_deref(), Some("8"), "{out:?}");
+    assert_eq!(out.message.as_deref(), Some("message over 4096 bytes"));
+}
+
 #[tokio::test]
 async fn reports_an_unreachable_upstream() {
     let dead = wafi_http::testing::refusing_addr();

@@ -1084,3 +1084,79 @@ async fn the_api_protection_judges_what_the_wafs_semantic_rules_will_not() {
         }
     }
 }
+
+/// An h2c gRPC upstream that answers (headers) before it reads the request,
+/// records what it gets, and ends the call with status 0.
+async fn eager_upstream(bodies: Arc<Mutex<Vec<Vec<u8>>>>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let bodies = bodies.clone();
+            tokio::spawn(async move {
+                let Ok(mut connection) = h2::server::handshake(socket).await else {
+                    return;
+                };
+                while let Some(Ok((request, mut respond))) = connection.accept().await {
+                    let bodies = bodies.clone();
+                    tokio::spawn(async move {
+                        let head = http1::Response::builder()
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .unwrap();
+                        let Ok(mut send) = respond.send_response(head, false) else {
+                            return;
+                        };
+                        let mut body = request.into_body();
+                        while let Some(Ok(data)) = body.data().await {
+                            let _ = body.flow_control().release_capacity(data.len());
+                            bodies.lock().unwrap().push(data.to_vec());
+                        }
+                        let mut trailers = http1::HeaderMap::new();
+                        trailers.insert("grpc-status", "0".parse().unwrap());
+                        let _ = send.send_trailers(trailers);
+                    });
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// A message refused after the upstream started answering ends the call with
+/// the refusal's status in trailers.
+#[tokio::test]
+async fn a_message_refused_after_the_answer_began_ends_the_call_with_its_status() {
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let up = eager_upstream(bodies.clone()).await;
+    let (gw, _dir) = gateway_with("block", up, "max_message_bytes = 200").await;
+    let clean = frame(0, &message(b"hello"));
+    let mut cut = frame(0, &message(b"cut short"));
+    cut.truncate(8);
+    let pause = Duration::from_millis(200);
+    let all_clean = call_paced(gw, &[clean.clone(), clean.clone()], &[], pause).await;
+    assert_eq!(all_clean.as_deref(), Some("0"));
+    let mut wrong = Vec::new();
+    for (what, bad, status) in [
+        ("an attack", frame(0, &message(SQLI)), "7"),
+        ("what a WAF rule refuses", frame(0, &message(MARKER)), "7"),
+        (
+            "a message over the limit",
+            frame(0, &field(&[b'a'; 300])),
+            "8",
+        ),
+        ("a compressed flag 3", frame(3, &message(b"x")), "3"),
+        ("a message cut short", cut, "3"),
+    ] {
+        let got = call_paced(gw, &[clean.clone(), bad.clone()], &[], pause).await;
+        if got.as_deref() != Some(status) {
+            wrong.push(format!("{what}: {got:?}, expected {status}"));
+        }
+        let reached = bodies.lock().unwrap().concat();
+        if reached.windows(bad.len()).any(|w| w == bad) {
+            wrong.push(format!("{what}: reached the upstream"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

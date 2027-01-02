@@ -1054,8 +1054,10 @@ with `content-type: application/grpc`):
   `grpc-message`), which gRPC clients understand: policy and WAF blocks
   `PERMISSION_DENIED` (7), no or bad credentials `UNAUTHENTICATED` (16),
   rate limits `RESOURCE_EXHAUSTED` (8), an upstream that cannot be reached
-  `UNAVAILABLE` (14), a timeout `DEADLINE_EXCEEDED` (4, below). The request
-  log keeps the HTTP status.
+  `UNAVAILABLE` (14), a timeout `DEADLINE_EXCEEDED` (4, below). A later
+  message of a call refused once the upstream has started answering ends it
+  with the refusal's status in the trailers, and the upstream's stream is
+  reset. The request log keeps the HTTP status.
 * **Timeouts** (`[timeouts]`, a site's or route's `timeouts`) bound calls:
   `connect_ms` to reach the upstream; `first_byte_ms` for the upstream to
   take each message and to answer, not counting the time the client takes to

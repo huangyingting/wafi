@@ -10,7 +10,7 @@ use bytes::Bytes;
 use tokio::time::{Instant, Sleep};
 use wafi_http::Body;
 use wafi_http_types::body::{Body as HttpBody, Frame};
-use wafi_http_types::{HeaderMap, HeaderValue};
+use wafi_http_types::{HeaderMap, header};
 
 use crate::upload::UploadState;
 
@@ -100,7 +100,8 @@ fn client_timeout(headers: &HeaderMap) -> Option<Duration> {
 
 /// The response of a call, ended with `DEADLINE_EXCEEDED` trailers (and the
 /// upstream's stream reset) when its deadline passes or nothing has moved
-/// either way for the idle time.
+/// either way for the idle time, and with the gateway's status when it
+/// refused the request stream under way.
 pub(super) struct Bounded {
     /// None once the call is over.
     inner: Option<Body>,
@@ -110,10 +111,17 @@ pub(super) struct Bounded {
     /// When the upstream last sent something.
     answered: Instant,
     timer: Option<Pin<Box<Sleep>>>,
+    /// The status the gateway refused the request stream with, if it did.
+    refused: Box<dyn Fn() -> Option<(u32, String)> + Send>,
 }
 
 impl Bounded {
-    pub(super) fn new(inner: Body, upload: Arc<UploadState>, limits: &Limits) -> Self {
+    pub(super) fn new(
+        inner: Body,
+        upload: Arc<UploadState>,
+        limits: &Limits,
+        refused: Box<dyn Fn() -> Option<(u32, String)> + Send>,
+    ) -> Self {
         Self {
             inner: Some(inner),
             upload,
@@ -121,6 +129,7 @@ impl Bounded {
             deadline: limits.deadline.map(|d| d.at),
             answered: Instant::now(),
             timer: None,
+            refused,
         }
     }
 
@@ -136,15 +145,12 @@ impl Bounded {
         [idle, deadline].into_iter().flatten().min_by_key(|d| d.0)
     }
 
-    fn cut(&mut self, message: &'static str) -> Frame<Bytes> {
+    fn cut(&mut self, status: u32, message: &str) -> Frame<Bytes> {
         // Dropping the upstream's body resets its stream.
         self.inner = None;
-        let mut trailers = HeaderMap::new();
-        trailers.insert(
-            "grpc-status",
-            HeaderValue::from(super::code::DEADLINE_EXCEEDED),
-        );
-        trailers.insert("grpc-message", HeaderValue::from_static(message));
+        // The trailers of a trailers-only answer are its headers.
+        let mut trailers = std::mem::take(super::error(status, message).headers_mut());
+        trailers.remove(header::CONTENT_TYPE);
         Frame::trailers(trailers)
     }
 }
@@ -163,20 +169,31 @@ impl HttpBody for Bounded {
         };
         // The deadline holds however much the upstream still has to say.
         if !inner.is_end_stream() && this.deadline.is_some_and(|at| Instant::now() >= at) {
-            return Poll::Ready(Some(Ok(this.cut("deadline exceeded"))));
+            let status = super::code::DEADLINE_EXCEEDED;
+            return Poll::Ready(Some(Ok(this.cut(status, "deadline exceeded"))));
         }
         match Pin::new(inner).poll_frame(cx) {
-            Poll::Ready(Some(Ok(frame))) => {
+            Poll::Ready(Some(Ok(frame))) if !frame.is_trailers() => {
                 this.answered = Instant::now();
                 Poll::Ready(Some(Ok(frame)))
             }
-            Poll::Ready(other) => Poll::Ready(other.map(|r| r.map_err(wafi_http::Error::new))),
+            // The upstream's stream ends. Where the gateway ended the
+            // request's, the call's status is the gateway's.
+            Poll::Ready(end) => {
+                if let Some((status, message)) = (this.refused)() {
+                    return Poll::Ready(Some(Ok(this.cut(status, &message))));
+                }
+                // Nothing follows trailers or a failure.
+                this.inner = None;
+                Poll::Ready(end.map(|r| r.map_err(wafi_http::Error::new)))
+            }
             Poll::Pending => loop {
                 let Some((at, message)) = this.due() else {
                     return Poll::Pending;
                 };
                 if Instant::now() >= at {
-                    return Poll::Ready(Some(Ok(this.cut(message))));
+                    let status = super::code::DEADLINE_EXCEEDED;
+                    return Poll::Ready(Some(Ok(this.cut(status, message))));
                 }
                 let timer = this
                     .timer

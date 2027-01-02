@@ -158,6 +158,33 @@ pub fn client_with(tls: rustls::ClientConfig, connect: Duration) -> GrpcClient {
 /// upstream is to be held to have failed.
 pub type Failure = (u32, String, bool);
 
+/// Why the gateway cut a call's request stream short, as the call's status.
+struct Cut {
+    max_message: usize,
+    oversized: Arc<AtomicBool>,
+    /// Set for a gRPC-Web request that is not well formed.
+    malformed: Option<Arc<AtomicBool>>,
+    client_failed: Arc<AtomicBool>,
+}
+
+impl Cut {
+    fn status(&self) -> Option<(u32, String)> {
+        let set = |flag: &AtomicBool| flag.load(Ordering::Relaxed);
+        if set(&self.oversized) {
+            let message = format!("message over {} bytes", self.max_message);
+            Some((code::RESOURCE_EXHAUSTED, message))
+        } else if self.malformed.as_deref().is_some_and(set) {
+            let message = "malformed gRPC-Web request".to_string();
+            Some((code::INVALID_ARGUMENT, message))
+        } else if set(&self.client_failed) {
+            let message = "the request was not received whole".to_string();
+            Some((code::CANCELLED, message))
+        } else {
+            None
+        }
+    }
+}
+
 /// Waiting on the client this long in all is what ends a call that fails.
 const CLIENT_HELD_BACK: Duration = Duration::from_secs(1);
 
@@ -165,9 +192,13 @@ const CLIENT_HELD_BACK: Duration = Duration::from_secs(1);
 const NO_LIMIT: Duration = Duration::from_secs(365 * 24 * 3600);
 
 /// Send `req` to `url` (the upstream's base and the request's path), at
-/// `address` when discovery found it, and stream the answer back. `max_message`: the largest message accepted
-/// from the client. The answer is cut with `DEADLINE_EXCEEDED` when
-/// `limits` run out.
+/// `address` when discovery found it, and stream the answer back.
+/// `max_message`: the largest message accepted from the client. The answer
+/// is cut with `DEADLINE_EXCEEDED` when `limits` run out. A request stream
+/// refused once the answer has begun (a message over the limit, or
+/// `refused`, asked when the upstream's stream ends) ends it with that
+/// status in trailers.
+#[allow(clippy::too_many_arguments)]
 pub async fn forward(
     client: &GrpcClient,
     url: &str,
@@ -176,12 +207,16 @@ pub async fn forward(
     mut headers: HeaderMap,
     max_message: usize,
     limits: Limits,
+    refused: impl Fn() -> Option<(u32, String)> + Send + 'static,
 ) -> Result<Response, Failure> {
     // gRPC needs this hop-by-hop header on every hop.
     headers.insert(header::TE, HeaderValue::from_static("trailers"));
     headers.remove(header::HOST);
     let (parts, body) = req.into_parts();
-    let web = parts.extensions.get::<web::Translated>();
+    let malformed = parts
+        .extensions
+        .get::<web::Translated>()
+        .map(|w| w.malformed.clone());
     let oversized = Arc::new(AtomicBool::new(false));
     let client_failed = Arc::new(AtomicBool::new(false));
     let (body, upload) = Upload::new(MessageLimit {
@@ -194,6 +229,12 @@ pub async fn forward(
         failed: client_failed.clone(),
     });
     let body = Body::new(body);
+    let cut = Cut {
+        max_message,
+        oversized,
+        malformed,
+        client_failed,
+    };
     let mut upstream = wafi_http_types::Request::builder()
         .method(wafi_http_types::Method::POST)
         .uri(url)
@@ -230,24 +271,8 @@ pub async fn forward(
     .map_err(|e| {
         // The client's message, not the upstream, ended it: nothing to
         // hold against the upstream.
-        if oversized.load(Ordering::Relaxed) {
-            (
-                code::RESOURCE_EXHAUSTED,
-                format!("message over {max_message} bytes"),
-                false,
-            )
-        } else if web.is_some_and(|w| w.malformed.load(Ordering::Relaxed)) {
-            (
-                code::INVALID_ARGUMENT,
-                "malformed gRPC-Web request".to_string(),
-                false,
-            )
-        } else if client_failed.load(Ordering::Relaxed) {
-            (
-                code::CANCELLED,
-                "the request was not received whole".to_string(),
-                false,
-            )
+        if let Some((status, message)) = cut.status() {
+            (status, message, false)
         } else {
             // A server ends a call whose messages are slow to come: not
             // a failure to hold against it.
@@ -273,7 +298,8 @@ pub async fn forward(
     }
     let (parts, body) = response.into_parts();
     let body = Body::new(body.map_err(wafi_http::Error::new));
-    let body = Body::new(bounds::Bounded::new(body, upload, &limits));
+    let ended_by = Box::new(move || refused().or_else(|| cut.status()));
+    let body = Body::new(bounds::Bounded::new(body, upload, &limits, ended_by));
     let mut out = Response::from_parts(parts, body);
     // The client's protocol, not the upstream's.
     *out.version_mut() = wafi_http_types::Version::default();
@@ -419,6 +445,7 @@ mod tests {
             HeaderMap::new(),
             1024,
             limits,
+            || None,
         )
         .await
         .map(|r| r.status())
@@ -563,6 +590,7 @@ mod tests {
             HeaderMap::new(),
             1024,
             limits(Duration::from_secs(5)),
+            || None,
         )
         .await
         .map(|r| r.status())
@@ -601,6 +629,7 @@ mod tests {
                 HeaderMap::new(),
                 1024,
                 limits(Duration::from_secs(20)),
+                || None,
             )
             .await
             .map(|r| r.status())
