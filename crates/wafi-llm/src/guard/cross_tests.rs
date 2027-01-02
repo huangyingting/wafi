@@ -790,3 +790,90 @@ fn a_window_of_a_longer_text_joins_at_the_end_it_shares_with_it() {
     assert!(!found(Cut::End, Cut::No));
     assert!(!found(Cut::No, Cut::Start));
 }
+
+/// What a 1 MiB body of many small pieces costs: `--ignored many_pieces`.
+#[tokio::test]
+#[ignore = "a measurement"]
+async fn many_pieces() {
+    let mut rng = Rng(51);
+    let ids: Vec<Value> = (0..150_000)
+        .map(|_| Value::from(rng.below(100_000) as u64))
+        .collect();
+    let words: Vec<Value> = (0..150_000)
+        .map(|_| Value::from(format!("w{}", rng.below(1000))))
+        .collect();
+    let prose = (0..150_000)
+        .map(|_| rng.pick(WORDS))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let bodies = [
+        (
+            "token ids",
+            json!({"model": "m", "prompt": Value::Array(ids.clone())}),
+        ),
+        (
+            "embedding ids",
+            json!({"model": "m", "input": Value::Array(ids)}),
+        ),
+        (
+            "short strings",
+            json!({"model": "m", "prompt": "go", "metadata": Value::Array(words)}),
+        ),
+        ("prose", json!({"model": "m", "prompt": prose})),
+    ];
+    let imds = wafi_http::client::Client::new();
+    for config in [
+        "input = { pii = \"detect\", secrets = \"detect\" }",
+        "input = { pii = \"block\", secrets = \"block\" }",
+    ] {
+        let guard = LlmGuard::compile(&toml::from_str(config).unwrap()).unwrap();
+        for (name, body) in &bodies {
+            let mut body = body.clone();
+            let bytes = wafi_common::json::to_string(&body).unwrap().len();
+            let started = Instant::now();
+            let outcome = guard.inspect_request(&mut body, &imds).await;
+            println!(
+                "PIECES {name}, {bytes} bytes, {config:?}: {:?}, {}",
+                started.elapsed(),
+                match outcome {
+                    Ok(report) => report.findings.join(","),
+                    Err(refused) => refused.reason,
+                }
+            );
+        }
+    }
+}
+
+/// A long run of numbers is read at its ends only, and what stands beside it
+/// is still found: numbers however many cost no more.
+#[test]
+fn a_long_run_of_numbers_is_read_at_its_ends() {
+    let checks = r#"pii = "block"
+secrets = "block""#;
+    let stage = stage(checks, "");
+    // The two halves of a card number, beside either end of the run.
+    let (head, tail) = ("card 4111 11", "11 1111 1111");
+    for at in [1, 40, 99_960, 100_000] {
+        let mut texts: Vec<String> = (0..100_000)
+            .map(|i| (1000 + i % 9000).to_string())
+            .collect();
+        texts.insert(0, head.to_string());
+        texts.push("and then".to_string());
+        texts.insert(at, tail.to_string());
+        if at > 100 {
+            texts.insert(at - 30, head.to_string());
+        }
+        let segments: Vec<(usize, &str)> = texts.iter().map(String::as_str).enumerate().collect();
+        let mut allowance = CrossAllowance::request();
+        let started = Instant::now();
+        let hits = scan_whole(&stage, &segments, &mut allowance);
+        println!("RUN {at}: {:?}", started.elapsed());
+        assert!(!allowance.spent, "{at}");
+        assert!(
+            hits.iter()
+                .any(|(f, m)| f.kind == "credit_card" && *m == super::Mode::Block),
+            "{at}: {:?}",
+            kinds(&hits)
+        );
+    }
+}

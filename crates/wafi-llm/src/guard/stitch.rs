@@ -42,6 +42,8 @@ const OWN_SETS: usize = MAX_SETS / 2;
 /// order are found among texts this near, and the work of pairing texts stays
 /// linear in their number.
 const WINDOW: usize = 128;
+/// Pieces out of order are found among texts this near to each other.
+pub(super) const REACH: usize = WINDOW / 2;
 /// Paths of texts that are each only a number judged per detector in a scan.
 /// Such a path is only ever recorded, so enough are tried to record one where
 /// checksum digits make one in ten a finding, and no more: they must not use
@@ -567,7 +569,7 @@ pub(super) fn stitch<K: PartialEq>(
         if to == segments.len() {
             return true;
         }
-        from += WINDOW / 2;
+        from += REACH;
     }
 }
 

@@ -544,6 +544,28 @@ fn join_runs<K>(segments: &[(&K, &str)], again: &[bool]) -> Vec<Range<usize>> {
         .collect()
 }
 
+/// The segments to read: those with text, but of a long run that are each only
+/// a number (token IDs, a list of readings) only the [`stitch::REACH`] at
+/// either end. That is all that is near enough to anything else to be enforced
+/// with it; what those between add up to among themselves would only be
+/// recorded.
+fn read_of<K>(segments: &[(K, &str, Cut)]) -> Vec<usize> {
+    let mut read = Vec::new();
+    let mut numbers = 0;
+    for (i, (_, text, _)) in segments.iter().enumerate() {
+        if text.is_empty() {
+            continue;
+        }
+        numbers = if only_a_number(text) { numbers + 1 } else { 0 };
+        read.push(i);
+        if numbers > 2 * stitch::REACH {
+            read.remove(read.len() - 1 - stitch::REACH);
+            numbers -= 1;
+        }
+    }
+    read
+}
+
 /// Findings that take in at least two of `segments` with distinct keys `K`,
 /// whatever order they are read in: a secret or personal data split across
 /// fields, messages or a stream's texts.
@@ -574,12 +596,14 @@ pub(super) fn scan_reordered_spans<K: PartialEq + Hash>(
     if stage.is_empty() {
         return Vec::new();
     }
-    let nonempty = |(_, s, _): &&(K, &str, Cut)| !s.is_empty();
-    let reordered = segments[..reordered].iter().filter(nonempty).count();
-    let (segs, cuts): (Vec<(&K, &str)>, Vec<Cut>) = segments
+    let read = read_of(segments);
+    let reordered = read.partition_point(|&i| i < reordered);
+    let (segs, cuts): (Vec<(&K, &str)>, Vec<Cut>) = read
         .iter()
-        .filter(nonempty)
-        .map(|(k, s, cut)| ((k, *s), *cut))
+        .map(|&i| {
+            let (key, text, cut) = &segments[i];
+            ((key, *text), *cut)
+        })
         .unzip();
     if segs.len() < 2 || segs.iter().all(|(k, _)| *k == segs[0].0) {
         return Vec::new();

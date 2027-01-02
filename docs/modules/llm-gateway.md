@@ -635,13 +635,14 @@ Limitations:
   matches from the end of one text into the others, and has the detector confirm
   what completes. Up to four pieces (five among five texts or fewer) are found
   in any order where they lie within 64 texts of each other; pieces in
-  neighbouring texts, in order or backwards, however many. Text that keeps many
-  partial matches alive uses up the scan's allowance (16 MiB for a request or
-  response; for a stream 64 MiB, 2 MiB an event and 8 KiB a byte of text, which
-  also pays for what each scan reads of the texts it holds): where a
-  personal-data or credential check (or a pattern) redacts or blocks, such a
-  request is refused (`cross_segment_scan_limit_exceeded`); where all of them
-  only detect, it passes with the finding recorded; with none nothing is
+  neighbouring texts, in order or backwards, however many. Of a long run of
+  texts that are each only a number (token IDs), the 64 at either end are read.
+  Text that keeps many partial matches alive uses up the scan's allowance (16
+  MiB for a request or response; for a stream 64 MiB, 2 MiB an event and 8 KiB a
+  byte of text, which also pays for what each scan reads of the texts it holds):
+  where a personal-data or credential check (or a pattern) redacts or blocks,
+  such a request is refused (`cross_segment_scan_limit_exceeded`); where all of
+  them only detect, it passes with the finding recorded; with none nothing is
   scanned.
 - A circuit stays open for a fixed time; it does not half-open with a trial
   request.
