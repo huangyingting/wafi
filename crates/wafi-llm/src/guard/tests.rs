@@ -676,19 +676,26 @@ async fn long_texts_are_read_on_the_compute_pool_and_refused_when_it_is_full() {
 
     use crate::validate::Endpoint;
 
-    let pool = ComputePool::new(PoolConfig {
-        threads: 1,
-        max_jobs: 1,
-        ..PoolConfig::default()
-    });
-    let module = pool.module(ModuleConfig {
-        name: "guard",
-        inline_below: 0,
-    });
-    let place = Place {
-        offload: Offload::new(&module, 1, 0),
-        len: 100,
+    let pool = |max_jobs| {
+        let pool = ComputePool::new(PoolConfig {
+            threads: 1,
+            max_jobs,
+            ..PoolConfig::default()
+        });
+        let module = pool.module(ModuleConfig {
+            name: "guard",
+            inline_below: 0,
+        });
+        let place = Place {
+            offload: Offload::new(&module, 1, 0),
+            len: 100,
+        };
+        (pool, module, place)
     };
+    // Room for one read after another: a job's result may arrive before its
+    // place is free again. The pool to fill is new, with one place.
+    let (_roomy, _, room) = pool(0);
+    let (_full, module, full) = pool(1);
     let checks = |mode: &str| {
         Arc::new(guard(&format!(
             "input = {{ pii = \"{mode}\" }}\noutput = {{ pii = \"{mode}\" }}"
@@ -699,19 +706,19 @@ async fn long_texts_are_read_on_the_compute_pool_and_refused_when_it_is_full() {
     let prompt = json!({"messages": [{"role": "user", "content": "mail bob@example.com"}]});
     let answer = json!({"choices": [{"index": 0, "finish_reason": "stop",
         "message": {"role": "assistant", "content": "mail bob@example.com"}}]});
-    let read = async |g: &Arc<LlmGuard>| {
+    let read = async |g: &Arc<LlmGuard>, place: &Place| {
         let (mut sent, mut got) = (prompt.clone(), answer.clone());
         let on_the_way = g
-            .inspect_api_request_at(&place, Endpoint::Chat, &mut sent, &imds, "")
+            .inspect_api_request_at(place, Endpoint::Chat, &mut sent, &imds, "")
             .await;
         let back = g
-            .inspect_api_answer_at(&place, Endpoint::Chat, &mut got, &imds)
+            .inspect_api_answer_at(place, Endpoint::Chat, &mut got, &imds)
             .await
             .unwrap();
         (on_the_way, sent, back, got)
     };
 
-    let (on_the_way, sent, back, got) = read(&redacting).await;
+    let (on_the_way, sent, back, got) = read(&redacting, &room).await;
     assert_eq!(on_the_way.unwrap().findings, ["redact:email"]);
     assert_eq!(back.unwrap().findings, ["redact:email"]);
     assert_eq!(sent["messages"][0]["content"], "mail [REDACTED:email]");
@@ -723,20 +730,26 @@ async fn long_texts_are_read_on_the_compute_pool_and_refused_when_it_is_full() {
     // Fill the pool: jobs that wait to be released, past its bound.
     let (release, held) = mpsc::channel::<()>();
     let held = Arc::new(Mutex::new(held));
-    let holders: Vec<_> = (1..=4)
-        .map(|key| {
-            let (module, held) = (module.clone(), held.clone());
-            let job = Job::new(move || {
-                held.lock().unwrap().recv().ok();
-            });
-            tokio::spawn(async move { module.run(job.key(key)).await })
-        })
-        .collect();
+    let (started, running) = tokio::sync::oneshot::channel();
+    let hold = |key, started: Option<tokio::sync::oneshot::Sender<()>>| {
+        let (module, held) = (module.clone(), held.clone());
+        let job = Job::new(move || {
+            if let Some(started) = started {
+                let _ = started.send(());
+            }
+            held.lock().unwrap().recv().ok();
+        });
+        tokio::spawn(async move { module.run(job.key(key)).await })
+    };
+    // The first runs before the others arrive, so that none takes its place.
+    let mut holders = vec![hold(1, Some(started))];
+    running.await.unwrap();
+    holders.extend((2..=4).map(|key| hold(key, None)));
     for _ in 0..8 {
         tokio::task::yield_now().await;
     }
     let shed = std::time::Duration::from_secs(10);
-    let (on_the_way, sent, back, got) = tokio::time::timeout(shed, read(&redacting))
+    let (on_the_way, sent, back, got) = tokio::time::timeout(shed, read(&redacting, &full))
         .await
         .expect("refused, not queued");
     let refused = on_the_way.unwrap_err();
@@ -744,7 +757,7 @@ async fn long_texts_are_read_on_the_compute_pool_and_refused_when_it_is_full() {
     assert_eq!(refused.report.findings, ["block:inspection_busy"]);
     assert!(back.is_err());
     assert_eq!((sent, got), (prompt.clone(), answer.clone()));
-    let (on_the_way, sent, back, got) = tokio::time::timeout(shed, read(&detecting))
+    let (on_the_way, sent, back, got) = tokio::time::timeout(shed, read(&detecting, &full))
         .await
         .expect("passed, not queued");
     assert_eq!(on_the_way.unwrap().findings, ["detect:inspection_busy"]);
