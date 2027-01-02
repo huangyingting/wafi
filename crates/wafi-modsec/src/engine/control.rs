@@ -986,6 +986,7 @@ impl TransactionControls {
     /// Checked before the per-variable filter so the common case -- no
     /// exclusions at all -- costs one comparison rather than a scan per
     /// variable.
+    #[inline]
     pub fn has_target_removals(&self, rule_id: Option<&str>) -> bool {
         match rule_id {
             Some(id) => self.removed_targets.iter().any(|(r, _)| r == id),

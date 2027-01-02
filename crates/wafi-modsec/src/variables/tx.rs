@@ -247,6 +247,7 @@ impl TxCollection {
 
     /// Visit the shared keys selected at load, then matching local keys. A
     /// deleted and reinserted shared key lives at its new position in data.
+    #[inline]
     pub(crate) fn iter_prepared_regex<'a, 'r>(
         &'a self,
         pattern: &'r KeyRegex,

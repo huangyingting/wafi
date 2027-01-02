@@ -1092,6 +1092,7 @@ impl Transaction {
 
     /// [`matched_rules`](Self::matched_rules) from index `from` on, without
     /// building that list (a refusal asks only for a few of them).
+    #[inline]
     pub fn matched_rule_ids(&self, from: usize) -> impl Iterator<Item = &str> {
         self.matched_rules.ids(&self.ruleset).skip(from)
     }
