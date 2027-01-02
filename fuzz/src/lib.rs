@@ -47,6 +47,18 @@ impl AsyncRead for Chunks<'_> {
     }
 }
 
+impl wafi_core::proxy_proto::Peek for Chunks<'_> {
+    fn poll_peek(
+        &mut self,
+        _: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<usize>> {
+        let n = self.data.len().min(self.chunk).min(buf.remaining());
+        buf.put_slice(&self.data[..n]);
+        Poll::Ready(Ok(n))
+    }
+}
+
 /// `f` run to completion on this thread's runtime.
 pub fn block_on<F: std::future::Future>(f: F) -> F::Output {
     thread_local! {

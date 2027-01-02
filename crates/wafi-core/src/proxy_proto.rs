@@ -1,16 +1,19 @@
 //! Strict, zero-over-read PROXY Protocol v1 & v2 inbound header parser.
 //!
-//! Reads the exact wire header bytes via `read_exact` (never over-reading a
-//! single byte past the end of the header and never busy-spinning on partial
-//! fragments). Any subsequent application bytes (e.g. a TLS `ClientHello` for
-//! SNI passthrough, PostgreSQL `SSLRequest`, or SSH banner) remain untouched
-//! in the kernel socket buffer so downstream peekers and TLS acceptors work
-//! seamlessly without needing an extra buffering wrapper.
+//! Reads the exact wire header bytes (never a byte past the end of the header
+//! and never busy-spinning on partial fragments): a version 2 header states
+//! its length, and a version 1 line's end is looked for in what the socket
+//! holds before it is read. Any subsequent application bytes (e.g. a TLS
+//! `ClientHello` for SNI passthrough, PostgreSQL `SSLRequest`, or SSH banner)
+//! remain untouched in the kernel socket buffer so downstream peekers and TLS
+//! acceptors work seamlessly without needing an extra buffering wrapper.
 
+use std::future::poll_fn;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::task::{Context as TaskContext, Poll};
 
 use anyhow::{Context, bail};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
 /// 12-byte PROXY protocol v2 binary signature (`\r\n\r\n\0\r\nQUIT\n`).
 const V2_SIG: [u8; 12] = *b"\r\n\r\n\0\r\nQUIT\n";
@@ -36,10 +39,31 @@ pub enum ProxyHeader {
     Local,
 }
 
+/// A stream whose next bytes can be looked at before they are read.
+pub trait Peek: AsyncRead + Unpin {
+    /// Copy what can be read next into `buf` without reading it; 0 at the
+    /// end of the stream.
+    fn poll_peek(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<usize>>;
+}
+
+impl Peek for tokio::net::TcpStream {
+    fn poll_peek(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<usize>> {
+        tokio::net::TcpStream::poll_peek(self, cx, buf)
+    }
+}
+
 /// Read and validate one PROXY protocol v1 or v2 header from `stream` without
 /// consuming a single byte past the end of the header or spinning on partial
 /// TCP fragments.
-pub async fn read_header<S: AsyncRead + Unpin>(stream: &mut S) -> anyhow::Result<ProxyHeader> {
+pub async fn read_header<S: Peek>(stream: &mut S) -> anyhow::Result<ProxyHeader> {
     let mut first = [0u8; 1];
     match stream.read_exact(&mut first).await {
         Ok(_) => {}
@@ -87,15 +111,30 @@ pub async fn read_header<S: AsyncRead + Unpin>(stream: &mut S) -> anyhow::Result
             if &line[..6] != b"PROXY " {
                 bail!("invalid PROXY v1 signature");
             }
+            // What has arrived is looked at, and read up to the line's end at
+            // most.
             let mut len = 6usize;
             while len < V1_MAX_LEN {
-                let b = stream
-                    .read_u8()
+                let seen = poll_fn(|cx| {
+                    let mut room = ReadBuf::new(&mut line[len..]);
+                    stream.poll_peek(cx, &mut room)
+                })
+                .await
+                .context("reading PROXY v1 header line")?;
+                if seen == 0 {
+                    bail!("connection closed inside the PROXY v1 header");
+                }
+                // The CR may be the last byte already read.
+                let end = (len - 1..len + seen - 1)
+                    .find(|&i| line[i] == b'\r' && line[i + 1] == b'\n')
+                    .map(|i| i + 2);
+                let upto = end.unwrap_or(len + seen);
+                stream
+                    .read_exact(&mut line[len..upto])
                     .await
                     .context("reading PROXY v1 header line")?;
-                line[len] = b;
-                len += 1;
-                if len >= 2 && line[len - 2] == b'\r' && line[len - 1] == b'\n' {
+                len = upto;
+                if end.is_some() {
                     return parse_v1(&line[..len]);
                 }
             }
@@ -329,6 +368,78 @@ mod tests {
             assert_eq!(&read, b"SSH-2.0-OpenSSH_9.6\r\n");
             client_task.await.unwrap();
         }
+    }
+
+    /// Bytes at hand, at most `chunk` a call, counting the calls.
+    struct Counted<'a> {
+        data: &'a [u8],
+        chunk: usize,
+        calls: usize,
+    }
+
+    impl AsyncRead for Counted<'_> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let n = std::task::ready!(self.poll_peek(cx, buf))?;
+            let data = self.data;
+            self.data = &data[n..];
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Peek for Counted<'_> {
+        fn poll_peek(
+            &mut self,
+            _: &mut TaskContext<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<usize>> {
+            let n = self.data.len().min(self.chunk).min(buf.remaining());
+            buf.put_slice(&self.data[..n]);
+            self.calls += 1;
+            Poll::Ready(Ok(n))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_v1_line_is_read_in_chunks_and_not_past_its_end() {
+        let header = b"PROXY TCP6 2001:db8::1 2001:db8::2 55555 443\r\n";
+        let mut sent = header.to_vec();
+        sent.extend_from_slice(b"\r\nafter");
+        let parsed = parse_v1(header).unwrap();
+        for chunk in [1, 2, 3, 5, 16, header.len() - 1, 200] {
+            let mut stream = Counted {
+                data: &sent,
+                chunk,
+                calls: 0,
+            };
+            assert_eq!(read_header(&mut stream).await.unwrap(), parsed, "{chunk}");
+            assert_eq!(stream.data, b"\r\nafter", "{chunk}");
+            // The first byte, the prefix, then a look and a read a chunk.
+            let chunks = header.len().div_ceil(chunk);
+            assert!(stream.calls <= 2 * chunks + 6, "{chunk}: {}", stream.calls);
+            if chunk >= header.len() {
+                assert_eq!(stream.calls, 4);
+            }
+        }
+        for broken in [&header[..20], b"PROXY TCP4 ".as_slice()] {
+            let mut stream = Counted {
+                data: broken,
+                chunk: 200,
+                calls: 0,
+            };
+            assert!(read_header(&mut stream).await.is_err());
+        }
+        let endless = [&b"PROXY "[..], &[b'x'; 200]].concat();
+        let mut stream = Counted {
+            data: &endless,
+            chunk: 200,
+            calls: 0,
+        };
+        assert!(read_header(&mut stream).await.is_err());
+        assert_eq!(stream.data.len(), endless.len() - V1_MAX_LEN);
     }
 
     #[tokio::test]
