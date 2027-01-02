@@ -37,7 +37,7 @@ layer-4 TCP and UDP proxies. The design rules behind the layering are in
 | `crates/wafi-http/src/limits.rs`, `error.rs` | shared limits and refusal kinds |
 | `crates/wafi-http/src/server/` | `h1.rs`, `h2.rs` and `h2/`, `h3.rs`, `stall.rs` |
 | `crates/wafi-http/src/client/` | upstream drivers (`h1.rs`, `h2/`) and a small general client (`mod.rs`) |
-| `crates/wafi-http/src/router.rs`, `ws.rs`, `sse.rs`, `url.rs` | router, WebSocket, server-sent events, URL parsing |
+| `crates/wafi-http/src/router.rs` (and `router/`), `ws.rs`, `sse.rs`, `url.rs` | router, WebSocket, server-sent events, URL parsing |
 | `crates/wafi-http/src/priority.rs`, `early_hints.rs`, `buf.rs`, `simd.rs` | priorities, 103 responses, connection buffers, byte scanning |
 | `crates/wafi-core/src/edge.rs`, `edge/` | public TCP listener: admission, protocol selection, idle sweep, drain, port 80 redirect |
 | `crates/wafi-core/src/http3.rs` | HTTP/3 listener on UDP |
@@ -338,8 +338,9 @@ read, and are given back while a connection is idle.
 ### Router
 
 `router.rs` matches method and path patterns (literal segments, parameters,
-a final catch-all) with the most specific pattern first, and offers typed
-extractors and middleware. It serves the admin API, the health listener and
+a final catch-all; `router/pattern.rs`) with the most specific pattern first,
+and offers typed extractors, responses (`router/response.rs`) and middleware
+(`router/middleware.rs`). It serves the admin API, the health listener and
 the parts of the public path that need it.
 
 ### WebSocket
