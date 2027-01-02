@@ -7,6 +7,35 @@ form. How a release is made, and how the section of a new version is
 drafted from the commits and edited, is in
 [docs/development/releases.md](docs/development/releases.md).
 
+## [0.2.3] - 2027-01-02
+
+A security release: everyone running 0.2.2 or earlier should upgrade. No
+configuration change is required.
+
+### Changed behaviour
+
+- Where `api.grpc` blocks, it judges every message of a call itself, the first
+  ones too, whether the WAF is off, only detects or also blocks. WAF
+  exclusions, `rule_actions` and `semantic.block_at` do not lift what it
+  refuses, so a call that passed before can now be refused.
+- Rule statistics, security events and API protection's tables keep paths,
+  hosts and names cut to a bounded length. API discovery does not record a
+  call whose path template is over 1 KiB (it counts in `not_recorded`) and
+  does not keep header, content-type or field names over 256 bytes.
+- WAF exclusion suggestions are offered only for a name an exclusion reads
+  literally, and name the variable a rule's log data names with a macro
+  (`found within %{...}`), never `TX`.
+
+### Security
+
+- A remote client could make the gateway keep far more memory than it sent,
+  through what is kept of requests that match a rule.
+- With `api.grpc` blocking and the WAF off or only detecting, the first
+  messages of a gRPC call were not judged.
+- A client's parameter name could widen a suggested WAF exclusion.
+- A value a client sent could choose the variable a suggested WAF exclusion
+  names, up to every argument.
+
 ## [0.2.2] - 2027-01-02
 
 A security release: everyone running 0.2.1 or earlier should upgrade. No

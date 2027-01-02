@@ -597,6 +597,9 @@ impl SensitiveDataScanner {
             return None;
         }
         let now = wafi_common::util::unix_now() as u64;
+        // Both are the client's, and the baselines are kept.
+        let method = &method[..method.floor_char_boundary(32)];
+        let path_template = &path_template[..path_template.floor_char_boundary(512)];
         let key = format!("{} {}", method.to_ascii_uppercase(), path_template);
         if !self.baselines.contains_key(&key) && self.baselines.len() >= 4_096 {
             // Evict the lowest-sample / oldest baseline entry so scanner noise
@@ -1193,5 +1196,28 @@ fn walk_json(
             path.truncate(base_len);
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_baseline_is_kept_under_a_short_name() {
+        let scanner = SensitiveDataScanner::compile(SensitiveDataConfig {
+            excessive_data: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let long = "x".repeat(20_000);
+        scanner.observe_record_count(&long, &format!("/{long}"), "a", 1);
+        assert_eq!(scanner.baselines.len(), 1);
+        assert!(
+            scanner
+                .baselines
+                .iter()
+                .all(|e| e.key().len() <= 32 + 1 + 512)
+        );
     }
 }

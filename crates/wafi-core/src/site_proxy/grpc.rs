@@ -51,8 +51,9 @@ pub(super) async fn grpc(
     let streaming_refusal: Arc<std::sync::Mutex<Option<crate::api::GrpcRefusal>>> =
         Arc::new(std::sync::Mutex::new(None));
     // The values of the frames read before forwarding go to the WAF's body
-    // phase (`GRPC_FIELDS`) when it is still to run; the guard judges the
-    // frames that stream after it, and all of them otherwise.
+    // phase (`GRPC_FIELDS`) when it is still to run. The guard judges the
+    // frames that stream after it, all of them otherwise, and all of them
+    // where it blocks.
     let waf_takes_values = waf.is_some()
         && req
             .extensions()
@@ -274,31 +275,27 @@ pub(super) async fn grpc(
                                 if buf.len() == frame_wire {
                                     let frame = buf.split_to(frame_wire).freeze();
                                     let mut read = None;
-                                    let inspected = if waf_takes_values || !semantic {
-                                        grpc_guard
-                                            .extract_single_frame(
-                                                &req_path,
-                                                enc.as_deref(),
-                                                (compressed, &frame[5..]),
-                                                &mut frames_inspected,
-                                                &mut fields_decoded,
-                                            )
-                                            .map(|report| {
+                                    // In block, every message is judged
+                                    // here, whatever the WAF does with it.
+                                    let judge = block || semantic && !waf_takes_values;
+                                    let inspected = grpc_guard
+                                        .extract_single_frame(
+                                            &req_path,
+                                            enc.as_deref(),
+                                            (compressed, &frame[5..]),
+                                            &mut frames_inspected,
+                                            &mut fields_decoded,
+                                        )
+                                        .and_then(|report| {
+                                            if !judge {
                                                 read = Some(report);
-                                                None
-                                            })
-                                    } else {
-                                        grpc_guard
-                                            .inspect_single_frame(
-                                                &req_path,
-                                                enc.as_deref(),
-                                                compressed,
-                                                &frame[5..],
-                                                &mut frames_inspected,
-                                                &mut fields_decoded,
-                                            )
-                                            .map(|(_, notice)| notice)
-                                    };
+                                                return Ok(None);
+                                            }
+                                            if waf_takes_values {
+                                                read = Some(report.clone());
+                                            }
+                                            grpc_guard.judge(report).map(|(_, notice)| notice)
+                                        });
                                     let (refusal, notice) = match inspected {
                                         Ok(notice) => (notice, true),
                                         Err(refusal) => (Some(refusal), false),

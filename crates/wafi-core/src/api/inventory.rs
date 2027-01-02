@@ -15,6 +15,12 @@ use super::contract::{ContractDeviation, DeviationKind, Spec};
 use super::shapes::{Shapes, body_strings, contract_line};
 use super::{MiniHll, SensitiveFieldHit};
 
+/// The longest path template and method an endpoint is recorded under, and
+/// the longest name or path kept of it (a header, content type or field).
+const MAX_TEMPLATE: usize = 1024;
+const MAX_METHOD: usize = 32;
+const MAX_NAME: usize = 256;
+
 /// Whether `s` is a canonical hyphenated UUID (`8-4-4-4-12` hex).
 pub(crate) fn is_uuid(s: &str) -> bool {
     let b = s.as_bytes();
@@ -347,7 +353,7 @@ impl EndpointLifecycle {
 /// What clients called (`ContractLearner` + Discovery Inventory).
 pub struct Inventory {
     endpoints: ShardedMap<(String, String), Endpoint>,
-    /// Calls not recorded (the inventory was full).
+    /// Calls not recorded (the inventory was full, or the path too long).
     overflow: AtomicU64,
     /// Unix timestamp when this inventory started collecting.
     started_at: AtomicU64,
@@ -421,6 +427,10 @@ impl Inventory {
             return None;
         }
         let tpl = template(path);
+        if tpl.len() > MAX_TEMPLATE || method.len() > MAX_METHOD {
+            self.overflow.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
         let key = (method.to_ascii_uppercase(), tpl.clone());
         if !self.endpoints.contains_key(&key) && self.endpoints.len() >= max {
             let once = self
@@ -512,7 +522,7 @@ impl Inventory {
                 break;
             }
             let h = hdr.to_ascii_lowercase();
-            if is_notable_api_header(&h) {
+            if h.len() <= MAX_NAME && is_notable_api_header(&h) {
                 entry.headers.insert(h);
             }
         }
@@ -525,7 +535,7 @@ impl Inventory {
                 .unwrap_or(ct)
                 .trim()
                 .to_ascii_lowercase();
-            if !ct.is_empty() {
+            if !ct.is_empty() && ct.len() <= MAX_NAME {
                 entry.content_types.insert(ct);
             }
         }
@@ -562,6 +572,8 @@ impl Inventory {
             return;
         }
         if let Some(fields) = login_fields(json, body)
+            && fields.0.len() <= MAX_NAME
+            && fields.1.as_ref().is_none_or(|name| name.len() <= MAX_NAME)
             && let Some(mut entry) = self.endpoints.get_mut(&key)
         {
             entry.login_fields = Some(fields);
@@ -595,6 +607,9 @@ impl Inventory {
             return;
         }
         let tpl = template(path);
+        if tpl.len() > MAX_TEMPLATE || method.len() > MAX_METHOD {
+            return;
+        }
         let key = (method.to_ascii_uppercase(), tpl);
         if matches!(status, 404 | 405 | 501) && !self.endpoints.contains_key(&key) {
             return;
@@ -609,7 +624,8 @@ impl Inventory {
         }
         entry.last = now;
         for h in hits {
-            let fkey = (h.path.clone(), h.kind.clone());
+            let path = &h.path[..h.path.floor_char_boundary(MAX_NAME)];
+            let fkey = (path.to_string(), h.kind.clone());
             if entry.sensitive_fields.contains_key(&fkey) || entry.sensitive_fields.len() < 64 {
                 *entry.sensitive_fields.entry(fkey).or_insert(0) += 1;
             }
@@ -1223,6 +1239,52 @@ mod tests {
 
     /// Two sources share one of the HLL's 64 registers about 1 time in 64;
     /// the exact `top_sources` keeps the count right for up to five.
+    #[test]
+    fn long_text_from_clients_is_not_kept() {
+        let inventory = Inventory::default();
+        let long = "x".repeat(20_000);
+        let hit = SensitiveFieldHit {
+            path: format!("$.{long}"),
+            kind: "email".into(),
+            class: "pii",
+        };
+        inventory.record_detailed(
+            8,
+            "POST",
+            "/a",
+            &format!("{long}=1"),
+            Some(&long),
+            &[format!("x-{long}")],
+            None,
+            true,
+            200,
+            0,
+        );
+        inventory.observe_login_fields(
+            "POST",
+            "/a",
+            true,
+            format!("{{\"{long}\": {{\"password\": \"p\"}}}}").as_bytes(),
+        );
+        inventory.record_sensitive_fields(8, "POST", "/a", std::slice::from_ref(&hit));
+        inventory.record(8, "GET", &format!("/{long}"), "", None, 200);
+        inventory.record_sensitive_fields(8, "GET", &format!("/{long}"), &[hit]);
+        inventory.record(8, &long, "/b", "", None, 200);
+
+        assert_eq!(inventory.endpoints.len(), 1);
+        let entry = inventory.endpoints.iter().next().unwrap();
+        assert!(entry.params.iter().all(|p| p.len() <= MAX_NAME));
+        assert!(entry.headers.is_empty() && entry.content_types.is_empty());
+        assert!(entry.login_fields.is_none());
+        assert!(
+            entry
+                .sensitive_fields
+                .keys()
+                .all(|(p, _)| p.len() <= MAX_NAME)
+        );
+        assert_eq!(inventory.overflow.load(Ordering::Relaxed), 2);
+    }
+
     #[test]
     fn two_sources_are_never_counted_as_one() {
         for i in 0..=255u8 {

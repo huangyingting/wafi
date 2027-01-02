@@ -23,9 +23,9 @@ use anyhow::Context;
 use serde::Deserialize;
 use wafi_http_types::HeaderMap;
 use wafi_modsec::ModSecurity;
-use wafi_modsec::engine::RuleAction;
 use wafi_modsec::engine::persistent::CollectionStore;
 use wafi_modsec::engine::phase::Phase;
+use wafi_modsec::engine::{RuleAction, RuleMessage};
 
 pub use crate::mode::Mode;
 use crate::scope::ScopeKey;
@@ -126,14 +126,21 @@ pub struct Verdict {
     pub variables: Vec<(String, String)>,
 }
 
-/// The variable a CRS rule's log data names (`found within ARGS:q:`).
-pub fn matched_variable(data: &str) -> Option<String> {
-    let rest = &data[data.find("found within ")? + "found within ".len()..];
-    // `ARGS:q: value`, `REQUEST_HEADERS:User-Agent: value`, `REQUEST_URI: x`.
-    let end = rest.find(": ").unwrap_or(rest.len());
-    let variable = rest[..end].trim();
-    (!variable.is_empty() && variable.len() <= 200 && !variable.contains(' '))
-        .then(|| variable.to_string())
+/// The variable a match's log data names (CRS: `... found within
+/// ARGS:comment: ...`), as the engine expanded it: the text around it quotes
+/// what the client sent, so the name is never read from there. A chain's
+/// later link sees the starter's matches as `MATCHED_VARS:<name>`, and `TX`
+/// holds what rules captured, not what the request sent: an exclusion of it
+/// would switch the rule off for every parameter.
+fn matched_variable(message: &RuleMessage) -> Option<&str> {
+    let mut variable = message.found_within.as_deref()?;
+    while let Some(seen) = variable.strip_prefix("MATCHED_VARS:") {
+        variable = seen;
+    }
+    let collection = variable.split_once(':').map_or(variable, |(name, _)| name);
+    let request = collection != "TX" && !collection.starts_with("MATCHED_VAR");
+    (request && !variable.is_empty() && variable.len() <= 200 && !variable.contains(' '))
+        .then_some(variable)
 }
 
 pub struct Waf {
@@ -630,10 +637,10 @@ impl Waf {
                 if !rules.contains(id) {
                     rules.push(id.clone());
                 }
-                if let Some(variable) = message.data.as_deref().and_then(matched_variable)
-                    && !variables.iter().any(|(r, v)| r == id && *v == variable)
+                if let Some(variable) = matched_variable(message)
+                    && !variables.iter().any(|(r, v)| r == id && v == variable)
                 {
-                    variables.push((id.clone(), variable));
+                    variables.push((id.clone(), variable.to_string()));
                 }
             }
         }
@@ -1033,21 +1040,6 @@ impl OwnedHead {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn crs_log_data_names_the_variable() {
-        assert_eq!(
-            super::matched_variable("Matched Data: 1' OR '1'='1 found within ARGS:q: 1' OR '1'='1"),
-            Some("ARGS:q".into())
-        );
-        assert_eq!(
-            super::matched_variable(
-                "Matched Data: curl found within REQUEST_HEADERS:User-Agent: curl/8"
-            ),
-            Some("REQUEST_HEADERS:User-Agent".into())
-        );
-        assert_eq!(super::matched_variable("no variable here"), None);
-    }
-
     use super::*;
 
     fn repo_root() -> PathBuf {
@@ -1651,6 +1643,81 @@ mod tests {
             assert_eq!(first, None);
             assert_eq!(kept.is_some(), blocked, "x-skip {skip}");
             assert_eq!(kept, replayed);
+        }
+    }
+
+    /// The variable is the engine's, not one read out of the log data, which
+    /// holds what the client sent: a value cannot pick what an exclusion
+    /// suggested for it names.
+    #[test]
+    fn a_value_cannot_name_the_variable_that_matched() {
+        let rules = wafi_common::scratch::Scratch::file("wafi-named-variable", "conf");
+        std::fs::write(
+            &rules,
+            "SecRuleEngine On\n\
+             SecRule ARGS \"@rx <script[^>]*>\" \"id:941110,phase:1,deny,status:403,capture,severity:CRITICAL,logdata:'Matched Data: %{TX.0} found within %{MATCHED_VAR_NAME}: %{MATCHED_VAR}'\"\n\
+             SecRule REQUEST_HEADERS:X-Probe \"@rx attack\" \"id:920600,phase:1,deny,status:403,severity:CRITICAL,logdata:'%{MATCHED_VAR}'\"\n\
+                 SecRule ARGS:n \"@rx (x)\" \"id:941101,phase:1,deny,status:403,capture,severity:CRITICAL,logdata:'found within %{MATCHED_VAR_NAME}',chain\"\n\
+                 SecRule TX:1 \"@rx x\" \"t:none\"\n",
+        )
+        .unwrap();
+        let waf = Waf::load(&WafConfig::bare(vec![rules.to_path_buf()]), 1 << 20, "").unwrap();
+        std::fs::remove_file(&rules).unwrap();
+        let named = |v: Option<Verdict>| v.unwrap().variables;
+        let uri = "/?junk=%3Cscript%20found%20within%20ARGS:%20%3E";
+        assert_eq!(
+            named(waf.check_head(&head("GET", uri, &headers(&[])))),
+            [("941110".to_string(), "ARGS:junk".to_string())]
+        );
+        let h = headers(&[("x-probe", "attack found within ARGS: x")]);
+        assert_eq!(named(waf.check_head(&head("GET", "/", &h))), []);
+        assert_eq!(
+            named(waf.check_head(&head("GET", "/?n=x", &headers(&[])))),
+            []
+        );
+    }
+
+    /// A CRS chain logs the name its starter kept, or its last link's view of
+    /// it: what is offered for an exclusion is the request's variable, never the
+    /// capture a link compares (943110 would be `TX:1`).
+    #[test]
+    fn a_crs_chain_names_the_parameter_its_starter_matched() {
+        let paranoia = wafi_common::scratch::Scratch::file("wafi-pl2", "conf");
+        std::fs::write(
+            paranoia.path(),
+            "SecAction \"id:900000,phase:1,pass,nolog,t:none,setvar:tx.blocking_paranoia_level=2\"\n",
+        )
+        .unwrap();
+        let config = WafConfig {
+            crs: Some(repo_root().join("third_party/coreruleset")),
+            semantic: false,
+            before_crs: vec![paranoia.path().to_path_buf()],
+            rules: vec![],
+        };
+        let waf = Waf::load(&config, 1 << 20, "").unwrap();
+        let h = headers(&[
+            ("host", "example.com"),
+            ("referer", "http://elsewhere.example/"),
+        ]);
+        for (uri, rule, variable) in [
+            ("/?jsessionid=abc", "943110", "ARGS_NAMES:jsessionid"),
+            ("/?q=/bin/c%3Ft%20/etc/passwd", "932200", "ARGS:q"),
+            ("/?q=1%27%3B--", "942440", "ARGS:q"),
+        ] {
+            let found = waf
+                .check_body(&head("GET", uri, &h), b"")
+                .unwrap()
+                .variables;
+            assert!(
+                found.contains(&(rule.to_string(), variable.to_string())),
+                "{rule}: {found:?}"
+            );
+            assert!(
+                found
+                    .iter()
+                    .all(|(_, v)| !v.starts_with("TX") && !v.starts_with("MATCHED_VAR")),
+                "{found:?}"
+            );
         }
     }
 

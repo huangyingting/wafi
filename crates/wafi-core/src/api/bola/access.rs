@@ -53,6 +53,16 @@ pub(crate) type IssuedKeys = [Option<(u64, u64)>; 3];
 /// as naming an unissued one.
 pub(super) const MAX_REQUIRED_IDS: usize = 256;
 
+/// The longest resource and method an access is counted under: the trackers
+/// keep them per caller, and both are the client's.
+const MAX_RESOURCE: usize = 512;
+const MAX_METHOD: usize = 32;
+
+fn bounded_resource(mut resource: String) -> String {
+    resource.truncate(resource.floor_char_boundary(MAX_RESOURCE));
+    resource
+}
+
 /// The IDs a request names that the session must have been issued.
 #[derive(Default)]
 pub(super) struct Required {
@@ -419,7 +429,7 @@ pub fn extract_object_access(
     principal_id: Option<&str>,
     extra_query_params: &[String],
 ) -> Option<ObjectAccess> {
-    let method_up = method.to_ascii_uppercase();
+    let method_up = method[..method.floor_char_boundary(MAX_METHOD)].to_ascii_uppercase();
     // Canonicalize trailing slashes so `/v1/orders/123` and `/v1/orders/123/`
     // map to the exact same BOLA resource bucket.
     let trimmed_path = if path.len() > 1 {
@@ -570,7 +580,7 @@ pub fn extract_object_access(
     }
     if !hash_parts.is_empty() {
         return Some(ObjectAccess {
-            resource: built_template,
+            resource: bounded_resource(built_template),
             method: method_up,
             slot_name: "id".to_string(),
             id_hash: keyed_hash(&hash_parts),
@@ -615,7 +625,7 @@ pub fn extract_object_access(
                 let id_hash_alt = keyed_hash_alt(&hash_parts);
                 let cluster_id_hash = cluster_hash(&hash_parts);
                 return Some(ObjectAccess {
-                    resource: format!("{base}?{norm}={{{norm}}}"),
+                    resource: bounded_resource(format!("{base}?{norm}={{{norm}}}")),
                     method: method_up,
                     slot_name: norm,
                     id_hash,

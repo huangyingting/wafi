@@ -207,6 +207,11 @@ pub struct RuleMessage {
     pub msg: Option<String>,
     /// `logdata`, expanded.
     pub data: Option<String>,
+    /// What the macro after `found within ` in the `logdata` expanded to:
+    /// the variable the rule says its match was in (CRS: `MATCHED_VAR_NAME`,
+    /// or the name a chain's starter kept in `TX`). `data` quotes what the
+    /// client sent, so the name is read from here.
+    pub found_within: Option<String>,
     /// `severity`.
     pub severity: Option<u8>,
     /// `ver`.
@@ -329,6 +334,7 @@ mod tests {
         let m = super::RuleMessage {
             rule_id: Some("932300".into()),
             rev: None,
+            found_within: None,
             msg: Some("say \"hi\"\u{1}".into()),
             data: Some("\r\nMAIL\u{1}\\\"\u{e9}".into()),
             severity: Some(2),
@@ -352,6 +358,7 @@ mod tests {
             rule_id: Some("1".into()),
             rev: None,
             msg: None,
+            found_within: None,
             data: Some("a".repeat(250)),
             severity: None,
             ver: None,

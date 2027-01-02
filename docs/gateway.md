@@ -4430,7 +4430,10 @@ written as clients send the paths. Below, `api.bola` and the like stand for
 - **Discovery (`discover = true`)**: records the endpoints clients call as
   method and path templates (`/orders/{id}`; `{uuid}`, `{hex}` and
   `{token}` segments are recognised), with the types of their parameters,
-  leaving out the 404, 405 and 501 answers scanners cause. It sorts every
+  leaving out the 404, 405 and 501 answers scanners cause. A call whose
+  path template is over 1 KiB is not recorded (it counts in
+  `not_recorded`), and header, content-type and field names over 256 bytes
+  are not kept. It sorts every
   endpoint into one of four states against the contract:
   `documented_active` (described and called), `drifted` (called otherwise
   than described), `shadow` (called, not described) and `zombie`
@@ -4531,10 +4534,12 @@ written as clients send the paths. Below, `api.bola` and the like stand for
   most 100 a second. (A rule on `GRPC_FIELDS` with a `%{...}` operand or a
   lookup operator such as `@rbl` gives every message the body phase.) What
   later messages match without being refused is reported once per set of
-  rules (at most 64 for a call). Messages that stream after the first are
-  also judged by the guard itself with the semantic engine: a finding is
-  refused per `api.grpc`'s `mode`, an incomplete inspection is a detect-mode
-  notice (`grpc.semantic_incomplete`).
+  rules (at most 64 for a call). The guard itself also judges messages with
+  the semantic engine: those that stream after the first and, where
+  `api.grpc`'s `mode` is `block`, every message, whatever `waf.mode`,
+  `semantic` and the rule settings say of the WAF. A finding is refused per
+  `api.grpc`'s `mode`, an incomplete inspection is a detect-mode notice
+  (`grpc.semantic_incomplete`).
 - **Per-deviation modes (`api.policy`)**: each kind of contract deviation
   can have its own mode (`off`, `detect` or `block`): `unknown_endpoint`,
   `deprecated_or_zombie`, `auth_violation`, `bfla_scope_violation`,
@@ -4864,7 +4869,8 @@ credentials in a minute is answered 429 until the minute is over.
 minute (at most 50 distinct values of each kind per site and minute, the
 rest as `(other)`) and a sample of up to 20 events a minute, chosen at
 random (at most 20,000 events or 32 MiB). A restart starts over; the audit
-log and its exporters keep every event. The same numbers are served by
+log and its exporters keep every event. An event's `detail` is cut to
+4 KiB, and its `host` and `method` to 512 bytes. The same numbers are served by
 `GET /admin/v1/security/analytics?hours=&site=` and
 `GET /admin/v1/security/events?sampled=true`.
 
@@ -4919,9 +4925,11 @@ are the host's to set, in the file.
 
 **False positives.** Every WAF and policy rule that matches is counted:
 blocked or detected, sites, paths, the variables CRS rules matched, sample
-request IDs (`GET /admin/v1/security/rules/stats`). Hits grouped by rule,
+request IDs (`GET /admin/v1/security/rules/stats`). Paths, hosts and
+variable names are kept cut to 256 bytes. Hits grouped by rule,
 site, path and variable become exclusions to publish
-(`GET /admin/v1/security/waf/suggestions?site=...`, each with its TOML). A
+(`GET /admin/v1/security/waf/suggestions?site=...`, each with its TOML);
+only a variable an exclusion target reads as that one name is offered. A
 rule tried as `dry_run = true` is turned on with
 `POST /admin/v1/security/rules/{name}/promote` (a new version, the rest of
 the file untouched).

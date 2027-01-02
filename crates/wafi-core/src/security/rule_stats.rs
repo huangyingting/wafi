@@ -14,6 +14,13 @@ use wafi_common::sharded::ShardedMap;
 
 const KEEP: usize = 20;
 const SAMPLES: usize = 5;
+/// Places kept per rule, and paths kept per place.
+const PLACES: usize = 4 * KEEP;
+const PLACE_PATHS: usize = 3;
+/// Bytes kept of a text the client chose (a path, a variable, the host of a
+/// request no site took). With the counts here a rule holds under 150 KB
+/// whatever is sent, and the rules are the policy's, not the client's.
+const MAX_TEXT: usize = 256;
 
 /// Where a variable matched: site, route (empty for none), variable.
 type Place = (String, String, String);
@@ -32,10 +39,14 @@ struct Entry {
     samples: VecDeque<String>,
 }
 
-fn count(map: &mut BTreeMap<String, u64>, key: &str) {
+fn clip(text: &str) -> &str {
+    &text[..text.floor_char_boundary(MAX_TEXT)]
+}
+
+fn count(map: &mut BTreeMap<String, u64>, key: &str, keep: usize) {
     if let Some(n) = map.get_mut(key) {
         *n += 1;
-    } else if map.len() < KEEP {
+    } else if map.len() < keep {
         map.insert(key.to_string(), 1);
     }
 }
@@ -72,8 +83,9 @@ impl RuleStats {
     /// Count a hit of a rule (`kind`: waf, rule).
     pub fn record(&self, kind: &str, rule: &str, hit: &Hit<'_>) {
         // The console shows the paths: without their session IDs.
-        let path = super::audit::redacted_path(hit.path);
-        let path = path.as_ref();
+        let path = super::audit::redacted_path(clip(hit.path));
+        let path = clip(&path);
+        let site = clip(hit.site);
         let mut e = self
             .rules
             .entry((kind.to_string(), rule.to_string()))
@@ -85,19 +97,20 @@ impl RuleStats {
             e.detected += 1;
         }
         e.last = wafi_common::util::unix_now() as u64;
-        count(&mut e.sites, hit.site);
-        count(&mut e.paths, path);
+        count(&mut e.sites, site, KEEP);
+        count(&mut e.paths, path, KEEP);
         for variable in hit.variables {
-            count(&mut e.variables, variable);
+            let variable = clip(variable);
+            count(&mut e.variables, variable, KEEP);
             let place = (
-                hit.site.to_string(),
+                site.to_string(),
                 hit.route.unwrap_or_default().to_string(),
                 variable.to_string(),
             );
             if let Some((n, paths)) = e.places.get_mut(&place) {
                 *n += 1;
-                count(paths, path);
-            } else if e.places.len() < KEEP * 4 {
+                count(paths, path, PLACE_PATHS);
+            } else if e.places.len() < PLACES {
                 e.places
                     .insert(place, (1, BTreeMap::from([(path.to_string(), 1)])));
             }
@@ -149,9 +162,11 @@ impl RuleStats {
             }
             for ((s, route, variable), (n, paths)) in &v.places {
                 // A name the client chose that no exclusion can name (a
-                // quote, a space) is not offered, nor written into TOML.
+                // quote, a space), or that one would read as more than that
+                // name (`/.*/`), is not offered, nor written into TOML.
                 if site.is_some_and(|wanted| wanted != s)
                     || super::waf_tuning::target(variable).is_err()
+                    || !super::waf_tuning::names_one_key(variable)
                 {
                     continue;
                 }
@@ -239,11 +254,60 @@ mod tests {
         stats.record(
             "waf",
             "942100",
-            &hit(&["ARGS:q", "ARGS:a\"\nmode=\"off", "ARGS:with space"]),
+            &hit(&[
+                "ARGS:q",
+                "ARGS:a\"\nmode=\"off",
+                "ARGS:with space",
+                // The engine reads these as more, or other, than the name.
+                "ARGS:/.*/",
+                "REQUEST_COOKIES:/./",
+                "ARGS:'q'",
+                "ARGS:'/.*/'",
+            ]),
         );
         let suggestions = stats.suggestions(None);
         assert_eq!(suggestions.len(), 1);
         assert_eq!(suggestions[0]["variable"], "ARGS:q");
+    }
+
+    #[test]
+    fn a_flood_of_long_names_and_paths_leaves_little() {
+        let stats = RuleStats::default();
+        for i in 0..2_000 {
+            let path = format!("/{i}/{}", "\u{e9}".repeat(15_000));
+            let site = format!("{}.{}", i % 40, "h".repeat(8_000));
+            let variable = format!("ARGS:{}{}", i % 80, "n".repeat(8_000));
+            stats.record(
+                "waf",
+                "942100",
+                &Hit {
+                    site: &site,
+                    route: None,
+                    path: &path,
+                    blocked: true,
+                    request_id: "req_0123456789abcdef",
+                    variables: &[&variable],
+                },
+            );
+        }
+        let text = |map: &BTreeMap<String, u64>| map.keys().map(String::capacity).sum::<usize>();
+        let held: usize = stats
+            .rules
+            .iter()
+            .map(|e| {
+                let places: usize = e
+                    .places
+                    .iter()
+                    .map(|((site, route, variable), (_, paths))| {
+                        site.capacity() + route.capacity() + variable.capacity() + text(paths)
+                    })
+                    .sum();
+                let samples: usize = e.samples.iter().map(String::capacity).sum();
+                text(&e.sites) + text(&e.paths) + text(&e.variables) + places + samples
+            })
+            .sum();
+        assert!(held < 128 << 10, "{held}");
+        assert_eq!(stats.list()["rules"][0]["hits"], 2_000);
     }
 
     #[test]

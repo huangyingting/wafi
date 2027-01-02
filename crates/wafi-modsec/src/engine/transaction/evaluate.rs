@@ -731,6 +731,10 @@ impl Transaction {
                         rule: acting_at,
                         msg,
                         data,
+                        found_within: prepared
+                            .logdata
+                            .as_deref()
+                            .and_then(|logdata| self.expand_found_within(logdata)),
                     };
                     self.messages.push(record, &self.ruleset);
                 }

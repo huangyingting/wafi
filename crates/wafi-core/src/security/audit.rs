@@ -44,7 +44,7 @@ const URL_HEADERS: &[&str] = &[
 const REDACTION: &str = "[redacted]";
 const MAX_VALUE: usize = 512;
 const MAX_HEADERS: usize = 64;
-/// Longest `detail` searched by `[security.redact]` patterns; more is cut.
+/// Longest `detail` of a recorded event; more is cut.
 const MAX_DETAIL: usize = 4096;
 const MAX_REDACT_NAMES: usize = 64;
 const MAX_REDACT_PATTERNS: usize = 32;
@@ -341,7 +341,6 @@ impl Redactor {
             self.scrub(agent);
         }
         if let Some(detail) = &mut event.detail {
-            detail.truncate(detail.floor_char_boundary(MAX_DETAIL));
             self.scrub(detail);
         }
     }
@@ -509,6 +508,14 @@ fn clip(s: &str) -> String {
 fn clip_owned(mut s: String) -> String {
     s.truncate(s.floor_char_boundary(MAX_VALUE));
     s
+}
+
+/// Cut `s` to `max` bytes and give back the rest: a kept event holds it.
+fn cut(s: &mut String, max: usize) {
+    if s.len() > max {
+        s.truncate(s.floor_char_boundary(max));
+        s.shrink_to_fit();
+    }
 }
 
 // The event's path, query and URL headers: clipped first, which bounds the
@@ -759,6 +766,12 @@ impl AuditLog {
 
     /// Record `event`: the copy the console and the writer keep.
     pub fn record(&self, mut event: SecurityEvent) -> Arc<SecurityEvent> {
+        // What the client can make long and `new` does not clip.
+        cut(&mut event.host, MAX_VALUE);
+        cut(&mut event.method, MAX_VALUE);
+        if let Some(detail) = &mut event.detail {
+            cut(detail, MAX_DETAIL);
+        }
         if let Some(redactor) = &self.redactor {
             redactor.apply(&mut event);
         }
@@ -905,6 +918,18 @@ mod tests {
         assert_eq!(event.headers["x-multi"], "a, b");
         assert!(event.headers["x-long"].len() <= MAX_VALUE);
         assert_eq!(event.query.as_deref(), Some("user=x"));
+    }
+
+    #[test]
+    fn a_recorded_event_holds_little_of_what_the_client_sent() {
+        let audit = AuditLog::disabled(counter());
+        let mut sent = event("/", &HeaderMap::new()).detail("é".repeat(1 << 20));
+        sent.host = "h".repeat(1 << 16);
+        sent.method = "M".repeat(1 << 16);
+        let held = audit.record(sent);
+        assert!(held.detail.as_ref().unwrap().capacity() <= MAX_DETAIL);
+        assert!(held.host.capacity() <= MAX_VALUE);
+        assert!(held.method.capacity() <= MAX_VALUE);
     }
 
     fn event(uri: &str, headers: &HeaderMap) -> SecurityEvent {
