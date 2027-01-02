@@ -120,6 +120,11 @@ which backends are ready or draining through its
 any orchestrator can use. Running several gateways that share state is in
 [high-availability.md](docs/architecture/high-availability.md).
 
+## Security
+
+Report vulnerabilities privately, never as public issues:
+[SECURITY.md](SECURITY.md) says how, and which versions get security fixes.
+
 ## Where to read next
 
 | To ... | Read |

@@ -38,6 +38,7 @@ flowchart TB
 
 | Document | What it covers |
 | --- | --- |
+| [../SECURITY.md](../SECURITY.md) | Reporting a vulnerability privately, which versions get security fixes |
 | [security/model.md](security/model.md) | Threats and controls: where each protection sits on a request's path and what it decides |
 | [security/practices.md](security/practices.md) | The rules for security work, each with the defect that taught it |
 | [security/findings.md](security/findings.md) | The register of security findings and the review log |
