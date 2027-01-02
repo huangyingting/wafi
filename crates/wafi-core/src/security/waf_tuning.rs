@@ -287,7 +287,7 @@ fn conditions(methods: &[String], ips: &[String]) -> anyhow::Result<Vec<(&'stati
     Ok(out)
 }
 
-fn target(spec: &str) -> anyhow::Result<&str> {
+pub(super) fn target(spec: &str) -> anyhow::Result<&str> {
     ensure!(
         !spec.is_empty()
             && spec
