@@ -58,6 +58,7 @@ const RETAIN_STEPS: usize = 1 << 12;
 
 /// Whether the values of `variable` are stored in the request or the
 /// response, unchanged while a phase runs.
+#[inline]
 pub(crate) fn holds_request_data(variable: VariableName) -> bool {
     use VariableName::*;
     matches!(

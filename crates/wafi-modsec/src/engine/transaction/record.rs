@@ -41,6 +41,7 @@ pub(in crate::engine) trait Record: Clone {
 
 impl Records<RuleAt> {
     /// The matched rules' ids in order, without publishing them.
+    #[inline]
     pub(super) fn ids<'a>(&'a self, ruleset: &'a CompiledRuleset) -> impl Iterator<Item = &'a str> {
         let published = self.published.get();
         let pending = published.is_none().then_some(&self.pending);

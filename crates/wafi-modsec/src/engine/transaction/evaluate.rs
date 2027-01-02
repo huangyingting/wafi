@@ -966,8 +966,10 @@ impl Transaction {
     ///
     /// Inlined into the loop over a phase's rules: preparing the initial
     /// state at load calls it too, and a second caller would otherwise make
-    /// it a function of its own on the request path.
-    #[inline]
+    /// it a function of its own on the request path (a plain `#[inline]` is
+    /// no longer followed for a function this size: about 6,000 instructions
+    /// per CRS request).
+    #[inline(always)]
     pub(super) fn evaluate_rule(
         &self,
         rule: &CompiledRule,
