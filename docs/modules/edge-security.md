@@ -611,6 +611,13 @@ was:
 One read from a client counts at most 16 inspector refusals. UDP refusals are
 only recorded: a datagram's source address may be forged.
 
+Recorded with no signal or strike: a connection turned away because the
+listener is full (`max_connections`; over `max_connections_per_ip` still
+counts), an SSH client silent until the banner timeout, and what the server did
+(`bad_upstream_frame`, an unsafe session setting of its own). A client gone
+before it said anything is not recorded. A Redis or MongoDB error that judged
+no credentials is no failed login.
+
 ### Failure behaviour
 
 | If this fails | The gateway |
