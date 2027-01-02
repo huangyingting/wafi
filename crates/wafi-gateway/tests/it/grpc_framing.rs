@@ -921,6 +921,7 @@ async fn json_codec_messages_are_judged_as_json_bodies() {
     for (api, waf, refused, unread) in [
         ("detect", "block", "7", "7"),
         ("block", "block", "7", "3"),
+        ("block", "off", "7", "3"),
         ("detect", "detect", "0", "0"),
     ] {
         let bodies = Arc::new(Mutex::new(Vec::new()));
@@ -994,5 +995,49 @@ async fn a_long_text_that_reads_as_protobuf_is_judged_as_text() {
             call(gw, std::slice::from_ref(&bad), &[]).await.as_deref(),
             Some("7")
         );
+    }
+}
+
+/// With the WAF off, the API protection judges every message itself, those
+/// read before the call is forwarded too, per its mode.
+#[tokio::test]
+async fn without_a_waf_the_api_protection_judges_every_message() {
+    let clean = frame(0, &message(b"hello"));
+    let attack = frame(0, &message(SQLI));
+    let gzipped = frame(1, &gzip(&message(SQLI)));
+    let mut together = clean.repeat(3);
+    together.extend_from_slice(&attack);
+    let gz: Vec<(&str, &[u8])> = vec![("grpc-encoding", b"gzip")];
+    let pause = Duration::from_millis(100);
+    for (api, status) in [("block", "7"), ("detect", "0")] {
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let up = upstream(bodies.clone()).await;
+        let (gw, dir) = gateway_split(api, "off", up, "").await;
+        assert_eq!(
+            call(gw, std::slice::from_ref(&clean), &[]).await.as_deref(),
+            Some("0")
+        );
+        for (what, chunks, headers) in [
+            ("the first message", vec![attack.clone()], vec![]),
+            ("among the first", vec![together.clone()], vec![]),
+            ("compressed", vec![gzipped.clone()], gz.clone()),
+            ("a later one", vec![clean.clone(), attack.clone()], vec![]),
+        ] {
+            let got = call_paced(gw, &chunks, &headers, pause).await;
+            assert_eq!(got.as_deref(), Some(status), "{api}: {what}");
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let reached = bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b.windows(SQLI.len()).any(|w| w == SQLI));
+        assert_eq!(reached, api == "detect", "{api}");
+        let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap_or_default();
+        let events = audit
+            .lines()
+            .filter(|l| l.contains("grpc.semantic."))
+            .count();
+        assert_eq!(events, 4, "{api}: {audit}");
     }
 }

@@ -74,8 +74,6 @@ pub(super) async fn grpc(
     if waf_takes_values {
         req.extensions_mut().insert(Reported::default());
     }
-    // Values are judged semantically only with the WAF's semantic rules on.
-    let semantic = waf.is_some_and(|(w, _)| w.semantic);
     // The JSON codec's messages: read as JSON by the guard, and judged by the
     // WAF as JSON request bodies.
     let json = crate::grpc::is_json(req.headers());
@@ -300,7 +298,7 @@ pub(super) async fn grpc(
                                             &mut fields_decoded,
                                         )
                                         .and_then(|report| {
-                                            if waf_takes_values || !semantic {
+                                            if waf_takes_values {
                                                 read = Some(report);
                                                 Ok(None)
                                             } else {

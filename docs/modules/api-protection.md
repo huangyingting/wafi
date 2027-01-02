@@ -552,7 +552,8 @@ Needs `grpc = true` on the site. The guard checks the method path
 size, depth, field count, string and repeated lengths. With a `descriptor_set`
 (a compiled `.pb` file) it also refuses unknown methods and fields and wrong
 wire types. Without one it finds text fields by their UTF-8. Extracted text is
-given to the WAF (`GRPC_FIELDS`) and to the guard's own semantic check.
+given to the WAF (`GRPC_FIELDS`) and to the guard's own semantic check, which
+with the WAF off judges every message.
 
 Defaults: 256 KiB per message, 16 levels, 512 fields, 64 KiB per string,
 `reject_unknown_fields` and `allow_compressed` on (gzip only, with a size
