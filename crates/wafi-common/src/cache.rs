@@ -510,6 +510,20 @@ impl<K: Hash + Eq + Clone, V: Clone> Cache<K, V> {
         drop(expired);
     }
 
+    /// Drop `key`'s entry, if any. (`retain` walks the whole map.)
+    pub fn remove<Q>(&self, key: &Q)
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let hash = self.hash(key);
+        let shard = self.shard_of(hash);
+        let mut slab = self.write(shard);
+        let removed = slab.find(hash, key).map(|i| self.take(&mut slab, i));
+        drop(slab);
+        drop(removed);
+    }
+
     /// The total weight the map may hold, from now on; what is over it goes
     /// with the next insertions.
     pub fn set_capacity(&self, capacity: u64) {
@@ -1036,6 +1050,36 @@ mod tests {
         lru.clear();
         assert!(lru.is_empty());
         assert_eq!(lru.weight(), 0);
+    }
+
+    #[test]
+    fn remove_drops_one_entry_without_looking_at_the_others() {
+        static COMPARED: AtomicUsize = AtomicUsize::new(0);
+        #[derive(Clone, Eq)]
+        struct Counted(u32);
+        impl Hash for Counted {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.0.hash(state);
+            }
+        }
+        impl PartialEq for Counted {
+            fn eq(&self, other: &Self) -> bool {
+                COMPARED.fetch_add(1, Relaxed);
+                self.0 == other.0
+            }
+        }
+        let map: Cache<Counted, u32> = Cache::with_shards(20_000, 4);
+        for n in 0..10_000 {
+            map.insert(Counted(n), n, 1, None);
+        }
+        COMPARED.store(0, Relaxed);
+        map.remove(&Counted(5_000));
+        map.remove(&Counted(20_000));
+        // Only an entry of the same hash is compared.
+        assert_eq!(COMPARED.load(Relaxed), 1);
+        assert_eq!((map.len(), map.weight()), (9_999, 9_999));
+        assert_eq!(map.get(&Counted(5_000)), None);
+        assert_eq!(map.get(&Counted(5_001)), Some(5_001));
     }
 
     /// Entries used again outlive a scan of entries used once (which

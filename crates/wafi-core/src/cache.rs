@@ -445,7 +445,7 @@ impl Cache {
         let mut variants: Vec<Arc<Entry>> = existing.0.as_ref().clone();
         variants.retain(|e| e.vary != vary);
         if variants.is_empty() {
-            self.entries.retain(|k, _| k != key);
+            self.entries.remove(key);
         } else {
             let ttl = variants.iter().map(|e| e.retention()).max();
             let weight = variants.iter().map(|e| e.weight()).sum();
