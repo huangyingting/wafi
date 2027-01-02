@@ -1,24 +1,3 @@
-#[test]
-fn crs_log_data_names_the_variable() {
-    assert_eq!(
-        super::matched_variable("Matched Data: 1' OR '1'='1 found within ARGS:q: 1' OR '1'='1"),
-        Some("ARGS:q".into())
-    );
-    assert_eq!(
-        super::matched_variable(
-            "Matched Data: curl found within REQUEST_HEADERS:User-Agent: curl/8"
-        ),
-        Some("REQUEST_HEADERS:User-Agent".into())
-    );
-    // A client's name, spaces and all; not prose.
-    assert_eq!(
-        super::matched_variable("Matched Data: x found within ARGS:my field<b>: x"),
-        Some("ARGS:my field<b>".into())
-    );
-    assert_eq!(super::matched_variable("found within the body: x"), None);
-    assert_eq!(super::matched_variable("no variable here"), None);
-}
-
 use super::*;
 
 fn repo_root() -> PathBuf {
@@ -641,6 +620,43 @@ fn a_phase_one_rule_removal_carries_into_the_body_phase() {
         assert_eq!(kept.is_some(), blocked, "x-skip {skip}");
         assert_eq!(kept, replayed);
     }
+}
+
+/// The variable is the engine's, not one read out of the log data, which
+/// holds what the client sent: a value cannot pick what an exclusion
+/// suggested for it names.
+#[test]
+fn a_value_cannot_name_the_variable_that_matched() {
+    let rules = wafi_common::scratch::Scratch::file("wafi-named-variable", "conf");
+    std::fs::write(
+        &rules,
+        "SecRuleEngine On\n\
+         SecRule ARGS \"@rx <script[^>]*>\" \"id:941110,phase:1,deny,status:403,capture,severity:CRITICAL,logdata:'Matched Data: %{TX.0} found within %{MATCHED_VAR_NAME}: %{MATCHED_VAR}'\"\n\
+         SecRule REQUEST_HEADERS:X-Probe \"@rx attack\" \"id:920600,phase:1,deny,status:403,severity:CRITICAL,logdata:'%{MATCHED_VAR}'\"\n",
+    )
+    .unwrap();
+    let waf = Waf::load(&WafConfig::bare(vec![rules.to_path_buf()]), 1 << 20, "").unwrap();
+    std::fs::remove_file(&rules).unwrap();
+    let named = |v: Option<Verdict>| v.unwrap().variables;
+    let uri = "/?junk=%3Cscript%20found%20within%20ARGS:%20%3E";
+    assert_eq!(
+        named(waf.check_head(&head("GET", uri, &headers(&[])))),
+        [("941110".to_string(), "ARGS:junk".to_string())]
+    );
+    // A client's name, spaces and all.
+    assert_eq!(
+        named(waf.check_head(&head(
+            "GET",
+            "/?my%20field%3Cb%3E=%3Cscript%3E",
+            &headers(&[])
+        ))),
+        [("941110".to_string(), "ARGS:my field<b>".to_string())]
+    );
+    let h = headers(&[("x-probe", "attack found within ARGS: x")]);
+    assert_eq!(
+        named(waf.check_head(&head("GET", "/", &h))),
+        [("920600".to_string(), "REQUEST_HEADERS:X-Probe".to_string())]
+    );
 }
 
 /// A search the backtracking matcher gives up on refuses the request, in

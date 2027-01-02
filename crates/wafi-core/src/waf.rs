@@ -23,9 +23,9 @@ use anyhow::Context;
 use serde::Deserialize;
 use wafi_http_types::HeaderMap;
 use wafi_modsec::ModSecurity;
-use wafi_modsec::engine::RuleAction;
 use wafi_modsec::engine::persistent::CollectionStore;
 use wafi_modsec::engine::phase::Phase;
+use wafi_modsec::engine::{RuleAction, RuleMessage};
 
 pub use crate::mode::Mode;
 use crate::scope::ScopeKey;
@@ -186,20 +186,16 @@ impl std::fmt::Display for Finding {
     }
 }
 
-/// The variable a CRS rule's log data names (`found within ARGS:q:`).
-pub fn matched_variable(data: &str) -> Option<String> {
-    let rest = &data[data.find("found within ")? + "found within ".len()..];
-    // `ARGS:q: value`, `REQUEST_HEADERS:User-Agent: value`, `REQUEST_URI: x`.
-    let end = rest.find(": ").unwrap_or(rest.len());
-    let variable = rest[..end].trim_end();
-    // A collection's name, then a key the client may have named with
-    // anything; a long one is cut.
-    let collection = variable.split_once(':').map_or(variable, |(c, _)| c);
-    let named = !collection.is_empty()
-        && collection
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b == b'_');
-    named.then(|| variable[..variable.floor_char_boundary(200)].to_string())
+/// The variable of a match whose log data says where it was (CRS: `... found
+/// within ARGS:comment: ...`). The name is the engine's: the text quotes what
+/// the client sent, so the name is never read from it. A client may have
+/// named it with anything; a long one is cut.
+fn matched_variable(message: &RuleMessage) -> Option<&str> {
+    if !message.data.as_deref()?.contains("found within ") {
+        return None;
+    }
+    let variable = message.matched_var_name.as_deref()?;
+    (!variable.is_empty()).then(|| &variable[..variable.floor_char_boundary(200)])
 }
 
 pub struct Waf {
@@ -733,10 +729,10 @@ impl Waf {
                 if !rules.contains(id) {
                     rules.push(id.clone());
                 }
-                if let Some(variable) = message.data.as_deref().and_then(matched_variable)
-                    && !variables.iter().any(|(r, v)| r == id && *v == variable)
+                if let Some(variable) = matched_variable(message)
+                    && !variables.iter().any(|(r, v)| r == id && v == variable)
                 {
-                    variables.push((id.clone(), variable));
+                    variables.push((id.clone(), variable.to_string()));
                 }
             }
         }
