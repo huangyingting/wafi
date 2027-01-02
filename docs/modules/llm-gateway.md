@@ -34,7 +34,8 @@ pool.
 | Path | Content |
 | --- | --- |
 | `crates/wafi-llm/src/lib.rs` | module registration, API routes, admin routes, CLI (`guard`) |
-| `crates/wafi-llm/src/proxy.rs` | the request path: checks, admission, forwarding, streaming |
+| `crates/wafi-llm/src/proxy.rs` | the request path: checks, admission, forwarding |
+| `crates/wafi-llm/src/proxy/stream.rs` | how a streamed answer reaches the client |
 | `crates/wafi-llm/src/config.rs` | `gateway.toml` keys |
 | `crates/wafi-llm/src/validate.rs`, `responses.rs` | what a request may contain, per endpoint |
 | `crates/wafi-llm/src/limits.rs`, `quota.rs` | per-caller quotas; their shared buckets in Redis |
