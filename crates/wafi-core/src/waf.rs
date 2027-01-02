@@ -23,9 +23,9 @@ use anyhow::Context;
 use serde::Deserialize;
 use wafi_http_types::HeaderMap;
 use wafi_modsec::ModSecurity;
-use wafi_modsec::engine::RuleAction;
 use wafi_modsec::engine::persistent::CollectionStore;
 use wafi_modsec::engine::phase::Phase;
+use wafi_modsec::engine::{RuleAction, RuleMessage};
 
 pub use crate::mode::Mode;
 use crate::scope::ScopeKey;
@@ -126,14 +126,15 @@ pub struct Verdict {
     pub variables: Vec<(String, String)>,
 }
 
-/// The variable a CRS rule's log data names (`found within ARGS:q:`).
-pub fn matched_variable(data: &str) -> Option<String> {
-    let rest = &data[data.find("found within ")? + "found within ".len()..];
-    // `ARGS:q: value`, `REQUEST_HEADERS:User-Agent: value`, `REQUEST_URI: x`.
-    let end = rest.find(": ").unwrap_or(rest.len());
-    let variable = rest[..end].trim();
-    (!variable.is_empty() && variable.len() <= 200 && !variable.contains(' '))
-        .then(|| variable.to_string())
+/// The variable of a match whose log data says where it was (CRS: `... found
+/// within ARGS:comment: ...`). The name is the engine's: the text quotes what
+/// the client sent, so the name is never read from it.
+fn matched_variable(message: &RuleMessage) -> Option<&str> {
+    if !message.data.as_deref()?.contains("found within ") {
+        return None;
+    }
+    let variable = message.matched_var_name.as_deref()?;
+    (!variable.is_empty() && variable.len() <= 200 && !variable.contains(' ')).then_some(variable)
 }
 
 pub struct Waf {
@@ -630,10 +631,10 @@ impl Waf {
                 if !rules.contains(id) {
                     rules.push(id.clone());
                 }
-                if let Some(variable) = message.data.as_deref().and_then(matched_variable)
-                    && !variables.iter().any(|(r, v)| r == id && *v == variable)
+                if let Some(variable) = matched_variable(message)
+                    && !variables.iter().any(|(r, v)| r == id && v == variable)
                 {
-                    variables.push((id.clone(), variable));
+                    variables.push((id.clone(), variable.to_string()));
                 }
             }
         }
@@ -1033,21 +1034,6 @@ impl OwnedHead {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn crs_log_data_names_the_variable() {
-        assert_eq!(
-            super::matched_variable("Matched Data: 1' OR '1'='1 found within ARGS:q: 1' OR '1'='1"),
-            Some("ARGS:q".into())
-        );
-        assert_eq!(
-            super::matched_variable(
-                "Matched Data: curl found within REQUEST_HEADERS:User-Agent: curl/8"
-            ),
-            Some("REQUEST_HEADERS:User-Agent".into())
-        );
-        assert_eq!(super::matched_variable("no variable here"), None);
-    }
-
     use super::*;
 
     fn repo_root() -> PathBuf {
@@ -1652,6 +1638,34 @@ mod tests {
             assert_eq!(kept.is_some(), blocked, "x-skip {skip}");
             assert_eq!(kept, replayed);
         }
+    }
+
+    /// The variable is the engine's, not one read out of the log data, which
+    /// holds what the client sent: a value cannot pick what an exclusion
+    /// suggested for it names.
+    #[test]
+    fn a_value_cannot_name_the_variable_that_matched() {
+        let rules = wafi_common::scratch::Scratch::file("wafi-named-variable", "conf");
+        std::fs::write(
+            &rules,
+            "SecRuleEngine On\n\
+             SecRule ARGS \"@rx <script[^>]*>\" \"id:941110,phase:1,deny,status:403,capture,severity:CRITICAL,logdata:'Matched Data: %{TX.0} found within %{MATCHED_VAR_NAME}: %{MATCHED_VAR}'\"\n\
+             SecRule REQUEST_HEADERS:X-Probe \"@rx attack\" \"id:920600,phase:1,deny,status:403,severity:CRITICAL,logdata:'%{MATCHED_VAR}'\"\n",
+        )
+        .unwrap();
+        let waf = Waf::load(&WafConfig::bare(vec![rules.to_path_buf()]), 1 << 20, "").unwrap();
+        std::fs::remove_file(&rules).unwrap();
+        let named = |v: Option<Verdict>| v.unwrap().variables;
+        let uri = "/?junk=%3Cscript%20found%20within%20ARGS:%20%3E";
+        assert_eq!(
+            named(waf.check_head(&head("GET", uri, &headers(&[])))),
+            [("941110".to_string(), "ARGS:junk".to_string())]
+        );
+        let h = headers(&[("x-probe", "attack found within ARGS: x")]);
+        assert_eq!(
+            named(waf.check_head(&head("GET", "/", &h))),
+            [("920600".to_string(), "REQUEST_HEADERS:X-Probe".to_string())]
+        );
     }
 
     /// A search the backtracking matcher gives up on refuses the request, in

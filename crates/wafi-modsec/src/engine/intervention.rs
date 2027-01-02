@@ -207,6 +207,9 @@ pub struct RuleMessage {
     pub msg: Option<String>,
     /// `logdata`, expanded.
     pub data: Option<String>,
+    /// `MATCHED_VAR_NAME` at the match. The texts above quote what the
+    /// client sent, so which variable matched is read from here.
+    pub matched_var_name: Option<String>,
     /// `severity`.
     pub severity: Option<u8>,
     /// `ver`.
@@ -329,6 +332,7 @@ mod tests {
         let m = super::RuleMessage {
             rule_id: Some("932300".into()),
             rev: None,
+            matched_var_name: None,
             msg: Some("say \"hi\"\u{1}".into()),
             data: Some("\r\nMAIL\u{1}\\\"\u{e9}".into()),
             severity: Some(2),
@@ -352,6 +356,7 @@ mod tests {
             rule_id: Some("1".into()),
             rev: None,
             msg: None,
+            matched_var_name: None,
             data: Some("a".repeat(250)),
             severity: None,
             ver: None,

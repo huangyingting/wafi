@@ -731,6 +731,7 @@ impl Transaction {
                         rule: acting_at,
                         msg,
                         data,
+                        matched_var_name: self.matched().last().map(|(name, _)| name.to_string()),
                     };
                     self.messages.push(record, &self.ruleset);
                 }
