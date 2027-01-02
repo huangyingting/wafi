@@ -43,6 +43,8 @@ pub(super) async fn grpc(
     req: Request,
     mut log: Logged,
     waf: Option<(&Arc<crate::waf::Waf>, Mode)>,
+    // Whether the WAF's semantic rules judge this scope's requests.
+    waf_semantic: bool,
 ) -> Response {
     use crate::grpc::{Limits, code, error, forward};
     // The call's time starts here: what is read and judged before it is
@@ -68,6 +70,9 @@ pub(super) async fn grpc(
             .extensions()
             .get::<crate::edge_guard::WafBodyPending>()
             .is_some();
+    // The guard judges a message read before forwarding where the WAF's
+    // semantic rules will not.
+    let judged_by_waf = waf_takes_values && waf_semantic;
     // A blocking WAF refuses the call at a message it cannot be asked about.
     let waf_blocks = waf_takes_values && waf.is_some_and(|(_, mode)| mode == Mode::Block);
     // It judges every message of the call, reporting what they match once.
@@ -298,12 +303,15 @@ pub(super) async fn grpc(
                                             &mut fields_decoded,
                                         )
                                         .and_then(|report| {
-                                            if waf_takes_values {
+                                            if judged_by_waf {
                                                 read = Some(report);
-                                                Ok(None)
-                                            } else {
-                                                grpc_guard.judge(report).map(|(_, notice)| notice)
+                                                return Ok(None);
                                             }
+                                            // The WAF's other rules read it too.
+                                            if waf_takes_values && !json {
+                                                read = Some(report.clone());
+                                            }
+                                            grpc_guard.judge(report).map(|(_, notice)| notice)
                                         });
                                     let (refusal, notice) = match inspected {
                                         Ok(notice) => (notice, true),

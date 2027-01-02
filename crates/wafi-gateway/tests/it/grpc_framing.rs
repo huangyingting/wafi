@@ -97,13 +97,26 @@ async fn gateway_split(
     up: SocketAddr,
     limits: &str,
 ) -> (SocketAddr, wafi_common::scratch::Scratch) {
+    let waf = format!("{{ mode = \"{waf_mode}\" }}");
+    gateway_configured(api_mode, &waf, true, up, limits).await
+}
+
+/// [`gateway_split`] with the WAF's settings as the policy writes them, and
+/// its semantic rules loaded or not (`semantic` in gateway.toml).
+async fn gateway_configured(
+    api_mode: &str,
+    waf: &str,
+    semantic: bool,
+    up: SocketAddr,
+    limits: &str,
+) -> (SocketAddr, wafi_common::scratch::Scratch) {
     wafi_gateway::install();
     let dir = wafi_common::scratch::Scratch::dir("wafi-grpc-framing");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("policy.toml"),
         format!(
-            "[sites.grpc.api.grpc]\nmode = \"{api_mode}\"\n{limits}\n[defaults]\nwaf = {{ mode = \"{waf_mode}\" }}\n"
+            "[sites.grpc.api.grpc]\nmode = \"{api_mode}\"\n{limits}\n[defaults]\nwaf = {waf}\n"
         ),
     )
     .unwrap();
@@ -119,7 +132,7 @@ keys_file = "/unused"
 max_body_bytes = 1048576
 
 [waf]
-semantic = true
+semantic = {semantic}
 rules = ["{dir}/rules.conf"]
 
 [security]
@@ -998,46 +1011,60 @@ async fn a_long_text_that_reads_as_protobuf_is_judged_as_text() {
     }
 }
 
-/// With the WAF off, the API protection judges every message itself, those
-/// read before the call is forwarded too, per its mode.
+/// Where the WAF's semantic rules do not run (the WAF off, the rules not
+/// loaded, or off for the scope), the API protection judges every message
+/// itself, those read before the call is forwarded too, per its mode.
 #[tokio::test]
-async fn without_a_waf_the_api_protection_judges_every_message() {
+async fn the_api_protection_judges_what_the_wafs_semantic_rules_will_not() {
     let clean = frame(0, &message(b"hello"));
     let attack = frame(0, &message(SQLI));
     let gzipped = frame(1, &gzip(&message(SQLI)));
+    let json = frame(0, br#"{"q":"' UNION SELECT password FROM users--"}"#);
     let mut together = clean.repeat(3);
     together.extend_from_slice(&attack);
     let gz: Vec<(&str, &[u8])> = vec![("grpc-encoding", b"gzip")];
     let pause = Duration::from_millis(100);
-    for (api, status) in [("block", "7"), ("detect", "0")] {
-        let bodies = Arc::new(Mutex::new(Vec::new()));
-        let up = upstream(bodies.clone()).await;
-        let (gw, dir) = gateway_split(api, "off", up, "").await;
-        assert_eq!(
-            call(gw, std::slice::from_ref(&clean), &[]).await.as_deref(),
-            Some("0")
-        );
-        for (what, chunks, headers) in [
-            ("the first message", vec![attack.clone()], vec![]),
-            ("among the first", vec![together.clone()], vec![]),
-            ("compressed", vec![gzipped.clone()], gz.clone()),
-            ("a later one", vec![clean.clone(), attack.clone()], vec![]),
-        ] {
-            let got = call_paced(gw, &chunks, &headers, pause).await;
-            assert_eq!(got.as_deref(), Some(status), "{api}: {what}");
+    let settings = [
+        ("WAF off", r#"{ mode = "off" }"#, true),
+        ("rules not loaded", r#"{ mode = "block" }"#, false),
+        (
+            "rules off for the scope",
+            r#"{ mode = "block", semantic = { mode = "off" } }"#,
+            true,
+        ),
+    ];
+    for (setting, waf, semantic) in settings {
+        for (api, status) in [("block", "7"), ("detect", "0")] {
+            let bodies = Arc::new(Mutex::new(Vec::new()));
+            let up = upstream(bodies.clone()).await;
+            let (gw, dir) = gateway_configured(api, waf, semantic, up, "").await;
+            assert_eq!(
+                call(gw, std::slice::from_ref(&clean), &[]).await.as_deref(),
+                Some("0")
+            );
+            for (what, chunks, headers) in [
+                ("the first message", vec![attack.clone()], vec![]),
+                ("among the first", vec![together.clone()], vec![]),
+                ("compressed", vec![gzipped.clone()], gz.clone()),
+                ("a later one", vec![clean.clone(), attack.clone()], vec![]),
+                ("JSON", vec![json.clone()], JSON.to_vec()),
+            ] {
+                let got = call_paced(gw, &chunks, &headers, pause).await;
+                assert_eq!(got.as_deref(), Some(status), "{setting}, {api}: {what}");
+            }
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let reached = bodies
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|b| b.windows(SQLI.len()).any(|w| w == SQLI));
+            assert_eq!(reached, api == "detect", "{setting}, {api}");
+            let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap_or_default();
+            let events = audit
+                .lines()
+                .filter(|l| l.contains("grpc.semantic."))
+                .count();
+            assert_eq!(events, 5, "{setting}, {api}: {audit}");
         }
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        let reached = bodies
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|b| b.windows(SQLI.len()).any(|w| w == SQLI));
-        assert_eq!(reached, api == "detect", "{api}");
-        let audit = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap_or_default();
-        let events = audit
-            .lines()
-            .filter(|l| l.contains("grpc.semantic."))
-            .count();
-        assert_eq!(events, 4, "{api}: {audit}");
     }
 }

@@ -792,6 +792,10 @@ pub struct Policy {
     /// `waf.mode` by scope ([`Policy::waf_mode`]).
     modes: HashMap<ScopeKey, Mode>,
     default_mode: Mode,
+    /// Whether `waf.semantic.mode` is `off`, by scope
+    /// ([`Policy::semantic_off`]).
+    semantic_off: HashMap<ScopeKey, bool>,
+    default_semantic_off: bool,
     /// The profile of each scope, for the audit log.
     profile_names: HashMap<ScopeKey, Arc<str>>,
     default_profile: Arc<str>,
@@ -1248,6 +1252,16 @@ impl Policy {
         *super::profiles::lookup(&self.modes, &self.default_mode, scope)
     }
 
+    /// Whether a scope leaves the semantic rules out (`waf.semantic.mode`
+    /// `off`), whether or not gateway.toml loads them.
+    #[inline]
+    pub fn semantic_off(&self, scope: Option<&ScopeKey>) -> bool {
+        if self.semantic_off.is_empty() {
+            return self.default_semantic_off;
+        }
+        *super::profiles::lookup(&self.semantic_off, &self.default_semantic_off, scope)
+    }
+
     /// The profile of a scope: the one its most specific attachment names,
     /// else the built-in one of its kind.
     pub fn profile_of(&self, scope: Option<&ScopeKey>) -> &Arc<str> {
@@ -1659,6 +1673,8 @@ impl Policy {
         let mut modes = HashMap::new();
         let mut profile_names = HashMap::new();
         let mut default_mode = Mode::Detect;
+        let mut semantic_off = HashMap::new();
+        let mut default_semantic_off = false;
         let mut default_profile: Arc<str> = Arc::from("web");
         let mut waf = Vec::with_capacity(resolved.len());
         let mut client_scripts = HashMap::new();
@@ -1668,10 +1684,12 @@ impl Policy {
             waf.push((r.scope.clone(), r.waf.clone()));
             let Some(scope) = &r.scope else {
                 default_mode = r.waf.profile.mode;
+                default_semantic_off = !r.waf.profile.semantic.is_on();
                 default_profile = Arc::from(r.profile.as_str());
                 continue;
             };
             modes.insert(scope.clone(), r.waf.profile.mode);
+            semantic_off.insert(scope.clone(), !r.waf.profile.semantic.is_on());
             profile_names.insert(scope.clone(), Arc::from(r.profile.as_str()));
             let at = r.describe();
             if let Some(settings) = &r.client_scripts
@@ -1931,6 +1949,12 @@ impl Policy {
         if modes.values().all(|m| *m == default_mode) {
             modes.clear();
         }
+        if semantic_off
+            .values()
+            .all(|off| *off == default_semantic_off)
+        {
+            semantic_off.clear();
+        }
         watched.extend(file.account.files().cloned());
         let logins = super::logins::Logins::compile(
             file.sites
@@ -1956,6 +1980,8 @@ impl Policy {
             waf,
             modes,
             default_mode,
+            semantic_off,
+            default_semantic_off,
             profile_names,
             default_profile,
             api_kind_rules,

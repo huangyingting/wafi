@@ -458,6 +458,7 @@ async fn handle_inner(
         // The WAF's body phase the edge guard left pending runs in `grpc`,
         // after the gRPC guard has read the first frames (`GRPC_FIELDS`).
         let waf = waf.as_ref().filter(|_| mode != Mode::Off);
+        let semantic = waf.is_some_and(|w| w.semantic) && !policy.semantic_off(scope.as_ref());
         return Box::pin(grpc(
             &app,
             &site,
@@ -469,6 +470,7 @@ async fn handle_inner(
             req,
             log,
             waf.map(|w| (w, mode)),
+            semantic,
         ))
         .await;
     }

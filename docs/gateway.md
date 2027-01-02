@@ -4863,9 +4863,10 @@ written as clients send the paths. Below, `api.bola` and the like stand for
   rules (at most 64 for a call). Messages that stream after the first are
   also judged by the guard itself with the semantic engine: a finding is
   refused per `api.grpc`'s `mode`, an incomplete inspection is a detect-mode
-  notice (`grpc.semantic_incomplete`). Where no WAF takes their values (the
-  WAF `off` for the route), the guard judges the messages read before the
-  call is forwarded the same way.
+  notice (`grpc.semantic_incomplete`). Where the WAF's semantic rules do
+  not run (the WAF `off`, `[waf] semantic = false`, or `waf.semantic.mode =
+  "off"` for the route), the guard judges the messages read before the call
+  is forwarded the same way.
 - **Per-deviation modes (`api.policy`)**: each kind of contract deviation
   can have its own mode (`off`, `detect` or `block`): `unknown_endpoint`,
   `deprecated_or_zombie`, `auth_violation`, `bfla_scope_violation`,
