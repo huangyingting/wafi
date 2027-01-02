@@ -162,9 +162,11 @@ impl RuleStats {
             }
             for ((s, route, variable), (n, paths)) in &v.places {
                 // A name the client chose that no exclusion can name (a
-                // quote, a space) is not offered, nor written into TOML.
+                // quote, a space), or that one would read as more than that
+                // name (`/.*/`), is not offered, nor written into TOML.
                 if site.is_some_and(|wanted| wanted != s)
                     || super::waf_tuning::target(variable).is_err()
+                    || !super::waf_tuning::names_one_key(variable)
                 {
                     continue;
                 }
@@ -252,7 +254,16 @@ mod tests {
         stats.record(
             "waf",
             "942100",
-            &hit(&["ARGS:q", "ARGS:a\"\nmode=\"off", "ARGS:with space"]),
+            &hit(&[
+                "ARGS:q",
+                "ARGS:a\"\nmode=\"off",
+                "ARGS:with space",
+                // The engine reads these as more, or other, than the name.
+                "ARGS:/.*/",
+                "REQUEST_COOKIES:/./",
+                "ARGS:'q'",
+                "ARGS:'/.*/'",
+            ]),
         );
         let suggestions = stats.suggestions(None);
         assert_eq!(suggestions.len(), 1);

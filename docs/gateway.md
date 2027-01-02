@@ -4926,7 +4926,8 @@ blocked or detected, sites, paths, the variables CRS rules matched, sample
 request IDs (`GET /admin/v1/security/rules/stats`). Paths, hosts and
 variable names are kept cut to 256 bytes. Hits grouped by rule,
 site, path and variable become exclusions to publish
-(`GET /admin/v1/security/waf/suggestions?site=...`, each with its TOML). A
+(`GET /admin/v1/security/waf/suggestions?site=...`, each with its TOML);
+only a variable an exclusion target reads as that one name is offered. A
 rule tried as `dry_run = true` is turned on with
 `POST /admin/v1/security/rules/{name}/promote` (a new version, the rest of
 the file untouched).

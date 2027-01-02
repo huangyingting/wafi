@@ -287,6 +287,17 @@ fn conditions(methods: &[String], ips: &[String]) -> anyhow::Result<Vec<(&'stati
     Ok(out)
 }
 
+/// Whether the engine reads `variable`'s key as that name and no other: a
+/// key written `/.../` is a regular expression over names, and a quoted one
+/// loses its quotes. What an operator writes may be either; a name a client
+/// sent is offered for an exclusion only when it is neither.
+pub(super) fn names_one_key(variable: &str) -> bool {
+    variable.split_once(':').is_none_or(|(_, key)| {
+        let expression = key.len() > 2 && key.starts_with('/') && key.ends_with('/');
+        !expression && !key.starts_with('\'')
+    })
+}
+
 pub(super) fn target(spec: &str) -> anyhow::Result<&str> {
     ensure!(
         !spec.is_empty()
