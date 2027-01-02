@@ -181,6 +181,13 @@ semantic rules (`waf_tuning.rs`). Headers and the query string are still
 inspected. If the compute pool is too busy to inspect a large body, `block`
 mode answers 503 and `detect` mode lets it through.
 
+The guard's detectors, joins and signature rules over a prompt or a
+non-streamed answer of `edge.waf_offload_bytes` or more run on the compute pool
+too, so they do not hold up other connections. A pool too busy to take them
+refuses the request or answer (503 `guard_busy`) where a check redacts or
+blocks, and passes it unread, recorded as `inspection_busy`, where checks only
+detect.
+
 ### Quotas
 
 ```mermaid

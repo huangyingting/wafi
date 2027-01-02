@@ -4176,7 +4176,7 @@ max_header_bytes = 32768           # request line + headers (431 beyond)
 http2_max_concurrent_streams = 128
 per_core_runtime = true            # a single-threaded runtime per core, as nginx's workers
 ktls = false                       # TLS 1.3 records en/decrypted by the kernel (see below)
-waf_offload_bytes = 16384          # WAF inspections of a body this long run on the compute pool (0: inline)
+waf_offload_bytes = 16384          # WAF inspections and LLM guard checks of a body this long run on the compute pool (0: inline)
 compute_threads = 0                # compute pool threads (0: half the cores); read at start-up
 compute_max_jobs = 0               # jobs the pool holds before it sheds (0: 64 a thread)
 compute_key_floor_bytes = 0        # bytes of work a client may always hold; past it, a fair share while others wait (0: 1 MiB)
@@ -4273,7 +4273,8 @@ accept_proxy_protocol = false      # behind an L4 load balancer: read its PROXY 
   over its share, sheds the request (503, `rejected:decode_busy`).
 
 * **Long WAF inspections off the core.** A body of `waf_offload_bytes` or
-  more is inspected on the compute pool.
+  more is inspected on the compute pool, and so are the LLM guard's checks of
+  a prompt or non-streamed answer that long.
   The request waits for the verdict without holding up its core. Inline, a
   64 KiB form (~30 ms of CRS) or a 1 MiB body (~65 ms) stalled every other
   connection of that core.

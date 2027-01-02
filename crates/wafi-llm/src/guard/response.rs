@@ -5,10 +5,39 @@ use wafi_common::json::Value;
 use super::content_safety;
 use super::cross_scan::{CrossAllowance, Cut, scan_cross_segment_spans, tool_arg_cross_segments};
 use super::detectors::{self, Finding};
+use super::place::{On, Unread, placed};
 use super::schema::*;
 use super::{
     ExtraStreamSink, LlmGuard, Mode, OutputSink, Report, is_tool_arg_name, unescape_json_with_map,
 };
+
+/// What reading an answer left to Content Safety and to the checks across its
+/// choices.
+struct Answer {
+    report: Report,
+    cross: CrossAllowance,
+    choices: Vec<Choice>,
+    has_choices: bool,
+    /// The fields beside the choices: whether one is refused, their text, and
+    /// what of them is joined with the choices.
+    extra_blocked: bool,
+    extra_text: String,
+    extra_keys: Vec<String>,
+    top_id_keys: Vec<String>,
+    top_id_segments: Vec<(usize, String)>,
+    top_extra_segments: Vec<(usize, String)>,
+    cross_response_blocked: bool,
+    /// Content Safety's verdict on `extra_text`.
+    extra_harm: Option<anyhow::Result<Option<String>>>,
+}
+
+struct Choice {
+    block: bool,
+    /// Its texts, for Content Safety.
+    text: String,
+    segments: Vec<(usize, String)>,
+    harm: Option<anyhow::Result<Option<String>>>,
+}
 
 impl LlmGuard {
     pub(super) fn scan_output_object_keys<S: OutputSink>(
@@ -599,17 +628,118 @@ impl LlmGuard {
         json: &mut Value,
         imds: &wafi_http::client::Client,
     ) -> Report {
-        let mut report = Report::default();
-        let mut cross = CrossAllowance::request();
-        drop_top_level_logprobs(json);
+        // Read inline, no answer goes unread.
+        self.completion(None, json, imds).await.unwrap_or_default()
+    }
+
+    /// [`inspect_completion`](Self::inspect_completion), the answer read where
+    /// `on` says. `Err` when the pool did not read it and it is to be refused.
+    pub(super) async fn completion(
+        &self,
+        on: On<'_>,
+        json: &mut Value,
+        imds: &wafi_http::client::Client,
+    ) -> Result<Report, Unread> {
+        let on = on.filter(|_| self.inspects_output());
         let check_harm = self
             .content_safety
             .as_ref()
             .filter(|c| c.config.check_output);
+        let Some(cs) = check_harm else {
+            let read = placed(self, on, json, |guard, json| {
+                let answer = guard.read_completion(json);
+                guard.finish_completion(json, answer)
+            });
+            return read.await.or_else(|Unread| self.unread_answer(json));
+        };
+        let answer = placed(self, on, json, Self::read_completion).await;
+        let Ok(mut answer) = answer else {
+            return self.unread_answer(json);
+        };
+        for choice in &mut answer.choices {
+            if !choice.block && !choice.text.is_empty() {
+                choice.harm = Some(cs.harm(imds, &choice.text).await);
+            }
+        }
+        if !answer.extra_blocked && !answer.extra_text.is_empty() {
+            answer.extra_harm = Some(cs.harm(imds, &answer.extra_text).await);
+        }
+        let finished = placed(self, on, json, |guard, json| {
+            guard.finish_completion(json, answer)
+        });
+        finished.await.or_else(|Unread| self.unread_answer(json))
+    }
+
+    /// The compute pool did not read the answer: refused where a check
+    /// enforces (or the answer went with it), else passed on, as the WAF does
+    /// with a full pool.
+    pub(super) fn unread_answer(&self, json: &Value) -> Result<Report, Unread> {
+        let enforces = self
+            .output
+            .detectors
+            .iter()
+            .any(|&(_, mode)| matches!(mode, Mode::Block | Mode::Redact))
+            || self
+                .content_safety
+                .as_ref()
+                .is_some_and(|c| c.config.check_output && matches!(c.config.harm, Mode::Block));
+        if enforces || json.is_null() {
+            return Err(Unread);
+        }
+        let mut report = Report {
+            unchecked: true,
+            ..Report::default()
+        };
+        report.add(Mode::Detect, "inspection_busy");
+        Ok(report)
+    }
+
+    /// What one Content Safety verdict on an answer's text makes of it.
+    fn judge_harm(
+        &self,
+        harm: anyhow::Result<Option<String>>,
+        report: &mut Report,
+        block: &mut bool,
+    ) {
+        let fail_open = self
+            .content_safety
+            .as_ref()
+            .is_some_and(|c| c.config.fail_open);
+        match harm {
+            Ok(Some(category)) => {
+                report.add(Mode::Block, &format!("harm:{category}"));
+                *block = true;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                if e.downcast_ref::<content_safety::ContentSafetyLimitExceeded>()
+                    .is_some()
+                {
+                    tracing::warn!(error = %format!("{e:#}"), "completion exceeded Content Safety limit; withholding");
+                    *block = true;
+                    report.add(Mode::Block, "content_safety_limit_exceeded");
+                } else {
+                    tracing::warn!(error = %format!("{e:#}"), "Content Safety unavailable for a completion");
+                    if !fail_open {
+                        *block = true;
+                        report.add(Mode::Block, "content_safety_unavailable");
+                    } else {
+                        report.unchecked = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every check of an answer that only reads it: each choice and the fields
+    /// beside them.
+    fn read_completion(&self, json: &mut Value) -> Answer {
+        let mut report = Report::default();
+        let mut cross = CrossAllowance::request();
+        drop_top_level_logprobs(json);
         let has_choices = json.get("choices").and_then(Value::as_array).is_some();
 
-        let mut response_segments: Vec<(usize, String)> = Vec::new();
-        let mut next_resp_seg_id = 0usize;
+        let mut choices = Vec::new();
         for (choice, chat) in completion_texts(json) {
             drop_logprobs(choice);
             let mut block = false;
@@ -771,43 +901,12 @@ impl LlmGuard {
                     }
                 }
             }
-            if !block
-                && !all.is_empty()
-                && let Some(cs) = check_harm
-            {
-                match cs.harm(imds, &all).await {
-                    Ok(Some(category)) => {
-                        report.add(Mode::Block, &format!("harm:{category}"));
-                        block = true;
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        if e.downcast_ref::<content_safety::ContentSafetyLimitExceeded>()
-                            .is_some()
-                        {
-                            tracing::warn!(error = %format!("{e:#}"), "completion exceeded Content Safety limit; withholding");
-                            block = true;
-                            report.add(Mode::Block, "content_safety_limit_exceeded");
-                        } else {
-                            tracing::warn!(error = %format!("{e:#}"), "Content Safety unavailable for a completion");
-                            if !cs.config.fail_open {
-                                block = true;
-                                report.add(Mode::Block, "content_safety_unavailable");
-                            } else {
-                                report.unchecked = true;
-                            }
-                        }
-                    }
-                }
-            }
-            if block {
-                withhold(choice, chat);
-            } else {
-                for (_, s) in choice_segments {
-                    response_segments.push((next_resp_seg_id, s));
-                    next_resp_seg_id += 1;
-                }
-            }
+            choices.push(Choice {
+                block,
+                text: all,
+                segments: choice_segments,
+                harm: None,
+            });
         }
 
         // Inspect any non-standard top-level output fields (and handle
@@ -889,6 +988,55 @@ impl LlmGuard {
                 }
             }
         }
+        Answer {
+            report,
+            cross,
+            choices,
+            has_choices,
+            extra_blocked,
+            extra_text: top_sink.text,
+            extra_keys,
+            top_id_keys,
+            top_id_segments,
+            top_extra_segments,
+            cross_response_blocked,
+            extra_harm: None,
+        }
+    }
+
+    /// Withhold what the checks refused of an answer read, and judge what is
+    /// left of it across its choices.
+    fn finish_completion(&self, json: &mut Value, answer: Answer) -> Report {
+        let Answer {
+            mut report,
+            mut cross,
+            choices,
+            has_choices,
+            mut extra_blocked,
+            extra_text: _,
+            extra_keys,
+            top_id_keys,
+            top_id_segments,
+            top_extra_segments,
+            mut cross_response_blocked,
+            extra_harm,
+        } = answer;
+        let mut response_segments: Vec<(usize, String)> = Vec::new();
+        let mut next_resp_seg_id = 0usize;
+        for ((choice, chat), read) in completion_texts(json).into_iter().zip(choices) {
+            let mut block = read.block;
+            if let Some(harm) = read.harm {
+                self.judge_harm(harm, &mut report, &mut block);
+            }
+            if block {
+                withhold(choice, chat);
+            } else {
+                for (_, s) in read.segments {
+                    response_segments.push((next_resp_seg_id, s));
+                    next_resp_seg_id += 1;
+                }
+            }
+        }
         if !extra_blocked {
             for (_, s) in top_extra_segments {
                 response_segments.push((next_resp_seg_id, s));
@@ -920,31 +1068,8 @@ impl LlmGuard {
                 }
             }
         }
-        let extra_text = top_sink.text;
-        if !extra_blocked
-            && !extra_text.is_empty()
-            && let Some(cs) = check_harm
-        {
-            match cs.harm(imds, &extra_text).await {
-                Ok(Some(category)) => {
-                    report.add(Mode::Block, &format!("harm:{category}"));
-                    extra_blocked = true;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    if e.downcast_ref::<content_safety::ContentSafetyLimitExceeded>()
-                        .is_some()
-                    {
-                        report.add(Mode::Block, "content_safety_limit_exceeded");
-                        extra_blocked = true;
-                    } else if !cs.config.fail_open {
-                        report.add(Mode::Block, "content_safety_unavailable");
-                        extra_blocked = true;
-                    } else {
-                        report.unchecked = true;
-                    }
-                }
-            }
+        if let Some(harm) = extra_harm.filter(|_| !extra_blocked) {
+            self.judge_harm(harm, &mut report, &mut extra_blocked);
         }
         if cross_response_blocked {
             for (choice, chat) in completion_texts(json) {

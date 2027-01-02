@@ -119,7 +119,8 @@ flowchart TB
   result and the core goes on serving. Which work goes there is decided
   per call site by its size (`compute::Offload`): WAF inspections of
   request and response bodies and WebSocket messages of
-  `edge.waf_offload_bytes` (default 16 KiB) or more, every
+  `edge.waf_offload_bytes` (default 16 KiB) or more, the LLM guard's checks
+  of a prompt or non-streamed answer of that size, every
   Content-Encoding decompression (its decoded size is unknown until
   decoded), and large API-description (JSON Schema) checks. Admission is
   bounded (`edge.compute_max_jobs`, default 64 jobs a thread) and fair per

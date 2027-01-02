@@ -10,12 +10,32 @@ use super::detectors::{self, Finding};
 use super::encoded;
 use super::injection_model::{self, Verdict};
 use super::join::Join;
+use super::place::{On, Unread, placed};
 use super::schema::*;
 use super::{Blocked, LlmGuard, Mode, Report, unescape_json_with_map};
 
 /// The window budget for what joins add to their texts, in budgets of the
 /// texts themselves: up to three joins repeat them, their pieces overlapping.
 const JOIN_BUDGET: usize = 4;
+
+/// What the checks that read a request leave to those that judge it.
+struct Read {
+    report: Report,
+    /// The texts, and the joins of them, for the model.
+    model_texts: Vec<String>,
+    /// Tool results, for a model of their own.
+    tool_texts: Vec<String>,
+    joins: Vec<Join>,
+    tool_joins: Vec<Join>,
+    /// Joins of a message's parts among them, which are no texts of their own.
+    part_joins: usize,
+    /// What was decoded out of the texts.
+    encoded: Vec<String>,
+    tool_encoded: Vec<String>,
+    /// For Content Safety.
+    user_texts: Vec<String>,
+    documents: Vec<String>,
+}
 
 impl LlmGuard {
     pub(super) fn has_input_guards(&self) -> bool {
@@ -397,6 +417,49 @@ impl LlmGuard {
         imds: &wafi_http::client::Client,
         client: &str,
     ) -> Result<Report, Blocked> {
+        self.request(None, json, imds, client).await
+    }
+
+    /// [`inspect_request_for`](Self::inspect_request_for), the request read
+    /// where `on` says.
+    pub(super) async fn request(
+        &self,
+        on: On<'_>,
+        json: &mut Value,
+        imds: &wafi_http::client::Client,
+        client: &str,
+    ) -> Result<Report, Blocked> {
+        let on = on.filter(|_| self.has_input_guards());
+        match placed(self, on, json, Self::read_request).await {
+            Ok(read) => self.judge_request(read?, imds, client).await,
+            Err(Unread) => self.unread_request(json),
+        }
+    }
+
+    /// The compute pool did not read the request: refused where a check
+    /// enforces (or the request went with it), else passed on unread, as the
+    /// WAF does with a full pool.
+    fn unread_request(&self, json: &Value) -> Result<Report, Blocked> {
+        let mut report = Report {
+            unchecked: true,
+            ..Report::default()
+        };
+        if self.enforces_on_input() || json.is_null() {
+            report.add(Mode::Block, "inspection_busy");
+            return Err(Blocked {
+                status: 503,
+                reason: "the gateway is busy; retry shortly".into(),
+                report,
+            });
+        }
+        report.add(Mode::Detect, "inspection_busy");
+        Ok(report)
+    }
+
+    /// The checks that only read the request: every detector, join and
+    /// signature rule. What the models and Content Safety are to judge is left
+    /// to them.
+    fn read_request(&self, json: &mut Value) -> Result<Read, Blocked> {
         let mut report = Report::default();
         if self.has_input_guards()
             && let Some(fields) = json.as_object()
@@ -1309,7 +1372,39 @@ impl LlmGuard {
                 report,
             });
         }
+        Ok(Read {
+            report,
+            model_texts,
+            tool_texts,
+            joins,
+            tool_joins,
+            part_joins,
+            encoded,
+            tool_encoded,
+            user_texts,
+            documents,
+        })
+    }
 
+    /// The models' and Content Safety's judgement of what was read.
+    async fn judge_request(
+        &self,
+        read: Read,
+        imds: &wafi_http::client::Client,
+        client: &str,
+    ) -> Result<Report, Blocked> {
+        let Read {
+            mut report,
+            model_texts,
+            tool_texts,
+            joins,
+            tool_joins,
+            part_joins,
+            encoded,
+            tool_encoded,
+            mut user_texts,
+            mut documents,
+        } = read;
         if let Some(model) = &self.injection_model {
             let texts =
                 model_texts.len() + tool_texts.len() + joins.len() + tool_joins.len() - part_joins;

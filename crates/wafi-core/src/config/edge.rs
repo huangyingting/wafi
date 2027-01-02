@@ -328,10 +328,11 @@ pub struct Edge {
     /// module (`modprobe tls`); connections stay with rustls without it, or
     /// for ciphers the kernel does not take. See `ktls.rs`.
     pub ktls: bool,
-    /// WAF inspections of a request or response body at least this long run
-    /// on the compute pool (`compute_threads`) rather than inline, so that a
-    /// large body does not hold up the other connections of its core. 0
-    /// keeps every inspection inline.
+    /// WAF inspections of a request or response body at least this long, and
+    /// the LLM guard's checks of such a prompt or answer, run on the compute
+    /// pool (`compute_threads`) rather than inline, so that a large body does
+    /// not hold up the other connections of its core. 0 keeps every
+    /// inspection inline.
     pub waf_offload_bytes: usize,
     /// Threads of the compute pool, which runs the CPU work too long for a
     /// connection's core: large WAF inspections, body decompression and

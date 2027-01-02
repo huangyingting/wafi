@@ -2,9 +2,12 @@
 //! onto the completion and chat shapes, so every check of those applies, and
 //! what was redacted is written back.
 
+use std::sync::Arc;
+
 use wafi_common::json;
 use wafi_common::json::{Map, Value};
 
+use super::place::{On, Place, Unread, placed};
 use super::schema::{MAX_SAFE_TIMESTAMP, is_safe_response_metadata_value};
 use super::{Blocked, LlmGuard, Mode, Report};
 use crate::validate::Endpoint;
@@ -203,15 +206,38 @@ impl LlmGuard {
         imds: &wafi_http::client::Client,
         client: &str,
     ) -> Result<Report, Blocked> {
+        self.api_request(None, endpoint, json, imds, client).await
+    }
+
+    /// [`inspect_api_request_for`](Self::inspect_api_request_for), a long
+    /// request read on the compute pool as `place` says.
+    pub async fn inspect_api_request_at(
+        self: &Arc<Self>,
+        place: &Place,
+        endpoint: Endpoint,
+        json: &mut Value,
+        imds: &wafi_http::client::Client,
+        client: &str,
+    ) -> Result<Report, Blocked> {
+        let on = Some((self, place));
+        self.api_request(on, endpoint, json, imds, client).await
+    }
+
+    async fn api_request(
+        &self,
+        on: On<'_>,
+        endpoint: Endpoint,
+        json: &mut Value,
+        imds: &wafi_http::client::Client,
+        client: &str,
+    ) -> Result<Report, Blocked> {
         match endpoint {
-            Endpoint::Chat | Endpoint::Completion => {
-                self.inspect_request_for(json, imds, client).await
-            }
+            Endpoint::Chat | Endpoint::Completion => self.request(on, json, imds, client).await,
             Endpoint::Embeddings | Endpoint::Responses if !self.has_input_guards() => {
                 Ok(Report::default())
             }
-            Endpoint::Embeddings => self.inspect_embeddings(json, imds, client).await,
-            Endpoint::Responses => self.inspect_responses(json, imds, client).await,
+            Endpoint::Embeddings => self.inspect_embeddings(on, json, imds, client).await,
+            Endpoint::Responses => self.inspect_responses(on, json, imds, client).await,
         }
     }
 
@@ -220,6 +246,7 @@ impl LlmGuard {
     /// where a finding could take in the neighbouring input).
     async fn inspect_embeddings(
         &self,
+        on: On<'_>,
         json: &mut Value,
         imds: &wafi_http::client::Client,
         client: &str,
@@ -234,7 +261,7 @@ impl LlmGuard {
                 "token IDs cannot be inspected by guardrails: send text",
             ));
         }
-        let mut report = self.inspect_request_for(json, imds, client).await?;
+        let mut report = self.request(on, json, imds, client).await?;
         if !text {
             report.add(Mode::Detect, "uninspectable_prompt");
         }
@@ -244,6 +271,7 @@ impl LlmGuard {
     /// A Responses request, as a chat conversation.
     async fn inspect_responses(
         &self,
+        on: On<'_>,
         json: &mut Value,
         imds: &wafi_http::client::Client,
         client: &str,
@@ -283,7 +311,7 @@ impl LlmGuard {
         }
         view.insert("messages".into(), Value::Array(messages));
         let mut view = Value::Object(view);
-        let mut report = self.inspect_request_for(&mut view, imds, client).await?;
+        let mut report = self.request(on, &mut view, imds, client).await?;
         if unread {
             report.add(Mode::Detect, "uninspectable_prompt");
         }
@@ -321,6 +349,39 @@ impl LlmGuard {
         json: &mut Value,
         imds: &wafi_http::client::Client,
     ) -> Option<Report> {
+        // Read inline, no answer goes unread.
+        let report = self.response_object(None, json, imds).await?;
+        Some(report.unwrap_or_default())
+    }
+
+    /// A non-streamed answer of `endpoint`'s shape inspected in place, a long
+    /// one read on the compute pool as `place` says. `None` when it is not of
+    /// that shape, so cannot be inspected; `Err` when the pool did not read it
+    /// and it is to be refused.
+    pub async fn inspect_api_answer_at(
+        self: &Arc<Self>,
+        place: &Place,
+        endpoint: Endpoint,
+        json: &mut Value,
+        imds: &wafi_http::client::Client,
+    ) -> Option<Result<Report, Unread>> {
+        let on = Some((self, place));
+        match endpoint {
+            Endpoint::Chat | Endpoint::Completion => Some(self.completion(on, json, imds).await),
+            Endpoint::Responses => self.response_object(on, json, imds).await,
+            // Vectors hold no generated text; anything else in the answer could.
+            Endpoint::Embeddings => {
+                crate::responses::is_embeddings_answer(json).then(|| Ok(Report::default()))
+            }
+        }
+    }
+
+    async fn response_object(
+        &self,
+        on: On<'_>,
+        json: &mut Value,
+        imds: &wafi_http::client::Client,
+    ) -> Option<Result<Report, Unread>> {
         let output = json.get_mut("output")?.as_array_mut()?;
         // The generated texts and tool calls as one chat choice, so a secret
         // split between items is seen whole.
@@ -367,7 +428,29 @@ impl LlmGuard {
         }
         let mut view =
             json!({"choices": [{"index": 0, "finish_reason": "stop", "message": message}]});
-        let mut report = self.inspect_completion(&mut view, imds).await;
+        let report = match self.completion(on, &mut view, imds).await {
+            Ok(report) => report,
+            Err(Unread) => return Some(Err(Unread)),
+        };
+        let on = on.filter(|_| self.inspects_output());
+        let rest = placed(self, on, json, move |guard, json| {
+            guard.finish_response_object(json, &view, report)
+        });
+        match rest.await {
+            Ok(report) => report.map(Ok),
+            Err(Unread) => Some(self.unread_answer(json)),
+        }
+    }
+
+    /// Write back what was redacted or withheld of a Responses object's
+    /// `view`, and check its other fields.
+    fn finish_response_object(
+        &self,
+        json: &mut Value,
+        view: &Value,
+        mut report: Report,
+    ) -> Option<Report> {
+        let output = json.get_mut("output")?.as_array_mut()?;
         let choice = view.pointer("/choices/0");
         let mut blocked = choice
             .and_then(|c| c.get("finish_reason"))

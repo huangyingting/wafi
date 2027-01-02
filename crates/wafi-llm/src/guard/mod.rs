@@ -14,12 +14,14 @@ mod cross_scan;
 mod encoded;
 mod join;
 mod json_escape;
+mod place;
 mod request;
 mod response;
 mod schema;
 mod stage;
 mod stream;
 
+pub use self::place::{Place, Unread};
 pub(crate) use self::schema::MAX_CONTENT_PARTS_PER_MESSAGE;
 pub use self::stream::StreamFilter;
 

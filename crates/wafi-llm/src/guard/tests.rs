@@ -666,6 +666,96 @@ async fn multi_part_messages_cost_the_models_what_their_text_costs_as_strings() 
     }
 }
 
+/// A long prompt or answer is read on the compute pool, to the same end, and
+/// a full pool refuses it where a check enforces.
+#[tokio::test]
+async fn long_texts_are_read_on_the_compute_pool_and_refused_when_it_is_full() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use wafi_core::compute::Offload;
+    use wafi_runtime::{ComputePool, Job, ModuleConfig, PoolConfig};
+
+    use crate::validate::Endpoint;
+
+    let pool = ComputePool::new(PoolConfig {
+        threads: 1,
+        max_jobs: 1,
+        ..PoolConfig::default()
+    });
+    let module = pool.module(ModuleConfig {
+        name: "guard",
+        inline_below: 0,
+    });
+    let place = Place {
+        offload: Offload::new(&module, 1, 0),
+        len: 100,
+    };
+    let checks = |mode: &str| {
+        Arc::new(guard(&format!(
+            "input = {{ pii = \"{mode}\" }}\noutput = {{ pii = \"{mode}\" }}"
+        )))
+    };
+    let (redacting, detecting) = (checks("redact"), checks("detect"));
+    let imds = wafi_http::client::Client::new();
+    let prompt = json!({"messages": [{"role": "user", "content": "mail bob@example.com"}]});
+    let answer = json!({"choices": [{"index": 0, "finish_reason": "stop",
+        "message": {"role": "assistant", "content": "mail bob@example.com"}}]});
+    let read = async |g: &Arc<LlmGuard>| {
+        let (mut sent, mut got) = (prompt.clone(), answer.clone());
+        let on_the_way = g
+            .inspect_api_request_at(&place, Endpoint::Chat, &mut sent, &imds, "")
+            .await;
+        let back = g
+            .inspect_api_answer_at(&place, Endpoint::Chat, &mut got, &imds)
+            .await
+            .unwrap();
+        (on_the_way, sent, back, got)
+    };
+
+    let (on_the_way, sent, back, got) = read(&redacting).await;
+    assert_eq!(on_the_way.unwrap().findings, ["redact:email"]);
+    assert_eq!(back.unwrap().findings, ["redact:email"]);
+    assert_eq!(sent["messages"][0]["content"], "mail [REDACTED:email]");
+    assert_eq!(
+        got["choices"][0]["message"]["content"],
+        "mail [REDACTED:email]"
+    );
+
+    // Fill the pool: jobs that wait to be released, past its bound.
+    let (release, held) = mpsc::channel::<()>();
+    let held = Arc::new(Mutex::new(held));
+    let holders: Vec<_> = (1..=4)
+        .map(|key| {
+            let (module, held) = (module.clone(), held.clone());
+            let job = Job::new(move || {
+                held.lock().unwrap().recv().ok();
+            });
+            tokio::spawn(async move { module.run(job.key(key)).await })
+        })
+        .collect();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    let shed = std::time::Duration::from_secs(10);
+    let (on_the_way, sent, back, got) = tokio::time::timeout(shed, read(&redacting))
+        .await
+        .expect("refused, not queued");
+    let refused = on_the_way.unwrap_err();
+    assert_eq!(refused.status, 503);
+    assert_eq!(refused.report.findings, ["block:inspection_busy"]);
+    assert!(back.is_err());
+    assert_eq!((sent, got), (prompt.clone(), answer.clone()));
+    let (on_the_way, sent, back, got) = tokio::time::timeout(shed, read(&detecting))
+        .await
+        .expect("passed, not queued");
+    assert_eq!(on_the_way.unwrap().findings, ["detect:inspection_busy"]);
+    assert_eq!(back.unwrap().findings, ["detect:inspection_busy"]);
+    assert_eq!((sent, got), (prompt.clone(), answer.clone()));
+    drop(release);
+    for holder in holders {
+        let _ = holder.await;
+    }
+}
+
 #[tokio::test]
 async fn content_safety_limits_fail_closed_even_when_fail_open() {
     let addr = content_safety::fake_service().await;

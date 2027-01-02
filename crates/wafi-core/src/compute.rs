@@ -39,6 +39,8 @@ pub struct Compute {
     pub decode: Module,
     /// A body's schema and API-description checks.
     pub check: Module,
+    /// The LLM guard's detectors over a long prompt or answer.
+    pub guard: Module,
 }
 
 static GLOBAL: OnceLock<Compute> = OnceLock::new();
@@ -74,11 +76,13 @@ impl Compute {
             })
         };
         let (waf, decode, check) = (module("waf"), module("decode"), module("check"));
+        let guard = module("guard");
         Self {
             pool,
             waf,
             decode,
             check,
+            guard,
         }
     }
 

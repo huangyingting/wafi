@@ -2,7 +2,7 @@
 //! protection, backend selection and streaming pass-through. Callers are
 //! authenticated by the auth extension before the request gets here.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -15,6 +15,7 @@ use wafi_common::json;
 use wafi_common::json::Value;
 use wafi_core::App;
 use wafi_core::bulkhead::BodyReadError;
+use wafi_core::compute::Offload;
 use wafi_core::edge_guard::{WafDetected, context, denial_error, http_version, waf_verdict};
 use wafi_core::ext::Principal;
 use wafi_core::reqlog::RequestRecord;
@@ -29,7 +30,7 @@ use crate::Llm;
 use crate::answer_cache;
 use crate::config::Price;
 use crate::error::{openai_error, with_retry_after};
-use crate::guard::LlmGuard;
+use crate::guard::{LlmGuard, Place, Unread};
 use crate::limits::{Admission, Rejection};
 use crate::routing::TargetKind;
 use crate::sse::{SseProcessor, Usage};
@@ -679,8 +680,9 @@ pub async fn completions(
         .load()
         .part_for::<LlmGuard>("llm", scope.as_ref());
     if let Some(guard) = &guard {
+        let place = guard_place(&app, ip, body.len());
         match guard
-            .inspect_api_request_for(endpoint, &mut json, &app.imds, &key.id)
+            .inspect_api_request_at(&place, endpoint, &mut json, &app.imds, &key.id)
             .await
         {
             Ok(report) if !report.is_empty() => {
@@ -714,6 +716,18 @@ pub async fn completions(
                         "rate_limit_error",
                         &blocked.reason,
                     );
+                    return with_retry_after(response, 1);
+                }
+                if blocked
+                    .report
+                    .findings
+                    .iter()
+                    .any(|f| f == "block:inspection_busy")
+                {
+                    // The compute pool had no room for a long prompt, which
+                    // cannot go on unread.
+                    let response =
+                        reject(fin, status, "guard_busy", "server_error", &blocked.reason);
                     return with_retry_after(response, 1);
                 }
                 return reject(
@@ -821,6 +835,7 @@ pub async fn completions(
             stream,
             client_wants_usage,
             keep,
+            client: ip,
         },
         guard,
     )
@@ -954,6 +969,9 @@ struct Delivery {
     client_wants_usage: bool,
     /// Under what to keep a whole answer in `[llm_cache]`.
     keep: Option<answer_cache::Key>,
+    /// The client's address, whose share of the compute pool a long answer's
+    /// inspection takes.
+    client: IpAddr,
 }
 
 /// Try the route's targets in order until one answers. Only failures before
@@ -1111,6 +1129,7 @@ async fn attempt(
         stream,
         client_wants_usage,
         keep,
+        client,
     } = delivery;
     let app = &llm.app;
     let label = upstream.label();
@@ -1269,9 +1288,16 @@ async fn attempt(
                     .as_ref()
                     .is_ok_and(|v| answer_cache::complete(endpoint, v))
         });
-        let body = match guard.filter(|g| g.inspects_output()) {
-            Some(guard) => match inspect_output(guard, endpoint, parsed_body, &app.imds).await {
-                Some((value, report)) => {
+        let place = guard_place(app, client, body.len());
+        let inspected = match guard.filter(|g| g.inspects_output()) {
+            Some(guard) => {
+                Some(inspect_output(guard, &place, endpoint, parsed_body, &app.imds).await)
+            }
+            None => None,
+        };
+        let body = match inspected {
+            Some(inspected) => match inspected {
+                Some(Ok((value, report))) => {
                     if !report.repeatable() {
                         keep = None;
                     }
@@ -1285,6 +1311,28 @@ async fn attempt(
                         note_security(&mut fin.record, format!("output:{}", report.summary()));
                     }
                     Bytes::from(wafi_common::json::to_vec(&value).unwrap_or_default())
+                }
+                Some(Err(Unread)) => {
+                    // The compute pool had no room for a long answer, which
+                    // cannot go out unread.
+                    audit_llm(
+                        app,
+                        &fin.record,
+                        "llm_output",
+                        "block",
+                        "block:inspection_busy",
+                    );
+                    note_security(&mut fin.record, "output:block:inspection_busy".into());
+                    fin.record.status = StatusCode::SERVICE_UNAVAILABLE.as_u16();
+                    fin.record.outcome = "guard_busy".into();
+                    drop(upstream);
+                    let response = openai_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "server_error",
+                        "guard_busy",
+                        "the gateway is busy; retry shortly",
+                    );
+                    return Ok(with_retry_after(response, 1));
                 }
                 None => {
                     // Fail closed when output guardrails are active and the
@@ -1390,26 +1438,31 @@ async fn attempt(
 }
 
 /// A non-streamed answer after output protection; `None` when it is not of
-/// the endpoint's shape, so cannot be inspected.
+/// the endpoint's shape, so cannot be inspected, and `Err` when the compute
+/// pool did not read it and it is to be refused.
 async fn inspect_output<E>(
-    guard: &LlmGuard,
+    guard: &Arc<LlmGuard>,
+    place: &Place,
     endpoint: Endpoint,
     parsed: Result<Value, E>,
     imds: &wafi_http::client::Client,
-) -> Option<(Value, crate::guard::Report)> {
+) -> Option<Result<(Value, crate::guard::Report), Unread>> {
     let mut value = parsed.ok().filter(Value::is_object)?;
-    let report = match endpoint {
-        Endpoint::Chat | Endpoint::Completion => guard.inspect_completion(&mut value, imds).await,
-        Endpoint::Responses => guard.inspect_response_object(&mut value, imds).await?,
-        // Vectors hold no generated text; anything else in the answer could.
-        Endpoint::Embeddings => {
-            if !crate::responses::is_embeddings_answer(&value) {
-                return None;
-            }
-            crate::guard::Report::default()
-        }
-    };
-    Some((value, report))
+    let report = guard
+        .inspect_api_answer_at(place, endpoint, &mut value, imds)
+        .await?;
+    Some(report.map(|report| (value, report)))
+}
+
+/// Where the guard reads a prompt or answer of `len` bytes: as the WAF does,
+/// a long one on the compute pool, in the client's share of it.
+fn guard_place(app: &App, client: IpAddr, len: usize) -> Place {
+    let offload = Offload::new(
+        &app.compute.guard,
+        app.config.edge.waf_offload_bytes,
+        app.compute.client_key(client),
+    );
+    Place { offload, len }
 }
 
 /// The stream copied by a task of its own, through a channel: for Content
