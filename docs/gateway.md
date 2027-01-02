@@ -5369,8 +5369,9 @@ matched, sample request IDs (`GET /admin/v1/security/rules/stats`). Paths,
 hosts and variable names are kept cut to 256 bytes. Hits
 grouped by site, route and variable become exclusions to publish (a semantic
 finding's by its attack class, as `tags`; a variable whose name no exclusion
-can be written with, such as one with a space or `<`, or one cut short, is
-suggested as its whole collection (`ARGS`), marked `broader`)
+can be written with, such as one with a space or `<`, one it would read as
+more than that name, such as `/.*/`, or one cut short, is suggested as its
+whole collection (`ARGS`), marked `broader`)
 (`GET /admin/v1/security/waf/suggestions?site=...`, each with its TOML). A
 rule tried as `dry_run = true` is turned on with
 `POST /admin/v1/security/rules/{name}/promote` (a new version, the rest of

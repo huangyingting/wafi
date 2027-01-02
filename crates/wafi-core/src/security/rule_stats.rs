@@ -91,9 +91,13 @@ pub struct Hit<'a> {
 const CUT: usize = 197;
 
 /// The target of an exclusion for a value at `variable`, and whether it is
-/// broader: the collection, for a name no exclusion can be written with.
+/// broader: the collection, for a name no exclusion can be written with, or
+/// would read as more than that name (`/.*/`): the client chose it.
 fn exclusion_target(variable: &str) -> Option<(&str, bool)> {
-    if variable.len() < CUT && super::waf_tuning::target(variable).is_ok() {
+    if variable.len() < CUT
+        && super::waf_tuning::target(variable).is_ok()
+        && super::waf_tuning::names_one_key(variable)
+    {
         return Some((variable, false));
     }
     let (collection, _) = variable.split_once(':')?;
@@ -312,11 +316,44 @@ mod tests {
         stats.record(
             "waf",
             "942100",
-            &hit(&["ARGS:q", "ARGS:a\"\nmode=\"off", "ARGS:with space"]),
+            &hit(&[
+                "ARGS:q",
+                "ARGS:a\"\nmode=\"off",
+                "ARGS:with space",
+                // The engine reads these as more, or other, than the name.
+                "ARGS:/.*/",
+                "REQUEST_COOKIES:/./",
+                "ARGS:'q'",
+                "ARGS:'/.*/'",
+            ]),
+        );
+        // Nor for a semantic finding's attack class.
+        stats.record(
+            "waf",
+            "210002",
+            &Hit {
+                classes: &[("ARGS:/.*/", "attack-sqli")],
+                ..hit(&["ARGS:/.*/"])
+            },
         );
         let suggestions = stats.suggestions(None);
-        assert_eq!(suggestions.len(), 1);
-        assert_eq!(suggestions[0]["variable"], "ARGS:q");
+        // A name no exclusion reads literally gives only its collection.
+        let mut targets: Vec<_> = suggestions
+            .iter()
+            .map(|s| (s["variable"].as_str().unwrap(), s["broader"] == true))
+            .collect();
+        targets.sort();
+        assert_eq!(
+            targets,
+            [("ARGS", true), ("ARGS:q", false), ("REQUEST_COOKIES", true)]
+        );
+        for s in &suggestions {
+            let toml = s["toml"].as_str().unwrap();
+            assert!(
+                !toml.contains("/.") && !toml.contains('\'') && !toml.contains("off"),
+                "{toml}"
+            );
+        }
     }
 
     #[test]

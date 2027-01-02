@@ -364,12 +364,14 @@ function eventDetail(e) {
   };
   // A semantic finding names its variable and attack class. A CRS rule's
   // variable is not in the event: the operator names it. A name no exclusion
-  // can be written with (or cut short) leaves only its whole collection.
+  // can be written with, would read as more than itself (`/.../`, quoted:
+  // the client chose it), or was cut short leaves only its whole collection.
   const exclusion = () => {
     const at = "sites." + e.site + (e.route ? ".routes." + JSON.stringify(e.route) : "");
     const unnamed = "ARGS:<name the variable>";
     const block = (key, names, variable) => {
-      const exact = variable === unnamed || variable.length < 197 && /^[A-Za-z0-9_:.\-\[\]\/*'@]*$/.test(variable);
+      const exact = variable === unnamed || variable.length < 197 &&
+        /^[A-Za-z0-9_:.\-\[\]\/*'@]*$/.test(variable) && !/^[^:]*:('|\/.+\/$)/.test(variable);
       return "[[" + at + ".waf.exclusions]]\n" + (exact ? "" : "# broader than what matched: its names cannot be written\n") +
         key + " = [" + names.map((n) => JSON.stringify(n)).join(", ") + "]\ntarget = " + JSON.stringify(exact ? variable : variable.split(":")[0]) + "\n";
     };
