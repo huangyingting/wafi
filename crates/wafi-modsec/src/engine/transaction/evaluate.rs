@@ -731,13 +731,10 @@ impl Transaction {
                         rule: acting_at,
                         msg,
                         data,
-                        // A shared comparison fills `MATCHED_VARS` only for a
-                        // rule that reads them.
-                        matched_var_name: self
-                            .matched()
-                            .last()
-                            .map(|(name, _)| name.to_string())
-                            .or_else(|| Some(comparison?.record.as_ref()?.variable.clone())),
+                        found_within: prepared
+                            .logdata
+                            .as_deref()
+                            .and_then(|logdata| self.expand_found_within(logdata)),
                     };
                     self.messages.push(record, &self.ruleset);
                 }
