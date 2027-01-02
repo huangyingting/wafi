@@ -22,8 +22,8 @@ const AGENT: &str = "wafi-gateway-health-check";
 /// out of rotation, `passes` successes bring it back. When every upstream is
 /// out, requests still try them (in rotation order): checks never take a site
 /// down by themselves. Probes carry no credentials: health endpoints are
-/// expected to be open. A gRPC site is probed with gRPC's health protocol
-/// unless its check says `type = "http"`.
+/// expected to be open. A gRPC site's check without a `path` or a `type` asks
+/// gRPC's health protocol, and an upstream without that service passes it.
 pub async fn health_checks(
     client: wafi_http::client::Client,
     connector: Connector,
@@ -51,6 +51,9 @@ async fn route_checks(
     gauge: &wafi_common::metrics::IntGaugeVec,
 ) {
     let protocol = check.protocol(site.grpc);
+    // Chosen by default, the health protocol is not required of upstreams.
+    let lenient = check.protocol.is_none();
+    let mut noted = false;
     let question = health_request(&check.service);
     let timeout = Duration::from_millis(check.timeout_ms);
     // Failures and successes in a row, by upstream.
@@ -86,7 +89,7 @@ async fn route_checks(
                 let probe = async {
                     match (grpc, http) {
                         (Some((client, url, address, question)), _) => {
-                            grpc_health(client, url, address, question).await
+                            grpc_health(client, url, address, question, lenient).await
                         }
                         (None, Some(probe)) => probe.run(&check.expected_status).await,
                         (None, None) => Err("no probe".to_string()),
@@ -105,7 +108,11 @@ async fn route_checks(
                 .remove(&key)
                 .unwrap_or_else(|| (upstream.clone(), 0, 0));
             match result {
-                Ok(()) => {
+                Ok(pass) => {
+                    if pass == Pass::NoHealthService && !noted {
+                        noted = true;
+                        tracing::warn!(site = %site.name, upstream = %upstream.label(), "upstream has no gRPC health service and passes its checks (type = \"grpc\" requires one)");
+                    }
                     (fails, passes) = (0, passes.saturating_add(1));
                     if upstream.is_down() && passes >= check.passes {
                         upstream.set_down(false);
@@ -142,6 +149,14 @@ async fn route_checks(
     }
 }
 
+/// How a probe passed.
+#[derive(PartialEq)]
+enum Pass {
+    Healthy,
+    /// Asked about its health by default, it has no gRPC health service.
+    NoHealthService,
+}
+
 /// A GET of the check's path.
 enum HttpProbe {
     /// An address found by discovery is probed itself, not whichever one its
@@ -165,7 +180,7 @@ fn http_request(
     let direct =
         |o: &Arc<crate::upstream_pool::Origin>| o.address().is_some() || o.unix_path().is_some();
     if let Some(origin) = upstream.origin.clone().filter(direct) {
-        let path = format!("{}{}", origin.path, check.path);
+        let path = format!("{}{}", origin.path, check.path());
         let request = wafi_http_types::Request::get(path)
             .header(header::HOST, host.unwrap_or(origin.authority.as_str()))
             .header(header::USER_AGENT, AGENT)
@@ -173,7 +188,7 @@ fn http_request(
         return HttpProbe::Pinned(connector.clone(), origin, request);
     }
     let mut request = client
-        .get(format!("{}{}", upstream.base, check.path))
+        .get(format!("{}{}", upstream.base, check.path()))
         .header(header::USER_AGENT, AGENT);
     if let Some(host) = host {
         request = request.header(header::HOST, host);
@@ -183,7 +198,7 @@ fn http_request(
 
 impl HttpProbe {
     /// A status of `expected` passes; without any, a 2xx or 3xx.
-    async fn run(self, expected: &[u16]) -> Result<(), String> {
+    async fn run(self, expected: &[u16]) -> Result<Pass, String> {
         let status = match self {
             Self::Pinned(connector, origin, request) => {
                 let request = request.map_err(|e| e.to_string())?;
@@ -200,7 +215,7 @@ impl HttpProbe {
             expected.contains(&status.as_u16())
         };
         if passes {
-            Ok(())
+            Ok(Pass::Healthy)
         } else {
             Err(format!("status {status}"))
         }
@@ -231,13 +246,14 @@ fn health_request(service: &str) -> Bytes {
 const SERVING: [u8; 7] = [0, 0, 0, 0, 2, 0x08, 0x01];
 
 /// `grpc.health.v1.Health/Check`: passes when the call succeeds and the
-/// answer is `SERVING`.
+/// answer is `SERVING`, or, `lenient`, when there is no health service.
 async fn grpc_health(
     client: &GrpcClient,
     url: String,
     address: Option<IpAddr>,
     question: Bytes,
-) -> Result<(), String> {
+    lenient: bool,
+) -> Result<Pass, String> {
     let request = wafi_http_types::Request::post(url)
         .version(Version::HTTP_2)
         .header(header::CONTENT_TYPE, "application/grpc")
@@ -273,8 +289,10 @@ async fn grpc_health(
         }
     }
     match status.as_ref().map(HeaderValue::as_bytes) {
-        Some(b"0") if answer == SERVING => Ok(()),
+        Some(b"0") if answer == SERVING => Ok(Pass::Healthy),
         Some(b"0") => Err("not SERVING".to_string()),
+        // UNIMPLEMENTED.
+        Some(b"12") if lenient => Ok(Pass::NoHealthService),
         Some(code) => Err(format!("grpc-status {}", String::from_utf8_lossy(code))),
         None => Err("no grpc-status".to_string()),
     }

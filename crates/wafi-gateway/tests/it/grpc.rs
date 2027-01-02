@@ -628,7 +628,7 @@ async fn grpc_sites_are_checked_with_the_health_protocol() {
     let site = format!(
         "[[sites]]\nname = \"grpc\"\nhosts = [\"grpc.test\"]\nkind = \"proxy\"\n\
          upstreams = [\"http://{first}\", \"http://{second}\"]\ngrpc = true\n\
-         health_check = {{ interval_secs = 1, fails = 1, passes = 1, service = \"test.Echo\" }}\n"
+         health_check = {{ type = \"grpc\", interval_secs = 1, fails = 1, passes = 1, service = \"test.Echo\" }}\n"
     );
     let gw = gateway(&site, first).await;
     for site in gw.app.sites.all() {
@@ -662,6 +662,43 @@ async fn grpc_sites_are_checked_with_the_health_protocol() {
     until(&["one", "two"]).await;
     one.store(0, Ordering::SeqCst);
     until(&["two"]).await;
+}
+
+/// A check chosen by default passes an upstream without the health service,
+/// and still fails one that says it is not serving.
+#[tokio::test]
+async fn a_default_grpc_check_passes_upstreams_without_the_health_service() {
+    let (one, two) = (Arc::new(AtomicU8::new(0)), Arc::new(AtomicU8::new(1)));
+    let first = health_server("127.0.0.1:0", "one", one).await;
+    let second = health_server("127.0.0.1:0", "two", two.clone()).await;
+    let site = format!(
+        "[[sites]]\nname = \"grpc\"\nhosts = [\"grpc.test\"]\nkind = \"proxy\"\n\
+         upstreams = [\"http://{first}\", \"http://{second}\"]\ngrpc = true\n\
+         health_check = {{ interval_secs = 1, fails = 1, passes = 1, service = \"test.Echo\" }}\n"
+    );
+    let gw = gateway(&site, first).await;
+    let site = gw.app.sites.all().into_iter().next().unwrap();
+    tokio::spawn(wafi_core::probes::health_checks(
+        gw.app.proxy_client.clone(),
+        gw.app.upstream.clone(),
+        gw.app.grpc.clone(),
+        site.clone(),
+        gw.app.metrics.upstream_healthy.clone(),
+    ));
+    let down = || {
+        let upstreams = site.routes[0].upstreams.load();
+        upstreams.iter().map(|u| u.is_down()).collect::<Vec<_>>()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    two.store(2, Ordering::SeqCst);
+    while down() != [false, true] {
+        assert!(Instant::now() < deadline, "{:?}", down());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for _ in 0..4 {
+        let (out, _) = timed(gw.addr, "/test.Echo/Name", &[b"x"], Duration::ZERO, &[]).await;
+        assert_eq!(out.messages, ["one"], "{out:?}");
+    }
 }
 
 /// A DNS server answering A queries with 127.0.0.1 and 127.0.0.2.

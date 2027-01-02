@@ -586,7 +586,7 @@ mod tests {
             let route = route(prefix);
             let c = &route.circuit;
             (
-                route.health_check.as_ref().map(|h| h.path.as_str()),
+                route.health_check.as_ref().map(|h| h.path()),
                 (c.open_ms, c.consecutive_failures, c.max_ejection_percent),
             )
         };
@@ -620,8 +620,8 @@ mod tests {
         }
     }
 
-    /// A gRPC site is checked with the health protocol, which takes no path;
-    /// `type = "http"` GETs one over HTTP/1.1.
+    /// A gRPC site is checked with the health protocol unless its check names
+    /// a `path` (or `type = "http"`), which is GET over HTTP/1.1.
     #[test]
     fn health_checks_ask_what_the_site_speaks() {
         let check = |grpc: bool, check: &str| {
@@ -641,8 +641,17 @@ mod tests {
             check(true, "type = \"http\", path = \"/healthz\""),
             Ok(Http)
         );
+        // A path without a type, as 0.2 accepted it, is an HTTP check.
+        assert_eq!(check(true, "path = \"/healthz\""), Ok(Http));
+        assert_eq!(check(true, "path = \"/\""), Ok(Http));
+        assert_eq!(check(true, "type = \"grpc\", path = \"/\""), Ok(Grpc));
         for (grpc, text, error) in [
-            (true, "path = \"/healthz\"", "type = \"http\""),
+            (true, "type = \"grpc\", path = \"/healthz\"", "takes none"),
+            (
+                true,
+                "path = \"/healthz\", service = \"a.B\"",
+                "gRPC checks",
+            ),
             (false, "type = \"grpc\"", "grpc = true"),
             (false, "service = \"a.B\"", "gRPC checks"),
             (true, "type = \"tcp\"", "unknown variant"),

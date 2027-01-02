@@ -213,12 +213,12 @@ pub enum HealthProtocol {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HealthCheck {
-    /// Default: `grpc` for gRPC sites, `http` otherwise.
+    /// Default: `grpc` for a gRPC site's check without a `path`, `http`
+    /// otherwise.
     #[serde(rename = "type")]
     pub protocol: Option<HealthProtocol>,
-    /// HTTP checks: requested with GET on every upstream.
-    #[serde(default = "default_health_path")]
-    pub path: String,
+    /// HTTP checks: requested with GET on every upstream (default `/`).
+    pub path: Option<String>,
     /// gRPC checks: the service asked about (empty: the server).
     #[serde(default)]
     pub service: String,
@@ -238,18 +238,26 @@ pub struct HealthCheck {
 }
 
 impl HealthCheck {
-    /// What is asked, for a site that forwards gRPC (`grpc_site`) or not.
+    /// What is asked, for a site that forwards gRPC (`grpc_site`) or not:
+    /// what `type` says; else a gRPC site whose check names no `path` is
+    /// asked the health protocol.
     pub fn protocol(&self, grpc_site: bool) -> HealthProtocol {
-        self.protocol.unwrap_or(if grpc_site {
-            HealthProtocol::Grpc
-        } else {
-            HealthProtocol::Http
-        })
+        self.protocol
+            .unwrap_or(if grpc_site && self.path.is_none() {
+                HealthProtocol::Grpc
+            } else {
+                HealthProtocol::Http
+            })
+    }
+
+    /// What an HTTP check asks for.
+    pub fn path(&self) -> &str {
+        self.path.as_deref().unwrap_or("/")
     }
 
     pub(super) fn check(&self, grpc_site: bool) -> anyhow::Result<()> {
         ensure!(
-            self.path.starts_with('/'),
+            self.path().starts_with('/'),
             "health_check.path must start with /"
         );
         ensure!(
@@ -264,9 +272,8 @@ impl HealthCheck {
             HealthProtocol::Grpc => {
                 ensure!(grpc_site, "health_check type \"grpc\" needs grpc = true");
                 ensure!(
-                    self.path == default_health_path(),
-                    "health_check.path is for HTTP checks: gRPC sites are checked with \
-                     grpc.health.v1.Health (set type = \"http\" to GET a path)"
+                    self.path() == "/",
+                    "health_check.path is for HTTP checks: type = \"grpc\" takes none"
                 );
                 ensure!(
                     self.service.len() <= 256,
@@ -293,9 +300,6 @@ impl HealthCheck {
     }
 }
 
-fn default_health_path() -> String {
-    "/".into()
-}
 fn default_health_interval() -> u64 {
     10
 }

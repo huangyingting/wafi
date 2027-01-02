@@ -21,7 +21,8 @@ fn is_rss_shed_exempt(method: &wafi_http_types::Method, site: &Site, path: &str)
     ) || site.routes.iter().any(|r| {
         r.health_check
             .as_ref()
-            .is_some_and(|hc| hc.path != "/" && hc.path == path)
+            .and_then(|hc| hc.path.as_deref())
+            .is_some_and(|checked| checked != "/" && checked == path)
     })
 }
 

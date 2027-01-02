@@ -951,12 +951,14 @@ Proxy behaviour:
   Streamed bodies are sent once.
 * With `health_check` (a site's, or a route's instead), every upstream is
   probed (GET of `path` over HTTP/1.1; any 2xx/3xx passes, or only the
-  `expected_status` ones, such as `[200, 204]`). A `grpc` site is instead asked
-  `grpc.health.v1.Health/Check` over HTTP/2 about `service` (default `""`, the
-  server as a whole) and passes when the answer is `SERVING`; a server without
-  the health service fails, so give one that speaks HTTP/1.1 too
-  `type = "http"` and a `path`. `type` is `"http"` or `"grpc"`, and a gRPC
-  check takes no `path`. Probes carry no credentials;
+  `expected_status` ones, such as `[200, 204]`). A `grpc` site whose check
+  names no `path` is instead asked `grpc.health.v1.Health/Check` over HTTP/2
+  about `service` (default `""`, the server as a whole) and passes when the
+  answer is `SERVING`. A server without the health service (`UNIMPLEMENTED`)
+  passes too, logged once: `type = "grpc"` fails it instead. With a `path`,
+  or `type = "http"`, the site's check is the GET, for servers that speak
+  HTTP/1.1 too. `type` is `"http"` or `"grpc"`, and `type = "grpc"` takes no
+  `path`. Probes carry no credentials;
   after `fails` failures in a row an upstream gets no traffic until `passes`
   successes (`wafi_gateway_upstream_healthy{site,upstream}`). If every
   upstream fails, requests still try them: checks never take a site down by
