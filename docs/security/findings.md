@@ -27,7 +27,7 @@ the threats and controls are in [security/model.md](model.md).
 - **How found** names the evaluation scenario where there was one, with its
   id in [evaluation.md](../benchmarks/evaluation.md) in parentheses.
 
-**Status (2026-12-30):** every finding below is **fixed**, but for one
+**Status (2027-01-01):** every finding below is **fixed**, but for one
 low-severity ModSecurity conformance gap listed under [Open](#4-open).
 
 ## Contents
@@ -263,6 +263,37 @@ archives, until it was cut back to a bounded standard extractor
 | `a2c78ed` | 2026-12-30 | API contract, BOLA, response scanning | Unknown OpenAPI security schemes fail closed; conflicting session cookies; leading-zero object IDs; case-variant duplicate JSON keys; a UTF-8 panic on `+json`; a short secret no longer hides an enclosing connection string |
 | `dfbad30` | 2026-12-30 | API, response streaming, grammar engine | Kept from later review rounds after the complexity review: claim binding with duplicate parameters; secret redaction in response streams; bounded group depth in the declarative grammar engine; open-value tracking in the JSON sniffer |
 | `ac0de65` | 2026-12-30 | Semantic engine | Quadratic scans on unclosed quotes, CDATA, server-side includes and RESP frames made linear; XML external entities and billion-laughs expansion bounded |
+
+### 3.5 Module review, 2027-01-01 (released in v0.2.1)
+
+Writing the [module documents](../modules/README.md) meant reading every
+module's code; these were found that way and fixed before they were
+described anywhere. All were released in v0.2.1, with the advisories
+[GHSA-rcp9-4h8f-g482](https://github.com/huangyingting/wafi/security/advisories/GHSA-rcp9-4h8f-g482)
+(memory and CPU),
+[GHSA-pgj4-w8g6-vjpg](https://github.com/huangyingting/wafi/security/advisories/GHSA-pgj4-w8g6-vjpg)
+(skipped protections) and
+[GHSA-f48w-hcrv-6c33](https://github.com/huangyingting/wafi/security/advisories/GHSA-f48w-hcrv-6c33)
+(identity and quotas).
+
+| Commit | Date | Area | What was found and fixed |
+| --- | --- | --- | --- |
+| `52972c6`, `f5d8f3f`, `6ea5c60`, `241f23a` | 2027-01-01 | Edge protection | Bot-verification and DNS-blocklist caches and lookups without bounds; network bans found by scanning all of them; the XDP guard stopped when a table was full; challenge and intelligence endpoints outside the per-address budget |
+| `ef7b377` | 2027-01-01 | Challenges | A clearance issued by one site was accepted by another |
+| `8380c49`, `8db324c`, `8692b95` | 2027-01-01 | Shared state | A Redis that lost its data lifted bans and policies; a restart reverted a hand edit of the policy; publishes were not ordered. The first fix made each resync quadratic in the number of bans; the review before the release caught it |
+| `cece202` | 2027-01-01 | WAF | A regular-expression search that reached its match limit let the request pass |
+| `3b740d0` | 2027-01-01 | WAF | Answers that read no body were given before the WAF's body phase ran |
+| `308d85a`, `1198d7a`, `d1343c0`, `4b3798b` | 2027-01-01 | gRPC | Only a call's first messages were judged; a message the WAF could not read was forwarded where it blocks |
+| `57efa31`, `9d7c6dd` | 2027-01-01 | UDP | Name lookups held up the receive loop; a full session table refused new clients; a reload failed with `[[udp]]` configured |
+| `022af6b`, `53409f8` | 2027-01-01 | HTTP/3 | Uploads were cut after a fixed total time; connections had no JA4, so JA4 rules did not apply |
+| `357c164`, `dcb817e`, `46e7057`, `e994f09` | 2027-01-01 | API protection, login detection | Parameter checks compared every pair; a full BOLA table was scanned for each new entry; login flags were dropped once the local maps were full; IPv6 clients had a quota per address |
+| `cf1cbf5` | 2027-01-01 | Authentication | Browser sign-in and bearer tokens shared a cached quota entry, so signing in replaced a caller's model list and limits |
+| `7cb7420`, `9a84d7b` | 2027-01-01 | Logins, API | Failed logins whose credentials could not be read were not counted; bodies of operations without a schema were not compared with the URL's parameters |
+| `e59b488` | 2027-01-01 | Tokens | A header declaring critical extensions (`crit`) was ignored |
+| `837c539`, `ab5eb4f` | 2027-01-01 | Response cache | A request with a body could be answered from, or fill, the cache; header rules' values for one request were stored and served to others |
+| `fd1aaf1` | 2027-01-01 | Headers | The `_` spelling of a header the gateway owns reached applications that read headers as CGI variables |
+| `6b769ee` | 2027-01-01 | Antivirus | `fail_open` also passed bodies the scanner refused or did not answer for in time |
+| `d815113`, `0a612d3`, `b682166` | 2027-01-01 | LLM, plugins | Buffered LLM and plugin bodies were outside the body budget; a site's `max_body_bytes` did not apply to its LLM routes; held plugin data was copied for every chunk |
 
 ## 4. Open
 
