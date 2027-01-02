@@ -273,6 +273,10 @@ fn head_fingerprint(head: &RequestHead<'_>) -> u64 {
 /// `GQL_VARS` and `GRPC_FIELDS` (#151).
 pub type ProtocolValues = Arc<[(String, String)]>;
 
+/// Among the protocol values, the gateway's word that the body is a JSON
+/// document whatever the Content-Type: a message of gRPC's JSON codec.
+pub(crate) const JSON_BODY: &str = "WAFI:json_body";
+
 fn add_protocol_values(
     tx: &mut wafi_modsec::engine::Transaction,
     values: &[(String, String)],
@@ -284,6 +288,8 @@ fn add_protocol_values(
             use wafi_modsec::variables::MutableCollection;
             tx.tx_mut()
                 .set(crate::api::kinds::TX_KINDS.into(), value.clone());
+        } else if name == JSON_BODY {
+            tx.force_json_body();
         } else {
             tx.add_protocol_value(name, value)?;
         }

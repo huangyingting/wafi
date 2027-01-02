@@ -69,6 +69,16 @@ pub fn is_grpc(headers: &HeaderMap) -> bool {
         })
 }
 
+/// A request whose messages are the JSON codec's (`application/grpc+json`).
+pub fn is_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|t| t.split(';').next())
+        .and_then(|t| t.split_once('+'))
+        .is_some_and(|(_, codec)| codec.trim().eq_ignore_ascii_case("json"))
+}
+
 /// The gRPC status for an HTTP refusal.
 pub fn status_for(http: StatusCode) -> u32 {
     match http.as_u16() {
@@ -484,6 +494,18 @@ mod tests {
         assert!(with("Application/GRPC; charset=utf-8"));
         assert!(!with("application/grpc-web"));
         assert!(!with("application/json"));
+        for (content_type, json) in [
+            ("application/grpc+json", true),
+            ("Application/gRPC+JSON; charset=utf-8", true),
+            ("application/grpc", false),
+            ("application/grpc+proto", false),
+            ("application/grpc+json+proto", false),
+            ("application/grpc;format=+json", false),
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+            assert_eq!(is_json(&h), json, "{content_type}");
+        }
         let mut dup = HeaderMap::new();
         dup.append(
             header::CONTENT_TYPE,

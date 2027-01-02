@@ -139,7 +139,8 @@ sequenceDiagram
 
 For a gRPC call, the guard also reads the first message before the upstream is
 contacted, and each later message as it streams past. Where the WAF is on,
-its rules judge the text fields of every message.
+its rules judge the text fields of every message (a JSON-codec message whole,
+as a JSON body).
 
 ### BOLA: observe first, block later
 
@@ -555,16 +556,17 @@ given to the WAF (`GRPC_FIELDS`) and to the guard's own semantic check.
 
 Defaults: 256 KiB per message, 16 levels, 512 fields, 64 KiB per string,
 `reject_unknown_fields` and `allow_compressed` on (gzip only, with a size
-bound), and `max_frames = 8`. **In `block` mode a call that sends more than
+bound), and `max_frames = 8`. A call of the JSON codec
+(`application/grpc+json`) is read as JSON instead, within the same limits,
+and the WAF judges each of its messages as a JSON request body. **In `block` mode a call that sends more than
 `max_frames` messages is ended**, so raise it for client-streaming methods. In
 `detect` mode the guard only reports. Where the WAF is on it judges every
 message all the same, past `max_frames` and `max_string_bytes`, and where it
 blocks, a message it cannot read ends the call: longer than
 `max_message_bytes`, deeper than `max_depth`, more than `max_fields` fields
-(1,000 where that is lower), not protobuf, compressed other than with gzip,
-or malformed. Reading a text field a second time as a nested
-message never makes a message unreadable. [gateway.md](../gateway.md) lists
-the remedy for each.
+(1,000 where that is lower), not in the call's codec, compressed other than
+with gzip, or malformed. Reading a text field a second time as a nested
+message never makes a message unreadable. [gateway.md](../gateway.md) lists the remedy for each.
 
 ### Discovery
 

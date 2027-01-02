@@ -1,7 +1,9 @@
-//! The WAF on the messages of a gRPC call that stream after its first ones.
-//! The call's head was judged with the first, so a message is probed with the
-//! rules that read its fields, and evaluated in full only when one could
-//! match. Full evaluations are rationed by the bytes the call has sent.
+//! The WAF on the messages of a gRPC call judged one at a time. Protobuf
+//! messages that stream after the first ones: the call's head was judged
+//! with the first, so a message is probed with the rules that read its
+//! fields, and evaluated in full only when one could match. Messages of the
+//! JSON codec: every one is a JSON request body, evaluated as such. Full
+//! evaluations are rationed by the bytes the call has sent.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -14,6 +16,7 @@ use super::super::body_checks::body_phase;
 use super::WAF_RULE;
 use crate::App;
 use crate::api::GrpcRefusal;
+use crate::security::Denial;
 use crate::security::RequestContext;
 use crate::security::audit::SecurityEvent;
 use crate::waf::{MessageProbe, Mode, ProtocolValues, Waf};
@@ -89,12 +92,46 @@ impl LaterMessages {
         if values.is_empty() || !large && !self.probe.could_match(values) {
             return Needed::Nothing;
         }
+        self.evaluation()
+    }
+
+    fn evaluation(&mut self) -> Needed {
         self.evaluations += 1;
         if self.evaluations > BURST + self.bytes / BYTES_PER_EVALUATION {
             Needed::EvaluationAfterWait
         } else {
             Needed::Evaluation
         }
+    }
+
+    /// Judge a JSON message of `bytes` bytes on the wire as the request's
+    /// body; the refusal, if the rules refuse it. The first goes on with the
+    /// head's transaction, when `head` still holds it.
+    pub(super) async fn refuses_json(
+        &mut self,
+        app: &Arc<App>,
+        ctx: &RequestContext,
+        message: &[u8],
+        bytes: usize,
+    ) -> Option<(String, Denial)> {
+        self.bytes += bytes as u64;
+        if self.evaluation() == Needed::EvaluationAfterWait {
+            tokio::time::sleep(OVERDRAWN_WAIT).await;
+        }
+        let as_json: ProtocolValues =
+            vec![(crate::waf::JSON_BODY.to_string(), String::new())].into();
+        let refused = Box::pin(body_phase(
+            app,
+            ctx,
+            &self.waf,
+            self.mode,
+            &self.head,
+            self.peer,
+            (message, Some(&as_json)),
+        ))
+        .await;
+        self.head.extensions.remove::<crate::waf::PendingHead>();
+        refused
     }
 
     /// Judge a message of `bytes` bytes with the text fields `values`;
@@ -185,5 +222,12 @@ mod tests {
         assert_eq!(evaluations("' UNION SELECT password FROM users--", 3).0, 3);
         // A message without text fields costs nothing.
         assert_eq!(later().needed(&[], 5, true), Needed::Nothing);
+        // JSON messages are all evaluated, rationed the same way.
+        let mut json = later();
+        let waits = (0..200).filter(|_| {
+            json.bytes += 2;
+            json.evaluation() == Needed::EvaluationAfterWait
+        });
+        assert_eq!(waits.count(), 200 - BURST as usize);
     }
 }

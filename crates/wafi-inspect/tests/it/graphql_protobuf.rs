@@ -8,7 +8,7 @@ use wafi_inspect::graphql::{
     GraphQlConfig, GraphQlViolationKind, inspect_document, inspect_http_request,
 };
 use wafi_inspect::protobuf::{
-    DescriptorSet, GrpcConfig, GrpcViolationKind, inspect_grpc_request,
+    DescriptorSet, GrpcConfig, GrpcViolationKind, inspect_grpc_json_frame, inspect_grpc_request,
     inspect_grpc_request_with_encoding, inspect_grpc_single_frame, parse_grpc_path,
 };
 
@@ -1191,6 +1191,70 @@ fn grpc_messages_are_held_to_every_limit() {
     };
     assert_eq!(path("/p.S/Call", &listed), None);
     assert_eq!(path("/p.S/Other", &listed), Some(K::MethodDenied));
+}
+
+/// A message of the JSON codec is read for its strings, within the limits a
+/// protobuf message has.
+#[test]
+fn grpc_json_messages_are_read_within_the_limits() {
+    use GrpcViolationKind as K;
+    let cfg = GrpcConfig {
+        max_depth: 4,
+        max_fields: 8,
+        max_string_bytes: 16,
+        max_repeated_items: 3,
+        ..Default::default()
+    };
+    let read = |payload: &[u8]| {
+        inspect_grpc_json_frame("/p.S/Call", None, 0, payload, None, &cfg, &mut 0, &mut 0)
+    };
+    let report = read(br#"{"a":{"b":"x","c":["y",1,null]},"d":"z"}"#).unwrap();
+    let mut values: Vec<_> = report
+        .values
+        .iter()
+        .map(|v| (v.name.as_str(), v.value.as_str()))
+        .collect();
+    values.sort();
+    assert_eq!(
+        values,
+        [
+            ("GRPC_FIELD:a:b", "x"),
+            ("GRPC_FIELD:a:c", "y"),
+            ("GRPC_FIELD:d", "z"),
+        ]
+    );
+    assert!(read(b"").unwrap().values.is_empty());
+    for (payload, kind) in [
+        (&br#"{"a":"#[..], K::MalformedJson),
+        (br#"{"a":1,"a":2}"#, K::MalformedJson),
+        (br#"{"a":1} {}"#, K::MalformedJson),
+        (br#"{"a":{"b":{"c":{"d":1}}}}"#, K::DepthExceeded),
+        (
+            br#"{"a":1,"b":1,"c":1,"d":1,"e":1,"f":1,"g":1,"h":1,"i":1}"#,
+            K::FieldBudgetExceeded,
+        ),
+        (br#"["a","b","c","d"]"#, K::RepeatedLimitExceeded),
+        (br#""seventeen bytes!!""#, K::StringTooLarge),
+    ] {
+        let refusal = read(payload).unwrap_err();
+        assert_eq!(refusal.kind, kind, "{}", String::from_utf8_lossy(payload));
+    }
+    // A long key does not multiply into the names.
+    let wide = GrpcConfig::default();
+    let key = "k".repeat(100_000);
+    let payload = format!(r#"{{"{key}":["a","b","c"]}}"#);
+    let report = inspect_grpc_json_frame(
+        "/p.S/Call",
+        None,
+        0,
+        payload.as_bytes(),
+        None,
+        &wide,
+        &mut 0,
+        &mut 0,
+    )
+    .unwrap();
+    assert!(report.values.iter().all(|v| v.name.len() < 300));
 }
 
 /// A guessed reading of a text value fails nothing, and reads through what

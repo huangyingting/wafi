@@ -397,6 +397,49 @@ impl GrpcGuard {
         )
     }
 
+    /// A message of the JSON codec, decompressed, for the WAF to judge as a
+    /// JSON body, whatever the guard made of it; `None`: it cannot be read.
+    pub(crate) fn waf_message<'a>(
+        &self,
+        grpc_encoding: Option<&str>,
+        (compressed, payload): (u8, &'a [u8]),
+    ) -> Option<std::borrow::Cow<'a, [u8]>> {
+        protobuf::grpc_message(grpc_encoding, compressed, payload, &self.one_message).ok()
+    }
+
+    /// [`extract_single_frame`](Self::extract_single_frame) for the codec of
+    /// the call: protobuf, or JSON (`json`).
+    pub(crate) fn read_frame(
+        &self,
+        json: bool,
+        path: &str,
+        grpc_encoding: Option<&str>,
+        frame: (u8, &[u8]),
+        frames_inspected: &mut usize,
+        fields_decoded: &mut usize,
+    ) -> Result<GrpcReport, GrpcRefusal> {
+        if !json {
+            return self.extract_single_frame(
+                path,
+                grpc_encoding,
+                frame,
+                frames_inspected,
+                fields_decoded,
+            );
+        }
+        protobuf::inspect_grpc_json_frame(
+            path,
+            grpc_encoding,
+            frame.0,
+            frame.1,
+            self.descriptors.as_ref(),
+            &self.config.limits,
+            frames_inspected,
+            fields_decoded,
+        )
+        .map_err(grpc_refusal)
+    }
+
     /// [`inspect_single_frame`](Self::inspect_single_frame) without the
     /// semantic verdict: for a frame whose values go to the WAF
     /// ([`protocol_values`](Self::protocol_values)).

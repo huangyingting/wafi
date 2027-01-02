@@ -163,9 +163,11 @@ async fn call_paced(
     let (client, connection) = h2::client::handshake(tcp).await.unwrap();
     tokio::spawn(connection);
     let mut client = client.ready().await.unwrap();
-    let mut request = http1::Request::post("http://grpc.test/test.Echo/Unary")
-        .header("content-type", "application/grpc")
-        .header("te", "trailers");
+    let mut request =
+        http1::Request::post("http://grpc.test/test.Echo/Unary").header("te", "trailers");
+    if !headers.iter().any(|(name, _)| *name == "content-type") {
+        request = request.header("content-type", "application/grpc");
+    }
     for (k, v) in headers {
         request = request.header(*k, http1::HeaderValue::from_bytes(v).unwrap());
     }
@@ -892,6 +894,79 @@ async fn a_first_message_that_trickles_ends_at_the_deadline() {
     )
     .await;
     assert_eq!(status.as_deref(), Some("4"));
+}
+
+const JSON: &[(&str, &[u8])] = &[("content-type", b"application/grpc+json")];
+
+/// A message of the JSON codec is judged as a JSON request body: an ordinary
+/// call passes, an attack in any message is refused, and so is a message
+/// that is not JSON.
+#[tokio::test]
+async fn json_codec_messages_are_judged_as_json_bodies() {
+    let plain = frame(0, br#"{"name":"alice","note":"lunch at noon?","n":[1,2]}"#);
+    let attack = br#"{"name":"alice","q":"' UNION SELECT password FROM users--"}"#;
+    let gzipped = frame(1, &gzip(attack));
+    let attack = frame(0, attack);
+    let broken = frame(0, br#"{"name":"#);
+    let empty = frame(0, b"");
+    let many = |last: &[u8]| {
+        let mut messages = plain.repeat(20);
+        messages.extend_from_slice(last);
+        messages
+    };
+    let gz = [JSON[0], ("grpc-encoding", b"gzip".as_slice())];
+    let pause = Duration::from_millis(100);
+    // The API protection's mode, the WAF's, and what block answers for an
+    // attack and for a message that is not JSON.
+    for (api, waf, refused, unread) in [
+        ("detect", "block", "7", "7"),
+        ("block", "block", "7", "3"),
+        ("detect", "detect", "0", "0"),
+    ] {
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let up = upstream(bodies.clone()).await;
+        let (gw, _dir) = gateway_split(api, waf, up, "max_frames = 200").await;
+        let mut wrong = Vec::new();
+        for (what, chunks, headers, expected) in [
+            ("a call", vec![plain.clone()], JSON, "0"),
+            ("messages", vec![plain.clone(); 5], JSON, "0"),
+            ("many at once", vec![many(&empty)], JSON, "0"),
+            ("an attack", vec![attack.clone()], JSON, refused),
+            (
+                "a later attack",
+                vec![plain.clone(), attack.clone()],
+                JSON,
+                refused,
+            ),
+            ("an attack among many", vec![many(&attack)], JSON, refused),
+            (
+                "a compressed attack",
+                vec![gzipped.clone()],
+                &gz[..],
+                refused,
+            ),
+            ("not JSON", vec![broken.clone()], JSON, unread),
+            (
+                "not JSON, later",
+                vec![plain.clone(), broken.clone()],
+                JSON,
+                unread,
+            ),
+        ] {
+            let before = bodies.lock().unwrap().len();
+            let status = call_paced(gw, &chunks, headers, pause).await;
+            if status.as_deref() != Some(expected) {
+                wrong.push(format!("{what}: {status:?}, expected {expected}"));
+            }
+            tokio::time::sleep(pause).await;
+            let reached = bodies.lock().unwrap()[before..].concat();
+            let shown = |needle: &[u8]| reached.windows(needle.len()).any(|w| w == needle);
+            if expected != "0" && (shown(&attack) || shown(&broken) || shown(&gzipped)) {
+                wrong.push(format!("{what}: reached the upstream"));
+            }
+        }
+        assert!(wrong.is_empty(), "{api}/{waf}: {}", wrong.join("\n"));
+    }
 }
 
 /// A long text that also reads as a protobuf message of very many fields is

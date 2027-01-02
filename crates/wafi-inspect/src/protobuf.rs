@@ -13,9 +13,11 @@
 //!   (default 16), and extracts valid printable UTF-8 text fields (`GRPC_FIELD:1.3`)
 //!   for `wafi-semantic` and WAF inspection.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use wafi_common::json::Value;
 
 /// Configuration for gRPC / Protobuf payload inspection (Issue #151).
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -120,6 +122,7 @@ pub enum GrpcViolationKind {
     CompressedDisallowed,
     MessageTooLarge,
     MalformedProtobuf,
+    MalformedJson,
     DepthExceeded,
     FieldBudgetExceeded,
     StringTooLarge,
@@ -139,6 +142,7 @@ impl GrpcViolationKind {
             Self::CompressedDisallowed => "grpc.compressed_disallowed",
             Self::MessageTooLarge => "grpc.message_too_large",
             Self::MalformedProtobuf => "grpc.malformed_protobuf",
+            Self::MalformedJson => "grpc.malformed_json",
             Self::DepthExceeded => "grpc.depth_exceeded",
             Self::FieldBudgetExceeded => "grpc.field_budget_exceeded",
             Self::StringTooLarge => "grpc.string_too_large",
@@ -754,6 +758,77 @@ fn decompress_grpc_gzip(
     Ok(buf)
 }
 
+/// The flag and length of one frame against the limits.
+fn check_frame(
+    compressed: u8,
+    payload: &[u8],
+    cfg: &GrpcConfig,
+    (service, method): (&str, &str),
+) -> Result<(), GrpcViolation> {
+    let violation = |kind, message| GrpcViolation {
+        kind,
+        message,
+        service: Some(service.to_string()),
+        method: Some(method.to_string()),
+    };
+    if compressed > 1 {
+        return Err(violation(
+            GrpcViolationKind::MalformedFrame,
+            format!("invalid gRPC compression flag {compressed}"),
+        ));
+    }
+    if compressed == 1 && !cfg.allow_compressed {
+        return Err(violation(
+            GrpcViolationKind::CompressedDisallowed,
+            "compressed gRPC messages are disallowed by policy".into(),
+        ));
+    }
+    if payload.len() > cfg.max_message_bytes {
+        return Err(violation(
+            GrpcViolationKind::MessageTooLarge,
+            format!(
+                "gRPC message length {} exceeds limit {}",
+                payload.len(),
+                cfg.max_message_bytes
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn decompressed<'a>(
+    compressed: u8,
+    payload: &'a [u8],
+    grpc_encoding: Option<&str>,
+    cfg: &GrpcConfig,
+    (service, method): (&str, &str),
+) -> Result<Cow<'a, [u8]>, GrpcViolation> {
+    Ok(if compressed == 1 {
+        Cow::Owned(decompress_grpc_gzip(
+            payload,
+            grpc_encoding,
+            cfg,
+            service,
+            method,
+        )?)
+    } else {
+        Cow::Borrowed(payload)
+    })
+}
+
+/// The message of one frame (`compressed` flag + `payload`), whatever its
+/// codec: within `max_message_bytes`, decompressed if `grpc-encoding` says
+/// how.
+pub fn grpc_message<'a>(
+    grpc_encoding: Option<&str>,
+    compressed: u8,
+    payload: &'a [u8],
+    cfg: &GrpcConfig,
+) -> Result<Cow<'a, [u8]>, GrpcViolation> {
+    check_frame(compressed, payload, cfg, ("", ""))?;
+    decompressed(compressed, payload, grpc_encoding, cfg, ("", ""))
+}
+
 /// Inspect a single complete gRPC frame (`compressed` flag + `payload`) while
 /// updating cumulative stream counters in `report` (`frames_inspected`,
 /// `fields_decoded`, `max_depth`, `values`).
@@ -769,62 +844,13 @@ pub fn inspect_grpc_single_frame(
     fields_decoded: &mut usize,
 ) -> Result<GrpcReport, GrpcViolation> {
     let (service, method, root_msg_name) = resolve_grpc_method(path, descriptors, cfg)?;
-    if *frames_inspected >= cfg.max_frames {
-        return Err(GrpcViolation {
-            kind: GrpcViolationKind::FrameLimitExceeded,
-            message: format!("gRPC frame count exceeds limit {}", cfg.max_frames),
-            service: Some(service.to_string()),
-            method: Some(method.to_string()),
-        });
-    }
-    if compressed > 1 {
-        return Err(GrpcViolation {
-            kind: GrpcViolationKind::MalformedFrame,
-            message: format!("invalid gRPC compression flag {compressed}"),
-            service: Some(service.to_string()),
-            method: Some(method.to_string()),
-        });
-    }
-    if compressed == 1 && !cfg.allow_compressed {
-        return Err(GrpcViolation {
-            kind: GrpcViolationKind::CompressedDisallowed,
-            message: "compressed gRPC messages are disallowed by policy".into(),
-            service: Some(service.to_string()),
-            method: Some(method.to_string()),
-        });
-    }
-    if payload.len() > cfg.max_message_bytes {
-        return Err(GrpcViolation {
-            kind: GrpcViolationKind::MessageTooLarge,
-            message: format!(
-                "gRPC message length {} exceeds limit {}",
-                payload.len(),
-                cfg.max_message_bytes
-            ),
-            service: Some(service.to_string()),
-            method: Some(method.to_string()),
-        });
-    }
-
+    let mut report = open_report((service, method), cfg, frames_inspected, fields_decoded)?;
+    check_frame(compressed, payload, cfg, (service, method))?;
     *frames_inspected += 1;
-    let decompressed_owned: Vec<u8>;
-    let wire_payload: &[u8] = if compressed == 1 {
-        decompressed_owned = decompress_grpc_gzip(payload, grpc_encoding, cfg, service, method)?;
-        &decompressed_owned
-    } else {
-        payload
-    };
-
-    let mut report = GrpcReport {
-        service: service.to_string(),
-        method: method.to_string(),
-        frames_inspected: *frames_inspected,
-        fields_decoded: *fields_decoded,
-        max_depth: 0,
-        values: Vec::new(),
-    };
+    report.frames_inspected = *frames_inspected;
+    let wire_payload = decompressed(compressed, payload, grpc_encoding, cfg, (service, method))?;
     inspect_protobuf_message(
-        wire_payload,
+        &wire_payload,
         descriptors,
         root_msg_name,
         cfg,
@@ -834,6 +860,154 @@ pub fn inspect_grpc_single_frame(
     )?;
     *fields_decoded = report.fields_decoded;
     Ok(report)
+}
+
+/// [`inspect_grpc_single_frame`] for a message of gRPC's JSON codec
+/// (`application/grpc+json`): its strings, held to the same limits. A schema
+/// names the methods it may call, not its fields.
+#[allow(clippy::too_many_arguments)]
+pub fn inspect_grpc_json_frame(
+    path: &str,
+    grpc_encoding: Option<&str>,
+    compressed: u8,
+    payload: &[u8],
+    descriptors: Option<&DescriptorSet>,
+    cfg: &GrpcConfig,
+    frames_inspected: &mut usize,
+    fields_decoded: &mut usize,
+) -> Result<GrpcReport, GrpcViolation> {
+    let (service, method, _) = resolve_grpc_method(path, descriptors, cfg)?;
+    let mut report = open_report((service, method), cfg, frames_inspected, fields_decoded)?;
+    check_frame(compressed, payload, cfg, (service, method))?;
+    *frames_inspected += 1;
+    report.frames_inspected = *frames_inspected;
+    let message = decompressed(compressed, payload, grpc_encoding, cfg, (service, method))?;
+    inspect_json_message(&message, cfg, &mut report)?;
+    *fields_decoded = report.fields_decoded;
+    Ok(report)
+}
+
+/// The report of the stream's next frame, if it may have one.
+fn open_report(
+    (service, method): (&str, &str),
+    cfg: &GrpcConfig,
+    frames_inspected: &usize,
+    fields_decoded: &usize,
+) -> Result<GrpcReport, GrpcViolation> {
+    if *frames_inspected >= cfg.max_frames {
+        return Err(GrpcViolation {
+            kind: GrpcViolationKind::FrameLimitExceeded,
+            message: format!("gRPC frame count exceeds limit {}", cfg.max_frames),
+            service: Some(service.to_string()),
+            method: Some(method.to_string()),
+        });
+    }
+    Ok(GrpcReport {
+        service: service.to_string(),
+        method: method.to_string(),
+        frames_inspected: *frames_inspected,
+        fields_decoded: *fields_decoded,
+        max_depth: 0,
+        values: Vec::new(),
+    })
+}
+
+/// A longer name is not built further: it only names the value to the rules,
+/// and many values under one long key would multiply it.
+const MAX_JSON_NAME_BYTES: usize = 256;
+
+/// The strings of a JSON message, within `max_depth`, `max_fields`,
+/// `max_string_bytes` and `max_repeated_items`. A key repeated in an object
+/// is refused: readers disagree on which one counts.
+fn inspect_json_message(
+    payload: &[u8],
+    cfg: &GrpcConfig,
+    report: &mut GrpcReport,
+) -> Result<(), GrpcViolation> {
+    // No bytes: the message with nothing set.
+    if payload.is_empty() {
+        return Ok(());
+    }
+    let (service, method) = (report.service.clone(), report.method.clone());
+    let violation = |kind, message| GrpcViolation {
+        kind,
+        message,
+        service: Some(service.clone()),
+        method: Some(method.clone()),
+    };
+    let root = wafi_common::json::from_slice_unique(payload).map_err(|e| {
+        violation(
+            GrpcViolationKind::MalformedJson,
+            format!("message is not JSON: {e}"),
+        )
+    })?;
+    let mut seen_values: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut stack = vec![("GRPC_FIELD".to_string(), 1usize, &root)];
+    while let Some((name, depth, value)) = stack.pop() {
+        report.max_depth = report.max_depth.max(depth);
+        if depth > cfg.max_depth {
+            return Err(violation(
+                GrpcViolationKind::DepthExceeded,
+                format!("JSON nesting depth exceeds limit {}", cfg.max_depth),
+            ));
+        }
+        let mut field = || {
+            report.fields_decoded += 1;
+            if report.fields_decoded > cfg.max_fields {
+                return Err(violation(
+                    GrpcViolationKind::FieldBudgetExceeded,
+                    format!("JSON field count exceeds limit {}", cfg.max_fields),
+                ));
+            }
+            Ok(())
+        };
+        match value {
+            Value::Object(members) => {
+                for (key, value) in members {
+                    field()?;
+                    let mut child = name.clone();
+                    if child.len() < MAX_JSON_NAME_BYTES {
+                        child.push(':');
+                        let end = key.floor_char_boundary(MAX_JSON_NAME_BYTES);
+                        child.push_str(&key[..end]);
+                    }
+                    stack.push((child, depth + 1, value));
+                }
+            }
+            Value::Array(items) => {
+                if items.len() > cfg.max_repeated_items {
+                    return Err(violation(
+                        GrpcViolationKind::RepeatedLimitExceeded,
+                        format!("JSON array exceeds limit {}", cfg.max_repeated_items),
+                    ));
+                }
+                for value in items {
+                    field()?;
+                    stack.push((name.clone(), depth + 1, value));
+                }
+            }
+            Value::String(text) => {
+                if text.len() > cfg.max_string_bytes {
+                    return Err(violation(
+                        GrpcViolationKind::StringTooLarge,
+                        format!(
+                            "JSON string of {} bytes exceeds limit {}",
+                            text.len(),
+                            cfg.max_string_bytes
+                        ),
+                    ));
+                }
+                if !text.is_empty() && seen_values.insert((name.clone(), text.clone())) {
+                    report.values.push(ProtoFieldValue {
+                        name,
+                        value: text.clone(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn resolve_grpc_method<'a>(

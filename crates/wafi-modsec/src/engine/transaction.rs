@@ -573,6 +573,14 @@ impl Transaction {
         Ok(())
     }
 
+    /// Read the request body with the JSON processor whatever its
+    /// Content-Type, as `ctl:requestBodyProcessor=JSON` does: for a host that
+    /// hands over a message it took out of the request (gRPC's JSON codec).
+    /// Call it before [`process_request_body`](Self::process_request_body).
+    pub fn force_json_body(&mut self) {
+        self.apply_control(CtlDirective::RequestBodyProcessor("JSON".to_string()));
+    }
+
     /// Drop the protocol values, to ask about another message's
     /// ([`protocol_values_could_match`](Self::protocol_values_could_match)).
     pub fn clear_protocol_values(&mut self) {

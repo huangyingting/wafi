@@ -1040,11 +1040,13 @@ with `content-type: application/grpc`):
   forwarded.
 * The edge guard checks a call as any request: bans, policy rules, rate
   limits, authentication (`auth`, `forward_auth`), the WAF on its headers
-  and path. Messages are binary (protobuf): with the security policy's
-  `[sites.<name>.api.grpc]` the gateway's gRPC inspection reads them (methods, descriptor set, wire limits) and gives
-  their text fields to the WAF (`GRPC_FIELDS`, below under APIs); without
-  it the WAF does not read them. Each is limited to the route's `max_body_bytes`: a
-  larger one ends the call with `RESOURCE_EXHAUSTED`.
+  and path. Messages are binary (protobuf) or, for `application/grpc+json`,
+  JSON: with the security policy's `[sites.<name>.api.grpc]` the gateway's
+  gRPC inspection reads them (methods, descriptor set, wire limits) and gives
+  the text fields of protobuf ones to the WAF (`GRPC_FIELDS`, below under
+  APIs) and JSON ones as request bodies; without it the WAF does not read
+  them. Each is limited to the route's `max_body_bytes`: a larger one ends the
+  call with `RESOURCE_EXHAUSTED`.
 * Refusals come in gRPC's form (HTTP 200, `grpc-status` and
   `grpc-message`), which gRPC clients understand: policy and WAF blocks
   `PERMISSION_DENIED` (7), no or bad credentials `UNAUTHENTICATED` (16),
@@ -4811,7 +4813,8 @@ written as clients send the paths. Below, `api.bola` and the like stand for
   Extracted names and values past a byte budget (8 times the request, at
   least 64 KiB) refuse the request (`graphql.too_many_fields`).
 - **gRPC (`api.grpc`)** needs the site's `grpc = true` in gateway.toml
-  (checked when the policy loads). It reads protobuf messages within
+  (checked when the policy loads). It reads protobuf messages, and those of
+  the JSON codec (`application/grpc+json`), within
   bounds (message size, depth, fields, string and repeated lengths,
   compressed messages), allows or denies methods (`allow_methods`,
   `deny_methods`), and with `descriptor_set` (a compiled `.pb`
@@ -4831,7 +4834,7 @@ written as clients send the paths. Below, `api.bola` and the like stand for
   | longer than `max_message_bytes` (256 KiB by default), on the wire or decompressed, or than the site's `max_body_bytes` | raise that limit |
   | nested deeper than `max_depth` (16) | raise `max_depth` |
   | more than `max_fields` fields, or 1,000 where that is lower | raise `max_fields` |
-  | not protobuf, such as `application/grpc+json` | none while `api.grpc` is on for the site |
+  | neither protobuf nor, for `application/grpc+json`, JSON | none |
   | compressed other than with gzip | have clients send gzip, or no compression |
   | cut short, a compression flag other than 0 and 1, or an ambiguous `grpc-encoding` | none: the call is malformed |
 
@@ -4842,6 +4845,13 @@ written as clients send the paths. Below, `api.bola` and the like stand for
   what it does not read stays judged as the field's text (a long one also in
   overlapping 8 KiB pieces). The guard's own limits, in `api.grpc`'s `block`
   mode, still count the fields of that second reading.
+
+  A message of the JSON codec is judged as a JSON request body is, CRS
+  included: each message by itself, its arguments `ARGS` (not
+  `GRPC_FIELDS`), held to the body limits, and refused when it is not JSON
+  (rule 200002). Every one runs the body phase, rationed as below. The guard
+  reads the same messages for its limits and, in `block` or `detect`, refuses
+  an object with a repeated key (`grpc.malformed_json`).
 
   A later message is first tried against only the rules that name
   `GRPC_FIELDS` (the semantic rules and yours; the CRS has none), and the
