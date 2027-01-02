@@ -306,6 +306,16 @@ Advisory [GHSA-mcv5-gp4f-5f6c](https://github.com/huangyingting/wafi/security/ad
 | `c2126f3` | 2027-01-02 | Login protection | A password sent without a user name, as in a password change, was not checked against leaked passwords |
 | `da5bb61` | 2027-01-02 | WAF tuning | A client's parameter name was written unescaped into a suggested exclusion's TOML |
 
+### 3.7 Second module review, 2027-01-02 (released in v0.2.3)
+
+Advisory [GHSA-q3xj-777x-7vhh](https://github.com/huangyingting/wafi/security/advisories/GHSA-q3xj-777x-7vhh).
+
+| Commit | Date | Area | What was found and fixed |
+| --- | --- | --- | --- |
+| `4b72543` | 2027-01-02 | Admin views | Rule statistics kept whole request paths per rule, so matching requests grew memory far beyond their size, until it ran out; events, the API inventory and the BOLA and sensitive-data tables kept unbounded client text too |
+| `cdf319c`, `76c826d`, `264008e`, `542258b` | 2027-01-02 | WAF tuning | A client's parameter name, or a value read from a rule's log data, could make a suggested exclusion cover more than the parameter that matched |
+| `4a268c5` | 2027-01-02 | gRPC | With `api.grpc` blocking and the WAF off or only detecting, a call's first messages were not judged |
+
 ## 4. Open
 
 One entry, low severity, listed with its reason in
