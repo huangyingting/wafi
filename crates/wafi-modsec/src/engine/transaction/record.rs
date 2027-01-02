@@ -79,7 +79,7 @@ pub(in crate::engine) struct MessageRecord {
     pub(super) rule: RuleAt,
     pub(super) msg: Option<String>,
     pub(super) data: Option<String>,
-    pub(super) matched_var_name: Option<String>,
+    pub(super) found_within: Option<String>,
 }
 
 impl Record for MessageRecord {
@@ -92,7 +92,7 @@ impl Record for MessageRecord {
             rev: rule.rev.clone(),
             msg: self.msg.clone().or_else(|| rule.msg.clone()),
             data: self.data.clone().or_else(|| rule.logdata.clone()),
-            matched_var_name: self.matched_var_name.clone(),
+            found_within: self.found_within.clone(),
             severity: rule.severity,
             ver: rule.ver.clone(),
             maturity: rule.maturity,

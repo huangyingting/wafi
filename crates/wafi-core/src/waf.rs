@@ -186,16 +186,21 @@ impl std::fmt::Display for Finding {
     }
 }
 
-/// The variable of a match whose log data says where it was (CRS: `... found
-/// within ARGS:comment: ...`). The name is the engine's: the text quotes what
-/// the client sent, so the name is never read from it. A client may have
-/// named it with anything; a long one is cut.
+/// The variable a match's log data names (CRS: `... found within
+/// ARGS:comment: ...`), as the engine expanded it: the text around it quotes
+/// what the client sent, so the name is never read from there. A chain's
+/// later link sees the starter's matches as `MATCHED_VARS:<name>`, and `TX`
+/// holds what rules captured, not what the request sent: an exclusion of it
+/// would switch the rule off for every parameter. A client may have named the
+/// variable with anything; a long one is cut.
 fn matched_variable(message: &RuleMessage) -> Option<&str> {
-    if !message.data.as_deref()?.contains("found within ") {
-        return None;
+    let mut variable = message.found_within.as_deref()?;
+    while let Some(seen) = variable.strip_prefix("MATCHED_VARS:") {
+        variable = seen;
     }
-    let variable = message.matched_var_name.as_deref()?;
-    (!variable.is_empty()).then(|| &variable[..variable.floor_char_boundary(200)])
+    let collection = variable.split_once(':').map_or(variable, |(name, _)| name);
+    let request = collection != "TX" && !collection.starts_with("MATCHED_VAR");
+    (request && !variable.is_empty()).then(|| &variable[..variable.floor_char_boundary(200)])
 }
 
 pub struct Waf {

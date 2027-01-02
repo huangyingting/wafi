@@ -71,6 +71,14 @@ impl Transaction {
         MatchedVars::new(&self.matched_vars, &self.texts)
     }
 
+    /// The macro after `found within ` in `logdata`, expanded
+    /// ([`RuleMessage::found_within`](crate::engine::RuleMessage)).
+    pub(super) fn expand_found_within(&self, logdata: &str) -> Option<String> {
+        let (_, rest) = logdata.split_once("found within ")?;
+        let end = rest.starts_with("%{").then(|| rest.find('}'))??;
+        Some(self.expand_operator_macros(&rest[..=end]).into_owned())
+    }
+
     /// Expand `%{...}` macros in an operator argument, or a rule's message,
     /// against the transaction as it is now.
     ///
