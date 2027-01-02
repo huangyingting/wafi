@@ -567,7 +567,7 @@ product does it in its standard distribution, as far as we know.
 | Upstreams from DNS | A and AAAA in HAProxy, Envoy and Caddy; SRV records in HAProxy and Caddy | A and AAAA only |
 | Service registry and runtime API | Envoy xDS, HAProxy runtime API, nginx Plus | no (configuration and reload) |
 | HTTP/2 to upstreams | Envoy, HAProxy, Caddy | gRPC only |
-| Unix socket upstreams, FastCGI | nginx, Caddy and HAProxy (both), Envoy (sockets) | no |
+| Unix socket upstreams, FastCGI | nginx, Caddy and HAProxy (both), Envoy (sockets) | Unix sockets; no FastCGI |
 | WebSocket over HTTP/2 | Envoy, HAProxy | HTTP/1.1 only |
 | Forward auth | nginx `auth_request`, Caddy, Traefik, Envoy `ext_authz` | yes |
 | Upstream OAuth client credentials, DPoP | Envoy credential injector (client credentials) | yes, both |
