@@ -231,10 +231,13 @@ for step in "$@"; do
       # The fuzz targets are workspaces of their own: only the nightly builds
       # them otherwise. They are fuzzed on x86-64 only (diff_mem compares
       # wafi-mem, which has no other code).
+      # --locked: a lock file behind the manifests fails here, as CI's deny
+      # job would, instead of being rewritten.
       if [ "$(uname -m)" = x86_64 ]; then
-        run fuzz-check cargo check --manifest-path fuzz/Cargo.toml --all-targets
-        run fuzz-http-check cargo check --manifest-path crates/wafi-http/fuzz/Cargo.toml --all-targets
-      fi ;;
+        run fuzz-check cargo check --locked --manifest-path fuzz/Cargo.toml --all-targets
+        run fuzz-http-check cargo check --locked --manifest-path crates/wafi-http/fuzz/Cargo.toml --all-targets
+      fi
+      run compare-lock cargo metadata --locked --format-version 1 --manifest-path tools/compare/Cargo.toml ;;
     fmt) run fmt cargo fmt --all --check; run ids scripts/test/check-ids.sh ;;
     *) say "unknown step $step" ;;
   esac
