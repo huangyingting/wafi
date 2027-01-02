@@ -165,7 +165,8 @@ pub struct StreamFilter {
     /// A block-level finding ended the stream.
     pub stopped: bool,
     pub report: Report,
-    /// Text released since Content Safety last saw the stream.
+    /// Text released since Content Safety last saw the stream; empty without
+    /// an output check.
     released: String,
     /// Rolling cross-event tails per SSE control field (`event`, `id`, `comment`).
     sse_control_tails: BTreeMap<String, String>,
@@ -263,13 +264,41 @@ impl StreamFilter {
                 return false;
             }
         }
-        if !value.is_empty() {
-            if !self.released.is_empty() {
-                self.released.push('\n');
-            }
-            self.released.push_str(value);
-        }
+        self.keep_released(value);
         true
+    }
+
+    /// Keep released text for Content Safety's next look: nothing else reads
+    /// it, so without an output check none is held.
+    fn keep_released(&mut self, text: &str) {
+        if text.is_empty() || !self.checks_harm() {
+            return;
+        }
+        if !self.released.is_empty() {
+            self.released.push('\n');
+        }
+        self.released.push_str(text);
+    }
+
+    /// Bytes of stream text the filter holds.
+    #[cfg(test)]
+    pub(super) fn held_bytes(&self) -> usize {
+        let edge = |e: &BucketEdge| e.head.len() + e.tail.len();
+        let named =
+            |m: &BTreeMap<String, String>| m.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>();
+        self.released.len()
+            + self.pending.values().map(String::len).sum::<usize>()
+            + named(&self.sse_control_tails)
+            + named(&self.extra_field_tails)
+            + named(&self.pinned_meta)
+            + self.extra_values_pieces.iter().map(edge).sum::<usize>()
+            + self.extra_keys_pieces.iter().map(edge).sum::<usize>()
+            + self.cross_bucket_edges.values().map(edge).sum::<usize>()
+            + self
+                .tool_json_pieces
+                .iter()
+                .map(|(_, _, e)| edge(e))
+                .sum::<usize>()
     }
 
     fn scan_cross_chunk_tail(&mut self, text: &str) -> bool {
@@ -590,12 +619,7 @@ impl StreamFilter {
         } else {
             self.bucket_order.retain(|k| k != &key);
         }
-        if !text.is_empty() {
-            if !self.released.is_empty() {
-                self.released.push('\n');
-            }
-            self.released.push_str(&text);
-        }
+        self.keep_released(&text);
         text
     }
 
@@ -1079,12 +1103,7 @@ impl StreamFilter {
         if !self.check_pinned_meta() {
             return false;
         }
-        if !extra_sink.text.is_empty() {
-            if !self.released.is_empty() {
-                self.released.push('\n');
-            }
-            self.released.push_str(&extra_sink.text);
-        }
+        self.keep_released(&extra_sink.text);
 
         let Some(choices) = json.get_mut("choices").and_then(Value::as_array_mut) else {
             return json.get("usage").is_some_and(Value::is_object);
@@ -1132,12 +1151,7 @@ impl StreamFilter {
                 clear_stream_choice(choice, chat);
                 continue;
             }
-            if !choice_extra_sink.text.is_empty() {
-                if !self.released.is_empty() {
-                    self.released.push('\n');
-                }
-                self.released.push_str(&choice_extra_sink.text);
-            }
+            self.keep_released(&choice_extra_sink.text);
             Self::strip_unheld_stream_choice(choice, chat);
             let finished = choice.get("finish_reason").is_some_and(|f| !f.is_null());
             // This chunk's texts join what is pending.

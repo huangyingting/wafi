@@ -683,6 +683,50 @@ mod tests {
     }
 
     #[test]
+    fn a_long_stream_holds_a_bounded_amount_of_text() {
+        let dir = wafi_common::scratch::Scratch::dir("wafi-held");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("key"), "test-key\n").unwrap();
+        // Without an output check, and with one that takes the text a window
+        // at a time.
+        let harm = format!(
+            r#"
+            [content_safety]
+            endpoint = "http://127.0.0.1:1"
+            check_output = true
+            output_window_chars = 2000
+            [content_safety.auth]
+            kind = "api_key"
+            key_file = "{}"
+            "#,
+            dir.join("key").display()
+        );
+        for content_safety in ["", harm.as_str()] {
+            let g = guard(&format!(
+                "output = {{ pii = \"redact\", secrets = \"redact\" }}\n{content_safety}"
+            ));
+            let mut f = g.stream_filter(true).unwrap();
+            let (mut sent, mut checked) = (0, 0);
+            for i in 0..4000 {
+                let mut c = chunk("several words of an answer that goes on, ", None);
+                assert!(f.chunk(&mut c));
+                sent += c["choices"][0]["delta"]["content"]
+                    .as_str()
+                    .map_or(0, str::len);
+                if i % 16 == 0 {
+                    assert!(f.inspect_sse_control_line("comment", "keep-alive"));
+                }
+                checked += f.harm_window(false).map_or(0, |text| text.len());
+                let held = f.held_bytes();
+                assert!(held < 8 * 1024, "{held} bytes held after {i} chunks");
+            }
+            assert!(sent > 100_000, "{sent}");
+            assert_eq!(checked > 100_000, !content_safety.is_empty(), "{checked}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn blocked_streams_stop() {
         let g = guard(r#"output = { secrets = "block" }"#);
         let (out, f) = stream(
