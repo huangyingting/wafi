@@ -75,16 +75,20 @@ pub(crate) async fn body_phase(
         }
         None => values,
     };
-    let verdict = match waf
-        .check_body_after_offloaded_with(
-            &head,
-            bytes,
-            pending,
-            &waf_offload(app, crate::tap::offload_ip(ctx)),
-            values,
-        )
-        .await
-    {
+    let offload = waf_offload(app, crate::tap::offload_ip(ctx));
+    // A stream's message past the head's transaction is one of its own.
+    let message = pending.is_none() && parts.extensions.get::<crate::waf::Messages>().is_some();
+    let inspected = match message {
+        true => {
+            waf.check_message_offloaded(&head, bytes, &offload, values)
+                .await
+        }
+        false => {
+            waf.check_body_after_offloaded_with(&head, bytes, pending, &offload, values)
+                .await
+        }
+    };
+    let verdict = match inspected {
         Ok(verdict) => verdict?,
         Err(crate::compute::Busy(_)) => return waf_busy(app, mode),
     };

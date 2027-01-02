@@ -1028,6 +1028,22 @@ impl Transaction {
         Ok(())
     }
 
+    /// [`process_logging`](Self::process_logging) for a message of a stream,
+    /// judged as a request of its own: the audit log keeps it only where a
+    /// rule matched it (with a message for the audit log) or intervened, so
+    /// that a stream does not write a record for every message.
+    pub fn process_message_logging(&mut self) -> Result<()> {
+        self.phase = Phase::Logging;
+        self.run_phase(Phase::Logging)?;
+        if self.engine_mode() != RuleEngineMode::Off
+            && self.ruleset.audit_log().is_some()
+            && (self.intervention.is_some() || self.messages().iter().any(|m| !m.no_audit_log))
+        {
+            self.write_audit_log();
+        }
+        Ok(())
+    }
+
     /// Get current intervention (if any).
     pub fn intervention(&self) -> Option<&Intervention> {
         self.intervention.as_ref()

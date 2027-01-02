@@ -74,7 +74,8 @@ pub(super) struct LaterMessages {
 }
 
 impl LaterMessages {
-    pub(super) fn new(waf: &Arc<Waf>, mode: Mode, head: Parts, peer: SocketAddr) -> Self {
+    pub(super) fn new(waf: &Arc<Waf>, mode: Mode, mut head: Parts, peer: SocketAddr) -> Self {
+        head.extensions.insert(crate::waf::Messages);
         Self {
             probe: waf.message_probe(),
             waf: Arc::clone(waf),
@@ -171,12 +172,12 @@ mod tests {
     use crate::waf::WafConfig;
 
     fn later() -> LaterMessages {
+        later_with("SecRule GRPC_FIELDS \"@contains marker\" \"id:1000001,phase:2,deny\"\n")
+    }
+
+    fn later_with(text: &str) -> LaterMessages {
         let rules = wafi_common::scratch::Scratch::file("grpc-messages", "conf");
-        std::fs::write(
-            rules.path(),
-            "SecRule GRPC_FIELDS \"@contains marker\" \"id:1000001,phase:2,deny\"\n",
-        )
-        .unwrap();
+        std::fs::write(rules.path(), text).unwrap();
         let config = WafConfig {
             crs: None,
             semantic: true,
@@ -229,5 +230,30 @@ mod tests {
             json.evaluation() == Needed::EvaluationAfterWait
         });
         assert_eq!(waits.count(), 200 - BURST as usize);
+    }
+
+    /// With ModSecurity's audit log on, each message is judged, and the log
+    /// keeps those a rule matched.
+    #[tokio::test]
+    async fn only_matched_messages_are_written_to_the_audit_log() {
+        let dir = wafi_common::scratch::Scratch::dir("grpc-audit");
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("audit.log");
+        let mut later = later_with(&format!(
+            "SecAuditEngine On\nSecAuditLogParts ABZ\nSecAuditLog {}\n\
+             SecRule ARGS \"@contains marker\" \"id:1000001,phase:2,pass,log,msg:'marker'\"\n",
+            log.display()
+        ));
+        let app = crate::App::new(crate::config::Config::default(), "admin".into()).unwrap();
+        let ctx = RequestContext::default();
+        for text in ["a", "marker one", "b", "c", "marker two", "d"] {
+            let message = format!("{{\"v\":\"{text}\"}}");
+            let refused = later
+                .refuses_json(&app, &ctx, message.as_bytes(), message.len())
+                .await;
+            assert!(refused.is_none(), "{text}");
+        }
+        let written = std::fs::read_to_string(log).unwrap();
+        assert_eq!(written.matches("-A--").count(), 2, "{written}");
     }
 }

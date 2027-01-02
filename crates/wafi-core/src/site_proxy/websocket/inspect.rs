@@ -125,7 +125,7 @@ fn message_verdict(
         headers: &headers,
         ..*head
     };
-    waf.check_body(&head, body.as_bytes())
+    waf.check_message(&head, body.as_bytes(), &[])
 }
 
 #[cfg(test)]

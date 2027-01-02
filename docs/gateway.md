@@ -2316,7 +2316,9 @@ written on the thread serving the request, so prefer `RelevantOnly`, and it
 holds request data: mask secrets with the `sanitise*` actions. Phase-5 rules
 that only set `TX` (CRS's score reporting) do not run without an audit log,
 as nothing would see them. This log is apart from the gateway's own security
-audit log.
+audit log. Each WebSocket message and later gRPC message is judged as a
+request of its own, and recorded only where a rule matched it (even with
+`SecAuditEngine On`), so that a stream does not write a record per message.
 
 ### Authentication
 

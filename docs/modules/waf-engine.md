@@ -504,6 +504,8 @@ picked up automatically; list their files in `before_crs` (configuration and
   which the gateway runs when each request's transaction ends, if there is an
   audit log or a phase-5 rule that writes a persistent collection
   (`CompiledRuleset::logging_has_effect`, `crates/wafi-core/src/waf/logging.rs`).
+  A stream's message (`Waf::check_message`) is logged only where a rule
+  matched it (`Transaction::process_message_logging`).
   The debug log (`SecDebugLog`) is not implemented.
 - `wafi-gateway check` loads the whole configuration and reports the
   presets and every rule that can never match

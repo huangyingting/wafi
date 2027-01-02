@@ -2,7 +2,9 @@
 //! with, when the rules give it anything to do ([`Waf::logs`]). The guard
 //! keeps each request's transaction until the response is known
 //! ([`PendingHead::finish`]); one dropped before that logs what it knows, a
-//! refusal's status or 200.
+//! refusal's status or 200. A message of a stream (WebSocket, later gRPC
+//! messages) is a transaction of its own, which the audit log keeps only
+//! where a rule matched it ([`Waf::check_message`]).
 
 use std::ops::{Deref, DerefMut};
 
@@ -17,11 +19,17 @@ pub(crate) struct Tx {
     /// Cleared for a transaction another one replaced, so that a request is
     /// logged once.
     pub(super) logs: bool,
+    /// A message of a stream: logged only where a rule matched it.
+    pub(super) message: bool,
 }
 
 impl Tx {
     pub(super) fn new(inner: Transaction, logs: bool) -> Self {
-        Self { inner, logs }
+        Self {
+            inner,
+            logs,
+            message: false,
+        }
     }
 }
 
@@ -41,9 +49,14 @@ impl DerefMut for Tx {
 
 impl Drop for Tx {
     fn drop(&mut self) {
-        if self.logs
-            && let Err(e) = self.inner.process_logging()
-        {
+        if !self.logs {
+            return;
+        }
+        let logged = match self.message {
+            true => self.inner.process_message_logging(),
+            false => self.inner.process_logging(),
+        };
+        if let Err(e) = logged {
             tracing::warn!(error = %e, "WAF logging phase failed");
         }
     }

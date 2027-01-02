@@ -1,5 +1,6 @@
 use super::deflate::{Deflate, InflateError, inflate_message};
 use super::*;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wafi_http::ws::{Limits, Message, Role, WebSocket};
@@ -662,4 +663,43 @@ async fn relay_refusal_does_not_deadlock_on_stalled_client_socket() {
         .expect("upstream must receive close promptly")
         .unwrap();
     assert!(matches!(got, Some(Ok(Message::Close(_))) | None));
+}
+
+/// With ModSecurity's audit log on, a message the rules match writes a
+/// record, and no other message does.
+#[tokio::test]
+async fn only_matched_messages_are_written_to_the_audit_log() {
+    let dir = wafi_common::scratch::Scratch::dir("ws-audit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("audit.log");
+    let rules = dir.join("audit.conf");
+    std::fs::write(
+        &rules,
+        format!(
+            "SecAuditEngine On\nSecAuditLogParts ABZ\nSecAuditLog {}\n\
+             SecRule ARGS \"@contains marker\" \"id:1000001,phase:2,pass,log,msg:'marker'\"\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    let mut inspect = inspection(false);
+    inspect.rules.waf = true;
+    let config = crate::waf::WafConfig {
+        crs: None,
+        semantic: true,
+        before_crs: Vec::new(),
+        rules: vec![rules],
+    };
+    inspect.waf = Some(Arc::new(
+        crate::waf::Waf::load(&config, 1 << 20, "").unwrap(),
+    ));
+    let messages = ["a", "marker one", "b", "c", "marker two", "d"];
+    let bytes: Vec<u8> = messages
+        .iter()
+        .flat_map(|m| client_frame(1, false, m.as_bytes()))
+        .collect();
+    let (seen, _) = send_through(inspect, None, &bytes).await;
+    assert_eq!(seen.len(), messages.len());
+    let written = std::fs::read_to_string(log).unwrap();
+    assert_eq!(written.matches("-A--").count(), 2, "{written}");
 }

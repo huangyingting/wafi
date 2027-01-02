@@ -268,6 +268,11 @@ fn head_fingerprint(head: &RequestHead<'_>) -> u64 {
     h.finish()
 }
 
+/// Marks the head of a stream's later messages: each is judged in a
+/// transaction of its own ([`Waf::check_message`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Messages;
+
 /// Values a GraphQL or gRPC guard projected from a request (`GQL_ARG:*`,
 /// `GQL_VAR:*`, `GRPC_FIELD:*`, name and value), for the WAF's `GQL_ARGS`,
 /// `GQL_VARS` and `GRPC_FIELDS` (#151).
@@ -1008,15 +1013,71 @@ impl Waf {
         body: &[u8],
         values: &[(String, String)],
     ) -> Option<Verdict> {
-        let result = self.transaction(head).and_then(|mut tx| {
-            if let Some(v) = self.intervened(&tx) {
-                return Ok(Some(v));
-            }
-            tx.append_request_body(body).map_err(|e| e.to_string())?;
-            add_protocol_values(&mut tx, values).map_err(|e| e.to_string())?;
-            tx.process_request_body().map_err(|e| e.to_string())?;
-            Ok(self.verdict(&tx))
-        });
+        self.evaluate(head, body, values, false)
+    }
+
+    /// [`check_body_with`](Self::check_body_with) for a message of an
+    /// established stream (a WebSocket message, a later gRPC one), judged
+    /// as a request of its own: the audit log keeps it only where a rule
+    /// matched it.
+    pub fn check_message(
+        &self,
+        head: &RequestHead<'_>,
+        body: &[u8],
+        values: &[(String, String)],
+    ) -> Option<Verdict> {
+        self.evaluate(head, body, values, true)
+    }
+
+    /// [`check_message`](Self::check_message), on the compute pool when
+    /// long enough for `offload`.
+    pub(crate) async fn check_message_offloaded(
+        self: &Arc<Self>,
+        head: &RequestHead<'_>,
+        body: &[u8],
+        offload: &crate::compute::Offload,
+        values: Option<&ProtocolValues>,
+    ) -> Result<Option<Verdict>, crate::compute::Busy> {
+        let size = body.len()
+            + values.map_or(0, |v| {
+                v.iter().map(|(name, value)| name.len() + value.len()).sum()
+            });
+        if offload.runs_inline(size) {
+            let values = values.map_or(&[][..], |v| &v[..]);
+            return Ok(self.check_message(head, body, values));
+        }
+        let (waf, owned, copy, values) = (
+            Arc::clone(self),
+            OwnedHead::of(head),
+            bytes::Bytes::copy_from_slice(body),
+            values.cloned(),
+        );
+        offload
+            .run(size, move || {
+                let values = values.as_deref().unwrap_or(&[]);
+                waf.check_message(&owned.head(), &copy, values)
+            })
+            .await
+    }
+
+    fn evaluate(
+        &self,
+        head: &RequestHead<'_>,
+        body: &[u8],
+        values: &[(String, String)],
+        message: bool,
+    ) -> Option<Verdict> {
+        let result = self
+            .transaction_with(head, |tx| tx.message = message)
+            .and_then(|mut tx| {
+                if let Some(v) = self.intervened(&tx) {
+                    return Ok(Some(v));
+                }
+                tx.append_request_body(body).map_err(|e| e.to_string())?;
+                add_protocol_values(&mut tx, values).map_err(|e| e.to_string())?;
+                tx.process_request_body().map_err(|e| e.to_string())?;
+                Ok(self.verdict(&tx))
+            });
         match result {
             Ok(verdict) => verdict,
             Err(e) => Some(engine_error(&e)),
