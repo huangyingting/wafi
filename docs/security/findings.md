@@ -27,7 +27,7 @@ the threats and controls are in [security/model.md](model.md).
 - **How found** names the evaluation scenario where there was one, with its
   id in [evaluation.md](../benchmarks/evaluation.md) in parentheses.
 
-**Status (2027-01-01):** every finding below is **fixed**, but for one
+**Status (2027-01-02):** every finding below is **fixed**, but for one
 low-severity ModSecurity conformance gap listed under [Open](#4-open).
 
 ## Contents
@@ -294,6 +294,17 @@ described anywhere. All were released in v0.2.1, with the advisories
 | `fd1aaf1` | 2027-01-01 | Headers | The `_` spelling of a header the gateway owns reached applications that read headers as CGI variables |
 | `6b769ee` | 2027-01-01 | Antivirus | `fail_open` also passed bodies the scanner refused or did not answer for in time |
 | `d815113`, `0a612d3`, `b682166` | 2027-01-01 | LLM, plugins | Buffered LLM and plugin bodies were outside the body budget; a site's `max_body_bytes` did not apply to its LLM routes; held plugin data was copied for every chunk |
+
+### 3.6 Found while working the module review's issues, 2027-01-02 (released in v0.2.2)
+
+Advisory [GHSA-mcv5-gp4f-5f6c](https://github.com/huangyingting/wafi/security/advisories/GHSA-mcv5-gp4f-5f6c).
+
+| Commit | Date | Area | What was found and fixed |
+| --- | --- | --- | --- |
+| `b819a7b` | 2027-01-02 | Sensitive-data detectors | Two validators cut their match at byte offsets; `\d` also matches digits of other scripts, so such text made the detector panic and ended the request that carried or returned it |
+| `f39ace1` | 2027-01-02 | LLM output checks | The scan for secrets split across the fields of a stream read the held text again for every event, far more than the response's size |
+| `c2126f3` | 2027-01-02 | Login protection | A password sent without a user name, as in a password change, was not checked against leaked passwords |
+| `da5bb61` | 2027-01-02 | WAF tuning | A client's parameter name was written unescaped into a suggested exclusion's TOML |
 
 ## 4. Open
 
