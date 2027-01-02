@@ -949,6 +949,24 @@ mod eviction_tests {
     const FULL: usize = 50_000;
 
     #[test]
+    fn a_long_path_or_method_is_counted_under_a_short_name() {
+        let long = "x".repeat(20_000);
+        for (path, query, extra) in [
+            (format!("/{long}/123"), String::new(), vec![]),
+            (
+                format!("/{long}"),
+                "id=7".to_string(),
+                vec!["id".to_string()],
+            ),
+        ] {
+            let access =
+                extract_object_access(&long, &path, &query, &[], None, None, &extra).unwrap();
+            assert!(access.resource.len() <= 512, "{}", access.resource.len());
+            assert!(access.method.len() <= 32);
+        }
+    }
+
+    #[test]
     fn making_room_in_a_full_table_does_not_read_all_of_it() {
         let tracker = BolaTracker::compile(BolaConfig::default()).unwrap();
         for i in 0..FULL as u64 {
