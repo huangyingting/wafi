@@ -209,26 +209,176 @@ impl Default for Limits {
     }
 }
 
-/// Incrementally parse an HTTP/1.x request head from `buf`, populating
-/// `headers` with offsets into `buf`.
+/// Parse an HTTP/1.x request head from the start of `buf`, populating
+/// `headers` with offsets into `buf`. For a head that arrives over several
+/// reads, [`HeadReader`] goes on from where it got to.
 pub fn parse_request_head(
     buf: &[u8],
     headers: &mut ParsedHeaders,
     limits: Limits,
 ) -> Result<ParseStatus<RequestHead>, ParseError> {
-    headers.clear();
-    if buf.is_empty() {
-        return Ok(ParseStatus::Incomplete);
+    HeadReader::default().request(buf, headers, limits)
+}
+
+/// [`parse_request_head`] for a response head.
+pub fn parse_response_head(
+    buf: &[u8],
+    req_is_head: bool,
+    headers: &mut ParsedHeaders,
+    limits: Limits,
+) -> Result<ParseStatus<ResponseHead>, ParseError> {
+    HeadReader::default().response(buf, req_is_head, headers, limits)
+}
+
+/// A head that arrives over several reads: it keeps how far it got, so that
+/// each byte is looked at a bounded number of times however the head is cut.
+///
+/// Until a head completes, each call must be given the bytes of the last one
+/// (with more after them) and the same `headers`. A completed head leaves the
+/// reader ready for the next.
+#[derive(Debug, Default)]
+pub struct HeadReader {
+    /// Bytes already looked at for what makes reading on worthwhile.
+    seen: usize,
+    /// The end of the start line.
+    line_end: usize,
+    /// The start of the first header line not yet read; 0 until the start
+    /// line is.
+    next: usize,
+}
+
+impl HeadReader {
+    /// Whether `buf` may now complete the head or have it refused: its first
+    /// bytes, new bytes that end a line or hold a control byte, the byte
+    /// after a CR, or a head at its limit.
+    fn worth_reading(&mut self, buf: &[u8], limits: Limits) -> bool {
+        let seen = std::mem::replace(&mut self.seen, buf.len());
+        seen == 0
+            || buf.len() >= limits.max_header_bytes
+            || (seen < buf.len() && buf[seen - 1] == b'\r')
+            || scan(&buf[seen.min(buf.len())..]).is_some()
     }
 
-    // 1. Locate end of request-line (`\r\n`), rejecting bare `\n` and CTLs.
-    let line_end = match find_crlf_line(buf, limits.max_header_bytes, ParseError::UriTooLong)? {
-        ParseStatus::Complete(end) => end,
-        ParseStatus::Incomplete => return Ok(ParseStatus::Incomplete),
-    };
-    let line = &buf[..line_end];
+    /// The header lines after the start line `start_line` accepts: the head's
+    /// length, and the start line read again, once the head is whole.
+    fn lines<T>(
+        &mut self,
+        buf: &[u8],
+        headers: &mut ParsedHeaders,
+        limits: Limits,
+        too_long: ParseError,
+        start_line: impl Fn(&[u8]) -> Result<T, ParseError>,
+    ) -> Result<ParseStatus<(usize, T)>, ParseError> {
+        if self.next == 0 {
+            headers.clear();
+        }
+        if buf.is_empty() || !self.worth_reading(buf, limits) {
+            return Ok(ParseStatus::Incomplete);
+        }
+        let mut line = None;
+        if self.next == 0 {
+            // `\r\n` ends it; bare `\n` and CTLs are refused.
+            let ParseStatus::Complete(end) =
+                find_crlf_line(buf, limits.max_header_bytes, too_long)?
+            else {
+                return Ok(ParseStatus::Incomplete);
+            };
+            line = Some(start_line(&buf[..end])?);
+            self.line_end = end;
+            self.next = end + 2;
+        }
+        let ParseStatus::Complete(head_len) =
+            parse_header_lines(buf, &mut self.next, headers, limits)?
+        else {
+            return Ok(ParseStatus::Incomplete);
+        };
+        // Read again only for a head that took more than one call.
+        let line = match line {
+            Some(line) => line,
+            None => start_line(&buf[..self.line_end])?,
+        };
+        *self = Self::default();
+        Ok(ParseStatus::Complete((head_len, line)))
+    }
 
-    // METHOD SP REQUEST-TARGET SP HTTP/1.x
+    /// [`parse_request_head`], on from where the last call got to.
+    pub fn request(
+        &mut self,
+        buf: &[u8],
+        headers: &mut ParsedHeaders,
+        limits: Limits,
+    ) -> Result<ParseStatus<RequestHead>, ParseError> {
+        let ParseStatus::Complete((head_len, line)) = self.lines(
+            buf,
+            headers,
+            limits,
+            ParseError::UriTooLong,
+            parse_request_line,
+        )?
+        else {
+            return Ok(ParseStatus::Incomplete);
+        };
+
+        // Host, Expect, framing (anti-smuggling) and keep-alive.
+        validate_request_host(buf, headers, line.version)?;
+        let expect_continue = validate_expect(buf, headers)?;
+        let framing = resolve_request_framing(line.version, buf, headers)?;
+        let keep_alive = resolve_keep_alive(buf, headers, line.version);
+
+        Ok(ParseStatus::Complete(RequestHead {
+            method_off: 0,
+            method_len: line.method_len,
+            target_off: u32::from(line.method_len) + 1,
+            target_len: line.target_len,
+            version: line.version,
+            head_len,
+            framing,
+            keep_alive,
+            expect_continue,
+        }))
+    }
+
+    /// [`parse_response_head`], on from where the last call got to.
+    pub fn response(
+        &mut self,
+        buf: &[u8],
+        req_is_head: bool,
+        headers: &mut ParsedHeaders,
+        limits: Limits,
+    ) -> Result<ParseStatus<ResponseHead>, ParseError> {
+        let ParseStatus::Complete((head_len, (version, status))) = self.lines(
+            buf,
+            headers,
+            limits,
+            ParseError::HeadersTooLarge,
+            parse_status_line,
+        )?
+        else {
+            return Ok(ParseStatus::Incomplete);
+        };
+
+        let framing = resolve_response_framing(req_is_head, status, buf, headers)?;
+        let keep_alive =
+            framing != BodyFraming::UntilEof && resolve_keep_alive(buf, headers, version);
+
+        Ok(ParseStatus::Complete(ResponseHead {
+            version,
+            status,
+            head_len,
+            framing,
+            keep_alive,
+        }))
+    }
+}
+
+struct RequestLine {
+    method_len: u16,
+    target_len: u32,
+    version: Version,
+}
+
+/// `METHOD SP REQUEST-TARGET SP HTTP/1.x`.
+fn parse_request_line(line: &[u8]) -> Result<RequestLine, ParseError> {
     let sp1 = line
         .iter()
         .position(|&b| b == b' ')
@@ -236,8 +386,7 @@ pub fn parse_request_head(
     if sp1 == 0 || sp1 > 32 {
         return Err(ParseError::MalformedStartLine);
     }
-    let method = &line[..sp1];
-    if !method.iter().all(|&b| TCHAR_LUT[b as usize]) {
+    if !line[..sp1].iter().all(|&b| TCHAR_LUT[b as usize]) {
         return Err(ParseError::MalformedStartLine);
     }
 
@@ -249,63 +398,19 @@ pub fn parse_request_head(
     if sp2_rel == 0 {
         return Err(ParseError::MalformedStartLine);
     }
-    let target = &rest[..sp2_rel];
     // Visible ASCII only (`0x21..=0x7E`); rejects spaces, tabs, CTLs, NUL, non-ASCII.
-    if !target.iter().all(|&b| (0x21..=0x7E).contains(&b)) {
+    if !rest[..sp2_rel].iter().all(|&b| (0x21..=0x7E).contains(&b)) {
         return Err(ParseError::InvalidRequestTarget);
     }
-    let target_off = (sp1 + 1) as u32;
-    let target_len = sp2_rel as u32;
-
-    let ver_bytes = &rest[sp2_rel + 1..];
-    let version = parse_version(ver_bytes)?;
-
-    // 2. Parse header lines until empty `\r\n`.
-    let head_len = match parse_header_lines(buf, line_end + 2, headers, limits)? {
-        ParseStatus::Complete(end) => end,
-        ParseStatus::Incomplete => return Ok(ParseStatus::Incomplete),
-    };
-
-    // 3. Validate Host, Expect, framing (anti-smuggling), and keep-alive.
-    validate_request_host(buf, headers, version)?;
-    let expect_continue = validate_expect(buf, headers)?;
-    let framing = resolve_request_framing(version, buf, headers)?;
-    let keep_alive = resolve_keep_alive(buf, headers, version);
-
-    Ok(ParseStatus::Complete(RequestHead {
-        method_off: 0,
+    Ok(RequestLine {
         method_len: sp1 as u16,
-        target_off,
-        target_len,
-        version,
-        head_len,
-        framing,
-        keep_alive,
-        expect_continue,
-    }))
+        target_len: sp2_rel as u32,
+        version: parse_version(&rest[sp2_rel + 1..])?,
+    })
 }
 
-/// Incrementally parse an HTTP/1.x response head from `buf`, populating
-/// `headers` with offsets into `buf`.
-pub fn parse_response_head(
-    buf: &[u8],
-    req_is_head: bool,
-    headers: &mut ParsedHeaders,
-    limits: Limits,
-) -> Result<ParseStatus<ResponseHead>, ParseError> {
-    headers.clear();
-    if buf.is_empty() {
-        return Ok(ParseStatus::Incomplete);
-    }
-
-    let line_end = match find_crlf_line(buf, limits.max_header_bytes, ParseError::HeadersTooLarge)?
-    {
-        ParseStatus::Complete(end) => end,
-        ParseStatus::Incomplete => return Ok(ParseStatus::Incomplete),
-    };
-    let line = &buf[..line_end];
-
-    // HTTP/1.x SP DDD [SP reason-phrase]
+/// `HTTP/1.x SP DDD [SP reason-phrase]`.
+fn parse_status_line(line: &[u8]) -> Result<(Version, u16), ParseError> {
     if line.len() < 12 {
         return Err(ParseError::MalformedStartLine);
     }
@@ -327,22 +432,7 @@ pub fn parse_response_head(
     if line.len() > 12 && line[12] != b' ' {
         return Err(ParseError::MalformedStartLine);
     }
-
-    let head_len = match parse_header_lines(buf, line_end + 2, headers, limits)? {
-        ParseStatus::Complete(end) => end,
-        ParseStatus::Incomplete => return Ok(ParseStatus::Incomplete),
-    };
-
-    let framing = resolve_response_framing(req_is_head, status, buf, headers)?;
-    let keep_alive = framing != BodyFraming::UntilEof && resolve_keep_alive(buf, headers, version);
-
-    Ok(ParseStatus::Complete(ResponseHead {
-        version,
-        status,
-        head_len,
-        framing,
-        keep_alive,
-    }))
+    Ok((version, status))
 }
 
 #[inline]
@@ -363,6 +453,15 @@ fn parse_version(bytes: &[u8]) -> Result<Version, ParseError> {
     }
 }
 
+/// [`find_ctl_or_crlf`]; tests count the bytes it looks at.
+#[inline]
+fn scan(buf: &[u8]) -> Option<usize> {
+    let found = find_ctl_or_crlf(buf);
+    #[cfg(test)]
+    tests::count(found.map_or(buf.len(), |at| at + 1));
+    found
+}
+
 /// Scan `buf` for the first `\r\n` within `max_len` bytes, rejecting bare
 /// `\n` and any forbidden CTL/DEL bytes before `\r\n`.
 fn find_crlf_line(
@@ -370,8 +469,19 @@ fn find_crlf_line(
     max_len: usize,
     too_long: ParseError,
 ) -> Result<ParseStatus<usize>, ParseError> {
+    find_crlf_line_from(buf, 0, max_len, too_long)
+}
+
+/// [`find_crlf_line`] when the first `from` bytes are known to hold no CTL.
+fn find_crlf_line_from(
+    buf: &[u8],
+    from: usize,
+    max_len: usize,
+    too_long: ParseError,
+) -> Result<ParseStatus<usize>, ParseError> {
     let cap = buf.len().min(max_len);
-    match find_ctl_or_crlf(&buf[..cap]) {
+    let from = from.min(cap);
+    match scan(&buf[from..cap]).map(|at| from + at) {
         Some(pos) => match buf[pos] {
             b'\r' => {
                 if pos + 1 >= buf.len() {
@@ -398,16 +508,17 @@ fn find_crlf_line(
     }
 }
 
-/// Parse header lines starting at `offset` in `buf` until the terminating
+/// Parse header lines starting at `*next` in `buf` until the terminating
 /// empty line `\r\n`. Returns the byte offset immediately after the final
-/// `\r\n`.
-pub(crate) fn parse_header_lines(
+/// `\r\n`; until then, `*next` is the start of the first line not yet read.
+fn parse_header_lines(
     buf: &[u8],
-    mut pos: usize,
+    next: &mut usize,
     headers: &mut ParsedHeaders,
     limits: Limits,
 ) -> Result<ParseStatus<usize>, ParseError> {
     loop {
+        let pos = *next;
         if pos >= limits.max_header_bytes {
             return Err(ParseError::HeadersTooLarge);
         }
@@ -445,6 +556,8 @@ pub(crate) fn parse_header_lines(
         let mut colon = pos;
         loop {
             if colon >= max_end {
+                #[cfg(test)]
+                tests::count(colon - pos);
                 if buf.len() >= limits.max_header_bytes {
                     return Err(ParseError::HeadersTooLarge);
                 }
@@ -460,6 +573,8 @@ pub(crate) fn parse_header_lines(
             colon += 1;
         }
         let name_len = colon - pos;
+        #[cfg(test)]
+        tests::count(name_len);
         if name_len == 0 || name_len > u16::MAX as usize {
             return Err(ParseError::InvalidHeaderName);
         }
@@ -472,7 +587,7 @@ pub(crate) fn parse_header_lines(
             }
             return Ok(ParseStatus::Incomplete);
         }
-        let rel_end = match find_ctl_or_crlf(&buf[val_scan_start..max_end]) {
+        let rel_end = match scan(&buf[val_scan_start..max_end]) {
             Some(off) => {
                 let abs = val_scan_start + off;
                 match buf[abs] {
@@ -523,7 +638,7 @@ pub(crate) fn parse_header_lines(
             known,
         });
 
-        pos = rel_end + 2;
+        *next = rel_end + 2;
     }
 }
 
@@ -803,6 +918,8 @@ pub enum ChunkStep {
 pub struct ChunkDecoder {
     state: ChunkState,
     max_trailer_bytes: usize,
+    /// Bytes of the unfinished size or trailer line already searched.
+    line_seen: usize,
 }
 
 impl ChunkDecoder {
@@ -810,11 +927,28 @@ impl ChunkDecoder {
         Self {
             state: ChunkState::SizeLine,
             max_trailer_bytes: DEFAULT_MAX_TRAILER_BYTES,
+            line_seen: 0,
         }
     }
 
     pub fn is_done(&self) -> bool {
         self.state == ChunkState::Done
+    }
+
+    /// The end of the line at the start of `rem`, once it is all there.
+    fn line(&mut self, rem: &[u8], max: usize) -> Result<Option<usize>, ParseError> {
+        match find_crlf_line_from(rem, self.line_seen, max, ParseError::InvalidChunked) {
+            Ok(ParseStatus::Complete(end)) => {
+                self.line_seen = 0;
+                Ok(Some(end))
+            }
+            // The last byte may be the CR of the ending still coming.
+            Ok(ParseStatus::Incomplete) => {
+                self.line_seen = rem.len() - usize::from(rem.last() == Some(&b'\r'));
+                Ok(None)
+            }
+            Err(_) => Err(ParseError::InvalidChunked),
+        }
     }
 
     /// Advance the chunked decoder against `buf`.
@@ -840,23 +974,17 @@ impl ChunkDecoder {
                             ChunkStep::NeedMore
                         });
                     }
-                    let line_end =
-                        match find_crlf_line(rem, MAX_CHUNK_LINE_BYTES, ParseError::InvalidChunked)
-                        {
-                            Ok(ParseStatus::Complete(end)) => end,
-                            Ok(ParseStatus::Incomplete) => {
-                                return Ok(if off > 0 {
-                                    ChunkStep::Data {
-                                        start: 0,
-                                        end: 0,
-                                        consumed: off,
-                                    }
-                                } else {
-                                    ChunkStep::NeedMore
-                                });
+                    let Some(line_end) = self.line(rem, MAX_CHUNK_LINE_BYTES)? else {
+                        return Ok(if off > 0 {
+                            ChunkStep::Data {
+                                start: 0,
+                                end: 0,
+                                consumed: off,
                             }
-                            Err(_) => return Err(ParseError::InvalidChunked),
-                        };
+                        } else {
+                            ChunkStep::NeedMore
+                        });
+                    };
                     let size = parse_chunk_size_line(&rem[..line_end])?;
                     off += line_end + 2;
                     if size == 0 {
@@ -960,20 +1088,16 @@ impl ChunkDecoder {
                     if budget == 0 || count >= MAX_TRAILERS {
                         return Err(ParseError::InvalidChunked);
                     }
-                    let line_end = match find_crlf_line(rem, budget, ParseError::InvalidChunked) {
-                        Ok(ParseStatus::Complete(end)) => end,
-                        Ok(ParseStatus::Incomplete) => {
-                            return Ok(if off > 0 {
-                                ChunkStep::Data {
-                                    start: 0,
-                                    end: 0,
-                                    consumed: off,
-                                }
-                            } else {
-                                ChunkStep::NeedMore
-                            });
-                        }
-                        Err(_) => return Err(ParseError::InvalidChunked),
+                    let Some(line_end) = self.line(rem, budget)? else {
+                        return Ok(if off > 0 {
+                            ChunkStep::Data {
+                                start: 0,
+                                end: 0,
+                                consumed: off,
+                            }
+                        } else {
+                            ChunkStep::NeedMore
+                        });
                     };
                     validate_trailer_line(&rem[..line_end])?;
                     bytes_seen += line_end + 2;
@@ -1071,3 +1195,7 @@ fn validate_trailer_line(line: &[u8]) -> Result<(), ParseError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "h1_tests.rs"]
+mod tests;

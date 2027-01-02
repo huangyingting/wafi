@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use wafi_http::proto::h1::{BodyFraming, Limits, ParseStatus, parse_request_head};
+use wafi_http::proto::h1::{BodyFraming, HeadReader, Limits, ParseStatus, parse_request_head};
 use wafi_http::headers::ParsedHeaders;
 
 fuzz_target!(|data: &[u8]| {
@@ -57,6 +57,24 @@ fuzz_target!(|data: &[u8]| {
                 );
             }
         }
+    }
+
+    // Read in pieces: the same head or the same refusal. A fault inside an
+    // unfinished line may wait for the rest of the line.
+    let piece = data.first().map_or(1, |&b| usize::from(b % 16) + 1);
+    let mut whole_headers = ParsedHeaders::with_capacity(32);
+    let whole = parse_request_head(data, &mut whole_headers, limits);
+    let mut reader = HeadReader::default();
+    let mut piece_headers = ParsedHeaders::with_capacity(32);
+    let mut got = Ok(ParseStatus::Incomplete);
+    let mut end = 0;
+    while end < data.len() && matches!(got, Ok(ParseStatus::Incomplete)) {
+        end = (end + piece).min(data.len());
+        got = reader.request(&data[..end], &mut piece_headers, limits);
+    }
+    match whole {
+        Err(e) => assert!(matches!(got, Ok(ParseStatus::Incomplete)) || got == Err(e)),
+        whole => assert_eq!(got, whole),
     }
 
     // Also exercise tight limits to stress limit-enforcement branches.

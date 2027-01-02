@@ -14,7 +14,7 @@ use super::{
     ClientConfig, Error, Origin, ParsedUpstreamResponse, finish_response, write_request_head,
 };
 use crate::headers::ParsedHeaders;
-use crate::proto::h1::{ParseStatus, parse_response_head};
+use crate::proto::h1::{HeadReader, ParseStatus};
 
 /// An upgraded raw bidirectional stream that preserves any bytes already read
 /// from the socket after the `101 Switching Protocols` response headers.
@@ -130,9 +130,10 @@ pub async fn upgrade(
         .map_err(|e| Error::Failed(e.into()))?;
 
     let mut parsed_headers = ParsedHeaders::with_capacity(24);
+    let mut reader = HeadReader::default();
     loop {
         if !conn.read_buf.is_empty() {
-            match parse_response_head(
+            match reader.response(
                 conn.read_buf.filled(),
                 false,
                 &mut parsed_headers,

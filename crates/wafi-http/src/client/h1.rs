@@ -29,7 +29,7 @@ use wafi_http_types::uri::Authority;
 use wafi_http_types::{Method, Request, Response, StatusCode, Uri};
 
 use crate::buf::write_all_slices;
-use crate::proto::h1::{BodyFraming, ChunkDecoder, Limits, ParseStatus, parse_response_head};
+use crate::proto::h1::{BodyFraming, ChunkDecoder, HeadReader, Limits, ParseStatus};
 use crate::simd::is_valid_header_value;
 
 mod body;
@@ -888,9 +888,10 @@ async fn read_response_head(
 ) -> Result<ParsedUpstreamResponse, SendConnError> {
     let mut first_read = true;
     let mut interim = 0;
+    let mut reader = HeadReader::default();
     loop {
         if !conn.read_buf.is_empty() {
-            match parse_response_head(
+            match reader.response(
                 conn.read_buf.filled(),
                 is_head,
                 &mut conn.parsed_headers,

@@ -39,8 +39,8 @@ use crate::buf::{ConnBuf, PooledBuf, write_all_slices};
 use crate::client::h1::UpgradedStream;
 use crate::headers::{KnownHeader, ParsedHeaders, is_forbidden_trailer};
 use crate::proto::h1::{
-    BodyFraming, ChunkDecoder, ChunkStep, Limits, ParseError, ParseStatus, has_connection_token,
-    parse_request_head,
+    BodyFraming, ChunkDecoder, ChunkStep, HeadReader, Limits, ParseError, ParseStatus,
+    has_connection_token,
 };
 use crate::simd::is_valid_header_value;
 
@@ -688,9 +688,11 @@ where
         .filter(|d| !d.is_zero())
         .map(|d| tokio::time::Instant::now() + d);
 
+    // Each byte of the head is read once, however it arrives.
+    let mut head = HeadReader::default();
     loop {
         if !read_buf.is_empty() {
-            match parse_request_head(read_buf.filled(), parsed_headers, cfg.limits) {
+            match head.request(read_buf.filled(), parsed_headers, cfg.limits) {
                 Ok(ParseStatus::Complete(head)) => return Ok(ReadHeadOutcome::Parsed(head)),
                 Ok(ParseStatus::Incomplete) => {
                     // Partial request bytes received: arm the Slowloris header timeout.

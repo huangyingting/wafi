@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use wafi_http::proto::h1::{BodyFraming, Limits, ParseStatus, parse_response_head};
+use wafi_http::proto::h1::{BodyFraming, HeadReader, Limits, ParseStatus, parse_response_head};
 use wafi_http::headers::{KnownHeader, ParsedHeaders};
 
 fuzz_target!(|data: &[u8]| {
@@ -11,6 +11,23 @@ fuzz_target!(|data: &[u8]| {
 
     let limits = Limits::default();
     let mut headers = ParsedHeaders::with_capacity(32);
+
+    // Read in pieces: the same head or the same refusal. A fault inside an
+    // unfinished line may wait for the rest of the line.
+    let piece = data.first().map_or(1, |&b| usize::from(b % 16) + 1);
+    let whole = parse_response_head(data, false, &mut headers, limits);
+    let mut reader = HeadReader::default();
+    let mut piece_headers = ParsedHeaders::with_capacity(32);
+    let mut got = Ok(ParseStatus::Incomplete);
+    let mut end = 0;
+    while end < data.len() && matches!(got, Ok(ParseStatus::Incomplete)) {
+        end = (end + piece).min(data.len());
+        got = reader.response(&data[..end], false, &mut piece_headers, limits);
+    }
+    match whole {
+        Err(e) => assert!(matches!(got, Ok(ParseStatus::Incomplete)) || got == Err(e)),
+        whole => assert_eq!(got, whole),
+    }
 
     for &req_is_head in &[false, true] {
         if let Ok(ParseStatus::Complete(head)) =
