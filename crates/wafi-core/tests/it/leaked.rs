@@ -128,6 +128,8 @@ async fn gateway(upstream: SocketAddr, waf: bool, account: &str) -> Gw {
          success = {{ status = [200] }}\nfailure = {{ status = [401] }}\n\
          [[sites.app.logins]]\npath = \"/signup\"\nkind = \"signup\"\n\
          success = {{ status = [200] }}\nfailure = {{ status = [409] }}\n\
+         [[sites.app.logins]]\npath = \"/password\"\nkind = \"change_password\"\n\
+         success = {{ status = [200] }}\nfailure = {{ status = [409] }}\n\
          [reputation]\n"
     );
     std::fs::write(dir.join("policy.toml"), policy).unwrap();
@@ -303,12 +305,17 @@ async fn block_and_reject_refuse_before_the_upstream() {
     let body = format!("username=ann&password={LEAKED}");
     let (status, answer) = send(&gw, "POST /signup", "", &body).await;
     assert_eq!(status, 422, "{answer}");
+    // A password change names its user by the session, not the body.
+    let body = format!("password={LEAKED}");
+    let (status, answer) = send(&gw, "POST /password", "", &body).await;
+    assert_eq!(status, 422, "{answer}");
+    assert_eq!(counted(&gw.app, "change_password", "reject"), 1);
     assert_eq!(seen.lock().unwrap().len(), 0);
     assert_eq!(login(&gw, CLEAN, "").await.0, 401);
     assert_eq!(seen.lock().unwrap().len(), 1);
     assert_eq!(counted(&gw.app, "login", "block"), 1);
     assert_eq!(counted(&gw.app, "signup", "reject"), 1);
-    let audit = written(&gw, "audit.jsonl", "leaked_password", 2).await;
+    let audit = written(&gw, "audit.jsonl", "leaked_password", 3).await;
     assert!(!audit.contains(LEAKED), "{audit}");
 }
 

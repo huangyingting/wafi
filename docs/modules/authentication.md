@@ -368,6 +368,9 @@ is applied.
 
 ### Leaked passwords
 
+A declared endpoint's password is checked whether or not a user name could be
+read with it.
+
 Two sources:
 
 - **Have I Been Pwned**: only the first five hex digits of the SHA-1 are sent
