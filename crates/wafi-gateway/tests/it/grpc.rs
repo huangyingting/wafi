@@ -1283,7 +1283,7 @@ async fn grpc_block_holds_whatever_the_waf_only_records() {
             let second = call(
                 gw.addr,
                 "grpc.test",
-                "/test.Echo/Stream",
+                "/test.Echo/Unary",
                 &[clean, attack],
                 Duration::from_millis(100),
                 headers,
