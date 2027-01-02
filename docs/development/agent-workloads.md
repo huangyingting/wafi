@@ -31,7 +31,7 @@ recreated from its environment file by `scripts/deploy.py <environment
 file> up` in the [spotkeeper](https://github.com/huangyingting/spotkeeper)
 repository, where that deployment's tooling moved; environment files and
 `.secrets/` are in no repository. Open work is in the GitHub issues
-labelled `follow-up`.
+([issues.md](issues.md)).
 
 ## 1. Roles
 

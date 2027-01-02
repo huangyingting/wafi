@@ -1,6 +1,7 @@
 ---
 name: Task
 about: Maintenance, a measurement, a cleanup, or a release step
+labels: task
 ---
 
 ## What

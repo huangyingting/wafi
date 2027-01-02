@@ -385,12 +385,13 @@ saying where it came from.
 
 The settings the workflows and the branch model assume are code:
 `scripts/dev/github-settings.sh`. It is idempotent (rulesets are found by
-name and updated in place, labels created when missing) and needs `gh`
+name and updated in place, labels created or updated) and needs `gh`
 logged in as an administrator:
 
 ```bash
 scripts/dev/github-settings.sh --dry-run   # prints every API call it would make
 scripts/dev/github-settings.sh --apply     # makes them
+scripts/dev/github-settings.sh --labels    # only the issue labels
 ```
 
 | Setting | Value | Why |
