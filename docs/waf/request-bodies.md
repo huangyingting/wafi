@@ -46,7 +46,7 @@ an attack in a field while a WAF sees nothing. WaFi answers in two layers:
    ([security/model.md](../security/model.md) §5).
 
 A body no processor takes (no `Content-Type`, or a type none reads) is
-read as JSON when it is one document; otherwise it is split into form
+read as JSON when it is one document, and judged as a JSON body is; otherwise it is split into form
 arguments and also judged whole (rule 210019), as an application may read
 it raw.
 
