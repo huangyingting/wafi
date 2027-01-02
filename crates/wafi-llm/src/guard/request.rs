@@ -1,5 +1,7 @@
 //! Input (request / prompt / tool-argument) inspection and redaction.
 
+use std::collections::HashMap;
+
 use wafi_common::json::Value;
 
 use super::content_safety;
@@ -492,6 +494,12 @@ impl LlmGuard {
         // Texts made of the ones above; each model judges only where they meet.
         let mut joins: Vec<Join> = Vec::new();
         let mut tool_joins: Vec<Join> = Vec::new();
+        // An entry of the transcript with text parts holds them joined both
+        // ways for the detectors. The models' joins take it once, spaced (a
+        // part's text is judged whole anyway), and the join of its parts with
+        // it is no text of its own in their count.
+        let mut spaced: HashMap<String, String> = HashMap::new();
+        let mut part_joins = 0usize;
         let has_fim = json.as_object().is_some_and(|fields| {
             matches!(
                 fields.get("prompt"),
@@ -629,6 +637,7 @@ impl LlmGuard {
                             let mut msg_segments: Vec<String> = Vec::new();
                             let mut msg_cross_segments: Vec<String> = Vec::new();
                             let mut msg_spaced_extra: Option<Join> = None;
+                            let mut parts_at = None;
 
                             // Inspect non-standard keys on each message object.
                             let mut msg_key_renames: Vec<(String, String)> = Vec::new();
@@ -705,6 +714,7 @@ impl LlmGuard {
                                             }
                                         }
                                         if !concat.is_empty() {
+                                            parts_at = Some(msg_segments.len());
                                             msg_segments.push(concat);
                                         }
                                         msg_spaced_extra = extra_spaced;
@@ -787,6 +797,11 @@ impl LlmGuard {
                                     Some(extra) => {
                                         all_cross_segments.push(extra.whole.clone());
                                         let entry = format!("{combined}\n{}", extra.whole);
+                                        if let Some(at) = parts_at {
+                                            msg_segments[at] = extra.whole.clone();
+                                        }
+                                        spaced.insert(entry.clone(), msg_segments.join("\n"));
+                                        part_joins += 1;
                                         judged_joins.push(extra);
                                         entry
                                     }
@@ -843,6 +858,8 @@ impl LlmGuard {
                                     Some(extra) => {
                                         all_cross_segments.push(extra.whole.clone());
                                         let entry = format!("{concat}\n{}", extra.whole);
+                                        spaced.insert(entry.clone(), extra.whole.clone());
+                                        part_joins += 1;
                                         joins.push(extra);
                                         entry
                                     }
@@ -1180,6 +1197,8 @@ impl LlmGuard {
                             Some(extra) => {
                                 all_cross_segments.push(extra.whole.clone());
                                 let entry = format!("{concat}\n{}", extra.whole);
+                                spaced.insert(entry.clone(), extra.whole.clone());
+                                part_joins += 1;
                                 joins.push(extra);
                                 entry
                             }
@@ -1228,7 +1247,16 @@ impl LlmGuard {
                 self.scan_readonly_text(&docs.whole, &mut report, &mut blocked);
             }
         }
+        // The join the models are to judge of `texts`, `join` of them here.
+        let of_models = |join: Join, texts: &[String]| {
+            if !texts.iter().any(|t| spaced.contains_key(t)) {
+                return join;
+            }
+            let texts: Vec<&String> = texts.iter().map(|t| spaced.get(t).unwrap_or(t)).collect();
+            Join::new(&texts, "\n\n")
+        };
         if let Some(all) = combined_all.filter(|_| new_all) {
+            let all = of_models(all, &all_transcript);
             if all_transcript.len() == tool_entries {
                 tool_joins.push(all);
             } else {
@@ -1236,13 +1264,14 @@ impl LlmGuard {
             }
         }
         if let Some(docs) = combined_docs {
+            let docs = of_models(docs, &documents);
             if documents.len() == tool_entries {
                 tool_joins.push(docs);
             } else {
                 joins.push(docs);
             }
         }
-        joins.extend(combined_users);
+        joins.extend(combined_users.map(|users| of_models(users, &user_texts)));
 
         // Instructions sent encoded are judged as plain ones are.
         let (mut encoded, tool_encoded) =
@@ -1282,7 +1311,8 @@ impl LlmGuard {
         }
 
         if let Some(model) = &self.injection_model {
-            let texts = model_texts.len() + tool_texts.len() + joins.len() + tool_joins.len();
+            let texts =
+                model_texts.len() + tool_texts.len() + joins.len() + tool_joins.len() - part_joins;
             if texts > injection_model::InjectionModel::MAX_TEXTS_PER_REQUEST {
                 report.add(model.config.mode, "injection_model_limit_exceeded");
                 if model.config.mode == Mode::Block {
