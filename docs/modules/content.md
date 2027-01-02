@@ -27,6 +27,7 @@ means it has not.
 | File (under `crates/`) | Contents |
 | --- | --- |
 | `wafi-core/src/cache.rs` | the response cache (RFC 9111) |
+| `wafi-core/src/cache/invalidation.rs` | invalidation by unsafe requests |
 | `wafi-common/src/cache.rs` | the weight-bounded S3-FIFO map it is stored in |
 | `wafi-core/src/compress.rs` | response compression |
 | `wafi-core/src/coding.rs` | decoding compressed bodies for inspection |
@@ -419,6 +420,7 @@ gRPC sites.
 ## 8. Testing
 
 - Unit tests in `cache.rs` (directives, keys, purge, revalidation, ranges),
+  `cache/invalidation.rs`, `compress.rs`,
   `wafi-common/src/cache.rs` (the map), `coding.rs` (bombs and limits),
   `grpc.rs`, `grpc/web.rs`, `refusal.rs`.
 - Integration tests in `wafi-gateway/tests/it/`: `proxying.rs` (caching),
