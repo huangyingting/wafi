@@ -7,6 +7,34 @@ form. How a release is made, and how the section of a new version is
 drafted from the commits and edited, is in
 [docs/development/releases.md](docs/development/releases.md).
 
+## [0.2.2] - 2027-01-02
+
+A security release: everyone running 0.2.1 or earlier should upgrade. No
+configuration change is required.
+
+### Changed behaviour
+
+- A password sent to a declared login endpoint is checked against leaked
+  passwords also when the body names no user (a password change usually does
+  not): with `new_password = "reject"` or an `action` that blocks, such a
+  request can now be refused.
+- WAF exclusion suggestions are offered only for variables an exclusion target
+  accepts.
+- The checks for secrets split across the fields of a streamed LLM response
+  may read a total that grows with the stream; past it the stream is stopped
+  where a check redacts or blocks, and the overflow is recorded where all only
+  detect.
+
+### Security
+
+- Some text made the personal-data detectors fail, which ended the request
+  that carried or returned it.
+- With output checks on, a streamed LLM response could cost far more CPU than
+  its size.
+- The leaked-password check did not run for a password sent without a user
+  name.
+- A client's parameter name could add lines to a suggested WAF exclusion.
+
 ## [0.2.1] - 2027-01-01
 
 A security release: everyone running 0.2.0 should upgrade. It also carries
