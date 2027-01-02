@@ -379,7 +379,9 @@ fn oid_text(bytes: &[u8]) -> Result<String> {
         .join("."))
 }
 
-/// A Name (RDNSequence) as x509-parser wrote it.
+/// A Name (RDNSequence) as x509-parser wrote it, with each value escaped
+/// as RFC 4514 writes it: the separators in a value do not read as the
+/// name's.
 fn name_text(name: &[u8]) -> Result<String> {
     let mut rdns = Reader::new(name);
     let mut out = String::new();
@@ -396,7 +398,7 @@ fn name_text(name: &[u8]) -> Result<String> {
             }
             rdn.push_str(&type_name(&oid));
             rdn.push('=');
-            rdn.push_str(&value_text(value)?);
+            push_escaped(&mut rdn, &value_text(value)?);
         }
         if !out.is_empty() {
             out.push_str(", ");
@@ -404,6 +406,23 @@ fn name_text(name: &[u8]) -> Result<String> {
         out.push_str(&rdn);
     }
     Ok(out)
+}
+
+/// Append `value` with RFC 4514's escapes. Control characters are left:
+/// no principal takes a name with them.
+fn push_escaped(out: &mut String, value: &str) {
+    for (i, c) in value.char_indices() {
+        let escape = match c {
+            '"' | '+' | ',' | ';' | '<' | '>' | '\\' => true,
+            '#' => i == 0,
+            ' ' => i == 0 || i + 1 == value.len(),
+            _ => false,
+        };
+        if escape {
+            out.push('\\');
+        }
+        out.push(c);
+    }
 }
 
 fn type_name(oid: &str) -> String {
@@ -634,11 +653,38 @@ mod tests {
         let key = rcgen::KeyPair::generate().unwrap();
         let der = params.self_signed(&key).unwrap().der().to_vec();
         let cert = parse(&der).unwrap();
-        assert_eq!(cert.subject(), "C=CN, O=WaFi, Inc., CN=client-1");
+        assert_eq!(cert.subject(), "C=CN, O=WaFi\\, Inc., CN=client-1");
         assert_eq!(cert.dns_names().unwrap(), ["a.example.com", "*.b.example"]);
         assert_eq!(cert.not_before, 1_798_156_800);
         assert_eq!(cert.not_after, 2_556_144_000);
         assert!(cert.extension_oids().any(|o| o == "2.5.29.17"));
+    }
+
+    #[test]
+    fn a_value_does_not_read_as_another_attribute() {
+        let subject = |attributes: &[(rcgen::DnType, &str)]| {
+            let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+            let mut dn = rcgen::DistinguishedName::new();
+            for (kind, value) in attributes {
+                dn.push(kind.clone(), *value);
+            }
+            params.distinguished_name = dn;
+            let key = rcgen::KeyPair::generate().unwrap();
+            let der = params.self_signed(&key).unwrap().der().to_vec();
+            parse(&der).unwrap().subject().to_string()
+        };
+        let one = subject(&[(rcgen::DnType::CommonName, "alice, O=Acme")]);
+        let two = subject(&[
+            (rcgen::DnType::CommonName, "alice"),
+            (rcgen::DnType::OrganizationName, "Acme"),
+        ]);
+        assert_eq!(one, r"CN=alice\, O=Acme");
+        assert_eq!(two, "CN=alice, O=Acme");
+        assert_eq!(
+            subject(&[(rcgen::DnType::CommonName, r#" #a+b;<"\> "#)]),
+            r#"CN=\ #a\+b\;\<\"\\\>\ "#
+        );
+        assert_eq!(subject(&[(rcgen::DnType::CommonName, "#1")]), r"CN=\#1");
     }
 
     #[test]

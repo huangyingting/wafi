@@ -1406,7 +1406,8 @@ forward_client_cert = true       # Client-Cert / Client-Cert-Chain to the upstre
   headers themselves, on any site.
 * **Identity.** `client_cert_principal = "san-uri"` (or `"san-dns"`,
   `"san-email"`, `"subject"`) makes a verified certificate the request's
-  principal, `cert:<name>` (the first such name; none: no principal), unless
+  principal, `cert:<name>` (the first such name; none: no principal; a
+  subject's values are escaped as RFC 4514 writes them, `O=Acme\, Inc.`), unless
   authentication or `forward_auth` already named one. API checks (an OpenAPI
   `mutualTLS` scheme, `x-wafi-bind` on `claim:sub`), per-principal quotas and
   the identity headers see it. `mutualTLS` is also satisfied beside another
