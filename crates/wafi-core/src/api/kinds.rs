@@ -23,7 +23,7 @@ const MAX_NODES: usize = 512;
 /// Declared fields one operation may have.
 const MAX_FIELDS: usize = 128;
 /// The generated rules' ids.
-const RULE_IDS: std::ops::Range<u32> = 9_500_000..9_600_000;
+pub(crate) const RULE_IDS: std::ops::Range<u32> = 9_500_000..9_600_000;
 /// The variable the gateway sets to the operation's key, and the name the
 /// key travels under with the request's other values to the WAF's body
 /// phase.

@@ -257,6 +257,10 @@ fn rule_action_ctls(p: &super::profiles::WafProfile) -> anyhow::Result<Vec<Strin
         }
         if p.semantic == Mode::Detect {
             out.push(format!("ctl:wafiRuleActionRecordOnly={SEMANTIC_RULES}"));
+            // The API's field-kind rules inspect for the semantic rules.
+            let kinds = crate::api::kinds::RULE_IDS;
+            let (first, last) = (kinds.start, kinds.end - 1);
+            out.push(format!("ctl:wafiRuleActionRecordOnly={first}-{last}"));
         }
     }
     Ok(out)
@@ -1673,6 +1677,55 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// A class `block` action on what a declared field's kind rule finds
+    /// only records while the semantic rules are in `detect`.
+    #[test]
+    fn a_class_block_of_a_field_kind_rule_only_records_in_detect() {
+        let config = config(true);
+        let contract = wafi_common::scratch::Scratch::file("field-kinds", "yaml");
+        std::fs::write(
+            contract.path(),
+            "openapi: 3.0.3\ninfo: {title: t, version: \"1\"}\npaths:\n  /search:\n    get:\n      \
+             parameters:\n        - {name: q, in: query, x-wafi-kind: richtext, schema: {type: string}}\n",
+        )
+        .unwrap();
+        for (mode, refuses) in [("detect", false), ("block", true)] {
+            let policy = format!(
+                "[sites.app]\nwaf = {{ mode = \"block\", crs = {{ mode = \"detect\" }}, \
+                 semantic = {{ mode = \"{mode}\" }}, rule_actions = [{{ tags = [\"attack-xss\"], action = \"block\" }}] }}\n\
+                 [sites.app.api]\nmode = \"block\"\nopenapi = \"{}\"\n",
+                contract.path().display()
+            );
+            let policy = compile(&config, &policy).unwrap();
+            let text = render(&policy, "").unwrap();
+            let waf = Waf::load(config.waf.as_ref().unwrap(), 1 << 20, &text).unwrap();
+            let spec = policy.api("app").unwrap().current_spec().unwrap();
+            let operation = spec.every_operation().next().unwrap();
+            let kinds = [(
+                crate::api::kinds::VALUE_NAME.to_string(),
+                operation.kinds_key.clone(),
+            )];
+            let mut headers = HeaderMap::new();
+            headers.insert("host", "app.example.com".parse().unwrap());
+            let app = scope("app", None);
+            let head = RequestHead {
+                method: "GET",
+                uri: "/search?q=%3Cscript%3Ealert(1)%3C%2Fscript%3E",
+                version: "HTTP/1.1",
+                headers: &headers,
+                authority: None,
+                peer: "203.0.113.7:5000".parse().unwrap(),
+                scope: Some(&app),
+            };
+            let v = waf.check_body_with(&head, b"", &kinds).unwrap();
+            assert!(
+                v.findings.iter().any(|f| f.rule.starts_with("95")),
+                "the kind rule found it: {v:?}"
+            );
+            assert_eq!(!v.detect_only, refuses, "{mode}: {v:?}");
+        }
     }
 
     /// Scopes whose WAF settings are the same share a preset, whatever
