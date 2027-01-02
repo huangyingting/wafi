@@ -296,7 +296,7 @@ pub(super) fn target(spec: &str) -> anyhow::Result<&str> {
         !spec.is_empty()
             && spec
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "_:.-[]/*'".contains(c)),
+                .all(|c| c.is_ascii_alphanumeric() || "_:.-[]/*'@".contains(c)),
         "{spec:?} is not a valid exclusion target"
     );
     Ok(spec)
@@ -1725,6 +1725,61 @@ mod tests {
                 "the kind rule found it: {v:?}"
             );
             assert_eq!(!v.detect_only, refuses, "{mode}: {v:?}");
+        }
+    }
+
+    /// Applying the suggested exclusions lets the request pass: an XML
+    /// attribute is named, and a name that cannot be written gets its
+    /// collection.
+    #[tokio::test]
+    async fn suggestions_lift_refusals_of_xml_and_awkward_names() {
+        let config = config(true);
+        let (waf, _) = waf_for(&config, "");
+        let app = scope("app", None);
+        let cases: [(&str, &[u8], &str); 2] = [
+            (
+                "text/xml",
+                b"<r x=\"&lt;script&gt;alert(1)&lt;/script&gt;\"/>",
+                "target = \"XML:/r/@x\"",
+            ),
+            (
+                "text/plain",
+                b"my field<b>=<script>alert(1)</script>",
+                "broader than what matched",
+            ),
+        ];
+        for (content_type, body, expected) in cases {
+            let v = verdict(&waf, Some(&app), "POST", "/", Some(content_type), body).unwrap();
+            assert!(refused(&Some(v.clone())), "{content_type}: {v:?}");
+            let gateway =
+                crate::App::new(crate::config::Config::default(), "admin".into()).unwrap();
+            let ctx = crate::security::RequestContext {
+                ip: "198.51.100.7".parse().unwrap(),
+                host: "app.example.com".into(),
+                ..Default::default()
+            };
+            let uri: wafi_http_types::Uri = "/".parse().unwrap();
+            let headers = HeaderMap::new();
+            crate::edge_guard::waf_verdict(
+                &gateway,
+                &ctx,
+                (Mode::Block, Some(&app)),
+                &v,
+                ("POST", &uri, &headers),
+                "test",
+            )
+            .await;
+            let toml: String = gateway
+                .security
+                .rule_stats
+                .suggestions(Some("app"))
+                .iter()
+                .filter_map(|s| s["toml"].as_str())
+                .collect();
+            assert!(toml.contains(expected), "{content_type}: {toml}\n{v:?}");
+            let (waf, _) = waf_for(&config, &toml);
+            let after = verdict(&waf, Some(&app), "POST", "/", Some(content_type), body);
+            assert!(!refused(&after), "{content_type}: {after:?}\n{toml}");
         }
     }
 

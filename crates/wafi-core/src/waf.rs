@@ -191,9 +191,15 @@ pub fn matched_variable(data: &str) -> Option<String> {
     let rest = &data[data.find("found within ")? + "found within ".len()..];
     // `ARGS:q: value`, `REQUEST_HEADERS:User-Agent: value`, `REQUEST_URI: x`.
     let end = rest.find(": ").unwrap_or(rest.len());
-    let variable = rest[..end].trim();
-    (!variable.is_empty() && variable.len() <= 200 && !variable.contains(' '))
-        .then(|| variable.to_string())
+    let variable = rest[..end].trim_end();
+    // A collection's name, then a key the client may have named with
+    // anything; a long one is cut.
+    let collection = variable.split_once(':').map_or(variable, |(c, _)| c);
+    let named = !collection.is_empty()
+        && collection
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b == b'_');
+    named.then(|| variable[..variable.floor_char_boundary(200)].to_string())
 }
 
 pub struct Waf {

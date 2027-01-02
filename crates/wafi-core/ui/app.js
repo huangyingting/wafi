@@ -363,10 +363,15 @@ function eventDetail(e) {
     render();
   };
   // A semantic finding names its variable and attack class. A CRS rule's
-  // variable is not in the event: the operator names it.
+  // variable is not in the event: the operator names it. A name no exclusion
+  // can be written with (or cut short) leaves only its whole collection.
   const exclusion = () => {
     const at = "sites." + e.site + (e.route ? ".routes." + JSON.stringify(e.route) : "");
-    const block = (key, names, target) => "[[" + at + ".waf.exclusions]]\n" + key + " = [" + names.map((n) => JSON.stringify(n)).join(", ") + "]\ntarget = " + JSON.stringify(target) + "\n";
+    const block = (key, names, variable) => {
+      const exact = variable.length < 197 && /^[A-Za-z0-9_:.\-\[\]\/*'@]*$/.test(variable);
+      return "[[" + at + ".waf.exclusions]]\n" + (exact ? "" : "# broader than what matched: its names cannot be written\n") +
+        key + " = [" + names.map((n) => JSON.stringify(n)).join(", ") + "]\ntarget = " + JSON.stringify(exact ? variable : variable.split(":")[0]) + "\n";
+    };
     const found = e.waf_findings || [];
     state.append = found.length
       ? [...new Set(found.map((f) => block("tags", [f.class], f.variable)))].join("")
@@ -428,7 +433,7 @@ async function rules(main) {
     el("p", { class: "muted" }, "If these hits are false positives, add the exclusion to the policy."),
     suggestions.suggestions.length
       ? suggestions.suggestions.map((s) => el("div", { class: "card" },
-          el("div", {}, s.site + " " + top(s.paths) + " — " + s.variable + " (" + s.hits + " hits, " + s.rules.concat(s.tags).join(", ") + ")"),
+          el("div", {}, s.site + " " + top(s.paths) + " — " + s.variable + (s.broader ? " (the whole collection)" : "") + " (" + s.hits + " hits, " + s.rules.concat(s.tags).join(", ") + ")"),
           el("pre", {}, s.toml),
           can("security_admin") ? el("button", {
             onclick: () => { state.append = s.toml; state.tab = "policy"; location.hash = "#policy"; render(); },

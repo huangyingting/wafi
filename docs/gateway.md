@@ -3320,7 +3320,7 @@ action, by a class tag or by the semantic rules' own (`wafi-semantic`).
 | `waf.semantic` | `{ mode, block_at }`: the semantic rules' mode (`block` by default) and the least confidence they refuse at in `block`: `medium` (default: every finding they report) or `high` (Medium findings only recorded) |
 | `waf.paranoia`, `waf.anomaly_threshold` | CRS paranoia level 1-4, inbound anomaly threshold |
 | `waf.disable_rules` | rule IDs or ranges turned off (`"942100"`, `"942100-942199"`) |
-| `waf.exclusions` | `{ rules or tags, target, methods, ips }`: a variable (`ARGS:search`, `REQUEST_COOKIES:session`) the listed rules (single IDs) or the rules with the listed CRS tags (`attack-xss`) do not read; with `methods` (`["POST"]`) or `ips` (addresses and CIDRs, the client's as the gateway resolves it), only for requests meeting them. No `path`: an exclusion for some paths is set on the route that serves them, so it covers exactly the requests that route serves (add a route, with the site's upstreams, where the paths have none) |
+| `waf.exclusions` | `{ rules or tags, target, methods, ips }`: a variable (`ARGS:search`, `REQUEST_COOKIES:session`, an XML attribute `XML:/order/item/@id`, a whole collection `ARGS`) the listed rules (single IDs) or the rules with the listed CRS tags (`attack-xss`) do not read; with `methods` (`["POST"]`) or `ips` (addresses and CIDRs, the client's as the gateway resolves it), only for requests meeting them. No `path`: an exclusion for some paths is set on the route that serves them, so it covers exactly the requests that route serves (add a route, with the site's upstreams, where the paths have none) |
 | `waf.rule_actions` | `{ rules or tags, action }`: what a match does instead of what the rule says ([Rule actions](#rule-actions)); appends across layers |
 | `waf.allowed_methods`, `waf.allowed_content_types` | replace the scope's default lists ([WAF](#waf); gRPC sites keep gRPC's content types) |
 | `waf.uploads` | `{ mode, extensions }`: the file types uploads may have; absent, any ([Uploads and raw bodies](#uploads-and-raw-bodies)) |
@@ -5330,8 +5330,9 @@ keeps at most eight findings.
 blocked or detected, sites, paths, the variables CRS and semantic rules
 matched, sample request IDs (`GET /admin/v1/security/rules/stats`). Hits
 grouped by site, route and variable become exclusions to publish (a semantic
-finding's by its attack class, as `tags`; a variable whose name the client
-chose and no exclusion can hold is left out)
+finding's by its attack class, as `tags`; a variable whose name no exclusion
+can be written with, such as one with a space or `<`, or one cut short, is
+suggested as its whole collection (`ARGS`), marked `broader`)
 (`GET /admin/v1/security/waf/suggestions?site=...`, each with its TOML). A
 rule tried as `dry_run = true` is turned on with
 `POST /admin/v1/security/rules/{name}/promote` (a new version, the rest of

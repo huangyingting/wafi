@@ -10,6 +10,12 @@ fn crs_log_data_names_the_variable() {
         ),
         Some("REQUEST_HEADERS:User-Agent".into())
     );
+    // A client's name, spaces and all; not prose.
+    assert_eq!(
+        super::matched_variable("Matched Data: x found within ARGS:my field<b>: x"),
+        Some("ARGS:my field<b>".into())
+    );
+    assert_eq!(super::matched_variable("found within the body: x"), None);
     assert_eq!(super::matched_variable("no variable here"), None);
 }
 

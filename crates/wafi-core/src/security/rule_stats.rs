@@ -75,6 +75,21 @@ pub struct Hit<'a> {
     pub classes: &'a [(&'a str, &'static str)],
 }
 
+/// A name this long may have been cut short (findings and log data keep
+/// 200 bytes of one).
+const CUT: usize = 197;
+
+/// The target of an exclusion for a value at `variable`, and whether it is
+/// broader: the collection, for a name no exclusion can be written with.
+fn exclusion_target(variable: &str) -> Option<(&str, bool)> {
+    if variable.len() < CUT && super::waf_tuning::target(variable).is_ok() {
+        return Some((variable, false));
+    }
+    let (collection, _) = variable.split_once(':')?;
+    super::waf_tuning::target(collection).ok()?;
+    Some((collection, true))
+}
+
 #[derive(Default)]
 pub struct RuleStats {
     rules: ShardedMap<(String, String), Entry>,
@@ -163,21 +178,24 @@ impl RuleStats {
             hits: u64,
             paths: BTreeMap<String, u64>,
         }
-        let mut groups: BTreeMap<Place, Group> = BTreeMap::new();
+        // By site, route, target, and whether broader than what matched.
+        let mut groups: BTreeMap<(Place, bool), Group> = BTreeMap::new();
         for e in self.rules.iter() {
             let ((kind, rule), v) = (e.key(), e.value());
             if kind != "waf" {
                 continue;
             }
-            for (place @ (s, _, variable), seen) in &v.places {
-                // A name the client chose that no exclusion can name (a
-                // quote, a space) is not offered, nor written into TOML.
-                if site.is_some_and(|wanted| wanted != s)
-                    || super::waf_tuning::target(variable).is_err()
-                {
+            for ((s, route, variable), seen) in &v.places {
+                if site.is_some_and(|wanted| wanted != s) {
                     continue;
                 }
-                let group = groups.entry(place.clone()).or_default();
+                // A name the client chose that no exclusion can be written
+                // with (a quote, a space) is never written into TOML.
+                let Some((target, broader)) = exclusion_target(variable) else {
+                    continue;
+                };
+                let place = (s.clone(), route.clone(), target.to_string());
+                let group = groups.entry((place, broader)).or_default();
                 // Excluding a semantic inspection rule would turn every
                 // language off: its finding's class is enough.
                 if !seen.classes.is_empty() {
@@ -193,7 +211,7 @@ impl RuleStats {
         }
         let mut out: Vec<Value> = groups
             .into_iter()
-            .map(|((site, route, variable), mut group)| {
+            .map(|(((site, route, variable), broader), mut group)| {
                 group.rules.sort();
                 let list = |names: &mut dyn Iterator<Item = &str>| {
                     names
@@ -207,6 +225,9 @@ impl RuleStats {
                     format!("sites.{site}.routes.{route:?}")
                 };
                 let mut toml = format!("[[{at}.waf.exclusions]]\n");
+                if broader {
+                    toml.push_str("# broader than what matched: its names cannot be written\n");
+                }
                 if !group.rules.is_empty() {
                     let rules = list(&mut group.rules.iter().map(String::as_str));
                     toml.push_str(&format!("rules = [{rules}]\n"));
@@ -221,6 +242,7 @@ impl RuleStats {
                     "route": (!route.is_empty()).then_some(route),
                     "paths": top(&group.paths),
                     "variable": variable,
+                    "broader": broader,
                     "rules": group.rules,
                     "tags": group.tags.iter().copied().collect::<Vec<_>>(),
                     "hits": group.hits,
