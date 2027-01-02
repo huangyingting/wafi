@@ -4430,7 +4430,10 @@ written as clients send the paths. Below, `api.bola` and the like stand for
 - **Discovery (`discover = true`)**: records the endpoints clients call as
   method and path templates (`/orders/{id}`; `{uuid}`, `{hex}` and
   `{token}` segments are recognised), with the types of their parameters,
-  leaving out the 404, 405 and 501 answers scanners cause. It sorts every
+  leaving out the 404, 405 and 501 answers scanners cause. A call whose
+  path template is over 1 KiB is not recorded (it counts in
+  `not_recorded`), and header, content-type and field names over 256 bytes
+  are not kept. It sorts every
   endpoint into one of four states against the contract:
   `documented_active` (described and called), `drifted` (called otherwise
   than described), `shadow` (called, not described) and `zombie`
@@ -4864,7 +4867,8 @@ credentials in a minute is answered 429 until the minute is over.
 minute (at most 50 distinct values of each kind per site and minute, the
 rest as `(other)`) and a sample of up to 20 events a minute, chosen at
 random (at most 20,000 events or 32 MiB). A restart starts over; the audit
-log and its exporters keep every event. The same numbers are served by
+log and its exporters keep every event. An event's `detail` is cut to
+4 KiB, and its `host` and `method` to 512 bytes. The same numbers are served by
 `GET /admin/v1/security/analytics?hours=&site=` and
 `GET /admin/v1/security/events?sampled=true`.
 
@@ -4919,7 +4923,8 @@ are the host's to set, in the file.
 
 **False positives.** Every WAF and policy rule that matches is counted:
 blocked or detected, sites, paths, the variables CRS rules matched, sample
-request IDs (`GET /admin/v1/security/rules/stats`). Hits grouped by rule,
+request IDs (`GET /admin/v1/security/rules/stats`). Paths, hosts and
+variable names are kept cut to 256 bytes. Hits grouped by rule,
 site, path and variable become exclusions to publish
 (`GET /admin/v1/security/waf/suggestions?site=...`, each with its TOML). A
 rule tried as `dry_run = true` is turned on with
