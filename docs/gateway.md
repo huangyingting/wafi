@@ -4830,10 +4830,19 @@ written as clients send the paths. Below, `api.bola` and the like stand for
   | --- | --- |
   | longer than `max_message_bytes` (256 KiB by default), on the wire or decompressed, or than the site's `max_body_bytes` | raise that limit |
   | nested deeper than `max_depth` (16) | raise `max_depth` |
-  | more than `max_fields` fields, or 1,000 where that is lower (a text field that also reads as a nested message counts its fields too) | raise `max_fields` |
+  | more than `max_fields` fields, or 1,000 where that is lower | raise `max_fields` |
   | not protobuf, such as `application/grpc+json` | none while `api.grpc` is on for the site |
   | compressed other than with gzip | have clients send gzip, or no compression |
   | cut short, a compression flag other than 0 and 1, or an ambiguous `grpc-encoding` | none: the call is malformed |
+
+  Without a `descriptor_set`, a text field whose bytes also read as a nested
+  message is read both ways. For the WAF that second reading is a guess: it
+  never makes the message unreadable or counts toward the field limit, it
+  adds at most `max_fields` further values (1,000 where that is lower), and
+  what it does not read stays judged as the field's text (a long one also in
+  overlapping 8 KiB pieces). The guard's own limits, in `api.grpc`'s `block`
+  mode, still count the fields of that second reading.
+
   A later message is first tried against only the rules that name
   `GRPC_FIELDS` (the semantic rules and yours; the CRS has none), and the
   body phase runs for it only when one of them could match: a call may have

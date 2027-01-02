@@ -312,6 +312,7 @@ impl GrpcGuard {
             allow_compressed: true,
             allow_methods: Vec::new(),
             deny_methods: Vec::new(),
+            lenient_guesses: true,
             ..config.limits.clone()
         };
         Ok(Self {
@@ -576,6 +577,47 @@ mod tests {
             text <= guard.config.limits.max_depth * nested.len(),
             "{text}"
         );
+    }
+
+    /// A text that also reads as a message of more fields than the limit: the
+    /// guess is dropped, not the message, and all of the text is judged.
+    #[test]
+    fn a_guessed_reading_of_a_text_never_makes_a_message_unreadable() {
+        let guard = GrpcGuard::with_descriptors(GrpcSiteConfig::default(), None).unwrap();
+        let read = |body: &[u8]| guard.waf_values("/t.S/F", None, (0, body), None).unwrap();
+        // The same field over and over: few values, however many fields.
+        let text = entry(1, b"hello").repeat(3_000);
+        let values = read(&entry(1, &text));
+        assert!(values.iter().any(|v| v.1.as_bytes() == text));
+        assert!(values.iter().any(|v| v.1 == "hello"), "{}", values.len());
+        // More distinct values than a guess may add: the text is judged in
+        // pieces, the last of them holding its end.
+        let mut text: Vec<u8> = (0..4_000)
+            .flat_map(|i| entry(1, format!("v{i:05}").as_bytes()))
+            .collect();
+        text.extend_from_slice(&entry(1, SQLI.as_bytes()));
+        let values = read(&entry(1, &text));
+        assert!(values.len() < 1_100, "{}", values.len());
+        assert!(values.iter().any(|v| v.1.as_bytes() == text));
+        assert!(
+            values
+                .iter()
+                .any(|v| v.1.len() < 9_000 && v.1.contains(SQLI))
+        );
+        let total: usize = values.iter().map(|v| v.1.len()).sum();
+        assert!(total < 4 * text.len(), "{total}");
+        // Nested past the depth limit: judged as text, not refused.
+        let mut deep = b"lorem ipsum".to_vec();
+        for _ in 0..40 {
+            deep = entry(1, &deep);
+        }
+        assert!(read(&deep).iter().any(|v| v.1.ends_with("lorem ipsum")));
+        // The message's own fields are still limited, and bytes that are not
+        // text are read as a message only.
+        let many: Vec<u8> = (0..1_100).flat_map(|_| entry(1, b"a")).collect();
+        assert_eq!(guard.waf_values("/t.S/F", None, (0, &many), None), None);
+        let binary = entry(1, &[many, vec![0x0a, 2, 0xff, 0xfe]].concat());
+        assert_eq!(guard.waf_values("/t.S/F", None, (0, &binary), None), None);
     }
 
     #[test]

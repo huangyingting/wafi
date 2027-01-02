@@ -562,7 +562,9 @@ message all the same, past `max_frames` and `max_string_bytes`, and where it
 blocks, a message it cannot read ends the call: longer than
 `max_message_bytes`, deeper than `max_depth`, more than `max_fields` fields
 (1,000 where that is lower), not protobuf, compressed other than with gzip,
-or malformed. [gateway.md](../gateway.md) lists the remedy for each.
+or malformed. Reading a text field a second time as a nested
+message never makes a message unreadable. [gateway.md](../gateway.md) lists
+the remedy for each.
 
 ### Discovery
 

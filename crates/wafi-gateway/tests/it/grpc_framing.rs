@@ -893,3 +893,31 @@ async fn a_first_message_that_trickles_ends_at_the_deadline() {
     .await;
     assert_eq!(status.as_deref(), Some("4"));
 }
+
+/// A long text that also reads as a protobuf message of very many fields is
+/// read and judged, not refused as unreadable.
+#[tokio::test]
+async fn a_long_text_that_reads_as_protobuf_is_judged_as_text() {
+    let up = upstream(Arc::default()).await;
+    let (gw, _dir) = gateway_split("detect", "block", up, "").await;
+    // Field 1, five bytes, over and over: 3,000 fields to a guess.
+    let text = b"\n\x05hello".repeat(3_000);
+    let clean = frame(0, &field(&text));
+    assert_eq!(
+        call(gw, std::slice::from_ref(&clean), &[]).await.as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        call(gw, &[frame(0, &message(b"hi")), clean], &[])
+            .await
+            .as_deref(),
+        Some("0")
+    );
+    for tail in [SQLI, MARKER] {
+        let bad = frame(0, &field(&[&text[..], b" ", tail].concat()));
+        assert_eq!(
+            call(gw, std::slice::from_ref(&bad), &[]).await.as_deref(),
+            Some("7")
+        );
+    }
+}

@@ -9,7 +9,7 @@ use wafi_inspect::graphql::{
 };
 use wafi_inspect::protobuf::{
     DescriptorSet, GrpcConfig, GrpcViolationKind, inspect_grpc_request,
-    inspect_grpc_request_with_encoding, parse_grpc_path,
+    inspect_grpc_request_with_encoding, inspect_grpc_single_frame, parse_grpc_path,
 };
 
 // ---- Helper: minimal Protobuf wire encoder for test fixtures & .pb FileDescriptorSet ----
@@ -1191,4 +1191,46 @@ fn grpc_messages_are_held_to_every_limit() {
     };
     assert_eq!(path("/p.S/Call", &listed), None);
     assert_eq!(path("/p.S/Other", &listed), Some(K::MethodDenied));
+}
+
+/// A guessed reading of a text value fails nothing, and reads through what
+/// the strict reader refuses: groups and reserved field numbers.
+#[test]
+fn grpc_lenient_guesses_read_text_without_failing_the_message() {
+    let cfg = |lenient_guesses| GrpcConfig {
+        max_fields: 16,
+        lenient_guesses,
+        ..Default::default()
+    };
+    let read = |payload: &[u8], lenient| {
+        inspect_grpc_single_frame(
+            "/p.S/Call",
+            None,
+            0,
+            payload,
+            None,
+            &cfg(lenient),
+            &mut 0,
+            &mut 0,
+        )
+    };
+    let mut text = Vec::new();
+    // A group (field 2), and field 19000, before a nested string.
+    text.extend_from_slice(&[0x13, 0x14, 0xc2, 0xa3, 0x09, 0x01, b'a']);
+    push_bytes(1, b"nested", &mut text);
+    let mut payload = Vec::new();
+    push_bytes(1, &text, &mut payload);
+    assert!(std::str::from_utf8(&text).is_ok());
+    assert!(read(&payload, false).is_err());
+    let report = read(&payload, true).unwrap();
+    assert!(report.values.iter().any(|v| v.value == "nested"));
+    // More guessed fields than the limit fail only the strict reading.
+    let mut many = Vec::new();
+    for _ in 0..40 {
+        push_bytes(1, b"ab", &mut many);
+    }
+    let mut payload = Vec::new();
+    push_bytes(1, &many, &mut payload);
+    assert!(read(&payload, false).is_err());
+    assert_eq!(read(&payload, true).unwrap().fields_decoded, 1);
 }

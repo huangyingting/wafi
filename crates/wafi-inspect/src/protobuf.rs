@@ -55,6 +55,13 @@ pub struct GrpcConfig {
     /// Optional method denylist (`"pkg.Service/Method"` or `"pkg.Service/*"`).
     #[serde(default)]
     pub deny_methods: Vec<String>,
+    /// Without a schema, a text value that also parses as a message is read
+    /// both ways. Set, that second reading is a guess that never fails the
+    /// message: its fields do not count toward `max_fields`, and what it
+    /// cannot hold stays judged as text. For reading a message in order to
+    /// judge it, not for the limits of a policy.
+    #[serde(skip)]
+    pub lenient_guesses: bool,
 }
 
 impl Default for GrpcConfig {
@@ -71,6 +78,7 @@ impl Default for GrpcConfig {
             allow_compressed: true,
             allow_methods: Vec::new(),
             deny_methods: Vec::new(),
+            lenient_guesses: false,
         }
     }
 }
@@ -1006,6 +1014,49 @@ pub fn inspect_grpc_request_with_encoding(
     Ok(report)
 }
 
+/// A dropped guess leaves a long text judged again in pieces this long, each
+/// overlapping the one before, so that no inspector's window leaves its
+/// middle out.
+const PIECE_BYTES: usize = 8 * 1024;
+const PIECE_OVERLAP: usize = 1024;
+
+fn pieces(text: &str) -> impl Iterator<Item = &str> {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        if start >= text.len() {
+            return None;
+        }
+        let end = text.floor_char_boundary(start + PIECE_BYTES);
+        let piece = &text[start..end];
+        start = if end == text.len() {
+            end
+        } else {
+            text.floor_char_boundary(end - PIECE_OVERLAP)
+        };
+        Some(piece)
+    })
+}
+
+/// The second, guessed readings of a message's text values
+/// ([`GrpcConfig::lenient_guesses`]).
+#[derive(Default)]
+struct Guesses<'a> {
+    /// Values the guesses have added: at most `max_fields`, apart from the
+    /// message's own.
+    values: usize,
+    /// The text whose guess is being read, with its name.
+    root: Option<(String, &'a str)>,
+    /// The texts a guess did not read whole.
+    dropped: Vec<(String, &'a str)>,
+}
+
+impl Guesses<'_> {
+    fn drop_part(&mut self) {
+        // Once for each text.
+        self.dropped.extend(self.root.take());
+    }
+}
+
 /// Inspect a single raw Protobuf binary message iteratively (zero recursion).
 pub fn inspect_protobuf_message(
     payload: &[u8],
@@ -1023,6 +1074,8 @@ pub fn inspect_protobuf_message(
         prefix: String,
         msg_type: Option<String>,
         repeated_counts: BTreeMap<u32, usize>,
+        /// A guessed reading, or inside one: nothing in it fails the message.
+        guessed: bool,
     }
 
     let make_err = |kind: GrpcViolationKind, msg: String| GrpcViolation {
@@ -1039,12 +1092,18 @@ pub fn inspect_protobuf_message(
         prefix: "GRPC_FIELD".to_string(),
         msg_type: root_message_type.map(str::to_string),
         repeated_counts: BTreeMap::new(),
+        guessed: false,
     }];
     let mut seen_values: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut guesses = Guesses::default();
 
     while let Some(mut frame) = stack.pop() {
         report.max_depth = report.max_depth.max(frame.depth);
         if frame.depth > cfg.max_depth {
+            if frame.guessed {
+                guesses.drop_part();
+                continue;
+            }
             return Err(make_err(
                 GrpcViolationKind::DepthExceeded,
                 format!("Protobuf nesting depth exceeds limit {}", cfg.max_depth),
@@ -1052,14 +1111,29 @@ pub fn inspect_protobuf_message(
         }
 
         while frame.pos < frame.bytes.len() {
-            let (fnum, wt) = read_tag(frame.bytes, &mut frame.pos)
-                .map_err(|e| make_err(GrpcViolationKind::MalformedProtobuf, e))?;
-            report.fields_decoded += 1;
-            if report.fields_decoded > cfg.max_fields {
-                return Err(make_err(
-                    GrpcViolationKind::FieldBudgetExceeded,
-                    format!("Protobuf field count exceeds limit {}", cfg.max_fields),
-                ));
+            let (fnum, wt) = if frame.guessed {
+                // Read as the sniffing did: unknown constructs and all.
+                match read_tag_wire(frame.bytes, &mut frame.pos) {
+                    // A group's fields are read as the message's.
+                    Ok((_, 3 | 4)) => continue,
+                    Ok(tag) => tag,
+                    Err(_) => {
+                        guesses.drop_part();
+                        break;
+                    }
+                }
+            } else {
+                read_tag(frame.bytes, &mut frame.pos)
+                    .map_err(|e| make_err(GrpcViolationKind::MalformedProtobuf, e))?
+            };
+            if !frame.guessed {
+                report.fields_decoded += 1;
+                if report.fields_decoded > cfg.max_fields {
+                    return Err(make_err(
+                        GrpcViolationKind::FieldBudgetExceeded,
+                        format!("Protobuf field count exceeds limit {}", cfg.max_fields),
+                    ));
+                }
             }
 
             let desc_field = descriptors
@@ -1108,13 +1182,24 @@ pub fn inspect_protobuf_message(
             }
 
             if wt != 2 {
-                skip_wire_field(frame.bytes, &mut frame.pos, wt)
-                    .map_err(|e| make_err(GrpcViolationKind::MalformedProtobuf, e))?;
-                continue;
+                match skip_wire_field(frame.bytes, &mut frame.pos, wt) {
+                    Ok(()) => continue,
+                    Err(_) if frame.guessed => {
+                        guesses.drop_part();
+                        break;
+                    }
+                    Err(e) => return Err(make_err(GrpcViolationKind::MalformedProtobuf, e)),
+                }
             }
 
-            let slice = read_len_delimited(frame.bytes, &mut frame.pos)
-                .map_err(|e| make_err(GrpcViolationKind::MalformedProtobuf, e))?;
+            let slice = match read_len_delimited(frame.bytes, &mut frame.pos) {
+                Ok(slice) => slice,
+                Err(_) if frame.guessed => {
+                    guesses.drop_part();
+                    break;
+                }
+                Err(e) => return Err(make_err(GrpcViolationKind::MalformedProtobuf, e)),
+            };
             if slice.len() > cfg.max_string_bytes {
                 return Err(make_err(
                     GrpcViolationKind::StringTooLarge,
@@ -1140,6 +1225,7 @@ pub fn inspect_protobuf_message(
                         prefix: child_prefix,
                         msg_type: child_type,
                         repeated_counts: BTreeMap::new(),
+                        guessed: false,
                     });
                     break;
                 }
@@ -1233,18 +1319,38 @@ pub fn inspect_protobuf_message(
                     // Zero-config schema-less mode: extract valid UTF-8 text AND
                     // sniff nested sub-messages; do NOT suppress recursion at
                     // `max_depth` so over-deep messages fail closed with
-                    // `DepthExceeded`.
+                    // `DepthExceeded` (a guess excepted: its text is judged).
                     let field_label = format!("{}:{fnum}", frame.prefix);
-                    if let Some(s) = looks_like_utf8_text(slice) {
+                    let text = looks_like_utf8_text(slice);
+                    let guessed = frame.guessed || cfg.lenient_guesses && text.is_some();
+                    let full = guessed && guesses.values >= cfg.max_fields;
+                    let mut new = true;
+                    if let Some(s) = text {
+                        // A guess adds no more values than it is allowed; the
+                        // message's own are always added.
+                        if full && frame.guessed {
+                            guesses.drop_part();
+                            break;
+                        }
                         let val = s.to_string();
-                        if seen_values.insert((field_label.clone(), val.clone())) {
+                        new = seen_values.insert((field_label.clone(), val.clone()));
+                        if new {
+                            guesses.values += usize::from(frame.guessed);
                             report.values.push(ProtoFieldValue {
                                 name: field_label.clone(),
                                 value: val,
                             });
                         }
                     }
-                    if is_valid_submessage(slice) {
+                    // A guess of a text read before would add nothing.
+                    if (new || !guessed) && is_valid_submessage(slice) {
+                        if guessed && !frame.guessed {
+                            guesses.root = text.map(|text| (field_label.clone(), text));
+                        }
+                        if full {
+                            guesses.drop_part();
+                            continue;
+                        }
                         let next_depth = frame.depth + 1;
                         stack.push(frame);
                         stack.push(Frame {
@@ -1254,11 +1360,22 @@ pub fn inspect_protobuf_message(
                             prefix: field_label,
                             msg_type: None,
                             repeated_counts: BTreeMap::new(),
+                            guessed,
                         });
                         break;
                     }
                 }
             }
+        }
+    }
+    for (name, text) in guesses.dropped {
+        if text.len() > PIECE_BYTES {
+            report
+                .values
+                .extend(pieces(text).map(|piece| ProtoFieldValue {
+                    name: name.clone(),
+                    value: piece.to_string(),
+                }));
         }
     }
 
