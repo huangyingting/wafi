@@ -120,6 +120,7 @@ impl<'a> Reader<'a> {
 #[derive(Debug, Clone)]
 pub struct Certificate<'a> {
     subject: String,
+    principal_subject: String,
     /// Unix seconds.
     pub not_before: i64,
     pub not_after: i64,
@@ -173,7 +174,8 @@ pub fn parse(der: &[u8]) -> Result<Certificate<'_>> {
     }
     tbs.end()?;
     Ok(Certificate {
-        subject: name_text(subject)?,
+        subject: name_text(subject, false)?,
+        principal_subject: name_text(subject, true)?,
         not_before,
         not_after,
         serial,
@@ -198,6 +200,12 @@ impl Certificate<'_> {
     /// The subject, as x509-parser wrote it.
     pub fn subject(&self) -> &str {
         &self.subject
+    }
+
+    /// The subject with each value escaped as RFC 4514 writes it, so a
+    /// value's separators do not read as the name's: what names a principal.
+    pub fn principal_subject(&self) -> &str {
+        &self.principal_subject
     }
 
     /// The authorityKeyIdentifier's keyIdentifier and the serialNumber
@@ -379,10 +387,8 @@ fn oid_text(bytes: &[u8]) -> Result<String> {
         .join("."))
 }
 
-/// A Name (RDNSequence) as x509-parser wrote it, with each value escaped
-/// as RFC 4514 writes it: the separators in a value do not read as the
-/// name's.
-fn name_text(name: &[u8]) -> Result<String> {
+/// A Name (RDNSequence) as x509-parser wrote it, or with each value escaped.
+fn name_text(name: &[u8], escape: bool) -> Result<String> {
     let mut rdns = Reader::new(name);
     let mut out = String::new();
     while !rdns.is_empty() {
@@ -398,7 +404,12 @@ fn name_text(name: &[u8]) -> Result<String> {
             }
             rdn.push_str(&type_name(&oid));
             rdn.push('=');
-            push_escaped(&mut rdn, &value_text(value)?);
+            let value = value_text(value)?;
+            if escape {
+                push_escaped(&mut rdn, &value);
+            } else {
+                rdn.push_str(&value);
+            }
         }
         if !out.is_empty() {
             out.push_str(", ");
@@ -653,7 +664,11 @@ mod tests {
         let key = rcgen::KeyPair::generate().unwrap();
         let der = params.self_signed(&key).unwrap().der().to_vec();
         let cert = parse(&der).unwrap();
-        assert_eq!(cert.subject(), "C=CN, O=WaFi\\, Inc., CN=client-1");
+        assert_eq!(cert.subject(), "C=CN, O=WaFi, Inc., CN=client-1");
+        assert_eq!(
+            cert.principal_subject(),
+            "C=CN, O=WaFi\\, Inc., CN=client-1"
+        );
         assert_eq!(cert.dns_names().unwrap(), ["a.example.com", "*.b.example"]);
         assert_eq!(cert.not_before, 1_798_156_800);
         assert_eq!(cert.not_after, 2_556_144_000);
@@ -671,7 +686,7 @@ mod tests {
             params.distinguished_name = dn;
             let key = rcgen::KeyPair::generate().unwrap();
             let der = params.self_signed(&key).unwrap().der().to_vec();
-            parse(&der).unwrap().subject().to_string()
+            parse(&der).unwrap().principal_subject().to_string()
         };
         let one = subject(&[(rcgen::DnType::CommonName, "alice, O=Acme")]);
         let two = subject(&[
@@ -792,6 +807,7 @@ mod tests {
         bad_san.extend_from_slice(b"a\x00.com");
         let cert = Certificate {
             subject: String::new(),
+            principal_subject: String::new(),
             not_before: 0,
             not_after: 0,
             serial: &[],

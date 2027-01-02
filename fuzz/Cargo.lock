@@ -3578,6 +3578,8 @@ dependencies = [
  "bytes",
  "getrandom 0.3.4",
  "regex",
+ "regex-automata",
+ "regex-syntax",
  "serde",
  "tokio",
  "toml",

@@ -65,7 +65,7 @@ fn certificate_name(der: &[u8], name: CertificateName) -> Option<String> {
         CertificateName::SanUri => certificate.uri_names()?.first().map(ToString::to_string),
         CertificateName::SanDns => certificate.dns_names()?.first().map(ToString::to_string),
         CertificateName::SanEmail => certificate.email_names()?.first().map(ToString::to_string),
-        CertificateName::Subject => Some(certificate.subject().to_owned()),
+        CertificateName::Subject => Some(certificate.principal_subject().to_owned()),
     }?;
     (!found.is_empty() && found.len() <= 256 && !found.chars().any(char::is_control))
         .then_some(found)
