@@ -448,7 +448,8 @@ flowchart TD
   (1,024 bytes either side, in pieces of at most 1,800 bytes), since each text
   is judged on its own already. A payload split across texts is read there. The
   pieces have a budget of their own, four times the texts', so they take nothing
-  from it, and a long conversation is not refused for its length.
+  from it: a conversation judged turn by turn does not use up the texts' budget
+  as it grows.
 - **Cache.** 4,096 recent verdicts by text digest, so a conversation's history
   is not scored again.
 - **Batching.** Queued texts share one pass through the weights, up to
@@ -605,6 +606,14 @@ Limitations:
   are no longer windows or spending budgets, and the concurrency limit is each
   gateway's.
 - The token estimate is bytes divided by four, not a tokeniser.
+- A long conversation the classifier has not seen (after a restart, or on
+  another gateway) is refused where the classifier blocks. Raising the budget
+  would not help: on an 8-vCPU Xeon 8370C with the default two threads, 2,000
+  words cost 6-11 CPU-seconds (3-6 s of wall time), 8,000 words 30-45 (16-23 s)
+  and 32,000 words 115 (59 s), against a `timeout_ms` of 3 s.
+- The scan for secrets split across fields has a fixed budget, which a request
+  of about a hundred messages or more can exceed. Such a request is refused
+  (`cross_segment_scan_limit_exceeded`), whatever the checks' modes.
 - A circuit stays open for a fixed time; it does not half-open with a trial
   request.
 - The cache is per process and does not notice a backend change behind a model
