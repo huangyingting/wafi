@@ -127,12 +127,8 @@ refusal_page = "{dir}/page.html"
 #[tokio::test]
 async fn browsers_get_the_sites_page_for_the_gateways_errors() {
     wafi_gateway::install();
-    // Bound, then closed: nothing listens there.
-    let gone = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    // Nothing listens there, and no listener of a test can take the port.
+    let gone = "127.0.0.1:1";
     let own = upstream("502 Bad Gateway").await;
     let dir = wafi_common::scratch::Scratch::dir("wafi-error-page");
     std::fs::create_dir_all(&dir).unwrap();
