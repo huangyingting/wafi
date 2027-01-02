@@ -367,15 +367,16 @@ function eventDetail(e) {
   // can be written with (or cut short) leaves only its whole collection.
   const exclusion = () => {
     const at = "sites." + e.site + (e.route ? ".routes." + JSON.stringify(e.route) : "");
+    const unnamed = "ARGS:<name the variable>";
     const block = (key, names, variable) => {
-      const exact = variable.length < 197 && /^[A-Za-z0-9_:.\-\[\]\/*'@]*$/.test(variable);
+      const exact = variable === unnamed || variable.length < 197 && /^[A-Za-z0-9_:.\-\[\]\/*'@]*$/.test(variable);
       return "[[" + at + ".waf.exclusions]]\n" + (exact ? "" : "# broader than what matched: its names cannot be written\n") +
         key + " = [" + names.map((n) => JSON.stringify(n)).join(", ") + "]\ntarget = " + JSON.stringify(exact ? variable : variable.split(":")[0]) + "\n";
     };
     const found = e.waf_findings || [];
     state.append = found.length
       ? [...new Set(found.map((f) => block("tags", [f.class], f.variable)))].join("")
-      : block("rules", e.waf_rules, "ARGS:<name the variable>");
+      : block("rules", e.waf_rules, unnamed);
     state.tab = "policy";
     location.hash = "#policy";
     render();
