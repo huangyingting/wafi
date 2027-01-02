@@ -24,6 +24,8 @@ pub struct Finding {
     pub end: usize,
 }
 
+/// Called with a match. `\d` matches digits of every script, which are
+/// several bytes each, so a validator works in characters, never byte offsets.
 type Validator = fn(&str) -> bool;
 
 pub struct Detector {
@@ -60,13 +62,12 @@ fn luhn(s: &str) -> bool {
 }
 
 fn iban(s: &str) -> bool {
-    let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact: Vec<char> = s.chars().filter(|c| !c.is_whitespace()).collect();
     if !(15..=34).contains(&compact.len()) {
         return false;
     }
-    let rearranged = format!("{}{}", &compact[4..], &compact[..4]);
     let mut remainder: u64 = 0;
-    for c in rearranged.chars() {
+    for &c in compact[4..].iter().chain(&compact[..4]) {
         let Some(v) = c.to_digit(36) else {
             return false;
         };
@@ -166,7 +167,7 @@ fn kr_rrn(s: &str) -> bool {
 
 fn sg_nric(s: &str) -> bool {
     let chars: Vec<char> = s.chars().collect();
-    let d = digits(&s[1..8]);
+    let d: Vec<u32> = chars[1..8].iter().filter_map(|c| c.to_digit(10)).collect();
     if d.len() != 7 {
         return false;
     }
@@ -744,6 +745,61 @@ mod tests {
             "phone +1 2",
         ] {
             assert!(kinds(text).is_empty(), "{text}: {:?}", kinds(text));
+        }
+    }
+
+    #[test]
+    fn validators_take_digits_of_any_script() {
+        let samples = [
+            ("credit_card", "4111 1111 1111 1111"),
+            ("iban", "GB82 WEST 1234 5698 7654 32"),
+            ("cn_resident_id", "11010519491231002X"),
+            ("hk_id", "A123456(3)"),
+            ("tw_id", "A123456789"),
+            ("jp_my_number", "1234 5678 9018"),
+            ("kr_rrn", "900101-1234567"),
+            ("sg_nric", "S1234567D"),
+            ("my_nric", "900101-14-5678"),
+            ("in_aadhaar", "2341 2341 2346"),
+            ("th_national_id", "1-1017-00230-70-8"),
+            ("id_nik", "3174095705850001"),
+            ("phone", "+81 90-1234-5678"),
+            ("phone", "13812345678"),
+            ("ip_address", "10.20.30.40"),
+        ];
+        let detectors = by_names(&["all".into()]).unwrap();
+        for (name, _, _, validate, _) in BUILTIN {
+            assert_eq!(
+                validate.is_some(),
+                samples.iter().any(|(n, _)| n == name),
+                "{name}: every validator needs a sample here"
+            );
+        }
+        // Digits of two, three and four bytes, as zero.
+        for zero in ['\u{660}', '\u{FF10}', '\u{1D7CE}'] {
+            let other = |c: char| match c.to_digit(10) {
+                Some(d) => char::from_u32(zero as u32 + d).unwrap(),
+                None => c,
+            };
+            for (name, sample) in samples {
+                let validate = BUILTIN.iter().find(|d| d.0 == name).unwrap().3.unwrap();
+                let chars: Vec<char> = sample.chars().collect();
+                let digits: Vec<usize> = (0..chars.len())
+                    .filter(|&i| chars[i].is_ascii_digit())
+                    .collect();
+                // Every run of the digits, from one of them to all.
+                for (from, first) in digits.iter().enumerate() {
+                    for last in &digits[from..] {
+                        let mut text = chars.clone();
+                        for c in &mut text[*first..=*last] {
+                            *c = other(*c);
+                        }
+                        let text: String = text.into_iter().collect();
+                        validate(&text);
+                        scan(&detectors, &format!("x {text} y"));
+                    }
+                }
+            }
         }
     }
 

@@ -148,7 +148,11 @@ impl RuleStats {
                 continue;
             }
             for ((s, route, variable), (n, paths)) in &v.places {
-                if site.is_some_and(|wanted| wanted != s) {
+                // A name the client chose that no exclusion can name (a
+                // quote, a space) is not offered, nor written into TOML.
+                if site.is_some_and(|wanted| wanted != s)
+                    || super::waf_tuning::target(variable).is_err()
+                {
                     continue;
                 }
                 let group = groups
@@ -219,6 +223,27 @@ mod tests {
             assert!(listed.contains("/a;jsessionid=[redacted]/b"), "{listed}");
             assert!(!listed.contains("S3CR3T"), "{listed}");
         }
+    }
+
+    #[test]
+    fn a_suggestion_names_only_what_an_exclusion_can() {
+        let stats = RuleStats::default();
+        let hit = |variables| Hit {
+            site: "app",
+            route: None,
+            path: "/",
+            blocked: true,
+            request_id: "r1",
+            variables,
+        };
+        stats.record(
+            "waf",
+            "942100",
+            &hit(&["ARGS:q", "ARGS:a\"\nmode=\"off", "ARGS:with space"]),
+        );
+        let suggestions = stats.suggestions(None);
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0]["variable"], "ARGS:q");
     }
 
     #[test]

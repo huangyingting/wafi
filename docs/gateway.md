@@ -4728,6 +4728,8 @@ cache_mb = 32                        # range answers, kept a day
   proof-of-work page (other clients get its 403 refusal) until they hold a
   clearance, then marks it; `block` answers 403; `log` only audits.
   `new_password = "reject"` answers a signup or password change with 422.
+  The password is checked whether or not the body also names a user (a
+  password change usually does not: the session does).
 - **The header is the gateway's alone:** a client's own copy, in any case or
   with `_` for `-`, is removed from every proxied request and its trailers
   while the check is on.

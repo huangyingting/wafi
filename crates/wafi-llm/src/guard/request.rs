@@ -3,7 +3,7 @@
 use wafi_common::json::Value;
 
 use super::content_safety;
-use super::cross_scan::scan_cross_segment_spans;
+use super::cross_scan::{CrossAllowance, Cut, scan_cross_segment_spans};
 use super::detectors::{self, Finding};
 use super::encoded;
 use super::injection_model::{self, Verdict};
@@ -313,12 +313,14 @@ impl LlmGuard {
             return;
         }
         let keys: Vec<usize> = (0..segs.len()).collect();
-        let seg_refs: Vec<(&usize, &str)> = keys
+        let seg_refs: Vec<(&usize, &str, Cut)> = keys
             .iter()
             .zip(segs.iter())
-            .map(|(k, s)| (k, s.as_str()))
+            .map(|(k, s)| (k, s.as_str(), Cut::No))
             .collect();
-        for (f, mode) in scan_cross_segment_spans(&self.input, &seg_refs) {
+        for (f, mode) in
+            scan_cross_segment_spans(&self.input, &seg_refs, &mut CrossAllowance::request())
+        {
             match mode {
                 Mode::Block | Mode::Redact => {
                     report.add(Mode::Block, &f.kind);
