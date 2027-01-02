@@ -2986,6 +2986,35 @@ MiB for the rest of the hour: a step, not a leak. The errors are socket
 errors and non-2xx/3xx answers together, at similar rates for both; this
 run did not tell them apart (`soak.sh` now records each).
 
+#### O5 release soak (2027-01-01 and 02)
+
+The released v0.2.0 and then v0.2.1 binaries, checksum and attestation
+checked, with the CRS and the semantic rules blocking, 2,000 requests a second
+of the production mix with some HTTP/2 and clients that break off, while
+rules, security policy, `gateway.toml` and CRS changed under load
+(`soak-day.py`, one 8-vCPU Spot machine). Neither run reached 24 hours: the
+first machine was evicted, and the second run was stopped by the owner's
+decision.
+
+| Measure | v0.2.0 | v0.2.1 |
+| --- | ---: | ---: |
+| duration | 7 h 08 min | 2 h 18 min |
+| requests / attacks among them | 51.4 M / 873,000 | 16.6 M / 281,000 |
+| HTTP/2 requests (unexpected answers) | 126,000 (0) | 41,000 (0) |
+| changes under load, all in effect | 36 | 13 |
+| failed requests, 5xx, panics, error log lines | 0 | 0 |
+| attacks passed (same rate around changes) | 1.69% | 1.71% |
+| p50 / p99 latency, median minute | 0.35 / 1.34 ms | 0.35 / 1.31 ms |
+| open descriptors | 179 to 309 | 175 to 311 |
+| resident memory after 2 hours / peak | 519 to 566 / 627 MiB | 526 to 554 / 554 MiB |
+
+Everything passed but "memory flat" (slope under 5 MiB/h): with reloads the
+resident size climbs from about 340 MiB to 540 to 600 MiB, because a replaced
+rule set is freed after the allocator's release has run. It is not a leak
+(live data grew 16 MiB, and without changes the size stays flat); `dev` has a
+partial fix (issue #304). The check at the end of a run, that descriptors and
+connections return to idle, did not run in either.
+
 ### LLM gateway
 
 #### L1 streamed completions and stream write coalescing (2026-12-29)
