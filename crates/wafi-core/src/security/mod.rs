@@ -807,6 +807,26 @@ impl Security {
         Some(ban)
     }
 
+    fn count_refusal(&self, event: &SecurityEvent) {
+        if !matches!(
+            event.action.as_str(),
+            "detect" | "log" | "dry_run" | "allow"
+        ) {
+            self.refusals.add(1);
+        }
+    }
+
+    /// Audit an upstream's answer that the API protection refused. The
+    /// client did not write it: no reputation signal and no strike. (A match
+    /// of the WAF's response rules does count: a client's probe often
+    /// provokes the error they find.)
+    pub fn record_api_answer(&self, event: SecurityEvent) {
+        if !event.tap {
+            self.count_refusal(&event);
+        }
+        self.audit.record(event);
+    }
+
     /// Audit a refused request and count it toward auto-ban. Boxed: a large
     /// future (strikes may go to Redis), kept out of the request paths'
     /// state.
@@ -827,12 +847,7 @@ impl Security {
             // one is the same unless `[security.redact]` changes it.
             let template = self.audit.changes_events().then(|| event.clone());
             let signal = signal_of(&event.source, &event.action);
-            if !matches!(
-                event.action.as_str(),
-                "detect" | "log" | "dry_run" | "allow"
-            ) {
-                self.refusals.add(1);
-            }
+            self.count_refusal(&event);
             let recorded = self.audit.record(event);
             if let Some(signal) = signal {
                 self.signal(ip, signal).await;

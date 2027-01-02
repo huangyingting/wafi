@@ -569,3 +569,99 @@ async fn a_response_outside_its_schema_is_refused_when_enforced() {
     assert_eq!(bad.status, 200);
     assert!(bad.contains("h4sh"));
 }
+
+/// A contract deviation in an upstream's answer, detected or refused, is
+/// recorded but is not the client's doing: no reputation signal.
+#[tokio::test]
+async fn api_findings_in_the_upstreams_answer_do_not_score_the_client() {
+    let (up, _) = upstream(|_, path| {
+        let reply = |status: &str, body: &str| {
+            Script::reply(format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            ))
+        };
+        match path {
+            "/secret" | "/refused" => reply("200 OK", r#"{"password":"p"}"#),
+            "/status" => reply("500 Internal Server Error", "{}"),
+            _ => reply("200 OK", "{}"),
+        }
+    })
+    .await;
+    let dir = Scratch::dir("wafi-answer-findings");
+    let operation = "get: {responses: {'200': {content: {application/json: {schema: \
+                     {type: object, properties: {password: {type: string, writeOnly: true}}}}}}}}";
+    let contract = dir.join("openapi.yaml");
+    std::fs::write(
+        &contract,
+        format!(
+            "openapi: 3.0.3\ninfo: {{title: t, version: '1'}}\npaths:\n  /secret:\n    \
+             {operation}\n  /refused:\n    {operation}\n  /status:\n    {operation}\n"
+        ),
+    )
+    .unwrap();
+    let policy = |enforce: &str| {
+        format!(
+            "[reputation.signals]\napi_violation = 3\n\n\
+             [sites.app.api]\ndiscover = true\nopenapi = {:?}\n{enforce}",
+            contract.display().to_string()
+        )
+    };
+    let block = "[sites.app.api.policy]\nwrite_only_data_exposure = \"block\"\n";
+    let client = std::net::IpAddr::from([127, 0, 0, 1]);
+    for (enforce, path, status, rule) in [
+        ("", "/secret", 200, "write_only_data_exposure"),
+        ("", "/status", 500, "schema_drift"),
+        (block, "/refused", 502, "write_only_data_exposure"),
+    ] {
+        let (gw, app) = inspecting(up, &policy(enforce), "").await;
+        assert_eq!(get(gw, path).await.status, status, "{path}");
+        let found = || {
+            app.security
+                .audit
+                .recent(20, |e| e.rule.as_deref() == Some(rule))
+        };
+        // Some are recorded after the response.
+        for _ in 0..100 {
+            if !found().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!found().is_empty(), "{path}: recorded");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let score = || app.security.reputation.get(client, 3_600_000);
+        assert!(score().is_none(), "{path}: {:?}", score().map(|s| s.score));
+        // A request outside the contract does score.
+        get(gw, "/no-such-path").await;
+        for _ in 0..100 {
+            if score().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(score().is_some(), "{path}: the control");
+    }
+}
+
+/// A match of the WAF's response rules counts against the client and toward
+/// a ban: such rules often fire on an error the client's probe provoked.
+#[tokio::test]
+async fn a_response_rule_match_counts_against_the_client() {
+    let up = leaking_upstream().await;
+    let (gw, app) = inspecting(
+        up,
+        "[reputation.signals]\nwaf_block = 5\n[auto_ban]\nthreshold = 1\n\
+         [sites.app]\ninspect_responses = true\nwaf = { mode = \"block\" }\n",
+        "",
+    )
+    .await;
+    assert_eq!(get(gw, "/clean").await.status, 200);
+    assert_eq!(get(gw, "/leak").await.status, 500);
+    let client = std::net::IpAddr::from([127, 0, 0, 1]);
+    let score = app.security.reputation.get(client, 3_600_000);
+    assert!(score.is_some_and(|s| s.score > 4.0));
+    // The block was a strike, and one is enough here.
+    assert_eq!(get(gw, "/clean").await.status, 403);
+}

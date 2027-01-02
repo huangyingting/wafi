@@ -235,12 +235,12 @@ and the reputation `signal` it feeds to the client's score):
 | `ClaimBindingMismatch` (one-request BOLA) | the site's `mode` | `bola_suspect` |
 | `ParamLocationConflict` (parameter pollution) | the site's `mode` | `bola_suspect` |
 | `ParamValidation` (missing, wrong type, format, enum, range) | the site's `mode` | `api_violation` |
-| `SchemaDrift` (an undeclared query parameter, header, body field, status or Content-Type; the query parameter of an `apiKey` security scheme `in: query` counts as declared) | the site's `mode` | `api_violation` |
+| `SchemaDrift` (an undeclared query parameter, header, body field, status or Content-Type; the query parameter of an `apiKey` security scheme `in: query` counts as declared) | the site's `mode` | `api_violation`; none for a response's status or Content-Type |
 | `ReadOnlyMassAssignment` (BOPLA, request) | the site's `mode` | `api_violation` |
-| `WriteOnlyDataExposure` (BOPLA, response) | `detect` | `api_violation` |
+| `WriteOnlyDataExposure` (BOPLA, response) | `detect` | none: the upstream's fault |
 | `ResponseSchemaViolation` (a response outside its schema, with `response_schemas`) | `detect` | none: the upstream's fault |
 | `SequenceViolation` | `detect` | `api_violation` |
-| `AuthPostureRegression` | `detect` | `api_violation` |
+| `AuthPostureRegression` | `detect` | none: the upstream's fault |
 | `BolaAnomaly` (enumeration, stepping, probing, an unissued object) | `bola.mode` (off without `[sites.api.bola]`) | `bola_suspect` |
 | `UnsignedToken` (no contract needed: a JSON Web Token without a signature) | the site's `mode` | `auth_failure` |
 | `TrustedHeaderSpoofing` (no contract needed: a header only an authenticating proxy sets, from a client) | the site's `mode` | `auth_failure` |

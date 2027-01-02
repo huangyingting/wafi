@@ -315,6 +315,14 @@ A behaviour detector adds its own points, and there are further signals for the
 account protections and API checks. Points can be changed or set to 0 in
 `[reputation.signals]`.
 
+API protection's findings in the upstream's answer are recorded but score no
+one, as the client did not write it: a response outside its API contract
+(status, `Content-Type`, `writeOnly`, schema, authentication posture) and a
+response its inspection refuses. Two findings in an answer do score. A match
+of the WAF's response rules counts, as a block does toward auto-ban, because
+the client's probe often provokes the error they find. `api:excessive_data`
+scores, as a far larger response than usual is as often a client harvesting.
+
 The **ladder** is a list of score steps, each with a response:
 
 ```mermaid

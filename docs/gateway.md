@@ -4545,6 +4545,9 @@ bola_suspect = 8                # suspected BOLA (APIs, below)
 "api:excessive_data" = 6        # a response with far more records than usual
 antivirus = 10                  # an infected upload
 schema = 2                      # a request body against its JSON Schema
+# A response outside the API contract, or refused by its inspection, is the
+# upstream's fault: recorded, with no signal. A WAF response rule's match
+# counts as a request rule's does.
 "account:leaked_attempt" = 5    # a refused login with a leaked password
 "account:username_targeted" = 2 # a failed login at an attacked account
 "account:distributed_bruteforce" = 2

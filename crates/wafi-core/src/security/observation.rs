@@ -241,9 +241,10 @@ impl Security {
         self.api_contract_tx.subscribe()
     }
 
-    /// Record an asynchronous post-response API contract deviation (such as
-    /// `AuthPostureRegression` or `WriteOnlyDataExposure`).
-    pub async fn record_api_deviation(
+    /// Record an API contract deviation of the upstream's answer (such as
+    /// `AuthPostureRegression` or `WriteOnlyDataExposure`). It is the
+    /// application's, so it gives the client no reputation signal.
+    pub fn record_api_deviation(
         &self,
         site: &str,
         ip: IpAddr,
@@ -279,7 +280,6 @@ impl Security {
             detail: Some(dev.reason),
             ..Default::default()
         });
-        self.signal(ip, dev.signal).await;
     }
 
     /// Whether a TLS client fingerprint is refused before the handshake

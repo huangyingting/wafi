@@ -155,7 +155,7 @@ async fn api_response_fail_closed(
     )
     .rule(rule)
     .detail(detail);
-    app.security.refused(event, ctx.ip, false).await;
+    app.security.record_api_answer(event);
     log.finish(
         app,
         site,
@@ -691,22 +691,14 @@ pub(super) async fn inspect_api_response(
                 )
                 .await);
             }
-            let security = app.security.clone();
-            let site_owned = site.name.clone();
-            let method_owned = req_method.to_string();
-            let path_owned = norm_path.to_string();
-            tokio::spawn(async move {
-                security
-                    .record_api_deviation(
-                        &site_owned,
-                        ip,
-                        &method_owned,
-                        &path_owned,
-                        code.as_u16(),
-                        dev,
-                    )
-                    .await;
-            });
+            app.security.record_api_deviation(
+                &site.name,
+                ip,
+                req_method,
+                norm_path,
+                code.as_u16(),
+                dev,
+            );
         }
     }
 

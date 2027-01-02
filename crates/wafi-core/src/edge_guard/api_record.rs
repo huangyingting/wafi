@@ -174,44 +174,28 @@ pub(super) fn record_post_response(
             )
             && api.config.action_for(regression.kind) != crate::api::Mode::Off
         {
-            let security = app.security.clone();
-            let site_owned = site_name.to_string();
-            let method_owned = method.as_str().to_string();
-            let path_owned = path.to_string();
-            tokio::spawn(async move {
-                security
-                    .record_api_deviation(
-                        &site_owned,
-                        ip,
-                        &method_owned,
-                        &path_owned,
-                        status,
-                        regression,
-                    )
-                    .await;
-            });
+            app.security.record_api_deviation(
+                site_name,
+                ip,
+                method.as_str(),
+                path,
+                status,
+                regression,
+            );
         }
         // Zero-buffering response status & Content-Type contract check.
         if let Some(op) = &meta.matched_op {
             let resp_devs = op.check_response_contract(status, response_content_type, None);
             for dev in resp_devs {
                 if api.config.action_for(dev.kind) != crate::api::Mode::Off {
-                    let security = app.security.clone();
-                    let site_owned = site_name.to_string();
-                    let method_owned = method.as_str().to_string();
-                    let path_owned = path.to_string();
-                    tokio::spawn(async move {
-                        security
-                            .record_api_deviation(
-                                &site_owned,
-                                ip,
-                                &method_owned,
-                                &path_owned,
-                                status,
-                                dev,
-                            )
-                            .await;
-                    });
+                    app.security.record_api_deviation(
+                        site_name,
+                        ip,
+                        method.as_str(),
+                        path,
+                        status,
+                        dev,
+                    );
                 }
             }
         }
