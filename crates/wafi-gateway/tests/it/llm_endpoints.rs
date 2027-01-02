@@ -310,3 +310,62 @@ async fn an_overloaded_provider_is_passed_over_and_the_other_is_paid_for() {
         "{day}"
     );
 }
+
+/// A provider that refuses one caller's request and asks to wait (its limit
+/// counting `max_tokens`, say) is still asked for the next caller's when the
+/// model has no other target; the refusal says to wait as long.
+#[tokio::test]
+async fn one_callers_refused_request_does_not_refuse_the_others() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = hits.clone();
+    let router = wafi_http::router::Router::new().route(
+        "/v1/chat/completions",
+        wafi_http::router::post(move |body: String| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            async move {
+                let large = body.contains("16000");
+                (
+                    wafi_http_types::StatusCode::from_u16(if large { 429 } else { 200 }).unwrap(),
+                    [("retry-after", if large { "60" } else { "0" })],
+                    r#"{"id":"x","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+                )
+            }
+        }),
+    );
+    let upstream = format!("http://{}/v1", serve(router).await);
+    let (a, a_secret) = new_key("a", 1000, 1_000_000, 8, None);
+    let (b, b_secret) = new_key("b", 1000, 1_000_000, 8, None);
+    let app = build(Settings {
+        llm: LlmConfig {
+            providers: vec![provider("p", upstream)],
+            models: vec![ModelRoute {
+                name: "chat".into(),
+                strategy: Strategy::Priority,
+                targets: vec![target("p", None)],
+            }],
+            ..Default::default()
+        },
+        ..Settings::new(Config::default(), KeyStore::from_entries(vec![a, b]))
+    })
+    .unwrap();
+    let base = format!("http://{}", serve(public_router(app)).await);
+    let post = async |secret: &str, max_tokens: u32| {
+        let response = reqwest::Client::new()
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(secret)
+            .json(&json!({"model": "chat", "max_tokens": max_tokens,
+                "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        let retry = response
+            .headers()
+            .get("retry-after")
+            .map(|v| v.to_str().unwrap().to_owned());
+        (response.status().as_u16(), retry)
+    };
+    assert_eq!(post(&b_secret, 5).await.0, 200);
+    assert_eq!(post(&a_secret, 16000).await, (429, Some("60".into())));
+    assert_eq!(post(&b_secret, 5).await.0, 200);
+    assert_eq!(hits.load(Ordering::Relaxed), 3);
+}

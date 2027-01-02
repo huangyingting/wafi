@@ -362,8 +362,8 @@ async fn a_providers_retry_after_is_waited_out() {
     .await;
     let (status, body) = gw.chat("only").await;
     assert_eq!(status, 429, "{body}");
-    // While it asked to be left alone, the provider is not asked again: the
-    // caller is told when to come back, or served elsewhere.
+    // While it asked to be left alone: with no other target it is still
+    // asked, and the caller told when to come back; else others serve.
     for _ in 0..3 {
         let response = gw
             .http
@@ -384,7 +384,7 @@ async fn a_providers_retry_after_is_waited_out() {
     let (status, body) = gw.chat("chat").await;
     assert_eq!(status, 200, "{body}");
     assert!(content(&body).starts_with("static-a"), "{body}");
-    assert_eq!(log.lock().unwrap().models, ["wait"]);
+    assert_eq!(log.lock().unwrap().models, ["wait"; 4]);
 }
 
 #[tokio::test]

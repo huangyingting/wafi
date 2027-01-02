@@ -2673,10 +2673,11 @@ closes the circuit and restarts the count. If the last target tried is rate
 limited the client gets 429; otherwise 502/503 with `Retry-After`.
 
 A `429`, `503` or `529` that carries `Retry-After` is taken at its word, up
-to `max_retry_after_secs` (60 by default, at most 3600; 0 ignores it): the
-provider is not asked for that model again before then (other targets are
-tried; with none left the client gets 429 and `Retry-After`), and a node is
-used only when no other is left.
+to `max_retry_after_secs` (60 by default, at most 3600; 0 ignores it): until
+then a node, or a provider's model, is used only when no other target is
+left, and a refusal's `Retry-After` is no shorter than every target's
+provider asked for. A model with one target is still asked, as a provider
+may refuse one request (a limit counting `max_tokens`) and serve the next.
 Without `[[models]]`, every pool is published under its own name.
 
 A target's `price` is what it charges per million input and output tokens,

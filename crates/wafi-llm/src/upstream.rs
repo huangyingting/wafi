@@ -55,8 +55,8 @@ impl Upstream {
         }
     }
 
-    /// Leave the upstream alone for `wait`, as it asked. A node is then taken
-    /// only when no other is left; a provider's model is not asked at all.
+    /// Leave the upstream alone for `wait`, as it asked: until then a node,
+    /// or a provider's model, is taken only when no other is left.
     pub fn back_off(&self, wait: Duration) {
         match self {
             Upstream::Node(g) => g.node().trip(wait),

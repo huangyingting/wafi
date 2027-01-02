@@ -38,7 +38,7 @@ pub struct ProviderRuntime {
     circuit_open_until: AtomicU64,
     /// Failed attempts in a row.
     failures: AtomicU32,
-    /// Models (route targets', so few) not asked before a time, as the
+    /// Models (route targets', so few) passed over until a time, as the
     /// provider's `Retry-After` said.
     backing_off: Mutex<HashMap<String, Instant>>,
     epoch: Instant,
@@ -120,7 +120,7 @@ impl ProviderRuntime {
         self.reset_circuit();
     }
 
-    /// Do not ask for `model` before `wait` is over.
+    /// Pass `model` over until `wait` is over.
     pub fn back_off(&self, model: &str, wait: Duration) {
         let until = Instant::now() + wait;
         let mut backing_off = self.backing_off.lock().unwrap();
@@ -128,7 +128,7 @@ impl ProviderRuntime {
         *entry = (*entry).max(until);
     }
 
-    /// How long `model` is still not to be asked for.
+    /// How much longer `model` is passed over.
     pub fn backing_off(&self, model: &str) -> Option<Duration> {
         let until = *self.backing_off.lock().unwrap().get(model)?;
         until.checked_duration_since(Instant::now())

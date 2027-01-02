@@ -974,19 +974,12 @@ async fn forward(
     let mut tried: Vec<String> = Vec::new();
     let mut attempts = 0u32;
     let mut last_reason = None;
-    // The shortest back-off of the targets left out for one.
-    let mut backing_off: Option<std::time::Duration> = None;
     let mut plan = llm.router.plan(model);
-    // A provider that just failed (circuit open) is tried only after every
-    // other target: one that is rate limited is not asked again at once.
-    plan.sort_by_key(|t| matches!(&t.kind, TargetKind::Provider(p) if p.circuit_open()));
-    'targets: for target in plan {
-        if let TargetKind::Provider(p) = &target.kind
-            && let Some(left) = p.backing_off(&target.upstream_model)
-        {
-            backing_off = Some(backing_off.map_or(left, |other| other.min(left)));
-            continue;
-        }
+    // A provider that just failed (circuit open) or asked to be left alone is
+    // tried only after every other target. With no other it is still asked:
+    // its answer to one request says nothing certain about the next one's.
+    plan.sort_by_key(|t| matches!(&t.kind, TargetKind::Provider(p) if p.circuit_open() || p.backing_off(&t.upstream_model).is_some()));
+    'targets: for target in &plan {
         let payload = payload_for(&target.upstream_model);
         fin.price = target.price;
         loop {
@@ -1048,11 +1041,6 @@ async fn forward(
             }
         }
     }
-    // A target that was not asked because it said when to come back.
-    let waiting = backing_off.filter(|_| attempts == 0);
-    if waiting.is_some() {
-        last_reason = Some("rate_limited");
-    }
     let (status, code, message) = match (attempts, last_reason) {
         (0, None) => (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1080,10 +1068,17 @@ async fn forward(
         fin.refund_precharge = true;
         app.metrics.rejected.with_label_values(&[code]).inc();
     }
-    let retry_after = waiting.map_or(2, |left| left.as_secs_f64().ceil() as u64);
+    // No sooner than every target's provider asked.
+    let asked = plan.iter().map(|t| match &t.kind {
+        TargetKind::Provider(p) => p.backing_off(&t.upstream_model).unwrap_or_default(),
+        TargetKind::Pool(_) => Default::default(),
+    });
+    let retry_after = asked
+        .min()
+        .map_or(0, |left| left.as_secs_f64().ceil() as u64);
     with_retry_after(
         openai_error(status, "server_error", code, message),
-        retry_after,
+        retry_after.max(2),
     )
 }
 

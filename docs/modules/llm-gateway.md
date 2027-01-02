@@ -108,9 +108,9 @@ the client.
 
 ```mermaid
 flowchart TD
-    A["plan: targets of the model"] --> B["providers with an open circuit go last, backing-off ones are left out"]
+    A["plan: targets of the model"] --> B["providers with an open circuit or backing off go last"]
     B --> T{"next target left and attempts below max_attempts?"}
-    T -- no --> Z["429 if the last failure was a rate limit or every target backs off, 503 if nothing could be tried, else 502"]
+    T -- no --> Z["429 if the last failure was a rate limit, 503 if nothing could be tried, else 502"]
     T -- yes --> S["choose a node of the pool, or the provider"]
     S -- "pool has no untried ready node" --> T
     S --> X["send"]
@@ -228,8 +228,8 @@ attempts in a row (1 by default) mark the node or provider "open" for
 is still used when no other node of the pool is left. **Health checks**
 (`[pool_health_check]`, off by default) probe pool nodes; an unhealthy node is
 treated as an open one until probes succeed again. A **`Retry-After`** on a
-429, 503 or 529 is honoured up to `max_retry_after_secs`: a provider's model
-is not asked before then. Providers authenticate with a key file (any header)
+429, 503 or 529 is honoured up to `max_retry_after_secs`: until then a
+provider's model is tried after every other target, as an open one is. Providers authenticate with a key file (any header)
 or an Azure managed identity token.
 
 ### Choosing a node
