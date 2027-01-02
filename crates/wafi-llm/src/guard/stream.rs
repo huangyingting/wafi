@@ -283,6 +283,12 @@ impl StreamFilter {
         self.released.push_str(text);
     }
 
+    /// Bytes the scans across fields have given the detectors so far.
+    #[cfg(test)]
+    pub(super) fn cross_scanned(&self) -> usize {
+        self.cross.scanned
+    }
+
     /// Bytes of stream text the filter holds.
     #[cfg(test)]
     pub(super) fn held_bytes(&self) -> usize {
@@ -326,6 +332,9 @@ impl StreamFilter {
     /// closed.
     fn record_extra_sink(&mut self, sink: &ExtraStreamSink) -> bool {
         let mut saw_any = false;
+        let keys = sink.keys.iter().map(String::len);
+        let values = sink.values.iter().map(|(_, v)| v.len());
+        self.cross.received(keys.chain(values).sum());
         for k in &sink.keys {
             if !k.is_empty() {
                 if !push_bounded_edge(&mut self.extra_keys_pieces, k) {
@@ -363,10 +372,10 @@ impl StreamFilter {
             let pending_keys: Vec<(u64, String)> = self.pending.keys().cloned().collect();
             let mut owned_pending: Vec<((u64, String), String)> = Vec::new();
             self.push_pending_cross_segments(&pending_keys, None, &mut owned_pending);
-            let mut segs: Vec<((u64, String), &str)> = Vec::new();
+            let mut segs: Vec<((u64, String), &str, Cut)> = Vec::new();
             self.push_tracked_cross_segments(None, &mut segs);
             for (pk, val) in &owned_pending {
-                segs.push((pk.clone(), val.as_str()));
+                segs.push((pk.clone(), val.as_str(), Cut::No));
             }
             if segs.len() >= 2 {
                 let mut cross = self.cross;
@@ -587,20 +596,21 @@ impl StreamFilter {
             let pending_keys: Vec<(u64, String)> = self.pending.keys().cloned().collect();
             let mut owned_pending: Vec<((u64, String), String)> = Vec::new();
             self.push_pending_cross_segments(&pending_keys, Some(&key), &mut owned_pending);
-            let mut segs: Vec<((u64, String), &str)> = Vec::new();
+            let mut segs: Vec<((u64, String), &str, Cut)> = Vec::new();
             self.push_tracked_cross_segments(Some(&key), &mut segs);
             for (pk, val) in &owned_pending {
-                segs.push((pk.clone(), val.as_str()));
+                segs.push((pk.clone(), val.as_str(), Cut::No));
             }
             if is_tool_arg && !tool_pieces.is_empty() {
                 for (sub_i, piece) in tool_pieces.iter().enumerate() {
-                    segs.push(((index, format!("{name}#rel{sub_i}")), piece.as_str()));
+                    let id = (index, format!("{name}#rel{sub_i}"));
+                    segs.push((id, piece.as_str(), Cut::No));
                 }
                 if !decoded_text.is_empty() && !tool_pieces.iter().any(|p| p == &decoded_text) {
-                    segs.push((key.clone(), decoded_text.as_str()));
+                    segs.push((key.clone(), decoded_text.as_str(), Cut::No));
                 }
             } else if !decoded_text.is_empty() {
-                segs.push((key.clone(), decoded_text.as_str()));
+                segs.push((key.clone(), decoded_text.as_str(), Cut::No));
             }
             if segs.len() >= 2 {
                 let mut cross = self.cross;
@@ -693,50 +703,42 @@ impl StreamFilter {
     fn push_tracked_cross_segments<'a>(
         &'a self,
         skip_bucket_edge: Option<&(u64, String)>,
-        segs: &mut Vec<((u64, String), &'a str)>,
+        segs: &mut Vec<((u64, String), &'a str, Cut)>,
     ) {
         for (k, v) in &self.pinned_meta {
             if !v.is_empty() {
-                segs.push(((u64::MAX, format!("meta:{k}")), v.as_str()));
+                segs.push(((u64::MAX, format!("meta:{k}")), v.as_str(), Cut::No));
             }
         }
-        for (i, edge) in self.extra_keys_pieces.iter().enumerate() {
-            let ek = (u64::MAX - 1, format!("ek:{i}"));
+        // A text kept whole is one segment; of a longer one, the two windows,
+        // each cut at the end it does not share with the text.
+        let mut push = |key: (u64, String), edge: &'a BucketEdge| {
+            let whole = edge.head == edge.tail;
+            let (start, end) = if whole {
+                (Cut::No, Cut::No)
+            } else {
+                (Cut::Start, Cut::End)
+            };
             if !edge.tail.is_empty() {
-                segs.push((ek.clone(), edge.tail.as_str()));
+                segs.push((key.clone(), edge.tail.as_str(), start));
             }
-            if !edge.head.is_empty() && edge.head != edge.tail {
-                segs.push((ek, edge.head.as_str()));
+            if !edge.head.is_empty() && !whole {
+                segs.push((key, edge.head.as_str(), end));
             }
+        };
+        for (i, edge) in self.extra_keys_pieces.iter().enumerate() {
+            push((u64::MAX - 1, format!("ek:{i}")), edge);
         }
         for (i, edge) in self.extra_values_pieces.iter().enumerate() {
-            let ev = (u64::MAX - 1, format!("ev:{i}"));
-            if !edge.tail.is_empty() {
-                segs.push((ev.clone(), edge.tail.as_str()));
-            }
-            if !edge.head.is_empty() && edge.head != edge.tail {
-                segs.push((ev, edge.head.as_str()));
-            }
+            push((u64::MAX - 1, format!("ev:{i}")), edge);
         }
         for (pk, edge) in &self.cross_bucket_edges {
-            if skip_bucket_edge == Some(pk) {
-                continue;
-            }
-            if !edge.tail.is_empty() {
-                segs.push((pk.clone(), edge.tail.as_str()));
-            }
-            if !edge.head.is_empty() && edge.head != edge.tail {
-                segs.push((pk.clone(), edge.head.as_str()));
+            if skip_bucket_edge != Some(pk) {
+                push(pk.clone(), edge);
             }
         }
         for (pk, sub_id, edge) in &self.tool_json_pieces {
-            let sub_key = (pk.0, format!("{}#j{sub_id}", pk.1));
-            if !edge.tail.is_empty() {
-                segs.push((sub_key.clone(), edge.tail.as_str()));
-            }
-            if !edge.head.is_empty() && edge.head != edge.tail {
-                segs.push((sub_key, edge.head.as_str()));
-            }
+            push((pk.0, format!("{}#j{sub_id}", pk.1)), edge);
         }
     }
 
@@ -794,7 +796,7 @@ impl StreamFilter {
         // `"alice@example.c"` before `"om"` arrives) are cross-scanned against
         // `pinned_meta` in `release()` once releasable and in
         // `scan_ordered_buckets()` whenever 2+ buckets are pending together.
-        let mut segs: Vec<((u64, String), &str)> = Vec::new();
+        let mut segs: Vec<((u64, String), &str, Cut)> = Vec::new();
         self.push_tracked_cross_segments(None, &mut segs);
         if segs.len() < 2 {
             return true;
@@ -839,10 +841,10 @@ impl StreamFilter {
         }
         let mut owned_pending: Vec<((u64, String), String)> = Vec::new();
         self.push_pending_cross_segments(ordered, None, &mut owned_pending);
-        let mut segs: Vec<((u64, String), &str)> = Vec::new();
+        let mut segs: Vec<((u64, String), &str, Cut)> = Vec::new();
         self.push_tracked_cross_segments(None, &mut segs);
         for (pk, val) in &owned_pending {
-            segs.push((pk.clone(), val.as_str()));
+            segs.push((pk.clone(), val.as_str(), Cut::No));
         }
         let mut cross = self.cross;
         let hits = scan_cross_segment_spans(&self.guard.output, &segs, &mut cross);
@@ -1037,6 +1039,7 @@ impl StreamFilter {
             return false;
         }
         self.cross_bucket_blocked = false;
+        self.cross.event();
         drop_top_level_logprobs(json);
 
         // Scan any non-standard top-level fields (and non-`choices` JSON SSE
@@ -1202,10 +1205,9 @@ impl StreamFilter {
             for (name, text) in texts {
                 let key = (index, name.clone());
                 self.record_bucket_order(key.clone());
-                self.pending
-                    .entry(key)
-                    .or_default()
-                    .push_str(&std::mem::take(text));
+                let text = std::mem::take(text);
+                self.cross.received(text.len());
+                self.pending.entry(key).or_default().push_str(&text);
                 present.push(name);
             }
             if self.pending.len() > MAX_PENDING_BUCKETS {

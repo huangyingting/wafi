@@ -393,7 +393,10 @@ stateDiagram-v2
   possible account number.
 - Text is tracked per choice and per field, and also scanned across fields,
   choices and stream metadata, with fixed bounds on how much is tracked
-  (exceeding one stops the stream).
+  (exceeding one stops the stream). The scans across them may read up to a
+  total that grows with the stream: 64 MiB, and 2 MiB with each event and
+  8 KiB with each byte of text. Past it, and past a single scan's limits, a
+  stream is stopped where a check redacts or blocks.
 - With Content Safety on output, released text is analysed in windows of
   `output_window_chars` before it is sent.
 - A streamed Responses request is refused when output is protected, because the

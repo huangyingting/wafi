@@ -180,6 +180,118 @@ fn a_long_stream_holds_a_bounded_amount_of_text() {
 }
 
 #[test]
+fn a_long_stream_is_not_scanned_over_again_with_each_chunk() {
+    let g = guard(r#"output = { pii = "redact", secrets = "redact" }"#);
+    let words = [
+        "the ", "report ", "covers ", "sales ", "and ", "risk, ", "then ", "more. ",
+    ];
+    let text = |i: usize| words[i % words.len()].to_string() + words[(i / 8) % words.len()];
+    // Chunks of one text, of content and reasoning in turn, and of four
+    // choices; with the bytes a chunk's scans across fields may read.
+    for (name, fields, choices, per_chunk) in [
+        ("content", 1, 1, 64 << 10),
+        ("content and reasoning", 2, 1, 256 << 10),
+        ("four choices", 1, 4, 2 << 20),
+    ] {
+        let mut f = g.stream_filter(true).unwrap();
+        for i in 0..300 {
+            let field = ["content", "reasoning_content"][i % fields];
+            let mut delta = json!({});
+            delta[field] = text(i).into();
+            let mut event = json!({"id": "chatcmpl-9f8e7d6c5b4a39281706",
+                "model": "llama-3.1-70b-instruct", "system_fingerprint": "fp_0123456789",
+                "choices": [{"index": i % choices, "delta": delta}]});
+            assert!(f.chunk(&mut event), "{name}");
+            assert!(!f.stopped, "{name} at {i}: {:?}", f.report.findings);
+        }
+        let scanned = f.cross_scanned() / 300;
+        assert!(scanned < per_chunk, "{name}: {scanned} bytes a chunk");
+    }
+}
+
+#[test]
+fn splits_across_surfaces_are_caught_late_in_a_long_stream() {
+    let g = guard(r#"output = { secrets = "block" }"#);
+    let (head, tail) = ("ghp_0123456789abcdefgh", "ijklmnopqrstuvwxyzAB");
+    let long = "a sentence of the answer that goes on for a while. ".repeat(40);
+    let chunks =
+        |text: &str| -> Vec<String> { text.split_inclusive(' ').map(str::to_string).collect() };
+    // The stream's id and model, and its deltas by field.
+    let run = |id: &str, model: &str, parts: &[(&str, String)]| {
+        let mut f = g.stream_filter(true).unwrap();
+        let mut seen = String::new();
+        for (field, text) in parts {
+            for piece in chunks(text) {
+                let mut delta = json!({});
+                delta[*field] = piece.as_str().into();
+                let mut event = json!({"id": id, "model": model,
+                    "choices": [{"index": 0, "delta": delta}]});
+                if f.chunk(&mut event) {
+                    seen.push_str(&event.to_string());
+                }
+            }
+        }
+        if let Some(event) = f.flush() {
+            seen.push_str(&event.to_string());
+        }
+        (f.stopped, seen)
+    };
+    let cases = [
+        (
+            "answer's end, then reasoning",
+            "c1",
+            "m",
+            vec![
+                ("content", format!("{long}{head}")),
+                ("reasoning_content", format!("{tail} {long}")),
+            ],
+        ),
+        (
+            "reasoning's end, then a long answer's next words",
+            "c1",
+            "m",
+            vec![
+                ("content", long.clone()),
+                ("reasoning_content", format!("{long}{head}")),
+                ("content", format!("{tail} {long}")),
+            ],
+        ),
+        (
+            "the id, then the answer's first words",
+            head,
+            "m",
+            vec![("content", format!("{tail} {long}{long}"))],
+        ),
+        (
+            "the model, then the answer's first words",
+            "c1",
+            head,
+            vec![("content", format!("{tail} {long}{long}"))],
+        ),
+        (
+            "a long answer's end, then the model",
+            "c1",
+            tail,
+            vec![("content", format!("{long}{long}{head}"))],
+        ),
+    ];
+    for (name, id, model, parts) in cases {
+        let (stopped, seen) = run(id, model, &parts);
+        assert!(stopped, "{name}: {seen}");
+    }
+    // The same streams without the pieces are let through.
+    let (stopped, _) = run(
+        "c1",
+        "m",
+        &[
+            ("content", long.clone()),
+            ("reasoning_content", long.clone()),
+        ],
+    );
+    assert!(!stopped);
+}
+
+#[test]
 fn blocked_streams_stop() {
     let g = guard(r#"output = { secrets = "block" }"#);
     let (out, f) = stream(
