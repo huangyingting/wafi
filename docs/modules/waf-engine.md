@@ -60,7 +60,7 @@ scanning (ClamAV), and Lua scripts or rules fetched from a URL
 | `crates/wafi-core/src/waf.rs` | the gateway's WAF: rule assembly, phases, verdicts |
 | `crates/wafi-core/waf/*.conf` | the built-in rule files |
 | `crates/wafi-core/src/security/waf_tuning.rs` | turns the security policy into engine presets |
-| `crates/wafi-core/src/edge_guard.rs`, `edge_guard/verdict.rs`, `site_proxy.rs`, `site_proxy/response.rs`, `site_proxy/websocket.rs` | where the gateway calls the WAF |
+| `crates/wafi-core/src/edge_guard.rs`, `edge_guard/verdict.rs`, `site_proxy.rs`, `site_proxy/response.rs`, `site_proxy/websocket/inspect.rs` | where the gateway calls the WAF |
 | `crates/wafi-core/src/security/collections.rs` | shares persistent collections through Redis |
 | `crates/wafi-core/src/crs.rs` | `wafi-gateway waf update-crs` and `rollback` |
 

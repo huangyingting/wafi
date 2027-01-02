@@ -42,7 +42,7 @@ layer-4 TCP and UDP proxies. The design rules behind the layering are in
 | `crates/wafi-core/src/edge.rs`, `edge/` | public TCP listener: admission, protocol selection, idle sweep, drain, port 80 redirect |
 | `crates/wafi-core/src/http3.rs` | HTTP/3 listener on UDP |
 | `crates/wafi-core/src/handoff.rs` | passing listening sockets to a successor process |
-| `crates/wafi-core/src/site_proxy/websocket.rs` | WebSocket proxying and message inspection |
+| `crates/wafi-core/src/site_proxy/websocket.rs` (and `websocket/`) | WebSocket proxying and message inspection |
 
 ## 3. Architecture
 

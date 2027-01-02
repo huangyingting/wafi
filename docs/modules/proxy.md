@@ -43,7 +43,7 @@ and response caching, compression, static files, gRPC and error pages (see
 | `wafi-core/src/site_proxy.rs` | the request path: body handling, the retry loop, the fast path |
 | `wafi-core/src/site_proxy/headers.rs` | what a request to an upstream carries |
 | `wafi-core/src/site_proxy/mirror.rs` | request mirroring |
-| `wafi-core/src/site_proxy/websocket.rs` | WebSocket upgrades and relaying |
+| `wafi-core/src/site_proxy/websocket.rs` (and `websocket/`) | WebSocket upgrades and relaying |
 | `wafi-core/src/site_proxy/shed.rs` | refusal under memory or overload pressure |
 | `wafi-core/src/balance.rs` | load balancing policies, retry budget |
 | `wafi-core/src/probes.rs` | active health checks |

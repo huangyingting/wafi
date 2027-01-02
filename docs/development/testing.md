@@ -740,7 +740,7 @@ share and is refused with `Busy(Throttled)`. So a unit test that offloads a
 job over 1 MiB under its own key can fail when other tests' jobs are queued
 (seen on 2026-12-29 with the 4 MiB WebSocket message of
 `a_long_websocket_message_does_not_hold_up_the_core`). Such a test takes a
-pool of its own (`test_offload` in `crates/wafi-core/src/site_proxy/websocket.rs`).
+pool of its own (`test_offload` in `crates/wafi-core/src/site_proxy/websocket/inspect.rs`).
 Jobs under the floor are never throttled, and the gateway's integration
 tests all connect from the loopback address, one key, which alone is never
 over its share.
