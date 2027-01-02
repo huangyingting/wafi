@@ -387,6 +387,39 @@ pub(super) struct SavedInventory {
     endpoints: Vec<(String, String, Endpoint)>,
 }
 
+impl SavedInventory {
+    /// The endpoints, leaving none.
+    pub(super) fn take(&mut self) -> SavedEndpoints {
+        SavedEndpoints(std::mem::take(&mut self.endpoints))
+    }
+
+    /// Put back the most called of `taken` that encode to `budget` bytes, in
+    /// endpoint order.
+    pub(super) fn keep_within(
+        &mut self,
+        SavedEndpoints(mut taken): SavedEndpoints,
+        budget: usize,
+    ) -> anyhow::Result<()> {
+        taken.sort_by_key(|(_, _, e)| std::cmp::Reverse(e.calls));
+        let (mut used, mut kept) = (0usize, 0);
+        for endpoint in &taken {
+            // With the comma before it.
+            used += wafi_common::json::to_vec(endpoint)?.len() + 1;
+            if used > budget {
+                break;
+            }
+            kept += 1;
+        }
+        taken.truncate(kept);
+        taken.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        self.endpoints = taken;
+        Ok(())
+    }
+}
+
+/// A [`SavedInventory`]'s endpoints, while it is without them.
+pub(super) struct SavedEndpoints(Vec<(String, String, Endpoint)>);
+
 /// What clients called (`ContractLearner` + Discovery Inventory).
 pub struct Inventory {
     endpoints: ShardedMap<(String, String), Endpoint>,

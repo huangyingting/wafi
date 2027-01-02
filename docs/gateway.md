@@ -4950,7 +4950,8 @@ may be missing from the new one until the next restart or edit. A
 gateway.toml reload is a new process: it starts as after a restart (the
 persisted edits, Redis's contract, and the inventory and baselines saved
 in `state_dir/api-state/<name>.json`, written once a minute, at a handover
-and at shutdown; the trackers empty), and a renamed site starts as a new one: its edits stay in
+and at shutdown, without its least called endpoints where it would pass
+64 MiB; the trackers empty), and a renamed site starts as a new one: its edits stay in
 `api-contracts/<old name>.json`, which the gateway names in a warning at
 start (move the file to the new name to keep them). A policy
 submitted over the admin API cannot name an `openapi` or `descriptor_set`

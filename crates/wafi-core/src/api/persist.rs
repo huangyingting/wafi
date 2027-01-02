@@ -15,7 +15,7 @@ use super::inventory::SavedInventory;
 use super::sensitive::EwmaBaseline;
 
 const VERSION: u32 = 1;
-/// A state file larger than this is not ours.
+/// A state file larger than this is not ours, nor written.
 const MAX_FILE: u64 = 64 << 20;
 
 #[derive(Serialize, Deserialize)]
@@ -98,7 +98,7 @@ impl SiteApi {
         let Some(path) = &self.state_path else {
             return Ok(());
         };
-        let bytes = wafi_common::json::to_vec(&self.export_state())?;
+        let bytes = encode(self.export_state(), MAX_FILE as usize)?;
         let digest = wafi_common::sha256::Sha256::digest(&bytes);
         let mut saved = self.saved.lock().unwrap();
         if *saved == digest {
@@ -113,6 +113,21 @@ impl SiteApi {
         *saved = digest;
         Ok(())
     }
+}
+
+/// `state` as it is saved: without its least called endpoints where all of
+/// them would make it larger than `max`, which a restart would not read.
+fn encode(mut state: State, max: usize) -> anyhow::Result<Vec<u8>> {
+    let bytes = wafi_common::json::to_vec(&state)?;
+    if bytes.len() <= max {
+        return Ok(bytes);
+    }
+    let endpoints = state.inventory.take();
+    let rest = wafi_common::json::to_vec(&state)?.len();
+    state
+        .inventory
+        .keep_within(endpoints, max.saturating_sub(rest))?;
+    Ok(wafi_common::json::to_vec(&state)?)
 }
 
 fn read_state(path: &Path) -> anyhow::Result<Option<State>> {
@@ -178,6 +193,42 @@ mod tests {
             .as_ref()
             .unwrap()
             .observe_record_count("GET", "/users/{id}", "a", 3);
+    }
+
+    /// Clients choose the names an endpoint is saved with: however long the
+    /// table of them is, the file is one a restart reads.
+    #[test]
+    fn a_full_table_of_long_names_is_saved_within_the_limit() {
+        let api = SiteApi::reuse_or_build(&config(200), None, None, None).unwrap();
+        let long = "n".repeat(250);
+        for i in 0..200 {
+            // The later the endpoint, the more often it is called.
+            for _ in 0..=i / 100 {
+                api.inventory.record_detailed(
+                    200,
+                    "GET",
+                    &format!("/e{i}/{long}"),
+                    "",
+                    Some(&long),
+                    &[format!("x-{long}")],
+                    None,
+                    true,
+                    200,
+                    1_000,
+                );
+            }
+        }
+        let whole = encode(api.export_state(), usize::MAX).unwrap();
+        let max = whole.len() / 4;
+        let bytes = encode(api.export_state(), max).unwrap();
+        assert!(bytes.len() <= max, "{} of {max}", bytes.len());
+        let state: State = wafi_common::json::from_slice(&bytes).unwrap();
+        let restored = SiteApi::reuse_or_build(&config(200), None, None, None).unwrap();
+        restored.import_state(state);
+        let list = restored.inventory.list();
+        let kept = list["endpoints"].as_array().unwrap();
+        assert!((20..100).contains(&kept.len()), "{}", kept.len());
+        assert!(kept.iter().all(|e| e["calls"] == 2), "{kept:?}");
     }
 
     #[test]
