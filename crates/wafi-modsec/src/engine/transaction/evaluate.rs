@@ -802,7 +802,13 @@ impl Transaction {
                         rule: acting_at,
                         msg,
                         data,
-                        matched_var_name: self.matched().last().map(|(name, _)| name.to_string()),
+                        // A shared comparison fills `MATCHED_VARS` only for a
+                        // rule that reads them.
+                        matched_var_name: self
+                            .matched()
+                            .last()
+                            .map(|(name, _)| name.to_string())
+                            .or_else(|| Some(comparison?.record.as_ref()?.variable.clone())),
                     };
                     self.messages.push(record, &self.ruleset);
                 }
