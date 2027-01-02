@@ -100,6 +100,21 @@ thread_local! {
     static CACHES: RefCell<Vec<Option<Box<SlotCache>>>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Drop this thread's search caches (`engine::cross::forget_dropped`).
+pub(crate) fn clear_thread() {
+    let _ = CACHES.try_with(|caches| {
+        if let Ok(mut caches) = caches.try_borrow_mut() {
+            *caches = Vec::new();
+        }
+    });
+}
+
+/// How many search caches this thread holds.
+#[cfg(test)]
+pub(crate) fn thread_caches() -> usize {
+    CACHES.with(|caches| caches.borrow().iter().flatten().count())
+}
+
 impl CacheSlot {
     fn new() -> Self {
         let mut free = FREE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());

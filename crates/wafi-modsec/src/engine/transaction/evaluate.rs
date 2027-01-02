@@ -37,6 +37,7 @@ fn scores(op: &SetVarOp) -> bool {
 impl Transaction {
     /// Run rules for a specific phase.
     pub(super) fn run_phase(&mut self, phase: Phase) -> Result<()> {
+        crate::engine::cross::forget_dropped();
         crate::pcre::set_match_limit(self.ruleset.pcre_match_limit());
         crate::pcre::take_error();
         let mut open_record = None;

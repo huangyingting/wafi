@@ -16,8 +16,9 @@
 //!
 //! [`ruleset`]: super::ruleset
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use wafi_common::cache::FastState;
 
@@ -36,6 +37,28 @@ const RULESETS: usize = 4;
 
 thread_local! {
     static CACHES: RefCell<Vec<CrossCache>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Rulesets dropped so far.
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// A ruleset is gone: every thread owes [`forget_dropped`] a clearing.
+pub(crate) fn ruleset_dropped() {
+    DROPPED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Called as a phase starts. A thread keeps verdicts and regex search caches
+/// of the rulesets it ran, megabytes that a dropped one would leave behind
+/// on every thread; after a drop they all go, and those still in use are
+/// made again.
+pub(crate) fn forget_dropped() {
+    thread_local!(static SEEN: Cell<u64> = const { Cell::new(0) });
+    let dropped = DROPPED.load(Ordering::Relaxed);
+    if SEEN.get() != dropped {
+        SEEN.set(dropped);
+        clear_thread();
+        crate::line_regex::clear_thread();
+    }
 }
 
 /// Forget every verdict this thread kept, of every ruleset.
@@ -181,5 +204,37 @@ mod tests {
         // ... and is emptied when next taken.
         let emptied = CrossCache::take(u64::MAX - 2, 70);
         assert!(emptied.index.is_empty());
+    }
+
+    #[test]
+    fn a_dropped_ruleset_leaves_no_cache_on_the_thread() {
+        let load = |patterns: usize| {
+            let rules: String = (0..patterns)
+                .map(|i| {
+                    format!(
+                        "SecRule REQUEST_HEADERS:User-Agent \"@rx agent-{i}-[0-9]+\" \
+                         \"id:{},phase:1,pass,nolog\"\n",
+                        i + 1
+                    )
+                })
+                .collect();
+            crate::engine::ModSecurity::from_string(&rules).unwrap()
+        };
+        // Every pattern matches, so that every rule searches.
+        let agent: String = (0..6).map(|i| format!("agent-{i}-1 ")).collect();
+        let run = |engine: &crate::engine::ModSecurity| {
+            let mut tx = engine.new_transaction();
+            tx.add_request_header("User-Agent", &agent).unwrap();
+            tx.process_request_headers().unwrap();
+        };
+        let old = load(6);
+        run(&old);
+        assert!(crate::line_regex::thread_caches() >= 6);
+        let new = load(1);
+        drop(old);
+        run(&new);
+        // The one search cache of the rule set in use.
+        assert_eq!(crate::line_regex::thread_caches(), 1);
+        assert_eq!(CACHES.with(|caches| caches.borrow().len()), 1);
     }
 }

@@ -567,6 +567,12 @@ pub enum RuleEngineMode {
     Off,
 }
 
+impl Drop for CompiledRuleset {
+    fn drop(&mut self) {
+        super::cross::ruleset_dropped();
+    }
+}
+
 impl CompiledRuleset {
     /// The configured body inspection policy.
     pub fn body_config(&self) -> &super::body::BodyConfig {
