@@ -64,6 +64,7 @@ the current code.
 | [26](#26-where-the-cycles-go-cache-branch-and-atomic-costs-per-request-2026-12-29) | Without hardware counters, where do the cycles go? | front-end bound: work on code layout | 2026-12-29 |
 | [27](#27-code-layout-from-profiles-pgo-then-bolt-2026-12-29) | Do PGO and BOLT pay? | PGO for every release; BOLT opt-in | 2026-12-29 |
 | [28](#28-string-functions-for-the-static-release-wafi-mem-2026-12-29) | Why was the static (musl) build slower? | own `memcpy` and kin for musl x86-64 (adopted) | 2026-12-29 |
+| [29](#29-memory-across-rule-reloads-2027-01-02) | Why does memory grow with rule reloads? | drop a dead rule set's per-thread caches (adopted); huge pages left on | 2027-01-02 |
 
 ## Terms and machines
 
@@ -1725,3 +1726,58 @@ binary is already 0–15% below the glibc one.
 **Not done:** AVX2 variants (SSE2 already reaches glibc's AVX2 functions
 here; a measurement would have to show they pay); `memchr`/`strlen` (each
 within ±1% of glibc's count per request).
+
+### 29. Memory across rule reloads (2027-01-02)
+
+> **Question.** With the CRS reloaded again and again the gateway's resident
+> memory climbed from about 300 MiB to 550-600 MiB and levelled off. Is it a
+> leak, and what holds it?
+>
+> **Method.** 120 rule reloads (`SIGHUP`), 3 s apart, with the release
+> soak's configuration and traffic (TLS, CRS and semantic rules blocking,
+> 2,000 requests/s), gateway on 8 CPUs of a D48ds_v5. Sampled after each
+> reload: resident memory (`/proc/<pid>/smaps_rollup`), bytes allocated and
+> not freed (a counting allocator in an experiment build) and rule sets
+> alive. Then one thing changed at a time.
+>
+> **Result.** Not a leak; three things, each levelling off:
+>
+> 1. Each thread kept the dropped rule set's lazy-DFA search caches and
+>    cross-request verdicts: allocated bytes 80 → 160 MiB, where traffic
+>    alone reaches 105.
+> 2. mimalloc asks for transparent huge pages, and the kernel keeps making
+>    its partly freed regions huge again: about 130 MiB at start, 160 at the
+>    plateau.
+> 3. Threads keep free memory of their own: what one frees, another does not
+>    reuse. This is the allocator's design (glibc with one arena per thread
+>    held as much; with a single arena, 180 MiB less).
+>
+> **Decision.** (1) fixed: dropping a rule set makes every thread drop those
+> caches. (2) left as it is: turning huge pages off costs CPU on WAF
+> requests; `MIMALLOC_ALLOW_THP=0` in the service's environment does it for
+> a deployment that prefers the memory. (3) left as it is.
+
+Mean over the last 20 of 120 reloads, MiB (the first run began at 295
+resident and 80 allocated):
+
+| run | resident | allocated |
+| --- | ---: | ---: |
+| reloads with traffic | 578 | 159 |
+| the same, with the fix | 500 | 110 |
+| traffic, no reloads | 364 | 105 |
+| reloads, no traffic | 251 | 63 |
+| reloads 15 s apart (60 of them) | 544 | 153 |
+| 1 CPU / 20 CPUs | 285 / 901 | 76 / 301 |
+| huge pages off | 419 | 163 |
+| huge pages off, with the fix | 331 | 110 |
+| huge pages off, traffic, no reloads | 193 | 104 |
+| `MIMALLOC_PURGE_DELAY=0` | 547 | 159 |
+| no release after a rule set is dropped (§23's `mi_collect`) | 578 | 161 |
+| glibc's allocator and `malloc_trim` | 414 | 160 |
+| glibc, `MALLOC_ARENA_MAX=1` | 238 | 163 |
+| rules built on one thread, with the fix, huge pages off | 314 | 111 |
+
+Huge pages and CPU (`wrk`, 64 connections, medians of five alternating
+runs, gateway on 4 CPUs): with them off a request cost 2.6% more CPU for a
+WAF GET, 3.4% more for a WAF form POST, and 1% less for a static file with
+the WAF off.

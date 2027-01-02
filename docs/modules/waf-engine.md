@@ -330,7 +330,7 @@ verdict.
 | per-value requirements (`operators/requirements.rs`) | a regex whose shortest match is longer than the value, or which needs a byte the value lacks | read from the pattern's syntax at load |
 | phase string automaton (`literals.rs`) | regexes whose required strings (for example `union`) are absent; one scan of a value marks every rule of the phase | values over 16 KiB count as holding everything |
 | transformed-value cache (`values.rs`) | running the same transformation chain on the same value again | per phase: 16,384 values, 16 MiB of text; past that, values are recomputed |
-| cross-request verdict cache (`cross.rs`) | a rule already shown not to match this exact value, for rules whose answer depends on the bytes alone | per thread: values up to 4 KiB, 4,096 values or 1 MiB before it is emptied, four rule sets |
+| cross-request verdict cache (`cross.rs`) | a rule already shown not to match this exact value, for rules whose answer depends on the bytes alone | per thread: values up to 4 KiB, 4,096 values or 1 MiB before it is emptied, four rule sets; dropped, with the regex search caches, once a rule set is dropped |
 
 ```mermaid
 flowchart TB
