@@ -244,6 +244,17 @@ required_scopes = ["s"]
     assert!(warnings(&one)[0].contains("oauth opaque has no"), "{one}");
     let all = prefix(&one, "https://idp.example.com/introspect", "op_");
     assert!(warnings(&all).is_empty());
+    // A provider named as the gateway names other callers.
+    for name in ["fwd", "cert", "sso"] {
+        let renamed = text.replace("name = \"okta\"", &format!("name = \"{name}\""));
+        let found = warnings(&renamed);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with(&format!("warning: oauth {name}:")),
+            "{found:?}"
+        );
+        assert!(MODULE.validate(&Config::parse(&renamed).unwrap()).is_ok());
+    }
     assert!(
         MODULE
             .validate(&Config::parse(&site("{ oauth = [\"okta\"] }")).unwrap())

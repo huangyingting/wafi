@@ -2509,7 +2509,7 @@ bearer token goes to the OAuth providers.
 
 ```toml
 [[oauth]]                               # JWT access tokens
-name = "okta"                           # principal IDs: okta:<subject>
+name = "okta"                           # principal IDs: okta:<subject> (`check` warns about fwd, cert, sso)
 issuer = "https://example.okta.com/oauth2/default"
 audiences = ["api://wafi"]
 required_scopes = ["wafi.invoke"]      # all of them (`scope` or `scp`)

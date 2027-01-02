@@ -94,6 +94,7 @@ impl Module for AuthModule {
                 entra.audiences.join(", ")
             ));
         }
+        lines.extend(auth.oauth.iter().filter_map(|o| name_warning(&o.name)));
         for o in &auth.oauth {
             let tokens = match (&o.issuer, &o.introspection) {
                 (Some(issuer), Some(i)) => {
@@ -187,6 +188,22 @@ impl Module for AuthModule {
     fn run_command<'a>(&'a self, matches: &'a Matches) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move { keys_command(matches) })
     }
+}
+
+/// The `check` line for a provider whose principal IDs (`<name>:<subject>`)
+/// start like those of another kind of caller, which rules naming a principal
+/// would not tell apart.
+fn name_warning(name: &str) -> Option<String> {
+    let callers = match name {
+        "fwd" => "callers named by forward_auth",
+        "cert" => "client certificates",
+        "sso" => "browser sign-ins",
+        _ => return None,
+    };
+    Some(format!(
+        "warning: oauth {name}: its principal IDs start with \"{name}:\", as those of {callers} \
+         do; give the provider another name"
+    ))
 }
 
 /// The `check` line for a site where an opaque token may be sent to more than
